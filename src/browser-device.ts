@@ -41,7 +41,7 @@ L.CMD('import-device-file', '', '', 'Copy a device file into Browser files and v
 /* The confirmation click, not a command, macro, timer or window load, starts a download. */
 L.CMD('download-buffer', '', '', 'Offer to download the current text buffer to the device.', () => {
   const b = Ed.E.current, owner = Ed.E.frame;
-  if (b.fileFormat?.binary || b.dired) return L.signal('user-error', 'This buffer is not an editable text file');
+  if (b.fileFormat?.binary || b.directory) return L.signal('user-error', 'This buffer is not an editable text file');
   const doc = owner?.root?.ownerDocument ?? document;
   const dialog = doc.createElement('dialog'), form = doc.createElement('form');
   const title = doc.createElement('p'), save = doc.createElement('button'), cancel = doc.createElement('button');

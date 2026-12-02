@@ -637,7 +637,7 @@ CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
-for (const n of ['read-string', 'read-from-minibuffer', 'y-or-n-p', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
+for (const n of ['read-string', 'read-from-minibuffer', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
 D('set-command-cooperative!', 'COMMAND', 'Allow COMMAND to wait for editor I/O in its body. A CPU-bound Scheme command can be interrupted with C-g without this opt-in.',
   ([command]) => {
     if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
@@ -654,12 +654,18 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
     return (yield new L.S.Block(run(args), name)) as SchemeValue;
   };
 }
+Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
-blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL]', 'Read a string in the current frame’s minibuffer without saving history. C-g quits.',
-  ([prompt, initial]) => {
-    if (!E.frame) return signal('user-error', 'There is no frame for minibuffer input');
-    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, { history: [] });
+blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, or a history name. C-g quits.',
+  ([prompt, initial, changed, history]) => {
+    if (!E.frame && L.fnOrNull(intern('%image-server?'))?.([])) return signal('user-error', 'There is no frame for minibuffer input');
+    const callback = L.absent(changed) ? null : L.toFn(changed);
+    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
+      history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
+      onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
   });
+blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
+  ([prompt]) => Ed.yesOrNo(str(prompt)));
 
 blockingEditorPrimitive('local-process-run', 'ARGV [INPUT [OUTPUT-FILE]]',
   'Run literal ARGV with no shell in standalone desktop Edwin. INPUT is UTF-8 or #f for EOF. Return a vector of status symbol, exit code or #f, UTF-8 stdout, stderr and an error string. With OUTPUT-FILE, save raw stdout only on success; the destination must not exist.',
@@ -954,7 +960,7 @@ Ed.fileStoreLabel = b => {
   if (b.shared) return 'Server';
   const path = b.file || Ed.hooks.browserDirectory?.(b);
   return path?.startsWith('/device/') || path === '/device' ? 'Device'
-    : path && browserRoot.test(path) ? 'Browser files' : b.dired ? 'Server' : '';
+    : path && browserRoot.test(path) ? 'Browser files' : b.directory ? 'Server' : '';
 };
 const fileOf = (name: string) => host.asyncFiles?.resolve(name) ?? host.files?.resolve(name) ?? name;
 const fileLabel = (f: string) => Ed.hooks.remoteFiles?.isPath(f) ? f
@@ -1083,7 +1089,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
 Ed.openLocalFile = visitLocal;
 Ed.findLocalFile = findLocalFile;
 function runFileVisitHooks(b: EdBuffer) {
-  if (b.dired || b.fileFormat?.binary) return;
+  if (b.directory || b.fileFormat?.binary) return;
   const save = E.current; E.current = b;
   try {
     try { L.resetOps(); turnOnVisitedMode(b); } catch (e) { Ed.reportError(e); }
@@ -2179,7 +2185,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* A lazy config (markdown.scm) is evaluated at boot without a buffer; :e markdown.scm then shows the shipped text.
    The host reads the shipped files (R4.1): the page's Scheme blocks in a browser, scm/ under Node. */
 /* markdown.scm is loaded when the host has it (package E of E3); the standalone page may not carry it. */
-const CONFIG = [['emacs.scm'], ['evil.scm'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['evil.scm'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const shipped = (name: string) => host.config(name);
 /* In served mode (Ed.bootServed) every shipped file is evaluated lazily: the sources are edwind's files, not
    buffers of this runtime, so the buffer list and the completion word set hold only what the page opened. */

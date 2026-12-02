@@ -1,4 +1,4 @@
-// Dired on the desktop program's own files (src/dired.ts's local backend over host.files.tree): the Node host
+// Scheme Dired on the desktop program's own files (host.files.tree): the Node host
 // with a stand-in for host-native.ts's files over a real directory. The natives themselves are tested by
 // native/tests.
 import { test, after } from 'node:test';
@@ -105,6 +105,7 @@ const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const messages = (): string => Ed.getBuffer('*Messages*').text;
 const cur = () => E.current;
+const listedDir = () => L.call('buffer-directory', [cur()]);
 const NAME = 38;
 const names = (): string[] => cur().text.split('\n').slice(1, -1).map((l: string) => l.slice(NAME));
 const goTo = (name: string) => { const b = cur(), i = names().indexOf(name); assert.ok(i >= 0, `${name} is listed: ${names()}`); b.pt = Ed.lineStartB(b, i + 2) + NAME; };
@@ -203,15 +204,17 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
   Ed.host.files = nativeHost.files; Ed.host.dirs = nativeHost.dirs;
   try {
     E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
-    await L.call('dired', ['C:/work/']);
-    await keys('^'); assert.equal(cur().dired.dir, 'C:/');
+    const opening = L.call('dired', ['C:/work/']);
+    assert.equal(typeof opening?.then, 'function', 'Scheme callers can wait for the listing');
+    await opening;
+    await keys('^'); assert.equal(listedDir(), 'C:/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, 'C:/'); assert.deepEqual(Ed.miniCandidates(), ['work/']);
-    await keys('RET'); assert.equal(cur().dired.dir, 'C:/');
-    goTo('work'); await keys('RET'); assert.equal(cur().dired.dir, 'C:/work');
+    await keys('RET'); assert.equal(listedDir(), 'C:/');
+    goTo('work'); await keys('RET'); assert.equal(listedDir(), 'C:/work');
     await L.call('dired', ['//box/share/room/']);
-    await keys('^'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('^'); assert.equal(listedDir(), '//box/share/');
     await keys('SPC f f'); assert.equal(E.minibuf.text, '//box/share/'); assert.deepEqual(Ed.miniCandidates(), ['room/']);
-    await keys('RET'); assert.equal(cur().dired.dir, '//box/share/');
+    await keys('RET'); assert.equal(listedDir(), '//box/share/');
     await keys('^'); assert.match(messages(), /Already at \/\/box\/share\//);
   } finally {
     Ed.host.files = originalFiles; Ed.host.dirs = originalDirs;
@@ -261,14 +264,13 @@ test('a host whose files are not a tree has no directories', async () => {
 });
 
 /* The earlier tests' listings are followed too: gone, the looks count only these. */
-const dropListings = () => { for (const x of [...E.buffers]) if (x.dired) L.call('kill-buffer', [x]); };
+const dropListings = () => { for (const x of [...E.buffers]) if (x.mode === 'dired-mode') L.call('kill-buffer', [x]); };
 
 test('a listing follows its directory: a name made or gone elsewhere shows at the next look, marks and point kept', async () => {
   dropListings();
   for (const n of ['a', 'b', 'c', 'd']) put(`watched/${n}.txt`);
   await dired('watched');
   const b = cur();
-  assert.equal(typeof b.autoRevert, 'function', 'the desktop program\'s own directory is followed');
   goTo('a.txt'); await keys('m');
   goTo('b.txt'); await keys('d');
   goTo('d.txt'); await keys('m');
@@ -303,12 +305,16 @@ test('listings under the temporary directory or of a --private session are not f
   dropListings();
   fs.mkdirSync(TEMP, { recursive: true });
   await dired('tmpdir');
-  assert.equal(cur().autoRevert, undefined, 'the temporary directory');
+  put('tmpdir/unseen.txt');
+  assert.equal(L.call('auto-revert-buffers', []), 0, 'the temporary directory');
+  assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   fs.mkdirSync(at('priv'), { recursive: true });
   host.private = true;
-  try { await dired('priv'); assert.equal(cur().autoRevert, undefined, 'a --private session'); }
-  finally { host.private = false; }
+  try { await dired('priv'); } finally { host.private = false; }
+  put('priv/unseen.txt');
+  assert.equal(L.call('auto-revert-buffers', []), 0, 'a listing opened in a --private session is not followed');
+  assert.deepEqual(names(), []);
   L.call('kill-buffer', [cur()]);
   await dired('priv');
   const b = cur();
@@ -368,7 +374,7 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   assert.equal(names().length, 10000);
   fs.writeFileSync(path.join(dir, 'g'), '');
   assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
-  assert.equal((b.dired as { truncated: boolean }).truncated, true);
+  assert.equal(ev('(vector-ref dired-listing 4)'), true);
   fs.writeFileSync(path.join(dir, 'h'), '');
   assert.equal(look(), 0, 'a cut listing is not followed');
   L.call('kill-buffer', [b]);

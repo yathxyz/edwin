@@ -1,4 +1,4 @@
-// Dired and find-file's path reading (src/dired.ts) in a served Edwin against a real edwind (server/fs.mts):
+// Scheme Dired and find-file's path reading in a served Edwin against a real edwind (server/fs.mts):
 // the listing, walking a tree, the marks, delete, rename, copy and mkdir with their questions, and the path
 // completed a name at a time in the minibuffer.
 import { test, before, after } from 'node:test';
@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { makeDir, startEdwind, stopEdwind } from './edit-client.mts';
+import { EditClient, makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 import type { TestDir, EdwindChild } from './edit-client.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
@@ -39,6 +39,12 @@ const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const messages = (): string => Ed.getBuffer('*Messages*').text;
 const cur = () => E.current;
+const listedDir = () => L.call('buffer-directory', [cur()]);
+const faceAt = (line: number, col: number) => {
+  const pos = Ed.lineStartB(cur(), line) + col + 1; // Scheme positions are one-based.
+  const face = L.call('get-text-property', [pos, L.intern('face')]);
+  return face === false ? false : face.name;
+};
 /* The listing as [mark, name] of each entry line, and the name point is on. */
 const NAME = 38;
 const rows = (): [string, string][] => cur().text.split('\n').slice(1, -1).map((l: string) => [l[0], l.slice(NAME)]);
@@ -79,8 +85,7 @@ test('SPC f d reads a directory, offering the notes directory; the listing has d
   assert.equal(here(), 'empty', 'point starts on the first name');
   await keys('j'); assert.equal(here(), 'sub', 'j keeps the name column');
   // The faces: the header, the details dimmed, a directory, a link.
-  const lex = Ed.hooks.lexSeg(b, 0, b.text.length, b.text), face = (line: number, col: number) => lex.names[lex.cls[Ed.lineStartB(b, line) + col]];
-  assert.deepEqual([face(1, 2), face(2, 5), face(2, NAME), face(7, NAME), face(9, NAME), face(9, NAME + 5)], ['dired-header', 'dired-dim', 'dired-dir', '', 'dired-link', 'dired-dim']);
+  assert.deepEqual([faceAt(1, 2), faceAt(2, 5), faceAt(2, NAME), faceAt(7, NAME), faceAt(9, NAME), faceAt(9, NAME + 5)], ['dired-header', 'dired-dim', 'dired-dir', false, 'dired-link', 'dired-dim']);
 });
 
 test('RET enters a directory and opens a file; - goes up to the directory left; one listing stays behind', async () => {
@@ -108,7 +113,7 @@ test('m, d, u, t and U mark; Y copies the paths of the marked files or of the on
   await keys('d');
   goTo('empty'); await keys('m k u');
   assert.deepEqual(rows().filter(r => r[0] !== ' '), [['*', 'a.md'], ['D', 'b.md']]);
-  const b = cur(), lex = Ed.hooks.lexSeg(b, 0, b.text.length, b.text), face = (name: string, col: number) => lex.names[lex.cls[Ed.lineStartB(b, names().indexOf(name) + 2) + col]];
+  const face = (name: string, col: number) => faceAt(names().indexOf(name) + 2, col);
   assert.deepEqual([face('a.md', 0), face('a.md', NAME), face('b.md', 0), face('b.md', NAME)], ['dired-mark', 'dired-marked', 'dired-flag', 'dired-flagged']);
   await keys('Y'); assert.equal(E.killRing[0], fs.realpathSync(at('tree')) + '/a.md');
   await keys('t');
@@ -228,7 +233,7 @@ test('a note starts find-file and dired-jump in its own directory under the note
   await until(() => cur().id === 'area/next.md', 'the note beside it');
   await keys('C-x C-j');
   await until(() => cur().mode === 'dired-mode', 'the listing');
-  assert.equal(cur().dired.dir, area);
+  assert.equal(listedDir(), area);
   assert.equal(here(), 'next.md');
 });
 
@@ -257,30 +262,59 @@ test('an explicit native listing and an edwind listing can own the same pathname
   Ed.hooks.servedPath = routed;
   Ed.hooks.visit = (name: string, display = true) => routed(name) ? visit(name.slice(named.length + 1), display) : Ed.openLocalFile(name, display);
   try {
-    await Ed.hooks.findDirectory(named + '/', true);
-    const native = cur();
+    const native = L.call('file-backend', [false]);
+    await L.call('dired-show', [native, named, false]);
     goTo('kids'); await keys('RET');
     assert.deepEqual(names(), ['native-only.md'], 'RET descends on the native machine');
     await keys('^');
-    assert.equal(cur().dired.dir, named); assert.equal(here(), 'kids');
+    assert.equal(listedDir(), named); assert.equal(here(), 'kids');
     goTo('report.md'); await keys('RET');
     assert.equal(cur().file, named + '/report.md'); assert.equal(cur().text, 'native copy\n'); assert.ok(!cur().shared);
     const nativeReport = cur();
-    await Ed.hooks.findDirectory(named + '/', true);
+    await L.call('dired-show', [native, named, false]);
     await keys('SPC f f'); await type('kids/');
     await until(() => Ed.miniCandidates().includes('native-only.md'), 'native completion');
     assert.deepEqual(Ed.miniCandidates(), ['native-only.md']);
     await type('native-only.md\n');
     assert.equal(cur().file, named + '/kids/native-only.md'); assert.equal(cur().text, 'native child\n'); assert.ok(!cur().shared);
 
-    await Ed.hooks.findDirectory(named + '/', false);
-    assert.notEqual(cur().dired.fs, native.dired.fs);
+    await L.call('dired-show', [L.call('file-backend', [named]), named, false]);
+    assert.notEqual(L.evalText('dired-backend'), native);
     goTo('kids'); await keys('RET'); assert.deepEqual(names(), ['served-only.md']);
-    await keys('^'); assert.equal(cur().dired.dir, named);
+    await keys('^'); assert.equal(listedDir(), named);
     goTo('report.md'); await keys('RET');
     await until(() => cur().shared && cur().text === 'served copy\n', 'served copy opened beside local copy');
     assert.equal(cur().file, nativeReport.file);
   } finally {
     Ed.host.files = files; Ed.host.dirs = dirs; Ed.hooks.servedPath = servedPath; Ed.hooks.visit = visit;
   }
+});
+
+test('a CLI redefinition changes m in an already open Dired listing', async t => {
+  put('live/a.md'); put('live/b.md');
+  await dired('live');
+  const listing = cur();
+  await keys('m');
+  assert.deepEqual(rows(), [['*', 'a.md'], [' ', 'b.md']]);
+
+  // The same call{form,ctx:{}} on a CLI connection that edwinclient -e sends.
+  const cli = new EditClient(dir.cfg.socket, { kind: 'cli' });
+  await cli.connect();
+  t.after(() => cli.close());
+  assert.equal((await cli.hello()).t, 'welcome');
+  const evalForm = async (form: string) => {
+    const r = await cli.form(form);
+    assert.equal(r.error, undefined, JSON.stringify(r));
+    return r.value;
+  };
+  const source = await evalForm('(procedure-source dired-mark)');
+  assert.match(source, /^\(lambda \(/);
+  assert.equal(L.evalText(`(equal? (procedure-source dired-mark) '${source})`), true, 'the open frame has that Scheme definition');
+  await evalForm('(define-command (dired-mark) (dired-flag-file-deletion))');
+  const gen = (await cli.call('status')).value.imageGen;
+  await until(() => sync.gen >= gen, 'the redefinition to arrive at the open frame');
+
+  await keys('m');
+  assert.equal(cur(), listing, 'no reopen or mode reinitialization');
+  assert.deepEqual(rows(), [['*', 'a.md'], ['D', 'b.md']]);
 });

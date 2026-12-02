@@ -13,7 +13,7 @@ interface Backend {
   entry(path: string): Promise<Entry | null>;
   list(path: string): Promise<Listing>;
   remove(path: string): Promise<void>;
-  removeAt(path: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  removeAt(path: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
   transfer(from: string, to: string, move: boolean): Promise<void>;
   mkdir(path: string): Promise<void>;
 }

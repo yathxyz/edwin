@@ -1595,28 +1595,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "q" 'quit-window
   "RET" 'evil-buffer-menu-visit)
 
-;; Dired, as evil-collection binds it.  j and k move; the marks choose what
-;; D, R and C act on, and with none they act on the file at point.
-(set! evil-motion-state-modes (append evil-motion-state-modes '(dired-mode git-status-mode git-log-mode git-revision-mode git-blame-mode
+(set! evil-motion-state-modes (append evil-motion-state-modes '(git-status-mode git-log-mode git-revision-mode git-blame-mode
                                                                 jj-log-mode jj-change-mode)))
-(evil-define-key 'motion 'dired-mode
-  "RET" 'dired-find-file
-  "-" 'dired-up-directory
-  "^" 'dired-up-directory
-  "f" 'dired-filter
-  "g r" 'dired-revert
-  "q" 'quit-window
-  "m" 'dired-mark
-  "u" 'dired-unmark
-  "U" 'dired-unmark-all-marks
-  "t" 'dired-toggle-marks
-  "d" 'dired-flag-file-deletion
-  "x" 'dired-do-flagged-delete
-  "D" 'dired-do-delete
-  "R" 'dired-do-rename
-  "C" 'dired-do-copy
-  "+" 'dired-create-directory
-  "Y" 'dired-copy-filename-as-kill)
 
 ;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
 ;; the section at point, g r reads the repository again, C-j and C-k step

@@ -165,7 +165,7 @@ const FACES: Record<string, DispFaceSpec> = {
   'markdown-quote': { i: 1, fg: ['md-quote', 'dim'] }, 'markdown-table': { fg: ['md-table', 'co'] }, 'markdown-table-delimiter': { fg: ['md-markup', 'dim'] },
   'markdown-hr': { fg: ['md-markup', 'rule'] }, 'markdown-front-matter': { fg: ['md-meta', 'dim'] },
   'fold-ellipsis': { fg: 'dim' },
-  /* Dired (dired.ts CSS) */
+  /* Dired: Scheme attaches these faces; the page stylesheet below mirrors them. */
   'dired-header': { w: 700, fg: 'fg' }, 'dired-dim': { fg: 'dim' }, 'dired-dir': { fg: 'fn', w: 600 }, 'dired-link': { fg: 'st' },
   'dired-mark': { fg: 'co', w: 700 }, 'dired-marked': { fg: 'co', w: 600 }, 'dired-flag': { fg: 'rb1', w: 700 }, 'dired-flagged': { fg: 'rb1', w: 600 },
   /* The agenda of brain's tasks (brain.ts CSS) */
@@ -178,6 +178,16 @@ const FACES: Record<string, DispFaceSpec> = {
   'git-section': { fg: 'fn', w: 700 }, 'git-dim': { fg: 'dim' }, 'git-branch': { fg: 'st', w: 600 }, 'git-remote': { fg: 'rb2', w: 600 },
   'git-hash': { fg: 'dim' }, 'git-hunk': { fg: 'dc', w: 600 }, 'git-added': { fg: 'rb2' }, 'git-removed': { fg: 'rb1' },
 };
+Ed.host.page.addStyle('dired-css', `
+.text .dired-header { font-weight: 700; color: var(--fg); }
+.text .dired-dim { color: var(--dim); }
+.text .dired-dir { color: var(--fn); font-weight: 600; }
+.text .dired-link { color: var(--st); }
+.text .dired-mark { color: var(--co); font-weight: 700; }
+.text .dired-marked { color: var(--co); font-weight: 600; }
+.text .dired-flag { color: var(--rb1); font-weight: 700; }
+.text .dired-flagged { color: var(--rb1); font-weight: 600; }
+`);
 /* These faces belong only to the cell representation, not the page's stylesheets. */
 const CONTROL_FACES: Record<string, DispFaceSpec> = {
   'inline-widget': { fg: 'fg', bg: 'ml-inactive', w: 600 },

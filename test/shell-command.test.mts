@@ -56,17 +56,27 @@ const settled = async () => { await until(() => proc.running().length === 0 && E
 
 test('local shell commands do not run from SSH buffers or pipe their text to a local process', async () => {
   const b = fresh('remote text\n'), remote = '/ssh:host:/project', n = proc.calls.length;
-  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote };
+  Ed.hooks.remoteFiles = {
+    isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote,
+    list: async (dir: string) => ({ dir, home: '', entries: [] }),
+  };
   const denied = (e: unknown) => isProcErr(e) && /SSH directory/.test(Ed.errorText(e));
+  let listing: Edwin;
   try {
     b.file = `${remote}/source`;
     await assert.rejects(L.call('shell-command-on-region', [1, b.rope.length + 1, 'cat', true]), denied);
     assert.equal(b.text, 'remote text\n');
-    b.file = null; b.dired = { dir: remote };
+    b.file = null;
+    await L.call('dired', [remote]);
+    listing = E.current;
+    assert.equal(listing.mode, 'dired-mode');
     await assert.rejects(L.call('shell-command', ['true']), denied);
     await assert.rejects(L.call('async-shell-command', ['true']), denied);
     assert.equal(proc.calls.length, n);
-  } finally { b.file = null; delete b.dired; delete Ed.hooks.remoteFiles; }
+  } finally {
+    if (listing) L.call('kill-buffer', [listing]);
+    b.file = null; delete Ed.hooks.remoteFiles;
+  }
 });
 
 test('C-u M-| replaces the region with sort\'s output, as one undo step; M-! is reached from Normal state', async () => {

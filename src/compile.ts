@@ -104,7 +104,7 @@ function boundedDirectory(dir: string | null) {
    (no host.files): the child starts where the program runs. An SSH directory is returned without consulting
    the local file system, so local callers can refuse it rather than silently running in the program's cwd. */
 function directoryFor(b: EdBuffer, project: boolean): string | null {
-  const listed = b.dired as { dir?: string } | undefined, ran = b.compile as { dir?: string | null } | undefined;
+  const listed = b.directory, ran = b.compile;
   const path = ran?.dir ?? listed?.dir ?? b.file, remote = H.remoteFiles;
   if (remote?.isPath(path)) return ran?.dir != null || listed?.dir != null ? path : remote.parent(path);
   const f = Ed.host.files;

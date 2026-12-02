@@ -582,7 +582,7 @@ async function start() {
       if (b instanceof Ed.Buffer) {
         if (opts.readOnly) b.readOnly = true;
         visited.unshift(b);
-        if (!b.dired && !ssh && !note && stat === null) fresh.add(b);
+        if (!b.directory && !ssh && !note && stat === null) fresh.add(b);
       }
       else if (b === false && E.echo) failed.push(E.echo);
     } catch (e) { failed.push(L.isQuit(e) ? 'Quit' : Ed.errorText(e)); }
@@ -591,7 +591,7 @@ async function start() {
   if (first) { Ed.setWindowBuffer(first); E.current = first; }
   trace('visited');
   const view = frame || await makeFrame();
-  if (first && !first.dired && opts.line !== null) {
+  if (first && !first.directory && opts.line !== null) {
     const n = opts.line === Infinity ? Ed.lineCountB(first) : opts.line, t = first.rope;
     let p = Ed.lineStartB(first, Math.min(n, Ed.lineCountB(first)));
     /* COL counts characters, not UTF-16 units or display cells; past the line's end it stops there, and in

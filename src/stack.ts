@@ -167,8 +167,10 @@ const savePlaces = later(() => {
 }, 1000);
 
 /* Show a filename on one line, distinguishing a raw Unix byte from a literal backslash escape. */
+const escapeInPath = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\udc80-\udcff]/gu;
 function displayPath(s: string) {
-  return s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028\u2029\udc80-\udcff]/gu, ch => {
+  if (!escapeInPath.test(s)) return s;
+  return s.replace(escapeInPath, ch => {
     const n = ch.charCodeAt(0);
     return n < 32 || ch === '\\' ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
   });
@@ -395,23 +397,23 @@ function tick() {
 function projectScope(b: EdBuffer): EdProjectScope {
   const files = host.files, remote = H.remoteFiles;
   const configured = L.get('project-root'), explicit = typeof configured === 'string' && configured ? configured : null;
-  const dired = b.dired as { dir: string; served?: boolean } | undefined;
-  const remoteRoot = explicit ?? dired?.dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null);
+  const directory = b.directory;
+  const remoteRoot = explicit ?? directory?.dir ?? (remote?.isPath(b.file) ? remote.parent(b.file) : null);
   if (remote?.isPath(remoteRoot)) return { kind: 'ssh', root: remoteRoot };
   if (host.asyncFiles) {
-    const root = Ed.browserFilePath(explicit ?? dired?.dir ?? '.', b);
-    if (root !== null) return { kind: 'browser', root: explicit || dired || b.file ? root : null };
+    const root = Ed.browserFilePath(explicit ?? directory?.dir ?? '.', b);
+    if (root !== null) return { kind: 'browser', root: explicit || directory || b.file ? root : null };
   }
   if (Ed.sync?.started) {
     const notes = L.get('notes-directory'), absolute = explicit && files?.resolve(explicit);
     const notesDir = typeof notes === 'string' && notes ? trimDir(notes) : null;
-    if (!files || dired?.served || (!explicit && b.shared)
+    if (!files || directory?.served || (!explicit && b.shared)
         || (notesDir && absolute && (absolute === notesDir || absolute.startsWith(notesDir === '/' ? '/' : notesDir + '/')))) {
-      return { kind: 'served', root: explicit ?? dired?.dir ?? (b.shared && b.file ? dirOf(b.file) : null) };
+      return { kind: 'served', root: explicit ?? directory?.dir ?? (b.shared && b.file ? dirOf(b.file) : null) };
     }
   }
-  if (!files) return { kind: 'saved', root: explicit ?? dired?.dir ?? null };
-  if (explicit || dired) return { kind: 'local', root: explicit ?? dired!.dir };
+  if (!files) return { kind: 'saved', root: explicit ?? directory?.dir ?? null };
+  if (explicit || directory) return { kind: 'local', root: explicit ?? directory!.dir };
   const dir = b.file ? dirOf(files.resolve(b.file)) : null;
   return { kind: 'local', root: dir === files.cwd ? null : dir, discover: true };
 }
@@ -599,7 +601,7 @@ async function grepAll(scope: EdProjectScope, pat: string, ctx: EdJobContext): P
   const { src, flags, literal } = patternOf(pat), max = 2000, files = host.files;
   const path = (name: string) => files ? files.resolve(name) : name;
   const prefix = scope.root && path(scope.root).replace(/\/?$/, '/');
-  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !b.dired && !b.fileFormat?.binary
+  const bufs = E.buffers.filter(b => !b.name.startsWith(' ') && b.mode !== 'special-mode' && !b.directory && !b.fileFormat?.binary
     && !H.remoteFiles?.isPath(b.file) && (!prefix || b.file && path(b.file).startsWith(prefix)));
   const open = new Set(bufs.flatMap(b => b.file ? [files ? files.resolve(b.file) : b.file] : []));
   const targets: (EdBuffer | string)[] = [...bufs];

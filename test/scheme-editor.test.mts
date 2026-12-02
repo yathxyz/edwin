@@ -578,6 +578,23 @@ test('local REPL settles a failed value preview and accepts the next form', () =
   } finally { ed.L.call('kill-buffer', [b]); }
 });
 
+test('a Scheme command sequences two minibuffer waits and receives live input changes', async () => {
+  await fresh();
+  ev(`(define input-changes '())
+      (define input-result #f)
+      (define-command (test-editor-io)
+        (call-with-editor-io
+          (lambda ()
+            (let ((text (read-minibuffer-string "New text: " "a"
+                          (lambda (s) (set! input-changes (cons s input-changes))))))
+              (when (y-or-n-p "Apply?") (set! input-result text))))))
+      (global-set-key "<f13>" 'test-editor-io)`);
+  await ed.keys('<f13>');
+  await ed.keys('b RET y');
+  assert.equal(ev('input-result'), 'ab');
+  assert.equal(ev(`(equal? input-changes '("ab" "a"))`), true);
+});
+
 test('a real C-g interrupts a directly compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
   await fresh();
   const entered = Promise.withResolvers<void>();

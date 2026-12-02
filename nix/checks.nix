@@ -663,12 +663,14 @@ in
     "models.test.mts"
   ];
 
-  # Directories (server/fs.mts, src/dired.ts): the fs-* commands and their refusals, dired and find-file's path
+  # Directories (server/fs.mts, src/file-tree.ts, scm/dired.scm): the fs-* commands and their refusals, dired and find-file's path
   # reading in a served Edwin against a real edwind, and dired on the desktop program's own files, its listings
   # following their directories through global-auto-revert-mode (the natives behind them are tested by the
   # package's cargo tests).
   edit-dired = suite "dired" [
     "fs.test.mts"
+    "file-tree.test.mts"
+    "buffer-table.test.mts"
     "dired.test.mts"
     "dired-local.test.mts"
   ];

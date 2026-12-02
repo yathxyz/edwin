@@ -32,7 +32,8 @@
   "src/drawing.js",
   "src/strudel.js",
   "src/strudel-browser.js",
-  "src/dired.js",
+  "src/file-tree.js",
+  "src/buffer-table.js",
   "src/browser-device.js",
   "src/browser-recovery.js",
   "src/brain.js",
@@ -68,6 +69,8 @@
  "scm": [
   "scm/emacs.scm",
   "scm/evil.scm",
+  "scm/dired-view.scm",
+  "scm/dired.scm",
   "scm/ai.scm",
   "scm/init.scm",
   "scm/notes-syntax.scm",

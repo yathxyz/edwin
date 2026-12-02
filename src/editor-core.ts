@@ -2406,10 +2406,16 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: bo
   }
 }
 const idleWaiters: (() => void)[] = [];
-function whenIdle() { return new Promise<void>(r => { if (E.idle && !queue.length) r(); else idleWaiters.push(r); }); }
+function whenIdle() {
+  // At a recursive prompt deferred commands wait for input; at top level they are ready work.
+  if (E.idle && !queue.length && (!deferredCommands.length || E.running || E.depth)) return Promise.resolve();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  idleWaiters.push(resolve);
+  return promise;
+}
 
 /* ---------- minibuffer: a recursive edit that runs commands until exit or abort ---------- */
-/* With opts.boundary (a path: dired.ts) the candidates complete the input from the boundary on; what is before
+/* With opts.boundary (a path: file-tree.ts) the candidates complete the input from the boundary on; what is before
    it stays as typed. No candidate is highlighted while that field is empty, so RET takes the input (a directory). */
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
@@ -2797,6 +2803,15 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
+/* Host entry points (including direct Scheme calls) can return a pending command.
+   Inside a suspending evaluation stay on its thread, with its handlers and parameters. */
+const editorIO = L.D('call-with-editor-io', 'PROCEDURE . ARGS',
+  'Call PROCEDURE with ARGS allowing editor I/O. Return its pending result to the host when called directly.',
+  ([proc, ...args]: SchemeValue[]) => runCooperativeCommand(L.toFn(proc), args, true)) as SchemeProcedure;
+editorIO.gen = function* ([proc, ...args]): SchemeGen {
+  if (L.S.threadState?.canSuspend) return yield* L.S.applyG(proc, args);
+  return runCooperativeCommand(L.toFn(proc), args, true) as unknown as SchemeValue;
+};
 
 async function callInteractively(cmd: SchemeValue) {
   const f = L.toFn(cmd);

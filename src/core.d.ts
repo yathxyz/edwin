@@ -910,8 +910,8 @@ interface EdBuffer extends SchemeForeign {
      was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
      since; absent when the file is not looked at (editor-prims.ts) */
   disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
-  /* a directory listing (dired.ts) */
-  dired?: unknown;
+  /* The filesystem authority and directory associated with a directory view. */
+  directory?: EdDirectoryContext;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
   editorconfig?: Map<string, string>;
   /* *compilation* and *grep*: the command it shows and its directory (compile.ts) */
@@ -928,7 +928,6 @@ interface EdBuffer extends SchemeForeign {
   _tab?: { ver: number; ls: number };
   _olx?: unknown;
   _mlx?: unknown;
-  _dlx?: unknown;
   _vlx?: unknown;
   /* the highlighting of the shown segment (syntax.ts) */
   _sxl?: unknown;
@@ -1522,7 +1521,7 @@ interface EdHooks {
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
   miniExit?: ((m: EdMini) => void) | null;
-  /* directories (dired.ts): read a path with the names of its directory as candidates (null: this Edwin has no
+  /* directories (file-tree.ts): read a path with the names of its directory as candidates (null: this Edwin has no
      directories), and open NAME as a directory or through its owning backend (null: fall through to normal visit,
      false: handled without a buffer). */
   readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
@@ -1791,6 +1790,7 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
+  blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): void;
   /* Yield a foreground CPU slice to host input; C-g rejects with command-interrupted. */
   yieldCommand(): Promise<void>;
   undoStep(b: EdBuffer): unknown;
@@ -2100,8 +2100,9 @@ interface EdHostPage {
 /* What a name in a directory is, a final symbolic link not followed: target is a link's as written, and dir is
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
 interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
+interface EdDirectoryContext { dir: string; served: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
-interface EdDiredDeletion { deleted: boolean; identity: string }
+interface EdFileDeletion { deleted: boolean; identity: string }
 interface EdRemoteHit { name: string; line: number; col: number; text: string }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
 type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
@@ -2123,7 +2124,7 @@ interface EdRemoteFiles {
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
   resolve(path: string): Promise<{ dir: boolean; name: string }>;
   remove(path: string, recursive: boolean): Promise<boolean>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
@@ -2138,7 +2139,7 @@ interface EdHostTree {
   list(dir: string): { names: string[]; identity: string | null };
   rename(src: string, dst: string): void;
   copy(src: string, dst: string): void;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
   mkdir(path: string): void;
 }
 type EdRegisterCancel = (cancel: () => void) => void;
@@ -2223,7 +2224,7 @@ interface EdHostFiles {
   stamp?(name: string, directory?: boolean): string | null;
   /* the true names of the temporary directories, whose files are never looked at again (sops's decrypted copies) */
   readonly temp?: string[];
-  /* directories, for dired (src/dired.ts); absent where the files are not a tree */
+  /* Directory operations; absent where the files are not a tree. */
   tree?: EdHostTree;
 }
 interface EdHostDirectoryListing {
@@ -2242,7 +2243,7 @@ interface EdHostAsyncFiles {
   entry(path: string): Promise<(EdFileEntry & { revision?: string }) | null>;
   list(dir: string | null): Promise<EdHostDirectoryListing>;
   remove(path: string): Promise<void>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdDiredDeletion>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
   rename(src: string, dst: string): Promise<void>;
   copy(src: string, dst: string): Promise<void>;
   mkdir(path: string): Promise<void>;
@@ -3050,7 +3051,7 @@ interface EdNatives extends EdNativeFileDecoder {
   rename(src: string, dst: string): void;
   copyTree(src: string, dst: string): void;
   treeList(dir: string): { names: string[]; identity: string | null };
-  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdDiredDeletion;
+  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;

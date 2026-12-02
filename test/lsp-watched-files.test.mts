@@ -1,7 +1,7 @@
 // Watched files (src/lsp.ts, workspace/didChangeWatchedFiles) in the headless runtime: a stand-in server, a real
 // child through Ed.proc (fake-proc.mts), registers glob watchers when the suite tells it to and logs what it is
 // told. The changes come from Ed.Store's writes and removals (editor-core.ts), global-auto-revert-mode's look
-// (editor-prims.ts) and a dired listing read again (dired.ts), over a real directory with host.files as
+// (editor-prims.ts) and a Scheme Dired listing read again, over a real directory with host.files as
 // host-native.ts shapes it (stamps, a temporary directory, a tree). Absence is shown by a sentinel: a change to a
 // watched file made after the one under test, which arrives after it on the same pipe.
 import { test, after, beforeEach } from 'node:test';
@@ -87,7 +87,7 @@ after(async () => {
 const DEFAULTS = { ...Ed.lsp.timing };
 beforeEach(async () => {
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file || b.dired) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file || b.mode === 'dired-mode') { b.modified = false; L.call('kill-buffer', [b]); }
   Object.assign(Ed.lsp.timing, DEFAULTS);
   host.private = false;
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
@@ -96,6 +96,7 @@ beforeEach(async () => {
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 const look = (): number => L.call('auto-revert-buffers', []);
+const truncated = (): boolean => L.evalText('(vector-ref dired-listing 4)');
 
 /* The stand-in: node SCRIPT LOG. Each message it gets is logged as its JSON; a test/send notification makes it send
    its params to the client. */
@@ -301,8 +302,8 @@ test('a dired listing read again tells the names that came and went', async () =
   await watch(s, [{ globPattern: '**/*.conf' }]);
   await L.call('dired', [at('sub')]);
   await Ed.whenIdle();
-  const d = E.buffers.find((x: { dired?: unknown }) => x.dired);
-  assert.ok(d && d.autoRevert, 'the listing follows its directory');
+  const d = E.current;
+  assert.equal(d.mode, 'dired-mode');
   const shown = (name: string, there: boolean) => until(() => d.text.includes(name) === there, `${name} ${there ? 'listed' : 'gone from the listing'}`);
   assert.deepEqual(await changes(async () => { fs.writeFileSync(at('sub/made.conf'), 'm\n'); look(); await shown('made.conf', true); }), [['sub/made.conf', 1]]);
   assert.deepEqual(await changes(async () => { fs.rmSync(at('sub/made.conf')); look(); await shown('made.conf', false); }), [['sub/made.conf', 3]]);
@@ -318,10 +319,14 @@ test('a dired listing read again tells the names that came and went', async () =
   /* a listing cut at its bound, read again (g r) with another set of names kept: nothing told */
   await L.call('dired', [BIG]);
   await Ed.whenIdle();
-  const bb = E.current;
-  assert.equal(bb.dired.truncated, true);
-  assert.ok(bb.autoRevert, 'the cut listing is still the program\'s own');
-  assert.deepEqual(await changes(async () => { await L.call('dired-revert', []); await Ed.whenIdle(); }), []);
+  const before = E.current.text;
+  assert.equal(truncated(), true);
+  assert.deepEqual(await changes(async () => {
+    const refreshing = L.call('dired-revert', []);
+    assert.equal(typeof refreshing?.then, 'function', 'the caller can wait for a refresh');
+    await refreshing;
+  }), []);
+  assert.ok(E.current.text !== before, 'a different set of names made the cut');
 });
 
 test('a listing opened tells nothing; one read again across the bound, cut or no longer cut, tells nothing', async () => {
@@ -331,7 +336,7 @@ test('a listing opened tells nothing; one read again across the bound, cut or no
   fs.mkdirSync(at('fresh dir'));
   fs.writeFileSync(at('fresh dir/x y.conf'), 'x\n');
   assert.deepEqual(await changes(async () => { await L.call('dired', [at('fresh dir')]); await Ed.whenIdle(); }), []);
-  assert.ok(E.current.dired && E.current.autoRevert, 'the listing follows its directory');
+  assert.equal(E.current.mode, 'dired-mode');
   /* then a name made there is told, so the listing is one that tells */
   assert.deepEqual(await changes(async () => { fs.writeFileSync(at('fresh dir/z.conf'), 'z\n'); look(); await until(() => E.current.text.includes('z.conf'), 'z.conf listed'); }), [['fresh dir/z.conf', 1]]);
   /* a listing read again, now cut: z.conf is still there, past the cut */
@@ -339,15 +344,15 @@ test('a listing opened tells nothing; one read again across the bound, cut or no
   await L.call('dired', [VAR]);
   await Ed.whenIdle();
   const v = E.current;
-  assert.equal(v.dired.truncated, false);
+  assert.equal(truncated(), false);
   varNames = [...Array.from({ length: 10000 }, (_, i) => `n${i}.conf`), 'z.conf'];
   assert.deepEqual(await changes(async () => { await L.call('dired-revert', []); await Ed.whenIdle(); }), []);
-  assert.equal(v.dired.truncated, true);
+  assert.equal(truncated(), true);
   assert.ok(!v.text.includes('z.conf'), 'z.conf is past the cut');
   /* and read again no longer cut: the names kept out of the cut were there all along */
   varNames = ['n0.conf'];
   assert.deepEqual(await changes(async () => { await L.call('dired-revert', []); await Ed.whenIdle(); }), []);
-  assert.equal(v.dired.truncated, false);
+  assert.equal(truncated(), false);
   assert.ok(v.text.includes('n0.conf'));
   /* a listing no longer cut does tell again */
   varNames = ['n0.conf', 'z.conf'];
