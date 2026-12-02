@@ -50,7 +50,7 @@ function status() {
 }
 
 function formatItem(item: Item) {
-  const parts = item.kind === 'task' ? [typeof item.number === 'number' ? `task:${item.number}` : 'task', String(stateOf(item)).toUpperCase()] : ['note'];
+  const parts = item.kind === 'task' ? [cli.refOfTask(item), String(stateOf(item)).toUpperCase()] : ['note'];
   if (item.kind === 'task' && item.props.priority) parts.push(`[#${item.props.priority}]`);
   parts.push(item.title || '(no title)');
   if (item.tags.length) parts.push(`:${item.tags.join(':')}:`);

@@ -20,10 +20,10 @@ interface BrainNode {
   identifiers: { scheme: string; value: string }[]; links: BrainLink[];
 }
 interface BrainReply { value?: unknown; error?: { condition: string; report: string; currentBody?: string; unknownOutcome?: boolean }; legacy?: boolean }
-/* A task as brain answers it: its node with NUMBER (task:N) and who made it. On a row of the agenda WHY says
-   which date put it there, and on an overdue one DAY is that date's day. */
+/* A task as brain answers it: its node with NUMBER (a UTC creation timestamp or a legacy integer) and
+   who made it. On a row of the agenda WHY says which date put it there, and on an overdue one DAY is that date's day. */
 interface BrainTask {
-  id: string; title: string; tags: string[]; trust: string; revision: number; number: number | null; props: Record<string, unknown>;
+  id: string; title: string; tags: string[]; trust: string; revision: number; number: string | number | null; props: Record<string, unknown>;
   body?: unknown; created_by_title?: unknown; why?: string; day?: string;
 }
 
@@ -46,6 +46,7 @@ interface BrainStatusApi {
   showLinks(name: string, title: string, links: BrainLink[]): EdBuffer;
   linkOnLine(b: EdBuffer): { target: string } | null;
   tasksOf(value: unknown): BrainTask[];
+  refOfTask(task: BrainTask): string;
   oneLine(value: string): string;
   namedTags(): string[];
   replacedText(value: unknown): string;
@@ -265,7 +266,7 @@ const annotation = (r: BrainRow | undefined) => (!r ? '' : r.kind.padEnd(10) + '
 const DEBOUNCE_MS = 120;
 /* Fuzzy-rank recent names and any extra names Brain finds. When RET beats the reply, an
    exact remote title takes precedence over the automatically highlighted fuzzy choice. */
-async function readNode(prompt: string, initial: string): Promise<{ row: BrainRow | null; text: string }> {
+async function readNode(prompt: string, initial: string): Promise<[ref: string | false, title: string]> {
   const seed = await titles(initial);
   let shown = labelRows(seed), answered = initial, typed = initial, timer = 0;
   let generation = 0, cancel: (() => void) | undefined;
@@ -304,12 +305,19 @@ async function readNode(prompt: string, initial: string): Promise<{ row: BrainRo
   }
   finally { supersede(); }
   const selected = shown.by.get(text);
-  if (current() || (selected && moved)) return { row: selected || (text.trim() ? await titled(text.trim()) : null), text: text.trim() };
-  const name = typed.trim();
-  let rows: BrainRow[] = [];
-  try { if (name) rows = await titles(name); }
-  catch (e) { if (!selected) throw e; }
-  return { row: named(rows, name) || selected || rows[0] || null, text: name };
+  if (selected && moved) return [selected.id, selected.title];
+  const input = typed.trim();
+  if (/^task:(?:\d{8}-\d{6}|\d+)$/.test(input)) return [input, input];
+  const timely = current(), name = timely ? text.trim() : input;
+  let row: BrainRow | null;
+  if (timely) row = selected || (name ? await titled(name) : null);
+  else {
+    let rows: BrainRow[] = [];
+    try { if (name) rows = await titles(name); }
+    catch (e) { if (!selected) throw e; }
+    row = named(rows, name) || selected || rows[0] || null;
+  }
+  return row ? [row.id, row.title] : [false, name];
 }
 
 /* ---------- a node as a buffer ---------- */
@@ -460,7 +468,7 @@ L.D('%brain-note-save-and-quit', '', 'Save the held note before closing it (inte
   if (b === cur()) return L.call('evil-quit', [false]);
   return false;
 });
-CMD('brain-node-find', async () => { const { row, text } = await readNode('Node: ', ''); return [row ? row.id : false, row ? row.title : text]; },
+CMD('brain-node-find', () => readNode('Node: ', ''),
   'REF &optional TITLE', 'Open the node REF in Brain: a projected note as its file, a held note as editable Markdown, anything else as a record. With REF #f, capture and visit a Markdown note titled TITLE.',
   async ([ref, title]: SchemeValue[]) => {
     const r = refOf(ref);
@@ -473,8 +481,8 @@ CMD('brain-node-insert', async () => {
   const b = cur(); let sel = null;
   if (b.readOnly) signal('buffer-read-only', b);
   if (EC.stateOf(b) === 'visual' && b.mark !== null) { const [s, e] = EC.visualRange(b, true); sel = { s, e, text: b.rope.slice(s, e) }; }
-  const { row, text } = await readNode('Node: ', sel ? sel.text : '');
-  return [row ? row.id : false, row ? row.title : text, sel ? sel.s + 1 : false, sel ? sel.e + 1 : false, sel ? sel.text : false];
+  const [ref, title] = await readNode('Node: ', sel ? sel.text : '');
+  return [ref, title, sel ? sel.s + 1 : false, sel ? sel.e + 1 : false, sel ? sel.text : false];
 }, 'REF &optional TITLE BEG END DESCRIPTION', 'Insert a Markdown link to the Brain node REF. With REF #f, capture a Markdown note titled TITLE and link to its ID. When given, replace BEG to END and use DESCRIPTION as the label.',
   async ([ref, title, s, e, desc]: SchemeValue[]) => {
     const b = cur(), r = refOf(ref);
@@ -584,7 +592,10 @@ function tasksOf(x: unknown): BrainTask[] {
 const taskOf = (x: unknown): BrainTask => { const t = tasksOf([x])[0]; if (!t) signal('user-error', 'brain answered with something that is not a task'); return t; };
 const prop = (t: BrainTask, k: string) => { const v = t.props[k]; return typeof v === 'string' ? oneLine(v) : ''; };
 const taskState = (t: BrainTask) => prop(t, 'state') || 'todo';
-const refOfTask = (t: BrainTask) => (typeof t.number === 'number' ? `task:${t.number}` : 'task');
+const refOfTask = (t: BrainTask) => {
+  const n = typeof t.number === 'string' ? oneLine(t.number) : t.number;
+  return typeof n === 'number' || (typeof n === 'string' && n) ? `task:${n}` : 'task';
+};
 /* The time of day of a due or scheduled value, as it is written (with its offset when it has one); '' for a day. */
 const timeOf = (v: string) => { const m = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})(?::\d{2})?(Z|[+-]\d{2}:\d{2})?$/.exec(v); return m ? m[1] + (m[2] || '') : ''; };
 const dayNumber = (ymd: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ymd); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000 : NaN; };
@@ -597,7 +608,7 @@ function agendaLine(parts: [string, number][], task?: BrainTask): AgendaLine {
   for (const [text, face] of parts) { if (face && text) l.spans.push([l.text.length, l.text.length + text.length, face]); l.text += text; }
   return l;
 }
-/* A task's line: task:N, LABEL (why it is on this day, when it is there for one; OVER marks one that is late),
+/* A task's line: its reference, LABEL (why it is on this day, when it is there for one; OVER marks one that is late),
    the time, the state, [#P], the title, :tags:, who made it when its trust is not the owner's (an
    agent's task) and, with DATES, its dates. */
 function taskLine(t: BrainTask, label: string | null, over: boolean, time: string, dates: boolean) {
@@ -1235,7 +1246,7 @@ globalThis.Brain = {
       b.pt = 0;
       return b;
     },
-    tasksOf, oneLine, namedTags, replacedText, linkOnLine,
+    tasksOf, refOfTask, oneLine, namedTags, replacedText, linkOnLine,
   },
 };
 })();
