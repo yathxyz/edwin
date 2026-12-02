@@ -194,6 +194,23 @@ test('R4.36 interrupt{rid} stops a running command with quit; the thread is gone
   f.close();
 });
 
+test('another CLI can interrupt an ordinary daemon command with a Scheme error', async t => {
+  const caller = await client(), ctl = await client();
+  t.after(() => { caller.close(); ctl.close(); });
+  await value(ctl, `(define spin-entered (make-mailbox))
+    (define spin-cleaned 0)
+    (define-command (spin-on-owner) (:where 'server)
+      (guard (e ((error? e) (condition-type/name (condition/type e))))
+        (dynamic-wind (lambda () #f)
+          (lambda () (mailbox-send! spin-entered (current-thread)) (do () (#f)))
+          (lambda () (set! spin-cleaned (+ spin-cleaned 1))))))`);
+  const result = caller.call('spin-on-owner');
+  assert.equal(await value(ctl, `(thread-interrupt (mailbox-receive! spin-entered)
+    (make-condition 'command-interrupted "Scheme command interrupted"))`), '#t');
+  assert.equal((await result).value, 'command-interrupted');
+  assert.equal(await value(ctl, 'spin-cleaned'), '1');
+});
+
 test('R4.46 timers run as background threads: run-with-timer, repeat, cancel-timer, run-with-idle-timer', async () => {
   const c = await client();
   assert.equal(await value(c, `

@@ -303,6 +303,8 @@ interface SchemeProcedure {
   /* generator mode: the closure's generator body and generator primitive */
   gbody?: unknown;
   gen?: (args: SchemeValue[]) => Generator<unknown, SchemeValue, unknown>;
+  /* The generator passes control into more Scheme, rather than opting a caller into blocking I/O. */
+  slicesCalls?: boolean;
   /* direct-mode compiled node */
   d?: unknown;
   /* a promise (delay, make-promise) */
@@ -1789,6 +1791,8 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
+  /* Yield a foreground CPU slice to host input; C-g rejects with command-interrupted. */
+  yieldCommand(): Promise<void>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   invalidateSaved(b: EdBuffer): void;

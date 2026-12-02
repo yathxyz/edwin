@@ -106,8 +106,29 @@ and returns during Scheme evaluation, with indentation by call depth. `M-x schem
 Tail calls replace their caller's stack frame, so stepping out follows the actual stack. The trace
 logs a tail transfer (`↪`) immediately rather than retaining a pending return for a dead frame.
 
-The Scheme scheduler runs evaluation in bounded generator slices. It yields at evaluator safe
-points to let the editor process input, then unwinds the evaluator on `C-g`; the editor and any
-changes already made stay in place. In daemon mode the frame sends an interrupt for the pending
-request. Cleanup continues cooperatively without stopping at breakpoints. Interrupting Scheme
-is not forced preemption of a synchronous host or native primitive.
+**Source evaluation and the REPL** use bounded generator slices. `C-g` aborts the
+live evaluation (an attached frame sends an interrupt for its pending request).
+Cleanup continues cooperatively without stopping at breakpoints. Changes made to
+the editor before the interrupt remain in effect.
+
+**Interactive commands** keep ownership of the command loop: a browser or native
+frame yields a running Scheme body to host input at evaluator safe points, but
+does not dispatch another editing command in the middle of it. Type `C-g` to
+raise the ordinary Scheme error `command-interrupted` in that body. `dynamic-wind`
+runs its `after` thunk, and `guard` can test it with `command-interrupted?`. This also works for
+commands loaded by `init.scm`; no cooperative-I/O opt-in is needed. A `C-g` at
+a minibuffer prompt or while waiting on a job keeps its existing quit behavior.
+
+**In edwind**, `C-g` in the calling frame requests the existing daemon `quit`
+condition. A separate `edwinclient -e` can instead deliver a *catchable error*
+to the command on its owner thread. Inspect `(map (lambda (t) (list (thread-number t)
+(thread-name t))) (all-threads))`, then, for example, interrupt thread 17 if
+it is still running:
+
+```scheme
+(let ((t (find (lambda (t) (= (thread-number t) 17)) (all-threads))))
+  (and t (thread-interrupt t (make-condition 'command-interrupted "Interrupted by client"))))
+```
+
+These are Scheme safe points, not forced preemption inside a synchronous host
+or native primitive (including Scheme callbacks it invokes synchronously).

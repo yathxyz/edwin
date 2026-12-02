@@ -290,7 +290,7 @@ function reportWith(r: SchemeValue, c: SchemeValue) { if (typeof r === 'string')
 function conditionIs(e: unknown, kind: string | Sym) { return e instanceof SchemeError && conditionType(e.kind).isa(kind instanceof Sym ? kind.name : kind); }
 const isErrorCondition = (e: unknown) => e instanceof SchemeError && conditionType(e.kind).isa('error');
 defineConditionType('error', null); defineConditionType('quit', null); defineConditionType('scheme-interrupt', null);
-for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'module-error', 'server-only', 'edit-conflict', 'timeout',
+for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'process-error', 'module-error', 'server-only', 'edit-conflict', 'timeout', 'command-interrupted',
   'http-error', 'wrong-number-of-arguments', 'divide-by-zero', 'syntax-error', 'read-error', 'assertion-failed', 'recursion-depth', 'control-error',
   'buffer-read-only', 'search-failed', 'beginning-of-buffer', 'end-of-buffer', 'beginning-of-line', 'end-of-line', 'scan-error', 'void-function',
   'invalid-regexp', 'setting-constant', 'ship-error', 'job-error', 'no-worker', 'thread-died', 'thread-cancelled']) defineConditionType(k, 'error');
@@ -1562,6 +1562,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         };
         const f = (args: SchemeValue[]) => pick(args)(args);
         f.gen = function* (args: SchemeValue[]) { return yield* applyG(pick(args), args); };
+        f.slicesCalls = true;
         return f;
       };
     }
@@ -1730,6 +1731,13 @@ function liveBody(f: SchClosure, body: LiveBody, instrument: boolean): LiveCode 
   if (instrument) body.stepped = code; else body.plain = code;
   return code;
 }
+// Pure Scheme control and higher-order primitives propagate slices. Host primitives
+// keep their ordinary entry in a non-waiting command (it can itself return a promise,
+// e.g. job-wait installs its foreground quit handler there rather than in .gen).
+function primitiveGenerator(p: SchemeProcedure) {
+  const gen = p.gen;
+  return gen && TS.slicesOnly && !p.slicesCalls ? undefined : gen;
+}
 /* Live dispatch is cooperative independently of debugging. Plain live bodies contain no step
    nodes; select a stepped body only for an explicit step or a procedure with a breakpoint. */
 function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null,
@@ -1770,7 +1778,8 @@ function* applyLiveG(f: SchemeValue, args: SchemeValue[], loc: SrcLoc | null,
             yield* pauseLive(namedBreak, 'breakpoint', loc, null, null);
             stack.length = top;
           }
-          r = p.gen ? yield* p.gen(args) : p(args) as SchemeValue;
+          const gen = primitiveGenerator(p);
+          r = gen ? yield* gen(args) : p(args) as SchemeValue;
         }
       } else if (f instanceof Param && args.length && f.converter) {
         f.value = yield* applyLiveG(f.converter, [args[0]], loc); r = UNSPEC;
@@ -1892,7 +1901,8 @@ function* applyG(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null,
           }
         } else {
           if (SHADOW) { site = l; siteProc = f; }
-          r = (f as SchemeProcedure).gen !== undefined ? yield* (f as SchemeProcedure).gen!(args) : (f as SchemeProcedure)(args);
+          const p = f as SchemeProcedure, gen = primitiveGenerator(p);
+          r = gen ? yield* gen(args) : p(args);
         }
       } else r = callProc(f, args);
       if (!(r instanceof TailCall)) return r;
@@ -2110,7 +2120,8 @@ function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
             }
           } else {
             if (SHADOW) { site = l; siteProc = f; }
-            r = (f as SchemeProcedure).gen !== undefined ? yield* (f as SchemeProcedure).gen!(args) : (f as SchemeProcedure)(args);
+            const p = f as SchemeProcedure, gen = primitiveGenerator(p);
+            r = gen ? yield* gen(args) : p(args);
           }
         } else r = callProc(f, args);
         if (!(r instanceof TailCall)) return r;
@@ -2550,6 +2561,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const pick = (args: SchemeValue[]) => { for (const g of fs) if (args.length === g.arity || (g.rest && args.length >= g.arity) || (args.length >= g.arity && args.length <= g.arity + (g.optional || 0))) return g; throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments'); };
         const f = (args: SchemeValue[]) => pick(args)(args);
         f.gen = function* (args: SchemeValue[]) { return yield* applyG(pick(args), args); };
+        f.slicesCalls = true;
         return f;
       });
     }
@@ -3128,7 +3140,7 @@ D('access-condition', 'condition field', 'Field FIELD of CONDITION: message, irr
   throw new SchemeError('wrong-type-argument', 'access-condition: no field ' + (f as Sym).name, [f]);
 });
 D('condition/backtrace', 'condition', 'The stack when CONDITION was signalled (before unwinding), innermost first, as stack frames.', ([c]) => stackFrames(conditionBacktrace(c)));
-for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'module-error', 'quit', 'server-only', 'edit-conflict', 'timeout',
+for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range-error', 'file-error', 'module-error', 'quit', 'server-only', 'edit-conflict', 'timeout', 'command-interrupted',
   'http-error', 'scheme-interrupt', 'read-error', 'syntax-error', 'divide-by-zero', 'wrong-number-of-arguments', 'assertion-failed', 'recursion-depth', 'control-error'])
   pred(k + '?', x => conditionIs(x, k), `#t if X is a ${k} condition (or of a type descended from ${k}).`);
 for (const t of ctypes.values()) gdef('condition-type:' + t.name, t);
@@ -3447,7 +3459,9 @@ D('regexp-quote', 's', 'S with regexp metacharacters escaped.', ([s]) => str(s).
 /* In generator mode a primitive that calls a procedure runs its .gen variant, so the procedure can
    hold the thread. Primitives without one (sort's comparator, assoc's equality, regexp-replace's
    procedure) call back into Scheme in place; such a callback cannot block. */
-const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => { (gref(name) as SchemeProcedure).gen = gen; };
+const G = (name: string, gen: (args: SchemeValue[]) => SchemeGen) => {
+  const p = gref(name) as SchemeProcedure; p.gen = gen; p.slicesCalls = true;
+};
 const minLen = (as: SchemeValue[][]) => as.length ? Math.min(...as.map(a => a.length)) : 0;
 G('map', function* ([f, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); const out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, as.map(a => a[i])); return listOf(out); });
 G('for-each', function* ([f, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) yield* applyG(f, as.map(a => a[i])); return UNSPEC; });

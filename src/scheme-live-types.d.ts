@@ -20,6 +20,8 @@ interface SchemeStepper {
 interface SchemeThreadState {
   stepper?: SchemeStepper;
   liveEvaluation?: boolean;
+  /* A foreground command yields for input but uses ordinary host primitives, not blocking variants. */
+  slicesOnly?: boolean;
   sliceEnd: number;
   interrupted?: boolean;
   unwinding: boolean;

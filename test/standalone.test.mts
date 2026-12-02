@@ -29,6 +29,24 @@ test('the standalone page honors the saved init opting out of the start screen',
   assert.equal(name, '*scratch*');
 });
 
+test('a browser keydown interrupts an ordinary Scheme command on the frame', async t => {
+  const result = await inStandalonePage(t, `
+    const entered = Promise.withResolvers();
+    win.L.D('test-browser-entered', '', '', () => { entered.resolve(); return false; });
+    win.L.evalText("(define cleaned 0) (define-command (spin-in-browser) (dynamic-wind (lambda () #f) (lambda () (test-browser-entered) (do () (#f))) (lambda () (set! cleaned (+ cleaned 1))))) (global-set-key \\"<f13>\\" 'spin-in-browser)");
+    function key(options) {
+      const event = new win.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...options });
+      if (doc.activeElement.dispatchEvent(event)) throw Error('Unhandled key: ' + event.key);
+    }
+    key({ key: 'F13', code: 'F13' });
+    await entered.promise;
+    key({ key: 'g', code: 'KeyG', ctrlKey: true });
+    await Ed.whenIdle();
+    return JSON.stringify([Ed.E.echo, win.L.get('cleaned')]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), ['Scheme command interrupted', 1]);
+});
+
 test('the standalone start screen uses Emacs keys and opens the file picker without a leader', async t => {
   const result = await inStandalonePage(t, `
     const start = Ed.E.current.text;

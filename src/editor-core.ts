@@ -2344,15 +2344,27 @@ const DEFERRED_COMMAND = '\u0000deferred-command';
 const deferredCommands: (() => Promise<void>)[] = [];
 function deferCommand(fn: () => Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
+let commandSlices = 0;
 function feedKey(k: string) {
   queue.push({ k, real: true }); wakeUp();
-  if (k === 'C-g') hooks.interruptEvaluation?.();
+  if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit() {
   const at = queue.findIndex(key => key.real && key.k === 'C-g');
   if (at < 0) return false;
   queue.splice(at, 1);
   return true;
+}
+/* Give the input backend a turn, not the command dispatcher: other keys still belong
+   to later commands. An active foreground I/O wait gets first refusal in jobs.ts. */
+async function yieldCommand() {
+  commandSlices++;
+  try {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 0);
+    await promise;
+    if (takeQueuedQuit()) throw new SchemeError('command-interrupted', 'Scheme command interrupted', []);
+  } finally { commandSlices--; }
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
@@ -2750,23 +2762,36 @@ async function specArgs(spec: string, typed?: (text: string) => void) {
   }
   return out;
 }
-/* A waiting command must release Scheme's globals while the UI reads input. */
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue> {
+/* Only Scheme command bodies/specs need slices. In particular don't turn a primitive
+   command's synchronous return into a generator or make all commands blocking-I/O contexts. */
+function commandProcedure(f: SchemeProcedure, args: SchemeValue[]) {
+  const canWait = !!L.prop(f, 'cooperative-command');
+  return f.scope || f.slicesCalls || canWait ? runCooperativeCommand(f, args, canWait) : L.callProc(f, args);
+}
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean): Promise<SchemeValue> {
   const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
-  state.canSuspend = true;
+  state.canSuspend = canWait;
+  state.slicesOnly = !canWait;
+  // The direct compiler keeps a replayable generator body for each closure (including
+  // callees defined in init.scm). Native generator-mode closures already have one.
+  state.liveEvaluation = S.mode === 'direct';
   let value: unknown, rejected = false;
   for (;;) {
     const previous = S.switchTo(state);
     let step: IteratorResult<unknown, SchemeValue>;
+    state.sliceEnd = performance.now() + 8;
     try { step = rejected ? gen.throw(value) : gen.next(value); }
     finally { S.switchTo(previous); }
     if (step.done) return step.value;
     if (step.value === S.PREEMPT) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 0);
-      await promise;
-      value = undefined; rejected = false;
+      try { await yieldCommand(); value = undefined; rejected = false; }
+      catch (error) { value = error; rejected = true; }
     } else if (step.value instanceof S.Block) {
+      if (!canWait) {
+        value = new SchemeError('cannot-block', `Cannot wait here for ${step.value.what ?? 'this operation'}`, []);
+        rejected = true;
+        continue;
+      }
       try { value = await step.value.promise; rejected = false; }
       catch (error) { value = error; rejected = true; }
     } else signal('error', 'Unexpected suspension in a cooperative command');
@@ -2787,7 +2812,7 @@ async function callInteractively(cmd: SchemeValue) {
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
-      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : L.callProc(spec, []);
+      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, []);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
     if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
@@ -2801,7 +2826,7 @@ async function callInteractively(cmd: SchemeValue) {
   if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
     signal('quit', 'The calling editor frame closed or changed');
   L.resetOps();
-  const r = localAi ? localAi.run(f, args, typed) : L.prop(f, 'cooperative-command') ? runCooperativeCommand(f, args) : L.callProc(f, args);
+  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;
@@ -4468,6 +4493,6 @@ globalThis.Ed = {
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
-  takeQueuedQuit,
+  takeQueuedQuit, yieldCommand,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

@@ -478,13 +478,17 @@ D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([b
   E.current = Ed.toBuffer(bufArg);
   try { return L.apply(f, []); } finally { E.current = saved; }
 });
-/* In generator mode (edwind) the thunks run as generators, so a server thread can block inside them. */
-(L.S.gref('%save-excursion') as SchemeProcedure).gen = function* ([f]) {
+/* The called Scheme thunk must share its caller's timeslices and dynamic extent. */
+const saveExcursion = L.S.gref('%save-excursion') as SchemeProcedure;
+saveExcursion.slicesCalls = true;
+saveExcursion.gen = function* ([f]) {
   const b = cur(), p = b.pt, w = E.current;
   try { return yield* L.S.applyG(f, []); }
   finally { E.current = w; if (E.buffers.includes(b) || b.minibuf) b.pt = Math.min(p, b.rope.length); }
 };
-(L.S.gref('%with-current-buffer') as SchemeProcedure).gen = function* ([bufArg, f]) {
+const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
+withCurrentBuffer.slicesCalls = true;
+withCurrentBuffer.gen = function* ([bufArg, f]) {
   const saved = E.current;
   E.current = Ed.toBuffer(bufArg);
   try { return yield* L.S.applyG(f, []); } finally { E.current = saved; }
@@ -570,14 +574,25 @@ D('where-is-internal', 'COMMAND', 'List of keys that run COMMAND.', ([c]) => lis
 /* ---------- command loop from Lisp ---------- */
 D('commandp', 'FUNCTION', 'Non-nil if FUNCTION can be called interactively.', ([f]) => bool(Ed.isCommand(f)));
 D('prefix-numeric-value', 'RAW', 'Numeric value of a raw prefix argument.', ([p]) => Ed.prefixNumeric(p));
-D('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
-  const f = L.toFn(c), spec = f.interactive;
+function immediateSpec(f: SchemeProcedure) {
+  const spec = f.interactive;
   const codes = typeof spec === 'string' ? spec.split('\n').map(x => x.replace(/^[*^@]+/, '')[0] || '').join('') : null;
   // An owner command needs the initiating frame even when its spec needs no input.
-  if (codes !== null && !/[sMnNxXCavbBfFkKc<]/.test(codes)
-      && !(f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi))) return L.callProc(f, syncSpec(spec as string));
-  return Ed.callInteractively(c);
+  return codes !== null && !/[sMnNxXCavbBfFkKc<]/.test(codes)
+      && !(f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi)) ? syncSpec(spec as string) : null;
+}
+const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
+  const f = L.toFn(c), args = immediateSpec(f);
+  return args ? L.callProc(f, args) : Ed.callInteractively(c);
 });
+interactiveCall.slicesCalls = true;
+interactiveCall.gen = function* ([c]) {
+  const f = L.toFn(c), args = immediateSpec(f);
+  if (!args) return Ed.callInteractively(c);
+  // Host commands keep their direct entry: it may own an asynchronous request
+  // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
+  return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
+};
 function syncSpec(spec: string) {
   const b = cur(), out: SchemeValue[] = [];
   for (let item of spec.split('\n')) {
@@ -623,7 +638,7 @@ D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
 for (const n of ['read-string', 'read-from-minibuffer', 'y-or-n-p', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
-D('set-command-cooperative!', 'COMMAND', 'Run COMMAND using the cooperative Scheme evaluator, so its body can wait for editor I/O.',
+D('set-command-cooperative!', 'COMMAND', 'Allow COMMAND to wait for editor I/O in its body. A CPU-bound Scheme command can be interrupted with C-g without this opt-in.',
   ([command]) => {
     if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
     if (L.S.mode !== 'gen') return signal('user-error', 'Cooperative commands require the generator evaluator');

@@ -578,6 +578,55 @@ test('local REPL settles a failed value preview and accepts the next form', () =
   } finally { ed.L.call('kill-buffer', [b]); }
 });
 
+test('a real C-g interrupts a directly compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
+  await fresh();
+  const entered = Promise.withResolvers<void>();
+  ed.L.D('test-enter-command-loop', '', '', () => { entered.resolve(); return false; });
+  ev(`(define test-spin-cleanups 0)
+      (define test-spin-condition #f)
+      (define-command (test-spin-inner)
+        (dynamic-wind (lambda () #f)
+          (lambda () (test-enter-command-loop) (let loop () (loop)))
+          (lambda () (set! test-spin-cleanups (+ 1 test-spin-cleanups)))))
+      (define-command (test-spin-outer)
+        (guard (e ((command-interrupted? e) (set! test-spin-condition (error? e))))
+          (call-interactively 'test-spin-inner)))
+      (global-set-key "<f13>" 'test-spin-outer)`);
+  assert.equal(ed.L.S.mode, 'direct');
+  ed.Ed.feedKey('<f13>');
+  await entered.promise;
+  // The body has started; this key was not already in the queue when it was called.
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(ev('test-spin-condition'), true, 'the interrupt is an ordinary Scheme error');
+  assert.equal(ev('test-spin-cleanups'), 1);
+  assert.equal(ed.E.lastCommand.name, 'test-spin-outer', 'the quit key did not run a second command');
+});
+
+test('a Scheme command returning a foreground wait gets quit before an unrelated live evaluation', { timeout: 2000 }, async () => {
+  await fresh();
+  const live = Promise.withResolvers<void>(), work = Promise.withResolvers<void>(), waiting = Promise.withResolvers<void>();
+  liveBlock('test-other-live-evaluation', live.promise);
+  const evaluation = evaluateLive('(begin (test-other-live-evaluation) 42)');
+  const wait = ed.L.D('test-foreground-wait', '', '', () => {
+    const result = ed.Ed.jobs.waitFor(work.promise);
+    waiting.resolve();
+    return result;
+  });
+  // Like native job-wait, this primitive has a different entry in suspending evaluators.
+  wait.gen = function* (): Generator<unknown, unknown, unknown> { return yield new ed.L.S.Block(work.promise, 'the cooperative job'); };
+  ev(`(define-command (test-wait-on-owner) (test-foreground-wait))
+      (global-set-key "<f14>" 'test-wait-on-owner)`);
+  ed.Ed.feedKey('<f14>');
+  await waiting.promise;
+  ed.Ed.feedKey('C-g');
+  await ed.Ed.whenIdle();
+  assert.equal(ed.E.echo, 'Quit');
+  work.resolve();
+  live.resolve();
+  assert.equal((await evaluation).value, 42);
+});
+
 test('C-g interrupts live Scheme without swallowing a pending prefix', { timeout: 2000 }, async () => {
   await fresh();
   const block = Promise.withResolvers<void>();
