@@ -1182,7 +1182,7 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   b.pt = Math.min(b.pt, rope.length);
   for (const m of b.markers) if (m.pos !== null) m.pos = Math.min(m.pos, rope.length);
   globalThis.EdCursors?.edited(b);
-  if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
+  if (b._ownerFolds || b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
   hooks.edited?.(b, null);
   scheduleRender();
 }

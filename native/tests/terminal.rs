@@ -350,6 +350,18 @@ fn read(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).unwrap()
 }
 
+#[test]
+fn scheme_fold_hides_and_reveals_terminal_rows() {
+    let d = workdir("scheme-fold");
+    std::fs::write(d.join("view.txt"), "header\nsecret detail\nvisible\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "view.txt"], &[]);
+    t.ready();
+    t.keys_until(":(make-fold 7 21)\r", b"[...]");
+    t.keys_until("za", b"secret detail");
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn quit_leaves_terminal(name: &str, keys: &str) {
     let d = workdir(name);
     std::fs::write(d.join("a.txt"), "first line\n").unwrap();

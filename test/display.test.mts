@@ -283,6 +283,30 @@ test('splits: side by side windows have a divider, stacked ones share the height
   Ed.deleteOtherWindows();
 });
 
+test('Scheme folds and the outline keys operate on the same display ranges', async () => {
+  const b = await show('*Scheme folds*', 'fundamental-mode', 'H1\none\nH2\ntwo\nend', 0);
+  const visible = () => rows(draw()).slice(0, 3).map(s => s.trimEnd());
+  ev('(define f2 (make-fold 10 14)) (define f1 (make-fold 3 7))');
+  const ell = ev('fold-ellipsis');
+  assert.deepEqual(visible(), ['H1' + ell, 'H2' + ell, 'end']);
+  assert.equal(ev('(fold-hidden-p 3)'), false);
+  assert.equal(ev('(fold-hidden-p 7)'), true);
+  assert.equal(ev('(fold-hidden-p 8)'), false);
+  assert.throws(() => ev('(make-fold 3 10)'), /disjoint/);
+  assert.throws(() => ev('(make-fold 1 7)'), /newlines/);
+  ev('(fold-open f1)');
+  assert.deepEqual(visible(), ['H1', 'one', 'H2' + ell]);
+  await type('za');
+  assert.equal(ev('(fold-hidden-p 4)'), true);
+  ev('(fold-toggle f1) (fold-close f1) (delete-fold f2)');
+  assert.deepEqual(visible(), ['H1' + ell, 'H2', 'two']);
+  assert.throws(() => ev('(fold-close f2)'), /no longer live/);
+  ev('(goto-char 1) (insert "!")');
+  assert.throws(() => ev('(fold-close f1)'), /no longer live/);
+  assert.equal(ev('(fold-hidden-p 5)'), false);
+  assert.equal(b.text, '!H1\none\nH2\ntwo\nend');
+});
+
 test('setting and clearing folds redisplays every window, including a cached frame, on the next draw', async () => {
   const lines = ['call', 'secret', 'thought', 'private', 'last'];
   const b = await show('*transcript*', 'fundamental-mode', lines.join('\n'));

@@ -78,6 +78,20 @@ On Unix, Edwin flushes staged files and directories before publication and makes
 before changing the active pointer. Managed-store changes are unavailable on Windows because Edwin
 cannot guarantee durable directory publication there. Listing and hand-placed loading still work.
 
+## Folding lines in a view
+
+`(make-fold start end [buffer])` returns a closed fold. Both positions count UTF-16
+code units from one and must point **at newlines**: the end of the visible heading,
+and the end of the last hidden line. Supplied ranges must be disjoint, even when open.
+For example, in `"H\nbody\nend"`, `(make-fold 2 7)` leaves `H` and `end` visible.
+
+Use `(fold-open fold)`, `(fold-close fold)`, `(fold-toggle fold)` and `(delete-fold fold)`.
+The existing `(fold-hidden-p [pos])` tests the current buffer, and `(fold-ranges [buffer])`
+lists the closed ranges. The outline keys use the same targets. As in a TypeScript
+transcript view, an edit invalidates all supplied folds, including open ones. Create
+fresh handles after redrawing the text; a stale handle signals an error rather than
+affecting a new range at the old offsets. Folds do not change the text or enter undo.
+
 ## Waiting for local I/O from Scheme
 
 Standalone desktop commands can opt in with `(set-command-cooperative! 'my-command)`

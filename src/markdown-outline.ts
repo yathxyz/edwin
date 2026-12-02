@@ -242,6 +242,45 @@ function postOwnerFoldMotion(w: EdBuffer, pre: typeof preMotion) {
 D('fold-hidden-p', '&optional POS', '#t when POS (default point) is inside a fold.', ([p]: SchemeValue[]) => isHidden(cur(), L.absent(p) ? cur().pt : num(p) - 1));
 D('fold-ranges', '&optional BUFFER', 'The folds of BUFFER as a list of (START . END) pairs.', ([bb]: SchemeValue[]) => listOf((Ed.toBuffer(bb === undefined ? false : bb).folds || []).map(f => new L.Pair(f.s + 1, f.e + 1))));
 
+/* A Scheme target is an entry in the same revision-scoped catalogue used by supplied
+   views and the Evil fold keys. Identity, not offsets, distinguishes replaced targets. */
+class Fold {
+  readonly buffer: EdBuffer;
+  readonly range: EdFold;
+  constructor(b: EdBuffer, s: number, e: number) { this.buffer = b; this.range = { s, e, owner: true }; }
+  __print() { return '#<fold>'; }
+}
+D('make-fold', 'START END [BUFFER]', 'Close the lines between heading newline START and last hidden newline END (one-based). Return a fold handle valid until the next edit.', ([start, end, bb]: SchemeValue[]) => {
+  const b = Ed.toBuffer(bb);
+  if (!E.buffers.includes(b)) return signal('user-error', 'Fold requires a live buffer');
+  if (typeof start !== 'number' || typeof end !== 'number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end))
+    return signal('wrong-type-argument', 'Fold positions must be integers');
+  const s = start - 1, e = end - 1;
+  if (s < (b.restriction?.s ?? 0) || e >= (b.restriction?.e ?? b.rope.length) || e <= s || b.rope.charCodeAt(s) !== 10 || b.rope.charCodeAt(e) !== 10)
+    return signal('args-out-of-range', 'Expected the heading and final hidden newlines', start, end);
+  const defs = b._ownerFolds, i = defs ? foldSlot(defs, s) : 0;
+  if (defs && i < defs.length && defs[i].s <= e) return signal('user-error', 'Supplied fold ranges must be disjoint');
+  const handle = new Fold(b, s, e);
+  b._ownerFolds = defs ? defs.toSpliced(i, 0, handle.range) : [handle.range];
+  replaceFoldRange(b, s, e, handle.range);
+  return handle;
+});
+function changeFold(target: SchemeValue, action: 'open' | 'close' | 'toggle' | 'delete') {
+  if (!(target instanceof Fold)) return signal('wrong-type-argument', 'Expected a fold', target);
+  const { buffer: b, range: f } = target, defs = b._ownerFolds;
+  const i = defs ? foldSlot(defs, f.s) : -1;
+  if (!defs || defs[i] !== f || !E.buffers.includes(b)) return signal('user-error', 'Fold is no longer live');
+  const closed = foldOnHeader(b, f.s) === f;
+  if (action === 'delete') b._ownerFolds = defs.length === 1 ? undefined : defs.toSpliced(i, 1);
+  if (closed && action !== 'close') replaceFoldRange(b, f.s, f.e);
+  else if (!closed && (action === 'close' || action === 'toggle')) replaceFoldRange(b, f.s, f.e, f);
+  return false;
+}
+D('fold-open', 'FOLD', 'Show FOLD’s lines, keeping it as a target for closing again.', ([f]: SchemeValue[]) => changeFold(f, 'open'));
+D('fold-close', 'FOLD', 'Hide FOLD’s lines. A closed owner fold supersedes overlapping outline folds.', ([f]: SchemeValue[]) => changeFold(f, 'close'));
+D('fold-toggle', 'FOLD', 'Open FOLD if closed, otherwise close it.', ([f]: SchemeValue[]) => changeFold(f, 'toggle'));
+D('delete-fold', 'FOLD', 'Open FOLD and remove its toggle target.', ([f]: SchemeValue[]) => changeFold(f, 'delete'));
+
 /* ---------- visibility cycling: TAB and S-TAB ---------- */
 /* The owner's heading line and every line it hides operate on the exact supplied range, not the
    surrounding outline. Like a subtree close, closing it supersedes overlapping mode folds. */
