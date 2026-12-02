@@ -1,16 +1,19 @@
 // Processes through the hub (spec §4.8: R4.43, R4.44, R4.45; R9.22; R14.12; R15.10) against a real edwind and
-// a fake hub (fake-hub.mts) that speaks the hub protocol and spawns nothing: edwind never starts a process,
-// every one is a pty.open on the hub socket.
+// a test hub (fake-hub.mts). The argv integration case runs the real pipe adapter in that hub;
+// every process requested by edwind is a pty.open on the socket, never a daemon child.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, ClientOptions } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
 import { Hub, inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
 import { COLLECT_MAX_BYTES, newSid } from '../server/process.mts';
+import { HubPipe, PIPE_CHUNK, PIPE_LIMIT } from '../server/hub-pipe.mts';
 import { stripAnsi, exitEvent } from '../src/process-registry.mts';
 
 let dir: TestDir, child: EdwindChild, hub: FakeHub, hubPath: string;
@@ -42,6 +45,24 @@ test('unit: sids, input frames, ANSI stripping and sentinel events', () => {
   assert.equal(exitEvent(null, null, 'spawn_failed'), 'failed\n');
 });
 
+test('hub pipe decoder separates split UTF-8 streams; fails closed on incomplete or excess output', async () => {
+  const error = (_kind: string, message: string) => new Error(message);
+  const received: string[] = [];
+  const ok = new HubPipe(error, (s, text) => received.push(s + ':' + text));
+  const owl = Buffer.from('🦉');
+  for (const byte of `o${owl.subarray(0, 2).toString('base64')}\r\neYQ==\r\no${owl.subarray(2).toString('base64')}\r\nx-\r\n`) ok.feed(byte);
+  ok.finish(true);
+  assert.deepEqual(await ok.done.promise, [false, '🦉', 'a']);
+  assert.deepEqual(received, ['stderr:a', 'stdout:🦉']);
+  const incomplete = new HubPipe(error);
+  incomplete.feed('oY'); incomplete.finish(true);
+  await assert.rejects(incomplete.done.promise, /without a complete result/);
+  const excess = new HubPipe(error);
+  const frame = `e${Buffer.alloc(PIPE_CHUNK).toString('base64')}\n`;
+  for (let i = 0; i <= PIPE_LIMIT; i += PIPE_CHUNK) excess.feed(frame);
+  await assert.rejects(excess.done.promise, /capture limit/);
+});
+
 test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, output in the buffer, the sentinel', async () => {
   const c = await client(); await hubUp(c);
   assert.equal(await value(c, "(define events '()) (define p (make-process :name \"hello\" :command \"echo hi\" :buffer \"*hello*\" :sentinel (lambda (p ev) (set! events (cons ev events))))) (process-name p)"), '"hello"');
@@ -57,6 +78,83 @@ test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, o
   assert.equal(await value(c, '(define pn (make-process :name "noted" :command "echo bye" :buffer "*noted*")) (process-wait pn 5) (accept-process-output pn 1) (with-current-buffer "*noted*" (buffer-string))'), '"bye\r\\n\\nProcess noted finished\\n"', 'without a sentinel the exit note goes to the buffer');
   assert.ok(!child.logs.includes('echo hi'), 'R15.10: the command is not logged');
   c.close();
+});
+
+test('literal argv future over the hub: live stdout/stderr, touch, completion, cancellation and deadline', {
+  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
+}, async () => {
+  const c = await client({ kind: 'frame' }); await hubUp(c); // the call{form} path used by attached M-:
+  const command = 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
+  const live = new Set<number>();
+  const gate = path.join(dir.root, 'release-argv-process');
+  // This fake hub really executes this one requested shell. Neither the child nor its output
+  // is simulated: it exercises the packaged adapter, UTF-8 decoding and literal argument boundary.
+  hub.programs.set(command, (io, session) => new Promise<number>((resolve, reject) => {
+    const sp = session.spawn!;
+    const child = spawn(sp.argv[0], sp.argv.slice(1), { detached: true, env: { ...process.env, ...sp.env },
+      stdio: ['ignore', 'pipe', 'pipe'] });
+    const pid = child.pid;
+    if (pid) live.add(pid);
+    session.onKill = () => { if (pid && live.has(pid)) { try { process.kill(-pid, 'SIGHUP'); } catch { /* exited */ } } };
+    // As on a PTY, both adapter descriptors reach edwind in a single stream, with CRLF.
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8'); stream.on('data', (text: string) => io.write(text.replaceAll('\n', '\r\n')));
+    }
+    child.once('error', reject); child.once('close', code => { if (pid) live.delete(pid); resolve(code ?? 128); });
+  }));
+  const literal = "x '\"; $(touch unexpected) `id`\n$HOME";
+  const code = `const fs=require('node:fs'); process.stdout.write(process.argv[2]);
+    process.stderr.write('first🦉'); const timer=setInterval(()=>{if(fs.existsSync(process.argv[1])) {
+      clearInterval(timer); process.stderr.write('last'); process.exitCode=7; }},10);`;
+  const form = (args: string[]) => `(list ${args.map(s => JSON.stringify(s)).join(' ')})`;
+  try {
+    assert.equal(await value(c, `(define pipe-out "") (define pipe-err "") (define pipe-then #f)
+      (define pipe-task (process-run-async ${form([process.execPath, '-e', code, gate, literal])}
+        :on-output (lambda (stream text)
+          (if (eq? stream 'stdout) (set! pipe-out (string-append pipe-out text))
+            (set! pipe-err (string-append pipe-err text))))))
+      (future-then pipe-task (lambda (r) (set! pipe-then r))) (future? pipe-task)`), '#t');
+    await until(async () => await value(c, `(and (equal? pipe-out ${JSON.stringify(literal)})
+      (equal? pipe-err "first🦉") (future-running? pipe-task))`) === '#t', 'both output channels before exit');
+    assert.equal((await c.form('(touch pipe-task 0.01)')).error.condition, 'timeout');
+    fs.writeFileSync(gate, '');
+    assert.equal(await value(c, `(let ((r (touch pipe-task 5)))
+      (and (equal? r pipe-then) (equal? r (vector 7 ${JSON.stringify(literal)} "first🦉last"))))`), '#t');
+    const running = form(['sleep', '30']);
+    assert.equal(await value(c, `(define pipe-cancel (process-run-async ${running})) (future? pipe-cancel)`), '#t');
+    const requests = await hub.waitFor(r => r.t === 'pty.open' && r.spawn?.argv[2] === command, 2);
+    await until(() => live.size, 'adapter start');
+    assert.equal(await value(c, '(and (future-cancel pipe-cancel) (future-cancelled? pipe-cancel))'), '#t');
+    assert.equal((await c.form('(touch pipe-cancel)')).error.condition, 'thread-cancelled');
+    await hub.waitFor(r => r.t === 'pty.kill' && r.sid === requests[1].sid && r.forget);
+    await until(() => live.size === 0, 'cancelled adapter to exit');
+    assert.equal((await c.form(`(touch (process-run-async ${running} :timeout 0.2) 5)`)).error.condition, 'timeout');
+    await until(() => live.size === 0, 'timed-out adapter to exit');
+    // A disconnected hub can't receive edwind's kill. The adapter has the same deadline on
+    // its side: even a target ignoring HUP/TERM must not be left listening after the deadline.
+    const listener = `const s=require('node:net').createServer(c=>c.end());
+      process.on('SIGHUP',()=>{});process.on('SIGTERM',()=>{});
+      s.listen(0,'127.0.0.1',()=>process.stdout.write(String(s.address().port)))`;
+    assert.equal(await value(c, `(define pipe-port "")
+      (define lost-pipe (process-run-async ${form([process.execPath, '-e', listener])}
+        :timeout 2 :on-output (lambda (stream text) (set! pipe-port (string-append pipe-port text)))))
+      (future? lost-pipe)`), '#t');
+    let port = 0;
+    await until(async () => port = Number(JSON.parse(await value(c, 'pipe-port'))), 'listening target');
+    await hub.stop();
+    try {
+      assert.equal((await c.form('(touch lost-pipe)')).error.condition, 'hub-error');
+      await until(() => live.size === 0, 'hub-side deadline without a connection');
+      await assert.rejects(new Promise<void>((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => { socket.destroy(); resolve(); });
+        socket.on('error', reject);
+      }), { code: 'ECONNREFUSED' });
+    } finally { await hub.start(); await hubUp(c); }
+    assert.ok(!child.logs.includes(literal));
+  } finally {
+    c.close(); hub.programs.delete(command);
+    for (const pid of live) { try { process.kill(-pid, 'SIGKILL'); } catch { /* exited */ } }
+  }
 });
 
 test('R4.43 filters run in order on background threads; accept-process-output; process-send-string and interrupt-process', async () => {
@@ -308,6 +406,7 @@ test('no hubSocket: reject before allocating a pending reply or attempting a con
     const r = await c.form('(make-process :name "nohub" :command "true")');
     assert.equal(r.error.condition, 'hub-error');
     assert.match(r.error.report, /no hub configured/);
+    assert.equal((await c.form(`(process-run-async '("true"))`)).error.condition, 'hub-error');
     assert.match(e.logs, /none configured/);
     assert.doesNotMatch(e.logs, /not reachable|connect timeout/, 'no connection was attempted');
     c.close();

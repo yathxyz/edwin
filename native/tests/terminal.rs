@@ -1320,6 +1320,38 @@ fn standalone_processes_use_native_ptys_and_report_their_lifecycle() {
 }
 
 #[test]
+fn standalone_argv_future_streams_while_the_editor_accepts_keys() {
+    let d = workdir("argv-future");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("init.scm"), r#"
+(define-command (start-pipe-fixture)
+  (interactive)
+  (let ((f (process-run-async
+             '("sh" "-c" "printf '%s' \"$1\"; printf ready >&2; while [ ! -f release ]; do sleep 0.02; done; exit 7"
+               "fixture" "$var; 'quoted'")
+             :on-output (lambda (stream text)
+                          (when (and (eq? stream 'stderr) (equal? text "ready"))
+                            (message "Pipe is streaming"))))))
+    (future-then f (lambda (v)
+      (when (equal? v #(7 "$var; 'quoted'" "ready")) (message "Pipe finished with both streams")))))
+  #f)
+(define-key evil-normal-state-map "Q" 'start-pipe-fixture)
+"#).unwrap();
+    std::fs::write(d.join("during.txt"), "before\n").unwrap();
+    let mut t = Pty::spawn(&d, &["during.txt"], &[]);
+    t.ready().keys_until("Q", b"Pipe is streaming");
+    t.keys_until("Aduring-run", b"during-run");
+    t.esc();
+    let from = t.out.len();
+    std::fs::write(d.join("release"), "").unwrap();
+    t.wait_for(from, b"Pipe finished with both streams");
+    t.keys(":wq\r");
+    assert_eq!(t.exit(), 0);
+    assert!(read(d.join("during.txt")).contains("during-run"));
+}
+
+#[test]
 fn standalone_debug_tools_page_and_wait_without_a_daemon() {
     let d = workdir("standalone-debug-tools");
     let mut t = Pty::spawn(&d, &[], &[]);

@@ -75,6 +75,7 @@ pub struct Update {
     pub status: Option<Status>,
     /// Cumulative for this run; stderr overflow does not count.
     pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
     pub ssh_commit_sent: bool,
 }
 
@@ -84,6 +85,7 @@ struct Pending {
     read: [usize; 2],
     kept: [usize; 2],
     stdout_truncated: bool,
+    stderr_truncated: bool,
     status: Option<Status>,
     ssh: bool,
 }
@@ -103,8 +105,8 @@ impl Pending {
         }
         buf.extend_from_slice(&bytes[..n]);
         self.kept[stream] += n;
-        if stream == 0 && n < bytes.len() {
-            self.stdout_truncated = true;
+        if n < bytes.len() {
+            if stream == 0 { self.stdout_truncated = true; } else { self.stderr_truncated = true; }
         }
     }
 
@@ -269,6 +271,7 @@ pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
         };
         let done = status.is_some();
         let stdout_truncated = pending.stdout_truncated;
+        let stderr_truncated = pending.stderr_truncated;
         drop(pending);
         let ssh_commit_sent = done && run.shared.commit.lock().unwrap().sent;
         if done {
@@ -282,6 +285,7 @@ pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
             stderr,
             status,
             stdout_truncated,
+            stderr_truncated,
             ssh_commit_sent,
         })
     })
@@ -773,6 +777,7 @@ mod tests {
         };
         pending.append(1, b"stderr overflow");
         assert!(!pending.stdout_truncated);
+        assert!(pending.stderr_truncated);
         pending.append(0, b"stdout overflow");
         assert!(pending.stdout_truncated);
     }

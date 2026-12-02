@@ -43,6 +43,43 @@ For example, an interactive command can compute an edit without holding point, c
 
 `(apply-buffer-edit-proposal! snapshot start end text)` accepts one replacement at one-based offsets `[start, end)`. It returns `#f` on a stale or killed buffer. Even an intervening edit followed by undo invalidates a proposal. Hooks, read-only checks, markers and undo stay on the owner.
 
+### Asynchronous processes
+
+`(process-run-async argv [:timeout seconds] [:on-output proc])` starts a program with
+literal string arguments and closed stdin, and returns a future immediately. No pool worker is
+needed. Each callback receives `'stdout` or `'stderr` and a chunk of UTF-8 text (not necessarily
+a line). Use short synchronous callbacks as with `future-then`. On ordinary exit, including a
+nonzero code, the value is `#(exit-code stdout stderr)`; the code is `#f` on signal. Capture
+is bounded to 4 MiB per stream; overflow is a `process-error`, not a successful partial result.
+
+```scheme
+(define-command (list-worktree)
+  (interactive) (:where 'server) ; choose edwind when attached
+  (future-then (process-run-async '("git" "status" "--short") :timeout 10
+                 :on-output (lambda (stream chunk) (message "~a: ~a" stream chunk)))
+    (lambda (result) (message "git exited ~a" (vector-ref result 0))))
+  #f) ; leave the command loop available for keys
+```
+
+`(future-cancel f)` stops the run and `touch` raises `thread-cancelled`. The **process**
+timeout (120 seconds by default) stops the program and fails the future with `timeout`;
+`(touch f seconds)` only limits the **wait**. Standalone native `local-process-run` already
+supervised the child on a Rust thread and polled asynchronously. It suspends the calling
+Scheme command until completion; it does not block the V8/editor thread for 120 seconds.
+A nonsuspending caller cannot wait there.
+`make-process`/`start-process` already stream through filters and report exit via a sentinel,
+but their PTY combines stdout and stderr and their handle isn't a future.
+
+Run this primitive in trusted foreground Scheme, not during image or multiple-cursor replay.
+Standalone desktop Edwin uses its existing local program host. In attached frames evaluate
+on the daemon (ordinary `M-:` or `edwinclient -e`), **not** `eval-in-frame`. A browser alone
+has no process authority. Edwind requires its configured [hub](hub-protocol.md); it never
+spawns the program itself. The hub's shell runs the packaged `server/hub-pipe-runner.mts`
+with edwind's absolute Node executable, so both paths must be accessible to the hub. The
+adapter launches the supplied argv as data and frames the two pipes through the PTY, with an
+independent deadline on the hub. Losing the connection fails the run rather than returning
+partial output; a kill/forget is retried when the hub reconnects.
+
 ### Visible editor jobs
 
 Use `(start-job NAME THUNK [OWNER KIND])` for Scheme work that should appear in `list-jobs`.

@@ -400,6 +400,19 @@ test('frames: a headless runtime has none', () => {
   assert.equal(ev('(frame-list)'), ed.L.NIL);
 });
 
+test('process-run-async refuses browser execution, image replay and per-cursor replay before launch', async () => {
+  const form = `(process-run-async '("unexpected-process"))`;
+  const host = ed.Ed.host, kind = host.kind;
+  await fresh('two');
+  ev('(goto-char 1) (add-cursor 2)');
+  try {
+    host.kind = 'browser';
+    assert.throws(() => ev(form), /web frame cannot start a process/);
+    await assert.rejects(async () => ev(`(for-each-cursor (lambda () ${form}))`), /cannot start a process during replay/);
+    assert.throws(() => ed.Ed.proc.replay(() => ev(form)), /cannot start a process during replay/);
+  } finally { host.kind = kind; ev('(remove-cursor 2)'); }
+});
+
 test('require loads a feature from ~/.config/edwin/lisp; the shipped files are features (R4.10)', () => {
   assert.equal(ev(`(featurep 'markdown)`), true);
   assert.equal(ev(`(featurep 'greet)`), false);

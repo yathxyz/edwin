@@ -1463,6 +1463,9 @@ interface EdHooks {
   /* Reject an edit before it changes the rope, e.g. a REPL's protected transcript. */
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
   interruptEvaluation?: () => void;
+  /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
+  hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void) =>
+    { result: Promise<[number | false, string, string]>; cancel(): void };
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
@@ -2239,6 +2242,7 @@ interface EdHostJobs {
 interface EdProgramResult {
   status: 'exited' | 'missing' | 'timeout' | 'cancelled' | 'error';
   stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
   stdoutInvalidUtf8?: boolean;
   stderrInvalidUtf8?: boolean;
   stdoutChunks?: string[];

@@ -87,6 +87,8 @@ without blocking redisplay. `argv` is a list of literal strings; no shell is inv
 The result vector contains status, exit code (or `#f`), UTF-8 stdout, stderr and an error
 string. With an output filename, a successful command saves raw stdout to a new file
 instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arrays to lists.
+For a call that **returns immediately** in an ordinary command, see
+[`process-run-async`](threads.md#asynchronous-processes). It also works in daemon Scheme.
 
 ## Inline widgets
 
