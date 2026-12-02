@@ -194,13 +194,13 @@ test('R4.36 interrupt{rid} stops a running command with quit; the thread is gone
   f.close();
 });
 
-test('another CLI can interrupt an ordinary daemon command with a Scheme error', async t => {
+test('another CLI can interrupt an ordinary daemon command with a catchable quit', async t => {
   const caller = await client(), ctl = await client();
   t.after(() => { caller.close(); ctl.close(); });
   await value(ctl, `(define spin-entered (make-mailbox))
     (define spin-cleaned 0)
     (define-command (spin-on-owner) (:where 'server)
-      (guard (e ((error? e) (condition-type/name (condition/type e))))
+      (guard (e ((error? e) 'caught-error) (else (condition-type/name (condition/type e))))
         (dynamic-wind (lambda () #f)
           (lambda () (mailbox-send! spin-entered (current-thread)) (do () (#f)))
           (lambda () (set! spin-cleaned (+ spin-cleaned 1))))))`);

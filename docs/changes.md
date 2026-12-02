@@ -7,10 +7,11 @@
 
 ## 0.6.0
 
-- Scheme views can style text, attach data to ranges and fold lines using the editor’s existing display.
-- Scheme commands can stream process output and act on completion without waiting in the command loop.
+- Scheme views can style text, attach data to ranges and fold lines. Folds belong to the image that creates them; daemon folds do not appear in attached frames.
+- Scheme commands can stream process output and act on completion without waiting in the command loop. Killing the launch buffer does not cancel an edwind process future or drop its output callbacks.
 - Inspect Scheme command bodies with `procedure-source` and redefine them on attached frames.
-- Press `C-g` to interrupt a running Scheme command. Its `dynamic-wind` cleanup still runs.
+- Press `C-g` to interrupt a running Scheme command. Ordinary commands no longer need the live debugger or its abbreviated error messages. `command-interrupted` is a catchable `quit`, not an `error`; a second `C-g` does not cut cleanup short.
+- Frame timers run between commands, with their own undo groups. A yielding command on an attached frame can still see edits from a peer.
 
 - Brain agendas, task edits, and the dashboard show Brain 0.15's UTC task
   references (`task:20261201-151207`) and still work with legacy numeric references.

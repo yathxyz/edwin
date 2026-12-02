@@ -158,9 +158,17 @@ in
   # minor modes and their Evil keys, buffer-locals, markers) and the shadow-stack cost bound (R4.34, at most 10%).
   edwin-scheme = suite "scheme" [ "scheme*.test.mts" ];
 
-  # The evaluator budgets (E2 gate): the shadow stack at most 10% (R4.34) and generator mode at most 3x direct
-  # (R4.38, measured 1.2x). The bench recurses 1,000 deep in both modes, so it needs more stack than Node's default.
-  edwin-bench = pkgs.runCommand "edwin-bench" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+  # Evaluator budgets and direct-mode key dispatch against the pinned 0.5.5 editor. The build tree
+  # has no Git history. Deep recursion in the evaluator benchmarks needs more stack than Node's default.
+  edwin-bench = pkgs.runCommand "edwin-bench" {
+    nativeBuildInputs = [ pkgs.nodejs ];
+    EDWIN_SCHEME_BASELINE = pkgs.fetchFromGitHub {
+      owner = "yathxyz";
+      repo = "edwin";
+      rev = "v0.5.5";
+      hash = "sha256-lwO2JX/d9O2vx+MCaQocXa+164FkX8wjlfIWpLR/YYk=";
+    };
+  } ''
     node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts
     touch $out
   '';

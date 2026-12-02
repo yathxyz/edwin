@@ -113,17 +113,21 @@ test('literal argv future over the hub: live stdout/stderr, touch, completion, c
   const form = (args: string[]) => `(list ${args.map(s => JSON.stringify(s)).join(' ')})`;
   try {
     assert.equal(await evalValue(`(define pipe-out "") (define pipe-err "") (define pipe-then #f)
-      (define pipe-task (process-run-async ${form([process.execPath, '-e', code, gate, literal])}
-        :on-output (lambda (stream text)
-          (if (eq? stream 'stdout) (set! pipe-out (string-append pipe-out text))
-            (set! pipe-err (string-append pipe-err text))))))
+      (define pipe-origin (get-buffer-create "*pipe-origin*"))
+      (define pipe-task (with-current-buffer pipe-origin
+        (process-run-async ${form([process.execPath, '-e', code, gate, literal])}
+          :on-output (lambda (stream text)
+            (if (eq? stream 'stdout) (set! pipe-out (string-append pipe-out text))
+              (set! pipe-err (string-append pipe-err text)))))))
       (future-then pipe-task (lambda (r) (set! pipe-then r))) (future? pipe-task)`), '#t');
     await until(async () => await evalValue(`(and (equal? pipe-out ${JSON.stringify(literal)})
       (equal? pipe-err "first🦉") (future-running? pipe-task))`) === '#t', 'both output channels before exit');
     assert.equal((await evaluate('(touch pipe-task 0.01)')).error.condition, 'timeout');
+    assert.equal(await evalValue('(kill-buffer pipe-origin)'), '#t');
     fs.writeFileSync(gate, '');
     assert.equal(await evalValue(`(let ((r (touch pipe-task 5)))
       (and (equal? r pipe-then) (equal? r (vector 7 ${JSON.stringify(literal)} "first🦉last"))))`), '#t');
+    assert.equal(await evalValue('pipe-err'), '"first🦉last"', 'on-output keeps delivering after the launch buffer is killed');
     const running = form(['sleep', '30']);
     assert.equal(await evalValue(`(define pipe-cancel (process-run-async ${running})) (future? pipe-cancel)`), '#t');
     const requests = await hub.waitFor(r => r.t === 'pty.open' && r.spawn?.argv[2] === command, 2);

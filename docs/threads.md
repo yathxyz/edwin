@@ -43,6 +43,21 @@ For example, an interactive command can compute an edit without holding point, c
 
 `(apply-buffer-edit-proposal! snapshot start end text)` accepts one replacement at one-based offsets `[start, end)`. It returns `#f` on a stale or killed buffer. Even an intervening edit followed by undo invalidates a proposal. Hooks, read-only checks, markers and undo stay on the owner.
 
+### Timers and shared buffers
+
+In a frame (browser or desktop, standalone or attached), `(run-with-timer secs repeat proc arg ...)`
+calls `proc` between commands, not at a command's CPU slice or while it is waiting for input.
+Keep callbacks synchronous. The callback sees the buffer current **at delivery**, and its text edits have their own undo group.
+Use `#f` for a one-shot timer. A positive repeat interval starts after the callback returns;
+missed intervals do not accumulate. `(cancel-timer timer)` also cancels a call that is due but
+has not run. In edwind itself, timer callbacks instead run as background Scheme threads.
+
+An attached frame's shared buffer is **not a snapshot** for the duration of a command.
+When the command yields to the host, a peer's edits can arrive: the frame rebases them against
+pending local edits and applies them before the command resumes. Use markers for positions
+that should track edits, or use `buffer-snapshot` with `apply-buffer-edit-proposal!` above
+when an edit must apply only to the exact text you read.
+
 ### Asynchronous processes
 
 `(process-run-async argv [:timeout seconds] [:on-output proc])` starts a program with
@@ -51,6 +66,10 @@ needed. Each callback receives `'stdout` or `'stderr` and a chunk of UTF-8 text 
 a line). Use short synchronous callbacks as with `future-then`. On ordinary exit, including a
 nonzero code, the value is `#(exit-code stdout stderr)`; the code is `#f` on signal. Capture
 is bounded to 4 MiB per stream; overflow is a `process-error`, not a successful partial result.
+The run and its `:on-output` callbacks belong to the future, not the buffer
+that was current at launch. Killing that buffer neither stops the program nor
+discards later chunks. A callback that edits a particular buffer should check
+that the buffer is still live.
 
 ```scheme
 (define-command (list-worktree)

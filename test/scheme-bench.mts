@@ -1,12 +1,19 @@
-// Evaluator benchmarks for Edwin Scheme: `node test/scheme-bench.mts [repetitions]`.
+// Node 24: node --stack-size=6900 test/scheme-bench.mts [repetitions] [--commands]
 //
 // Runs each benchmark on src/scheme.ts with the shadow stack compiled in and compiled out
 // (globalThis.SCHEME_SHADOW_STACK = false at load), in generator mode (globalThis.SCHEME_MODE = 'gen',
 // edwind's evaluator, R4.38), and, for information, on the evaluator before the shadow stack (the
 // newest commit whose scheme.js has none). Every evaluator is loaded into its own contexts.
 // Prints a table and exits 1 when the shadow stack costs more than 10% or generator mode
-// more than 3x direct mode (geometric means of median paired CPU-time ratios).
+// more than 3x direct mode (geometric means of median paired CPU-time ratios). The command gate
+// also dispatches real keys in this tree and in Edwin 0.5.5 (git archive, or EDWIN_SCHEME_BASELINE
+// pointing at the extracted release). --commands runs just that gate.
 import { stripTypeScriptTypes } from 'node:module';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import v8 from 'node:v8';
 import vm from 'node:vm';
@@ -21,6 +28,87 @@ const REPS = Number(process.argv[2] ?? 9);
 if (!Number.isSafeInteger(REPS) || REPS < 1) throw new Error('repetitions must be a positive integer');
 const LIMIT = 0.10;
 const GEN_LIMIT = 3.0;
+
+// Compare the entire command path, not evalForm or the Lisp call-interactively primitive (which
+// can bypass editor dispatch). The release and the candidate each boot their own real editor.
+const RELEASE = '097eb432e3e6fabdfead47b91b88dae8bd0429b8'; // v0.5.5
+const COMMANDS = [
+  { name: 'fib 22', expr: '(bench-fib 22)', result: 17711 },
+  { name: 'do loop 3e5', expr: '(do ((i 0 (+ i 1)) (s 0 (+ s i))) ((= i 300000) s))', result: 300000 * 299999 / 2 },
+  { name: 'map/fold', expr: `(let loop ((n 40) (s 0))
+      (if (= n 0) s (loop (- n 1) (+ s (fold + 0 (map (lambda (x) (* x x)) bench-items))))))`,
+    result: 40 * 999 * 1000 * 1999 / 6 },
+];
+
+async function commandSamples(root: string) {
+  const harness: typeof import('./headless.mts') = await import(pathToFileURL(join(root, 'test/headless.mts')).href);
+  const ed = await harness.startEdwin({ workers: false });
+  assert.equal(ed.L.S.mode, 'direct');
+  ed.eval(`(define (bench-fib n) (if (< n 2) n (+ (bench-fib (- n 1)) (bench-fib (- n 2)))))
+           (define bench-items (iota 1000)) (define bench-result #f)`);
+  const rows: number[][] = [];
+  for (const [i, cmd] of COMMANDS.entries()) {
+    const name = `bench-command-${i}`;
+    ed.eval(`(define-command (${name}) (set! bench-result ${cmd.expr})) (global-set-key "<f13>" '${name})`);
+    const times: number[] = [];
+    for (let rep = -4; rep < REPS; rep++) {
+      ed.L.S.gset('bench-result', false);
+      const start = process.threadCpuUsage();
+      ed.Ed.feedKey('<f13>');
+      await ed.Ed.whenIdle();
+      const cpu = process.threadCpuUsage(start);
+      assert.equal(ed.L.S.gref('bench-result'), cmd.result, `${name} did not finish: ${ed.E.echo}`);
+      if (rep >= 0) times.push((cpu.user + cpu.system) / 1000);
+    }
+    rows.push(times);
+  }
+  return rows;
+}
+
+function commandGate(): boolean {
+  const provided = process.env.EDWIN_SCHEME_BASELINE;
+  const temp = provided ? null : mkdtempSync(join(tmpdir(), 'edwin-bench-'));
+  try {
+    if (temp) {
+      const archive = join(temp, 'release.tar');
+      execFileSync('git', ['archive', '-o', archive, RELEASE, 'src', 'scm', 'server', 'test/headless.mts'], { cwd: ROOT });
+      execFileSync('tar', ['xf', archive, '-C', temp]);
+    }
+    const roots = [ROOT, temp ?? resolve(provided!)];
+    const samples = roots.map(() => COMMANDS.map(() => [] as number[]));
+    // Alternate which checkout goes first; pair each warmed sample with the same repetition
+    // in the other editor. Neither boot, TypeScript stripping nor command definition is timed.
+    for (const order of [[0, 1], [1, 0]]) {
+      for (const v of order) {
+        const stdout = execFileSync(process.execPath, [...process.execArgv, import.meta.filename,
+          String(REPS), '--command-child', roots[v]], { encoding: 'utf8' });
+        const rows: number[][] = JSON.parse(stdout.trim().split('\n').at(-1)!);
+        rows.forEach((xs, i) => samples[v][i].push(...xs));
+      }
+    }
+    console.log(`direct Scheme command (key to idle, ${REPS * 2} evaluator-thread CPU samples, ms)`);
+    console.log('command                 current     0.5.5   current / 0.5.5');
+    const ratios = COMMANDS.map((cmd, i) => {
+      const cur = samples[0][i], release = samples[1][i];
+      const ratio = median(cur.map((ms, j) => ms / release[j]));
+      console.log(`${cmd.name.padEnd(22)} ${median(cur).toFixed(2).padStart(8)}  ${median(release).toFixed(2).padStart(8)}   ${ratio.toFixed(3)}x`);
+      return ratio;
+    });
+    const cost = geomean(ratios) - 1;
+    console.log(`command overhead vs 0.5.5 (geometric mean): ${(cost * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
+    if (cost > LIMIT) console.log('FAIL: ordinary Scheme commands cost more than the limit');
+    return cost <= LIMIT;
+  } finally { if (temp) rmSync(temp, { recursive: true, force: true }); }
+}
+
+const mode = process.argv[3];
+if (mode === '--command-child') {
+  console.log(JSON.stringify(await commandSamples(process.argv[4])));
+  process.exit(0);
+}
+if (mode && mode !== '--commands') throw new Error('expected [repetitions] [--commands]');
+const commandsOk = commandGate();
+if (mode === '--commands') process.exit(commandsOk ? 0 : 1);
 
 const BENCHES: [name: string, setup: string, expr: string][] = [
   ['fib 25', '(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))', '(fib 25)'],
@@ -136,11 +224,11 @@ for (const r of rows) {
   if (!r.info) { ratios.push(r.shadow); genRatios.push(r.gen); }
   console.log([r.name.padEnd(22), ...r.times.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(r.shadow).padStart(12), (r.gen.toFixed(2) + 'x').padStart(12), r.original === undefined ? '' : pct(r.original).padStart(12)].join(' ') + (r.info ? '   (handler installed: informational)' : ''));
 }
-const geomean = (xs: number[]): number => Math.exp(xs.reduce((s, x) => s + Math.log(x), 0) / xs.length);
+function geomean(xs: number[]): number { return Math.exp(xs.reduce((s, x) => s + Math.log(x), 0) / xs.length); }
 const geo = geomean(ratios), geoGen = geomean(genRatios);
 console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${((geo - 1) * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
 console.log(`generator mode / direct mode (geometric mean): ${geoGen.toFixed(2)}x  (limit ${GEN_LIMIT}x)`);
-let failed = false;
+let failed = !commandsOk;
 if (geo - 1 > LIMIT) { console.log('FAIL: the shadow stack costs more than the limit'); failed = true; }
 if (geoGen > GEN_LIMIT) { console.log('FAIL: generator mode is slower than the limit'); failed = true; }
 if (failed) process.exit(1);
