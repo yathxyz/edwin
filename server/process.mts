@@ -371,7 +371,8 @@ export async function install(server: Server): Promise<void> {
     // daemon, not a project-controlled executable from PATH. stdin of the actual target is EOF.
     const command = shell === 'nu' ? 'exec $env.EDWIN_PIPE_NODE $env.EDWIN_PIPE_ADAPTER'
       : 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
-    const { p } = P.start({ who, name: who, shell, command, owner: E.current, cols: 120, rows: 40, pipe,
+    // A literal-argv run belongs to its future, not the current buffer.
+    const { p } = P.start({ who, name: who, shell, command, cols: 120, rows: 40, pipe,
       env: { EDWIN_PIPE_NODE: process.execPath, EDWIN_PIPE_ADAPTER: path.join(HERE, 'hub-pipe-runner.mts'),
         EDWIN_PIPE_REQUEST: JSON.stringify([argv, Date.now() + ms]) } });
     // Also cover a lost start/exit frame or a hub too busy to schedule its child. The adapter

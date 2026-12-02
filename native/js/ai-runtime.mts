@@ -397,7 +397,7 @@ function install() {
           }
           if (step.done) { result.resolve(step.value); return; }
           if (step.value !== S.PREEMPT && !(step.value instanceof S.Block)) throw fail('Unexpected suspension in an AI job');
-          const wait = step.value === S.PREEMPT ? (command ? Ed.yieldCommand() : delay(0)) : step.value.promise;
+          const wait = step.value === S.PREEMPT ? (command ? Ed.yieldCommand(ts) : delay(0)) : step.value.promise;
           const interrupted = Promise.withResolvers<{ error: SchemeValue }>();
           cancelWait = interrupted.resolve;
           resume = await Promise.race([interrupted.promise, Promise.resolve(wait).then(value => ({ value }), error => ({ error }))]);

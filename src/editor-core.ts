@@ -991,6 +991,12 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
   let removed: string;
+  if (timerActive && (n || ins) && !b.shared && !E.suppressUndo && !timerUndo.has(b)) {
+    // Close any pending Insert group before this timer's first edit, not on a read-only tick.
+    flushPendingUndo(b);
+    timerUndo.set(b, [snap(b), b.pin]);
+    b.pin = Math.min(b.ver, b.pin);
+  }
   if (whole !== undefined && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
@@ -2341,8 +2347,8 @@ const queue: EdQueuedKey[] = [];
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
 const DEFERRED_COMMAND = '\u0000deferred-command';
-const deferredCommands: (() => Promise<void>)[] = [];
-function deferCommand(fn: () => Promise<void>) { deferredCommands.push(fn); wakeUp(); }
+const deferredCommands: (() => void | Promise<void>)[] = [];
+function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
 function feedKey(k: string) {
@@ -2357,13 +2363,16 @@ function takeQueuedQuit() {
 }
 /* Give the input backend a turn, not the command dispatcher: other keys still belong
    to later commands. An active foreground I/O wait gets first refusal in jobs.ts. */
-async function yieldCommand() {
+async function yieldCommand(state: SchemeThreadState) {
   commandSlices++;
   try {
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, 0);
     await promise;
-    if (takeQueuedQuit()) throw new SchemeError('command-interrupted', 'Scheme command interrupted', []);
+    if (takeQueuedQuit() && !state.commandQuit) {
+      state.commandQuit = true;
+      throw new SchemeError('command-interrupted', 'Scheme command interrupted', []);
+    }
   } finally { commandSlices--; }
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
@@ -2386,7 +2395,7 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: bo
   for (;;) {
     if (opts?.cancel?.cancelled) quietQuit();
     const sentinel = queue[0]?.k === SENTINEL;
-    if (opts?.topLevel && !queue.length && deferredCommands.length) return DEFERRED_COMMAND;
+    if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
     if (queue.length && !(sentinel && m?.action && m.pending)) {
@@ -2772,20 +2781,20 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
   state.canSuspend = canWait;
   state.slicesOnly = !canWait;
-  // The direct compiler keeps a replayable generator body for each closure (including
-  // callees defined in init.scm). Native generator-mode closures already have one.
-  state.liveEvaluation = S.mode === 'direct';
   let value: unknown, rejected = false;
+  // Avoid a timer turn in ordinary commands. Once a command is long enough to
+  // notice, check for keyboard input frequently until it returns.
+  state.sliceEnd = performance.now() + 64;
   for (;;) {
     const previous = S.switchTo(state);
     let step: IteratorResult<unknown, SchemeValue>;
-    state.sliceEnd = performance.now() + 8;
     try { step = rejected ? gen.throw(value) : gen.next(value); }
     finally { S.switchTo(previous); }
     if (step.done) return step.value;
     if (step.value === S.PREEMPT) {
-      try { await yieldCommand(); value = undefined; rejected = false; }
+      try { await yieldCommand(state); value = undefined; rejected = false; }
       catch (error) { value = error; rejected = true; }
+      state.sliceEnd = performance.now() + 8;
     } else if (step.value instanceof S.Block) {
       if (!canWait) {
         value = new SchemeError('cannot-block', `Cannot wait here for ${step.value.what ?? 'this operation'}`, []);
@@ -2845,6 +2854,7 @@ type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
 };
+const SELF_INSERT_LIMIT = 20;
 function clearUndo(b: EdBuffer) {
   b.pendingUndo = null;
   (b as Buffer)._history = { tree: null, ver: b.ver, typeRun: 0, saved: null, savedVer: -1 };
@@ -2868,14 +2878,14 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean) {
   const h = prior?.tree && prior.ver === before.ver ? prior : historyAt(b as Buffer, before);
   const tree = h.tree!, node = tree.current;
   let ops: EdLogEntry[];
-  if (coalesce && !node.data.cursors && h.typeRun < 20 && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
+  if (coalesce && !node.data.cursors && h.typeRun < SELF_INSERT_LIMIT && node.data.ops && node.data.ops[0]?.o !== 'disk' &&
       !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
     node.data.mark = b.mark;
     node.data.modified = b.modified;
   } else {
-    h.typeRun = 0;
+    h.typeRun = timerActive ? SELF_INSERT_LIMIT : 0; // the next self-insert cannot extend a timer's edit
     node.data.mark = before.mark;
     node.data.modified = before.modified;
     ops = captured ?? [];
@@ -3093,6 +3103,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
     if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
     if (windowLayout() !== layout) try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
+    if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
 }
 /* The window tree and what each window shows, as a string: a command that changes it runs
@@ -3111,6 +3122,28 @@ function runCallback<T>(fn: () => T) {
   try { L.resetOps(); return fn(); }
   catch (e) { reportError(e); return undefined; }
   finally { finishUndo(b, before); b.pin = pin; render(); }
+}
+
+/* A timer has no command or Insert session to inherit. Capture undo only in the buffers it
+   actually edits, including a buffer it selects with with-current-buffer. */
+const timerUndo = new Map<EdBuffer, [EdSnap, number]>();
+let timerActive = false;
+function runTimer(fn: () => void) {
+  const noUndo = E.noUndo;
+  E.cmdSeq++; timerActive = true; E.noUndo = false;
+  try { L.resetOps(); fn(); return true; }
+  catch (e) { reportError(e); return false; }
+  finally {
+    for (const [b, [before, pin]] of timerUndo) {
+      if (!E.noUndo) {
+        if (changedSince(b, before.ver)) recordUndo(b, before, false);
+        else advanceNeutralHistory(b, before);
+      }
+      b.pin = pin;
+    }
+    timerUndo.clear(); timerActive = false; E.noUndo = noUndo;
+    render();
+  }
 }
 async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptCancel) {
   if (typeof k !== 'string') {
@@ -4492,7 +4525,7 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
-  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand,
+  setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

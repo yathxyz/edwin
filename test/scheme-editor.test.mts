@@ -578,6 +578,35 @@ test('local REPL settles a failed value preview and accepts the next form', () =
   } finally { ed.L.call('kill-buffer', [b]); }
 });
 
+test('ordinary interactive Scheme type errors print the full irritant', async () => {
+  const text = 'long irritant '.repeat(40);
+  ev(`(define-command (test-command-type-error) (car ${JSON.stringify(text)}))`);
+  await assert.rejects(ed.Ed.callInteractively(ed.L.intern('test-command-type-error')),
+    (e: Error) => e.message.includes(text));
+});
+
+test('resuming a command operand preserves its operator and evaluates each argument once', async () => {
+  const entered = Promise.withResolvers<void>();
+  let release = false;
+  ed.L.D('test-slice-ready?', '', '', () => { entered.resolve(); return release; });
+  // Compile the caller against a primitive; replace it with a long Scheme procedure.
+  ed.L.D('test-slice-value', '', '', () => 0);
+  ev(`(define test-arg-log '())
+      (define (test-arg x) (set! test-arg-log (cons x test-arg-log)) x)
+      (define test-combine list)
+      (define-command (test-sliced-operands)
+        (test-combine (test-arg 1) (test-slice-value) (test-arg 3)))
+      (define (test-slice-value)
+        (do () ((test-slice-ready?)))
+        (set! test-combine +)
+        (test-arg 2))`);
+  const result = ed.Ed.callInteractively(ed.L.intern('test-sliced-operands'));
+  await entered.promise;
+  release = true;
+  assert.equal(ed.L.S.write(await result), '(1 2 3)');
+  assert.equal(ed.L.S.write(ev('test-arg-log')), '(3 2 1)');
+});
+
 test('a real C-g interrupts a directly compiled interactive body and runs Scheme cleanup', { timeout: 2000 }, async () => {
   await fresh();
   const entered = Promise.withResolvers<void>();
@@ -589,7 +618,8 @@ test('a real C-g interrupts a directly compiled interactive body and runs Scheme
           (lambda () (test-enter-command-loop) (let loop () (loop)))
           (lambda () (set! test-spin-cleanups (+ 1 test-spin-cleanups)))))
       (define-command (test-spin-outer)
-        (guard (e ((command-interrupted? e) (set! test-spin-condition (error? e))))
+        (guard (e ((error? e) (set! test-spin-condition 'error))
+                  ((command-interrupted? e) (set! test-spin-condition (quit? e))))
           (call-interactively 'test-spin-inner)))
       (global-set-key "<f13>" 'test-spin-outer)`);
   assert.equal(ed.L.S.mode, 'direct');
@@ -598,9 +628,33 @@ test('a real C-g interrupts a directly compiled interactive body and runs Scheme
   // The body has started; this key was not already in the queue when it was called.
   ed.Ed.feedKey('C-g');
   await ed.Ed.whenIdle();
-  assert.equal(ev('test-spin-condition'), true, 'the interrupt is an ordinary Scheme error');
+  assert.equal(ev('test-spin-condition'), true, 'C-g bypasses error? but is a catchable quit');
   assert.equal(ev('test-spin-cleanups'), 1);
   assert.equal(ed.E.lastCommand.name, 'test-spin-outer', 'the quit key did not run a second command');
+});
+
+test('a second C-g during command cleanup does not interrupt the after-thunk', { timeout: 3000 }, async () => {
+  const body = Promise.withResolvers<void>(), after = Promise.withResolvers<void>();
+  let finish = false;
+  ed.L.D('test-signal-body', '', '', () => { body.resolve(); return false; });
+  ed.L.D('test-signal-after', '', '', () => { after.resolve(); return false; });
+  ed.L.D('test-finish-after?', '', '', () => finish);
+  ev(`(define test-cleanup-finished #f)
+      (define-command (test-quit-twice)
+        (guard (e (else 'caught))
+          (unwind-protect (begin (test-signal-body) (do () (#f)))
+            (test-signal-after)
+            (do () ((test-finish-after?)))
+            (set! test-cleanup-finished #t))))
+      (global-set-key "<f15>" 'test-quit-twice)`);
+  ed.Ed.feedKey('<f15>');
+  await body.promise;
+  ed.Ed.feedKey('C-g');
+  await after.promise;
+  ed.Ed.feedKey('C-g');
+  finish = true;
+  await ed.Ed.whenIdle();
+  assert.equal(ev('test-cleanup-finished'), true);
 });
 
 test('a Scheme command returning a foreground wait gets quit before an unrelated live evaluation', { timeout: 2000 }, async () => {

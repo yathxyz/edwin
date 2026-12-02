@@ -1360,7 +1360,7 @@ interface EdState {
   goalCol: number | null;
   inhibitRO: boolean;
   pasteText: string;
-  /* run-at-time's timers: the timer's id to its timeout or interval */
+  /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
   timers: Map<unknown, number>;
   suppressUndo: boolean;
   noUndo: boolean;
@@ -1792,7 +1792,7 @@ interface EdApi {
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   /* Yield a foreground CPU slice to host input; C-g rejects with command-interrupted. */
-  yieldCommand(): Promise<void>;
+  yieldCommand(state: SchemeThreadState): Promise<void>;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
   invalidateSaved(b: EdBuffer): void;
@@ -1855,7 +1855,9 @@ interface EdApi {
   leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[];
   readonly queueLength: number;
   runCallback<T>(fn: () => T): T | undefined;
-  deferCommand(fn: () => Promise<void>): void;
+  deferCommand(fn: () => void | Promise<void>): void;
+  runTimer(fn: () => void): boolean;
+  readonly timerActive: boolean;
 
   /* set by editor-prims.ts */
   boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;

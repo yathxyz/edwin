@@ -674,18 +674,26 @@ blockingEditorPrimitive('local-process-run', 'ARGV [INPUT [OUTPUT-FILE]]',
       ? [intern('error'), r.code ?? false, '', r.stderr, 'Process output was truncated']
       : [intern(r.status), r.code ?? false, r.stdout, r.stderr, r.error ?? ''];
   });
-D('run-with-timer', 'SECS REPEAT FUNCTION &rest ARGS', 'Call FUNCTION after SECS seconds, then every REPEAT seconds if REPEAT is a number.', ([s, rep, f, ...a]) => {
-  const id = Symbol('timer'), tick = () => {
-    try { L.resetOps(); L.apply(f, a); } catch (e) { Ed.reportError(e); clearInterval(h); E.timers.delete(id); }
-    Ed.render();
+D('run-with-timer', 'SECS REPEAT FUNCTION &rest ARGS', 'Call FUNCTION between commands after SECS seconds. A positive REPEAT schedules another call after that many seconds.', ([s, rep, f, ...a]) => {
+  const id = Symbol('timer');
+  const invoke = () => L.apply(f, a);
+  const due = () => Ed.deferCommand(deliver);
+  const deliver = () => {
+    if (!E.timers.has(id)) return; // cancelled after the timeout, before the command finished
+    if (Ed.runTimer(invoke) && typeof rep === 'number' && rep > 0 && E.timers.has(id))
+      E.timers.set(id, setTimeout(due, rep * 1000));
+    else E.timers.delete(id);
   };
-  let h = setTimeout(() => { tick(); if (typeof rep === 'number' && rep > 0 && E.timers.has(id)) { h = setInterval(tick, rep * 1000); E.timers.set(id, h); } else E.timers.delete(id); }, num(s) * 1000);
-  E.timers.set(id, h);
+  E.timers.set(id, setTimeout(due, num(s) * 1000));
   return { __print: () => '#<timer>', id };
 });
 /* What run-with-timer gives Scheme. */
 interface PrimsTimer { __print(): string; id: symbol }
-D('cancel-timer', 'TIMER', 'Stop TIMER.', ([t]) => { const h = E.timers.get(t && (t as PrimsTimer).id); if (h) { clearTimeout(h); clearInterval(h); E.timers.delete((t as PrimsTimer).id); } return false; });
+D('cancel-timer', 'TIMER', 'Stop TIMER.', ([t]) => {
+  const id = t && (t as PrimsTimer).id, h = E.timers.get(id);
+  if (h !== undefined) { clearTimeout(h); E.timers.delete(id); }
+  return false;
+});
 
 /* ---------- incremental search and minibuffer commands ---------- */
 CMD('isearch-forward', '', '', 'Search forward as you type. C-s again for the next match, RET to stop, C-g to go back.', () => Ed.isearch(1));

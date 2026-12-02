@@ -92,6 +92,11 @@ transcript view, an edit invalidates all supplied folds, including open ones. Cr
 fresh handles after redrawing the text; a stale handle signals an error rather than
 affecting a new range at the old offsets. Folds do not change the text or enter undo.
 
+`make-fold` affects only the editor image that evaluates it. Folds created on
+edwind (`edwinclient -e` or ordinary `M-:`) are **not displayed in attached
+frames**, even when the buffer is shared. To fold the text in an attached frame,
+evaluate `make-fold` in that frame (for example with `M-x eval-in-frame`).
+
 ## Waiting for local I/O from Scheme
 
 Standalone desktop commands can opt in with `(set-command-cooperative! 'my-command)`

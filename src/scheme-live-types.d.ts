@@ -22,6 +22,7 @@ interface SchemeThreadState {
   liveEvaluation?: boolean;
   /* A foreground command yields for input but uses ordinary host primitives, not blocking variants. */
   slicesOnly?: boolean;
+  commandQuit?: boolean; // C-g has already been delivered in this foreground command
   sliceEnd: number;
   interrupted?: boolean;
   unwinding: boolean;

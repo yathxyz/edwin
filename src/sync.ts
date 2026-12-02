@@ -523,12 +523,13 @@ function onOpened(msg: SyncOpenedMsg) {
 function groupFor(b: SyncBuffer) {
   const s = b.sync, self = intern('self-insert-command');
   if (s.gCmd === E.cmdSeq && s.g !== undefined) return s.g;
-  const inSession = !!(H.inSession && H.inSession(b));
+  const isSelf = !Ed.timerActive && E.thisCommand === self;
+  const inSession = !Ed.timerActive && !!(H.inSession && H.inSession(b));
   const w = E.sel, window = w?.buffer === b && (globalThis.EdCursors?.count(w) ?? 1) > 1 ? w.id : undefined;
-  const selfRun = window === undefined && E.thisCommand === self && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
+  const selfRun = window === undefined && isSelf && E.lastCommand === self && s.gWasSelf && s.gRun! < 20;
   const cont = s.g !== undefined && s.gWindow === window && ((inSession && s.gSession) || selfRun);
   if (!cont) { s.g = ++s.gCount; s.gRun = 0; } else s.gRun!++;
-  s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = E.thisCommand === self; s.gWindow = window;
+  s.gCmd = E.cmdSeq; s.gSession = inSession; s.gWasSelf = isSelf; s.gWindow = window;
   return s.g!;
 }
 const wireUndo = (u: SyncUndo) => (u.of !== undefined ? { g: u.g, of: u.of } : { g: u.g });

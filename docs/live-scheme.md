@@ -111,16 +111,21 @@ live evaluation (an attached frame sends an interrupt for its pending request).
 Cleanup continues cooperatively without stopping at breakpoints. Changes made to
 the editor before the interrupt remain in effect.
 
-**Interactive commands** keep ownership of the command loop: a browser or native
-frame yields a running Scheme body to host input at evaluator safe points, but
-does not dispatch another editing command in the middle of it. Type `C-g` to
-raise the ordinary Scheme error `command-interrupted` in that body. `dynamic-wind`
-runs its `after` thunk, and `guard` can test it with `command-interrupted?`. This also works for
-commands loaded by `init.scm`; no cooperative-I/O opt-in is needed. A `C-g` at
-a minibuffer prompt or while waiting on a job keeps its existing quit behavior.
+**Interactive commands** keep ownership of the command loop. Ordinary frame commands
+use their compiled bodies, not the live debugger. Short commands need no timer turn;
+long commands give the host turns at Scheme safe points so it can receive `C-g`.
+Other editing commands wait. A frame injects `command-interrupted` at most once
+per running command, so pressing `C-g` again does not abort its `dynamic-wind`
+or `unwind-protect` cleanup. This includes commands loaded by `init.scm`; no
+cooperative-I/O opt-in is needed. A minibuffer prompt or job wait retains its
+own quit behavior.
+
+`command-interrupted` is a subtype of `quit`, not `error`. An `error?` guard lets
+it through. A `command-interrupted?`, `quit?`, or catch-all (`else` or `#t`)
+clause still catches it; re-raise it if the command should stop.
 
 **In edwind**, `C-g` in the calling frame requests the existing daemon `quit`
-condition. A separate `edwinclient -e` can instead deliver a *catchable error*
+condition. A separate `edwinclient -e` can instead deliver `command-interrupted`
 to the command on its owner thread. Inspect `(map (lambda (t) (list (thread-number t)
 (thread-name t))) (all-threads))`, then, for example, interrupt thread 17 if
 it is still running:
