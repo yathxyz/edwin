@@ -578,7 +578,8 @@ async function start() {
       // An attached file visit routes by true name, including relative paths and links into notes.
       const directory = ssh || note || stat?.dir || path.endsWith('/')
         ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
-      const b = directory ?? await (localOnly ? Ed.openLocalFile(path, true) : Ed.visit(path));
+      const b = Array.isArray(directory) ? await Ed.callWithEditorIO(L.intern('dired-show'), directory)
+        : directory ? await directory() ?? false : await (localOnly ? Ed.openLocalFile(path, true) : Ed.visit(path));
       if (b instanceof Ed.Buffer) {
         if (opts.readOnly) b.readOnly = true;
         visited.unshift(b);

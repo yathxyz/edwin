@@ -723,6 +723,30 @@ test('a normal dynamic-wind after-thunk is still interruptible', { timeout: 2000
   assert.equal(sym(ev('test-normal-after')), 'interrupted');
 });
 
+test('C-g throws into an endless cooperative I/O wait and runs cleanup', { timeout: 2000 }, async () => {
+  const entered = Promise.withResolvers<void>(), pending = Promise.withResolvers<void>();
+  ed.L.D('test-endless-io', '', '', () => { entered.resolve(); return pending.promise; });
+  ev(`(define test-wait-cleaned #f)
+      (define test-wait-quit #f)
+      (define-command (test-endless-command)
+        (guard (e ((command-interrupted? e) (set! test-wait-quit #t)))
+          (unwind-protect (call-with-editor-io test-endless-io)
+            (set! test-wait-cleaned #t))))
+      (set-command-cooperative! 'test-endless-command)
+      (global-set-key "<f14>" 'test-endless-command)`);
+  ed.Ed.feedKey('<f14>');
+  await entered.promise;
+  ed.Ed.feedKey('C-g');
+  // Never finish the I/O on the success path; release a broken runner after a bounded wait.
+  const timeout = setTimeout(pending.resolve, 200);
+  try {
+    await ed.Ed.whenIdle();
+    assert.equal(ev('test-wait-quit'), true);
+    assert.equal(ev('test-wait-cleaned'), true);
+    assert.equal(ed.E.lastCommand.name, 'test-endless-command');
+  } finally { clearTimeout(timeout); }
+});
+
 test('a Scheme command returning a foreground wait gets quit before an unrelated live evaluation', { timeout: 2000 }, async () => {
   await fresh();
   const live = Promise.withResolvers<void>(), work = Promise.withResolvers<void>(), waiting = Promise.withResolvers<void>();

@@ -85,7 +85,7 @@ test('backend operations use directory destinations and return the next deletion
   await io('file-rename!', server, path.join(to, raw), moved);
   assert.equal(fs.readFileSync(moved, 'utf8'), 'hello\n');
   // find-file resolves the path to edwind's canonical buffer id before opening.
-  const b = await call('find-file', moved);
+  const b = await io('find-file', moved);
   assert.equal(await io('file-visit', server, moved), b);
   assert.equal(call('buffer-file-backend', b), server); assert.equal(call('buffer-directory', b), to);
   await io('file-mkdir!', server, path.join(to, 'sub', 'deep'));
@@ -130,37 +130,13 @@ test('directory following compares backend snapshots, not the rows Scheme choose
   }
 });
 
-test('ordinary commands, synchronous hooks and frame timers reject Dired before starting I/O', { timeout: 5000 }, async () => {
-  const result = Promise.withResolvers<Edwin>();
-  L.D('test-report-io-timer', 'result', '', ([value]: Edwin[]) => { result.resolve(value); return false; });
-  L.set('test-io-path', root);
-  L.evalText(`(define (test-catch-io thunk)
-                (guard (e (else (vector (error-kind e) (error-message e)))) (thunk) 'returned))
-              (define-command (test-ordinary-open) (test-catch-io (lambda () (dired test-io-path))))
-              (define-command (test-ordinary-prompt) (test-catch-io (lambda () (call-interactively 'dired))))
-              (define test-io-hook '())
-              (define test-hook-result #f)
-              (add-hook! 'test-io-hook (lambda () (set! test-hook-result (test-ordinary-open))))
-              (define-command (test-outer-cooperative) (run-hooks 'test-io-hook))
-              (set-command-cooperative! 'test-outer-cooperative)`);
-  const rpc = Ed.sync.call;
-  let requests = 0;
-  Ed.sync.call = (m: { cmd: string }) => { if (m.cmd === 'fs-list') requests++; return rpc(m); };
-  const refused = (value: Edwin) => {
-    assert.equal(value[0], L.intern('cannot-block')); assert.match(value[1], /set-command-cooperative!/);
-  };
-  try {
-    refused(await Ed.callInteractively(L.intern('test-ordinary-open')));
-    refused(await Ed.callInteractively(L.intern('test-ordinary-prompt')));
-    await Ed.callInteractively(L.intern('test-outer-cooperative'));
-    refused(L.get('test-hook-result'));
-    L.evalText('(run-with-timer 0 #f (lambda () (test-report-io-timer (test-ordinary-open))))');
-    refused(await result.promise);
-    L.evalText('(define test-started #f)');
-    refused(L.evalText('(test-catch-io (lambda () (call-with-editor-io (lambda () (set! test-started #t)))))'));
-    assert.equal(L.get('test-started'), false);
-    assert.equal(requests, 0); assert.equal(Ed.E.mini, null);
-  } finally { Ed.sync.call = rpc; }
+test('raw editor I/O still refuses a synchronous caller without starting work', () => {
+  const result = L.evalText(`(begin
+    (define test-started #f)
+    (guard (e (else (vector (error-kind e) (error-message e))))
+      (call-with-editor-io (lambda () (set! test-started #t)))))`);
+  assert.equal(result[0], L.intern('cannot-block')); assert.match(result[1], /set-command-cooperative!/);
+  assert.equal(L.get('test-started'), false);
 });
 
 test('nested Dired operations finish before the next form and the post-command hook', async () => {

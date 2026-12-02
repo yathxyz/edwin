@@ -50,6 +50,11 @@ const WORKLOADS = [
       (if (= n 0) s (loop (- n 1) (+ s (fold + 0 (map (lambda (x) (* x x)) bench-items))))))`,
     result: 40 * 999 * 1000 * 1999 / 6 },
   { name: 'editor primitive', expr: `(do ((i 0 (+ i 1)) (s 0 (+ (point) s))) ((= i 300000) s))`, result: 300000 },
+  { name: 'call/cc + dynamic-wind', expr: `(let ((n 0))
+      (define (before) (set! n (+ n 1)))
+      (define (after) (set! n (+ n 2)))
+      (do ((i 0 (+ i 1))) ((= i 10000) n)
+        (call/cc (lambda (k) (dynamic-wind before (lambda () (k #f)) after)))))`, result: 30000 },
 ];
 
 const MODES = ['direct', 'gen'] as const;

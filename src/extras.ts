@@ -701,7 +701,7 @@ CMD('bookmark-jump', async () => [await Ed.readMini('Jump to bookmark: ', '', ()
     if (!(b instanceof Ed.Buffer)) return signal('user-error', `The buffer of bookmark ${name} is gone`);
     Ed.setWindowBuffer(b); b.pt = Math.min(x.pt, b.rope.length); pulse(b); return false;
   };
-  const b = Ed.getBuffer(x.buffer) || (x.file ? L.call('find-file', [x.file]) : null);
+  const b = Ed.getBuffer(x.buffer) || (x.file ? Ed.callWithEditorIO(intern('find-file'), [x.file]) : null);
   return b instanceof Promise ? b.then(finish) : finish(b);
 });
 CMD('bookmark-delete', async () => [await Ed.readMini('Delete bookmark: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', require: true })], 'name', 'Forget the bookmark NAME.', ([name]) => { const m = bookmarks(); delete m[name as string]; saveBookmarks(m); return false; });

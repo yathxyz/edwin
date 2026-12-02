@@ -121,10 +121,16 @@ Mark the **outer command**, not just the command it calls:
 
 In a suspending evaluation, `(call-with-editor-io proc arg ...)` runs `proc`
 on the caller's thread and returns its value or signals its error. It does not
-start a background task. An ordinary (unmarked) command, synchronous frame hook
-or frame timer that tries to enter Dired I/O signals `cannot-block` instead.
-Marking the procedure used as a hook or timer does not make hook or timer delivery
-cooperative. Move the operation to a cooperative command.
+start a background task; a synchronous caller still gets `cannot-block` from it
+and from raw blocking primitives such as `file-list-directory`.
+
+From an ordinary command, synchronous frame hook or frame timer, `(dired dir)`,
+`(find-file dir)` and `(call-interactively 'dired-jump)` return an unspecified value
+and open the listing between commands. In general, `call-interactively` defers a
+cooperative command when the caller cannot wait. Errors from deferred work go to
+the echo area, not to the caller. Mark the outer command if it needs the result
+before continuing; marking a hook or timer procedure does not make its delivery
+cooperative.
 
 ## Styling buffer text and attaching data
 

@@ -20,6 +20,8 @@
 
 ;; Never hold with-current-buffer across the filesystem wait.
 (define (dired-show fs path at)
+  (%call-with-editor-io-or-defer dired--show fs path at))
+(define (dired--show fs path at)
   (let* ((listing (file-list-directory fs path))
          (dir (vector-ref listing 0))
          (existing (find (lambda (b)
@@ -45,14 +47,16 @@
   (let ((dir (buffer-directory (current-buffer))))
     (list (read-directory-path "Dired (directory): " dir (or dired-backend (file-backend dir))
                                dired-backend (and dired-backend dir)))))
-(define-command (dired dirname)
-  "List DIRNAME: RET opens the file at point or enters a directory, - and ^ go up, f filters names, m and d mark."
-  (interactive (dired--read-start))
+(define (dired--open dirname)
   (unless (and (string? dirname) (not (string-null? dirname))) (user-error "No directory given"))
   (let* ((p (file-path-strip-slash dirname))
          (origin (and dired-backend (file-path-beneath? p (dired--dir)) dired-backend)))
     (dired-show (file-backend p origin) p #f)
     #f))
+(define-command (dired dirname)
+  "List DIRNAME: RET opens the file at point or enters a directory, - and ^ go up, f filters names, m and d mark."
+  (interactive (dired--read-start))
+  (%call-with-editor-io-or-defer dired--open dirname))
 
 (define (dired--enter path at)
   (let* ((from (current-buffer)) (to (dired-show dired-backend path at)))
@@ -68,13 +72,15 @@
 (define-command (dired-up-directory)
   "List the parent directory, with point on the directory left (- or ^)."
   (dired--up))
-(define-command (dired-jump)
-  "List the directory of the current buffer, with point on its file."
+(define (dired--jump)
   (if dired-listing (dired--up)
       (let ((dir (buffer-directory (current-buffer))) (file (buffer-file-name)))
         (dired-show (or (buffer-file-backend (current-buffer)) (file-backend dir))
                     dir (and file (file-path-base file)))
         #f)))
+(define-command (dired-jump)
+  "List the directory of the current buffer, with point on its file."
+  (%call-with-editor-io-or-defer dired--jump))
 (define-command (dired-find-file)
   "Visit the file at point, or enter the directory (RET)."
   (dired--require-listing)

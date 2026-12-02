@@ -291,10 +291,6 @@ function follow(b: EdBuffer) {
   } catch { return false; }
   return true;
 }
-/* Scheme's directory visitor returns the actual buffer to find-file's caller. */
-function show(fs: EdFileTree, path: string): Promise<EdBuffer> {
-  return Ed.callWithEditorIO(intern('dired-show'), [handle(fs), path, false]) as Promise<EdBuffer>;
-}
 /* The directory of buffer B: of its listing or its file; null when it has none. A served buffer's file is its
    path once edwind has told it; before that, and after a rename, it is the id, for a note its path under the
    notes directory. */
@@ -324,9 +320,14 @@ function effective(input: string, windows: boolean) {
 /* Read a path in the minibuffer, starting in the directory BASE (null: the backend's own). The candidates are
    the names of the directory typed so far (directories end in /); TAB takes one, so a tree is walked a name at
    a time, and RET on a directory answers the directory. The answer is absolute; a directory may end in /. */
-async function readPath(prompt: string, base: string | null, fs: EdFileTree, origin?: EdFileTree, originDir?: string): Promise<string> {
+const pathStart = (base: string | null, fs: EdFileTree) => fs !== H.remoteFiles
+  ? fs.list(fs === BROWSER && base === null ? Ed.browserFilePath('.') : base) : undefined;
+async function readPath(prompt: string, base: string | null, fs: EdFileTree, origin?: EdFileTree, originDir?: string) {
+  return readPathFrom(prompt, base, fs, origin, originDir, await pathStart(base, fs));
+}
+async function readPathFrom(prompt: string, base: string | null, fs: EdFileTree, origin: EdFileTree | undefined,
+                            originDir: string | undefined, first: EdFileTreeListing | undefined): Promise<string> {
   const fromRemote = fs === H.remoteFiles;
-  const first = fromRemote ? undefined : await fs.list(fs === BROWSER && base === null ? Ed.browserFilePath('.') : base);
   if (fs === BROWSER) prompt = `[${first?.dir.startsWith('/device') ? 'Device' : 'Browser files'}] ${prompt}`;
   else if (fs === SERVED && BROWSER) prompt = `[Server] ${prompt}`;
   if (first?.skippedNames) prompt = `[${skipped(first.skippedNames)}] ${prompt}`;
@@ -393,13 +394,13 @@ H.findDirectory = (name, localOnly, background) => {
   const fs = localOnly && !H.remoteFiles?.isPath(name) ? BROWSER || local() : pathBackend(name, origin);
   if (!fs) return null;
   const path = fs === BROWSER ? Ed.browserFilePath(name) ?? browser!.resolve(name) : name;
-  if (name.endsWith('/')) return show(fs, stripSlash(path));
+  const show = (name: string): EdDirectoryArgs => [handle(fs), name, false];
+  if (name.endsWith('/')) return show(stripSlash(path));
   if (!origin && E.buffers.some(b => b.file === path || b.shared && b.id === path)) return null;
   const finish = (r: EdFileTreePlace) => {
-    if (r.dir) return show(fs, fs === BROWSER ? r.name : name);
+    if (r.dir) return show(fs === BROWSER ? r.name : name);
     if (!origin && fs !== SERVED && fs !== BROWSER) return null;
-    // A detached local visit returns null immediately; this path has already been handled.
-    return fs.visit(r.name, true, background) ?? false;
+    return () => fs.visit(r.name, true, background);
   };
   const r = fs.resolve(path);
   return r instanceof Promise ? r.then(finish) : finish(r);
@@ -426,8 +427,17 @@ block('file-list-directory', 'FS PATH', 'List PATH (#f for the backend default).
   ([fs, path]) => readDirectory(backend(fs), nullablePath(path)));
 D('set-buffer-directory!', 'BUFFER FS LISTING REFRESH', 'Associate BUFFER with LISTING from FS. Where polling is supported, call (REFRESH BUFFER) when its names change.',
   ([b, fs, listing, refresh]: SchemeValue[]) => setDirectory(buffer(b), backend(fs), listing, refresh));
-block('read-directory-path', 'PROMPT BASE FS ORIGIN [ORIGIN-DIR]', 'Read a path with per-directory completion. Use #f for the backend default BASE or for no ORIGIN.',
-  ([prompt, base, fs, origin, dir]) => readPath(str(prompt), nullablePath(base), backend(fs), optBackend(origin), L.absent(dir) ? undefined : str(dir)));
+const directoryPath = block('read-directory-path', 'PROMPT BASE FS ORIGIN [ORIGIN-DIR]',
+  'Read a path with per-directory completion. Use #f for the backend default BASE or for no ORIGIN.',
+  ([prompt, base, fs, origin, dir]) => readPath(str(prompt), nullablePath(base), backend(fs), optBackend(origin),
+    L.absent(dir) ? undefined : str(dir)));
+directoryPath.gen = function* ([prompt, base, fs, origin, dir]) {
+  if (!L.S.canSuspendHere()) return directoryPath([]) as SchemeValue;
+  const start = nullablePath(base), f = backend(fs), pending = pathStart(start, f);
+  const first = pending ? (yield new L.S.Block(pending, 'read-directory-path')) as EdFileTreeListing : undefined;
+  return (yield new L.S.Block(readPathFrom(str(prompt), start, f, optBackend(origin),
+    L.absent(dir) ? undefined : str(dir), first), 'read-directory-path')) as SchemeValue;
+};
 block('file-visit', 'FS PATH', 'Visit PATH on FS and wait for its buffer.',
   async ([fs, path]) => {
     const f = backend(fs);

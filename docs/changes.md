@@ -4,14 +4,16 @@
 
 - Dired is a Scheme mode. Inspect its commands with `procedure-source` and redefine one with
   `edwinclient -e`; the next key in an already open listing uses the new definition.
-- Dired's blocking operations finish on the calling Scheme thread before it continues.
-  A synchronous command, hook or frame timer gets `cannot-block` instead of a Promise.
-  Use `set-command-cooperative!` on a command that needs to call Dired.
-- Ordinary direct Scheme uses the synchronous compiler again. The regression gate
-  compares key dispatch and plain evaluation in both modes against 0.5.5, per
-  workload, on elapsed time as well as evaluator-thread CPU time.
-- A frame command that catches `command-interrupted` can be interrupted again.
-  Quits received during its unwind stay queued; cleanup is not cut short.
+- Dired and `find-file` on a directory finish on the calling Scheme thread when it can wait.
+  From a synchronous command, hook or frame timer they run between commands instead, return
+  an unspecified value, and report errors in the echo area. `call-interactively` likewise
+  defers a cooperative command when the caller cannot wait.
+- Ordinary direct Scheme uses the synchronous compiler again. The regression gate compares
+  key dispatch and plain evaluation in both modes against 0.5.5, including `call/cc` with
+  `dynamic-wind`, on elapsed and evaluator-thread CPU time.
+- `C-g` interrupts a frame command during a cooperative I/O wait without waiting for the
+  result. A command that catches `command-interrupted` can be interrupted again. Quits
+  received during its unwind stay queued; cleanup is not cut short.
 - A followed Dired listing waits for an open minibuffer prompt to finish before
   applying a directory refresh.
 

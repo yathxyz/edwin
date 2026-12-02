@@ -581,19 +581,39 @@ function immediateSpec(f: SchemeProcedure) {
   return codes !== null && !/[sMnNxXCavbBfFkKc<]/.test(codes)
       && !(f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi)) ? syncSpec(spec as string) : null;
 }
+function deferEditorIO(run: () => Promise<unknown>) {
+  Ed.deferCommand(async () => { await run(); }); // commandLoop reports deferred errors.
+  return L.UNSPEC;
+}
 const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
-  const f = L.toFn(c), args = immediateSpec(f);
-  if (!args && L.prop(f, 'cooperative-command')) return cannotBlock(L.cmdName(c));
+  const f = L.toFn(c);
+  if (L.prop(f, 'cooperative-command')) return deferEditorIO(() => Ed.runCommand(c));
+  const args = immediateSpec(f);
   return args ? L.callProc(f, args) : Ed.callInteractively(c);
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
-  const f = L.toFn(c), args = immediateSpec(f);
-  if (!args) {
-    if (!L.prop(f, 'cooperative-command')) return Ed.callInteractively(c);
-    if (!L.S.canSuspendHere()) return cannotBlock(L.cmdName(c));
-    return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
+  const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command');
+  if (cooperative && !L.S.canSuspendHere()) return deferEditorIO(() => Ed.runCommand(c));
+  const args = immediateSpec(f);
+  if (cooperative) {
+    if (args) return yield* L.S.applyG(f, args);
+    if (f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi))
+      return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
+    let spec = f.interactive;
+    if (typeof spec === 'function') {
+      if ((spec as SchemeProcedure).jsSpec) {
+        const values = yield new L.S.Block((spec as () => Promise<SchemeValue[]>)(), L.cmdName(c));
+        return yield* L.S.applyG(f, values as SchemeValue[]);
+      }
+      spec = yield* L.S.applyG(spec, []);
+    }
+    const values = typeof spec === 'string'
+      ? (yield new L.S.Block(Ed.specArgs(spec), L.cmdName(c))) as SchemeValue[]
+      : spec === undefined || spec === false || spec === L.UNSPEC ? [] : arr(spec);
+    return yield* L.S.applyG(f, values);
   }
+  if (!args) return Ed.callInteractively(c);
   // Host commands keep their direct entry: it may own an asynchronous request
   // (e.g. launching Babel). Only a Scheme callee needs this caller's safe points.
   return f.scope || f.slicesCalls ? yield* L.S.applyG(f, args) : L.callProc(f, args);
@@ -643,7 +663,7 @@ D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
 for (const n of ['read-string', 'read-from-minibuffer', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
-D('set-command-cooperative!', 'COMMAND', 'Allow the interactive spec and body of COMMAND to wait for editor I/O. Nested Scheme calls use their caller’s permission to wait.',
+D('set-command-cooperative!', 'COMMAND', 'Allow COMMAND to wait for editor I/O. Call-interactively defers it when the caller cannot wait.',
   ([command]) => {
     if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
     L.put(command, 'cooperative-command', true);
@@ -651,7 +671,7 @@ D('set-command-cooperative!', 'COMMAND', 'Allow the interactive spec and body of
   });
 
 function cannotBlock(name: string): never {
-  return signal('cannot-block', `${name}: cannot wait here; use (set-command-cooperative! 'my-command) on the calling command, or use a suspending Scheme evaluation`);
+  return signal('cannot-block', `${name}: this caller cannot wait; use a suspending evaluation or call-interactively on a command marked with set-command-cooperative!`);
 }
 const editorIO = D<SchemeProcedure>('call-with-editor-io', 'PROCEDURE . ARGS',
   'Call PROCEDURE on this suspending Scheme thread and wait for its result. A synchronous caller signals cannot-block without starting it.',
@@ -663,6 +683,12 @@ editorIO.gen = function* ([proc, ...args]) {
   return pending && typeof pending.then === 'function'
     ? (yield new L.S.Block(Promise.resolve(pending), L.cmdName(proc))) as SchemeValue : value;
 };
+const editorIOOrDefer = D<SchemeProcedure>('%call-with-editor-io-or-defer', 'PROCEDURE . ARGS',
+  'Wait for PROCEDURE on this thread, or defer it and return an unspecified value.',
+  ([proc, ...args]) => deferEditorIO(() => Ed.callWithEditorIO(proc, args)));
+editorIOOrDefer.gen = function* (args) {
+  return L.S.canSuspendHere() ? yield* editorIO.gen!(args) : editorIOOrDefer(args) as SchemeValue;
+};
 
 function blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>) {
   const fn = D<SchemeProcedure>(name, args, doc, () => cannotBlock(name));
@@ -670,6 +696,7 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
     if (!L.S.canSuspendHere()) return cannotBlock(name);
     return (yield new L.S.Block(run(args), name)) as SchemeValue;
   };
+  return fn;
 }
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
@@ -1136,13 +1163,39 @@ const readFileName = (prompt: string) => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
-CMD('find-file', async () => [await readFileName('Find file: '), true], 'FILENAME &optional BACKGROUND',
-  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening the file.', ([n, background]) => {
+function findFileTarget(n: SchemeValue, background: SchemeValue) {
   const name = str(n), detached = truthy(background);
   if (!name) signal('user-error', 'No file name given');
-  const directory = Ed.hooks.findDirectory?.(name, undefined, detached);
-  return directory instanceof Promise ? directory.then(b => b === null ? visit(name, true, detached) : b) : directory ?? visit(name, true, detached);
-});
+  return Ed.hooks.findDirectory?.(name, undefined, detached) ?? null;
+}
+function visitFileTarget(target: Exclude<EdFileTarget, EdDirectoryArgs>, name: SchemeValue, background = false) {
+  return target ? target() ?? false : visit(str(name), true, background);
+}
+const findFile = CMD<SchemeProcedure>('find-file', async () => [await readFileName('Find file: '), true], 'FILENAME &optional BACKGROUND',
+  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening the file.',
+  ([n, background]) => {
+    const target = findFileTarget(n, background);
+    if (Array.isArray(target) || target instanceof Promise) {
+      // The async lookup may fail before the deferred command gets its turn.
+      if (target instanceof Promise) void target.catch(() => {});
+      return deferEditorIO(async () => {
+        const found = await target;
+        if (Array.isArray(found)) await Ed.callWithEditorIO(intern('dired-show'), found);
+        else await visitFileTarget(found, n, truthy(background));
+      });
+    }
+    return visitFileTarget(target, n, truthy(background));
+  });
+findFile.gen = function* (args) {
+  if (!L.S.canSuspendHere()) return findFile(args) as SchemeValue;
+  const [n, background] = args;
+  const target = findFileTarget(n, background);
+  const found = target instanceof Promise ? (yield new L.S.Block(target, 'find-file')) as Awaited<typeof target> : target;
+  if (Array.isArray(found)) return yield* L.S.applyG(L.toFn(intern('dired-show')), found);
+  const result = visitFileTarget(found, n, truthy(background));
+  return result instanceof Promise ? (yield new L.S.Block(result, 'find-file')) as SchemeValue : result;
+};
+L.put(findFile, 'cooperative-command', true);
 const fileCodings: EdFileCoding[] = ['utf-8', 'utf-8-bom', 'utf-16le', 'utf-16be', 'latin-1'];
 const readCoding = () => Ed.readMini('Coding system: ', '', () => fileCodings);
 function fileCoding(value: SchemeValue): EdFileCoding {
@@ -1253,8 +1306,12 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
     b.pt = p;
     return b;
   };
-  const r = L.call('find-file', [str(n)]) as SchemeValue;
-  return r && typeof (r as Promise<SchemeValue>).then === 'function' ? (r as Promise<SchemeValue>).then(place) : place(r);
+  const r = findFileTarget(n, false);
+  const finish = (target: Awaited<typeof r>) => Array.isArray(target)
+    ? Ed.callWithEditorIO(intern('dired-show'), target) : visitFileTarget(target, n);
+  if (r instanceof Promise) return r.then(finish).then(place);
+  const b = finish(r);
+  return b instanceof Promise ? b.then(place) : place(b);
 });
 /* Whether a location's file is gone, asked before it is visited so that a step to it is refused with no buffer
    made. A file edwind or SSH opens is not asked: its existence is not known synchronously on this machine.

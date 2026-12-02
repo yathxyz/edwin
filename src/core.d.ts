@@ -1524,11 +1524,10 @@ interface EdHooks {
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
   miniExit?: ((m: EdMini) => void) | null;
-  /* directories (file-tree.ts): read a path with the names of its directory as candidates (null: this Edwin has no
-     directories), and open NAME as a directory or through its owning backend (null: fall through to normal visit,
-     false: handled without a buffer). */
+  /* file-tree.ts: read a path with directory completion, or resolve a visit without starting it.
+     The visit target is Dired's arguments, a backend-specific file opener or null for a normal visit. */
   readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
-  findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdBuffer | false | Promise<EdBuffer | false | null> | null) | null;
+  findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdFileTarget | Promise<EdFileTarget>) | null;
   /* The selected Dired directory, when it belongs to a browser store. */
   browserDirectory?: (b: EdBuffer) => string | undefined;
   remoteFiles?: EdRemoteFiles;
@@ -1794,7 +1793,7 @@ interface EdApi {
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
   callWithEditorIO(proc: SchemeValue, args: SchemeValue[]): Promise<SchemeValue>;
-  blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): void;
+  blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): SchemeProcedure;
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
@@ -3349,3 +3348,5 @@ declare var EdBooted: 'loaded' | 'booted' | undefined;
 declare var EdBootAttach: boolean | undefined;
 declare var EdNativeFiles: string[] | undefined;
 
+type EdDirectoryArgs = [SchemeValue, string, false];
+type EdFileTarget = EdDirectoryArgs | (() => EdBuffer | Promise<EdBuffer | false | null> | false | null) | null;

@@ -2351,7 +2351,9 @@ const deferredCommands: (() => void | Promise<void>)[] = [];
 function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
+let interruptWait: (() => boolean) | undefined;
 function feedKey(k: string) {
+  if (k === 'C-g' && interruptWait?.()) return;
   queue.push({ k, real: true }); wakeUp();
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
@@ -2371,10 +2373,27 @@ async function yieldCommand() {
     await promise;
   } finally { commandSlices--; }
 }
+const commandInterrupted = () => new SchemeError('command-interrupted', 'Scheme command interrupted', []);
 // Consume the key only when the runner is about to throw it into the command.
 function takeCommandInterrupt(state: SchemeThreadState) {
-  return !state.inCommandQuitCleanup && takeQueuedQuit()
-    ? new SchemeError('command-interrupted', 'Scheme command interrupted', []) : undefined;
+  return !state.inCommandQuitCleanup && takeQueuedQuit() ? commandInterrupted() : undefined;
+}
+async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState) {
+  if (state.inCommandQuitCleanup) return pending;
+  const { promise, reject } = Promise.withResolvers<never>();
+  const previous = interruptWait;
+  let interrupted = false;
+  const quit = interruptWait = () => {
+    // Recursive readers own input, including C-g, while their prompt is open.
+    if (interrupted || E.mini || E.prompt !== null) return false;
+    interrupted = true;
+    reject(commandInterrupted());
+    return true;
+  };
+  try {
+    if (!E.mini && E.prompt === null && takeQueuedQuit()) quit();
+    return await Promise.race([pending, promise]);
+  } finally { if (interruptWait === quit) interruptWait = previous; }
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
@@ -2810,12 +2829,12 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
         rejected = true;
         continue;
       }
-      try { value = await step.value.promise; rejected = false; }
+      try { value = await waitForCommand(step.value.promise, state); rejected = false; }
       catch (error) { value = error; rejected = true; }
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
-/* Only a host that owns the wait starts a new thread. Scheme calls stay on their caller's thread. */
+/* Only a host that owns the wait starts a new thread. */
 function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
   return runCooperativeCommand(L.toFn(proc), args, true);
 }

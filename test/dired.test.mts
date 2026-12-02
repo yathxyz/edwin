@@ -213,7 +213,8 @@ test('find-file reads a path a name at a time: TAB takes a directory, RET a file
   await keys('SPC f f'); await type('/' + fs.realpathSync(at('tree')) + '/b'); await until(() => Ed.miniCandidates().length, 'the names of tree/'); assert.deepEqual(Ed.miniCandidates(), ['b.md', 'sub/', 'sublink/'], 'a name that starts with the input sorts first'); await keys('RET');
   await until(() => cur().text === 'bee\n', 'b.md is visited');
   // From Scheme, a directory name without the slash is still a listing.
-  await L.call('find-file', ['~/tree/Zed']);
+  assert.equal(L.call('find-file', ['~/tree/Zed']), L.UNSPEC);
+  await Ed.whenIdle();
   assert.equal(cur().name, '~/tree/Zed/'); assert.deepEqual(names(), []);
 });
 
@@ -277,8 +278,8 @@ test('find-file lists the same pathname on the local machine or edwind according
     Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
     // Outside edwind's routed subtree the parent is local. find-file from that
     // listing must keep its authority even when the child normally routes to edwind.
-    await L.call('find-file', [path.dirname(named) + '/']);
-    await L.call('find-file', [named + '/']);
+    L.call('find-file', [path.dirname(named) + '/']); await Ed.whenIdle();
+    L.call('find-file', [named + '/']); await Ed.whenIdle();
     assert.equal(listedDir(), named);
     assert.deepEqual(names(), ['kids', 'native.txt', 'report.md']);
     goTo('kids'); await keys('RET');
@@ -298,7 +299,7 @@ test('find-file lists the same pathname on the local machine or edwind according
     assert.equal(cur().file, named + '/kids/native-only.md'); assert.equal(cur().text, 'native child\n'); assert.ok(!cur().shared);
 
     // From a file, not a local listing, the identical directory argument follows the ordinary route.
-    await L.call('find-file', [named + '/']);
+    L.call('find-file', [named + '/']); await Ed.whenIdle();
     assert.equal(listedDir(), named);
     assert.notEqual(cur(), nativeListing);
     assert.ok(E.buffers.includes(nativeListing), 'the local listing still exists');

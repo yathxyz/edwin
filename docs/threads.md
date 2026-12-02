@@ -51,6 +51,9 @@ Keep callbacks synchronous. The callback sees the buffer current **at delivery**
 Use `#f` for a one-shot timer. A positive repeat interval starts after the callback returns;
 missed intervals do not accumulate. `(cancel-timer timer)` also cancels a call that is due but
 has not run. In edwind itself, timer callbacks instead run as background Scheme threads.
+Calling a cooperative command with `call-interactively` from a frame timer queues
+it to run between commands, as does opening a directory with `dired` or `find-file`.
+The callback does not wait for the result.
 
 A yielding command owns key dispatch, **not an atomic view of the buffers**. Ordinary
 future deliveries and frame timers wait. Host callbacks need not: compile/grep writes,
@@ -67,6 +70,10 @@ a buffer around the call; queuing just `runCallback` would change those semantic
 After a wait, check that the buffer is live and revalidate integer positions, or keep
 markers that track edits. Use `buffer-snapshot` with `apply-buffer-edit-proposal!` when
 a change must apply only to the exact version you read.
+
+`C-g` throws `command-interrupted` into a frame command waiting on cooperative I/O.
+An open prompt handles `C-g` itself. Outside a prompt, the command abandons the
+pending result; the underlying request need not stop. Cleanup thunks still run.
 
 ### Asynchronous processes
 

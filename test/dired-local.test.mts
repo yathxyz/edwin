@@ -90,7 +90,8 @@ const files = {
 const host = createHost({ storage: memoryStorage(), workers: false });
 host.files = files;
 host.dirs = { home: HOME, cwd: CWD, config: path.join(HOME, '.config/edwin'), state: path.join(HOME, '.local/state/edwin') };
-const Ed: EdwinCore = loadEdwin(host);
+const mode = process.env.EDWIN_DIRED_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const Ed: EdwinCore = loadEdwin(host, { mode });
 Ed.boot({ host });
 await Ed.whenIdle();
 const E = Ed.E, L = (globalThis as unknown as { L: EdwinCore }).L;
@@ -135,7 +136,7 @@ test('find-file answers a file with its buffer at once, and lists a directory', 
   assert.equal(b.file, at('proj/a.txt'), 'a buffer, not a promise: callers set its mode and point');
   const fresh = L.call('find-file', ['~/other/new.txt']);
   assert.equal(fresh.file, at('other/new.txt')); assert.equal(fresh.text, '');
-  await L.call('find-file', ['sub']);
+  assert.equal(L.call('find-file', ['sub']), L.UNSPEC);
   await Ed.whenIdle();
   assert.equal(cur().mode, 'dired-mode'); assert.equal(cur().name, '~/proj/sub/');
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
@@ -145,6 +146,71 @@ test('find-file answers a file with its buffer at once, and lists a directory', 
   assert.equal(E.minibuf.text, '~/proj/sub/');
   await type('in.txt'); await keys('RET');
   assert.equal(cur().file, at('proj/sub/in.txt'));
+});
+
+for (const [caller, body] of [
+  ['ordinary command', '(test-open-directory)'],
+  ['call-interactively', "(call-interactively 'dired-jump)"],
+  ['frame timer', '(test-open-directory)'],
+  ['find-file-hook', '(test-open-directory)'],
+]) {
+  test(`${mode}: ${caller} defers Dired until the caller returns`, { timeout: 5000 }, async () => {
+    const delivered = Promise.withResolvers<void>();
+    L.D('test-dired-delivered', '', '', () => { delivered.resolve(); return false; });
+    ev(`(define test-dired-return #f)
+        (define test-dired-before #f)
+        (define test-dired-after #f)
+        (define (test-open-directory) (dired ${JSON.stringify(CWD)}))
+        (define-command (test-dired-caller)
+          (unwind-protect
+            (begin
+              (set! test-dired-before (current-buffer))
+              (set! test-dired-return ${body})
+              (set! test-dired-after (current-buffer)))
+            (test-dired-delivered)))
+        (global-set-key "<f16>" 'test-dired-caller)`);
+    try {
+      Ed.setWindowBuffer(L.call('find-file', ['a.txt']));
+      if (caller === 'frame timer') {
+        ev('(run-with-timer 0 #f test-dired-caller)');
+        await delivered.promise;
+      } else if (caller === 'find-file-hook') {
+        put('proj/test-hook.txt');
+        ev("(add-hook! 'find-file-hook test-dired-caller)");
+        L.call('find-file', ['test-hook.txt']);
+      } else Ed.feedKey('<f16>');
+      await Ed.whenIdle();
+      assert.equal(cur().mode, 'dired-mode', E.echo);
+      assert.equal(listedDir(), CWD);
+      assert.equal(ev('test-dired-return'), L.UNSPEC);
+      assert.equal(ev('test-dired-before'), ev('test-dired-after'));
+    } finally {
+      ev("(remove-hook! 'find-file-hook test-dired-caller)");
+      if (caller === 'find-file-hook') fs.rmSync(at('proj/test-hook.txt'));
+    }
+  });
+}
+
+test('find-file reports unreadable directories without returning a Promise', async () => {
+  const directory = at('other/unreadable'), list = files.tree.list;
+  fs.mkdirSync(directory);
+  // Inject EACCES at readdir, not stat, so this also tests correctly as root.
+  files.tree.list = function (p) {
+    if (p === directory) throw new Error('EACCES: cannot list unreadable directory');
+    return list.call(this, p);
+  };
+  try {
+    const form = `(find-file ${JSON.stringify(directory)})`;
+    const result = ev(form);
+    if (result instanceof Promise) await result.catch(() => {}); // Keep the red test isolated.
+    await Ed.whenIdle();
+    assert.equal(result, L.UNSPEC);
+    assert.match(E.echo, /EACCES: cannot list unreadable directory/);
+    ev(`(define-command (test-wait-find-directory)
+          (guard (e (else (error-message e))) ${form} "not caught"))
+        (set-command-cooperative! 'test-wait-find-directory)`);
+    assert.match(await Ed.callInteractively(L.intern('test-wait-find-directory')), /EACCES: cannot list unreadable directory/);
+  } finally { files.tree.list = list; }
 });
 
 test('delete: a file after y, a directory with contents after a typed yes', async () => {
@@ -522,7 +588,7 @@ test('write-file to SSH leaves local file tracking behind and turns on the new m
 test('Dired starts on the first name, filters by typing and keeps raw paths for navigation', async () => {
   put('other/filter /alpha.txt', 'first\n');
   put('other/filter /beta.txt ', 'trailing blank\n');
-  const b = await L.call('find-file', [at('other/filter /')]);
+  const b = await Ed.callWithEditorIO(L.intern('find-file'), [at('other/filter /')]);
   assert.equal(b.mode, 'dired-mode');
   assert.equal(b.pt, Ed.lineStartB(b, 2) + NAME);
   assert.deepEqual(names(), ['alpha.txt', 'beta.txt ']);

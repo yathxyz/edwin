@@ -133,8 +133,11 @@ class Restart { constructor(name: SchemeValue, report: SchemeValue | ((r: Restar
 /* Unwinding to a guard or a restart: not an Error, so nothing but its target catches it. */
 interface Unwind { tag: object; a: SchemeValue; b: SchemeValue[] }
 class Unwind {
-  readonly commandQuit = TS.handlingCommandQuit;
-  constructor(tag: object, a: SchemeValue, b: SchemeValue[]) { this.tag = tag; this.a = a; this.b = b; }
+  declare readonly commandQuit?: true;
+  constructor(tag: object, a: SchemeValue, b: SchemeValue[]) {
+    this.tag = tag; this.a = a; this.b = b;
+    if (TS.handlingCommandQuit) this.commandQuit = true;
+  }
 }
 /* A condition type: conditions are SchemeErrors whose KIND names one. */
 interface ConditionType { name: string; parent: ConditionType | null; reporter: SchemeValue | null }
@@ -236,8 +239,11 @@ interface Raise extends Omit<SchemeRaise, 'shadow'> { shadow?: SchSnapshot; debu
 class Raise extends Error { constructor(obj: SchemeValue, continuable: boolean) { super('raised'); this.obj = obj; this.continuable = continuable; } }
 interface Escape extends SchemeEscape {}
 class Escape {
-  readonly commandQuit = TS.handlingCommandQuit;
-  constructor(tag: object, vals: SchemeValue[]) { this.tag = tag; this.vals = vals; }
+  declare readonly commandQuit?: true;
+  constructor(tag: object, vals: SchemeValue[]) {
+    this.tag = tag; this.vals = vals;
+    if (TS.handlingCommandQuit) this.commandQuit = true;
+  }
 }
 const writeIrritant = (value: SchemeValue) => TS.liveEvaluation ? writePreview(value) : write(value);
 function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, [got]); }
@@ -3551,15 +3557,19 @@ G('call/ec', function* ([f]) {
 });
 G('dynamic-wind', function* ([b, t, a]) {
   yield* applyG(b, []);
-  const outer = TS.inCommandQuitCleanup;
-  try { return yield* applyG(t, []); }
+  let value: SchemeValue;
+  try { value = yield* applyG(t, []); }
   catch (e) {
     // A matched guard unwinds with its private jump; an uncaught condition unwinds as itself.
-    if (isCommandQuit(e) || ((e instanceof Unwind || e instanceof Escape) && e.commandQuit)) TS.inCommandQuitCleanup = true;
+    const outer = TS.inCommandQuitCleanup;
+    if (!outer && (isCommandQuit(e) || ((e instanceof Unwind || e instanceof Escape) && e.commandQuit))) {
+      TS.inCommandQuitCleanup = true;
+      try { yield* applyG(a, []); } finally { TS.inCommandQuitCleanup = outer; }
+    } else yield* applyG(a, []);
     throw e;
-  } finally {
-    try { yield* applyG(a, []); } finally { TS.inCommandQuitCleanup = outer; }
   }
+  yield* applyG(a, []);
+  return value;
 });
 G('force', function* ([p]) { if (typeof p === 'function' && (p as SchemeProcedure).isPromise) return (p as SchemeProcedure).gen ? yield* ((p as SchemeProcedure).gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
