@@ -1,5 +1,10 @@
 # Edwin release highlights
 
+## 0.6.1
+
+- Dired is a Scheme mode. Inspect its commands with `procedure-source` and redefine one with
+  `edwinclient -e`; the next key in an already open listing uses the new definition.
+
 ## 0.6.0
 
 - Scheme views can style text, attach data to ranges and fold lines using the editor’s existing display.

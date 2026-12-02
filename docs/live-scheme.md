@@ -89,6 +89,33 @@ them. `defvar` and `defcustom` keep existing values; use `set!` to change one. E
 instances keep their original type. Host primitives and native modules are not hot-replaced by
 editing their implementation source.
 
+## Where new behaviour goes
+
+Start new editor behaviour in Scheme: commands, modes, bindings, prompts, view layout and face selection.
+Keep mechanisms in TypeScript/Rust: storage, rendering, protocols, filesystem authority and measured hot loops.
+When Scheme needs a mechanism, expose a general operation and test it independently of the mode.
+
+For example, `scm/dired.scm` decides which entries a command acts on and when deletion needs a second
+confirmation. `scm/dired-view.scm` chooses the sort, mark column, file details, link annotation and faces.
+The host supplies raw directory snapshots, anchored file operations, path completion and a bulk table writer.
+Neither visiting nor deleting parses a displayed filename. In an attached listing, try
+`edwinclient -e '(procedure-source dired-mark)'`; a replacement `define-command` reaches the open frame.
+
+Measured on Linux x86-64 (Core i5-13500), release terminal build, 3,000 empty files in a temporary
+directory, warm filesystem. Each sample starts a fresh frame and presses `RET` on the directory in
+its parent listing. The endpoint is the first 80×24 terminal draw showing the entries. Attached runs
+use a real edwind over a Unix socket. Medians of nine pairs, alternating which version runs first:
+
+| Frame | RET to draw, 0.6.0 → 0.6.1 | Longest non-poll interval on frame thread |
+|---|---:|---:|
+| Standalone | 15.83 → 15.27 ms | 15.66 → 14.97 ms |
+| Attached | 19.28 → 18.15 ms | 9.68 → 8.35 ms |
+
+The initial Scheme view took 20.85 and 26.67 ms respectively. The general table operations now
+format repeated metadata once, broadcast uniform columns and install text and face ranges in one
+edit. Slow local metadata scans give the event loop a turn between batches. These measurements
+are not a bound on a cold or remote filesystem.
+
 ## Stepping and interruption
 
 In `*Backtrace*`, use `s` to step into, `n` to step over, `o` to step out, `c` to continue, and
