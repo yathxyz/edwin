@@ -219,6 +219,21 @@ test('the disk codec round-trips BOMs, Latin-1, mixed newlines and binary bytes'
   assert.throws(() => EdFileCodec.encode('€', EdFileCodec.withCoding(undefined, 'latin-1')), /Latin-1/);
 });
 
+test('a Scheme face draws in a native read-only byte view without changing the bytes', () => {
+  const old = E.current, b = Ed.getBufferCreate('property-bytes.bin');
+  Ed.installDiskFile(b, EdFileCodec.decode(Buffer.from([0x61, 0, 0x62, 0xff])));
+  try {
+    Ed.setWindowBuffer(b); E.current = b;
+    ev(`(put-text-property 2 4 'face 'git-section)`);
+    Ed.render();
+    const segment = model.lines[0].find((s: { text: string }) => s.text === '␀b');
+    assert.ok(segment, 'the control character is still displayed as a control picture');
+    assert.equal(model.faces[segment.f].weight, 700);
+    assert.equal(b.text, 'a\0bÿ');
+    assert.equal(b.modified, false);
+  } finally { Ed.setWindowBuffer(old); E.current = old; }
+});
+
 test('host-native.ts preserves native paths, file formats and bounded byte counts', () => {
   const name = 'notes-\udcff.txt', path = '/work/' + name;
   const disk = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0d, 0x0a]);

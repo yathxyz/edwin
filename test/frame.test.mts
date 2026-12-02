@@ -1179,6 +1179,36 @@ test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and match
   assert.match(b.text, /ok/); assert.equal(await serverText(id), b.text);
 });
 
+test('a daemon text face reaches late and live frames, but arbitrary Scheme data stays with the owner', async () => {
+  const id = note('styled-view.txt', 'abcdef'), c = await client();
+  try {
+    await c.open(id);
+    const run = async (form: string) => {
+      const r = await c.request({ t: 'call', buf: id, form, ctx: {} });
+      assert.equal(r.error, undefined, JSON.stringify(r.error));
+      return r.value;
+    };
+    await run(`(put-text-property 2 5 'target (lambda () 42)) (put-text-property 2 5 'face 'git-section)`);
+    const b = await sync.open(id); show(b);
+    const html = () => Ed.renderBuffer(b, { count: 1 })[0].html;
+    assert.match(html(), /class="git-section" data-o="1">bcd</, 'initial snapshot');
+    assert.equal(L.evalText(`(get-text-property 2 'target)`), false);
+    Ed.applyOps(b, [[0, '', '!']], 'local');
+    assert.match(html(), /class="git-section" data-o="2">bcd</, 'unacknowledged frame edit');
+    await settled(b);
+    assert.equal(await run(`((get-text-property 3 'target))`), '42');
+    await run(`(goto-char 1) (insert "?") (put-text-property 4 7 'face 'git-added)`);
+    await until(() => /class="git-added" data-o="3">bcd</.test(html()), 'versioned face after a daemon edit');
+    const meta = (ver: number, textFaces: unknown[]) => sync.sock.onmessage({ data: JSON.stringify({ t: 'meta', buf: id, ver, textFaces }) });
+    meta(b.sver, [[0, b.rope.length + 1, 'git-removed']]);
+    assert.match(html(), /class="git-added"/, 'out-of-bounds remote metadata cannot replace a valid projection');
+    await run(`(remove-text-property 4 7 'face)`);
+    await until(() => !html().includes('git-added'), 'face removed in attached frame');
+    meta(0, [[1, 4, 'git-removed']]);
+    assert.doesNotMatch(html(), /git-removed/, 'superseded metadata cannot resurrect a removed face');
+  } finally { c.close(); }
+});
+
 test('R9.12 anchors arrive in meta, move with local and remote edits, and anchor-add returns the id', async () => {
   const id = note('n.md', 'one two three\n');
   const b = await sync.open(id); show(b);

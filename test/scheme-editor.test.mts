@@ -74,6 +74,33 @@ test('exact search preserves string offsets beyond the int32 range', async t => 
   });
 });
 
+test('text properties split and follow edits without copying Scheme values', async () => {
+  await fresh('abcdef');
+  const b = ed.E.current, ver = b.ver;
+  ev(`(define target (vector 'commit (lambda () 42)))
+      (put-text-property 2 6 'target target)
+      (put-text-property 3 5 'face 'git-section)
+      (put-text-property 4 5 'target 'other)`);
+  assert.equal(ev(`(eq? (get-text-property 2 'target) target)`), true);
+  assert.equal(sym(ev(`(get-text-property 4 'target)`)), 'other');
+  assert.equal(ev(`((vector-ref (get-text-property 5 'target) 1))`), 42);
+  assert.equal(ev(`(get-text-property 6 'target)`), false);
+  assert.equal(b.ver, ver, 'display and data are not text edits');
+  assert.equal(ev(`(remove-text-property 3 4 'target)`), true);
+  assert.equal(ev(`(remove-text-property 3 4 'target)`), false);
+  assert.equal(sym(ev(`(get-text-property 3 'face)`)), 'git-section');
+  ev(`(goto-char 3) (insert "!") (goto-char 5) (insert "?") (goto-char 7) (insert ".")`);
+  assert.equal(ed.text(), 'ab!c?d.ef');
+  for (const p of [3, 7, 8]) assert.equal(ev(`(get-text-property ${p} 'face)`), false);
+  for (const p of [4, 5, 6]) assert.equal(sym(ev(`(get-text-property ${p} 'face)`)), 'git-section');
+  ev(`(delete-region 3 6)`);
+  assert.equal(sym(ev(`(get-text-property 3 'face)`)), 'git-section');
+  ev(`(delete-region 3 4) (goto-char 3) (insert "d")`);
+  assert.equal(ev(`(get-text-property 3 'face)`), false, 'a completely deleted run stays gone');
+  assert.throws(() => ev(`(put-text-property 0 2 'face 'git-added)`));
+  assert.throws(() => ev(`(put-text-property 1 2 'face "git-section\\" onclick=\\"")`));
+});
+
 test('markers: before and after insertion types, point is an after marker (R6.11)', async () => {
   await fresh('abcdef');
   ev('(define m-before (copy-marker 3)) (define m-after (copy-marker 3 #t))');

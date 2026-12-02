@@ -183,7 +183,12 @@ export class SBuf {
       file: this.file, mode: this.ed.mode, modified: this.modified, readOnly: this.readOnly, saved: this.savedVer,
       diskChanged: this.diskChanged, eol: this.ed.fileFormat?.eol ?? 'lf', fileFormat: this.ed.fileFormat ?? null,
       anchors: publicAnchors(this), locals: {}, ver: this.ver,
+      ...(this.ed.textFaceTick && !this.hold?.ops.length && !this.history.entries.get(this.ver)?.pending ? { textFaces: this.faceRanges() } : {}),
     };
+  }
+  faceRanges(): NonNullable<Meta['textFaces']> {
+    const spans: { s: number; e: number; value: SchemeValue }[] | undefined = this.ed.textProperties?.get('face');
+    return spans?.map<[number, number, string]>(({ s, e, value }) => [s, e, String(value)]) ?? [];
   }
 }
 
@@ -231,6 +236,28 @@ export class Buffers {
     /* Listeners of the E2 modules: on('afterBatch', (sb, entry) => …), on('killed', sb => …),
        on('created', sb => …), on('saved', sb => …), on('renamed', (fromReal, toReal) => …). */
     this.listeners = new Map();
+    // Publish display data only, once for a burst of Scheme puts. Never label an
+    // unsequenced or uncommitted rope with a version a replica already displays.
+    const dirtyFaces = new Set<SBuf>(), queuedFaces = new Set<SBuf>();
+    const queueFaces = (sb: SBuf) => {
+      if (!sb.clients.size || queuedFaces.has(sb)) return;
+      queuedFaces.add(sb);
+      setImmediate(() => {
+        queuedFaces.delete(sb);
+        if (!sb.clients.size || this.byJid.get(sb.jid) !== sb) { dirtyFaces.delete(sb); return; }
+        if (sb.hold?.ops.length || sb.history.entries.get(sb.ver)?.pending) { dirtyFaces.add(sb); return; }
+        dirtyFaces.delete(sb);
+        const msg = { t: 'meta', buf: sb.id, ver: sb.ver, textFaces: sb.faceRanges() };
+        for (const c of sb.clients) c.sendBulkish(msg);
+      });
+    };
+    Ed.hooks.textFacesChanged = (ed: EdBuffer) => { const sb = this.ofEd(ed); if (sb) queueFaces(sb); };
+    this.on('afterBatch', (sb, entry) => {
+      // Held edits were normalized into a single wire batch: its intermediate
+      // boundaries need not match the ones the Scheme property followed.
+      if (dirtyFaces.has(sb) || (sb.ed.textFaceTick && entry.seq === null)) queueFaces(sb);
+    });
+    this.on('killed', sb => dirtyFaces.delete(sb));
     /* Edwin's own kill-buffer must reach us: wrap it so a Scheme (kill-buffer) kills everywhere (R6.3). */
     const L = (globalThis as unknown as { L: Lisp }).L;
     const orig = L.get('kill-buffer');
@@ -577,7 +604,7 @@ export class Buffers {
     sb.lastOpen = Date.now();
     if (since !== undefined && this.seq.inHistory(sb, since) && this.mayReplay(sb, since)) {
       this.seq.replay(client, sb, since);
-      if (sb.file || sb.replayMeta) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
+      if (sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
       this.snapshot(client, sb, rid);
     }

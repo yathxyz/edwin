@@ -735,6 +735,9 @@ interface EdTempMarker {
   dead?: boolean;
 }
 
+/* Sorted, disjoint half-open UTF-16 ranges for one property. Scheme values stay in their owner. */
+interface EdTextSpan { s: number; e: number; value: SchemeValue }
+
 /* Zero-based UTF-16 offsets of the heading newline and the last hidden newline. */
 interface EdFoldRange {
   s: number;
@@ -837,6 +840,9 @@ interface EdBuffer extends SchemeForeign {
   jumpIdx: number;
   /* buffer-local variables */
   locals: Map<string, SchemeValue> | null;
+  textProperties?: Map<string, EdTextSpan[]>;
+  serverFaces?: EdTextSpan[];
+  textFaceTick?: number;
   mode: string;
   file: string | null;
   modified: boolean;
@@ -1450,6 +1456,7 @@ interface EdHooks {
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
   localAnchors?: (b: EdBuffer) => readonly { id: string; pos: number; label?: string }[];
+  textFacesChanged?: (b: EdBuffer) => void;
   /* Only installed by the served agent UI: pending draft acks and touch-scrolled viewports. */
   syncBufferState?: (m: { t: string; buf?: string; msg?: string }) => void;
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
@@ -1666,6 +1673,10 @@ interface EdApi {
   restrictBuffer(b: EdBuffer, start?: number, end?: number): void;
   revealFold(b: EdBuffer, pos: number): boolean;
   clampPoint(b: EdBuffer, p: number): number;
+  validTextFace(name: string): boolean;
+  getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
+  setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
+  shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
   installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;

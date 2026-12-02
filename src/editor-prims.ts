@@ -144,6 +144,22 @@ CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point
 });
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
+const propertyName = (x: SchemeValue): string => x instanceof Sym ? x.name : signal('wrong-type-argument', 'expected a property symbol', x) as never;
+D('put-text-property', 'START END PROPERTY VALUE &optional BUFFER', 'Set PROPERTY to VALUE on [START, END) in BUFFER (default current). A face is a built-in face name; other properties hold arbitrary Scheme values.', ([s, e, key, value, bb]) => {
+  const b = Ed.toBuffer(bb), [a, z] = region(b, s, e), name = propertyName(key);
+  if (name === 'face' && (!(typeof value === 'string' || value instanceof Sym) || !Ed.validTextFace(String(value))))
+    signal('wrong-type-argument', 'expected a built-in text face name', value);
+  Ed.setTextProperty(b, a, z, name, value, false);
+  return value;
+});
+D('get-text-property', 'POSITION PROPERTY &optional BUFFER', 'Return the value of PROPERTY on the character at POSITION in BUFFER, or #f if absent.', ([p, key, bb]) => {
+  const b = Ed.toBuffer(bb), at = pos(b, p), name = propertyName(key);
+  return at === (b.restriction?.e ?? b.rope.length) ? false : Ed.getTextProperty(b, at, name);
+});
+D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERTY only within [START, END) in BUFFER. Return #t if a value was removed.', ([s, e, key, bb]) => {
+  const b = Ed.toBuffer(bb), [a, z] = region(b, s, e);
+  return Ed.setTextProperty(b, a, z, propertyName(key), false, true);
+});
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
 D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
 CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {

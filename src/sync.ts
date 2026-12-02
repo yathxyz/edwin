@@ -18,7 +18,7 @@ type SyncBy = {
 };
 type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number };
 type SyncAnchor = { id: string; pos: number; label?: string };
-type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; anchors: SyncAnchor[]; locals: Record<string, unknown>; ver: number };
+type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number };
 type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
 type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null; userInitError?: string };
 type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
@@ -97,6 +97,9 @@ interface SyncBufState extends EdBufferSync {
   queuedEditsSent?: PromiseWithResolvers<boolean | 'timeout'> & { timer: SyncTimer };
   anchorsServer: SyncAnchor[];
   anchorsVer?: number;
+  faces?: EdTextSpan[];
+  facesVer?: number;
+  futureFaces?: { ver: number; spans: EdTextSpan[] };
   lastSel: string | null;
   selTimer: SyncTimer | null;
   snap?: SyncSnap | null;
@@ -260,6 +263,10 @@ function onClose(s: EdTransport) {
   Ed.jobs.disconnectPeer(jobPeer);
   for (const c of sync.calls.values()) settleCall(c, { error: { condition: 'disconnected', report: 'the connection to edwind closed' } });
   for (const b of sync.buffers.values()) {
+    // Faces aren't in the journal. A resumed connection (even to a restarted
+    // daemon with the same text) installs only its own current projection.
+    b.sync.faces = b.sync.futureFaces = b.sync.facesVer = undefined;
+    if (b.serverFaces) { b.serverFaces = undefined; b.textFaceTick = (b.textFaceTick ?? 0) + 1; }
     finishQueuedEdits(b, false);
     if (b.sync.abandonedOpen) closeBuffer(b);
     else if (b.sync.boundedBytes !== undefined) failOpen(b, new Error('edwind disconnected during layout restore'));
@@ -456,6 +463,7 @@ function onChunk(msg: SyncChunkMsg) {
 }
 function finishSnap(b: SyncBuffer) {
   const s = b.sync, snap = s.snap!; s.snap = null;
+  s.faces = undefined; s.futureFaces = undefined; s.facesVer = undefined;
   s.tree = sharedTree(); s.histUnits = 0; s.g = undefined;
   s.pendingGroups.clear();
   if ((b.inflight || b.queue.length) && snap.text.length === s.sverText.length && snap.text === String(s.sverText)) {
@@ -610,6 +618,7 @@ function onEdits(msg: SyncEditsMsg) {
   pushHist(b, { ver: msg.ver, ops: msg.ops, cid: msg.by?.cid ?? null, undo, by: msg.by });
   if (own && undo) recordShared(b, undo.g, msg.ver);
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
+  if (s.faces) shiftFaces(s.faces, msg.ops);
   const applied = OT.toOps(R, b.rope);
   sync.applying = b;
   try { Ed.applyOps(b, applied, originOf(msg.by)); } finally { sync.applying = null; }
@@ -636,6 +645,7 @@ function onAck(msg: SyncAckMsg) {
   }
   pushHist(b, { ver: msg.ver, ops: f.ops, cid: sync.cid, undo: f.undo });
   for (const [pos, del, ins] of f.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
+  if (s.faces) shiftFaces(s.faces, f.ops);
   b.inflight = null;
   if (msg.h !== undefined && OT.hash(s.sverText) !== msg.h) { divergence(b, 'the text hash differs'); return; }
   if (b.queue.length) { const q = b.queue.shift()!; b.inflight = { seq: ++s.seq, base: b.sver, ops: q.ops, undo: q.undo }; sendEdit(b); }
@@ -944,11 +954,33 @@ function installFileFormat(b: SyncBuffer, format: EdFileFormat | null | undefine
   if (format?.binary && !b.fileFormat?.binary) Ed.setBufferFolds(b, []);
   b.fileFormat = format ?? undefined;
 }
+function shiftFaces(spans: EdTextSpan[], ops: EdAppliedOp[]) {
+  for (const [pos, del, ins] of ops) Ed.shiftTextSpans(spans, pos, del.length, ins.length);
+}
+function acceptFaces(b: SyncBuffer, wire: NonNullable<SyncMeta['textFaces']>, ver: number) {
+  if (wire.length > 32768 || ver < 0 || ver < (b.sync.facesVer ?? -1)) return;
+  const spans: EdTextSpan[] = [];
+  let end = 0;
+  for (const r of wire) {
+    if (!Array.isArray(r) || r.length !== 3) return;
+    const [s, e, face] = r;
+    if (!Number.isSafeInteger(s) || !Number.isSafeInteger(e) || s < end || s >= e ||
+        typeof face !== 'string' || !Ed.validTextFace(face)) return;
+    spans.push({ s, e, value: intern(face) }); end = e;
+  }
+  if (ver > b.sver) { b.sync.futureFaces = { ver, spans }; b.sync.facesVer = ver; return; }
+  if (ver < b.sver) {
+    if (!b.hist.length || b.hist[0].ver > ver + 1) return;
+    for (const h of b.hist) if (h.ver > ver) shiftFaces(spans, h.ops);
+  }
+  if (!spans.length || spans.at(-1)!.e <= b.sync.sverText.length) { b.sync.faces = spans; b.sync.facesVer = ver; }
+}
 function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   const s = b.sync;
   const meta: EdBufferMeta = b.meta || {};
   for (const k of ['file', 'mode', 'modified', 'readOnly', 'saved', 'diskChanged', 'eol', 'fileFormat', 'locals'] as const) if (m[k] !== undefined) (meta as Record<string, unknown>)[k] = m[k];
   b.meta = meta;
+  if (Array.isArray(m.textFaces) && Number.isSafeInteger(ver)) acceptFaces(b, m.textFaces, ver!);
   if (Array.isArray(m.anchors)) {
     const at = (Number.isInteger(ver) ? ver : Number.isInteger(m.ver) ? m.ver : b.sver) as number;
     const anchors = m.anchors.map(a => ({ id: a.id, pos: a.pos, label: a.label }));
@@ -965,7 +997,7 @@ function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   if (H.bufferMeta && m.locals) H.bufferMeta(b, m.locals, ver ?? b.sver);
   statusChanged();
 }
-/* b.meta.anchors in the replica's coordinates: the server positions mapped through inflight and the queue. */
+/* Bring the server's anchors and face ranges into replica coordinates through the inflight and queued edits. */
 function anchorsChanged(b: SyncBuffer) {
   const s = b.sync;
   const out = s.anchorsServer.map(a => ({ id: a.id, pos: a.pos, label: a.label }));
@@ -973,6 +1005,21 @@ function anchorsChanged(b: SyncBuffer) {
   if (b.inflight) through(b.inflight.ops);
   for (const q of b.queue) through(q.ops);
   b.meta.anchors = out;
+  const pending = s.futureFaces;
+  if (pending && pending.ver <= b.sver) {
+    s.futureFaces = undefined;
+    if (pending.ver === b.sver && (!pending.spans.length || pending.spans.at(-1)!.e <= s.sverText.length)) s.faces = pending.spans;
+  }
+  if (s.faces?.length || b.serverFaces) {
+    let visible = s.faces;
+    if (visible?.length && (b.inflight || b.queue.length)) {
+      visible = visible.map(run => ({ ...run }));
+      if (b.inflight) shiftFaces(visible, b.inflight.ops);
+      for (const q of b.queue) shiftFaces(visible, q.ops);
+    }
+    b.serverFaces = visible?.length ? visible : undefined;
+    b.textFaceTick = (b.textFaceTick ?? 0) + 1;
+  }
 }
 /* Local edits move the anchors too (R9.12): b.meta.anchors is recomputed after every change. */
 { const prev = H.applied; H.applied = (b, ops, origin) => { prev!(b, ops, origin); if (b.shared && b.sync && sync.started) anchorsChanged(b as SyncBuffer); }; }

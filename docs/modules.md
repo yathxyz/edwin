@@ -90,6 +90,38 @@ instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arr
 For a call that **returns immediately** in an ordinary command, see
 [`process-run-async`](threads.md#asynchronous-processes). It also works in daemon Scheme.
 
+## Styling buffer text and attaching data
+
+`(put-text-property start end property value [buffer])` sets a symbol-named
+property on the half-open range `[start, end)` and returns `value`. Positions
+count UTF-16 code units from one, as for `buffer-substring`. The default buffer
+is current. `(get-text-property pos property [buffer])` returns the value on
+the character at `pos`, or `#f` if absent. `(remove-text-property start end
+property [buffer])` returns `#t` if it removed any part of that property.
+
+```scheme
+(put-text-property 1 8 'face 'git-section)
+(put-text-property 1 8 'target (vector 'commit "84adff2"))
+(get-text-property (point) 'target)
+```
+
+`face` takes a built-in face name (symbol or string), e.g. `git-section`,
+`git-added`, `git-removed`, `diff-word`, `dired-dir` or `kw`. It replaces the
+syntax face without covering the selection or cursor. Other keys accept any
+Scheme value by reference, including procedures. Overwriting or removing part
+of a range preserves both flanks and other keys. An insertion inside a range
+extends it; one at either boundary stays outside. Deleting the covered text
+drops the property. Properties are not saved to files or copied as text, and
+setting them does not mark a buffer modified or enter text undo.
+There can be up to 32,768 face runs per buffer so their display metadata fits
+on the frame connection; this limit does not apply to other properties.
+
+In a shared buffer, a daemon-side face (set with `edwinclient -e` or normal
+`M-:`) is displayed in attached frames. Only the face name and positions
+cross the connection, not the associated Scheme objects: read those in the
+image that owns them. `M-x eval-in-frame` sets a frame-local face which takes
+precedence in that frame. Remove a property in the image that set it.
+
 ## Inline widgets
 
 Call `(define-inline-widget name parse draw edit)` from a Scheme module or a

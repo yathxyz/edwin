@@ -784,6 +784,89 @@ function ropeEdit(b: EdBuffer, pos: number, n: number, ins: string) {
   if (removed || ins) logEdit(b as Buffer, pos, removed, ins);
   return removed;
 }
+/* Text properties are disjoint runs per key, ordered by start and end. The first run
+   whose end exceeds P is also the insertion point for a new run at P. */
+function firstSpan(spans: EdTextSpan[], p: number) {
+  let lo = 0, hi = spans.length;
+  while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (spans[mid].e <= p) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+function spanAt(spans: EdTextSpan[] | undefined, p: number) {
+  if (!spans?.length) return;
+  const span = spans[firstSpan(spans, p)];
+  return span && span.s <= p ? span : undefined;
+}
+function getTextProperty(b: EdBuffer, p: number, name: string) {
+  const run = spanAt(b.textProperties?.get(name), p) ?? (name === 'face' ? spanAt(b.serverFaces, p) : undefined);
+  return run ? run.value : false;
+}
+function validTextFace(name: string) {
+  return /^[a-z][a-z0-9-]*$/.test(name) && Object.hasOwn(globalThis.Ed.display.FACES, name);
+}
+function setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean) {
+  if (s === e) return false;
+  let spans = b.textProperties?.get(name);
+  if (!spans) {
+    if (remove) return false;
+    (b.textProperties ??= new Map()).set(name, spans = []);
+  }
+  let at = firstSpan(spans, s), end = at;
+  while (end < spans.length && spans[end].s < e) end++;
+  if (at === end && remove) return false;
+  const first = spans[at], last = spans[end - 1];
+  if (!remove && first && first.s <= s && first.e >= e && first.value === value) return false;
+  const replacement: EdTextSpan[] = [];
+  if (at < end && first.s < s) replacement.push({ s: first.s, e: s, value: first.value });
+  if (!remove) {
+    // Coalesce equal neighbours without rebuilding the rest of the table.
+    if (at && spans[at - 1].e === s && spans[at - 1].value === value) s = spans[--at].s;
+    else if (replacement.length && first.value === value) s = replacement.pop()!.s;
+    if (end < spans.length && spans[end].s === e && spans[end].value === value) e = spans[end++].e;
+    else if (last && last.e > e && last.value === value) e = last.e;
+    replacement.push({ s, e, value });
+  }
+  if (last && last.e > e) replacement.push({ s: e, e: last.e, value: last.value });
+  // Keep the face projection within one buffer-meta message even with the longest
+  // built-in face names and offsets. Arbitrary Scheme data isn't transported.
+  if (name === 'face' && spans.length - (end - at) + replacement.length > 32768)
+    signal('args-out-of-range', 'Too many text face ranges (32768 per buffer)');
+  spans.splice(at, end - at, ...replacement);
+  if (!spans.length) { b.textProperties!.delete(name); if (!b.textProperties!.size) b.textProperties = undefined; }
+  if (name === 'face') {
+    b.textFaceTick = (b.textFaceTick ?? 0) + 1;
+    hooks.textFacesChanged?.(b); scheduleRender();
+  }
+  return true;
+}
+/* Use the editor's after/before marker rules at the two ends: inserted text at
+   either boundary is outside; deleting all the covered text drops its property. */
+function shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number) {
+  const start = firstSpan(spans, pos), limit = pos + del, delta = ins - del;
+  let out = start;
+  for (let i = start; i < spans.length; i++) {
+    const r = spans[i];
+    if (r.s > limit) {
+      if (!delta && out === i) return;
+      r.s += delta; r.e += delta;
+    } else {
+      r.s = globalThis.EdOT.shiftMarker(r.s, 'after', pos, del, ins);
+      r.e = globalThis.EdOT.shiftMarker(r.e, 'before', pos, del, ins);
+      if (r.s >= r.e) continue;
+    }
+    spans[out++] = r;
+  }
+  spans.length = out;
+}
+function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number) {
+  if (b.textProperties) {
+    for (const [name, spans] of b.textProperties) {
+      shiftTextSpans(spans, pos, del, ins);
+      if (!spans.length) b.textProperties.delete(name);
+    }
+    if (!b.textProperties.size) b.textProperties = undefined;
+  }
+}
+
 /* The one marker-shift routine (R6.11, R6.12), for a change at POS of DEL characters into INS:
    - markers after the changed text, and at its end when text was deleted, move by INS - DEL;
    - a marker at POS, or inside the deleted text, goes to POS (before) or POS + INS (after);
@@ -791,6 +874,7 @@ function ropeEdit(b: EdBuffer, pos: number, n: number, ins: string) {
    A marker whose character was deleted is flagged dead (the :g and :normal line markers skip it).
    Markers a deletion moved are remembered by ENTRY, the log entry, so undo puts them back. */
 function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved) {
+  if (b.textProperties) shiftTextProperties(b, pos, del, ins);
   const e = pos + del, d = ins - del;
   const after = (p: number) => (p < pos ? p : p > e || (del && p === e) ? p + d : pos + ins);
   b.pt = after(b.pt);
@@ -1015,6 +1099,7 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => voi
   for (let i = edits.length - 1; i >= 0; i--) {
     const { pos, del, ins } = edits[i], removed = b.rope.splice(pos, del, ins);
     entries[i] = logEdit(b as Buffer, pos, removed, ins);
+    if (b.textProperties) shiftTextProperties(b, pos, del, ins.length);
     out.push([pos, removed, ins]);
   }
   const sw = selWin();
@@ -1091,6 +1176,7 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   globalThis.EdPool?.release(b);
   b.rope = rope;
   b.restriction = undefined;
+  b.textProperties = undefined;
   b.ver++;
   clearEditLog(b); clearUndo(b);
   b.pt = Math.min(b.pt, rope.length);
@@ -3373,6 +3459,43 @@ function sameClassNames(a: string[], b: string[]) {
    line start and the class string of the span, plus k: 'cur' or 'secondary' (e === s at the end of a line),
    'avy' and 'ell' (t: the label or the fold ellipsis shown instead), 'eol' (the region past the end).
    The two never share a cache; o.html === false skips the html. */
+/* A property supplies the same segment classifier as a git row: class IDs and
+   their names, consumed once for HTML and grid runs. Preserve the active lexer
+   outside the styled text. A frame's own face takes precedence over edwind's. */
+function textFaceSegment(b: EdBuffer, from: number, to: number, lisp: ArrayLike<number> | null, base: EcLexSeg | null) {
+  let result: { cls: Uint8Array | Uint32Array; names: string[] } | undefined;
+  const paint = (spans: EdTextSpan[] | undefined) => {
+    if (!spans?.length) return;
+    const first = firstSpan(spans, from);
+    if (first === spans.length || spans[first].s >= to) return;
+    const names = base?.names ?? CLS_NAMES;
+    const index = (name: string) => {
+      const { names } = result!;
+      let n = names.indexOf(name);
+      if (n < 0) {
+        n = names.push(name) - 1;
+        if (n === BYTE_CLASS_COUNT) result!.cls = Uint32Array.from(result!.cls);
+      }
+      return n;
+    };
+    if (!result) {
+      result = { cls: new Uint8Array(to - from), names: names.slice(0, BYTE_CLASS_COUNT) };
+      const classes = base?.cls ?? lisp, offset = base ? 0 : from;
+      if (classes instanceof Uint8Array || classes instanceof Uint8ClampedArray)
+        result.cls.set(classes.subarray(offset, offset + to - from));
+      else if (classes) for (let i = 0; i < to - from; i++) {
+        const c = classes[i + offset] || 0, id = c < BYTE_CLASS_COUNT ? c : index(names[c] || '');
+        result.cls[i] = id;
+      }
+    }
+    for (let i = first; i < spans.length && spans[i].s < to; i++) {
+      const r = spans[i], id = index(String(r.value));
+      result.cls.fill(id, Math.max(0, r.s - from), Math.min(to, r.e) - from);
+    }
+  };
+  paint(b.serverFaces); paint(b.textProperties?.get('face'));
+  return result ?? base;
+}
 /* Binary is still a byte-for-byte buffer, but never lex it or walk an entire long line on redraw. */
 function renderBinary(b: EdBuffer, o: EcRenderOpts): EcRendered {
   const r = b.rope, pt = o.pt ?? b.pt, pointLine = r.lineOf(pt), out: EcRendered = [];
@@ -3387,22 +3510,28 @@ function renderBinary(b: EdBuffer, o: EcRenderOpts): EcRendered {
       const c = ch.charCodeAt(0); return c < 32 ? String.fromCharCode(0x2400 + c) : c === 127 ? '␡' : '·';
     });
     const n = o.numbers ? (o.numbers === 'relative' && !cl ? Math.abs(ln - pointLine) : ln) : null;
-    const at = cl ? pt - start : text.length, after = cl ? Math.min(at + 1, text.length) : at;
+    const at = cl ? pt - start : -1;
+    const faces = b.textProperties || b.serverFaces ? textFaceSegment(b, start, start + text.length, null, null) : null;
     const runs: EdRun[] = [];
-    if (o.runs) {
-      if (at) runs.push({ s: 0, e: at, cls: '' });
-      if (cl) runs.push({ s: at, e: after, cls: ccls, k: 'cur' });
-      if (after < text.length) runs.push({ s: after, e: text.length, cls: '' });
+    let markup = '';
+    for (let s = 0; s < text.length || s === at; ) {
+      const cursor = s === at, id = faces?.cls[s] ?? 0, face = faces?.names[id] || '';
+      let e = cursor ? Math.min(s + 1, text.length) : s < at ? at : text.length;
+      if (!cursor && faces) { let j = s + 1; while (j < e && faces.cls[j] === id) j++; e = j; }
+      const cls = cursor ? ccls + (face ? ' ' + face : '') : face;
+      if (o.runs) runs.push(cursor ? { s, e, cls, k: 'cur' } : { s, e, cls });
+      if (wantHtml) markup += `<span${cls ? ` class="${cls}"` : ''} data-o="${s}"${cursor ? ` data-len="${e - s}"` : ''}>${esc(text.slice(s, e) || ' ')}</span>`;
+      if (e === s) break;
+      s = e;
     }
-    const html = !wantHtml ? undefined : `<span data-o="0">${esc(text.slice(0, at))}</span>` + (cl
-      ? `<span class="${ccls}" data-o="${at}" data-len="${after - at}">${esc(text.slice(at, after) || ' ')}</span><span data-o="${after}">${esc(text.slice(after))}</span>` : '');
-    out.push({ o: start, n, cl, html, text, runs, pulse: false });
+    out.push({ o: start, n, cl, html: wantHtml ? markup : undefined, text, runs, pulse: false });
     ls = next;
   }
   out.seg = out.map(l => l.text).join('\n');
   return out;
 }
 let KBUF = new Uint16Array(1024);
+let wideKeys = new Uint32Array(0);
 function renderBuffer(b: EdBuffer, o: EcRenderOpts & { runs: true }): EcRendered;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts): EcRendered | string;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
@@ -3428,7 +3557,8 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const cls = isLisp(b) && !b.minibuf ? lexOf(b, true) : null;
   /* A mode's own lexer (hooks.lexSeg) classifies the shown segment: ECLS is indexed from FROM
      and named by its own table. */
-  const ext = !cls && lines && hooks.lexSeg ? hooks.lexSeg(b, from, to, seg) as EcLexSeg : null;
+  const modeSeg = !cls && lines && hooks.lexSeg ? hooks.lexSeg(b, from, to, seg) as EcLexSeg : null;
+  const ext = b.textProperties || b.serverFaces ? textFaceSegment(b, from, to, cls, modeSeg) : modeSeg;
   const ecls = ext ? ext.cls : null, names = ext ? ext.names : CLS_NAMES;
   const ellT = folds ? String(hooks.ellipsis ? hooks.ellipsis(b) : '...') : '';
   const adornments = lines ? hooks.lineAdornments?.(b) : undefined;
@@ -3436,7 +3566,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
   const flags = computeFlags(b, o, from, to, seg);
   if (cls && o.active) parenFlags(b, cls, flags, o.onChar, from, to);
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
-  const key = (k: number) => ((cls && k < n ? cls[k] : ecls ? ecls[k - from] || 0 : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
+  const key = (k: number) => ((ecls ? ecls[k - from] || 0 : cls && k < n ? cls[k] : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
   const last = lastLineStart(r);
   let secondaryPoints: number[] | undefined;
   if (o.cursors) for (const c of o.cursors) if (c.pt !== pt && c.pt >= from && c.pt <= to) (secondaryPoints ??= []).push(c.pt);
@@ -3478,8 +3608,14 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
     let widget = 0;
     /* The keys (class, flags, depth) of the line's characters and of its end, read once. */
     const len = le - ls + 1;
-    if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
-    const kb = KBUF;
+    let kb: Uint16Array | Uint32Array;
+    if (ecls && !cacheable && !(ecls instanceof Uint8Array || ecls instanceof Uint8ClampedArray)) {
+      if (wideKeys.length < len) wideKeys = new Uint32Array(len + (len >> 1) + 1024);
+      kb = wideKeys;
+    } else {
+      if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
+      kb = KBUF;
+    }
     for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
     let ck: string | null = null;
     if (next && len <= 8192 && !widgets?.length) {
@@ -3525,7 +3661,7 @@ function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
           const base = spanClass(names[kk >> 8], kk & 255);
           ccls = base ? `${base} cursor-secondary` : 'cursor-secondary';
         } else {
-          const kc = atEnd ? '' : cls ? CLS_NAMES[cls[k]] : ecls ? names[ecls[k - from]] || '' : '';
+          const kc = atEnd ? '' : names[kk >>> 8] || '';
           const fk = flags[k - from] || 0;
           ccls = `cur ${cursorClass}${o.active ? '' : ' ghost'}${kc ? ' ' + kc : ''}${fk & FLAG.REGION ? ' rg' : ''}${fk & FLAG.PAREN ? ' pm' : ''}`;
         }
@@ -4148,6 +4284,7 @@ function frameKey(f: EdFrame) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
     if (b._ownerFolds) k += ':f' + b._foldVer;
+    if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
     if (primary === null) k += ':p';
     else if (primary) k += `:p${primary.pt},${primary.mark},${primary.markActive},${primary.visual}`;
@@ -4317,6 +4454,7 @@ globalThis.Ed = {
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   applyCursorEdits,
+  validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,

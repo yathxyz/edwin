@@ -629,6 +629,22 @@ test('model hit maps expire when a live split changes its geometry in place', as
   } finally { Ed.deleteOtherWindows(left); }
 });
 
+test('a Scheme face overrides syntax on the page, grid and terminal; removing it reveals syntax', async () => {
+  const b = await show('property-draw.scm', 'scheme-mode', '(define x 1)', 11);
+  const html = () => Ed.renderBuffer(b, { count: 1 })[0].html;
+  assert.equal(faceAt(draw(), 4, 0).fg, D.PALETTE.light.kw);
+  ev(`(put-text-property 3 6 'face 'git-section)`);
+  assert.match(html(), /class="git-section" data-o="2">efi</);
+  const m = draw(), face = faceAt(m, 4, 0);
+  assert.equal(face.fg, D.PALETTE.light.fn);
+  assert.equal(face.weight, 700);
+  const T = createRequire(import.meta.url)('../native/js/term.ts') as { encoder(o: { color: string }): { draw(m: Model): string } };
+  assert.match(T.encoder({ color: 'truecolor' }).draw(m), /\x1b\[0;1;38;2;[\d;]+mefi/);
+  ev(`(remove-text-property 3 6 'face)`);
+  assert.doesNotMatch(html(), /git-section/);
+  assert.equal(faceAt(draw(), 4, 0).fg, D.PALETTE.light.kw);
+});
+
 test('themes, set-face-color! and Markdown faces resolve to colours', async () => {
   await show('d11.md', 'markdown-mode', '# Title\n\nsome *it* text\n', 12);
   let m = draw();
