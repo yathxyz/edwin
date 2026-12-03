@@ -190,7 +190,7 @@ export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
-export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number }
+export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number; rid?: string }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }

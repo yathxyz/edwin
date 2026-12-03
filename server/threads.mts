@@ -742,6 +742,31 @@ export async function install(server: Server): Promise<void> {
   const sleep = (ms: number) => new Promise(r => { const h = setTimeout(r, ms); h.unref(); });
   const cur = () => sched.current;
 
+  D('get-shared-buffer-create', 'name', 'Get or create an ordinary journalled name: buffer on edwind.', ([value]) => {
+    const name = S.str(value, 'get-shared-buffer-create');
+    const sb = server.buffers.resolve('name:' + name, true) as SBuf;
+    return Ed.toBuffer(sb.ed); // includes caller-specific visibility checks
+  });
+  blocking('present-buffer', 'buffer', 'Show a shared buffer at its point in the calling frame’s selected window after its edits have committed.', function* ([value]) {
+    const b = Ed.toBuffer(value), sb = server.buffers.ofEd(b), t = cur();
+    if (!sb) throw new S.SchemeError('user-error', 'present-buffer: not a shared buffer', []);
+    const point = b.pt;
+    const flushed = sched.flush(sb);
+    if (flushed) {
+      const error = yield new S.Block(flushed, 'present-buffer');
+      if (error) throw error;
+    }
+    if (t?.client?.kind === 'frame' && t.rid && !t.client.closed && !t.frame?.closed && server.buffers.live(sb.id) === sb)
+      t.client.send({ t: 'display', how: 'same-window', rid: t.rid, buf: sb.id, point });
+    return b;
+  });
+  D('set-buffer-read-only!', 'flag [buffer]', 'Set editor read-only state without lifting edwind’s file or journal protections.', ([flag, value]) => {
+    const b = Ed.toBuffer(value ?? false), sb = server.buffers.ofEd(b);
+    if (!sb) b.readOnly = S.truthy(flag);
+    else if (!sb.readOnly || sb.readOnly === 'buffer-read-only') sb.setReadOnly(S.truthy(flag) ? 'buffer-read-only' : false);
+    return false;
+  });
+
   D('current-thread', '', 'The running thread.', () => cur() || false);
   D('thread?', 'x', '#t if X is a thread.', ([x]) => x instanceof Thread);
   D('thread-name', 'thread', 'The name of THREAD.', ([t]) => thr(t, 'thread-name').name);

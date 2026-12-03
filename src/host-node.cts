@@ -118,6 +118,8 @@ function loadJobs(): NodeHostJobs {
 function createHost(opts: NodeHostOpts = {}): NodeHost {
   const scmDir = opts.scmDir || path.join(ROOT, 'scm');
   const configDir = opts.configDir || null;
+  const loadPath = [scmDir, path.join(ROOT, 'modules', 'notmuch', '1.0.0')];
+  if (configDir) loadPath.unshift(path.join(configDir, 'lisp'));
   const attrs = new Map<string, unknown>(), vars = new Map<string, string>(), suspend: (() => void)[] = [];
   /* The pool runs threads unless { workers: false } (tests of the main-thread fallbacks). */
   let jobs: NodeHostJobs | null = null, jobsError: string | null = null;
@@ -137,7 +139,7 @@ function createHost(opts: NodeHostOpts = {}): NodeHost {
     config: name => readText(path.join(scmDir, name)),
     userConfig: name => (configDir ? readText(path.join(configDir, name)) : null),
     readFile: p => readText(p),
-    loadPath: configDir ? [path.join(configDir, 'lisp'), scmDir] : [scmDir],
+    loadPath,
     page,
     /* Persistent tables flush when the process ends; suspend() runs the same flush on demand. */
     onSuspend(f) { suspend.push(f); },

@@ -16,6 +16,8 @@ let
     ../index.html
     ../console
     ../modules/strudel/runner.html
+    ../modules/notmuch/1.0.0/notmuch.scm
+    ../modules/notmuch/1.0.0/LICENSE
     ../tsconfig.json
     ../docs/changes.md
     ../docs/samples/shared-widgets.md
@@ -720,15 +722,16 @@ in
         touch $out
       '';
 
-  # Standalone Scheme mail UI against an isolated notmuch index and a file-only sendmail.
+  # Installed Scheme, in standalone and attached terminals. Only the synthetic mail and hub fixtures are inputs.
   edwin-notmuch =
     pkgs.runCommand "edwin-notmuch"
       {
-        nativeBuildInputs = [ pkgs.notmuch pkgs.python3 pkgs.tmux ];
+        nativeBuildInputs = [ pkgs.bash pkgs.nodejs pkgs.notmuch pkgs.python3 pkgs.tmux ];
       }
       ''
-        module=${../modules/notmuch/1.0.0}
-        python3 "$module/tests/integration.py" ${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin}/bin/edwin "$module"
+        python3 ${../modules/notmuch/1.0.0/tests}/integration.py \
+          ${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin}/bin/edwin \
+          --hub-fixture ${../test}/process-hub.mts
         touch "$out"
       '';
 

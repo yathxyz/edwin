@@ -29,7 +29,7 @@ interface MainOpts { files: string[]; line: number | null; col: number | null; f
 /* -f's COMMAND, as main.rs checks it: a command's name, never a form. Printable ASCII of the kinds a symbol is made
    of, with nothing that could open a form, a string or a comment. */
 const COMMAND_NAME = /^[A-Za-z0-9!$%&*+\-./:=?@^_~]+$/;
-const VERSION = `${NAME} DT3`;
+const VERSION = `${NAME} ${N.version}`;
 const LEAVE = `Leave with :q (or :wq, ZZ, C-x C-c); :cq leaves with exit status 1.
 ${windows ? 'Shell suspend is not supported on Windows.' : 'C-z suspends to the shell.'}`;
 const USAGE = client ? `Usage: edwinclient [OPTION]... [+LINE[:COL]] [FILE | DIR]...

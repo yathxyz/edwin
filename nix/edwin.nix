@@ -199,7 +199,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "edwin";
-  version = "0.6.1";
+  version = (builtins.fromTOML (builtins.readFile ../native/Cargo.toml)).package.version;
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -293,6 +293,7 @@ rustPlatform.buildRustPackage {
     ln -s ${edwind}/bin/edwind $out/bin/edwind
     mkdir -p $out/share/edwin
     ln -s ${grammars} $out/share/edwin/grammars
+    ln -s ${edwind}/share/edwin/modules $out/share/edwin/modules
     install -Dm644 native/include/edwin-module.h "$out/include/edwin-module.h"
   '';
   # After the fixup's RPATH shrinking, which would drop libraries no DT_NEEDED names.
@@ -310,6 +311,8 @@ rustPlatform.buildRustPackage {
     test "$status" = 1
     grep -q '^edwinclient: no edwind to attach to' "$TMPDIR/err"
     test -f $out/share/edwin/grammars/grammars.json
+    test -s $out/share/edwin/modules/notmuch/1.0.0/notmuch.scm
+    test -s $out/share/edwin/modules/notmuch/1.0.0/LICENSE
     test -f $out/include/edwin-module.h
     runHook postInstallCheck
   '';

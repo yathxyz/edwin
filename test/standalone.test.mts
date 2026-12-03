@@ -22,6 +22,14 @@ test('the standalone page opens the start screen, with an editable *scratch* one
   assert.match(firstLine, /XYZ;; Edwin/);
 });
 
+test('requiring notmuch in a standalone browser explains how to reach a mailbox owner', async t => {
+  const message = await inStandalonePage(t, `
+    try { win.L.evalText("(require 'notmuch)"); } catch (e) { return Ed.errorText(e); }
+    return 'unexpectedly loaded';
+  `);
+  assert.match(message, /unavailable in a standalone browser.*edwind.*desktop/i);
+});
+
 test('the standalone page honors the saved init opting out of the start screen', async t => {
   const name = await inStandalonePage(t, `return Ed.E.current.name;`, false, {
     'lmacs:file:init.scm': '(set! edwin-start-screen #f)',

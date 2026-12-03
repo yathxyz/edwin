@@ -57,6 +57,9 @@ try {
     Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage 'edwin.exe')
     Copy-Item -Path (Join-Path $crt.FullName '*.dll') -Destination $stage
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'src'), (Join-Path $root 'scm') -Destination $stage -Recurse
+    $module = Join-Path $stage 'modules/notmuch/1.0.0'
+    [IO.Directory]::CreateDirectory($module) > $null
+    Copy-Item -LiteralPath (Join-Path $root 'modules/notmuch/1.0.0/notmuch.scm'), (Join-Path $root 'modules/notmuch/1.0.0/LICENSE') -Destination $module
     $include = Join-Path $stage 'include'
     [IO.Directory]::CreateDirectory($include) > $null
     Copy-Item -LiteralPath (Join-Path $root 'native/include/edwin-module.h') -Destination $include

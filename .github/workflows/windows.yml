@@ -123,6 +123,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $env:EDWIN_NO_SNAPSHOT = $null
+          $expected = 'edwin ' + ((cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages | Where-Object name -eq 'edwin').version
           $failed = $false
           foreach ($mode in @('terminal', 'gui')) {
             # No --target: build.rs embeds V8 too and must use the same CRT as edwin.exe.
@@ -152,8 +153,8 @@ jobs:
               $started = $LASTEXITCODE
               Write-Output $version
               Write-Output '::endgroup::'
-              if ($started -ne 0 -or $version -isnot [string] -or $version -cne 'edwin DT3') {
-                Write-Output "::error::$mode edwin --version: expected exit 0 and 'edwin DT3', got exit $started"
+              if ($started -ne 0 -or $version -isnot [string] -or $version -cne $expected) {
+                Write-Output "::error::$mode edwin --version: expected exit 0 and '$expected', got exit $started"
                 $failed = $true
               }
             } else {

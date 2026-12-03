@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run with Python 3: integration.py EDWIN [MODULE_DIR]. Requires tmux and notmuch on PATH."""
+"""Exercise an installed edwin, edwinclient and edwind with private Maildirs and a file-only transport."""
 import argparse
+from contextlib import contextmanager, ExitStack
 from email import policy
 from email.parser import BytesParser
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -46,9 +48,10 @@ def command(argv, root, env, check=True):
 
 
 class Terminal:
-    def __init__(self, root, env):
+    def __init__(self, root, env, client):
         self.root = root
         self.env = env
+        self.client = client
         config = root / "tmux.conf"
         config.write_text("set-option -g remain-on-exit on\nset-option -g status off\n", encoding="utf-8")
         self.argv = ["tmux", "-u", "-f", str(config), "-S", str(root / "tmux.sock")]
@@ -58,12 +61,22 @@ class Terminal:
         return command([*self.argv, *args], self.root, self.env, check=check)
 
     def start(self, edwin):
-        self.tmux("new-session", "-d", "-s", "edwin", "-x", "180", "-y", "38",
-                  "--", str(edwin), "-nw")
-        self.expect("Standalone Edwin", "*Edwin*", log=False)
+        if self.client:
+            argv = [*self.client, "-t", str(self.root / "notes" / "welcome.txt")]
+            ready = "Notmuch attached terminal fixture."
+        else:
+            argv, ready = [str(edwin), "-nw"], "*Edwin*"
+        self.tmux("new-session", "-d", "-s", "edwin", "-x", "180", "-y", "38", "--", *argv)
+        self.expect("Frame ready", ready, log=False)
+        self.mx("notmuch")
+
+    def mx(self, name):
         self.keys("M-x")
         self.expect("Command prompt", "M-x", log=False)
-        self.enter("notmuch")
+        self.enter(name)
+
+    def cli(self, *forms):
+        return command([*self.client, "-e", *forms], self.root, self.env).strip()
 
     def stop(self):
         try:
@@ -105,11 +118,17 @@ class Terminal:
                 raise AssertionError(f"{stage}: missing {missing!r}; unexpectedly present {unexpected!r}")
             time.sleep(0.05)
 
-    def evaluate(self, expression):
-        self.keys("M-:")
-        self.expect("Scheme prompt", "Eval:", log=False)
+    def evaluate(self, expression, *, owner=False):
+        # A terminal's point and Evil state are frame-local. A transport/program setting belongs to its owner.
+        if self.client and not owner:
+            prompt = "Eval in frame:"
+            self.mx("eval-in-frame")
+        else:
+            prompt = "Eval:"
+            self.keys("M-:")
+        self.expect("Scheme prompt", prompt, log=False)
         self.enter(f"(begin {expression} 'notmuch-fixture-ready)")
-        self.expect("Scheme execution", "notmuch-fixture-ready", absent=("Eval:",), log=False)
+        self.expect("Scheme execution", "notmuch-fixture-ready", absent=(prompt,), log=False)
 
     def row(self, text):
         # Locate a fixture row by its visible data, not by terminal geometry.
@@ -122,6 +141,11 @@ class Terminal:
                       f' (error "Expected message summary" {scheme_string(text)}))')
 
 
+def python_program(path, body):
+    path.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+    path.chmod(0o700)
+
+
 def environment(root):
     # Scope this to child processes. Do not inherit a live tmux server, Edwin daemon,
     # mail configuration, shell startup file, or proxy configuration.
@@ -132,19 +156,21 @@ def environment(root):
         path = root / key.lower()
         path.mkdir(mode=0o700)
         env[key] = str(path)
-    # Even a regression that ignores the explicitly configured argv must not
-    # hand this fixture to the host's default sendmail.
-    blocked = root / "blocked-transports"
-    blocked.mkdir()
-    (blocked / "sendmail").symlink_to(Path(shutil.which("false") or "/bin/false").absolute())
-    env["PATH"] = os.pathsep.join((str(blocked), env.get("PATH", os.defpath)))
+    # Even a regression that silently falls back to `sendmail -t` must leave only a marker, never deliver mail.
+    programs = root / "bin"
+    programs.mkdir()
+    python_program(programs / "sendmail", "import pathlib, sys\n"
+                   f"pathlib.Path({str(root / 'unexpected-program')!r}).write_text(sys.argv[0])\n"
+                   "sys.exit(70)\n")
+    (programs / "fixture-python").symlink_to(sys.executable)
+    env["PATH"] = os.pathsep.join((str(programs), env.get("PATH", os.defpath)))
     env.update(LC_ALL="C.UTF-8", TZ="UTC", TERM="xterm-256color", SHELL=shutil.which("sh") or "/bin/sh",
                EDWIN_LOG=str(root / "edwin.log"),
                NOTMUCH_CONFIG=str(root / "notmuch.ini"))
     return env
 
 
-def prepare(root, env, module):
+def prepare(root, env):
     maildir = root / "mail"
     for name in ("new", "cur", "tmp"):
         (maildir / name).mkdir(parents=True)
@@ -159,14 +185,10 @@ def prepare(root, env, module):
 
     config = Path(env["XDG_CONFIG_HOME"]) / "edwin"
     config.mkdir()
-    outbound = root / "outbound.eml"
-    sendmail = (sys.executable, FIXTURES / "sendmail.py", outbound)
-    (config / "init.scm").write_text(
-        f"(set! load-path (cons {scheme_string(module)} load-path))\n"
-        "(require 'notmuch)\n"
-        f"(set! notmuch-sendmail-command (list {' '.join(map(scheme_string, sendmail))}))\n"
-        '(set! notmuch-sent-folder "Sent")\n', encoding="utf-8")
-    return outbound
+    # No load-path mutation, checkout, or transport: test the installed module and its actual defaults.
+    (config / "init.scm").write_text("(require 'notmuch)\n(set! notmuch-sent-folder \"Sent\")\n",
+                                    encoding="utf-8")
+    return root / "outbound.eml"
 
 
 def count(root, env, search):
@@ -192,19 +214,71 @@ def assert_outbound(path):
     print("Private sendmail: To, Cc, From, Unicode subject, threading headers and edited body verified.", flush=True)
 
 
-def exercise(term, outbound):
-    root, env = term.root, term.env
+def cancel_slow_search(term):
+    # This command can *never* complete normally until the harness releases the socket. Accept proves the
+    # real child is alive; EOF after C-g proves that cancellation stopped it rather than just hiding the wait.
+    gate = term.root / "slow.sock"
+    python_program(term.root / "bin" / "slow-notmuch",
+                   "import socket, sys\n"
+                   "assert sys.argv[1] == 'search' and sys.argv[-1] == 'tag:waiting'\n"
+                   "with socket.socket(socket.AF_UNIX) as s:\n"
+                   f"    s.connect({str(gate)!r})\n"
+                   "    s.recv(1)\n"
+                   "print('[]')\n")
+    term.evaluate('(set! notmuch-program "slow-notmuch")', owner=True)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(gate))
+        listener.listen(1)
+        listener.settimeout(TIMEOUT)
+        term.keys("s")
+        term.expect("Slow search prompt", "Notmuch search:", log=False)
+        term.enter("tag:waiting")
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(5)
+            if term.client:
+                require(term.cli("(featurep 'notmuch)") == "#t", "Daemon did not answer during search")
+            term.keys("C-g")
+            require(conn.recv(1) == b"", "C-g did not stop the slow search")
+    term.evaluate('(set! notmuch-program "notmuch")', owner=True)
+    term.expect("Cancelled search left its original buffer usable", "*notmuch-hello*", absent=("Search: tag:waiting",))
+
+
+def live_redefinition(term):
+    # A separate CLI connection sees the actual mode, query and rendered text, not a local frame imitation.
+    view = term.cli('(with-current-buffer "*notmuch-search*" (list (major-mode) notmuch--query (buffer-string)))')
+    require("notmuch-search-mode" in view and QUERY in view and SUBJECT in view, f"Not a shared mail view: {view}")
+    source = term.cli("(procedure-source notmuch-first-thread)")
+    require(source.startswith("(lambda "), f"notmuch-first-thread has no live Scheme source: {source}")
+    marker = "CLI replacement ran in open mail view"
+    term.cli("(define-command (notmuch-first-thread) (interactive) (:where 'server)"
+             f' (with-inhibit-read-only (save-excursion (goto-char (point-max)) (insert "{marker}\\n"))))')
+    term.expect("CLI image change reached the open terminal", "Image changed by cli@edwinclient", log=False)
+    term.keys("<")
+    term.expect("Existing search binding dispatches the CLI replacement", "*notmuch-search*", SUBJECT, marker)
+    require(marker in term.cli('(with-current-buffer "*notmuch-search*" (buffer-string))'),
+            "The key did not update the daemon's open search buffer")
+
+
+def exercise(term, env, outbound):
+    root = term.root
     require(count(root, env, "*") == 3 and count(root, env, QUERY) == 2, "Fixture did not index as expected")
     term.expect("Hello", "*notmuch-hello*", "Saved searches", "All tags", "inbox (3)", "unread (3)")
+    cancel_slow_search(term)
     term.keys("s")
     term.expect("Search prompt", "Notmuch search:")
     term.enter(QUERY)
     term.expect("Search shows the Unicode two-message thread", "*notmuch-search*", f"Search: {QUERY}",
                 SUBJECT, "[2/2]", absent=("Unrelated fixture thread",))
+    if term.client:
+        live_redefinition(term)
 
     term.row(SUBJECT)
     term.keys("+")
     term.expect("Add tag prompt", "Add tag:")
+    if term.client:
+        # Another client moving the daemon's point cannot redirect the pending tag operation.
+        term.cli('(with-current-buffer "*notmuch-search*" (goto-char (point-min)))')
     term.enter("fixture-proof")
     term.expect("Search shows the applied tag", SUBJECT, "fixture-proof", absent=("Add tag:",))
     require(count(root, env, "tag:fixture-proof") == 2 and
@@ -247,6 +321,15 @@ def exercise(term, outbound):
     term.expect("Reply to sender uses Reply-To", "To: Reply Desk <reply-desk@example.invalid>",
                 f"Subject: Re: {SUBJECT}", f"In-Reply-To: {ROOT_ID}", f"References: {ROOT_ID}",
                 absent=("partner@example.invalid",))
+    # Neither a fallback transport nor a preliminary notmuch subprocess is appropriate when sending is off.
+    term.evaluate('(set! notmuch-program "sendmail")', owner=True)
+    term.keys("C-c", "C-c")
+    term.expect("Unset sendmail refuses before confirmation", "notmuch-sendmail-command",
+                "To: Reply Desk <reply-desk@example.invalid>", absent=("type yes to send", "Confirm sending"))
+    require(not (root / "unexpected-program").exists() and not outbound.exists(), "Unset send ran a transport")
+    sendmail = ("fixture-python", FIXTURES / "sendmail.py", outbound)
+    term.evaluate('(set! notmuch-program "notmuch") '
+                  f"(set! notmuch-sendmail-command (list {' '.join(map(scheme_string, sendmail))}))", owner=True)
     term.keys("C-c", "C-c")
     term.expect("Send asks for confirmation", "type yes to send", "reply-desk@example.invalid")
     require(not outbound.exists(), "Sendmail ran before confirmation")
@@ -277,6 +360,11 @@ def exercise(term, outbound):
     term.expect("Reply-all confirmation displays recipients", "type yes to send",
                 "jose@example.invalid", "partner@example.invalid", "copied@example.invalid")
     require(not outbound.exists(), "Reply-all reached sendmail while awaiting confirmation")
+    term.enter("y")
+    term.expect("A shorter answer is not consent", "Mail not sent", OUTBOUND_BODY, absent=("type yes to send",))
+    require(not outbound.exists(), "A response other than literal yes ran sendmail")
+    term.keys("C-c", "C-c")
+    term.expect("Fresh confirmation required", "type yes to send", "jose@example.invalid")
     term.enter("yes")
     term.expect("Confirmed send returns to Show", SHOW, PLAIN, absent=("type yes to send",))
     assert_outbound(outbound)
@@ -285,38 +373,97 @@ def exercise(term, outbound):
     print("Binary attachment bytes, database tags, inert HTML and sent filing verified.", flush=True)
 
 
+@contextmanager
+def listening(argv, root, env, endpoint, log):
+    with log.open("wb") as stream:
+        proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + TIMEOUT
+            while not endpoint.is_socket():
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"{argv[0]} did not listen: {log.read_text(errors='replace')}")
+                time.sleep(0.05)
+            yield
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def run_mode(root, edwin, hub_fixture, attached):
+    root.mkdir(mode=0o700)
+    env = environment(root)
+    outbound = prepare(root, env)
+    frame_env, client = env.copy(), None
+    logs = [Path(env["EDWIN_LOG"])]
+    with ExitStack() as children:
+        if attached:
+            sock, hub = root / "edit.sock", root / "hub.sock"
+            notes = root / "notes"
+            notes.mkdir()
+            (notes / "welcome.txt").write_text("Notmuch attached terminal fixture.\n", encoding="utf-8")
+            config = root / "edit.json"
+            config.write_text(json.dumps({
+                "socket": str(sock), "hubSocket": str(hub), "notesDir": str(notes),
+                "configDir": str(Path(env["XDG_CONFIG_HOME"]) / "edwin"), "stateDir": str(root / "state"),
+                "writablePaths": [str(root)], "host": "notmuch-fixture",
+            }), encoding="utf-8")
+            for argv, endpoint, name in ((["node", hub_fixture, hub], hub, "hub"),
+                                         ([edwin.with_name("edwind"), "--config", config], sock, "edwind")):
+                log = root / (name + ".log")
+                logs.append(log)
+                children.enter_context(listening(argv, root, env, endpoint, log))
+            blocked = root / "client-bin"
+            blocked.mkdir()
+            for name in ("notmuch", "slow-notmuch", "fixture-python"):
+                (blocked / name).symlink_to(root / "bin" / "sendmail")
+            frame_env["PATH"] = os.pathsep.join((str(blocked), env["PATH"]))
+            client = [str(edwin.with_name("edwinclient")), "--socket", str(sock)]
+        term = Terminal(root, frame_env, client)
+        children.callback(term.stop)
+        try:
+            if client:
+                deadline = time.monotonic() + TIMEOUT
+                while term.cli("(hub-status)") != "up":
+                    require(time.monotonic() < deadline, "edwind did not connect to its fixture hub")
+                    time.sleep(0.05)
+            term.start(edwin)
+            exercise(term, env, outbound)
+            require(not (root / "unexpected-program").exists(), "A disabled transport or client-side tool ran")
+        except Exception:
+            screen = term.tmux("capture-pane", "-p", "-t", term.target, check=False).rstrip()
+            print(f"\n--- Last {root.name} screen ---\n{screen}", file=sys.stderr)
+            for log in logs:
+                if log.is_file():
+                    print(f"\n--- {log.name} ---\n{log.read_text(encoding='utf-8', errors='replace')}", file=sys.stderr)
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("edwin", help="standalone Edwin executable")
-    parser.add_argument("module_dir", nargs="?", type=Path, default=FIXTURES.parent.parent,
-                        help="directory containing notmuch.scm; defaults to the adjacent version directory")
+    parser.add_argument("edwin", help="installed edwin (edwind and edwinclient must be beside it)")
+    parser.add_argument("--hub-fixture", type=Path,
+                        default=Path(__file__).resolve().parent / "../../../../test/process-hub.mts",
+                        help="real-adapter process hub fixture (default: repository test/process-hub.mts)")
     options = parser.parse_args()
     edwin = shutil.which(os.path.expanduser(options.edwin))
     if edwin is None:
         parser.error(f"not an executable: {options.edwin}")
-    for dependency in ("tmux", "notmuch"):
+    edwin = Path(edwin).absolute()
+    for dependency in ("tmux", "notmuch", "node", "bash", edwin.with_name("edwinclient"), edwin.with_name("edwind")):
         if shutil.which(dependency) is None:
             parser.error(f"{dependency} is required on PATH")
-    module = options.module_dir.expanduser().resolve()
-    if not (module / "notmuch.scm").is_file():
-        parser.error(f"no notmuch.scm in {module}")
-    with tempfile.TemporaryDirectory(prefix="edwin-notmuch-") as temp:
-        root = Path(temp)
-        env = environment(root)
-        outbound = prepare(root, env, module)
-        term = Terminal(root, env)
-        try:
-            term.start(Path(edwin).absolute())
-            exercise(term, outbound)
-        except Exception:
-            screen = term.tmux("capture-pane", "-p", "-t", term.target, check=False).rstrip()
-            print(f"\n--- Last Edwin screen ---\n{screen}", file=sys.stderr)
-            log = Path(env["EDWIN_LOG"])
-            if log.is_file():
-                print(f"\n--- Edwin log ---\n{log.read_text(encoding='utf-8', errors='replace')}", file=sys.stderr)
-            raise
-        finally:
-            term.stop()
+    hub_fixture = options.hub_fixture.resolve()
+    if not hub_fixture.is_file():
+        parser.error(f"missing test hub: {hub_fixture}")
+    with tempfile.TemporaryDirectory(prefix="nm-") as temp:
+        for mode in ("standalone", "attached"):
+            print(f"\n=== {mode} ===", flush=True)
+            run_mode(Path(temp) / mode, edwin, hub_fixture, mode == "attached")
 
 
 if __name__ == "__main__":

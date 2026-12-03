@@ -24,6 +24,7 @@ import type { Server, Log, EdBuffer, SchemeValue } from './main.mts';
 import type { Hub, HubMessage, HubRequest, Summary } from './hub.mts';
 import type { Thread } from './threads.mts';
 import type { SBuf } from './buffers.mts';
+import { lexicalPath, realEntry } from './buffers.mts';
 import type { By } from './proto.mts';
 import { exitEvent, installProcessPrimitives, LIST_BUFFER, LIST_BUFFER_ID, Process, ProcessRegistry, stripAnsi } from '../src/process-registry.mts';
 import type { ExitInfo, ProcessInit, ProcessStatus, SpawnOptions } from '../src/process-registry.mts';
@@ -32,7 +33,10 @@ import type { ExitInfo, ProcessInit, ProcessStatus, SpawnOptions } from '../src/
 export interface PtyExitMsg { t?: string; sid?: string; code?: number | null; signal?: number | null; reason?: string }
 /* The spawn of pty.open. */
 interface SpawnPty { argv: string[]; shell: string; cwd?: string; env?: Record<string, string> }
-interface HubSpawnOptions extends SpawnOptions { owner?: EdBuffer | null; collect?: boolean; pipe?: HubPipe }
+interface HubSpawnOptions extends SpawnOptions {
+  owner?: EdBuffer | null; collect?: boolean; pipe?: HubPipe;
+  saveOutput?: (ctx: EdJobContext) => Promise<void>;
+}
 interface Collection {
   text: string;
   bytes: number;
@@ -138,6 +142,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
         return this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid, code: e.code || null }); });
       });
       let timer: NodeJS.Timeout | undefined;
+      let status: number;
       try {
         await p.opening;
         ctx.throwIfCancelled();
@@ -152,12 +157,11 @@ export class Processes extends ProcessRegistry<HubProcess> {
         } else await done;
         ctx.throwIfCancelled();
         if (p.pipe) await p.callbacksDone.promise;
-        const status = this.exitStatusOf(p);
+        status = this.exitStatusOf(p);
         if (collect) collect.status = status;
         if (status !== 0 || p.exitReason !== 'exited') {
           throw new S.SchemeError('process-error', exitEvent(p.exitCode, p.exitSignal, p.exitReason).trim(), collect ? [status] : [p]);
         }
-        return status;
       } finally {
         clearTimeout(timer);
         p.jobContext = null;
@@ -170,6 +174,8 @@ export class Processes extends ProcessRegistry<HubProcess> {
           }
         }
       }
+      if (o.saveOutput) { ctx.throwIfCancelled(); await o.saveOutput(ctx); }
+      return status;
     });
     void p.job.promise.catch(ready.reject);
     return { p, ready: ready.promise };
@@ -320,6 +326,27 @@ export class Processes extends ProcessRegistry<HubProcess> {
   override shutdown(): void { if (this.listTimer) clearTimeout(this.listTimer); super.shutdown(); }
 }
 
+// The hub never receives the destination. A private staging file keeps failed writes and
+// cancellations from publishing a partial attachment. link (unlike rename) never replaces.
+async function saveOutput(server: Server, file: string, chunks: Buffer[], ctx: EdJobContext): Promise<void> {
+  const { auth } = server;
+  const destination = () => {
+    const dst = realEntry(lexicalPath(auth, file));
+    auth.checkWrite(dst); auth.agent?.checkNamed(dst);
+    if (auth.inState(dst)) throw new Error('Cannot save process output in edwind’s state directory');
+    return dst;
+  };
+  const dst = destination();
+  const tmp = path.join(path.dirname(dst), `.edwind-pipe-${randomBytes(16).toString('hex')}`);
+  const fd = await fs.promises.open(tmp, 'wx', 0o600);
+  try {
+    try { await fs.promises.writeFile(fd, chunks); await fd.sync(); } finally { await fd.close(); }
+    ctx.throwIfCancelled();
+    if (destination() !== dst) throw new Error('Process output directory changed');
+    fs.linkSync(tmp, dst);
+  } finally { fs.unlinkSync(tmp); }
+}
+
 /* ---------- the module ---------- */
 export async function install(server: Server): Promise<void> {
   const { L, Ed } = server, S = L.S, E = Ed.E;
@@ -362,19 +389,27 @@ export async function install(server: Server): Promise<void> {
   const stop = L.D('%stop-dead-process-callbacks', '', 'Stop process callbacks whose owner was killed.', () => { P.stopDeadCallbacks(); return S.UNSPEC; });
   stop.where = 'server';
   L.addHook('buffer-list-update-hook', stop);
-  Ed.hooks.hubProgram = (argv: string[], ms: number, output?: (stream: PipeStream, text: string) => void) => {
+  Ed.hooks.hubProgram = (argv: string[], ms: number, output?: (stream: PipeStream, text: string) => void, input?: string | null, file?: string) => {
     const who = 'process-run-async';
-    const pipe: HubPipe = new HubPipe((kind, message) => new S.SchemeError(kind, `${who}: ${message}`, []),
-      output && ((stream, text) => P.enqueue(p, 'out', function* () { output(stream, text); })));
+    const error = (kind: string, message: string) => new S.SchemeError(kind, `${who}: ${message}`, []);
+    const raw: Buffer[] | undefined = file === undefined ? undefined : [];
+    const pipe: HubPipe = new HubPipe(error,
+      output && ((stream, text) => P.enqueue(p, 'out', function* () { output(stream, text); })),
+      raw, input ? () => { if (p.job.state === 'running') hub.ptyInput(p.sid, input); } : undefined);
     const shell = hub.defaultShell();
     // No program arguments in shell syntax, even for Nu. Use the same Node and adapter as the
-    // daemon, not a project-controlled executable from PATH. stdin of the actual target is EOF.
+    // daemon, not a project-controlled executable from PATH. stdin goes over the PTY, never spawn.env.
     const command = shell === 'nu' ? 'exec $env.EDWIN_PIPE_NODE $env.EDWIN_PIPE_ADAPTER'
       : 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
     // A literal-argv run belongs to its future, not the current buffer.
     const { p } = P.start({ who, name: who, shell, command, cols: 120, rows: 40, pipe,
+      saveOutput: raw && file !== undefined ? async ctx => {
+        if ((await pipe.done.promise)[0] !== 0) return;
+        try { await saveOutput(server, file, raw, ctx); }
+        catch (e) { throw error('process-error', e.message); }
+      } : undefined,
       env: { EDWIN_PIPE_NODE: process.execPath, EDWIN_PIPE_ADAPTER: path.join(HERE, 'hub-pipe-runner.mts'),
-        EDWIN_PIPE_REQUEST: JSON.stringify([argv, Date.now() + ms]) } });
+        EDWIN_PIPE_REQUEST: JSON.stringify([argv, Date.now() + ms, input ? Buffer.byteLength(input) : 0]) } });
     // Also cover a lost start/exit frame or a hub too busy to schedule its child. The adapter
     // independently enforces this deadline, including while the connection is unavailable.
     const timer = setTimeout(() => pipe.fail('timeout', `${who}: process timed out`), ms);

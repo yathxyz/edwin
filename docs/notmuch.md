@@ -1,21 +1,32 @@
 # Reading mail with notmuch
 
-The [notmuch module](../modules/notmuch/1.0.0/README.md) is a Scheme front end to the local
-`notmuch` CLI for standalone desktop Edwin (terminal or window). It is separately licensed
-under GPL-3.0-or-later; it is not part of Edwin core or the bundled module index.
+The [notmuch module](../modules/notmuch/1.0.0/README.md) ships as Scheme source with its
+own GPL-3.0-or-later LICENSE, separate from Edwin's MIT core. The Nix packages and Windows
+release include it; no module installation or `load-path` change is needed.
 
-With `notmuch` configured on your machine and its database already indexed, add the module
-directory to `load-path` and load it from `init.scm`:
+Configure and index your Maildir outside Edwin. In `init.scm` (edwind's init when attached):
 
 ```scheme
-(set! load-path (cons "/path/to/modules/notmuch/1.0.0" load-path))
 (require 'notmuch)
 ```
 
+In standalone desktop Edwin the programs and files are local. When attached, edwind owns
+the mail views and drafts: other frames of the same daemon can open them. Use a private
+daemon if the mail is private. As with other shared buffers, text can enter edwind's journal.
+Edwind **never spawns a process**: configure [`hubSocket`](hub-protocol.md) (NixOS:
+`programs.edwin.daemon.hub`) to a trusted process hub on the mailbox host. Its user,
+`PATH`, `HOME` and `NOTMUCH_CONFIG` must select the intended index and transport. Attachment
+destinations are on that host, not the attached desktop. A standalone browser cannot run mail programs.
+
 Open `M-x notmuch`. Use `RET` on a saved search or tag, `s` to search, `RET` on a
 thread, and `m` to compose. `r` replies to the sender and `R` replies to all. `C-c C-c`
-shows the recipients and sends only after you type `yes`. Configure a sendmail-style program
-and optional sent folder before using it to send mail. Edwin does not fetch mail or run an indexer.
+shows the recipients and sends only after you type `yes`. Sending is disabled until you set
+`notmuch-sendmail-command`, for example `'("sendmail" "-t")`; sent filing is optional.
+`C-g` interrupts a pending search. Edwin does not fetch mail or run an indexer.
+
+The bindings use live command names, not copies of procedures. With the search view open,
+`edwinclient -e '(procedure-source notmuch-first-thread)'` shows the Scheme for `<`.
+Redefining that command on edwind changes what `<` does in the already-open view.
 
 HTML is displayed only as text; no remote content is requested. There is no decryption, signing,
 or signature verification. See the [module README](../modules/notmuch/1.0.0/README.md) for

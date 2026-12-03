@@ -134,11 +134,14 @@ test('host-native.ts: Windows verbatim drives reach the module loader, but UNC a
   const resolved: string[] = [];
   const ctx = vm.createContext({ __n: {
     windows: () => true, env: () => null, cwd: () => 'D:\\work', edwind: () => null, moduleSuffix: () => '.dll',
+    installedDataDir: () => String.raw`\\?\C:\Edwin install`,
     modulePath: (p: string) => { resolved.push(p); return null; },
   } });
   vm.runInContext(coreSource('scheme').text, ctx);
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
-  const modules = ctx.EdNativeHost.createHost().modules;
+  const host = ctx.EdNativeHost.createHost();
+  assert.deepEqual([...host.loadPath], ['/.config/edwin/lisp', 'C:/Edwin install/modules/notmuch/1.0.0']);
+  const modules = host.modules;
   const local = String.raw`\\?\C:\plugins\x.dll`;
   assert.equal(modules.load(local), false);
   for (const path of [String.raw`\\host\share\x.dll`, String.raw`\\?\UNC\host\share\x.dll`,
@@ -280,7 +283,7 @@ test('a slow frame open leaves the whole welcome deadline after hello', () => {
     __n: {
       shippedConfig: (name: string) => shipped.get(name) ?? null,
       now: () => now, args: () => [], client: () => true, windows: () => false, edwind: () => ['/test.sock', 1],
-      moduleSuffix: () => null, workerCount: () => 1,
+      moduleSuffix: () => null, installedDataDir: () => '/share/edwin', workerCount: () => 1,
       env: () => null, cwd: () => '/', readFile: () => null, readFileBytes: () => null, mkdirs() {}, guiSize: () => null,
       realpath: () => null,
       ttyOpen: () => true, ttySize: () => [80, 24], ttyWrite() {}, ttyFlush() {}, ttyClose() {},

@@ -72,7 +72,12 @@ function config(name: string) {
   return src && Object.hasOwn(src, name) ? src[name] : null;
 }
 /* (require 'feature) and (load "file") read through the load path: the shipped files answer by basename. */
-function readFile(p: string) { const base = String(p).replace(/^.*\//, ''); return config(base); }
+function readFile(p: string) {
+  const base = String(p).replace(/^.*\//, '');
+  if (base === 'notmuch.scm' && !globalThis.Ed?.sync?.welcome)
+    return globalThis.L.signal('user-error', 'Notmuch is unavailable in a standalone browser. Attach to edwind or use desktop Edwin.');
+  return config(base);
+}
 const camel = (name: string) => name.replace(/-([a-z])/g, (m, c: string) => c.toUpperCase());
 const page: EdHostPage = {
   getAttr(name) { return root.dataset[camel(name)]; },

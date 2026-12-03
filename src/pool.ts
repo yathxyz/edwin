@@ -1832,8 +1832,8 @@ D('thread-grep', 'REGEXP . BUFFERS', 'Every match of REGEXP in BUFFERS (default:
   p.then(res => settleFuture(f, 'done', toList(res), null, new Map()), e => settleFuture(f, e.kind === 'thread-cancelled' ? 'cancelled' : 'failed', undefined, e, new Map()));
   return f;
 });
-D('process-run-async', 'ARGV [:timeout SECONDS] [:on-output PROC]',
-  'Start literal ARGV with stdin closed. Return a future of #(exit-code stdout stderr); the code is #f on signal. PROC receives a stream symbol (stdout or stderr) and an incremental UTF-8 string. A runtime timeout (default 120 seconds) stops the process and fails the future. Use future-cancel to stop it explicitly.',
+D('process-run-async', 'ARGV [:timeout SECONDS] [:on-output PROC] [:input TEXT] [:output-file PATH]',
+  'Start literal ARGV. :input is UTF-8 text (at most 4 MiB), or #f for closed stdin. Return a future of #(exit-code stdout stderr); the code is #f on signal. :output-file saves raw stdout to a new file only on success and returns empty stdout. PROC receives incremental UTF-8 stdout (unless saved to a file) and stderr. A runtime timeout (default 120 seconds) stops the process and fails the future. Use future-cancel to stop it explicitly.',
   ([args, ...opts]: SchemeValue[]) => {
     const who = 'process-run-async';
     if (Ed.proc.replaying() || globalThis.EdCursors?.replaying())
@@ -1846,16 +1846,24 @@ D('process-run-async', 'ARGV [:timeout SECONDS] [:on-output PROC]',
     const argv = arr(args).map(x => S.str(x, who));
     if (!argv[0] || argv.some(s => s.includes('\0'))) throw mkErr('process-error', `${who}: expected a nonempty program and NUL-free arguments`);
     let ms = 120_000, callback: SchemeValue = false;
+    let input: string | null = null, file: string | undefined;
     for (let i = 0; i < opts.length; i += 2) {
       const key = opts[i], v = opts[i + 1];
       if (v === undefined) throw mkErr('wrong-number-of-arguments', `${who}: missing option value`);
       if (key === intern(':on-output')) callback = v === false ? false : S.proc(v, who);
+      else if (key === intern(':input')) input = v === false ? null : S.str(v, who);
+      else if (key === intern(':output-file')) file = v === false ? undefined : S.str(v, who);
       else if (key === intern(':timeout')) {
         const seconds = S.num(v, who);
         if (!(seconds >= 0 && seconds <= 0x7fffffff / 1000)) throw mkErr('range-error', `${who}: invalid timeout`);
         ms = Math.ceil(seconds * 1000);
       } else throw mkErr('error', `${who}: unknown option ${L.write(key)}`);
     }
+    if (file !== undefined && (!file || file.includes('\0')))
+      throw mkErr('process-error', `${who}: expected a nonempty, NUL-free output file name`);
+    const limit = 4 << 20;
+    if (input && (input.length > limit || (input.length > limit / 3 && new TextEncoder().encode(input).length > limit)))
+      throw mkErr('process-error', `${who}: input exceeds 4 MiB`);
     const f = new Future();
     f.status = 'running';
     const output = !callback ? undefined : (stream: 'stdout' | 'stderr', text: string) => {
@@ -1865,14 +1873,14 @@ D('process-run-async', 'ARGV [:timeout SECONDS] [:on-output PROC]',
     };
     let result: Promise<SchemeValue>;
     if (hub) {
-      const run = hub(argv, ms, output);
+      const run = hub(argv, ms, output, input, file);
       result = run.result;
       f.cancelWait = run.cancel;
     } else {
-      result = Ed.host.runProgram!(argv[0], argv.slice(1), null, ms, output && ((out, err) => {
+      result = Ed.host.runProgram!(argv[0], argv.slice(1), input, ms, output && ((out, err) => {
         if (out) output('stdout', out);
         if (err) output('stderr', err);
-      }), cancel => { f.cancelWait = cancel; }).then(r => {
+      }), cancel => { f.cancelWait = cancel; }, file).then(r => {
         if (r.status === 'timeout') throw mkErr('timeout', `${who}: process timed out`);
         if (r.status !== 'exited') throw mkErr('process-error', `${who}: ${r.error || r.status}`);
         if (r.stdoutTruncated || r.stderrTruncated) throw mkErr('process-error', `${who}: output exceeds capture limit`);

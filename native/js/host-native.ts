@@ -17,6 +17,8 @@ const env = (k: string) => { const v = N.env(k); return v === undefined || v ===
    was made). */
 let HOME = '/', CWD = '/', CONFIG_DIR = '/', STATE_DIR = '/', TEMP: string[] = [];
 const slashes = (p: string) => windows ? p.replace(/\\/g, '/') : p;
+const fromSystemPath = (p: string) => windows
+  ? slashes(p).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '') : p;
 const VOLUME = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?)/i;
 const join = (a: string, b: string) => (b.startsWith('/') || (windows && VOLUME.test(b)) ? b : (a.endsWith('/') ? a : a + '/') + b);
 const dirname = (p: string) => {
@@ -47,8 +49,7 @@ function truename(name: string) {
   const p = resolve(name), real = N.realpath(p);
   if (!real) return p;
   if (!windows) return real;
-  const s = slashes(real).replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/i, '');
-  return normalize(s);
+  return normalize(fromSystemPath(real));
 }
 function readDirs() {
   HOME = slashes(env('HOME') || (windows && env('USERPROFILE')) || '/');
@@ -358,10 +359,10 @@ let warnedProgramEncoding = false;
 function runProgram(program: string, args: string[], input: string | number | null, timeoutMs: number,
   onOutput?: (stdout: string, stderr: string) => void,
   register?: (cancel: () => void, authorizeCommit?: () => void) => void,
-  sshGeneration?: number, rawStdout = false, stagedWrite = false, streamStdout = false): Promise<EdProgramResult> {
+  outputFile?: string, sshGeneration?: number, rawStdout = false, stagedWrite = false, streamStdout = false): Promise<EdProgramResult> {
   const { promise, resolve } = Promise.withResolvers<EdProgramResult>();
   let id: number;
-  try { id = sshGeneration === undefined ? N.programStart(program, args, input, timeoutMs) : N.programStart(program, args, input, timeoutMs, sshGeneration); }
+  try { id = N.programStart(program, args, input, timeoutMs, sshGeneration, outputFile); }
   catch (e) { resolve({ status: 'error', stdout: '', stderr: '', error: String(e) }); return promise; }
   let stdout = '', stderr = '', stdoutInvalidUtf8 = false;
   const stdoutChunks: string[] | undefined = sshGeneration === undefined || streamStdout ? undefined : [];
@@ -527,28 +528,17 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
     workers: true, makeWorkerSource,
     get workerCount() { return N.workerCount(); },
     get dirs() { return { home: HOME, cwd: CWD, config: CONFIG_DIR, state: STATE_DIR }; },
-    get loadPath() { return [join(CONFIG_DIR, 'lisp')]; },
+    get loadPath() {
+      const dirs = [join(CONFIG_DIR, 'lisp')], root = N.installedDataDir();
+      if (root) dirs.push(join(fromSystemPath(root), 'modules/notmuch/1.0.0'));
+      return dirs;
+    },
     /* The program has started: its directories, its storage file. */
     init() {
       readDirs(); listCache = null;
       globalThis.EdPool.setSize(N.workerCount());
-      if (localPrograms) this.runProgram = async (program, args, input, timeout, output, register, file) => {
-        if (file === undefined) return runProgram(program, args, input, timeout, output, register);
-        const result = await runProgram(program, args, input, timeout, undefined, register, undefined, true);
-        const raw = result.stdout;
-        result.stdout = '';
-        if (result.status === 'exited' && result.code === 0 && !result.stdoutTruncated) {
-          try {
-            const bytes = new Uint8Array(raw.length);
-            for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
-            N.writeFile(resolve(file), bytes, true);
-          } catch (e) {
-            result.status = 'error';
-            result.error = `${file}: ${String(e instanceof Error ? e.message : e)}`;
-          }
-        }
-        return result;
-      };
+      if (localPrograms) this.runProgram = (program, args, input, timeout, output, register, file) =>
+        runProgram(program, args, input, timeout, output, register, file === undefined ? undefined : resolve(file));
       if (storage.open) storage.open(join(STATE_DIR, 'storage.json'));
     },
   };
@@ -561,7 +551,7 @@ globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dir
   protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential,
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
-      input, 120_000, output, register, generation, rawStdout, stagedWrite, streamStdout),
+      input, 120_000, output, register, undefined, generation, rawStdout, stagedWrite, streamStdout),
   get HOME() { return HOME; }, get CWD() { return CWD; },
   get CONFIG_DIR() { return CONFIG_DIR; }, get STATE_DIR() { return STATE_DIR; } };
 })();

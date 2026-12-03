@@ -13,7 +13,7 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   assert.ok(web, 'Set EDWIN_WEB to the edwin-web build output');
   const server = createServer((req, res) => {
     const file = (req.url || '/').split('?')[0];
-    if (!/^\/(?:index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm)?$/.test(file)) { res.writeHead(404).end(); return; }
+    if (!/^\/(?:index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm|modules\/notmuch\/1\.0\.0\/notmuch\.scm)?$/.test(file)) { res.writeHead(404).end(); return; }
     const type = file === '/' || file.endsWith('.html') ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : 'text/plain';
     res.setHeader('Content-Security-Policy', "connect-src 'self'; font-src 'self'");
     try { res.setHeader('Content-Type', type + '; charset=utf-8'); res.end(readFileSync(join(web, file === '/' ? 'index.html' : file))); }

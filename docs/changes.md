@@ -1,5 +1,15 @@
 # Edwin release highlights
 
+## 0.6.2
+
+- Installed Edwin can `(require 'notmuch)`. The optional GPL mail reader ships as a
+  separate Scheme file with its LICENSE, not in Edwin's MIT core.
+- Mail searches, threads and editable drafts work in attached frames. The daemon owns
+  the buffers; its same-host process hub runs notmuch and the configured sendmail. Standalone
+  desktop uses local processes. `C-g` cancels a search in either mode.
+- Sending is off until `notmuch-sendmail-command` is set and still requires typing `yes`
+  after reviewing the recipients.
+
 ## 0.6.1
 
 - Dired is a Scheme mode. Inspect its commands with `procedure-source` and redefine one with

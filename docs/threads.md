@@ -77,10 +77,13 @@ pending result; the underlying request need not stop. Cleanup thunks still run.
 
 ### Asynchronous processes
 
-`(process-run-async argv [:timeout seconds] [:on-output proc])` starts a program with
-literal string arguments and closed stdin, and returns a future immediately. No pool worker is
-needed. Each callback receives `'stdout` or `'stderr` and a chunk of UTF-8 text (not necessarily
-a line). Use short synchronous callbacks as with `future-then`. On ordinary exit, including a
+`(process-run-async argv [:timeout seconds] [:on-output proc] [:input text] [:output-file path])`
+starts a program with literal string arguments and returns a future immediately. No pool worker is
+needed. Stdin is closed by default; `:input` writes up to 4 MiB of UTF-8 before closing it.
+`:output-file` publishes raw stdout to a **new** file on successful exit; the result's stdout
+is then empty and callbacks receive only stderr. On edwind the destination must pass its
+writable-path policy. Each callback receives `'stdout` or `'stderr` and a chunk of UTF-8 text
+(not necessarily a line). Use short synchronous callbacks as with `future-then`. On ordinary exit, including a
 nonzero code, the value is `#(exit-code stdout stderr)`; the code is `#f` on signal. Capture
 is bounded to 4 MiB per stream; overflow is a `process-error`, not a successful partial result.
 The run and its `:on-output` callbacks belong to the future, not the buffer
