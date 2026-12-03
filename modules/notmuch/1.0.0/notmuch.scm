@@ -21,16 +21,24 @@
   (string-trim (regexp-replace (regexp "[\\t\\r\\n\\u2028\\u2029]+")
                                (notmuch--safe-text text) " ")))
 
+;; A served frame dispatches commands by name. Keep the MIME tree, row targets,
+;; draft state and process authority together in the image that owns the buffer.
+(define notmuch--read (if (image-server?) read-string read-minibuffer-string))
+(define notmuch--buffer (if (image-server?) get-shared-buffer-create get-buffer-create))
+(define (notmuch--present)
+  (if (image-server?) (present-buffer (current-buffer)) (switch-to-buffer (current-buffer))))
+
 (define (notmuch--process argv input output-file)
-  (let* ((result (local-process-run argv input output-file))
-         (status (vector-ref result 0))
-         (code (vector-ref result 1)))
-    (if (and (eq? status 'exited) (equal? code 0))
-        (vector-ref result 2)
-        (let ((detail (notmuch--one-line
-                       (string-append (vector-ref result 4) " " (vector-ref result 3)))))
-          (user-error "%s: %s%s" (car argv) (or code status)
-                      (if (string=? detail "") "" (string-append ": " detail)))))))
+  (call-with-editor-io notmuch--run-process argv input output-file))
+
+(define (notmuch--run-process argv input output-file)
+  (let* ((run (process-run-async argv :input input :output-file output-file))
+         (result (unwind-protect (touch run) (future-cancel run)))
+         (code (vector-ref result 0)))
+    (if (equal? code 0) (vector-ref result 1)
+        (signal (if code 'user-error 'process-error)
+                (format "%s: %s: %s" (car argv) (or code "terminated")
+                        (notmuch--one-line (vector-ref result 2)))))))
 
 (define (notmuch--run . args)
   (notmuch--process (cons notmuch-program args) #f #f))
@@ -100,7 +108,8 @@
     (setq-local notmuch--rows (reverse rows))
     (goto-char (or target backup (and (pair? notmuch--rows) (caar notmuch--rows)) (point-min)))
     (set-buffer-read-only! #t)
-    (set-buffer-modified-p #f)))
+    (set-buffer-modified-p #f)
+    (notmuch--present)))
 
 (define (notmuch--row-at-point)
   (let ((row (assv (line-beginning-position) notmuch--rows)))
@@ -120,22 +129,24 @@
 (define-command (notmuch-next-thread)
   "Move to the next thread or Hello entry."
   (interactive)
-  (notmuch--step-row #t))
+  (notmuch--step-row #t)
+  (notmuch--present))
 
 (define-command (notmuch-previous-thread)
   "Move to the previous thread or Hello entry."
   (interactive)
-  (notmuch--step-row #f))
+  (notmuch--step-row #f)
+  (notmuch--present))
 
 (define-command (notmuch-first-thread)
   "Move to the first thread or Hello entry."
   (interactive)
-  (when (pair? notmuch--rows) (goto-char (caar notmuch--rows))))
+  (when (pair? notmuch--rows) (goto-char (caar notmuch--rows)) (notmuch--present)))
 
 (define-command (notmuch-last-thread)
   "Move to the last thread or Hello entry."
   (interactive)
-  (when (pair? notmuch--rows) (goto-char (caar (reverse notmuch--rows)))))
+  (when (pair? notmuch--rows) (goto-char (caar (reverse notmuch--rows))) (notmuch--present)))
 
 (define (notmuch--saved-rows)
   (let loop ((saved notmuch-saved-searches) (rows '()))
@@ -154,7 +165,7 @@
   (let* ((anchor (and (eq? (major-mode) 'notmuch-hello-mode) (notmuch--row-at-point)))
          (saved (notmuch--saved-rows))
          (tags (notmuch--json "search" "--format=json" "--output=tags" "--" "*")))
-    (switch-to-buffer "*notmuch-hello*")
+    (set-buffer (notmuch--buffer "*notmuch-hello*"))
     (unless (eq? (major-mode) 'notmuch-hello-mode) (notmuch-hello-mode))
     (notmuch--paint-list
      "notmuch   [s] Search   [m] Compose   [RET] Open"
@@ -185,7 +196,7 @@
 
 (define (notmuch--search-display query anchor #!optional alternate)
   (let ((threads (notmuch--json "search" "--format=json" "--sort=newest-first" "--" query)))
-    (switch-to-buffer "*notmuch-search*")
+    (set-buffer (notmuch--buffer "*notmuch-search*"))
     (unless (eq? (major-mode) 'notmuch-search-mode) (notmuch-search-mode))
     (setq-local notmuch--query query)
     (notmuch--paint-list (string-append "Search: " (notmuch--one-line query))
@@ -195,14 +206,14 @@
 (define-command (notmuch-search #!optional query)
   "Search the local notmuch index; without QUERY, prompt for it."
   (interactive)
-  (let ((query (string-trim (or query (read-minibuffer-string "Notmuch search: ")))))
+  (let ((query (string-trim (or query (notmuch--read "Notmuch search: ")))))
     (when (string=? query "") (user-error "Enter a search query (or * for all mail)"))
     (notmuch--search-display query #f)))
 
 (define-command (notmuch-search-by-tag)
   "Search all mail for a tag."
   (interactive)
-  (notmuch-search (notmuch--query-term "tag" (read-minibuffer-string "Search for tag: "))))
+  (notmuch-search (notmuch--query-term "tag" (notmuch--read "Search for tag: "))))
 
 (define (notmuch--require-search)
   (if (eq? (major-mode) 'notmuch-search-mode) notmuch--query
@@ -232,22 +243,27 @@
     (if (pair? ids) (notmuch--reply (notmuch--query-term "id" (car ids)) #t)
         (user-error "No message in the selected thread"))))
 
-(define (notmuch--change-thread-tag change)
+(define (notmuch--tag-change change prompt)
+  (if prompt (string-append change (string-trim (notmuch--read prompt))) change))
+
+;; Resolve the selected identity before asking: another frame can move point
+;; in the shared buffer while this frame is in its minibuffer.
+(define (notmuch--change-thread-tag change #!optional prompt)
   (let* ((current (notmuch--require-row))
          (query (notmuch--require-search))
          (tail (member current (map cdr notmuch--rows))))
-    (notmuch--tag current (list change))
+    (notmuch--tag current (list (notmuch--tag-change change prompt)))
     (notmuch--search-display query current (and (pair? (cdr tail)) (cadr tail)))))
 
 (define-command (notmuch-search-add-tag)
   "Add a tag to the thread at point."
   (interactive)
-  (notmuch--change-thread-tag (string-append "+" (string-trim (read-minibuffer-string "Add tag: ")))))
+  (notmuch--change-thread-tag "+" "Add tag: "))
 
 (define-command (notmuch-search-remove-tag)
   "Remove a tag from the thread at point."
   (interactive)
-  (notmuch--change-thread-tag (string-append "-" (string-trim (read-minibuffer-string "Remove tag: ")))))
+  (notmuch--change-thread-tag "-" "Remove tag: "))
 
 (define-command (notmuch-search-archive)
   "Remove the inbox tag from the thread at point."
@@ -268,20 +284,20 @@
   "Restrict the current search by an additional notmuch expression."
   (interactive)
   (let* ((current (notmuch--require-search))
-         (filter (string-trim (read-minibuffer-string "Filter search: "))))
+         (filter (string-trim (notmuch--read "Filter search: "))))
     (unless (string=? filter "") (notmuch-search (notmuch--and-query current filter)))))
 
 (define-command (notmuch-search-filter-by-tag)
   "Restrict the current search to a tag."
   (interactive)
   (let* ((current (notmuch--require-search))
-         (tag (string-trim (read-minibuffer-string "Filter by tag: "))))
+         (tag (string-trim (notmuch--read "Filter by tag: "))))
     (unless (string=? tag "") (notmuch-search (notmuch--and-query current (notmuch--query-term "tag" tag))))))
 
 (define-command (notmuch-search-edit)
   "Edit and rerun the current search expression."
   (interactive)
-  (notmuch-search (read-minibuffer-string "Edit search: " (notmuch--require-search))))
+  (notmuch-search (notmuch--read "Edit search: " (notmuch--require-search))))
 
 (define notmuch--navigation-keys
   '(("n" . notmuch-next-thread) ("p" . notmuch-previous-thread)
@@ -463,10 +479,9 @@
 (defvar-local notmuch--show-entries '())
 (defvar-local notmuch--show-spans '())
 
+;; Each displayed span is #(start entry). Action targets are text properties
+;; on the rendered controls, never reconstructed from untrusted message text.
 ;; Each entry is #(message depth expanded? show-headers? expanded-folds).
-;; Each displayed span is #(start entry actions); each action is
-;; #(start end kind value). These are editor positions captured while inserting,
-;; never reconstructed from untrusted message text.
 (define (notmuch--show-id entry) (notmuch--get (vector-ref entry 0) "id"))
 (define (notmuch--show-entry-query entry) (notmuch--query-term "id" (notmuch--show-id entry)))
 
@@ -508,9 +523,7 @@
     (if span (vector-ref span 1) (user-error "No Notmuch message at point"))))
 
 (define (notmuch--show-action-at-point)
-  (let ((span (notmuch--show-span-at-point)) (pos (point)))
-    (and span (find (lambda (action) (and (<= (vector-ref action 0) pos) (< pos (vector-ref action 1))))
-                    (vector-ref span 2)))))
+  (get-text-property (point) 'notmuch-action))
 
 (define (notmuch--show-attachment-number part)
   (let ((id (notmuch--get part "id")))
@@ -560,11 +573,11 @@
       (for-each
        (lambda (item)
          (let* ((mail (vector-ref item 0)) (headers (notmuch--get mail "headers" '()))
-                (expanded? (vector-ref item 2)) (start (point)) (actions '()))
+                (expanded? (vector-ref item 2)) (start (point)))
            (define (action! kind value write-row)
              (let ((beg (point)))
                (write-row)
-               (set! actions (cons (vector beg (point) kind value) actions))
+               (put-text-property beg (point) 'notmuch-action (cons kind value))
                (when (and (eq? item entry) target-action (eq? kind (car target-action))
                           (equal? value (cdr target-action)))
                  (set! target beg))))
@@ -592,26 +605,27 @@
                                    (notmuch--one-line (notmuch--get part "filename" "(unnamed)")) " ("
                                    (notmuch--one-line (notmuch--mime-type part)) ")]\n"))))
               (notmuch--mime-attachments (notmuch--get mail "body" '()))))
-           (set! spans (cons (vector start item (reverse actions)) spans))
+           (set! spans (cons (vector start item) spans))
            (insert "\n")))
        notmuch--show-entries)
       (setq-local notmuch--show-spans (reverse spans))
       (set-buffer-modified-p #f)
-      (goto-char target))))
+      (goto-char target))
+    (notmuch--present)))
 
 (define-command (notmuch-show #!optional query)
   "Show the complete threads containing messages matching QUERY."
   (interactive)
-  (let ((query (string-trim (or query (read-minibuffer-string "Notmuch show query: ")))))
+  (let ((query (string-trim (or query (notmuch--read "Notmuch show query: ")))))
     (when (string-null? query) (user-error "Enter a notmuch query"))
     (let* ((result (notmuch--show-build (notmuch--show-fetch query) '()))
            (name (format #f "*Notmuch Show: ~a*" (notmuch--one-line query)))
            (existing (get-buffer name))
            (buf (if (and existing (not (with-current-buffer existing
                                         (equal? notmuch--show-query query))))
-                    (get-buffer-create (generate-new-buffer-name name))
-                    (get-buffer-create name))))
-      (switch-to-buffer buf)
+                    (notmuch--buffer (generate-new-buffer-name name))
+                    (notmuch--buffer name))))
+      (set-buffer buf)
       (unless (eq? (major-mode) 'notmuch-show-mode) (notmuch-show-mode))
       (setq-local notmuch--show-query query notmuch--show-entries (cdr result))
       (notmuch--show-render (car result))
@@ -647,7 +661,7 @@
          (target (find (lambda (span)
                          (and ((if forward? > <) (vector-ref span 0) pos)
                               (or (not expanded?) (vector-ref (vector-ref span 1) 2)))) spans)))
-    (if target (goto-char (vector-ref target 0))
+    (if target (begin (goto-char (vector-ref target 0)) (notmuch--present))
         (message (if forward? "No next Notmuch message" "No previous Notmuch message")))))
 
 (define-command (notmuch-show-next-message)
@@ -681,17 +695,17 @@
   (let* ((entry (notmuch--show-current-entry)) (action (notmuch--show-action-at-point))
          (query (notmuch--show-entry-query entry))
          (parts (notmuch--mime-attachments (notmuch--get (vector-ref entry 0) "body" '())))
-         (part (cond ((and action (eq? (vector-ref action 2) 'attachment)) (vector-ref action 3))
+         (part (cond ((and action (eq? (car action) 'attachment)) (cdr action))
                      ((null? parts) (user-error "This message has no attachments"))
                      ((null? (cdr parts)) (car parts))
                      (else
                       (let ((part-number (string-trim
-                                          (read-minibuffer-string
+                                          (notmuch--read
                                            (format #f "Attachment part (~a): "
                                                    (string-join (map notmuch--show-attachment-number parts) ", "))))))
                         (or (find (lambda (part) (string=? part-number (notmuch--show-attachment-number part))) parts)
                             (user-error "No attachment with that part number"))))))
-         (path (read-minibuffer-string "Save attachment to: ")))
+         (path (notmuch--read "Save attachment to: ")))
     (when (string-null? (string-trim path)) (user-error "Enter an attachment destination"))
     (notmuch--process (list notmuch-program "show" "--format=raw" "--decrypt=false" "--exclude=false"
                            (string-append "--part=" (notmuch--show-attachment-number part)) "--" query)
@@ -703,8 +717,8 @@
   (interactive)
   (let ((action (notmuch--show-action-at-point)))
     (cond ((not action) (notmuch-show-toggle-message))
-          ((eq? (vector-ref action 2) 'attachment) (notmuch-show-save-attachment))
-          (else (let* ((entry (notmuch--show-current-entry)) (n (vector-ref action 3)) (open (vector-ref entry 4)))
+          ((eq? (car action) 'attachment) (notmuch-show-save-attachment))
+          (else (let* ((entry (notmuch--show-current-entry)) (n (cdr action)) (open (vector-ref entry 4)))
                   (vector-set! entry 4 (if (memv n open) (filter (lambda (id) (not (= n id))) open) (cons n open)))
                   (notmuch--show-render entry (cons 'fold n)))))))
 
@@ -715,28 +729,26 @@
   "Compose a reply to all recipients of the current message."
   (interactive) (notmuch--reply (notmuch--show-entry-query (notmuch--show-current-entry)) #t))
 
-(define (notmuch--show-change-tags changes)
+(define (notmuch--show-change-tag change #!optional prompt)
   (let ((buf (current-buffer)) (view-query notmuch--show-query)
         (query (notmuch--show-entry-query (notmuch--show-current-entry))))
-    (notmuch--tag query changes)
+    (notmuch--tag query (list (notmuch--tag-change change prompt)))
     (notmuch--show-refresh-in-buffer buf view-query)))
 
 (define-command (notmuch-show-add-tag)
   "Add a tag to the current message."
   (interactive)
-  (notmuch--show-change-tags
-   (list (string-append "+" (string-trim (read-minibuffer-string "Add tag: "))))))
+  (notmuch--show-change-tag "+" "Add tag: "))
 (define-command (notmuch-show-remove-tag)
   "Remove a tag from the current message."
   (interactive)
-  (notmuch--show-change-tags
-   (list (string-append "-" (string-trim (read-minibuffer-string "Remove tag: "))))))
+  (notmuch--show-change-tag "-" "Remove tag: "))
 (define-command (notmuch-show-mark-read)
   "Remove the unread tag from the current message."
-  (interactive) (notmuch--show-change-tags '("-unread")))
+  (interactive) (notmuch--show-change-tag "-unread"))
 (define-command (notmuch-show-archive)
   "Remove the inbox tag from the current message."
-  (interactive) (notmuch--show-change-tags '("-inbox")))
+  (interactive) (notmuch--show-change-tag "-inbox"))
 (define-command (notmuch-show-archive-thread)
   "Remove the inbox tag from all messages currently listed in Show."
   (interactive)
@@ -762,8 +774,8 @@
 
 ;;; Compose and reply
 
-(defcustom notmuch-sendmail-command '("sendmail" "-t")
-  "Literal argv for a sendmail-style program that reads the message on stdin.
+(defcustom notmuch-sendmail-command #f
+  "Sending is disabled unless set to literal argv for a sendmail-style program reading stdin.
 It must take recipients only from To, Cc, and Bcc, and strip Bcc before delivery.")
 (defcustom notmuch-sent-folder #f
   "Maildir-relative folder for a sent copy, or #f to disable filing.")
@@ -874,8 +886,8 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
       (string-append (notmuch--compose-phrase (cdr identity)) " <" (car identity) ">")))
 
 (define (notmuch--compose-open from headers citation reply?)
-  (let ((draft (get-buffer-create (generate-new-buffer-name "*notmuch draft*"))))
-    (switch-to-buffer draft)
+  (let ((draft (notmuch--buffer (generate-new-buffer-name "*notmuch draft*"))))
+    (set-buffer draft)
     (notmuch-compose-mode)
     (setq-local notmuch--compose-state 'draft)
     (insert "From: " from "\nTo: ")
@@ -893,6 +905,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
         (when citation (insert "\n\n" citation))
         (goto-char (if reply? body-position recipient-position))))
     (set-buffer-modified-p #f)
+    (notmuch--present)
     draft))
 
 (define-command (notmuch-compose)
@@ -1109,21 +1122,28 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (when (memq buffer (buffer-list)) (kill-buffer buffer))
   (message "Mail sent and filed in ~a" folder))
 
-(define (notmuch--compose-confirm recipients)
+(define (notmuch--compose-confirm recipients argv)
   ;; A long recipient list can be clipped in the one-line terminal minibuffer.
-  (let ((review (get-buffer-create (generate-new-buffer-name "*notmuch send confirmation*"))))
-    (with-current-buffer review
-      (insert "Confirm sending this message to:\n\n"
-              (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
-              "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
-      (special-mode)
-      (set-buffer-read-only! #t)
-      (goto-char (point-min))
-      (set-buffer-modified-p #f))
-    (switch-to-buffer review)
+  (let ((review (notmuch--buffer (generate-new-buffer-name "*notmuch send confirmation*"))))
     (unwind-protect
-        (string=? "yes" (read-minibuffer-string
-                         (string-append "Send to " recipients "? (type yes to send): ")))
+        (begin
+          (with-current-buffer review
+            (insert "Confirm sending this message to:\n\n"
+                    (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
+                    "\n\nTransport argv: "
+                    ;; Quote argument boundaries and escape nonprinting/bidi characters.
+                    (string-map (lambda (c) (if (char<=? #\space c #\~) c
+                                                (format "\\x%x;" (char->integer c))))
+                                (format "~s" argv))
+                    "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
+            (special-mode)
+            (set-buffer-read-only! #t)
+            (goto-char (point-min))
+            (set-buffer-modified-p #f))
+          (set-buffer review)
+          (notmuch--present)
+          (string=? "yes" (notmuch--read
+                           (string-append "Send to " recipients "? (type yes to send): "))))
       (when (memq review (buffer-list)) (kill-buffer review)))))
 
 (define-command (notmuch-compose-send)
@@ -1132,11 +1152,16 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (let ((buffer (current-buffer)))
     (unless (and (eq? (major-mode) 'notmuch-compose-mode) (eq? notmuch--compose-state 'draft))
       (user-error "This buffer is not an unsent notmuch draft"))
-    (let* ((snapshot (buffer-string))
+    (if (not notmuch-sendmail-command)
+        (message "Sending disabled: set notmuch-sendmail-command")
+        (notmuch--send-draft buffer))))
+
+(define (notmuch--send-draft buffer)
+    (let* ((argv (notmuch--compose-transport))
+           (snapshot (buffer-string))
            (delivery (notmuch--compose-delivery snapshot))
-           (argv (notmuch--compose-transport))
            (folder (notmuch--compose-folder)))
-      (if (not (notmuch--compose-confirm (vector-ref delivery 2)))
+      (if (not (notmuch--compose-confirm (vector-ref delivery 2) argv))
           (message "Mail not sent; draft kept")
           (begin
             (unless (and (memq buffer (buffer-list))
@@ -1148,9 +1173,16 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
               (notmuch--compose-state! buffer 'sending)
               (set-buffer-read-only! #t buffer)
               (guard (failure
+                      ((or (quit? failure) (timeout? failure)
+                           (and (condition? failure)
+                                (memq (access-condition failure 'kind) '(hub-error process-error thread-cancelled))))
+                       (notmuch--compose-state! buffer 'delivery-unknown)
+                       (user-error "No transport acknowledgement; delivery unknown. Check before resending."))
                       (else (notmuch--compose-state! buffer 'draft)
                             (set-buffer-read-only! previous-read-only buffer)
                             (raise failure)))
+                (unless (equal? argv (buffer-local-value 'notmuch-sendmail-command buffer))
+                  (user-error "Transport changed during confirmation; mail not sent"))
                 (notmuch--process argv (vector-ref delivery 0) #f)))
             ;; The transport has accepted the message. Nothing below may make this draft sendable again.
             (notmuch--compose-state! buffer 'sent)
@@ -1159,7 +1191,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
                   (with-current-buffer buffer (setq-local notmuch--compose-pending-copy copy))
                   (notmuch--compose-file-copy buffer folder copy))
                 (begin (when (memq buffer (buffer-list)) (kill-buffer buffer))
-                       (message "Mail sent"))))))))
+                       (message "Mail sent")))))))
 
 (define-command (notmuch-compose-retry-filing)
   "File this already-sent draft using the current sent folder; do not send it again."
@@ -1177,7 +1209,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (let ((buffer (current-buffer)) (state notmuch--compose-state))
     (unless (and (eq? (major-mode) 'notmuch-compose-mode) (memq state '(draft sent)))
       (user-error "There is no notmuch draft to discard"))
-    (when (and (string=? "yes" (read-minibuffer-string "Discard this draft buffer? (type yes): "))
+    (when (and (string=? "yes" (notmuch--read "Discard this draft buffer? (type yes): "))
                (memq buffer (buffer-list))
                (eq? (buffer-local-value 'notmuch--compose-state buffer) state))
       (kill-buffer buffer))))
@@ -1188,10 +1220,17 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 (evil-define-key '(normal insert visual replace operator motion emacs) 'notmuch-compose-mode
   "C-c C-c" 'notmuch-compose-send "C-c C-s" 'notmuch-compose-send "C-c C-k" 'notmuch-compose-discard)
 
-;; These commands can wait for a subprocess or minibuffer input.
+;; Only a standalone desktop owns its local image. Attached frames use the
+;; daemon's commands even for navigation: row and MIME identities aren't text.
 (for-each
- set-command-cooperative!
+ (lambda (command)
+   (set-command-cooperative! command)
+   (unless (image-local?) (set-command-where! command 'server)))
  '(notmuch notmuch-hello notmuch-hello-open
+   notmuch-next-thread notmuch-previous-thread notmuch-first-thread notmuch-last-thread
+   notmuch-show-next-message notmuch-show-previous-message
+   notmuch-show-next-open-message notmuch-show-previous-open-message
+   notmuch-show-toggle-message notmuch-show-toggle-headers
    notmuch-search notmuch-search-by-tag notmuch-search-refresh notmuch-search-open
    notmuch-search-reply notmuch-search-reply-all notmuch-search-add-tag notmuch-search-remove-tag
    notmuch-search-archive notmuch-search-mark-read notmuch-search-filter notmuch-search-filter-by-tag
@@ -1199,5 +1238,24 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
    notmuch-show-activate notmuch-show-reply notmuch-show-reply-all notmuch-show-add-tag
    notmuch-show-remove-tag notmuch-show-mark-read notmuch-show-archive notmuch-show-archive-thread
    notmuch-compose notmuch-compose-send notmuch-compose-discard notmuch-compose-retry-filing))
+
+;; A shared listing can be repainted with different identities at exactly the
+;; same character offsets. Resolve point only against the frame's version.
+(for-each (lambda (command) (put command 'server-row-target #t))
+          '(notmuch-hello-open notmuch-next-thread notmuch-previous-thread
+            notmuch-search-open notmuch-search-reply notmuch-search-reply-all
+            notmuch-search-add-tag notmuch-search-remove-tag notmuch-search-mark-read notmuch-search-archive
+            notmuch-show-next-message notmuch-show-previous-message
+            notmuch-show-next-open-message notmuch-show-previous-open-message
+            notmuch-show-toggle-message notmuch-show-toggle-headers notmuch-show-activate notmuch-show-save-attachment
+            notmuch-show-reply notmuch-show-reply-all notmuch-show-add-tag notmuch-show-remove-tag
+            notmuch-show-mark-read notmuch-show-archive))
+
+;; These commands only position the cursor. Finish the motion before the next
+;; key computes its target (e.g. N immediately followed by reply-all).
+(for-each (lambda (command) (put command 'server-motion #t))
+          '(notmuch-next-thread notmuch-previous-thread notmuch-first-thread notmuch-last-thread
+            notmuch-show-next-message notmuch-show-previous-message
+            notmuch-show-next-open-message notmuch-show-previous-open-message))
 
 (provide 'notmuch)

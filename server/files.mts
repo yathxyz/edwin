@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { PathError } from './paths.mts';
+import { canonicalFilePath, PathError } from './paths.mts';
 import '../src/file-codec.ts';
 
 const windows = process.platform === 'win32';
@@ -148,6 +148,36 @@ export function saveAtomic(real: string, text: string, format: EdFileFormat, bef
   fsyncDir(dir);
   const stat = fs.statSync(real);
   return { bytes: buf.length, stat, hash: sha256(text), trailing: !buf.length || appendNewline || text.endsWith('\n') };
+}
+
+/* REAL is an authorised, canonical destination. Pin its directory one component at a
+   time: no subsequent create, link or cleanup looks up the original ancestors. */
+export async function writeNewFile(real: string, chunks: Buffer[], beforePublish: () => void): Promise<void> {
+  if (process.platform !== 'linux' || !fs.existsSync('/proc/self/fd'))
+    throw new FileError('refused_path', 'Saving process output requires Linux directory handles in /proc/self/fd');
+  const dir = path.dirname(real);
+  const flags = 0o10000000 /* Linux O_PATH */ | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  let parent = fs.openSync('/', flags);
+  try {
+    for (const part of dir.split('/')) {
+      if (!part) continue;
+      const child = fs.openSync(`/proc/self/fd/${parent}/${part}`, flags);
+      fs.closeSync(parent); parent = child;
+    }
+    const anchor = `/proc/self/fd/${parent}`;
+    const checkDir = () => {
+      if (canonicalFilePath(anchor) !== dir) throw new FileError('refused_path', 'Process output directory changed');
+    };
+    checkDir();
+    const tmp = `${anchor}/.edwind-pipe-${randomBytes(16).toString('hex')}`;
+    const fd = await fs.promises.open(tmp, 'wx', 0o600);
+    try {
+      try { await fs.promises.writeFile(fd, chunks); await fd.sync(); } finally { await fd.close(); }
+      beforePublish();
+      checkDir();
+      fs.linkSync(tmp, path.join(anchor, path.basename(real)));
+    } finally { fs.unlinkSync(tmp); }
+  } finally { fs.closeSync(parent); }
 }
 
 export function fsyncDir(dir: string): void {

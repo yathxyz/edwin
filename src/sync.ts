@@ -35,7 +35,7 @@ type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: 
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number };
-type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number };
+type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
@@ -69,7 +69,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
-type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
+type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
@@ -1135,6 +1135,18 @@ function onKilled(msg: SyncKilledMsg) {
   Ed.scheduleRender();
 }
 function onDisplay(msg: SyncDisplayMsg) {
+  if (msg.how === 'same-window') {
+    const frame = msg.rid && sync.calls.get(msg.rid)?.frame;
+    if (frame) void open(msg.buf).then(b => {
+      if (!E.frames.includes(frame) || !E.buffers.includes(b)) return;
+      Ed.withFrame(frame, () => {
+        Ed.setWindowBuffer(b);
+        if (msg.point !== undefined) frame.sel!.pt = b.pt = Math.min(msg.point, b.rope.length);
+      });
+      Ed.scheduleRender();
+    }, Ed.reportError);
+    return;
+  }
   if (sync.emit('display', { buf: msg.buf, how: msg.how, point: msg.point })) return;
   if (!E.frame) return;
   open(msg.buf).then(b => {
@@ -1147,7 +1159,15 @@ function onDisplay(msg: SyncDisplayMsg) {
 /* ---------- calls, results, errors (section 7.4) ---------- */
 function ctxNow(buf?: EdBuffer | null) {
   const b = buf || E.current, ctx: SyncCtx = {};
-  if (b) { ctx.point = b.pt + 1; if (b.mark !== null && b.mark !== undefined) ctx.mark = b.mark + 1; if (b.shared) ctx.buffer = b.id; }
+  if (b) {
+    ctx.point = b.pt + 1;
+    if (b.mark !== null && b.mark !== undefined) ctx.mark = b.mark + 1;
+    if (b.shared) {
+      ctx.buffer = b.id;
+      // Only a settled replica's positions belong to sver. Snapshot it with point, before any wait.
+      if (!b.inflight && !b.queue?.length && !b.sync?.opening) ctx.ver = b.sver;
+    }
+  }
   if (E.prefixArg !== null && E.prefixArg !== undefined) ctx.prefix = E.prefixArg;
   return ctx;
 }
@@ -1569,14 +1589,21 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 }
 
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
-function serverCommand(name: string) {
+async function serverCommand(name: string, f?: SchemeProcedure) {
   const b = E.current;
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
-  const p = call({ cmd: name, args: [], buf: b, ctx: ctxNow(b) });
-  p.then(r => {
+  const frame = E.frame, ctx = ctxNow(b);
+  if (b.shared && b.queue?.length && await waitForQueuedEdits(b) !== true)
+    return signal('user-error', `${name}: queued edits could not be sent to edwind`);
+  const p = call({ cmd: name, args: [], buf: b, ctx, frame }).then(r => {
     if (r.error) Ed.message(r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}`);
     else if (r.msg) Ed.message(r.msg);
     Ed.scheduleRender();
+  });
+  // A motion cannot prompt: the next key must see the cursor it selected.
+  // Other server commands leave dispatch free to service asks and C-g.
+  if (f && L.prop(f, 'server-motion')) await Ed.jobs.waitFor(p, () => {
+    for (const c of sync.calls.values()) if (c.frame === frame) send({ t: 'interrupt', rid: c.rid });
   });
   return false;
 }

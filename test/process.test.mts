@@ -6,13 +6,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { adapterCommand as command, installRealAdapters, killAdapters } from './process-hub.mts';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, ClientOptions, Msg } from './edit-client.mts';
 import { FakeHub } from './fake-hub.mts';
 import type { PtySession } from './fake-hub.mts';
 import { Hub, inputFrames, PTY_INPUT_FRAME } from '../server/hub.mts';
 import { COLLECT_MAX_BYTES, newSid } from '../server/process.mts';
+import { writeNewFile } from '../server/files.mts';
 import { HubPipe, PIPE_CHUNK, PIPE_LIMIT } from '../server/hub-pipe.mts';
 import { stripAnsi, exitEvent } from '../src/process-registry.mts';
 
@@ -88,24 +89,8 @@ test('literal argv future over the hub: live stdout/stderr, touch, completion, c
   // Attached M-: sends a live evaluation. A plain frame call suspends in the debugger on an unhandled condition.
   const evaluate = (form: string) => c.request({ t: 'call', form, evaluation: {} });
   const evalValue = (form: string) => evaluate(form).then(resultValue);
-  const command = 'exec "$EDWIN_PIPE_NODE" "$EDWIN_PIPE_ADAPTER"';
-  const live = new Set<number>();
+  const live = installRealAdapters(hub);
   const gate = path.join(dir.root, 'release-argv-process');
-  // This fake hub really executes this one requested shell. Neither the child nor its output
-  // is simulated: it exercises the packaged adapter, UTF-8 decoding and literal argument boundary.
-  hub.programs.set(command, (io, session) => new Promise<number>((resolve, reject) => {
-    const sp = session.spawn!;
-    const child = spawn(sp.argv[0], sp.argv.slice(1), { detached: true, env: { ...process.env, ...sp.env },
-      stdio: ['ignore', 'pipe', 'pipe'] });
-    const pid = child.pid;
-    if (pid) live.add(pid);
-    session.onKill = () => { if (pid && live.has(pid)) { try { process.kill(-pid, 'SIGHUP'); } catch { /* exited */ } } };
-    // As on a PTY, both adapter descriptors reach edwind in a single stream, with CRLF.
-    for (const stream of [child.stdout, child.stderr]) {
-      stream.setEncoding('utf8'); stream.on('data', (text: string) => io.write(text.replaceAll('\n', '\r\n')));
-    }
-    child.once('error', reject); child.once('close', code => { if (pid) live.delete(pid); resolve(code ?? 128); });
-  }));
   const literal = "x '\"; $(touch unexpected) `id`\n$HOME";
   const code = `const fs=require('node:fs'); process.stdout.write(process.argv[2]);
     process.stderr.write('first🦉'); const timer=setInterval(()=>{if(fs.existsSync(process.argv[1])) {
@@ -161,8 +146,86 @@ test('literal argv future over the hub: live stdout/stderr, touch, completion, c
     assert.ok(!child.logs.includes(literal));
   } finally {
     c.close(); hub.programs.delete(command);
-    for (const pid of live) { try { process.kill(-pid, 'SIGKILL'); } catch { /* exited */ } }
+    killAdapters(live);
   }
+});
+
+test('attachment staging rejects links in the authorised path and cleans up in the pinned directory', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const root = fs.mkdtempSync(path.join(dir.dirs.notes, 'staging-'));
+  const parent = path.join(root, 'parent'), moved = path.join(root, 'renamed');
+  const alias = path.join(root, 'alias'), name = 'part.bin', chunks = [Buffer.from('fixture')];
+  fs.mkdirSync(path.join(parent, 'parts'), { recursive: true });
+  fs.symlinkSync(parent, alias);
+  // The writer accepts only an already resolved path, even if a link points inside the writable root.
+  await assert.rejects(writeNewFile(path.join(alias, 'parts', name), chunks, () => {}), { code: 'ENOTDIR' });
+  await assert.rejects(writeNewFile(path.join(parent, 'parts', name), chunks, () => {
+    fs.renameSync(parent, moved);
+    fs.mkdirSync(path.join(parent, 'parts'), { recursive: true });
+  }), /directory changed/);
+  assert.deepEqual(fs.readdirSync(path.join(parent, 'parts')), []);
+  assert.deepEqual(fs.readdirSync(path.join(moved, 'parts')), []);
+});
+
+test('hub process input is not spawn metadata; raw output is published exclusively by edwind', {
+  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
+}, async () => {
+  const c = await client(); await hubUp(c);
+  const live = installRealAdapters(hub), out = path.join(dir.dirs.notes, 'part.bin');
+  const secret = 'fixture-body-🦉', input = `(string-append ${JSON.stringify(secret)} (make-string 70000 #\\a) (string (integer->char 3)) "\\n")`;
+  const argv = (js: string) => `(list ${JSON.stringify(process.execPath)} "-e" ${JSON.stringify(js)})`;
+  const copy = argv(`process.stderr.write('note'); process.stdout.write(Buffer.from([0xff,0])); process.stdin.pipe(process.stdout)`);
+  const run = `(touch (process-run-async ${copy} :input ${input} :output-file "part.bin") 5)`;
+  try {
+    assert.equal(await value(c, run), '#(0 "" "note")');
+    const bytes = Buffer.concat([Buffer.from([255, 0]), Buffer.from(secret + 'a'.repeat(70000) + '\x03\n')]);
+    assert.deepEqual(fs.readFileSync(out), bytes);
+    assert.ok(!hub.requests.some(r => r.t === 'pty.open' && JSON.stringify(r).includes(secret)));
+    assert.ok(!child.logs.includes(secret));
+    assert.equal((await c.form(run)).error.condition, 'process-error');
+    assert.deepEqual(fs.readFileSync(out), bytes, 'existing file is unchanged');
+    fs.unlinkSync(out);
+    assert.equal(await value(c, `(touch (process-run-async ${argv(`process.stdout.write('partial'); process.exitCode=1`)} :output-file "part.bin"))`), '#(1 "" "")');
+    assert.equal(fs.existsSync(out), false);
+    const flood = argv(`process.stdout.write('partial'); process.stderr.write(Buffer.alloc(${PIPE_LIMIT + 1}))`);
+    assert.equal((await c.form(`(touch (process-run-async ${flood} :output-file "part.bin"))`)).error.condition, 'process-error');
+    assert.equal(fs.existsSync(out), false, 'overflow on either stream prevents publication');
+    const forbidden = path.join(dir.dirs.state, 'part.bin');
+    assert.equal((await c.form(`(touch (process-run-async ${copy} :output-file ${JSON.stringify(forbidden)}))`)).error.condition, 'process-error');
+    assert.equal(fs.existsSync(forbidden), false);
+  } finally { c.close(); hub.programs.delete(command); killAdapters(live); }
+});
+
+test('a hub pipe and its job are private to the calling future', {
+  skip: process.platform === 'win32' && 'The Workbench process hub runs POSIX PTYs',
+}, async () => {
+  const owner = await client(), observer = await client(); await hubUp(owner);
+  const live = installRealAdapters(hub), gate = path.join(dir.root, 'release-private-pipe');
+  const input = 'private pipe fixture';
+  const copy = `process.stdin.pipe(process.stdout);
+    const timer=setInterval(()=>{if(require('node:fs').existsSync(process.argv[1])) clearInterval(timer)},10)`;
+  try {
+    const count = (await observer.call('status')).value.processes;
+    await value(observer, '(define jobs-before-pipe (background-jobs))');
+    const argv = [process.execPath, '-e', copy, gate].map(s => JSON.stringify(s)).join(' ');
+    const result = owner.form(`(touch (process-run-async (list ${argv}) :input ${JSON.stringify(input)}))`);
+    void result.catch(() => {});
+    const [{ sid }] = await hub.waitFor(r => r.t === 'pty.input' && r.d === input);
+    assert.equal((await observer.call('status')).value.processes, count + 1, 'the hub still tracks the run');
+    assert.equal(await value(observer, `(list (get-process "process-run-async")
+      (member ${JSON.stringify(sid)} (map process-sid (process-list)))
+      (null? (filter (lambda (j) (not (memq j jobs-before-pipe))) (background-jobs))))`), '(#f #f #t)');
+    await value(observer, '(%process-list-refresh)');
+    const rows = await value(observer, '(with-current-buffer "*Process List*" (buffer-string))');
+    assert.ok(!rows.includes(sid), 'not even an earlier-run row exposes the private session');
+    assert.equal(await value(observer, `(let ((p (make-process :name "process-run-async" :command "true")))
+      (let ((public (eq? p (get-process "process-run-async")))) (delete-process p) public))`), '#t');
+    fs.writeFileSync(gate, '');
+    assert.equal(resultValue(await result), `#(0 ${JSON.stringify(input)} "")`);
+    assert.ok(!hub.sessions.has(sid));
+    assert.equal((await observer.call('status')).value.processes, count);
+  } finally { owner.close(); observer.close(); hub.programs.delete(command); killAdapters(live); }
 });
 
 test('R4.43 filters run in order on background threads; accept-process-output; process-send-string and interrupt-process', async () => {

@@ -1475,7 +1475,7 @@ interface EdHooks {
   checkEdit?: (b: EdBuffer, pos: number, del: number, ins: string) => void;
   interruptEvaluation?: () => void;
   /* Only edwind installs this. The work goes through its configured process hub, not host.runProgram. */
-  hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void) =>
+  hubProgram?: (argv: string[], timeoutMs: number, output?: (stream: 'stdout' | 'stderr', text: string) => void, input?: string | null, outputFile?: string) =>
     { result: Promise<[number | false, string, string]>; cancel(): void };
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
@@ -3014,6 +3014,8 @@ interface EdNatives extends EdNativeFileDecoder {
   load(name: string): void;
   shippedConfig(name: string): string | null;
   shippedSource(name: string): string | null;
+  installedDataDir(): string | null;
+  readonly version: string;
   args(): string[];
   print(s: string): void;
   eprint(s: string): void;
@@ -3059,7 +3061,7 @@ interface EdNatives extends EdNativeFileDecoder {
   treeList(dir: string): { names: string[]; identity: string | null };
   treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
-  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number): number;
+  programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
   programCancel(id: number): void;
   sshCommitAuthorize(id: number): void;

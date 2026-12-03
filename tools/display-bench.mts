@@ -41,7 +41,7 @@ const server = createServer((req, res) => {
         })()</script>`);
     } else if (/^\/src\/[\w-]+\.js$/.test(url)) {
       const file = path.join(root, url.slice(1, -3) + '.ts'); res.setHeader('Content-Type', 'text/javascript'); res.end(strip(readFileSync(file, 'utf8'), file));
-    } else if (/^\/scm\/[\w-]+\.scm$/.test(url)) res.end(readFileSync(path.join(root, url.slice(1))));
+    } else if (manifest.scm.includes(url.slice(1))) res.end(readFileSync(path.join(root, url.slice(1))));
     else { res.writeHead(404); res.end(); }
   } catch (e) { res.writeHead(500); res.end(String(e)); }
 });

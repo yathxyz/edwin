@@ -90,7 +90,7 @@ before(async () => {
   const html = fs.readFileSync(path.join(EDWIN, 'console/index.html'), 'utf8');
   const names: string[] = JSON.parse(/const SCM = (\[[^\]]*\])/.exec(html)![1].replace(/'/g, '"'));
   const sources: Record<string, string> = {};
-  for (const n of names) sources[n + '.scm'] = fs.readFileSync(path.join(EDWIN, 'scm', n + '.scm'), 'utf8');
+  for (const file of names) sources[path.basename(file)] = fs.readFileSync(path.join(EDWIN, file), 'utf8');
   Ed = loadEdwin(createHost({ storage: memoryStorage(), workers: false })); E = Ed.E; L = (globalThis as unknown as { L: EdwinCore }).L;
   sync = await Ed.bootServed({ sources, transport: transport(dir.cfg.socket), device: 'console-test' });
   await Ed.whenIdle();

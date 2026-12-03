@@ -18,13 +18,15 @@ let
     fileset = lib.fileset.unions [
       (lib.fileset.difference ../src (lib.fileset.fileFilter (f: f.hasExt "js") ../src))
       ../scm
+      ../modules/notmuch/1.0.0/notmuch.scm
+      ../modules/notmuch/1.0.0/LICENSE
       (lib.fileset.difference ../server (lib.fileset.maybeMissing ../server/node_modules))
     ];
   };
 in
 stdenv.mkDerivation {
   pname = "edwind";
-  version = "0.6.1";
+  version = (lib.importJSON ../server/package.json).version;
   inherit src;
   # edwind's identity for welcome.build (R15.14): the hash part of the store path of what bin/edwind runs.
   passthru.build = builtins.substring 11 32 (toString src);
@@ -33,7 +35,7 @@ stdenv.mkDerivation {
   dontBuild = true;
   installPhase = ''
     mkdir -p $out/share/edwin $out/bin
-    cp -r src scm server $out/share/edwin/
+    cp -r src scm server modules $out/share/edwin/
     ln -s ${deps}/node_modules $out/share/edwin/server/node_modules
     # The core runs as classic scripts through vm, which cannot strip types: each .ts gets its .js beside it.
     chmod -R u+w $out/share/edwin/src

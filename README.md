@@ -399,7 +399,7 @@ host uses Linux window-system interfaces.
 
 The snapshot builder and the desktop binary share the platform host in `native/src/sys/`.
 Windows CI checks and links both the terminal-only and GUI-enabled builds, then requires `edwin.exe --version`
-to load the V8 snapshot and print `edwin DT3`. To build locally, strip the JavaScript as above and run
+to load the V8 snapshot and print the Edwin release version. To build locally, strip the JavaScript as above and run
 `cargo build --locked` from `native/` (`--no-default-features` for terminal-only). Use Rust 1.100 or newer
 with the native MSVC toolchain and omit `--target` so `native/.cargo/config.toml` selects V8's static release
 CRT for the snapshot builder as well as the executable.
@@ -435,8 +435,7 @@ supported on Windows.
 The Windows release version is `[package].version` in `native/Cargo.toml`. Update it and refresh
 `native/Cargo.lock` before pushing `vVERSION`. The tag must match. The **Windows release** workflow also
 accepts `VERSION` (without `v`) on manual dispatch, which builds the artifacts but never publishes a release.
-The archive's `VERSION` file carries that version; `edwin.exe --version` still reports the desktop
-milestone (`edwin DT3`).
+The archive's `VERSION` file and `edwin.exe --version` carry that version.
 
 To build and package locally on Windows x64, use PowerShell 7.4+, Node 24, stable MSVC Rust and the Visual
 Studio x64 C++ build tools (including their redistributable files). From the repository root:
@@ -577,6 +576,13 @@ An edit, including undo or a remote edit, forgets the supplied ranges, open or c
 text, reinstall the full list inside the same `Ed.runCallback` as the append. It renders in `finally`:
 wrapping only the append can show one unfolded frame. Without `Ed.runCallback`, keep both calls in
 the same task with no synchronous render between them. Mode-created folds follow the mode's usual edit rules.
+
+## Mail
+
+The separately licensed [notmuch module](docs/notmuch.md) ships with Edwin. Put
+`(require 'notmuch)` in `init.scm`, then type `M-x notmuch`. Standalone desktop runs
+the CLI locally. Attached frames use shared edwind buffers and a process hub on the
+mailbox host. Sending is disabled until a transport is configured.
 
 ## Buffer history
 

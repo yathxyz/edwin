@@ -16,7 +16,7 @@ const button = (cmd: string) => `button[data-cmd="${cmd}"]`;
 async function staticUrl(t: TestContext) {
   const server = createServer((request, response) => {
     const path = request.url === '/' ? '/index.html' : request.url ?? '';
-    if (!/^\/(index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm)$/.test(path)) { response.writeHead(404).end(); return; }
+    if (!/^\/(index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm|modules\/notmuch\/1\.0\.0\/notmuch\.scm)$/.test(path)) { response.writeHead(404).end(); return; }
     const type = path.endsWith('.html') ? 'text/html' : path.endsWith('.js') ? 'text/javascript' : 'text/plain';
     try { response.writeHead(200, { 'Content-Type': type + '; charset=utf-8' }).end(readFileSync(join(web!, path))); }
     catch (e) { response.destroy(e instanceof Error ? e : undefined); }
@@ -221,7 +221,8 @@ test('attached console uses real edwind files and keeps browser files separate',
   const fixture = makeDir();
   const disk = join(fixture.dirs.notes, 'same.txt'), copy = join(fixture.dirs.notes, 'copy.txt');
   writeFileSync(disk, 'Server contents\n');
-  const starting = startEdwind(fixture);
+  writeFileSync(join(fixture.dirs.config, 'init.scm'), "(require 'notmuch)\n");
+  const starting = startEdwind(fixture, { env: { HOME: fixture.dirs.home, NOTMUCH_CONFIG: join(fixture.root, 'notmuch-config') } });
   t.after(async () => {
     const daemon = await starting.catch(() => null);
     if (daemon) await stopEdwind(daemon);
@@ -238,6 +239,7 @@ test('attached console uses real edwind files and keeps browser files separate',
   cfg.host = `127.0.0.1:${(front.server.address() as AddressInfo).port}`;
   cfg.publicOrigin = `http://${cfg.host}`;
   const { evaluate, until, tap, key, text, prompt, echo, ex, findPath, buffer } = await editor(t, false, { url: cfg.publicOrigin, secret });
+  assert.equal(await evaluate(`L.evalText("(featurep 'notmuch)")`), true, 'packaged web frame replays require from shared init');
   await findPath('same.txt');
   await until(() => evaluate('Ed.E.current.shared && Ed.E.current.text === "Server contents\\n" && document.querySelector(".ml-sync").textContent === "Server"'), 'server file and store label');
   await key('A', 'KeyA', 65, 8, 'A'); await text(' edit'); await key('Escape', 'Escape', 27);

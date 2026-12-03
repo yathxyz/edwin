@@ -1,18 +1,17 @@
 # notmuch for Edwin
 
-A Scheme mail reader for standalone Edwin, based on the [notmuch Emacs
-interface](https://notmuchmail.org/notmuch-emacs/). GPL-3.0-or-later; see
-[LICENSE](LICENSE). The module is loaded separately from Edwin (MIT).
+A Scheme mail reader for Edwin, based on the [notmuch Emacs
+interface](https://notmuchmail.org/notmuch-emacs/). The packaged module is
+GPL-3.0-or-later; its [LICENSE](LICENSE) is separate from Edwin's MIT license.
 
 ## Load and configure
 
 Install `notmuch`, configure it for your Maildir, then run `notmuch new`
 [outside Edwin](https://notmuchmail.org/getting-started/). The module does not
 fetch, index or synchronize mail. It uses the CLI's normal config lookup, including
-`NOTMUCH_CONFIG`. Load the module in standalone Edwin (no daemon):
+`NOTMUCH_CONFIG`. In standalone or daemon `init.scm`:
 
 ```scheme
-(set! load-path (cons "/path/to/modules/notmuch/1.0.0" load-path))
 (require 'notmuch)
 (set! notmuch-saved-searches
       '(("Inbox" "tag:inbox")
@@ -23,17 +22,32 @@ fetch, index or synchronize mail. It uses the CLI's normal config lookup, includ
 (set! notmuch-sent-folder "Sent")                 ; #f (default) disables a local copy
 ```
 
+When attached, run edwind's [process hub](../../../docs/hub-protocol.md) as the mail user
+on the edwind host. Configure `hubSocket` and set up `notmuch`, its index and any transport
+there. The daemon never spawns programs itself. Searches, tags, sending, filing and saving
+attachment bytes do not use the frame's filesystem or programs. Views and drafts are
+ordinary shared, journalled edwind buffers, visible to other clients of that daemon.
+An attached row command uses the calling frame's point. If the listing has changed
+since the selection, Edwin refuses the command; check the current row and try again.
+Standalone native Edwin needs no hub. A browser without edwind has no process authority.
+
 Saved searches are `(NAME QUERY [COUNT-QUERY])`; an omitted count query uses
 `QUERY`. `notmuch-program` defaults to `"notmuch"`. The From identities come from
 notmuch's `user.name`, `user.primary_email` and `user.other_email`; set
 `notmuch-default-from` to a configured address for new drafts. Replies use
-notmuch's choice of identity. The From header is editable. Set the sendmail
-command to the transport appropriate for your account. It gets the composed
+notmuch's choice of identity. The From header is editable. Sending defaults to disabled
+(`#f`). Set the literal sendmail argv to enable it. Review shows the transport argv;
+the confirmation prompt lists all envelope recipients, including Bcc. Changing or
+disabling the transport before confirming cancels the send and keeps the draft.
+The program gets the composed
 message on stdin, not in argv; use a sendmail-compatible transport that takes
 envelope recipients from message headers (`-t`) and removes the Bcc header
 from delivered copies.
 If sending succeeds but filing fails, the draft is locked against resending.
 `M-x notmuch-compose-retry-filing` retries the local copy only.
+If the transport is killed by a signal, interrupted, or loses its acknowledgement,
+delivery is unknown. The draft stays locked: check the transport before composing
+another copy. The transport is not exposed through the daemon's process or job lists.
 
 ## Keys
 
@@ -63,17 +77,20 @@ This is a local first version, not an Emacs package replacement. There is no Tre
 or unthreaded view, mail retrieval, tag undo, forwarding, outgoing attachments,
 or MIME editor. Show prefers a text alternative; HTML-only content is reduced
 to plain text without fetching remote content. Attachments are saved as bytes to
-an explicitly chosen new file. There is no decryption, signing, or signature
+an explicitly chosen new file (up to 4 MiB, under a writable root on edwind).
+On Unix the destination filesystem must support hard links. Attached saves require Linux
+with `/proc/self/fd`: staging, publication and cleanup use the same open directory, so an
+ancestor replaced by a symlink cannot redirect the save. There is no decryption, signing, or signature
 verification. Read views refresh the existing search index; new mail appears
 once an external process has indexed it.
 
 Outgoing messages are plain text and support UTF-8 text and display names, with
 ordinary ASCII mailbox addresses (no address groups or SMTPUTF8).
 
-The standalone integration test creates a private synthetic Maildir and notmuch
-index, and only sends to a test executable that writes to a file. It needs Python
-3, tmux and notmuch:
+The integration test drives standalone and attached terminal frames against separate
+synthetic Maildirs. It uses a private sendmail sink, never a real mailbox or transport.
+Run the packaged binaries with their fixture hub using:
 
 ```sh
-python3 modules/notmuch/1.0.0/tests/integration.py /path/to/edwin
+nix build .#checks.x86_64-linux.edwin-notmuch
 ```

@@ -22,4 +22,6 @@ runCommand "edwin-web" { nativeBuildInputs = [ nodejs ]; } ''
   install -Dm444 ${../console/manifest.json} $out/manifest.json
   node ${../tools/strip.mts} $out/src ${src}/*.ts
   install -Dm444 -t $out/scm ${scm}/*.scm
+  install -Dm444 ${../modules/notmuch/1.0.0/notmuch.scm} $out/modules/notmuch/1.0.0/notmuch.scm
+  install -m444 ${../modules/notmuch/1.0.0/LICENSE} $out/modules/notmuch/1.0.0/LICENSE
 ''

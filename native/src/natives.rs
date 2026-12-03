@@ -219,6 +219,25 @@ fn shipped_config(
     }
 }
 
+/// Resolve against the running executable, never the build tree, cwd, or a path sent by edwind.
+fn installed_data_dir(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let exe = std::env::current_exe().ok();
+    let dir = exe.as_deref().and_then(Path::parent);
+    #[cfg(not(windows))]
+    let root = dir.and_then(Path::parent).map(|p| p.join("share/edwin"));
+    #[cfg(not(windows))]
+    let dir = root.as_deref();
+    // On Windows the portable distribution keeps its data beside edwin.exe.
+    match dir {
+        Some(dir) => ret_os(scope, &mut rv, dir.as_os_str()),
+        None => rv.set_null(),
+    }
+}
+
 fn print(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let s = arg_str(scope, &args, 0);
     let _ = std::io::stdout().write_all(s.as_bytes());
@@ -2844,7 +2863,11 @@ fn program_start(
     if !ms.is_finite() || ms < 0.0 {
         return throw(scope, "program timeout must be a finite nonnegative number");
     }
-    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh) {
+    let output_file = if args.get(5).is_undefined() { None } else {
+        let Some(path) = arg_os(scope, &args, 5) else { return };
+        Some(PathBuf::from(path))
+    };
+    match program::start(name, argv, input, Duration::from_millis(ms.ceil() as u64), ssh, output_file) {
         Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
         Err(err) => throw(scope, &sys_msg(&err)),
     }
@@ -2945,7 +2968,7 @@ macro_rules! natives {
     ($m:ident) => {
         $m!(
             "load" load, "shippedSource" shipped_source, "shippedConfig" shipped_config,
-            "loadAi" load_ai,
+            "loadAi" load_ai, "installedDataDir" installed_data_dir,
             "aiHttpStart" http_start, "aiHttpPoll" http_poll, "aiHttpCancel" http_cancel, "aiHttpUrl" http_url,
             "args" args, "print" print,
             "eprint" eprint, "env" env, "cwd" cwd, "now" now,
@@ -3018,6 +3041,8 @@ pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
         )*};
     }
     natives!(put);
+    let version = v8::String::new(scope, env!("CARGO_PKG_VERSION")).unwrap();
+    set(scope, n, "version", version.into());
     let g = context.global(scope);
     set(scope, g, "__n", n.into());
 }

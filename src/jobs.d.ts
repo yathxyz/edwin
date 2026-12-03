@@ -25,6 +25,8 @@ interface EdJobOptions {
   kind?: EdJobKind;
   foreground?: boolean;
   quiet?: boolean;
+  // Tracked for shutdown, but not published, enumerable or retained in job history.
+  private?: boolean;
   placeholder?: EdJobPlaceholder;
   // Results tied to a snapshot may only be delivered at this buffer revision.
   revision?: number;

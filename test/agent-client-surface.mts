@@ -73,7 +73,7 @@ export async function clientSurface(socket: string, files: string[], kind: 'brow
   }
   const { Ed, L } = ctx;
   const manifest = JSON.parse(readFileSync(new URL('../console/manifest.json', import.meta.url), 'utf8')) as { scm: string[] };
-  const sources = kind === 'browser' ? Object.fromEntries(manifest.scm.map(p => [p.slice(4), readFileSync(new URL('../' + p, import.meta.url), 'utf8')])) : undefined;
+  const sources = kind === 'browser' ? Object.fromEntries(manifest.scm.map(p => [p.slice(p.lastIndexOf('/') + 1), readFileSync(new URL('../' + p, import.meta.url), 'utf8')])) : undefined;
   try {
     const boot = Ed.bootServed({ sources, transport: transport(socket), device: 'inert-client-test' });
     // As on the console page, frame wiring precedes the welcome, and survives completion of served boot.

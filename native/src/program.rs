@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,8 @@ struct Pending {
     stderr_truncated: bool,
     status: Option<Status>,
     ssh: bool,
+    save_stdout: bool,
+    staged: Option<StagedOutput>,
 }
 
 impl Pending {
@@ -131,6 +134,54 @@ impl Pending {
         }
         out
     }
+}
+
+/// Write on the process worker. The editor publishes only the completed byte stream, in
+/// the same poll that delivers success; a cancellation before then wins.
+struct StagedOutput { tmp: PathBuf, dst: PathBuf }
+
+impl StagedOutput {
+    fn write(dst: PathBuf, bytes: &[u8]) -> io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!(".edwin-pipe-{}-{id}", std::process::id()));
+        if tmp == dst { return Err(io::Error::other("Output path is the staging path")); }
+        let mut file = opts.open(&tmp)?;
+        let stage = Self { tmp, dst };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        result.map(|()| stage)
+    }
+
+    #[cfg(unix)]
+    fn publish(self) -> io::Result<()> {
+        // Unlike rename, a hard link cannot replace an existing destination (even a symlink).
+        std::fs::hard_link(&self.tmp, &self.dst)
+    }
+
+    #[cfg(windows)]
+    fn publish(mut self) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let src: Vec<_> = self.tmp.as_os_str().encode_wide().chain([0]).collect();
+        let dst: Vec<_> = self.dst.as_os_str().encode_wide().chain([0]).collect();
+        if dst[..dst.len() - 1].contains(&0) { return Err(io::Error::other("Output path contains NUL")); }
+        // SAFETY: NUL-terminated paths. No REPLACE_EXISTING or cross-volume copying, including on FAT.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 { return Err(io::Error::last_os_error()); }
+        self.tmp.clear(); // the name is no longer ours to remove
+        Ok(())
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) { if !self.tmp.as_os_str().is_empty() { let _ = std::fs::remove_file(&self.tmp); } }
 }
 
 #[derive(Default)]
@@ -191,6 +242,7 @@ pub fn start(
     input: Option<Arc<Input>>,
     timeout: Duration,
     ssh: Option<u32>,
+    output_file: Option<PathBuf>,
 ) -> io::Result<u32> {
     PROGRAMS.with(|programs| {
         let mut programs = programs.borrow_mut();
@@ -201,14 +253,31 @@ pub fn start(
         }
         let started = Instant::now();
         let shared = Arc::new(Shared {
-            pending: Mutex::new(Pending { ssh: ssh.is_some(), ..Pending::default() }),
+            pending: Mutex::new(Pending { ssh: ssh.is_some(), save_stdout: output_file.is_some(), ..Pending::default() }),
             ..Shared::default()
         });
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("edwin-program".into())
             .spawn(move || {
-                let status = run(program, args, input, started, timeout, &state, ssh);
+                let mut status = run(program, args, input, started, timeout, &state, ssh);
+                if let Some(dst) = output_file {
+                    let mut pending = state.pending.lock().unwrap();
+                    let stdout = std::mem::take(&mut pending.output[0]);
+                    if matches!(status, Status::Exited(Some(0))) {
+                        if pending.stdout_truncated || pending.stderr_truncated {
+                            status = Status::Error(io::Error::other("Process output exceeds capture limit"));
+                        } else if state.cancelled.load(Ordering::Relaxed) {
+                            status = Status::Cancelled;
+                        } else {
+                            drop(pending);
+                            match StagedOutput::write(dst, &stdout) {
+                                Ok(stage) => state.pending.lock().unwrap().staged = Some(stage),
+                                Err(e) => status = Status::Error(e),
+                            }
+                        }
+                    }
+                }
                 state.pending.lock().unwrap().status = Some(status);
             })?;
         programs.next = programs.next.wrapping_add(1);
@@ -262,10 +331,15 @@ pub fn poll(id: u32, raw_stdout: bool) -> Option<Update> {
         let run = programs.runs.get(&id)?;
         let mut pending = run.shared.pending.try_lock().ok()?;
         let finished = pending.status.is_some();
-        let stdout = pending.take(0, finished, raw_stdout);
+        let stdout = if pending.save_stdout { Vec::new() } else { pending.take(0, finished, raw_stdout) };
         let stderr = pending.take(1, finished, false);
-        let status = if finished && pending.output.iter().all(Vec::is_empty) {
-            pending.status.take()
+        // Deliver even the last stderr callback before publication: it may cancel the future.
+        let status = if finished && pending.output.iter().all(Vec::is_empty) && (pending.staged.is_none() || stderr.is_empty()) {
+            let status = pending.status.take();
+            if let Some(stage) = pending.staged.take() {
+                if run.shared.cancelled.load(Ordering::Relaxed) { Some(Status::Cancelled) }
+                else { stage.publish().err().map(Status::Error).or(status) }
+            } else { status }
         } else {
             None
         };
@@ -752,6 +826,40 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_file_publishes_only_at_successful_poll_and_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("edwin-pipe-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dst = dir.join("attachment");
+        let launch = |bytes: &[u8]| {
+            let mut input = Input::default();
+            input.push(bytes.to_vec());
+            let id = start("cat".into(), vec![], Some(Arc::new(input)),
+                Duration::from_secs(3), None, Some(dst.clone())).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while !PROGRAMS.with_borrow(|p| p.runs[&id].worker.is_finished()) {
+                assert!(Instant::now() < end, "program worker did not finish");
+                thread::sleep(Duration::from_millis(1));
+            }
+            id
+        };
+        let raw = b"\xff\0\r\n";
+        let id = launch(raw);
+        assert!(!dst.exists());
+        cancel(id);
+        assert!(matches!(poll(id, false).unwrap().status, Some(Status::Cancelled)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let update = poll(launch(raw), false).unwrap();
+        assert!(matches!(update.status, Some(Status::Exited(Some(0)))));
+        assert!(update.stdout.is_empty());
+        assert!(matches!(poll(launch(b"replacement"), false).unwrap().status, Some(Status::Error(_))));
+        assert_eq!(std::fs::read(&dst).unwrap(), raw);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(dst).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn output_retains_each_partial_four_byte_character() {

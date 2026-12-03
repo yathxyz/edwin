@@ -3,7 +3,7 @@
 Modules run **with Edwin's full rights**. Install and load only code, indexes and dependencies you trust.
 Native libraries can also run OS constructors before Edwin checks their ABI.
 
-The separately licensed [notmuch mail module](notmuch.md) is available for hand-placed loading.
+The separately licensed [notmuch mail module](notmuch.md) ships as an optional Scheme file with its own LICENSE.
 The optional [Strudel module](strudel.md) plays Markdown music in browser hosts
 using a library you supply.
 
@@ -109,6 +109,12 @@ instead. `(parse-json text)` decodes JSON objects to string-keyed alists and arr
 For a call that **returns immediately** in an ordinary command, see
 [`process-run-async`](threads.md#asynchronous-processes). It also works in daemon Scheme.
 
+In daemon Scheme, `(get-shared-buffer-create name)` returns a named buffer in edwind's
+ordinary journalled buffer registry. Edit it on the owning thread, then use `(present-buffer buf)`
+to show it at its point in the calling frame's selected window. Other frames can open the same
+`name:NAME`; they receive its edits, not the calling frame's window selection. `read-string`
+asks that frame for input. A CLI evaluation can create the buffer but has no frame to ask or select.
+
 In a frame, Dired is a Scheme caller of these blocking file and prompt operations.
 Mark the **outer command**, not just the command it calls:
 
@@ -131,6 +137,11 @@ cooperative command when the caller cannot wait. Errors from deferred work go to
 the echo area, not to the caller. Mark the outer command if it needs the result
 before continuing; marking a hook or timer procedure does not make its delivery
 cooperative.
+
+On edwind, `(get-shared-buffer-create name)` returns an ordinary journalled named buffer.
+`(present-buffer buffer)` commits pending edits and selects the buffer at its point in the
+calling frame; a CLI caller does not select a window. A server cursor motion which never
+prompts may use `(put 'command 'server-motion #t)` so the next key sees the new point.
 
 ## Styling buffer text and attaching data
 

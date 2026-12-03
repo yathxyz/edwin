@@ -203,7 +203,7 @@ if (navigator.maxTouchPoints > 0) {
 <script src="src/side-diff-vc.js"></script>
 <script>
 (async () => {
-  const SCM = ['emacs', 'evil', 'dired-view', 'dired', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'strudel', 'brain', 'pi', 'gptel', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
+  const SCM = ['scm/emacs.scm', 'scm/evil.scm', 'scm/dired-view.scm', 'scm/dired.scm', 'scm/ai.scm', 'scm/init.scm', 'scm/notes-syntax.scm', 'scm/address.scm', 'scm/markdown.scm', 'scm/babel.scm', 'scm/strudel.scm', 'scm/brain.scm', 'scm/pi.scm', 'scm/gptel.scm', 'scm/prog.scm', 'scm/next-error.scm', 'scm/lsp.scm', 'scm/lispy.scm', 'scm/debug.scm', 'modules/notmuch/1.0.0/notmuch.scm'];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
   const state = s => {
     st.dataset.state = s;
@@ -218,7 +218,7 @@ if (navigator.maxTouchPoints > 0) {
   let device = store.get('wb-device'); if (!device) { device = 'd' + Math.random().toString(36).slice(2, 9); store.set('wb-device', device); }
   const sources = {};
   try {
-    await Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`, { cache: 'no-cache' }); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); sources[name + '.scm'] = await r.text(); }));
+    await Promise.all(SCM.map(async file => { const r = await fetch(file, { cache: 'no-cache' }); if (!r.ok) throw new Error(`${file}: HTTP ${r.status}`); sources[file.slice(file.lastIndexOf('/') + 1)] = await r.text(); }));
   } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'error'; return; }
   const transport = () => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit');
   Ed.sync.on('state', state);

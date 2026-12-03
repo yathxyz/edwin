@@ -934,6 +934,54 @@ test('R4.27, R4.28 a :where server command runs on edwind; its edits come back a
   c.close();
 });
 
+/* Use only synthetic identities. The same row labels can denote different queries after a repaint. */
+async function notmuchListing(t: TestContext, name: string) {
+  const c = await client({ kind: 'frame' }), buf = `name:${name}`;
+  t.after(() => c.close());
+  const paint = (first: string, second: string) =>
+    `(notmuch--paint-list "Threads" '(("First" . "thread:${first}") ("Second" . "thread:${second}")) #f)`;
+  const init = await c.form(`(begin (require 'notmuch) (set-buffer (get-shared-buffer-create "${name}"))
+    (notmuch-search-mode) (setq-local notmuch--query "*") ${paint('a', 'b')})`);
+  assert.equal(init.error, undefined, JSON.stringify(init));
+  const { text, ver } = await c.open(buf);
+  assert.equal(text, 'Threads\n\nFirst\nSecond\n');
+  const packet = (...calls: Msg[]) => c.sock.write(calls.map(call => JSON.stringify({ t: 'call', buf, ...call }) + '\n').join(''));
+  const result = (rid: string) => c.next(m => m.rid === rid && m.t === 'result');
+  return { c, buf, ver, first: text.indexOf('First') + 1, second: text.indexOf('Second') + 1, paint, packet, result };
+}
+
+test('queued calls on a shared notmuch listing resolve each attached frame’s own point and mark', async t => {
+  const { c, ver, first, second, packet, result } = await notmuchListing(t, '*fixture-frame-selection*');
+  const form = '(list (notmuch--row-at-point) (mark))';
+  // Two logical editor frames share one connection. A single write queues their calls before dispatch.
+  packet({ frame: 1, rid: 'selected', form, ctx: { point: first, mark: 2, ver } },
+         { frame: 2, rid: 'previous', cmd: 'notmuch-previous-thread', ctx: { point: second, mark: second, ver } },
+         { frame: 1, rid: 'selected-tag', cmd: 'notmuch-search-add-tag', ctx: { point: first, ver } },
+         { frame: 2, rid: 'heading', form, ctx: { point: 1, ver } });
+  assert.equal((await result('selected')).value, '("thread:a" 2)');
+  assert.equal((await result('previous')).error, undefined);
+  assert.equal((await c.next(m => m.t === 'display' && m.rid === 'previous')).point, first - 1);
+  const prompt = await c.next(m => m.rid === 'selected-tag' && (m.t === 'ask' || m.t === 'result'));
+  assert.equal(prompt.t, 'ask', 'frame 1 has a taggable row even though frame 2 is on the heading');
+  c.send({ t: 'answer', frame: 1, rid: 'selected-tag', quit: true });
+  assert.equal((await result('heading')).value, '(#f #f)');
+});
+
+test('a queued tag is refused when another frame repaints identical notmuch labels with new row targets', async t => {
+  const { c, buf, ver, first, paint, packet, result } = await notmuchListing(t, '*fixture-stale-selection*');
+  const replica = await sync.open(buf); show(replica); replica.pt = first - 1;
+  t.after(() => sync.close(replica));
+  assert.equal((await sync.call({ cmd: 'notmuch-next-thread', buf: replica })).error, undefined,
+    'the settled replica supplies the version of its point');
+  packet({ frame: 2, rid: 'repaint', form: paint('b', 'a') },
+         { frame: 1, rid: 'tag', cmd: 'notmuch-search-add-tag', ctx: { point: first, ver } });
+  assert.equal((await result('repaint')).error, undefined);
+  const reply = await c.next(m => m.rid === 'tag' && (m.t === 'ask' || m.t === 'result'));
+  assert.equal(reply.t, 'result', 'refuse before prompting for a tag on the wrong thread');
+  assert.equal(reply.error?.condition, 'user-error');
+  assert.match(reply.error.report, /listing changed.*select the row again/i);
+});
+
 test('hypernotes H1: C-c C-c runs a Markdown block in edwind; the result arrives as this frame\'s edit', async () => {
   const id = note('h1-unnamed.md', '```scheme\n(* 6 7)\n```\n');
   const b = await sync.open(id); show(b);

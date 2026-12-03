@@ -17,7 +17,10 @@ export class HubPipe {
     stderr: { bytes: 0, text: '', utf8: new StringDecoder('utf8') } };
   readonly chunk?: (stream: PipeStream, text: string) => void;
   readonly error: (kind: string, message: string) => Error;
-  constructor(error: HubPipe['error'], chunk?: HubPipe['chunk']) {
+  private sendInput?: () => void;
+  private readonly rawStdout?: Buffer[];
+  constructor(error: HubPipe['error'], chunk?: HubPipe['chunk'], rawStdout?: Buffer[], sendInput?: () => void) {
+    this.rawStdout = rawStdout; this.sendInput = sendInput;
     this.error = error; this.chunk = chunk;
     void this.done.promise.catch(() => {}); // output can race the spawn acknowledgement
   }
@@ -38,14 +41,21 @@ export class HubPipe {
       const line = this.tail.endsWith('\r') ? this.tail.slice(0, -1) : this.tail;
       this.tail = ''; at = end + 1;
       if (this.code === undefined) {
-        if (/^x(?:-|\d{1,3})$/.test(line)) { this.code = line === 'x-' ? false : Number(line.slice(1)); continue; }
+        if (line === 'r' && this.sendInput) {
+          // The adapter has disabled terminal echo and is ready for exactly the announced byte count.
+          const send = this.sendInput; this.sendInput = undefined;
+          try { send(); } catch { this.fail('hub-error', 'Could not deliver process input'); }
+          continue;
+        }
+        if (!this.sendInput && /^x(?:-|\d{1,3})$/.test(line)) { this.code = line === 'x-' ? false : Number(line.slice(1)); continue; }
         if (line === 't') return this.fail('timeout', 'Process timed out');
         if (/^[oe!][A-Za-z0-9+/]+={0,2}$/.test(line) && (line.length - 1) % 4 === 0) {
           const bytes = Buffer.from(line.slice(1), 'base64');
           if (line[0] === '!') return this.fail('process-error', bytes.toString('utf8'));
           const stream = line[0] === 'o' ? 'stdout' : 'stderr', s = this.streams[stream];
           if ((s.bytes += bytes.length) > PIPE_LIMIT) return this.fail('process-error', 'Process output exceeds capture limit');
-          this.append(stream, s.utf8.write(bytes));
+          if (stream === 'stdout' && this.rawStdout) this.rawStdout.push(bytes);
+          else this.append(stream, s.utf8.write(bytes));
           continue;
         }
       }

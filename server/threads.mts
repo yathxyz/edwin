@@ -139,6 +139,9 @@ export class Thread {
   declare pendingThrow: SchemeValue | null | undefined;
   declare flushes: Promise<unknown>[] | null | undefined;
   declare prefix: SchemeValue;
+  /* Do not interleave another command between checking a replica selection and resolving its row.
+     Once this command blocks, it must already have captured the identity, not just its position. */
+  resolvingSelection = false;
   constructor(sched: Scheduler, opts: ThreadOptions) {
     this.sched = sched;
     this.id = nextId++;
@@ -256,7 +259,8 @@ export class Scheduler {
   ready(t: Thread, front: boolean = false): void {
     if (t.state === 'done') return;
     t.state = 'runnable';
-    if (front) { let i = 0; while (i < this.queue.length && this.queue[i].kind === 'command') i++; this.queue.splice(i, 0, t); }
+    if (front && t.resolvingSelection) this.queue.unshift(t);
+    else if (front) { let i = 0; while (i < this.queue.length && this.queue[i].kind === 'command') i++; this.queue.splice(i, 0, t); }
     else this.queue.push(t);
     this.schedule();
   }
@@ -294,6 +298,7 @@ export class Scheduler {
     if (r!.done) { this.finish(t, null, r!.value); return; }
     const y = r!.value;
     if (y === S.PREEMPT) { this.ready(t, t.kind === 'command'); return; }
+    t.resolvingSelection = false;
     if (y instanceof S.Block) {
       t.state = 'blocked'; t.waiting = y.what || 'a promise';
       this.release(t);
@@ -418,6 +423,7 @@ export class Scheduler {
       }
     }, 'call');
     const t = this.spawn(function* (thread) {
+      thread.sched.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
         if (evaluation) {
@@ -431,7 +437,6 @@ export class Scheduler {
     }, { kind: 'command', client, frame: ctx.editorFrame, rid, name: nm || 'call', by: this.byFor(client),
       deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf),
       requestBuffer: buf, evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
-    this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
       const msg = t.ts.data!.echo;
@@ -462,6 +467,13 @@ export class Scheduler {
     const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
     const sargs = (Array.isArray(args) ? args : []).map(a => jsonToScheme(S, a));
     const t = this.spawn(function* (thread) {
+      if (client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
+        const sb = buf && self.server.buffers.byId.get(buf);
+        if (!sb || sb.ed !== thread.ts.data!.current || sb.ver !== ctx.ver || sb.hold?.ops.length || !Number.isInteger(ctx.point))
+          throw new S.SchemeError('user-error', 'The listing changed or is not current; select the row again', []);
+        thread.resolvingSelection = true;
+      }
+      self.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
         if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
@@ -469,7 +481,6 @@ export class Scheduler {
       } finally { undo(); }
     }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
       requestBuffer: buf, debugOnError: debugUI ? false : undefined });
-    this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
       const r: CallResult = { value: debugUI ? S.writePreview(v) : S.write(v) };
@@ -491,6 +502,7 @@ export class Scheduler {
     if (!b || !ctx) return;
     if (Number.isInteger(ctx.point)) b.pt = Math.max(0, Math.min(b.rope.length, (ctx.point as number) - 1));
     if (Number.isInteger(ctx.mark)) { b.mark = Math.max(0, Math.min(b.rope.length, (ctx.mark as number) - 1)); b.markActive = true; }
+    else if (t.frame && Number.isInteger(ctx.point)) { b.mark = null; b.markActive = false; }
     if (ctx.prefix !== undefined && ctx.prefix !== null) t.prefix = ctx.prefix;
   }
   errorResult(e: unknown, t: Thread | null, outParts: string[] | null, msg: string, client: Client | null): CallResult {
@@ -741,6 +753,31 @@ export async function install(server: Server): Promise<void> {
   const secs = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!(n >= 0)) throw new S.SchemeError('range-error', `${who}: seconds must be non-negative`, [x]); return n; };
   const sleep = (ms: number) => new Promise(r => { const h = setTimeout(r, ms); h.unref(); });
   const cur = () => sched.current;
+
+  D('get-shared-buffer-create', 'name', 'Get or create an ordinary journalled name: buffer on edwind.', ([value]) => {
+    const name = S.str(value, 'get-shared-buffer-create');
+    const sb = server.buffers.resolve('name:' + name, true) as SBuf;
+    return Ed.toBuffer(sb.ed); // includes caller-specific visibility checks
+  });
+  blocking('present-buffer', 'buffer', 'Show a shared buffer at its point in the calling frame’s selected window after its edits have committed.', function* ([value]) {
+    const b = Ed.toBuffer(value), sb = server.buffers.ofEd(b), t = cur();
+    if (!sb) throw new S.SchemeError('user-error', 'present-buffer: not a shared buffer', []);
+    const point = b.pt;
+    const flushed = sched.flush(sb);
+    if (flushed) {
+      const error = yield new S.Block(flushed, 'present-buffer');
+      if (error) throw error;
+    }
+    if (t?.client?.kind === 'frame' && t.rid && !t.client.closed && !t.frame?.closed && server.buffers.live(sb.id) === sb)
+      t.client.send({ t: 'display', how: 'same-window', rid: t.rid, buf: sb.id, point });
+    return b;
+  });
+  D('set-buffer-read-only!', 'flag [buffer]', 'Set editor read-only state without lifting edwind’s file or journal protections.', ([flag, value]) => {
+    const b = Ed.toBuffer(value ?? false), sb = server.buffers.ofEd(b);
+    if (!sb) b.readOnly = S.truthy(flag);
+    else if (!sb.readOnly || sb.readOnly === 'buffer-read-only') sb.setReadOnly(S.truthy(flag) ? 'buffer-read-only' : false);
+    return false;
+  });
 
   D('current-thread', '', 'The running thread.', () => cur() || false);
   D('thread?', 'x', '#t if X is a thread.', ([x]) => x instanceof Thread);
