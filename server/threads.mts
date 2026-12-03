@@ -139,6 +139,9 @@ export class Thread {
   declare pendingThrow: SchemeValue | null | undefined;
   declare flushes: Promise<unknown>[] | null | undefined;
   declare prefix: SchemeValue;
+  /* Do not interleave another command between checking a replica selection and resolving its row.
+     Once this command blocks, it must already have captured the identity, not just its position. */
+  resolvingSelection = false;
   constructor(sched: Scheduler, opts: ThreadOptions) {
     this.sched = sched;
     this.id = nextId++;
@@ -256,7 +259,8 @@ export class Scheduler {
   ready(t: Thread, front: boolean = false): void {
     if (t.state === 'done') return;
     t.state = 'runnable';
-    if (front) { let i = 0; while (i < this.queue.length && this.queue[i].kind === 'command') i++; this.queue.splice(i, 0, t); }
+    if (front && t.resolvingSelection) this.queue.unshift(t);
+    else if (front) { let i = 0; while (i < this.queue.length && this.queue[i].kind === 'command') i++; this.queue.splice(i, 0, t); }
     else this.queue.push(t);
     this.schedule();
   }
@@ -294,6 +298,7 @@ export class Scheduler {
     if (r!.done) { this.finish(t, null, r!.value); return; }
     const y = r!.value;
     if (y === S.PREEMPT) { this.ready(t, t.kind === 'command'); return; }
+    t.resolvingSelection = false;
     if (y instanceof S.Block) {
       t.state = 'blocked'; t.waiting = y.what || 'a promise';
       this.release(t);
@@ -418,6 +423,7 @@ export class Scheduler {
       }
     }, 'call');
     const t = this.spawn(function* (thread) {
+      thread.sched.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
         if (evaluation) {
@@ -431,7 +437,6 @@ export class Scheduler {
     }, { kind: 'command', client, frame: ctx.editorFrame, rid, name: nm || 'call', by: this.byFor(client),
       deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf),
       requestBuffer: buf, evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
-    this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
       const msg = t.ts.data!.echo;
@@ -462,6 +467,13 @@ export class Scheduler {
     const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
     const sargs = (Array.isArray(args) ? args : []).map(a => jsonToScheme(S, a));
     const t = this.spawn(function* (thread) {
+      if (client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
+        const sb = buf && self.server.buffers.byId.get(buf);
+        if (!sb || sb.ed !== thread.ts.data!.current || sb.ver !== ctx.ver || sb.hold?.ops.length || !Number.isInteger(ctx.point))
+          throw new S.SchemeError('user-error', 'The listing changed or is not current; select the row again', []);
+        thread.resolvingSelection = true;
+      }
+      self.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
         if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
@@ -469,7 +481,6 @@ export class Scheduler {
       } finally { undo(); }
     }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
       requestBuffer: buf, debugOnError: debugUI ? false : undefined });
-    this.applyCtx(t, ctx);
     this.holdCurrent(t);
     return t.done.then(v => {
       const r: CallResult = { value: debugUI ? S.writePreview(v) : S.write(v) };
@@ -491,6 +502,7 @@ export class Scheduler {
     if (!b || !ctx) return;
     if (Number.isInteger(ctx.point)) b.pt = Math.max(0, Math.min(b.rope.length, (ctx.point as number) - 1));
     if (Number.isInteger(ctx.mark)) { b.mark = Math.max(0, Math.min(b.rope.length, (ctx.mark as number) - 1)); b.markActive = true; }
+    else if (t.frame && Number.isInteger(ctx.point)) { b.mark = null; b.markActive = false; }
     if (ctx.prefix !== undefined && ctx.prefix !== null) t.prefix = ctx.prefix;
   }
   errorResult(e: unknown, t: Thread | null, outParts: string[] | null, msg: string, client: Client | null): CallResult {

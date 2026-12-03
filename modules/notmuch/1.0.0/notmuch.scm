@@ -36,8 +36,9 @@
          (result (unwind-protect (touch run) (future-cancel run)))
          (code (vector-ref result 0)))
     (if (equal? code 0) (vector-ref result 1)
-        (user-error "%s: %s: %s" (car argv) (or code "terminated")
-                    (notmuch--one-line (vector-ref result 2))))))
+        (signal (if code 'user-error 'process-error)
+                (format "%s: %s: %s" (car argv) (or code "terminated")
+                        (notmuch--one-line (vector-ref result 2)))))))
 
 (define (notmuch--run . args)
   (notmuch--process (cons notmuch-program args) #f #f))
@@ -1121,22 +1122,28 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (when (memq buffer (buffer-list)) (kill-buffer buffer))
   (message "Mail sent and filed in ~a" folder))
 
-(define (notmuch--compose-confirm recipients)
+(define (notmuch--compose-confirm recipients argv)
   ;; A long recipient list can be clipped in the one-line terminal minibuffer.
   (let ((review (notmuch--buffer (generate-new-buffer-name "*notmuch send confirmation*"))))
-    (with-current-buffer review
-      (insert "Confirm sending this message to:\n\n"
-              (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
-              "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
-      (special-mode)
-      (set-buffer-read-only! #t)
-      (goto-char (point-min))
-      (set-buffer-modified-p #f))
-    (set-buffer review)
-    (notmuch--present)
     (unwind-protect
-        (string=? "yes" (notmuch--read
-                         (string-append "Send to " recipients "? (type yes to send): ")))
+        (begin
+          (with-current-buffer review
+            (insert "Confirm sending this message to:\n\n"
+                    (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
+                    "\n\nTransport argv: "
+                    ;; Quote argument boundaries and escape nonprinting/bidi characters.
+                    (string-map (lambda (c) (if (char<=? #\space c #\~) c
+                                                (format "\\x%x;" (char->integer c))))
+                                (format "~s" argv))
+                    "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
+            (special-mode)
+            (set-buffer-read-only! #t)
+            (goto-char (point-min))
+            (set-buffer-modified-p #f))
+          (set-buffer review)
+          (notmuch--present)
+          (string=? "yes" (notmuch--read
+                           (string-append "Send to " recipients "? (type yes to send): "))))
       (when (memq review (buffer-list)) (kill-buffer review)))))
 
 (define-command (notmuch-compose-send)
@@ -1154,7 +1161,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
            (snapshot (buffer-string))
            (delivery (notmuch--compose-delivery snapshot))
            (folder (notmuch--compose-folder)))
-      (if (not (notmuch--compose-confirm (vector-ref delivery 2)))
+      (if (not (notmuch--compose-confirm (vector-ref delivery 2) argv))
           (message "Mail not sent; draft kept")
           (begin
             (unless (and (memq buffer (buffer-list))
@@ -1174,6 +1181,8 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
                       (else (notmuch--compose-state! buffer 'draft)
                             (set-buffer-read-only! previous-read-only buffer)
                             (raise failure)))
+                (unless (equal? argv (buffer-local-value 'notmuch-sendmail-command buffer))
+                  (user-error "Transport changed during confirmation; mail not sent"))
                 (notmuch--process argv (vector-ref delivery 0) #f)))
             ;; The transport has accepted the message. Nothing below may make this draft sendable again.
             (notmuch--compose-state! buffer 'sent)
@@ -1229,6 +1238,18 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
    notmuch-show-activate notmuch-show-reply notmuch-show-reply-all notmuch-show-add-tag
    notmuch-show-remove-tag notmuch-show-mark-read notmuch-show-archive notmuch-show-archive-thread
    notmuch-compose notmuch-compose-send notmuch-compose-discard notmuch-compose-retry-filing))
+
+;; A shared listing can be repainted with different identities at exactly the
+;; same character offsets. Resolve point only against the frame's version.
+(for-each (lambda (command) (put command 'server-row-target #t))
+          '(notmuch-hello-open notmuch-next-thread notmuch-previous-thread
+            notmuch-search-open notmuch-search-reply notmuch-search-reply-all
+            notmuch-search-add-tag notmuch-search-remove-tag notmuch-search-mark-read notmuch-search-archive
+            notmuch-show-next-message notmuch-show-previous-message
+            notmuch-show-next-open-message notmuch-show-previous-open-message
+            notmuch-show-toggle-message notmuch-show-toggle-headers notmuch-show-activate notmuch-show-save-attachment
+            notmuch-show-reply notmuch-show-reply-all notmuch-show-add-tag notmuch-show-remove-tag
+            notmuch-show-mark-read notmuch-show-archive))
 
 ;; These commands only position the cursor. Finish the motion before the next
 ;; key computes its target (e.g. N immediately followed by reply-all).

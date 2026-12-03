@@ -69,7 +69,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 /* a timer handle: a number, or Node's Timeout */
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
-type SyncCtx = { point?: number; mark?: number; buffer?: string | number; prefix?: SchemeValue };
+type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
@@ -1159,7 +1159,15 @@ function onDisplay(msg: SyncDisplayMsg) {
 /* ---------- calls, results, errors (section 7.4) ---------- */
 function ctxNow(buf?: EdBuffer | null) {
   const b = buf || E.current, ctx: SyncCtx = {};
-  if (b) { ctx.point = b.pt + 1; if (b.mark !== null && b.mark !== undefined) ctx.mark = b.mark + 1; if (b.shared) ctx.buffer = b.id; }
+  if (b) {
+    ctx.point = b.pt + 1;
+    if (b.mark !== null && b.mark !== undefined) ctx.mark = b.mark + 1;
+    if (b.shared) {
+      ctx.buffer = b.id;
+      // Only a settled replica's positions belong to sver. Snapshot it with point, before any wait.
+      if (!b.inflight && !b.queue?.length && !b.sync?.opening) ctx.ver = b.sver;
+    }
+  }
   if (E.prefixArg !== null && E.prefixArg !== undefined) ctx.prefix = E.prefixArg;
   return ctx;
 }

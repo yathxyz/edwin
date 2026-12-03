@@ -4,7 +4,7 @@
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 const { D, CMD, intern, signal } = L;
 const HISTORY_MS = 60_000, HISTORY_LIMIT = 32, OUTPUT_LIMIT = 64 << 10;
-const running = new Map<number, EdJob<unknown> & { workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
+const running = new Map<number, EdJob<unknown> & { readonly listed: boolean; workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
 const listeners = new Set<() => void>(), cleaning = new Set<Promise<void>>();
 const mirrored = new Map<number, RemoteJob>();
 const announced = new WeakSet<object>();
@@ -62,6 +62,7 @@ class Job<T> implements EdJob<T> {
   readonly owner: EdJobOwner;
   readonly kind: EdJobKind;
   readonly foreground: boolean;
+  readonly listed: boolean;
   placeholder?: EdJobPlaceholder;
   readonly promise: Promise<T>;
   finishedAt: number | null = null;
@@ -86,7 +87,8 @@ class Job<T> implements EdJob<T> {
     this.foreground = o.foreground ?? false;
     this.placeholder = o.placeholder;
     this.revision = o.revision;
-    this.quiet = o.quiet ?? false;
+    this.listed = !o.private;
+    this.quiet = !this.listed || !!o.quiet;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     this.promise = promise; this.resolve = resolve; this.reject = reject;
     // A producer can fire and forget: failures are visible here even without a consumer.
@@ -117,17 +119,17 @@ class Job<T> implements EdJob<T> {
         const old = job.progress;
         if (old?.fraction === next.fraction && old?.count === next.count && old?.total === next.total && old?.message === next.message) return;
         job.progress = next;
-        publish();
+        if (job.listed) publish();
       },
       setPlaceholder(mark) {
         if (job.state !== 'running') return;
         job.placeholder = mark;
-        publish();
+        if (job.listed) publish();
       },
       write(text) {
         if (job.state !== 'running' || !text) return;
         job.output = (job.output + text.slice(-OUTPUT_LIMIT)).slice(-OUTPUT_LIMIT);
-        publish();
+        if (job.listed) publish();
       },
     };
     this.workFinished = Promise.resolve().then(async () => {
@@ -167,6 +169,7 @@ class Job<T> implements EdJob<T> {
     this.finishedAt = performance.now();
     this.cancellation = [];
     running.delete(this.id);
+    if (!this.listed) return;
     finished.push(this);
     prune(this.finishedAt);
     publish();
@@ -270,10 +273,16 @@ const jobs: EdJobs = {
     const job = new Job<T>(options);
     running.set(job.id, job);
     if (closing) job.cancel();
-    else { job.launch(work); publish(); }
+    else { job.launch(work); if (job.listed) publish(); }
     return job;
   },
-  list() { return [...running.values(), ...mirrored.values(), ...finished.slice().reverse()]; },
+  list() {
+    const listed: EdJob<unknown>[] = [];
+    for (const job of running.values()) if (job.listed) listed.push(job);
+    for (const job of mirrored.values()) listed.push(job);
+    for (let i = finished.length - 1; i >= 0; i--) listed.push(finished[i]);
+    return listed;
+  },
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   wait<T>(job: EdJob<T>) {
     const value = job.promise.catch(e => {

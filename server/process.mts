@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { sha256 } from './files.mts';
+import { sha256, writeNewFile } from './files.mts';
 import { HubError, KILL_TIMEOUT_MS } from './hub.mts';
 import { HubPipe, type PipeStream } from './hub-pipe.mts';
 import { jsonToScheme } from './threads.mts';
@@ -85,6 +85,8 @@ export class Processes extends ProcessRegistry<HubProcess> {
   readonly server: Server;
   readonly log: Log;
   readonly jobs: EdJobs;
+  // Route hub events for every PTY. Only ordinary processes get a handle in the inherited Scheme registry.
+  readonly routes = new Map<string, HubProcess>();
   listTimer: NodeJS.Timeout | null = null;
   constructor(server: Server) {
     const threads = server.threads;
@@ -97,6 +99,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
   }
   get hub(): Hub { return this.server.hub; }
   hubErr(e: unknown, who: string): SchemeValue { return this.hub.toCondition(e, who); }
+  private forget(sid: string): void { this.routes.delete(sid); this.byId.delete(sid); }
 
   /* ---------- spawning (R4.43) ---------- */
   /* The spawn acknowledgement and the process lifetime are distinct. Interrupting a Scheme waiter
@@ -114,9 +117,10 @@ export class Processes extends ProcessRegistry<HubProcess> {
     void ready.promise.catch(() => {});
     const { collect } = p;
     const owner = o.owner ?? o.buffer ?? null;
-    p.job = this.jobs.start({ name: `Process ${p.name}`, owner, foreground: collect !== null }, async ctx => {
+    p.job = this.jobs.start({ name: `Process ${p.name}`, owner, foreground: collect !== null, private: !!p.pipe }, async ctx => {
       if (o.buffer) p.setBuffer(o.buffer);
-      this.byId.set(sid, p);
+      this.routes.set(sid, p);
+      if (!p.pipe) this.byId.set(sid, p);
       p.jobContext = ctx;
       ctx.progress({ message: 'Starting process' });
       this.log.info('process', { event: 'spawn', sid, shell });
@@ -129,7 +133,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
         return p;
       }, e => {
         // A dropped spawn acknowledgement does not prove that the hub didn't start it.
-        if (!p.pipe || !(e instanceof HubError && (e.code === 'unavailable' || e.code === 'timeout'))) this.byId.delete(sid);
+        if (!p.pipe || !(e instanceof HubError && (e.code === 'unavailable' || e.code === 'timeout'))) this.forget(sid);
         p.status = 'failed'; p.exited = true; p.exit.resolve();
         this.discardCallbacks(p);
         p.setBuffer(null);
@@ -170,7 +174,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
           try { await this.kill(p); }
           catch (e) {
             // A disconnected pipe or overflowing PTY still needs forgetting on reconnect.
-            if (!p.pipe && !collect?.overflowed) { this.byId.delete(sid); p.deleted = true; }
+            if (!p.pipe && !collect?.overflowed) { this.forget(sid); p.deleted = true; }
           }
         }
       }
@@ -184,11 +188,11 @@ export class Processes extends ProcessRegistry<HubProcess> {
   kill(p: HubProcess): Promise<void> {
     if (p.killing) return p.killing;
     p.killing = (async () => {
-      try { await p.opening; } catch { if (!p.pipe || !this.byId.has(p.sid)) return; }
+      try { await p.opening; } catch { if (!p.pipe || !this.routes.has(p.sid)) return; }
       if (p.deleted) return;
       try { await this.hub.request({ t: 'pty.kill', sid: p.sid, forget: true }, KILL_TIMEOUT_MS); }
       catch (e) { if (!(e instanceof HubError && e.code === 'not_found')) throw e; }
-      this.byId.delete(p.sid); p.deleted = true;
+      this.forget(p.sid); p.deleted = true;
       if (!p.exited) this.finish(p, { code: null, signal: null, reason: 'killed' });
       p.status = 'deleted'; this.scheduleList();
     })();
@@ -198,7 +202,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
 
   /* ---------- hub events ---------- */
   onOut(msg: HubMessage): void {
-    const p = this.byId.get(msg.sid!); if (!p) return;
+    const p = this.routes.get(msg.sid!); if (!p) return;
     p.out = typeof msg.out === 'number' ? msg.out : p.out;
     this.deliver(p, msg.d);
   }
@@ -221,24 +225,24 @@ export class Processes extends ProcessRegistry<HubProcess> {
     super.deliver(p, d);
   }
   onExit(msg: PtyExitMsg): void {
-    const p = this.byId.get(msg.sid!); if (!p || p.exited) return;
+    const p = this.routes.get(msg.sid!); if (!p || p.exited) return;
     this.finish(p, { code: msg.code === undefined ? null : msg.code, signal: msg.signal === undefined ? null : msg.signal, reason: msg.reason || 'exited' });
   }
   /* The Summary of one of our sessions changed: an exit we did not see as pty.exit (disconnected then) counts. */
   onSession(s: Summary): void {
-    const p = this.byId.get(s.sid); if (!p) return;
+    const p = this.routes.get(s.sid); if (!p) return;
     if (p.alive && s.alive === false && !p.exited) { const ex = s.pty && s.pty.exit; this.finish(p, ex ? { code: ex.code, signal: ex.signal, reason: ex.reason } : { code: null, signal: null, reason: 'unknown' }); }
     this.scheduleList();
   }
   onGone(msg: HubMessage): void {
-    const p = this.byId.get(msg.sid!); if (!p) return;
+    const p = this.routes.get(msg.sid!); if (!p) return;
     if (!p.exited) this.finish(p, { code: null, signal: null, reason: 'deleted' });
-    this.byId.delete(msg.sid!); p.deleted = true; p.status = 'deleted';
+    this.forget(p.sid); p.deleted = true; p.status = 'deleted';
     this.scheduleList();
   }
   /* The hub came back: re-attach to every live process, resuming its stream where we left it. */
   onUp(): void {
-    for (const p of this.byId.values()) {
+    for (const p of this.routes.values()) {
       if (p.job.state === 'cancelled' || p.collect?.overflowed || p.pipe?.ended) {
         void this.kill(p).catch(e => { this.log.warn('process', { event: 'cancel', sid: p.sid, code: e.code || null }); });
         continue;
@@ -254,7 +258,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
         this.log.info('process', { event: 'reattached', sid: p.sid, resumed: !!r.resumed });
       }, e => {
         this.log.info('process', { event: 'reattach failed', sid: p.sid, code: e.code || null });
-        if (e instanceof HubError && (e.code === 'not_found' || e.code === 'kind_mismatch')) { this.finish(p, { code: null, signal: null, reason: 'deleted' }); this.byId.delete(p.sid); p.deleted = true; }
+        if (e instanceof HubError && (e.code === 'not_found' || e.code === 'kind_mismatch')) { this.finish(p, { code: null, signal: null, reason: 'deleted' }); this.forget(p.sid); p.deleted = true; }
       });
     }
   }
@@ -295,7 +299,7 @@ export class Processes extends ProcessRegistry<HubProcess> {
     const rows: string[][] = [];
     /* Sessions of an earlier edwind run, still in the hub's list under the ed- prefix. */
     for (const s of this.hub.sessions.values()) {
-      if (!s.sid.startsWith(SID_PREFIX) || this.byId.has(s.sid) || s.kind !== 'pty') continue;
+      if (!s.sid.startsWith(SID_PREFIX) || this.routes.has(s.sid) || s.kind !== 'pty') continue;
       const ex = s.pty && s.pty.exit;
       rows.push(['(earlier run)', s.pty && s.pty.pid !== undefined ? String(s.pty.pid) : '--', s.alive ? 'run' : ex ? `exit ${ex.signal !== null && ex.signal !== undefined ? ex.signal : ex.code}` : 'exit', '(none)', s.pty && s.pty.argv ? path.basename(s.pty.argv[0] || '') : '?', s.sid, s.pty && s.pty.argv ? s.pty.argv.slice(1).join(' ') : '']);
     }
@@ -337,14 +341,10 @@ async function saveOutput(server: Server, file: string, chunks: Buffer[], ctx: E
     return dst;
   };
   const dst = destination();
-  const tmp = path.join(path.dirname(dst), `.edwind-pipe-${randomBytes(16).toString('hex')}`);
-  const fd = await fs.promises.open(tmp, 'wx', 0o600);
-  try {
-    try { await fs.promises.writeFile(fd, chunks); await fd.sync(); } finally { await fd.close(); }
+  await writeNewFile(dst, chunks, () => {
     ctx.throwIfCancelled();
     if (destination() !== dst) throw new Error('Process output directory changed');
-    fs.linkSync(tmp, dst);
-  } finally { fs.unlinkSync(tmp); }
+  });
 }
 
 /* ---------- the module ---------- */
@@ -360,9 +360,9 @@ export async function install(server: Server): Promise<void> {
   hub.on('up', () => P.onUp());
   hub.on('down', () => {
     // A snapshot on reconnect cannot certify that no pipe frames were lost.
-    for (const p of P.byId.values()) p.pipe?.fail('hub-error', 'Lost the process hub connection');
+    for (const p of P.routes.values()) p.pipe?.fail('hub-error', 'Lost the process hub connection');
   });
-  server.statusProviders.push(() => ({ processes: P.byId.size }));
+  server.statusProviders.push(() => ({ processes: P.routes.size }));
   /* A killed shared buffer leaves its processes without one; output to a buffer Edwin no longer lists is
      discarded (insertAtMark checks), as Emacs discards output to a killed buffer. */
   server.buffers.on('killed', sb => { for (const p of P.byId.values()) if (p.buffer === sb.ed) p.setBuffer(null); });

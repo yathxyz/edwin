@@ -186,8 +186,9 @@ def prepare(root, env):
     config = Path(env["XDG_CONFIG_HOME"]) / "edwin"
     config.mkdir()
     # No load-path mutation, checkout, or transport: test the installed module and its actual defaults.
-    (config / "init.scm").write_text("(require 'notmuch)\n(set! notmuch-sent-folder \"Sent\")\n",
-                                    encoding="utf-8")
+    # Expected command errors must return to the draft, not suspend the test frame in the debugger.
+    (config / "init.scm").write_text("(require 'notmuch)\n(set! notmuch-sent-folder \"Sent\")\n"
+                                    "(when (image-server?) (set! debug-on-error #f))\n", encoding="utf-8")
     return root / "outbound.eml"
 
 
@@ -260,6 +261,75 @@ def live_redefinition(term):
             "The key did not update the daemon's open search buffer")
 
 
+def file_transport(sink, *options):
+    argv = ("fixture-python", FIXTURES / "sendmail.py", sink, *options)
+    return f"(set! notmuch-sendmail-command (list {' '.join(map(scheme_string, argv))}))"
+
+
+def revoke_pending_transport(term, outbound):
+    other = term.root / "other-sink.eml"
+    for change in ('(set! notmuch-sendmail-command #f)',
+                   f'(set-car! (cddr notmuch-sendmail-command) {scheme_string(other)})'):
+        term.keys("C-c", "C-c")
+        term.expect("Pending send", "Send to To: reply-desk@example.invalid? (type yes to send):")
+        require(term.cli('(with-current-buffer "*notmuch send confirmation*"'
+                         ' (if (string-search-forward (format "Transport argv: ~s" notmuch-sendmail-command)'
+                         '                            (buffer-string)) #t #f))') == "#t",
+                "The review did not show the complete quoted argv")
+        term.cli(change)
+        term.enter("yes")
+        term.expect("Changed transport revokes consent", "Transport changed during confirmation",
+                    "To: Reply Desk <reply-desk@example.invalid>", absent=("type yes to send",))
+        require(not outbound.exists() and not other.exists(), "A revoked transport ran")
+        term.cli(file_transport(outbound))
+
+
+def signaled_transport_locks_draft(term, env):
+    sink = term.root / "accepted-before-signal.eml"
+    term.row("Renée")
+    term.keys("r")
+    term.expect("Synthetic draft for signaled transport", "(Notmuch Draft)",
+                "To: Reply Desk <reply-desk@example.invalid>")
+    term.evaluate(file_transport(sink, "--terminate"), owner=True)
+    term.keys("C-c", "C-c")
+    term.expect("Signal test confirmation", "Send to To: reply-desk@example.invalid? (type yes to send):")
+    term.enter("yes")
+    term.expect("Missing exit code locks draft", "delivery unknown", "To: Reply Desk <reply-desk@example.invalid>")
+    require(sink.is_file() and b"reply-desk@example.invalid" in sink.read_bytes(),
+            "The synthetic transport did not receive the message before its signal")
+    term.evaluate('(with-current-buffer "*notmuch draft*"'
+                  " (unless (and (eq? notmuch--compose-state 'delivery-unknown) (buffer-read-only?))"
+                  '  (error "Unacknowledged draft is not locked" notmuch--compose-state (buffer-read-only?))))',
+                  owner=True)
+    term.keys("C-c", "C-c")
+    term.expect("No retry after signal", "not an unsent notmuch draft", absent=("type yes to send",))
+    require(count(term.root, env, "folder:Sent") == 1, "An unacknowledged message was filed as sent")
+
+
+def close_frame_during_review(term):
+    sink = term.root / "frame-closed.eml"
+    term.mx("notmuch-compose")
+    term.expect("New draft for frame close", "Subject:", "To:", absent=("In-Reply-To:",))
+    term.evaluate('(goto-char (point-min)) (search-forward "To: ") (insert "close@example.invalid")')
+    # Park this call at the presentation boundary. Wait for the named review to be
+    # current, then disconnect the real terminal before a minibuffer can be opened.
+    term.cli(file_transport(sink),
+             '(define fixture-review-ready (and (image-server?) (make-mailbox)))',
+             '(define fixture-review-thread #f)',
+             '(let ((present notmuch--present))'
+             ' (set! notmuch--present (lambda () (set! fixture-review-thread (current-thread))'
+             '  (mailbox-send! fixture-review-ready (buffer-name))'
+             '  (mailbox-receive! (make-mailbox)) (present))))')
+    term.keys("C-c", "C-c")
+    require(term.cli('(equal? (mailbox-receive! fixture-review-ready 5) "*notmuch send confirmation*")') == "#t",
+            "Send did not reach review presentation")
+    term.tmux("kill-pane", "-t", term.target)
+    result = term.cli('(begin (guard (e (else #f)) (thread-join fixture-review-thread 5))'
+                      ' (list (thread-alive? fixture-review-thread) (get-buffer "*notmuch send confirmation*")))')
+    require(result == "(#f #f)", f"Closing the calling frame left a send or its review alive: {result}")
+    require(not sink.exists(), "Closing the frame ran the transport")
+
+
 def exercise(term, env, outbound):
     root = term.root
     require(count(root, env, "*") == 3 and count(root, env, QUERY) == 2, "Fixture did not index as expected")
@@ -327,9 +397,7 @@ def exercise(term, env, outbound):
     term.expect("Unset sendmail refuses before confirmation", "notmuch-sendmail-command",
                 "To: Reply Desk <reply-desk@example.invalid>", absent=("type yes to send", "Confirm sending"))
     require(not (root / "unexpected-program").exists() and not outbound.exists(), "Unset send ran a transport")
-    sendmail = ("fixture-python", FIXTURES / "sendmail.py", outbound)
-    term.evaluate('(set! notmuch-program "notmuch") '
-                  f"(set! notmuch-sendmail-command (list {' '.join(map(scheme_string, sendmail))}))", owner=True)
+    term.evaluate('(set! notmuch-program "notmuch") ' + file_transport(outbound), owner=True)
     term.keys("C-c", "C-c")
     term.expect("Send asks for confirmation", "type yes to send", "reply-desk@example.invalid")
     require(not outbound.exists(), "Sendmail ran before confirmation")
@@ -337,6 +405,8 @@ def exercise(term, env, outbound):
     term.expect("Cancel confirmation keeps the draft", "To: Reply Desk <reply-desk@example.invalid>",
                 absent=("type yes to send",))
     require(not outbound.exists(), "Canceling confirmation ran sendmail")
+    if term.client:
+        revoke_pending_transport(term, outbound)
     term.keys("C-c", "C-k")
     term.expect("Discard confirmation", "Discard this draft buffer?", "type yes")
     term.enter("yes")
@@ -353,12 +423,14 @@ def exercise(term, env, outbound):
     term.expect("Reply all uses the child and preserves its references", "jose@example.invalid",
                 "partner@example.invalid", "Cc: Copied Person <copied@example.invalid>",
                 f"Subject: Re: {SUBJECT}", f"In-Reply-To: {REPLY_ID}", f"References: {ROOT_ID} {REPLY_ID}")
-    term.evaluate("(evil-emacs-state)")
+    term.evaluate('(evil-emacs-state) (goto-char (point-min)) (insert "Bcc: blind@example.invalid\\n")'
+                  ' (search-forward "\\n\\n")')
     term.enter(OUTBOUND_BODY)
     term.expect("Edited reply-all draft", OUTBOUND_BODY, f"In-Reply-To: {REPLY_ID}")
     term.keys("C-c", "C-c")
-    term.expect("Reply-all confirmation displays recipients", "type yes to send",
-                "jose@example.invalid", "partner@example.invalid", "copied@example.invalid")
+    term.expect("Minibuffer itself names every recipient",
+                "Send to To: jose@example.invalid, partner@example.invalid; Cc: copied@example.invalid; "
+                "Bcc: blind@example.invalid? (type yes to send):")
     require(not outbound.exists(), "Reply-all reached sendmail while awaiting confirmation")
     term.enter("y")
     term.expect("A shorter answer is not consent", "Mail not sent", OUTBOUND_BODY, absent=("type yes to send",))
@@ -371,6 +443,9 @@ def exercise(term, env, outbound):
     require(count(root, env, "folder:Sent and tag:sent and not tag:inbox and not tag:unread") == 1,
             "The accepted message was not filed as read in the configured Sent folder")
     print("Binary attachment bytes, database tags, inert HTML and sent filing verified.", flush=True)
+    signaled_transport_locks_draft(term, env)
+    if term.client:
+        close_frame_during_review(term)
 
 
 @contextmanager
