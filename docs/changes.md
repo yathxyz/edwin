@@ -1,5 +1,9 @@
 # Edwin release highlights
 
+## Unreleased
+
+- [Edwin Scheme's language contract](scheme-standard.md) and its portable test suite cover both evaluators, including sequence ranges, shared and circular output, structural hash keys, and the remaining R7RS differences.
+
 ## 0.6.2
 
 - Installed Edwin can `(require 'notmuch)`. The optional GPL mail reader ships as a

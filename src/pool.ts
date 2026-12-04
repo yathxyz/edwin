@@ -14,7 +14,7 @@ interface PoolList { $: 'l'; a: PoolEnc[]; t?: PoolEnc }
 interface PoolSnapshot extends SchemeForeign { readonly revision: number }
 type PoolNode =
   | { $: 'nil' } | { $: 'u' } | { $: 'eof' } | { $: 'y'; n: string } | { $: 'c'; c: number } | PoolList
-  | { $: 'v'; a: PoolEnc[] } | { $: 'h'; e: [PoolEnc, PoolEnc][] } | { $: 'r'; t: string; f: PoolEnc[] }
+  | { $: 'v'; a: PoolEnc[] } | { $: 'h' | 'equal-h'; e: [PoolEnc, PoolEnc][] } | { $: 'r'; t: string; f: PoolEnc[] }
   | { $: 'vals'; a: PoolEnc[] } | { $: 'rx'; s: string; f: string } | { $: 'e'; k: string; m: string; i: PoolEnc[] }
   | PoolBufHandle | { $: 'p'; v: PoolEnc } | { $: 'proc'; f: PoolEnc } | { $: 'ch'; id: number }
   | { $: 'snapshot'; revision: number; data: string };
@@ -226,7 +226,7 @@ function codecModule(g: PoolCodecRealm) {
       active.add(x);
       try {
         if (Array.isArray(x)) return { $: 'v', a: x.map(enc) };
-        if (x instanceof Map) { const e: [PoolEnc, PoolEnc][] = []; for (const [k, v] of x) e.push([enc(k), enc(v)]); return { $: 'h', e }; }
+        if (x instanceof Map) { const e: [PoolEnc, PoolEnc][] = []; for (const [k, v] of x) e.push([enc(k), enc(v)]); return { $: x instanceof S.EqualTable ? 'equal-h' : 'h', e }; }
         if (x instanceof S.Record) { if (meta && meta.record) meta.record(x.type); return { $: 'r', t: x.type.name, f: x.fields.map(enc) }; }
         if (x instanceof S.Values) return { $: 'vals', a: x.vals.map(enc) };
         if (x instanceof RegExp) return { $: 'rx', s: x.source, f: x.flags };
@@ -259,7 +259,7 @@ function codecModule(g: PoolCodecRealm) {
         case 'c': return S.mkchar(x.c);
         case 'l': { const a = x.a.map(dec); return S.listOf(a, x.t === undefined ? S.NIL : dec(x.t)); }
         case 'v': return x.a.map(dec);
-        case 'h': { const m = new Map<SchemeValue, SchemeValue>(); for (const [k, v] of x.e) m.set(dec(k), dec(v)); return m; }
+        case 'h': case 'equal-h': { const m = x.$ === 'equal-h' ? new S.EqualTable() : new Map<SchemeValue, SchemeValue>(); for (const [k, v] of x.e) m.set(dec(k), dec(v)); return m; }
         case 'r': return new S.Record(recordType(x.t), x.f.map(dec));
         case 'vals': return new S.Values(x.a.map(dec));
         case 'rx': return new RegExp(x.s, x.f);

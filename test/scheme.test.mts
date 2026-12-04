@@ -60,6 +60,16 @@ describe(`Edwin Scheme (${MODE})`, () => {
     for (const [src, want] of cases) assert.equal(ev(src), want, src);
   });
 
+  test('syntax-error rejects an invalid macro use during expansion', () => {
+    // R7RS does not require expansion errors to be catchable from Scheme.
+    const src = `(let-syntax ((one (syntax-rules ()
+                                    ((_ x) x)
+                                    ((_ x y) (syntax-error "one argument required" y)))))
+                   (if #f (one 1 extra) 0))`;
+    assert.throws(() => run(src), e => e instanceof S.SchemeError &&
+      e.kind === 'syntax-error' && e.message === 'one argument required' && S.write(e.irritants[0]) === 'extra');
+  });
+
   test('R4.3 exact integers beyond 2^53 are BigInts, and come back to doubles', () => {
     assert.equal(ev('(* 99999999999 99999999999)'), '9999999999800000000001');
     assert.equal(ev('(expt 2 100)'), '1267650600228229401496703205376');
@@ -118,6 +128,32 @@ describe(`Edwin Scheme (${MODE})`, () => {
     throwsKind('(quotient (expt 2 80) 0)', 'divide-by-zero');
     throwsKind('(+ 1 "a")', 'wrong-type-argument');
     throwsKind('(vector-ref (vector 1) (expt 2 80))', 'range-error');
+  });
+
+  test('sequence ranges reject bad indices instead of clamping, before mutating', () => {
+    // R7RS says these are errors, but does not require implementations to signal them.
+    for (const form of [
+      '(substring "xyz" -1 2)', '(string-copy "xyz" 2 1)', '(string->list "xyz" 4)',
+      '(string->vector "xyz" 1 4)', '(vector->string #() 1)', '(vector->list #(1) -1)',
+      '(vector-copy #(1 2) 2 1)', '(vector-fill! (vector 1) 3 2)',
+      '(vector-copy! (vector 1 2) 1 #(3 4))', '(vector-copy! (vector 1) -1 #())',
+      '(vector-copy! (vector) 0 #(1) 1 0)', '(write-string "x" (open-output-string) 0 2)',
+      "(list-tail '(1) -1)", "(list-ref '(1) 1)", "(list-set! (list 1) -1 2)",
+    ]) throwsKind(form, 'range-error');
+    for (const form of [
+      '(substring "x" 0.5 1)', '(string-copy "xy" 0 #f)', '(vector-copy #(1) #t)',
+      '(vector-copy! (vector 1) 0.5 #(2))', '(vector->string #(3))',
+    ]) throwsKind(form, 'wrong-type-argument');
+    assert.equal(ev(`(let ((v (vector 1 2)))
+                       (guard (e (else #f)) (vector-copy! v 1 #(3 4)))
+                       (guard (e (else #f)) (vector-fill! v 0 0 3))
+                       v)`), '#(1 2)');
+  });
+
+  test('string iteration uses whole code points and permits returned strings in Edwin', () => {
+    assert.equal(run('(string-map (lambda (x y) (string x y)) "😀a" "bc")'), '😀bac');
+    assert.equal(ev('(map char->integer (string->list "😀a"))'), '(128512 97)');
+    assert.equal(run('(substring "abc" 1)'), 'bc'); // optional end (as used in editor Scheme)
   });
 
   test('R4.4 ports: string ports, the current output port, custom ports', () => {
@@ -190,6 +226,36 @@ describe(`Edwin Scheme (${MODE})`, () => {
     for (let i = 0; i < 5 && t.size > 1; i++) { await new Promise(r => setTimeout(r, 0)); gc(); }
     assert.equal(t.size, 1, 'the dead key is gone');
     assert.equal(ev('(hash-table->alist wt)'), '((1 . one))');
+  });
+
+  test('equal hash tables use structural keys, including through updates and copies', () => {
+    assert.equal(ev(`(let* ((a (list "x" (vector 2))) (b (list "x" (vector 2)))
+                            (t (make-equal-hash-table)) (identity (make-strong-eqv-hash-table)))
+      (hash-table-set! identity a 3)
+      (hash-set! t a 1)
+      (hash-table-update! t b (lambda (n) (+ n 1)))
+      (hash-table-set! t b 9)
+      (let ((c (hash-table-copy t)))
+        (hash-remove! t b)
+        (list (hash-table? c) (hash-table-count t) (hash-table-count c)
+              (eq? (car (hash-table-keys c)) a) (hash-table-exists? c b)
+              (hash-ref c b) (hash-table-ref/default identity b #f))))`), '(#t 0 1 #t #t 9 #f)');
+    assert.equal(ev(`(let ((t (make-equal-hash-table)) (a (list 1)) (b (list 1 1)) (c (list 1 2)))
+      (set-cdr! a a) (set-cdr! (cdr b) b) (set-cdr! (cdr c) c)
+      (hash-table-set! t a 'yes)
+      (hash-table-set! t c 'no)
+      (list (hash-table-count t) (hash-table-ref t b) (hash-table-ref t c)))`), '(2 yes no)');
+  });
+
+  test('datum label placement survives list and quote abbreviations', () => {
+    assert.equal(run(`(let ((tail (list 'a)))
+      (with-output-to-string (lambda () (write-shared (list (cons 'quote tail) tail)))))`),
+      '((quote . #0=(a)) #0#)');
+    assert.equal(run(`(let* ((v (vector #f)) (p (cons v 'tail)))
+      (vector-set! v 0 p)
+      (with-output-to-string (lambda () (write p))))`), '#0=(#(#0#) . tail)');
+    assert.throws(() => run(`(let ((v (vector #f))) (vector-set! v 0 v)
+      (write-simple v (open-output-string)))`), /write-simple: cannot write circular data/);
   });
 
   test('R4.8 printing: records as handles, record printers, host objects', () => {
