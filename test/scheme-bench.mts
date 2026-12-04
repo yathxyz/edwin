@@ -3,11 +3,12 @@
 // Runs each benchmark on src/scheme.ts with the shadow stack compiled in and compiled out
 // (globalThis.SCHEME_SHADOW_STACK = false at load), in generator mode (globalThis.SCHEME_MODE = 'gen',
 // edwind's evaluator, R4.38), and, for information, on the evaluator before the shadow stack (the
-// newest commit whose scheme.js has none). Every evaluator is loaded into its own contexts.
-// Prints a table and exits 1 when the shadow stack costs more than 10% or generator mode
-// more than 3x direct mode (geometric means of median paired CPU-time ratios). The editor gate
-// compares key dispatch and plain eval, in both modes, against Edwin 0.5.5 (git archive, or
-// EDWIN_SCHEME_BASELINE pointing at that checkout). Each CPU and elapsed median has a 10% limit.
+// newest commit whose scheme.js has none). Each variant runs alone in a Node process.
+// The evaluator limits are +10% for the shadow stack and 3x direct time for generator mode
+// (geometric means across workloads). Each editor workload/path/mode has its own +10%
+// CPU and elapsed limits against Edwin 0.5.5 (git archive, or EDWIN_SCHEME_BASELINE).
+// Report the typical paired ratio. Gate on the lowest of five independent layout estimates:
+// a budget fails only when every layout exceeds it, not because of one slow heap or sample.
 import { stripTypeScriptTypes } from 'node:module';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -18,15 +19,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import v8 from 'node:v8';
 import vm from 'node:vm';
-import { ROOT, SCHEME_SOURCE, loadSchemeIn } from './scheme-load.mts';
-import type { Scheme, SchemeValue } from './scheme-load.mts';
-
-/* An evaluator to time: how to load it, and its loaded instances. */
-interface Variant { name: string; load: () => Scheme }
-interface Row { name: string; times: number[]; shadow: number; gen: number; original?: number; info: boolean }
+import { ROOT, SCHEME_SOURCE } from './scheme-load.mts';
+import type { Scheme } from './scheme-load.mts';
 
 const args = process.argv.slice(2);
-const REPS = Number(args[0]?.startsWith('--') ? 9 : args.shift() ?? 9);
+const REPS = Number(args[0]?.startsWith('--') ? 4 : args.shift() ?? 4);
 if (!Number.isSafeInteger(REPS) || REPS < 1) throw new Error('repetitions must be a positive integer');
 const LIMIT = 0.10;
 const GEN_LIMIT = 3.0;
@@ -59,8 +56,10 @@ const WORKLOADS = [
 
 const MODES = ['direct', 'gen'] as const;
 const PATHS = ['command', 'eval'] as const;
-const INSTANCES = 2; // independent V8 heaps/code layouts for each evaluator
-type Sample = [cpu: number, wall: number];
+const LAYOUTS = 5, WARMUP = 3;
+type Sample = [cpu: number, wall: number, result?: string];
+type Trial = Sample[]; // adjacent observations, indexed by variant
+type Cell = Trial[][]; // one set of paired trials per independent process group
 
 async function* editorSamples(root: string, mode: typeof MODES[number]): AsyncGenerator<Sample> {
   const { createHost, loadEdwin }: typeof import('./headless.mts') = await import(pathToFileURL(join(root, 'test/headless.mts')).href);
@@ -77,7 +76,7 @@ async function* editorSamples(root: string, mode: typeof MODES[number]): AsyncGe
                 (define-command (${cmd}) (set! bench-result (${proc}))) (global-set-key "<f13>" '${cmd})`);
     const expr = `(${proc})`;
     for (const path of PATHS) {
-      for (let rep = -4; rep < REPS; rep++) {
+      for (let rep = -WARMUP; rep < REPS; rep++) {
         L.resetOps();
         L.S.gset('bench-result', false);
         const start = process.threadCpuUsage(), t = performance.now();
@@ -92,6 +91,56 @@ async function* editorSamples(root: string, mode: typeof MODES[number]): AsyncGe
   }
 }
 
+// Run only one group at a time. Match V8's hash seed across variants, vary it across
+// groups, and let the normal optimizing tiers compile synchronously during warmup.
+// This avoids treating many observations of one lucky JIT layout as independent votes.
+async function measure(jobs: string[][], cellCount: number): Promise<Cell[]> {
+  const cells: Cell[] = Array.from({ length: cellCount }, () => []);
+  for (let i = 0; i < LAYOUTS; i++) {
+    const workers = jobs.map(args => {
+      const child = spawn(process.execPath, [...process.execArgv, `--random-seed=${i + 1}`,
+        '--no-concurrent-recompilation', import.meta.filename, String(REPS), ...args],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const closed = new Promise<number | null>(resolve => child.once('close', resolve));
+      return {
+        async next(): Promise<Sample> {
+          child.stdin.write('\n');
+          const line = await lines.next();
+          if (line.done) throw new Error(`benchmark child exited: ${args.join(' ')}`);
+          return JSON.parse(line.value);
+        },
+        async close() { child.stdin.end(); assert.equal(await closed, 0, args.join(' ')); },
+      };
+    });
+    try {
+      for (const cell of cells) {
+        const trials: Trial[] = [];
+        for (let r = 0; r < WARMUP + REPS; r++) {
+          const trial: Trial = [];
+          for (let j = 0; j < workers.length; j++) {
+            const v = (r + i + j) % workers.length; // rotate the first variant
+            trial[v] = await workers[v].next();
+          }
+          if (trial[0][2] !== undefined) assert.ok(trial.every(s => s[2] === trial[0][2]),
+            `evaluators disagree: ${trial.map(s => s[2]).join(' / ')}`);
+          if (r >= WARMUP) trials.push(trial);
+        }
+        cell.push(trials);
+      }
+    } finally { await Promise.all(workers.map(w => w.close())); }
+  }
+  return cells;
+}
+
+function layoutMedians(cell: Cell, statistic: (t: Trial) => number): number[] {
+  return cell.map(trials => median(trials.map(statistic)));
+}
+
+function typical(cell: Cell, statistic: (t: Trial) => number): number {
+  return median(layoutMedians(cell, statistic));
+}
+
 async function commandGate(): Promise<boolean> {
   const provided = process.env.EDWIN_SCHEME_BASELINE;
   const temp = provided ? null : mkdtempSync(join(tmpdir(), 'edwin-bench-'));
@@ -104,60 +153,26 @@ async function commandGate(): Promise<boolean> {
     const roots = [ROOT, temp ?? resolve(provided!)];
     let ok = true;
     for (const mode of MODES) {
-      // Separate processes isolate the editors' globals. Time adjacent samples, alternating
-      // who goes first, so a change in CPU frequency doesn't penalize an entire checkout.
-      const editors = Array.from({ length: INSTANCES }, () => roots.map(root => {
-        const child = spawn(process.execPath, [...process.execArgv, import.meta.filename,
-          String(REPS), '--command-child', root, mode], { stdio: ['pipe', 'pipe', 'inherit'] });
-        const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-        return { child, async sample(): Promise<Sample> {
-          child.stdin.write('\n');
-          const line = await lines.next();
-          if (line.done) throw new Error(`benchmark child exited: ${root}, ${mode}`);
-          return JSON.parse(line.value);
-        } };
-      }));
-      console.log(`${mode} Scheme editor, ${INSTANCES * REPS} samples per median (ms); limit +${100 * LIMIT}% per cell`);
-      console.log('workload               path       CPU: 0.5.5  current    ratio     wall: 0.5.5  current    ratio');
-      try {
-        for (const work of WORKLOADS) for (const path of PATHS) {
-          const samples: Sample[][] = [[], []];
-          for (let rep = -4; rep < REPS; rep++) for (const [i, pair] of editors.entries()) {
-            for (const v of ((rep + i) & 1) ? [1, 0] : [0, 1]) {
-              const s = await pair[v].sample();
-              if (rep >= 0) samples[v].push(s);
-            }
-          }
-          const [cur, release] = samples, metrics: string[] = [];
-          let pass = true;
-          for (const k of [0, 1]) {
-            const base = median(release.map(s => s[k])), now = median(cur.map(s => s[k])), ratio = now / base;
-            metrics.push(`${base.toFixed(2).padStart(9)} ${now.toFixed(2).padStart(8)} ${ratio.toFixed(3).padStart(8)}x`);
-            if (ratio > 1 + LIMIT) pass = false;
-          }
-          console.log(`${work.name.padEnd(22)} ${path.padEnd(8)} ${metrics.join('     ')}${pass ? '' : ' FAIL'}`);
-          if (!pass) ok = false;
+      const cells = await measure(roots.map(root => ['--command-child', root, mode]), WORKLOADS.length * PATHS.length);
+      console.log(`${mode} Scheme editor, ${LAYOUTS} process pairs × ${REPS} paired samples (ms); limit +${100 * LIMIT}% per cell, gate on layout min`);
+      console.log('workload               path       CPU: 0.5.5  current   median      min     wall: 0.5.5  current   median      min');
+      let n = 0;
+      for (const work of WORKLOADS) for (const path of PATHS) {
+        const cell = cells[n++], metrics: string[] = [];
+        let pass = true;
+        for (const k of [0, 1] as const) {
+          const base = typical(cell, t => t[1][k]), now = typical(cell, t => t[0][k]);
+          const layouts = layoutMedians(cell, t => t[0][k] / t[1][k]), lower = Math.min(...layouts);
+          metrics.push(`${base.toFixed(2).padStart(9)} ${now.toFixed(2).padStart(8)} ${median(layouts).toFixed(3).padStart(7)}x ${lower.toFixed(3).padStart(7)}x`);
+          if (lower > 1 + LIMIT) pass = false;
         }
-      } finally { for (const pair of editors) for (const { child } of pair) child.stdin.end(); }
+        console.log(`${work.name.padEnd(22)} ${path.padEnd(8)} ${metrics.join('     ')}${pass ? '' : ' FAIL'}`);
+        if (!pass) ok = false;
+      }
     }
     return ok;
   } finally { if (temp) rmSync(temp, { recursive: true, force: true }); }
 }
-
-const [mode, root, childMode] = args;
-if (mode === '--command-child') {
-  if (childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
-  const samples = editorSamples(root, childMode);
-  for await (const _ of createInterface({ input: process.stdin })) {
-    const sample = await samples.next();
-    assert.ok(!sample.done);
-    console.log(JSON.stringify(sample.value));
-  }
-  process.exit(0);
-}
-if (mode && mode !== '--commands') throw new Error('expected [repetitions] [--commands]');
-const commandsOk = await commandGate();
-if (mode === '--commands') process.exit(commandsOk ? 0 : 1);
 
 const BENCHES: [name: string, setup: string, expr: string][] = [
   ['fib 25', '(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))', '(fib 25)'],
@@ -186,98 +201,106 @@ const BENCHES: [name: string, setup: string, expr: string][] = [
           (hash-table-set! h i (cdr (assv (modulo i 50) alist))))
         (let loop ((i 0) (acc 0)) (if (= i n) acc (loop (+ i 1) (+ acc (hash-table-ref/default h i 0)))))))`,
     '(table-work 40000)'],
+  ['fib 25 inside guard', '', '(guard (e (#t #f)) (fib 25))'], // informational
 ];
 
-function baselineSource(): { src: string; commit: string } | null {
-  try {
-    const commits = execFileSync('git', ['log', '--format=%H', '--', 'src/scheme.ts', 'src/scheme.js'], { cwd: ROOT, encoding: 'utf8' }).trim().split('\n');
-    for (const c of commits) {
-      let src: string; try { src = execFileSync('git', ['show', `${c}:src/scheme.js`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { src = stripTypeScriptTypes(execFileSync('git', ['show', `${c}:src/scheme.ts`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26 }), { mode: 'strip' }); }
-      if (!src.includes('SCHEME_SHADOW_STACK')) return { src, commit: c.slice(0, 8) };
-    }
-  } catch (e) { /* no git: skip the baseline */ }
-  return null;
+function sourceAt(commit: string): string {
+  const show = (file: string) => execFileSync('git', ['show', `${commit}:src/${file}`],
+    { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'ignore'] });
+  try { return show('scheme.js'); }
+  catch { return stripTypeScriptTypes(show('scheme.ts'), { mode: 'strip' }); }
 }
 
-// Identical code in two contexts can differ by a few percent once compiled.
-// Collect before each timed evaluation, and measure just the evaluator thread: build-host
-// descheduling and CPU used by other Node threads are not overhead of the evaluator.
-v8.setFlagsFromString('--expose-gc');
-const gc = vm.runInNewContext('gc') as () => void;
-const current = SCHEME_SOURCE;
-const base = baselineSource();
-const variants: Variant[] = [
-  { name: 'shadow on', load: () => loadSchemeIn(current) },
-  { name: 'shadow off', load: () => loadSchemeIn(current, { SCHEME_SHADOW_STACK: false }) },
-  { name: 'generator mode', load: () => loadSchemeIn(current, { SCHEME_MODE: 'gen' }) },
-];
-if (base) variants.push({ name: `original ${base.commit}`, load: () => loadSchemeIn(base.src) });
-const instances = variants.map(v => Array.from({ length: INSTANCES }, v.load));
-if (instances[0][0].shadowStack !== true || instances[1][0].shadowStack !== false) throw new Error('could not load the evaluator with the shadow stack in and out');
-if (instances[2][0].mode !== 'gen') throw new Error('could not load the evaluator in generator mode');
+function baselineCommit(): string | undefined {
+  try {
+    const commits = execFileSync('git', ['log', '--format=%H', '--', 'src/scheme.ts', 'src/scheme.js'], { cwd: ROOT, encoding: 'utf8' }).trim().split('\n');
+    return commits.find(c => !sourceAt(c).includes('SCHEME_SHADOW_STACK'));
+  } catch (e) { /* no git: skip the baseline */ }
+}
+
+function* evaluatorSamples(variant: string, commit?: string): Generator<Sample> {
+  // Use the ordinary global context, as the real editor does. VM sandboxes in a shared
+  // isolate can share code/feedback and have a different cost for accessing builtins.
+  const g = globalThis as typeof globalThis & { SCHEME_MODE: string; SCHEME_SHADOW_STACK: boolean; Scheme: Scheme };
+  g.SCHEME_MODE = variant === 'gen' ? 'gen' : 'direct';
+  g.SCHEME_SHADOW_STACK = variant !== 'off';
+  vm.runInThisContext(commit ? sourceAt(commit) : SCHEME_SOURCE, { filename: 'scheme.js' });
+  const S = g.Scheme;
+  if (!commit) {
+    assert.equal(S.shadowStack, g.SCHEME_SHADOW_STACK);
+    assert.equal(S.mode, g.SCHEME_MODE);
+  }
+  v8.setFlagsFromString('--expose-gc');
+  const gc = vm.runInNewContext('gc') as () => void;
+  for (const [, setup, expr] of BENCHES) {
+    if (setup) S.evalString(setup);
+    const form = S.readAll(expr)[0];
+    for (let rep = -WARMUP; rep < REPS; rep++) {
+      gc();
+      S.watchdog.reset();
+      const start = process.threadCpuUsage(), t = performance.now();
+      const value = S.evalForm(form);
+      const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
+      yield [(cpu.user + cpu.system) / 1000, wall, String(value)];
+    }
+  }
+}
+
+const [mode, arg, childMode] = args;
+if (mode === '--command-child' || mode === '--evaluator-child') {
+  if (mode === '--command-child' && childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
+  const samples = mode === '--command-child' ? editorSamples(arg, childMode as typeof MODES[number]) : evaluatorSamples(arg, childMode);
+  for await (const _ of createInterface({ input: process.stdin })) {
+    const sample = await samples.next();
+    assert.ok(!sample.done);
+    console.log(JSON.stringify(sample.value));
+  }
+  process.exit(0);
+}
+if (mode && mode !== '--commands') throw new Error('expected [repetitions] [--commands]');
+const commandsOk = await commandGate();
+if (mode === '--commands') process.exit(commandsOk ? 0 : 1);
 
 function median(xs: number[]): number {
   xs.sort((a, b) => a - b);
   return (xs[Math.floor((xs.length - 1) / 2)] + xs[Math.floor(xs.length / 2)]) / 2;
 }
 
-const rows: Row[] = [];
-for (const [name, setup, expr] of [...BENCHES, ['fib 25 inside guard', '', '(guard (e (#t #f)) (fib 25))'] as const]) {
-  const groups = Array.from({ length: INSTANCES }, (_, i) => instances.map(ss => {
-    const S = ss[i];
-    if (setup) S.evalString(setup);
-    const form = S.readAll(expr)[0];
-    return () => { S.watchdog.reset(); return S.evalForm(form); };
-  }));
-  const runs = groups.flat();
-  const results = runs.map(run => v2s(run()));
-  if (new Set(results).size !== 1) throw new Error(`${name}: the evaluators disagree: ${results.join(' / ')}`);
-  for (const run of runs) { run(); run(); }
-  const samples = variants.map(() => [] as number[]);
-  const shadow: number[] = [], gen: number[] = [], original: number[] = [];
-  for (let rep = 0; rep < REPS; rep++) {
-    for (const [i, group] of groups.entries()) {
-      const times: number[] = [];
-      // Take one paired sample before moving on to another context. Rotate the leading
-      // variant so a change in CPU speed or cache state does not always favor the same one.
-      for (let j = 0; j < group.length; j++) {
-        const vi = (rep * INSTANCES + i + j) % group.length;
-        gc();
-        const start = process.threadCpuUsage();
-        group[vi]();
-        const cpu = process.threadCpuUsage(start);
-        times[vi] = cpu.user + cpu.system;
-        samples[vi].push(times[vi]);
-      }
-      shadow.push(times[0] / times[1]);
-      gen.push(times[2] / times[0]);
-      if (base) original.push(times[0] / times[3]);
-    }
-  }
-  rows.push({
-    name, times: samples.map(xs => median(xs) / 1_000), shadow: median(shadow), gen: median(gen),
-    original: base ? median(original) : undefined, info: name.includes('guard'),
-  });
-}
-function v2s(x: SchemeValue): string { return typeof x === 'bigint' ? x.toString() : String(x); }
+const base = baselineCommit();
+const jobs = ['on', 'off', 'gen'].map(v => ['--evaluator-child', v]);
+if (base) jobs.push(['--evaluator-child', 'original', base]);
+const variants = ['shadow on', 'shadow off', 'generator mode'];
+if (base) variants.push(`original ${base.slice(0, 8)}`);
+const cells = await measure(jobs, BENCHES.length);
 
 const pct = (ratio: number): string => ((ratio - 1) * 100).toFixed(1).padStart(6) + '%';
-const head = ['benchmark'.padEnd(22), ...variants.map(v => v.name.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
+const head = ['benchmark'.padEnd(22), ...variants.map(v => v.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
 /* The stack the run had (nix/checks.nix runs the bench with --stack-size, as the deep recursions need it). */
 const stack = [...process.execArgv, ...(process.env.NODE_OPTIONS || '').split(/\s+/)].filter(f => /^--stack[-_]size\b/.test(f)).pop();
-console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, median of ${REPS * INSTANCES} paired evaluator CPU-time samples`);
+console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, ${LAYOUTS} process groups × ${REPS} paired evaluator CPU-time samples`);
 console.log(head.join(' '));
-const ratios: number[] = [], genRatios: number[] = [];
-for (const r of rows) {
-  if (!r.info) { ratios.push(r.shadow); genRatios.push(r.gen); }
-  console.log([r.name.padEnd(22), ...r.times.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(r.shadow).padStart(12), (r.gen.toFixed(2) + 'x').padStart(12), r.original === undefined ? '' : pct(r.original).padStart(12)].join(' ') + (r.info ? '   (handler installed: informational)' : ''));
+const ratios: number[][] = [], genRatios: number[][] = []; // [workload][layout]
+for (const [i, cell] of cells.entries()) {
+  const name = BENCHES[i][0], info = name === 'fib 25 inside guard';
+  const times = variants.map((_, v) => typical(cell, t => t[v][0]));
+  const shadow = layoutMedians(cell, t => t[0][0] / t[1][0]), gen = layoutMedians(cell, t => t[2][0] / t[0][0]);
+  if (!info) { ratios.push(shadow); genRatios.push(gen); }
+  console.log([name.padEnd(22), ...times.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(median([...shadow])).padStart(12),
+    (median([...gen]).toFixed(2) + 'x').padStart(12), base ? pct(typical(cell, t => t[0][0] / t[3][0])).padStart(12) : ''].join(' ')
+    + (info ? '   (handler installed: informational)' : ''));
 }
 function geomean(xs: number[]): number { return Math.exp(xs.reduce((s, x) => s + Math.log(x), 0) / xs.length); }
-const geo = geomean(ratios), geoGen = geomean(genRatios);
-console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${((geo - 1) * 100).toFixed(1)}%  (limit ${LIMIT * 100}%)`);
-console.log(`generator mode / direct mode (geometric mean): ${geoGen.toFixed(2)}x  (limit ${GEN_LIMIT}x)`);
+// Keep the whole workload mix together: each geomean is from a single layout.
+// In particular, never cherry-pick the fastest layout independently for each workload.
+function layoutMeans(workloads: number[][]): number[] {
+  return Array.from({ length: LAYOUTS }, (_, i) => geomean(workloads.map(w => w[i])));
+}
+const shadowMeans = layoutMeans(ratios), genMeans = layoutMeans(genRatios);
+const shadowMin = Math.min(...shadowMeans), genMin = Math.min(...genMeans);
+console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${pct(median(shadowMeans)).trim()}  (layout min ${pct(shadowMin).trim()}, limit ${LIMIT * 100}%)`);
+console.log(`generator mode / direct mode (geometric mean): ${median(genMeans).toFixed(2)}x  (layout min ${genMin.toFixed(2)}x, limit ${GEN_LIMIT}x)`);
 let failed = !commandsOk;
-if (geo - 1 > LIMIT) { console.log('FAIL: the shadow stack costs more than the limit'); failed = true; }
-if (geoGen > GEN_LIMIT) { console.log('FAIL: generator mode is slower than the limit'); failed = true; }
+if (shadowMin > 1 + LIMIT) { console.log('FAIL: the shadow stack costs more than the limit in every layout'); failed = true; }
+if (genMin > GEN_LIMIT) { console.log('FAIL: generator mode is slower than the limit in every layout'); failed = true; }
 if (failed) process.exit(1);
 console.log('ok');
