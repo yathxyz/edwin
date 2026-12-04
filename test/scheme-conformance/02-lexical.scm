@@ -1,0 +1,16 @@
+;; 2. Lexical conventions
+(check "nested block comments and a discarded datum" '(a (b . c))
+       (read (open-input-string "(#|skip #|nested|# comment|# a #;(x y) (b . c))")))
+(check "fold-case directives persist across datums, not across ports" '(abc def GhI AbC)
+       (let* ((p (open-input-string "#!fold-case AbC DeF #!no-fold-case GhI"))
+              (first (read p)) (second (read p)) (third (read p)))
+         (list first second third (read (open-input-string "AbC")))))
+(check "identifier and string escapes" '("a b|c" "a\tb")
+       (list (symbol->string '|a\x20;b\|c|) "a\x9;b"))
+(check "numeric-looking and escaped symbols survive write/read"
+       '("123" "." "#t" "|" "a\\b" "two words")
+       (map (lambda (name)
+              (let ((p (open-output-string)))
+                (write (string->symbol name) p)
+                (symbol->string (read (open-input-string (get-output-string p))))))
+            '("123" "." "#t" "|" "a\\b" "two words")))

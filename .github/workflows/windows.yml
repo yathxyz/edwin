@@ -53,6 +53,7 @@ jobs:
           node --test --test-concurrency=1
           test/headless.test.mts
           test/scheme.test.mts
+          test/scheme-conformance.test.mts
           test/scheme-editor.test.mts
           test/markdown.test.mts
           test/display.test.mts

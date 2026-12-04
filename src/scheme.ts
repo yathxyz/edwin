@@ -110,6 +110,7 @@ interface Port {
   chunks: string[] | null; text: string; pos: number; file: string | null; last: number;
 }
 class Port {
+  foldCase = false;
   constructor(name: string | null | undefined, input: boolean, output: boolean) { this.name = name || null; this.input = input; this.output = output; this.open = true; this.sink = null; this.chunks = null; this.text = ''; this.pos = 0; this.file = null; this.last = 10; }
   put(s: string) {
     if (!this.open) throw new SchemeError('wrong-type-argument', 'Port is closed: ' + write(this), [this]);
@@ -214,7 +215,7 @@ const S: { [name: string]: Sym } = {};
 for (const n of ['quote', 'quasiquote', 'unquote', 'unquote-splicing', 'lambda', 'define', 'set!', 'if', 'begin', 'let', 'let*', 'letrec',
   'letrec*', 'cond', 'case', 'and', 'or', 'when', 'unless', 'do', 'else', '=>', '...', '_', 'define-syntax', 'syntax-rules', 'define-macro',
   'parameterize', 'guard', 'define-record-type', 'let-values', 'receive', 'assert', 'delay', 'case-lambda', 'named-lambda', 'define-values',
-  'let-syntax', 'letrec-syntax', 'include', 'the-environment', 'while', 'dolist', 'dotimes'])
+  'let-syntax', 'letrec-syntax', 'include', 'include-ci', 'the-environment', 'while', 'dolist', 'dotimes'])
   S[n] = intern(n);
 const isKeyword = (s: SchemeValue) => s instanceof Sym && s.name.length > 1 && s.name[0] === ':';
 const chars = new Map<number, Char>();
@@ -225,7 +226,17 @@ function cons(a: SchemeValue, b: SchemeValue) { return new Pair(a, b); }
 function list(...xs: SchemeValue[]) { let r: Pair | Nil = NIL; for (let i = xs.length - 1; i >= 0; i--) r = new Pair(xs[i], r); return r; }
 function listOf(arr: readonly SchemeValue[], tail?: SchemeValue): SchemeValue { let r: SchemeValue = tail === undefined ? NIL : tail; for (let i = arr.length - 1; i >= 0; i--) r = new Pair(arr[i], r); return r; }
 function arr(x: SchemeValue) { const out: SchemeValue[] = []; while (x instanceof Pair) { out.push(x.car); x = x.cdr; } if (x !== NIL) throw new SchemeError('wrong-type-argument', 'Expected a proper list', x); return out; }
-function isList(x: SchemeValue) { while (x instanceof Pair) x = x.cdr; return x === NIL; }
+/* Infinity for a circular spine, -1 for an improper one. Advance the tortoise every other pair. */
+function properLength(x: SchemeValue) {
+  let slow = x, n = 0;
+  while (x instanceof Pair) {
+    x = x.cdr;
+    if (x === slow) return Infinity;
+    if ((++n & 1) === 0) slow = (slow as Pair).cdr;
+  }
+  return x === NIL ? n : -1;
+}
+function isList(x: SchemeValue) { const n = properLength(x); return n >= 0 && n !== Infinity; }
 const car = (x: SchemeValue) => { if (!(x instanceof Pair)) throw typeErr('pair', x, 'car'); return x.car; };
 const cdr = (x: SchemeValue) => { if (!(x instanceof Pair)) throw typeErr('pair', x, 'cdr'); return x.cdr; };
 const truthy = (x: SchemeValue) => x !== false;
@@ -425,7 +436,7 @@ function unboundSet(box: Box, name: string, v: SchemeValue) {
 const DELIM = /[\s()\[\]"';`,]/;
 const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9, nul: 0, null: 0, return: 13, escape: 27, esc: 27, delete: 127, del: 127, backspace: 8, alarm: 7, linefeed: 10, altmode: 27, rubout: 127 };
 /* Every pair gets a location relative to the selected text's origin. */
-function reader(src: string, opts?: string | SchemeSourceOrigin | null) {
+function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
   let i = 0;
   const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col);
   const mark = <P extends object>(p: P, off: number) => { locs.set(p, new SrcLoc(info, off)); return p; };
@@ -444,17 +455,25 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null) {
         continue;
       }
       if (src[i] === '#' && src[i + 1] === ';') { i += 2; form(); continue; }
+      if (src[i] === '#' && src[i + 1] === '!') {
+        const directive = src.startsWith('#!fold-case', i) ? '#!fold-case' : '#!no-fold-case';
+        const end = i + directive.length;
+        if (src.startsWith(directive, i) && (end === src.length || DELIM.test(src[end]))) {
+          foldCase = directive === '#!fold-case'; i = end; continue;
+        }
+      }
       return;
     }
   }
   function eof() { throw new SchemeError('end-of-file', 'Unexpected end of input'); }
-  function readString() {
+  function readString(end = '"') {
     i++; let s = '';
-    while (i < src.length && src[i] !== '"') {
+    while (i < src.length && src[i] !== end) {
       if (src[i] === '\\') {
         i++; const e = src[i++];
         if (e === undefined) eof();
         if (e === 'n') s += '\n'; else if (e === 't') s += '\t'; else if (e === 'r') s += '\r'; else if (e === 'e') s += '\x1b'; else if (e === 'a') s += '\x07';
+        else if (e === 'b') s += '\b';
         else if (e === '0') s += '\0';
         else if (e === 'x') {
           let j = i;
@@ -538,9 +557,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null) {
       throw new SchemeError('read-error', 'Bad # syntax');
     }
     let j = i;
-    if (src[i] === '|') { j = src.indexOf('|', i + 1); if (j < 0) eof(); const name = src.slice(i + 1, j); i = j + 1; return intern(name); }
+    if (src[i] === '|') return intern(readString('|'));
     while (j < src.length && !DELIM.test(src[j])) j++;
-    const tok = src.slice(i, j); i = j;
+    const raw = src.slice(i, j), tok = foldCase ? foldString(raw) : raw; i = j;
     if (/^[+-]?\d+$/.test(tok)) { const n = Number(tok); return n <= MAXS && n >= -MAXS ? n : BigInt(tok); }
     if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(tok)) return Number(tok);
     if (/^[+-]?\d+\/\d+$/.test(tok)) { const [a, b] = tok.split('/'); return Number(a) / Number(b); }
@@ -548,10 +567,10 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null) {
     if (tok.length > 1 && tok[tok.length - 1] === ':' && tok[0] !== ':') return intern(':' + tok.slice(0, -1));
     return intern(tok);
   }
-  return { form, get done() { skip(); return i >= src.length; }, get pos() { return i; }, set pos(v: number) { i = v; } };
+  return { form, get done() { skip(); return i >= src.length; }, get foldCase() { return foldCase; }, get pos() { return i; }, set pos(v: number) { i = v; } };
 }
 function read(src: string) { return reader(src).form(); }
-function readAll(src: string, opts?: string | SchemeSourceOrigin | null) { const r = reader(src, opts), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
+function readAll(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) { const r = reader(src, opts, foldCase), out: SchemeValue[] = []; while (!r.done) out.push(r.form()); return out; }
 function readInput(src: string): SchemeInputStatus {
   const r = reader(src);
   try {
@@ -572,35 +591,97 @@ function sourceLocation(x: SchemeValue | SrcLoc) {
 /* ---------- printer ---------- */
 const CHAR_NAMES: { [code: number]: string } = { 32: 'space', 10: 'newline', 9: 'tab', 0: 'nul', 13: 'return', 27: 'escape', 127: 'delete', 8: 'backspace', 7: 'alarm' };
 function writeString(s: string) { return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t') + '"'; }
-function write(x: SchemeValue, display?: boolean): string {
+type WriteMode = 'write' | 'shared' | 'simple';
+type PrintNode = Pair | SchemeValue[] | Values;
+const printNode = (v: SchemeValue): v is PrintNode => v instanceof Pair || Array.isArray(v) || v instanceof Values;
+const printClose = Symbol(), printTail = Symbol(), printSpace = Symbol();
+/* First find repeated objects by identity. Seeing one still on the DFS stack means a
+   cycle: ordinary write needs labels then, but must not label a shared acyclic graph. */
+function datumLabels(x: PrintNode, mode: WriteMode) {
+  const finished = new Map<SchemeValue, boolean>(), work: (SchemeValue | typeof printClose)[] = [x];
+  let repeated: Map<SchemeValue, number> | undefined, cyclic = false;
+  while (work.length) {
+    const v = work.pop();
+    if (v === printClose) { finished.set(work.pop() as PrintNode, true); continue; }
+    if (!printNode(v)) continue;
+    const done = finished.get(v);
+    if (done !== undefined) {
+      if (!done) {
+        if (mode === 'simple') throw err('write-simple: cannot write circular data');
+        cyclic = true;
+      }
+      if (mode !== 'simple') (repeated ??= new Map()).set(v, -1);
+      continue;
+    }
+    finished.set(v, false);
+    work.push(v, printClose);
+    if (v instanceof Pair) work.push(v.cdr, v.car);
+    else { const vs = Array.isArray(v) ? v : (v as Values).vals; for (let i = vs.length - 1; i >= 0; i--) work.push(vs[i]); }
+  }
+  return cyclic || mode === 'shared' ? repeated : undefined;
+}
+function write(x: SchemeValue, display = false, mode: WriteMode = 'write'): string {
+  if (!printNode(x)) return writeAtom(x, display);
+  const labels = datumLabels(x, mode);
+  const work: (SchemeValue | typeof printClose | typeof printTail | typeof printSpace)[] = [x];
+  let out = '', next = 0;
+  while (work.length) {
+    const v = work.pop();
+    if (v === printClose) { out += ')'; continue; }
+    if (v === printSpace) { out += ' '; continue; }
+    if (v === printTail) {
+      const tail = work.pop() as SchemeValue;
+      if (tail === NIL) out += ')';
+      else if (tail instanceof Pair && !labels?.has(tail)) { out += ' '; work.push(tail.cdr, printTail, tail.car); }
+      else { out += ' . '; work.push(printClose, tail); }
+      continue;
+    }
+    if (!printNode(v)) { out += writeAtom(v, display); continue; }
+    const label = labels?.get(v);
+    if (label !== undefined) {
+      if (label >= 0) { out += '#' + label + '#'; continue; }
+      out += '#' + next + '='; labels!.set(v, next++);
+    }
+    if (v instanceof Pair) {
+      // Abbreviating (quote x) hides its cdr; don't hide a label definition or reference.
+      if (v.cdr instanceof Pair && v.cdr.cdr === NIL && !labels?.has(v.cdr)) {
+        const q = v.car === S.quote ? "'" : v.car === S.quasiquote ? '`' : v.car === S.unquote ? ',' : v.car === S['unquote-splicing'] ? ',@' : null;
+        if (q) { out += q; work.push(v.cdr.car); continue; }
+      }
+      out += '('; work.push(v.cdr, printTail, v.car);
+    } else {
+      const vs = Array.isArray(v) ? v : (v as Values).vals;
+      if (Array.isArray(v)) { out += '#('; work.push(printClose); }
+      for (let i = vs.length - 1; i >= 0; i--) { work.push(vs[i]); if (i) work.push(printSpace); }
+    }
+  }
+  return out;
+}
+function writeAtom(x: SchemeValue, display: boolean): string {
   if (x === true) return '#t'; if (x === false) return '#f';
   if (x === NIL) return '()';
   if (x === undefined) return '#<undefined>';
   if (x === null) return '#<null>';
-  if (x instanceof Sym) return display || !/[\s()"';|]/.test(x.name) || x.name === '' ? (x.name === '' ? '||' : x.name) : '|' + x.name + '|';
+  if (x instanceof Sym) {
+    const n = x.name;
+    if (display) return n;
+    if (!n || /[\s()[\]{}"';|\\`,]/.test(n) || n === '.' || (n.endsWith(':') && n[0] !== ':')
+        || (n[0] === '#' && !/^#!(?:optional|rest|key|default)$/.test(n))
+        || /^[+-]?(?:\d+\/\d+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|(?:inf|nan)\.0)$/i.test(n))
+      return '|' + n.replace(/[|\\]/g, '\\$&') + '|';
+    return n;
+  }
   if (x instanceof Alias) return x.sym.name;
   if (typeof x === 'number') return writeNumber(x);
   if (typeof x === 'bigint') return x.toString();
   if (typeof x === 'string') return display ? x : writeString(x);
   if (x instanceof Char) return display ? String.fromCodePoint(x.code) : '#\\' + (CHAR_NAMES[x.code] || (x.code < 32 ? 'x' + x.code.toString(16) : String.fromCodePoint(x.code)));
-  if (x instanceof Pair) {
-    if (x.car instanceof Sym && x.cdr instanceof Pair && (x.cdr as Pair).cdr === NIL) {
-      const q = ({ quote: "'", quasiquote: '`', unquote: ',', 'unquote-splicing': ',@' } as { [name: string]: string })[x.car.name];
-      if (q) return q + write(x.cdr.car, display);
-    }
-    const parts: string[] = []; let c: SchemeValue = x, n = 0;
-    while (c instanceof Pair) { parts.push(write(c.car, display)); c = c.cdr; if (++n > 100000) { parts.push('…'); break; } }
-    if (c !== NIL) parts.push('.', write(c, display));
-    return '(' + parts.join(' ') + ')';
-  }
-  if (Array.isArray(x)) return '#(' + x.map(e => write(e, display)).join(' ') + ')';
   if (typeof x === 'function') return '#<procedure' + ((x as SchemeProcedure).procName ? ' ' + (x as SchemeProcedure).procName : '') + '>';
   if (x instanceof Param) return '#<parameter' + (x.name ? ' ' + x.name : '') + '>';
   if (x instanceof WeakTable) return '#<weak-hash-table ' + x.size + '>';
   if (x instanceof Map) return '#<hash-table ' + x.size + '>';
   if (x instanceof Record) return writeRecord(x);
   if (x instanceof RecordType) return '#<record-type ' + x.name + '>';
-  if (x instanceof Values) return x.vals.map(v => write(v, display)).join(' ');
   if (x instanceof Unspecified || x instanceof Eof || x instanceof Nil) return x.toString();
   if (x && typeof (x as SchemeForeign).__print === 'function') return (x as SchemeForeign).__print();
   if (x instanceof SchemeError) return '#<error ' + writeString(x.message) + '>';
@@ -714,12 +795,40 @@ const PREVIEW_BIGINT_LIMIT = 10n ** 128n;
 function eqv(a: SchemeValue, b: SchemeValue) { return a === b || (a instanceof Char && b instanceof Char && a.code === b.code) || (typeof a === 'number' && typeof b === 'number' && (a === b || (a !== a && b !== b))); }
 function equal(a: SchemeValue, b: SchemeValue): boolean {
   if (eqv(a, b)) return true;
-  if (a instanceof Pair && b instanceof Pair) { while (a instanceof Pair && b instanceof Pair) { if (!equal(a.car, b.car)) return false; a = a.cdr; b = b.cdr; } return equal(a, b); }
-  if (typeof a === 'string' && typeof b === 'string') return a === b;
-  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => equal(v, b[i]));
-  if (a instanceof Record && b instanceof Record) return a.type === b.type && a.fields.every((v, i) => equal(v, b.fields[i]));
-  return false;
+  if (!structural(a) || !structural(b)) return false;
+  // Compare unfoldings, not graph topology: one cell may match several cells in
+  // the other graph. Merge equivalent nodes as we go so even cyclic comparisons end.
+  const parents = new Map<object, object>();
+  const root = (v: object) => {
+    let p: object | undefined;
+    while ((p = parents.get(v)) !== undefined) {
+      const gp = parents.get(p);
+      if (gp === undefined) return p;
+      parents.set(v, gp); v = gp;
+    }
+    return v;
+  };
+  const work: SchemeValue[] = [a, b];
+  while (work.length) {
+    const y = work.pop(), x = work.pop();
+    if (eqv(x, y)) continue;
+    if (!structural(x) || !structural(y)) return false;
+    const p = root(x), q = root(y);
+    if (p === q) continue;
+    parents.set(p, q);
+    if (x instanceof Pair && y instanceof Pair) work.push(x.cdr, y.cdr, x.car, y.car);
+    else {
+      let xs: SchemeValue[], ys: SchemeValue[];
+      if (Array.isArray(x) && Array.isArray(y)) { xs = x; ys = y; }
+      else if (x instanceof Record && y instanceof Record && x.type === y.type) { xs = x.fields; ys = y.fields; }
+      else return false;
+      if (xs.length !== ys.length) return false;
+      for (let i = xs.length - 1; i >= 0; i--) work.push(xs[i], ys[i]);
+    }
+  }
+  return true;
 }
+function structural(v: SchemeValue): v is Pair | SchemeValue[] | Record { return v instanceof Pair || Array.isArray(v) || v instanceof Record; }
 
 /* ---------- global environment ---------- */
 const globals = new Map<string, Box>();           // name -> Box
@@ -1040,7 +1149,7 @@ function parseRules(spec: SchemeValue, scope: Scope | null): SchRulesMacro {
 
 const SPECIAL = new Set([S.quote, S.quasiquote, S.lambda, S.define, S['set!'], S.if, S.begin, S.let, S['let*'], S.letrec, S['letrec*'], S.cond, S.case,
   S.and, S.or, S.when, S.unless, S.do, S['define-syntax'], S['define-macro'], S.parameterize, S.guard, S['define-record-type'], S['let-values'],
-  S.receive, S.assert, S.delay, S['case-lambda'], S['named-lambda'], S['define-values'], S['let-syntax'], S['letrec-syntax'], S['the-environment'], S.include, intern('break')]);
+  S.receive, S.assert, S.delay, S['case-lambda'], S['named-lambda'], S['define-values'], S['let-syntax'], S['letrec-syntax'], S['the-environment'], S.include, S['include-ci'], intern('break')]);
 
 /* Lazy debug compilation reuses the original compile-time decisions. In particular, stepping an
    installed procedure cannot rerun a procedural macro or expand it under a new macro binding.
@@ -1089,11 +1198,11 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
   if (recipe) (recipe.types ??= new WeakMap()).set(x, type);
   return type;
 }
-function compiledInclude(x: Pair, paths: SchemeValue[]) {
+function compiledInclude(x: Pair, paths: SchemeValue[], foldCase: boolean) {
   const recipe = livePass?.recipe;
   if (livePass?.replay && recipe?.included?.has(x)) return recipe.included.get(x);
   const forms = [];
-  for (const f of paths) { const file = str(strip(f), 'include'); forms.push(...readAll(readFileText(file), file)); }
+  for (const f of paths) { const file = str(strip(f), foldCase ? 'include-ci' : 'include'); forms.push(...readAll(readFileText(file), file, foldCase)); }
   const body = listOf(forms);
   if (recipe) (recipe.included ??= new WeakMap()).set(x, body);
   return body;
@@ -1571,7 +1680,16 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       };
     }
     case 'assert': { need(1); const c = comp(a[0], scope, false); const src = write(strip(a[0])); return env => { if (c(env) === false) { siteProc = null; signal(new SchemeError('assertion-failed', 'Assertion failed: ' + src), false); } return true; }; }
-    case 'delay': { need(1); const c = comp(a[0], scope, false); return env => { let done = false, v: SchemeValue; const p = () => { if (!done) { v = c(env); done = true; } return v; }; p.isPromise = true; return p; }; }
+    case 'delay': {
+      need(1); const c = comp(a[0], scope, false);
+      return env => {
+        let done = false, v: SchemeValue;
+        // The expression itself may force this promise. Keep the first completed value.
+        const p = () => { if (!done) { const result = c(env); if (!done) { v = result; done = true; } } return v; };
+        p.isPromise = true;
+        return p;
+      };
+    }
     case 'case-lambda': {
       const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x)));
       return env => {
@@ -1587,7 +1705,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       };
     }
     case 'the-environment': return scope ? env => new Environment(scope, env) : K(GLOBAL_ENV);
-    case 'include': return body(compiledInclude(x, a), scope, tail);
+    case 'include': case 'include-ci': return body(compiledInclude(x, a, name === 'include-ci'), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
 }
@@ -2578,9 +2696,10 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const c = compG(a[0], scope, false);
       return D1(env => {
         let done = false, v: SchemeValue;
-        const p = () => { if (!done) { v = syncNode(c, env); done = true; } return v; };
+        const memo = (result: SchemeValue) => { if (!done) { v = result; done = true; } return v; };
+        const p = () => done ? v : memo(syncNode(c, env));
         p.isPromise = true;
-        p.gen = function* () { if (!done) { v = c.d ? c(env) : yield* c(env); done = true; } return v; };
+        p.gen = function* () { return done ? v : memo(c.d ? c(env) : yield* c(env)); };
         return p;
       });
     }
@@ -2596,7 +2715,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
     }
     case 'the-environment': return D1(scope ? env => new Environment(scope, env) : K(GLOBAL_ENV));
-    case 'include': return bodyG(compiledInclude(x, a), scope, tail);
+    case 'include': case 'include-ci': return bodyG(compiledInclude(x, a, name === 'include-ci'), scope, tail);
   }
   throw new SchemeError('syntax-error', 'Unknown special form ' + name);
 }
@@ -2812,6 +2931,20 @@ D('truncate-quotient', 'a b', 'Integer quotient, truncating toward zero.', ([a, 
 D('truncate-remainder', 'a b', 'Remainder with the sign of A.', ([a, b]) => remainder(a, b, 'truncate-remainder'));
 D('floor-remainder', 'a b', 'Modulo with the sign of B.', ([a, b]) => modulo(a, b, 'floor-remainder'));
 D('floor-quotient', 'a b', 'Integer quotient, rounding toward minus infinity.', ([a, b]) => quotient(sub(a, modulo(a, b, 'floor-quotient'), 'floor-quotient'), b, 'floor-quotient'));
+D('floor/', 'a b', 'Two values: floor quotient and remainder.', ([a, b]) => {
+  const r = modulo(a, b, 'floor/');
+  return new Values([quotient(sub(a, r), b, 'floor/'), r]);
+});
+D('truncate/', 'a b', 'Two values: truncating quotient and remainder.', ([a, b]) => new Values([quotient(a, b, 'truncate/'), remainder(a, b, 'truncate/')]));
+/* Every finite non-integer double is an odd integer divided by a power of two. */
+for (const part of ['numerator', 'denominator']) D(part, 'q', `The ${part} of Q in lowest terms.`, ([q]) => {
+  let n = numx(q, part);
+  if (typeof n === 'bigint' || Number.isInteger(n)) return part === 'numerator' ? n : 1;
+  if (!Number.isFinite(n)) throw typeErr('rational', q, part);
+  let shift = 0;
+  while (!Number.isInteger(n)) { n *= 2; shift++; }
+  return part === 'numerator' ? n : shift < 1024 ? 2 ** shift : 1n << BigInt(shift);
+});
 D('abs', 'x', 'Absolute value.', ([x]) => absx(numx(x, 'abs')));
 D('magnitude', 'x', 'Absolute value.', ([x]) => absx(numx(x, 'magnitude')));
 function minmax(a: SchemeValue[], who: string, isMax: boolean) {
@@ -2913,14 +3046,16 @@ pred('boolean?', x => typeof x === 'boolean');
 D('eq?', 'a b', '#t if A and B are the same object.', ([a, b]) => a === b || (a instanceof Char && b instanceof Char && a.code === b.code));
 D('eqv?', 'a b', '#t if A and B are the same object or equal numbers/chars.', ([a, b]) => eqv(a, b));
 D('equal?', 'a b', '#t if A and B have the same structure.', ([a, b]) => equal(a, b));
-D('boolean=?', 'a b', '#t if both booleans are equal.', ([a, b]) => a === b);
+function sameArgs(a: SchemeValue[]) { for (let i = 1; i < a.length; i++) if (a[i] !== a[0]) return false; return true; }
+D('boolean=?', 'a b . rest', '#t if all booleans are equal.', a => sameArgs(a));
 
 /* pairs and lists */
 pred('pair?', x => x instanceof Pair); pred('null?', x => x === NIL); pred('list?', x => isList(x));
 D('cons', 'a b', 'A new pair.', ([a, b]) => new Pair(a, b));
 D('car', 'p', 'First element of a pair.', ([p]) => car(p));
 D('cdr', 'p', 'Rest of a pair.', ([p]) => cdr(p));
-for (const path of ['aa', 'ad', 'da', 'dd', 'aaa', 'aad', 'ada', 'add', 'daa', 'dad', 'dda', 'ddd', 'addd', 'dddd'])
+for (const path of ['aa', 'ad', 'da', 'dd', 'aaa', 'aad', 'ada', 'add', 'daa', 'dad', 'dda', 'ddd',
+  'aaaa', 'aaad', 'aada', 'aadd', 'adaa', 'adad', 'adda', 'addd', 'daaa', 'daad', 'dada', 'dadd', 'ddaa', 'ddad', 'ddda', 'dddd'])
   D('c' + path + 'r', 'p', `Composition of car/cdr: c${path}r.`, ([p]) => { let v = p; for (let i = path.length - 1; i >= 0; i--) v = path[i] === 'a' ? car(v) : cdr(v); return v; });
 D('set-car!', 'p v', 'Set the car of P.', ([p, v]) => { if (!(p instanceof Pair)) throw typeErr('pair', p, 'set-car!'); p.car = v; return UNSPEC; });
 D('set-cdr!', 'p v', 'Set the cdr of P.', ([p, v]) => { if (!(p instanceof Pair)) throw typeErr('pair', p, 'set-cdr!'); p.cdr = v; return UNSPEC; });
@@ -2932,11 +3067,39 @@ D('append', '. lists', 'The lists joined; the last is shared.', a => { if (!a.le
 D('append!', '. lists', 'Like append.', a => (gref('append') as SchemeProcedure)(a));
 D('reverse', 'list', 'The list reversed.', ([l]) => listOf(arr(l).reverse()));
 D('reverse!', 'list', 'The list reversed.', ([l]) => listOf(arr(l).reverse()));
-D('list-tail', 'list k', 'LIST without its first K elements.', ([l, k]) => { let c = l; for (let i = 0; i < int(k, 'list-tail'); i++) c = cdr(c); return c; });
+function seqIndex(x: SchemeValue, lo: number, hi: number, who: string) {
+  const i = int(x, who);
+  if (i < lo || i > hi) throw new SchemeError('range-error', `${who}: index ${i} outside ${lo}..${hi}`, [x]);
+  return i;
+}
+function listTail(l: SchemeValue, k: SchemeValue, who: string) {
+  for (let i = seqIndex(k, 0, Number.MAX_SAFE_INTEGER, who); i > 0; i--) {
+    if (!(l instanceof Pair)) throw new SchemeError('range-error', who + ': index out of range', [k]);
+    l = l.cdr;
+  }
+  return l;
+}
+function listCell(l: SchemeValue, k: SchemeValue, who: string) {
+  const c = listTail(l, k, who);
+  if (!(c instanceof Pair)) throw new SchemeError('range-error', who + ': index out of range', [k]);
+  return c;
+}
+D('list-tail', 'list k', 'LIST without its first K elements.', ([l, k]) => listTail(l, k, 'list-tail'));
 D('list-head', 'list k', 'The first K elements of LIST.', ([l, k]) => listOf(arr(l).slice(0, int(k, 'list-head'))));
-D('list-ref', 'list k', 'Element K of LIST.', ([l, k]) => { let c = l; for (let i = 0; i < int(k, 'list-ref'); i++) c = cdr(c); return car(c); });
+D('list-ref', 'list k', 'Element K of LIST.', ([l, k]) => listCell(l, k, 'list-ref').car);
 D('list-index', 'pred list', 'Index of the first element satisfying PRED, or #f.', ([p, l]) => { const i = arr(l).findIndex(x => callProc(p, [x]) !== false); return i < 0 ? false : i; });
-D('list-copy', 'list', 'A copy of LIST.', ([l]) => listOf(arr(l)));
+D('list-copy', 'obj', 'Copy the pairs along the spine of OBJ, sharing its final tail.', ([x]) => {
+  if (!(x instanceof Pair)) return x;
+  const first = new Pair(x.car, x.cdr);
+  let last = first, slow = x, n = 0;
+  while (last.cdr instanceof Pair) {
+    const p = last.cdr;
+    if (p === slow) throw err('list-copy: circular list');
+    last = last.cdr = new Pair(p.car, p.cdr);
+    if (++n % 2 === 0) slow = slow.cdr as Pair;
+  }
+  return first;
+});
 D('last', 'list', 'The last element.', ([l]) => { const a = arr(l); if (!a.length) throw err('last: empty list'); return a[a.length - 1]; });
 D('last-pair', 'list', 'The last pair.', ([l]) => { let c = l; while (c instanceof Pair && c.cdr instanceof Pair) c = c.cdr; return c; });
 D('first', 'list', 'The first element.', ([l]) => car(l));
@@ -2955,8 +3118,34 @@ D('delete', 'x list', 'LIST without elements equal to X.', ([x, l]) => listOf(ar
 D('delete!', 'x list', 'LIST without elements equal to X.', ([x, l]) => listOf(arr(l).filter(e => !equal(e, x))));
 D('delq', 'x list', 'LIST without X (eq?).', ([x, l]) => listOf(arr(l).filter(e => e !== x)));
 D('delete-duplicates', 'list [pred]', 'LIST without later duplicates.', ([l, p]) => { const out: SchemeValue[] = []; for (const e of arr(l)) if (!out.some(o => p ? callProc(p, [o, e]) !== false : equal(o, e))) out.push(e); return listOf(out); });
-D('map', 'f list . lists', 'Apply F to each element; collect the results.', ([f, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); const out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, as.map(a => a[i])); return listOf(out); });
-D('for-each', 'f list . lists', 'Apply F to each element for effect.', ([f, ...ls]) => { const as = ls.map(l => arr(l)); const n = Math.min(...as.map(a => a.length)); for (let i = 0; i < n; i++) callProc(f, as.map(a => a[i])); return UNSPEC; });
+function shortestList(ls: SchemeValue[], who: string) {
+  let n = Infinity;
+  for (const l of ls) {
+    const length = properLength(l);
+    if (length < 0) throw typeErr('list', l, who);
+    n = Math.min(n, length);
+  }
+  if (n === Infinity) throw err(who + ': needs at least one finite list');
+  return n;
+}
+function nextListRow(ls: SchemeValue[]) {
+  return ls.map((l, i) => { const p = l as Pair; ls[i] = p.cdr; return p.car; });
+}
+D('map', 'f list . lists', 'Apply F to each element; collect the results.', ([f, ...ls]) => {
+  if (ls.length === 1) {
+    const out = arr(ls[0]);
+    for (let i = 0; i < out.length; i++) out[i] = callProc(f, [out[i]]);
+    return listOf(out);
+  }
+  const n = shortestList(ls, 'map'), out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = callProc(f, nextListRow(ls));
+  return listOf(out);
+});
+D('for-each', 'f list . lists', 'Apply F to each element for effect.', ([f, ...ls]) => {
+  if (ls.length === 1) { for (const x of arr(ls[0])) callProc(f, [x]); }
+  else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) callProc(f, nextListRow(ls)); }
+  return UNSPEC;
+});
 D('append-map', 'f list', 'Append the lists returned by F.', ([f, l]) => { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(callProc(f, [x]))); return listOf(out); });
 D('filter-map', 'f list', 'Results of F that are not #f.', ([f, l]) => listOf(arr(l).map(x => callProc(f, [x])).filter(v => v !== false)));
 D('filter', 'pred list', 'Elements satisfying PRED.', ([p, l]) => listOf(arr(l).filter(x => callProc(p, [x]) !== false)));
@@ -2977,11 +3166,12 @@ D('take-while', 'pred list', 'Leading elements satisfying PRED.', ([p, l]) => { 
 D('drop-while', 'pred list', 'LIST after the leading elements satisfying PRED.', ([p, l]) => { let c = l; while (c instanceof Pair && callProc(p, [c.car]) !== false) c = c.cdr; return c; });
 D('sort', 'seq less', 'SEQ (a list or vector) sorted stably by LESS.', ([l, p]) => { const a = (Array.isArray(l) ? l.slice() : arr(l)).sort((x, y) => callProc(p, [x, y]) !== false ? -1 : callProc(p, [y, x]) !== false ? 1 : 0); return Array.isArray(l) ? a : listOf(a); });
 D('sort!', 'seq less', 'Like sort.', a => (gref('sort') as SchemeProcedure)(a));
-D('list-set!', 'list k v', 'Set element K of LIST.', ([l, k, v]) => { let c = l; for (let i = 0; i < int(k, 'list-set!'); i++) c = cdr(c); if (!(c instanceof Pair)) throw err('list-set!: index out of range'); c.car = v; return UNSPEC; });
+D('list-set!', 'list k v', 'Set element K of LIST.', ([l, k, v]) => { listCell(l, k, 'list-set!').car = v; return UNSPEC; });
 D('apply', 'f . args', 'Call F with the arguments; the last argument is a list of more.', ([f, ...a]) => { const args = a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []; return new TailCall(f, args); });
 
 /* symbols, keywords */
 pred('symbol?', x => x instanceof Sym && !isKeyword(x)); pred('keyword?', x => isKeyword(x));
+D('symbol=?', 'a b . rest', '#t if all symbols are the same symbol.', a => sameArgs(a));
 D('symbol->string', 's', 'Name of S.', ([s]) => sym(s, 'symbol->string').name);
 D('string->symbol', 's', 'The symbol named S.', ([s]) => intern(str(s, 'string->symbol')));
 D('symbol-append', '. syms', 'Symbol whose name joins the names.', a => intern(a.map(s => sym(s, 'symbol-append').name).join('')));
@@ -3004,23 +3194,68 @@ pred('char-upper-case?', c => /\p{Lu}/u.test(cs(c))); pred('char-lower-case?', c
 D('char->digit', 'c [radix]', 'Digit value of C, or #f.', ([c, r]) => { const v = parseInt(cs(c), opt(r, 10) as number); return isNaN(v) ? false : v; });
 D('digit->char', 'n [radix]', 'Character for digit N.', ([n, r]) => mkchar(int(n).toString(opt(r, 10) as number).codePointAt(0)!));
 D('digit-value', 'c', 'Digit value of C, or #f.', ([c]) => { const v = parseInt(cs(c), 10); return isNaN(v) ? false : v; });
-for (const [n, f] of [['char=?', (a, b) => a === b], ['char<?', (a, b) => a < b], ['char>?', (a, b) => a > b], ['char<=?', (a, b) => a <= b], ['char>=?', (a, b) => a >= b]] as [string, (a: number, b: number) => boolean][])
-  D(n, 'a b . rest', 'Compare characters by code.', a => { for (let i = 0; i + 1 < a.length; i++) if (!f(chr(a[i], n).code, chr(a[i + 1], n).code)) return false; return true; });
-D('char-ci=?', 'a b', 'Compare characters ignoring case.', ([a, b]) => cs(a).toLowerCase() === cs(b).toLowerCase());
+/* Default Unicode folding is per scalar, not locale-sensitive lowercasing of a word.
+   Upper then lower unifies variants like final sigma; Unicode keeps dotless i, folds
+   Cherokee to uppercase, and fully expands capital sharp s. */
+function foldScalar(c: string, simple: boolean): string {
+  if (c === '\u0131') return c;
+  if ((c >= '\u13a0' && c <= '\u13fd') || (c >= '\uab70' && c <= '\uabbf')) return c.toUpperCase();
+  if (c === '\u1e9e') return simple ? 'ß' : 'ss';
+  const folded = c.toUpperCase().toLowerCase();
+  if (!simple || folded.length === (folded.codePointAt(0)! > 0xffff ? 2 : 1)) return folded;
+  // When the full fold expands, the simple mapping is lowercase or identity,
+  // except these three mappings from Unicode CaseFolding.txt (status S).
+  if (c === '\u1fd3') return '\u0390';
+  if (c === '\u1fe3') return '\u03b0';
+  if (c === '\ufb05') return '\ufb06';
+  const lower = c.toLowerCase();
+  return lower.length === 1 ? lower : c;
+}
+function foldString(s: string) {
+  if (/^[\x00-\x7f]*$/.test(s)) return s.toLowerCase();
+  let out = '';
+  for (const c of s) out += foldScalar(c, false);
+  return out;
+}
+D('char-foldcase', 'c', 'Simple default case fold of C.', ([c]) => mkchar(foldScalar(cs(c), true).codePointAt(0)!));
+function comparisons<T extends string | number>(prefix: string, key: (v: SchemeValue, who: string) => T) {
+  for (const [op, f] of [['=', (a, b) => a === b], ['<', (a, b) => a < b], ['>', (a, b) => a > b],
+    ['<=', (a, b) => a <= b], ['>=', (a, b) => a >= b]] as [string, (a: T, b: T) => boolean][]) {
+    const name = prefix + op + '?';
+    D(name, 'a b . rest', 'Compare adjacent arguments in order.', a => {
+      if (!a.length) return true;
+      let prev = key(a[0], name);
+      for (let i = 1; i < a.length; i++) { const next = key(a[i], name); if (!f(prev, next)) return false; prev = next; }
+      return true;
+    });
+  }
+}
+comparisons('char', (c, who) => chr(c, who).code);
+comparisons('char-ci', c => foldScalar(cs(c), true).codePointAt(0)!);
 D('char->string', 'c', 'One-character string.', ([c]) => cs(c));
 
 /* strings (immutable) */
 pred('string?', x => typeof x === 'string');
 D('string-length', 's', 'Number of characters.', ([s]) => str(s, 'string-length').length);
 D('string-ref', 's k', 'Character K of S.', ([s, k]) => { str(s, 'string-ref'); int(k, 'string-ref'); if ((k as number) < 0 || (k as number) >= (s as string).length) throw new SchemeError('range-error', `string-ref: index ${k} out of range`); return mkchar((s as string).charCodeAt(k as number)); });
-D('substring', 's start [end]', 'Part of S from START to END.', ([s, a, b]) => { str(s, 'substring'); const e = opt(b, (s as string).length) as number; if ((a as number) < 0 || e > (s as string).length || (a as number) > e) throw new SchemeError('range-error', `substring: bad range ${a}..${e} for length ${(s as string).length}`); return (s as string).slice(a as number, e); });
+const seqStart = (a: SchemeValue, len: number, who: string) => a === undefined ? 0 : seqIndex(a, 0, len, who);
+const seqEnd = (b: SchemeValue, start: number, len: number, who: string) => b === undefined ? len : seqIndex(b, start, len, who);
+function stringSlice(s: SchemeValue, a: SchemeValue, b: SchemeValue, who: string) {
+  const text = str(s, who), start = seqStart(a, text.length, who);
+  return text.slice(start, seqEnd(b, start, text.length, who));
+}
+D('substring', 's start [end]', 'Part of S from START to END.', ([s, a, b]) => stringSlice(s, a, b, 'substring'));
 D('string-append', '. strings', 'The strings joined.', a => a.map(s => str(s, 'string-append')).join(''));
 D('string', '. chars', 'A string of the characters (strings are spliced in).', a => a.map(c => typeof c === 'string' ? c : cs(c)).join(''));
 D('make-string', 'n [char]', 'N copies of CHAR.', ([n, c]) => (c === undefined ? ' ' : cs(c)).repeat(int(n, 'make-string')));
-D('string-copy', 's [start end]', 'A copy of part of S.', ([s, a, b]) => str(s, 'string-copy').slice(opt(a, 0) as number, opt(b, (s as string).length) as number));
-D('string->list', 's', 'The characters of S.', ([s]) => listOf([...str(s, 'string->list')].map(c => mkchar(c.codePointAt(0)!))));
+D('string-copy', 's [start end]', 'A copy of part of S.', ([s, a, b]) => stringSlice(s, a, b, 'string-copy'));
+D('string->list', 's [start end]', 'The characters of S between START and END.', ([s, a, b]) => {
+  const first = new Pair(undefined, NIL); let last = first;
+  for (const c of stringSlice(s, a, b, 'string->list')) last = last.cdr = new Pair(mkchar(c.codePointAt(0)!), NIL);
+  return first.cdr;
+});
 D('list->string', 'list', 'A string of the characters in LIST.', ([l]) => arr(l).map(c => cs(c)).join(''));
-D('string->vector', 's', 'The characters as a vector.', ([s]) => [...str(s)].map(c => mkchar(c.codePointAt(0)!)));
+D('string->vector', 's [start end]', 'The characters between START and END as a vector.', ([s, a, b]) => Array.from(stringSlice(s, a, b, 'string->vector'), c => mkchar(c.codePointAt(0)!)));
 D('string-upcase', 's', 'S in upper case.', ([s]) => str(s, 'string-upcase').toUpperCase());
 D('string-downcase', 's', 'S in lower case.', ([s]) => str(s, 'string-downcase').toLowerCase());
 D('string-titlecase', 's', 'S with each word capitalized.', ([s]) => str(s).toLowerCase().replace(/(^|[^\p{L}\p{N}])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()));
@@ -3044,12 +3279,29 @@ D('string-pad-right', 's n [char]', 'S padded on the right to N characters.', ([
 D('string-reverse', 's', 'S reversed.', ([s]) => [...str(s)].reverse().join(''));
 D('string-replace', 's from to', 'S with every FROM replaced by TO.', ([s, f, t]) => str(s).split(str(f)).join(str(t)));
 D('string-count', 's pred-or-char', 'Number of characters matching.', ([s, p]) => [...str(s)].filter(c => p instanceof Char ? c.codePointAt(0) === p.code : callProc(p, [mkchar(c.codePointAt(0)!)]) !== false).length);
-D('string-for-each', 'f s', 'Apply F to each character.', ([f, s]) => { for (const c of str(s)) callProc(f, [mkchar(c.codePointAt(0)!)]); return UNSPEC; });
-D('string-map', 'f s', 'String of the characters F returns.', ([f, s]) => [...str(s)].map(c => { const r = callProc(f, [mkchar(c.codePointAt(0)!)]); return r instanceof Char ? cs(r) : str(r); }).join(''));
-for (const [n, f] of [['string=?', (a, b) => a === b], ['string<?', (a, b) => a < b], ['string>?', (a, b) => a > b], ['string<=?', (a, b) => a <= b], ['string>=?', (a, b) => a >= b]] as [string, (a: string, b: string) => boolean][])
-  D(n, 'a b . rest', 'Compare strings.', a => { for (let i = 0; i + 1 < a.length; i++) if (!f(str(a[i], n), str(a[i + 1], n))) return false; return true; });
-D('string-ci=?', 'a b', 'Compare strings ignoring case.', ([a, b]) => str(a).toLowerCase() === str(b).toLowerCase());
-D('string-ci<?', 'a b', 'Order strings ignoring case.', ([a, b]) => str(a).toLowerCase() < str(b).toLowerCase());
+/* Iteration consumes whole code points, even though string slice indices are UTF-16 offsets. */
+function* stringRows(ss: SchemeValue[], who: string) {
+  if (!ss.length) throw err(who + ': needs at least one string');
+  for (const s of ss) str(s, who);
+  const offsets = new Array<number>(ss.length).fill(0);
+  while (true) {
+    const args = new Array<Char>(ss.length);
+    for (let j = 0; j < ss.length; j++) {
+      const code = (ss[j] as string).codePointAt(offsets[j]);
+      if (code === undefined) return;
+      args[j] = mkchar(code);
+      offsets[j] += code > 0xffff ? 2 : 1;
+    }
+    yield args;
+  }
+}
+/* Edwin also accepts returned strings (e.g. escaping nonprinting characters in notmuch). */
+const mappedText = (r: SchemeValue) => r instanceof Char ? cs(r) : str(r, 'string-map');
+D('string-for-each', 'f s . strings', 'Apply F to corresponding characters for effect.', ([f, ...ss]) => { for (const row of stringRows(ss, 'string-for-each')) callProc(f, row); return UNSPEC; });
+D('string-map', 'f s . strings', 'Join the characters (or strings) returned by F.', ([f, ...ss]) => { let out = ''; for (const row of stringRows(ss, 'string-map')) out += mappedText(callProc(f, row)); return out; });
+D('string-foldcase', 's', 'Full default case fold of S.', ([s]) => foldString(str(s, 'string-foldcase')));
+comparisons('string', str);
+comparisons('string-ci', (s, who) => foldString(str(s, who)));
 D('string->utf8-length', 's', 'Bytes in the UTF-8 encoding.', ([s]) => new TextEncoder().encode(str(s)).length);
 D('number->padded-string', 'n width', 'N padded with zeros to WIDTH.', ([n, w]) => String(n).padStart(w as number, '0'));
 
@@ -3060,25 +3312,67 @@ D('make-vector', 'n [fill]', 'A vector of N copies of FILL.', ([n, f]) => new Ar
 D('vector-length', 'v', 'Number of elements.', ([v]) => vec(v, 'vector-length').length);
 D('vector-ref', 'v k', 'Element K.', ([v, k]) => { vec(v, 'vector-ref'); int(k, 'vector-ref'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-ref: index ${k} out of range`); return (v as SchemeValue[])[k as number]; });
 D('vector-set!', 'v k x', 'Set element K.', ([v, k, x]) => { vec(v, 'vector-set!'); int(k, 'vector-set!'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-set!: index ${k} out of range`); (v as SchemeValue[])[k as number] = x; return UNSPEC; });
-D('vector->list', 'v [start end]', 'The elements as a list.', ([v, a, b]) => listOf(vec(v).slice(opt(a, 0) as number, opt(b, (v as SchemeValue[]).length) as number)));
+D('vector->list', 'v [start end]', 'The elements between START and END as a list.', ([v, a, b]) => {
+  const xs = vec(v, 'vector->list'), start = seqStart(a, xs.length, 'vector->list'), end = seqEnd(b, start, xs.length, 'vector->list');
+  let out: SchemeValue = NIL; for (let i = end - 1; i >= start; i--) out = new Pair(xs[i], out);
+  return out;
+});
+D('vector->string', 'v [start end]', 'The characters between START and END as a string.', ([v, a, b]) => {
+  const xs = vec(v, 'vector->string'), start = seqStart(a, xs.length, 'vector->string'), end = seqEnd(b, start, xs.length, 'vector->string');
+  let out = ''; for (let i = start; i < end; i++) out += cs(xs[i]);
+  return out;
+});
 D('list->vector', 'list', 'The elements as a vector.', ([l]) => arr(l));
-D('vector-map', 'f v', 'Vector of F applied to each element.', ([f, v]) => vec(v).map(x => callProc(f, [x])));
-D('vector-for-each', 'f v', 'Apply F to each element.', ([f, v]) => { vec(v).forEach(x => callProc(f, [x])); return UNSPEC; });
-D('vector-fill!', 'v x', 'Set every element to X.', ([v, x]) => { vec(v).fill(x); return UNSPEC; });
-D('vector-copy', 'v [start end]', 'A copy of part of V.', ([v, a, b]) => vec(v).slice(opt(a, 0) as number, opt(b, (v as SchemeValue[]).length) as number));
+function shortestVector(vs: SchemeValue[], who: string) {
+  if (!vs.length) throw err(who + ': needs at least one vector');
+  let n = Infinity; for (const v of vs) n = Math.min(n, vec(v, who).length);
+  return n;
+}
+const vectorRow = (vs: SchemeValue[], i: number) => vs.map(v => (v as SchemeValue[])[i]);
+D('vector-map', 'f v . vectors', 'Vector of F applied to corresponding elements.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, vectorRow(vs, i)); return out; });
+D('vector-for-each', 'f v . vectors', 'Apply F to corresponding elements for effect.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) callProc(f, vectorRow(vs, i)); return UNSPEC; });
+D('vector-fill!', 'v x [start end]', 'Set elements between START and END to X.', ([v, x, a, b]) => {
+  const xs = vec(v, 'vector-fill!'), start = seqStart(a, xs.length, 'vector-fill!');
+  xs.fill(x, start, seqEnd(b, start, xs.length, 'vector-fill!')); return UNSPEC;
+});
+D('vector-copy', 'v [start end]', 'A copy of part of V.', ([v, a, b]) => {
+  const xs = vec(v, 'vector-copy'), start = seqStart(a, xs.length, 'vector-copy');
+  return xs.slice(start, seqEnd(b, start, xs.length, 'vector-copy'));
+});
+D('vector-copy!', 'to at from [start end]', 'Copy elements of FROM into TO, starting at AT; overlap is allowed.', ([to, at, from, a, b]) => {
+  const who = 'vector-copy!', dest = vec(to, who), src = vec(from, who);
+  const start = seqStart(a, src.length, who), end = seqEnd(b, start, src.length, who);
+  const k = seqIndex(at, 0, dest.length - (end - start), who);
+  if (dest === src) dest.copyWithin(k, start, end);
+  else for (let i = start; i < end; i++) dest[k + (i - start)] = src[i];
+  return UNSPEC;
+});
 D('vector-append', '. vs', 'The vectors joined.', a => ([] as SchemeValue[]).concat(...a.map(v => vec(v))));
 D('vector-grow', 'v n', 'A copy of V with room for N elements.', ([v, n]) => { const c = vec(v).slice(); c.length = n as number; return c; });
 D('subvector', 'v start end', 'Part of V.', ([v, a, b]) => vec(v).slice(a as number, b as number));
 D('vector-binary-search', 'v key compare', 'Element matching KEY by COMPARE, or #f.', ([v, k, c]) => { let lo = 0, hi = vec(v).length - 1; while (lo <= hi) { const m = (lo + hi) >> 1, r = callProc(c, [k, (v as SchemeValue[])[m]]); if (r === 0) return (v as SchemeValue[])[m]; if ((r as number) < 0) hi = m - 1; else lo = m + 1; } return false; });
 
 /* hash tables */
-/* Keys are compared as a JS Map does: by identity, strings and numbers (BigInts too) by value. Chars
-   are interned by mkchar, so a char is its own key. */
+/* Use Map's value/identity fast path for atoms. Only compounds and characters
+   (a host Char need not be interned) need a search. Keep the actual first key for
+   iteration; do not serialize keys, which loses identity and mishandles cycles. */
+class EqualTable extends Map<SchemeValue, SchemeValue> {
+  constructor(copy?: EqualTable) { super(); if (copy) for (const [k, v] of copy) super.set(k, v); }
+  private key(k: SchemeValue) {
+    if ((structural(k) || k instanceof Char) && !super.has(k))
+      for (const other of this.keys()) if (equal(k, other)) return other;
+    return k;
+  }
+  get(k: SchemeValue) { return super.get(this.key(k)); }
+  has(k: SchemeValue) { return super.has(this.key(k)); }
+  set(k: SchemeValue, v: SchemeValue) { return super.set(this.key(k), v); }
+  delete(k: SchemeValue) { return super.delete(this.key(k)); }
+}
 D('make-hash-table', '. args', 'A new hash table (keys compared with eqv?, strings by value).', () => new Map());
 D('make-weak-hash-table', '. args', 'A new hash table that holds its object keys weakly: an entry goes away once nothing else refers to its key. Walking it shows the entries whose keys are still alive.', () => new WeakTable());
 D('make-key-weak-eqv-hash-table', '. args', 'A new hash table that holds its object keys weakly.', () => new WeakTable());
 pred('weak-hash-table?', x => x instanceof WeakTable);
-D('make-equal-hash-table', '', 'A new hash table.', () => new Map());
+D('make-equal-hash-table', '', 'A new hash table whose keys are compared with equal?.', () => new EqualTable());
 D('make-strong-eqv-hash-table', '', 'A new hash table.', () => new Map());
 D('make-string-hash-table', '', 'A new hash table.', () => new Map());
 pred('hash-table?', x => x instanceof Map);
@@ -3102,7 +3396,14 @@ D('hash-map->list', 'f table', 'List of F applied to each key and value.', ([f, 
 D('hash-table-update!', 'table key f [default]', 'Replace the value under KEY with (f value).', ([t, k, f, d]) => { const cur = ht(t).get(k); const base = cur === undefined ? (d === undefined ? (() => { throw err('hash-table-update!: no value for key', k); })() : callProc(d, [])) : cur; (t as Map<SchemeValue, SchemeValue>).set(k, callProc(f, [base])); return UNSPEC; });
 D('hash-table-update!/default', 'table key f default', 'Replace the value under KEY with (f value), starting from DEFAULT.', ([t, k, f, d]) => { const cur = ht(t).get(k); (t as Map<SchemeValue, SchemeValue>).set(k, callProc(f, [cur === undefined ? d : cur])); return UNSPEC; });
 D('hash-table-clear!', 'table', 'Remove every entry.', ([t]) => { ht(t).clear(); return UNSPEC; });
-D('hash-table-copy', 'table', 'A copy.', ([t]) => { const c = ht(t) instanceof WeakTable ? new WeakTable() : new Map<SchemeValue, SchemeValue>(); for (const [k, v] of t as Map<SchemeValue, SchemeValue>) c.set(k, v); return c; });
+D('hash-table-copy', 'table', 'A copy with the same key comparison.', ([t]) => {
+  const table = ht(t);
+  if (table instanceof EqualTable) return new EqualTable(table);
+  if (!(table instanceof WeakTable)) return new Map(table);
+  const c = new WeakTable();
+  for (const [k, v] of table) c.set(k, v);
+  return c;
+});
 
 /* control */
 pred('procedure?', x => typeof x === 'function' || x instanceof Param);
@@ -3117,8 +3418,10 @@ gdef('call-with-escape-continuation', gref('call/ec'));
 gdef('call-with-current-continuation', gref('call/ec'));
 gdef('call/cc', gref('call/ec'));
 D('dynamic-wind', 'before thunk after', 'Call BEFORE, THUNK and AFTER; AFTER also runs if THUNK escapes.', ([b, t, a]) => { callProc(b, []); try { return callProc(t, []); } finally { callProc(a, []); } });
-D('force', 'promise', 'Value of a delayed expression.', ([p]) => typeof p === 'function' && (p as SchemeProcedure).isPromise ? (p as () => SchemeValue)() : p);
-D('make-promise', 'x', 'A promise already forced to X.', ([x]) => { const p = () => x; p.isPromise = true; return p; });
+const isPromise = (x: SchemeValue): x is SchemeProcedure => typeof x === 'function' && (x as SchemeProcedure).isPromise === true;
+pred('promise?', isPromise);
+D('force', 'promise', 'Value of a delayed expression.', ([p]) => isPromise(p) ? (p as () => SchemeValue)() : p);
+D('make-promise', 'x', 'X if already a promise, otherwise a promise forced to X.', ([x]) => { if (isPromise(x)) return x; const p = () => x; p.isPromise = true; return p; });
 D('make-parameter', 'value [converter]', 'A parameter object; call it to read, parameterize to bind.', ([v, c]) => new Param(c ? callProc(c, [v]) : v, c || null));
 D('parameter?', 'x', '#t if X is a parameter.', ([x]) => x instanceof Param);
 
@@ -3173,6 +3476,9 @@ for (const k of ['user-error', 'wrong-type-argument', 'unbound-variable', 'range
   'http-error', 'scheme-interrupt', 'read-error', 'syntax-error', 'divide-by-zero', 'wrong-number-of-arguments', 'assertion-failed', 'recursion-depth', 'control-error'])
   pred(k + '?', x => conditionIs(x, k), `#t if X is a ${k} condition (or of a type descended from ${k}).`);
 for (const t of ctypes.values()) gdef('condition-type:' + t.name, t);
+macros.set('syntax-error', { kind: 'proc', proc: named(([message, ...args]) => {
+  throw new SchemeError('syntax-error', str(message, 'syntax-error'), args.map(strip));
+}, 'syntax-error') });
 /* (define-condition-type name parent [reporter]): NAME and PARENT are names, not evaluated. Defines
    condition-type:NAME and the predicate NAME?. */
 macros.set('define-condition-type', { kind: 'proc', proc: named(args => {
@@ -3378,7 +3684,11 @@ pred('port?', x => x instanceof Port); pred('input-port?', x => x instanceof Por
 pred('textual-port?', x => x instanceof Port); pred('binary-port?', () => false);
 D('input-port-open?', 'port', '#t if PORT is open.', ([p]) => inPort(p, 'input-port-open?').open);
 D('output-port-open?', 'port', '#t if PORT is open.', ([p]) => outPort(p, 'output-port-open?').open);
-for (const n of ['close-port', 'close-input-port', 'close-output-port']) D(n, 'port', 'Close PORT.', ([p]) => { if (!(p instanceof Port)) throw typeErr('port', p, n); p.open = false; return UNSPEC; });
+const port = (p: SchemeValue, who: string): Port => { if (p instanceof Port) return p; throw typeErr('port', p, who); };
+for (const n of ['close-port', 'close-input-port', 'close-output-port']) D(n, 'port', 'Close PORT.', ([p]) => { port(p, n).open = false; return UNSPEC; });
+D('call-with-port', 'port proc', 'Call PROC with PORT; close it only on a normal return.', ([p, f]) => {
+  const io = port(p, 'call-with-port'), result = callProc(f, [io]); io.open = false; return result;
+});
 D('open-input-string', 'string', 'An input port reading STRING.', ([s]) => makeStringInputPort(str(s, 'open-input-string')));
 D('open-output-string', '', 'An output port collecting what is written to it; see get-output-string.', () => makeStringOutputPort());
 D('get-output-string', 'port', 'What has been written to a string output PORT.', ([p]) => { if (!(p instanceof Port) || !p.chunks) throw typeErr('string output port', p, 'get-output-string'); return p.string(); });
@@ -3407,14 +3717,14 @@ D('read-string', 'k [port]', 'The next K characters of PORT (fewer at its end), 
 D('read', '[port-or-string]', 'Read one datum from PORT (the current input port), or from a string.', ([s]) => {
   if (typeof s === 'string') return read(s);
   const p = openIn(inPort(s, 'read'), 'read');
-  const r = reader(p.text, p.file || null); r.pos = p.pos;
-  if (r.done) { p.pos = p.text.length; return EOF; }
-  const v = r.form(); p.pos = r.pos; return v;
+  const r = reader(p.text, p.file, p.foldCase); r.pos = p.pos;
+  const v = r.done ? EOF : r.form(); p.pos = r.pos; p.foldCase = r.foldCase; return v;
 });
-D('write-string', 'string [port start end]', 'Write the characters of STRING (from START to END) to PORT.', ([s, p, a, b]) => { str(s, 'write-string'); outPort(p, 'write-string').put(a === undefined ? s as string : (s as string).slice(a as number, opt(b, (s as string).length) as number)); return UNSPEC; });
+D('write-string', 'string [port start end]', 'Write the characters of STRING (from START to END) to PORT.', ([s, p, a, b]) => { outPort(p, 'write-string').put(stringSlice(s, a, b, 'write-string')); return UNSPEC; });
 D('write-char', 'char [port]', 'Write CHAR to PORT.', ([c, p]) => { outPort(p, 'write-char').put(String.fromCodePoint(chr(c, 'write-char').code)); return UNSPEC; });
 D('write-u8', 'byte [port]', 'Not supported: ports are textual.', () => { throw new SchemeError('wrong-type-argument', 'write-u8: ports are textual', []); });
 D('flush-output', '[port]', 'Nothing to do: ports are not buffered.', ([p]) => { outPort(p, 'flush-output'); return UNSPEC; });
+gdef('flush-output-port', gref('flush-output'));
 D('fresh-line', '[port]', 'Start a new line on PORT unless it is at the start of one.', ([p]) => { p = outPort(p, 'fresh-line'); if ((p as Port).last !== 10) (p as Port).put('\n'); return UNSPEC; });
 D('object->string', 'obj', 'Printed form of OBJ, like write.', ([x]) => write(x));
 D('display->string', 'obj', 'Printed form of OBJ, like display.', ([x]) => display(x));
@@ -3446,10 +3756,10 @@ D('format', 'destination format . args', 'Format ARGS: ~a ~s ~% or %s %S %d %c %
 });
 D('string-format', 'format . args', 'Format ARGS into the string.', ([f, ...a]) => fmt(str(f), a));
 D('display', 'obj [port]', 'Print OBJ for people.', ([x, p]) => { outPort(p, 'display').put(display(x)); return UNSPEC; });
-D('write', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write').put(write(x)); return UNSPEC; });
+D('write', 'obj [port]', 'Write OBJ, using datum labels if it contains a cycle.', ([x, p]) => { outPort(p, 'write').put(write(x)); return UNSPEC; });
 D('write-preview', 'value [limit]', 'Return a bounded string without executing user printers; LIMIT defaults to 240 characters.', ([v, n]) => writePreview(v, n === undefined ? undefined : int(n, 'write-preview')));
-D('write-shared', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write-shared').put(write(x)); return UNSPEC; });
-D('write-simple', 'obj [port]', 'Print OBJ so it can be read back.', ([x, p]) => { outPort(p, 'write-simple').put(write(x)); return UNSPEC; });
+D('write-shared', 'obj [port]', 'Write OBJ, labeling shared pairs and vectors.', ([x, p]) => { outPort(p, 'write-shared').put(write(x, false, 'shared')); return UNSPEC; });
+D('write-simple', 'obj [port]', 'Write OBJ without datum labels; circular data signals an error.', ([x, p]) => { outPort(p, 'write-simple').put(write(x, false, 'simple')); return UNSPEC; });
 D('newline', '[port]', 'Print a newline.', ([p]) => { outPort(p, 'newline').put('\n'); return UNSPEC; });
 D('write-line', 'obj [port]', 'Print OBJ and a newline.', ([x, p]) => { outPort(p, 'write-line').put(write(x) + '\n'); return UNSPEC; });
 D('pp', 'obj [port]', 'Print OBJ.', ([x, p]) => { outPort(p, 'pp').put(write(x) + '\n'); return UNSPEC; });
@@ -3498,11 +3808,15 @@ G('map', function* ([f, ...ls]) {
     for (let i = 0; i < out.length; i++) out[i] = yield* applyG(f, [out[i]]);
     return listOf(out);
   }
-  const as = ls.map(l => arr(l)), n = minLen(as), out = new Array(n);
-  for (let i = 0; i < n; i++) out[i] = yield* applyG(f, as.map(a => a[i]));
+  const n = shortestList(ls, 'map'), out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = yield* applyG(f, nextListRow(ls));
   return listOf(out);
 });
-G('for-each', function* ([f, ...ls]) { const as = ls.map(l => arr(l)); const n = minLen(as); for (let i = 0; i < n; i++) yield* applyG(f, as.map(a => a[i])); return UNSPEC; });
+G('for-each', function* ([f, ...ls]) {
+  if (ls.length === 1) { for (const x of arr(ls[0])) yield* applyG(f, [x]); }
+  else { const n = shortestList(ls, 'for-each'); for (let i = 0; i < n; i++) yield* applyG(f, nextListRow(ls)); }
+  return UNSPEC;
+});
 G('append-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) out.push(...arr(yield* applyG(f, [x]))); return listOf(out); });
 G('filter-map', function* ([f, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { const v = yield* applyG(f, [x]); if (v !== false) out.push(v); } return listOf(out); });
 for (const name of ['filter', 'remove']) {
@@ -3540,10 +3854,10 @@ G('count', function* ([p, l]) { let n = 0; for (const x of arr(l)) if ((yield* a
 G('take-while', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { if ((yield* applyG(p, [x])) === false) break; out.push(x); } return listOf(out); });
 G('drop-while', function* ([p, l]) { let c = l; while (c instanceof Pair && (yield* applyG(p, [c.car])) !== false) c = c.cdr; return c; });
 G('apply', function* ([f, ...a]) { return new TailCall(f, a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []); });
-G('vector-map', function* ([f, v]) { const a = vec(v), out = new Array(a.length); for (let i = 0; i < a.length; i++) out[i] = yield* applyG(f, [a[i]]); return out; });
-G('vector-for-each', function* ([f, v]) { const a = vec(v); for (let i = 0; i < a.length; i++) yield* applyG(f, [a[i]]); return UNSPEC; });
-G('string-for-each', function* ([f, s]) { for (const c of str(s)) yield* applyG(f, [mkchar(c.codePointAt(0)!)]); return UNSPEC; });
-G('string-map', function* ([f, s]) { let out = ''; for (const c of str(s)) { const r = yield* applyG(f, [mkchar(c.codePointAt(0)!)]); out += r instanceof Char ? cs(r) : str(r); } return out; });
+G('vector-map', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, vectorRow(vs, i)); return out; });
+G('vector-for-each', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) yield* applyG(f, vectorRow(vs, i)); return UNSPEC; });
+G('string-for-each', function* ([f, ...ss]) { for (const row of stringRows(ss, 'string-for-each')) yield* applyG(f, row); return UNSPEC; });
+G('string-map', function* ([f, ...ss]) { let out = ''; for (const row of stringRows(ss, 'string-map')) out += mappedText(yield* applyG(f, row)); return out; });
 G('hash-table-walk', function* ([t, f]) { for (const [k, v] of [...ht(t)]) yield* applyG(f, [k, v]); return UNSPEC; });
 G('hash-for-each', function* ([f, t]) { for (const [k, v] of [...ht(t)]) yield* applyG(f, [k, v]); return UNSPEC; });
 G('hash-map->list', function* ([f, t]) { const out: SchemeValue[] = []; for (const [k, v] of [...ht(t)]) out.push(yield* applyG(f, [k, v])); return listOf(out); });
@@ -3571,7 +3885,7 @@ G('dynamic-wind', function* ([b, t, a]) {
   yield* applyG(a, []);
   return value;
 });
-G('force', function* ([p]) { if (typeof p === 'function' && (p as SchemeProcedure).isPromise) return (p as SchemeProcedure).gen ? yield* ((p as SchemeProcedure).gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
+G('force', function* ([p]) { if (isPromise(p)) return p.gen ? yield* (p.gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
 G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), irr), false); });
 G('user-error', function* ([m, ...a]) { return yield* signalG(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false); });
@@ -3588,12 +3902,20 @@ G('%with-simple-restart', function* ([n, thunk, f, ...a]) {
 });
 G('eval', function* ([x, env]) { return yield* evalInG(x, env); });
 G('load', function* ([f, env]) { return yield* loadFileG(str(f, 'load'), env); });
+G('call-with-port', function* ([p, f]) {
+  const io = port(p, 'call-with-port'), result = yield* applyG(f, [io]); io.open = false; return result;
+});
 G('with-output-to-string', function* ([t]) { const p = makeStringOutputPort(); if (t !== undefined) yield* withDynG(curOut, p, function* () { return yield* applyG(t, []); }); return p.string(); });
 G('call-with-output-string', function* ([f]) { const p = makeStringOutputPort(); yield* applyG(f, [p]); return p.string(); });
 G('with-input-from-string', function* ([s, t]) { return yield* withDynG(curIn, makeStringInputPort(str(s, 'with-input-from-string')), function* () { return yield* applyG(t, []); }); });
 
 /* standard macros written in Scheme itself */
 const PRELUDE = `
+(define-syntax let*-values
+  (syntax-rules ()
+    ((_ () body ...) (let () body ...))
+    ((_ (binding rest ...) body ...)
+     (let-values (binding) (let*-values (rest ...) body ...)))))
 (define-syntax while
   (syntax-rules ()
     ((_ test body ...) (let loop () (when test body ... (loop))))))
@@ -3689,7 +4011,7 @@ const Scheme = {
   // source locations (R4.6)
   sourceLocation, SrcLoc,
   // hash tables and printing (R4.7, R4.8)
-  WeakTable, objectHash,
+  WeakTable, EqualTable, objectHash,
   // conditions, handlers, restarts (R4.31-R4.33)
   ConditionType, conditionType, defineConditionType, conditionIs, isErrorCondition, conditionReportString: errorMessage,
   signal, withHandler, DECLINE, Restart, withRestarts, computeRestarts, findRestart, invokeRestart, restartArgs, restartReport, Unwind,

@@ -80,7 +80,7 @@ interface HTMLElement {}
      booleans       true, false (#f is the only false value)
      strings        JS strings (immutable)
      vectors        JS arrays
-     hash tables    Map (WeakTable for weak ones)
+     hash tables    Map (WeakTable for weak keys; EqualTable for structural keys)
      regexps        RegExp
      procedures     JS functions taking the argument array (SchemeProcedure)
      undefined      an absent optional argument; a variable that is unbound
@@ -502,6 +502,7 @@ interface SchemeApi {
   sourceLocation(x: SchemeValue | SchemeSrcLoc): SchemePlainLoc | null;
   SrcLoc: SchemeClass<SchemeSrcLoc>;
   WeakTable: SchemeClass<SchemeWeakTable, []>;
+  EqualTable: SchemeClass<Map<SchemeValue, SchemeValue>, []>;
   objectHash(x: SchemeValue): number | false;
   /* conditions */
   ConditionType: SchemeClass<SchemeConditionType>;

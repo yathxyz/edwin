@@ -121,6 +121,16 @@ test('(thread-run (lambda () (+ 1 2))) is a future whose value is 3', async () =
   assert.equal(ed.eval('(future-error f1)'), false);
 });
 
+test('equal hash tables retain their key comparison in both directions across a worker', async () => {
+  await ed.eval(`(define table-future
+    (let ((h (make-equal-hash-table)))
+      (hash-table-set! h (list (vector 1)) 7)
+      (thread-run (lambda (h)
+                    (hash-table-update! h (list (vector 1)) (lambda (n) (+ 1 n))) h) h)))
+    table-future`);
+  assert.equal(ed.eval('(hash-table-ref (future-value table-future) (list (vector 1)))'), 8);
+});
+
 test('closure conversion ships free variables; (future ...) and thread-eval work; handlers run', async () => {
   assert.equal(await ed.eval('(let ((k 10)) (thread-run (lambda (x) (+ x k)) 5))'), 15);
   assert.equal(await ed.eval('(future (string-append "a" "b"))'), 'ab');
