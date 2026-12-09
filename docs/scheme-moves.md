@@ -1,19 +1,19 @@
 # What remains in the TypeScript editor
 
-Inventory before this migration, at `e885bf83fe` (same tree as main `aae6a3a`).
-Lines are approximate source spans for command policy and its immediate helpers,
+Inventory at `e885bf83fe` (same tree as main `aae6a3a`), updated as rows move.
+Checked rows are complete. Lines are approximate original source spans for command policy and its immediate helpers,
 not estimated savings; mixed rows include host code that stays. Rows can overlap.
 “None” means the current Scheme interface can implement the command policy.
 
 | Order | Feature and remaining TypeScript | Rough TS lines | Host interface still missing | Main migration risks |
 |---|---|---:|---|---|
-| 1 | Region case conversion (`editor-prims.ts`); word commands and Evil operators already use it from Scheme | 8 | None: `string-upcase`, `string-downcase`, `string-titlecase`, `replace-region` | Unicode length changes; preserve point, narrow bounds, undo, and unaffected anchors in other windows |
-| 2 | Explicit paragraph wrapping (`fill-paragraph` in `extras.ts`) | 20 | None: line positions, bounded text reads, regexp/string operations and `replace-region` | Long paragraphs, indentation and comment prefixes; never edit hidden text; preserve one undo step |
-| 3 | Join lines (`evil--join` and `:join` in `evil-ex.ts`); Normal and Visual callers already in Scheme | 22 | None: line bounds, character access, `replace-region` and the existing Ex interactive spec | Preserve spacing, count, point and dot-repeat policy; narrow bounds; large counts |
+| 1 ✓ | Region case conversion is in Scheme; word commands and Evil operators already call it from Scheme | 8 | None: Unicode string primitives and `replace-region` | Unicode length changes; preserve point, narrow bounds, undo, and unaffected anchors in other windows |
+| 2 ✓ | Explicit paragraph wrapping (`fill-paragraph`) is in Scheme; auto-fill stays in the host | 20 | None: existing bounded text reads and string operations | Long paragraphs, indentation and comment prefixes; never edit hidden text; preserve one undo step |
+| 3 ✓ | `:join` and the shared Normal/Visual line-join routine are in Scheme | 22 | None: line bounds, character access, `replace-region` and the existing Ex interactive spec | Preserve spacing, count, point and dot-repeat policy; narrow bounds; large counts |
 | 4 ✓ | Window cycling, previous window and new window now in Scheme | 3 | None; splitting, selecting and displaying a window stay in the host | Follow live window ordering; selecting a window changes which point is current |
 | 5 ✓ | Ex sort, move, and copy now in Scheme; no align command to move | 41 | Added `evil-ex-address-line`; sort comparisons reuse host `order-by-columns` | Stable sort/unique/reverse; edits stay within the accessible range |
-| 6 | Quick calculator (`stack.ts`) | 55 | None; reuse recursive minibuffer/history | Preserve precedence, numeric semantics and diagnostics; do not substitute `eval` for the calculator grammar |
-| 7 | Help and buffer/message lists (`editor-prims.ts`, help parts of `evil-ex.ts`) | 180 | Structured active bindings and procedure metadata, including lazy native docs; already has buffer APIs | Preserve key shadowing, ordering, help buffers and focus; avoid per-command metadata RPCs |
+| 6 ✓ | Quick calculator (`calc-eval`, `quick-calc`, `calc`) is in Scheme | 55 | General double-precision divide, exponentiation and logarithms; significant-digit formatting | Preserve the grammar, IEEE arithmetic, error messages and dedicated history; no `eval` |
+| 7 deferred | Help and buffer/message lists (`editor-prims.ts`) | 180 | Effective bindings, lazy procedure metadata, and report-buffer state; see below | Preserve key shadowing, ordering, help buffers and focus; avoid per-command metadata RPCs |
 | 8 | Themes and view toggles (`stack.ts`, `extras.ts`, `editor-prims.ts`) | 85 | Apply theme by name, and query/apply frame font or layout settings; keep rendering native/browser-specific | Frame-local versus global settings; CSS/terminal parity |
 | 9 | Emacs kill/yank and Evil registers/marks (`editor-prims.ts`, `evil-core.ts`, `evil-ex.ts`) | 265 | Typed register/mark snapshots for reports; explicit register update and clipboard contexts if moving paste policy | Clipboard grants, kill coalescing, line/block types, automatic registers, window- and replica-adjusted marks |
 | 10 | Ex and Lisp transpose/list/defun commands (`editor-prims.ts` has `transpose-sexps`; `transpose-chars` already Scheme) | 85 | Nonmoving, bounded syntax scan returning expression/list/defun spans | Scan failures after partial motion, nested syntax/quotes, narrow bounds and repeated scans |
@@ -35,9 +35,24 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | Host | Motion, comment and fill engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed for engines. Comment commands and most Evil motion/operator policy already live in Scheme; raw scans and auto-fill remain | Character/line movement is on the keystroke path; layout and syntax caches depend on the rope and window state |
 | Host | CAPF/Corfu, minibuffer ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: leave small composable facts, transactions and callbacks at the boundary | Keep authority and atomicity in one place; don't copy whole ropes, repaint or round-trip per character. Babel transport/sandbox and Markdown fence internals stay put during this work |
 
-Start with region case, explicit fill and line joining. They can reuse the
-existing text interfaces without new primitives. Do not start a later row
-merely because its command registration is short: keep the actual policy in
-Scheme, not behind a new command-shaped primitive. Measure key dispatch in
-both evaluators before keeping each move; test the accessible range, read-only
-behavior, the resulting undo group and two views of one buffer.
+### Why row 7 is deferred
+
+One small interface could handle the binding side: `(active-bindings [buffer])`
+returns a vector of `#(KEY DEFINITION OWNER)` rows. KEY is the canonical full
+key sequence; DEFINITION is the effective symbol or procedure; OWNER names
+the active map that supplied it. Derive shadowing and owner from the existing
+active-map traversal, preserve map precedence, and leave presentation to Scheme.
+`where-is-internal` only looks up keys for one known command and cannot supply
+this snapshot.
+
+That does not cover `describe-function` and `describe-key`: both load native
+primitive docs on demand in an attached frame. They also need a procedure
+description with full arguments, runtime, alias, advice and property data;
+the existing docstring and arity getters do not supply that description.
+Report buffers also need a way to replace display text and reset history,
+and `list-buffers` needs the human-readable mode name. These are separate
+interfaces. Row 7 stays in TypeScript; none of those interfaces was added.
+
+Resume with row 8. Keep feature policy in Scheme, not behind a new
+command-shaped primitive. Measure both evaluators and test the accessible
+range, read-only behavior, undo and two views of one buffer.

@@ -255,3 +255,49 @@ test('Ex sort respects narrowing in the middle of the first and last lines', asy
   assert.equal(b.text, 'HIDDEN a\nb\nz HIDDEN');
   assert.equal(ev('(buffer-string)'), 'a\nb\nz');
 });
+
+test('calculator keeps its precedence, signed modulus, variadic calls and double arithmetic', () => {
+  for (const [input, expected] of [
+    [' -2**2 + 2^3^2 - 2^-2 ', 507.75],
+    ['-10 % 3 + 10 % -3', 0],
+    ['max(.5, sqrt(9,99), LOG(100,10), min(4,5,6))', 4],
+    ['2. + 2e-2 + log2(1024) + log10(100)', 14.02],
+    ['ln(e) + cos(pi) + round(2.5) + round(-1.5)', 2],
+    ['9007199254740991+2-9007199254740991', 1],
+    ['2^100000000', Infinity],
+    ['1/round(-.5)', -Infinity],
+  ] as const) assert.equal(ev(`(calc-eval ${JSON.stringify(input)})`), expected, input);
+  for (const [input, message] of [
+    ['', /nothing to evaluate/], ['2+', /expression ends early/], ['sqrt(4', /expected \)/],
+    ['1 2', /unexpected 2/], ['1 @ 2', /cannot read/], ['missing', /unknown name/],
+    ['constructor(1)', /unknown function/], ['0/0', /not a number/],
+  ] as const) assert.throws(() => ev(`(calc-eval ${JSON.stringify(input)})`), message, input);
+});
+
+test('calculator recalls its own history and copies the result without editing a read-only narrowed view', async () => {
+  const b = show('calculator source', 'head\nbody\ntail');
+  ev(`(define-command (calculator-test-edit) (interactive "*") (insert "X") (insert "Y"))
+      (narrow-to-region 6 10) (goto-char 8) (split-window-below)`);
+  const origin = E.sel, other = Ed.windowList().find((w: { buffer: unknown }) => w !== origin);
+  other.pt = 5;
+  await keys('<cmd:calculator-test-edit>');
+  ev('(set-buffer-read-only! #t)');
+  const before = b.text, point = b.pt;
+  await keys('<cmd:quick-calc>');
+  assert.equal(E.mini?.prompt, 'Quick calc: ');
+  await type('0.1+0.2\n');
+  assert.equal(E.echo, '0.1+0.2 => 0.3');
+  assert.equal(ev('(current-kill 0)'), '0.3');
+  await keys('<cmd:calc> M-p');
+  assert.equal(E.minibuf.text, '0.1+0.2');
+  await keys('C-g');
+  assert.equal(E.sel, origin);
+  assert.equal(b.text, before);
+  assert.equal(b.pt, point);
+  assert.equal(other.pt, 5);
+  assert.deepEqual(ev('(vector (point-min) (point-max) (buffer-read-only?))'), [6, 12, true]);
+  ev('(set-buffer-read-only! #f)');
+  await keys('<cmd:undo>');
+  assert.equal(b.text, 'head\nbody\ntail');
+  assert.equal(other.pt, 5);
+});

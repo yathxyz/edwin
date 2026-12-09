@@ -3164,6 +3164,10 @@ D('exact-integer-sqrt', 'n', 'Two values: the integer square root S of N and N -
 D('log', 'x [base]', 'Natural logarithm, or the logarithm in BASE.', ([x, b]) => b === undefined ? Math.log(num(x, 'log')) : Math.log(num(x, 'log')) / Math.log(num(b, 'log')));
 D('atan', 'y [x]', 'Arc tangent.', ([y, x]) => x === undefined ? Math.atan(num(y, 'atan')) : Math.atan2(num(y, 'atan'), num(x, 'atan')));
 D('expt', 'x y', 'X raised to the power Y (exact for exact integers).', ([x, y]) => expt(x, y));
+D('fl/', 'x y', 'Double-precision division, including infinities and NaN on zero divisors.', ([x, y]) => num(x, 'fl/') / num(y, 'fl/'));
+D('flexpt', 'x y', 'Double-precision exponentiation without promoting integer results.', ([x, y]) => Math.pow(num(x, 'flexpt'), num(y, 'flexpt')));
+D('fllog2', 'x', 'Double-precision base-2 logarithm.', ([x]) => Math.log2(num(x, 'fllog2')));
+D('fllog10', 'x', 'Double-precision base-10 logarithm.', ([x]) => Math.log10(num(x, 'fllog10')));
 D('exact->inexact', 'x', 'X as a float.', ([x]) => inexact(x));
 D('inexact->exact', 'x', 'X as an exact integer when it is an integer.', ([x]) => exactOf(x));
 D('exact', 'x', 'X as an exact integer when it is an integer.', ([x]) => exactOf(x));
@@ -3919,10 +3923,10 @@ D('fresh-line', '[port]', 'Start a new line on PORT unless it is at the start of
 D('object->string', 'obj', 'Printed form of OBJ, like write.', ([x]) => write(x));
 D('display->string', 'obj', 'Printed form of OBJ, like display.', ([x]) => display(x));
 D('string-pad', 's n', 'S padded on the right to N characters.', ([s, n]) => str(s).padEnd(n as number));
-/* format: ~a ~s ~d ~% ~~ (Scheme) and %s %S %d %c %x %f %% (Emacs) both work. */
+/* format: ~a ~s ~d ~% ~~ (Scheme) and %s %S %d %c %x %f %g %%. */
 function fmt(f: string, args: SchemeValue[]) {
   let k = 0;
-  return f.replace(/~([asd%~])|%(-?)(\d*)(?:\.(\d+))?([sSdcxXof%])/g, (m: string, t: string | undefined, left: string, w: string, prec: string | undefined, c: string | undefined) => {
+  return f.replace(/~([asd%~])|%(-?)(\d*)(?:\.(\d+))?([sSdcxXofg%])/g, (m: string, t: string | undefined, left: string, w: string, prec: string | undefined, c: string | undefined) => {
     if (t) { if (t === '%') return '\n'; if (t === '~') return '~'; const a = args[k++]; return t === 'a' ? display(a) : t === 's' ? write(a) : display(a); }
     if (c === '%') return '%';
     const a = args[k++]; let out!: string;
@@ -3931,13 +3935,14 @@ function fmt(f: string, args: SchemeValue[]) {
       case 'd': out = typeof a === 'bigint' ? a.toString() : String(Math.trunc(num(a, 'format'))); break; case 'c': out = a instanceof Char ? cs(a) : String.fromCodePoint(num(a)); break;
       case 'x': out = numx(a, 'format').toString(16); break; case 'X': out = numx(a, 'format').toString(16).toUpperCase(); break; case 'o': out = numx(a, 'format').toString(8); break;
       case 'f': out = num(a).toFixed(prec ? +prec : 6); break;
+      case 'g': out = String(Number(num(a).toPrecision(prec === undefined ? 6 : Math.max(1, +prec)))); break;
     }
     if (prec && c === 's') out = out.slice(0, +prec);
     if (w) out = left ? out.padEnd(+w) : out.padStart(+w);
     return out;
   });
 }
-D('format', 'destination format . args', 'Format ARGS: ~a ~s ~% or %s %S %d %c %x %f. DESTINATION #f returns the string, #t writes to the current output port, a port writes to it; a format string first returns the string.', ([d, ...a]) => {
+D('format', 'destination format . args', 'Format ARGS: ~a ~s ~% or %s %S %d %c %x %f %g. %g rounds to significant digits (default 6). DESTINATION #f returns the string, #t writes to the current output port, a port writes to it; a format string first returns the string.', ([d, ...a]) => {
   if (typeof d === 'string') return fmt(d, a);
   const s = fmt(str(a[0], 'format'), a.slice(1));
   if (d === false) return s;

@@ -1,12 +1,10 @@
 /* The rest of the daily desktop stack: savehist, save-place, recentf and prescient persistence,
-   calc, yasnippet, the Modus theme commands, project inventory and search,
+   yasnippet, the Modus theme commands, project inventory and search,
    the which-key delay, Evil state cursors and snipe highlights.
    Loads before evil-ex.ts (boot evaluates init.scm, which uses define-snippet and the
    variables below), so hooks that evil-ex.ts sets are wrapped once the page has loaded. */
 (function () {
 'use strict';
-/* a token of a calc expression */
-type StackCalcTok = { n?: number; id?: string; op?: string };
 type StackSnippet = { template: string; doc: string };
 type StackSavehist = { kinds?: Record<string, unknown>; mini?: unknown; ex?: unknown; search?: unknown; kills?: unknown };
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
@@ -230,63 +228,6 @@ CMD('recentf-cleanup', '', '', 'Forget recent files that no longer exist.', () =
     if (c.file && !E.mini && places[c.file] !== c.pt && !placeIgnored(c.file)) { placeOf(c.file, c.pt); savePlaces(); }
   };
 }
-
-/* ---------- calc: quick-calc evaluates an expression typed in the minibuffer ---------- */
-const FUNCS: Record<string, (...a: number[]) => number> = {
-  sqrt: Math.sqrt, sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
-  ln: Math.log, log10: Math.log10, log2: Math.log2, exp: Math.exp, abs: Math.abs, floor: Math.floor, ceil: Math.ceil,
-  round: Math.round, trunc: Math.trunc, log: (x, b) => (b === undefined ? Math.log10(x) : Math.log(x) / Math.log(b)),
-  min: Math.min, max: Math.max, pow: Math.pow,
-};
-const CONSTS: Record<string, number> = { pi: Math.PI, e: Math.E };
-/* A small recursive-descent evaluator: + - * / % ^ (right associative), unary minus, parentheses,
-   % as Calc's calc-mod (the result has the sign of the divisor: -10 % 3 = 2),
-   function calls with one or two arguments, pi and e. Angles are radians. */
-function calcEval(src: string): number {
-  const toks: StackCalcTok[] = [];
-  const re = /\s*(?:(\d+\.?\d*(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_][a-z0-9_]*)|(\*\*|[-+*/%^(),]))/giy;
-  let m: RegExpExecArray | null, i = 0;
-  while (i < src.length) {
-    re.lastIndex = i; m = re.exec(src);
-    if (!m) { if (/^\s*$/.test(src.slice(i))) break; signal('error', `calc: cannot read "${src.slice(i, i + 10)}"`); }
-    i = re.lastIndex;
-    if (m![1] !== undefined) toks.push({ n: Number(m![1]) }); else if (m![2] !== undefined) toks.push({ id: m![2].toLowerCase() }); else toks.push({ op: m![3] === '**' ? '^' : m![3] });
-  }
-  let k = 0;
-  const peek = () => toks[k], next = () => toks[k++];
-  const expect = (op: string) => { const t = next(); if (!t || t.op !== op) signal('error', `calc: expected ${op}`); };
-  function expr(): number { let v = term(); for (;;) { const t = peek(); if (t && (t.op === '+' || t.op === '-')) { next(); const r = term(); v = t.op === '+' ? v + r : v - r; } else return v; } }
-  function term(): number { let v = unary(); for (;;) { const t = peek(); if (t && (t.op === '*' || t.op === '/' || t.op === '%')) { next(); const r = unary(); v = t.op === '*' ? v * r : t.op === '/' ? v / r : v - r * Math.floor(v / r); } else return v; } }
-  function unary(): number { const t = peek(); if (t && t.op === '-') { next(); return -unary(); } if (t && t.op === '+') { next(); return unary(); } return power(); }
-  function power(): number { const b = atom() as number; const t = peek(); if (t && t.op === '^') { next(); return Math.pow(b, unary()); } return b; }
-  function atom(): number | undefined {
-    const t = next();
-    if (!t) signal('error', 'calc: expression ends early');
-    if (t.n !== undefined) return t.n;
-    if (t.op === '(') { const v = expr(); expect(')'); return v; }
-    if (t.id !== undefined) {
-      if (peek() && peek().op === '(') {
-        const f = FUNCS[t.id]; if (!f) signal('error', `calc: unknown function ${t.id}`);
-        next(); const args = [expr()]; while (peek() && peek().op === ',') { next(); args.push(expr()); } expect(')');
-        return f(...args);
-      }
-      if (t.id in CONSTS) return CONSTS[t.id];
-      signal('error', `calc: unknown name ${t.id}`);
-    }
-    signal('error', `calc: unexpected ${t.op}`);
-  }
-  if (!toks.length) signal('user-error', 'calc: nothing to evaluate');
-  const v = expr();
-  if (k < toks.length) signal('error', `calc: unexpected ${toks[k].op || toks[k].id || toks[k].n}`);
-  if (typeof v !== 'number' || Number.isNaN(v)) signal('error', 'calc: not a number');
-  return v;
-}
-function fmtNum(v: number) { if (Number.isInteger(v)) return String(v); const s = Number(v.toPrecision(12)); return String(s); }
-CMD('quick-calc', async () => [await Ed.readMini('Quick calc: ', '', null, { kind: 'calc' })], 'EXPR',
-  'Evaluate EXPR (+ - * / % ^, parentheses, sqrt sin cos tan ln log exp abs floor round, pi e; angles in radians); show the result and put it in the kill ring, so p or C-y inserts it. ESC leaves (M-x calc).',
-  ([src]: SchemeValue[]) => { const v = calcEval(str(src)), s = fmtNum(v); L.call('kill-new', [s]); Ed.message(`${(src as string).trim()} => ${s}`); return v; });
-L.alias('calc', 'quick-calc');
-D('calc-eval', 'EXPR', 'The value of the calc expression EXPR.', ([s]: SchemeValue[]) => calcEval(str(s)));
 
 /* ---------- yasnippet: define-snippet in Scheme, TAB after the key expands it ---------- */
 const snippets = new Map<string, Map<string, StackSnippet>>(); // mode name or '*' -> Map(key -> { template, doc })
@@ -883,7 +824,7 @@ CMD('project-find-regexp', async () => {
 });
 L.put(intern('project-find-regexp'), 'evil-jump', true);
 L.addHook('post-command-pulse', intern('project-find-regexp'));
-globalThis.Stack = { grepLines, calcEval, Meta, places: () => places, recent: () => recent, projectScope, projectFiles, displayPath };
+globalThis.Stack = { grepLines, Meta, places: () => places, recent: () => recent, projectScope, projectFiles, displayPath };
 
 /* ---------- the echo area: which-key waits, the root carries the Evil state, snipe matches are boxed ---------- */
 /* The bindings of a pending prefix are rendered at once (the echo text is what it always was) and

@@ -321,6 +321,8 @@ clock. Results are checked after each sample.
 | `:sort n` (10,000 lines) | 18.145 → 8.186 | 16.673 → 7.760 |
 | `:4999,5001m5010` (10,000-line buffer) | 0.600 → 0.156 | 0.539 → 0.175 |
 | `:4999,5001t5010` (10,000-line buffer) | 0.560 → 0.125 | 0.527 → 0.148 |
+| `quick-calc` (open / RET) | 0.012 / 0.035 → 0.073 / 0.639 | 0.011 / 0.033 → 0.064 / 0.348 |
+| `quick-calc` (32 function calls; open / RET) | 0.016 / 0.067 → 0.079 / 2.227 | 0.020 / 0.075 → 0.077 / 1.546 |
 
 Window selection and the split engine are unchanged; Scheme chooses the next
 view and the buffer to display.
@@ -335,3 +337,12 @@ options, deduplication, and the edit. Move and copy reuse the Ex address parser
 through `evil-ex-address-line` (a line number, not an edit operation); the
 existing interactive spec returns the selected range, not a destination
 address. Only the affected accessible span is replaced.
+
+The calculator preserves the expression grammar, without invoking the Scheme
+reader or evaluator on the input. It uses four general double-precision
+operations: `fl/` for IEEE division by zero, `flexpt` to avoid exact large
+integer powers, and `fllog2` / `fllog10` to preserve the direct logarithms
+rather than change-of-base rounding. The existing formatter gains `%g` for
+significant-digit output; ordinary Scheme `format` lacked that conversion.
+The host still owns the minibuffer and clipboard. No retained median crossed
+16 ms from below.
