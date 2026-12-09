@@ -443,6 +443,19 @@ D('get-buffer', 'NAME', 'The buffer named NAME, or nil.', ([n]) => n instanceof 
 D('get-buffer-create', 'NAME', 'The buffer named NAME, created if needed.', ([n]) => n instanceof Ed.Buffer ? n : Ed.getBufferCreate(str(n)));
 D('bufferp', 'OBJECT', 'Non-nil if OBJECT is a buffer.', ([b]) => bool(b instanceof Ed.Buffer));
 D('buffer-list', '', 'List of all live buffers.', () => listOf(E.buffers.slice()));
+D('other-buffer', '', 'The buffer the selected window would switch to by default.', () => Ed.otherBuffer());
+D('buffer-completion-names', '', 'Names of live, non-internal buffers, in buffer-list order.', () => Ed.bufferNames());
+D('command-completion-names', '', 'Names of commands in completion order.', () => Ed.commandNames());
+D('buffer-completion-annotation', 'NAME', 'Minibuffer annotation for a buffer name.', ([name]) => Ed.annotateBuffer(str(name)));
+D('command-completion-annotation', 'NAME', 'Minibuffer annotation for a command name.', ([name]) => Ed.annotateCommand(str(name)));
+D('file-completion-annotation', 'NAME', 'Minibuffer annotation for a file name.', ([name]) => Ed.annotateFile(str(name)));
+// Do not scan the open buffer list for each saved file in a large table.
+D('saved-file-names', '[UNVISITED]', 'Names in the saved-file store. With UNVISITED, omit files visited by a live buffer.', ([unvisited]) => {
+  const files = Ed.Store.list();
+  if (!truthy(unvisited)) return files;
+  const visited = new Set(E.buffers.map(b => b.file));
+  return files.filter(file => !visited.has(file));
+});
 D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does not change).', ([b]) => { E.current = Ed.toBuffer(b); return E.current; });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => { cur().modified = truthy(f); return f; });
@@ -660,21 +673,17 @@ function syncSpec(spec: string) {
   }
   return out;
 }
-CMD('execute-extended-command', async () => {
-  const label = E.prefixArg !== null ? (Array.isArray(E.prefixArg) ? 'C-u ' : E.prefixArg + ' ') : '';
-  return [await Ed.readMini(label + 'M-x ', '', Ed.commandNames, { require: true, kind: 'command', annotate: Ed.annotateCommand })];
-}, 'COMMAND-NAME', 'Read a command name in the minibuffer and run it.', async ([name]) => {
-  const s = intern(name as string);
+D('%dispatch-selected-command', 'COMMAND AFTER', 'Run COMMAND in the current command loop with its prefix and cursor context, then call AFTER.', async ([s, after]) => {
   E.keepPrefix = true;
   E.thisCommand = s; E.thisKeys = '';
   E.echo = '';
   const invoke = () => Ed.callInteractively(s);
-  await (globalThis.EdCursors?.run(s, cur(), invoke) ?? invoke());
-  const keys = Ed.whereIs(s);
-  if (keys.length && !E.echo) Ed.message(`You can run the command ‘${name}’ with ${keys[0]}`);
-  E.keepPrefix = false;
-  return false;
+  try {
+    await (globalThis.EdCursors?.run(s, cur(), invoke) ?? invoke());
+    return L.apply(L.toFn(after), []);
+  } finally { E.keepPrefix = false; }
 });
+D('current-message', '', 'The current echo area message, or #f if empty.', () => E.echo || false);
 CMD('universal-argument', '', '', 'Begin a numeric argument for the next command (C-u = 4, C-u C-u = 16).', () => {
   E.prefixArg = Array.isArray(E.prefixArg) ? [E.prefixArg[0] * 4] : E.uArg && typeof E.prefixArg === 'number' ? E.prefixArg : [4];
   E.uArg = true; E.uDigits = null; E.keepPrefix = true;
@@ -736,16 +745,35 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
       history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
       onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
   });
-blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL]]]', 'Read a choice in the minibuffer, keeping TABLE order for unfiltered choices. C-g quits.',
-  ([prompt, table, predicate, require, initial]) => {
+blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
+  'Read a choice in the minibuffer. OPTIONS is an alist: kind (history and ranking), default, label, annotate, order (ranked, source or unfiltered), and incremental. C-g quits.',
+  ([prompt, table, predicate, require, initial, options]) => {
     const pred = L.absent(predicate) ? null : L.toFn(predicate);
-    const rows = table instanceof Map ? [...table.keys()] : arr(table);
-    const choices = (pred ? rows.filter(row => truthy(L.apply(pred, [row]))) : rows).map(row => {
-      const key = row instanceof L.Pair ? row.car : row;
-      return key instanceof Sym ? key.name : str(key);
-    });
-    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices,
-      { require: !L.absent(require), keepOrder: true, history: [] });
+    const rows = table instanceof Map ? [...table.keys()] : Array.isArray(table) ? table : arr(table);
+    const choices = !pred && rows.every(row => typeof row === 'string') ? rows as string[] :
+      (pred ? rows.filter(row => truthy(L.apply(pred, [row]))) : rows).map(row => {
+        const key = row instanceof L.Pair ? row.car : row;
+        return key instanceof Sym ? key.name : str(key);
+      });
+    const opts: EdMiniOpts = { require: !L.absent(require), keepOrder: true, history: [] };
+    if (!L.absent(options)) for (const entry of arr(options)) {
+      if (!(entry instanceof L.Pair) || !(entry.car instanceof Sym)) return signal('wrong-type-argument', 'Expected a completion option pair', entry);
+      const value = entry.cdr;
+      switch (entry.car.name) {
+        case 'kind': opts.kind = str(value); opts.history = undefined; break;
+        case 'default': opts.def = str(value); break;
+        case 'label': { const fn = L.toFn(value); opts.label = key => str(L.apply(fn, [key])); break; }
+        case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [key])); break; }
+        case 'incremental': opts.incrementalRank = truthy(value); break;
+        case 'order': {
+          opts.keepOrder = value === intern('unfiltered');
+          opts.listOrder = value === intern('source');
+          break;
+        }
+        default: return signal('user-error', 'Unknown completion option', entry.car);
+      }
+    }
+    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices, opts);
   });
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
   ([prompt]) => Ed.yesOrNo(str(prompt)));
@@ -1202,39 +1230,28 @@ const readFileName = (prompt: string) => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
-function findFileTarget(n: SchemeValue, background: SchemeValue) {
-  const name = str(n), detached = truthy(background);
-  if (!name) signal('user-error', 'No file name given');
-  return Ed.hooks.findDirectory?.(name, undefined, detached) ?? null;
+blockingEditorPrimitive('read-file-name', 'PROMPT', 'Read a path using the current file backend and its directory completion.', ([prompt]) => readFileName(str(prompt)));
+D('file-display-name', 'FILE', 'Display name for a file in a picker.', ([name]) => Stack.displayPath(str(name)));
+function resolveVisitPath(name: string, background: boolean) {
+  if (!name) return signal('user-error', 'No file name given');
+  return Ed.hooks.findDirectory?.(name, undefined, background);
 }
-function visitFileTarget(target: Exclude<EdFileTarget, EdDirectoryArgs>, name: SchemeValue, background = false) {
-  return target ? target() ?? false : visit(str(name), true, background);
-}
-const findFile = CMD<SchemeProcedure>('find-file', async () => [await readFileName('Find file: '), true], 'FILENAME &optional BACKGROUND',
-  'Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening the file.',
-  ([n, background]) => {
-    const target = findFileTarget(n, background);
-    if (Array.isArray(target) || target instanceof Promise) {
-      // The async lookup may fail before the deferred command gets its turn.
-      if (target instanceof Promise) void target.catch(() => {});
-      return deferEditorIO(async () => {
-        const found = await target;
-        if (Array.isArray(found)) await Ed.callWithEditorIO(intern('dired-show'), found);
-        else await visitFileTarget(found, n, truthy(background));
-      });
-    }
-    return visitFileTarget(target, n, truthy(background));
-  });
-findFile.gen = function* (args) {
-  if (!L.S.canSuspendHere()) return findFile(args) as SchemeValue;
-  const [n, background] = args;
-  const target = findFileTarget(n, background);
-  const found = target instanceof Promise ? (yield new L.S.Block(target, 'find-file')) as Awaited<typeof target> : target;
-  if (Array.isArray(found)) return yield* L.S.applyG(L.toFn(intern('dired-show')), found);
-  const result = visitFileTarget(found, n, truthy(background));
-  return result instanceof Promise ? (yield new L.S.Block(result, 'find-file')) as SchemeValue : result;
+D('%resolve-visit-path', 'PATH BACKGROUND', 'Resolve PATH on the current file backend. Return Dired arguments, an alternate visit procedure, #f, or (pending . PROMISE) of one of these.', ([name, background]) => {
+  const r = resolveVisitPath(str(name), truthy(background));
+  // A queued Scheme continuation might not be running when the lookup fails.
+  if (r instanceof Promise) {
+    const pending = r.then(value => value ?? false);
+    void pending.catch(() => {});
+    return new L.Pair(intern('pending'), pending);
+  }
+  return r ?? false;
+});
+const visitFile = D<SchemeProcedure>('visit-file', 'FILE [BACKGROUND]', 'Visit FILE without testing for a directory. With BACKGROUND, leave input available while opening it.', ([name, background]) =>
+  visit(str(name), true, truthy(background)));
+visitFile.gen = function* (args) {
+  const result = visitFile(args);
+  return result instanceof Promise && L.S.canSuspendHere() ? (yield new L.S.Block(result, 'visit-file')) as SchemeValue : result;
 };
-L.put(findFile, 'cooperative-command', true);
 const fileCodings: EdFileCoding[] = ['utf-8', 'utf-8-bom', 'utf-16le', 'utf-16be', 'latin-1'];
 const readCoding = () => Ed.readMini('Coding system: ', '', () => fileCodings);
 function fileCoding(value: SchemeValue): EdFileCoding {
@@ -1345,9 +1362,9 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
     b.pt = p;
     return b;
   };
-  const r = findFileTarget(n, false);
+  const name = str(n), r = resolveVisitPath(name, false);
   const finish = (target: Awaited<typeof r>) => Array.isArray(target)
-    ? Ed.callWithEditorIO(intern('dired-show'), target) : visitFileTarget(target, n);
+    ? Ed.callWithEditorIO(intern('dired-show'), target) : target ? target() ?? false : visit(name, true);
   if (r instanceof Promise) return r.then(finish).then(place);
   const b = finish(r);
   return b instanceof Promise ? b.then(place) : place(b);
@@ -1679,18 +1696,6 @@ CMD('save-buffers-kill-terminal', async () => {
   return false;
 });
 /* ---------- consult-style commands: pick from a live list with preview ---------- */
-CMD('consult-buffer', async () => {
-  const bufs = Ed.bufferNames(), files = Ed.Store.list().filter(f => !E.buffers.some(b => b.file === f));
-  const items = [...bufs.map(b => 'b ' + b), ...files.map(f => 'f ' + f)];
-  const d = Ed.otherBuffer().name;
-  const v = await Ed.readMini('Switch to: ', '', () => items, { kind: 'consult-buffer', def: 'b ' + d, label: c => c.slice(2),
-    annotate: c => (c[0] === 'b' ? 'Buffer  ' + Ed.annotateBuffer(c.slice(2)) : 'File    ' + Ed.annotateFile(c.slice(2))) });
-  return [v];
-}, 'choice', 'Switch to a buffer or a saved file, chosen from one list (SPC b b).', ([v]) => {
-  if ((v as string).startsWith('f ')) return Ed.visitInBackground((v as string).slice(2));
-  const name = (v as string).startsWith('b ') ? (v as string).slice(2) : v as string;
-  Ed.setWindowBuffer(Ed.getBufferCreate(name)); return false;
-});
 CMD('consult-line', async () => {
   const b = cur(), w = E.sel!, t = b.text, lines = t.split('\n'), start = b.pt, startScroll = w.start;
   const width = String(lines.length).length;
@@ -2309,7 +2314,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
    buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
    independently and still load before user init. */
-const CONFIG = [['emacs.scm'], ['evil.scm'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['pickers.scm', 'lazy'], ['evil.scm'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];

@@ -186,6 +186,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("outline-headings.scm", include_str!("../../scm/outline-headings.scm")),
     ("pi.scm", include_str!("../../scm/pi.scm")),
     ("pi-tools.scm", include_str!("../../scm/pi-tools.scm")),
+    ("pickers.scm", include_str!("../../scm/pickers.scm")),
     ("process.scm", include_str!("../../scm/process.scm")),
     ("prog.scm", include_str!("../../scm/prog.scm")),
     ("strudel.scm", include_str!("../../scm/strudel.scm")),

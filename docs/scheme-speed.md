@@ -158,3 +158,36 @@ overhead was 8.8% (layout minimum 8.0%, limit 10%); generator/direct was 1.18×
 standalone Chromium frame hid and restored the body in two windows on idle
 fold publication, without a keystroke. The structural suite still had the
 pre-existing `strudel.scm` indentation failure (221/222 passed).
+
+## Picker commands
+
+The first group is `consult-buffer` (C-x b / SPC b b), `find-file`
+(C-x C-f / SPC f f), and `execute-extended-command` (M-x). There is no
+usage telemetry; these are the primary buffer, path and command bindings.
+Scheme chooses the sources, prompts and actions. The host still matches, ranks,
+renders, runs the recursive minibuffer edit and handles file backends.
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/picker-bench.mts direct`
+and repeat with `gen`. For the before column set `EDWIN_ROOT` to a checkout of
+`b585550`. Node 24.22.3, headless Linux x64; workers off. Each run loads 10,000
+saved files. Command completion uses the real command registry; recent and
+project sources retain their normal limits. This is not a network or paint
+benchmark. Each entry is the median of 21 samples after five warmups, in **ms**:
+open through the first ranking, type the query through ranking, press RET
+through command idle. Each acceptance is checked. Project inventory settling
+between opening and typing is outside the clock.
+
+| Picker | Direct TS → Scheme (open / filter / accept) | Generator TS → Scheme (open / filter / accept) |
+|---|---:|---:|
+| `consult-buffer` | 2.138 / 0.987 / 0.078 → 6.961 / 0.994 / 0.100 | 2.086 / 0.973 / 0.080 → 5.217 / 1.031 / 0.104 |
+| `find-file` | 2.430 / 0.994 / 0.082 → 2.317 / 0.943 / 0.101 | 2.235 / 0.939 / 0.077 → 2.771 / 1.291 / 0.094 |
+| `execute-extended-command` | 0.599 / 0.530 / 0.080 → 0.770 / 0.270 / 0.093 | 0.578 / 0.512 / 0.086 → 0.887 / 0.327 / 0.099 |
+
+| Host surface | Why the existing interface wasn't enough |
+|---|---|
+| `completing-read` options | The existing reader didn't expose history/ranking kind, default, display labels, annotations or ordering. `show-completion-candidates` is point-local Corfu, not the searchable minibuffer. |
+| `command-completion-names`, `buffer-completion-names`, `other-buffer` | Snapshot the minibuffer's actual command registry and eligible buffers, and use the selected window's MRU default. `buffer-list` includes internal buffers and doesn't identify the default. |
+| `command-completion-annotation`, `buffer-completion-annotation`, `file-completion-annotation`, `file-display-name` | Reuse the host's lazy documentation, buffer metadata, file annotations and escaped path display without duplicating them in Scheme. |
+| `saved-file-names` | `directory-files` can read an actual directory on browser or SSH backends; this names the saved-file store and can omit visited paths in one pass. |
+| `read-file-name`, `%resolve-visit-path`, `visit-file` | The path reader handles per-directory completion and backend boundaries; path resolution distinguishes a directory from a file and retains its backend. `visit-file` opens a file without repeating that lookup. A plain minibuffer query and `server-eval-async` cannot cover local, browser, SSH and served backends with the same routing. |
+| `%dispatch-selected-command`, `current-message` | Plain `call-interactively` does not install the selected command's loop identity, preserve the prefix through that invocation, or replay multiple cursors. Scheme uses the echo state to decide whether to offer a key hint. |

@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { startEdwin } from './headless.mts';
+
+const mode = process.env.SCHEME_MODE === 'gen' ? 'gen' : 'direct';
+const { Ed, E, keys, type, eval: ev } = await startEdwin({ mode, workers: false });
+
+async function choose(command: string, query: string) {
+  await keys(`<cmd:${command}>`);
+  assert.ok(E.mini, command);
+  await type(query);
+  await keys('RET');
+  assert.equal(E.mini, null, command);
+}
+
+test('find-file visits the selected saved file and consult-buffer reuses the live buffer', async () => {
+  const origin = Ed.getBufferCreate('picker origin');
+  Ed.setWindowBuffer(origin);
+  Ed.Store.set('picker-saved.txt', 'saved contents');
+  await choose('find-file', 'picker-saved.txt');
+  const visited = E.current;
+  assert.equal(visited.file, 'picker-saved.txt');
+  assert.equal(visited.text, 'saved contents');
+  Ed.setWindowBuffer(origin);
+  await keys('<cmd:consult-buffer>');
+  assert.ok(Ed.miniCandidates().includes('b picker-saved.txt'));
+  assert.ok(!Ed.miniCandidates().includes('f picker-saved.txt'));
+  await type('picker-saved.txt');
+  await keys('RET');
+  assert.equal(E.current, visited);
+});
+
+test('M-x passes the prefix, honors narrowing and read-only, and groups edits without moving the sibling window point', async () => {
+  ev(`(switch-to-buffer "picker edit") (fundamental-mode) (evil-emacs-state)
+      (insert "leftMIDDLEright") (narrow-to-region 5 11) (goto-char 6)
+      (define-command (picker-double-insert count)
+        (interactive "*p")
+        (insert (make-string count #\\x)) (insert "!"))
+      (split-window-below)`);
+  const buffer = E.current, [first, second] = Ed.windowList();
+  assert.equal(first.buffer, buffer);
+  assert.equal(second.buffer, buffer);
+  const sibling = first === E.sel ? second : first;
+  sibling.pt = 4;
+  ev('(set-buffer-read-only! #t)');
+  await choose('execute-extended-command', 'picker-double-insert');
+  assert.equal(buffer.text, 'leftMIDDLEright');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(sibling.pt, 4);
+  ev('(set-buffer-read-only! #f)');
+  await keys('C-u M-x');
+  assert.equal(E.mini?.prompt, 'C-u M-x ');
+  await keys('C-a'); // Consume the recursive edit's initial prefix without inserting text.
+  await type('picker-double-insert\n');
+  assert.equal(buffer.text, 'leftMxxxx!IDDLEright');
+  assert.equal(ev('(buffer-string)'), 'Mxxxx!IDDLE');
+  assert.equal(sibling.pt, 4);
+  await keys('<cmd:undo>');
+  assert.equal(buffer.text, 'leftMIDDLEright');
+  assert.deepEqual(ev('(vector (point-min) (point-max) (point))'), [5, 11, 6]);
+  assert.equal(sibling.pt, 4);
+});

@@ -68,6 +68,7 @@
  ],
  "scm": [
   "scm/emacs.scm",
+  "scm/pickers.scm",
   "scm/evil.scm",
   "scm/dired-view.scm",
   "scm/dired.scm",
