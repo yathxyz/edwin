@@ -451,6 +451,7 @@ D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does no
 D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the raw fenced body at POSITION in SOURCE.', ([s, p, n]) => {
   const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
 });
+D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt, even if its owner is gone?', ([b]) => !!Ed.toBuffer(b).excerpt);
 D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is not an excerpt with a live source.', ([b]) => {
   const source = Ed.toBuffer(b).excerpt?.source; return source && E.buffers.includes(source) ? source : false;
 });
@@ -1936,7 +1937,7 @@ const symName = (x: SchemeValue, who: string) => (x instanceof Sym ? x.name : si
 const bufArg = (b: SchemeValue) => (L.absent(b) ? cur() : Ed.toBuffer(b));
 D('make-local-variable', 'variable', 'Give VARIABLE a value of its own in the current buffer, starting from the default value.', ([v]) => { Ed.makeLocal(cur(), symName(v, 'make-local-variable')); return v; });
 D('make-variable-buffer-local', 'variable', 'Make VARIABLE get a buffer-local value whenever it is set.', ([v]) => { Ed.localize(symName(v, 'make-variable-buffer-local')).auto = true; return v; });
-D('kill-local-variable', 'variable', 'Drop the current buffer’s own value of VARIABLE.', ([v]) => { const b = cur(); if (b.locals) b.locals.delete(symName(v, 'kill-local-variable')); return v; });
+D('kill-local-variable', 'variable', 'Drop the current buffer’s own value of VARIABLE.', ([v]) => { const b = cur(); if (b.locals) Ed.killLocal(b, symName(v, 'kill-local-variable')); return v; });
 D('local-variable-p', 'variable [buffer]', '#t if VARIABLE has a value of its own in BUFFER.', ([v, b]) => { b = bufArg(b); return !!((b as EdBuffer).locals && (b as EdBuffer).locals!.has(symName(v, 'local-variable-p'))); });
 D('buffer-local-value', 'variable buffer', 'The value of VARIABLE in BUFFER.', ([v, b]) => {
   const n = symName(v, 'buffer-local-value'), x = Ed.localValue(Ed.toBuffer(b), n);
@@ -1944,11 +1945,11 @@ D('buffer-local-value', 'variable buffer', 'The value of VARIABLE in BUFFER.', (
 });
 D('buffer-local-variables', '[buffer]', 'An alist of the buffer-local variables of BUFFER and their values.', ([b]) => { b = bufArg(b); return listOf((b as EdBuffer).locals ? [...(b as EdBuffer).locals!].map(([k, x]) => L.cons(intern(k), x)) : []); });
 D('kill-all-local-variables', '', 'Drop every buffer-local value of the current buffer except those whose permanent-local property is set.', () => {
-  const b = cur(); if (b.locals) for (const k of [...b.locals.keys()]) if (!truthy(symProp(k, 'permanent-local'))) b.locals.delete(k); return false;
+  const b = cur(); if (b.locals) for (const k of [...b.locals.keys()]) if (!truthy(symProp(k, 'permanent-local'))) Ed.killLocal(b, k); return false;
 });
 D('default-value', 'variable', 'The default value of VARIABLE, the one buffers without their own see.', ([v]) => { const x = Ed.defaultValue(symName(v, 'default-value')); if (x === undefined) signal('void-variable', v); return x; });
 D('set-default', 'variable value', 'Set the default value of VARIABLE.', ([v, x]) => Ed.setDefault(symName(v, 'set-default'), x));
-D('%set-local!', 'variable value', 'Give VARIABLE the value VALUE in the current buffer only (setq-local).', ([v, x]) => { const n = symName(v, 'setq-local'), b = cur(); Ed.makeLocal(b, n); b.locals!.set(n, x); return x; });
+D('%set-local!', 'variable value', 'Give VARIABLE the value VALUE in the current buffer only (setq-local).', ([v, x]) => Ed.setLocal(cur(), symName(v, 'setq-local'), x));
 D('%defvar', 'variable value-thunk doc local', 'defvar: give VARIABLE the value of VALUE-THUNK unless it is bound; LOCAL makes it buffer-local when set.', ([v, th, doc, local]) => {
   const n = symName(v, 'defvar');
   if (Ed.defaultValue(n) === undefined && L.get(n) === undefined) { const x = typeof th === 'function' ? L.apply(th, []) : false; if (Ed.localized.has(n)) Ed.setDefault(n, x); else L.set(n, x); }
@@ -2224,6 +2225,8 @@ function autoRevert() {
     const differentText = target !== ours;
     const differentFormat = disk && nextCoding && (!prev || nextCoding.encoding !== prev.encoding || nextCoding.bom !== prev.bom ||
       disk.eol !== prev.eol || disk.binary !== prev.binary);
+    // A disk revision carries no occurrence identity, even when the new bytes are identical.
+    Ed.releaseExcerpt(b);
     if (disk && (disk.binary || prev?.binary) && (differentText || differentFormat)) {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
     } else {

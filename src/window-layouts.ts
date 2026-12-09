@@ -5,13 +5,14 @@ const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, host = Ed.host;
 const { CMD, signal, truthy } = L;
 L.defvar('layout-restore-last-session', false, 'Save the layout on exit and restore it on the next start without a file argument.');
 
-type BufferRef = { kind: 'file' | 'buffer'; name: string } | { kind: 'shared'; name: string; source: string | null };
+type FileRef = { kind: 'file'; name: string } | { kind: 'shared'; name: string; source: string | null };
+type BufferRef = FileRef | { kind: 'buffer' | 'excerpt'; name: string };
 type Node = { split: 'h' | 'v'; children: Node[] } | {
   buffer: BufferRef; point: number; start: number; hscroll: number; previous: BufferRef[];
 };
 interface Tab { name?: string; project?: string | null; selected: number; root: Node; history: BufferRef[] }
 interface Layout { version: 1 | 2; source?: string; selected: number; tabs: Tab[] }
-interface DecodedLayout { layout: Layout; refs: Map<string, BufferRef> }
+interface DecodedLayout { layout: Layout; refs: Map<string, FileRef> }
 const missing = new WeakMap<EdBuffer, BufferRef>();
 let session: { source?: string; key: string; ready: boolean } | undefined;
 let startup: { decoded: DecodedLayout; resolve: (restored: boolean) => void; reject: (e: unknown) => void } | undefined;
@@ -68,6 +69,7 @@ function nameKey(name: SchemeValue) {
   return key;
 }
 function ref(b: EdBuffer): BufferRef {
+  if (b.excerpt) return { kind: 'excerpt', name: b.name }; // Label only: neither the occurrence nor its offset can be restored.
   if (b.shared) return { kind: 'shared', name: String(b.id), source: connection() ?? null };
   if (b.file) return { kind: 'file', name: b.file };
   return missing.get(b) ?? { kind: 'buffer', name: b.name };
@@ -109,7 +111,7 @@ function decode(text: string): DecodedLayout {
       (layout.source !== undefined && !string(layout.source)) || !Array.isArray(layout.tabs) || layout.tabs.length > MAX_TABS ||
       !offset(layout.selected) || layout.selected >= layout.tabs.length) return bad();
   const version = layout.version, source = layout.source;
-  const refs = new Map<string, BufferRef>();
+  const refs = new Map<string, FileRef>();
   const buffer = (v: unknown) => {
     if (!shape(v, ['kind', 'name', 'source']) || !string(v.name)) return bad();
     if (v.kind === 'shared') {
@@ -117,9 +119,9 @@ function decode(text: string): DecodedLayout {
         if ('source' in v) return bad();
         v.source = source ?? null;
       } else if (v.source !== null && !string(v.source)) return bad();
-    } else if ((v.kind !== 'file' && v.kind !== 'buffer') || 'source' in v) return bad();
+    } else if ((v.kind !== 'file' && v.kind !== 'buffer' && v.kind !== 'excerpt') || 'source' in v) return bad();
     const r = v as BufferRef;
-    if (r.kind !== 'buffer') {
+    if (r.kind === 'file' || r.kind === 'shared') {
       refs.set(refKey(r), r);
       if (refs.size > MAX_REFS) return bad();
     }
@@ -167,7 +169,6 @@ async function install({ layout, refs }: DecodedLayout) {
   const targets = new Map<string, Target>(), unexpected = new Set<string>();
   const cwd = files?.truename(files.cwd).replace(/\/$/, '');
   for (const [key, r] of refs) {
-    if (r.kind === 'buffer') continue;
     if (r.kind === 'shared' && (r.source === null || r.source !== source)) {
       const reason = !Ed.sync.started
         ? 'Reopen this layout in a frame connected to the original owner of its shared buffers.'
@@ -213,9 +214,11 @@ async function install({ layout, refs }: DecodedLayout) {
     const target = targets.get(key);
     const name = target?.kind === 'remote' ? r.name.split('/').pop() || r.name :
       r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
+    const existing = r.kind === 'buffer' ? Ed.getBuffer(name) : null;
+    const excerptUnavailable = r.kind === 'excerpt' || !!existing?.excerpt;
     try {
-      if (!target) {
-        const existing = Ed.getBuffer(name);
+      if (excerptUnavailable) why = 'Fence excerpt is unavailable in saved layouts';
+      else if (!target) {
         b = existing && !existing.file && !missing.has(existing) ? existing :
           Ed.hooks.startScreenBuffer?.(name) ?? Ed.tabs.newGenerated(name);
       } else if (target.kind === 'unavailable') why = target.reason!;
@@ -273,6 +276,7 @@ async function install({ layout, refs }: DecodedLayout) {
     if (!b) {
       b = placeholders.get(key) ?? Ed.tabs.newGenerated(`${name} [unavailable]`);
       missing.set(b, r);
+      if (excerptUnavailable) b.readOnly = true;
       warnings.push(`${name}: ${why}; ${b.modified ? 'kept the unsaved buffer' : 'opened an empty buffer'}`);
     }
     buffers.set(key, b);

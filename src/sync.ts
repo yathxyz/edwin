@@ -476,6 +476,7 @@ function finishSnap(b: SyncBuffer) {
     return;
   }
   /* A snapshot replaces the replica: edits the server never acknowledged are kept aside (R7.14, R7.18). */
+  Ed.releaseExcerpt(b);
   offlineCopy(b, 'the server sent a fresh copy');
   discardPending(b); b.hist = [];
   const first = b.sver < 0;
@@ -621,6 +622,8 @@ function onEdits(msg: SyncEditsMsg) {
   for (const [pos, del, ins] of msg.ops) for (const a of s.anchorsServer) a.pos = OT.shiftMarker(a.pos, 'after', pos, del.length, ins.length);
   if (s.faces) shiftFaces(s.faces, msg.ops);
   const applied = OT.toOps(R, b.rope);
+  // Disk edits come from a snapshot diff, not from operations with known fence identity.
+  if (msg.by?.kind === 'disk') Ed.releaseExcerpt(b);
   sync.applying = b;
   try { Ed.applyOps(b, applied, originOf(msg.by)); } finally { sync.applying = null; }
   if (liveCursors) liveCursors.ver = b.ver;
@@ -1718,14 +1721,16 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
   void opened.catch(e => { if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); } });
   return null;
 }
-function fileOperation(t: 'save' | 'revert' | 'set-file-coding', b: EdBuffer | string | undefined, coding?: EdFileCoding) {
-  b = typeof b === 'string' ? sync.buffers.get(b) : b;
+function fileOperation(t: 'save' | 'revert' | 'set-file-coding', buffer: EdBuffer | string | undefined, coding?: EdFileCoding) {
+  const b = typeof buffer === 'string' ? sync.buffers.get(buffer) : buffer;
   if (!b) return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'no such buffer' } });
   if (coding !== undefined && sync.welcome?.caps.fileCoding !== true)
     return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'edwind does not support choosing a file coding system' } });
   const rid = newRid(), buf = b.id;
   const { promise, resolve } = Promise.withResolvers<SyncReply>();
-  sync.calls.set(rid, { resolve, frame: E.frame, at: Date.now(), rid });
+  // A successful explicit revert may reload identical text without sending a disk batch.
+  const finish = t === 'revert' ? (r: SyncReply) => { if (!r.error) Ed.releaseExcerpt(b); resolve(r); } : resolve;
+  sync.calls.set(rid, { resolve: finish, frame: E.frame, at: Date.now(), rid });
   if (!send({ t, rid, buf, coding })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   return promise;
 }

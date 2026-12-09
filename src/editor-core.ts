@@ -200,7 +200,7 @@ function activeExcerpt(b: EdBuffer) {
   const s = excerptStates.get(b);
   if (!s) return null;
   const source = b.excerpt!.source;
-  // An early source hook can read while the edit log is ahead of the anchor adjustment.
+  // An early source hook can read while the edit log is ahead of the excerpt update.
   return s.version === source.ver && s.range.rope === source.rope && accessibleFence(source, s.bounds, s.closeEnd) ? s : null;
 }
 function excerptBounds(b: EdBuffer) { return activeExcerpt(b)?.bounds ?? null; }
@@ -212,8 +212,7 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
   let unique = name;
   for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
   const b = new Buffer(unique, false);
-  // Follow the original delimiters if complete lines are inserted immediately before them.
-  b.excerpt = { source, open: source.marker(bounds.open, 'after'), close: source.marker(bounds.close, 'after'), lang: bounds.lang };
+  b.excerpt = { source };
   b.mode = 'fundamental-mode';
   Object.defineProperty(b, 'modified', { get: () => source.modified && E.buffers.includes(source), set() {} });
   let localReadOnly = false;
@@ -242,17 +241,28 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
 function retireExcerpt(b: EdBuffer) {
   const s = excerptStates.get(b);
   if (!s) return;
-  const { source, open, close } = b.excerpt!, views = sourceExcerpts.get(source)!;
+  const { source } = b.excerpt!, views = sourceExcerpts.get(source)!;
   excerptStates.delete(b);
   views.delete(b);
   if (!views.size) sourceExcerpts.delete(source);
-  open.release();
-  close.release();
-  if (s.visible) globalThis.Ed.syncExcerpt(b, s.visible, null, null);
+  if (s.visible) {
+    globalThis.Ed.syncExcerpt(b, s.visible, null, null);
+    scheduleRender();
+  }
 }
 function releaseExcerpt(b: EdBuffer) {
   if (b.excerpt) retireExcerpt(b);
   else for (const view of sourceExcerpts.get(b) ?? []) retireExcerpt(view);
+}
+/* Replay each splice in its own coordinate space. Prefix edits can move an intact
+   token, but even a transient splice through its interior destroys its identity. */
+function mapFenceToken(start: number, width: number, ops: EdAppliedOp[]) {
+  for (const [pos, del, ins] of ops) {
+    if (pos >= start + width) continue;
+    if (pos + del.length > start) return null;
+    start += ins.length - del.length;
+  }
+  return start;
 }
 hooks.excerptChanged = (source, ops) => {
   const views = sourceExcerpts.get(source);
@@ -260,12 +270,17 @@ hooks.excerptChanged = (source, ops) => {
   const rope = source.rope;
   for (const b of views) {
     const s = excerptStates.get(b)!;
-    const { open, close, lang } = b.excerpt!, old = s.visible, version = s.version;
-    // A replacement snapshot leaves no mapping that can prove delimiter identity.
-    if (s.range.rope !== rope || !ops && version !== source.ver) { retireExcerpt(b); continue; }
+    const { bounds: prev, visible: old, version } = s;
+    // Neither a snapshot nor an incomplete batch can prove delimiter identity.
+    if (s.range.rope !== rope) { retireExcerpt(b); continue; }
     if (version !== source.ver) {
-      const bounds = open.pos !== null && !open.dead && !close.dead ? hooks.fenceBody?.(source, open.pos) : null;
-      if (!bounds || bounds.open !== open.pos || bounds.close !== close.pos || bounds.lang !== lang) {
+      if (!ops || version + ops.length !== source.ver) { retireExcerpt(b); continue; }
+      const openWidth = prev.openTokenEnd - prev.openToken, closeWidth = prev.closeTokenEnd - prev.closeToken;
+      const open = mapFenceToken(prev.openToken, openWidth, ops), close = mapFenceToken(prev.closeToken, closeWidth, ops);
+      const bounds = open !== null && close !== null ? hooks.fenceBody?.(source, open) : null;
+      if (!bounds || open === null || close === null || bounds.lang !== prev.lang ||
+          bounds.openToken !== open || bounds.openTokenEnd !== open + openWidth ||
+          bounds.closeToken !== close || bounds.closeTokenEnd !== close + closeWidth) {
         retireExcerpt(b); continue;
       }
       s.version = source.ver; s.bounds = bounds; s.closeEnd = physicalContentEnd(rope, eol(rope, bounds.close));
@@ -1218,8 +1233,8 @@ function localize(name: string) {
     get() { const l = E.current && E.current.locals; return l && l.has(name) ? l.get(name) : ent.def; },
     set(v) {
       const b = E.current;
-      if (b && ((b.locals && b.locals.has(name)) || (ent.auto && v !== undefined))) (b.locals || (b.locals = new Map())).set(name, v);
-      else ent.def = v;
+      if (b && ((b.locals && b.locals.has(name)) || (ent.auto && v !== undefined))) storeLocal(b, name, ent, v);
+      else storeDefault(ent, v);
     },
     configurable: true, enumerable: true,
   });
@@ -1231,13 +1246,34 @@ function makeLocal(b: EdBuffer, name: string) {
   if (!b.locals) b.locals = new Map();
   if (!b.locals.has(name)) b.locals.set(name, ent.def);
 }
-function localValue(b: EdBuffer, name: string) {
+function storeLocal(b: EdBuffer, name: string, ent: EdLocalized, value: SchemeValue) {
+  const l = b.locals ?? (b.locals = new Map());
+  const prev = ent.changed && l.has(name) ? l.get(name) : ent.def;
+  l.set(name, value);
+  if (prev !== value) ent.changed?.(b);
+  return value;
+}
+function setLocal(b: EdBuffer, name: string, value: SchemeValue) {
+  return storeLocal(b, name, localize(name), value);
+}
+function killLocal(b: EdBuffer, name: string) {
+  const l = b.locals, ent = localized.get(name);
+  if (!l) return;
+  const prev = ent?.changed ? l.get(name) : undefined;
+  if (l.delete(name) && ent?.changed && prev !== ent.def) ent.changed(b);
+}
+function localValue(b: Pick<Partial<EdBuffer>, 'locals'>, name: string) {
   const ent = localized.get(name);
   if (!ent) return L.get(name);
   return b && b.locals && b.locals.has(name) ? b.locals.get(name) : ent.def;
 }
 const defaultValue = (name: string) => { const ent = localized.get(name); return ent ? ent.def : L.get(name); };
-function setDefault<T extends SchemeValue>(name: string, v: T): T { const ent = localized.get(name); if (ent) ent.def = v; else L.set(name, v); return v; }
+function storeDefault(ent: EdLocalized, value: SchemeValue) {
+  const prev = ent.def;
+  ent.def = value;
+  if (prev !== value) ent.changed?.(null);
+}
+function setDefault<T extends SchemeValue>(name: string, v: T): T { const ent = localized.get(name); if (ent) storeDefault(ent, v); else L.set(name, v); return v; }
 L.hooking.defaultValue = defaultValue;
 /* Run F with (edit-origin) answering ORIGIN: remote, server, disk or agent (E1 applies edits with it). */
 function withOrigin<T>(origin: string, f: () => T): T { const save = E.editOrigin; E.editOrigin = origin; try { return f(); } finally { E.editOrigin = save; } }
@@ -5061,7 +5097,7 @@ globalThis.Ed = {
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
-  localized, localize, makeLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
+  localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd,
   makeFenceExcerpt, releaseExcerpt, excerptBounds, syncExcerpt,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

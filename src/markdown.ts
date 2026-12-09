@@ -42,6 +42,7 @@ const SHIPPED = 'edwin:scm';
 
 /* ---------- the grammar: notes-syntax.scm's regexps and keywords, compiled once per value ---------- */
 const LIST_PREFIX = /^(\s*)([-*+]|\d+[.)])\s+/;
+const FENCE_NAME = 'notes-fence-regexp';
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
@@ -52,18 +53,41 @@ const DEFAULTS: Record<string, string> = {
   'notes-md-setext-regexp': '^(=+|-+)[ \\t]*$',
   'notes-list-item-regexp': LIST_PREFIX.source + '(.*)$',
   'notes-inline-tag-regexp': '(?:^|[\\s(])#([A-Za-z][\\w/-]*)',
-  'notes-fence-regexp': '^\\s*(```|~~~)',
+  [FENCE_NAME]: '^\\s*(```|~~~)',
   'notes-url-regexp': '^(?:https?|mailto|ftp):',
 };
 const rxCache = new Map<string, { src: SchemeValue; re: RegExp }>();
-function rx(name: string, flags = '') {
-  let src = L.get(name); if (typeof src !== 'string') src = DEFAULTS[name];
+function rx(name: string, flags = '', value = L.get(name)) {
+  const src = typeof value === 'string' ? value : DEFAULTS[name];
   const key = name + '/' + flags, c = rxCache.get(key);
   if (c && c.src === src) return c.re;
-  let re; try { re = new RegExp(src as string, flags); } catch (e) { re = new RegExp(DEFAULTS[name], flags); }
+  let re; try { re = new RegExp(src, flags); } catch (e) { re = new RegExp(DEFAULTS[name], flags); }
   rxCache.set(key, { src, re });
   return re;
 }
+/* Different owners can use different fence grammars without evicting each other's fence cache. */
+const fenceRegexps = new WeakMap<MdFenceBuffer, { src: string; re: RegExp }>();
+function fenceRegexp(b: MdFenceBuffer) {
+  const value = Ed.localValue(b, FENCE_NAME), src = typeof value === 'string' ? value : DEFAULTS[FENCE_NAME];
+  const c = fenceRegexps.get(b);
+  if (c?.src === src) return c.re;
+  const re = rx(FENCE_NAME, '', src);
+  fenceRegexps.set(b, { src, re });
+  return re;
+}
+function invalidateFencePolicy(b: EdBuffer) {
+  if (b.excerpt) return;
+  b._mdf = undefined;
+  b._mlx = undefined;
+  Ed.releaseExcerpt(b);
+}
+// Retire on assignment, not on the next parse: the same pattern might be restored before that parse.
+Ed.localize(FENCE_NAME).changed = b => {
+  if (b) invalidateFencePolicy(b);
+  else for (const buf of E.buffers) if (!buf.locals?.has(FENCE_NAME)) invalidateFencePolicy(buf);
+  MD.gen++;
+  Ed.scheduleRender();
+};
 /* The keyword sets {all, done, src} from notes-task-keywords and notes-done-keywords (the shared table). */
 let kwCache: MdKeywords | null = null;
 function taskKeywords() {
@@ -324,13 +348,13 @@ function delimiters(c: MdCandidates, mdFrom: number, babelFrom: number) {
 function readFences(r: EdText, re: RegExp, mdFrom: number) {
   const candidates = fenceCandidates(r, re);
   const babelFrom = mdFrom > r.length ? 0 : globalThis.EdBabelCore.frontMatterFrom(r);
-  return { candidates, babelFrom, ...delimiters(candidates, mdFrom, babelFrom) };
+  return { re, candidates, babelFrom, ...delimiters(candidates, mdFrom, babelFrom) };
 }
 function fenceCache(b: MdFenceBuffer) {
-  const re = rx('notes-fence-regexp'), c = b._mdf as MdFences | undefined;
+  const re = fenceRegexp(b), c = b._mdf as MdFences | undefined;
   if (c && c.ver === b.ver && c.re === re) return c;
   MD.stats.fenceScans++;
-  return b._mdf = { ver: b.ver, re, ...readFences(b.rope, re, frontMatterEnd(b) + 1) };
+  return b._mdf = { ver: b.ver, ...readFences(b.rope, re, frontMatterEnd(b) + 1) };
 }
 function fenceIndex(b: MdFenceBuffer) { return fenceCache(b).list; }
 /* Fence lines strictly before LS, counted: odd means LS is inside a fence. */
@@ -350,23 +374,30 @@ function fenceLanguage(opener: string, open: number, prefix?: RegExp) {
   const { fenceCandidate, fenceInfo } = globalThis.EdBabelCore, f = fenceCandidate(opener, open, prefix);
   return f ? fenceInfo(opener, f).lang : '';
 }
-function agreedFenceBody(r: EdText, open: number, close: number, babelList: number[]) {
+function agreedFenceBody(r: EdText, open: number, close: number, babelList: number[], re: RegExp): EdFenceBody | null {
   const k = fencesBefore(babelList, open);
   if ((k & 1) || babelList[k] !== open || babelList[k + 1] !== close) return null;
-  const le = eol(r, open), opener = r.slice(open, physicalContentEnd(r, le));
-  const ce = eol(r, close), closer = r.slice(close, physicalContentEnd(r, ce));
-  if (opener.includes('\r') || closer.includes('\r')) return null;
-  const lang = fenceLanguage(opener, open);
-  return !lang || lang === 'result' ? null : globalThis.EdBabelCore.fenceBodySpan(r, open, close, le + 1, lang);
+  const le = eol(r, open), opener = r.slice(open, le);
+  const ce = eol(r, close), closer = r.slice(close, ce);
+  const acr = opener.indexOf('\r'), zcr = closer.indexOf('\r');
+  if ((acr >= 0 && open + acr < physicalContentEnd(r, le)) ||
+      (zcr >= 0 && close + zcr < physicalContentEnd(r, ce))) return null;
+  const { fenceCandidate, fenceInfo, fenceBodySpan } = globalThis.EdBabelCore;
+  const a = fenceCandidate(opener, open), z = fenceCandidate(closer, close);
+  const ma = fenceCandidate(opener, open, re), mz = fenceCandidate(closer, close, re);
+  if (!a || !z || !ma || !mz || a.indent !== ma.indent || a.len !== ma.len || z.indent !== mz.indent || z.len !== mz.len) return null;
+  const lang = fenceInfo(opener, a).lang;
+  if (!lang || lang === 'result') return null;
+  return fenceBodySpan(r, open, close, le + 1, lang, a, z);
 }
 H.fenceBody = (b, pos, r = b.rope) => {
   if (!isMd(b) || pos < 0 || pos > r.length) return null;
-  const { list, babelList } = r === b.rope ? fenceCache(b)
-    : readFences(r, rx('notes-fence-regexp'), readFrontMatterEnd(r) + 1);
+  const { list, babelList, re } = r === b.rope ? fenceCache(b)
+    : readFences(r, fenceRegexp(b), readFrontMatterEnd(r) + 1);
   const ls = bol(r, pos), i = fencesBefore(list, ls);
   const j = (i & 1) ? (list[i] === ls ? -1 : i - 1) : list[i] === ls ? i : -1;
   if (j < 0 || j + 1 >= list.length) return null;
-  const body = agreedFenceBody(r, list[j], list[j + 1], babelList);
+  const body = agreedFenceBody(r, list[j], list[j + 1], babelList, re);
   return body && pos <= (ls === body.open ? physicalContentEnd(r, body.start - 1) : body.end) ? body : null;
 };
 D('%markdown-fence-body-bounds', 'POS', 'The accessible code body at POS as (start . end), excluding fence lines and the final separator, or #f.', ([p]: SchemeValue[]) => {
@@ -413,7 +444,7 @@ function headingOnLine(b: MdFenceBuffer, ls: number, le: number, line: string) {
   const atx = /^ {0,3}(#{1,6})[ \t]+/.exec(line);
   const next = le + 1, r = b.rope;
   const level = atx ? atx[1].length : next < r.length
-    ? setextLevel(line, r.slice(next, eol(r, next)), rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), rx('notes-fence-regexp')) : 0;
+    ? setextLevel(line, r.slice(next, eol(r, next)), rx('notes-md-setext-regexp'), rx('notes-list-item-regexp'), fenceRegexp(b)) : 0;
   return level && !inFence(b, ls) ? level : 0;
 }
 function headingIdPosition(b: MdFenceBuffer, start: number, id: string) {
@@ -461,7 +492,7 @@ H.edited = (b, ed) => {
   if (!ed || !isMd(b)) return;
   const c = b._mdf as MdFences | undefined, fm = b._mdfm as MdFrontMatter | undefined;
   if (fm && fm.end >= 0 && ed.pos > fm.end) fm.ver = b.ver;
-  if (!c || c.ver !== b.ver - 1 || ed.v !== b.ver || c.re !== rx('notes-fence-regexp')) return;
+  if (!c || c.ver !== b.ver - 1 || ed.v !== b.ver || c.re !== fenceRegexp(b)) return;
   /* Only read edited LF rows; replay the sparse list because earlier openers can re-pair later lines. */
   const r = b.rope, d = ed.ins.length - ed.del.length, ls = bol(r, ed.pos), le = eol(r, ed.pos + ed.ins.length), oldLe = le - d;
   const touched: MdCandidates = { markdown: [], babel: [] };
@@ -491,7 +522,7 @@ function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
     if (start >= to || (close ?? r.length) <= Math.max(start, from)) continue;
     const lang = fenceLanguage(r.slice(open, physicalContentEnd(r, le)), open, re);
     if (!lang || lang === 'result') continue;
-    const end = close === undefined ? r.length : globalThis.EdBabelCore.fenceBodySpan(r, open, close, start, lang).end;
+    const end = close === undefined ? r.length : globalThis.EdBabelCore.fenceContentEnd(r, start, close);
     if (end <= from) continue;
     const x = syn.blockClasses(b, lang, start, end, from, to);
     if (!x) continue;
@@ -502,10 +533,10 @@ function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
 /* ---------- the lexer ---------- */
 function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number, query?: MdLinkQuery, images?: MdImage[]) {
   const n = seg.length, cls = new Uint8Array(n), r = b.rope, kw = taskKeywords(), folds = !images && b.folds && b.folds.length ? b.folds : null;
-  const fences = fenceIndex(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
+  const { list: fences, re: FENCE } = fenceCache(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
   const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
   const ANCHOR = rx('notes-anchor-regexp'), FIELD = rx('notes-field-regexp');
-  const HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g'), FENCE = rx('notes-fence-regexp');
+  const HEAD = rx('notes-md-heading-regexp'), SETEXT = rx('notes-md-setext-regexp'), ITEM = rx('notes-list-item-regexp'), TAG = rx('notes-inline-tag-regexp', 'g');
   if (!images) { MD.stats.lexed += n; MD.stats.lexCalls++; }
   const fill = (a: number, z: number, c: number) => { for (let k = a; k < z; k++) cls[k] = c; };
   const link = query && ((kind: MdLink['kind'], target: string, s: number, e: number) => {
@@ -1261,7 +1292,7 @@ globalThis.Markdown = { MD, reveal: Ed.revealFold, openLink, headingLevel, headi
 interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done: string[] }
 interface MdEmphasis { start: number; end: number; bucket: number; prev: number }
 interface MdImage { s: number; e: number; path: string }
-interface MdFenceBuffer { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }
+interface MdFenceBuffer { rope: Rope; ver?: number; locals?: EdBuffer['locals']; _mdf?: unknown; _mdfm?: unknown }
 interface MdCandidates { markdown: BabelFenceCandidate[]; babel: BabelFenceCandidate[] }
 interface MdFences { ver?: number; re: RegExp; candidates: MdCandidates; babelFrom: number; list: number[]; babelList: number[] }
 interface MdFrontMatter { ver?: number; end: number }

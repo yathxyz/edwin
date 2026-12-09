@@ -34,7 +34,10 @@ for (const { name, before = '', open, body, close, lang, sep = '\n', adjacent } 
   const terminator = adjacent ? '' : sep;
   const text = before + open + sep + body + terminator + close;
   const start = before.length + open.length + sep.length, end = start + body.length;
-  const bounds = { open: before.length, close: end + terminator.length, start, end, lang, terminator };
+  const openRun = /[`~]+/.exec(open)!, closeRun = /[`~]+/.exec(close)!;
+  const openToken = before.length + openRun.index, closeToken = end + terminator.length + closeRun.index;
+  const bounds = { open: before.length, close: end + terminator.length, start, end, lang, terminator,
+    openToken, openTokenEnd: openToken + openRun[0].length, closeToken, closeTokenEnd: closeToken + closeRun[0].length };
   const b = buffer(text), parsed = babel.parse(text);
   assert.deepEqual(parsed.blocks.map((block: Edwin) => block.fence), [bounds]);
   assert.deepEqual(query(b, bounds.open), bounds);

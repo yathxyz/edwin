@@ -108,11 +108,16 @@ function fenceInfo(line: string, { indent, len }: BabelFenceCandidate) {
   const a = markdownAttrs(info.startsWith('{') && info.endsWith('}') ? info.slice(1, -1) : info);
   return { ...a, lang: (m[1] || a.classes[0] || '').toLowerCase() };
 }
-function fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string): EdFenceBody {
+function fenceContentEnd(text: BabelFenceText, start: number, close: number) {
   let end = close;
   if (end > start && text.charCodeAt(end - 1) === 10) end--;
   if (end > start && text.charCodeAt(end - 1) === 13) end--;
-  return { open, close, start, end, lang, terminator: text.slice(end, close) };
+  return end;
+}
+function fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody {
+  const end = fenceContentEnd(text, start, close), openToken = open + opener.indent, closeToken = close + closer.indent;
+  return { open, close, start, end, lang, terminator: text.slice(end, close),
+    openToken, openTokenEnd: openToken + opener.len, closeToken, closeTokenEnd: closeToken + closer.len };
 }
 /* Babel's YAML envelope, allowing either --- or ... and only when closed. */
 function frontMatterFrom(text: BabelFenceText) {
@@ -149,7 +154,7 @@ function parse(text: string): Parsed {
   }
   const fences = fenceDelimiters(lineCandidates(ls, first), first);
   for (let k = 0; k < fences.length; k += 2) {
-    const opener = fences[k], { pos: i, indent } = opener, j = fences[k + 1]?.pos ?? ls.length;
+    const opener = fences[k], closer = fences[k + 1], { pos: i, indent } = opener, j = closer?.pos ?? ls.length;
     const a = fenceInfo(ls[i].text, opener), { lang } = a;
     if (!lang) continue;
     const closed = j < ls.length, end = closed ? ls[j].next : text.length;
@@ -168,7 +173,7 @@ function parse(text: string): Parsed {
       const attrs = environment === null ? a.attrs : { env: environment, ...a.attrs };
       blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars,
         begin, end, line: i + 1, bodyStart, bodyEnd, closed, body, result: null,
-        fence: closed ? fenceBodySpan(text, begin, bodyEnd, bodyStart, lang) : null });
+        fence: closer ? fenceBodySpan(text, begin, bodyEnd, bodyStart, lang, opener, closer) : null });
     }
   }
   attach(text, blocks, results);
@@ -316,5 +321,5 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
 }
 
 return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install,
-  fenceCandidate, fenceDelimiters, fenceInfo, fenceBodySpan, frontMatterFrom };
+  fenceCandidate, fenceDelimiters, fenceInfo, fenceBodySpan, fenceContentEnd, frontMatterFrom };
 })();

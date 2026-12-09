@@ -840,9 +840,6 @@ interface EdPresence {
 
 interface EdExcerpt {
   readonly source: EdBuffer;
-  readonly open: EdMarker;
-  readonly close: EdMarker;
-  readonly lang: string;
 }
 
 interface EdBuffer extends SchemeForeign {
@@ -1186,6 +1183,7 @@ interface EdMinorMode {
 interface EdLocalized {
   def: SchemeValue;
   auto: boolean;
+  changed?: (buffer: EdBuffer | null) => void; // null when the default value changes
 }
 
 /* ---------- editor: the minibuffer ---------- */
@@ -1454,7 +1452,7 @@ interface EdState {
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
   printed?: unknown;
   nu?: unknown;
-  bookmarks?: Record<string, { buffer: string; file: string | null; pt: number }>;
+  bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }
 
@@ -1497,7 +1495,7 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
-  /* Excerpts refresh after the source's text, fence index and markers have been updated. */
+  /* Excerpts refresh after the source's text and fence index have been updated. */
   excerptChanged?: (source: EdBuffer, ops: EdAppliedOp[] | null) => void;
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
@@ -1654,7 +1652,9 @@ interface EdApi {
   localized: Map<string, EdLocalized>;
   localize(name: string): EdLocalized;
   makeLocal(b: EdBuffer, name: string): void;
-  localValue(b: EdBuffer, name: string): SchemeValue;
+  setLocal(b: EdBuffer, name: string, value: SchemeValue): SchemeValue;
+  killLocal(b: EdBuffer, name: string): void;
+  localValue(b: Pick<Partial<EdBuffer>, 'locals'>, name: string): SchemeValue;
   defaultValue(name: string): SchemeValue;
   setDefault<T extends SchemeValue>(name: string, v: T): T;
   minorModes: Map<string, EdMinorMode>;

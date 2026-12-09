@@ -9,7 +9,7 @@ type ExtrasPrim = (args: SchemeValue[]) => SchemeValue | void | Promise<SchemeVa
 /* The interactive spec CMD takes. */
 type ExtrasSpec = Parameters<LispApi['CMD']>[1];
 /* A bookmark as storage keeps it. */
-interface ExtrasBookmark { buffer: string; file: string | null; pt: number }
+type ExtrasBookmarks = NonNullable<EdState['bookmarks']>;
 const { D, CMD }: {
   D: <F extends ExtrasPrim>(name: string, args: string, doc: string, fn: F) => F;
   CMD: <F extends ExtrasPrim>(name: string, spec: ExtrasSpec, args: string, doc: string, fn: F) => F;
@@ -669,10 +669,11 @@ H.postCommand = (def, b, failed) => {
   }
 };
 const BM = 'edwin:bookmarks';
-function bookmarks(): Record<string, ExtrasBookmark> { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
-function saveBookmarks(m: Record<string, ExtrasBookmark>) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
-const bookmarkRow = (x: ExtrasBookmark): SchemeValue[] => [x.buffer, x.file ?? false, x.pt + 1];
-D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION), with one-based positions. With NAME, return its record or #f.', ([name]) => {
+function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
+function saveBookmarks(m: ExtrasBookmarks) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
+const bookmarkRow = (x: ExtrasBookmarks[string]): SchemeValue[] => 'excerpt' in x
+  ? [intern('excerpt'), x.excerpt] : [x.buffer, x.file ?? false, x.pt + 1];
+D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION) or #(excerpt LABEL). Positions are one-based. With NAME, return its record or #f.', ([name]) => {
   const saved = bookmarks();
   if (!L.absent(name)) {
     const key = str(name);
@@ -683,12 +684,15 @@ D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(B
   return rows;
 });
 D('store-bookmark!', 'NAME RECORD', 'Persist a bookmark record from bookmark-records, or delete NAME if RECORD is #f.', ([name, record]) => {
-  const key = str(name), table: Record<string, ExtrasBookmark> = Object.assign(Object.create(null), bookmarks());
+  const key = str(name), table: ExtrasBookmarks = Object.assign(Object.create(null), bookmarks());
   if (record === false) delete table[key];
   else {
     if (!Array.isArray(record)) return signal('wrong-type-argument', 'Expected a bookmark record', record);
-    const [buffer, file, point] = record;
-    table[key] = { buffer: str(buffer), file: file === false ? null : str(file), pt: L.S.int(point, 'store-bookmark!') - 1 };
+    if (record[0] === intern('excerpt') && record.length === 2) table[key] = { excerpt: str(record[1]) };
+    else {
+      const [buffer, file, point] = record;
+      table[key] = { buffer: str(buffer), file: file === false ? null : str(file), pt: L.S.int(point, 'store-bookmark!') - 1 };
+    }
   }
   saveBookmarks(table);
   return false;

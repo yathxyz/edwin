@@ -83,26 +83,46 @@
                       `((kind . "file") (label . ,file-path-display) (incremental . #t)))))
   (visit-file file #t))
 
+;; An excerpt label describes a place; it cannot identify the occurrence after
+;; the view dies. Mark its bookmark explicitly, even when its owner is gone.
+(defvar-local picker--unavailable-bookmark #f)
+
+(define (picker--show-unavailable-bookmark name)
+  (let ((buffer
+         (or (find (lambda (b) (buffer-local-value 'picker--unavailable-bookmark b)) (buffer-list))
+             (get-buffer-create (generate-new-buffer-name "*Unavailable excerpt bookmark*")))))
+    (switch-to-buffer buffer)
+    (setq-local picker--unavailable-bookmark #t)
+    (set-buffer-read-only! #t)
+    (message "Excerpt of bookmark ~a is unavailable" name)
+    #f))
+
 (define (picker--bookmark-annotation record)
-  (if record
-      (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
-              (- (vector-ref record 2) 1))
-      ""))
+  (cond ((not record) "")
+        ((eq? (vector-ref record 0) 'excerpt)
+         (string-append (vector-ref record 1) " [unavailable]"))
+        (else (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
+                      (- (vector-ref record 2) 1)))))
 
 (define-command (bookmark-set name)
   "Remember this place under NAME (SPC b m)."
   (interactive
    (list (picker-read "Bookmark name: " (bookmark-records) #f
                       `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))))
-  (store-bookmark! name (vector (buffer-name) (buffer-file-name) (point)))
+  (store-bookmark! name
+    (if (or (excerpt-buffer?) picker--unavailable-bookmark)
+        (vector 'excerpt (buffer-name))
+        (vector (buffer-name) (buffer-file-name) (point))))
   (message "Set bookmark ~a" name)
   #f)
 
 (define (picker--land-bookmark name buffer position)
   (unless (buffer? buffer) (user-error "The buffer of bookmark ~a is gone" name))
-  (switch-to-buffer buffer)
-  (goto-char position)
-  (pulse-line))
+  (if (excerpt-buffer? buffer)
+      (picker--show-unavailable-bookmark name)
+      (begin (switch-to-buffer buffer)
+             (goto-char position)
+             (pulse-line))))
 
 (define-command (bookmark-jump name)
   "Go to the bookmark NAME (SPC RET)."
@@ -110,16 +130,16 @@
    (list (picker-read "Jump to bookmark: " (bookmark-records) #t
                       `((kind . "bookmark") (order . ranked)
                         (annotate . ,(lambda (name) (picker--bookmark-annotation (bookmark-records name))))))))
-  (let* ((record (or (bookmark-records name)
-                     (user-error "No bookmark named ~a" name)))
-         (buffer (get-buffer (vector-ref record 0)))
-         (file (vector-ref record 1))
-         (position (vector-ref record 2)))
-    (if (or buffer (not file))
-        (picker--land-bookmark name buffer position)
-        (%call-with-editor-io-or-defer
-         (lambda () (picker--land-bookmark name (call-with-editor-io find-file file) position))))))
-
+  (let ((record (or (bookmark-records name) (user-error "No bookmark named ~a" name))))
+    (if (eq? (vector-ref record 0) 'excerpt)
+        (picker--show-unavailable-bookmark name)
+        (let ((buffer (get-buffer (vector-ref record 0)))
+              (file (vector-ref record 1))
+              (position (vector-ref record 2)))
+          (if (or (and buffer (not (excerpt-buffer? buffer))) (not file))
+              (picker--land-bookmark name buffer position)
+              (%call-with-editor-io-or-defer
+               (lambda () (picker--land-bookmark name (call-with-editor-io find-file file) position))))))))
 (define-command (bookmark-delete name)
   "Forget the bookmark NAME."
   (interactive

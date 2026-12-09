@@ -21,6 +21,10 @@ interface EdFenceBody {
   end: number;
   lang: string;
   terminator: string;        // Original separator, or '' if opener and closer are adjacent
+  openToken: number;         // Half-open spans of the original delimiter runs
+  openTokenEnd: number;
+  closeToken: number;
+  closeTokenEnd: number;
 }
 interface BabelFenceText {
   readonly length: number;
@@ -73,7 +77,8 @@ interface BabelCoreApi {
   fenceCandidate(line: string, pos: number, markdown?: RegExp): BabelFenceCandidate | null;
   fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number): BabelFenceCandidate[];
   fenceInfo(line: string, fence: BabelFenceCandidate): BabelAttrs & { lang: string };
-  fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string): EdFenceBody;
+  fenceContentEnd(text: BabelFenceText, start: number, close: number): number;
+  fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody;
   frontMatterFrom(text: BabelFenceText): number;
   parse(text: string): BabelParsed;
   resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;
