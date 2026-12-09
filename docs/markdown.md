@@ -23,11 +23,17 @@ to rerun after a widget edits a literal; normal execution approval still applies
 | `C-c C-v b` / `k` / `r` / `t` | Run all / remove result / reset session / tangle |
 | `Tab` / `S-Tab` | Cycle local heading or fence / outline visibility; Tab aligns a table first |
 | `zc`, `zo`, `zO`, `za`; `zM`, `zR` | Close, open, open recursively, toggle; close or open all |
+| `M-RET` / `C-RET` | Insert a sibling heading or list item; in Emacs or Insert state, split the line at point |
 | `M-←` / `M-→` (`M-h` / `M-l`) | Promote / demote an ATX heading and its subtree; Evil `<<` / `>>` changes the heading alone |
 | `M-↑` / `M-↓` (`M-k` / `M-j`) | Move a subtree past its sibling |
 | `C-x n s` / `C-x n w` | Narrow to the subtree / widen |
 | `C-c C-x C-b` | Toggle or add a checkbox; nested task lists get a ` (done/total)` suffix on the parent |
 | `C-c C-l` / `C-c C-o` (Evil `RET`) | Insert / follow a link |
+
+At the start of a heading, `M-RET` inserts a sibling before it; at its physical
+line end it inserts after the entry. In between, it splits the title. Narrowing
+cannot turn a partial title into a complete one: a split is refused if its
+suffix is inaccessible. Evil Normal moves to line end first and enters Insert.
 
 Outline commands are live Scheme: `outline-headings.scm` contains motion and
 subtree boundaries, `outline-folds.scm` the visibility commands, and

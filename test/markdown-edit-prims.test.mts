@@ -51,3 +51,48 @@ test('a trailing blank in a narrowed subtree belongs to its entry, not to the en
     assert.equal(ed.text(), `# Parent\n${result}\n# Outside\n`, command);
   }
 });
+
+function headingPage(name: string, text: string, state: 'emacs' | 'normal', start: number, end: number, point: number) {
+  ev(`(switch-to-buffer (get-buffer-create "${name}.md")) (markdown-mode)
+      (insert ${JSON.stringify(text)}) (evil-${state}-state)
+      (narrow-to-region ${start} ${end}) (goto-char ${point})`);
+}
+
+test('M-RET refuses to split a heading when part of its suffix is inaccessible', () => {
+  for (const point of [5, 4]) {
+    headingPage(`clipped-title-${point}`, '# Title', 'emacs', 1, 5, point);
+    assert.throws(() => ev('(markdown-meta-return)'), /range/i);
+    assert.equal(ev('(point)'), point);
+    assert.equal(ev('(buffer-string)'), '# Ti');
+    assert.equal(ed.text(), '# Title');
+  }
+});
+
+test('M-RET at heading start or end need not read the inaccessible suffix', () => {
+  // Emacs at BOL inserts before the title. Normal goes to the physical EOL first
+  // and appends after the accessible entry, even when that end clips the title.
+  for (const [state, expected, accessible, point] of [
+    ['emacs', '# \n# Title', '# \n# Ti', 3],
+    ['normal', '# Ti\n# tle', '# Ti\n# ', 8],
+  ] as const) {
+    headingPage(`clipped-start-${state}`, '# Title', state, 1, 5, 1);
+    ev('(markdown-meta-return)');
+    assert.equal(ed.text(), expected, state);
+    assert.equal(ev('(buffer-string)'), accessible, state);
+    assert.equal(ev('(point)'), point, state);
+    assert.equal(ev('evil-state').name, state === 'normal' ? 'insert' : 'emacs');
+  }
+});
+
+test('M-RET at a physical EOL appends after the entry and preserves its final newline', () => {
+  for (const [i, text, end, expected] of [
+    [1, 'pre\n# A\nbody\n# B', 13, 'pre\n# A\nbody\n# \n# B'],
+    [2, 'pre\n# A\nbody\n', 14, 'pre\n# A\nbody\n# \n'],
+    [3, 'pre\n# A\nbody', 13, 'pre\n# A\nbody\n# '],
+  ] as const) {
+    headingPage(`entry-end-${i}`, text, 'emacs', 5, end, 8);
+    ev('(markdown-meta-return)');
+    assert.equal(ed.text(), expected);
+    assert.equal(ev('(point)'), expected.indexOf('# ') + 1 + '# A\nbody\n# '.length);
+  }
+});

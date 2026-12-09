@@ -154,10 +154,12 @@
   "Insert a new headline or list item after this one, or split the line at point (M-RET)."
   (interactive)
   (let ((from-normal (memq evil-state '(normal motion visual))))
-    (when from-normal
-      (when (evil-visual-state?) (evil-exit-visual-state))
-      (goto-char (md-eol (point))))
-    (let* ((p (point)) (ls (md-bol p)) (le (md-eol ls)) (level (md-level ls)))
+    (when (evil-visual-state?) (evil-exit-visual-state))
+    ;; M-RET splits through the physical EOL, not just the visible part of a
+    ;; title. Normal goes to EOL first, so it appends rather than splitting.
+    (let* ((ls (md-bol (point))) (le (line-end-position))
+           (p (if from-normal le (point))) (level (md-level ls)))
+      (when from-normal (goto-char p))
       (cond ((and (> level 0) (= p ls))
              (let ((prefix (md-heading-prefix level)))
                (replace-region ls ls (string-append prefix "\n"))
