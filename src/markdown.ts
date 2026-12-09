@@ -1033,6 +1033,27 @@ D('markdown-stats', '', 'Counters of the lexer for tests, including work applyin
 D('markdown-reset-stats', '', 'Zero the lexer counters.', () => { for (const k in MD.stats) MD.stats[k as keyof typeof MD.stats] = 0; return false; });
 D('journal-day-string', '[date]', 'Today (or DATE, milliseconds since the epoch) as YYYY-MM-DD in local time.', ([d]: SchemeValue[]) => { const x = L.absent(d) ? new Date() : new Date(num(d)); const p2 = (n: number) => String(n).padStart(2, '0'); return `${x.getFullYear()}-${p2(x.getMonth() + 1)}-${p2(x.getDate())}`; });
 
+/* Positional lexer facts, not a fold plan: suitable for outline views and heading pickers.
+   Unlike imenu labels this follows outline ATX syntax, including bare marker lines. */
+D('markdown-outline-headings', '', 'Vector of #(START LEVEL LINE-END) for accessible outline headings in order. Positions are one-based; LINE-END is clipped to point-max.', () => {
+  const b = cur(), r = b.rope, rows: number[][] = [];
+  if (!isMd(b)) return rows;
+  const lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
+  for (let p = lo; p < hi;) {
+    if (r.charCodeAt(p) === 35 && (p === 0 || r.charCodeAt(p - 1) === 10)) {
+      const level = headingLevel(b, p);
+      if (level) rows.push([p + 1, level, Math.min(hi, eol(r, p)) + 1]);
+    }
+    if (hi < r.length) p = eol(r, p) + 1; // Don't search the inaccessible suffix for another heading.
+    else {
+      const nl = r.indexOf('\n#', p);
+      if (nl < 0) break;
+      p = nl + 1;
+    }
+  }
+  return rows;
+});
+
 /* ---------- imenu: the headings ---------- */
 function imenuItems(b: EdBuffer) {
   const out: MdImenuItem[] = [], re = rx('notes-md-heading-regexp', 'gm'), t = b.text, fm = frontMatterEnd(b);

@@ -38,11 +38,15 @@ suffix is inaccessible. Evil Normal moves to line end first and enters Insert.
 Outline commands are live Scheme: `outline-headings.scm` contains motion and
 subtree boundaries, `outline-folds.scm` the visibility commands, and
 `outline-edit.scm` the text edits. Use `procedure-source` on the command itself.
-The host lexer answers two questions without retokenizing the buffer in Scheme:
+The host lexer answers structural questions without retokenizing the buffer in Scheme:
 `(markdown-heading-level pos)` returns 1–6 at an accessible ATX heading start,
 otherwise 0 (including front matter and fenced code). `(markdown-fence-bounds pos)`
 returns `(opening-line-start . closing-line-end)`, clipped at `point-max`, or
 `#f` if there is no accessible opener. Both use one-based buffer positions.
+`(markdown-outline-headings)` snapshots the accessible ATX headings in buffer order
+as a vector of `#(start level line-end)` rows; line ends are clipped to `point-max`.
+The snapshot contains no visibility decisions or fold ranges. Use the scalar
+queries for local motion; the whole-outline commands request a snapshot once.
 
 ## Links, notes and tasks
 

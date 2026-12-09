@@ -104,19 +104,27 @@
                 (if (> (md-level h) 0) (md-cycle-heading h) (fold-reveal (point))))
               #f)))
 
-;; Collect native ranges in order; let the store merge them once with its catalogue.
-;; Plain owner-only buffers don't need a scan of the text or a list of Scheme handles.
+;; Consume a snapshot of lexer facts only on an explicit whole-outline command.
+;; Scheme chooses which rows are visible and how much trailing whitespace to hide.
+(define (md-view-ranges rows overview?)
+  (let ((n (vector-length rows)) (hi (point-max)))
+    (define (after-subtree i level)
+      (if (and (< i n) (> (vector-ref (vector-ref rows i) 1) level))
+          (after-subtree (+ i 1) level) i))
+    (let loop ((i 0) (ranges '()))
+      (if (= i n) (reverse ranges)
+          (let* ((row (vector-ref rows i)) (s (vector-ref row 2))
+                 (j (if overview? (after-subtree (+ i 1) (vector-ref row 1)) (+ i 1)))
+                 (end (if (= j n) hi (- (vector-ref (vector-ref rows j) 0) 1)))
+                 (e (md-fold-end s end)))
+            (loop j (if e (cons (cons s e) ranges) ranges)))))))
+
 (define (md-set-view view)
-  (cond ((eq? view 'all) (set-fold-ranges! '() #f))
-        (else
-         (let loop ((h (and (derived-mode-p 'markdown-mode) (md-next (point-min)))) (ranges '()))
-           (if h
-               (let* ((s (md-eol h)) (end (if (eq? view 'overview) (md-subtree-end h) (md-entry-end h)))
-                      (e (md-fold-end s end)))
-                 (loop (and (< end (point-max)) (+ end 1))
-                       (if e (cons (cons s e) ranges) ranges)))
-               (set-fold-ranges! (reverse ranges) #t md-valid-fold-header?)))
-         (md-to-fold-header)))
+  (if (eq? view 'all) (set-fold-ranges! '() #f)
+      (begin
+        (set-fold-ranges! (md-view-ranges (markdown-outline-headings) (eq? view 'overview))
+                          #t md-valid-fold-header?)
+        (md-to-fold-header)))
   #f)
 
 (define-command (markdown-global-cycle)
