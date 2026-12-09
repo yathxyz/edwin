@@ -348,16 +348,16 @@ function headingLevel(b: EdBuffer, ls: number) {
   return m && !inFence(b, ls) ? m[0].length : 0;
 }
 D('markdown-heading-level', 'POS', 'Level of the Markdown outline heading starting at POS, or 0. Ignores fenced code and front matter.', ([p]: SchemeValue[]) => {
-  const b = cur(), at = num(p) - 1, r = b.rope;
+  const b = cur(), at = L.S.int(p) - 1, r = b.rope;
   if (at < (b.restriction?.s ?? 0) || at >= (b.restriction?.e ?? r.length)
       || r.charCodeAt(at) !== 35 || (at > 0 && r.charCodeAt(at - 1) !== 10)) return 0;
   return headingLevel(b, at);
 });
 D('markdown-fence-bounds', 'POS', 'Accessible opening delimiter line start and closing newline (or point-max) of the Markdown fence at POS, as a pair; #f outside a fence or if the opener is inaccessible.', ([p]: SchemeValue[]) => {
-  const b = cur(), at = num(p) - 1, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
+  const b = cur(), at = L.S.int(p) - 1, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
   if (at < lo || at > hi || !isMd(b)) return false;
   const f = fenceBounds(b, bol(b.rope, at));
-  return f && f.start >= lo ? new L.Pair(f.start + 1, Math.min(f.end, hi) + 1) : false;
+  return f && f.start >= lo && f.start < hi ? new L.Pair(f.start + 1, Math.min(f.end, hi) + 1) : false;
 });
 function setextLevel(line: string, under: string | null, setext: RegExp, item: RegExp, fence: RegExp) {
   if (!under || !setext.test(under) || !/\S/.test(line) || item.test(line) || /^\s*[>|#]/.test(line)

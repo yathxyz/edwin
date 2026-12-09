@@ -31,6 +31,35 @@ test('bounded literal probes in either direction preserve point and match data',
   assert.equal(ev('(match-string 0 "keep me")'), 'keep');
 });
 
+test('buffer operations and outline queries reject fractional positions instead of rounding them down', async t => {
+  for (const call of [
+    '(buffer-find-string "#" 1.9 5)', '(buffer-find-string "#" 1 5.9)',
+    '(replace-region 1.9 5 "!")', '(replace-region 1 5.9 "!")',
+    '(narrow-to-region 1.9 5)', '(narrow-to-region 1 5.9)',
+    '(markdown-heading-level 1.9)', '(markdown-fence-bounds 5.9)',
+  ]) await t.test(call, () => {
+    buffer('fractional-positions.md', '# A\n```\ncode');
+    ev('(widen) (markdown-mode)');
+    assert.throws(() => ev(call), { kind: 'wrong-type-argument' });
+  });
+});
+
+test('buffer search, restriction and replacement accept live marker endpoints', () => {
+  const b = buffer('marker-endpoints.txt', 'xoldy');
+  assert.equal(ev(`(let ((a (copy-marker 2)) (z (copy-marker 5 #t)))
+                     (narrow-to-region a z)
+                     (replace-region a z "new text")
+                     (buffer-find-string "text" a z))`), 6);
+  assert.equal(b.text, 'xnew texty');
+});
+
+test('a fence starting at the narrowed point-max has no accessible opener', () => {
+  buffer('hidden-fence.md', '# A\n```\nbody');
+  ev('(markdown-mode) (narrow-to-region 1 5)');
+  assert.equal(ev('(markdown-fence-bounds (point-max))'), false);
+  assert.equal(ev('(markdown-fence-bounds 6)'), false, 'query beyond the restriction');
+});
+
 test('outline lexer queries respect derived modes, fences, front matter and narrowed boundaries', () => {
   const text = ['---', '# Metadata', '---', '# Parent', '~~~lang', '## Literal', '~~~',
     '### Child # inline', '```', 'unterminated'].join('\n');

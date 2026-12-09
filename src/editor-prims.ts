@@ -13,11 +13,12 @@ const num = (x: SchemeValue): number => {
   if (x instanceof Ed.Marker) { if (x.pos === null) signal('error', 'Marker does not point anywhere'); return x.pos! + 1; }
   if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number);
 };
+const positionNumber = (x: SchemeValue) => x instanceof Ed.Marker ? num(x) : L.S.int(x);
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
 const clampPos = Ed.clampPoint;
-function pos(b: EdBuffer, x: SchemeValue) { const p = num(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
-function region(b: EdBuffer, s: SchemeValue, e: SchemeValue) { let a = pos(b, s), z = pos(b, e); return a <= z ? [a, z] : [z, a]; }
+function pos(b: EdBuffer, x: SchemeValue, number = num) { const p = number(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
+function region(b: EdBuffer, s: SchemeValue, e: SchemeValue, number = num) { const a = pos(b, s, number), z = pos(b, e, number); return a <= z ? [a, z] : [z, a]; }
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
 /* D and CMD as this file uses them: a procedure takes the argument array. */
@@ -64,7 +65,7 @@ D('point', '', 'Current position of point (1-based).', () => cur().pt + 1);
 D('point-min', '', 'Minimum accessible position in the buffer.', () => (cur().restriction?.s ?? 0) + 1);
 D('point-max', '', 'Maximum accessible position in the buffer.', () => (cur().restriction?.e ?? cur().rope.length) + 1);
 CMD('narrow-to-region', 'r', 'START END', 'Restrict editing and display to the accessible region between START and END.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e); Ed.restrictBuffer(b, a, z); return false;
+  const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.restrictBuffer(b, a, z); return false;
 });
 CMD('widen', '', '', 'Make the entire buffer accessible again.', () => { Ed.restrictBuffer(cur()); return false; });
 D('buffer-size', '&optional BUFFER WHOLE', 'Number of accessible characters in BUFFER, or its full size if WHOLE is non-#f.', ([bb, whole]) => {
@@ -140,7 +141,7 @@ D('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const
 D('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 D('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
 D('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
-  const b = cur(), [a, z] = region(b, s, e); Ed.replaceText(b, a, z, str(text)); return false;
+  const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
 });
 D('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
 CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative).', ([n]) => {
@@ -261,7 +262,7 @@ let matchOneBased = false;
 
 /* ---------- searching ---------- */
 D('buffer-find-string', 'LITERAL FROM TO', 'Position of the first exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. Does not move point or change match data.', ([s, from, to]) => {
-  const b = cur(), r = b.rope, needle = str(s), a = pos(b, from), z = pos(b, to);
+  const b = cur(), r = b.rope, needle = str(s), a = pos(b, from, positionNumber), z = pos(b, to, positionNumber);
   if (!needle.length) return a + 1;
   const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - needle.length + 1;
   if (slots <= 0) return false;
