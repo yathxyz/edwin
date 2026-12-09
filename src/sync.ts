@@ -70,7 +70,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
-type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null };
+type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string };
 type SyncPending = { buf: string; sver: number; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
@@ -1177,13 +1177,13 @@ function retireEditorFrame(frame: EdFrame | null) {
   editorFrames.delete(frame);
   send({ t: 'editor-frame-close', frame: id });
 }
-function call({ cmd, form, args, buf, ctx, frame = E.frame }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
   if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
     const local = H.localBoard?.(cmd, args ?? []);
     if (local) return local;
   }
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
-  const rid = live?.rid ?? newRid();
+  const rid = requestId ?? live?.rid ?? newRid();
   if (frame) retireEditorFrame(null);
   let frameId = editorFrames.get(frame);
   if (frameId === undefined) { frameId = ++frameSequence; editorFrames.set(frame, frameId); }
@@ -1213,6 +1213,20 @@ function settleCall(c: SyncCall, r: SyncReply) {
   discardAsks(c.rid);
   c.resolve(r);
 }
+
+L.D('server-eval-async', 'FORM', 'Evaluate FORM on the attached edwind without a buffer context. Return a cancellable future of the readable Scheme result.', ([form]: SchemeValue[]) => {
+  if (Ed.proc.replaying() || globalThis.EdCursors?.replaying())
+    return signal('user-error', 'Cannot evaluate on edwind during replay');
+  const rid = newRid();
+  const pending = call({ form: L.write(form), buf: null, ctx: {}, rid }).then(r => {
+    if (r.error) return signal(r.error.condition, r.error.report);
+    if (typeof r.value !== 'string') return signal('error', 'Expected a Scheme result from edwind');
+    return L.read(r.value);
+  });
+  return globalThis.EdPool.futureFromPromise(pending, () => {
+    if (sync.calls.has(rid)) send({ t: 'interrupt', rid });
+  });
+});
 function imageQuery(from: number) {
   const rid = newRid();
   return new Promise<SyncReply>(resolve => {

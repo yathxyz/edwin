@@ -4,6 +4,8 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 from email import policy
+from email.headerregistry import Address
+from email.message import EmailMessage
 from email.parser import BytesParser
 import json
 import os
@@ -245,6 +247,147 @@ def cancel_slow_search(term):
     term.expect("Cancelled search left its original buffer usable", "*notmuch-hello*", absent=("Search: tag:waiting",))
 
 
+def address_message(root, env, name, sender, recipients=(), outgoing=False):
+    mail = EmailMessage(policy=policy.SMTP)
+    mail["From"] = sender
+    mail["To"] = recipients or Address("Fixture User", "fixture-user", "example.invalid")
+    mail["Date"] = "Fri, 14 Mar 2025 10:00:00 +0000"
+    mail["Message-ID"] = f"<{name}@example.invalid>"
+    mail["Subject"] = "Address book fixture"
+    mail.set_content("Synthetic address book entry.")
+    (root / "mail" / "new" / name).write_bytes(mail.as_bytes())
+    command(["notmuch", "new", "--no-hooks"], root, env)
+    tags = ["+address-fixture", "+address-outgoing" if outgoing else "-address-outgoing"]
+    command(["notmuch", "tag", *tags, "--", f"id:{name}@example.invalid"], root, env)
+
+
+def exercise_addresses(term, env):
+    root = term.root
+    me = Address("Fixture User", "fixture-user", "example.invalid")
+    # GMime drops double quotes inside the decoded text of an encoded-word.
+    # Use separate entries for an encoded Unicode name and an ASCII quoted pair.
+    frequent = Address("Léa, Jo", "rank-frequent", "example.invalid")
+    written = Address('Zed, "Written"', "rank-written", "example.invalid")
+    received = Address("Aardvark Received", "rank-received", "example.invalid")
+    address_message(root, env, "address-sent-1", me, (frequent, written), outgoing=True)
+    address_message(root, env, "address-sent-2", me, (frequent,), outgoing=True)
+    for i in range(3):
+        address_message(root, env, f"address-in-{i}", received)
+    address_message(root, env, "address-in-variant", Address("Alternate Zed", "RANK-WRITTEN", "example.invalid"))
+    term.evaluate('(set! notmuch-address-query "tag:address-fixture")'
+                  ' (set! notmuch-address-sent-query "tag:address-outgoing")', owner=True)
+    term.mx("notmuch-compose")
+    term.expect("New draft for address completion", "*notmuch draft*", "To:")
+    draft = ('From: Fixture User <fixture-user@example.invalid>\n'
+             'To: "Existing, Person" <existing@example.invalid>, rank-old, keep@example.invalid\n'
+             'Cc: Lé\nBcc: "Zed, \\"Written\\"" <rank-wri\nSubject: Keep this\n\nTo: rank\n')
+    term.evaluate(f"(evil-emacs-state) (erase-buffer) (insert {scheme_string(draft)})"
+                  ' (goto-char (point-min)) (search-forward ", rank")')
+
+    # A slow child proves both that typing continues and that C-g cancels the real
+    # process in standalone and at the hub. Its stale result must not alter the draft.
+    gate = root / "slow-address.sock"
+    python_program(root / "bin" / "slow-address-notmuch",
+                   "import socket, sys\n"
+                   "assert sys.argv[1] == 'address' and sys.argv[-1] == 'tag:address-fixture'\n"
+                   "with socket.socket(socket.AF_UNIX) as s:\n"
+                   f"    s.connect({str(gate)!r})\n"
+                   "    s.recv(1)\n"
+                   "print('[]')\n")
+    term.evaluate('(set! notmuch-program "slow-address-notmuch")', owner=True)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(gate))
+        listener.listen(1)
+        listener.settimeout(TIMEOUT)
+        term.keys("C-c", "Tab")
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(5)
+            term.literal("x")
+            term.expect("Typing continues while address lookup runs", "rankx-old", log=False)
+            term.keys("C-g")
+            require(conn.recv(1) == b"", "C-g did not stop the slow address lookup")
+    term.evaluate('(set! notmuch-program "notmuch")', owner=True)
+    term.evaluate('(goto-char (point-min)) (search-forward "rankx") (delete-region (- (point) 1) (point))')
+    lea = '"Léa, Jo" <rank-frequent@example.invalid>'
+    zed = r'"Zed, \"Written\"" <rank-written@example.invalid>'
+    term.keys("C-c", "Tab")
+    term.expect("Address popup lists ranked and deduplicated matches", lea, zed, "Aardvark Received",
+                absent=("Alternate Zed",))
+    # RET without movement chooses the most frequent outgoing match, ahead of
+    # the more frequent receive-only mailbox and the alphabetically earlier one.
+    term.keys("Enter")
+    term.expect("To completion replaced only the current mailbox",
+                f'To: "Existing, Person" <existing@example.invalid>, {lea}, keep@example.invalid')
+
+    term.evaluate('(goto-char (point-min)) (search-forward "Cc: Lé")'
+                  " (put-text-property (- (point) 1) (point) 'read-only #t)")
+    term.keys("C-c", "Tab")
+    term.expect("Read-only region refused", "Address target is read-only", "Cc: Lé")
+    term.evaluate("(remove-text-property (- (point) 1) (point) 'read-only) (set-buffer-read-only! #t)")
+    term.keys("C-c", "Tab")
+    term.expect("Read-only buffer refused", "Address target is read-only", "Cc: Lé")
+    term.evaluate("(set-buffer-read-only! #f)")
+    term.keys("C-c", "Tab")
+    term.expect("Cc matches a partial Unicode display name", lea, "Cc: Lé")
+    term.keys("Tab")
+    term.expect("Cc completion preserved quoted Unicode name", f"Cc: {lea}")
+    term.evaluate(f'(unless (equal? (notmuch--compose-mailboxes {scheme_string(lea)})'
+                  ' \'(("rank-frequent@example.invalid" . "Léa, Jo"))) (error "Name did not round trip"))')
+
+    term.evaluate('(goto-char (point-min)) (search-forward "<rank-wri")'
+                  ' (narrow-to-region (- (point) 8) (point))')
+    term.keys("C-c", "Tab")
+    term.expect("Narrowing that clips a mailbox refuses completion", "not in an accessible To, Cc or Bcc",
+                "rank-wri")
+    term.evaluate('(widen) (narrow-to-region (+ (line-beginning-position) 5) (line-end-position))')
+    term.keys("C-c", "Tab")
+    term.expect("Bcc completion sees the header outside the narrowing", zed)
+    term.keys("Enter")
+    term.evaluate(f'(unless (string=? (buffer-string) {scheme_string(zed)})'
+                  ' (error "Bcc completion changed the restriction or mailbox")) (widen)'
+                  ' (goto-char (point-max)) (forward-line -1)'
+                  ' (narrow-to-region (line-beginning-position) (line-end-position)) (goto-char (point-max))')
+    term.keys("C-c", "Tab")
+    term.expect("A header-looking body line remains body while narrowed", "not in an accessible To, Cc or Bcc")
+    term.evaluate("(widen)")
+    term.keys("C-c", "C-k")
+    term.expect("Discard address fixture draft", "Discard this draft buffer?")
+    term.enter("yes")
+    term.expect("Returned to Hello", "*notmuch-hello*", absent=("Discard this draft buffer?",))
+
+    term.mx("notmuch-address-lookup")
+    term.expect("Lookup is available outside compose", "Look up address:")
+    term.enter("rank-")
+    term.expect("Lookup shows ranked choices in the minibuffer", "Choose address:", lea, "Aardvark Received")
+    term.keys("Down", "Enter")
+    term.expect("Lookup copied the selected mailbox", "Copied address to the kill ring")
+    term.evaluate(f'(unless (string=? (car kill-ring) {scheme_string(zed)})'
+                  ' (error "Wrong address copied"))')
+
+    address_message(root, env, "address-late", Address("Late Arrival", "late-arrival", "example.invalid"))
+    term.mx("notmuch-address-lookup")
+    term.expect("Cached lookup prompt", "Look up address:", log=False)
+    term.enter("late-arrival")
+    term.expect("Cache stays stable after new mail", "No matching notmuch addresses")
+    term.mx("notmuch-address-refresh")
+    term.expect("Explicit address refresh", "Notmuch address cache cleared")
+    term.evaluate('(switch-to-buffer (get-buffer-create "*address insertion*")) (evil-emacs-state)')
+    # A numeric prefix of one avoids repeating the first typed M-x character.
+    term.keys("C-u", "1")
+    term.mx("notmuch-address-lookup")
+    term.expect("Insert lookup prompt", "Look up address:", log=False)
+    term.enter("late-arr")
+    term.expect("Refreshed lookup sees new mail", "Choose address:", "Late Arrival <late-arrival@example.invalid>")
+    term.keys("Enter")
+    term.expect("Lookup inserted the chosen address", "Late Arrival <late-arrival@example.invalid>",
+                absent=("Choose address:",))
+    term.evaluate('(unless (string=? (buffer-string) "Late Arrival <late-arrival@example.invalid>")'
+                  ' (error "Lookup did not insert at point"))')
+    term.mx("notmuch")
+    term.expect("Returned to Hello after address lookup", "*notmuch-hello*", log=False)
+
+
 def live_redefinition(term):
     # A separate CLI connection sees the actual mode, query and rendered text, not a local frame imitation.
     view = term.cli('(with-current-buffer "*notmuch-search*" (list (major-mode) notmuch--query (buffer-string)))')
@@ -335,6 +478,7 @@ def exercise(term, env, outbound):
     require(count(root, env, "*") == 3 and count(root, env, QUERY) == 2, "Fixture did not index as expected")
     term.expect("Hello", "*notmuch-hello*", "Saved searches", "All tags", "inbox (3)", "unread (3)")
     cancel_slow_search(term)
+    exercise_addresses(term, env)
     term.keys("s")
     term.expect("Search prompt", "Notmuch search:")
     term.enter(QUERY)
@@ -494,7 +638,7 @@ def run_mode(root, edwin, hub_fixture, attached):
                 children.enter_context(listening(argv, root, env, endpoint, log))
             blocked = root / "client-bin"
             blocked.mkdir()
-            for name in ("notmuch", "slow-notmuch", "fixture-python"):
+            for name in ("notmuch", "slow-notmuch", "slow-address-notmuch", "fixture-python"):
                 (blocked / name).symlink_to(root / "bin" / "sendmail")
             frame_env["PATH"] = os.pathsep.join((str(blocked), env["PATH"]))
             client = [str(edwin.with_name("edwinclient")), "--socket", str(sock)]

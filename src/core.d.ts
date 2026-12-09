@@ -2453,6 +2453,7 @@ interface EdPoolApi {
   callProc(name: string, args?: unknown[], opts?: EdPoolOpts): EdPoolPromise<unknown>;
   broadcast(src: string): Promise<unknown>;
   deliver(fn: () => void, now?: boolean): void;
+  futureFromPromise(pending: Promise<SchemeValue>, cancel: () => void): SchemeValue;
   grep(source: string, flags: string, targets: (EdBuffer | string | { id: string | number; from: number; to: number })[], max?: number): EdPoolPromise<{ target: unknown; hits: Int32Array; truncated: boolean }[]>;
   /* the word index of buffers, for completion */
   wordIndex(t: string, src: string, cap: number): EdWordIndex;

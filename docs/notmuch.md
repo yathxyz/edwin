@@ -24,6 +24,14 @@ shows the recipients and sends only after you type `yes`. Sending is disabled un
 `notmuch-sendmail-command`, for example `'("sendmail" "-t")`; sent filing is optional.
 `C-g` interrupts a pending search. Edwin does not fetch mail or run an indexer.
 
+In a draft, `C-c TAB` completes a name or partial email address in To, Cc or Bcc.
+Use `C-n`/`C-p` and `RET` to pick, or `C-g` to cancel. From any buffer,
+`M-x notmuch-address-lookup` looks up and copies a mailbox to the kill ring;
+use `C-u` to insert it instead. Lookup uses the same local or hub route as search.
+Set `notmuch-address-query` to limit the address book and `notmuch-address-sent-query`
+to identify your sent mail. `M-x notmuch-address-refresh` clears the session cache
+so the next lookup sees newly indexed mail.
+
 The bindings use live command names, not copies of procedures. With the search view open,
 `edwinclient -e '(procedure-source notmuch-first-thread)'` shows the Scheme for `<`.
 Redefining that command on edwind changes what `<` does in the already-open view.

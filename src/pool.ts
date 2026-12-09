@@ -1394,6 +1394,17 @@ function settleFuture(f: Future, status: PoolStatus, value: SchemeValue, error: 
   }
   for (const w of f.waiters.splice(0)) { try { w(f); } catch (e) { Ed.reportError(e); } }
 }
+function settleFromPromise(f: Future, pending: Promise<SchemeValue>) {
+  pending.then(v => { f.cancelWait = undefined; settleFuture(f, 'done', v, null); },
+    e => { f.cancelWait = undefined; settleFuture(f, 'failed', undefined, asCondition(e)); });
+  return f;
+}
+function futureFromPromise(pending: Promise<SchemeValue>, cancel: () => void) {
+  const f = new Future();
+  f.status = 'running';
+  f.cancelWait = cancel;
+  return settleFromPromise(f, pending);
+}
 /* Where the handlers of F run: at once inside the command awaiting it, at once for :now, else at the next safe point. */
 function deliverFor(f: Future, fn: () => void) {
   if (f.awaited) { try { fn(); } catch (e) { Ed.reportError(e); } }
@@ -1887,9 +1898,7 @@ D('process-run-async', 'ARGV [:timeout SECONDS] [:on-output PROC] [:input TEXT] 
         return [r.code ?? false, r.stdout, r.stderr];
       });
     }
-    result.then(v => { f.cancelWait = undefined; settleFuture(f, 'done', v, null); },
-      e => { f.cancelWait = undefined; settleFuture(f, 'failed', undefined, asCondition(e)); });
-    return f;
+    return settleFromPromise(f, result);
   });
 D('future?', 'X', '#t if X is a future.', ([x]: SchemeValue[]) => x instanceof Future);
 D('future-done?', 'F', '#t when F has a value.', ([f]: SchemeValue[]) => fut(f).status === 'done');
@@ -2087,6 +2096,7 @@ globalThis.EdPool = {
   get alive() { return aliveCount(); },
   get ready() { return waitForReady(); },
   setSize, stats, define, run, map, local, shards, cancel: p => p.cancel!(), cancelAll, sync, release, evalForm, callProc, broadcast, deliver, grep, JOB_LIMIT, runSchemeJob, shutdown,
+  futureFromPromise,
   wordIndex, wordsIn, wordsWithPrefix, rankAsync, unlist, lexAsync, _fail, _slots: slots, _codec: codec, Future,
 };
 snapshotLoad();

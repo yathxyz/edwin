@@ -20,6 +20,8 @@ fetch, index or synchronize mail. It uses the CLI's normal config lookup, includ
 (set! notmuch-default-from "me@example.net")     ; #f uses the primary address
 (set! notmuch-sendmail-command '("sendmail" "-t")) ; literal argv, not shell text
 (set! notmuch-sent-folder "Sent")                 ; #f (default) disables a local copy
+(set! notmuch-address-query "date:1y..")          ; default "*" uses all indexed mail
+(set! notmuch-address-sent-query "tag:sent")       ; match sent messages within that query
 ```
 
 When attached, run edwind's [process hub](../../../docs/hub-protocol.md) as the mail user
@@ -57,7 +59,7 @@ another copy. The transport is not exposed through the daemon's process or job l
 | Hello (`M-x notmuch`) | `RET` run the selected saved search or tag, `t` prompt for a tag, `TAB`/`S-TAB` move between entries |
 | Search | `RET` open thread, `n`/`p` next/previous thread, `<`/`>` first/last, `+`/`-` add/remove tag, `a` archive, `C-c C-r` mark read, `E` edit query, `l` filter query, `t` filter by tag, `r`/`R` reply to sender/all for the newest message |
 | Show | `RET` toggle message or fold at point, `TAB` toggle message, `N`/`P` next/previous message, `n`/`p` next/previous expanded message, `h` toggle headers, `r`/`R` reply to sender/all, `+`/`-` tag message, `C-c C-r` mark read, `a` archive message, `A` archive thread, `w` save an attachment |
-| Compose | `C-c C-c` or `C-c C-s` send (type `yes` after checking recipients), `C-c C-k` discard with confirmation |
+| Compose | `C-c TAB` complete the current To/Cc/Bcc mailbox, `C-c C-c` or `C-c C-s` send (type `yes` after checking recipients), `C-c C-k` discard with confirmation |
 
 In Evil, use `j`/`k` for navigation and ordinary insert-mode editing in a draft.
 After `(require 'notmuch)`, change a read-view binding in both the major and Evil
@@ -70,6 +72,22 @@ motion maps with, for example:
 Use `define-key` on the corresponding mode map (`notmuch-hello-mode-map`,
 `notmuch-search-mode-map`, `notmuch-show-mode-map`, `notmuch-compose-mode-map`) or
 `evil-define-key` for state-specific overrides.
+
+### Address lookup
+
+Type part of a name or email address in a To, Cc or Bcc value, then press `C-c TAB`.
+The regular completion popup shows matches: `C-n`/`C-p` move, and `RET` or `TAB` accepts.
+It replaces the current mailbox, not the other recipients. In any buffer,
+`M-x notmuch-address-lookup` prompts for a name or partial address and puts the
+chosen mailbox in the kill ring. With the universal argument (`C-u` in Emacs state),
+it inserts at point instead. `C-g` cancels a pending lookup or a selection.
+
+Addresses you wrote to come first, by how often you wrote to them; other addresses
+are ranked by how often they sent you mail. Lookup uses `notmuch-address-query` for
+senders and restricts recipients to messages also matching `notmuch-address-sent-query`.
+If your archive does not use `tag:sent`, set the latter to a query that identifies
+your outgoing mail (for example `folder:Sent`). The owner caches addresses for
+the session. `M-x notmuch-address-refresh` clears that cache without reindexing mail.
 
 ## Scope
 
