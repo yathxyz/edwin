@@ -3,23 +3,42 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inStandalonePage } from './standalone.mts';
 
-test('the standalone page opens the start screen, with an editable *scratch* one key away', async t => {
+test('the standalone start screen opens an empty Markdown scratch with working faces and fold keys', async t => {
   const result = await inStandalonePage(t, `
     if (Ed.E.current.name !== '*Edwin*') throw Error('Expected the start screen: ' + Ed.E.current.name);
-    const start = doc.querySelector('#windows').innerText;
-    const keys = Ed.E.current.text;
-    for (const key of ['q', 'i', 'X', 'Y', 'Z', 'Escape']) {
+    const root = doc.querySelector('#windows'), start = root.innerText, keys = Ed.E.current.text;
+    const markdownBeforeScratch = win.L.evalText("(featurep 'markdown)");
+    function send(key) {
       const ev = new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       if (doc.activeElement.dispatchEvent(ev)) throw Error('Key not handled: ' + key);
     }
+    send('q');
     await Ed.whenIdle();
-    return JSON.stringify([start, keys, doc.querySelector('#windows .ln').textContent]);
+    const b = Ed.E.current, scratch = [b.name, b.mode, b.text, b.modified];
+    for (const key of ['i', ...'# Scratch heading', 'Enter', ...'Scratch body', 'Escape', 'g', 'g']) send(key);
+    await Ed.whenIdle();
+    Ed.render();
+    const headingFace = !!root.querySelector('.ln .markdown-heading-1');
+    const bodyVisible = () => root.innerText.includes('Scratch body');
+    const before = bodyVisible();
+    send('Tab');
+    await Ed.whenIdle();
+    Ed.render();
+    const folded = bodyVisible();
+    send('Tab');
+    await Ed.whenIdle();
+    Ed.render();
+    return JSON.stringify({ start, keys, markdownBeforeScratch, scratch, text: b.text, headingFace, body: [before, folded, bodyVisible()] });
   `);
-  const [start, keys, firstLine] = JSON.parse(result);
+  const { start, keys, markdownBeforeScratch, scratch, text, headingFace, body } = JSON.parse(result);
   assert.match(start, /Edwin \d+\.\d+\.\d+/);
   assert.match(start, /Brain agenda unavailable\./);
   assert.match(keys, /Command palette — SPC SPC/);
-  assert.match(firstLine, /XYZ;; Edwin/);
+  assert.equal(markdownBeforeScratch, false);
+  assert.deepEqual(scratch, ['*scratch*', 'markdown-mode', '', false]);
+  assert.equal(text, '# Scratch heading\nScratch body');
+  assert.equal(headingFace, true);
+  assert.deepEqual(body, [true, false, true]);
 });
 
 test('requiring notmuch in a standalone browser explains how to reach a mailbox owner', async t => {
@@ -30,11 +49,16 @@ test('requiring notmuch in a standalone browser explains how to reach a mailbox 
   assert.match(message, /unavailable in a standalone browser.*edwind.*desktop/i);
 });
 
-test('the standalone page honors the saved init opting out of the start screen', async t => {
-  const name = await inStandalonePage(t, `return Ed.E.current.name;`, false, {
-    'lmacs:file:init.scm': '(set! edwin-start-screen #f)',
+test('the standalone page honors saved Scheme scratch settings before showing the buffer', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.E.current, evaluate = Ed.lookupKey(Ed.kbd('C-j'), b);
+    return JSON.stringify([b.name, b.mode, b.text, b.modified, evaluate === win.L.intern('eval-print-last-sexp')]);
+  `, false, {
+    'lmacs:file:init.scm': `(set! edwin-start-screen #f)
+(set! initial-major-mode 'scheme-interaction-mode)
+(set! initial-scratch-message "(+ 1 2 3)\\n")`,
   });
-  assert.equal(name, '*scratch*');
+  assert.deepEqual(JSON.parse(result), ['*scratch*', 'scheme-interaction-mode', '(+ 1 2 3)\n', false, true]);
 });
 
 test('a browser keydown interrupts an ordinary Scheme command on the frame', async t => {

@@ -69,6 +69,7 @@ function keyRows(b: EdBuffer) {
   return [
     ['Find file', 'find-file', 'SPC f f', 'C-x C-f'],
     ['Project file', 'project-find-file', 'SPC p f', 'C-x p f'],
+    ['Getting started', 'edwin-getting-started', 'M-x edwin-getting-started', 'M-x edwin-getting-started'],
     ['Project search', 'project-find-regexp', 'SPC p g', 'C-x p g'],
     ['Command palette', 'command-palette', 'SPC SPC', 'C-]'],
     ['Help', evil ? 'evil-help' : 'describe-bindings', 'SPC h h', 'C-h b'],

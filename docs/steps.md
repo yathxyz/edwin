@@ -11,9 +11,10 @@ The E0 gate of the edwind spec (§17) passes: `edwin-scheme`, `edwin-headless` w
   `Ed.boot({host, frame})` once the core scripts and Scheme sources have loaded. Boot installs the first window
   on `*scratch*` in the page's existing frame and keeps its input focused if it already was. Passing a destroyed
   frame is rejected without consuming the one boot. Under Node, `require('./src/host-node.cts')` gives `createHost` and
-  `loadEdwin`; then `Ed.boot({host})`. Boot loads the shipped configuration, including `emacs`, `evil`,
-  `markdown`, `ai` and `init`, then the user's `~/.config/edwin/init.scm` when the host has one. Each shipped
-  file is a feature, so `(require 'markdown)` does not load it again.
+  `loadEdwin`; then `Ed.boot({host})`. Boot loads the shipped configuration and then the user's
+  `~/.config/edwin/init.scm` when the host has one. The initial `*scratch*` is empty and uses Markdown
+  by default; `markdown.scm` is evaluated when needed and `(require 'markdown)` does not load it again.
+  See [scratch options](start-screen.md) to choose a different mode or initial text.
 - **Frames (R9.2, headless part).** Page elements are parts of a frame made by `Ed.makeFrame(root, parts)` and read
   with `frame.el(name)`. `selected-frame` is `#f` with no page. Per-frame window trees and minibuffers come with E3.
 - **Language (R4.3–R4.10, R4.31–R4.34).** BigInt exact integers, R7RS ports and buffer ports
@@ -410,7 +411,7 @@ Choices E3 made where the spec left one open, and where it had to deviate:
   deletion); the pre-edwind copy is also made when a new node first carries `buf`.
 - **`meta` carries `ver`** (not in the §7.3 table) so a frame can map anchor positions through its unacked
   edits. `sel` is sent from the post-command hook, throttled to 50 ms.
-- **`markdown.scm` loads before `init.scm`**; emphasis markers stay visible as `markdown-markup`.
+- **Markdown emphasis markers** stay visible as `markdown-markup`.
 - **The `(image-server?)` predicate is `#f` in a frame**; `edwin-import-local-config` (importing the old
   browser-stored configuration into `~/.config/edwin/`) is not written: served mode simply never reads it.
 - **Notes and files open as pages (decided 2026-10-15, reversing the spec's NG5/D6 as the default opener).** With

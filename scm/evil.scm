@@ -1129,7 +1129,8 @@ Unless FORCE, refuse while any buffer has unsaved changes."
 
 (evil-define-command (evil-quit force)
   "Close this window (:q).  On the last window, end the program where the
-host runs Edwin as one (the terminal), else close the buffer.
+host runs Edwin as one (the terminal), else close the buffer. A browser's
+scratch buffer stays open: close the tab to leave.
 It refuses to drop unsaved changes unless FORCE (:q!)."
   #:no-repeat
   (interactive "<!>")

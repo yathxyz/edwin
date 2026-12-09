@@ -202,3 +202,19 @@ test('Scheme sections can move Brain above a custom command without moving point
     L.set('edwin-start-screen-sections', original);
   }
 });
+
+test('Getting started in Keys opens the former scratch guide as read-only help', async () => {
+  agenda = Promise.resolve(missing);
+  const screen = show([]);
+  await setImmediate();
+  assert.match(screen.text, /^Keys\n(?:  [^\n]+\n)*  Getting started\b/m);
+  const row = screen.text.split('\n').findIndex((line: string) => /^  Getting started\b/.test(line));
+  screen.pt = Ed.lineStartB(screen, row + 1);
+  await key('RET');
+  const help = E.current;
+  assert.equal(help.readOnly, true);
+  assert.match(help.text, /^Edwin: a small Emacs in the browser, scripted in Scheme, driven by Vim keys\.$/m);
+  assert.match(help.text, /^\(\+ 1 2 3\)$/m);
+  assert.match(help.text, /^\(define-command \(shout count\)$/m);
+  assert.match(help.text, /^\(evil-define-key 'normal 'global "SPC s" 'shout\)$/m);
+});

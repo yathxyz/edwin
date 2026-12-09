@@ -339,9 +339,10 @@ scmLoaded.then(async sources => {
   await Ed.prepareBrowserConfig();
   document.querySelector('[data-cmd="open-device-file"]').hidden = !EdHost.asyncFiles.supportsPicker('file');
   document.querySelector('[data-cmd="open-device-folder"]').hidden = !EdHost.asyncFiles.supportsPicker('directory');
-  Ed.boot({ host: EdHost, frame: Ed.makeFrame(document.getElementById('frame'), { input: document.getElementById('input') }) });
+  Ed.boot({ host: EdHost, deferScratchMode: true, frame: Ed.makeFrame(document.getElementById('frame'), { input: document.getElementById('input') }) });
   Ed.layouts.start().then(restored => {
     if (!restored) EdStartScreen.show();
+    Ed.finishStartup();
     void EdBrowserRecovery.offer(true);
   });
 }, e => { document.getElementById('echo').textContent = 'Cannot load the Scheme sources: ' + e.message; });

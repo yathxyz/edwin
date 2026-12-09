@@ -1461,6 +1461,8 @@ interface EdHistoryOwner {
 interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
+  /* Initialize a mode when its buffer is used, rather than at startup. */
+  prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
   bufferMeta?: ((b: EdBuffer, locals: Record<string, unknown>, ver: number) => void) | null;
   localAnchors?: (b: EdBuffer) => readonly { id: string; pos: number; label?: string }[];
@@ -1868,9 +1870,11 @@ interface EdApi {
   readonly timerActive: boolean;
 
   /* set by editor-prims.ts */
-  boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean }): void;
+  boot(opts?: { host?: EdHost; frame?: EdFrame; served?: boolean; deferUserInit?: boolean; deferScratchMode?: boolean }): void;
   prepareBrowserConfig(): Promise<void>;
   loadUserInit(): string | null;
+  applyInitialScratchOptions(): void;
+  finishStartup(): void;
   setLeaderKey(name: string): string;
   fileLabel(name: string): string;
   browserFilePath(name: string, buffer?: EdBuffer): string | null;
@@ -1893,14 +1897,14 @@ interface EdApi {
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
   defineMinorMode(...args: unknown[]): unknown;
   switchMajorMode(b: EdBuffer, mode: string): void;
-  /* turn on a visited buffer's mode when it derives from prog-mode (scm/prog.scm) */
+  /* Load the visited mode if needed, and turn it on when it derives from prog-mode. */
   turnOnVisitedMode(b: EdBuffer): void;
   runFileVisitHooks(b: EdBuffer): void;
   /* set by stack.ts: read the persistent tables (recentf, savehist...) from storage again */
   reloadPersistent(): void;
   /* set by sync.ts */
   sync: EdSyncApi;
-  bootServed(opts?: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown }): Promise<EdSyncApi>;
+  bootServed(opts?: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown; deferScratchMode?: boolean }): Promise<EdSyncApi>;
   /* set by display.ts */
   display: EdDisplayApi;
   /* set by proc.ts */

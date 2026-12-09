@@ -1224,7 +1224,7 @@ fn plus_line_col_counts_characters_and_stops_at_the_line_end() {
 fn command_catalog_keeps_editor_commands_visible_in_standalone() {
     fn catalog(t: &mut Pty, dir: &Path) -> std::collections::BTreeSet<String> {
         t.ready().keys_until("\x1bxeval-in-frame\r", b"Eval in frame:");
-        t.keys("(with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\"))\r");
+        t.keys("(begin (require 'markdown) (with-current-buffer (get-buffer-create \" *command-catalog*\") (insert (%apropos-text \"^\")) (write-region #f #f \"commands.out\")))\r");
         let path = dir.join("commands.out");
         let written = t.wait_until("written command catalog", |_| std::fs::read_to_string(&path).ok());
         t.keys(":q!\r");
@@ -2746,6 +2746,50 @@ fn the_cold_start_works_as_the_snapshot_does() {
     t.ready().keys("Aer").esc().keys(":wq\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("c.txt")), "colder\n");
+}
+
+#[test]
+fn file_first_loads_markdown_only_when_scratch_is_visited() {
+    let d = workdir("file-first-scratch");
+    std::fs::write(d.join("plain.txt"), "Started in a text file\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "plain.txt"], &[]);
+    t.ready().wait_for(0, b"Started in a text file");
+    t.keys_until(
+        ":(list (buffer-name) (featurep 'markdown))\r",
+        b"(\"plain.txt\" #f)",
+    );
+    t.keys(":b *scratch*\r");
+    t.keys_until(
+        ":(list (major-mode) (buffer-string) (featurep 'markdown))\r",
+        b"(markdown-mode \"\" #t)",
+    );
+    t.keys("i# Scratch heading\rScratch body").esc().keys("gg");
+    t.keys_until("\t", b"[...]");
+    t.keys_until("\t", b"Scratch body");
+    t.keys(":q!\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
+fn native_init_sets_scheme_scratch_mode_and_contents() {
+    let d = workdir("scheme-scratch-init");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"(set! edwin-start-screen #f)
+(set! initial-major-mode 'scheme-interaction-mode)
+(set! initial-scratch-message "(+ 20 22)")
+"#,
+    )
+    .unwrap();
+    let mut t = Pty::spawn(&d, &["-nw"], &[]);
+    t.ready().keys_until(
+        ":(list (buffer-name) (major-mode) (buffer-string) (featurep 'markdown))\r",
+        b"(\"*scratch*\" scheme-interaction-mode \"(+ 20 22)\" #f)",
+    );
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
 }
 
 #[test]

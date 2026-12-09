@@ -507,7 +507,7 @@ async function start() {
       const beforeUserInit = Ed.hooks.beforeUserInit;
       Ed.hooks.beforeUserInit = () => { beforeUserInit?.(); screen.bindScaleKeys(); };
     }
-    await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal' });
+    await Ed.bootServed({ transport: transport(sock), device: gui ? 'window' : 'terminal', deferScratchMode: true });
     attached = { socket: sock, unconfirmed: 0 };
     const served = Ed.hooks.visit, dir = String(L.get('notes-directory') || '');
     /* Compared by true name, so ./notes/a.md, a link into the notes and a linked notes directory all count. A
@@ -615,6 +615,7 @@ async function start() {
     try { await EdSideDiff.openFiles(opts.files[0], opts.files[1], opts.readOnly); }
     catch (e) { finish(1, `${NAME}: ${Ed.errorText(e)}`); return; }
   } else if (!restored && !edwind && noFiles) EdStartScreen.show();
+  Ed.finishStartup();
   Ed.render();
   const recovery = globalThis.EdNativeRecovery;
   // A recovery prompt must read keys inside the command loop, not race its top-level waiter.

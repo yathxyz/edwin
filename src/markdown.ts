@@ -27,7 +27,7 @@ const mdBuffers = () => E.buffers.filter(isMd);
 
 /* ---------- the shipped Scheme through require ----------
    load-path gets a last entry, edwin:scm, whose files are the shipped Scheme the host carries (the page's
-   files fetched from scm/ in a browser, read from scm/ under Node). Markdown loads them before init.scm.
+   files fetched from scm/ in a browser, read from scm/ under Node).
 const SHIPPED = 'edwin:scm';
 {
   const prev = L.S.hooks.readFile;
@@ -1129,6 +1129,22 @@ D('%wiki-capf', '', 'Open the completion popup for the [[link before point: #t w
 }
 
 /* ---------- auto-mode-alist, links by mouse, the display pass ---------- */
+L.defvar('auto-mode-alist', listOf([L.cons('\\.(md|markdown|mdown)$', intern('markdown-mode'))]), 'File name regexp and major mode pairs, tried in order.');
+L.defvar('notes-directory', '', 'Notes directory of the current editor owner. Empty means paths are relative to the store.');
+L.defvar('wiki-follow-function', false, 'Procedure called with a wiki link target, or #f to switch to an open page.');
+L.defvar('wiki-candidates', NIL, 'Additional wiki link completion candidates.');
+L.defvar('resolve-ref-function', false, 'Procedure that resolves a block address to text, or #f.');
+L.evalText(`
+(defvar-local page-name #f "The page name of this buffer (a string), or #f for the file name without its extension.")
+(defvar markdown-todo-cycle-order '("TODO" "NEXT" "WAITING" "DONE")
+  "Task states that markdown-todo-cycle steps through.")
+(defvar markdown-todo-columns
+  '(("TODO" . "TODO") ("SOMEDAY" . "TODO") ("LATER" . "TODO")
+    ("NEXT" . "NEXT") ("DOING" . "NEXT") ("NOW" . "NEXT")
+    ("WAITING" . "WAITING") ("HOLD" . "WAITING")
+    ("DONE" . "DONE") ("CANCELLED" . "DONE"))
+  "Task keyword to state mapping used by markdown-todo-cycle.")
+`);
 {
   const prevModeFor = H.modeFor, cache = new Map<string, RegExp>();
   H.modeFor = name => {

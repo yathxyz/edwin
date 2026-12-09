@@ -2149,6 +2149,7 @@ CMD('ask-user-about-supersession-threat', async () => {
 L.defvar('after-change-major-mode-hook', NIL, 'Procedures called after a major mode command switches the current buffer’s mode.');
 const majorBodies = new Map<string, SchemeValue>();
 function switchMajorMode(b: EdBuffer, mode: string) {
+  ensureMarkdown(mode);
   const chain = Ed.modeChain(mode).reverse();
   const save = E.current; E.current = b;
   try {
@@ -2161,10 +2162,12 @@ function switchMajorMode(b: EdBuffer, mode: string) {
   return false;
 }
 Ed.switchMajorMode = switchMajorMode;
-/* A visited file's mode is set from its name (modeFor) without running the mode; a programming mode (one
-   derived from prog-mode, scm/prog.scm) is then turned on, so its indent width and hooks apply, as Emacs's
-   set-auto-mode does before find-file-hook. Other modes are left as they were. */
-function turnOnVisitedMode(b: EdBuffer) { if (Ed.modeChain(b.mode).includes('prog-mode')) switchMajorMode(b, b.mode); }
+/* File visits load the mode's definitions. For programming modes, also run the mode as Emacs's
+   set-auto-mode does, so its indent width and hooks apply before find-file-hook. */
+function turnOnVisitedMode(b: EdBuffer) {
+  ensureMarkdown(b.mode);
+  if (Ed.modeChain(b.mode).includes('prog-mode')) switchMajorMode(b, b.mode);
+}
 Ed.turnOnVisitedMode = turnOnVisitedMode;
 D('%define-derived-mode', 'child parent name body', 'define-derived-mode: CHILD is a major mode built on PARENT (#f for none), shown as NAME; BODY is a thunk run when it is turned on.', ([c, p, nm, body]) => {
   const child = symName(c, 'define-derived-mode'), parent = p instanceof Sym && p.name !== 'nil' ? p.name : null;
@@ -2303,13 +2306,30 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 });
 
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
-/* A lazy config (markdown.scm) is evaluated at boot without a buffer; :e markdown.scm then shows the shipped text.
-   The host reads the shipped files (R4.1): the page's Scheme blocks in a browser, scm/ under Node. */
-/* markdown.scm is loaded when the host has it (package E of E3); the standalone page may not carry it. */
+/* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
+   buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
+   independently and still load before user init. */
 const CONFIG = [['emacs.scm'], ['evil.scm'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
+const markdownFeature = intern('markdown');
+const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
+let markdownLoadStarted = false;
+function ensureMarkdown(mode: string) {
+  if (markdownLoadStarted) return;
+  for (let depth = 0; mode !== markdownMode && depth < 32; depth++) {
+    const parent = Ed.modeParents.get(mode);
+    if (!parent) return;
+    mode = parent;
+  }
+  if (mode !== markdownMode) return;
+  markdownLoadStarted = true;
+  if (L.S.features.includes(markdownFeature)) return;
+  const err = loadConfig(markdownConfig, true);
+  if (err) Ed.message(err);
+}
 const shipped = (name: string) => host.config(name);
-/* In served mode (Ed.bootServed) every shipped file is evaluated lazily: the sources are edwind's files, not
-   buffers of this runtime, so the buffer list and the completion word set hold only what the page opened. */
+/* Served config does not visit the shipped sources. The buffer list and the completion word set hold
+   only what the frame opened. */
 let servedBoot = false;
 function shippedConfig(name: string) { const c = CONFIG.find(x => x[0] === name && (x[1] || servedBoot)); return c ? shipped(name) : null; }
 /* With a file system (host.files) a config name is a path in the working directory, not a saved copy: the
@@ -2384,22 +2404,80 @@ CMD('reset-config', '', '', 'Restore the shipped emacs.scm, evil.scm and init.sc
 alias('reset-init', 'reset-config');
 
 /* ---------- startup ---------- */
-const SCRATCH = `;; Edwin: a small Emacs in the browser, scripted in Scheme, driven by Vim keys.
-;;
-;; You are in Normal state.  i a o enter Insert state; ESC returns.
-;; Motions: h j k l w b e 0 $ gg G f t % { }   Search: / ? n N * #
-;; Operators take a motion or text object: dw ci( yap >ip gUiw
-;; Visual: v V C-v.  Repeat: .   Macros: qa ... q @a   Undo: u C-r
-;; Ex: :w :e file :b name :s/a/b/g :%s :g/re/d :normal :sort :ls :h
-;;
-;; Every key runs a Scheme procedure.  evil.scm defines the Vim layer,
-;; emacs.scm the plain Emacs commands, init.scm your settings and the
-;; SPC leader keys (SPC f f, SPC b b, SPC h k ...).  Open one with
-;; :e evil.scm, change it, then :w and :source.
-;; C-z switches this buffer between Evil and plain Emacs keys.
-;;
-;; Evaluate Scheme: put point on a closing paren and press C-x C-e,
-;; press C-j to insert the value, or type :(+ 1 2) at the ex prompt.
+const SCRATCH_NAME = '*scratch*';
+L.defvar('initial-major-mode', intern(markdownMode), 'Major mode command (a symbol) for the initial *scratch* buffer.');
+L.defvar('initial-scratch-message', '', 'Initial text of *scratch*, or #f to leave it empty.');
+
+let startupScratch: { buffer: EdBuffer; ver: number; mode: string; pending: boolean };
+let deferScratchMode = false;
+function untouchedScratch() {
+  const { buffer: b, ver, mode } = startupScratch;
+  // Undoing or clearing the modified flag does not make scratch untouched.
+  return b.ver === ver && !b.modified && b.mode === mode && E.buffers.includes(b);
+}
+function applyInitialScratchOptions() {
+  if (!untouchedScratch()) return;
+  const b = startupScratch.buffer;
+  const mode = L.get('initial-major-mode'), message = L.get('initial-scratch-message');
+  if (!(mode instanceof Sym) || typeof L.get(mode.name) !== 'function') {
+    Ed.message('initial-major-mode must name a major mode command');
+    return;
+  }
+  if (message !== false && typeof message !== 'string') {
+    Ed.message('initial-scratch-message must be a string or #f');
+    return;
+  }
+  if (b.mode !== mode.name) {
+    b.mode = startupScratch.mode = mode.name;
+    startupScratch.pending = true;
+  }
+  const text = typeof message === 'string' ? message : '';
+  if (text !== b.text) {
+    Ed.resetLocalText(b, new globalThis.Rope(text));
+    b.pt = 0;
+    startupScratch.ver = b.ver;
+  }
+}
+Ed.applyInitialScratchOptions = applyInitialScratchOptions;
+function prepareBuffer(b: EdBuffer) {
+  if (b === startupScratch?.buffer) {
+    if (deferScratchMode) return;
+    if (startupScratch.pending) {
+      startupScratch.pending = false;
+      if (untouchedScratch()) {
+        const saved = E.current;
+        E.current = b;
+        try { L.call(b.mode, []); } catch (e) { Ed.reportError(e); }
+        finally { E.current = saved; }
+      }
+    }
+  }
+  ensureMarkdown(b.mode);
+}
+Ed.hooks.prepareBuffer = prepareBuffer;
+Ed.finishStartup = () => {
+  deferScratchMode = false;
+  if (E.win) prepareBuffer(E.win);
+};
+
+CMD('edwin-getting-started', '', '', 'Show the Vim quick reference and examples for scripting Edwin in Scheme.', () => {
+  helpBuffer(`Edwin: a small Emacs in the browser, scripted in Scheme, driven by Vim keys.
+
+You are in Normal state.  i a o enter Insert state; ESC returns.
+Motions: h j k l w b e 0 $ gg G f t % { }   Search: / ? n N * #
+Operators take a motion or text object: dw ci( yap >ip gUiw
+Visual: v V C-v.  Repeat: .   Macros: qa ... q @a   Undo: u C-r
+Ex: :w :e file :b name :s/a/b/g :%s :g/re/d :normal :sort :ls :h
+
+Every key runs a Scheme procedure.  evil.scm defines the Vim layer,
+emacs.scm the plain Emacs commands, init.scm your settings and the
+SPC leader keys (SPC f f, SPC b b, SPC h k ...).  Open one with
+:e evil.scm, change it, then :w and :source.
+In the browser, C-z switches the buffer between Evil and plain Emacs keys.
+
+Try the examples in a Scheme buffer (M-x scheme-interaction-mode).
+Evaluate Scheme: put point on a closing paren and press C-x C-e,
+press C-j to insert the value, or type :(+ 1 2) at the ex prompt.
 
 (+ 1 2 3)
 
@@ -2411,7 +2489,9 @@ const SCRATCH = `;; Edwin: a small Emacs in the browser, scripted in Scheme, dri
     (message "Shouted ~a word~a" n (if (= n 1) "" "s"))))
 
 (evil-define-key 'normal 'global "SPC s" 'shout)
-`;
+`);
+  return false;
+});
 /* Ed.boot({host, frame}) starts the editor once all core files have loaded (R9.1). The host is the one
    the core loaded with; FRAME, when given, is the frame to draw into and take keys from. With no frame
    the implicit window tree is built (headless, or a served runtime before its first card: Ed.bootServed). */
@@ -2421,16 +2501,32 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   if (opts.host && opts.host !== host) throw new Error('Ed.boot: a different host from the one Edwin loaded with');
   if (opts.frame && !E.frames.includes(opts.frame)) signal('wrong-type-argument', 'not a live frame', opts.frame);
   booted = true; E.booted = true; servedBoot = !!opts.served;
+  deferScratchMode = !!opts.deferScratchMode;
   for (const n of ['global-map', 'minibuffer-local-map', 'scheme-mode-map', 'scheme-interaction-mode-map', 'special-mode-map', 'fundamental-mode-map', 'text-mode-map'])
     L.set(n, new Ed.Keymap(n));
   (L.get('scheme-interaction-mode-map') as EdKeymap).parent = L.get('scheme-mode-map') as EdKeymap;
   if (Ed.hooks.setup) Ed.hooks.setup();
 
   const msgs = Ed.getBufferCreate('*Messages*'); msgs.readOnly = true;
-  const scratch = Ed.getBufferCreate('*scratch*'); scratch.text = SCRATCH; scratch.pt = 0;
+  const scratch = Ed.getBufferCreate(SCRATCH_NAME);
+  startupScratch = { buffer: scratch, ver: scratch.ver, mode: scratch.mode, pending: true };
   const errors = [];
   if (browserConfigError) errors.push(browserConfigError);
-  for (const [name, lazy] of CONFIG) { const err = loadConfig(name, lazy || servedBoot); if (err) errors.push(err); }
+  for (const [name, lazy] of CONFIG) {
+    if (name === markdownConfig) {
+      if (shipped(name) !== null) {
+        L.set('markdown-mode-map', new Ed.Keymap('markdown-mode-map'));
+        Ed.MODE_NAMES[markdownMode] = 'Markdown';
+        L.defvar('markdown-mode-hook', NIL, 'Procedures called when Markdown mode is turned on.');
+        CMD(markdownMode, '', '', 'Switch the current buffer to Markdown mode.', () => switchMajorMode(cur(), markdownMode));
+        try { for (const lib of markdownLibraries) L.call('require', [intern(lib)]); }
+        catch (e) { errors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
+      }
+      continue;
+    }
+    const err = loadConfig(name, lazy || servedBoot);
+    if (err) errors.push(err);
+  }
   /* The host's own settings go between the shipped files and the user's init (the terminal's keys, DT1). */
   if (Ed.hooks.beforeUserInit) { try { Ed.hooks.beforeUserInit(); } catch (e) { errors.push(`Error in the host's settings: ${Ed.errorText(e)}`); } }
   /* deferUserInit: the host evaluates the user's init later, with Ed.loadUserInit() (the desktop shell boots
@@ -2441,12 +2537,20 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
   if (errors.length) errors.forEach(e => Ed.message(e));
   else Ed.message(savedConfig('init.scm') !== null ? 'Loaded your saved init.scm. :h shows the key reference.' : 'Welcome to Edwin. :h shows the key reference; C-z toggles Emacs keys.');
+  applyInitialScratchOptions();
+  if (!opts.deferUserInit && !deferScratchMode) prepareBuffer(scratch);
   if (opts.frame) wire(opts.frame);
   Ed.render();
   Ed.commandLoop();
 }
 Ed.boot = boot;
-Ed.loadUserInit = () => { const err = loadUserInit(); if (err) Ed.message(err); return err; };
+Ed.loadUserInit = () => {
+  const err = loadUserInit();
+  if (err) Ed.message(err);
+  applyInitialScratchOptions();
+  if (!deferScratchMode && E.win === startupScratch.buffer) prepareBuffer(E.win);
+  return err;
+};
 
 /* ---------- the page's hooks and keys (section 9.3) ---------- */
 /* The board leader the frame releases (R9.7): a key event whose name equals it is neither handled nor

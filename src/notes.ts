@@ -239,6 +239,13 @@ L.defvar('dailies-capture-templates', listOf([
   listOf(['d', 'daily', dailyFile, '## %<%H:%M>\n\n%?', L.NIL]),
 ]), 'Daily Markdown templates as (KEY DESCRIPTION FILE BODY TAGS); the first entry defines the daily note.');
 const dirOf = (name: string) => { const d = String(L.get(name) || ''); return d && d.replace(/\/?$/, '/'); };
+
+D('journal-file-name', 'DAY', 'The Markdown journal page of DAY (YYYY-MM-DD) under notes-directory.',
+  ([day]: SchemeValue[]) => `${dirOf('notes-directory')}journal/${L.S.str(day)}.md`);
+CMD('journal-today', '', '', 'Open today’s journal page, journal/YYYY-MM-DD.md under notes-directory.',
+  () => L.call('find-file', [L.call('journal-file-name', [L.call('journal-day-string')])]));
+L.put(intern('journal-today'), 'evil-repeat', intern('abort'));
+
 function templates(name: string): NoteTemplate[] {
   const ts = arr(L.get(name) ?? L.NIL).map(row => {
     const [key, desc, file, body, tags] = arr(row);

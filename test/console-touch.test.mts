@@ -70,6 +70,31 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   assert.ok(await evaluate(`innerWidth === 360 && visualViewport.height === 740 && document.documentElement.scrollWidth === 360 &&
     [...document.querySelectorAll('#touch-keys button')].every(e => e.offsetWidth >= 44 && e.offsetHeight >= 44)`));
 
+  // An empty scratch row still takes touch focus and draws point at the insertion position.
+  assert.deepEqual(await evaluate(`[${b}.name, ${b}.mode, ${b}.text]`), ['*scratch*', 'markdown-mode', '']);
+  assert.equal(await evaluate("document.activeElement.matches('.ed-input')"), false);
+  await tap('.text .ln:first-child', 0.35);
+  await until(`(() => {
+    const caret = document.querySelector('.text .ln:first-child .cur:not(.ghost)');
+    return ${b}.pt === 0 && document.activeElement.matches('.ed-input') &&
+      caret && caret.getBoundingClientRect().width > 0 && caret.getBoundingClientRect().height > 0;
+  })()`);
+  // Markdown editing is available even though this console never receives a server welcome.
+  await text('i- Touch');
+  await key('Enter');
+  await until(`${b}.text === "- Touch\\n- "`);
+  await key('Escape');
+
+  // The remaining gestures need scrollable text, and the final one needs Scheme completion.
+  const fixture = Array.from({ length: 60 }, (_, i) => `;; Scheme touch fixture line ${i + 1}`).join('\n') + '\n';
+  await evaluate(`(() => {
+    const sample = Ed.getBufferCreate('touch.scm');
+    sample.text = ${JSON.stringify(fixture)};
+    Ed.setWindowBuffer(sample);
+    L.call('scheme-interaction-mode', []);
+    Ed.render();
+  })()`);
+
   // Tap the text (not the modeline), then use a one-shot Ctrl chord through the IME input path.
   await tap('.text .ln:nth-child(3)', 0.35);
   await until(`${b}.pt > 2 && document.activeElement.matches('.ed-input')`);

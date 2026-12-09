@@ -48,8 +48,8 @@ async function refused(text: string, keys: string, message: string, ext = 'scm')
   assert.equal(ed.E.echo, message, `${keys} in ${JSON.stringify(text)}`);
 }
 
-test('lispy-mode: on in every Lisp buffer, *scratch* among them, and off elsewhere', async () => {
-  assert.equal(ev('(with-current-buffer "*scratch*" lispy-enabled)'), true);
+test('lispy-mode: on in every Lisp buffer, including a Scheme scratch buffer, and off elsewhere', async () => {
+  assert.equal(ev('(with-current-buffer "*scratch*" (scheme-interaction-mode) lispy-enabled)'), true);
   for (const ext of ['scm', 'el', 'clj', 'lisp', 'rkt']) { await buffer('‸', ext); assert.equal(ev('lispy-enabled'), true, ext); }
   for (const ext of ['txt', 'md', 'py']) { await buffer('‸', ext); assert.equal(ev('lispy-enabled'), false, ext); }
   await buffer('‸', 'scm');

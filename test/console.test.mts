@@ -103,6 +103,8 @@ after(async () => {
 
 test('the page boots with the files it fetches: no load error, and the AI commands are edwind\'s', () => {
   assert.doesNotMatch(messages(), /Error in |Cannot open load file/);
+  assert.equal(E.current.name, '*scratch*');
+  assert.equal(E.current.mode, 'markdown-mode');
   for (const f of ['markdown', 'babel', 'pi', 'gptel']) assert.equal(L.truthy(L.evalText(`(featurep '${f})`)), true, `(provide '${f})`);
   for (const c of ['pi', 'pi-send', 'pi-abort', 'pi-model', 'gptel-send', 'gptel-abort', 'model-usage']) assert.ok(L.isCommand(L.intern(c)), `M-x ${c}`);
   for (const c of ['pi-send', 'pi-abort', 'gptel-send', 'gptel-abort', 'model-usage']) assert.equal(L.evalText(`(command-where '${c})`).name, 'server', c);
