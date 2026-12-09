@@ -175,49 +175,52 @@ function delimiter(f: BabelFenceCandidate, containers: BabelFenceContainer[], at
     }
   }
   prefix += ' '.repeat(spaces(line, at, indent - at) - at);
-  return { ...f, containers, prefix, quotePadding, indent, ch, len: end - indent, open: ch === '~' || !tail.includes('`'),
+  return { pos: f.pos, next: f.next, line, continuation: f.continuation, containers, prefix, quotePadding,
+    indent, ch, len: end - indent, open: ch === '~' || !tail.includes('`'),
     close: markdown ? !/\S/.test(tail) : /^[ \t]*$/.test(tail) };
 }
-function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp, initial?: BabelFenceDelimiter) {
+function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
+    initial?: BabelFenceDelimiter, resume?: BabelFenceResume) {
   const list: BabelFenceRange[] = [];
-  let open = initial ?? null, check = initial?.next ?? from, floor = from;
-  let seed: BabelFenceContainer[] = [];
+  let open = initial ?? null, check = Math.max(initial?.next ?? from, from), floor = resume?.floor ?? from;
+  let seed = resume?.seed ?? [];
   const finish = (closer: BabelFenceDelimiter | null, limit: number) => {
     list.push({ opener: open!, closer, limit });
     floor = closer?.next ?? limit;
     seed = open!.containers;
     open = null;
+    return resume?.afterRange?.(floor, seed);
   };
   const validate = (limit: number) => {
     if (!open?.containers.length) return;
     while (check < limit) {
       const { text, next } = rows.read(check);
-      if (continuation(text, open.containers).depth !== open.containers.length) { finish(null, check); break; }
+      if (continuation(text, open.containers).depth !== open.containers.length) return finish(null, check);
       check = next;
     }
   };
   for (const f of candidates) {
     if (f.pos < check || f.pos < from) continue;
-    validate(f.pos);
+    if (validate(f.pos)) return list;
     if (open) {
       const c = continuation(f.line, open.containers);
       if (c.depth === open.containers.length) {
         const close = delimiter(f, open.containers, c.at, markdown);
-        if (close?.close && close.ch === open.ch && close.len >= open.len) finish(close, f.pos);
+        if (close?.close && close.ch === open.ch && close.len >= open.len && finish(close, f.pos)) return list;
         if (open?.containers.length) check = f.next;
         continue;
       }
-      finish(null, f.pos);
+      if (finish(null, f.pos)) return list;
     }
     const parent = f.continuation ? inheritedContainers(rows, f.pos, floor, seed) : [];
     const c = containerOpen(f.line, parent), possible = delimiter(f, c.containers, c.at, markdown);
     if (possible?.open) {
+      if (resume?.beforeOpener?.(possible)) return list;
       open = possible;
       if (open.containers.length) check = f.next;
     }
   }
-  validate(rows.end);
-  if (open) finish(null, rows.end);
+  if (!validate(rows.end) && open) finish(null, rows.end);
   return list;
 }
 function fenceInfo(line: string, { indent, len }: BabelFenceDelimiter) {

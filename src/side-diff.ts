@@ -317,8 +317,8 @@ function queue(s: Session) {
   redraw(s);
 }
 const edited = Ed.hooks.edited;
-Ed.hooks.edited = (b, entry) => {
-  edited?.(b, entry);
+Ed.hooks.edited = (b, entry, batch) => {
+  edited?.(b, entry, batch);
   watches.get(b)?.forEach(s => { if (!s.conflict || s.buffers[1] === b) queue(s); });
 };
 D('%diff-validate-panes', '', 'Invalidate comparisons whose original window or buffer was removed.', () => {

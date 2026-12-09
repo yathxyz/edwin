@@ -21,9 +21,11 @@ for (let i = 0; i < 200; i++) {
 }
 assert.equal(rows.length, 5_000);
 const b = Ed.getBufferCreate('fence-language-bench.md');
-Ed.setWindowBuffer(b); b.text = rows.join('\n');
+Ed.setWindowBuffer(b);
 ev('(markdown-mode) (evil-insert-state)');
 await Ed.whenIdle();
+// Enter Insert on an empty buffer so the first measured key sees a cold fence index.
+b.text = rows.join('\n');
 console.log(`${mode} inline, ${rows.length} lines, ${targets.length} fences, 16 ms per key`);
 
 async function measure(fence: number, key: string, operation: string) {
@@ -39,6 +41,11 @@ async function measure(fence: number, key: string, operation: string) {
 // Touch different fences near the start, middle and end. The first TAB in each one must actually edit.
 let shift = 0;
 for (const fence of [0, 7, 23, 41, 58, 76, 97, 112, 134, 153, 177, 199]) {
+  if (shift) {
+    await keys('ESC');
+    b.pt = 0; // Start outside any fence; the measured key must create its own language context.
+    ev('(evil-insert-state)');
+  }
   const at = targets[fence] + shift;
   b.pt = at + '  (display '.length;
   await measure(fence, 'x', 'self-insert');

@@ -33,6 +33,12 @@ interface BabelFenceRows {
   read(pos: number): { text: string; next: number };
   previous(pos: number): number;
 }
+interface BabelFenceResume {
+  floor: number; // Start of prose after the last completed range
+  seed: BabelFenceContainer[];
+  afterRange?(floor: number, seed: BabelFenceContainer[]): boolean;
+  beforeOpener?(opener: BabelFenceDelimiter): boolean;
+}
 interface EdFenceBody {
   open: number;              // 0-based UTF-16 line starts in the source
   close: number;
@@ -97,7 +103,8 @@ interface BabelLisp<V> {
 }
 interface BabelCoreApi {
   fenceCandidate(line: string, pos: number, next: number): BabelFenceCandidate | null;
-  fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp, initial?: BabelFenceDelimiter): BabelFenceRange[];
+  fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
+    initial?: BabelFenceDelimiter, resume?: BabelFenceResume): BabelFenceRange[];
   fenceInfo(line: string, fence: BabelFenceDelimiter): BabelAttrs & { lang: string };
   fenceLinePrefix(line: string, prefix: string, minIndent?: number, quotePadding?: readonly number[]): number | null;
   fenceContentEnd(text: BabelFenceText, start: number, close: number): number;

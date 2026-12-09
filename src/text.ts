@@ -63,6 +63,25 @@ class Rope {
     fork.len = this.len; fork.flat = this.flat;
     return fork;
   }
+  /* Take only the chunks intersecting a private edit window. Whole chunks are immutable;
+     only the two cut edges need new newline counts. */
+  stage(start: number, end: number) {
+    const local = new Rope();
+    if (start < end) {
+      const first = this.find(start), last = this.find(end - 1), { ch, nl, off } = this;
+      for (let k = first; k <= last; k++) {
+        const a = Math.max(start, off[k]), b = Math.min(end, off[k + 1]);
+        if (a === off[k] && b === off[k + 1]) {
+          local.ch.push(ch[k]); local.nl.push(nl[k]);
+        } else {
+          const part = ch[k].slice(a - off[k], b - off[k]);
+          local.ch.push(part); local.nl.push(countNL(part));
+        }
+      }
+      local.len = end - start; local.flat = null;
+    }
+    return new RopeWindow(local, start, this.len - end, this.lineOf(start) - 1);
+  }
   /* Replace the whole text. */
   reset(s: string) {
     this.ch = []; this.nl = [];
@@ -274,11 +293,42 @@ class Rope {
 }
 Rope.flattens = 0;
 
+/* A detached edit window. Only reads in the captured interval are supported; its
+   coordinates (including the shifted source EOF) are those of the planned source. */
+class RopeWindow implements EdRopeWindow {
+  declare readonly local: Rope;
+  declare readonly offset: number;
+  declare private readonly tail: number;
+  declare private readonly linesBefore: number;
+  constructor(local: Rope, offset: number, tail: number, linesBefore: number) {
+    this.local = local; this.offset = offset; this.tail = tail; this.linesBefore = linesBefore;
+  }
+  get length() { return this.offset + this.local.length + this.tail; }
+  at(p: number) { return this.local.at(p - this.offset); }
+  charCodeAt(p: number) { return this.local.charCodeAt(p - this.offset); }
+  codePointAt(p: number) { return this.local.codePointAt(p - this.offset); }
+  slice(a = this.offset, b = this.offset + this.local.length) {
+    return this.local.slice(Math.max(0, a - this.offset), Math.max(0, b - this.offset));
+  }
+  indexOf(needle: string, from = this.offset) {
+    const p = this.local.indexOf(needle, Math.max(0, from - this.offset));
+    return p < 0 ? -1 : this.offset + p;
+  }
+  lastIndexOf(needle: string, from = this.offset + this.local.length) {
+    if (from < this.offset) return -1;
+    const p = this.local.lastIndexOf(needle, Math.min(from - this.offset, this.local.length));
+    return p < 0 ? -1 : this.offset + p;
+  }
+  lineOf(p: number) { return this.linesBefore + this.local.lineOf(p - this.offset); }
+  lineStart(n: number) { return this.offset + this.local.lineStart(n - this.linesBefore); }
+  splice(pos: number, del: number, ins: string) { return this.local.splice(pos - this.offset, del, ins); }
+}
+
 const viewLength = (r: EdTextViewRange) => r.projection?.length ?? r.end - r.start;
 function viewSourcePoint(r: EdTextViewRange, p: number) {
   if (!r.projection) return r.start + p;
   const l = r.projection.lines[r.projection.lineAt(p)];
-  return l.source + p - l.logical;
+  return r.start + l.source + p - l.logical;
 }
 function viewSlice(r: EdTextViewRange, a: number, b: number) {
   const m = r.projection;
@@ -286,7 +336,7 @@ function viewSlice(r: EdTextViewRange, a: number, b: number) {
   let i = m.lineAt(a), out = '';
   while (a < b) {
     const l = m.lines[i++], e = Math.min(b, m.lines[i]?.logical ?? m.length);
-    out += r.rope.slice(l.source + a - l.logical, l.source + e - l.logical);
+    out += r.rope.slice(r.start + l.source + a - l.logical, r.start + l.source + e - l.logical);
     a = e;
   }
   return out;
@@ -304,7 +354,7 @@ function viewSearch(r: EdTextViewRange, needle: string, from: number, back: bool
     } else {
       const a = back ? l.logical : Math.max(l.logical, from), b = back ? Math.min(end, from + len) : end;
       if (b - a < len) continue;
-      const s = r.rope.slice(l.source + a - l.logical, l.source + b - l.logical);
+      const s = r.rope.slice(r.start + l.source + a - l.logical, r.start + l.source + b - l.logical);
       const p = back ? s.lastIndexOf(needle) : s.indexOf(needle);
       if (p >= 0) return a + p;
     }
@@ -356,7 +406,8 @@ class RopeView {
     if (!len) return from;
     if (!r || from + len > n) return -1;
     if (r.projection) return viewSearch(r, needle, from, false);
-    const { rope, start, end } = r, at = start + from;
+    const source = r.rope, offset = 'offset' in source ? source.offset : 0;
+    const rope = 'local' in source ? source.local : source, start = r.start - offset, end = r.end - offset, at = start + from;
     if (len > TARGET) { const q = rope.slice(at, end).indexOf(needle); return q < 0 ? -1 : from + q; }
     // Search chunk-local strings, with enough overlap for a match straddling a chunk boundary.
     let k = rope.find(at);
@@ -380,7 +431,8 @@ class RopeView {
     if (!len) return from;
     if (!r || len > n) return -1;
     if (r.projection) return viewSearch(r, needle, Math.min(from, n - len), true);
-    const { rope, start } = r, at = start + Math.min(from, n - len);
+    const source = r.rope, offset = 'offset' in source ? source.offset : 0;
+    const rope = 'local' in source ? source.local : source, start = r.start - offset, at = start + Math.min(from, n - len);
     if (len > TARGET) return rope.slice(start, at + len).lastIndexOf(needle);
     let k = rope.find(at);
     const { off, ch } = rope;

@@ -391,3 +391,99 @@ for (const invalidated of ['other window', 'focus round trip', 'replaced opener'
     assert.equal(source.text, text);
   });
 }
+
+// Compare the user-visible answers across the entire note, not just the edited delimiter.
+// The fresh copy does not have any of the original's warm parser state or edit log.
+const markdown = (globalThis as typeof globalThis & { Markdown: Edwin }).Markdown;
+function fenceAnswers(b: Edwin) {
+  const rows = [];
+  for (let p = 0; p <= b.rope.length; p = Ed.eol(b.rope, p) + 1)
+    rows.push([markdown.fenceBounds(b, p), Ed.hooks.fenceBody(b, p)]);
+  return { delimiters: markdown.fenceIndex(b), rows };
+}
+function assertFreshFences(source: Edwin) {
+  const actual = fenceAnswers(source);
+  assert.deepEqual(actual, fenceAnswers(note(source.text).source));
+}
+const containerNote = [
+  '```python', 'before-body', '```',
+  '- parent', '    list continuation', '', '    ```scheme', '    list-body', '    ```',
+  'prose resets inheritance', '> ```python', '> after-body', '> ```', '',
+].join('\n');
+
+test('changing a preceding list item changes the strict fence without changing its delimiter rows', () => {
+  const { source } = note(containerNote);
+  const list = pos(source, 'list-body');
+  assert.equal(Ed.hooks.fenceBody(source, list)?.lang, 'scheme');
+  Ed.replaceText(source, pos(source, '- parent'), pos(source, '- parent') + 1, 'x');
+  assert.equal(Ed.hooks.fenceBody(source, list), null);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'after-body'))?.lang, 'python');
+  assertFreshFences(source);
+});
+
+test('repair starts before a fence whose quote was lost at the changed row', () => {
+  const { source } = note('> ```scheme\n> quote-body\noutside quote\n> ```\n# Later\n```python\nafter-body\n```\n');
+  const point = pos(source, 'quote-body'), outside = pos(source, 'outside quote');
+  assert.equal(Ed.hooks.fenceBody(source, point), null);
+  Ed.replaceText(source, outside, outside, '> ');
+  assert.equal(Ed.hooks.fenceBody(source, point)?.close, pos(source, '\n> ```\n', 1));
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'after-body'))?.lang, 'python');
+  assertFreshFences(source);
+});
+
+test('an atomic batch changes delimiter pairing until a later fence reestablishes parser state', () => {
+  const text = [
+    '```scheme', 'before-body', '```',
+    '~~~scheme', 'first-body', '~~~', '```python', 'second-body', '```',
+    '~~~', 'bridge', '~~~', 'prose', '> ```python', '> after-body', '> ```', '',
+  ].join('\n');
+  const { source } = note(text);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'second-body'))?.lang, 'python');
+  const firstClose = pos(source, 'first-body\n', 'first-body\n'.length);
+  const lastTilde = pos(source, '\n~~~\nprose', 1);
+  Ed.applyWorkspaceOps([{ b: source, ops: [[lastTilde, 3, 'plain bridge end'], [firstClose, 1, '']] }], source);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'second-body'))?.lang, 'scheme');
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'after-body'))?.lang, 'python');
+  assertFreshFences(source);
+});
+
+test('front matter edits remask or reveal earlier fences under the two front matter policies', () => {
+  const text = [
+    '---', 'summary: note', '...', '```scheme', 'metadata-body', '```',
+    '---', '```python', 'visible-body', '```', '',
+  ].join('\n');
+  const { source } = note(text);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'metadata-body')), null);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'visible-body'))?.lang, 'python');
+  const boundary = pos(source, '\n---\n```python', 1);
+  Ed.replaceText(source, boundary, boundary + 3, '...');
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'visible-body')), null);
+  assertFreshFences(source);
+  const early = pos(source, '...');
+  Ed.replaceText(source, early, early + 3, '---');
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'metadata-body'))?.lang, 'scheme');
+  assertFreshFences(source);
+});
+
+test('changing only the Babel front matter boundary restores a visible editable fence', () => {
+  const { source } = note('---\n...\n~~~scheme\nmetadata body\n---\n```python\nvisible body\n```\n~~~\n');
+  const point = pos(source, 'visible body'), boundary = pos(source, '...');
+  assert.equal(Ed.hooks.fenceBody(source, point), null, 'the visible fence is inside a Babel-only tilde block');
+  Ed.replaceText(source, boundary, boundary + 3, 'env');
+  assert.equal(Ed.hooks.fenceBody(source, point)?.lang, 'python');
+  assertFreshFences(source);
+});
+
+test('source change hooks can edit inheritance inside an outer batch', () => {
+  const { source } = note(containerNote);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'list-body'))?.lang, 'scheme');
+  ev(`(define (fence-test-alter-list beg end old-len)
+         (remove-hook! 'after-change-functions fence-test-alter-list)
+         (save-excursion (goto-char ${pos(source, '- parent') + 1}) (delete-char 1) (insert "x")))
+      (make-local-variable 'after-change-functions)
+      (add-hook! 'after-change-functions fence-test-alter-list)`);
+  Ed.applyOps(source, [[pos(source, 'after-body'), 1, 'A'], [pos(source, 'before-body'), 1, 'B']]);
+  assert.match(source.text, /\nx parent\n/);
+  assert.equal(Ed.hooks.fenceBody(source, pos(source, 'list-body')), null);
+  assertFreshFences(source);
+});

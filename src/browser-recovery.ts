@@ -267,7 +267,7 @@ async function offer(quiet = false) {
 L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved local edits for crash recovery.');
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks, edited = hooks.edited, wrote = hooks.wrote, killed = hooks.bufferKilled;
-hooks.edited = (b, entry) => { queue(b); edited?.(b, entry); };
+hooks.edited = (b, entry, batch) => { queue(b); edited?.(b, entry, batch); };
 hooks.wrote = (b, name) => {
   detached.delete(b);
   if (!b.modified) void discard(b);

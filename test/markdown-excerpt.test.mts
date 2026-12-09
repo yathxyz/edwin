@@ -8,6 +8,9 @@ import { excerptFixture } from './excerpt-fixture.mts';
 const { ed, Ed, E, L, ev, command, paste, openNote, groups } = await excerptFixture();
 ev(`(define-command (excerpt-test-paste-selection) (interactive)
       (let ((a (region-beginning)) (z (region-end))) (delete-region a z) (goto-char a) (clipboard-yank)))`);
+ev(`(define-command (excerpt-test-edit-both-edges) (interactive)
+      (goto-char (point-min)) (insert "🌱")
+      (goto-char (point-max)) (insert "🍂"))`);
 const prefix = 'prose 😀\r\n~~~~python {#id}\r\n', suffix = '\r\n~~~~~\r\nafter\r\n';
 
 test('parent and excerpt share one source history and save the entire note, including collateral edits', async () => {
@@ -101,6 +104,65 @@ test('the first edit owns the structural separator in an adjacent empty CRLF fen
   Ed.selectWindow(main); await command('undo-redo'); assert.equal(source.text, prefix + 'a\r\nb' + suffix);
   Ed.selectWindow(pane); ev('(set-mark (point-min)) (goto-char (point-max))'); E.pasteText = '';
   await command('excerpt-test-paste-selection'); assert.equal(view.text, ''); assert.equal(source.text, prefix + suffix);
+});
+
+for (const head of ['', '> ']) test(`draft reads ${head ? 'quoted' : 'plain'} CRLF fence edges in source coordinates`, async () => {
+  const prose = 'before 😀\r\n'.repeat(400), opener = head + '~~~scheme\r\n', closer = head + '~~~ \t\r\n';
+  const first = '😀first', last = 'last😀', body = `${head}${first}\r\n${head}${last}`;
+  const prefix = prose + opener, suffix = '\r\n' + closer + 'after 😀\r\n'.repeat(400), note = prefix + body + suffix;
+  const { source, view } = await openNote(note, prefix.length);
+  const count = groups(source), checkDraft = Ed.hooks.fenceDraftBody;
+  const observations: unknown[] = [];
+  Ed.hooks.fenceDraftBody = (owner: Edwin, bounds: Edwin, draft: Edwin, close: number) => {
+    if (owner === source) {
+      const { rope } = view, line = rope.lineStart(2);
+      observations.push({
+        before: source.text,
+        opener: draft.slice(bounds.open - 2, bounds.start),
+        closer: draft.slice(close - 2, Ed.eol(draft, close) + 1),
+        body: [rope.slice(0, line), rope.slice(line), rope.codePointAt(0)],
+        search: [rope.indexOf('first\r\nlast'), rope.lastIndexOf('😀')],
+      });
+    }
+    return checkDraft(owner, bounds, draft, close);
+  };
+  try { await command('excerpt-test-edit-both-edges'); }
+  finally { Ed.hooks.fenceDraftBody = checkDraft; }
+  const logical = `🌱${first}\r\n${last}🍂`;
+  assert.deepEqual(observations, [{
+    before: note, opener: '\r\n' + opener, closer: '\r\n' + closer,
+    body: [`🌱${first}\r\n`, `${last}🍂`, 0x1f331],
+    search: [logical.indexOf('first\r\nlast'), logical.lastIndexOf('😀')],
+  }]);
+  assert.equal(view.text, logical);
+  assert.equal(source.text, `${prefix}${head}🌱${first}\r\n${head}${last}🍂${suffix}`);
+  assert.equal(groups(source), count + 1);
+  await command('undo');
+  assert.equal(source.text, note);
+  ev('(set-mark (point-min)) (goto-char (point-max))'); E.pasteText = 'first\r\n~~~\r\nlast';
+  await command('excerpt-test-paste-selection');
+  assert.equal(source.text, note, 'a newly inserted closer must also roll back the preceding deletion');
+  assert.equal(view.text, `${first}\r\n${last}`);
+});
+
+test('a source edit during the draft write check invalidates the entire private batch', async () => {
+  const note = prefix + '😀\r\nlast' + suffix, external = 'external\r\n';
+  const { source, view } = await openNote(note, prefix.length);
+  const prior = Ed.hooks.checkEdit;
+  Ed.hooks.checkEdit = (b: Edwin, pos: number, del: number, ins: string) => {
+    prior?.(b, pos, del, ins);
+    if (b !== source) return;
+    Ed.hooks.checkEdit = prior;
+    Ed.applyOps(source, [[0, 0, external]]);
+  };
+  try { await command('excerpt-test-edit-both-edges'); }
+  finally { Ed.hooks.checkEdit = prior; }
+  assert.match(E.echo, /changed during this command/);
+  assert.equal(source.text, external + note);
+  assert.equal(view.text, '😀\r\nlast');
+  view.pt = 0;
+  await paste('live');
+  assert.equal(source.text, external + prefix + 'live😀\r\nlast' + suffix);
 });
 
 test('a structurally different block cannot inherit an old writable view; shared source writes are refused', async () => {

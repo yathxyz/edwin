@@ -663,6 +663,7 @@ interface Rope {
   ci: number;
   reset(s: string): void;
   fork(): Rope;
+  stage(start: number, end: number): EdRopeWindow;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */
@@ -689,8 +690,17 @@ interface Rope {
 type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' | 'charAt' | 'at' |
   'codePointAt' | 'slice' | 'substring' | 'indexOf' | 'lastIndexOf' | 'newlines' | 'lineOf' | 'lineStart'> &
   { readonly flat: null };
+interface EdRopeWindow extends EdPhysicalText {
+  readonly local: Rope;
+  readonly offset: number;
+  at(p: number): string | undefined;
+  codePointAt(p: number): number | undefined;
+  lineOf(p: number): number;
+  lineStart(n: number): number;
+  splice(pos: number, del: number, ins: string): string;
+}
 interface EdTextViewRange {
-  rope: Rope;
+  rope: Rope | EdRopeWindow;
   start: number;
   end: number;
   projection?: EdTextViewMap;
@@ -698,8 +708,8 @@ interface EdTextViewRange {
   lastLine?: number;
 }
 interface EdTextViewLine {
-  start: number; // physical line start
-  source: number; // physical position after the elided prefix
+  start: number; // physical line start relative to the body start
+  source: number; // first represented physical unit, relative to the body start
   logical: number; // corresponding position in the view
 }
 interface EdTextViewMap {
@@ -725,6 +735,7 @@ interface RopeConstructor {
 
 /* A string or the rope: the text helpers (bol, eol, lineNo...) take either. */
 type EdText = string | Rope;
+type EdPhysicalText = Pick<Rope, 'length' | 'charCodeAt' | 'slice' | 'indexOf' | 'lastIndexOf'>;
 
 /* One change in the edit log: version V, at POS, DEL removed, INS inserted, the length after, the origin. */
 interface EdLogEntry {
@@ -1492,9 +1503,9 @@ interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
-  fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
+  fenceBody?: (b: EdBuffer, pos: number, text?: EdText, knownCrSafe?: { start: number; close: number }) => EdFenceBody | null;
   /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
-  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdText, close: number) => EdFenceBody | null;
+  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
@@ -1506,8 +1517,9 @@ interface EdHooks {
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
-  /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
-  edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* The third argument supplies the actual operations for an atomic edit published at its final revision.
+     With neither an entry nor a batch, there is no incremental delta. */
+  edited?: ((b: EdBuffer, entry: EdLogEntry | null, batch?: { ops: readonly EdAppliedOp[]; ver: number }) => void) | null;
   /* Excerpts refresh after the source's text and fence index have been updated. */
   excerptChanged?: (source: EdBuffer, ops: EdAppliedOp[] | null) => void;
   /* The owner of a locally retained file journal (native standalone only). */
@@ -1750,9 +1762,9 @@ interface EdApi {
   metrics(w: EdWindow): EdMetrics;
   lastMatch(str: string, re: RegExp, from: number, len: number, win?: number): number;
   /* text helpers: T is a string or a rope */
-  bol(t: EdText, p: number): number;
-  eol(t: EdText, p: number): number;
-  physicalContentEnd(t: EdText, eol: number): number;
+  bol(t: EdPhysicalText, p: number): number;
+  eol(t: EdPhysicalText, p: number): number;
+  physicalContentEnd(t: EdPhysicalText, eol: number): number;
   lineNo(t: EdText, p: number): number;
   column(t: EdText, p: number): number;
   posAtColumn(t: EdText, ls: number, col: number): number;
@@ -2445,7 +2457,7 @@ interface EdOTApi {
   shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: number, insLen: number): number;
   killsMarker(p: number, pos: number, delLen: number): boolean;
   hash(text: EdText): number;
-  splitsPair(text: EdText, pos: number): boolean;
+  splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
   undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
     rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;
