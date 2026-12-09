@@ -1,5 +1,5 @@
 /* Editing extras that need the display or the key queue: avy jumps, pulse after a jump,
-   electric pairs and balanced brackets in Lisp, fill-paragraph, centered view, bookmarks, the save hook, face colours. */
+   electric pairs and balanced brackets in Lisp, auto-fill, centered view, bookmarks, the save hook, face colours. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
@@ -620,27 +620,7 @@ changing nothing, outside a Lisp buffer and where OP has nothing to act on.`, ([
   b.pt = Math.min(Math.max(b.pt, 0), b.rope.length);
   return false;
 });
-/* ---------- paragraphs, centred view, bookmarks ---------- */
-CMD('fill-paragraph', '*', '', 'Re-wrap the paragraph at point to fill-column (SPC y w).', () => {
-  const b = cur(), t = b.rope, width = Number(L.get('fill-column')) || 70;
-  let s = bol(t, b.pt), e = eol(t, b.pt);
-  if (/^\s*$/.test(t.slice(s, e))) return false;
-  while (s > 0) { const ps = bol(t, s - 1); if (/^\s*$/.test(t.slice(ps, s - 1))) break; s = ps; }
-  while (e < t.length) { const ne = eol(t, e + 1); if (/^\s*$/.test(t.slice(e + 1, ne))) break; e = ne; }
-  const para = t.slice(s, e);
-  const indent = (para.match(/^[ \t]*/) || [''])[0];
-  const prefix = (para.match(/^[ \t]*((?:;+|#+|\/\/+|>)\s?)/) || ['', ''])[1];
-  const words = para.split('\n').map(l => l.replace(/^[ \t]*/, '').replace(prefix ? new RegExp('^' + prefix.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s?') : /$^/, '')).join(' ').split(/\s+/).filter(Boolean);
-  const lines = []; let line = '';
-  for (const w of words) {
-    if (line && (indent + prefix + line + ' ' + w).length > width) { lines.push(indent + prefix + line); line = w; }
-    else line = line ? line + ' ' + w : w;
-  }
-  if (line) lines.push(indent + prefix + line);
-  const out = lines.join('\n');
-  if (out !== para) { Ed.replaceText(b, s, e, out); b.pt = Math.min(b.pt, s + out.length); }
-  return false;
-});
+/* ---------- centred view, auto-fill, bookmarks ---------- */
 L.defvar('centered-view-width', 100, 'Columns of text that centered-view-mode centres in the window (yath/centered-view-width).');
 Ed.defineMinorMode({ name: 'centered-view-mode', pretty: 'Centered view', doc: 'Toggle centring this buffer’s text in a column of centered-view-width characters (SPC y c). The state is centered-view-enabled.',
   body: () => Ed.host.page.setVar('center-cols', String(Math.max(20, Number(L.get('centered-view-width')) || 100))) });

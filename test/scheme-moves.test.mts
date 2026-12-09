@@ -55,3 +55,43 @@ test('region case conversion preserves untouched anchors inside a wider marked r
   assert.equal(b.pt, 1);
   assert.equal(other.pt, 5);
 });
+
+test('fill-paragraph reflows a narrowed comment with one undo step and leaves the other view on its own line', async t => {
+  const paragraph = '  // alpha beta gamma\n  // delta echo';
+  const filled = '  // alpha beta\n  // gamma\n  // delta echo';
+  const prefix = 'outside\n\n', suffix = '\n\nbelow\n\noutside again';
+  const b = show('fill paragraph', prefix + paragraph + suffix);
+  const otherLine = prefix.length + paragraph.length + 2;
+  const width = ev('fill-column');
+  t.after(() => ev(`(set! fill-column ${width})`));
+  ev(`(set! fill-column 15) (narrow-to-region ${prefix.length + 1} ${otherLine + 6})
+      (goto-char ${prefix.length + 11}) (split-window-below) (set-buffer-read-only! #t)`);
+  const other = Ed.windowList().find((w: { buffer: unknown }) => w !== E.sel);
+  other.pt = otherLine;
+  await keys('<cmd:fill-paragraph>');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(b.text, prefix + paragraph + suffix);
+  assert.equal(other.pt, otherLine);
+
+  ev('(set-buffer-read-only! #f)');
+  await keys('<cmd:fill-paragraph>');
+  assert.equal(b.text, prefix + filled + suffix);
+  assert.equal(b.pt, prefix.length + 10);
+  assert.equal(b.rope.slice(other.pt, other.pt + 5), 'below');
+  assert.equal(ev('(point-min)'), prefix.length + 1);
+  await keys('<cmd:undo>');
+  assert.equal(b.text, prefix + paragraph + suffix);
+  assert.equal(other.pt, otherLine);
+});
+
+test('fill-paragraph uses both edges of a narrowing as paragraph boundaries', async t => {
+  const prefix = 'untouched ', suffix = ' untouched';
+  const paragraph = 'one two three four';
+  const b = show('fill boundary', prefix + paragraph + suffix);
+  const width = ev('fill-column');
+  t.after(() => ev(`(set! fill-column ${width})`));
+  ev(`(set! fill-column 8) (narrow-to-region ${prefix.length + 1} ${prefix.length + paragraph.length + 1})`);
+  await keys('<cmd:fill-paragraph>');
+  assert.equal(b.text, prefix + 'one two\nthree\nfour' + suffix);
+  assert.equal(ev('(buffer-string)'), 'one two\nthree\nfour');
+});

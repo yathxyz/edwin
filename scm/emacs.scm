@@ -172,6 +172,54 @@ minibuffer aside."
   (interactive "*p")
   (capitalize-region (point) (begin (forward-word n) (point))))
 
+;;;; Paragraphs
+
+(define fill--indent (regexp "^[ \t]*"))
+(define fill--opener (regexp "^[ \t]*((?:;+|#+|//+|>)\\s?)"))
+(define fill--whitespace (regexp "\\s+"))
+
+(define (fill--paragraph-edge pos bound step line-edge clamp)
+  (let loop ((pos pos))
+    (if (= pos bound) pos
+        (let ((next (+ pos step)))
+          (goto-char next)
+          (let ((edge (clamp bound (line-edge))))
+            (if (string-null? (string-trim (buffer-substring next edge))) pos (loop edge)))))))
+
+(define (fill--wrap paragraph width)
+  (let* ((open (regexp-match fill--opener paragraph))
+         (prefix (if open (cadr open) ""))
+         (leader (string-append (car (regexp-match fill--indent paragraph)) prefix))
+         (strip (if open (regexp (string-append "^[ \t]*(?:" (regexp-quote (string-trim prefix)) "\\s?)?"))
+                    fill--indent))
+         (body (string-join (map (lambda (line) (regexp-replace strip line "")) (string-split paragraph #\newline)) " "))
+         (available (- width (string-length leader))))
+    (let loop ((words (regexp-split fill--whitespace (string-trim body))) (line "") (lines '()))
+      (cond ((null? words)
+             (string-join (reverse (if (string-null? line) lines (cons (string-append leader line) lines))) "\n"))
+            ((string-null? line) (loop (cdr words) (car words) lines))
+            ((> (+ (string-length line) 1 (string-length (car words))) available)
+             (loop (cdr words) (car words) (cons (string-append leader line) lines)))
+            (else (loop (cdr words) (string-append line " " (car words)) lines))))))
+
+(define-command (fill-paragraph)
+  "Re-wrap the accessible paragraph at point to fill-column (SPC y w)."
+  (interactive "*")
+  (let* ((lo (point-min)) (hi (point-max))
+         (bol (max lo (line-beginning-position)))
+         (eol (min hi (line-end-position))))
+    (unless (string-null? (string-trim (buffer-substring bol eol)))
+      (let* ((range (save-excursion
+                      (cons (fill--paragraph-edge bol lo -1 line-beginning-position max)
+                            (fill--paragraph-edge eol hi 1 line-end-position min))))
+             (beg (car range)) (end (cdr range))
+             (paragraph (buffer-substring beg end))
+             (column (if (string? fill-column) (string->number fill-column) fill-column))
+             (text (fill--wrap paragraph (if (and (real? column) (not (zero? column))) column 70))))
+        (unless (string=? paragraph text)
+          (replace-region beg end text)))))
+  #f)
+
 ;;;; Lines and editing
 
 (define-command (kill-line #!optional arg)

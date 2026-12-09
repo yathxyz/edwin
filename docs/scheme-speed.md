@@ -284,7 +284,12 @@ The sparse fixture changes one character in a 64,001-unit region.
 | `M-c` (`capitalize-word`) | 3.326 → 0.211 | 3.233 → 0.260 |
 | `gUw` | 3.246 → 0.183 | 3.392 → 0.203 |
 | `guw` | 3.342 → 0.165 | 3.434 → 0.179 |
+| `fill-paragraph` (96 comment lines) | 0.215 → 1.294 | 0.205 → 1.135 |
 
 Region case uses existing Unicode string operations and replaces just the
 changed span. Most of the speedup is avoiding a whole-buffer copy and diff,
 not faster character conversion.
+
+Paragraph fill uses existing bounded text reads and string/regexp operations.
+The narrowing edges now delimit the paragraph; no temporary widening.
+The host still runs automatic fill after self-insert.
