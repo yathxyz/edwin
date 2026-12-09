@@ -192,6 +192,30 @@ before(async () => {
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); });
 
+test('a cold frame attached to edwind starts in editable Markdown scratch', async t => {
+  const { Ed: core } = freshFrame();
+  t.after(() => core.sync.shutdown());
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  const b = core.E.current;
+  assert.equal(b.name, '*scratch*');
+  assert.equal(b.mode, 'markdown-mode');
+  assert.equal(b.text, '');
+  assert.equal(b.modified, false);
+  const text = '# Frame heading\nFrame body';
+  for (const key of ['i', ...text, 'ESC', 'g', 'g'])
+    core.feedKey(key === ' ' ? 'SPC' : key === '\n' ? 'RET' : key);
+  await core.whenIdle();
+  assert.equal(b.text, text);
+  const rows = () => core.renderBuffer(b, { from: 0, runs: true });
+  assert.ok(rows().find((row: EdwinCore) => row.text === '# Frame heading')?.runs.some((run: EdwinCore) => run.cls === 'markdown-heading-1'));
+  core.feedKey('TAB');
+  await core.whenIdle();
+  assert.equal(rows().some((row: EdwinCore) => row.text === 'Frame body'), false);
+  core.feedKey('TAB');
+  await core.whenIdle();
+  assert.ok(rows().some((row: EdwinCore) => row.text === 'Frame body'));
+});
+
 test('feature activation: no agentHub leaves the agent UI and key bindings absent', () => {
   const agentName = /^agent-(?:session|prompt)/;
   assert.equal(Ed.agentSessions, undefined);
@@ -475,11 +499,14 @@ test('E3 H3 gap 4: served boot evaluates the shipped Scheme without buffers; the
   assert.equal(Ed.getBuffer('emacs.scm'), null); assert.equal(Ed.getBuffer('init.scm'), null);
 });
 
-test('R4.11: the guard of scm/models.scm holds in edwind only, and the rest of init.scm runs in the frame', async () => {
+test('owner init runs in edwind and its frames, with model settings guarded and scratch settings honored', async () => {
   const guarded = makeDir();
   /* The owner's init.scm runs in edwind and in each frame, but only edwind passes the models guard. */
   fs.writeFileSync(path.join(guarded.dirs.config, 'init.scm'),
-    "(when (featurep 'models) (define init-models-side #t))\n(define init-tail #t)\n");
+    `(when (featurep 'models) (define init-models-side #t))
+(define init-tail #t)
+(set! initial-major-mode 'scheme-interaction-mode)
+(set! initial-scratch-message "(+ 20 22)")\n`);
   const { Ed, L } = freshFrame();
   const daemon = await startEdwind(guarded);
   const s = new EditClient(guarded.cfg.socket);
@@ -493,6 +520,12 @@ test('R4.11: the guard of scm/models.scm holds in edwind only, and the rest of i
     assert.equal(L.truthy(L.evalText("(bound? 'init-models-side)")), false);
     assert.doesNotMatch(L.evalText('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm/);
     assert.equal((await s.form("(list (featurep 'models) init-models-side init-tail)")).value, '(#t #t #t)');
+    assert.equal(Ed.E.current.name, '*scratch*');
+    assert.equal(Ed.E.current.mode, 'scheme-interaction-mode');
+    assert.equal(Ed.E.current.text, '(+ 20 22)');
+    assert.equal(Ed.E.current.modified, false);
+    assert.equal((await s.form('(with-current-buffer "*scratch*" (list (major-mode) (buffer-string)))')).value,
+      '(scheme-interaction-mode "(+ 20 22)")');
   } finally {
     s.close();
     Ed.sync.shutdown();

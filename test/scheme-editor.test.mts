@@ -13,6 +13,8 @@ const configDir = mkdtempSync(join(tmpdir(), 'edwin-config-'));
 mkdirSync(join(configDir, 'lisp'));
 writeFileSync(join(configDir, 'init.scm'), `
 (define user-init-saw-evil (procedure? evil-mode))
+(define user-init-saw-shipped-settings (command? 'cycle-line-numbers))
+(require 'markdown)
 (define user-init-saw-markdown (command? 'markdown-todo-cycle))
 (defvar user-init-loaded #t "Set by the user's init.scm.")
 `);
@@ -27,9 +29,10 @@ async function fresh(text = '') {
   ev('(goto-char 1)');
 }
 
-test("the user's init.scm runs after every shipped file", () => {
+test("the user's init.scm runs after the shipped settings and can require Markdown", () => {
   assert.equal(ev('user-init-loaded'), true);
   assert.equal(ev('user-init-saw-evil'), true);
+  assert.equal(ev('user-init-saw-shipped-settings'), true);
   assert.equal(ev('user-init-saw-markdown'), true);
 });
 

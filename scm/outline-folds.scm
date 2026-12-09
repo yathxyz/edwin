@@ -183,4 +183,7 @@
           '(markdown-cycle markdown-global-cycle markdown-show-all markdown-overview markdown-content
                            evil-close-fold evil-open-fold evil-open-fold-rec evil-toggle-fold evil-close-folds evil-open-folds))
 
+(define owner-fold-map (make-sparse-keymap "owner-fold-map"))
+(define-key owner-fold-map "z a" 'evil-toggle-fold)
+
 (provide 'outline-folds)

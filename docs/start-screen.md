@@ -2,6 +2,18 @@
 
 Standalone Edwin opens `*Edwin*` with no file, directory, piped input or restored session. `RET` runs the command on the current line, `1`–`9` open the numbered entries, and `q` opens `*scratch*`. The screen shows the keys for your key scheme. Opening a file replaces the screen in the selected window.
 
+`*scratch*` starts empty in `markdown-mode`. The **Getting started** entry in Keys
+(`M-x edwin-getting-started`) shows the Vim quick reference and Scheme examples.
+To start scratch in the old Scheme interaction mode, set this in `init.scm`:
+
+```scheme
+(set! initial-major-mode 'scheme-interaction-mode)
+```
+
+Set `initial-scratch-message` to a string to put it in scratch at startup, or to
+`#f` to leave it empty. Startup settings do not replace scratch text or change
+its mode once the buffer has been edited, even if the edit was undone.
+
 Recent projects are inferred from recent visits, using repository roots where available. A configured `project-root` takes precedence for file finding and project search. Git status uses the Git repository around the working directory. On desktop, Edwin asks the configured `brain` program for today's agenda and next tasks in the background, with a one-second maximum. Missing, signed-out and timed-out Brain clients show only `Brain agenda unavailable.`
 
 Paste this into `init.scm` to move the project actions to the top, add a section of your own and omit Brain:

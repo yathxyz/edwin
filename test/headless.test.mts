@@ -2,6 +2,10 @@
 // One Edwin per process (it keeps its state in globals), so the cases run in order on fresh buffers.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
@@ -12,10 +16,67 @@ const ed = await startEdwin();
 let n = 0;
 async function fresh(ext = 'txt') { await ed.type(`:e t${++n}.${ext}\n`); assert.equal(ed.text(), ''); }
 
-test('boots into *scratch* in Normal state with the shipped config loaded', () => {
-  assert.equal(ed.E.current.name, '*scratch*');
-  assert.equal((globalThis as Globals).EvilCore.stateOf(ed.E.current), 'normal');
-  for (const b of ['emacs.scm', 'evil.scm', 'init.scm']) assert.ok(ed.Ed.getBuffer(b), b);
+test('boots into an empty Markdown *scratch* in Normal state with the shipped config loaded', async t => {
+  const b = ed.E.current;
+  assert.equal(b.name, '*scratch*');
+  assert.equal(b.mode, 'markdown-mode');
+  assert.equal(b.text, '');
+  assert.equal((globalThis as Globals).EvilCore.stateOf(b), 'normal');
+  for (const name of ['emacs.scm', 'evil.scm', 'init.scm']) assert.ok(ed.Ed.getBuffer(name), name);
+  for (const c of ['markdown-todo-cycle', 'brain-task-schedule', 'brain-agenda', 'brain-task-add', 'dailies-goto-today', 'brain-node-find', 'markdown-cycle'])
+    assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
+
+  t.after(() => { b.text = ''; b.pt = 0; ed.Ed.clearUndo(b); ed.Ed.markSaved(b); });
+  b.text = '# Task\nbody\n# Next\n'; b.pt = 0;
+  assert.equal(ed.eval('(markdown-face-at 3)').name, 'markdown-heading-1');
+  await ed.keys('C-c C-t');
+  assert.equal(b.text, '# TODO Task\nbody\n# Next\n');
+  await ed.type('zc');
+  assert.deepEqual(ed.Ed.getBufferFolds(b), [bodyFold(b.text, 'body')]);
+});
+
+test('user init configures only an untouched startup scratch', async t => {
+  const configDir = mkdtempSync(join(tmpdir(), 'edwin-scratch-'));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const message = ';; Write Scheme here.\n';
+  // A fresh process for each startup, including the deferred path used by the desktop.
+  for (const [phase, label] of [
+    ['boot', 'init sets the Scheme mode and message without loading Markdown'],
+    ['deferred', 'deferred init sets the Scheme mode and accepts #f for no message'],
+    ['reset', 'clearing the modified flag does not make scratch untouched'],
+    ['undo', 'undoing back to empty does not make scratch untouched'],
+  ] as const) await t.test(label, () => {
+    const initialMessage = phase === 'deferred' ? '#f' : JSON.stringify(message);
+    writeFileSync(join(configDir, 'init.scm'), `(set! initial-major-mode 'scheme-interaction-mode)\n(set! initial-scratch-message ${initialMessage})\n`);
+    const run = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { createHost, loadEdwin } from ${JSON.stringify(new URL('./headless.mts', import.meta.url).href)};
+      const [configDir, phase, message] = process.argv.slice(1);
+      const host = createHost({ configDir, workers: false }), Ed = loadEdwin(host);
+      const { L } = globalThis;
+      Ed.boot({ host, deferUserInit: phase !== 'boot' });
+      await Ed.whenIdle();
+      const b = Ed.getBuffer('*scratch*');
+      assert.equal(Ed.E.current, b);
+      const edited = phase === 'reset' || phase === 'undo';
+      if (edited) {
+        for (const key of ['i', 'x', 'ESC']) Ed.feedKey(key);
+        await Ed.whenIdle();
+        assert.equal(b.text, 'x');
+        assert.equal(b.modified, true);
+        if (phase === 'reset') L.evalText('(set-buffer-modified-p #f)');
+        else { Ed.feedKey('u'); await Ed.whenIdle(); }
+        assert.equal(b.modified, false);
+        assert.equal(b.text, phase === 'reset' ? 'x' : '');
+      }
+      if (phase !== 'boot') assert.equal(Ed.loadUserInit(), null);
+      assert.equal(b.mode, edited ? 'markdown-mode' : 'scheme-interaction-mode');
+      assert.equal(b.text, edited ? (phase === 'reset' ? 'x' : '') : message);
+      if (phase === 'boot') assert.equal(L.evalText("(featurep 'markdown)"), false);
+    `, configDir, phase, phase === 'deferred' ? '' : message], { encoding: 'utf8', timeout: 10000 });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+  });
 });
 
 test('ordinary headless commands use the direct evaluator and its watchdog', async () => {
@@ -990,11 +1051,6 @@ test('no page objects exist in this process: the core reached none to boot (R4.1
   assert.equal(ed.E.headless, true);
   assert.equal(ed.E.frame, null);
   assert.equal(ed.eval('(selected-frame)'), false);
-});
-
-test('Markdown and Brain commands exist after boot (R9.1: boot runs after every file)', () => {
-  for (const c of ['markdown-todo-cycle', 'brain-task-schedule', 'brain-agenda', 'brain-task-add', 'dailies-goto-today', 'brain-node-find', 'markdown-cycle'])
-    assert.ok(ed.L.isCommand(ed.L.intern(c)), c);
 });
 
 test('without a local process runner or edwind, Brain reports its transport options and local notes still work', async () => {

@@ -251,6 +251,9 @@ or desktop processes sharing a state directory, so one editor cannot erase anoth
 Starting standalone Edwin without a file or piped input opens `*Edwin*`: recent files and projects,
 actions for the current project, Brain's agenda and next tasks when available, key hints and release
 highlights. `RET` runs the action at point, `1`–`9` open numbered items, and `q` goes to `*scratch*`.
+Scratch starts empty in Markdown mode; set `initial-major-mode` and `initial-scratch-message` in
+`init.scm` to customize it. The Keys section's **Getting started** entry has the Vim quick reference
+and Scheme examples (`M-x edwin-getting-started`).
 A restored session takes precedence. Recent projects use the same per-project tab setting as
 `SPC p p`. See [start screen customization](docs/start-screen.md) to reorder, extend or disable it.
 

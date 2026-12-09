@@ -6,10 +6,8 @@
 ;;; A language's mode is a define-derived-mode of prog-mode, so it has the usual NAME-map and NAME-hook, and
 ;;; prog-mode-hook runs in every one of them. Visiting a file turns its mode on (Ed.visit), so the indent width
 ;;; and the hooks apply to files opened by name as well as to M-x NAME. The file patterns go on
-;;; auto-mode-alist (markdown.scm), after the entries already there. Loads after markdown.scm and before
-;;; init.scm, so the user's init.scm can declare a language again to change it.
-
-(require 'markdown)
+;;; auto-mode-alist, after the entries already there. Loads before init.scm, so the user's init.scm can
+;;; declare a language again to change it.
 
 (define-derived-mode prog-mode #f "Prog"
   "Major mode for program text: the parent of every mode define-language makes."

@@ -412,7 +412,7 @@ function mount(element: HTMLElement, { text = '', mode = 'text', keys = 'plain',
   }
   let frame: EdFrame | undefined;
   if (modal) {
-    Ed.boot({ served: true }); // Reuse local boot without exposing the shipped settings as editable buffers.
+    Ed.boot({ served: true, deferScratchMode: true }); // Reuse local boot without exposing the shipped settings as editable buffers.
     Ed.E.buffers = [buffer, Ed.getBuffer('*Messages*')!];
     Ed.setWindowBuffer(buffer, Ed.E.sel);
     L.call(`${mode === 'text' ? 'fundamental' : mode}-mode`, []);

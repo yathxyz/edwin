@@ -134,7 +134,10 @@ function marksView(b: Buffer): Record<string, number | undefined> {
 }
 function modeFor(name: string): string {
   if (hooks.modeFor) { const m = hooks.modeFor(name); if (m) return m; }
-  if (name === '*scratch*') return 'scheme-interaction-mode';
+  if (name === '*scratch*') {
+    const mode = L.get('initial-major-mode');
+    if (mode instanceof Sym) return mode.name;
+  }
   if (/\.(scm|ss|sld)$/.test(name)) return 'scheme-mode';
   if (/^\*(Help|Buffer List|Messages|Registers|Marks)\*$/.test(name)) return 'special-mode';
   return 'fundamental-mode';
@@ -321,6 +324,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
       if (history.length > 20) history.pop();
     }
   }
+  hooks.prepareBuffer?.(b);
 }
 function otherBuffer() {
   const ws = windowList(), b = E.win, history = FS().tab.buffers;
@@ -2241,6 +2245,7 @@ const modeParents = new Map<string, string>();
 function modeChain(mode: string) { const out = [mode]; for (let m = modeParents.get(mode), n = 0; m && n < 32; m = modeParents.get(m), n++) out.push(m); return out; }
 function activeMaps(b?: EdBuffer | null) {
   b = b || E.current;
+  hooks.prepareBuffer?.(b);
   const out: EdKeymap[] = [];
   if (b.minibuf && E.mini) { const m = KM('minibuffer-local-map'); if (m) out.push(m); }
   const diff = globalThis.EdSideDiff?.keys(b);
@@ -3628,6 +3633,7 @@ let wideKeys = new Uint32Array(0);
 function renderBuffer(b: EdBuffer, o: EcRenderOpts & { runs: true }): EcRendered;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts): EcRendered | string;
 function renderBuffer(b: EdBuffer, o: EcRenderOpts) {
+  hooks.prepareBuffer?.(b);
   if (b.fileFormat?.binary) return renderBinary(b, o);
   const r = b.rope, lines = o.lines !== false, q = lines ? b.restriction : undefined;
   const n = q?.e ?? r.length, pt = o.pt === undefined ? b.pt : o.pt;

@@ -8,34 +8,6 @@
 (require 'outline-folds)
 (require 'outline-edit)
 
-;;;; Variables the frame runtime and the server bind
-
-;; Files open in the mode: (REGEXP . MODE) pairs, regexps in the JavaScript dialect, tried in order on the
-;; file name before the built-in rules.
-(define auto-mode-alist '(("\\.(md|markdown|mdown)$" . markdown-mode)))
-;; The notes directory of the current editor owner. Empty: paths are relative to the store.
-(define notes-directory "")
-;; What wiki-follow calls with the link target: the frame runtime binds Ed.hooks.openPage here. #f: the
-;; default, which switches to an open page of that name or says that no page opener is installed.
-(define wiki-follow-function #f)
-;; The names wiki-capf offers after [[: note titles and folders, filled by the runtime from the server's
-;; capf-candidates (R10.9). Open Markdown pages are offered as well.
-(define wiki-candidates '())
-;; How a ((reference)) to a page that is not open is resolved: a procedure of the address string returning
-;; the text to show, or #f. The frame runtime binds it; on the server the notes index is used.
-(define resolve-ref-function #f)
-;; The page name of a buffer, for addresses and links: the board binds its card's name here; #f means the file
-;; name without directory and extension (markdown-page-name reads it).
-(defvar-local page-name #f "The page name of this buffer (a string), or #f for the file name without its extension.")
-;; markdown-todo-cycle steps through these states (the tasks view's columns); every other keyword maps onto
-;; one of them through markdown-todo-columns.
-(define markdown-todo-cycle-order '("TODO" "NEXT" "WAITING" "DONE"))
-(define markdown-todo-columns
-  '(("TODO" . "TODO") ("SOMEDAY" . "TODO") ("LATER" . "TODO")
-    ("NEXT" . "NEXT") ("DOING" . "NEXT") ("NOW" . "NEXT")
-    ("WAITING" . "WAITING") ("HOLD" . "WAITING")
-    ("DONE" . "DONE") ("CANCELLED" . "DONE")))
-
 ;;;; The mode
 
 (define-derived-mode markdown-mode text-mode "Markdown"
@@ -140,20 +112,6 @@ a URL or [label](target) as a Markdown link."
   (interactive)
   (unless (%wiki-capf) (user-error "No [[link to complete before point")))
 
-;;;; Journal
-
-(define (journal-file-name day)
-  "The Markdown journal page of DAY (YYYY-MM-DD) under notes-directory."
-  (let ((dir (cond ((string-null? notes-directory) "")
-                   ((string-suffix? "/" notes-directory) notes-directory)
-                   (else (string-append notes-directory "/")))))
-    (string-append dir "journal/" day ".md")))
-
-(define-command (journal-today)
-  "Open today’s journal page, journal/YYYY-MM-DD.md under notes-directory."
-  (interactive)
-  (find-file (journal-file-name (journal-day-string))))
-
 ;;;; The index: unlinked mentions (R11.10)
 
 (define-command (markdown-unlinked-mentions)
@@ -205,8 +163,6 @@ a URL or [label](target) as a Markdown link."
   ">" 'evil-markdown-demote "<" 'evil-markdown-promote)
 (evil-define-key 'visual 'markdown-mode
   "TAB" 'markdown-insert-tab "S-TAB" 'markdown-outdent-list)
-(define owner-fold-map (make-sparse-keymap "owner-fold-map"))
-(define-key owner-fold-map "z a" 'evil-toggle-fold)
 (define-key markdown-mode-map "M-RET" 'markdown-meta-return)
 (define-key markdown-mode-map "C-RET" 'markdown-meta-return)
 (define-key markdown-mode-map "M-<left>" 'markdown-promote-subtree)
@@ -229,7 +185,7 @@ a URL or [label](target) as a Markdown link."
 ;; Not C-c C-m: that is C-c RET, the key that sends a chat (pi.scm).
 (define-key markdown-mode-map "C-c C-u" 'markdown-unlinked-mentions)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
-          '(markdown-tab markdown-ret wiki-follow markdown-follow-ref wiki-copy-ref wiki-capf journal-today
+          '(markdown-tab markdown-ret wiki-follow markdown-follow-ref wiki-copy-ref wiki-capf
             markdown-unlinked-mentions markdown-todo-cycle markdown-todo-cycle-backward))
 
 (provide 'markdown)

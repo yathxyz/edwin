@@ -206,7 +206,7 @@ const sync: SyncClient = {
   on(ev, fn) { let l = this.listeners.get(ev); if (!l) this.listeners.set(ev, l = []); l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; },
   emit(ev, ...args) { const l = this.listeners.get(ev); let handled = false; if (l) for (const fn of l.slice()) { try { if (fn(...args) === true) handled = true; } catch (e) { console.error(e); } } return handled; },
 };
-let bootstrap: PromiseWithResolvers<void> | undefined;
+let bootstrap: (PromiseWithResolvers<void> & { deferScratchMode: boolean }) | undefined;
 let initApplied = false;
 const newRid = () => 'f' + (++sync.ridN);
 function setState(s: string) { if (sync.state === s) return; sync.state = s; sync.emit('state', s); statusChanged(); }
@@ -996,6 +996,7 @@ function applyMeta(b: SyncBuffer, m: Partial<SyncMeta>, ver?: number) {
   if (m.readOnly !== undefined && b.sver >= 0) b.readOnly = !!m.readOnly;
   anchorsChanged(b);
   if (H.bufferMeta && m.locals) H.bufferMeta(b, m.locals, ver ?? b.sver);
+  Ed.hooks.prepareBuffer?.(b);
   statusChanged();
 }
 /* Bring the server's anchors and face ranges into replica coordinates through the inflight and queued edits. */
@@ -2033,20 +2034,24 @@ function finishBootstrap(msg: SyncBootstrapReadyMsg) {
   if (typeof msg.notesRoot === 'string') L.set('notes-directory', msg.notesRoot);
   const op = L.get('open-page'); if (typeof op === 'function') L.set('wiki-follow-function', op);
   L.set('resolve-ref-function', L.D('%sync-resolve-ref', 'address', 'The text an ((ADDRESS)) shows, from the server\'s notes index (R10.4): cached; #f while the answer is on its way.', ([a]: SchemeValue[]) => resolveRef(String(a))));
-  const { resolve } = bootstrap; bootstrap = undefined;
-  const ready = () => { sync.ready = true; sync.emit('ready'); resolve(); };
+  const { deferScratchMode, resolve } = bootstrap; bootstrap = undefined;
+  const ready = () => {
+    Ed.applyInitialScratchOptions();
+    if (!deferScratchMode) Ed.finishStartup();
+    sync.ready = true; sync.emit('ready'); resolve();
+  };
   /* A bundled bootstrap can finish in the same turn as replay. Let its process gate lift before
      publishing readiness so the frame's first local action does not run under that gate. */
   if (Ed.proc.replaying()) setTimeout(ready, 0); else ready();
 }
-async function bootServed({ sources, transport, device, cid, pending }: { sources?: Record<string, string>; transport?: () => EdTransport; device?: string; cid?: string; pending?: unknown } = {}) {
+async function bootServed({ sources, transport, device, cid, pending, deferScratchMode = false }: NonNullable<Parameters<EdApi['bootServed']>[0]> = {}) {
   if (sync.booted) throw new Error('Ed.bootServed was already called');
   sync.booted = true;
   if (sources) { host.sources = sources; host.config = name => (Object.prototype.hasOwnProperty.call(sources, name) ? sources[name] : null); }
   /* R4.12: the browser's lmacs:file:* and edwin:* stores are not read in served mode. */
   if (host.kind === 'browser') { host.pageStorage = host.storage; host.storage = memoryStorage(); }
   const notServer = L.D<SchemeProcedure>('%image-server?', '', '#f: this runtime is a frame (sync.js).', () => false); notServer.where = 'both';
-  Ed.boot({ served: true });
+  Ed.boot({ served: true, deferScratchMode: true });
   /* gptel's commands are edwind's (scm/gptel.scm): they replace the page's own (ai.ts), which a served frame
      cannot use, having neither the artifact runtime nor a key in the browser (R12.2). */
   if (host.config('gptel.scm') !== null) { try { L.evalText("(require 'gptel)"); } catch (e) { Ed.message(`Error in gptel.scm: ${Ed.errorText(e)}`); } }
@@ -2061,7 +2066,7 @@ async function bootServed({ sources, transport, device, cid, pending }: { source
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) importPending(pending as (SyncPending | null)[]);
-  const { promise } = bootstrap = Promise.withResolvers<void>();
+  const { promise } = bootstrap = { ...Promise.withResolvers<void>(), deferScratchMode };
   start({ transport, device, cid });
   await promise;
   return sync as SyncClient & EdSyncApi;
