@@ -194,6 +194,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("pickers.scm", include_str!("../../scm/pickers.scm")),
     ("process.scm", include_str!("../../scm/process.scm")),
     ("prog.scm", include_str!("../../scm/prog.scm")),
+    ("snippets.scm", include_str!("../../scm/snippets.scm")),
     ("strudel.scm", include_str!("../../scm/strudel.scm")),
     ("syntax-motion.scm", include_str!("../../scm/syntax-motion.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),

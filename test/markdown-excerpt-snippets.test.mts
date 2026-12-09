@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { excerptFixture } from './excerpt-fixture.mts';
+
+const { ed, Ed, E, L, ev, command, openNote, groups } = await excerptFixture();
+const prefix = 'outside one\n```scheme\n', suffix = '\n```\noutside two\n';
+
+test('a prompted expansion is one bounded edit; read-only and cancellation leave no edit', async () => {
+  const body = '( tag)\n(unchanged)';
+  const initial = prefix + body + suffix;
+  const { source, view, pane } = await openNote(initial, prefix.length);
+  const sibling = Ed.splitWindow(pane, 'below');
+  ev('(scheme-mode) (define-snippet \'scheme-mode "tag" "${1:name}-$1$0")');
+  ev('(narrow-to-region 2 6) (goto-char 6)');
+  sibling.pt = 1;
+  const history = groups(source);
+  source.readOnly = true;
+  await command('yas-expand');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(E.mini, null);
+  source.readOnly = false;
+  await command('yas-expand');
+  assert.equal(E.mini?.prompt, 'name: ');
+  await ed.type('discarded');
+  await ed.keys('C-g');
+  assert.equal(source.text, initial);
+  assert.equal(groups(source), history);
+  assert.equal(E.current, view);
+  await ed.keys('TAB');
+  assert.equal(E.mini?.prompt, 'name: ');
+  await ed.type('run');
+  await ed.keys('RET');
+  assert.equal(source.text, prefix + '( run-run)\n(unchanged)' + suffix);
+  assert.equal(groups(source), history + 1);
+  assert.equal(ev('(point)'), 10);
+  assert.equal(sibling.pt, 1);
+  await command('undo');
+  assert.equal(source.text, initial);
+});
+
+test('an accepted snippet cannot act on a different excerpt with the same name', async () => {
+  const body = 'first\n', initial = prefix + body + suffix + prefix + 'second' + suffix;
+  const { source, view, pane } = await openNote(initial, prefix.length);
+  Ed.deleteOtherWindows(pane);
+  ev('(scheme-mode) (define-snippet \'scheme-mode "tag" "${1:name}$0")');
+  await command('yas-insert-snippet');
+  assert.equal(E.mini?.prompt, 'Snippet: ');
+  await ed.type('tag');
+  await ed.keys('RET');
+  assert.equal(E.mini?.prompt, 'name: ');
+  L.call('kill-buffer', [view]);
+  const later = L.call('make-fence-excerpt', [source, initial.indexOf('second') + 1, view.name]);
+  assert.equal(later.name, view.name);
+  Ed.setWindowBuffer(later, pane);
+  await ed.type('incorrect');
+  await ed.keys('RET');
+  assert.equal(E.current, later);
+  assert.equal(source.text, initial);
+  assert.match(E.echo, /snippet target changed/i);
+});

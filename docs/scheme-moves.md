@@ -17,7 +17,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | 8 ✓ | Themes, centered/visual-line modes, ligatures and frame zoom are in Scheme | 85 | `display-preference` and `frame-text-size`; renderer and native sizing stay in the host | Frame-local versus global settings; CSS/terminal parity |
 | 9 ✓ | Evil register puts, yank range extraction, and register/mark reports are in Scheme; mark set/go already were | 265 | `evil-read-register` and `evil-store-yank!`; existing marker access and `buffer-set-table!` cover reports | Clipboard grants and automatic registers, kill coalescing, cursor replay and position tracking stay in the host |
 | 10 ✓ | Lisp expression/list/defun motions and `transpose-sexps` are in Scheme | 85 | `scan-syntax` reads cached syntax without moving point or crossing the accessible bounds | Scan failures after partial motion, nested syntax/quotes, narrow bounds and repeated scans |
-| 11 | Explicit snippet expansion (`stack.ts`); keep TAB triggering in the host | 60 | Host expansion session with tracked placeholders, prompt cancellation and buffer ownership | Undo grouping across prompts, C-g and async focus changes, TAB latency |
+| 11 ✓ | Explicit snippet expansion and the expansion body shared by TAB are in Scheme | 60 | `snippet-definition` returns the registered template or a bounded trigger; TAB detects the trigger in the host | Track the original buffer/window through prompts; commit once, and never resolve a fence excerpt by name |
 | 12 | Directional windows, rotation, winner history, tabs and saved layouts (`editor-prims.ts`, `window-tabs.ts`, `window-layouts.ts`) | 550 | Window geometry and point setters for wrappers; transactional tab/layout snapshot and restore APIs | Shared buffers, independent window points, detached previews, native/browser layouts and async restores |
 | 13 | Notes (`notes.ts`, `brain.ts`, `brain-status.ts`): date picker, dailies, journal, links, agenda and task commands; not a separate Org major mode | 1,650 | Typed date/wall-clock and structured cancellable Brain record/query interfaces; raw server eval cannot enforce displayed revisions | Attach/detach, stale rows, remote/local paths, save and projection lifetimes |
 | 14 | File tree (`file-tree.ts`): backend resolution, pagination, path reader; Dired commands and view policy already in `scm/dired*.scm` | 480 | None for Dired policy; split generic path readers from cancellable listing/routing before moving more | Backend choice, SSH, permissions, C-g, stale listings and save races |
@@ -53,6 +53,6 @@ Report buffers also need a way to replace display text and reset history,
 and `list-buffers` needs the human-readable mode name. These are separate
 interfaces. Row 7 stays in TypeScript; none of those interfaces was added.
 
-Resume with row 8. Keep feature policy in Scheme, not behind a new
+Resume with row 12. Keep feature policy in Scheme, not behind a new
 command-shaped primitive. Measure both evaluators and test the accessible
-range, read-only behavior, undo and two views of one buffer.
+range, read-only behavior, undo, two views of one buffer and fence excerpts.

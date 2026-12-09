@@ -2742,9 +2742,7 @@ declare var EdInline: {
 } | undefined;
 /* stack.ts: snippets. */
 interface YasApi {
-  keyAt(b: EdBuffer): { start: number; snippet: { template: string; [k: string]: unknown }; [k: string]: unknown } | null;
-  expand(b: EdBuffer): Promise<boolean>;
-  snippets: unknown;
+  keyAt(b: EdBuffer): SchemeValue[] | false;
 }
 /* stack.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
 interface EdModuleExports {

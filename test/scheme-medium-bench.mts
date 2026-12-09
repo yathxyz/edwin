@@ -116,3 +116,27 @@ else if (group === 'registers') {
     return [t];
   });
 }
+else if (group === 'snippets') {
+  ev('(fundamental-mode) (evil-emacs-state) (define-snippet #t "tag" "<${1:name}>$1$0")');
+  for (const [name, run] of [
+    ['yas-expand', () => command('yas-expand')], ['TAB expansion', () => keys('TAB')],
+  ] as const) await measure(`${name} (open / commit)`, async delta => {
+    b.text = 'tag'; b.pt = 3;
+    const open = await delta(run);
+    assert.equal(E.mini?.prompt, 'name: ');
+    const commit = await delta(() => keys('RET'));
+    assert.equal(b.text, '<name>name');
+    return [open, commit];
+  });
+  await measure('yas-insert-snippet (open / select / commit)', async delta => {
+    b.text = ''; b.pt = 0;
+    const open = await delta(() => command('yas-insert-snippet'));
+    assert.equal(E.mini?.prompt, 'Snippet: ');
+    await type('tag');
+    const select = await delta(() => keys('RET'));
+    assert.equal(E.mini?.prompt, 'name: ');
+    const commit = await delta(() => keys('RET'));
+    assert.equal(b.text, '<name>name');
+    return [open, select, commit];
+  });
+}

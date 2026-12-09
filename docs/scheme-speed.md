@@ -421,3 +421,21 @@ column walker rather than rescanning the prefix at each column.
 Mark reports list only accessible marks and clip the displayed line to the
 restriction. Emacs kill coalescing, yank-pop state, jump history and macro
 key replay remain host responsibilities. No median crossed 16 ms.
+
+## Explicit snippet expansion
+
+The `snippets` group measures a named field, a repeated reference and `$0`.
+The minibuffer open, selection and final acceptance are separate samples.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `yas-expand` (open / commit) | 0.017 / 0.050 → 0.095 / 0.187 | 0.013 / 0.045 → 0.081 / 0.162 |
+| TAB expansion (open / commit) | 0.021 / 0.034 → 0.071 / 0.108 | 0.016 / 0.028 → 0.061 / 0.081 |
+| `yas-insert-snippet` (open / select / commit) | 0.019 / 0.062 / 0.042 → 0.057 / 0.114 / 0.104 | 0.015 / 0.056 / 0.037 → 0.051 / 0.115 / 0.090 |
+
+`snippet-definition` provides registry data. `snippet-keys` only supplied
+names; the host's TAB trigger also needs the same bounded trigger lookup.
+Scheme owns field prompts, replacement, indentation policy and point
+placement. Existing markers and window/buffer objects validate the target
+after a prompt. TAB detection and the no-snippet path remain in the host.
+No median crossed 16 ms.

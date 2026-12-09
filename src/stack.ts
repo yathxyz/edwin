@@ -244,49 +244,22 @@ D('define-snippet', 'mode key template [doc]', 'Define a snippet: in buffers of 
 D('snippet-keys', '[mode]', 'The snippet keys defined for MODE (default: the current buffer’s mode).', ([mode]: SchemeValue[]) => listOf([...new Set(snippetsFor(L.absent(mode) ? cur().mode : nameOf(mode)).flatMap(m => [...m.keys()]))]));
 /* The snippet key ending at point, when point is at the end of the word. */
 function keyAt(b: EdBuffer) {
-  const t = b.rope;
-  if (b.pt < t.length && KEYCH.test(t.at(b.pt)!)) return null;
-  let s = b.pt;
-  while (s > 0 && KEYCH.test(t.at(s - 1)!)) s--;
-  if (s === b.pt) return null;
-  const key = t.slice(s, b.pt), sn = lookupSnippet(b.mode, key);
-  return sn ? { start: s, key, snippet: sn } : null;
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const end = b.pt;
+  if (end <= lo || end > hi || (end < t.length && KEYCH.test(t.at(end)!))) return false;
+  let start = end;
+  while (start > lo && KEYCH.test(t.at(start - 1)!)) start--;
+  if (start === end || (start === lo && lo > 0 && KEYCH.test(t.at(lo - 1)!))) return false;
+  const found = lookupSnippet(b.mode, t.slice(start, end));
+  return found ? [start + 1, end + 1, found.template] : false;
 }
-async function expandTemplate(b: EdBuffer, start: number, end: number, tpl: string) {
-  const fields: { n: string; name: string }[] = [];
-  for (const m of tpl.matchAll(/\$\{(\d+):([^}]*)\}/g)) if (!fields.some(f => f.n === m[1])) fields.push({ n: m[1], name: m[2] });
-  fields.sort((a, c) => +a.n - +c.n);
-  const vals: Record<string, string> = {};
-  for (const f of fields) { const v = await Ed.readMini(f.name + ': ', '', null, { kind: 'snippet ' + f.name }); vals[f.n] = v || f.name; }
-  let text = tpl.replace(/\$\{(\d+):([^}]*)\}/g, (m, n, d) => vals[n] ?? d).replace(/\$(\d+)/g, (m, n) => (n === '0' ? '\u0000' : vals[n] ?? ''));
-  const cut = text.indexOf('\u0000'), after = cut >= 0 ? cut : text.length;
-  text = text.replace(/\u0000/g, '');
-  /* $0 as a line of the expansion and a distance from that line's end, which indenting keeps. */
-  const before = text.slice(0, after), zLine = before.split('\n').length - 1;
-  const zEol = text.indexOf('\n', after), zFromEnd = (zEol < 0 ? text.length : zEol) - after;
-  const lines = text.split('\n').length;
-  if (!Ed.isLisp(b) && lines > 1) {
-    /* yas-indent-line fixed: the lines after the first take the indentation of the key's line. */
-    const t = b.rope, ls = Ed.bol(t, start);
-    let ie = ls; while (ie < start && (t.at(ie) === ' ' || t.at(ie) === '\t')) ie++;
-    const ind = t.slice(ls, ie);
-    if (ind) text = text.split('\n').map((l, i) => (i ? ind + l : l)).join('\n');
-  }
-  Ed.replaceText(b, start, end, text);
-  const first = Ed.lineNoB(b, start);
-  /* yas-indent-line auto: in Lisp every line of the expansion, the key's line too, is indented as TAB would. */
-  if (Ed.isLisp(b)) for (let i = 0; i < lines; i++) { b.pt = Ed.lineStartB(b, first + i); Ed.indentLine(b); }
-  b.pt = Math.max(Ed.lineStartB(b, first + zLine), Ed.eol(b.rope, Ed.lineStartB(b, first + zLine)) - zFromEnd);
-  return true;
-}
-async function expand(b: EdBuffer) { const s = keyAt(b); if (!s) return false; return expandTemplate(b, s.start, b.pt, s.snippet.template); }
-CMD('yas-expand', '*', '', 'Expand the snippet key before point (TAB in Insert state).', async () => { if (!await expand(cur())) signal('user-error', 'No snippet key before point'); return false; });
-CMD('yas-insert-snippet', async () => {
-  const keys = arr(L.call('snippet-keys', []));
-  if (!keys.length) signal('user-error', `No snippets for ${cur().mode}`);
-  return [await Ed.readMini('Snippet: ', '', () => keys as string[], { kind: 'snippet', require: true, annotate: k => { const s = lookupSnippet(cur().mode, k); return s ? s.doc || s.template.split('\n')[0] : ''; } })];
-}, 'KEY', 'Insert the snippet KEY at point, asking for its fields.', async ([key]: SchemeValue[]) => { const b = cur(), s = lookupSnippet(b.mode, str(key)); if (!s) signal('user-error', `No snippet ${key}`); await expandTemplate(b, b.pt, b.pt, s!.template); return false; });
-globalThis.Yas = { keyAt, expand, snippets };
+D('snippet-definition', '[KEY [BUFFER]]', 'Read #(TEMPLATE DOC) for KEY in BUFFER’s mode, or #f. Without KEY, look up the trigger at point and return #(START END TEMPLATE), or #f.', ([key, buffer]: SchemeValue[]) => {
+  const b = Ed.toBuffer(buffer);
+  if (L.absent(key)) return keyAt(b);
+  const snippet = lookupSnippet(b.mode, str(key));
+  return snippet ? [snippet.template, snippet.doc] : false;
+});
+globalThis.Yas = { keyAt };
 
 /* ---------- page display preferences ---------- */
 const paletteNames = { light: 'modus-operandi-tinted', dark: 'modus-vivendi-tinted' } as const;
