@@ -15,7 +15,7 @@
   (if (bound? '%strudel-stop) (%strudel-stop) (message "~a" (strudel--browser-only))))
 
 (babel-define-executor "strudel"
-  (lambda (code block bindings env) (cons 'error (strudel--browser-only))))
+                       (lambda (code block bindings env) (cons 'error (strudel--browser-only))))
 
 (when (bound? '%strudel-run)
   (babel-define-frame-executor "strudel" %strudel-run strudel-stop))
