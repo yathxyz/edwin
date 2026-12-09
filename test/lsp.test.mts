@@ -373,6 +373,12 @@ test('a broken stream and an initialize past its time count as ends: the child i
   Object.assign(Ed.lsp.timing, { connect: 1500, restartMax: 0 });
   const h = fake('hang');
   const [b] = project('hung');
+  // The timeout writes cancellation before killing the child. Whether the child logs it is a race.
+  const sent: { method: string; id?: number; params?: { id: number } }[] = [], write = proc.write;
+  test.mock.method(proc, 'write', (id: number, text: string) => {
+    sent.push(JSON.parse(text.slice(text.indexOf('\r\n\r\n') + 4)));
+    return write(id, text);
+  });
   run('eglot', b);
   const t = Ed.lsp.sessionOf(b);
   await until(() => methods(h.lines()).includes('initialize'), 'the server got initialize');
@@ -382,7 +388,8 @@ test('a broken stream and an initialize past its time count as ends: the child i
   test.mock.timers.tick(1);
   await until(() => t.state === 'failed', 'giving up on initialize');
   assert.match(t.why, /^initialize: no answer from the language server in 1.5 s$/);
-  assert.deepEqual(methods(h.lines()), ['initialize']);
+  assert.deepEqual(sent.map(m => m.method), ['initialize', '$/cancelRequest']);
+  assert.deepEqual(sent[1].params, { id: sent[0].id });
   await until(() => proc.running().length === 0, 'the hung child killed');
   await Ed.lsp.shutdown(t);
 });

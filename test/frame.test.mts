@@ -428,26 +428,29 @@ test('served inventory fails on a rejected root and reports skipped descendants'
   await core.bootServed({ transport: transport(dir.cfg.socket) });
   t.after(() => core.sync.shutdown());
   const call = core.sync.call;
-  core.sync.call = (opts: { cmd: string; args: { dir: string }[] }) => {
-    if (opts.cmd !== 'fs-list') return call(opts);
-    if (opts.args[0].dir === 'readable') return Promise.resolve({ value: { entries: [
-      { name: 'a.txt', kind: 'file' }, { name: 'inaccessible', kind: 'dir' },
-    ] } });
-    return Promise.resolve({ error: { condition: 'refused_path', report: 'Permission denied' } });
-  };
+  t.mock.method(core.sync, 'call', (opts: { cmd: string; args: { dir: string }[] }) => {
+    if (opts.cmd === 'fs-project-files') {
+      if (opts.args[0].dir === 'inaccessible')
+        return Promise.resolve({ error: { condition: 'refused_path', report: 'Permission denied' } });
+      if (opts.args[0].dir === 'readable')
+        return Promise.resolve({ value: { names: ['readable/a.txt'], skippedDirs: 1 } });
+    }
+    return call(opts);
+  });
   l.set('project-root', 'inaccessible');
   core.feedKey('<cmd:command-palette>');
-  let job: EdwinCore;
-  const inventory = () => core.jobs.list().find((j: { name: string }) => j.name === 'Palette project files');
-  await until(() => (job = inventory())?.state === 'failed', 'failed inventory');
-  assert.match(core.E.miniFlash || core.E.echo, /Cannot list project inaccessible: Permission denied/);
+  const inventory = (root: string) => core.jobs.list().find((j: EdwinCore) => j.name === 'Palette project files' && j.owner === root);
+  await until(() => inventory('inaccessible')?.state === 'failed', 'failed inventory');
+  assert.match(core.E.miniFlash || core.E.echo, /Cannot list project: Permission denied/);
   core.feedKey('C-g');
   await core.whenIdle();
-  const failed = job;
   l.set('project-root', 'readable');
   core.feedKey('<cmd:command-palette>');
-  await until(() => (job = inventory()) && job !== failed && job.state === 'done', 'partial inventory');
-  assert.match(job.progress.message, /Partial project inventory: skipped 1 unreadable directory/);
+  await until(() => inventory('readable')?.state === 'done', 'partial inventory');
+  assert.match(inventory('readable').progress.message, /skipped 1 unreadable directory/);
+  assert.match(core.E.mini.status, /skipped 1 unreadable directory/);
+  for (const k of 'f:readable/a.txt') core.feedKey(k);
+  await until(() => core.miniView().items.some((item: { label: string }) => item.label === 'readable/a.txt'), 'a readable file is still offered');
   core.feedKey('C-g');
   await core.whenIdle();
 });
