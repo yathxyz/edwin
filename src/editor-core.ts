@@ -287,6 +287,15 @@ hooks.excerptChanged = (source, ops) => {
       s.range = { rope, start: bounds.start, end: bounds.end };
     }
     s.visible = accessibleFence(source, s.bounds, s.closeEnd) ? s.bounds : null;
+    if (ops && version !== s.version && !(old && s.visible)) {
+      // The projection is masked at one or both ends of this batch; its
+      // restriction still belongs to the same source characters.
+      const q = old ? b.restriction : hiddenExcerptRestriction.get(b);
+      if (q) {
+        q.s = projectExcerptPosition(prev, s.bounds, ops, q.s, 'before');
+        q.e = projectExcerptPosition(prev, s.bounds, ops, q.e, 'after');
+      }
+    }
     if (old || s.visible) globalThis.Ed.syncExcerpt(b, old, s.visible, ops && version + ops.length === source.ver ? ops : null);
   }
 };
@@ -1620,19 +1629,23 @@ function shiftExcerptStarts(b: EdBuffer, pos: number, del: number, ins: number) 
 }
 /* Move projected state in source coordinates, clipping out the structural newline.
    The command's own pane already followed its logical splices during planning. */
-function rebaseExcerptCoordinates(b: EdBuffer, old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null) {
-  const length = next ? next.end - next.start : 0, shift = globalThis.EdOT.shiftMarker;
-  const map = (p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker) => {
-    if (old && next && ops) {
-      p += old.start;
-      for (const [pos, del, ins] of ops) {
-        if (marker && p >= pos && p < pos + del.length) marker.dead = true;
-        p = shift(p, bias, pos, del.length, ins.length);
-      }
-      p -= next.start;
+function projectExcerptPosition(old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null,
+    p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker) {
+  if (!next) return 0;
+  if (old && ops) {
+    p += old.start;
+    for (const [pos, del, ins] of ops) {
+      if (marker && p >= pos && p < pos + del.length) marker.dead = true;
+      p = globalThis.EdOT.shiftMarker(p, bias, pos, del.length, ins.length);
     }
-    return Math.max(0, Math.min(p, length));
-  };
+    p -= next.start;
+  }
+  return Math.max(0, Math.min(p, next.end - next.start));
+}
+function rebaseExcerptCoordinates(b: EdBuffer, old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null) {
+  const length = next ? next.end - next.start : 0;
+  const map = (p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker) =>
+    projectExcerptPosition(old, next, ops, p, bias, marker);
   const q = b.restriction;
   // Keep view-local narrowing dormant while a source restriction masks the whole view.
   if (q && next) { q.s = map(q.s, 'before'); q.e = map(q.e, 'after'); }
