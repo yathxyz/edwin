@@ -713,6 +713,93 @@ On whole lines the first line and its indentation stay."
 
 (put 'evil-ex-join 'evil-repeat 'abort)
 
+(define evil-ex--signed-integer (regexp "-?\\d+"))
+
+(define (evil-ex--sort-number line)
+  (let ((hit (regexp-match evil-ex--signed-integer line)))
+    (if hit (inexact (string->number (car hit))) -inf.0)))
+
+(define (evil-ex--line-body text)
+  (if (string-suffix? "\n" text) (substring text 0 (- (string-length text) 1)) text))
+
+(define (evil-ex--line-ending text)
+  (if (string-suffix? "\n" text) "\n" ""))
+
+(define (evil-ex--unique-lines lines key-of)
+  (let loop ((lines lines) (previous #f) (out '()))
+    (if (null? lines) (reverse out)
+        (let ((key (key-of (car lines))))
+          (loop (cdr lines) key (if (equal? previous key) out (cons (car lines) out)))))))
+
+(define-command (evil-ex-sort beg end options descending?)
+  "Sort lines (:sort). Options: i ignore case, n numeric, u unique. :sort! reverses the order."
+  (interactive "*<%><a><!>")
+  (let* ((start (max beg (point-min)))
+         (stop (min end (point-max)))
+         (text (buffer-substring start stop))
+         (lines (list->vector (string-split (evil-ex--line-body text) #\newline)))
+         (opts (or options ""))
+         (fold? (string-contains opts "i"))
+         (text-key (if fold? string-downcase identity))
+         (keys (cond ((string-contains opts "n") (map-columns evil-ex--sort-number lines))
+                     (fold? (map-columns text-key lines))
+                     (else lines)))
+         (ordered (vector->list (order-by-columns lines keys)))
+         (ordered (if descending? (reverse ordered) ordered))
+         (ordered (if (string-contains opts "u") (evil-ex--unique-lines ordered text-key) ordered))
+         (output (string-append (string-join ordered "\n") (evil-ex--line-ending text))))
+    (unless (string=? text output) (replace-region start stop output))
+    (goto-char start))
+  #f)
+
+;; Swap the two adjoining line blocks without rewriting the rest of the buffer.
+;; The block that was last determines whether the resulting span ends in a newline.
+(define (evil-ex--swap-lines start middle end)
+  (let ((left (buffer-substring start middle))
+        (right (buffer-substring middle end)))
+    (replace-region start end
+                    (string-append (evil-ex--line-body right) "\n" (evil-ex--line-body left) (evil-ex--line-ending right)))))
+
+(define (evil-ex--transfer-lines beg end address copy?)
+  (let* ((lo (point-min)) (hi (point-max))
+         (start (max beg lo)) (stop (min end hi))
+         (first (line-number-at-pos start))
+         (last (line-number-at-pos (max start (- stop 1))))
+         (top (line-number-at-pos lo))
+         (bottom (line-number-at-pos (max lo (- hi 1))))
+         ;; Point can be on the virtual row after a final newline, which has no line to transfer.
+         (count (if (> first bottom) 0 (+ 1 (- last first))))
+         (line (or (evil-ex-address-line address) (user-error "E14: Invalid address")))
+         (target (if (= line 0) (- top 1) line)))
+    (unless (or (= line 0) (<= top line bottom)) (user-error "E16: Invalid range"))
+    (when (and (not copy?) (<= first target) (< target last))
+      (user-error "E134: Cannot move a range of lines into itself"))
+    (when (> count 0)
+      (let ((at (if (= target bottom) hi (max lo (%absolute-line-position (+ target 1))))))
+        (cond (copy?
+               (let* ((body (evil-ex--line-body (buffer-substring start stop)))
+                      (text (if (or (= at lo) (< at hi) (eqv? (char-before at) #\newline))
+                                (string-append body "\n")
+                                (string-append "\n" body))))
+                 (replace-region at at text)))
+              ((< at start) (evil-ex--swap-lines at start stop))
+              ((> at stop) (evil-ex--swap-lines start stop at)))))
+    (let ((landing (if (and (not copy?) (>= target last)) target (+ target count))))
+      (goto-char (%absolute-line-position (max top landing) #t))))
+  #f)
+
+(define-command (evil-ex-move beg end address)
+  "Move the lines below line ADDRESS (:m ADDRESS, 0 for the top)."
+  (interactive "*<L><a>")
+  (evil-ex--transfer-lines beg end address #f))
+
+(define-command (evil-ex-copy beg end address)
+  "Copy the lines below line ADDRESS (:t ADDRESS or :co ADDRESS)."
+  (interactive "*<L><a>")
+  (evil-ex--transfer-lines beg end address #t))
+
+(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(evil-ex-sort evil-ex-move evil-ex-copy))
+
 (evil-define-command (evil-join count)
   "Join COUNT lines, at least two, with single spaces (J)."
   (interactive "<c>")
@@ -1169,6 +1256,16 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
         (else (kill-buffer))))
+
+(define-command (evil-window-prev)
+  "Select the previous window (C-w W)."
+  (other-window -1))
+
+(define-command (evil-window-new)
+  "Split the window and show a new empty buffer (C-w n)."
+  (split-window-below)
+  (other-window 1)
+  (set-window-buffer (selected-window) (get-buffer-create (generate-new-buffer-name "*new*"))))
 
 (evil-define-command (evil-window-split-file file)
   "Split the window below; show FILE in the new one (:sp)."

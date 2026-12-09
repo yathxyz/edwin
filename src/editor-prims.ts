@@ -542,7 +542,6 @@ CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one 
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
-CMD('other-window', 'p', 'count', 'Select the COUNTth next window (C-x o, M-o).', ([n]) => { const ws = Ed.windowList(); const k = ws.indexOf(E.sel!); Ed.selectWindow(ws[((k + optNum(n, 1)) % ws.length + ws.length) % ws.length]); return false; });
 CMD('winner-undo', '', '', 'Go back to the previous window arrangement (C-c <left>).', () => {
   if (!E.winHistory.length) signal('user-error', 'No earlier window configuration');
   E.winFuture.push(Ed.winConfig()); Ed.restoreWinConfig(E.winHistory.pop()!); return false;
@@ -574,9 +573,7 @@ for (const dir of ['left', 'right', 'up', 'down'])
     const w = windowInDirection(dir); if (!w) signal('user-error', `No window ${dir}`); Ed.selectWindow(w!); return false;
   });
 alias('evil-window-left', 'windmove-left'); alias('evil-window-right', 'windmove-right'); alias('evil-window-up', 'windmove-up'); alias('evil-window-down', 'windmove-down');
-alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window'); alias('evil-window-next', 'other-window');
-CMD('evil-window-prev', '', '', 'Select the previous window (C-w W).', () => { const ws = Ed.windowList(); const k = ws.indexOf(E.sel!); Ed.selectWindow(ws[(k - 1 + ws.length) % ws.length]); return false; });
-CMD('evil-window-new', '', '', 'Split the window and show a new empty buffer (C-w n).', () => { Ed.splitWindow(E.sel, 'below'); Ed.selectWindow(Ed.windowList()[Ed.windowList().indexOf(E.sel!) + 1]); Ed.setWindowBuffer(Ed.getBufferCreate(L.call('generate-new-buffer-name', ['*new*']) as string)); return false; });
+alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
 CMD('evil-window-rotate-downwards', '', '', 'Rotate the buffers through the windows (C-w r).', () => { const ws = Ed.windowList(); if (ws.length < 2) return false; const bs = ws.map(w => w.buffer), ps = ws.map(w => w === E.sel ? w.buffer.pt : w.pt); ws.forEach((w, i) => { Ed.setWindowBuffer(bs[(i - 1 + ws.length) % ws.length], w); w.pt = ps[(i - 1 + ws.length) % ws.length]; if (w === E.sel) w.buffer.pt = w.pt; }); return false; });
 
 /* ---------- keymaps ---------- */
@@ -2413,7 +2410,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
    buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
    independently and still load before user init. */
-const CONFIG = [['emacs.scm'], ['pickers.scm', 'lazy'], ['evil.scm'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['pickers.scm', 'lazy'], ['evil.scm'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];

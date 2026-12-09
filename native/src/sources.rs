@@ -164,6 +164,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("ai.scm", include_str!("../../scm/ai.scm")),
     ("babel.scm", include_str!("../../scm/babel.scm")),
     ("brain.scm", include_str!("../../scm/brain.scm")),
+    ("calc.scm", include_str!("../../scm/calc.scm")),
     ("changes.md", include_str!("../../docs/changes.md")),
     ("debug.scm", include_str!("../../scm/debug.scm")),
     ("dired-view.scm", include_str!("../../scm/dired-view.scm")),

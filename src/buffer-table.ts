@@ -67,7 +67,7 @@ D('map-columns', 'PROC . INPUTS', 'A column computed by pure PROC from vector IN
   }
   return out;
 });
-D('order-by-columns', 'VALUES . KEYS', 'Stably sort VALUES by successive ascending key columns (strings, finite numbers or booleans; one type per column). Constant keys broadcast. Neither VALUES nor KEYS is changed.', ([values, ...keys]: SchemeValue[]) => {
+D('order-by-columns', 'VALUES . KEYS', 'Stably sort VALUES by successive ascending key columns (strings, non-NaN numbers or booleans; one type per column). Constant keys broadcast. Neither VALUES nor KEYS is changed.', ([values, ...keys]: SchemeValue[]) => {
   const rows = vector(values);
   type Key = string | number | boolean;
   const active: Key[][] = [];
@@ -78,7 +78,7 @@ D('order-by-columns', 'VALUES . KEYS', 'Stably sort VALUES by successive ascendi
     let constant = true, redundant = !!prev;
     for (let i = 0; i < c.length; i++) {
       const x = c[i];
-      if (typeof x !== type || !(typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number' && Number.isFinite(x)))
+      if (typeof x !== type || !(typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number' && !Number.isNaN(x)))
         return signal('wrong-type-argument', 'Expected a column of like sortable keys', x);
       if (x !== c[0]) constant = false;
       if (redundant && x !== prev[i]) redundant = false;

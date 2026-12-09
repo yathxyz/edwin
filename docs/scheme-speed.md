@@ -301,3 +301,48 @@ The host still runs automatic fill after self-insert.
 Joining uses bounded line positions, skips indentation only for the spaced
 variant, and leaves each join in the invoking command's undo group. None of
 these moves added a host primitive or crossed 16 ms in the measurements.
+
+## Window commands, Ex line edits, and quick calculator
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/scheme-cheap-bench.mts direct`
+and repeat with `gen`. The TypeScript baseline is `8b31af7838` (set `EDWIN_ROOT`
+to that checkout). Node 24.22.3 on Linux x64; workers off. Each value is the
+median dispatch-to-idle time in milliseconds over 21 samples after five
+warmups. The window prefix, Ex input and calculator typing are outside the
+clock. Results are checked after each sample.
+
+| Key/command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `other-window` (`C-x o`) | 0.031 → 0.052 | 0.027 → 0.125 |
+| `evil-window-prev` (`C-w W`) | 0.026 → 0.044 | 0.025 → 0.101 |
+| `evil-window-new` (`C-w n`) | 0.040 → 0.060 | 0.078 → 0.062 |
+| `:sort` (10,000 lines) | 4.003 → 4.930 | 4.191 → 4.764 |
+| `:sort! iu` (10,000 lines) | 8.905 → 9.058 | 8.362 → 10.397 |
+| `:sort n` (10,000 lines) | 18.145 → 8.186 | 16.673 → 7.760 |
+| `:4999,5001m5010` (10,000-line buffer) | 0.600 → 0.156 | 0.539 → 0.175 |
+| `:4999,5001t5010` (10,000-line buffer) | 0.560 → 0.125 | 0.527 → 0.148 |
+| `quick-calc` (open / RET) | 0.012 / 0.035 → 0.073 / 0.639 | 0.011 / 0.033 → 0.064 / 0.348 |
+| `quick-calc` (32 function calls; open / RET) | 0.016 / 0.067 → 0.079 / 2.227 | 0.020 / 0.075 → 0.077 / 1.546 |
+
+Window selection and the split engine are unchanged; Scheme chooses the next
+view and the buffer to display.
+
+The sort input is deterministically shuffled. Calling Scheme from the sort
+comparator took 37.814 / 32.445 ms for plain sort (direct / generator),
+37.339 / 33.659 ms for `! iu`, and 40.103 / 31.244 ms for `n`. The shipped
+version computes each key once in Scheme and uses the existing native
+`order-by-columns` comparator. It handles infinite numeric keys as well as
+finite ones; lines without a number have key `-inf.0`. Scheme owns sort
+options, deduplication, and the edit. Move and copy reuse the Ex address parser
+through `evil-ex-address-line` (a line number, not an edit operation); the
+existing interactive spec returns the selected range, not a destination
+address. Only the affected accessible span is replaced.
+
+The calculator preserves the expression grammar, without invoking the Scheme
+reader or evaluator on the input. It uses four general double-precision
+operations: `fl/` for IEEE division by zero, `flexpt` to avoid exact large
+integer powers, and `fllog2` / `fllog10` to preserve the direct logarithms
+rather than change-of-base rounding. The existing formatter gains `%g` for
+significant-digit output; ordinary Scheme `format` lacked that conversion.
+The host still owns the minibuffer and clipboard. No retained median crossed
+16 ms from below.

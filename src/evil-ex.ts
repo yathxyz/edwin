@@ -331,7 +331,10 @@ function parseRange(b: EdBuffer, s: string): { lines: [number, number] | null; i
   }
   return { lines: [a.line, a.line], i };
 }
-function lastAccessibleLine(b: EdBuffer) { return b.restriction ? lineNo(b.rope, b.restriction.e) : lastLine(b.rope); }
+function lastAccessibleLine(b: EdBuffer) {
+  const q = b.restriction;
+  return q ? lineNo(b.rope, Math.max(q.s, q.e - 1)) : lastLine(b.rope);
+}
 function checkLines(b: EdBuffer, lines: [number, number]): [number, number] {
   let [l1, l2] = lines;
   if (l1 > l2) [l1, l2] = [l2, l1];
@@ -752,47 +755,11 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; }
   return false;
 });
-CMD('evil-ex-sort', '<%><a><!>', 'BEG END OPTIONS REVERSE', 'Sort the lines (:sort). Options: i ignore case, n numeric, u unique. :sort! sorts in reverse.', ([s, e, opts, rev]: [number, number, string | false, SchemeValue]) => {
-  const b = cur(), o = opts === false ? '' : opts;
-  const [a, z] = [s - 1, e - 1];
-  let seg = b.rope.slice(a, z); const nl = seg.endsWith('\n'); if (nl) seg = seg.slice(0, -1);
-  let lines = seg.split('\n');
-  const keyOf = (l: string) => o.includes('i') ? l.toLowerCase() : l;
-  if (o.includes('n')) { const n = (l: string) => { const m = /-?\d+/.exec(l); return m ? +m[0] : -Infinity; }; lines.sort((x, y) => n(x) - n(y)); }
-  else lines.sort((x, y) => keyOf(x) < keyOf(y) ? -1 : keyOf(x) > keyOf(y) ? 1 : 0);
-  if (truthy(rev)) lines.reverse();
-  if (o.includes('u')) lines = lines.filter((l, i) => i === 0 || keyOf(l) !== keyOf(lines[i - 1]));
-  Ed.replaceText(b, a, z, lines.join('\n') + (nl ? '\n' : ''));
-  b.pt = a; return false;
+D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the current point, or return #f if there is no address.', ([arg]: SchemeValue[]) => {
+  if (typeof arg !== 'string') return false;
+  const b = cur();
+  return parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt))?.line ?? false;
 });
-function targetLine(b: EdBuffer) {
-  const arg = E.ex && E.ex.arg ? E.ex.arg.trim() : '';
-  if (!arg) signal('user-error', 'E14: Invalid address');
-  if (arg === '0') return 0;
-  const a = parseAddress(b, arg, 0, lineNo(b.rope, b.pt));
-  if (!a) signal('user-error', 'E14: Invalid address');
-  return a!.line;
-}
-function moveOrCopy(copy: boolean) {
-  const b = cur(), t = b.text, [l1, l2] = exLines(), dest = targetLine(b);
-  if (!copy && dest >= l1 && dest < l2) signal('user-error', 'E134: Cannot move a range of lines into itself');
-  const all = t.split('\n'); const trailing = t.endsWith('\n'); if (trailing) all.pop();
-  const block = all.slice(l1 - 1, l2);
-  let out;
-  if (copy) { out = all.slice(0, dest).concat(block, all.slice(dest)); }
-  else {
-    const rest = all.slice(0, l1 - 1).concat(all.slice(l2));
-    const d = dest >= l2 ? dest - block.length : dest;
-    out = rest.slice(0, d).concat(block, rest.slice(d));
-  }
-  const nt = out.join('\n') + (trailing ? '\n' : '');
-  Ed.replaceText(b, 0, t.length, nt);
-  const lastMoved = copy ? dest + block.length : (dest >= l2 ? dest : dest + block.length);
-  b.pt = firstNonBlank(b.rope, lineStartOf(b.rope, Math.max(1, lastMoved)));
-  return false;
-}
-CMD('evil-ex-move', '', '', 'Move the lines below line ADDRESS (:m ADDRESS, 0 for the top).', () => moveOrCopy(false));
-CMD('evil-ex-copy', '', '', 'Copy the lines below line ADDRESS (:t ADDRESS or :co ADDRESS).', () => moveOrCopy(true));
 const OPTS = (): Record<string, () => boolean> => ({
   number: () => { const v = L.get('display-line-numbers'); return truthy(v); },
   relativenumber: () => L.get('display-line-numbers') === intern('relative'),
@@ -854,7 +821,7 @@ CMD('evil-ex-marks', '', '', 'List the marks in this buffer (:marks).', () => {
   showList('*Marks*', `mark  line   col  text\n${rows.join('\n')}\n`);
   return false;
 });
-for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-sort', 'evil-ex-move', 'evil-ex-copy', 'evil-ex-repeat-substitute'])
+for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-repeat-substitute'])
   put(n, 'evil-repeat', intern('abort'));
 
 /* ---------- files and buffers for the ex commands ---------- */
