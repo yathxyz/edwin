@@ -5,6 +5,7 @@
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
+/// <reference path="./babel-core.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -1462,6 +1463,8 @@ interface EdHistoryOwner {
 interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
+  /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
+  fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */

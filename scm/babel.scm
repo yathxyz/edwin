@@ -431,6 +431,15 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
 
 ;;;; Keys
 
+(define-command (markdown-select-code-body)
+  "Select the raw body of the closed code or data fence at point (C-c C-v s).
+Point may be on its opener, including for an empty body. Delimiters and the final line separator are not selected."
+  (interactive)
+  (let ((body (%markdown-fence-body-bounds (point))))
+    (unless body (user-error "No accessible closed code body at point"))
+    (push-mark (cdr body) #t #t)
+    (goto-char (car body))))
+
 (define-command (markdown-ctrl-c-ctrl-c)
   "Toggle the Markdown checkbox on this line, or run the source block at point (C-c C-c)."
   (interactive) (:where 'frame)
@@ -445,8 +454,9 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
 (define-key markdown-mode-map "C-c C-v t" 'babel-tangle)
 (define-key markdown-mode-map "C-c C-v k" 'babel-remove-result)
 (define-key markdown-mode-map "C-c C-v r" 'babel-reset-environment)
+(define-key markdown-mode-map "C-c C-v s" 'markdown-select-code-body)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
-          '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle))
+          '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle markdown-select-code-body))
 
 (provide 'babel)
 ;;; babel.scm ends here

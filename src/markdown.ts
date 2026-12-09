@@ -285,51 +285,54 @@ function emphasize(s: string, cls: Uint8Array, off: number, base: number, free: 
   }
 }
 
-/* Index candidate lines separately from the effective delimiters. A candidate inside code may be
-   literal: closing requires the opener's character, at least its length, and no info string. */
-function fenceCandidate(line: string, pos: number, re: RegExp): MdFence | undefined {
-  const m = re.exec(line);
-  if (!m) return;
-  const run = /(`{3,}|~{3,})/.exec(m[0]);
-  if (!run) return;
-  const start = m.index + run.index, ch = run[0][0];
-  let end = start + run[0].length;
-  while (line[end] === ch) end++;
-  const tail = line.slice(end);
-  return { pos, ch, len: end - start, close: !/\S/.test(tail), open: ch === '~' || !tail.includes('`') };
-}
-function delimiters(candidates: MdFence[], fm: number) {
-  const list: number[] = [];
-  let open: MdFence | undefined;
-  for (const f of candidates) {
-    if (f.pos <= fm) continue;
-    if (!open) {
-      if (f.open) { open = f; list.push(f.pos); }
-    } else if (f.close && f.ch === open.ch && f.len >= open.len) {
-      open = undefined; list.push(f.pos);
-    }
+/* Use the same candidate/pairing reader as Babel. Markdown rendering keeps its legacy indentation,
+   whitespace and front-matter rules; selecting a body needs the same effective pair in both. */
+const MD_FENCE_PREFIX = /^[ \t]*(?:`{3,}|~{3,})/;
+function addFenceCandidates(r: EdText, pos: number, end: number, c: MdCandidates, re: RegExp) {
+  const { fenceCandidate } = globalThis.EdBabelCore, line = r.slice(pos, end);
+  if (MD_FENCE_PREFIX.test(line)) {
+    const f = fenceCandidate(line, pos, re);
+    if (f) c.markdown.push(f);
   }
-  return list;
+  // Babel also recognizes bare CR; Markdown uses the editor's LF-based physical rows.
+  for (let from = 0;;) {
+    const cr = line.indexOf('\r', from);
+    const f = fenceCandidate(cr < 0 && !from ? line : line.slice(from, cr < 0 ? line.length : cr), pos + from);
+    if (f) c.babel.push(f);
+    if (cr < 0) break;
+    from = cr + 1;
+  }
 }
-function fenceIndex(b: MdFenceBuffer) {
-  let c = b._mdf as MdFences | undefined;
-  if (c && c.ver === b.ver) return c.list;
+function fenceCandidates(r: EdText, re: RegExp): MdCandidates {
+  const c: MdCandidates = { markdown: [], babel: [] };
+  // Rope searches find the candidate rows without flattening the buffer.
+  let tick = r.indexOf('```'), tilde = r.indexOf('~~~');
+  while (tick >= 0 || tilde >= 0) {
+    const p = tick < 0 ? tilde : tilde < 0 ? tick : Math.min(tick, tilde);
+    const end = eol(r, p);
+    addFenceCandidates(r, bol(r, p), end, c, re);
+    if (tick >= 0 && tick < end) tick = r.indexOf('```', end + 1);
+    if (tilde >= 0 && tilde < end) tilde = r.indexOf('~~~', end + 1);
+  }
+  return c;
+}
+function delimiters(c: MdCandidates, mdFrom: number, babelFrom: number) {
+  const { fenceDelimiters } = globalThis.EdBabelCore;
+  const list = fenceDelimiters(c.markdown, mdFrom).map(f => f.pos);
+  return { list, babelList: list.length ? fenceDelimiters(c.babel, babelFrom).map(f => f.pos) : [] };
+}
+function readFences(r: EdText, re: RegExp, mdFrom: number) {
+  const candidates = fenceCandidates(r, re);
+  const babelFrom = mdFrom > r.length ? 0 : globalThis.EdBabelCore.frontMatterFrom(r);
+  return { candidates, babelFrom, ...delimiters(candidates, mdFrom, babelFrom) };
+}
+function fenceCache(b: MdFenceBuffer) {
+  const re = rx('notes-fence-regexp'), c = b._mdf as MdFences | undefined;
+  if (c && c.ver === b.ver && c.re === re) return c;
   MD.stats.fenceScans++;
-  const r = b.rope, candidates: MdFence[] = [], re = rx('notes-fence-regexp');
-  /* Rope searches find the candidate lines; do not slice or scan the whole buffer. */
-  for (const needle of ['```', '~~~']) for (let k = r.indexOf(needle); k >= 0; ) {
-    const ls = bol(r, k), le = eol(r, k);
-    if (/^[ \t]*$/.test(r.slice(ls, k))) {
-      const f = fenceCandidate(r.slice(ls, le), ls, re);
-      if (f) candidates.push(f);
-    }
-    k = r.indexOf(needle, le + 1);
-  }
-  candidates.sort((a, z) => a.pos - z.pos);
-  const list = delimiters(candidates, frontMatterEnd(b));
-  b._mdf = { ver: b.ver, list, candidates };
-  return list;
+  return b._mdf = { ver: b.ver, re, ...readFences(b.rope, re, frontMatterEnd(b) + 1) };
 }
+function fenceIndex(b: MdFenceBuffer) { return fenceCache(b).list; }
 /* Fence lines strictly before LS, counted: odd means LS is inside a fence. */
 function fencesBefore(list: number[], ls: number) { let lo = 0, hi = list.length; while (lo < hi) { const m = (lo + hi) >> 1; if (list[m] < ls) lo = m + 1; else hi = m; } return lo; }
 /* A 0-based line start is in a fenced body, not on either delimiter. */
@@ -343,6 +346,35 @@ function fenceBounds(b: MdFenceBuffer, ls: number) {
   const opener = (i & 1) ? i - 1 : list[i] === ls ? i : -1;
   return opener < 0 ? null : { start: list[opener], end: opener + 1 < list.length ? eol(b.rope, list[opener + 1]) : b.rope.length };
 }
+const physicalContentEnd = (r: EdText, e: number) => e < r.length && r.charCodeAt(e - 1) === 13 ? e - 1 : e;
+function fenceLanguage(opener: string, open: number, prefix?: RegExp) {
+  const { fenceCandidate, fenceInfo } = globalThis.EdBabelCore, f = fenceCandidate(opener, open, prefix);
+  return f ? fenceInfo(opener, f).lang : '';
+}
+function agreedFenceBody(r: EdText, open: number, close: number, babelList: number[]) {
+  const k = fencesBefore(babelList, open);
+  if ((k & 1) || babelList[k] !== open || babelList[k + 1] !== close) return null;
+  const le = eol(r, open), opener = r.slice(open, physicalContentEnd(r, le));
+  const ce = eol(r, close), closer = r.slice(close, physicalContentEnd(r, ce));
+  if (opener.includes('\r') || closer.includes('\r')) return null;
+  const lang = fenceLanguage(opener, open);
+  return !lang || lang === 'result' ? null : globalThis.EdBabelCore.fenceBodySpan(r, open, close, le + 1, lang);
+}
+H.fenceBody = (b, pos, r = b.rope) => {
+  if (!isMd(b) || pos < 0 || pos > r.length) return null;
+  const { list, babelList } = r === b.rope ? fenceCache(b)
+    : readFences(r, rx('notes-fence-regexp'), readFrontMatterEnd(r) + 1);
+  const ls = bol(r, pos), i = fencesBefore(list, ls);
+  const j = (i & 1) ? (list[i] === ls ? -1 : i - 1) : list[i] === ls ? i : -1;
+  if (j < 0 || j + 1 >= list.length) return null;
+  const body = agreedFenceBody(r, list[j], list[j + 1], babelList);
+  return body && pos <= (ls === body.open ? physicalContentEnd(r, body.start - 1) : body.end) ? body : null;
+};
+D('%markdown-fence-body-bounds', 'POS', 'The accessible code body at POS as (start . end), excluding fence lines and the final separator, or #f.', ([p]: SchemeValue[]) => {
+  const b = cur(), at = L.S.int(p) - 1, f = H.fenceBody!(b, at), q = b.restriction;
+  if (!f || (q && (f.open < q.s || physicalContentEnd(b.rope, eol(b.rope, f.close)) > q.e))) return false;
+  return new L.Pair(f.start + 1, f.end + 1);
+});
 function headingLevel(b: EdBuffer, ls: number) {
   const r = b.rope;
   if (ls <= frontMatterEnd(b) || !isMd(b)) return 0;
@@ -394,17 +426,34 @@ function headingIdPosition(b: MdFenceBuffer, start: number, id: string) {
   }
   return -1;
 }
-/* Front matter: a --- line at the top closed by the next --- line (within 200 lines); its end offset or -1. */
-function frontMatterEnd(b: MdFenceBuffer) {
-  const c = b._mdfm as MdFrontMatter | undefined; if (c && c.ver === b.ver) return c.end;
-  const r = b.rope; let end = -1;
-  if (/^---[ \t]*(\r?\n|$)/.test(r.slice(0, 8))) {
-    let ls = eol(r, 0) + 1;
-    for (let i = 0; i < 200 && ls < r.length; i++) { const le = eol(r, ls); if (/^---[ \t]*\r?$/.test(r.slice(ls, le))) { end = le; break; } ls = le + 1; }
-    if (end < 0) end = r.length;
+/* Markdown displays front matter only with --- as the closer, within the first 200 lines. */
+function readFrontMatterEnd(r: EdText) {
+  if (!/^---[ \t]*(\r?\n|$)/.test(r.slice(0, 8))) return -1;
+  let ls = eol(r, 0) + 1;
+  for (let i = 0; i < 200 && ls < r.length; i++) {
+    const le = eol(r, ls);
+    if (/^---[ \t]*\r?$/.test(r.slice(ls, le))) return le;
+    ls = le + 1;
   }
+  return r.length;
+}
+function frontMatterEnd(b: MdFenceBuffer) {
+  const c = b._mdfm as MdFrontMatter | undefined;
+  if (c && c.ver === b.ver) return c.end;
+  const end = readFrontMatterEnd(b.rope);
   b._mdfm = { ver: b.ver, end };
   return end;
+}
+function refreshCandidates(old: BabelFenceCandidate[], touched: BabelFenceCandidate[], ls: number, oldLe: number, delta: number) {
+  const next: BabelFenceCandidate[] = [];
+  let i = 0;
+  while (i < old.length && old[i].pos < ls) next.push(old[i++]);
+  for (const f of touched) next.push(f);
+  for (; i < old.length; i++) {
+    const f = old[i];
+    if (f.pos > oldLe) { f.pos += delta; next.push(f); }
+  }
+  return next;
 }
 const prevEdited = H.edited;
 H.edited = (b, ed) => {
@@ -413,28 +462,21 @@ H.edited = (b, ed) => {
   if (!ed || !isMd(b)) return;
   const c = b._mdf as MdFences | undefined, fm = b._mdfm as MdFrontMatter | undefined;
   if (fm && fm.end >= 0 && ed.pos > fm.end) fm.ver = b.ver;
-  if (!c || c.ver !== b.ver - 1 || ed.v !== b.ver) return;
-  /* Only the edited lines need their text read. Replay the sparse candidate list because changing
-     one opener can change which subsequent candidates are literal. */
+  if (!c || c.ver !== b.ver - 1 || ed.v !== b.ver || c.re !== rx('notes-fence-regexp')) return;
+  /* Only read edited LF rows; replay the sparse list because earlier openers can re-pair later lines. */
   const r = b.rope, d = ed.ins.length - ed.del.length, ls = bol(r, ed.pos), le = eol(r, ed.pos + ed.ins.length), oldLe = le - d;
-  const candidates: MdFence[] = [], re = rx('notes-fence-regexp');
-  let i = 0;
-  while (i < c.candidates.length && c.candidates[i].pos < ls) candidates.push(c.candidates[i++]);
-  for (let p = ls; p <= le; ) {
+  const touched: MdCandidates = { markdown: [], babel: [] };
+  for (let p = ls; p <= le;) {
     const end = eol(r, p);
-    let k = p, ch = r.charAt(k);
-    while (ch === ' ' || ch === '\t') ch = r.charAt(++k);
-    if (end - k >= 3 && (ch === '`' || ch === '~') && r.charAt(k + 1) === ch && r.charAt(k + 2) === ch) {
-      const f = fenceCandidate(r.slice(p, end), p, re);
-      if (f) candidates.push(f);
-    }
+    addFenceCandidates(r, p, end, touched, c.re);
     p = end + 1;
   }
-  for (; i < c.candidates.length; i++) {
-    const f = c.candidates[i];
-    if (f.pos > oldLe) { f.pos += d; candidates.push(f); }
-  }
-  c.list = delimiters(candidates, frontMatterEnd(b)); c.candidates = candidates; c.ver = b.ver; MD.stats.fenceUpdates++;
+  const candidates = { markdown: refreshCandidates(c.candidates.markdown, touched.markdown, ls, oldLe, d),
+    babel: refreshCandidates(c.candidates.babel, touched.babel, ls, oldLe, d) };
+  const mdFrom = frontMatterEnd(b) + 1;
+  const babelFrom = mdFrom > r.length ? 0 : c.babelFrom > 0 && ed.pos > c.babelFrom ? c.babelFrom : globalThis.EdBabelCore.frontMatterFrom(r);
+  b._mdf = { ver: b.ver, re: c.re, candidates, babelFrom, ...delimiters(candidates, mdFrom, babelFrom) };
+  MD.stats.fenceUpdates++;
 };
 
 const grammarFaces = ['kw', 'fn', 'st', 'dc', 'cm', 'co', 'nu', 'ty', 'bi', 'pr', 'pa'];
@@ -443,15 +485,18 @@ FACES.push(...grammarFaces.map(face => 'markdown-code-block ' + face));
 function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
   const syn = Ed.syntax;
   if (!syn) return;
-  const r = b.rope, fences = fenceIndex(b), i = fencesBefore(fences, from);
+  // Coloring follows Markdown even while the closing delimiter is being typed. It grants no write access.
+  const r = b.rope, { list: fences, re } = fenceCache(b), i = fencesBefore(fences, from);
   for (let j = i - (i & 1); j < fences.length && fences[j] < to; j += 2) {
-    const open = fences[j], le = eol(r, open), end = fences[j + 1] ?? r.length, body = le + 1;
-    if (body >= to || end <= from || end <= body) continue;
-    const lang = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:\{\.)?([\w+#.-]+)/.exec(r.slice(open, le))?.[1];
+    const open = fences[j], close = fences[j + 1], le = eol(r, open), start = le + 1;
+    if (start >= to || (close ?? r.length) <= Math.max(start, from)) continue;
+    const lang = fenceLanguage(r.slice(open, physicalContentEnd(r, le)), open, re);
     if (!lang || lang === 'result') continue;
-    const x = syn.blockClasses(b, lang, body, end, from, to);
+    const end = close === undefined ? r.length : globalThis.EdBabelCore.fenceBodySpan(r, open, close, start, lang).end;
+    if (end <= from) continue;
+    const x = syn.blockClasses(b, lang, start, end, from, to);
     if (!x) continue;
-    const map = x.names.map(name => grammarClass.get(name) || F['code-block']), at = Math.max(from, body) - from;
+    const map = x.names.map(name => grammarClass.get(name) || F['code-block']), at = Math.max(from, start) - from;
     for (let k = 0; k < x.cls.length; k++) if (x.cls[k] && cls[at + k] === F['code-block']) cls[at + k] = map[x.cls[k]];
   }
 }
@@ -1218,8 +1263,8 @@ interface MdKeywords { src: SchemeValue; dsrc: SchemeValue; all: string[]; done:
 interface MdEmphasis { start: number; end: number; bucket: number; prev: number }
 interface MdImage { s: number; e: number; path: string }
 interface MdFenceBuffer { rope: Rope; ver?: number; _mdf?: unknown; _mdfm?: unknown }
-interface MdFence { pos: number; ch: string; len: number; close: boolean; open: boolean }
-interface MdFences { ver?: number; list: number[]; candidates: MdFence[] }
+interface MdCandidates { markdown: BabelFenceCandidate[]; babel: BabelFenceCandidate[] }
+interface MdFences { ver?: number; re: RegExp; candidates: MdCandidates; babelFrom: number; list: number[]; babelList: number[] }
 interface MdFrontMatter { ver?: number; end: number }
 /* A link reports the same bounds and target used by the lexer. */
 interface MdLink { kind: 'wiki' | 'ref' | 'inline' | 'url'; target: string; s: number; e: number }
