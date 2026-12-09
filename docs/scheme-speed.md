@@ -254,11 +254,11 @@ between open and filter, outside the clock; it publishes bounded batches.
 
 | Picker | Fixture | Direct before → after | Generator before → after |
 |---|---|---:|---:|
-| `project-find-file` | original | 2.093 / 0.156 / 0.169 → 2.415 / 0.171 / 0.185 | 2.192 / 0.159 / 0.159 → 1.998 / 0.139 / 0.141 |
-| `project-switch-project` | original | 2.524 / 0.491 / 1.691 → 1.401 / 0.217 / 0.958 | 2.157 / 0.398 / 1.416 → 1.495 / 0.240 / 1.046 |
-| `command-palette` | original | 3.504 / 3.846 / 0.180 → 3.804 / 3.580 / 0.173 | 3.776 / 4.773 / 0.180 → 3.435 / 4.264 / 0.147 |
-| `project-find-file` | wide | 2.788 / 0.134 / 0.144 → 3.286 / 0.149 / 0.170 | 3.053 / 0.151 / 0.137 → 3.926 / 0.164 / 0.196 |
-| `project-switch-project` | wide | 5.708 / 2.485 / 1.460 → 4.964 / 2.346 / 1.230 | 4.327 / 2.290 / 1.020 → 4.662 / 2.310 / 1.046 |
-| `command-palette` | wide | 4.036 / 4.001 / 0.164 → 4.366 / 4.350 / 0.164 | 4.589 / 3.971 / 0.156 → 4.155 / 3.844 / 0.145 |
+| `project-find-file` | original | 1.673 / 0.072 / 0.091 → 5.006 / 0.073 / 0.090 | 1.408 / 0.065 / 0.072 → 4.794 / 0.096 / 0.095 |
+| `project-switch-project` | original | 1.137 / 0.142 / 0.723 → 3.788 / 0.160 / 0.785 | 1.448 / 0.156 / 0.899 → 3.308 / 0.167 / 0.739 |
+| `command-palette` | original | 2.752 / 2.255 / 0.093 → 10.396 / 2.291 / 0.107 | 2.479 / 2.568 / 0.083 → 9.581 / 2.453 / 0.106 |
+| `project-find-file` | wide | 1.992 / 0.062 / 0.092 → 4.599 / 0.076 / 0.091 | 1.963 / 0.065 / 0.074 → 4.978 / 0.079 / 0.094 |
+| `project-switch-project` | wide | 3.153 / 2.009 / 0.764 → 8.356 / 2.254 / 0.894 | 3.513 / 2.080 / 0.798 → 8.268 / 2.231 / 0.828 |
+| `command-palette` | wide | 3.159 / 2.655 / 0.100 → 10.766 / 2.618 / 0.108 | 3.453 / 2.907 / 0.110 → 9.784 / 2.551 / 0.096 |
 
 No measured median step exceeded 16 ms. Both old readers were removed.

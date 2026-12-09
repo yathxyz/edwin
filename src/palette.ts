@@ -105,7 +105,7 @@ function makeSidePreview(): SchemeProcedure {
   function read(descriptor: SchemeValue[], current: () => boolean): PreviewData {
     const [kind, value, label, backend] = descriptor;
     switch ((kind as SchemeSym).name) {
-      case 'buffer': return live(value as EdBuffer);
+      case 'buffer': return E.buffers.includes(value as EdBuffer) ? live(value as EdBuffer) : null;
       case 'file': return previewFile(value as string, label as string, backend as FileBackend, owner, current,
         stop => { if (current()) cancel = stop; else stop(); });
       case 'command': return previewCommand(value as string, current);

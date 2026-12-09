@@ -32,9 +32,13 @@
                       #f `((kind . "consult-buffer") (order . ranked)
                            (default . ,(string-append "b " (buffer-name (other-buffer))))
                            (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
-  (if (picker--file-key? choice)
-      (visit-file (picker--label choice) #t)
-      (begin (switch-to-buffer (if (picker--buffer-key? choice) (picker--label choice) choice)) #f)))
+  (cond ((picker--file-key? choice) (visit-file (picker--label choice) #t))
+        ((picker--buffer-key? choice)
+         (let* ((name (picker--label choice))
+                (buffer (or (get-buffer name) (user-error "Buffer ~a is no longer live" name))))
+           (switch-to-buffer buffer)
+           #f))
+        (else (switch-to-buffer choice) #f)))
 
 (define (picker--open-target target file background)
   (cond ((vector? target) (apply dired-show (vector->list target)))
@@ -59,19 +63,15 @@
 
 (define-command (execute-extended-command command-name)
   "Read a command name in the minibuffer and run it."
-  (interactive
-   (list (picker-read (picker--command-prompt current-prefix-arg)
-                      (command-completion-names) #t
-                      `((kind . "command") (order . ranked)
-                        (annotate . ,command-completion-annotation)))))
-  (let ((command (string->symbol command-name)))
+  (interactive (string-append "C" (picker--command-prompt current-prefix-arg)))
+  (let ((command (if (symbol? command-name) command-name (string->symbol command-name))))
     (%dispatch-selected-command
      command
      (lambda ()
        (unless (current-message)
          (let ((keys (where-is-internal command)))
            (when (pair? keys)
-             (message "You can run the command ‘~a’ with ~a" command-name (car keys)))))
+             (message "You can run the command ‘~a’ with ~a" (symbol->string command) (car keys)))))
        #f))))
 
 (for-each set-command-cooperative! '(consult-buffer find-file execute-extended-command))
@@ -84,8 +84,10 @@
   (visit-file file #t))
 
 (define (picker--bookmark-annotation record)
-  (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
-          (- (vector-ref record 2) 1)))
+  (if record
+      (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
+              (- (vector-ref record 2) 1))
+      ""))
 
 (define-command (bookmark-set name)
   "Remember this place under NAME (SPC b m)."
@@ -105,12 +107,10 @@
 (define-command (bookmark-jump name)
   "Go to the bookmark NAME (SPC RET)."
   (interactive
-   (let ((records (bookmark-records)))
-     (list (picker-read "Jump to bookmark: " records #t
-                        `((kind . "bookmark") (order . ranked)
-                          (annotate . ,(lambda (name)
-                                         (picker--bookmark-annotation (hash-table-ref records name)))))))))
-  (let* ((record (or (hash-table-ref/default (bookmark-records) name #f)
+   (list (picker-read "Jump to bookmark: " (bookmark-records) #t
+                      `((kind . "bookmark") (order . ranked)
+                        (annotate . ,(lambda (name) (picker--bookmark-annotation (bookmark-records name))))))))
+  (let* ((record (or (bookmark-records name)
                      (user-error "No bookmark named ~a" name)))
          (buffer (get-buffer (vector-ref record 0)))
          (file (vector-ref record 1))

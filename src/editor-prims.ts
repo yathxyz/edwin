@@ -1829,11 +1829,11 @@ D('%point-preview', '', 'Capture point and window start. Return a procedure that
   const b = cur(), w = E.sel, pt = b.pt, start = w?.start ?? 0, recenter = E.recenter;
   return ([p]: SchemeValue[]) => {
     if (p === false) {
-      b.pt = pt;
+      b.pt = clampPos(b, pt);
       if (w) w.start = start;
       if (E.sel === w) E.recenter = recenter;
     } else {
-      b.pt = num(p) - 1;
+      b.pt = clampPos(b, num(p) - 1);
       if (E.sel === w) E.recenter = 'center';
     }
     return false;

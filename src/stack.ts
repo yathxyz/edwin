@@ -551,7 +551,7 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
         kind: kind === 'served' || kind === 'ssh' ? 'network' : 'work',
       }, async ctx => {
         const scan = new ProjectCancel(), pending: string[][] = [];
-        let next = 0, offset = 0, count = 0, reported = 0, wake: (() => void) | undefined;
+        let next = 0, offset = 0, count = 0, first = true, wake: (() => void) | undefined;
         let outcome: { status: EdProjectInventory } | { error: unknown } | undefined;
         const notify = () => { const resume = wake; wake = undefined; resume?.(); };
         ctx.onCancel(() => { scan.cancel(); notify(); });
@@ -563,12 +563,20 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
           },
         }, (names, total) => {
           if (scan.cancelled || !names.length) return;
-          count = total;
+          if (count !== total) ctx.progress({ count: count = total, message: 'Files indexed' });
+          if (first) {
+            // Make the first page visible to the reader immediately; queue the rest in bounded slices.
+            first = false;
+            try { call(onBatch, [names.length <= PROJECT_BATCH ? names : names.slice(0, PROJECT_BATCH)]); }
+            catch (error) { outcome = { error }; scan.cancel(); notify(); return; }
+            if (names.length <= PROJECT_BATCH) return;
+            offset = PROJECT_BATCH;
+          }
           pending.push(names);
           notify();
         }, ownerFrame).then(
-          status => { outcome = { status }; notify(); },
-          error => { outcome = { error }; notify(); },
+          status => { outcome ??= { status }; notify(); },
+          error => { outcome ??= { error }; notify(); },
         );
         try {
           // Transport callbacks can deliver a burst. Drain in bounded calls and yield between slices.
@@ -593,11 +601,6 @@ D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for th
             const paths = offset || end < names.length ? names.slice(offset, end) : names;
             if (end < names.length) offset = end;
             else { offset = 0; next++; }
-            if (count !== reported) {
-              reported = count;
-              ctx.progress({ count, message: 'Files indexed' });
-              ctx.throwIfCancelled();
-            }
             call(onBatch, [paths]);
             if (next === pending.length) next = pending.length = 0;
             else if (performance.now() >= deadline) {

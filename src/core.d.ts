@@ -1216,6 +1216,7 @@ interface EdMini {
   cache: string[] | null;
   cacheKey: string | null;
   held?: { input: string; key: string };
+  lostSelection?: boolean;
   action?: { kind: EdMiniAction; input: string };
   highlights?: FuzzyRanks;
   scroll: number;

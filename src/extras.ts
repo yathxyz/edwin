@@ -692,9 +692,15 @@ H.postCommand = (def, b, failed) => {
 const BM = 'edwin:bookmarks';
 function bookmarks(): Record<string, ExtrasBookmark> { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
 function saveBookmarks(m: Record<string, ExtrasBookmark>) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
-D('bookmark-records', '', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION), with one-based positions.', () => {
+const bookmarkRow = (x: ExtrasBookmark): SchemeValue[] => [x.buffer, x.file ?? false, x.pt + 1];
+D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION), with one-based positions. With NAME, return its record or #f.', ([name]) => {
+  const saved = bookmarks();
+  if (!L.absent(name)) {
+    const key = str(name);
+    return Object.hasOwn(saved, key) ? bookmarkRow(saved[key]) : false;
+  }
   const rows = new Map<SchemeValue, SchemeValue>();
-  for (const [name, x] of Object.entries(bookmarks())) rows.set(name, [x.buffer, x.file ?? false, x.pt + 1]);
+  for (const [key, x] of Object.entries(saved)) rows.set(key, bookmarkRow(x));
   return rows;
 });
 D('store-bookmark!', 'NAME RECORD', 'Persist a bookmark record from bookmark-records, or delete NAME if RECORD is #f.', ([name, record]) => {

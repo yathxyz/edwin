@@ -187,7 +187,9 @@
        (when choice
          (let ((value (vector-ref choice 1)))
            (case (vector-ref choice 0)
-             ((buffer) (switch-to-buffer value))
+             ((buffer)
+              (unless (memq value (buffer-list)) (user-error "Buffer ~a is no longer live" (buffer-name value)))
+              (switch-to-buffer value))
              ((recent-file) (visit-file value #t))
              ((project-file) (call-with-editor-io picker--visit-project-file value (vector-ref choice 3)))
              ((brain-note brain-task)

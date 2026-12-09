@@ -2487,7 +2487,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
       } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts);
       if (owner.mini === m && mb.text !== before) {
-        m.action = undefined; m.held = undefined;
+        m.action = undefined; m.held = undefined; m.lostSelection = false;
         m.index = miniIndex0(opts, mb.text); m.scroll = 0;
         if (opts.onChange) withFrame(owner, () => opts.onChange!(mb.text));
       }
@@ -2583,9 +2583,9 @@ function miniCandidates(): string[] {
   const usage = m.opts.keepOrder && !query.trim() ? undefined : miniUsage(m.opts.kind);
   const install = (out: string[], highlights?: FuzzyRanks) => {
     if (m.held?.input === q) {
-      const i = out.indexOf(m.held.key);
-      m.index = i < 0 ? 0 : i;
-      m.scroll = Math.min(m.scroll, m.index);
+      m.index = out.indexOf(m.held.key);
+      m.lostSelection = m.index < 0;
+      m.scroll = Math.min(m.scroll, Math.max(0, m.index));
     }
     m.held = undefined;
     m.cache = out; m.cacheKey = q; m.highlights = highlights;
@@ -2661,6 +2661,7 @@ function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
   let selected = false;
   if (m.completer && !inputOnly) {
     if (m.index >= 0 && m.index < c.length) { v = miniPrefix(m, v) + c[m.index]; selected = true; }
+    else if (m.lostSelection && (!v || !has(v))) { E.miniFlash = ' [Selection no longer available]'; return; }
     else if (m.opts.require && !has(v)) {
       if (v === '' && m.opts.def !== undefined) v = m.opts.def;
       else { E.miniFlash = c.length ? ' [Incomplete]' : ' [No match]'; return; }
