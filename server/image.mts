@@ -310,16 +310,20 @@ export class ImageLog extends ImageStore {
   }
 
   /* ---------- managing the world (R4.20, R4.21, Q2) ---------- */
-  /* A new epoch after the log changed shape: the file is rewritten under it, and every frame and web client is
-     told and disconnected, so its reconnect sees welcome.imageEpoch differ and starts a fresh runtime (R7.19).
-     The disconnect is deferred so the caller's result goes out first. */
+  /* A new epoch after the log changed shape: the file is rewritten under it, and frames and web clients
+     on the old epoch are told and disconnected so they reconnect and rebuild (R7.19).
+     Defer their disconnect until the caller's result goes out; new clients already get the new epoch. */
   private imageChanged(reason: string) {
     this.server!.log.info('image', { event: 'epoch', reason, epoch: this.epoch, entries: this.entries.length, gen: this.gen });
     this.scheduleRefresh();
     if (this.epochTimer) clearTimeout(this.epochTimer);
+    const stale: Client[] = [];
+    for (const c of this.server!.clients) {
+      if (c.hello && !c.closed && (c.kind === 'frame' || c.kind === 'web')) stale.push(c);
+    }
     this.epochTimer = setTimeout(() => {
       this.epochTimer = null;
-      for (const c of [...this.server!.clients]) if (c.hello && !c.closed && (c.kind === 'frame' || c.kind === 'web')) { c.send({ t: 'msg', text: `Image ${reason}: the frame runtime restarts`, level: 'info' }); c.destroy(); }
+      for (const c of stale) if (!c.closed) { c.send({ t: 'msg', text: `Image ${reason}: the frame runtime restarts`, level: 'info' }); c.destroy(); }
     }, 20);
     this.epochTimer.unref();
   }

@@ -3,10 +3,12 @@
 // manager, and starts that do not settle put the next one in safe mode (no init.scm, no replay).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { Msg, TestDir, EdwindChild } from './edit-client.mts';
+import { Server, loadConfig, makeLog } from '../server/main.mts';
 
 let dir: TestDir, child: EdwindChild;
 before(async () => {
@@ -142,6 +144,35 @@ test('image-restart needs {force: true} and exits with 75 for the service manage
   const b = await cli();
   assert.ok(!(await status(b)).imageSafe, 'a restart is a clean stop: no safe mode');
   b.close();
+});
+
+test('an image reset disconnects an old frame but not one already on the new epoch', { timeout: 8000 }, async t => {
+  const d = makeDir();
+  const server = new Server(loadConfig(d.file), makeLog('error'));
+  t.after(async () => {
+    t.mock.timers.reset();
+    await server.stop();
+    fs.rmSync(d.root, { recursive: true, force: true });
+  });
+  await server.start();
+  await server.listen();
+  const editor = new EditClient(d.cfg.socket), old = new EditClient(d.cfg.socket, { kind: 'frame' });
+  await editor.connect(); assert.equal((await editor.hello()).t, 'welcome');
+  await old.connect();
+  const before = await old.hello();
+  assert.equal(before.t, 'welcome');
+  const oldClosed = once(old.sock, 'close');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal((await editor.call('image-reset', [{ force: true }])).t, 'result');
+  const fresh = new EditClient(d.cfg.socket, { kind: 'frame' });
+  await fresh.connect();
+  const after = await fresh.hello();
+  assert.equal(after.t, 'welcome');
+  assert.notEqual(after.imageEpoch, before.imageEpoch);
+  t.mock.timers.tick(20);
+  t.mock.timers.reset();
+  const [, st] = await Promise.all([oldClosed, status(fresh)]);
+  assert.equal(st.imageEpoch, after.imageEpoch);
 });
 
 test('pruning never drops the copy just made, even when every kept generation is labelled', async () => {
