@@ -375,6 +375,22 @@ fn fence_excerpt_edits_and_saves_the_note_from_its_own_window() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn python_keys_in_the_note_and_the_excerpt_keep_the_container_indent() {
+    let d = workdir("fence-language-indent");
+    let file = d.join("view.md");
+    std::fs::write(&file, "  ```python\n  if ready:\n  value = 1\n  ```\nprose\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "view.md"], &[]);
+    t.ready().keys_until("2j^", b"Python");
+    t.keys("i\t").esc().keys_until(":w\r", b"Wrote view.md");
+    assert_eq!(read(&file), "  ```python\n  if ready:\n      value = 1\n  ```\nprose\n");
+    t.keys_until("\x1bxmarkdown-edit-code-body\r", b"*Excerpt:");
+    t.keys("gggcc").keys_until(":w\r", b"Wrote view.md");
+    assert_eq!(read(&file), "  ```python\n  # if ready:\n      value = 1\n  ```\nprose\n");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn quit_leaves_terminal(name: &str, keys: &str) {
     let d = workdir(name);
     std::fs::write(d.join("a.txt"), "first line\n").unwrap();

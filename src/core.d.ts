@@ -693,8 +693,19 @@ interface EdTextViewRange {
   rope: Rope;
   start: number;
   end: number;
+  projection?: EdTextViewMap;
   firstLine?: number;
   lastLine?: number;
+}
+interface EdTextViewLine {
+  start: number; // physical line start
+  source: number; // physical position after the elided prefix
+  logical: number; // corresponding position in the view
+}
+interface EdTextViewMap {
+  length: number;
+  lines: readonly EdTextViewLine[];
+  lineAt(p: number): number;
 }
 interface RopeConstructor {
   new(s?: string): Rope;
@@ -1482,6 +1493,8 @@ interface EdHooks {
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
   fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
+  /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
+  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdText, close: number) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
@@ -1701,8 +1714,10 @@ interface EdApi {
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
+  excerptPoint(b: EdBuffer, sourcePos: number): number | null;
+  excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
   checkExcerptSave(b: EdBuffer): void;
-  syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;
+  syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
@@ -1848,6 +1863,7 @@ interface EdApi {
   redoStep(b: EdBuffer, branch?: number): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
+  runSelectedCommand(def: SchemeValue): Promise<unknown>;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
@@ -2221,25 +2237,29 @@ interface EdSyntaxApi {
   /* B's syntax tree with GRAMMAR, kept in step with its text by its edit log: the tree's number, null when the
      host has no tree-sitter (a web frame, edwind) */
   tree(b: EdBuffer, grammar: string): number | null;
+  /* Discard facts about B's current text when its reader changed without its version or edit log. */
+  invalidate(b: EdBuffer): void;
   retire(b: EdBuffer): void;
   /* the grammar of the bundle that highlights MODE, null for none */
   grammarOf(mode: string): string | null;
   /* B's definitions from its grammar's tags query, in the order of the text (pos 0-based), for consult-imenu;
      null when there is no tree or no tags query, and the caller lists its own */
   imenu(b: EdBuffer): { name: string; kind: string; pos: number }[] | null;
+  /* Complete tagged definition extents, start ascending and outer definitions first at the same start. */
+  definitions(b: EdBuffer): [number, number][] | null;
   /* the extents of the named nodes of B's tree holding FROM..TO, innermost first, out to the root, as [start, end]
      pairs (0-based, end exclusive), for expreg; null when there is no tree */
   nodes(b: EdBuffer, from: number, to: number): [number, number][] | null;
   /* the leading blanks each line from the one holding FROM to the one holding TO should have by the grammar's
-     indents query (STARTS the lines' starts, null in WANT for a line the rules leave alone); null when B has no
-     rules (no tree, no grammar, no indents query); HOW for Python's statement lines */
+     indents query or the lexical Python rules (STARTS the lines' starts, null in WANT for a line the rules
+     leave alone); null when B has no rules; HOW for Python's statement lines */
   indents(b: EdBuffer, from: number, to: number, how?: IndentHow): { starts: number[]; want: (string | null)[] } | null;
   /* re-indent those lines (the blank ones too when BLANKS): the number given blanks, null when B has no rules */
   indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null;
-  /* the classes of FROM..TO inside B's source block in language LANG (its body BODY..END), from the block's own
-     tree: CLS from max(FROM, BODY), named by NAMES; null when it is drawn plain (no tree, no grammar for LANG, a
-     body too long, a failure) */
-  blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number): { cls: Uint8Array; names: string[] } | null;
+  /* Color the visible overlap of a fenced block. PROJECT, if provided, lazily returns the logical
+     code and its viewport bounds; otherwise color physical BODY..END as-is. */
+  blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number,
+    project?: () => { text: string; from: number; to: number }): { cls: Uint8Array; names: string[] } | null;
 }
 /* How Python's statement lines (an @offside grammar's) are indented: by default a line keeps its blanks where
    they are a level Python takes there; 'new', a line just opened, the likeliest level; 'cycle', TAB after TAB, the

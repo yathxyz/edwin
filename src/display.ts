@@ -1079,10 +1079,14 @@ function cancelClipboard(f: EdFrame) {
 /* Mouse, frame and server events can change the destination while a command awaits the desktop. */
 function clipboardDestination(f: EdFrame, clipboard: EdDisplayClipboard) {
   const w = f.sel, b = E.current, mini = f.mini, pt = b.pt, mark = b.mark, ver = b.ver;
+  const displayed = w?.buffer, ownerVer = displayed?.ver, ownerPoint = displayed?.pt;
   const pending = clipboardCohort(f);
   const valid = () => clipboardRequests.get(f) === pending && E.frame === f && E.frames.includes(f)
-    && f.backend?.clipboard === clipboard && f.sel === w && f.mini === mini && E.current === b
-    && (mini ? f.minibuf === b : w?.buffer === b && E.buffers.includes(b))
+    && f.backend?.clipboard === clipboard && f.sel === w && f.mini === mini && w?.buffer === displayed
+    && (mini ? f.minibuf === b && E.current === b : !!displayed && E.buffers.includes(displayed) &&
+      displayed.ver === ownerVer && displayed.pt === ownerPoint &&
+      (E.current === b ? b === displayed || b.excerpt?.source === displayed :
+        b === displayed && E.current.excerpt?.source === b && Ed.excerptSourcePoint(E.current, E.current.pt) === pt))
     && b.ver === ver && b.pt === pt && b.mark === mark;
   return {
     valid,

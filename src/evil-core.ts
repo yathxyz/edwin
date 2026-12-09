@@ -923,7 +923,7 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
   let o: number | null = null;
   for (let c = 0; c < count; c++) {
     o = null;
-    if (c === 0 && t.at(p) === open && real(p)) o = p;
+    if (c === 0 && p < hi && t.at(p) === open && real(p)) o = p;
     else {
       let d = 0;
       for (let k = p - 1; k >= lo; k--) {
@@ -942,22 +942,23 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
   }
   return null;
 }
-/* In a Lisp buffer the delimiters are those the lexer sees: ( ) [ ] of class PAR, and a { } < > outside strings,
-   comments and character literals. With point in a string or a comment, the pairs inside that string or comment
-   count first, so di( still works in a commented-out form; a count beyond them goes on among the pairs around it. */
+/* In programming buffers only code delimiters count (in Lisp, ( ) [ ] must be of class PAR). With point in a
+   string or comment, pairs inside it count first, so di( still works in a commented-out form; a count beyond
+   them goes on among the pairs around it. */
 function pairObject(b: EdBuffer, open: string | null, close: string | null, count: number, outer: boolean): EdRange | null {
   if (open === null || close === null) return null;
-  const t = b.rope, p = b.pt;
+  const t = b.rope, p = b.pt, min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length;
+  const lisp = Ed.isLisp(b), cls = lisp ? Ed.lexOf(b)! : codeClasses(b);
   let pair: [number, number] | null;
-  if (Ed.isLisp(b)) {
-    const cls = Ed.lexOf(b)!, C = Ed.C;
+  if (cls) {
+    const C = Ed.C;
     const kind = (k: number) => (cls[k] === C.DOC ? C.STR : cls[k]), pk = kind(p);
     let owed = count, from = p;
     pair = null;
     if (pk === C.STR || pk === C.CMT) {
-      let lo = p, hi = p + 1;
-      while (lo > 0 && kind(lo - 1) === pk) lo--;
-      while (hi < t.length && kind(hi) === pk) hi++;
+      let lo = p, hi = Math.min(max, p + 1);
+      while (lo > min && kind(lo - 1) === pk) lo--;
+      while (hi < max && kind(hi) === pk) hi++;
       /* One pair out at a time: the 2nd pair from an open delimiter is the one around its own. */
       for (; owed > 0; owed--) {
         const q = scanPair(t, open, close, pair ? 2 : 1, pair ? pair[0] : p, lo, hi, () => true);
@@ -966,10 +967,10 @@ function pairObject(b: EdBuffer, open: string | null, close: string | null, coun
       }
       if (pair) from = lo;
     }
-    const brackets = '()[]'.includes(open) && '()[]'.includes(close);
-    if (owed > 0) pair = scanPair(t, open, close, owed, from, 0, t.length,
+    const brackets = lisp && '()[]'.includes(open) && '()[]'.includes(close);
+    if (owed > 0) pair = scanPair(t, open, close, owed, from, min, max,
       brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; });
-  } else pair = scanPair(t, open, close, count, p, 0, t.length, () => true);
+  } else pair = scanPair(t, open, close, count, p, min, max, () => true);
   if (pair === null) return null;
   const [o, cl] = pair;
   if (outer) return [o, cl + 1, 'exclusive'];

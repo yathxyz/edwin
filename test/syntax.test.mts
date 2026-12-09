@@ -420,26 +420,27 @@ const CODE = 'markdown-code-block', KW = CODE + ' kw', ST = CODE + ' st';
 const blockFaces = (b: Edwin, from = 0, to = b.rope.length) => faces(b, from, to)!.filter(([c]) => c.startsWith(CODE + ' '));
 /* The block trees the stand-in holds now: their grammars and texts. */
 const liveTrees = () => [...trees.values()];
+const ELISP_FACES = [[CODE + ' pa', '('], [KW, 'defun'], [CODE + ' fn', 'g'], [CODE + ' pa', '()'],
+  [CODE + ' dc', '"doc"'], [CODE + ' pa', ')']];
 const NOTE = '# Notes\n```python\ndef f(x):\n    return "s"\n```\nText def "t"\n'
-  + '```elisp\n(def g ())\n```\n```nosuch\ndef unknown\n```\n```\ndef unnamed\n```\n'
+  + '```elisp\n(defun g () "doc")\n```\n```nosuch\ndef unknown\n```\n```\ndef unnamed\n```\n'
   + '~~~SH options\necho "hi"\n~~~~\n- item\n  ```js\n  return "x"\n  ```\n';
 
-test('Markdown fences: a body in its language\'s grammar\'s faces over the block\'s background, its text alone parsed', () => {
+test('Markdown fences: grammar and Lisp faces over the block background, only logical grammar bodies parsed', () => {
   host.syntax = syntax; reset();
   hl = wordsQuery(['def', 'return', 'echo']);
   const b = inMode('markdown-mode', NOTE);
   const before = new Set(trees.keys());
-  assert.deepEqual(blockFaces(b), [[KW, 'def'], [KW, 'return'], [ST, '"s"'], [KW, 'echo'], [ST, '"hi"'],
-    [KW, 'return'], [ST, '"x"']]);
-  // Uncaptured characters keep the background, as do the bodies of fences with elisp (no grammar), an
-  // unknown language or no language.
+  assert.deepEqual(blockFaces(b), [[KW, 'def'], [KW, 'return'], [ST, '"s"'], ...ELISP_FACES,
+    [KW, 'echo'], [ST, '"hi"'], [KW, 'return'], [ST, '"x"']]);
+  // Uncaptured characters, unknown languages and unlabeled fences keep only the background.
   const all = faces(b)!;
   assert.ok(all.some(([c, t]) => c === CODE && t === ' f(x):'));
-  for (const t of ['(def g ())', 'def unknown', 'def unnamed']) assert.ok(all.some(([c, s]) => c === CODE && s === t), t);
+  for (const t of ['def unknown', 'def unnamed']) assert.ok(all.some(([c, s]) => c === CODE && s === t), t);
   for (const t of ['```python', '~~~SH options', '~~~~']) assert.ok(all.some(([c, s]) => c === 'markdown-fence' && s === t), t);
   // One tree per block, of its body's text only, by the grammar its language names (sh: bash, js: javascript).
   const made = [...trees.entries()].filter(([id]) => !before.has(id)).map(([, t]) => [t.grammar, t.text]);
-  assert.deepEqual(made, [['python', 'def f(x):\n    return "s"'], ['bash', 'echo "hi"'], ['javascript', '  return "x"']]);
+  assert.deepEqual(made, [['python', 'def f(x):\n    return "s"'], ['bash', 'echo "hi"'], ['javascript', 'return "x"']]);
   assert.equal(calls.parse, 3);
   hl = null;
 });
@@ -466,18 +467,18 @@ test('Markdown fences: a window beginning or ending inside a block has the faces
   hl = null;
 });
 
-test('Markdown fences: no tree-sitter, a failed query or a body past 32 Ki characters leave the block as it was drawn before', () => {
+test('Markdown fences: Lisp faces need no host syntax; failed or oversized grammar bodies stay plain', () => {
   /* Each character's class, a block grammar's taken back to the block's background. */
   const chars = (b: Edwin) => { const lx = Ed.hooks.lexSeg(b, 0, b.rope.length, b.rope.toString()); return Array.from(lx.cls as Uint8Array, c => lx.names[c].startsWith(CODE + ' ') ? CODE : lx.names[c]); };
   host.syntax = undefined;
   const b = inMode('markdown-mode', NOTE), before = faces(b), beforeChars = chars(b);
-  assert.deepEqual(blockFaces(b), []);
+  assert.deepEqual(blockFaces(b), ELISP_FACES);
   host.syntax = syntax; reset();
   hl = null; // the stand-in's highlights query fails
   assert.deepEqual(faces(inMode('markdown-mode', NOTE)), before, 'a failure');
   hl = wordsQuery(['def']);
   const lit = inMode('markdown-mode', NOTE);
-  assert.ok(blockFaces(lit).length > 0);
+  assert.ok(blockFaces(lit).some(([c, t]) => c === KW && t === 'def'), 'grammar faces are added when supported');
   assert.deepEqual(chars(lit), beforeChars, 'only the faces are added');
   const big = inMode('markdown-mode', `~~~python\n${'def x\n'.repeat(6000)}~~~\n# After\n`);
   const q = calls.parse;

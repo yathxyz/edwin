@@ -189,7 +189,7 @@ a URL or [label](target) as a Markdown link."
             markdown-unlinked-mentions markdown-todo-cycle markdown-todo-cycle-backward))
 
 (define-command (markdown-edit-code-body)
-  "Open the raw fence body in another window. Edits and undo belong to this note; save writes the whole note."
+  "Open the logical fence body in another window, without the container indentation. Edits and undo belong to this note; save writes the whole note."
   (interactive)
   (pop-to-buffer (make-fence-excerpt (current-buffer) (point) (format #f "*Excerpt: ~a*" (buffer-name)))))
 (define-key markdown-mode-map "C-c C-v '" 'markdown-edit-code-body)

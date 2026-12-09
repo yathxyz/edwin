@@ -144,8 +144,12 @@ function open(b: EdBuffer, auto: boolean, min?: number) {
   return true;
 }
 /* The popup over CANDS, completing the text from START (PREFIX) to point. */
+const bodyCompletions = new WeakMap<object, { b: EdBuffer; ver: number; sourceVer: number; pt: number; window: EdWindow | null }>();
 function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean) {
-  return E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
+  const b = cur();
+  const popup = E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
+  if (b.excerpt?.source) bodyCompletions.set(popup, { b, ver: b.ver, sourceVer: b.excerpt.source.ver, pt: b.pt, window: E.sel });
+  return popup;
 }
 function close() { E.corfu = null; }
 /* Scheme supplies already ranked candidates and owns the edit. The same Corfu keys,
@@ -169,6 +173,10 @@ function accept() {
   if (!c) return;
   const pick = c.cands[c.index];
   close();
+  const held = bodyCompletions.get(c);
+  if ((held || b.excerpt) && (!held || held.b !== b || held.ver !== b.ver || held.sourceVer !== b.excerpt?.source?.ver || held.pt !== b.pt ||
+      held.window !== E.sel || !Ed.excerptBounds(b) || b.rope.slice(c.start, b.pt) !== c.prefix))
+    return signal('user-error', 'Completion cancelled: the fence or point changed');
   if (pick.apply) { pick.apply(b); return; }
   Ed.replaceText(b, c.start, b.pt, pick.text); b.pt = c.start + pick.text.length;
 }

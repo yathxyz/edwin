@@ -20,6 +20,7 @@
 - [Edwin Scheme's language contract](scheme-standard.md) and its portable test suite cover both evaluators, including sequence ranges, shared and circular output, structural hash keys, and the remaining R7RS differences.
 - `M-x markdown-select-code-body` selects a closed code fence's raw body without the final separator. `M-x markdown-edit-code-body` opens it in a second window. The excerpt has no file: saving writes the whole note, and undo refuses changes outside the excerpt. Use `M-x excerpt-visit-source` to work in the note instead. Shared notes are view-only here.
   A reload, a replacement replica, or loss of the original delimiter tokens or fence pattern makes the excerpt unavailable. Reopen the block from the note. Saved layouts and bookmarks do not reopen an excerpt by its buffer name.
+  In a recognized language fence, TAB, comment commands, electric pairs and syntax motions use the language of that block. Ordinary motion, heading selection and Babel commands still use the note. The focused excerpt hides the list, quote or indentation prefix; editing a code line preserves the container in the saved note.
 
 ## 0.6.2
 
