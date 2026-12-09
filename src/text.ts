@@ -47,6 +47,7 @@ class Rope {
   declare ci: number;
   declare static flattens: number;
   declare static diffLines: (a: string, b: string, limit?: number) => [number, number, string][];
+  declare static view: (read: () => EdTextViewRange | null) => EdTextReader;
   declare static changedLines: (a: string, b: string, limit?: number) => [number, number][];
   constructor(s?: string) {
     this.ch = []; this.nl = [];
@@ -272,6 +273,104 @@ class Rope {
   }
 }
 Rope.flattens = 0;
+
+/* A live, read-only rope interval. Normal reads never join the source rope. */
+class RopeView {
+  #read: () => EdTextViewRange | null;
+  constructor(read: () => EdTextViewRange | null) { this.#read = read; }
+  get flat() { return null; }
+  get length() { const r = this.#read(); return r ? r.end - r.start : 0; }
+  toString() { return this.slice(); }
+  valueOf() { return this.toString(); }
+  at(p: number) {
+    const r = this.#read();
+    return r && Number.isInteger(p) && p >= 0 && p < r.end - r.start ? r.rope.at(r.start + p) : undefined;
+  }
+  charAt(p: number) { return this.at(Math.trunc(p) || 0) ?? ''; }
+  charCodeAt(p: number) {
+    const r = this.#read();
+    p = Math.trunc(p) || 0;
+    return r && p >= 0 && p < r.end - r.start ? r.rope.charCodeAt(r.start + p) : NaN;
+  }
+  codePointAt(p: number) {
+    const r = this.#read();
+    p = Math.trunc(p) || 0;
+    if (!r || p < 0 || p >= r.end - r.start) return undefined;
+    return p + 1 < r.end - r.start ? r.rope.codePointAt(r.start + p) : r.rope.charCodeAt(r.start + p);
+  }
+  slice(a = 0, b = Infinity) {
+    const r = this.#read();
+    if (!r) return '';
+    const n = r.end - r.start;
+    const index = (p: number) => { p = Math.trunc(p) || 0; return p < 0 ? Math.max(0, n + p) : Math.min(p, n); };
+    a = index(a); b = index(b);
+    return a < b ? r.rope.slice(r.start + a, r.start + b) : '';
+  }
+  substring(a: number, b = Infinity) {
+    a = Math.max(0, Math.trunc(a) || 0); b = Math.max(0, Math.trunc(b) || 0);
+    return a <= b ? this.slice(a, b) : this.slice(b, a);
+  }
+  indexOf(needle: string, from = 0) {
+    const r = this.#read(), n = r ? r.end - r.start : 0;
+    from = Math.max(0, Math.min(Math.trunc(from) || 0, n));
+    const len = needle.length;
+    if (!len) return from;
+    if (!r || from + len > n) return -1;
+    const { rope, start, end } = r, at = start + from;
+    if (len > TARGET) { const q = rope.slice(at, end).indexOf(needle); return q < 0 ? -1 : from + q; }
+    // Search chunk-local strings, with enough overlap for a match straddling a chunk boundary.
+    let k = rope.find(at);
+    const { off, ch } = rope;
+    for (let base = at; base + len <= end; base = off[++k]) {
+      const endChunk = off[k + 1], stop = Math.min(end, endChunk + len - 1);
+      if (stop <= endChunk) {
+        const q = ch[k].indexOf(needle, base - off[k]);
+        if (q >= 0) return off[k] + q + len <= end ? off[k] + q - start : -1;
+      } else {
+        const q = rope.slice(base, stop).indexOf(needle);
+        if (q >= 0) return base + q - start;
+      }
+    }
+    return -1;
+  }
+  lastIndexOf(needle: string, from = Infinity) {
+    const r = this.#read(), n = r ? r.end - r.start : 0;
+    from = Math.max(0, Math.min(Number.isNaN(from) ? n : Math.trunc(from), n));
+    const len = needle.length;
+    if (!len) return from;
+    if (!r || len > n) return -1;
+    const { rope, start } = r, at = start + Math.min(from, n - len);
+    if (len > TARGET) return rope.slice(start, at + len).lastIndexOf(needle);
+    let k = rope.find(at);
+    const { off, ch } = rope;
+    for (let p = at; p >= start; p = off[k--] - 1) {
+      if (p + len <= off[k + 1]) {
+        const q = ch[k].lastIndexOf(needle, p - off[k]);
+        if (q >= 0) return off[k] + q >= start ? off[k] + q - start : -1;
+      } else {
+        const base = Math.max(start, off[k]), q = rope.slice(base, p + len).lastIndexOf(needle);
+        if (q >= 0) return base + q - start;
+      }
+    }
+    return -1;
+  }
+  lineOf(p: number) {
+    const r = this.#read();
+    p = Math.trunc(p) || 0;
+    if (!r || p <= 0) return 1;
+    const first = r.firstLine ??= r.rope.lineOf(r.start);
+    const line = p >= r.end - r.start ? r.lastLine ??= r.rope.lineOf(r.end) : r.rope.lineOf(r.start + p);
+    return line - first + 1;
+  }
+  newlines() { return this.lineOf(Infinity) - 1; }
+  lineStart(n: number) {
+    const r = this.#read();
+    if (!r || n <= 1) return 0;
+    const first = r.firstLine ??= r.rope.lineOf(r.start), last = r.lastLine ??= r.rope.lineOf(r.end);
+    return Math.max(0, r.rope.lineStart(Math.min(first + n - 1, last)) - r.start);
+  }
+}
+Rope.view = read => new RopeView(read);
 
 /* ---------- the line diff ----------
    The edits that turn text A into text B, changing only the lines that differ: a Myers diff of the lines

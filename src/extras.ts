@@ -20,7 +20,6 @@ const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wro
 
 L.defvar('fill-column', 70, 'Column at which fill-paragraph wraps.');
 L.defvar('avy-keys', 'asdfghjklqwertyuiopzxcvbnm', 'Letters used for avy labels, in order of preference.');
-L.defvar('before-save-hook', NIL, 'Procedures called before a buffer is saved.');
 
 /* ---------- avy: jump to a visible place by typing its label ---------- */
 function visibleRange(w: EdWindow) {
@@ -694,15 +693,6 @@ D('store-bookmark!', 'NAME RECORD', 'Persist a bookmark record from bookmark-rec
   saveBookmarks(table);
   return false;
 });
-
-/* ---------- saving: before-save-hook (ws-butler, scm/prog.scm, is on it) ---------- */
-{
-  const save = L.toFn(intern('save-buffer'));
-  CMD('save-buffer', save.interactive as ExtrasSpec, save.params!, save.doc!, args => {
-    L.runHook('before-save-hook');
-    return save(args);
-  });
-}
 
 /* ---------- faces: colours and fonts are CSS variables ---------- */
 D('set-face-color!', 'face color', 'Set the colour of FACE: bg fg dim cursor region kw fn st cm co pa or any CSS token name.', ([f, c]) => { Ed.host.page.setVar(f instanceof L.Sym ? f.name : str(f), str(c)); return false; });

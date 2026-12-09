@@ -362,6 +362,19 @@ fn scheme_fold_hides_and_reveals_terminal_rows() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn fence_excerpt_edits_and_saves_the_note_from_its_own_window() {
+    let d = workdir("fence-excerpt");
+    let file = d.join("view.md");
+    std::fs::write(&file, "```python\none\n```\nprose\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "view.md"], &[]);
+    t.ready().keys_until("\x1bxmarkdown-edit-code-body\r", b"*Excerpt:");
+    t.keys("A-two").esc().keys_until(":w\r", b"Wrote view.md");
+    assert_eq!(read(&file), "```python\none-two\n```\nprose\n");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
 fn quit_leaves_terminal(name: &str, keys: &str) {
     let d = workdir(name);
     std::fs::write(d.join("a.txt"), "first line\n").unwrap();

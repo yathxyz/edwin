@@ -686,10 +686,21 @@ interface Rope {
   splice(pos: number, del: number, ins: string): string;
   append(s: string): void;
 }
+type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' | 'charAt' | 'at' |
+  'codePointAt' | 'slice' | 'substring' | 'indexOf' | 'lastIndexOf' | 'newlines' | 'lineOf' | 'lineStart'> &
+  { readonly flat: null };
+interface EdTextViewRange {
+  rope: Rope;
+  start: number;
+  end: number;
+  firstLine?: number;
+  lastLine?: number;
+}
 interface RopeConstructor {
   new(s?: string): Rope;
   prototype: Rope;
   from(s: string): Rope;
+  view(read: () => EdTextViewRange | null): EdTextReader;
   /* how many times a rope was flattened (a test counter) */
   flattens: number;
   /* the ops that turn A into B changing only the differing lines, in sequential coordinates; one span past
@@ -827,11 +838,19 @@ interface EdPresence {
   agent?: boolean;
 }
 
+interface EdExcerpt {
+  readonly source: EdBuffer;
+  readonly open: EdMarker;
+  readonly close: EdMarker;
+  readonly lang: string;
+}
+
 interface EdBuffer extends SchemeForeign {
   /* a number; a shared buffer has edwind's string id (sync.ts) */
   id: number | string;
   name: string;
   rope: Rope;
+  excerpt?: EdExcerpt;
   /* VER counts changes; PIN is a retention hint, not an override of the edit log budget. */
   ver: number;
   log: EdLogEntry[];
@@ -1478,6 +1497,8 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* Excerpts refresh after the source's text, fence index and markers have been updated. */
+  excerptChanged?: (source: EdBuffer, ops: EdAppliedOp[] | null) => void;
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
@@ -1674,6 +1695,10 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
+  releaseExcerpt(b: EdBuffer): void;
+  excerptBounds(b: EdBuffer): EdFenceBody | null;
+  syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
@@ -1702,6 +1727,7 @@ interface EdApi {
   /* text helpers: T is a string or a rope */
   bol(t: EdText, p: number): number;
   eol(t: EdText, p: number): number;
+  physicalContentEnd(t: EdText, eol: number): number;
   lineNo(t: EdText, p: number): number;
   column(t: EdText, p: number): number;
   posAtColumn(t: EdText, ls: number, col: number): number;

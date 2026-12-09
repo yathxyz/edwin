@@ -17,7 +17,7 @@
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
 const { D, CMD } = L;
-const { bol, eol, lineNoB, lineStartB } = Ed;
+const { bol, eol, physicalContentEnd, lineNoB, lineStartB } = Ed;
 const cur = () => E.current;
 const str = (x: SchemeValue) => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const num = (x: SchemeValue) => { if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number); };
@@ -346,7 +346,6 @@ function fenceBounds(b: MdFenceBuffer, ls: number) {
   const opener = (i & 1) ? i - 1 : list[i] === ls ? i : -1;
   return opener < 0 ? null : { start: list[opener], end: opener + 1 < list.length ? eol(b.rope, list[opener + 1]) : b.rope.length };
 }
-const physicalContentEnd = (r: EdText, e: number) => e < r.length && r.charCodeAt(e - 1) === 13 ? e - 1 : e;
 function fenceLanguage(opener: string, open: number, prefix?: RegExp) {
   const { fenceCandidate, fenceInfo } = globalThis.EdBabelCore, f = fenceCandidate(opener, open, prefix);
   return f ? fenceInfo(opener, f).lang : '';

@@ -188,6 +188,20 @@ a URL or [label](target) as a Markdown link."
           '(markdown-tab markdown-ret wiki-follow markdown-follow-ref wiki-copy-ref wiki-capf
             markdown-unlinked-mentions markdown-todo-cycle markdown-todo-cycle-backward))
 
+(define-command (markdown-edit-code-body)
+  "Open the raw fence body in another window. Edits and undo belong to this note; save writes the whole note."
+  (interactive)
+  (pop-to-buffer (make-fence-excerpt (current-buffer) (point) (format #f "*Excerpt: ~a*" (buffer-name)))))
+(define-key markdown-mode-map "C-c C-v '" 'markdown-edit-code-body)
+
+(define-command (excerpt-visit-source)
+  "Select the source window, at the position corresponding to point when the fence is still available."
+  (interactive)
+  (let ((source (or (excerpt-source-buffer) (user-error "No live excerpt source")))
+        (p (excerpt-source-position)))
+    (pop-to-buffer source)
+    (when p (goto-char p))))
+
 (provide 'markdown)
 
 (require 'brain)

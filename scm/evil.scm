@@ -1229,7 +1229,7 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
   #:no-repeat
   (interactive "<f><!>")
   (cond (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
-        ((or (buffer-file-name) (brain-note-buffer?)) (save-buffer))
+        ((or (buffer-file-name) (excerpt-source-buffer) (brain-note-buffer?)) (save-buffer))
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
@@ -1302,7 +1302,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   #:no-repeat
   (if (brain-note-buffer?)
       (%brain-note-save-and-quit)
-      (%after-file-save (when (and (buffer-file-name) (buffer-modified?)) (save-buffer))
+      (%after-file-save (when (and (or (buffer-file-name) (excerpt-source-buffer)) (buffer-modified?)) (save-buffer))
                         (lambda () (evil-quit #f)))))
 
 (evil-define-command (evil-quit-without-saving)
