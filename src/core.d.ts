@@ -1754,6 +1754,7 @@ interface EdApi {
   inCommentAt(t: EdText, cls: ArrayLike<number>, p: number): boolean;
   escapingAt(t: EdText, cls: ArrayLike<number>, k: number): boolean;
   /* list motions: a position, or null where Emacs's scan-lists would signal */
+  scanSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-entry' | 'list' | 'defun-start', p: number, dir: 1 | -1): number | null;
   upListForward(t: EdText, cls: ArrayLike<number>, p: number): number | null;
   downList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
   backwardDownList(t: EdText, cls: ArrayLike<number>, p: number): number | null;

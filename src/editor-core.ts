@@ -2088,13 +2088,21 @@ function markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, 
 const inStr = (c: number) => c === C.STR || c === C.DOC;
 const openAt = (t: EdText, k: number) => { const c = t.charCodeAt(k); return c === 40 || c === 91 || c === 123; };
 const blankAt = (t: EdText, cls: ArrayLike<number>, k: number) => { const c = t.charAt(k); return isWS(c) || (c === ',' && cls[k] === C.PLAIN); };
-function forwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
-  const n = t.length;
+const atomAt = (t: EdText, cls: ArrayLike<number>, k: number) => cls[k] === C.NUM || (!isDelim(t.charAt(k)) && cls[k] !== C.PAR);
+const splitsDatum = (t: EdText, cls: ArrayLike<number>, p: number) =>
+  (inStr(cls[p]) && inStr(cls[p - 1]) && t.charCodeAt(p) !== 34) ||
+  cls[p - 1] === C.QUO || (cls[p - 1] !== C.CMT && cls[p] !== C.CMT && atomAt(t, cls, p) && atomAt(t, cls, p - 1));
+function forwardSexp(t: EdText, cls: ArrayLike<number>, p: number, n = t.length, lo = 0) {
   for (;;) { while (p < n && blankAt(t, cls, p)) p++; if (p < n && cls[p] === C.CMT) { while (p < n && cls[p] === C.CMT) p++; continue; } break; }
+  if (p === lo && lo > 0 && splitsDatum(t, cls, p)) return null;
   while (p < n && cls[p] === C.QUO) p++;
   if (p >= n) return null;
   const c = t.charAt(p);
-  if (c === '"' && inStr(cls[p])) { let k = p + 1; while (k < n && t.charCodeAt(k) !== 34) { if (t.charCodeAt(k) === 92) k++; k++; } return Math.min(n, k + 1); }
+  if (c === '"' && inStr(cls[p])) {
+    let k = p + 1;
+    while (k < n && t.charCodeAt(k) !== 34) { if (t.charCodeAt(k) === 92) k++; k++; }
+    return k >= n && n < t.length ? null : Math.min(n, k + 1);
+  }
   if (cls[p] === C.PAR) {
     if (!openAt(t, p)) return null;
     let d = 0;
@@ -2103,36 +2111,38 @@ function forwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
   }
   /* An atom runs to a delimiter; a backslash takes the character after it in (Emacs Lisp's a\(b, Clojure's \( ). */
   while (p < n) {
-    if (t.charCodeAt(p) === 92 && p + 1 < n && cls[p] !== C.CMT && cls[p + 1] !== C.PAR) p += 2;
-    else if (cls[p] === C.NUM || (!isDelim(t.charAt(p)) && cls[p] !== C.PAR)) p++;
+    if (t.charCodeAt(p) === 92 && p + 1 < t.length && cls[p] !== C.CMT && cls[p + 1] !== C.PAR) p += 2;
+    else if (atomAt(t, cls, p)) p++;
     else break;
   }
-  return Math.min(p, n);
+  return p > n || (p === n && n < t.length && atomAt(t, cls, n)) ? null : p;
 }
-function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (;;) { while (p > 0 && blankAt(t, cls, p - 1)) p--; if (p > 0 && cls[p - 1] === C.CMT) { while (p > 0 && cls[p - 1] === C.CMT) p--; continue; } break; }
-  if (p <= 0) return null;
-  if (inStr(cls[p - 1])) { p--; while (p > 0 && inStr(cls[p - 1])) p--; }
+function backwardSexp(t: EdText, cls: ArrayLike<number>, p: number, lo = 0, hi = t.length) {
+  for (;;) { while (p > lo && blankAt(t, cls, p - 1)) p--; if (p > lo && cls[p - 1] === C.CMT) { while (p > lo && cls[p - 1] === C.CMT) p--; continue; } break; }
+  if (p <= lo) return null;
+  if (p === hi && hi < t.length && splitsDatum(t, cls, p)) return null;
+  if (inStr(cls[p - 1])) { p--; while (p > lo && inStr(cls[p - 1])) p--; }
   else if (cls[p - 1] === C.PAR && openAt(t, p - 1)) return null;
   else if (cls[p - 1] === C.PAR) {
     let d = 0;
-    for (p = p - 1; p >= 0; p--) if (cls[p] === C.PAR) { if (!openAt(t, p)) d++; else if (--d === 0) break; }
-    if (p < 0) return null;
+    for (p = p - 1; p >= lo; p--) if (cls[p] === C.PAR) { if (!openAt(t, p)) d++; else if (--d === 0) break; }
+    if (p < lo) return null;
   } else {
     for (;;) {
       const k = p - 1;
       // An atom right after a comment (#| c |#k) starts after it: the comment's last characters are no delimiters.
-      if (k < 0 || cls[k] === C.CMT) break;
-      if (cls[k] === C.NUM || (!isDelim(t.charAt(k)) && cls[k] !== C.PAR)) { p--; continue; }
-      let j = k; while (j > 0 && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
+      if (k < lo || cls[k] === C.CMT) break;
+      if (atomAt(t, cls, k)) { p--; continue; }
+      let j = k; while (j > lo && t.charCodeAt(j - 1) === 92 && cls[j - 1] !== C.CMT) j--;
       if (cls[k] !== C.PAR && (k - j) % 2 === 1) { p = k - 1; continue; }
       break;
     }
   }
-  while (p > 0 && cls[p - 1] === C.QUO) p--;
+  while (p > lo && cls[p - 1] === C.QUO) p--;
+  if (p === lo && lo > 0 && splitsDatum(t, cls, p)) return null;
   return p;
 }
-function upList(t: EdText, cls: ArrayLike<number>, p: number) { let d = 0; for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) { if (!openAt(t, k)) d++; else if (d-- === 0) return k; } return null; }
+function upList(t: EdText, cls: ArrayLike<number>, p: number, lo = 0) { let d = 0; for (let k = p - 1; k >= lo; k--) if (cls[k] === C.PAR) { if (!openAt(t, k)) d++; else if (d-- === 0) return k; } return null; }
 function matchParen(t: EdText, cls: ArrayLike<number>, k: number) {
   if (openAt(t, k)) { const e = forwardSexp(t, cls, k); return e === null ? null : e - 1; }
   return backwardSexp(t, cls, k + 1);
@@ -2175,44 +2185,68 @@ function escapingAt(t: EdText, cls: ArrayLike<number>, k: number) {
   return (k - j) % 2 === 0;
 }
 /* Forward out of the list around P: the position after its closing bracket, or null at top level. */
-function upListForward(t: EdText, cls: ArrayLike<number>, p: number) {
+function upListForward(t: EdText, cls: ArrayLike<number>, p: number, n = t.length) {
   let d = 0;
-  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) { if (isOpen(t.charAt(k))) d++; else if (d-- === 0) return k + 1; }
+  for (let k = p; k < n; k++) if (cls[k] === C.PAR) { if (isOpen(t.charAt(k))) d++; else if (d-- === 0) return k + 1; }
   return null;
 }
 /* Forward into the next list after P: the position after its opening bracket, or null when a closing bracket or
    the text's end comes first. */
-function downList(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k + 1 : null;
+function downList(t: EdText, cls: ArrayLike<number>, p: number, n = t.length) {
+  for (let k = p; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k + 1 : null;
   return null;
 }
 /* Backward into the list before P: the position before its closing bracket, or null when an opening bracket or the
    text's start comes first. */
-function backwardDownList(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k;
+function backwardDownList(t: EdText, cls: ArrayLike<number>, p: number, lo = 0) {
+  for (let k = p - 1; k >= lo; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k;
   return null;
 }
 /* The start of the next list after P, at P's depth, or null when the list around P closes first. */
-function nextListStart(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (let k = p, n = t.length; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k : null;
+function nextListStart(t: EdText, cls: ArrayLike<number>, p: number, n = t.length) {
+  for (let k = p; k < n; k++) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? k : null;
   return null;
 }
 /* The end of the last list before P, at P's depth, or null when the list around P opens first. */
-function prevListEnd(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (let k = p - 1; k >= 0; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k + 1;
+function prevListEnd(t: EdText, cls: ArrayLike<number>, p: number, lo = 0) {
+  for (let k = p - 1; k >= lo; k--) if (cls[k] === C.PAR) return isOpen(t.charAt(k)) ? null : k + 1;
   return null;
 }
 /* A top-level form starts with a bracket in column 0, as Emacs's open-paren-in-column-0 convention has it. */
 const defunAt = (t: EdText, cls: ArrayLike<number>, ls: number) => ls < t.length && isOpen(t.charAt(ls)) && cls[ls] === C.PAR;
 /* The line start of the last top-level form starting at or before P, or -1. */
-function defunBefore(t: EdText, cls: ArrayLike<number>, p: number) {
-  for (let ls = bol(t, Math.min(p, t.length)); ; ls = bol(t, ls - 1)) { if (defunAt(t, cls, ls)) return ls; if (ls === 0) return -1; }
+function defunBefore(t: EdText, cls: ArrayLike<number>, p: number, lo = 0) {
+  for (let ls = bol(t, Math.min(p, t.length)); ls >= lo; ls = bol(t, ls - 1)) {
+    if (defunAt(t, cls, ls)) return ls;
+    if (ls === 0) break;
+  }
+  return -1;
 }
 /* The line start of the first top-level form starting after P, or -1. */
-function defunAfter(t: EdText, cls: ArrayLike<number>, p: number) {
-  const n = t.length;
+function defunAfter(t: EdText, cls: ArrayLike<number>, p: number, n = t.length) {
   for (let ls = eol(t, p) + 1; ls < n; ls = eol(t, ls) + 1) if (defunAt(t, cls, ls)) return ls;
   return -1;
+}
+/* Use cached classes from the current logical buffer. A restriction bounds
+   the walk without copying or re-lexing the slice, which could misread strings
+   and comments at its edges. A fence view already has its own rope and lexing. */
+function scanSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-entry' | 'list' | 'defun-start', p: number, dir: 1 | -1) {
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  if (lo === hi || (dir < 0 && kind !== 'defun-start' && p <= lo) || (dir > 0 && p >= hi)) return null;
+  const cls = lexOf(b)!;
+  switch (kind) {
+    case 'sexp': return dir > 0 ? forwardSexp(t, cls, p, hi, lo) : backwardSexp(t, cls, p, lo, hi);
+    case 'enclosing-list': return dir > 0 ? upListForward(t, cls, p, hi) : upList(t, cls, p, lo);
+    case 'list-entry': return dir > 0 ? downList(t, cls, p, hi) : backwardDownList(t, cls, p, lo);
+    case 'list': {
+      const edge = dir > 0 ? nextListStart(t, cls, p, hi) : prevListEnd(t, cls, p, lo);
+      return edge === null ? null : dir > 0 ? forwardSexp(t, cls, edge, hi, lo) : backwardSexp(t, cls, edge, lo, hi);
+    }
+    case 'defun-start': {
+      const edge = dir > 0 ? defunAfter(t, cls, p, hi) : defunBefore(t, cls, Math.min(p, hi - 1), lo);
+      return edge < 0 ? null : edge;
+    }
+  }
 }
 /* Whether the Lisp text S is balanced: its brackets never close more than they opened and end closed, and no
    string, #| comment or #; datum runs on to its end. With CLOSED, S is a piece of a larger text that ends at a
@@ -5171,6 +5205,7 @@ globalThis.Ed = {
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, syncExcerpt, checkExcerptSave,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
+  scanSyntax,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,

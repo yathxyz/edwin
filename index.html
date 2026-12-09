@@ -262,7 +262,7 @@ const scmLoaded = (async () => {
     'emacs', 'appearance', 'pickers', 'picker-project', 'picker-position',
     'evil', 'dired-view', 'dired', 'ai', 'init', 'notes-syntax', 'address',
     'markdown', 'outline-headings', 'outline-folds', 'outline-edit', 'babel', 'strudel',
-    'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy', 'debug'
+    'brain', 'pi', 'prog', 'syntax-motion', 'next-error', 'lsp', 'lispy', 'debug'
   ];
   const [texts, changes] = await Promise.all([
     Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); })),

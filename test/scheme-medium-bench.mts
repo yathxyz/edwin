@@ -62,3 +62,29 @@ if (group === 'appearance') {
   });
   Ed.deleteFrame(f);
 }
+else if (group === 'syntax') {
+  const form = '(a (b c))\n';
+  const prefix = form.repeat(5000), tail = form.repeat(4999);
+  const start = prefix.length;
+  const cases = [
+    ['forward-sexp', 0, 9], ['backward-sexp', 9, 0],
+    ['down-list', 3, 4], ['up-list', 4, 8], ['backward-up-list', 4, 3],
+    ['forward-list', 1, 8], ['backward-list', 8, 3],
+    ['beginning-of-defun', 7, 0], ['end-of-defun', 4, 10],
+  ] as const;
+  ev('(scheme-mode) (evil-emacs-state)');
+  b.text = prefix + form + tail;
+  for (const [name, from, to] of cases) await measure(name, async delta => {
+    b.pt = start + from;
+    const t = await delta(() => command(name));
+    assert.equal(b.pt, start + to);
+    return [t];
+  });
+  await measure('transpose-sexps', async delta => {
+    b.text = prefix + '(a) (b)\n' + tail;
+    b.pt = start + 3;
+    const t = await delta(() => command('transpose-sexps'));
+    assert.equal(b.rope.slice(start, start + 7), '(b) (a)');
+    return [t];
+  });
+}

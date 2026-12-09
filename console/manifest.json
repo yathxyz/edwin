@@ -89,6 +89,7 @@
   "scm/pi.scm",
   "scm/gptel.scm",
   "scm/prog.scm",
+  "scm/syntax-motion.scm",
   "scm/next-error.scm",
   "scm/lsp.scm",
   "scm/lispy.scm",

@@ -371,3 +371,27 @@ it preserves per-host palette restoration. `theme-dark?` could only query,
 and `set-ligatures!` could not read the setting. `frame-text-size` exposes the
 selected frame's current and baseline logical sizes; `set-font-size!` did not
 provide those and changes the page default on web. No median crossed 16 ms.
+
+## Syntax motions and transpose
+
+The `syntax` group of `test/scheme-medium-bench.mts` uses 10,000 Lisp forms
+with point in the middle. It times each command from dispatch to idle.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `forward-sexp` | 0.026 → 0.042 | 0.025 → 0.036 |
+| `backward-sexp` | 0.014 → 0.019 | 0.012 → 0.021 |
+| `down-list` | 0.011 → 0.015 | 0.009 → 0.015 |
+| `up-list` | 0.012 → 0.015 | 0.009 → 0.015 |
+| `backward-up-list` | 0.012 → 0.014 | 0.008 → 0.016 |
+| `forward-list` | 0.012 → 0.014 | 0.009 → 0.014 |
+| `backward-list` | 0.014 → 0.017 | 0.010 → 0.022 |
+| `beginning-of-defun` | 0.012 → 0.014 | 0.010 → 0.015 |
+| `end-of-defun` | 0.012 → 0.015 | 0.009 → 0.019 |
+| `transpose-sexps` | 0.061 → 0.085 | 0.072 → 0.091 |
+
+`scan-syntax` provides positions from the cached lexer without changing point.
+The existing Scheme interface offered movement commands, not a way to ask
+whether a scan would succeed before moving or editing. Scheme owns counts,
+failures, defun endpoints and the replacement; TS scans the bounded logical
+rope without copying it. No median crossed 16 ms.
