@@ -87,3 +87,29 @@ for (const kind of kinds) {
     assert.equal(E.current.text, '');
   });
 }
+
+test('bookmarking a retired excerpt or its unavailable landing never creates a buffer-name bookmark', async () => {
+  const { source, view } = await openNote(text, first);
+  L.call('kill-buffer', [source]);
+  assert.equal(E.current, view);
+  assert.equal(ev('(excerpt-source-buffer)'), false);
+  const pick = async (commandName: string, name: string) => {
+    await command(commandName); await ed.type(name); await ed.keys('RET');
+  };
+  await pick('bookmark-set', 'retired-place');
+  L.call('kill-buffer', [view]);
+  const replacement = Ed.getBufferCreate(view.name);
+  replacement.text = 'not the original excerpt';
+  Ed.setWindowBuffer(replacement);
+  assert.match(await typeAtSavedPlace('bookmark', 'retired-place'), /excerpt.*unavailable/i);
+  assert.equal(replacement.text, 'not the original excerpt');
+  const landing = E.current;
+  await pick('bookmark-set', 'landing-place');
+  L.call('kill-buffer', [landing]);
+  const other = Ed.getBufferCreate(landing.name); other.text = 'not the unavailable landing';
+  Ed.setWindowBuffer(other);
+  assert.match(await typeAtSavedPlace('bookmark', 'landing-place'), /excerpt.*unavailable/i);
+  assert.equal(other.text, 'not the unavailable landing');
+  await pick('bookmark-delete', 'landing-place');
+  assert.equal(L.call('bookmark-records', ['landing-place']), false);
+});
