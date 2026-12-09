@@ -526,7 +526,10 @@ fn overlapping_body_opens_and_both_note_paths_reuse_the_live_draft() {
     t.keys("\x18R");
     go(&mut t, "Recent note");
     action(&mut t, "\r", b"Original note body");
-    t.keys("0iNote draft: ").esc().keys("\x18R");
+    t.keys("0iNote draft: ").esc();
+    // The edit and the reopen draw the same text. Consume the intervening
+    // dashboard redraw so the wait after `b` cannot accept the edit's frame.
+    action(&mut t, "\x18R", b"Back at Brain status");
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Note draft: Original note body");
     action(&mut t, "\x18I", b"Wrote info.out");
