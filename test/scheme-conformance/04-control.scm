@@ -1,4 +1,4 @@
-;; (scheme base), sections 4.2, 4.3 and 6.10: bindings, macros, and control.
+;; (scheme base), sections 4.2 and 6.10: bindings and control.
 (check "let-values uses the outer bindings for every producer" '(1 9)
   (let ((x 9))
     (let-values (((x) 1) ((y) x)) (list x y))))
@@ -26,27 +26,6 @@
                 (again #t)))
           (lambda () (if (not resumed) (stop #f))))))))
 
-(define conformance-free-value 'global)
-(define-syntax conformance-get-global
-  (syntax-rules () ((_) conformance-free-value)))
-(check "a global free macro identifier survives use-site shadowing" 'global
-  (let ((conformance-free-value 'local)) (conformance-get-global)))
-(check "an introduced macro temporary does not capture user code" 12
-  (let-syntax ((or-once (syntax-rules ()
-                          ((_ x y) (let ((tmp x)) (if tmp tmp y))))))
-    (let ((tmp 12)) (or-once #f tmp))))
-(expected-difference "a local free macro identifier uses its definition frame"
-  "Edwin resolves the defining slot but may read it from the use-site frame." 'definition
-  (let ((value 'definition))
-    (let-syntax ((get-value (syntax-rules () ((_) value))))
-      (let ((value 'use)) (get-value)))))
-(expected-difference "syntax-rules literals compare lexical bindings"
-  "Edwin matches literal identifiers by name even when the binding is different." 'different
-  (let ((marker #t))
-    (let-syntax ((match-marker (syntax-rules (marker)
-                                 ((_ marker) 'same)
-                                 ((_ x) 'different))))
-      (let ((marker #f)) (match-marker marker)))))
 (expected-difference "cond-expand selects a feature clause"
   "Edwin has no R7RS feature-conditional syntax." 'ok
   (cond-expand (else 'ok)))

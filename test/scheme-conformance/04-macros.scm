@@ -1,0 +1,115 @@
+;; (scheme base), sections 4.3 and 5.4: hygienic macro expansion.
+(define conformance-free-value 'global)
+(define-syntax conformance-get-global
+  (syntax-rules () ((_) conformance-free-value)))
+(check "a global free macro identifier survives use-site shadowing" 'global
+  (let ((conformance-free-value 'local)) (conformance-get-global)))
+(check "an introduced macro temporary does not capture user code" 12
+  (let-syntax ((or-once (syntax-rules ()
+                          ((_ x y) (let ((tmp x)) (if tmp tmp y))))))
+    (let ((tmp 12)) (or-once #f tmp))))
+(check "a local free macro identifier uses its definition frame" 'definition
+  (let ((value 'definition))
+    (let-syntax ((get-value (syntax-rules () ((_) value))))
+      (let ((value 'use)) (get-value)))))
+(check "a binder supplied by the caller binds only caller references" '(bound definition)
+  (let ((value 'definition))
+    (let-syntax ((with-binding
+                   (syntax-rules ()
+                     ((_ name body) (let ((name 'bound)) (list body value))))))
+      (with-binding value value))))
+(check "internal define-syntax writes the defining cell" '(untouched updated)
+  (let ((cell 'definition))
+    (define-syntax store! (syntax-rules () ((_ new) (set! cell new))))
+    (let ((shadow (let ((cell 'untouched)) (store! 'updated) cell)))
+      (list shadow cell))))
+
+(check "syntax-rules literals compare lexical bindings" '(same different)
+  (let ((marker #t))
+    (let-syntax ((match-marker (syntax-rules (marker)
+                                 ((_ marker) 'same)
+                                 ((_ x) 'different))))
+      (list (match-marker marker)
+            (let ((marker #t)) (match-marker marker))))))
+(check "an unbound literal matches only its unbound name" '(#t #f #f)
+  (let-syntax ((matches? (syntax-rules (conformance-unbound)
+                           ((_ conformance-unbound) #t) ((_ _) #f))))
+    (list (matches? conformance-unbound) (matches? conformance-other-unbound)
+          (let ((conformance-unbound 1)) (matches? conformance-unbound)))))
+(check "a local syntax literal distinguishes keyword and variable bindings" '(#t #f #f)
+  (let-syntax ((tag (syntax-rules () ((_) 0))))
+    (let-syntax ((matches? (syntax-rules (tag) ((_ tag) #t) ((_ _) #f))))
+      (list (matches? tag)
+            (let-syntax ((tag (syntax-rules () ((_) 0)))) (matches? tag))
+            (let ((tag 0)) (matches? tag))))))
+(check "let-syntax and letrec-syntax give peer keywords different scopes" '(outer inner)
+  (let-syntax ((peer (syntax-rules () ((_) 'outer))))
+    (list (let-syntax ((via (syntax-rules () ((_) (peer))))
+                       (peer (syntax-rules () ((_) 'inner))))
+            (via))
+          (letrec-syntax ((via (syntax-rules () ((_) (peer))))
+                          (peer (syntax-rules () ((_) 'inner))))
+            (let-syntax ((peer (syntax-rules () ((_) 'use)))) (via))))))
+
+(check "a generated macro keeps a free identifier distinct from its pattern variable"
+  '((use lexical) (next lexical))
+  (let-syntax ((make-collector
+                 (syntax-rules ()
+                   ((_ name outside)
+                    (define-syntax name
+                      (syntax-rules ()
+                        ((_ item (... ...))
+                         (list (list item outside) (... ...)))))))))
+    (let ((item 'lexical))
+      (make-collector collect item)
+      (let ((item 'use)) (collect item 'next)))))
+(check "a generated macro distinguishes its literal from a same-spelled pattern variable"
+  '(matched rejected)
+  (let-syntax ((make-selector
+                 (syntax-rules ()
+                   ((_ name literal)
+                    (define-syntax name
+                      (syntax-rules (literal)
+                        ((_ literal token) token)
+                        ((_ _ _) 'rejected)))))))
+    (let ((token #t))
+      (make-selector select token)
+      (list (select token 'matched)
+            (let ((token #t)) (select token 'matched))))))
+(check "a generated template keeps both the generator's and installer's bindings" '(generator installer)
+  (let ((value 'generator))
+    (let-syntax ((install
+                   (syntax-rules ()
+                     ((_ name supplied)
+                      (define-syntax name (syntax-rules () ((_) (list value supplied))))))))
+      (let ((value 'installer))
+        (install read-both value)
+        (let ((value 'caller)) (read-both))))))
+(check "nested ellipses retain lexical references in ragged rows" '((17 12) () (13))
+  (let ((bias 10))
+    (let-syntax ((rows (syntax-rules ()
+                         ((_ ((x ...) ...))
+                          (list (list (let ((tmp x)) (+ bias tmp)) ...) ...)))))
+      (let ((bias 100) (tmp 7)) (rows ((tmp 2) () (3)))))))
+
+;; Use existing keywords, not variables: a top-level define of a bound
+;; variable can be an assignment rather than the introduction of a binding.
+(define-syntax conformance-private-cell (syntax-rules () ((_) 'caller-cell)))
+(define-syntax conformance-private-reader (syntax-rules () ((_) 'caller-reader)))
+(define-syntax conformance-make-private
+  (syntax-rules ()
+    ((_ getter value)
+     (begin
+       (define conformance-private-cell value)
+       (define-syntax conformance-private-reader
+         (syntax-rules () ((_) conformance-private-cell)))
+       (define (getter) (conformance-private-reader))))))
+(conformance-make-private conformance-first 1)
+(conformance-make-private conformance-second 2)
+(check "top-level macro expansions keep introduced definitions private" '(caller-cell caller-reader 1 2)
+  (list (conformance-private-cell) (conformance-private-reader) (conformance-first) (conformance-second)))
+(check "an introduced definition can use a caller-supplied defining keyword" 'outer
+  (let ((cell 'outer))
+    (define-syntax hide (syntax-rules () ((_ def) (def cell 'private))))
+    (hide define)
+    cell))
