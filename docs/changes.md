@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.7.0
+
+- `*scratch*` starts empty in Markdown mode, ready for notes. `initial-major-mode` and
+  `initial-scratch-message` change that; the old help is under Keys → Getting started and
+  `M-x edwin-getting-started`. Markdown mode now loads on first use.
+- More of the editor is written in its own Scheme: the Markdown outline commands, the
+  buffer, file, `M-x`, recent-file, bookmark, project, line and imenu pickers, the command
+  palette, region case, `fill-paragraph`, line joining, window cycling, Ex `:sort`, `:move`
+  and `:copy`, and the quick calculator. [scheme-speed.md](scheme-speed.md) has the timings and
+  [scheme-moves.md](scheme-moves.md) what remains in TypeScript.
+- `syntax-rules` macros are hygienic.
+- notmuch: `C-c TAB` completes a mail address in a draft; `notmuch-address-lookup` and
+  `notmuch-address-refresh`; options `notmuch-address-query` and `notmuch-address-sent-query`.
+- Pickers refuse a candidate that vanished while they were open, and `C-g` during a slow
+  listing no longer opens the picker afterwards.
 - [Edwin Scheme's language contract](scheme-standard.md) and its portable test suite cover both evaluators, including sequence ranges, shared and circular output, structural hash keys, and the remaining R7RS differences.
 - `M-x markdown-select-code-body` selects a closed code fence's raw body without the final separator. `M-x markdown-edit-code-body` opens it in a second window. The excerpt has no file: saving writes the whole note, and undo refuses changes outside the excerpt. Use `M-x excerpt-visit-source` to work in the note instead. Shared notes are view-only here.
   A reload, a replacement replica, or loss of the original delimiter tokens or fence pattern makes the excerpt unavailable. Reopen the block from the note. Saved layouts and bookmarks do not reopen an excerpt by its buffer name.

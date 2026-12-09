@@ -1,6 +1,6 @@
 {
   "name": "edwind",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": true,
   "description": "edwind's runtime dependencies: pi-ai is the wire layer of server/models.mts, pi-agent-core the agent loop of server/agent.mts, ws the WebSocket server of server/front.mts",
   "dependencies": {
