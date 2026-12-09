@@ -346,3 +346,28 @@ rather than change-of-base rounding. The existing formatter gains `%g` for
 significant-digit output; ordinary Scheme `format` lacked that conversion.
 The host still owns the minibuffer and clipboard. No retained median crossed
 16 ms from below.
+
+## Themes and view toggles
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-medium-bench.mts MODE appearance`
+measures 21 warm command-loop samples on a headless graphical frame. The
+minibuffer open and accept steps are timed separately.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `load-theme` (open / RET) | 0.461 / 0.425 → 0.797 / 0.727 | 0.515 / 0.457 → 0.583 / 0.539 |
+| `modus-themes-select` (open / RET) | 0.403 / 0.395 → 0.425 / 0.409 | 0.436 / 0.389 → 0.543 / 0.477 |
+| `modus-themes-toggle` | 0.288 → 0.307 | 0.285 → 0.322 |
+| `disable-theme` | 0.285 → 0.310 | 0.287 → 0.313 |
+| `centered-view-mode` | 0.288 → 0.289 | 0.275 → 0.290 |
+| `visual-line-mode` | 0.264 → 0.271 | 0.256 → 0.261 |
+| `toggle-ligatures` | 0.284 → 0.301 | 0.298 → 0.293 |
+| `text-scale-increase` | 0.246 → 0.250 | 0.572 → 0.277 |
+| `text-scale-decrease` | 0.220 → 0.245 | 0.556 → 0.261 |
+| `text-scale-adjust` (reset) | 0.315 → 0.326 | 0.668 → 0.347 |
+
+`display-preference` exposes renderer settings rather than raw page attributes;
+it preserves per-host palette restoration. `theme-dark?` could only query,
+and `set-ligatures!` could not read the setting. `frame-text-size` exposes the
+selected frame's current and baseline logical sizes; `set-font-size!` did not
+provide those and changes the page default on web. No median crossed 16 ms.

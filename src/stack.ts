@@ -288,8 +288,8 @@ CMD('yas-insert-snippet', async () => {
 }, 'KEY', 'Insert the snippet KEY at point, asking for its fields.', async ([key]: SchemeValue[]) => { const b = cur(), s = lookupSnippet(b.mode, str(key)); if (!s) signal('user-error', `No snippet ${key}`); await expandTemplate(b, b.pt, b.pt, s!.template); return false; });
 globalThis.Yas = { keyAt, expand, snippets };
 
-/* ---------- themes: the two Modus tinted palettes of the CSS, by name ---------- */
-const THEMES: Record<string, string> = { 'modus-operandi-tinted': 'light', 'modus-vivendi-tinted': 'dark' };
+/* ---------- page display preferences ---------- */
+const paletteNames = { light: 'modus-operandi-tinted', dark: 'modus-vivendi-tinted' } as const;
 /* data-theme is the one setting every frame shows (Ed.display.themeOf). It is shared with the host page: the
    value Edwin did not set itself is the host's, and auto (disable-theme) puts it back instead of removing it. */
 let hostTheme = page.getAttr('theme'), ownTheme: unknown;
@@ -300,23 +300,35 @@ function setThemeAttr(v: string | undefined) {
   if (v === undefined) { page.setAttr('theme', hostTheme); ownTheme = hostTheme; }
   else page.setAttr('theme', v);
 }
-function applyTheme(name: string) {
-  if (!name || name === 'auto') { setThemeAttr(undefined); Meta.set('theme', null); }
-  else { if (!THEMES[name]) signal('error', `Unknown theme: ${name}`); setThemeAttr(THEMES[name]); Meta.set('theme', name); }
-  E.metricsGen++;
-}
 ownTheme = hostTheme;
-persistent(() => { const saved = Meta.get('theme', null) as string | null; if (saved && THEMES[saved]) setThemeAttr(THEMES[saved]); });
-const currentTheme = () => (L.call('theme-dark?', []) ? 'modus-vivendi-tinted' : 'modus-operandi-tinted');
-const themeCompleter = (extra: string[]) => () => [...Object.keys(THEMES), ...extra];
-const themeAnnotate = (n: string) => (n === 'auto' ? 'each frame follows its terminal, window or page' : THEMES[n] === 'light' ? 'light, warm background' : 'dark, blue-black background');
-CMD('load-theme', async () => [await Ed.readMini('Load custom theme: ', '', themeCompleter(['auto']), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
-  'Enable THEME: modus-operandi-tinted (light), modus-vivendi-tinted (dark), or auto for each frame to follow its terminal, window or page.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(n === 'auto' ? 'Each frame follows its own theme' : `Loaded ${n}`); return false; });
-CMD('modus-themes-select', async () => [await Ed.readMini('Select Modus theme: ', '', themeCompleter([]), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
-  'Switch to one of the Modus tinted themes.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
-CMD('modus-themes-toggle', '', '', 'Switch between modus-operandi-tinted and modus-vivendi-tinted.', () => { const n = currentTheme() === 'modus-vivendi-tinted' ? 'modus-operandi-tinted' : 'modus-vivendi-tinted'; applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
-CMD('disable-theme', '', '', 'Let each frame follow its terminal, window or page again.', () => { applyTheme('auto'); Ed.message('Each frame follows its own theme'); return false; });
-D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', () => listOf([intern(currentTheme())]));
+persistent(() => {
+  const saved = Meta.get('theme', null);
+  if (saved === paletteNames.light) setThemeAttr('light');
+  else if (saved === paletteNames.dark) setThemeAttr('dark');
+});
+D('display-preference', 'KEY [VALUE]', 'Read or set an editor display preference: palette (light, dark or #f = follow the host), ligatures (boolean; reads as terminal on a TTY), or center-columns (positive width). Palette overrides persist.', ([key, value]: SchemeValue[]) => {
+  switch (nameOf(key)) {
+    case 'palette': {
+      if (value === undefined) return intern(Ed.display.themeOf(E.frame));
+      const palette = value === false ? undefined : nameOf(value);
+      if (palette !== undefined && palette !== 'light' && palette !== 'dark') return signal('wrong-type-argument', 'Expected a light or dark palette, or #f', value);
+      setThemeAttr(palette);
+      Meta.set('theme', palette ? paletteNames[palette] : null);
+      E.metricsGen++;
+      return value;
+    }
+    case 'ligatures':
+      if (value === undefined) return E.frame?.backend?.tty ? intern('terminal') : page.getVar('ligatures') !== 'none';
+      if (typeof value !== 'boolean') return signal('wrong-type-argument', 'Expected a ligature flag', value);
+      return L.call('set-ligatures!', [value]);
+    case 'center-columns':
+      if (value === undefined) return Number(page.getVar('center-cols')) || 100;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return signal('wrong-type-argument', 'Expected a positive column width', value);
+      page.setVar('center-cols', String(value));
+      return value;
+    default: return signal('user-error', 'Unknown display preference', key);
+  }
+});
 
 /* ---------- project files ---------- */
 L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the current project or directory.');

@@ -2088,7 +2088,7 @@ function defineMinorMode(o: PrimsMinorMode) {
   return intern(name);
 }
 Ed.defineMinorMode = defineMinorMode;
-D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the mode, PLIST holds :global :lighter :keymap :init-value :variable, BODY is a thunk run after each change. The state is in NAME-without-mode-enabled unless :variable names another.', ([s, doc, plist, body]) => {
+D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the mode, PLIST holds :global :lighter :keymap :init-value :variable :pretty, BODY is a thunk run after each change. The state is in NAME-without-mode-enabled unless :variable names another.', ([s, doc, plist, body]) => {
   const kw = new Map(); const a = arr(plist); for (let i = 0; i + 1 < a.length; i += 2) kw.set(symName(a[i], 'define-minor-mode'), a[i + 1]);
   let km = kw.get(':keymap');
   if (km !== undefined && !(km instanceof Ed.Keymap)) {
@@ -2097,9 +2097,10 @@ D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the m
     km = m;
   }
   if (km === undefined && !(L.get((s as SchemeSym).name + '-map') instanceof Ed.Keymap)) km = new Ed.Keymap((s as SchemeSym).name + '-map');
-  const lighter = kw.get(':lighter');
+  const lighter = kw.get(':lighter'), pretty = kw.get(':pretty');
   const vr = kw.get(':variable');
   return defineMinorMode({ name: symName(s, 'define-minor-mode'), variable: vr instanceof Sym ? vr.name : null, doc: typeof doc === 'string' ? doc : '', global: truthy(kw.get(':global')), init: truthy(kw.get(':init-value')),
+    pretty: typeof pretty === 'string' ? pretty : undefined,
     lighter: typeof lighter === 'string' ? lighter : '', keymap: km, body: typeof body === 'function' ? () => L.apply(body, []) : null });
 });
 D('minor-mode-list', '', 'Names of the defined minor modes.', () => listOf([...Ed.minorModes.keys()].map(intern)));
@@ -2406,28 +2407,23 @@ D('make-frame', 'parent-element . opts', 'Make a frame drawing into PARENT-ELEME
 D('frame-buffer', '[frame]', 'The buffer shown in the selected window of FRAME.', ([f]) => { const fr = toFrame(f); return fr && fr.buffer ? fr.buffer : false; });
 D('frame-kind', '[frame]', "FRAME's kind: card or console.", ([f]) => { const fr = toFrame(f); return fr ? intern(fr.kind) : false; });
 D('line-top', 'frame pos', 'Pixels from the top of FRAME to the top of the drawn line holding POS, or #f when that line is not drawn (R9.12).', ([f, p]) => { const fr = toFrame(f); if (!fr || !fr.root) return false; const r = fr.lineTop(num(p) - 1); return r === null ? false : r; });
-function textScale(delta: number | null) {
+D('frame-text-size', '[PIXELS]', 'Read #(CURRENT BASELINE) logical pixels in the selected frame, or #f when controlled by the terminal. With PIXELS, set an absolute size and return the applied size (or #t if the native frame reported it).', ([px]) => {
+  if (px !== undefined && (typeof px !== 'number' || Number.isNaN(px)))
+    return signal('wrong-type-argument', 'Expected a size in logical pixels', px);
   const f = E.frame, font = f?.backend?.fontScale;
   if (f && font) {
-    font.set(delta === null ? font.baseline : font.current + delta, f);
-  } else if (f?.root) {
-    const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
-    f.baseFontSize ??= current;
-    const px = delta === null ? f.baseFontSize : Math.min(72, Math.max(6, current + delta));
-    f.setFontSize(px);
-    Ed.message(`Text size: ${+px.toFixed(2)} px`);
-  } else {
-    Ed.message('Text size is controlled by the terminal');
+    if (px === undefined) return [font.current, font.baseline];
+    font.set(px, f);
+    return true;
   }
-  return false;
-}
-const scaleSteps = (n: SchemeValue) => typeof n === 'number' && !Number.isNaN(n) ? n : 1;
-CMD('text-scale-adjust', 'p', 'INC', 'Make the text of this frame larger (C-x C-+), smaller (C-x C--) or the default size again (C-x C-0).', ([n]) => {
-  const key = E.thisKeys.split(' ').at(-1);
-  return textScale(key === 'C-0' ? null : key === 'C--' ? -Math.abs(scaleSteps(n)) : scaleSteps(n));
+  if (!f?.root) return false;
+  const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
+  if (px === undefined) return [current, f.baseFontSize ?? current];
+  f.baseFontSize ??= current;
+  const size = Math.min(72, Math.max(6, px));
+  f.setFontSize(size);
+  return size;
 });
-CMD('text-scale-increase', 'p', 'INC', 'Make the text of this frame INC steps larger.', ([n]) => textScale(scaleSteps(n)));
-CMD('text-scale-decrease', 'p', 'DEC', 'Make the text of this frame DEC steps smaller.', ([n]) => textScale(-scaleSteps(n)));
 CMD('ignore', '', '', 'Do nothing.', () => false);
 /* The keys most browsers keep for themselves (R9.8), with what to press instead. */
 const BROWSER_KEYS = [
@@ -2449,7 +2445,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
    buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
    independently and still load before user init. */
-const CONFIG = [['emacs.scm'], ['pickers.scm', 'lazy'], ['evil.scm'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
