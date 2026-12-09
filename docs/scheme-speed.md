@@ -301,3 +301,21 @@ The host still runs automatic fill after self-insert.
 Joining uses bounded line positions, skips indentation only for the spaced
 variant, and leaves each join in the invoking command's undo group. None of
 these moves added a host primitive or crossed 16 ms in the measurements.
+
+## Window commands, Ex line edits, and quick calculator
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/scheme-cheap-bench.mts direct`
+and repeat with `gen`. The TypeScript baseline is `8b31af7838` (set `EDWIN_ROOT`
+to that checkout). Node 24.22.3 on Linux x64; workers off. Each value is the
+median dispatch-to-idle time in milliseconds over 21 samples after five
+warmups. The window prefix, Ex input and calculator typing are outside the
+clock. Results are checked after each sample.
+
+| Key/command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `other-window` (`C-x o`) | 0.031 → 0.052 | 0.027 → 0.125 |
+| `evil-window-prev` (`C-w W`) | 0.026 → 0.044 | 0.025 → 0.101 |
+| `evil-window-new` (`C-w n`) | 0.040 → 0.060 | 0.078 → 0.062 |
+
+Window selection and the split engine are unchanged; Scheme chooses the next
+view and the buffer to display.

@@ -131,3 +131,51 @@ for (const trigger of ['gJ', ':join!']) test(`${trigger} keeps indentation and s
   assert.equal(b.text, prefix + 'left  right' + suffix);
   assert.equal(ev('(buffer-string)'), 'left  right\n');
 });
+
+test('window cycling wraps signed counts and retains the points of narrowed read-only views', async () => {
+  const b = show('window cycle', 'excluded in view');
+  ev('(narrow-to-region 3 12) (goto-char 4) (split-window-right) (split-window-below) (set-buffer-read-only! #t)');
+  const [first, second, third] = Ed.windowList();
+  second.pt = 5; third.pt = 8;
+  assert.equal(first.buffer, b);
+  assert.equal(second.buffer, b);
+  assert.equal(third.buffer, b);
+
+  await keys('C-u C-x o');
+  assert.equal(E.sel, second);
+  assert.equal(ev('(point)'), 6);
+  ev('(other-window -1)');
+  assert.equal(E.sel, first);
+  assert.equal(ev('(point)'), 4);
+  ev('(evil-normal-state)');
+  await keys('C-w W');
+  assert.equal(E.sel, third);
+  assert.equal(ev('(point)'), 9);
+  ev('(evil-window-next 13)');
+  assert.equal(E.sel, first);
+  assert.deepEqual(ev('(vector (point) (point-min) (point-max) (buffer-read-only?))'), [4, 3, 12, true]);
+  assert.equal(b.text, 'excluded in view');
+});
+
+test('C-w n creates a fresh buffer below the selected view and one winner undo restores the layout', async () => {
+  const b = show('window new source', 'same buffer, independent points');
+  ev('(narrow-to-region 6 20) (goto-char 8) (split-window-right) (set-buffer-read-only! #t) (evil-normal-state)');
+  const existing = Ed.getBufferCreate('*new*');
+  existing.text = 'not the new split';
+  const [left, right] = Ed.windowList();
+  right.pt = 11;
+  await keys('C-w n');
+  const [old, created, sibling] = Ed.windowList();
+  assert.equal(old, left);
+  assert.equal(sibling, right);
+  assert.equal(E.sel, created);
+  assert.equal(created.buffer.name, '*new*<2>');
+  assert.equal(created.buffer.text, '');
+  assert.equal(created.buffer.readOnly, false);
+  assert.equal(existing.text, 'not the new split');
+
+  await keys('<cmd:winner-undo>');
+  assert.deepEqual(Ed.windowList().map((w: { buffer: unknown }) => w.buffer === b), [true, true]);
+  assert.deepEqual(ev('(list->vector (map window-point (window-list)))'), [8, 12]);
+  assert.deepEqual(ev('(vector (point-min) (point-max) (buffer-read-only?))'), [6, 20, true]);
+});

@@ -435,6 +435,20 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
 
 ;;;; Moving around
 
+(define-command (other-window #!optional count)
+  "Select the COUNTth next window (C-x o, M-o), wrapping around."
+  (interactive "p")
+  (let* ((windows (window-list))
+         (selected (selected-window))
+         (step (cond ((marker? count) (or (marker-position count) (error "Marker does not point anywhere")))
+                     (count (truncate count))
+                     (else 1)))
+         (index (list-index (lambda (window) (eq? window selected)) windows)))
+    (select-window (list-ref windows (modulo (+ index step) (length windows)))))
+  #f)
+
+(alias! 'evil-window-next 'other-window)
+
 (define-command (beginning-of-buffer)
   "Move point to the start of the buffer; leave the mark where it was."
   (interactive "^")

@@ -1170,6 +1170,16 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
          (message "Edwin lives in this page; close the tab to leave"))
         (else (kill-buffer))))
 
+(define-command (evil-window-prev)
+  "Select the previous window (C-w W)."
+  (other-window -1))
+
+(define-command (evil-window-new)
+  "Split the window and show a new empty buffer (C-w n)."
+  (split-window-below)
+  (other-window 1)
+  (set-window-buffer (selected-window) (get-buffer-create (generate-new-buffer-name "*new*"))))
+
 (evil-define-command (evil-window-split-file file)
   "Split the window below; show FILE in the new one (:sp)."
   #:no-repeat
