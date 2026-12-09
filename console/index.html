@@ -231,6 +231,7 @@ if (navigator.maxTouchPoints > 0) {
   // The local editor is available before, and without, a server welcome.
   const root = document.getElementById('frame');
   const frame = Ed.makeFrame(root, { buffer: Ed.getBuffer('*scratch*'), kind: 'console', fontSize: 14 });
+  Ed.finishStartup();
   if (!root.hasAttribute('data-touch')) frame.focus();
   state(Ed.sync.state);
   window.__edwin = { Ed, frame, get state() { return Ed.sync.state; } };
