@@ -92,7 +92,10 @@ D('count-lines', 'START END', 'Number of lines between START and END.', ([s, e])
 D('current-column', '', 'Horizontal position of point (tabs count to the next multiple of 8).', () => Ed.column(cur().rope, cur().pt));
 D('current-indentation', '', 'Column of the first non-blank character on this line.', () => { const b = cur(); let k = Ed.bol(b.rope, b.pt); while (b.rope.at(k) === ' ' || b.rope.at(k) === '\t') k++; return Ed.column(b.rope, k); });
 D('move-to-column', 'COLUMN', 'Move point to COLUMN on the current line, or to its end.', ([c]) => { const b = cur(); b.pt = moveToCol(b, num(c)); return Ed.column(b.rope, b.pt); });
-function moveToCol(b: EdBuffer, col: number) { const t = b.rope, e = Ed.eol(t, b.pt); let k = Ed.bol(t, b.pt); while (k < e && Ed.column(t, k + 1) <= col) k++; return k; }
+function moveToCol(b: EdBuffer, col: number) {
+  const t = b.rope, start = Ed.bol(t, b.pt);
+  return Number.isNaN(col) ? start : Ed.posAtColumn(t, start, col);
+}
 function forwardLine(b: EdBuffer, n: number) {
   const t = b.rope; let p = b.pt, short = 0;
   if (n > 0) { for (let k = 0; k < n; k++) { const e = t.indexOf('\n', p); if (e < 0) { p = t.length; short = n - k; break; } p = e + 1; } }
@@ -936,88 +939,13 @@ CMD('next-history-element', '', '', 'Recall the next minibuffer input.', () => {
 function evalText(text: string, file?: string) {
   for (const f of L.S.readAll(text, file)) { L.resetOps(); L.ev(f); }
 }
-CMD('forward-sexp', '^p', '&optional N', 'Move forward over N balanced expressions.', ([n]) => sexpMove(optNum(n, 1)));
-CMD('backward-sexp', '^p', '&optional N', 'Move backward over N balanced expressions.', ([n]) => sexpMove(-optNum(n, 1)));
-function sexpMove(n: number) {
-  const b = cur(), cls = Ed.lexOf(b)!;
-  for (let k = 0; k < Math.abs(n); k++) {
-    const p = n > 0 ? Ed.forwardSexp(b.text, cls, b.pt) : Ed.backwardSexp(b.text, cls, b.pt);
-    if (p === null) signal('scan-error', 'Containing expression ends prematurely');
-    b.pt = p!;
-  }
-  return false;
-}
-CMD('backward-up-list', '^p', '&optional N', 'Move backward out of N levels of parentheses.', ([n]) => {
-  const b = cur(), cls = Ed.lexOf(b)!;
-  for (let k = 0; k < optNum(n, 1); k++) { const p = Ed.upList(b.text, cls, b.pt); if (p === null) signal('scan-error', 'Unbalanced parentheses'); b.pt = p!; }
-  return false;
-});
-/* The list motions, as Emacs's scan-lists moves: each step from where the last one left point, a negative N the
-   other way; a step with nowhere to go signals scan-error and leaves point after the steps made. */
-function listMotion(n: number, fwd: (t: EdText, cls: ArrayLike<number>, p: number) => number | null, back: (t: EdText, cls: ArrayLike<number>, p: number) => number | null) {
-  const b = cur(), cls = Ed.lexOf(b)!;
-  for (let k = 0; k < Math.abs(n); k++) {
-    const p = (n > 0 ? fwd : back)(b.rope, cls, b.pt);
-    if (p === null) signal('scan-error', 'Containing expression ends prematurely');
-    b.pt = p!;
-  }
-  return false;
-}
-CMD('up-list', '^p', '&optional N', 'Move forward out of N levels of brackets; a negative N moves backward out.', ([n]) =>
-  listMotion(optNum(n, 1), Ed.upListForward, Ed.upList));
-CMD('down-list', '^p', '&optional N', 'Move forward down into N levels of brackets (C-M-d); a negative N moves backward down.', ([n]) =>
-  listMotion(optNum(n, 1), Ed.downList, Ed.backwardDownList));
-CMD('forward-list', '^p', '&optional N', 'Move forward over N lists, past the atoms between (C-M-n).', ([n]) =>
-  listMotion(optNum(n, 1), (t, cls, p) => { const s = Ed.nextListStart(t, cls, p); return s === null ? null : Ed.forwardSexp(t, cls, s); },
-    (t, cls, p) => { const e = Ed.prevListEnd(t, cls, p); return e === null ? null : Ed.backwardSexp(t, cls, e); }));
-CMD('backward-list', '^p', '&optional N', 'Move backward over N lists, past the atoms between (C-M-p).', ([n]) => L.call('forward-list', [-optNum(n, 1)]));
-/* A top-level form starts with a bracket in column 0; its end, for these motions, is the start of the line after
-   its closing bracket (or the closing bracket at the text's end). */
-const defunEnd = (t: EdText, cls: ArrayLike<number>, s: number) => {
-  const e = Ed.forwardSexp(t, cls, s);
-  return e === null ? null : t.charAt(e) === '\n' ? e + 1 : e;
-};
-CMD('beginning-of-defun', '^p', '&optional N', 'Move back to the start of the top-level form around point, or of the one before when point is at one (C-M-a); N times; a negative N moves forward to the start of the next one, or to the end.', ([n]) => {
-  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
-  for (let k = 0; k < Math.abs(count); k++) {
-    if (count < 0) { const s = Ed.defunAfter(t, cls, b.pt); if (s < 0) { b.pt = t.length; break; } b.pt = s; continue; }
-    if (b.pt === 0) break;
-    const s = Ed.defunBefore(t, cls, b.pt - 1); b.pt = s < 0 ? 0 : s;
-  }
-  return false;
-});
-CMD('end-of-defun', '^p', '&optional N', 'Move to the line after the end of the top-level form around or after point (C-M-e); N times; a negative N moves back to the line after the end of the last form that ends before point, or to the start.', ([n]) => {
-  const b = cur(), cls = Ed.lexOf(b)!, t = b.rope, count = optNum(n, 1);
-  for (let k = 0; k < Math.abs(count); k++) {
-    if (count < 0) {
-      let e: number | null = null;
-      for (let s = Ed.defunBefore(t, cls, b.pt); s >= 0; s = s === 0 ? -1 : Ed.defunBefore(t, cls, s - 1)) { e = defunEnd(t, cls, s); if (e !== null && e < b.pt) break; e = null; }
-      if (e === null) { b.pt = 0; break; }
-      b.pt = e;
-      continue;
-    }
-    let s = Ed.defunBefore(t, cls, b.pt);
-    let e = s < 0 ? null : defunEnd(t, cls, s);
-    /* Point at or after the end of the form it is in (on the line past it): the next form's end. */
-    if (e === null || e <= b.pt) { s = Ed.defunAfter(t, cls, b.pt); e = s < 0 ? null : defunEnd(t, cls, s); }
-    if (e === null) { b.pt = t.length; break; }
-    b.pt = e;
-  }
-  return false;
-});
-CMD('transpose-sexps', '*p', '&optional N', 'Swap the expressions before and after point, and leave point after both (C-M-t).', ([n]) => {
-  const b = cur();
-  for (let k = 0; k < optNum(n, 1); k++) {
-    const t = b.rope, cls = Ed.lexOf(b)!;
-    const be = Ed.backwardSexp(t, cls, b.pt), ae = Ed.forwardSexp(t, cls, b.pt);
-    if (be === null || ae === null) signal('scan-error', "Don't have two things to transpose");
-    const aEnd = Ed.forwardSexp(t, cls, be!)!, bStart = Ed.backwardSexp(t, cls, ae!)!;
-    if (aEnd > bStart) signal('scan-error', "Don't have two things to transpose");
-    const first = t.slice(be!, aEnd), mid = t.slice(aEnd, bStart), second = t.slice(bStart, ae!);
-    Ed.replaceText(b, be!, ae!, second + mid + first);
-    b.pt = ae!;
-  }
-  return false;
+D('scan-syntax', 'KIND POSITION DIRECTION', 'Scan from POSITION within the accessible part of the current buffer, without moving point. KIND is sexp, enclosing-list, list-entry, list, or defun-start (at or before POSITION in reverse). DIRECTION is 1 or -1. Return a position or #f.', ([kind, p, d]) => {
+  const b = cur(), k = symName(kind, 'scan-syntax');
+  if (k !== 'sexp' && k !== 'enclosing-list' && k !== 'list-entry' && k !== 'list' && k !== 'defun-start')
+    return signal('wrong-type-argument', 'Unknown syntax scan kind', kind);
+  if (typeof d !== 'number' || (d !== 1 && d !== -1)) return signal('wrong-type-argument', 'Scan direction must be 1 or -1', d);
+  const found = Ed.scanSyntax(b, k, pos(b, p), d);
+  return found === null ? false : found + 1;
 });
 CMD('lisp-indent-line', '*', '', 'Indent the current line as Lisp code.', () => { Ed.indentLine(cur()); return false; });
 L.defvar('tab-always-indent', intern('complete'), "TAB indents; 'complete also completes the word at point once the line is indented, as corfu does on the desktop.");
@@ -1028,7 +956,8 @@ CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else 
   if (b.minibuf) return L.call('minibuffer-complete', []);
   const complete = L.get('tab-always-indent') === intern('complete');
   /* yasnippet binds TAB itself, whatever tab-always-indent says. */
-  if (globalThis.Yas && globalThis.Yas.keyAt(b)) return globalThis.Yas.expand(b);
+  const snippet = globalThis.Yas?.keyAt(b);
+  if (snippet) return Ed.callWithEditorIO(intern('snippet--expand-key'), snippet);
   const ver = b.ver, pt = b.pt;
   /* A TAB right after a TAB that indented this line and opened no completion, with no edit between: a Python
      statement's line goes a level down (Ed.syntax.indent's 'cycle'). */
@@ -2088,7 +2017,7 @@ function defineMinorMode(o: PrimsMinorMode) {
   return intern(name);
 }
 Ed.defineMinorMode = defineMinorMode;
-D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the mode, PLIST holds :global :lighter :keymap :init-value :variable, BODY is a thunk run after each change. The state is in NAME-without-mode-enabled unless :variable names another.', ([s, doc, plist, body]) => {
+D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the mode, PLIST holds :global :lighter :keymap :init-value :variable :pretty, BODY is a thunk run after each change. The state is in NAME-without-mode-enabled unless :variable names another.', ([s, doc, plist, body]) => {
   const kw = new Map(); const a = arr(plist); for (let i = 0; i + 1 < a.length; i += 2) kw.set(symName(a[i], 'define-minor-mode'), a[i + 1]);
   let km = kw.get(':keymap');
   if (km !== undefined && !(km instanceof Ed.Keymap)) {
@@ -2097,9 +2026,10 @@ D('%define-minor-mode', 'name doc plist body', 'define-minor-mode: NAME is the m
     km = m;
   }
   if (km === undefined && !(L.get((s as SchemeSym).name + '-map') instanceof Ed.Keymap)) km = new Ed.Keymap((s as SchemeSym).name + '-map');
-  const lighter = kw.get(':lighter');
+  const lighter = kw.get(':lighter'), pretty = kw.get(':pretty');
   const vr = kw.get(':variable');
   return defineMinorMode({ name: symName(s, 'define-minor-mode'), variable: vr instanceof Sym ? vr.name : null, doc: typeof doc === 'string' ? doc : '', global: truthy(kw.get(':global')), init: truthy(kw.get(':init-value')),
+    pretty: typeof pretty === 'string' ? pretty : undefined,
     lighter: typeof lighter === 'string' ? lighter : '', keymap: km, body: typeof body === 'function' ? () => L.apply(body, []) : null });
 });
 D('minor-mode-list', '', 'Names of the defined minor modes.', () => listOf([...Ed.minorModes.keys()].map(intern)));
@@ -2406,28 +2336,23 @@ D('make-frame', 'parent-element . opts', 'Make a frame drawing into PARENT-ELEME
 D('frame-buffer', '[frame]', 'The buffer shown in the selected window of FRAME.', ([f]) => { const fr = toFrame(f); return fr && fr.buffer ? fr.buffer : false; });
 D('frame-kind', '[frame]', "FRAME's kind: card or console.", ([f]) => { const fr = toFrame(f); return fr ? intern(fr.kind) : false; });
 D('line-top', 'frame pos', 'Pixels from the top of FRAME to the top of the drawn line holding POS, or #f when that line is not drawn (R9.12).', ([f, p]) => { const fr = toFrame(f); if (!fr || !fr.root) return false; const r = fr.lineTop(num(p) - 1); return r === null ? false : r; });
-function textScale(delta: number | null) {
+D('frame-text-size', '[PIXELS]', 'Read #(CURRENT BASELINE) logical pixels in the selected frame, or #f when controlled by the terminal. With PIXELS, set an absolute size and return the applied size (or #t if the native frame reported it).', ([px]) => {
+  if (px !== undefined && (typeof px !== 'number' || Number.isNaN(px)))
+    return signal('wrong-type-argument', 'Expected a size in logical pixels', px);
   const f = E.frame, font = f?.backend?.fontScale;
   if (f && font) {
-    font.set(delta === null ? font.baseline : font.current + delta, f);
-  } else if (f?.root) {
-    const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
-    f.baseFontSize ??= current;
-    const px = delta === null ? f.baseFontSize : Math.min(72, Math.max(6, current + delta));
-    f.setFontSize(px);
-    Ed.message(`Text size: ${+px.toFixed(2)} px`);
-  } else {
-    Ed.message('Text size is controlled by the terminal');
+    if (px === undefined) return [font.current, font.baseline];
+    font.set(px, f);
+    return true;
   }
-  return false;
-}
-const scaleSteps = (n: SchemeValue) => typeof n === 'number' && !Number.isNaN(n) ? n : 1;
-CMD('text-scale-adjust', 'p', 'INC', 'Make the text of this frame larger (C-x C-+), smaller (C-x C--) or the default size again (C-x C-0).', ([n]) => {
-  const key = E.thisKeys.split(' ').at(-1);
-  return textScale(key === 'C-0' ? null : key === 'C--' ? -Math.abs(scaleSteps(n)) : scaleSteps(n));
+  if (!f?.root) return false;
+  const current = f.fontSize || parseFloat(f.root.ownerDocument.defaultView!.getComputedStyle(f.root).getPropertyValue('--text-size')) || 14;
+  if (px === undefined) return [current, f.baseFontSize ?? current];
+  f.baseFontSize ??= current;
+  const size = Math.min(72, Math.max(6, px));
+  f.setFontSize(size);
+  return size;
 });
-CMD('text-scale-increase', 'p', 'INC', 'Make the text of this frame INC steps larger.', ([n]) => textScale(scaleSteps(n)));
-CMD('text-scale-decrease', 'p', 'DEC', 'Make the text of this frame DEC steps smaller.', ([n]) => textScale(-scaleSteps(n)));
 CMD('ignore', '', '', 'Do nothing.', () => false);
 /* The keys most browsers keep for themselves (R9.8), with what to press instead. */
 const BROWSER_KEYS = [
@@ -2449,7 +2374,7 @@ CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself
 /* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
    buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
    independently and still load before user init. */
-const CONFIG = [['emacs.scm'], ['pickers.scm', 'lazy'], ['evil.scm'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];

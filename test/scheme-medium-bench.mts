@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+import type { HeadlessEdwin } from './headless.mts';
+
+const [mode, group] = process.argv.slice(2);
+assert.ok(mode === 'direct' || mode === 'gen', 'usage: scheme-medium-bench.mts direct|gen group');
+const root = process.env.EDWIN_ROOT;
+const { startEdwin }: { startEdwin: (opts: { mode: typeof mode; workers: boolean }) => Promise<HeadlessEdwin> } =
+  await import(root ? pathToFileURL(`${root}/test/headless.mts`).href : './headless.mts');
+const { Ed, E, L, host, keys, type, eval: ev } = await startEdwin({ mode, workers: false });
+ev('(set! corfu-auto #f)');
+const b = Ed.getBufferCreate('scheme-medium-bench.scm');
+Ed.setWindowBuffer(b);
+
+async function measure(name: string, run: (delta: (f: () => Promise<void>) => Promise<number>) => Promise<number[]>) {
+  const samples: number[][] = [];
+  const delta = async (f: () => Promise<void>) => { const t = performance.now(); await f(); return performance.now() - t; };
+  for (let i = -5; i < 21; i++) {
+    const times = await run(delta);
+    if (i >= 0) samples.push(times);
+  }
+  console.log(`${mode} ${name}: ${samples[0].map((_, i) => samples.map(s => s[i]).sort((a, b) => a - b)[10].toFixed(3)).join(' / ')} ms median`);
+}
+const command = (name: string) => keys(`<cmd:${name}>`);
+
+if (group === 'appearance') {
+  b.text = '(one)\n(two)';
+  let px = 14;
+  const f = Ed.makeFrame(null, { buffer: b, backend: { gui: true, theme: 'light', size: () => ({ cols: 80, rows: 24 }), draw() {},
+    fontScale: { get current() { return px; }, baseline: 14, set(n: number) { px = n; } } } });
+  Ed.selectFrame(f);
+  ev('(evil-emacs-state)');
+  for (const [name, prompt] of [['load-theme', 'Load custom theme: '], ['modus-themes-select', 'Select Modus theme: ']]) {
+    await measure(`${name} (open / RET)`, async delta => {
+      ev('(disable-theme)');
+      const open = await delta(() => command(name));
+      assert.equal(E.mini?.prompt, prompt);
+      await type('modus-vivendi');
+      const accept = await delta(() => keys('RET'));
+      assert.equal(host.page.getAttr('theme'), 'dark');
+      return [open, accept];
+    });
+  }
+  for (const [name, prepare, check] of [
+    ['modus-themes-toggle', '(disable-theme)', () => assert.equal(host.page.getAttr('theme'), 'dark')],
+    ['disable-theme', "(load-theme 'modus-vivendi-tinted)", () => assert.equal(host.page.getAttr('theme'), undefined)],
+    ['centered-view-mode', '(centered-view-mode -1)', () => assert.equal(ev('(minor-mode-active-p \'centered-view-mode)'), true)],
+    ['visual-line-mode', '(visual-line-mode -1)', () => assert.equal(ev('(minor-mode-active-p \'visual-line-mode)'), true)],
+    ['toggle-ligatures', '(set-ligatures! #f)', () => assert.equal(host.page.getVar('ligatures'), 'normal')],
+    ['text-scale-increase', '#f', () => assert.equal(px, 15)],
+    ['text-scale-decrease', '#f', () => assert.equal(px, 13)],
+  ] as const) await measure(name, async delta => {
+    px = 14; ev(prepare);
+    const t = await delta(() => command(name));
+    check(); return [t];
+  });
+  await measure('text-scale-adjust (reset)', async delta => {
+    px = 18;
+    await keys('C-x');
+    const t = await delta(() => keys('C-0'));
+    assert.equal(px, 14); return [t];
+  });
+  Ed.deleteFrame(f);
+}
+else if (group === 'syntax') {
+  const form = '(a (b c))\n';
+  const prefix = form.repeat(5000), tail = form.repeat(4999);
+  const start = prefix.length;
+  const cases = [
+    ['forward-sexp', 0, 9], ['backward-sexp', 9, 0],
+    ['down-list', 3, 4], ['up-list', 4, 8], ['backward-up-list', 4, 3],
+    ['forward-list', 1, 8], ['backward-list', 8, 3],
+    ['beginning-of-defun', 7, 0], ['end-of-defun', 4, 10],
+  ] as const;
+  ev('(scheme-mode) (evil-emacs-state)');
+  b.text = prefix + form + tail;
+  for (const [name, from, to] of cases) await measure(name, async delta => {
+    b.pt = start + from;
+    const t = await delta(() => command(name));
+    assert.equal(b.pt, start + to);
+    return [t];
+  });
+  await measure('transpose-sexps', async delta => {
+    b.text = prefix + '(a) (b)\n' + tail;
+    b.pt = start + 3;
+    const t = await delta(() => command('transpose-sexps'));
+    assert.equal(b.rope.slice(start, start + 7), '(b) (a)');
+    return [t];
+  });
+}
+else if (group === 'registers') {
+  const reset = () => { Ed.setWindowBuffer(b); b.text = 'one two\nthree four\n'; b.pt = 0; ev('(evil-normal-state)'); };
+  reset();
+  for (const [name, run, check] of [
+    ['evil-paste-after', () => keys('" a p'), () => assert.equal(b.text, 'oXne two\nthree four\n')],
+    ['evil-paste-before', () => keys('" a P'), () => assert.equal(b.text, 'Xone two\nthree four\n')],
+    ['evil-visual-paste', () => keys('v l " a p'), () => assert.equal(b.text, 'Xe two\nthree four\n')],
+    ['evil-paste-from-register', () => keys('C-r a'), () => assert.equal(b.text, 'Xone two\nthree four\n')],
+    ['evil-ex-registers', () => command('evil-ex-registers'), () => assert.match(E.current.text, /"a   X/)],
+    ['evil-ex-marks', () => command('evil-ex-marks'), () => assert.match(E.current.text, / a +1 +0 +one two/)],
+  ] as const) await measure(name, async delta => {
+    reset();
+    ev('(evil-set-register #\\a "X") (evil-set-marker #\\a)');
+    if (name === 'evil-paste-from-register') ev('(evil-insert-state)');
+    const t = await delta(run);
+    check();
+    return [t];
+  });
+  await measure('block put (two 10,000-column rows)', async delta => {
+    reset();
+    const row = 'a'.repeat(10_000), at = 9991;
+    b.text = `${row}\n${row}\n`; b.pt = at - 1;
+    ev("(evil-set-register #\\b \"X\\nYZ\" 'block)");
+    const t = await delta(() => keys('" b p'));
+    assert.equal(b.text, `${row.slice(0, at)}X ${row.slice(at)}\n${row.slice(0, at)}YZ${row.slice(at)}\n`);
+    return [t];
+  });
+}
+else if (group === 'snippets') {
+  ev('(fundamental-mode) (evil-emacs-state) (define-snippet #t "tag" "<${1:name}>$1$0")');
+  for (const [name, run] of [
+    ['yas-expand', () => command('yas-expand')], ['TAB expansion', () => keys('TAB')],
+  ] as const) await measure(`${name} (open / commit)`, async delta => {
+    b.text = 'tag'; b.pt = 3;
+    const open = await delta(run);
+    assert.equal(E.mini?.prompt, 'name: ');
+    const commit = await delta(() => keys('RET'));
+    assert.equal(b.text, '<name>name');
+    return [open, commit];
+  });
+  await measure('yas-insert-snippet (open / select / commit)', async delta => {
+    b.text = ''; b.pt = 0;
+    const open = await delta(() => command('yas-insert-snippet'));
+    assert.equal(E.mini?.prompt, 'Snippet: ');
+    await type('tag');
+    const select = await delta(() => keys('RET'));
+    assert.equal(E.mini?.prompt, 'name: ');
+    const commit = await delta(() => keys('RET'));
+    assert.equal(b.text, '<name>name');
+    return [open, select, commit];
+  });
+}

@@ -244,52 +244,25 @@ D('define-snippet', 'mode key template [doc]', 'Define a snippet: in buffers of 
 D('snippet-keys', '[mode]', 'The snippet keys defined for MODE (default: the current buffer’s mode).', ([mode]: SchemeValue[]) => listOf([...new Set(snippetsFor(L.absent(mode) ? cur().mode : nameOf(mode)).flatMap(m => [...m.keys()]))]));
 /* The snippet key ending at point, when point is at the end of the word. */
 function keyAt(b: EdBuffer) {
-  const t = b.rope;
-  if (b.pt < t.length && KEYCH.test(t.at(b.pt)!)) return null;
-  let s = b.pt;
-  while (s > 0 && KEYCH.test(t.at(s - 1)!)) s--;
-  if (s === b.pt) return null;
-  const key = t.slice(s, b.pt), sn = lookupSnippet(b.mode, key);
-  return sn ? { start: s, key, snippet: sn } : null;
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const end = b.pt;
+  if (end <= lo || end > hi || (end < t.length && KEYCH.test(t.at(end)!))) return false;
+  let start = end;
+  while (start > lo && KEYCH.test(t.at(start - 1)!)) start--;
+  if (start === end || (start === lo && lo > 0 && KEYCH.test(t.at(lo - 1)!))) return false;
+  const found = lookupSnippet(b.mode, t.slice(start, end));
+  return found ? [start + 1, end + 1, found.template] : false;
 }
-async function expandTemplate(b: EdBuffer, start: number, end: number, tpl: string) {
-  const fields: { n: string; name: string }[] = [];
-  for (const m of tpl.matchAll(/\$\{(\d+):([^}]*)\}/g)) if (!fields.some(f => f.n === m[1])) fields.push({ n: m[1], name: m[2] });
-  fields.sort((a, c) => +a.n - +c.n);
-  const vals: Record<string, string> = {};
-  for (const f of fields) { const v = await Ed.readMini(f.name + ': ', '', null, { kind: 'snippet ' + f.name }); vals[f.n] = v || f.name; }
-  let text = tpl.replace(/\$\{(\d+):([^}]*)\}/g, (m, n, d) => vals[n] ?? d).replace(/\$(\d+)/g, (m, n) => (n === '0' ? '\u0000' : vals[n] ?? ''));
-  const cut = text.indexOf('\u0000'), after = cut >= 0 ? cut : text.length;
-  text = text.replace(/\u0000/g, '');
-  /* $0 as a line of the expansion and a distance from that line's end, which indenting keeps. */
-  const before = text.slice(0, after), zLine = before.split('\n').length - 1;
-  const zEol = text.indexOf('\n', after), zFromEnd = (zEol < 0 ? text.length : zEol) - after;
-  const lines = text.split('\n').length;
-  if (!Ed.isLisp(b) && lines > 1) {
-    /* yas-indent-line fixed: the lines after the first take the indentation of the key's line. */
-    const t = b.rope, ls = Ed.bol(t, start);
-    let ie = ls; while (ie < start && (t.at(ie) === ' ' || t.at(ie) === '\t')) ie++;
-    const ind = t.slice(ls, ie);
-    if (ind) text = text.split('\n').map((l, i) => (i ? ind + l : l)).join('\n');
-  }
-  Ed.replaceText(b, start, end, text);
-  const first = Ed.lineNoB(b, start);
-  /* yas-indent-line auto: in Lisp every line of the expansion, the key's line too, is indented as TAB would. */
-  if (Ed.isLisp(b)) for (let i = 0; i < lines; i++) { b.pt = Ed.lineStartB(b, first + i); Ed.indentLine(b); }
-  b.pt = Math.max(Ed.lineStartB(b, first + zLine), Ed.eol(b.rope, Ed.lineStartB(b, first + zLine)) - zFromEnd);
-  return true;
-}
-async function expand(b: EdBuffer) { const s = keyAt(b); if (!s) return false; return expandTemplate(b, s.start, b.pt, s.snippet.template); }
-CMD('yas-expand', '*', '', 'Expand the snippet key before point (TAB in Insert state).', async () => { if (!await expand(cur())) signal('user-error', 'No snippet key before point'); return false; });
-CMD('yas-insert-snippet', async () => {
-  const keys = arr(L.call('snippet-keys', []));
-  if (!keys.length) signal('user-error', `No snippets for ${cur().mode}`);
-  return [await Ed.readMini('Snippet: ', '', () => keys as string[], { kind: 'snippet', require: true, annotate: k => { const s = lookupSnippet(cur().mode, k); return s ? s.doc || s.template.split('\n')[0] : ''; } })];
-}, 'KEY', 'Insert the snippet KEY at point, asking for its fields.', async ([key]: SchemeValue[]) => { const b = cur(), s = lookupSnippet(b.mode, str(key)); if (!s) signal('user-error', `No snippet ${key}`); await expandTemplate(b, b.pt, b.pt, s!.template); return false; });
-globalThis.Yas = { keyAt, expand, snippets };
+D('snippet-definition', '[KEY [BUFFER]]', 'Read #(TEMPLATE DOC) for KEY in BUFFER’s mode, or #f. Without KEY, look up the trigger at point and return #(START END TEMPLATE), or #f.', ([key, buffer]: SchemeValue[]) => {
+  const b = Ed.toBuffer(buffer);
+  if (L.absent(key)) return keyAt(b);
+  const snippet = lookupSnippet(b.mode, str(key));
+  return snippet ? [snippet.template, snippet.doc] : false;
+});
+globalThis.Yas = { keyAt };
 
-/* ---------- themes: the two Modus tinted palettes of the CSS, by name ---------- */
-const THEMES: Record<string, string> = { 'modus-operandi-tinted': 'light', 'modus-vivendi-tinted': 'dark' };
+/* ---------- page display preferences ---------- */
+const paletteNames = { light: 'modus-operandi-tinted', dark: 'modus-vivendi-tinted' } as const;
 /* data-theme is the one setting every frame shows (Ed.display.themeOf). It is shared with the host page: the
    value Edwin did not set itself is the host's, and auto (disable-theme) puts it back instead of removing it. */
 let hostTheme = page.getAttr('theme'), ownTheme: unknown;
@@ -300,23 +273,35 @@ function setThemeAttr(v: string | undefined) {
   if (v === undefined) { page.setAttr('theme', hostTheme); ownTheme = hostTheme; }
   else page.setAttr('theme', v);
 }
-function applyTheme(name: string) {
-  if (!name || name === 'auto') { setThemeAttr(undefined); Meta.set('theme', null); }
-  else { if (!THEMES[name]) signal('error', `Unknown theme: ${name}`); setThemeAttr(THEMES[name]); Meta.set('theme', name); }
-  E.metricsGen++;
-}
 ownTheme = hostTheme;
-persistent(() => { const saved = Meta.get('theme', null) as string | null; if (saved && THEMES[saved]) setThemeAttr(THEMES[saved]); });
-const currentTheme = () => (L.call('theme-dark?', []) ? 'modus-vivendi-tinted' : 'modus-operandi-tinted');
-const themeCompleter = (extra: string[]) => () => [...Object.keys(THEMES), ...extra];
-const themeAnnotate = (n: string) => (n === 'auto' ? 'each frame follows its terminal, window or page' : THEMES[n] === 'light' ? 'light, warm background' : 'dark, blue-black background');
-CMD('load-theme', async () => [await Ed.readMini('Load custom theme: ', '', themeCompleter(['auto']), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
-  'Enable THEME: modus-operandi-tinted (light), modus-vivendi-tinted (dark), or auto for each frame to follow its terminal, window or page.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(n === 'auto' ? 'Each frame follows its own theme' : `Loaded ${n}`); return false; });
-CMD('modus-themes-select', async () => [await Ed.readMini('Select Modus theme: ', '', themeCompleter([]), { kind: 'theme', require: true, annotate: themeAnnotate })], 'THEME',
-  'Switch to one of the Modus tinted themes.', ([t]: SchemeValue[]) => { const n = nameOf(t); applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
-CMD('modus-themes-toggle', '', '', 'Switch between modus-operandi-tinted and modus-vivendi-tinted.', () => { const n = currentTheme() === 'modus-vivendi-tinted' ? 'modus-operandi-tinted' : 'modus-vivendi-tinted'; applyTheme(n); Ed.message(`Loaded ${n}`); return false; });
-CMD('disable-theme', '', '', 'Let each frame follow its terminal, window or page again.', () => { applyTheme('auto'); Ed.message('Each frame follows its own theme'); return false; });
-D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', () => listOf([intern(currentTheme())]));
+persistent(() => {
+  const saved = Meta.get('theme', null);
+  if (saved === paletteNames.light) setThemeAttr('light');
+  else if (saved === paletteNames.dark) setThemeAttr('dark');
+});
+D('display-preference', 'KEY [VALUE]', 'Read or set an editor display preference: palette (light, dark or #f = follow the host), ligatures (boolean; reads as terminal on a TTY), or center-columns (positive width). Palette overrides persist.', ([key, value]: SchemeValue[]) => {
+  switch (nameOf(key)) {
+    case 'palette': {
+      if (value === undefined) return intern(Ed.display.themeOf(E.frame));
+      const palette = value === false ? undefined : nameOf(value);
+      if (palette !== undefined && palette !== 'light' && palette !== 'dark') return signal('wrong-type-argument', 'Expected a light or dark palette, or #f', value);
+      setThemeAttr(palette);
+      Meta.set('theme', palette ? paletteNames[palette] : null);
+      E.metricsGen++;
+      return value;
+    }
+    case 'ligatures':
+      if (value === undefined) return E.frame?.backend?.tty ? intern('terminal') : page.getVar('ligatures') !== 'none';
+      if (typeof value !== 'boolean') return signal('wrong-type-argument', 'Expected a ligature flag', value);
+      return L.call('set-ligatures!', [value]);
+    case 'center-columns':
+      if (value === undefined) return Number(page.getVar('center-cols')) || 100;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return signal('wrong-type-argument', 'Expected a positive column width', value);
+      page.setVar('center-cols', String(value));
+      return value;
+    default: return signal('user-error', 'Unknown display preference', key);
+  }
+});
 
 /* ---------- project files ---------- */
 L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the current project or directory.');

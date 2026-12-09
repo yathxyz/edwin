@@ -620,12 +620,6 @@ changing nothing, outside a Lisp buffer and where OP has nothing to act on.`, ([
   return false;
 });
 /* ---------- centred view, auto-fill, bookmarks ---------- */
-L.defvar('centered-view-width', 100, 'Columns of text that centered-view-mode centres in the window (yath/centered-view-width).');
-Ed.defineMinorMode({ name: 'centered-view-mode', pretty: 'Centered view', doc: 'Toggle centring this buffer’s text in a column of centered-view-width characters (SPC y c). The state is centered-view-enabled.',
-  body: () => Ed.host.page.setVar('center-cols', String(Math.max(20, Number(L.get('centered-view-width')) || 100))) });
-/* visual-line-mode is per buffer, as in Emacs: the buffer wraps whatever truncate-lines says, and j and k
-   move by screen lines when evil-respect-visual-line-mode is on (init.scm binds them to the -visual-line motions). */
-Ed.defineMinorMode({ name: 'visual-line-mode', lighter: ' Wrap', pretty: 'Visual-Line mode', doc: 'Toggle Visual Line mode in this buffer: long lines wrap and j and k move by screen lines (SPC y v). The state is visual-line-enabled.' });
 const VERT = ['evil-next-line', 'evil-previous-line', 'evil-next-visual-line', 'evil-previous-visual-line'];
 /* Move by screen rows using the rendered lines: the row below or above the cursor at the same x, kept
    as a goal across consecutive j and k. Rows that are not on screen fall back to buffer lines. */
@@ -721,10 +715,4 @@ function setLigatures(on: boolean) {
   return on;
 }
 D('set-ligatures!', 'enabled', 'Enable or disable font ligatures in graphical views. On by default.', ([on]) => setLigatures(truthy(on)));
-CMD('toggle-ligatures', '', '', 'Toggle programming ligatures in graphical views.', () => {
-  if (E.frame?.backend?.tty) { Ed.message('Ligatures are controlled by the terminal'); return false; }
-  const on = setLigatures(Ed.host.page.getVar('ligatures') === 'none');
-  Ed.message('Ligatures ' + (on ? 'on' : 'off'));
-  return on;
-});
 })();

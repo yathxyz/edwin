@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { excerptFixture } from './excerpt-fixture.mts';
+
+const { ed, Ed, E, ev, command, openNote, groups } = await excerptFixture();
+const prefix = 'outside one\n```scheme\n', suffix = '\n```\noutside two\n';
+
+test('register puts and reports preserve the current excerpt identity, its undo and the other view', async () => {
+  const body = 'hidden\none two\nthree four\nhidden';
+  const { source, view, pane } = await openNote(prefix + body + suffix, prefix.length);
+  const sibling = Ed.splitWindow(pane, 'below');
+  const start = body.indexOf('one');
+  ev(`(narrow-to-region ${start + 1} ${body.lastIndexOf('hidden') + 1})`);
+  ev('(evil-normal-state) (evil-set-register #\\a "XY") (evil-set-register #\\b "X\nYZ" \'block)');
+  view.pt = start;
+  sibling.pt = start;
+  ev('(evil-set-marker #\\a)');
+  const history = groups(source);
+  source.readOnly = true;
+  await ed.keys('" a P');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(source.text, prefix + body + suffix);
+  assert.equal(groups(source), history);
+  source.readOnly = false;
+  await ed.keys('" b p');
+  assert.equal(source.text, prefix + 'hidden\noX ne two\ntYZhree four\nhidden' + suffix);
+  assert.equal(groups(source), history + 1);
+  assert.equal(sibling.pt, start);
+  assert.equal(E.current, view);
+  await command('undo');
+  assert.equal(source.text, prefix + body + suffix);
+  const afterUndo = groups(source);
+  await command('evil-ex-marks');
+  assert.match(E.current.text, / a +2 +0 +one two/);
+  assert.doesNotMatch(E.current.text, /outside|hidden/);
+  assert.equal(E.current.readOnly, true);
+  Ed.selectWindow(pane);
+  await command('evil-ex-registers');
+  assert.match(E.current.text, /b  "b   X\^JYZ/);
+  assert.equal(groups(source), afterUndo);
+});

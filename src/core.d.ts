@@ -1754,6 +1754,7 @@ interface EdApi {
   inCommentAt(t: EdText, cls: ArrayLike<number>, p: number): boolean;
   escapingAt(t: EdText, cls: ArrayLike<number>, k: number): boolean;
   /* list motions: a position, or null where Emacs's scan-lists would signal */
+  scanSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-entry' | 'list' | 'defun-start', p: number, dir: 1 | -1): number | null;
   upListForward(t: EdText, cls: ArrayLike<number>, p: number): number | null;
   downList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
   backwardDownList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
@@ -2682,8 +2683,6 @@ interface EvilCoreApi {
   visualBounds(b: EdBuffer): EdRange;
   visualRange(b: EdBuffer, exit?: boolean): EdRange;
   readRange(): Promise<EdRange>;
-  regGet(r?: string | null): EdRegister | null;
-  storeYank(text: string, type: EdRegister['type'], r?: string | null, isDelete?: boolean): void;
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
@@ -2743,9 +2742,7 @@ declare var EdInline: {
 } | undefined;
 /* stack.ts: snippets. */
 interface YasApi {
-  keyAt(b: EdBuffer): { start: number; snippet: { template: string; [k: string]: unknown }; [k: string]: unknown } | null;
-  expand(b: EdBuffer): Promise<boolean>;
-  snippets: unknown;
+  keyAt(b: EdBuffer): SchemeValue[] | false;
 }
 /* stack.ts, markdown.ts and ai.ts export more for the tests; the core reads none of it. */
 interface EdModuleExports {

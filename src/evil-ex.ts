@@ -6,7 +6,7 @@ const L: LispApi = globalThis.L, Ed: EdApi = globalThis.Ed, E = Ed.E, H = Ed.hoo
 const { intern, NIL, signal, pr, arr, listOf, truthy, Sym } = L;
 const bool = (b: unknown) => !!b, T = true;
 const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
-const { bol, eol, column, lineNo, lastLineStart, lineStartOf } = Ed;
+const { bol, eol, lineNo, lastLineStart, lineStartOf } = Ed;
 const cur = () => E.current;
 const num = (x: SchemeValue) => { if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number); };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
@@ -802,25 +802,6 @@ CMD('evil-ex-set', '<a>', 'OPTIONS', 'Set options (:set nu, :set nornu, :set sw=
   return false;
 });
 put('evil-ex-set', 'evil-ex-complete', intern('option'));
-function showList(name: string, text: string) {
-  const h = Ed.getBufferCreate(name); h.mode = 'special-mode'; h.readOnly = true; h.evilState = undefined;
-  h.text = text; h.pt = 0; h.modified = false; Ed.clearUndo(h);
-  Ed.popToBuffer(h, true);
-}
-CMD('evil-ex-registers', '', '', 'List the registers and their contents (:reg).', () => {
-  const rows: string[] = [];
-  const show = (c: string, e: EdRegister | null) => { if (e && e.text) rows.push(`${({ line: 'l', block: 'b' } as Record<string, string>)[e.type] || 'c'}  "${c}   ${e.text.replace(/\n/g, '^J').replace(/\x1b/g, '^[').slice(0, 70)}`); };
-  show('"', EC.regGet('"'));
-  for (const c of '0123456789abcdefghijklmnopqrstuvwxyz-.:/') show(c, EC.regGet(c));
-  showList('*Registers*', `Type Name Content\n${rows.join('\n')}\n`);
-  return false;
-});
-CMD('evil-ex-marks', '', '', 'List the marks in this buffer (:marks).', () => {
-  const b = cur(), t = b.rope;
-  const rows = Object.keys(b.marks).sort().map(k => { const p = Math.min(b.marks[k]!, t.length), ls = bol(t, p); return ` ${k === '`' ? "'" : k}  ${String(lineNo(t, p)).padStart(5)}  ${String(column(t, p)).padStart(4)}  ${t.slice(ls, eol(t, p)).slice(0, 60)}`; });
-  showList('*Marks*', `mark  line   col  text\n${rows.join('\n')}\n`);
-  return false;
-});
 for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-repeat-substitute'])
   put(n, 'evil-repeat', intern('abort'));
 
@@ -837,7 +818,12 @@ D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. 
     Ed.message(`Loaded ${f}`); return T;
   });
 }
-D('evil--show-help-text', 'TEXT', 'Show TEXT in the *Help* buffer.', ([t]: SchemeValue[]) => { showList('*Help*', String(t)); Ed.message('q returns to the previous buffer'); return false; });
+D('evil--show-help-text', 'TEXT', 'Show TEXT in the *Help* buffer.', ([t]: SchemeValue[]) => {
+  const b = Ed.getBufferCreate('*Help*');
+  b.mode = 'special-mode'; b.readOnly = true; b.evilState = undefined;
+  b.text = String(t); b.pt = 0; b.modified = false; Ed.clearUndo(b);
+  Ed.popToBuffer(b, true); Ed.message('q returns to the previous buffer'); return false;
+});
 /* The order :bn walks: local buffers by their number (creation order), then shared ones by edwind's string id. */
 const byId = (a: number | string, z: number | string) => typeof a === typeof z ? (a < z ? -1 : a > z ? 1 : 0) : typeof a === 'number' ? -1 : 1;
 function cycleBuffer(d: number) {

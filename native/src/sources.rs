@@ -162,6 +162,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("address.scm", include_str!("../../scm/address.scm")),
     ("ai-agent.scm", include_str!("../../scm/ai-agent.scm")),
     ("ai.scm", include_str!("../../scm/ai.scm")),
+    ("appearance.scm", include_str!("../../scm/appearance.scm")),
     ("babel.scm", include_str!("../../scm/babel.scm")),
     ("brain.scm", include_str!("../../scm/brain.scm")),
     ("calc.scm", include_str!("../../scm/calc.scm")),
@@ -170,6 +171,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("dired-view.scm", include_str!("../../scm/dired-view.scm")),
     ("dired.scm", include_str!("../../scm/dired.scm")),
     ("emacs.scm", include_str!("../../scm/emacs.scm")),
+    ("evil-registers.scm", include_str!("../../scm/evil-registers.scm")),
     ("evil.scm", include_str!("../../scm/evil.scm")),
     ("gptel.scm", include_str!("../../scm/gptel.scm")),
     ("init.scm", include_str!("../../scm/init.scm")),
@@ -192,7 +194,9 @@ pub const SCM: &[(&str, &str)] = &[
     ("pickers.scm", include_str!("../../scm/pickers.scm")),
     ("process.scm", include_str!("../../scm/process.scm")),
     ("prog.scm", include_str!("../../scm/prog.scm")),
+    ("snippets.scm", include_str!("../../scm/snippets.scm")),
     ("strudel.scm", include_str!("../../scm/strudel.scm")),
+    ("syntax-motion.scm", include_str!("../../scm/syntax-motion.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),
 ];
 

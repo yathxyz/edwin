@@ -346,3 +346,96 @@ rather than change-of-base rounding. The existing formatter gains `%g` for
 significant-digit output; ordinary Scheme `format` lacked that conversion.
 The host still owns the minibuffer and clipboard. No retained median crossed
 16 ms from below.
+
+## Themes and view toggles
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-medium-bench.mts MODE appearance`
+measures 21 warm command-loop samples on a headless graphical frame. The
+minibuffer open and accept steps are timed separately.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `load-theme` (open / RET) | 0.461 / 0.425 → 0.797 / 0.727 | 0.515 / 0.457 → 0.583 / 0.539 |
+| `modus-themes-select` (open / RET) | 0.403 / 0.395 → 0.425 / 0.409 | 0.436 / 0.389 → 0.543 / 0.477 |
+| `modus-themes-toggle` | 0.288 → 0.307 | 0.285 → 0.322 |
+| `disable-theme` | 0.285 → 0.310 | 0.287 → 0.313 |
+| `centered-view-mode` | 0.288 → 0.289 | 0.275 → 0.290 |
+| `visual-line-mode` | 0.264 → 0.271 | 0.256 → 0.261 |
+| `toggle-ligatures` | 0.284 → 0.301 | 0.298 → 0.293 |
+| `text-scale-increase` | 0.246 → 0.250 | 0.572 → 0.277 |
+| `text-scale-decrease` | 0.220 → 0.245 | 0.556 → 0.261 |
+| `text-scale-adjust` (reset) | 0.315 → 0.326 | 0.668 → 0.347 |
+
+`display-preference` exposes renderer settings rather than raw page attributes;
+it preserves per-host palette restoration. `theme-dark?` could only query,
+and `set-ligatures!` could not read the setting. `frame-text-size` exposes the
+selected frame's current and baseline logical sizes; `set-font-size!` did not
+provide those and changes the page default on web. No median crossed 16 ms.
+
+## Syntax motions and transpose
+
+The `syntax` group of `test/scheme-medium-bench.mts` uses 10,000 Lisp forms
+with point in the middle. It times each command from dispatch to idle.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `forward-sexp` | 0.026 → 0.042 | 0.025 → 0.036 |
+| `backward-sexp` | 0.014 → 0.019 | 0.012 → 0.021 |
+| `down-list` | 0.011 → 0.015 | 0.009 → 0.015 |
+| `up-list` | 0.012 → 0.015 | 0.009 → 0.015 |
+| `backward-up-list` | 0.012 → 0.014 | 0.008 → 0.016 |
+| `forward-list` | 0.012 → 0.014 | 0.009 → 0.014 |
+| `backward-list` | 0.014 → 0.017 | 0.010 → 0.022 |
+| `beginning-of-defun` | 0.012 → 0.014 | 0.010 → 0.015 |
+| `end-of-defun` | 0.012 → 0.015 | 0.009 → 0.019 |
+| `transpose-sexps` | 0.061 → 0.085 | 0.072 → 0.091 |
+
+`scan-syntax` provides positions from the cached lexer without changing point.
+The existing Scheme interface offered movement commands, not a way to ask
+whether a scan would succeed before moving or editing. Scheme owns counts,
+failures, defun endpoints and the replacement; TS scans the bounded logical
+rope without copying it. No median crossed 16 ms.
+
+## Evil register and mark commands
+
+The `registers` group measures named-register keys and dispatch of the Ex
+reports. Visual put includes entering Visual state and selecting two characters.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| Put after (`"ap`) | 0.073 → 0.174 | 0.059 → 0.104 |
+| Put before (`"aP`) | 0.038 → 0.060 | 0.028 → 0.055 |
+| Visual put | 0.141 → 0.207 | 0.123 → 0.160 |
+| Insert register (`C-r a`) | 0.034 → 0.039 | 0.030 → 0.036 |
+| `:registers` | 0.029 → 0.112 | 0.031 → 0.160 |
+| `:marks` | 0.023 → 0.163 | 0.025 → 0.266 |
+| Block put near column 10,000 (two rows) | 0.305 → 0.600 | 0.306 → 0.541 |
+
+`evil-read-register` returns typed text, borrowing the existing host grant for
+desktop reads. The existing getters only read stored text or its type.
+`evil-store-yank!` uses the existing automatic-register and clipboard write
+policy; `evil-set-register` does not update the automatic registers and kill
+ring as a yank does. Scheme handles range/layout, reporting and put edits.
+Block put uses `move-to-column`, now backed by the host's single-pass
+column walker rather than rescanning the prefix at each column.
+Mark reports list only accessible marks and clip the displayed line to the
+restriction. Emacs kill coalescing, yank-pop state, jump history and macro
+key replay remain host responsibilities. No median crossed 16 ms.
+
+## Explicit snippet expansion
+
+The `snippets` group measures a named field, a repeated reference and `$0`.
+The minibuffer open, selection and final acceptance are separate samples.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `yas-expand` (open / commit) | 0.017 / 0.050 → 0.095 / 0.187 | 0.013 / 0.045 → 0.081 / 0.162 |
+| TAB expansion (open / commit) | 0.021 / 0.034 → 0.071 / 0.108 | 0.016 / 0.028 → 0.061 / 0.081 |
+| `yas-insert-snippet` (open / select / commit) | 0.019 / 0.062 / 0.042 → 0.057 / 0.114 / 0.104 | 0.015 / 0.056 / 0.037 → 0.051 / 0.115 / 0.090 |
+
+`snippet-definition` provides registry data. `snippet-keys` only supplied
+names; the host's TAB trigger also needs the same bounded trigger lookup.
+Scheme owns field prompts, replacement, indentation policy and point
+placement. Existing markers and window/buffer objects validate the target
+after a prompt. TAB detection and the no-snippet path remain in the host.
+No median crossed 16 ms.
