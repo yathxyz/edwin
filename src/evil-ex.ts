@@ -793,28 +793,6 @@ function moveOrCopy(copy: boolean) {
 }
 CMD('evil-ex-move', '', '', 'Move the lines below line ADDRESS (:m ADDRESS, 0 for the top).', () => moveOrCopy(false));
 CMD('evil-ex-copy', '', '', 'Copy the lines below line ADDRESS (:t ADDRESS or :co ADDRESS).', () => moveOrCopy(true));
-D('evil--join', 'BEG COUNT NOSPACE', 'Join COUNT lines starting at the line of BEG. NOSPACE keeps leading blanks and adds no space.', ([p, n, nosp]: SchemeValue[]) => {
-  const b = cur(), count = Math.max(2, optNum(n, 2)), raw = truthy(nosp);
-  b.pt = num(p) - 1;
-  let joinPt = b.pt;
-  for (let k = 1; k < count; k++) {
-    const t = b.rope, e = eol(t, b.pt);
-    if (e + 1 >= t.length) break;
-    let s2 = e + 1;
-    if (!raw) while (t.at(s2) === ' ' || t.at(s2) === '\t') s2++;
-    const a = e;
-    const nextEmpty = s2 >= t.length || t.at(s2) === '\n';
-    const sep = raw || nextEmpty || a === bol(t, e) || t.at(s2) === ')' || t.at(a - 1) === ' ' || t.at(a - 1) === '\t' ? '' : ' ';
-    Ed.replaceText(b, a, s2, sep);
-    joinPt = a; b.pt = a;
-  }
-  b.pt = joinPt;
-  return false;
-});
-CMD('evil-ex-join', '<L><!>', 'BEG END BANG', 'Join the lines (:j). With one line, join it with the next.', ([s, e, bang]: [number, number, SchemeValue]) => {
-  const b = cur(), t = b.rope, l1 = lineNo(t, s - 1), l2 = lineNo(t, Math.max(s - 1, e - 2));
-  return L.call('evil--join', [s, Math.max(2, l2 - l1 + 1), bang]);
-});
 const OPTS = (): Record<string, () => boolean> => ({
   number: () => { const v = L.get('display-line-numbers'); return truthy(v); },
   relativenumber: () => L.get('display-line-numbers') === intern('relative'),
@@ -876,7 +854,7 @@ CMD('evil-ex-marks', '', '', 'List the marks in this buffer (:marks).', () => {
   showList('*Marks*', `mark  line   col  text\n${rows.join('\n')}\n`);
   return false;
 });
-for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-sort', 'evil-ex-move', 'evil-ex-copy', 'evil-ex-join', 'evil-ex-repeat-substitute'])
+for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-sort', 'evil-ex-move', 'evil-ex-copy', 'evil-ex-repeat-substitute'])
   put(n, 'evil-repeat', intern('abort'));
 
 /* ---------- files and buffers for the ex commands ---------- */

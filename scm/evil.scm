@@ -685,6 +685,34 @@ On whole lines the first line and its indentation stay."
     (evil--transform-region (point) end evil--invert-char-case)
     (goto-char end)))
 
+(define (evil--join beg count raw)
+  "Join COUNT lines starting at BEG. RAW retains indentation and inserts no spaces."
+  (goto-char beg)
+  (let loop ((left (- (max 2 (or count 2)) 1)))
+    (when (> left 0)
+      (let* ((eol (line-end-position)) (after (+ eol 1)))
+        (when (< after (point-max))
+          (let* ((next (if raw after
+                           (save-excursion (goto-char after) (skip-chars-forward " \t") (point))))
+                 (first (char-after next))
+                 (last (char-before eol))
+                 (space? (and (not raw) first (not (eqv? first #\newline)) (not (eqv? first #\)))
+                              (not (= eol (line-beginning-position))) (not (memv last '(#\space #\tab))))))
+            (replace-region eol next (if space? " " ""))
+            (goto-char eol)
+            (loop (- left 1)))))))
+  #f)
+
+(define-command (evil-ex-join beg end bang)
+  "Join the lines (:j). With one line, join it with the next."
+  (interactive "<L><!>")
+  (let* ((start (max beg (point-min)))
+         (last (max start (min (point-max) (- end 1))))
+         (count (+ 1 (- (line-number-at-pos last) (line-number-at-pos start)))))
+    (evil--join start count bang)))
+
+(put 'evil-ex-join 'evil-repeat 'abort)
+
 (evil-define-command (evil-join count)
   "Join COUNT lines, at least two, with single spaces (J)."
   (interactive "<c>")

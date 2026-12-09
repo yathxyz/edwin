@@ -432,6 +432,39 @@ test('served M-x and buffer completion reuse a narrowed read-only replica', asyn
   } finally { core.sync.shutdown(); }
 });
 
+test('served text commands edit and undo only the accessible replica', async () => {
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  try {
+    const prefix = 'outside\n\n', suffix = '\n\noutside';
+    const source = 'one two three four', id = note('scheme-text-commands.txt', prefix + source + suffix);
+    const b = await core.sync.visit(id, true);
+    l.evalText(`(evil-emacs-state) (set! fill-column 8)
+                (narrow-to-region ${prefix.length + 1} ${prefix.length + source.length + 1})
+                (set-buffer-read-only! #t)`);
+    const press = async (key: string) => {
+      core.feedKey(key);
+      await core.whenIdle();
+      await settled(b);
+    };
+    await press('M-u');
+    assert.match(core.E.echo, /read.only/i);
+    assert.equal(await serverText(id), prefix + source + suffix);
+
+    l.evalText('(set-buffer-read-only! #f)');
+    await press('M-u');
+    await press('<cmd:fill-paragraph>');
+    const filled = prefix + 'ONE two\nthree\nfour' + suffix;
+    assert.equal(await serverText(id), filled);
+    l.evalText('(evil-normal-state)');
+    await press('J');
+    assert.equal(await serverText(id), prefix + 'ONE two three\nfour' + suffix);
+    await press('<cmd:undo>');
+    assert.equal(await serverText(id), filled);
+    assert.equal(l.evalText('(buffer-string)'), 'ONE two\nthree\nfour');
+  } finally { core.sync.shutdown(); }
+});
+
 test('served palette visits leave typing live and do not replace a subsequent buffer choice', { timeout: 8000 }, async t => {
   const id = note('detached-palette-visit.txt', 'late replica\n');
   const { Ed: core, L: l } = freshFrame();

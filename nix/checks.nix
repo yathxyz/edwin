@@ -96,6 +96,7 @@ in
     "pickers.test.mts"
     "picker-position.test.mts"
     "picker-selection.test.mts"
+    "scheme-moves.test.mts"
     "preview-local.test.mts"
     "start-screen.test.mts"
   ];
