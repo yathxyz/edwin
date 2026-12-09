@@ -104,15 +104,19 @@
         (else (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
                       (- (vector-ref record 2) 1)))))
 
-(define-command (bookmark-set name)
+(define (picker--bookmark-location)
+  (if (or (excerpt-buffer?) picker--unavailable-bookmark)
+      (vector 'excerpt (buffer-name))
+      (vector (buffer-name) (buffer-file-name) (point))))
+
+(define-command (bookmark-set name #!optional location)
   "Remember this place under NAME (SPC b m)."
   (interactive
-   (list (picker-read "Bookmark name: " (bookmark-records) #f
-                      `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))))
-  (store-bookmark! name
-    (if (or (excerpt-buffer?) picker--unavailable-bookmark)
-        (vector 'excerpt (buffer-name))
-        (vector (buffer-name) (buffer-file-name) (point))))
+   (let ((location (picker--bookmark-location)))
+     (list (picker-read "Bookmark name: " (bookmark-records) #f
+                        `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))
+           location)))
+  (store-bookmark! name (or location (picker--bookmark-location)))
   (message "Set bookmark ~a" name)
   #f)
 

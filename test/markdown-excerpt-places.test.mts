@@ -113,3 +113,19 @@ test('bookmarking a retired excerpt or its unavailable landing never creates a b
   await pick('bookmark-delete', 'landing-place');
   assert.equal(L.call('bookmark-records', ['landing-place']), false);
 });
+
+test('bookmark-set keeps the initiating excerpt while the name prompt is open', async () => {
+  const { source, view, pane } = await openNote(text, first);
+  const place = 'excerpt-killed-during-bookmark-set';
+  await command('bookmark-set');
+  await ed.type(place);
+  L.call('kill-buffer', [view]);
+  const replacement = Ed.getBufferCreate(view.name);
+  replacement.text = 'ordinary replacement';
+  Ed.setWindowBuffer(replacement, pane);
+  await ed.keys('RET');
+  const message = await typeAtSavedPlace('bookmark', place);
+  assert.equal(replacement.text, 'ordinary replacement');
+  assert.equal(source.text, text);
+  assert.match(message, /excerpt.*unavailable/i);
+});
