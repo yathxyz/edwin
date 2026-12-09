@@ -841,10 +841,12 @@ type EcExcerptCommand = {
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
 };
+type EcMaterialization = { op: number; open: number; terminator: string };
 type EcExcerptDraft = {
   bounds: EdFenceBody; body: EdTextViewRange;
   close: number; terminator: string; ops: EdAppliedOp[]; units: number;
   rollback: () => void;
+  materialization?: EcMaterialization;
   move?: { tree: UndoTree<LocalEdge>; from: UndoNode<LocalEdge>; to: UndoNode<LocalEdge>; undo: boolean };
 };
 function denyExcerpt(b: EdBuffer, why: string): never {
@@ -942,7 +944,10 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
     if (!n && !ins) continue;
     const term = !d.terminator && ins ? (rope.charCodeAt(start - 2) === 13 ? '\r\n' : '\n') : '';
     const removed = stageSourceSplice(c, d, start + pos, del, term ? ins + term : ins);
-    if (term) d.terminator = term;
+    if (term) {
+      d.terminator = term;
+      d.materialization = { op: d.ops.length - 1, open: d.bounds.open, terminator: term };
+    }
     d.body.end += ins.length - n;
     d.body.lastLine = undefined;
     moveRestriction(b, pos, n, ins.length);
@@ -3286,7 +3291,7 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
-  excerpt?: { view: EdBuffer['id']; command: SchemeValue };
+  excerpt?: { view: EdBuffer['id']; command: SchemeValue; materialization?: EcMaterialization };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
 };
 type LocalHistory = {
@@ -3453,15 +3458,25 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft) {
   const cursors = down.at(-1)?.data.cursors?.after ?? (!down.length ? up.at(-1)?.data.cursors?.before : undefined);
   if (cursors) globalThis.EdCursors?.restore(b, cursors);
   E.noUndo = true;
-  if (draft) publishCheckedSource(b, out!, pre, oldLen - suf, r.length - suf);
-  else {
-    globalThis.EdCursors?.edited(b);
-    if (out?.length) {
-      hooks.edited?.(b, out.length === 1 ? b.log.at(-1) ?? null : null);
-      hooks.excerptChanged?.(b, out);
+  // The replay is already represented by the tree move. Any edits from its
+  // notifications are a new change at the destination, not part of that move.
+  const before = snap(b), pin = b.pin;
+  b.pin = Math.min(pin, before.ver);
+  try {
+    if (draft) publishCheckedSource(b, out!, pre, oldLen - suf, r.length - suf);
+    else {
+      globalThis.EdCursors?.edited(b);
+      if (out?.length) {
+        hooks.edited?.(b, out.length === 1 ? b.log.at(-1) ?? null : null);
+        hooks.excerptChanged?.(b, out);
+      }
+      if (text !== oldMid && changeHooks()) runChangeHook(b, 'after-change-functions', [pre + 1, pre + text.length + 1, oldMid.length]);
+      if (out || hadOwnerFolds) scheduleRender();
     }
-    if (text !== oldMid && changeHooks()) runChangeHook(b, 'after-change-functions', [pre + 1, pre + text.length + 1, oldMid.length]);
-    if (out || hadOwnerFolds) scheduleRender();
+  } finally {
+    if (changedSince(b, before.ver)) recordUndo(b, before, false);
+    else advanceNeutralHistory(b, before);
+    b.pin = pin;
   }
 }
 function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number) {
@@ -3473,21 +3488,30 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
   const current = previous?.to ?? tree.current;
   const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return denyExcerpt(b, `${undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
-  const entries = (undo ? current : node).data.ops!;
+  const edge = (undo ? current : node).data, entries = edge.ops!, materialization = edge.excerpt?.materialization;
   const { start, end } = d.body, q = b.restriction, shift = globalThis.EdOT.shiftMarker;
   const old = { ...d.bounds, end, close: d.close, terminator: d.terminator }, first = d.ops.length;
-  let lo = start + (q?.s ?? 0), hi = q && start + q.e < end ? start + q.e : d.close;
+  let lo = start + (q?.s ?? 0), hi = q ? Math.min(start + q.e, end) : end;
   d.move = { tree, from: previous?.from ?? current, to: node, undo };
   for (let i = 0; i < entries.length; i++) {
-    const e = entries[undo ? entries.length - i - 1 : i], del = undo ? e.ins : e.del, ins = undo ? e.del : e.ins;
-    if (e.pos < lo || e.pos + del.length > hi)
+    const index = undo ? entries.length - i - 1 : i;
+    const e = entries[index], del = undo ? e.ins : e.del, ins = undo ? e.del : e.ins;
+    // Only the splice which materialized this fence can replay its separator.
+    // All bounds and marker shifts below are in the visible body.
+    const term = materialization?.op === index && materialization.open === d.bounds.open ? materialization.terminator : '';
+    const bodyDel = del.length - (undo ? term.length : 0), bodyIns = ins.length - (undo ? 0 : term.length);
+    if (e.pos < lo || e.pos + bodyDel > hi ||
+        (term ? e.pos !== start || (undo ? d.terminator !== term || e.pos + del.length !== d.close
+                                        : !!d.terminator || e.pos !== d.close) : !d.terminator && !!ins))
       return denyExcerpt(b, `The source undo group extends outside the accessible fence body. ${visitSource(b)}`);
     stageSourceSplice(c, d, e.pos, del, ins);
-    lo = shift(lo, 'before', e.pos, del.length, ins.length);
-    hi = shift(hi, 'after', e.pos, del.length, ins.length);
+    if (term) d.terminator = undo ? '' : term;
+    lo = shift(lo, 'before', e.pos, bodyDel, bodyIns);
+    hi = shift(hi, 'after', e.pos, bodyDel, bodyIns);
   }
   const next = parseExcerptDraft(c, d);
-  d.terminator = next.terminator;
+  if (next.terminator !== d.terminator)
+    return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
   d.body.end = next.end; d.body.lastLine = undefined;
   rebaseExcerptCoordinates(b, old, next, d.ops.slice(first));
   invalidateExcerptSyntax(b);
@@ -3514,11 +3538,13 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   }
   c.draft = undefined;
   if (!move && len === oldLen && source.rope.slice(pre, oldLen - suf) === d.body.rope.slice(pre, len - suf)) return;
+  const pin = source.pin;
   c.committing = true;
   try {
     if (move) { checkoutLocal(source, move.to.id, d); return; }
     flushPendingUndo(source);
     const before = snap(source);
+    source.pin = Math.min(pin, before.ver);
     for (const [pos, del, ins] of d.ops) {
       source.rope.splice(pos, del.length, ins);
       const entry = logEdit(source as Buffer, pos, del, ins, true);
@@ -3526,9 +3552,10 @@ function finishExcerptCommand(c: EcExcerptCommand) {
     }
     source.modified = true;
     if (source.folds?.length) { source.folds = []; source._foldVer = (source._foldVer || 0) + 1; }
-    recordUndo(source, before, false, { view: b.id, command: c.name });
     publishCheckedSource(source, d.ops, pre, oldLen - suf, len - suf);
-  } finally { c.committing = false; }
+    // The source's after-change hooks can edit it as part of this same command.
+    recordUndo(source, before, false, { view: b.id, command: c.name, materialization: d.materialization });
+  } finally { c.committing = false; source.pin = pin; }
 }
 function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldEnd: number, newEnd: number) {
   try {
