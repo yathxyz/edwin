@@ -35,6 +35,7 @@ const history = (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHisto
 L.evalText('(set! corfu-auto #f)');
 host.files = {
   cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p),
+  label: (p: string) => path.relative(root, p),
   stamp: (p: string) => { try { const s = fs.statSync(p); return s.isFile() ? `${s.ino}:${s.mtimeMs}:${s.size}` : null; } catch { return null; } },
   /* What a save writes (format-on-save's cases): on the disk under root. */
   read: (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } },
@@ -435,11 +436,10 @@ test('R16.15: no formatter starts on save while the image replays, in a web fram
   const calls = proc.calls.length;
   const a = typed('fos/r1.txt', 'fmt-test-mode', 'abc\n');
   assert.equal(on(a), true);
-  let r: unknown;
-  Ed.proc.replay(() => { r = Ed.callInteractively(L.S.intern('save-buffer')); });
-  await r;
-  assert.equal(saved(a), 'abc\n');
-  await until(() => !Ed.proc.replaying(), 'the replay guard to clear');
+  try {
+    await Ed.proc.replay(() => Ed.callInteractively(L.S.intern('save-buffer')));
+    assert.equal(saved(a), 'abc\n');
+  } finally { await until(() => !Ed.proc.replaying(), 'the replay guard to clear'); }
   const b = typed('fos/r2.txt', 'fmt-test-mode', 'abc\n');
   Ed.host.kind = 'browser';
   try { await keys('SPC f s'); } finally { Ed.host.kind = 'node'; }
