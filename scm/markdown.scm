@@ -70,10 +70,10 @@ empty item outdent it or end the list; elsewhere a plain newline."
 (define-command (markdown-tab)
   "Align a table, toggle an owner range, cycle a heading or fence, or indent a list item."
   (interactive)
-  (unless (or (%markdown-table-align) (and %owner-folds-present (%toggle-owner-fold)))
+  (unless (or (%markdown-table-align) (md-owner-change 'toggle))
     (when (or (markdown-at-heading-p) (not (%markdown-shift-lines 1)))
       (set! this-command 'markdown-cycle)
-      (markdown-cycle))))
+      (md-cycle-outline))))
 
 (define-command (markdown-todo-cycle)
   "Step the task at point to the next state of markdown-todo-cycle-order (C-c C-t, S-<right>)."

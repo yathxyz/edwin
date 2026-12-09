@@ -15,7 +15,7 @@
                  (let* ((hs (md-bol s)) (entry? (eqv? e (md-fold-end s (md-entry-end hs)))))
                    (set! saved (cons (cons (copy-marker hs) entry?) saved))
                    (md-open-range s e)))))
-           (mode-fold-ranges))
+           (fold-ranges #f #t))
           (edit)
           (for-each
            (lambda (item)
@@ -121,7 +121,7 @@
                              ((and (>= s s1) (< e s2))
                               (cons (+ s a-shift) (+ e a-shift)))
                              (else #f))))
-                   (mode-fold-ranges))))
+                   (fold-ranges #f #t))))
       (replace-region s1 end (string-append (buffer-substring s2 b-end) "\n"
                                             (buffer-substring s1 (- s2 1)) (if (< b-end end) "\n" "")))
       (for-each (lambda (r) (md-hide-range (car r) (cdr r))) folds)

@@ -86,8 +86,8 @@ and the end of the last hidden line. Supplied ranges must be disjoint, even when
 For example, in `"H\nbody\nend"`, `(make-fold 2 7)` leaves `H` and `end` visible.
 
 Use `(fold-open fold)`, `(fold-close fold)`, `(fold-toggle fold)` and `(delete-fold fold)`.
-The existing `(fold-hidden-p [pos])` tests the current buffer, and `(fold-ranges [buffer])`
-lists the closed ranges. The outline keys use the same targets. As in a TypeScript
+`(fold-hidden-p [pos])` tests the current buffer, and `(fold-ranges [buffer [mode-only?]])`
+lists its closed ranges. The outline keys use the same targets. As in a TypeScript
 transcript view, an edit invalidates all supplied folds, including open ones. Create
 fresh handles after redrawing the text; a stale handle signals an error rather than
 affecting a new range at the old offsets. Folds do not change the text or enter undo.
@@ -104,15 +104,17 @@ use one-based positions in the current buffer:
   line, or `#f`. `(owner-fold-at pos)` instead returns the actual supplied handle,
   even when open, or `#f`. `(fold-closed? handle)` distinguishes its identity from
   a different fold at the same offsets. `(fold-reveal pos)` opens the fold hiding
-  `pos` and reports whether it opened one.
-- `(mode-fold-ranges)` returns closed ranges **excluding** owner targets in buffer
-  order. Subtree edits can move these ranges; an edit invalidates owner handles.
+  `pos` and reports whether it opened one. Query positions must be accessible;
+  the fold found there may extend outside the restriction.
+- `(fold-ranges #f #t)` lists only closed mode ranges in the current buffer, in
+  buffer order. Subtree edits can move these ranges; an edit invalidates owner handles.
 - `(replace-fold-range! start end closed? [valid-header?])` removes closed ranges
   intersecting the inclusive interval, optionally installing one mode fold there.
-  `(set-fold-ranges! ranges close-owners? [valid-header?])` replaces the closed set
-  in one publication. Supply sorted, disjoint `(start . end)` pairs. If closing
-  owners, their ranges win overlaps. Unlike supplied handles, mode folds can end
-  at EOF or the accessible end rather than a newline.
+  Both endpoints must be accessible. `(set-fold-ranges! ranges close-owners? [valid-header?])`
+  replaces the **whole** closed set, even when narrowed. Supply sorted, disjoint
+  `(start . end)` pairs with accessible endpoints. If closing owners, the whole owner
+  catalogue is closed and its ranges win overlaps. Unlike supplied handles, mode
+  folds can end at EOF or the accessible end rather than a newline.
 - An optional synchronous, read-only `valid-header?` receives the **physical** header
   line start when an edit touches that header; false drops the fold. The buffer stays
   narrowed: the start may be before `point-min`, and ordinary position queries still

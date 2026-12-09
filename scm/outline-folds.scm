@@ -39,7 +39,7 @@
 ;; An open owner is still a target. Opening it again falls through to the outline at
 ;; point (not necessarily the owner's header); closing it supersedes native folds.
 (define (md-owner-change action)
-  (let ((f (and %owner-folds-present (owner-fold-at (point)))))
+  (let ((f (owner-fold-at (point))))
     (and f
          (begin
            (cond ((memq action '(open open-rec))
@@ -49,10 +49,6 @@
                  ((and (eq? action 'toggle) (fold-closed? f)) (fold-open f))
                  (else (fold-close f) (md-to-fold-header)))
            #t))))
-
-(define (%toggle-owner-fold)
-  "Toggle the owner-supplied fold at point, returning #f when there is none."
-  (md-owner-change 'toggle))
 
 (define (md-fence-change action)
   (let ((block (and (derived-mode-p 'markdown-mode) (markdown-fence-bounds (point)))))
@@ -90,15 +86,17 @@
            (message (if whole "SUBTREE (NO CHILDREN)" "SUBTREE")))
           (else (md-open-range s end) (md-hide-range s e) (message "FOLDED")))))
 
-(define-command (markdown-cycle)
-  "Toggle the owner fold at point, or cycle a headline: folded, children, subtree (TAB)."
-  (interactive)
-  (cond ((%toggle-owner-fold) #f)
-        ((not (derived-mode-p 'markdown-mode)) (indent-for-tab-command))
+(define (md-cycle-outline)
+  (cond ((not (derived-mode-p 'markdown-mode)) (indent-for-tab-command))
         ((md-fence-change 'toggle) #f)
         (else (let ((h (md-bol (point))))
                 (if (> (md-level h) 0) (md-cycle-heading h) (fold-reveal (point))))
               #f)))
+
+(define-command (markdown-cycle)
+  "Toggle the owner fold at point, or cycle a headline: folded, children, subtree (TAB)."
+  (interactive)
+  (if (md-owner-change 'toggle) #f (md-cycle-outline)))
 
 ;; Consume a snapshot of lexer facts only on an explicit whole-outline command.
 ;; Scheme chooses which rows are visible and how much trailing whitespace to hide.

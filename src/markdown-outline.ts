@@ -5,7 +5,6 @@ const { Ed, L } = globalThis;
 const { E, hooks: H, bol, eol, lineNoB, lineStartB, foldsOf } = Ed;
 const { D, signal, Sym, Pair, NIL } = L;
 const cur = () => E.current;
-const num = (x: SchemeValue) => { if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number); };
 let preMotion: { b: EdBuffer; pt: number } | null = null;
 L.defvar('fold-ellipsis', ' [...]', 'Text shown at a closed fold.');
 H.ellipsis = () => String(L.get('fold-ellipsis') ?? '...');
@@ -128,7 +127,7 @@ H.postCommand = (def, b, failed) => {
   w.pt = w.pt > pre.pt && f.e < limit ? f.e + 1 : Math.max(bol(r, f.s), f.s - 1);
 };
 D('fold-hidden-p', '&optional POS', '#t when POS (default point) is inside a fold.', ([p]: SchemeValue[]) => {
-  const b = cur(); return !!foldHiding(b, L.absent(p) ? b.pt : num(p) - 1);
+  const b = cur(); return !!foldHiding(b, L.absent(p) ? b.pt : queryOffset(b, p));
 });
 function rangeList(b: EdBuffer, nativeOnly: boolean) {
   let list: SchemeValue = NIL;
@@ -139,8 +138,7 @@ function rangeList(b: EdBuffer, nativeOnly: boolean) {
   return list;
 }
 const bounds = (f: EdFold) => new Pair(f.s + 1, f.e + 1);
-D('fold-ranges', '&optional BUFFER', 'The folds of BUFFER as a list of (START . END) pairs.', ([b]: SchemeValue[]) => rangeList(Ed.toBuffer(b), false));
-D('mode-fold-ranges', '', 'Closed non-owner ranges of the current buffer, as (START . END) pairs in buffer order.', () => rangeList(cur(), true));
+D('fold-ranges', '&optional BUFFER MODE-ONLY?', 'Closed (START . END) ranges of BUFFER in order. With MODE-ONLY?, exclude owner targets.', ([b, modeOnly]: SchemeValue[]) => rangeList(Ed.toBuffer(b), L.truthy(modeOnly)));
 D('closed-fold-at', 'POS', 'Bounds of the closed fold on the line of POS (header or hidden line), or #f.', ([pos]: SchemeValue[]) => {
   const b = cur(), p = queryOffset(b, pos), F = foldsOf(b);
   if (!F) return false;
@@ -157,22 +155,23 @@ function offset(p: SchemeValue) {
 }
 function queryOffset(b: EdBuffer, pos: SchemeValue) {
   const p = offset(pos);
-  if (p < 0 || p > b.rope.length) signal('args-out-of-range', 'Fold position outside buffer', pos);
+  if (p < (b.restriction?.s ?? 0) || p > (b.restriction?.e ?? b.rope.length))
+    signal('args-out-of-range', 'Fold position outside accessible buffer', pos);
   return p;
 }
 /* Mode folds can end at EOF, or at the accessible end in a narrowed buffer. */
 function checkModeRange(b: EdBuffer, s: number, e: number) {
-  if (s < 0 || s >= e || e > b.rope.length || b.rope.charCodeAt(s) !== 10 ||
-      (e !== b.rope.length && e !== b.restriction?.e && b.rope.charCodeAt(e) !== 10))
+  if (s >= e || b.rope.charCodeAt(s) !== 10 ||
+      (e !== (b.restriction?.e ?? b.rope.length) && b.rope.charCodeAt(e) !== 10))
     signal('args-out-of-range', 'Expected a heading newline and the end of a hidden line', s + 1, e + 1);
 }
 D('replace-fold-range!', 'START END CLOSED? &optional VALID-HEADER?', 'Replace closed ranges intersecting START..END (inclusive) with one mode fold if CLOSED?, or none. Optional VALID-HEADER? is a synchronous, read-only predicate on the line start after header edits; it must not change fold state.', ([a, z, closed, pred]: SchemeValue[]) => {
-  const b = cur(), s = offset(a), e = offset(z);
+  const b = cur(), s = queryOffset(b, a), e = queryOffset(b, z);
   if (L.truthy(closed)) {
     checkModeRange(b, s, e);
     replaceFoldRange(b, s, e, L.absent(pred) ? { s, e } : { s, e, validHeader: L.toFn(pred) });
   } else {
-    if (s < 0 || s > e || e > b.rope.length) signal('args-out-of-range', 'Invalid fold interval', a, z);
+    if (s > e) signal('args-out-of-range', 'Invalid fold interval', a, z);
     replaceFoldRange(b, s, e);
   }
   return false;
@@ -186,7 +185,7 @@ D('set-fold-ranges!', 'RANGES CLOSE-OWNERS? &optional VALID-HEADER?', 'Replace a
   while (list instanceof Pair) {
     const r = list.car;
     if (!(r instanceof Pair)) return signal('wrong-type-argument', 'Expected a (START . END) fold range', r);
-    const s = offset(r.car), e = offset(r.cdr);
+    const s = queryOffset(b, r.car), e = queryOffset(b, r.cdr);
     checkModeRange(b, s, e);
     if (s <= prev) return signal('user-error', 'Mode fold ranges must be ordered and disjoint');
     prev = e;
@@ -252,6 +251,5 @@ D('owner-fold-at', 'POS', 'The live owner target on the line of POS (header or c
   const f = defs[foldSlot(defs, p)];
   return f && (p >= f.s || eol(b.rope, p) === f.s) ? Fold.handles.get(f) ?? new Fold(b, f) : false;
 });
-L.magic('%owner-folds-present', () => !!cur()._ownerFolds, null, '#t when the buffer has owner-supplied fold targets.');
 L.magic('fold-catalogue-generation', () => cur()._foldCatalogueGeneration || 0, null, 'Generation of the current buffer’s last external fold catalogue replacement.');
 })();
