@@ -41,6 +41,7 @@ const SHIPPED = 'edwin:scm';
 }
 
 /* ---------- the grammar: notes-syntax.scm's regexps and keywords, compiled once per value ---------- */
+const LIST_PREFIX = /^(\s*)([-*+]|\d+[.)])\s+/;
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
@@ -49,7 +50,7 @@ const DEFAULTS: Record<string, string> = {
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
   'notes-md-setext-regexp': '^(=+|-+)[ \\t]*$',
-  'notes-list-item-regexp': '^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$',
+  'notes-list-item-regexp': LIST_PREFIX.source + '(.*)$',
   'notes-inline-tag-regexp': '(?:^|[\\s(])#([A-Za-z][\\w/-]*)',
   'notes-fence-regexp': '^\\s*(```|~~~)',
   'notes-url-regexp': '^(?:https?|mailto|ftp):',
@@ -96,7 +97,8 @@ const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
 /* Stable IDs may precede a block anchor or ATX closer. */
 const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
 const headingIdentifier = (line: string) => HEADING_ID.exec(line)?.[1] ?? null;
-const CHECKBOX = /^\[([ xX-])\](?:[ \t]+|$)/;
+const BOX = /^\[([ xX-])\]/;
+const CHECKBOX = new RegExp(BOX.source + '(?:[ \\t]+|$)'), LITERAL_CHECKBOX = new RegExp(BOX.source + '\\s+');
 function escaped(s: string, i: number) {
   let n = i; while (n > 0 && s[n - 1] === '\\') n--;
   return !!((i - n) & 1);
@@ -755,22 +757,14 @@ function refsIn(b: EdBuffer, from: number, to: number) {
 }
 
 /* ---------- the editing primitives behind markdown.scm ---------- */
-D('%markdown-outline-enter', '', 'RET in a list item, as outlineEnter of the page cards: a sibling bullet (numbered ones count up, task bullets keep [ ]), outdent or end the list on an empty item. #f when point is not in a list item.', () => {
-  const b = cur();
-  if (b.markActive && b.mark !== null && b.mark !== b.pt) return false;
-  const r = b.rope, ls = bol(r, b.pt), le = eol(r, b.pt), line = r.slice(ls, le);
-  const m = rx('notes-list-item-regexp').exec(line);
-  if (!m || inFence(b, ls)) return false;
-  const box = CHECKBOX.exec(m[3]), body = box ? m[3].slice(box[0].length) : m[3];
-  if (!body.trim() && b.pt === le) {
-    if (m[1].length >= 2) Ed.deleteText(b, ls, ls + 2); else Ed.replaceText(b, ls, le, '');
-    b.pt = Math.min(b.pt, eol(b.rope, ls));
-    return true;
-  }
-  const bullet = /^\d/.test(m[2]) ? (parseInt(m[2], 10) + 1) + m[2].slice(-1) : m[2], ins = '\n' + m[1] + bullet + ' ' + (box ? '[ ] ' : '');
-  const p = b.pt;
-  Ed.replaceText(b, p, p, ins); b.pt = p + ins.length;
-  return true;
+D('markdown-list-continuation', '&optional LITERAL', 'Return #(sibling-prefix indent-length empty?) for the list item at point, or #f. LITERAL matches a Markdown prefix even inside a fence, rather than a configured whole item.', ([literal]: SchemeValue[]) => {
+  const b = cur(), r = b.rope, ls = bol(r, b.pt), line = r.slice(ls, eol(r, b.pt)), prefixOnly = truthy(literal);
+  const m = (prefixOnly ? LIST_PREFIX : rx('notes-list-item-regexp')).exec(line);
+  if (!m || (!prefixOnly && inFence(b, ls))) return false;
+  const text = prefixOnly ? line.slice(m[0].length) : m[3];
+  const box = (prefixOnly ? LITERAL_CHECKBOX : CHECKBOX).exec(text);
+  const marker = m[2], next = /^\d/.test(marker) ? (parseInt(marker, 10) + 1) + marker.slice(-1) : marker;
+  return [m[1] + next + (box ? ' [ ] ' : ' '), m[1].length, !/\S/.test(box ? text.slice(box[0].length) : text)];
 });
 /* Count direct Markdown task-list children, not descendants of those children. */
 const LIST_BOX = /^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?:(\[[ xX]\])(?:[ \t]+|$))?/;

@@ -47,14 +47,21 @@ Markup stays editable and headings and fences fold. Also supports [[wiki links]]
 ;; Markdown has no line comment: gc and M-; wrap each line in an HTML comment, as markdown-mode does.
 (set-comment-syntax! 'markdown-mode #f "<!--" "-->")
 
-;;;; Editing commands (the text work is in markdown.ts)
+;;;; Editing commands
 
 (define-command (markdown-outline-enter)
   "RET in a list: a new sibling bullet (a numbered one counts up, a task bullet keeps its [ ]), or on an
 empty item outdent it or end the list; elsewhere a plain newline."
   (interactive)
-  (unless (%markdown-outline-enter)
-    (if (evil-insert-state?) (evil-newline-and-indent) (newline))))
+  (let ((item (and (or (not (region-active-p)) (= (point) (mark)))
+                   (markdown-list-continuation))))
+    (cond ((not item) (if (evil-insert-state?) (evil-newline-and-indent) (newline)))
+          ((and (vector-ref item 2) (eolp))
+           (let ((ls (line-beginning-position)))
+             (if (>= (vector-ref item 1) 2)
+                 (delete-region ls (+ ls 2))
+                 (replace-region ls (point) ""))))
+          (else (insert "\n" (vector-ref item 0))))))
 
 (define-command (markdown-insert-tab)
   "Align a table, indent a list item, or use ordinary indentation."

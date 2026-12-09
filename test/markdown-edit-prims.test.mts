@@ -96,3 +96,50 @@ test('M-RET at a physical EOL appends after the entry and preserves its final ne
     assert.equal(ev('(point)'), expected.indexOf('# ') + 1 + '# A\nbody\n# '.length);
   }
 });
+
+let listPage = 0;
+const ret = 'markdown-outline-enter', metaRet = 'markdown-meta-return';
+function typeAfterReturn(text: string, command: string, setup = '') {
+  ev(`(switch-to-buffer (get-buffer-create "list-${++listPage}.md")) (markdown-mode)
+      (insert ${JSON.stringify(text)}) (evil-emacs-state) (goto-char (point-max))
+      ${setup} (${command}) (insert "new")`);
+  return ed.text();
+}
+
+test('both list commands increment decimal markers without adding Scheme reader punctuation', () => {
+  for (const command of [ret, metaRet]) {
+    assert.equal(typeAfterReturn('9007199254740994) old', command), '9007199254740994) old\n9007199254740996) new');
+    assert.equal(typeAfterReturn('\u00a0009.\u00a0old', command), '\u00a0009.\u00a0old\n\u00a010. new');
+  }
+});
+
+test('RET and M-RET distinguish an empty task, an unchecked sibling, and checkbox-like text', () => {
+  for (const [source, afterRet, afterMetaRet] of [
+    ['- [X]', 'new', '- [X]\n- new'],
+    ['  - [x]\t', '- [x]\tnew', '  - [x]\t\n  - [ ] new'],
+    ['- [-]\u00a0task', '- [-]\u00a0task\n- new', '- [-]\u00a0task\n- [ ] new'],
+  ]) {
+    assert.equal(typeAfterReturn(source, ret), afterRet);
+    assert.equal(typeAfterReturn(source, metaRet), afterMetaRet);
+  }
+});
+
+test('RET respects the configured list marker; M-RET continues literal Markdown prefixes', () => {
+  const saved = ev('notes-list-item-regexp');
+  try {
+    ev('(set! notes-list-item-regexp "^([ ]*)([0-9]+:)[ ]+(.*)$")');
+    assert.equal(typeAfterReturn('  09: [x] old', ret), '  09: [x] old\n  10: [ ] new');
+    assert.equal(typeAfterReturn('09: old', metaRet), '09: old\n# new');
+    assert.equal(typeAfterReturn('- old', ret), '- old\nnew');
+    assert.equal(typeAfterReturn('- old', metaRet), '- old\n- new');
+  } finally { ev(`(set! notes-list-item-regexp ${JSON.stringify(saved)})`); }
+});
+
+test('RET does not continue a fenced list or active selection; M-RET recognizes literal fenced bullets', () => {
+  // The opener is hidden, but narrowing does not change Markdown syntax.
+  const fenced = '~~~text\n- old';
+  assert.equal(typeAfterReturn(fenced, ret, '(narrow-to-region 9 (point-max))'), fenced + '\nnew');
+  assert.equal(typeAfterReturn(fenced, metaRet, '(narrow-to-region 9 (point-max))'), fenced + '\n- new');
+  assert.equal(typeAfterReturn('- old', ret, '(set-mark 3)'), '- old\nnew');
+  assert.equal(typeAfterReturn('- old', ret, '(set-mark (point))'), '- old\n- new');
+});

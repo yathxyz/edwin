@@ -138,17 +138,7 @@
   (interactive)
   (md-move-subtree #f))
 
-(define md-list-prefix-rx (regexp "^(\\s*)([-+*]|([0-9]+)([.)]))\\s+(\\[[ xX-]\\]\\s+)?"))
-
 (define (md-heading-prefix level) (string-append (make-string level #\#) " "))
-
-(define (md-list-prefix m)
-  (let* ((digits (list-ref m 3))
-         (bullet (if digits
-                     (let ((n (+ 1 (exact->inexact (string->number digits)))))
-                       (string-append (if (infinite? n) "Infinity" (number->string n)) (list-ref m 4)))
-                     (caddr m))))
-    (string-append (cadr m) bullet (if (list-ref m 5) " [ ] " " "))))
 
 (define-command (markdown-meta-return)
   "Insert a new headline or list item after this one, or split the line at point (M-RET)."
@@ -169,8 +159,8 @@
                (replace-region end end (string-append "\n" prefix))
                (goto-char (+ end 1 (string-length prefix)))))
             (else
-             (let* ((item (and (= level 0) (regexp-match md-list-prefix-rx (buffer-substring ls le))))
-                    (prefix (cond (item (md-list-prefix item)) ((> level 0) (md-heading-prefix level))
+             (let* ((item (and (= level 0) (markdown-list-continuation #t)))
+                    (prefix (cond (item (vector-ref item 0)) ((> level 0) (md-heading-prefix level))
                                   (else (let ((hs (md-current ls))) (md-heading-prefix (if hs (md-level hs) 1)))))))
                ;; Replacing the suffix, rather than only inserting before it, retains
                ;; the original marker behavior for the text split onto the new line.

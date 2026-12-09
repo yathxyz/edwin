@@ -35,6 +35,20 @@ line end it inserts after the entry. In between, it splits the title. Narrowing
 cannot turn a partial title into a complete one: a split is refused if its
 suffix is inaccessible. Evil Normal moves to line end first and enters Insert.
 
+In Insert or Emacs state, `RET` continues a list item outside fenced code using
+`notes-list-item-regexp` (captures: indentation, marker, item text). At the end
+of an empty item, it removes two characters of indentation or ends the list.
+`M-RET` instead recognizes a literal Markdown bullet even in a fence, and always
+creates a sibling. Both preserve indentation and count up an ordered marker.
+
+`(markdown-list-continuation [literal?])` reads the physical line at point
+without editing or moving point. It returns `#(sibling-prefix indent-length empty?)`
+or `#f`. Indentation length is in UTF-16 code units; an item is empty when only
+whitespace follows its marker and optional checkbox. By default a checkbox must
+be followed by a space, tab or line end. The literal-prefix form (`#t`, used by
+`M-RET`) requires whitespace after the checkbox but also accepts JavaScript
+whitespace such as a nonbreaking space.
+
 Outline commands are live Scheme: `outline-headings.scm` contains motion and
 subtree boundaries, `outline-folds.scm` the visibility commands, and
 `outline-edit.scm` the text edits. Use `procedure-source` on the command itself.
