@@ -280,10 +280,12 @@ Elsewhere, DEL between an empty pair of brackets or quotes deletes both.`, ([n, 
       const t = b.rope, cls = Ed.lexOf(b)!, p = b.pt;
       if (forward ? p >= t.length : p <= 0) signal(forward ? 'end-of-buffer' : 'beginning-of-buffer');
       const d = lispDeletion(t, cls, p, forward);
-      const span = typeof d === 'number' ? Ed.balanceSpan(t, cls, p, p, dia(b)) : Ed.balanceSpan(t, cls, d[0], d[1], dia(b));
-      if (!span) { if (k === 0) return false; Ed.deleteText(b, forward ? p : p - 1, forward ? p + 1 : p); continue; }
+      const start = typeof d === 'number' ? p : d[0] - Number(Ed.splitsEditingUnit(t, d[0]));
+      const end = typeof d === 'number' ? p : d[1] + Number(Ed.splitsEditingUnit(t, d[1]));
+      const span = Ed.balanceSpan(t, cls, start, end, dia(b));
+      if (!span) { if (k === 0) return false; L.call('delete-char', [forward ? 1 : -1]); continue; }
       if (typeof d === 'number') { b.pt = d; break; }
-      balancedEdit(b, span, d[0], d[1], '', d[0]);
+      balancedEdit(b, span, start, end, '', start);
     }
     return true;
   }

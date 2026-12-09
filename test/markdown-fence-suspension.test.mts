@@ -56,3 +56,18 @@ test('switching windows during a focused language prompt never inserts into the 
   await ed.type('WRONG'); await ed.keys('RET');
   assert.equal(E.current, source); assert.equal(source.text, text);
 });
+
+for (const returnToView of [false, true]) {
+  test(`ds cannot consume input after leaving its excerpt (return to view: ${returnToView})`, async () => {
+    const note = '(prose)\n~~~python\n(code)\n~~~\n';
+    const { source, main, view, pane } = await openNote(note, note.indexOf('code'));
+    ev('(evil-normal-state)'); view.pt = 2;
+    await ed.keys('d s');
+    assert.equal(view.evilState, 'operator');
+    Ed.selectWindow(main); source.pt = 2;
+    if (returnToView) Ed.selectWindow(pane);
+    await ed.keys(')');
+    assert.equal(source.text, note);
+    assert.equal(view.evilState, 'normal');
+  });
+}

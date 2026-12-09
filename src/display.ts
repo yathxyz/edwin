@@ -1080,8 +1080,8 @@ function cancelClipboard(f: EdFrame) {
 function clipboardDestination(f: EdFrame, clipboard: EdDisplayClipboard) {
   const w = f.sel, b = E.current, mini = f.mini, pt = b.pt, mark = b.mark, ver = b.ver;
   const displayed = w?.buffer, ownerVer = displayed?.ver, ownerPoint = displayed?.pt;
-  const pending = clipboardCohort(f);
-  const valid = () => clipboardRequests.get(f) === pending && E.frame === f && E.frames.includes(f)
+  const pending = clipboardCohort(f), fence = Ed.captureFenceTarget();
+  const valid = () => (!fence || fence()) && clipboardRequests.get(f) === pending && E.frame === f && E.frames.includes(f)
     && f.backend?.clipboard === clipboard && f.sel === w && f.mini === mini && w?.buffer === displayed
     && (mini ? f.minibuf === b && E.current === b : !!displayed && E.buffers.includes(displayed) &&
       displayed.ver === ownerVer && displayed.pt === ownerPoint &&

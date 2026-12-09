@@ -1,5 +1,8 @@
 /* Lmacs primitives: the editor as seen from Lisp, plus the built-in commands and startup. */
-interface EdApi { pushKill(text: string): void }
+interface EdApi {
+  pushKill(text: string): void;
+  splitsEditingUnit(t: EdText, pos: number): boolean;
+}
 
 (function () {
 'use strict';
@@ -140,6 +143,26 @@ alias('recenter-top-bottom', 'recenter');
 
 /* ---------- insertion and deletion ---------- */
 const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signal('wrong-type-argument', 'insert: expected a string or character, got', x);
+const splitsCRLF = (t: EdText, p: number) => t.charCodeAt(p) === 10 && t.charCodeAt(p - 1) === 13;
+function lineTerminator(b: EdBuffer) {
+  const t = b.rope, e = Ed.eol(t, b.pt);
+  if (e < t.length) return splitsCRLF(t, e) ? '\r\n' : '\n';
+  // The last logical row excludes the separator that keeps the closer on its own row.
+  const fence = b.excerpt && Ed.excerptBounds(b), source = b.excerpt?.source;
+  if (fence && source) return fence.terminator || (splitsCRLF(source.rope, fence.start - 1) ? '\r\n' : '\n');
+  return b.pt > 0 && splitsCRLF(t, t.lastIndexOf('\n', b.pt - 1)) ? '\r\n' : '\n';
+}
+D('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using the current line ending; non-#f STAY leaves point before them.', ([n, stay]) => {
+  const count = optNum(n, 1);
+  if (count <= 0) return false;
+  const b = cur(), text = lineTerminator(b).repeat(count), p = b.pt;
+  // Some motions (including the end of a folded row) still land on the LF.
+  const at = splitsCRLF(b.rope, p) ? p - 1 : p;
+  if (at === p) Ed.insertText(b, text);
+  else Ed.replaceText(b, at, at, text);
+  b.pt = truthy(stay ?? false) ? at : at + text.length;
+  return false;
+});
 D('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
 D('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 D('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
@@ -147,12 +170,25 @@ D('replace-region', 'START END TEXT', 'Replace the accessible region between STA
   const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
 });
 D('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
-CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative).', ([n]) => {
-  const b = cur(); n = num(n);
-  const e = b.pt + (n as number);
-  if (e > b.rope.length) signal('end-of-buffer');
-  if (e < 0) signal('beginning-of-buffer');
-  Ed.deleteText(b, b.pt, e); return false;
+function splitsEditingUnit(t: EdText, p: number) {
+  return splitsCRLF(t, p) || globalThis.EdOT.splitsPair(t, p);
+}
+Ed.splitsEditingUnit = splitsEditingUnit;
+CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative). Count CRLF as one character.', ([n]) => {
+  const b = cur(), t = b.rope, count = num(n);
+  if (!count) return false;
+  const step = Math.sign(count), lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const start = splitsEditingUnit(t, b.pt) ? b.pt - step : b.pt;
+  if (start + Math.max(0, count) > hi) signal('end-of-buffer');
+  if (start + Math.min(0, count) < lo) signal('beginning-of-buffer');
+  let end = start;
+  for (let k = Math.abs(count); k > 0; k--) {
+    end += step;
+    if (splitsEditingUnit(t, end)) end += step;
+    if (end > hi) signal('end-of-buffer');
+    if (end < lo) signal('beginning-of-buffer');
+  }
+  Ed.deleteText(b, start, end); return false;
 });
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
@@ -388,12 +424,16 @@ CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without 
 });
 alias('copy-region-as-kill', 'kill-ring-save');
 /* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
-let nativeYank: { buffer: EdBuffer; start: number; end: number; ver: number } | null = null;
+let lastYank: { buffer: EdBuffer; start: number; end: number; ver: number; valid: (() => boolean) | null } | null = null;
 function insertYank(text: string) {
   const b = cur(), start = b.pt;
   b.mark = start;
   Ed.insertText(b, text);
-  if (E.frame?.backend?.clipboard) nativeYank = { buffer: b, start, end: b.pt, ver: b.ver };
+  lastYank = null;
+  if (b.excerpt || E.frame?.backend?.clipboard) {
+    const end = b.pt;
+    Ed.afterTextPublication(b, () => { lastYank = { buffer: b, start, end, ver: b.ver, valid: Ed.captureFenceTarget() }; });
+  }
   E.thisCommand = intern('yank');
   return false;
 }
@@ -419,10 +459,11 @@ CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most rece
 });
 CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(), last = nativeYank;
+  const b = cur(), last = lastYank;
   let s, e;
-  if (E.frame?.backend?.clipboard && !globalThis.EdCursors?.replaying()) {
-    if (!last || last.buffer !== b || last.ver !== b.ver) return signal('user-error', 'The last yank is no longer here');
+  if ((last || b.excerpt || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
+    if (!last || last.buffer !== b || last.ver !== b.ver || (last.valid && !last.valid()))
+      return signal('user-error', 'The last yank is no longer here');
     s = last.start; e = last.end;
   } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
   Ed.deleteText(b, s, e); b.pt = s; b.mark = s;

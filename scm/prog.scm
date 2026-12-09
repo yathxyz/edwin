@@ -166,6 +166,8 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         lispy-slurp lispy-barf lispy-raise-sexp lispy-raise-list lispy-splice lispy-split lispy-join
                         lispy-convolute-sexp lispy-clone lispy-wrap-round
                         evil-newline-and-indent evil-open-below evil-open-above evil-jump-item
+                        evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state
+                        evil-normal-state evil-emacs-state evil-visual-insert evil-visual-append
                         evil-delete evil-change evil-yank evil-delete-char evil-delete-backward-char evil-substitute
                         evil-delete-line evil-change-line evil-change-whole-line evil-yank-line
                         evil-delete-whole-lines evil-change-whole-lines evil-yank-whole-lines

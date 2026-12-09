@@ -189,4 +189,9 @@
 (require 'picker-project)
 (require 'picker-position)
 
+;; These pickers carry their own captured origin across the minibuffer and
+;; reject stale targets themselves; their result never edits the current text.
+(for-each (lambda (cmd) (put cmd 'captures-picker-target #t))
+          '(bookmark-set consult-line consult-imenu))
+
 (provide 'pickers)

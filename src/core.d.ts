@@ -916,7 +916,7 @@ interface EdBuffer extends SchemeForeign {
   /* the window start it was last shown at (setWindowBuffer) */
   lastStart?: number;
   /* evil-core.ts */
-  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number | null; pt: number };
+  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; valid?: () => boolean };
   _lastVer?: number;
   /* sync.ts: a buffer edwind shares */
   shared?: boolean;
@@ -1441,7 +1441,7 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -1449,7 +1449,7 @@ interface EdState {
   lastSub?: unknown;
   oneShot?: unknown;
   aux: Map<string, EdKeymap>;
-  blockCols?: { beg: number; end: number; c1: number; c2: number; l1: number; l2: number } | null;
+  blockCols?: { buffer: EdBuffer; beg: number; end: number; c1: number; c2: number; l1: number; l2: number; rows?: [number, number][] } | null;
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   jumpFrom?: { b: EdBuffer; pt: number } | null;
@@ -1552,6 +1552,8 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
+  cancelStaleFenceModal?: () => boolean;
+  finishFenceModal?: (view: EdBuffer, owner: EdBuffer, accepted: boolean, selection?: EdBuffer['lastVisual']) => void;
   sexpEnd?: ((b: EdBuffer) => number) | null;
   nativePaste?: (() => boolean) | null;
   /* the oldest log version a cache still needs */
@@ -1714,8 +1716,12 @@ interface EdApi {
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
+  captureFenceTarget(): (() => boolean) | null;
+  afterTextPublication(b: EdBuffer, f: () => void): void;
+  invalidateInputTarget(): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
+  inlineSource(b: EdBuffer): EdBuffer | null;
   checkExcerptSave(b: EdBuffer): void;
   syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;

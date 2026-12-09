@@ -169,6 +169,14 @@ test('editing in prose, result and unknown-language bodies still uses Markdown c
   }
 });
 
+test('unknown-language commenting in a focused excerpt uses the same delimiter as in the note', async () => {
+  const { b, source } = await fence('excerpt', 'mystery', ['x']);
+  const original = source.text;
+  place(b, 'x');
+  await keys('M-;'); assert.equal(source.text, original.replace('  x\n', '  <!-- x -->\n'));
+  await keys('M-;'); assert.equal(source.text, original);
+});
+
 test('language deletions at both ends of an inline body leave its delimiter lines alone', async () => {
   const code = ['value = 1'];
   const { b, check } = await fence('inline', 'python', code);
@@ -262,3 +270,124 @@ test('a user-defined mode has its own bounded locals and keymap, while a second 
   assert.equal(source.text, narrowed, 'a restriction hiding the opener disables the language key');
   ev('(widen)');
 });
+
+test('inline Visual block deletion maps each displayed row before deleting', async () => {
+  const { source } = note('> ~~~python\n>abc\n> xyz\n> ~~~\n');
+  place(source, 'abc', 1);
+  await keys('C-v j d');
+  assert.equal(source.text, '> ~~~python\n>ac\n> yz\n> ~~~\n');
+});
+
+test('inline Visual block refuses the whole deletion if an intermediate row crosses a quote prefix', async () => {
+  const text = '> ~~~python\n>abc\n  > xyz\n>def\n> ~~~\n';
+  const { source } = note(text);
+  place(source, 'abc', 1);
+  await keys('C-v 2 j d');
+  assert.equal(source.text, text);
+  assert.match(E.echo, /block.*logical fence body/i);
+});
+
+test('inline block change repeats on Escape and a following deletion stays in the body', async () => {
+  const { source } = note('~~~python\nab\ncd\n~~~\n');
+  place(source, 'ab');
+  await keys('C-v j c X ESC');
+  assert.equal(source.text, '~~~python\nXb\nXd\n~~~\n');
+  assert.equal(source.pt, pos(source, 'Xb'));
+  await keys('x');
+  assert.equal(source.text, '~~~python\nb\nXd\n~~~\n');
+});
+
+test('inline block change repeats at each row’s translated column after a wide deletion', async () => {
+  const { source } = note('> ~~~python\n>abcd\n> xyzq\n> ~~~\n');
+  place(source, 'abcd', 1);
+  await keys('C-v j l c X ESC');
+  assert.equal(source.text, '> ~~~python\n>aXd\n> Xzq\n> ~~~\n');
+});
+
+test('inline block insertion and append repeat at displayed columns on each quoted row', async () => {
+  const { source } = note('> ~~~python\n>abc\n> xyz\n> ~~~\n');
+  place(source, 'abc', 1);
+  await keys('C-v j I X ESC');
+  assert.equal(source.text, '> ~~~python\n>aXbc\n> Xxyz\n> ~~~\n');
+  await keys('C-v j A Y ESC');
+  assert.equal(source.text, '> ~~~python\n>aXYbc\n> XYxyz\n> ~~~\n');
+});
+
+test('inline block change does not carry typed text or Escape into another window on the same note', async () => {
+  const { source, main } = note('~~~python\nab\ncd\n~~~\n\n~~~python\nef\ngh\n~~~\n');
+  place(source, 'ab');
+  const other = Ed.splitWindow(main, 'below');
+  other.pt = pos(source, 'ef');
+  await keys('C-v j c X');
+  const changed = '~~~python\nXb\nd\n~~~\n\n~~~python\nef\ngh\n~~~\n';
+  assert.equal(source.text, changed);
+  Ed.selectWindow(other);
+  await keys('Q ESC');
+  assert.equal(source.text, changed);
+  Ed.selectWindow(main);
+  await keys('ESC');
+  assert.equal(source.text, changed);
+});
+
+test('inline block change does not resume against a replacement occurrence', async () => {
+  const original = '~~~python\nab\ncd\n~~~\n';
+  const { source } = note(original);
+  place(source, 'ab');
+  await keys('C-v j c X');
+  source.text = '~~~scheme\nab\ncd\n~~~\n';
+  place(source, 'ab');
+  await keys('Q ESC');
+  assert.equal(source.text, '~~~scheme\nab\ncd\n~~~\n');
+});
+
+test('block insert Escape does not finish in another window displaying the same excerpt', async () => {
+  const { source } = note('~~~python\nab\ncd\n~~~\n');
+  place(source, 'ab');
+  const view = await openExcerpt(), pane = E.sel;
+  Ed.deleteOtherWindows(pane);
+  const other = Ed.splitWindow(pane, 'below');
+  view.pt = 0;
+  await keys('C-v j c X');
+  await keys('C-x o');
+  assert.equal(E.sel, other);
+  await keys('ESC');
+  assert.equal(source.text, '~~~python\nXb\nd\n~~~\n');
+  assert.equal(view.evilState, 'normal');
+});
+
+test('inline Visual history restores the original displayed corners and marks after yank', async () => {
+  const { source } = note('> ~~~python\n>abc\n> xyz\n> ~~~\n');
+  const b = pos(source, 'abc', 1), x = pos(source, 'xyz');
+  source.pt = x;
+  await keys('C-v k y');
+  assert.equal(ev("(evil-get-marker #\\<)"), b + 1);
+  assert.equal(ev("(evil-get-marker #\\>)"), x + 1);
+  await keys('g v');
+  assert.equal(source.visual, 'block');
+  assert.equal(source.mark, x);
+  assert.equal(source.pt, b);
+  await keys('d');
+  assert.equal(source.text, '> ~~~python\n>ac\n> yz\n> ~~~\n');
+});
+
+for (const invalidated of ['other window', 'focus round trip', 'replaced opener'] as const) {
+  test(`inline Visual history refuses to restore after ${invalidated}`, async () => {
+    const text = '~~~python\nabcd\n~~~\n';
+    const { source, main } = note(text);
+    place(source, 'abcd');
+    const other = Ed.splitWindow(main, 'below');
+    other.pt = source.pt;
+    await keys('v l ESC'); // A prior note-level entry must not be used as a fallback.
+    await keys('v l y');
+    if (invalidated === 'replaced opener') {
+      Ed.applyOps(source, [[0, '~~~', ''], [0, '', '~~~']]);
+    } else {
+      Ed.selectWindow(other);
+      if (invalidated === 'focus round trip') Ed.selectWindow(main);
+    }
+    place(source, 'abcd');
+    await keys('g v');
+    assert.equal(source.visual, null);
+    assert.equal(source.text, text);
+  });
+}

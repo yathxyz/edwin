@@ -128,3 +128,36 @@ test('a hidden narrowed view rebases on source offsets across unequal prefixes',
   assert.equal(Ed.excerptPoint(view, source.text.indexOf('second')), 8);
   assert.equal(ev('(buffer-string)'), 'second');
 });
+
+test('deleting a whole projected quote row keeps the surviving row prefix', async () => {
+  const opener = '> ~~~python\n', closer = '\n> ~~~\n';
+  const note = opener + '> old\n>keep' + closer, changed = opener + '>keep' + closer;
+  const { source, view } = await openNote(note, opener.length);
+  assert.equal(view.text, 'old\nkeep');
+  ev('(delete-region 1 5)');
+  assert.equal(source.text, changed);
+  assert.equal(view.text, 'keep');
+  await command('undo');
+  assert.equal(source.text, note);
+  assert.equal(view.text, 'old\nkeep');
+  await command('undo-redo');
+  assert.equal(source.text, changed);
+  assert.equal(view.text, 'keep');
+});
+
+test('pasting a logical row at an empty physical row indents only the new row', async () => {
+  const opener = '  ~~~python\n', closer = '\n  ~~~\n';
+  const note = opener + closer, changed = opener + '  X\n' + closer;
+  const { source, view } = await openNote(note, opener.length);
+  assert.equal(view.text, '');
+  view.pt = 0;
+  await paste('X\n');
+  assert.equal(source.text, changed);
+  assert.equal(view.text, 'X\n');
+  await command('undo');
+  assert.equal(source.text, note);
+  assert.equal(view.text, '');
+  await command('undo-redo');
+  assert.equal(source.text, changed);
+  assert.equal(view.text, 'X\n');
+});

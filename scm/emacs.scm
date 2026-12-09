@@ -239,15 +239,14 @@ With a numeric prefix ARG, kill that many whole lines."
 buffer's grammar has indent rules, indent it by the tree."
   (interactive "*p")
   (let ((prefix (lisp-newline-prefix)))
-    (dotimes (_ (or n 1)) (insert "\n"))
+    (%insert-line-break (or n 1))
     (insert prefix))
   (if (lisp-buffer?) (lisp-indent-line) (syntax-indent-line #t)))
 
 (define-command (open-line n)
   "Insert N newlines after point without moving point."
   (interactive "*p")
-  (dotimes (_ n) (insert "\n"))
-  (backward-char n))
+  (%insert-line-break n #t))
 
 (define-command (delete-backward-char n)
   "Delete the active region, or the N characters before point.
@@ -330,12 +329,14 @@ derives from."
   (and (string? s) (> (string-length s) 0)))
 
 (define (comment-syntax)
-  "The current buffer's comment syntax, (LINE BLOCK-START BLOCK-END): its major mode's, else the nearest
-mode's it derives from, else fundamental-mode's."
-  (let loop ((modes (derived-mode-all-parents (major-mode))))
-    (cond ((null? modes) (cdr (assq 'fundamental-mode comment-syntaxes)))
-          ((assq (car modes) comment-syntaxes) => cdr)
-          (else (loop (cdr modes))))))
+  "The current mode's comment syntax, inherited through its parents. A fence without a language mode
+uses the source mode's delimiters; other undeclared modes fall back to fundamental-mode."
+  (let* ((mode (major-mode))
+         (source (and (eq? mode 'fundamental-mode) (excerpt-source-buffer))))
+    (let loop ((modes (derived-mode-all-parents (if source (major-mode source) mode))))
+      (cond ((null? modes) (cdr (assq 'fundamental-mode comment-syntaxes)))
+            ((assq (car modes) comment-syntaxes) => cdr)
+            (else (loop (cdr modes)))))))
 
 (define (comment-delimiters)
   "The strings the comment commands put around a line, (OPEN . CLOSE): the line comment's start and \"\",
