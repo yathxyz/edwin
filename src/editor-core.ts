@@ -3483,7 +3483,7 @@ function setBufferFolds(b: EdBuffer, ranges: readonly EdFoldRange[]) {
   b.folds = folds;
   b._ownerFolds = folds.length ? folds : undefined;
   b._foldVer = (b._foldVer || 0) + 1;
-  b._cycle = b._gcycle = null;
+  b._foldCatalogueGeneration = (b._foldCatalogueGeneration || 0) + 1;
   clearFoldWindowCaches(b, null);
   for (const f of E.frames) clearFoldWindowCaches(b, f);
   scheduleRender();

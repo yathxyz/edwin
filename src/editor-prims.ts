@@ -63,8 +63,13 @@ D('alias!', 'new old', 'Make NEW name the same procedure as OLD.', ([a, b]) => {
 D('point', '', 'Current position of point (1-based).', () => cur().pt + 1);
 D('point-min', '', 'Minimum accessible position in the buffer.', () => (cur().restriction?.s ?? 0) + 1);
 D('point-max', '', 'Maximum accessible position in the buffer.', () => (cur().restriction?.e ?? cur().rope.length) + 1);
+CMD('narrow-to-region', 'r', 'START END', 'Restrict editing and display to the accessible region between START and END.', ([s, e]) => {
+  const b = cur(), [a, z] = region(b, s, e); Ed.restrictBuffer(b, a, z); return false;
+});
 CMD('widen', '', '', 'Make the entire buffer accessible again.', () => { Ed.restrictBuffer(cur()); return false; });
-D('buffer-size', '&optional BUFFER', 'Number of accessible characters in BUFFER.', ([bb]) => { const b = Ed.toBuffer(bb); return b.restriction ? b.restriction.e - b.restriction.s : b.rope.length; });
+D('buffer-size', '&optional BUFFER WHOLE', 'Number of accessible characters in BUFFER, or its full size if WHOLE is non-#f.', ([bb, whole]) => {
+  const b = Ed.toBuffer(bb); return b.restriction && !truthy(whole) ? b.restriction.e - b.restriction.s : b.rope.length;
+});
 D('goto-char', 'POSITION', 'Set point to POSITION, clamped to the buffer.', ([p]) => { const b = cur(); b.pt = clampPos(b, num(p) - 1); return p; });
 D('char-after', '&optional POS', 'Character at POS (default point), or nil at the end.', ([p]) => { const b = cur(); const k = L.absent(p) ? b.pt : num(p) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
 D('char-before', '&optional POS', 'Character before POS (default point), or nil at the start.', ([p]) => { const b = cur(); const k = (L.absent(p) ? b.pt : num(p) - 1) - 1; return k >= (b.restriction?.s ?? 0) && k < (b.restriction?.e ?? b.rope.length) ? L.mkchar(b.rope.codePointAt(k)!) : false; });
@@ -134,6 +139,9 @@ const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signa
 D('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
 D('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 D('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
+D('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
+  const b = cur(), [a, z] = region(b, s, e); Ed.replaceText(b, a, z, str(text)); return false;
+});
 D('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
 CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative).', ([n]) => {
   const b = cur(); n = num(n);
@@ -252,6 +260,25 @@ D('match-end', 'SUBEXP', 'End of group SUBEXP in the last match.', ([n]) => matc
 let matchOneBased = false;
 
 /* ---------- searching ---------- */
+D('buffer-find-string', 'LITERAL FROM TO', 'Position of the first exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. Does not move point or change match data.', ([s, from, to]) => {
+  const b = cur(), r = b.rope, needle = str(s), a = pos(b, from), z = pos(b, to);
+  if (!needle.length) return a + 1;
+  const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - needle.length + 1;
+  if (slots <= 0) return false;
+  if (forward ? z === r.length : z === 0) {
+    const hit = forward ? r.indexOf(needle, a) : r.lastIndexOf(needle, a - needle.length);
+    return hit < 0 ? false : hit + 1;
+  }
+  // Stop at an interior bound even on misses. Overlap the windows so a literal can cross their edges.
+  const text = r.flat ?? r, step = Math.max(4096, needle.length);
+  for (let i = 0; i < slots; i += step) {
+    const n = Math.min(step, slots - i), start = forward ? lo + i : lo + slots - i - n;
+    const window = text.slice(start, start + n + needle.length - 1);
+    const hit = forward ? window.indexOf(needle) : window.lastIndexOf(needle);
+    if (hit >= 0) return start + hit + 1;
+  }
+  return false;
+});
 D('search-forward', 'STRING &optional BOUND NOERROR COUNT', 'Search forward for STRING; move point to the end of the match.', ([s, bound, noerr, count]) => searchStr(s, bound, noerr, count, 1));
 D('search-backward', 'STRING &optional BOUND NOERROR COUNT', 'Search backward for STRING; move point to the start of the match.', ([s, bound, noerr, count]) => searchStr(s, bound, noerr, count, -1));
 function searchStr(s: SchemeValue, bound: SchemeValue, noerr: SchemeValue, count: SchemeValue, dir: number) {

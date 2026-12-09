@@ -258,7 +258,7 @@ body {
 /* The shipped Scheme is scm/*.scm next to this page, fetched as the console page fetches it, while the core files load;
    require and load find the other files there by name (EdHost.sources). */
 const scmLoaded = (async () => {
-  const SCM = ['emacs', 'evil', 'dired-view', 'dired', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'babel', 'strudel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
+  const SCM = ['emacs', 'evil', 'dired-view', 'dired', 'ai', 'init', 'notes-syntax', 'address', 'markdown', 'outline-headings', 'outline-folds', 'outline-edit', 'babel', 'strudel', 'brain', 'pi', 'prog', 'next-error', 'lsp', 'lispy', 'debug'];
   const [texts, changes] = await Promise.all([
     Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); })),
     fetch('docs/changes.md').then(r => r.ok ? r.text() : '').catch(() => ''),

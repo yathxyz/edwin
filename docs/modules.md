@@ -97,6 +97,27 @@ edwind (`edwinclient -e` or ordinary `M-:`) are **not displayed in attached
 frames**, even when the buffer is shared. To fold the text in an attached frame,
 evaluate `make-fold` in that frame (for example with `M-x eval-in-frame`).
 
+An outline mode can also fold text without supplying owner targets. These operations
+use one-based positions in the current buffer:
+
+- `(closed-fold-at pos)` returns closed bounds `(start . end)` on a header or hidden
+  line, or `#f`. `(owner-fold-at pos)` instead returns the actual supplied handle,
+  even when open, or `#f`. `(fold-closed? handle)` distinguishes its identity from
+  a different fold at the same offsets. `(fold-reveal pos)` opens the fold hiding
+  `pos` and reports whether it opened one.
+- `(mode-fold-ranges)` returns closed ranges **excluding** owner targets in buffer
+  order. Subtree edits can move these ranges; an edit invalidates owner handles.
+- `(replace-fold-range! start end closed? [valid-header?])` removes closed ranges
+  intersecting the inclusive interval, optionally installing one mode fold there.
+  `(set-fold-ranges! ranges close-owners? [valid-header?])` replaces the closed set
+  in one publication. Supply sorted, disjoint `(start . end)` pairs. If closing
+  owners, their ranges win overlaps. Unlike supplied handles, mode folds can end
+  at EOF or the accessible end rather than a newline.
+- An optional synchronous, read-only `valid-header?` receives the header line start
+  when an edit touches that header; false drops the fold. Ordinary keystrokes need
+  not run the validator on every fold. `fold-catalogue-generation` lets a mode
+  discard its own cycle state when an external view replaces its targets.
+
 ## Waiting for local I/O from Scheme
 
 Standalone desktop commands can opt in with `(set-command-cooperative! 'my-command)`

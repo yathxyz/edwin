@@ -246,7 +246,7 @@ in
   # markdown-mode: commands, faces, overlays, folding, task keywords, journal-today,
   # and the incremental font-lock work bound for a keystroke in 10,000 lines.
   # This suite runs in the headless runtime.
-  edwin-markdown = suite "markdown" [ "markdown.test.mts" ];
+  edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
 
   # Programming modes in the headless runtime: define-language (scm/prog.scm), each declared file name selecting its
   # mode, with its indent and hooks on a visit; each mode's comment syntax (set-comment-syntax!, found through the

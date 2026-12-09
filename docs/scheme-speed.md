@@ -40,3 +40,77 @@ Separate diagnostic batches on the last layout sample V8 self time at a requeste
 | File candidates | 163.0 → 651.7 | 162.6 → 1006.6 | Store enumeration still accounts for 39% / 41%. On top: one callback per file, string primitives, argument frames, and conversion between lists and arrays in `filter-map` and `take`. |
 
 Matched call-cost control: the same compiled 50,000-iteration sum, either adding a lexical point value or calling `(point)` each iteration. Elapsed ns/iteration: **66.8 → 78.4** direct (+11.6); **56.3 → 63.6** generator (+7.3). This estimates the *incremental* cost of a cheap zero-argument primitive at this call site, not a fixed fee for every primitive. `skipChars`, for instance, does real work beyond entering TS. Median GC pause per counted line-walk motion was 3.1 µs direct, 3.7 µs generator; all other median pauses rounded to 0.0 µs. A command can allocate substantially without collecting in that batch. Call dispatch, allocating frames and running primitive bodies overlap: these observations do not support an additive evaluator/FFI/allocator time breakdown.
+
+## What crossed the boundary for the outline port
+
+The commands, including Evil operators, are in `scm/outline-{headings,folds,edit}.scm`.
+Scheme decides which headings count as children or siblings, where to move point,
+what to edit, what remains visible, and the next step of a cycle. The host owns the
+rope, lexer/fence index, closed ranges and supplied fold handles. There is no host
+command to compute a subtree, generate the overview or apply a heading edit.
+
+| New host surface | Why the existing interface wasn't enough |
+|---|---|
+| `buffer-find-string` | A bounded, exact rope search in either direction without moving point, allocating a buffer-sized substring, or clobbering match data. |
+| `markdown-heading-level`, `markdown-fence-bounds` | Expose facts from the same cached lexer used by the rest of the editor. The old predicate returned only a boolean at point; duplicating fenced-code and front-matter parsing would introduce a second grammar. |
+| `replace-region`, `narrow-to-region` | Use the same read-only, marker, point and restriction semantics as host commands. Delete, `goto-char` and insert change intermediate point; `widen` by itself can't install a restriction. |
+| `closed-fold-at`, `owner-fold-at`, `fold-closed?`, `fold-reveal` | Query a closed interval or the actual live owner target and reveal a hidden position. An open target remains toggleable; a closed mode fold may have identical offsets. `fold-hidden-p` alone can't distinguish those states. |
+| `mode-fold-ranges`, `replace-fold-range!`, `set-fold-ranges!` | Mode ranges follow edits but owner offsets expire. Repeated `make-fold` calls would create the wrong kind of handle, lose overlap precedence and repeatedly publish intermediate global views. |
+| `fold-catalogue-generation` (read-only variable); `buffer-size` (optional whole-buffer flag) | Reset per-buffer cycling on catalogue replacement, not on ordinary edits to visibility; distinguish actual EOF from a restriction without widening. |
+
+Contracts: [buffer operations](live-scheme.md#reading-and-editing-text-without-moving-point),
+[lexer queries](markdown.md) and [fold operations](modules.md#folding-lines-in-a-view).
+The new Scheme patterns match list prefixes and command names using ordinary groups,
+classes, whitespace, anchors and alternation; no lookbehind or named groups. Existing
+Markdown lexer expressions were not ported or changed.
+
+### Same three outline commands before and after
+
+Elapsed **µs per dispatched command**, 10,000 lines. Run
+`node --random-seed=1 --no-concurrent-recompilation test/markdown-outline-bench.mts direct`
+and repeat with `gen`. To reproduce the *before* column, run the identical harness
+with `EDWIN_ROOT` pointing at a checkout of `2f977d5`. Each of nine timed batches
+(after three warmups) uses a fresh buffer in the editor being measured; the
+lexer is warmed before timing. No paint, no owner folds. Reported values are medians.
+
+| Command | Direct TS → Scheme | Generator TS → Scheme | Result checked outside the clock |
+|---|---:|---:|---|
+| `markdown-next-visible-heading` | 19.96 → 48.06 | 18.13 → 44.25 | Final point after 64 consecutive commands; unchanged text |
+| `markdown-promote-subtree` | 126.45 → 152.82 | 111.66 → 179.14 | Complete text after promoting a parent and its one child; point |
+| `markdown-content` | 956.67 → 6,990.62 | 1,281.43 → 8,331.48 | All 1,000 closed ranges including the last at EOF; point |
+
+Motion and a two-heading edit stayed below 0.2 ms in both modes. Hiding every
+entry added 6–7 ms: one bulk fold publication avoids repeated layout updates,
+but Scheme still visits every heading. This is not a key-to-paint or worst-case
+latency bound. The input has regular ten-line sections, not a deep or fragmented tree.
+
+The port removed 492 lines and added 178 across production TypeScript (net −314);
+it added 502 Scheme lines including the three module loads. The difficult part
+wasn't the heading grammar. It was preserving open owner handles, overlapping mode
+folds, marker affinity, undo and narrowed EOF without maintaining shadow editor
+state in Scheme. Those mechanisms now have direct tests as well as command tests.
+For another port, picker actions using `src/complete.ts`'s existing candidate
+sources look cheaper than another range-owning mode; the first trial also prices
+the cost of building the file candidates themselves. `src/side-diff-algorithm.ts`
+looks dearer: its line/word loops have explicit work limits and run in a worker.
+Move commands that *request* a diff before moving the algorithm.
+
+### Verification
+
+- `node --test test/markdown*.test.mts`: 55 passed, including the 10,000-line
+  keystroke budget. No existing test or assertion was changed. A separate comparison
+  against `2f977d5` matched all 352 command traces (text, point, echo, folds,
+  restriction and Evil state), including sparse levels, fences and EOF. All 26
+  commands had retained Scheme source in both evaluators. A standalone Chromium
+  frame hid the body on `zc` and showed it again on `zo`.
+- `tsc -p .`, `tsc -p src`, `tsc -p native/js`: passed. Nix checks `edwin-markdown`
+  (55), `edwin-scheme` (102), `edwin-native` (51) and `edwin-bench` passed.
+  The existing benchmark ran all command/eval CPU and wall gates in both modes.
+  Shadow-stack overhead: 8.4% geometric mean; generator/direct: 1.15×.
+- The full `nix flake check` was **not green**: it stopped in `edwin-format`
+  (including a missing `host.files.label` on save). Running `edit-frame` separately
+  passed 62/63; its rejected-root inventory case failed. The combined headless,
+  display, structural, widget-display and agent-capabilities Node suites passed
+  372/373; the exception was `gg=G` on `strudel.scm`. All three failures also
+  reproduced on the pre-port commit. These results do not certify the other
+  flake checks that did not finish.

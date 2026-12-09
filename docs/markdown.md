@@ -29,6 +29,15 @@ to rerun after a widget edits a literal; normal execution approval still applies
 | `C-c C-x C-b` | Toggle or add a checkbox; nested task lists get a ` (done/total)` suffix on the parent |
 | `C-c C-l` / `C-c C-o` (Evil `RET`) | Insert / follow a link |
 
+Outline commands are live Scheme: `outline-headings.scm` contains motion and
+subtree boundaries, `outline-folds.scm` the visibility commands, and
+`outline-edit.scm` the text edits. Use `procedure-source` on the command itself.
+The host lexer answers two questions without retokenizing the buffer in Scheme:
+`(markdown-heading-level pos)` returns 1–6 at an accessible ATX heading start,
+otherwise 0 (including front matter and fenced code). `(markdown-fence-bounds pos)`
+returns `(opening-line-start . closing-line-end)`, clipped at `point-max`, or
+`#f` if there is no accessible opener. Both use one-based buffer positions.
+
 ## Links, notes and tasks
 
 Use `[label](file.md#heading-slug)`, `[label](#heading-slug)` or a URL. Use `[label](brain:UUID)` for a brain record and `[label](brain:markdown-id:ID)` for a stable note ID from front matter or an explicit `{#ID}` heading anchor.

@@ -4,6 +4,9 @@
 
 (require 'notes-syntax)
 (require 'address)
+(require 'outline-headings)
+(require 'outline-folds)
+(require 'outline-edit)
 
 ;;;; Variables the frame runtime and the server bind
 
