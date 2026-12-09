@@ -257,7 +257,7 @@ interface SchemeScope {
 }
 /* A macro: syntax-rules (literals, rules) or a procedural transformer. */
 type SchemeMacro =
-  | { kind: 'rules'; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
+  | { kind: 'rules'; marker?: SchemeSym | SchemeAlias; literals: Set<SchemeValue>; rules: [pattern: SchemeValue, template: SchemeValue, repeats?: Map<SchemeValue, (SchemeSym | SchemeAlias)[]>][]; scope: SchemeScope | null; lazy?: undefined; src?: SchemeValue; loc?: SchemePlainLoc }
   /* LAZY: the compiled transformer expression, evaluated into PROC on first use */
   | { kind: 'proc'; proc: SchemeValue; lazy?: (env: SchemeValue[] | null) => SchemeValue; src?: SchemeValue; loc?: SchemePlainLoc };
 /* An object the editor gives Scheme: prints itself, names its type for the predicates. */

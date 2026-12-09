@@ -1,13 +1,16 @@
 # Edwin Scheme
 
-Edwin Scheme targets [R7RS-small](https://standards.scheme.org/corrected-r7rs/), with the differences below and the Edwin libraries listed at the end. This is the editor-independent core, before the editor binds commands such as `newline`. Both evaluators have the same contract.
+Edwin Scheme targets [R7RS-small](https://standards.scheme.org/corrected-r7rs/), with the differences below and the Edwin libraries listed at the end. This is the editor-independent core, before the editor binds commands such as `newline`. The table also notes where generator or live evaluation differs from ordinary direct evaluation.
 
 List, string and vector maps and `for-each` stop at the shortest input. Copy, conversion and fill ranges include `start` and exclude `end`; omitted bounds mean the beginning and end. `vector-copy!` handles overlap. `equal?` terminates on cycles, and `make-equal-hash-table` finds keys by `equal?`, including after a table is copied.
 
-`syntax-rules` keeps free identifiers bound where the transformer was defined, including local variables and keywords. Introduced bindings do not capture caller identifiers. Literal identifiers match by binding, or by name if both are unbound. Edwin's procedural `define-macro` does not provide these hygiene guarantees.
+In a lexical body, `syntax-rules` resolves free identifiers in the transformer's definition scope and keeps introduced binders distinct from caller identifiers. Literal identifiers match by binding, or by name if both are unbound. The table gives limits for extensible environments and live evaluation. Procedural `define-macro` output is not hygienically renamed.
 
 | Difference | Why | What to use instead |
 | --- | --- | --- |
+| In a first-class Edwin environment, a later `eval` or `load` that introduces a local binding can change which binding an earlier `syntax-rules` transformer sees. | The environment can acquire new names between definition and expansion. | Define the names before installing the transformer; use `set!` to change the value of an existing binding. |
+| A traced procedure can get a different expansion if a macro substitutes the same input form under two different local syntax bindings. | Live recompilation can reuse the last expansion of that form for both occurrences. | Pass distinct input forms, or avoid tracing that procedure. |
+| After `global-unbind!`, some previously compiled generator-mode calls to a primitive signal `wrong-type-argument` instead of `unbound-variable`, with or without a macro. | The optimized call reads the now-empty global cell as its operator. | Keep the binding while compiled callers may still use it. |
 | `call/cc` and `call-with-current-continuation` escape only while the call is active. | Edwin unwinds the stack; it does not save it for re-entry. | Use them for an early return. Represent resumable work explicitly. |
 | Exact integers, including large ones; inexact binary reals, but no exact fractions or non-real complex numbers. A safe whole-valued real is exact even if entered as `2.0`; `write` prints `100.0` as `100`. | Exactness is not a separate tag on a small whole number. Division need not preserve exactness. | Keep an integer numerator and denominator when exact ratios matter. Do not infer input notation from output. |
 | Strings are immutable and have value identity. Length, indexing and slice bounds count UTF-16 code units; iteration and character ports consume code points. | Editor positions are code-unit offsets. A supplementary character occupies two offsets. | Iterate over characters; do not use an iteration count as a slice offset. Mutate a vector of characters, then convert it to a string. |
@@ -35,6 +38,6 @@ A replacement core must also support the editor's extension groups: feature load
 
 ## Running the contract
 
-`node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. Nonstandard procedure names are tested separately in `test/scheme.test.mts` and `test/pool.test.mts`.
+`node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.
 
 On another Scheme, put `test/scheme-conformance/` on the library search path and use it as the working directory. Load the numbered files in order in one interaction environment with `(scheme base)`, `case-lambda`, `char`, `cxr`, `inexact`, `lazy`, `read`, `write`, `load`, `repl` and `eval` imported. Allow `load` and `include-ci` to resolve `fixtures/` there. Inspect `conformance-passed`, `conformance-differed` and `conformance-failures`. On a fuller Scheme, “unexpectedly conforms” is useful evidence, not an implementation bug. This suite checks the profile; it is not an R7RS certification.
