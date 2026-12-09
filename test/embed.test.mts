@@ -200,9 +200,10 @@ test('shared widgets edit their literals and draw live in private desktop and to
       await touch('touchMove', end);
       await touch('touchEnd');
     } else {
-      await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', clickCount: 1 });
-      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...end, buttons: 1 });
-      await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...end, button: 'left', clickCount: 1 });
+      // Keep the CDP mouse button and pressed-button mask in sync throughout the drag.
+      await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', buttons: 1, clickCount: 1 });
+      await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...end, button: 'left', buttons: 1 });
+      await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...end, button: 'left', buttons: 0, clickCount: 1 });
     }
   }
   async function capture(device: 'desktop' | 'mobile') {
