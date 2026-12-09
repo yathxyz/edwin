@@ -23,8 +23,8 @@ export function editing(h: HeadlessEdwin, { text, lines }: Fixture, variant: 'ts
   let index = 0;
 
   if (variant === 'ts') {
-    // The shipped } is already Scheme. Translate its two line walks, using the
-    // same rope operations as beginning-of-line, char-after and forward-line.
+    // Same line-walk destinations as the shipped Scheme }, not a matched dispatch-cost
+    // control: the TS cursor is local; Scheme uses editor point, characters and save-excursion.
     L.CMD(motionTS + '-lines', '', '', 'Move by paragraphs one line at a time.', () => {
       const b = E.current, r = b.rope;
       let p = b.pt;
