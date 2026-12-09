@@ -4,6 +4,8 @@ Edwin Scheme targets [R7RS-small](https://standards.scheme.org/corrected-r7rs/),
 
 List, string and vector maps and `for-each` stop at the shortest input. Copy, conversion and fill ranges include `start` and exclude `end`; omitted bounds mean the beginning and end. `vector-copy!` handles overlap. `equal?` terminates on cycles, and `make-equal-hash-table` finds keys by `equal?`, including after a table is copied.
 
+`syntax-rules` keeps free identifiers bound where the transformer was defined, including local variables and keywords. Introduced bindings do not capture caller identifiers. Literal identifiers match by binding, or by name if both are unbound. Edwin's procedural `define-macro` does not provide these hygiene guarantees.
+
 | Difference | Why | What to use instead |
 | --- | --- | --- |
 | `call/cc` and `call-with-current-continuation` escape only while the call is active. | Edwin unwinds the stack; it does not save it for re-entry. | Use them for an early return. Represent resumable work explicitly. |
@@ -11,7 +13,6 @@ List, string and vector maps and `for-each` stop at the shortest input. Copy, co
 | Strings are immutable and have value identity. Length, indexing and slice bounds count UTF-16 code units; iteration and character ports consume code points. | Editor positions are code-unit offsets. A supplementary character occupies two offsets. | Iterate over characters; do not use an iteration count as a slice offset. Mutate a vector of characters, then convert it to a string. |
 | Some Unicode character predicates approximate the standard properties. `digit-value` recognizes ASCII digits; `char-upcase` can take the first character of an expansion. | Character operations and whole-string operations do not all use the same Unicode tables. | Use ASCII for syntax; use string operations when case mappings can change length. |
 | No R7RS library declarations, import sets or `cond-expand`. `features` lists features provided by loaded Edwin files. | Files share an initial environment. | Use `load` or `provide`/`require`; prefix exported names. |
-| `syntax-rules` renames introduced temporaries and protects global free references. A *local* free reference can use the wrong lexical frame; literal identifiers match by spelling, not binding. | Binding identity is not fully preserved by expansion. | Pass local dependencies as pattern arguments; avoid shadowing literal keywords. |
 | Textual ports only; no bytevectors, binary ports or byte I/O. | The core port interface transports text. | Use vectors of integers in memory; use a host library for binary I/O. |
 | `write` labels cycles, `write-shared` also labels acyclic sharing, and `write-simple` never labels (it signals an error on a cycle). `read` does **not** recognize datum labels. | The printer can describe graphs that the reader cannot reconstruct. | For interchange with Edwin, write an acyclic tree or encode references explicitly. |
 | `guard` tests clauses where the condition was raised, before unwinding; the chosen body runs after unwinding. | Outer handlers and the debugger can inspect the live stack. | Make clause tests depend on the condition, not dynamically bound state. |

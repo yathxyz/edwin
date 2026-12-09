@@ -1,7 +1,6 @@
 /* Edwin Scheme — the extension language of the editor.
    A Lisp-1 with lexical scope and closures, proper tail calls, parameters for dynamic
-   binding, define-syntax/syntax-rules (introduced identifiers are renamed, so temporaries
-   never capture user variables), define-macro, escape continuations, dynamic-wind, guard,
+   binding, hygienic define-syntax/syntax-rules, procedural define-macro, escape continuations, dynamic-wind, guard,
    records, vectors, hash tables and chars. Expressions are compiled once into JS closures
    with lexical addressing, then run.
    Numbers are JS doubles; an exact integer result outside ±2^53 becomes a BigInt (and comes back
@@ -62,8 +61,13 @@ interface SchHooks {
 /* ---------- data ---------- */
 interface Sym extends SchemeSym {}
 class Sym { constructor(name: string) { this.name = name; } toString() { return this.name; } }
-interface Alias { sym: SchId; scope: Scope | null; id: number; name: string }
-class Alias { constructor(sym: SchId, scope: Scope | null, id: number) { this.sym = sym; this.scope = scope; this.id = id; this.name = sym.name; } }
+interface Alias { sym: SchId; scope: Scope | null; id: number; name: string; binding: SchLookup | null; top?: Box | SchMacro }
+class Alias {
+  constructor(sym: SchId, scope: Scope | null, id: number) {
+    this.sym = sym; this.scope = scope; this.id = id; this.name = sym.name;
+    this.binding = lookup(scope, sym);
+  }
+}
 interface Pair extends SchemePair {}
 class Pair { constructor(car: SchemeValue, cdr: SchemeValue) { this.car = car; this.cdr = cdr; } }
 interface Char extends SchemeChar {}
@@ -1013,9 +1017,9 @@ function named<F extends SchemeProcedure>(f: F, name: string) { if (!f.procName)
 /* While scanClosure runs, SCAN collects every scope the compile creates, every variable reference
    or assignment with its resolution, and every macro use (pool.ts ships closures with it). */
 let scan: SchScan | null = null;
-interface Scope { parent: Scope | null; names: Map<SchemeValue, number>; macros: Map<SchemeValue, SchMacro> | null; size: number }
+interface Scope { parent: Scope | null; level: number; names: Map<SchemeValue, number>; macros: Map<SchemeValue, SchMacro> | null; size: number }
 class Scope {
-  constructor(parent: Scope | null, names: Iterable<SchemeValue>) { this.parent = parent; this.names = new Map(); this.macros = null; let k = 1; for (const n of names) this.names.set(n, k++); this.size = k; if (scan) scan.scopes.add(this); }
+  constructor(parent: Scope | null, names: Iterable<SchemeValue>) { this.parent = parent; this.level = parent ? parent.level + 1 : 1; this.names = new Map(); this.macros = null; let k = 1; for (const n of names) this.names.set(n, k++); this.size = k; if (scan) scan.scopes.add(this); }
   add(name: SchemeValue) { const k = this.size++; this.names.set(name, k); return k; }
 }
 function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
@@ -1024,9 +1028,15 @@ function lookup(scope: Scope | null, id: SchemeValue): SchLookup | null {
     if (s.macros && s.macros.has(id)) return { macro: s.macros.get(id)!, at: s };
     const k = s.names.get(id); if (k !== undefined) return { depth, index: k, at: s };
   }
-  if (id instanceof Alias) {
-    // Not bound as the alias itself: resolve the original name in the macro's definition scope.
-    return lookup(id.scope, id.sym);
+  if (id instanceof Alias && !id.top && id.binding) {
+    // Not rebound by its template. Address the definition's slot from the *use* frame.
+    // A replayed live body has new Scope objects but exactly the same lexical levels/slots.
+    const r = id.binding;
+    if (r.macro) return r;
+    const depth = scope!.level - r.at.level;
+    let at = scope!;
+    for (let d = 0; d < depth; d++) at = at.parent!;
+    return { at, depth, index: r.index };
   }
   return null;
 }
@@ -1038,20 +1048,36 @@ function strip(x: SchemeValue): SchemeValue {
   return x;
 }
 function isId(x: SchemeValue): x is SchId { return x instanceof Sym || x instanceof Alias; }
+// Ordinary globals share the interned name. A definition introduced at top level
+// belongs to its expansion instead; keep it off the public variable and macro tables.
+function globalId(id: SchId): SchId {
+  while (id instanceof Alias && !id.top) id = id.sym;
+  return id;
+}
+function variableBox(id: SchemeValue): Box {
+  const key = globalId(id as SchId);
+  if (!(key instanceof Alias)) return gbox(key.name);
+  if (key.top instanceof Box) return key.top;
+  throw new SchemeError('syntax-error', 'Macro used as a variable: ' + key.name);
+}
+function sameIdentifier(p: SchId, def: Scope | null, f: SchId, use: Scope | null) {
+  const a = lookup(def, p), b = lookup(use, f);
+  if (!a || !b) return a === b && globalId(p) === globalId(f);
+  return a.macro || b.macro ? a.macro === b.macro : a.at === b.at && a.index === b.index;
+}
 function special(scope: Scope | null, head: SchemeValue) {
   // Returns the special-form name if HEAD is an unshadowed special form, else null.
   if (!isId(head)) return null;
-  const r = lookup(scope, head);
-  if (r && !r.macro) return null;
-  const b = baseName(head);
-  return SPECIAL.has(b) ? b.name : null;
+  if (lookup(scope, head)) return null;
+  const b = globalId(head);
+  return b instanceof Sym && SPECIAL.has(b) ? b.name : null;
 }
 function macroFor(scope: Scope | null, head: SchemeValue): SchMacro | null {
   if (!isId(head)) return null;
   const r = lookup(scope, head);
   if (r) return r.macro || null;
-  const b = baseName(head);
-  return macros.get(b.name) || null;
+  const b = globalId(head);
+  return b instanceof Alias ? (b.top instanceof Box ? null : b.top!) : macros.get(b.name) || null;
 }
 function expandMacro(m: SchMacro, form: Pair, scope: Scope | null) {
   if (m.kind === 'proc') return callProc(m.proc, arr(form.cdr));
@@ -1073,13 +1099,12 @@ function expandRules(m: SchRulesMacro, form: Pair, useScope: Scope | null) {
 function isEllipsis(x: SchemeValue) { return isId(x) && baseName(x) === S['...']; }
 function match(p: SchemeValue, f: SchemeValue, b: SchBindings, literals: Set<SchemeValue>, defScope: Scope | null, useScope: Scope | null): boolean {
   if (isId(p)) {
-    const base = baseName(p);
-    if (literals.has(base)) return isId(f) && baseName(f) === base;
-    if (base === S._) return true;
-    b.set(base, f); return true;
+    if (literals.has(p)) return isId(f) && sameIdentifier(p, defScope, f, useScope);
+    if (baseName(p) === S._) return true;
+    b.set(p, f); return true;
   }
   if (p instanceof Pair) {
-    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car)) {
+    if (p.cdr instanceof Pair && isEllipsis(p.cdr.car) && !literals.has(p.cdr.car)) {
       const after = p.cdr.cdr;
       const minAfter = (() => { let n = 0, c: SchemeValue = after; while (c instanceof Pair) { n++; c = c.cdr; } return n; })();
       const items: SchemeValue[] = []; let c: SchemeValue = f;
@@ -1102,25 +1127,24 @@ function match(p: SchemeValue, f: SchemeValue, b: SchBindings, literals: Set<Sch
 }
 function patternVars(p: SchemeValue, literals: Set<SchemeValue>, out?: SchemeValue[]): SchemeValue[] {
   out = out || [];
-  if (isId(p)) { const b = baseName(p); if (!literals.has(b) && b !== S._ && b !== S['...']) out.push(b); }
+  if (isId(p)) { const b = baseName(p); if (!literals.has(p) && b !== S._ && b !== S['...']) out.push(p); }
   else if (p instanceof Pair) { patternVars(p.car, literals, out); patternVars(p.cdr, literals, out); }
   else if (Array.isArray(p)) p.forEach(x => patternVars(x, literals, out));
   return out;
 }
 let aliasCounter = 0;
-function instantiate(t: SchemeValue, b: SchBindings, renames: Map<SchemeValue, Alias>, m: SchRulesMacro): SchemeValue {
+function instantiate(t: SchemeValue, b: SchBindings, renames: Map<SchemeValue, Alias>, m: SchRulesMacro, ellipses = true): SchemeValue {
   if (isId(t)) {
-    const base = baseName(t);
-    if (b.has(base)) { const v = b.get(base); if (v && (v as SchEllipsis).ellipsis) throw new SchemeError('syntax-error', 'Pattern variable used without ellipsis: ' + base.name); return v; }
-    if (base === S['...']) return t;
-    let a = renames.get(base);
-    if (!a) { a = new Alias(base, m.scope, ++aliasCounter); renames.set(base, a); }
+    if (b.has(t)) { const v = b.get(t); if (v && (v as SchEllipsis).ellipsis) throw new SchemeError('syntax-error', 'Pattern variable used without ellipsis: ' + t.name); return v; }
+    if (isEllipsis(t)) return t;
+    let a = renames.get(t);
+    if (!a) { a = new Alias(t, m.scope, ++aliasCounter); renames.set(t, a); }
     return a;
   }
   if (t instanceof Pair) {
-    if (isEllipsis(t.car) && t.cdr instanceof Pair) return instantiate(t.cdr.car, b, renames, m); // (... ...) escape
-    if (t.cdr instanceof Pair && isEllipsis(t.cdr.car)) {
-      const vars = patternVars(t.car, m.literals).filter(v => b.has(v) && b.get(v) && (b.get(v) as SchEllipsis).ellipsis);
+    if (ellipses && isEllipsis(t.car) && t.cdr instanceof Pair) return instantiate(t.cdr.car, b, renames, m, false);
+    if (ellipses && t.cdr instanceof Pair && isEllipsis(t.cdr.car)) {
+      const vars = patternVars(t.car, m.literals).filter(v => (b.get(v) as SchEllipsis | undefined)?.ellipsis);
       if (!vars.length) throw new SchemeError('syntax-error', 'Ellipsis without a sequence variable in template');
       const n = Math.max(...vars.map(v => (b.get(v) as SchEllipsis).ellipsis.length));
       const out: SchemeValue[] = [];
@@ -1133,16 +1157,16 @@ function instantiate(t: SchemeValue, b: SchBindings, renames: Map<SchemeValue, A
       while (rest instanceof Pair && isEllipsis(rest.car)) rest = rest.cdr;
       return listOf(out, instantiate(rest, b, renames, m));
     }
-    return new Pair(instantiate(t.car, b, renames, m), instantiate(t.cdr, b, renames, m));
+    return new Pair(instantiate(t.car, b, renames, m, ellipses), instantiate(t.cdr, b, renames, m, ellipses));
   }
-  if (Array.isArray(t)) return arr(instantiate(listOf(t), b, renames, m));
+  if (Array.isArray(t)) return arr(instantiate(listOf(t), b, renames, m, ellipses));
   return t;
 }
 function parseRules(spec: SchemeValue, scope: Scope | null): SchRulesMacro {
   // spec: (syntax-rules (literals...) (pattern template)...)
   const parts = arr(spec);
   if (!(isId(parts[0]) && baseName(parts[0]) === S['syntax-rules'])) throw new SchemeError('syntax-error', 'define-syntax expects syntax-rules');
-  const literals = new Set(arr(parts[1]).map(baseName));
+  const literals = new Set(arr(parts[1]));
   const rules = parts.slice(2).map((r): [SchemeValue, SchemeValue] => { const rr = arr(r); return [rr[0], rr[1]]; });
   return { kind: 'rules', literals, rules, scope };
 }
@@ -1154,8 +1178,9 @@ const SPECIAL = new Set([S.quote, S.quasiquote, S.lambda, S.define, S['set!'], S
 /* Lazy debug compilation reuses the original compile-time decisions. In particular, stepping an
    installed procedure cannot rerun a procedural macro or expand it under a new macro binding.
    The recipe is shared by instances of the same lambda template, not allocated at invocation. */
+interface SchExpansion { form: SchemeValue; definition?: string }
 interface LiveRecipe {
-  expanded?: WeakMap<Pair, { form: SchemeValue }>;
+  expanded?: WeakMap<Pair, SchExpansion>;
   literals?: WeakMap<Pair, SchemeValue>;
   types?: WeakMap<Pair, RecordType>;
   included?: WeakMap<Pair, SchemeValue>;
@@ -1173,15 +1198,22 @@ function withLivePass<T>(pass: LivePass, run: () => T): T {
   const prev = livePass; livePass = pass;
   try { return run(); } finally { livePass = prev; }
 }
-function compiledExpansion(x: Pair, scope: Scope | null): { form: SchemeValue } | undefined {
-  if (livePass?.replay) return livePass.recipe.expanded?.get(x);
-  const m = macroFor(scope, x.car);
-  if (!m) return undefined;
-  if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
-  const exp = expandMacro(m, x, scope);
-  if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
-  const entry = { form: exp };
-  if (livePass) (livePass.recipe.expanded ??= new WeakMap()).set(x, entry);
+function compiledExpansion(x: Pair, scope: Scope | null): SchExpansion | undefined {
+  let entry: SchExpansion | undefined;
+  if (livePass?.replay) entry = livePass.recipe.expanded?.get(x);
+  else {
+    const m = macroFor(scope, x.car);
+    if (!m) return undefined;
+    if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
+    const exp = expandMacro(m, x, scope);
+    if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
+    entry = { form: exp };
+    if (m.kind === 'rules') entry.definition = definitionKind(exp, scope);
+    if (livePass) (livePass.recipe.expanded ??= new WeakMap()).set(x, entry);
+  }
+  // The body scan could not see a definition hidden behind a keyword. Reserve its
+  // binding before compiling its initializer, including when replaying the expansion.
+  if (entry?.definition) declareForm(entry.form as Pair, scope, entry.definition);
   return entry;
 }
 function compiledQuote(x: Pair, form: SchemeValue) {
@@ -1215,7 +1247,7 @@ function installMacro(x: Pair, scope: Scope | null, id: SchemeValue, m: SchMacro
   } else {
     m.loc = sourceLocation(x) ?? undefined;
     m.src = strip(x);
-    macros.set(baseName(id).name, m);
+    if (id instanceof Alias) id.top = m; else macros.set(id.name, m);
   }
 }
 function replayMacro(x: Pair, scope: Scope | null, id: SchemeValue): boolean {
@@ -1237,17 +1269,58 @@ function body(forms: SchemeValue, scope: Scope | null, tail: boolean): SchNode {
   const n = compiled.length - 1;
   return env => { for (let i = 0; i < n; i++) compiled[i](env); return compiled[n](env); };
 }
-// Pre-scan a body for internal defines to allocate slots before compiling (mutual recursion).
-function scanDefines(list: SchemeValue[], scope: Scope | null) {
-  if (!scope) return;
-  for (const f of list) {
-    if (f instanceof Pair && special(scope, f.car) === 'define') {
-      const target = (f.cdr as Pair).car;
-      const name = target instanceof Pair ? target.car : target;
-      if (isId(name) && !scope.names.has(name)) scope.add(name);
+// Reserve slots before compiling initializers, including private top-level bindings
+// in a generated begin. Public top-level definitions already share their global boxes.
+function declareVariable(scope: Scope | null, id: SchemeValue) {
+  if (!isId(id)) return;
+  if (scope) { if (!scope.names.has(id)) scope.add(id); }
+  else if (id instanceof Alias) id.top ??= new Box(id.name, undefined);
+}
+const preparedRules = new WeakMap<Pair, SchRulesMacro>();
+function definedRules(form: Pair, spec: Pair, scope: Scope | null) {
+  const m = preparedRules.get(form);
+  if (m && m.scope === scope) { preparedRules.delete(form); return m; }
+  return parseRules(spec, scope);
+}
+function definitionKind(f: SchemeValue, scope: Scope | null): string | undefined {
+  if (f instanceof Pair && isId(f.car) && f.car.name.startsWith('define') && !macroFor(scope, f.car))
+    return special(scope, f.car) ?? undefined;
+}
+function declareForm(f: Pair, scope: Scope | null, kind: string) {
+  switch (kind) {
+    case 'define': {
+      let id = (f.cdr as Pair).car;
+      while (id instanceof Pair) id = id.car;
+      declareVariable(scope, id); break;
     }
-    if (f instanceof Pair && special(scope, f.car) === 'define-values') { for (const n of arr((f.cdr as Pair).car)) if (isId(n) && !scope.names.has(n)) scope.add(n); }
-    if (f instanceof Pair && special(scope, f.car) === 'define-record-type') { const spec = arr(f.cdr); const ctor = spec[1] instanceof Pair ? spec[1].car : spec[1]; for (const n of [ctor, spec[2]]) if (isId(n) && !scope.names.has(n)) scope.add(n); for (const fd of spec.slice(3)) for (const n of arr(fd).slice(1)) if (isId(n) && !scope.names.has(n)) scope.add(n); }
+    case 'define-values':
+      for (const id of arr((f.cdr as Pair).car)) declareVariable(scope, id);
+      break;
+    case 'define-syntax': {
+      // Like internal variables, internal rules are visible in earlier procedure bodies.
+      if (!scope) break;
+      const args = f.cdr as Pair, id = args.car, spec = args.cdr instanceof Pair && args.cdr.car;
+      if (isId(id) && !scope.macros?.has(id) && spec instanceof Pair && baseName(spec.car) === S['syntax-rules']) {
+        const m = parseRules(spec, scope);
+        (scope.macros ??= new Map()).set(id, m);
+        preparedRules.set(f, m);
+      }
+      break;
+    }
+    case 'define-record-type': {
+      const [type, ctor, pred, ...fields] = arr(f.cdr);
+      const typeId = type instanceof Pair ? type.car : type;
+      if (typeId instanceof Alias) declareVariable(scope, typeId);
+      declareVariable(scope, ctor instanceof Pair ? ctor.car : ctor);
+      declareVariable(scope, pred);
+      for (const field of fields) for (const id of arr((field as Pair).cdr)) declareVariable(scope, id);
+    }
+  }
+}
+function scanDefines(list: SchemeValue[], scope: Scope | null) {
+  for (const f of list) {
+    const kind = definitionKind(f, scope);
+    if (kind) declareForm(f as Pair, scope, kind);
   }
 }
 function parseParams(params: SchemeValue) {
@@ -1326,7 +1399,7 @@ function compRef(id: SchemeValue, scope: Scope | null): SchNode {
     return env => { let e = env as SchFrame; for (let d = 0; d < depth; d++) e = e[0] as SchFrame; return e[index]; };
   }
   const name = (baseName(id) as Sym).name;
-  const box = gbox(name);
+  const box = variableBox(id);
   return () => { const v = box.value; if (v === undefined) return unboundRef(box, name); return v; };
 }
 /* The store of a value into ID (a define or a set!): (env, value) -> the form's value. */
@@ -1338,7 +1411,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean): (env:
     const { depth, index } = r;
     return (env, v) => { let e = env as SchFrame; for (let d = 0; d < depth; d++) e = e[0] as SchFrame; if (define && typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = (baseName(id) as Sym).name; e[index] = v; return define ? baseName(id) : UNSPEC; };
   }
-  const name = (baseName(id) as Sym).name, box = gbox(name);
+  const name = (baseName(id) as Sym).name, box = variableBox(id);
   if (define) return (env, v) => { if (typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = name; box.value = v; return baseName(id); };
   return (env, v) => { if (box.value === undefined) return unboundSet(box, name, v); box.value = v; return UNSPEC; };
 }
@@ -1541,7 +1614,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         need(2);
         const id = a[0], spec = a[1];
         let m: SchMacro;
-        if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = parseRules(spec, scope);
+        if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = definedRules(x, spec, scope);
         else { const pc = comp(spec, scope, false); m = { kind: 'proc', proc: null, lazy: pc }; }
         if (m.lazy) m.proc = m.lazy(null);
         installMacro(x, scope, id, m);
@@ -2137,7 +2210,7 @@ function compG(x: SchemeValue, scope: Scope | null, tail: boolean): SchGNode {
 function compRefG(id: SchemeValue, scope: Scope | null): SchGNode {
   const d = compRef(id, scope);
   if (lookup(scope, id)) return D1(d);
-  const name = (baseName(id) as Sym).name, box = gbox(name);
+  const name = (baseName(id) as Sym).name, box = variableBox(id);
   /* A box with an accessor (a magic variable) is read only at run time. */
   const desc = Object.getOwnPropertyDescriptor(box, 'value');
   if (desc && desc.get) return D1(d);
@@ -2528,7 +2601,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
         const id = a[0], spec = a[1];
         if (replayMacro(x, scope, id)) return D1(K(baseName(id)));
         let m: SchMacro;
-        if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = parseRules(spec, scope);
+        if (spec instanceof Pair && isId(spec.car) && baseName(spec.car) === S['syntax-rules']) m = definedRules(x, spec, scope);
         else { const pc = compG(spec, scope, false); m = { kind: 'proc', proc: null, lazy: env => syncNode(pc, env) }; }
         if (m.lazy) m.proc = m.lazy(null);
         installMacro(x, scope, id, m);
@@ -2723,7 +2796,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
 function lookupValue(id: SchemeValue, scope: Scope | null, env: SchFrame | null) {
   const r = lookup(scope, id);
   if (r && !r.macro) { let e = env as SchFrame; for (let d = 0; d < r.depth; d++) e = e[0] as SchFrame; return e[r.index]; }
-  return globals.get((baseName(id) as Sym).name)?.value;
+  return variableBox(id).value;
 }
 const gdoc = new Map();
 /* Host hooks: output(string) for the console port, errorOutput(string) for current-error-port,
