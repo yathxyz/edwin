@@ -262,3 +262,29 @@ between open and filter, outside the clock; it publishes bounded batches.
 | `command-palette` | wide | 3.159 / 2.655 / 0.100 → 10.766 / 2.618 / 0.108 | 3.453 / 2.907 / 0.110 → 9.784 / 2.551 / 0.096 |
 
 No measured median step exceeded 16 ms. Both old readers were removed.
+
+## Region case, paragraph fill and line joining
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/scheme-moves-bench.mts direct`
+and repeat with `gen`. Set `EDWIN_ROOT` to a checkout of `e885bf83fe` for the
+TypeScript baseline. Headless Node 24.22.3 on Linux x64, workers off; these are
+median dispatch-to-idle milliseconds (21 samples after five warmups), with
+10,000 surrounding lines on each side. Set-up keystrokes, including the
+Ex prompt and the operator prefix, are outside the clock. Each edit is checked.
+The sparse fixture changes one character in a 64,001-unit region.
+
+| Key/command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `upcase-region` | 3.306 → 0.198 | 3.220 → 0.213 |
+| `downcase-region` | 3.285 → 0.159 | 3.242 → 0.226 |
+| `capitalize-region` | 3.442 → 0.173 | 3.282 → 0.157 |
+| `upcase-region` (sparse) | 3.163 → 0.551 | 3.018 → 0.529 |
+| `M-u` (`upcase-word`) | 3.441 → 0.198 | 3.249 → 0.221 |
+| `M-l` (`downcase-word`) | 3.352 → 0.194 | 3.327 → 0.225 |
+| `M-c` (`capitalize-word`) | 3.326 → 0.211 | 3.233 → 0.260 |
+| `gUw` | 3.246 → 0.183 | 3.392 → 0.203 |
+| `guw` | 3.342 → 0.165 | 3.434 → 0.179 |
+
+Region case uses existing Unicode string operations and replaces just the
+changed span. Most of the speedup is avoiding a whole-buffer copy and diff,
+not faster character conversion.

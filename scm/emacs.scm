@@ -120,6 +120,43 @@ minibuffer aside."
   (interactive "*p")
   (kill-word (- n)))
 
+(define (case--common-length limit equal-edge?)
+  (let loop ((lo 0) (hi limit))
+    (if (= lo hi) lo
+        (let ((n (quotient (+ lo hi 1) 2)))
+          (if (equal-edge? n) (loop n hi) (loop lo (- n 1)))))))
+
+(define (case--region start end convert)
+  (let* ((old (buffer-substring start end))
+         (new (convert old)))
+    (unless (string=? old new)
+      ;; Leave anchors on unchanged text alone, even for a sparse edit in a long region.
+      (let* ((beg (min (if (marker? start) (marker-position start) (truncate start))
+                       (if (marker? end) (marker-position end) (truncate end))))
+             (old-len (string-length old))
+             (new-len (string-length new))
+             (common (min old-len new-len))
+             (pre (case--common-length common (lambda (n) (string-prefix? (substring old 0 n) new))))
+             (suf (case--common-length (- common pre) (lambda (n) (string-suffix? (substring old (- old-len n)) new)))))
+        (save-excursion
+          (replace-region (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf)))))))
+  #f)
+
+(define-command (upcase-region start end)
+  "Convert the region to upper case."
+  (interactive "*r")
+  (case--region start end string-upcase))
+
+(define-command (downcase-region start end)
+  "Convert the region to lower case."
+  (interactive "*r")
+  (case--region start end string-downcase))
+
+(define-command (capitalize-region start end)
+  "Capitalize the words in the region."
+  (interactive "*r")
+  (case--region start end string-titlecase))
+
 (define-command (upcase-word n)
   "Convert the next N words to upper case."
   (interactive "*p")

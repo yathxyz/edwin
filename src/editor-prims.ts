@@ -190,15 +190,6 @@ function skipChars(set: SchemeValue, lim: SchemeValue, dir: number) {
   else while (b.pt > stop && ok(b.rope.at(b.pt - 1))) b.pt--;
   return b.pt - start;
 }
-const caseRegion = (name: string, f: (s: string) => string) => CMD(name, '*r', 'START END', 'Convert the region’s case.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e), save = b.pt, t = f(b.rope.slice(a, z));
-  if (t !== b.rope.slice(a, z)) { Ed.checkRO(b); b.text = b.rope.slice(0, a) + t + b.rope.slice(z); b.modified = true; }
-  b.pt = save; return false;
-});
-caseRegion('upcase-region', s => s.toUpperCase());
-caseRegion('downcase-region', s => s.toLowerCase());
-caseRegion('capitalize-region', s => s.toLowerCase().replace(/(^|[^\p{L}\p{N}])(\p{L})/gu, (m, a, c) => a + c.toUpperCase()));
-
 /* ---------- Emacs-syntax regular expressions and match data ---------- */
 /* Emacs regexp syntax → JS RegExp source. In Emacs, \( \) \| \{ \} are operators and bare ( ) | { } are literals. */
 function emacsRe(src: string) {
