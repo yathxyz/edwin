@@ -753,6 +753,8 @@ interface EdFoldRange {
 interface EdFold extends EdFoldRange {
   owner?: true;
   n?: number;
+  /* Synchronous, read-only mode predicate on a touched header's line start. */
+  validHeader?: SchemeProcedure;
 }
 
 /* Small daemon-owned state for embedded agent controls; treat snapshots as read-only. */
@@ -907,6 +909,9 @@ interface EdBuffer extends SchemeForeign {
   /* Closed folds, owner-supplied toggle targets, and the shared hidden-line prefix cache. */
   folds?: EdFold[] | null;
   _ownerFolds?: EdFold[];
+  _foldCatalogueGeneration?: number;
+  /* Physical line start, only while this buffer's touched fold header is being validated. */
+  _validatingFoldHeader?: number;
   restriction?: { s: number; e: number };
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
@@ -926,8 +931,6 @@ interface EdBuffer extends SchemeForeign {
   /* global-auto-revert-mode's look at a buffer that is not a file's (a dired listing): true when it reads B
      again (editor-prims.ts) */
   autoRevert?: (b: EdBuffer) => boolean;
-  _cycle?: unknown;
-  _gcycle?: unknown;
   /* the last TAB that indented by the tree: the buffer's version after it and its line's start (editor-prims.ts) */
   _tab?: { ver: number; ls: number };
   _olx?: unknown;

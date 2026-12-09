@@ -95,6 +95,10 @@ Start new editor behaviour in Scheme: commands, modes, bindings, prompts, view l
 Keep mechanisms in TypeScript/Rust: storage, rendering, protocols, filesystem authority and measured hot loops.
 When Scheme needs a mechanism, expose a general operation and test it independently of the mode.
 
+The [editor command measurements](scheme-speed.md) compare both evaluators with TypeScript on motion,
+editing, a Markdown outline scan and completion. They distinguish the cost per command from the cost of
+calling a primitive in a loop.
+
 For example, `scm/dired.scm` decides which entries a command acts on and when deletion needs a second
 confirmation. `scm/dired-view.scm` chooses the sort, mark column, file details, link annotation and faces.
 The host supplies raw directory snapshots, anchored file operations, path completion and a bulk table writer.
@@ -115,6 +119,22 @@ The initial Scheme view took 20.85 and 26.67 ms respectively. The general table 
 format repeated metadata once, broadcast uniform columns and install text and face ranges in one
 edit. Slow local metadata scans give the event loop a turn between batches. These measurements
 are not a bound on a cold or remote filesystem.
+
+## Reading and editing text without moving point
+
+`(buffer-find-string literal from to)` searches the accessible current buffer for
+an exact, case-sensitive literal; reverse the endpoints to search backwards.
+It returns the one-based match start or `#f`, without changing point or match
+data. The whole literal must fit. Use it for positional scans on the rope;
+existing `search-forward` and `search-backward` also move point.
+
+`(replace-region start end text)` uses the editor's range replacement, including
+read-only checks, markers, undo and point adjustment. It doesn't move point to
+the insertion site first. `(narrow-to-region start end)` restricts subsequent
+editing and display to a subrange; `widen` removes the restriction.
+`(buffer-size [buffer [whole?]])` normally measures the accessible region;
+pass `#t` for `whole?` to distinguish a narrowed boundary from physical EOF
+without widening. Positions and sizes here count UTF-16 code units.
 
 ## Stepping and interruption
 

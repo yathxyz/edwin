@@ -1,0 +1,160 @@
+# Edwin Scheme on editor commands
+
+**Trial result: proceed with the outline port.** On this machine none of the four operations took ten times its TypeScript time, in either evaluator. The closest was the shipped line-by-line paragraph motion in a generator editor (7.60×). A different Scheme implementation using literal searches reached the same destinations in 32.60 rather than 194.84 µs per counted motion. This compares implementations; it does not isolate a language or primitive-crossing penalty. No speed threshold is part of this benchmark.
+
+## Reproduce
+
+From the repository root with Node 24, run `node test/scheme-editor-bench.mts`. `--small` uses 100 lines and one layout to check the workload, not to predict large-file performance. Baseline editor: `57ac537`. Node v24.22.3, Linux x64, Core i5-13500. No workers, rendering, network, CPU pinning or forced GC. These are command times in a headless editor, not key-to-draw latencies or a standalone Scheme VM benchmark.
+
+Each language/mode/layout boots a separate editor. TS uses `L.CMD`; Scheme uses compiled `define-command` bodies and only already-shipped primitives. In both cases each invocation goes through `feedKey('<cmd:name>')` and `whenIdle`, including interactive arguments, command hooks and undo finalization; it does not parse a Scheme expression on each invocation. Each batch starts with the same fresh, writable, unnarrowed Markdown buffer in Emacs state. Ten-line sections contain ATX headings at depths 1–6, prose, links, indented text, lists and blank lines; 10,000 lines, no final newline. This is a private buffer initialized from a string, not a fragmented collaborative rope.
+
+Fixture construction, command registration, buffer setup, result checking and disposal are outside the clock. Each sample is elapsed time divided by actual dispatches. Median of seven samples after three warmups per layout; three independent V8 seeds, matched across languages, alternating process order, concurrent recompilation off. Times are medians of layout medians. Ratios are medians of the **paired layout ratios**, not divisions of the displayed columns. Ranges below are across layouts, not confidence intervals.
+
+## Work and correctness
+
+- **Motion:** move 16 paragraphs per command (or to EOF), across the entire document. The actual `}` motion is already Scheme, not TypeScript. Both line walks test empty/nonempty lines, but TS keeps a local cursor and reads the rope directly; `evil-forward-paragraph` updates editor point, uses `save-excursion` and converts characters for its tests. The bulk-search pair changes the algorithm on **both** sides. A preallocated vector records **every** destination; the line-based oracle checks them, EOF and unchanged text.
+- **Operator:** stock `evil-ex-join` versus Scheme reading the same Ex range/bang interactive arguments, deleting the newline and indentation and conditionally inserting a separator. 64 consecutive joins near the midpoint. Checks complete resulting text, point at the final join, modification and one undo node per dispatch. This measures the default two-line join, not every Ex argument.
+- **Scan:** collect ordered one-based `(start, level)` rows for all 1,000 outline headings. TS uses the outline's `\n#` rope search and `Markdown.headingLevel`; Scheme uses `string-search-all`, `markdown-at-heading-p` (same lexer) and `skip-chars-forward` for the level. This is ATX outline syntax, not a second Markdown parser. Four scans of each fresh buffer allow normal lexer caches; no result cache. Checks every row and unchanged point and text. This timing does not cover Setext, fenced examples, or arbitrary Markdown syntax distributions.
+- **Candidates:** rebuild the production `Complete.fileCandidates("./bench-notes/sec")` results or their Scheme equivalent from `directory-files`. Same real in-memory saved-file store: 1,000 paths plus the exact prefix. Both enumerate/sort, strip the prefix, case-fold, exclude the exact input, match, annotate and cap at 200 of 250 matches. Checks all ordered labels, scores and annotations. Eight fresh result lists; no disk I/O, fuzzy ranking, or popup painting.
+
+## Benchmark output: elapsed µs per command
+
+| Work (commands/sample) | Direct TS | Direct Scheme | Scheme/TS [range] | Generator TS | Generator Scheme | Scheme/TS [range] |
+|---|---:|---:|---:|---:|---:|---:|
+| Paragraph, line walk (63) | 22.86 | 112.41 | 4.72× [4.71–4.94] | 25.51 | 194.84 | 7.60× [7.08–8.25] |
+| Same motion, bulk search (63) | 10.33 | 27.09 | 2.64× [2.34–3.08] | 8.91 | 32.60 | 3.59× [3.43–3.77] |
+| Join lines (64) | 43.38 | 54.05 | 1.22× [1.20–1.29] | 43.04 | 54.77 | 1.27× [1.23–1.29] |
+| Headings (4) | 270.23 | 938.56 | 3.43× [3.36–3.50] | 236.12 | 1013.44 | 4.49× [3.40–4.76] |
+| File candidates (8) | 284.25 | 467.46 | 1.64× [1.61–1.70] | 343.68 | 478.91 | 1.39× [0.95–1.44] |
+
+## Where the time goes
+
+Separate diagnostic batches on the last layout sample V8 self time at a requested 100 µs interval. The executable prints the sample count and five busiest source sites per workload. Samples are sparse on the fastest paths; they locate costs, not precise percentages. For heap traffic, independently sum the change in used V8 heap and the bytes reclaimed during the batch (`v8.GCProfiler`); median of three, per command. This includes dispatch, temporaries and results; it estimates allocation, **not** retained memory, native allocations or time spent allocating.
+
+| Work | KiB/command, direct TS → Scheme | KiB/command, generator TS → Scheme | Where Scheme samples landed |
+|---|---:|---:|---|
+| Paragraph, line walk | 7.4 → 255.2 | 7.0 → 587.3 | Direct: `makeCall`'s application closure 20%, `char-after` 14%, lambda entry 13%. Generator: loop node 32%, compiled call node 12%, `applyG` 7%. Each visited line tests a Scheme predicate using `save-excursion`. |
+| Paragraph, bulk search | 7.3 → 27.9 | 7.3 → 29.7 | The string search skips whole paragraphs. Application closure still accounts for 32% / 34% of direct / generator samples, but far fewer calls and temporaries. |
+| Join lines | 18.1 → 21.8 | 18.1 → 24.6 | `lineNo` alone: 43% / 38%. Both pay for line addressing, text changes and undo; Scheme's extra calls are a smaller part of the command. |
+| Headings | 297.5 → 1192.0 | 299.3 → 1546.4 | `skipChars` (build/test character-set regexp) 17% / 23%; application closure 18% / 23%. Scheme materializes match positions and filtered result lists and calls back into the editor for each match. TS obtains position and level together. |
+| File candidates | 163.0 → 651.7 | 162.6 → 1006.6 | Store enumeration still accounts for 39% / 41%. On top: one callback per file, string primitives, argument frames, and conversion between lists and arrays in `filter-map` and `take`. |
+
+Matched call-cost control: the same compiled 50,000-iteration sum, either adding a lexical point value or calling `(point)` each iteration. Elapsed ns/iteration: **66.8 → 78.4** direct (+11.6); **56.3 → 63.6** generator (+7.3). This estimates the *incremental* cost of a cheap zero-argument primitive at this call site, not a fixed fee for every primitive. `skipChars`, for instance, does real work beyond entering TS. Median GC pause per counted line-walk motion was 3.1 µs direct, 3.7 µs generator; all other median pauses rounded to 0.0 µs. A command can allocate substantially without collecting in that batch. Call dispatch, allocating frames and running primitive bodies overlap: these observations do not support an additive evaluator/FFI/allocator time breakdown.
+
+## What crossed the boundary for the outline port
+
+The commands, including Evil operators, are in `scm/outline-{headings,folds,edit}.scm`.
+Scheme decides which headings count as children or siblings, where to move point,
+what to edit, what remains visible, and the next step of a cycle. The host owns the
+rope, lexer/fence index, closed ranges and supplied fold handles. There is no host
+command to compute a subtree, generate the overview or apply a heading edit.
+
+| New host surface | Why the existing interface wasn't enough |
+|---|---|
+| `buffer-find-string` | A bounded, exact rope search in either direction without moving point, allocating a buffer-sized substring, or clobbering match data. |
+| `markdown-heading-level`, `markdown-fence-bounds` | Expose facts from the same cached lexer used by the rest of the editor. The old predicate returned only a boolean at point; duplicating fenced-code and front-matter parsing would introduce a second grammar. |
+| `markdown-outline-headings` | Return ordered `#(start level line-end)` lexer facts in one call for a heading picker or whole-outline view. No folding policy, mutable index or new keystroke-time work. |
+| `md-valid-fold-header?` (edit callback only) | Classify just the physical header being validated. Ordinary lexer queries remain narrowed even inside the callback. |
+| `markdown-list-continuation` | Read the continuation prefix, indentation length and empty-item flag once. `RET` and `M-RET` use the same numbering and lexer mechanism, but keep their different edit policies. |
+| `replace-region`, `narrow-to-region` | Use the same read-only, marker, point and restriction semantics as host commands. Delete, `goto-char` and insert change intermediate point; `widen` by itself can't install a restriction. |
+| `closed-fold-at`, `owner-fold-at`, `fold-closed?`, `fold-reveal` | Query a closed interval or the actual live owner target and reveal a hidden position. An open target remains toggleable; a closed mode fold may have identical offsets. `fold-hidden-p` alone can't distinguish those states. |
+| `fold-ranges` (optional mode-only flag), `replace-fold-range!`, `set-fold-ranges!` | Mode ranges follow edits but owner offsets expire. Repeated `make-fold` calls would create the wrong kind of handle, lose overlap precedence and repeatedly publish intermediate global views. |
+| `fold-catalogue-generation` (read-only variable); `buffer-size` (optional whole-buffer flag) | Reset per-buffer cycling on catalogue replacement, not on ordinary edits to visibility; distinguish actual EOF from a restriction without widening. |
+
+Contracts: [buffer operations](live-scheme.md#reading-and-editing-text-without-moving-point),
+[lexer queries](markdown.md) and [fold operations](modules.md#folding-lines-in-a-view).
+The Scheme command-name pattern uses ordinary anchors and alternation. There is no
+new Scheme list regexp: the shared host lexer preserves Edwin's whitespace and
+checkbox rules, including the distinction between configured items and literal prefixes.
+
+### Same three outline commands before and after
+
+Elapsed **µs per dispatched command**, 10,000 lines. Run
+`node --random-seed=1 --no-concurrent-recompilation test/markdown-outline-bench.mts direct`
+and repeat with `gen`. To reproduce the *before* column, run the identical harness
+with `EDWIN_ROOT` pointing at a checkout of `2f977d5`. Each of nine timed batches
+(after three warmups) uses a fresh buffer in the editor being measured; the
+lexer is warmed before timing. No paint, no owner folds. Reported values are medians.
+
+| Command | Direct TS → Scheme | Generator TS → Scheme | Result checked outside the clock |
+|---|---:|---:|---|
+| `markdown-next-visible-heading` | 19.96 → 48.06 | 18.13 → 44.25 | Final point after 64 consecutive commands; unchanged text |
+| `markdown-promote-subtree` | 126.45 → 152.82 | 111.66 → 179.14 | Complete text after promoting a parent and its one child; point |
+| `markdown-content` | 956.67 → 6,990.62 | 1,281.43 → 8,331.48 | All 1,000 closed ranges including the last at EOF; point |
+
+Motion and a two-heading edit stayed below 0.2 ms in both modes. Hiding every
+entry added 6–7 ms: one bulk fold publication avoids repeated layout updates,
+but Scheme still visits every heading. This is not a key-to-paint or worst-case
+latency bound. The input has regular ten-line sections, not a deep or fragmented tree.
+
+The port removed 492 lines and added 178 across production TypeScript (net −314);
+it added 502 Scheme lines including the three module loads. The difficult part
+wasn't the heading grammar. It was preserving open owner handles, overlapping mode
+folds, marker affinity, undo and narrowed EOF without maintaining shadow editor
+state in Scheme. Those mechanisms now have direct tests as well as command tests.
+For another port, picker actions using `src/complete.ts`'s existing candidate
+sources look cheaper than another range-owning mode; the first trial also prices
+the cost of building the file candidates themselves. `src/side-diff-algorithm.ts`
+looks dearer: its line/word loops have explicit work limits and run in a worker.
+Move commands that *request* a diff before moving the algorithm.
+
+### Verification of the initial port
+
+- `node --test test/markdown*.test.mts`: 55 passed, including the 10,000-line
+  keystroke budget. No existing test or assertion was changed. A separate comparison
+  against `2f977d5` matched all 352 command traces (text, point, echo, folds,
+  restriction and Evil state), including sparse levels, fences and EOF. All 26
+  commands had retained Scheme source in both evaluators. A standalone Chromium
+  frame hid the body on `zc` and showed it again on `zo`.
+- `tsc -p .`, `tsc -p src`, `tsc -p native/js`: passed. Nix checks `edwin-markdown`
+  (55), `edwin-scheme` (102), `edwin-native` (51) and `edwin-bench` passed.
+  The existing benchmark ran all command/eval CPU and wall gates in both modes.
+  Shadow-stack overhead: 8.4% geometric mean; generator/direct: 1.15×.
+- The full `nix flake check` was **not green**: it stopped in `edwin-format`
+  (including a missing `host.files.label` on save). Running `edit-frame` separately
+  passed 62/63; its rejected-root inventory case failed. The combined headless,
+  display, structural, widget-display and agent-capabilities Node suites passed
+  372/373; the exception was `gg=G` on `strudel.scm`. All three failures also
+  reproduced on the pre-port commit. These results do not certify the other
+  flake checks that did not finish.
+
+## Review rerun
+
+Same harness, same 10,000-line fixtures and Node version. The first table is a
+fresh three-way comparison: `2f977d5` (original TypeScript), `8d55ba9` (first
+Scheme port) and `9fa3ac9` (review fixes). Times are **µs per command**.
+
+| Command | Direct: TS → first port → reviewed | Generator: TS → first port → reviewed |
+|---|---:|---:|
+| `markdown-next-visible-heading` | 16.75 → 36.00 → 39.98 | 17.97 → 32.80 → 34.37 |
+| `markdown-promote-subtree` | 96.34 → 119.63 → 120.61 | 99.93 → 150.39 → 159.78 |
+| `markdown-content` | 768.08 → 5,722.48 → 2,968.64 | 928.62 → 6,519.92 → 5,134.72 |
+
+Contents still visits all 1,000 headings in Scheme and publishes the ranges
+once. It now consumes the lexer's start, level and line end in one snapshot.
+Local motion and ordinary edits do not build it. The comparison includes the
+other review fixes; it is not an isolated timing of the new primitive.
+
+The original four-workload harness on the reviewed tree (µs per command; paired
+ratios as above):
+
+| Work | Direct TS → Scheme | Ratio | Generator TS → Scheme | Ratio |
+|---|---:|---:|---:|---:|
+| Paragraph, line walk | 26.92 → 113.06 | 4.28× | 25.57 → 177.11 | 7.03× |
+| Same motion, bulk search | 9.49 → 25.89 | 2.81× | 7.11 → 31.58 | 4.44× |
+| Join lines | 42.73 → 52.87 | 1.23× | 41.19 → 53.51 | 1.30× |
+| Headings | 226.25 → 1,354.58 | 5.93× | 274.83 → 1,790.49 | 6.50× |
+| File candidates | 288.57 → 474.06 | 1.65× | 304.18 → 463.52 | 1.59× |
+
+The headings workload still uses the original public operations (including the
+now-Scheme `markdown-at-heading-p`); it does **not** substitute the new snapshot.
+To repeat the parity check, run `node test/markdown-outline-trace.mts BEFORE_ROOT`
+with `BEFORE_ROOT` a checkout of `2f977d5`. All 352 generator traces matched.
+
+The review rerun passed the `edwin-markdown` (82 tests), `edwin-scheme` (102)
+and `edwin-bench` Nix checks. The benchmark gates were unchanged: shadow-stack
+overhead was 8.8% (layout minimum 8.0%, limit 10%); generator/direct was 1.18×
+(layout minimum 1.16×, limit 3×). The three TypeScript checks passed. The
+standalone Chromium frame hid and restored the body in two windows on idle
+fold publication, without a keystroke. The structural suite still had the
+pre-existing `strudel.scm` indentation failure (221/222 passed).

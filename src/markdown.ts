@@ -41,6 +41,7 @@ const SHIPPED = 'edwin:scm';
 }
 
 /* ---------- the grammar: notes-syntax.scm's regexps and keywords, compiled once per value ---------- */
+const LIST_PREFIX = /^(\s*)([-*+]|\d+[.)])\s+/;
 const DEFAULTS: Record<string, string> = {
   'notes-wiki-link-regexp': '\\[\\[([^\\[\\]\\n|]+?)(?:\\|([^\\[\\]\\n]*))?\\]\\]',
   'notes-block-ref-regexp': '\\(\\(([^()\\n]+?)\\)\\)',
@@ -49,7 +50,7 @@ const DEFAULTS: Record<string, string> = {
   'notes-field-regexp': '^\\s*(?:[-*+]\\s+)?([A-Za-z][\\w-]*)::\\s*(.*?)\\s*$',
   'notes-md-heading-regexp': '^(#{1,6})[ \\t]+(.*?)[ \\t]*$',
   'notes-md-setext-regexp': '^(=+|-+)[ \\t]*$',
-  'notes-list-item-regexp': '^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$',
+  'notes-list-item-regexp': LIST_PREFIX.source + '(.*)$',
   'notes-inline-tag-regexp': '(?:^|[\\s(])#([A-Za-z][\\w/-]*)',
   'notes-fence-regexp': '^\\s*(```|~~~)',
   'notes-url-regexp': '^(?:https?|mailto|ftp):',
@@ -96,7 +97,8 @@ const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
 /* Stable IDs may precede a block anchor or ATX closer. */
 const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
 const headingIdentifier = (line: string) => HEADING_ID.exec(line)?.[1] ?? null;
-const CHECKBOX = /^\[([ xX-])\](?:[ \t]+|$)/;
+const BOX = /^\[([ xX-])\]/;
+const CHECKBOX = new RegExp(BOX.source + '(?:[ \\t]+|$)'), LITERAL_CHECKBOX = new RegExp(BOX.source + '\\s+');
 function escaped(s: string, i: number) {
   let n = i; while (n > 0 && s[n - 1] === '\\') n--;
   return !!((i - n) & 1);
@@ -347,6 +349,28 @@ function headingLevel(b: EdBuffer, ls: number) {
   const line = r.slice(ls, Math.min(eol(r, ls), ls + 8)), m = /^#{1,6}(?=[ \t]|$)/.exec(line);
   return m && !inFence(b, ls) ? m[0].length : 0;
 }
+/* The edit notification names exactly one physical line. Its start may be inaccessible;
+   classify that line without widening the buffer or accepting any other query position. */
+D('md-valid-fold-header?', 'HEADER', 'During fold validation, is HEADER the notified Markdown heading or opening fence?', ([p]: SchemeValue[]) => {
+  const b = cur(), ls = b._validatingFoldHeader;
+  if (ls === undefined || p !== ls + 1) return false;
+  if (b.rope.charCodeAt(ls) === 35) return headingLevel(b, ls) > 0;
+  if (!isMd(b)) return false;
+  const list = fenceIndex(b), i = fencesBefore(list, ls);
+  return !(i & 1) && list[i] === ls;
+});
+D('markdown-heading-level', 'POS', 'Level of the Markdown outline heading starting at POS, or 0. Ignores fenced code and front matter.', ([p]: SchemeValue[]) => {
+  const b = cur(), at = L.S.int(p) - 1, r = b.rope;
+  if (at < (b.restriction?.s ?? 0) || at >= (b.restriction?.e ?? r.length)
+      || r.charCodeAt(at) !== 35 || (at > 0 && r.charCodeAt(at - 1) !== 10)) return 0;
+  return headingLevel(b, at);
+});
+D('markdown-fence-bounds', 'POS', 'Accessible opening delimiter line start and closing newline (or point-max) of the Markdown fence at POS, as a pair; #f outside a fence or if the opener is inaccessible.', ([p]: SchemeValue[]) => {
+  const b = cur(), at = L.S.int(p) - 1, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
+  if (at < lo || at > hi || !isMd(b)) return false;
+  const f = fenceBounds(b, bol(b.rope, at));
+  return f && f.start >= lo && f.start < hi ? new L.Pair(f.start + 1, Math.min(f.end, hi) + 1) : false;
+});
 function setextLevel(line: string, under: string | null, setext: RegExp, item: RegExp, fence: RegExp) {
   if (!under || !setext.test(under) || !/\S/.test(line) || item.test(line) || /^\s*[>|#]/.test(line)
       || HR_RE.test(line) || fence.test(line) || setext.test(line)) return 0;
@@ -733,22 +757,14 @@ function refsIn(b: EdBuffer, from: number, to: number) {
 }
 
 /* ---------- the editing primitives behind markdown.scm ---------- */
-D('%markdown-outline-enter', '', 'RET in a list item, as outlineEnter of the page cards: a sibling bullet (numbered ones count up, task bullets keep [ ]), outdent or end the list on an empty item. #f when point is not in a list item.', () => {
-  const b = cur();
-  if (b.markActive && b.mark !== null && b.mark !== b.pt) return false;
-  const r = b.rope, ls = bol(r, b.pt), le = eol(r, b.pt), line = r.slice(ls, le);
-  const m = rx('notes-list-item-regexp').exec(line);
-  if (!m || inFence(b, ls)) return false;
-  const box = CHECKBOX.exec(m[3]), body = box ? m[3].slice(box[0].length) : m[3];
-  if (!body.trim() && b.pt === le) {
-    if (m[1].length >= 2) Ed.deleteText(b, ls, ls + 2); else Ed.replaceText(b, ls, le, '');
-    b.pt = Math.min(b.pt, eol(b.rope, ls));
-    return true;
-  }
-  const bullet = /^\d/.test(m[2]) ? (parseInt(m[2], 10) + 1) + m[2].slice(-1) : m[2], ins = '\n' + m[1] + bullet + ' ' + (box ? '[ ] ' : '');
-  const p = b.pt;
-  Ed.replaceText(b, p, p, ins); b.pt = p + ins.length;
-  return true;
+D('markdown-list-continuation', '&optional LITERAL', 'Return #(sibling-prefix indent-length empty?) for the list item at point, or #f. LITERAL matches a Markdown prefix even inside a fence, rather than a configured whole item.', ([literal]: SchemeValue[]) => {
+  const b = cur(), r = b.rope, ls = bol(r, b.pt), line = r.slice(ls, eol(r, b.pt)), prefixOnly = truthy(literal);
+  const m = (prefixOnly ? LIST_PREFIX : rx('notes-list-item-regexp')).exec(line);
+  if (!m || (!prefixOnly && inFence(b, ls))) return false;
+  const text = prefixOnly ? line.slice(m[0].length) : m[3];
+  const box = (prefixOnly ? LITERAL_CHECKBOX : CHECKBOX).exec(text);
+  const marker = m[2], next = /^\d/.test(marker) ? (parseInt(marker, 10) + 1) + marker.slice(-1) : marker;
+  return [m[1] + next + (box ? ' [ ] ' : ' '), m[1].length, !/\S/.test(box ? text.slice(box[0].length) : text)];
 });
 /* Count direct Markdown task-list children, not descendants of those children. */
 const LIST_BOX = /^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?:(\[[ xX]\])(?:[ \t]+|$))?/;
@@ -1020,6 +1036,27 @@ D('markdown-faces', '', 'The faces markdown-mode uses, as symbols.', () => listO
 D('markdown-stats', '', 'Counters of the lexer for tests, including work applying emphasis and recovering table context.', () => listOf(Object.entries(MD.stats).map(([k, v]) => new L.Pair(intern(k.replace(/[A-Z]/g, c => '-' + c.toLowerCase())), v))));
 D('markdown-reset-stats', '', 'Zero the lexer counters.', () => { for (const k in MD.stats) MD.stats[k as keyof typeof MD.stats] = 0; return false; });
 D('journal-day-string', '[date]', 'Today (or DATE, milliseconds since the epoch) as YYYY-MM-DD in local time.', ([d]: SchemeValue[]) => { const x = L.absent(d) ? new Date() : new Date(num(d)); const p2 = (n: number) => String(n).padStart(2, '0'); return `${x.getFullYear()}-${p2(x.getMonth() + 1)}-${p2(x.getDate())}`; });
+
+/* Positional lexer facts, not a fold plan: suitable for outline views and heading pickers.
+   Unlike imenu labels this follows outline ATX syntax, including bare marker lines. */
+D('markdown-outline-headings', '', 'Vector of #(START LEVEL LINE-END) for accessible outline headings in order. Positions are one-based; LINE-END is clipped to point-max.', () => {
+  const b = cur(), r = b.rope, rows: number[][] = [];
+  if (!isMd(b)) return rows;
+  const lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
+  for (let p = lo; p < hi;) {
+    if (r.charCodeAt(p) === 35 && (p === 0 || r.charCodeAt(p - 1) === 10)) {
+      const level = headingLevel(b, p);
+      if (level) rows.push([p + 1, level, Math.min(hi, eol(r, p)) + 1]);
+    }
+    if (hi < r.length) p = eol(r, p) + 1; // Don't search the inaccessible suffix for another heading.
+    else {
+      const nl = r.indexOf('\n#', p);
+      if (nl < 0) break;
+      p = nl + 1;
+    }
+  }
+  return rows;
+});
 
 /* ---------- imenu: the headings ---------- */
 function imenuItems(b: EdBuffer) {
