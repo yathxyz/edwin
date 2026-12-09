@@ -121,3 +121,19 @@ test('grammar faces use the agreed language and raw body without the final separ
     syntax.blockClasses = blockClasses;
   }
 });
+
+test('Markdown resolves a rust,no_run fence to the Rust grammar without changing its Babel identifier', () => {
+  const previous = ed.Ed.host.syntax;
+  const body = 'fn main() {}', label = 'rust,no_run', text = '```' + label + '\n' + body + '\n```';
+  ed.Ed.host.syntax = {
+    parse: (grammar: string, input: string) => grammar === 'rust' && input === body ? 1 : null,
+    query: () => ({ names: ['keyword'], captures: [0, 0, 2, 0] }), free: () => {},
+  };
+  try {
+    const b = buffer(text), bounds = query(b, text.indexOf('fn'));
+    assert.deepEqual(bounds, babel.parse(text).blocks[0].fence);
+    assert.equal(bounds.lang, label);
+    const lex = ed.Ed.hooks.lexSeg(b, bounds.start, bounds.end, body);
+    assert.equal(lex.names[lex.cls[0]], 'markdown-code-block kw');
+  } finally { ed.Ed.host.syntax = previous; }
+});

@@ -370,9 +370,13 @@ function fenceBounds(b: MdFenceBuffer, ls: number) {
   const opener = (i & 1) ? i - 1 : list[i] === ls ? i : -1;
   return opener < 0 ? null : { start: list[opener], end: opener + 1 < list.length ? eol(b.rope, list[opener + 1]) : b.rope.length };
 }
-function fenceLanguage(opener: string, open: number, prefix?: RegExp) {
+function fenceGrammarLabel(opener: string, open: number, prefix: RegExp) {
   const { fenceCandidate, fenceInfo } = globalThis.EdBabelCore, f = fenceCandidate(opener, open, prefix);
-  return f ? fenceInfo(opener, f).lang : '';
+  if (!f) return '';
+  // Markdown grammar labels stop at punctuation such as the comma in rust,no_run.
+  // Babel and editable bounds retain the complete language identifier.
+  const lang = fenceInfo(opener, f).lang, end = lang.search(/[^\w+#.-]/);
+  return end < 0 ? lang : lang.slice(0, end);
 }
 function agreedFenceBody(r: EdText, open: number, close: number, babelList: number[], re: RegExp): EdFenceBody | null {
   const k = fencesBefore(babelList, open);
@@ -520,7 +524,7 @@ function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
   for (let j = i - (i & 1); j < fences.length && fences[j] < to; j += 2) {
     const open = fences[j], close = fences[j + 1], le = eol(r, open), start = le + 1;
     if (start >= to || (close ?? r.length) <= Math.max(start, from)) continue;
-    const lang = fenceLanguage(r.slice(open, physicalContentEnd(r, le)), open, re);
+    const lang = fenceGrammarLabel(r.slice(open, physicalContentEnd(r, le)), open, re);
     if (!lang || lang === 'result') continue;
     const end = close === undefined ? r.length : globalThis.EdBabelCore.fenceContentEnd(r, start, close);
     if (end <= from) continue;
