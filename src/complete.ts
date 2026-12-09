@@ -148,6 +148,22 @@ function show(start: number, prefix: string, cands: EdCompletion[], auto: boolea
   return E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
 }
 function close() { E.corfu = null; }
+/* Scheme supplies already ranked candidates and owns the edit. The same Corfu keys,
+   rendering and pointer handling apply as for the built-in completion sources. */
+D('show-completion-candidates', 'START CANDIDATES ACCEPT', 'Show CANDIDATES in order at point. Call ACCEPT with the selected string; it performs the edit.', ([s, items, acceptItem]: SchemeValue[]) => {
+  const b = cur(), start = L.S.int(s, 'show-completion-candidates') - 1;
+  if (start < (b.restriction?.s ?? 0) || start > b.pt)
+    return signal('args-out-of-range', 'Completion starts outside the accessible prefix');
+  const fn = L.toFn(acceptItem);
+  const cs = L.arr(items).map(item => {
+    const text = L.S.str(item, 'show-completion-candidates');
+    return { text, score: 0, ann: '', apply: () => { L.apply(fn, [text]); } };
+  });
+  if (!cs.length) return false;
+  show(start, b.rope.slice(start, b.pt), cs, false);
+  Ed.scheduleRender();
+  return true;
+});
 function accept() {
   const c = E.corfu, b = cur();
   if (!c) return;

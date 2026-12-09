@@ -690,7 +690,7 @@ CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
 D('beep', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 const noWait = () => signal('error', 'Lisp code cannot stop and wait for input here; read arguments with an (interactive "s…") spec instead');
-for (const n of ['read-string', 'read-from-minibuffer', 'yes-or-no-p', 'read-char', 'read-key', 'completing-read']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
+for (const n of ['read-string', 'read-from-minibuffer', 'yes-or-no-p', 'read-char', 'read-key']) D(n, '&rest ARGS', 'Not available: commands read input through their interactive spec.', noWait);
 D('set-command-cooperative!', 'COMMAND', 'Allow COMMAND to wait for editor I/O. Call-interactively defers it when the caller cannot wait.',
   ([command]) => {
     if (!L.isCommand(command)) return signal('wrong-type-argument', 'expected an interactive command', command);
@@ -735,6 +735,17 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
     return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
       history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
       onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
+  });
+blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL]]]', 'Read a choice in the minibuffer, keeping TABLE order for unfiltered choices. C-g quits.',
+  ([prompt, table, predicate, require, initial]) => {
+    const pred = L.absent(predicate) ? null : L.toFn(predicate);
+    const rows = table instanceof Map ? [...table.keys()] : arr(table);
+    const choices = (pred ? rows.filter(row => truthy(L.apply(pred, [row]))) : rows).map(row => {
+      const key = row instanceof L.Pair ? row.car : row;
+      return key instanceof Sym ? key.name : str(key);
+    });
+    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices,
+      { require: !L.absent(require), keepOrder: true, history: [] });
   });
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
   ([prompt]) => Ed.yesOrNo(str(prompt)));

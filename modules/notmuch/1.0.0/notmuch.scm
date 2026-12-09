@@ -32,9 +32,11 @@
   (call-with-editor-io notmuch--run-process argv input output-file))
 
 (define (notmuch--run-process argv input output-file)
-  (let* ((run (process-run-async argv :input input :output-file output-file))
-         (result (unwind-protect (touch run) (future-cancel run)))
-         (code (vector-ref result 0)))
+  (let ((run (process-run-async argv :input input :output-file output-file)))
+    (notmuch--process-output argv (unwind-protect (touch run) (future-cancel run)))))
+
+(define (notmuch--process-output argv result)
+  (let ((code (vector-ref result 0)))
     (if (equal? code 0) (vector-ref result 1)
         (signal (if code 'user-error 'process-error)
                 (format "%s: %s: %s" (car argv) (or code "terminated")
@@ -885,6 +887,281 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (if (string-null? (cdr identity)) (car identity)
       (string-append (notmuch--compose-phrase (cdr identity)) " <" (car identity) ">")))
 
+;;; Address book (owned by standalone Edwin or by edwind, never by its clients)
+
+(defcustom notmuch-address-query "*"
+  "Notmuch query limiting the messages used for address lookup and completion.")
+(defcustom notmuch-address-sent-query "tag:sent"
+  "Notmuch query identifying sent messages, within `notmuch-address-query`.")
+
+(define notmuch--address-cache #f)
+(define notmuch--address-generation 0)
+
+(define (notmuch--address-forget)
+  (set! notmuch--address-cache #f)
+  (set! notmuch--address-generation (+ notmuch--address-generation 1))
+  #t)
+
+(define (notmuch--address-key)
+  (list notmuch-program notmuch-address-query notmuch-address-sent-query notmuch--address-generation))
+
+(define (notmuch--address-less? a b)
+  ;; Written-to mailboxes first; compare like counts within each group.
+  (let ((sent-a (vector-ref a 3)) (sent-b (vector-ref b 3))
+        (received-a (vector-ref a 4)) (received-b (vector-ref b 4)))
+    (cond ((not (= sent-a sent-b)) (> sent-a sent-b))
+          ((not (= received-a received-b)) (> received-a received-b))
+          (else (string<? (vector-ref a 0) (vector-ref b 0))))))
+
+(define (notmuch--address-catalog incoming outgoing)
+  (let ((table (make-hash-table)))
+    (define (collect rows sent?)
+      (for-each
+       (lambda (row)
+         (let ((address (notmuch--get row "address")))
+           (when (and (string? address) (regexp-match notmuch--compose-address-re address))
+             (let* ((key (string-downcase address))
+                    (name (notmuch--one-line (or (notmuch--get row "name") "")))
+                    (count (notmuch--get row "count" 0))
+                    (previous (hash-table-ref/default table key #f)))
+               (if previous
+                   (begin
+                     (vector-set! previous 4 count)
+                     (when (string-null? (vector-ref previous 2))
+                       (vector-set! previous 2 name)))
+                   (hash-table-set! table key
+                                    (vector key address name (if sent? count 0) (if sent? 0 count))))))))
+       rows))
+    (collect outgoing #t)
+    (collect incoming #f)
+    (map (lambda (row)
+           (let ((address (vector-ref row 1)) (name (vector-ref row 2)))
+             (vector (vector-ref row 0) (string-downcase name)
+                     (notmuch--compose-identity-text (cons address name)))))
+         (sort (hash-table-values table) notmuch--address-less?))))
+
+(define (notmuch--address-load run receive)
+  ;; RUN calls its continuation with stdout. On edwind it suspends this thread;
+  ;; standalone starts a future and lets the frame keep dispatching keys.
+  (let ((key (notmuch--address-key)))
+    (if (and notmuch--address-cache (equal? key (car notmuch--address-cache)))
+        (receive (cdr notmuch--address-cache))
+        (let ((argv (list (car key) "address" "--format=json" "--deduplicate=address" "--output=count")))
+          (run (append argv (list "--output=sender" "--" (cadr key)))
+               (lambda (incoming)
+                 (run (append argv (list "--output=recipients" "--"
+                                        (notmuch--and-query (cadr key) (caddr key))))
+                      (lambda (outgoing)
+                        (unless (equal? key (notmuch--address-key))
+                          (user-error "Address settings or cache changed; retry lookup"))
+                        (let ((catalog (notmuch--address-catalog (parse-json incoming) (parse-json outgoing))))
+                          (set! notmuch--address-cache (cons key catalog))
+                          (receive catalog))))))))))
+
+(define (notmuch--address-matches catalog needle)
+  (let ((needle (string-downcase (string-trim needle))))
+    (let scan ((rows catalog) (result '()) (left 200))
+      (if (or (null? rows) (= left 0)) (reverse result)
+          (let ((row (car rows)))
+            (if (or (string-search-forward needle (vector-ref row 0) 0)
+                    (string-search-forward needle (vector-ref row 1) 0))
+                (scan (cdr rows) (cons (vector-ref row 2) result) (- left 1))
+                (scan (cdr rows) result left)))))))
+
+(define (notmuch--address-candidates needle)
+  (notmuch--address-load
+   (lambda (argv next) (next (notmuch--process argv #f #f)))
+   (lambda (catalog) (notmuch--address-matches catalog needle))))
+
+;; The frame owns point, restrictions, the popup and the kill ring. Keep just
+;; one pending lookup in it so a repeat or C-g also cancels the underlying job.
+(define notmuch--address-pending #f)
+
+(define (notmuch--address-cancel)
+  (when notmuch--address-pending
+    (let ((future (car notmuch--address-pending)))
+      (set! notmuch--address-pending #f)
+      (when future (future-cancel future)))))
+
+(define (notmuch--address-maybe-quit)
+  (when (eq? last-command-event 'C-g) (notmuch--address-cancel)))
+
+(on-frames (add-hook! 'pre-command-hook notmuch--address-maybe-quit))
+
+(define (notmuch--address-request needle receive)
+  (notmuch--address-cancel)
+  (let ((request (list #f)))
+    (define (fail err)
+      (when (eq? request notmuch--address-pending)
+        (set! notmuch--address-pending #f)
+        (message "Address lookup: %s" (error-message err))))
+    (define (finish candidates)
+      (receive candidates)
+      (set! notmuch--address-pending #f))
+    (define (track future next)
+      (set-car! request future)
+      (future-then future
+                   (lambda (value)
+                     (when (eq? request notmuch--address-pending)
+                       (guard (err (else (fail err))) (next value))))
+                   fail))
+    (set! notmuch--address-pending request)
+    (guard (err (else (fail err)))
+      (if (image-local?)
+          (notmuch--address-load
+           (lambda (argv next)
+             (track (process-run-async argv)
+                    (lambda (result) (next (notmuch--process-output argv result)))))
+           (lambda (catalog) (finish (notmuch--address-matches catalog needle))))
+          (track (server-eval-async (list 'notmuch--address-candidates needle)) finish))))
+  #f)
+
+(define-command (notmuch-address-refresh)
+  "Clear the session's notmuch address cache. The next lookup reads the index again."
+  (interactive)
+  (notmuch--address-cancel)
+  (if (image-local?)
+      (begin (notmuch--address-forget) (message "Notmuch address cache cleared"))
+      (future-then (server-eval-async '(notmuch--address-forget))
+                   (lambda (_) (message "Notmuch address cache cleared"))))
+  #f)
+
+(define (notmuch--address-target)
+  ;; Find the actual header even when narrowing hides its beginning or the
+  ;; header/body separator. Widen only for inspection, never for a replacement.
+  (define (slot cursor)
+    (save-excursion
+      (goto-char (point-min))
+      (let ((separator (and (not (eqv? (char-after) #\newline))
+                            (search-forward "\n\n" #f #t))))
+        (and separator (< cursor (- separator 1))
+             (begin
+               (goto-char cursor)
+               (let header ((start (line-beginning-position)))
+                 (cond
+                  ((memv (char-after start) '(#\space #\tab))
+                   (and (> start (point-min))
+                        (begin (goto-char (- start 1)) (header (line-beginning-position)))))
+                  (else
+                   (let ((field (regexp-match notmuch--compose-header-re
+                                              (buffer-substring start (line-end-position)))))
+                     (and field (member (string-downcase (cadr field)) notmuch--compose-recipient-fields)
+                          (let* ((value (+ start (string-length (cadr field)) 1))
+                                 (end (let continuation ((end (line-end-position)))
+                                        (if (memv (char-after (+ end 1)) '(#\space #\tab))
+                                            (begin (goto-char (+ end 1)) (continuation (line-end-position)))
+                                            end))))
+                            (and (>= cursor value)
+                                 (notmuch--address-slot (buffer-substring value end) value cursor)))))))))))))
+  (let* ((cursor (point)) (lo (point-min)) (hi (point-max))
+         (target (if (= (- hi lo) (buffer-size (current-buffer) #t))
+                     (slot cursor)
+                     (unwind-protect (begin (widen) (slot cursor)) (narrow-to-region lo hi)))))
+    (and target (<= lo (car target) cursor (cadr target) hi) target)))
+
+(define (notmuch--address-slot text start cursor)
+  ;; Tokenize commas and quoted strings together: a comma in a display name
+  ;; (including inside an unfinished quote) cannot delimit another mailbox.
+  (let ((offset (- cursor start)) (length (string-length text)))
+    (define (target left right)
+      (let* ((part (substring text left right))
+             (trimmed (string-trim-left part))
+             (begin (+ left (- (string-length part) (string-length trimmed))))
+             (end (+ begin (string-length (string-trim-right trimmed))))
+             (a (min begin offset))
+             (z (max end offset)))
+        (list (+ start a) (+ start z) (substring text a offset))))
+    (let scan ((i 0) (left 0) (quoted? #f))
+      (if (= i length) (target left i)
+          (let ((c (string-ref text i)))
+            (cond ((and quoted? (char=? c #\\)) (scan (min length (+ i 2)) left #t))
+                  ((char=? c #\") (scan (+ i 1) left (not quoted?)))
+                  ((and (not quoted?) (char=? c #\,))
+                   (if (< i offset) (scan (+ i 1) (+ i 1) #f) (target left i)))
+                  (else (scan (+ i 1) left quoted?))))))))
+
+(define (notmuch--address-fragment prefix)
+  (let ((angle (regexp-match (regexp "^(?:\"(?:[^\"\\\\]|\\\\.)*\"\\s*|[^\"<>]*)<([^<>]*)>?$") prefix))
+        (quote (regexp-match (regexp "^\"((?:[^\"\\\\]|\\\\.)*)\"?$") prefix)))
+    (notmuch--one-line (cond (angle (cadr angle))
+                             (quote (regexp-replace (regexp "\\\\(.)") (cadr quote) "$1"))
+                             (else prefix)))))
+
+(define (notmuch--address-check-writable start end)
+  ;; Text properties are metadata in Edwin; honor read-only regions explicitly.
+  (when (buffer-read-only?) (user-error "Address target is read-only"))
+  (let loop ((i start))
+    (when (get-text-property i 'read-only) (user-error "Address target is read-only"))
+    (when (< (+ i 1) end) (loop (+ i 1)))))
+
+(define-command (notmuch-complete-address)
+  "Complete the mailbox at point in a To, Cc or Bcc draft header."
+  (interactive)
+  (let* ((target (and (eq? (major-mode) 'notmuch-compose-mode) (notmuch--address-target)))
+         (buffer (current-buffer)) (window (selected-window))
+         (cursor (point)) (version (buffer-version)))
+    (define (still-here?)
+      (and (eq? window (selected-window)) (eq? buffer (current-buffer))
+           (= version (buffer-version)) (= cursor (point))
+           (eq? (major-mode) 'notmuch-compose-mode)
+           (<= (point-min) (car target) (cadr target) (point-max))))
+    (unless target (user-error "Point is not in an accessible To, Cc or Bcc address"))
+    (let ((start (car target)) (end (cadr target)))
+      (notmuch--address-check-writable start end)
+      (notmuch--address-request
+       (notmuch--address-fragment (caddr target))
+       (lambda (candidates)
+         (when (still-here?)
+           (if (null? candidates) (message "No matching notmuch addresses")
+               (show-completion-candidates
+                start candidates
+                (lambda (chosen)
+                  (unless (still-here?) (user-error "Address target changed; retry completion"))
+                  (notmuch--address-check-writable start end)
+                  (replace-region start end chosen)
+                  (goto-char (+ start (string-length chosen))))))))))))
+
+(define notmuch--address-picker #f)
+
+(define-command (notmuch--address-pick)
+  (interactive)
+  (let ((pick notmuch--address-picker))
+    (set! notmuch--address-picker #f)
+    (when pick (pick))))
+
+(set-command-cooperative! 'notmuch--address-pick)
+
+(define-command (notmuch-address-lookup)
+  "Look up a name or partial email address. Copy the choice; with C-u, insert it."
+  (interactive)
+  (let* ((insert? current-prefix-arg)
+         (buffer (current-buffer)) (window (selected-window))
+         (cursor (point)) (version (buffer-version))
+         (needle (read-minibuffer-string "Look up address: ")))
+    (define (same-window?)
+      (and (eq? window (selected-window)) (eq? buffer (current-buffer))))
+    (notmuch--address-request
+     needle
+     (lambda (candidates)
+       (when (same-window?)
+         (if (null? candidates) (message "No matching notmuch addresses")
+             (begin
+               (set! notmuch--address-picker
+                     (lambda ()
+                       (when (same-window?)
+                         (let ((chosen (completing-read "Choose address: " candidates #f #t)))
+                           (if insert?
+                               (begin
+                                 (unless (and (same-window?) (= cursor (point)) (= version (buffer-version))
+                                              (<= (point-min) cursor (point-max)))
+                                   (user-error "Address insertion point changed; retry lookup"))
+                                 (notmuch--address-check-writable cursor cursor)
+                                 (insert chosen))
+                               (begin (kill-new chosen) (message "Copied address to the kill ring")))))))
+               (call-interactively 'notmuch--address-pick))))))))
+
+(set-command-cooperative! 'notmuch-address-lookup)
+
 (define (notmuch--compose-open from headers citation reply?)
   (let ((draft (notmuch--buffer (generate-new-buffer-name "*notmuch draft*"))))
     (set-buffer draft)
@@ -1217,8 +1494,10 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 (define-key notmuch-compose-mode-map "C-c C-c" 'notmuch-compose-send)
 (define-key notmuch-compose-mode-map "C-c C-s" 'notmuch-compose-send)
 (define-key notmuch-compose-mode-map "C-c C-k" 'notmuch-compose-discard)
+(define-key notmuch-compose-mode-map "C-c TAB" 'notmuch-complete-address)
 (evil-define-key '(normal insert visual replace operator motion emacs) 'notmuch-compose-mode
-  "C-c C-c" 'notmuch-compose-send "C-c C-s" 'notmuch-compose-send "C-c C-k" 'notmuch-compose-discard)
+  "C-c C-c" 'notmuch-compose-send "C-c C-s" 'notmuch-compose-send "C-c C-k" 'notmuch-compose-discard
+  "C-c TAB" 'notmuch-complete-address)
 
 ;; Only a standalone desktop owns its local image. Attached frames use the
 ;; daemon's commands even for navigation: row and MIME identities aren't text.
