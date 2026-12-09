@@ -285,6 +285,10 @@ The sparse fixture changes one character in a 64,001-unit region.
 | `gUw` | 3.246 → 0.183 | 3.392 → 0.203 |
 | `guw` | 3.342 → 0.165 | 3.434 → 0.179 |
 | `fill-paragraph` (96 comment lines) | 0.215 → 1.294 | 0.205 → 1.135 |
+| `12J` | 0.170 → 0.768 | 0.163 → 0.669 |
+| `12gJ` | 0.107 → 0.172 | 0.112 → 0.209 |
+| Visual `J` (12 lines) | 0.142 → 0.240 | 0.149 → 0.300 |
+| `:.,.+11j` | 0.251 → 0.523 | 0.255 → 0.594 |
 
 Region case uses existing Unicode string operations and replaces just the
 changed span. Most of the speedup is avoiding a whole-buffer copy and diff,
@@ -293,3 +297,7 @@ not faster character conversion.
 Paragraph fill uses existing bounded text reads and string/regexp operations.
 The narrowing edges now delimit the paragraph; no temporary widening.
 The host still runs automatic fill after self-insert.
+
+Joining uses bounded line positions, skips indentation only for the spaced
+variant, and leaves each join in the invoking command's undo group. None of
+these moves added a host primitive or crossed 16 ms in the measurements.

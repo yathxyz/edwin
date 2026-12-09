@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { startEdwin } from './headless.mts';
 
 const mode = process.env.SCHEME_MODE === 'gen' ? 'gen' : 'direct';
-const { Ed, E, keys, eval: ev } = await startEdwin({ mode, workers: false });
+const { Ed, E, keys, type, eval: ev } = await startEdwin({ mode, workers: false });
 ev('(set! corfu-auto #f)');
 
 function show(name: string, text: string) {
@@ -94,4 +94,40 @@ test('fill-paragraph uses both edges of a narrowing as paragraph boundaries', as
   await keys('<cmd:fill-paragraph>');
   assert.equal(b.text, prefix + 'one two\nthree\nfour' + suffix);
   assert.equal(ev('(buffer-string)'), 'one two\nthree\nfour');
+});
+
+test('J groups multiple line joins in one undo and leaves the sibling window on its line', async () => {
+  const prefix = 'header\n', body = 'left\n  right\n   )\nlast', suffix = '\nhidden';
+  const b = show('normal join', prefix + body + suffix);
+  const first = prefix.length + 1, end = first + body.length;
+  const last = first + body.indexOf('last') - 1;
+  ev(`(evil-normal-state) (narrow-to-region ${first} ${end}) (goto-char ${first})
+      (split-window-below) (set-buffer-read-only! #t)`);
+  const other = Ed.windowList().find((w: { buffer: unknown }) => w !== E.sel);
+  other.pt = last;
+  await keys('3 J');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(b.text, prefix + body + suffix);
+  assert.equal(other.pt, last);
+
+  ev('(set-buffer-read-only! #f)');
+  await keys('3 J');
+  assert.equal(b.text, prefix + 'left right)\nlast' + suffix);
+  assert.equal(b.pt, prefix.length + 'left right'.length);
+  assert.equal(b.rope.slice(other.pt, other.pt + 4), 'last');
+  await keys('<cmd:undo>');
+  assert.equal(b.text, prefix + body + suffix);
+  assert.equal(other.pt, last);
+  assert.deepEqual(ev('(vector (point-min) (point-max))'), [first, end]);
+});
+
+for (const trigger of ['gJ', ':join!']) test(`${trigger} keeps indentation and stops at the accessible text`, async () => {
+  const prefix = 'header\n', body = 'left\n  right', suffix = '\n  hidden';
+  const b = show(trigger, prefix + body + suffix);
+  const first = prefix.length + 1, end = first + body.length + 1; // Include the newline but not the next line.
+  ev(`(evil-normal-state) (narrow-to-region ${first} ${end})`);
+  if (trigger === 'gJ') await keys('5 g J');
+  else await type(':join!\n:join!\n');
+  assert.equal(b.text, prefix + 'left  right' + suffix);
+  assert.equal(ev('(buffer-string)'), 'left  right\n');
 });
