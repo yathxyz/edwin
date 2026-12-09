@@ -15,7 +15,7 @@ H.ellipsis = () => String(L.get('fold-ellipsis') ?? '...');
 function publish(b: EdBuffer, closed: EdFold[]) {
   b.folds = closed;
   b._foldVer = (b._foldVer || 0) + 1;
-  if (b._ownerFolds) Ed.scheduleRender();
+  Ed.scheduleRender();
 }
 /* The first fold whose end is at or after P. Ends, like starts, are sorted since folds are disjoint. */
 function foldSlot(folds: EdFold[], p: number) {
@@ -199,7 +199,8 @@ D('set-fold-ranges!', 'RANGES CLOSE-OWNERS? &optional VALID-HEADER?', 'Replace a
   }
   if (list !== NIL) return signal('wrong-type-argument', 'Expected a proper list of fold ranges');
   if (out && owners) while (i < owners.length) out.push(owners[i++]);
-  publish(b, out ?? owners ?? []);
+  const closed = out ?? owners;
+  if (closed !== b.folds && (closed || foldsOf(b))) publish(b, closed ?? []);
   return false;
 });
 

@@ -1203,15 +1203,17 @@ function installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot)
 }
 const fileNotice = (b: EdBuffer) => b.fileFormat?.binary ? 'Binary file opened read-only (byte view)' : null;
 /* Redisplay in the next frame, once for any number of changes. */
-let renderQueued = false, renderEverything = false;
-function scheduleRender() { renderEverything = true; scheduleJobRender(); }
+let renderQueued = false, pendingRender: 'full' | 'jobs' | undefined;
+function scheduleRender() { pendingRender = 'full'; scheduleJobRender(); }
 function scheduleJobRender() {
-  if (renderQueued || !E.frames.length) return;
+  if (!E.frames.length) return;
+  pendingRender ??= 'jobs';
+  if (renderQueued) return;
   renderQueued = true;
   host.nextFrame(() => {
     renderQueued = false;
-    const full = renderEverything; renderEverything = false;
-    if (full) frameRender(); else renderJobFrames();
+    const pending = pendingRender; pendingRender = undefined;
+    if (pending === 'full') frameRender(); else if (pending === 'jobs') renderJobFrames();
   });
 }
 /* The span changed since version OLD: { pre, suf } lengths of the untouched prefix and suffix, or null
@@ -4350,6 +4352,9 @@ function echoView(look: EdLook) {
    for every frame drawn (with that frame current), and the ones that place the popups (corfu, snipe) on
    E.frame then leave them placed for the selected frame. */
 function render() {
+  // The key loop or a callback may draw before the queued frame. Consume only requests
+  // already made: hooks can request another draw while painting this one.
+  pendingRender = undefined;
   Ed.jobActivity?.refresh(true);
   const sel = E.frame, drawable = (f: EdFrame) => (f.root || f.backend) && f.wroot && f.sel;
   for (const f of E.frames) if (f !== sel && drawable(f)) renderFrame(f);
@@ -4374,7 +4379,7 @@ function frameKey(f: EdFrame) {
   for (const w of windows) {
     const b = w.buffer;
     k += `|${w.id}:${b.id}:${b.ver}:${w.pt}:${w.start}:${b.presence ? b.presence.length + ':' + (b._presTick || 0) : ''}`;
-    if (b._ownerFolds) k += ':f' + b._foldVer;
+    if (b._foldVer) k += ':f' + b._foldVer;
     if (b.textFaceTick) k += ':t' + b.textFaceTick;
     const primary = cursorApi?.primaryRegion(w), cursors = cursorApi?.overlays(w);
     if (primary === null) k += ':p';

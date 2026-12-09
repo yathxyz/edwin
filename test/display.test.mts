@@ -387,14 +387,30 @@ test('keyboard undo, redo and zR draw once each without owner folds', async () =
   assert.deepEqual({ undo, redo, open }, { undo: 1, redo: 1, open: 1 });
 });
 
-test('off-loop native folding and undo do not schedule draws without owner folds', async () => {
+test('a native fold command outside the key loop redraws once without another key', async () => {
   const b = await show('*native idle draws*', 'markdown-mode', '# heading\nbody\n# next');
   await type('A!'); await keys('ESC');
-  const fold = await drawsDuring(() => { ev('(evil-close-fold)'); });
-  assert.ok(b.folds.length);
+  const fold = await drawsDuring(() => Ed.runCommand(L.intern('evil-close-fold')));
+  assert.equal(row(model!, 1).trimEnd(), '# next');
   const undo = await drawsDuring(() => { Ed.undoStep(b); });
   assert.equal(b.text, '# heading\nbody\n# next');
-  assert.deepEqual({ fold, undo }, { fold: 0, undo: 0 });
+  assert.deepEqual({ fold, undo }, { fold: 1, undo: 0 });
+});
+
+test('a cached frame follows native fold changes from the keyboard and idle Scheme', async () => {
+  const b = await show('*native mirror*', 'markdown-mode', '# H\nbody\n# Next');
+  let passive!: Model;
+  const other = Ed.makeFrame(null, { buffer: b, backend: { size: backend.size, draw(m: Model) { passive = m; } } });
+  const secondRows = () => [model!, passive].map(m => row(m, 1).trimEnd());
+  try {
+    await nextDraw();
+    assert.deepEqual(secondRows(), ['body', 'body']);
+    await type('zc');
+    assert.deepEqual(secondRows(), ['# Next', '# Next'], 'both frames reflect the command-loop draw');
+    ev("(set-fold-ranges! '() #f)");
+    await nextDraw();
+    assert.deepEqual(secondRows(), ['body', 'body'], 'both frames reflect the queued draw');
+  } finally { Ed.deleteFrame(other); }
 });
 
 test('keyboard owner fold toggling and undo redisplay the buffer', async () => {
