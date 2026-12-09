@@ -655,18 +655,19 @@ D('evil--visual-line-move', 'COUNT', 'Move COUNT screen lines down (up if COUNT 
   return true;
 });
 Ed.defineMinorMode({ name: 'auto-fill-mode', lighter: ' Fill', pretty: 'Auto fill', doc: 'Toggle wrapping as you type past fill-column (SPC y a). The state is auto-fill-enabled.' });
+function autoFill(b: EdBuffer) {
+  if (E.depth > 0 || !truthy(Ed.localValue(b, 'auto-fill-enabled')) || L.chr(L.get('last-command-event')) !== ' ') return;
+  const t = b.rope, ls = bol(t, b.pt);
+  if (Ed.column(t, b.pt) <= (Number(L.get('fill-column')) || 70)) return;
+  let k = b.pt - 1; while (k > ls && t.at(k) === ' ') k--;
+  while (k > ls && t.at(k) !== ' ') k--;
+  if (k > ls) Ed.replaceText(b, k, k + 1, '\n');
+}
+H.autoFill = autoFill;
 const prevPost2 = H.postCommand;
 H.postCommand = (def, b, failed) => {
   if (prevPost2) prevPost2(def, b, failed);
-  if (failed || E.depth > 0 || !truthy(Ed.localValue(E.current, 'auto-fill-enabled'))) return;
-  if (L.cmdSym(def) === intern('self-insert-command') && L.chr(L.get('last-command-event')) === ' ') {
-    const buf = E.current, t = buf.rope, ls = bol(t, buf.pt);
-    if (Ed.column(t, buf.pt) > (Number(L.get('fill-column')) || 70)) {
-      let k = buf.pt - 1; while (k > ls && t.at(k) === ' ') k--;
-      while (k > ls && t.at(k) !== ' ') k--;
-      if (k > ls) { Ed.replaceText(buf, k, k + 1, '\n'); }
-    }
-  }
+  if (!failed && !E.current.excerpt && L.cmdSym(def) === intern('self-insert-command')) autoFill(E.current);
 };
 const BM = 'edwin:bookmarks';
 function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }

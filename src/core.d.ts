@@ -1511,6 +1511,8 @@ interface EdHooks {
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
+  /* The space self-insert extension, run before an excerpt draft commits. */
+  autoFill?: (b: EdBuffer) => void;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
@@ -1698,6 +1700,7 @@ interface EdApi {
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   releaseExcerpt(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
+  checkExcerptSave(b: EdBuffer): void;
   syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;

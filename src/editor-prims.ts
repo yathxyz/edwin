@@ -1558,6 +1558,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
   const name = ssh ? given : fileOf(given);
   if (!ssh && name === b.file && superseded(b)) askSupersession(b);
   if (ensureFinalNewline && b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+    Ed.checkRO(b);
     Ed.editText(b, b.rope.length, 0, '\n');
   }
   if (ssh) return ssh.save(b, name).then(saved => {
@@ -1622,6 +1623,7 @@ for (const name of ['save-buffer', 'write-file']) {
   const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
     const from = cur(), b = from.excerpt?.source ?? from;
     if (from.excerpt && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
+    if (from.excerpt) Ed.checkExcerptSave(from);
     if (from.excerpt && (!E.buffers.includes(b) || !Ed.excerptBounds(from)))
       return signal('user-error', 'This excerpt is unavailable; visit its source to save');
     if (from.excerpt && !b.file && !b.brainBody && !b.brainNote && !b.saveLocalBuffer)
@@ -1634,7 +1636,10 @@ for (const name of ['save-buffer', 'write-file']) {
     E.current = b;
     try {
       if (name === 'save-buffer') L.runHook('before-save-hook');
-      if (from.excerpt && (E.current !== b || !E.buffers.includes(b))) return signal('user-error', 'Excerpt source changed during save hook');
+      if (from.excerpt) {
+        if (E.current !== b || !E.buffers.includes(b)) return signal('user-error', 'Excerpt source changed during save hook');
+        Ed.checkExcerptSave(from);
+      }
       result = original(args);
     } finally {
       if (from !== b) E.current = from;

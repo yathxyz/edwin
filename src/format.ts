@@ -196,7 +196,7 @@ const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
   'save-buffer': () => [E.current],
   'evil-write': a => (noFile(a[0]) ? [E.current] : []),
   'evil-save-and-quit': () => [E.current],
-  'evil-save-modified-and-close': () => [E.current],
+  'evil-save-modified-and-close': () => (E.current.modified ? [E.current] : []),
   'evil-write-all': () => E.buffers.slice(),
   'evil-save-and-quit-all': () => E.buffers.slice(),
 };
@@ -223,6 +223,7 @@ H.formatOnSave = (name: string, args: SchemeValue[]) => {
   if (!pick) return null;
   const bs = pick(args);
   if (bs.length === 1 && bs[0].excerpt) {
+    Ed.checkExcerptSave(bs[0]);
     if (!Ed.excerptBounds(bs[0])) return null;
     bs[0] = bs[0].excerpt.source;
   }

@@ -854,6 +854,13 @@ function denyExcerpt(b: EdBuffer, why: string): never {
   if (command) command.failed = true;
   return signal('user-error', why);
 }
+function checkExcerptSave(b: EdBuffer) {
+  const command = excerptCommands.get(b);
+  if (command?.attempted && !command.sealed)
+    return denyExcerpt(b, 'Cannot save an excerpt in the same command that edits it. Save separately.');
+  const { source } = b.excerpt!;
+  if (source.readOnly || source.fileFormat?.binary) return signal('buffer-read-only', source);
+}
 function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCommand {
   const excerpt = b.excerpt!, source = excerpt.source;
   const window = selWin();
@@ -3661,7 +3668,12 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
       return false;
     };
     if (cursors) await cursors.run(def, b, invoke); else await invoke();
-    if (excerpt && !outerExcerpt) finishExcerptCommand(excerpt);
+    if (excerpt && !outerExcerpt) {
+      // Auto-fill belongs to self-insert, not to the observers of the finished command.
+      if (!excerpt.failed && excerpt.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command'))
+        hooks.autoFill?.(b);
+      finishExcerptCommand(excerpt);
+    }
   }
   catch (e) { if (excerpt) excerpt.failed = true; failed = true; reportError(e); flushReplay(); }
   finally {
@@ -5126,7 +5138,7 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd,
-  makeFenceExcerpt, releaseExcerpt, excerptBounds, syncExcerpt,
+  makeFenceExcerpt, releaseExcerpt, excerptBounds, syncExcerpt, checkExcerptSave,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
