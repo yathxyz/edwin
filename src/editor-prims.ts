@@ -460,10 +460,6 @@ D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does no
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => { cur().modified = truthy(f); return f; });
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
-CMD('switch-to-buffer', 'BSwitch to buffer: ', 'BUFFER-OR-NAME', 'Display BUFFER-OR-NAME in the window, creating it if needed.', ([n]) => {
-  const b = n instanceof Ed.Buffer ? n : Ed.getBufferCreate(str(n));
-  Ed.setWindowBuffer(b); return b;
-});
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
   if (b.minibuf) return false;
@@ -746,16 +742,18 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
       onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
   });
 blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
-  'Read a choice in the minibuffer. OPTIONS is an alist: kind (history and ranking), default, label, annotate, order (ranked, source or unfiltered), and incremental. C-g quits.',
+  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
   ([prompt, table, predicate, require, initial, options]) => {
     const pred = L.absent(predicate) ? null : L.toFn(predicate);
-    const rows = table instanceof Map ? [...table.keys()] : Array.isArray(table) ? table : arr(table);
+    const snapshot = typeof table === 'function' ? L.apply(table, []) : table;
+    const rows = snapshot instanceof Map ? [...snapshot.keys()] : Array.isArray(snapshot) ? snapshot : arr(snapshot);
     const choices = !pred && rows.every(row => typeof row === 'string') ? rows as string[] :
       (pred ? rows.filter(row => truthy(L.apply(pred, [row]))) : rows).map(row => {
         const key = row instanceof L.Pair ? row.car : row;
         return key instanceof Sym ? key.name : str(key);
       });
     const opts: EdMiniOpts = { require: !L.absent(require), keepOrder: true, history: [] };
+    let onExit: SchemeProcedure | undefined;
     if (!L.absent(options)) for (const entry of arr(options)) {
       if (!(entry instanceof L.Pair) || !(entry.car instanceof Sym)) return signal('wrong-type-argument', 'Expected a completion option pair', entry);
       const value = entry.cdr;
@@ -764,6 +762,8 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         case 'default': opts.def = str(value); break;
         case 'label': { const fn = L.toFn(value); opts.label = key => str(L.apply(fn, [key])); break; }
         case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [key])); break; }
+        case 'on-select': { const fn = L.toFn(value); opts.onSelect = (key, text) => { L.apply(fn, [key ?? false, text]); }; break; }
+        case 'on-exit': onExit = L.toFn(value); break;
         case 'incremental': opts.incrementalRank = truthy(value); break;
         case 'order': {
           opts.keepOrder = value === intern('unfiltered');
@@ -773,7 +773,11 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         default: return signal('user-error', 'Unknown completion option', entry.car);
       }
     }
-    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices, opts);
+    const reading = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices, opts), exited = onExit;
+    return exited ? reading.then(
+      value => { L.apply(exited, [value]); return value; },
+      error => { L.apply(exited, [false]); throw error; },
+    ) : reading;
   });
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
   ([prompt]) => Ed.yesOrNo(str(prompt)));
@@ -1247,7 +1251,7 @@ D('%resolve-visit-path', 'PATH BACKGROUND', 'Resolve PATH on the current file ba
   return r ?? false;
 });
 const visitFile = D<SchemeProcedure>('visit-file', 'FILE [BACKGROUND]', 'Visit FILE without testing for a directory. With BACKGROUND, leave input available while opening it.', ([name, background]) =>
-  visit(str(name), true, truthy(background)));
+  Ed.visit(str(name), true, truthy(background)));
 visitFile.gen = function* (args) {
   const result = visitFile(args);
   return result instanceof Promise && L.S.canSuspendHere() ? (yield new L.S.Block(result, 'visit-file')) as SchemeValue : result;
@@ -1695,60 +1699,47 @@ CMD('save-buffers-kill-terminal', async () => {
   if (truthy(go)) { guardBrainDraftsOnExit(); Ed.hooks.killEmacs(0); }
   return false;
 });
-/* ---------- consult-style commands: pick from a live list with preview ---------- */
-CMD('consult-line', async () => {
-  const b = cur(), w = E.sel!, t = b.text, lines = t.split('\n'), start = b.pt, startScroll = w.start;
-  const width = String(lines.length).length;
-  const items = lines.map((l, i) => String(i + 1).padStart(width) + ' ' + l).filter(l => l.trim().length > width);
-  const cl = Ed.lineNo(t, b.pt);
-  let picked = null, cancelled = true;
-  try {
-    picked = await Ed.readMini('Go to line: ', '', () => items, { kind: 'consult-line', require: true, keepOrder: true,
-      def: items.find(l => +l.slice(0, width) === cl),
-      onSelect: c => { if (!c) return; b.pt = Math.min(t.length, Ed.lineStartOf(t, +c.slice(0, width))); E.recenter = 'center'; } });
-    cancelled = false;
-  } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
-  return [+picked.slice(0, width)];
-}, 'line', 'Jump to a line chosen by searching its text, with live preview (SPC s s).', ([n]) => {
-  const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = Ed.lineStartOf(b.rope, n as number); b.pt = EvilCore.firstNonBlank(b.rope, b.pt); E.recenter = 'center'; return false;
+/* Positional facts for whole-buffer listings, including the final empty line, if any. */
+D('%buffer-lines', '', 'Vector of the full buffer lines, without their newlines, in order.', () => cur().text.split('\n'));
+D('%absolute-line-position', 'LINE [INDENTED [BUFFER]]', 'Position at the start of absolute LINE, or at its first non-blank character when INDENTED is non-#f.', ([n, indented, b]) => {
+  const rope = Ed.toBuffer(b ?? false).rope, start = Ed.lineStartOf(rope, num(n));
+  return (truthy(indented) ? EvilCore.firstNonBlank(rope, start) : start) + 1;
 });
-/* The definitions of B for consult-imenu: its grammar's, from the tree (syntax.ts), else what these patterns find.
-   A Lisp buffer's items are its definitions: the column-0 forms whose head is one of its dialect's defining words
-   (Ed.lispDefiners), each by the name after it, past a ' (defalias 'f), a Clojure metadata ^:private and the ( of a
-   curried define or a defstruct with options. */
-function imenuItems(b: EdBuffer) {
+
+/* A preview moves the original buffer during recursive edit, not the minibuffer.
+   The owning Scheme caller decides when to restore the saved point and scroll. */
+D('%point-preview', '', 'Capture point and window start. Return a procedure that previews a one-based position, or restores point and scroll when called with #f.', () => {
+  const b = cur(), w = E.sel, pt = b.pt, start = w?.start ?? 0, recenter = E.recenter;
+  return ([p]: SchemeValue[]) => {
+    if (p === false) {
+      b.pt = pt;
+      if (w) w.start = start;
+      if (E.sel === w) E.recenter = recenter;
+    } else {
+      b.pt = num(p) - 1;
+      if (E.sel === w) E.recenter = 'center';
+    }
+    return false;
+  };
+});
+
+/* The buffer's definitions from its grammar's tags query, else its dialect's defining forms
+   (past quote, Clojure metadata and an opening parenthesis before the name), or paragraph headings. */
+D('%buffer-definitions', '', 'Vector of #(NAME KIND POSITION) definitions in the full buffer, in source order. Positions are one-based.', () => {
+  const b = cur();
   const tagged = Ed.syntax ? Ed.syntax.imenu(b) : null;
-  if (tagged) return tagged;
-  const t = b.text, out: { name: string; kind: string; pos: number }[] = [], dialect = Ed.lispDialect(b);
+  if (tagged) return tagged.map(({ name, kind, pos }) => [name, kind, pos + 1]);
+  const t = b.text, out: SchemeValue[][] = [], dialect = Ed.lispDialect(b);
   if (dialect) {
     const heads = Ed.lispDefiners[dialect].map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const re = new RegExp(`^\\((${heads})\\s+(?:'|\\^[^\\s()[\\]{}"]+\\s+)*\\(?([^\\s()[\\]{}"']+)`, 'gm'); let m: RegExpExecArray | null;
-    while ((m = re.exec(t))) out.push({ name: m[2], kind: m[1], pos: m.index });
+    while ((m = re.exec(t))) out.push([m[2], m[1], m.index + 1]);
   } else {
     const re = /^(\S.{0,60})$/gm; let m: RegExpExecArray | null;
-    while ((m = re.exec(t))) if (/^[A-Z#*]/.test(m[1]) && m.index > 0 && t[m.index - 1] === '\n' && (m.index < 2 || t[m.index - 2] === '\n')) out.push({ name: m[1], kind: 'paragraph', pos: m.index });
+    while ((m = re.exec(t))) if (/^[A-Z#*]/.test(m[1]) && m.index > 0 && t[m.index - 1] === '\n' && (m.index < 2 || t[m.index - 2] === '\n')) out.push([m[1], 'paragraph', m.index + 1]);
   }
   return out;
-}
-CMD('consult-imenu', async () => {
-  const b = cur(), items = imenuItems(b), w = E.sel!, start = b.pt, startScroll = w.start;
-  if (!items.length) signal('user-error', 'No definitions found in this buffer');
-  const names = items.map((it, i) => it.name + (items.findIndex(x => x.name === it.name) !== i ? ' <' + (i + 1) + '>' : ''));
-  let cancelled = true, v;
-  try {
-    v = await Ed.readMini('Go to definition: ', '', () => names, { kind: 'imenu', require: true, keepOrder: true,
-      annotate: c => items[names.indexOf(c)].kind,
-      onSelect: c => { if (!c) return; b.pt = items[names.indexOf(c)].pos; E.recenter = 'center'; } });
-    cancelled = false;
-  } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
-  return [items[names.indexOf(v)].pos + 1];
-}, 'position', 'Jump to a definition or heading in this buffer, with live preview (SPC s i).', ([p]) => { const b = cur(); EvilCore.pushJump(b, b.pt); b.pt = (p as number) - 1; E.recenter = 'top'; return false; });
-CMD('consult-recent-file', async () => {
-  const files = Ed.hooks.recentVisits?.(false) ?? [];
-  return [await Ed.readMini('Recent file: ', '', () => files, {
-    kind: 'file', require: true, label: Stack.displayPath, keepOrder: true, incrementalRank: true,
-  })];
-}, 'file', 'Visit a recently opened file (SPC f r).', ([f]) => Ed.visitInBackground(f as string));
+});
 CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */

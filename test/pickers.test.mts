@@ -60,3 +60,34 @@ test('M-x passes the prefix, honors narrowing and read-only, and groups edits wi
   assert.deepEqual(ev('(vector (point-min) (point-max) (point))'), [5, 11, 6]);
   assert.equal(sibling.pt, 4);
 });
+
+test('recent-file uses visits rather than the saved-file inventory', async () => {
+  Ed.Store.set('recent-visited.txt', 'visited');
+  Ed.Store.set('recent-unvisited.txt', 'unvisited');
+  const visited = ev('(find-file "recent-visited.txt")');
+  ev('(kill-buffer (current-buffer))');
+  await keys('<cmd:consult-recent-file>');
+  const choices = Ed.miniCandidates();
+  assert.equal(choices[0], 'recent-visited.txt');
+  assert.ok(!choices.includes('recent-unvisited.txt'));
+  await keys('RET');
+  assert.equal(E.current.file, 'recent-visited.txt');
+  assert.equal(E.current.text, 'visited');
+  assert.notEqual(E.current, visited);
+});
+
+test('buffer and bookmark pickers select, reopen and forget a recorded file position', async () => {
+  Ed.Store.set('bookmark-file.txt', 'first\nsecond\nthird');
+  ev('(find-file "bookmark-file.txt") (goto-char 8)');
+  await choose('bookmark-set', 'record-second-line');
+  await choose('switch-to-buffer', 'new-bookmark-window-buffer');
+  assert.equal(E.current.name, 'new-bookmark-window-buffer');
+  ev('(kill-buffer "bookmark-file.txt")');
+  await choose('bookmark-jump', 'record-second-line');
+  assert.equal(E.current.file, 'bookmark-file.txt');
+  assert.equal(ev('(point)'), 8);
+  await choose('bookmark-delete', 'record-second-line');
+  await keys('<cmd:bookmark-jump>');
+  assert.ok(!Ed.miniCandidates().includes('record-second-line'));
+  await keys('C-g');
+});

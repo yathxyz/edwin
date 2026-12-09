@@ -466,6 +466,49 @@ test('attached project picker releases a paged inventory while the next page is 
   } finally { Ed.sync = before; }
 });
 
+test('switching project opens the new tab’s file picker once and reuses that tab', async () => {
+  const dir = 'picker-switch-fixture/', path = `${dir}nested/entry.txt`;
+  const before = L.get('project-switch-use-tabs'), root = L.get('project-root');
+  const origin = Ed.getBufferCreate('project switch origin');
+  const frame = Ed.makeFrame(null, { buffer: origin, backend: { size: () => ({ cols: 80, rows: 24 }), draw: () => {} } });
+  Ed.Store.set(path, 'project entry');
+  L.set('project-root', false);
+  L.set('project-switch-use-tabs', true);
+  const inventory = (name: string) => Ed.jobs.list().find((job: { name: string }) => job.name === name).promise;
+  try {
+    const workspace = frame.tab;
+    await keys('<cmd:project-switch-project>');
+    assert.equal(E.mini.prompt, 'Switch to project: ');
+    assert.equal(Ed.miniView().items[0].ann, 'default project');
+    await inventory('Project folders');
+    await type(dir);
+    await keys('RET');
+    const project = frame.tab;
+    assert.notEqual(project, workspace);
+    assert.equal(E.mini.prompt, `Find file in ${dir}: `);
+    await inventory('Project files');
+    await keys('RET');
+    assert.equal(E.current.file, path);
+
+    await keys('<cmd:tab-first>');
+    assert.equal(frame.tab, workspace);
+    await keys('<cmd:project-switch-project>');
+    await inventory('Project folders');
+    await keys('M-p');
+    assert.equal(E.minibuf.text, dir, 'project history is independent of file history');
+    await keys('RET');
+    assert.equal(E.mini, null);
+    assert.equal(frame.tab, project);
+    assert.equal(E.current.file, path);
+  } finally {
+    if (frame.mini) await keys('C-g');
+    L.set('project-switch-use-tabs', before);
+    L.set('project-root', root);
+    frame.destroy();
+    Ed.Store.del(path);
+  }
+});
+
 test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
   show('palette-rank-origin', '');
   const brain = Promise.withResolvers<BrainRow[]>(), refreshStarted = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();

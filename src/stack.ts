@@ -1,6 +1,6 @@
 /* The rest of the daily desktop stack: savehist, save-place, recentf and prescient persistence,
-   calc, yasnippet, the Modus theme commands, project-find-file / project-find-regexp /
-   project-switch-project, the which-key delay, Evil state cursors and snipe highlights.
+   calc, yasnippet, the Modus theme commands, project inventory and search,
+   the which-key delay, Evil state cursors and snipe highlights.
    Loads before evil-ex.ts (boot evaluates init.scm, which uses define-snippet and the
    variables below), so hooks that evil-ex.ts sets are wrapped once the page has loaded. */
 (function () {
@@ -533,33 +533,39 @@ D('project-folders', '', 'The top-level folders represented in the bounded proje
   await Ed.jobs.wait(job);
   return listOf([...dirs].sort());
 });
-CMD('project-switch-project', async () => {
-  const found = new Set<string>(), frame = E.frame || E.implicit;
-  let dirs = ['/'], job: EdJob<void> | undefined;
-  const opts: EdMiniOpts = { kind: 'project', require: true, incrementalRank: true, keepOrder: true,
-    annotate: d => d === '/' ? 'default project' : '', onExit: () => job?.cancel() };
-  const answer = Ed.readMini('Switch to project: ', '', () => dirs, opts);
-  const scope = projectHome(), active = () => frame.mini?.opts === opts && !frame.mini.done;
-  job = Ed.jobs.start({ name: 'Project folders', quiet: true }, async ctx => {
-    const status = await projectFiles(scope, ctx, names => {
-      const before = found.size;
-      projectFolders(found, names);
-      if (before === found.size || !active()) return;
-      dirs = ['/', ...found];
-      Ed.withFrame(frame, Ed.refreshMini);
-    });
-    if (status.truncated && active()) {
-      frame.mini!.status = ` [Showing first ${dirs.length - 1} project folders found]`;
-      Ed.scheduleRender();
+Ed.blockingEditorPrimitive('%read-project-folder', 'PROMPT HISTORY FIRST ANNOTATION',
+  'Read a folder from the bounded workspace inventory. FIRST is the initial candidate with ANNOTATION.',
+  async ([prompt, history, first, annotation]) => {
+    const initial = str(first), defaultAnnotation = str(annotation), found = new Set<string>(), frame = E.frame || E.implicit;
+    let dirs = [initial], job: EdJob<void> | undefined;
+    const opts: EdMiniOpts = { kind: str(history), require: true, incrementalRank: true, keepOrder: true,
+      annotate: dir => dir === initial ? defaultAnnotation : '', onExit: () => job?.cancel() };
+    const answer = Ed.readMini(str(prompt), '', () => dirs, opts);
+    const scope = projectHome(), active = () => frame.mini?.opts === opts && !frame.mini.done;
+    if (active()) {
+      job = Ed.jobs.start({ name: 'Project folders', quiet: true }, async ctx => {
+        const status = await projectFiles(scope, ctx, names => {
+          if (!active() || ctx.cancelled) return;
+          const before = found.size;
+          projectFolders(found, names);
+          if (before === found.size) return;
+          dirs = [initial, ...found];
+          Ed.withFrame(frame, Ed.refreshMini);
+        });
+        if (status.truncated && active() && !ctx.cancelled) {
+          frame.mini!.status = ` [Showing first ${found.size} project folders found]`;
+          Ed.scheduleRender();
+        }
+      });
+      void job.promise.catch(error => {
+        if (active() && job?.state !== 'cancelled' && !L.isQuit(error))
+          Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
+      });
     }
+    return answer;
   });
-  void job.promise.catch(error => { if (active() && !L.isQuit(error)) Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); }); });
-  return [await answer];
-}, 'DIR', 'Switch to a project (/ for the default workspace), opening a file picker unless its project tab already exists (SPC p p).', async ([d]: SchemeValue[]) => {
-  if (Ed.tabs.switchProject(d === '/' ? null : str(d))) return false;
-  await Ed.callInteractively(intern('project-find-file'));
-  return false;
-});
+D('%switch-project-tab', 'ROOT', 'Switch to an existing project tab, or set up ROOT (#f for the default). Return #t if a tab already existed.',
+  ([root]: SchemeValue[]) => Ed.tabs.switchProject(root === false ? null : str(root)));
 const { grepLines, projectGrepJob } = globalThis.EdProjectGrep;
 EdPool.define('project-grep', projectGrepJob, [grepLines]);
 const MAX_PROJECT_HITS = 5000, GREP_IN_FLIGHT = 4;

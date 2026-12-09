@@ -1058,37 +1058,21 @@ D('markdown-outline-headings', '', 'Vector of #(START LEVEL LINE-END) for access
   return rows;
 });
 
-/* ---------- imenu: the headings ---------- */
-function imenuItems(b: EdBuffer) {
-  const out: MdImenuItem[] = [], re = rx('notes-md-heading-regexp', 'gm'), t = b.text, fm = frontMatterEnd(b);
-  let m;
-  while ((m = re.exec(t))) {
+/* The heading lexer supplies titles and levels, before a consumer indents them for display. */
+function* imenuHeadings(b: EdBuffer) {
+  const t = b.text, fm = frontMatterEnd(b);
+  for (const m of t.matchAll(rx('notes-md-heading-regexp', 'gm'))) {
     if (m.index <= fm || inFence(b, m.index)) continue;
     const close = CLOSE_HEADING.exec(m[0]), title = close ? m[0].slice(m[1].length, close.index).trim() : m[2];
-    out.push({ name: '  '.repeat(m[1].length - 1) + title, kind: 'heading', pos: m.index });
+    yield { title, level: m[1].length, pos: m.index };
   }
-  return out;
+}
+function imenuItems(b: EdBuffer): MdImenuItem[] {
+  return Array.from(imenuHeadings(b), ({ title, level, pos }) => ({ name: '  '.repeat(level - 1) + title, kind: 'heading', pos }));
 }
 D('markdown-imenu-items', '[buffer]', 'The imenu items of BUFFER: its headings as (name kind . position), position 1-based.', ([bb]: SchemeValue[]) => listOf(imenuItems(Ed.toBuffer(bb === undefined ? false : bb)).map(it => new L.Pair(it.name, new L.Pair(intern(it.kind), it.pos + 1)))));
-{
-  const orig = L.toFn(intern('consult-imenu'));
-  const spec = async () => {
-    const b = cur();
-    if (!isMd(b)) return (orig.interactive as () => unknown)();
-    const items = imenuItems(b), w = E.sel, start = b.pt, startScroll = w ? w.start : 0;
-    if (!items.length) signal('user-error', 'No headings found in this buffer');
-    const names = items.map((it, i) => it.name + (items.findIndex(x => x.name === it.name) !== i ? ' <' + (i + 1) + '>' : ''));
-    let cancelled = true, v;
-    try {
-      v = await Ed.readMini('Go to heading: ', '', () => names, { kind: 'imenu', require: true, keepOrder: true, annotate: c => items[names.indexOf(c)].kind,
-        onSelect: c => { if (!c) return; b.pt = items[names.indexOf(c)].pos; E.recenter = 'center'; } });
-      cancelled = false;
-    } finally { if (cancelled) { b.pt = start; if (w) w.start = startScroll; } }
-    return [items[names.indexOf(v)].pos + 1];
-  };
-  const g: SchemeProcedure = CMD('consult-imenu', spec, orig.params as string, orig.doc as string, (args: SchemeValue[]) => orig(args));
-  if (orig.props) g.props = new Map(orig.props);
-}
+D('%markdown-heading-facts', '', 'Vector of #(TITLE LEVEL POSITION) for imenu headings in the current buffer, with one-based positions.', () =>
+  Array.from(imenuHeadings(cur()), ({ title, level, pos }) => [title, level, pos + 1]));
 
 /* ---------- wiki-capf: the corfu popup after [[ ---------- */
 function wikiPrefix(b: EdBuffer) {

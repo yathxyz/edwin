@@ -1,25 +1,18 @@
-/* One minibuffer, six sources. Preview never calls a visiting or switching command. */
+/* Live completion sources and their read-only minibuffer previews. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E;
-const KINDS = ['b', 'r', 'f', 'n', 't', 'c'] as const;
-type Kind = typeof KINDS[number];
-const KIND_LABEL: Record<Kind, string> = { b: 'Buffer', r: 'Recent file', f: 'Project file', n: 'Note', t: 'Task', c: 'Command' };
-const kindOf = (input: string) => input[1] === ':' && Object.hasOwn(KIND_LABEL, input[0]) ? input[0] as Kind : null;
-function queryOf(input: string) {
-  const kind = kindOf(input);
-  if (!kind) return input;
-  const query = input.slice(2);
-  // History can recall a Brain choice outside the initial recent results.
-  return kind === 'n' || kind === 't' ? query.replace(/ \[Brain [^\]]+\]$/, '') : query;
-}
+type SourceKind = 'buffer' | 'recent-file' | 'project-file' | 'brain-note' | 'brain-task' | 'command';
+type Source = { kind: SourceKind; prefix: string; annotation: string; group: number; keys: string[] };
+type SourceSpec = [SchemeSym & { name: SourceKind }, string, string];
+const isBrain = (kind?: SourceKind) => kind === 'brain-note' || kind === 'brain-task';
 type Preview = { buffer: EdBuffer; point: number; start: number };
 type PreviewData = Preview | null | Promise<Preview | null>;
-type Pick = { label: string; exact?: string[] } & (
-  | { kind: 'b'; buffer: EdBuffer }
-  | { kind: 'r' | 'f'; file: string; backend?: EdProjectScope['kind'] }
-  | { kind: 'n' | 't'; row: BrainPickerRow }
-  | { kind: 'c' }
+type Pick = { label: string; source: Source; exact?: string[] } & (
+  | { kind: 'buffer'; buffer: EdBuffer }
+  | { kind: 'recent-file' | 'project-file'; file: string; backend?: EdProjectScope['kind'] }
+  | { kind: 'brain-note' | 'brain-task'; row: BrainPickerRow }
+  | { kind: 'command' }
 );
 
 const live = (buffer: EdBuffer): Preview => ({ buffer, point: buffer.pt, start: buffer.lastStart || 0 });
@@ -49,26 +42,29 @@ function previewWindow(frame: EdFrameState, origin: EdWindow) {
   };
 }
 
-async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdBrainPicker): Promise<Pick | null> {
+async function readPreviewCandidate(prompt: SchemeValue, history: string, specs: SourceSpec[], jobName: string): Promise<SchemeValue> {
   const owner = E.frame, frame = owner || E.implicit, origin = frame.sel;
-  if (!origin) return null;
-  const preview = previewWindow(frame, origin), files = Ed.host.files;
-  const remote = Ed.hooks.remoteFiles, scope = Stack.projectScope(origin.buffer), root = scope.root;
+  if (!origin) return false;
+  const preview = previewWindow(frame, origin), files = Ed.host.files, remote = Ed.hooks.remoteFiles;
+  const sources: Source[] = specs.map(([kind, prefix, annotation], group) => ({ kind: kind.name, prefix, annotation, group, keys: [] }));
+  const byKind = new Map(sources.map(source => [source.kind, source]));
+  const project = byKind.get('project-file'), scope = project && Stack.projectScope(origin.buffer), root = scope?.root;
+  const brainSources = sources.filter(source => isBrain(source.kind)), brain = brainSources.length ? globalThis.EdBrainPicker : undefined;
+  const buffer = byKind.get('buffer'), recent = byKind.get('recent-file'), command = byKind.get('command');
   let cancelPreview: (() => void) | undefined, projectJob: EdJob<void> | undefined;
   const openFiles = new Map<string, EdBuffer>(), sharedFiles = new Map<string, EdBuffer>();
   const picks = new Map<string, Pick>();
-  const groups: Record<Kind, string[]> = { b: [], r: [], f: [], n: [], t: [], c: [] };
   function add(key: string, pick: Pick) {
     if (picks.has(key)) return;
     picks.set(key, pick);
-    groups[pick.kind].push(key);
+    pick.source.keys.push(key);
   }
   for (const b of E.buffers) {
-    if (b.file) (b.shared ? sharedFiles : openFiles).set(b.file, b);
-    if (b.shared && typeof b.id === 'string') sharedFiles.set(b.id, b);
-    if (projectOnly || b.name.startsWith(' ')) continue;
-    const name = b.name;
-    add(`b:${name}`, { kind: 'b', label: name, buffer: b });
+    if (recent || project) {
+      if (b.file) (b.shared ? sharedFiles : openFiles).set(b.file, b);
+      if (b.shared && typeof b.id === 'string') sharedFiles.set(b.id, b);
+    }
+    if (buffer && !b.name.startsWith(' ')) add(buffer.prefix + b.name, { source: buffer, kind: 'buffer', label: b.name, buffer: b });
   }
   function fileBuffer(name: string, backend?: EdProjectScope['kind']) {
     if (backend === 'served') return sharedFiles.get(name);
@@ -105,27 +101,31 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
       return text === null ? null : textPreview(label, text.length > 65536 ? text.slice(0, 65536) + '\n…' : text);
     } catch { return null; }
   }
-  function addFile(kind: 'r' | 'f', file: string) {
-    add(projectOnly ? file : `${kind}:${file}`, { kind, label: Stack.displayPath(file), file, backend: kind === 'f' ? scope.kind : undefined });
+  function addFile(source: Source, file: string, kind: 'recent-file' | 'project-file', backend?: EdProjectScope['kind']) {
+    add(source.prefix + file, { source, kind, label: Stack.displayPath(file), file, backend });
   }
-  if (!projectOnly) {
-    for (const name of Ed.hooks.recentVisits?.(false) ?? []) addFile('r', name);
-    for (const name of Ed.commandNames()) add(`c:${name}`, { kind: 'c', label: name });
+  if (recent) for (const name of Ed.hooks.recentVisits?.(false) ?? []) addFile(recent, name, 'recent-file');
+  if (command) for (const name of Ed.commandNames()) add(command.prefix + name, { source: command, kind: 'command', label: name });
+  let all: string[] | undefined;
+  const sourceOf = (input: string) => sources.find(source => source.prefix && input.startsWith(source.prefix));
+  function queryOf(input: string, source: Source | undefined) {
+    if (!source) return input;
+    const query = input.slice(source.prefix.length);
+    // History can recall a Brain choice outside the initial recent results.
+    return isBrain(source.kind) ? query.replace(/ \[Brain [^\]]+\]$/, '') : query;
   }
-  let all = projectOnly ? [] : KINDS.flatMap(kind => groups[kind]);
   const complete = (input: string) => {
     const pick = picks.get(input);
     if (pick) return pick.exact ??= [input]; // TAB and history can round-trip the candidate key.
-    const kind = projectOnly ? 'f' : kindOf(input);
-    return kind ? groups[kind] : all;
+    return sourceOf(input)?.keys ?? (all ??= sources.length === 1 ? sources[0].keys : sources.flatMap(source => source.keys));
   };
 
   function previewPick(pick: Pick, current: () => boolean): PreviewData {
     switch (pick.kind) {
-      case 'b': return live(pick.buffer);
-      case 'r': case 'f': return previewFile(pick.file, pick.label, current, pick.backend);
-      case 'n': case 't': return brain!.preview(pick.row.id).then(text => current() ? textPreview(`*${pick.label}*`, text, 'markdown-mode') : null);
-      case 'c': {
+      case 'buffer': return live(pick.buffer);
+      case 'recent-file': case 'project-file': return previewFile(pick.file, pick.label, current, pick.backend);
+      case 'brain-note': case 'brain-task': return brain!.preview(pick.row.id).then(text => current() ? textPreview(`*${pick.label}*`, text, 'markdown-mode') : null);
+      case 'command': {
         const command = L.intern(pick.label), fn = L.fnOrNull(command), keys = Ed.whereIs(command);
         const docs = fn && Ed.hooks.loadPrimitiveDocs?.(fn);
         const help = () => textPreview(`*${pick.label}*`, `${pick.label}${keys.length ? `\nKeys: ${keys.join(', ')}` : ''}\n\n${fn?.doc || ''}`, 'special-mode');
@@ -158,45 +158,45 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
     else preview.clear();
   }
   function publishBrain() {
-    const m = active();
-    if (!brain || !m) return;
+    if (!active()) return;
     const seen = new Set<string>();
-    const fresh: { n: string[]; t: string[] } = { n: [], t: [] };
+    const fresh = new Map(brainSources.map(source => [source, [] as string[]]));
     for (const rows of [recentBrain, foundBrain]) for (const row of rows) {
-      const kind = row.kind === 'note' ? 'n' : row.kind === 'task' ? 't' : null;
-      if (!kind || seen.has(row.id)) continue;
+      const kind = row.kind === 'note' ? 'brain-note' : row.kind === 'task' ? 'brain-task' : null;
+      const source = kind && byKind.get(kind);
+      if (!kind || !source || seen.has(row.id)) continue;
       seen.add(row.id);
       // The key, unlike the label, must distinguish equal titles and survive new search results.
-      const key = `${kind}:${row.title} [Brain ${row.id}]`;
-      fresh[kind].push(key);
-      if (!picks.has(key)) picks.set(key, { kind, label: row.title, row });
+      const key = `${source.prefix}${row.title} [Brain ${row.id}]`;
+      fresh.get(source)!.push(key);
+      if (!picks.has(key)) picks.set(key, { source, kind, label: row.title, row });
     }
     let changed = false;
-    for (const kind of ['n', 't'] as const) {
-      const old = groups[kind], next = fresh[kind];
+    for (const [source, next] of fresh) {
+      const old = source.keys;
       if (old.length === next.length && old.every((key, i) => key === next[i])) continue;
       const nextKeys = new Set(next);
       for (const key of old) if (!nextKeys.has(key)) picks.delete(key);
-      groups[kind] = next;
+      source.keys = next;
       changed = true;
     }
     if (!changed) return;
     refresh();
   }
   function refresh() {
-    if (!projectOnly) all = KINDS.flatMap(kind => groups[kind]);
+    all = undefined;
     Ed.refreshMini();
   }
   let refreshTimer: number | undefined, nextFile = 0, onDrain: (() => void) | undefined;
   const pendingFiles: string[] = [];
   function flushFiles() {
-    if (!active()) return;
+    if (!project || !scope || !active()) return;
     if (nextFile < pendingFiles.length) {
-      const previous = groups.f, deadline = performance.now() + 6;
-      groups.f = previous.slice();
-      do { addFile('f', pendingFiles[nextFile++]); }
+      const previous = project.keys, deadline = performance.now() + 6;
+      project.keys = previous.slice();
+      do { addFile(project, pendingFiles[nextFile++], 'project-file', scope.kind); }
       while (nextFile < pendingFiles.length && performance.now() < deadline);
-      if (groups.f.length === previous.length) groups.f = previous;
+      if (project.keys.length === previous.length) project.keys = previous;
       else Ed.withFrame(frame, refresh);
     }
     if (nextFile < pendingFiles.length) {
@@ -215,8 +215,8 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
   function onChange(input: string) {
     if (!brain) return;
     if (picks.has(input)) { ++searchVersion; clearTimeout(searchTimer); return; }
-    const kind = kindOf(input), query = queryOf(input).trim();
-    const next = query.length >= 2 && (!kind || kind === 'n' || kind === 't') ? query : '';
+    const source = sourceOf(input), query = queryOf(input, source).trim();
+    const next = query.length >= 2 && (!source || isBrain(source.kind)) ? query : '';
     if (next === typed) return;
     typed = next;
     const version = ++searchVersion;
@@ -233,24 +233,25 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
     }, 120);
   }
   const opts: EdMiniOpts = {
-    kind: projectOnly ? 'file' : 'command-palette', require: true, listOrder: true, incrementalRank: true,
-    query: input => picks.has(input) ? '' : projectOnly ? input : queryOf(input),
+    kind: history, require: true, listOrder: true, incrementalRank: true,
+    query: input => picks.has(input) ? '' : queryOf(input, sourceOf(input)),
     label: key => picks.get(key)!.label,
-    group: projectOnly ? undefined : key => KINDS.indexOf(picks.get(key)!.kind),
+    group: sources.length > 1 ? key => picks.get(key)!.source.group : undefined,
     annotate: key => {
       const pick = picks.get(key)!;
       let why = '';
       switch (pick.kind) {
-        case 'b': why = Ed.annotateBuffer(pick.label); break;
-        case 'r': case 'f': {
+        case 'buffer': why = Ed.annotateBuffer(pick.label); break;
+        case 'recent-file': case 'project-file': {
           const visiting = !!fileBuffer(pick.file, pick.backend);
           why = remote?.isPath(pick.file) ? visiting ? 'SSH (visiting)' : 'SSH' : visiting ? 'visiting' : '';
           break;
         }
-        case 'n': case 't': why = pick.row.annotation; break;
-        case 'c': why = Ed.annotateCommand(pick.label); break;
+        case 'brain-note': case 'brain-task': why = pick.row.annotation; break;
+        case 'command': why = Ed.annotateCommand(pick.label); break;
       }
-      return projectOnly ? why : KIND_LABEL[pick.kind] + (why ? '  ' + why : '');
+      const category = pick.source.annotation;
+      return category ? category + (why ? '  ' + why : '') : why;
     },
     onChange, onSelect,
     onExit: () => {
@@ -260,87 +261,80 @@ async function choosePalette(projectOnly: boolean, brain?: typeof globalThis.EdB
       Ed.withFrame(frame, preview.clear);
     },
   };
-  const prompt = projectOnly ? `Find file${root ? ' in ' + Stack.displayPath(root) : ''}: ` : 'Palette (b:/r:/f:/c:/n:/t:) ';
-  const answer = Ed.readMini(prompt, '', complete, opts);
+  const text = typeof prompt === 'string' ? prompt : L.apply(L.toFn(prompt), [root ?? false]) as string;
+  const answer = Ed.readMini(text, '', complete, opts);
   if (brain && active()) void brain.search().then(rows => {
     if (!active()) return;
     recentBrain = rows;
     Ed.withFrame(frame, publishBrain);
   }, () => {});
-  projectJob = Ed.jobs.start({
-    name: projectOnly ? 'Project files' : 'Palette project files',
-    owner: scope.kind === 'local' ? files!.resolve(root ?? files!.cwd) : root,
-    kind: scope.kind === 'ssh' || scope.kind === 'served' ? 'network' : 'work', quiet: true,
-  }, async ctx => {
-    ctx.onCancel(discardFiles);
-    function publish(names: string[], count: number) {
-      if (!active() || ctx.cancelled) return;
-      ctx.progress({ count, message: 'Files indexed' });
-      for (const name of names) pendingFiles.push(name);
-      if (refreshTimer !== undefined) return;
-      flushFiles();
-      if (refreshTimer === undefined)
-        refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
-    }
-    if (!active()) return;
-    const { truncated, skippedNames, skippedDirs } = await Stack.projectFiles(scope, ctx, publish);
-    ctx.throwIfCancelled();
-    clearTimeout(refreshTimer);
-    refreshTimer = undefined;
-    if (pendingFiles.length) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      onDrain = resolve;
-      flushFiles();
-      await promise;
+  if (project && scope) {
+    projectJob = Ed.jobs.start({
+      name: jobName,
+      owner: scope.kind === 'local' ? files!.resolve(root ?? files!.cwd) : root,
+      kind: scope.kind === 'ssh' || scope.kind === 'served' ? 'network' : 'work', quiet: true,
+    }, async ctx => {
+      ctx.onCancel(discardFiles);
+      function publish(names: string[], count: number) {
+        if (!active() || ctx.cancelled) return;
+        ctx.progress({ count, message: 'Files indexed' });
+        for (const name of names) pendingFiles.push(name);
+        if (refreshTimer !== undefined) return;
+        flushFiles();
+        if (refreshTimer === undefined)
+          refreshTimer = setTimeout(() => { refreshTimer = undefined; flushFiles(); }, 40);
+      }
+      if (!active()) return;
+      const { truncated, skippedNames, skippedDirs } = await Stack.projectFiles(scope, ctx, publish);
       ctx.throwIfCancelled();
-    }
-    const m = active();
-    if (!m || !(truncated || skippedNames || skippedDirs)) return;
-    const parts: string[] = [];
-    if (truncated) parts.push(`Showing first ${groups.f.length} files (inventory limit reached)`);
-    if (skippedNames) parts.push(`skipped ${skippedNames} non-UTF-8 ${skippedNames === 1 ? 'name' : 'names'}`);
-    if (skippedDirs) parts.push(`skipped ${skippedDirs} unreadable ${skippedDirs === 1 ? 'directory' : 'directories'}`);
-    const notice = parts.join('; ');
-    ctx.progress({ ...projectJob?.progress, message: notice });
-    m.status = ` [${notice}]`;
-    Ed.scheduleRender();
-  });
-  void projectJob.promise.catch(error => {
-    if (active() && projectJob?.state !== 'cancelled' && !L.isQuit(error))
-      Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
-  });
-  return picks.get(await answer)!;
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+      if (pendingFiles.length) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        onDrain = resolve;
+        flushFiles();
+        await promise;
+        ctx.throwIfCancelled();
+      }
+      const m = active();
+      if (!m || !(truncated || skippedNames || skippedDirs)) return;
+      const parts: string[] = [];
+      if (truncated) parts.push(`Showing first ${project.keys.length} files (inventory limit reached)`);
+      if (skippedNames) parts.push(`skipped ${skippedNames} non-UTF-8 ${skippedNames === 1 ? 'name' : 'names'}`);
+      if (skippedDirs) parts.push(`skipped ${skippedDirs} unreadable ${skippedDirs === 1 ? 'directory' : 'directories'}`);
+      const notice = parts.join('; ');
+      ctx.progress({ ...projectJob?.progress, message: notice });
+      m.status = ` [${notice}]`;
+      Ed.scheduleRender();
+    });
+    void projectJob.promise.catch(error => {
+      if (active() && projectJob?.state !== 'cancelled' && !L.isQuit(error))
+        Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
+    });
+  }
+  const pick = picks.get(await answer);
+  if (!pick) return false;
+  const kind = L.intern(pick.kind);
+  switch (pick.kind) {
+    case 'buffer': return [kind, pick.buffer];
+    case 'recent-file': case 'project-file': return [kind, pick.file, pick.backend ?? false];
+    case 'brain-note': case 'brain-task': return [kind, pick.row.id];
+    case 'command': return [kind, pick.label];
+  }
 }
 
-function visitPick(file: string, backend?: string) {
+Ed.blockingEditorPrimitive('%read-preview-candidate', 'PROMPT HISTORY SOURCES PROJECT-JOB',
+  'Read from ordered live SOURCES, a vector of #(kind prefix annotation). PROMPT can be a string or a procedure of the inventory root. Return #(kind value [backend]) or #f.',
+  ([prompt, history, sources, job]) => readPreviewCandidate(prompt, history as string, sources as SourceSpec[], job as string));
+
+L.D('%visit-listed-file', 'FILE BACKEND', 'Visit a listed file in the background on its explicit local or served backend.', ([file, backend]: SchemeValue[]) => {
   // Listings already identified regular files. Avoid the synchronous Dired stat
   // and attached-frame path routing; keep visits on the listing's backend.
-  if (backend === 'local') return Ed.openLocalFile(file, true, undefined, true, undefined, true);
-  if (backend === 'served' && (Ed.host.files || Ed.host.asyncFiles)) return Ed.sync.visit(file, true, true);
-  return Ed.visitInBackground(file);
-}
-
-L.CMD('project-find-file', async () => {
-  const pick = await choosePalette(true);
-  if (pick?.kind !== 'f') return L.signal('user-error', 'No project file selected');
-  return [pick.file, pick.backend ?? false];
-}, 'FILE &optional BACKEND', 'Find a project file with live preview (SPC p f).',
-([file, backend]: SchemeValue[]) => visitPick(file as string, typeof backend === 'string' ? backend : undefined));
-
-L.CMD('command-palette', '', '', 'Search buffers (b:), recent files (r:), project files (f:), Brain notes (n:), tasks (t:) and commands (c:).', async () => {
-  const brain = globalThis.EdBrainPicker;
-  const pick = await choosePalette(false, brain);
-  if (!pick) return false;
-  switch (pick.kind) {
-    case 'b': Ed.setWindowBuffer(pick.buffer); break;
-    case 'r': case 'f': await visitPick(pick.file, pick.backend); break;
-    case 'n': case 't': {
-      const b = await brain!.open(pick.row.id);
-      if (b && b !== E.win) Ed.setWindowBuffer(b);
-      break;
-    }
-    case 'c': await L.call('execute-extended-command', [pick.label]); break;
-  }
-  return false;
+  if (backend === 'local') return Ed.openLocalFile(file as string, true, undefined, true, undefined, true);
+  if (Ed.host.files || Ed.host.asyncFiles) return Ed.sync.visit(file as string, true, true);
+  return Ed.visitInBackground(file as string);
 });
+
+Ed.blockingEditorPrimitive('%open-brain-choice', 'ID', 'Open the Brain record ID and return its buffer or #f.',
+  ([id]) => globalThis.EdBrainPicker.open(id as string));
 })();

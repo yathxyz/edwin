@@ -4,6 +4,13 @@
 (define (picker-read prompt table require? options)
   (completing-read prompt table #f require? #f options))
 
+(define-command (switch-to-buffer buffer-or-name)
+  "Display BUFFER-OR-NAME in the window, creating it if needed."
+  (interactive "BSwitch to buffer: ")
+  (let ((buffer (get-buffer-create buffer-or-name)))
+    (set-window-buffer (selected-window) buffer)
+    buffer))
+
 (define (picker--buffer-key? key) (string-prefix? "b " key))
 (define (picker--file-key? key) (string-prefix? "f " key))
 (define (picker--label key) (substring key 2 (string-length key)))
@@ -23,8 +30,8 @@
                               (map (lambda (name) (string-append "f " name))
                                    (vector->list (saved-file-names #t))))
                       #f `((kind . "consult-buffer") (order . ranked)
-                            (default . ,(string-append "b " (buffer-name (other-buffer))))
-                            (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
+                           (default . ,(string-append "b " (buffer-name (other-buffer))))
+                           (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
   (if (picker--file-key? choice)
       (visit-file (picker--label choice) #t)
       (begin (switch-to-buffer (if (picker--buffer-key? choice) (picker--label choice) choice)) #f)))
@@ -68,5 +75,61 @@
        #f))))
 
 (for-each set-command-cooperative! '(consult-buffer find-file execute-extended-command))
+
+(define-command (consult-recent-file file)
+  "Visit a recently opened file (SPC f r)."
+  (interactive
+   (list (picker-read "Recent file: " (recentf-list) #t
+                      `((kind . "file") (label . ,file-display-name) (incremental . #t)))))
+  (visit-file file #t))
+
+(define (picker--bookmark-annotation record)
+  (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
+          (- (vector-ref record 2) 1)))
+
+(define-command (bookmark-set name)
+  "Remember this place under NAME (SPC b m)."
+  (interactive
+   (list (picker-read "Bookmark name: " (bookmark-records) #f
+                      `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))))
+  (store-bookmark! name (vector (buffer-name) (buffer-file-name) (point)))
+  (message "Set bookmark ~a" name)
+  #f)
+
+(define (picker--land-bookmark name buffer position)
+  (unless (buffer? buffer) (user-error "The buffer of bookmark ~a is gone" name))
+  (switch-to-buffer buffer)
+  (goto-char position)
+  (pulse-line))
+
+(define-command (bookmark-jump name)
+  "Go to the bookmark NAME (SPC RET)."
+  (interactive
+   (let ((records (bookmark-records)))
+     (list (picker-read "Jump to bookmark: " records #t
+                        `((kind . "bookmark") (order . ranked)
+                          (annotate . ,(lambda (name)
+                                         (picker--bookmark-annotation (hash-table-ref records name)))))))))
+  (let* ((record (or (hash-table-ref/default (bookmark-records) name #f)
+                     (user-error "No bookmark named ~a" name)))
+         (buffer (get-buffer (vector-ref record 0)))
+         (file (vector-ref record 1))
+         (position (vector-ref record 2)))
+    (if (or buffer (not file))
+        (picker--land-bookmark name buffer position)
+        (%call-with-editor-io-or-defer
+         (lambda () (picker--land-bookmark name (call-with-editor-io find-file file) position))))))
+
+(define-command (bookmark-delete name)
+  "Forget the bookmark NAME."
+  (interactive
+   (list (picker-read "Delete bookmark: " (bookmark-records) #t
+                      '((kind . "bookmark") (order . ranked)))))
+  (store-bookmark! name #f))
+
+(for-each set-command-cooperative! '(consult-recent-file bookmark-set bookmark-jump bookmark-delete))
+
+(require 'picker-project)
+(require 'picker-position)
 
 (provide 'pickers)

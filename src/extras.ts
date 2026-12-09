@@ -692,19 +692,22 @@ H.postCommand = (def, b, failed) => {
 const BM = 'edwin:bookmarks';
 function bookmarks(): Record<string, ExtrasBookmark> { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
 function saveBookmarks(m: Record<string, ExtrasBookmark>) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
-CMD('bookmark-set', async () => [await Ed.readMini('Bookmark name: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', def: cur().name })], 'name', 'Remember this place under NAME (SPC b m).', ([name]) => {
-  const b = cur(), m = bookmarks(); m[name as string] = { buffer: b.name, file: b.file, pt: b.pt }; saveBookmarks(m); Ed.message(`Set bookmark ${name}`); return false;
+D('bookmark-records', '', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION), with one-based positions.', () => {
+  const rows = new Map<SchemeValue, SchemeValue>();
+  for (const [name, x] of Object.entries(bookmarks())) rows.set(name, [x.buffer, x.file ?? false, x.pt + 1]);
+  return rows;
 });
-CMD('bookmark-jump', async () => [await Ed.readMini('Jump to bookmark: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', require: true, annotate: n => { const x = bookmarks()[n]; return x ? `${x.file || x.buffer} L${x.pt}` : ''; } })], 'name', 'Go to the bookmark NAME (SPC RET).', ([name]) => {
-  const x = bookmarks()[name as string]; if (!x) signal('user-error', `No bookmark named ${name}`);
-  const finish = (b: SchemeValue) => {
-    if (!(b instanceof Ed.Buffer)) return signal('user-error', `The buffer of bookmark ${name} is gone`);
-    Ed.setWindowBuffer(b); b.pt = Math.min(x.pt, b.rope.length); pulse(b); return false;
-  };
-  const b = Ed.getBuffer(x.buffer) || (x.file ? Ed.callWithEditorIO(intern('find-file'), [x.file]) : null);
-  return b instanceof Promise ? b.then(finish) : finish(b);
+D('store-bookmark!', 'NAME RECORD', 'Persist a bookmark record from bookmark-records, or delete NAME if RECORD is #f.', ([name, record]) => {
+  const key = str(name), table: Record<string, ExtrasBookmark> = Object.assign(Object.create(null), bookmarks());
+  if (record === false) delete table[key];
+  else {
+    if (!Array.isArray(record)) return signal('wrong-type-argument', 'Expected a bookmark record', record);
+    const [buffer, file, point] = record;
+    table[key] = { buffer: str(buffer), file: file === false ? null : str(file), pt: L.S.int(point, 'store-bookmark!') - 1 };
+  }
+  saveBookmarks(table);
+  return false;
 });
-CMD('bookmark-delete', async () => [await Ed.readMini('Delete bookmark: ', '', () => Object.keys(bookmarks()), { kind: 'bookmark', require: true })], 'name', 'Forget the bookmark NAME.', ([name]) => { const m = bookmarks(); delete m[name as string]; saveBookmarks(m); return false; });
 
 /* ---------- saving: before-save-hook (ws-butler, scm/prog.scm, is on it) ---------- */
 {
