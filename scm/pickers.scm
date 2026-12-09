@@ -4,12 +4,44 @@
 (define (picker-read prompt table require? options)
   (completing-read prompt table #f require? #f options))
 
+;; Keep the buffer objects behind the prompt's names so a selected row cannot
+;; resolve to a different buffer after a kill and name reuse.
+(define (picker--buffer-table prefix)
+  (let ((table (make-string-hash-table)))
+    (for-each (lambda (buffer)
+                (let ((name (buffer-name buffer)))
+                  (unless (string-prefix? " " name)
+                    (let ((key (string-append prefix name)))
+                      (unless (hash-table-contains? table key)
+                        (hash-table-set! table key buffer))))))
+              (buffer-list))
+    table))
+
+(define (picker--read-buffer-arguments prompt table default buffer options)
+  (let ((choice (picker-read prompt table #f (cons (cons 'default default) options))))
+    (list (or (hash-table-ref/default table choice #f)
+              (and (string=? choice default) buffer)
+              choice))))
+
+(define (picker--switch-buffer-arguments)
+  (let* ((buffer (other-buffer))
+         (name (buffer-name buffer))
+         (prompt (if (string=? name "") "Switch to buffer: "
+                     (format #f "Switch to buffer (default ~a): " name))))
+    (picker--read-buffer-arguments
+     prompt (picker--buffer-table "") name buffer
+     `((kind . "buffer") (order . ranked) (annotate . ,buffer-completion-annotation)))))
+
 (define-command (switch-to-buffer buffer-or-name)
   "Display BUFFER-OR-NAME in the window, creating it if needed."
-  (interactive "BSwitch to buffer: ")
+  (interactive (picker--switch-buffer-arguments))
   (let ((buffer (get-buffer-create buffer-or-name)))
+    (when (and (buffer? buffer-or-name) (not (memq buffer (buffer-list))))
+      (user-error "Buffer ~a is no longer live" (buffer-name buffer)))
     (set-window-buffer (selected-window) buffer)
     buffer))
+
+(set-command-cooperative! 'switch-to-buffer)
 
 (define (picker--buffer-key? key) (string-prefix? "b " key))
 (define (picker--file-key? key) (string-prefix? "f " key))
@@ -24,15 +56,16 @@
 (define-command (consult-buffer choice)
   "Switch to a buffer or a saved file, chosen from one list (SPC b b)."
   (interactive
-   (list (picker-read "Switch to: "
-                      (append (map (lambda (name) (string-append "b " name))
-                                   (vector->list (buffer-completion-names)))
-                              (map (lambda (name) (string-append "f " name))
-                                   (vector->list (saved-file-names #t))))
-                      #f `((kind . "consult-buffer") (order . ranked)
-                           (default . ,(string-append "b " (buffer-name (other-buffer))))
-                           (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
-  (cond ((picker--file-key? choice) (visit-file (picker--label choice) #t))
+   (let ((table (picker--buffer-table "b "))
+         (buffer (other-buffer)))
+     (vector-for-each (lambda (name) (hash-table-set! table (string-append "f " name) #f))
+                      (saved-file-names #t))
+     (picker--read-buffer-arguments
+      "Switch to: " table (string-append "b " (buffer-name buffer)) buffer
+      `((kind . "consult-buffer") (order . ranked)
+        (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
+  (cond ((buffer? choice) (switch-to-buffer choice) #f)
+        ((picker--file-key? choice) (visit-file (picker--label choice) #t))
         ((picker--buffer-key? choice)
          (let* ((name (picker--label choice))
                 (buffer (or (get-buffer name) (user-error "Buffer ~a is no longer live" name))))
