@@ -80,7 +80,7 @@
   "Visit a recently opened file (SPC f r)."
   (interactive
    (list (picker-read "Recent file: " (recentf-list) #t
-                      `((kind . "file") (label . ,file-display-name) (incremental . #t)))))
+                      `((kind . "file") (label . ,file-path-display) (incremental . #t)))))
   (visit-file file #t))
 
 (define (picker--bookmark-annotation record)

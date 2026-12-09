@@ -1,19 +1,21 @@
-// Node 24, from the repo root: [EDWIN_ROOT=...] node test/picker-bench.mts direct|gen [command ...]
+// Node 24, from the repo root: [EDWIN_ROOT=...] node test/picker-bench.mts direct|gen [--wide] [command ...]
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [mode, ...only] = process.argv.slice(2);
+const [mode, ...args] = process.argv.slice(2);
+const wide = args.includes('--wide'), only = args.filter(arg => arg !== '--wide');
+const fixtureFile = (i: number) => wide ? `project-${i}/f${i}.txt` : `f${i}.txt`;
 assert.ok(mode === 'direct' || mode === 'gen');
 const root = process.env.EDWIN_ROOT || resolve(import.meta.dirname, '..');
 const { startEdwin, memoryStorage }: typeof import('./headless.mts') = await import(pathToFileURL(resolve(root, 'test/headless.mts')).href);
 const storage = memoryStorage();
-storage.set('edwin:recentf', JSON.stringify(['z', ...Array.from({ length: 4999 }, (_, i) => `f${i}.txt`)]));
+storage.set('edwin:recentf', JSON.stringify(['z', ...Array.from({ length: 4999 }, (_, i) => fixtureFile(i))]));
 const { Ed, E, L, eval: ev, keys, type } = await startEdwin({ mode, storage, workers: false });
 assert.equal(L.S.mode, mode);
 Ed.Store.set('z', 'picked');
 Ed.Store.set('bench/one.txt', 'fixture');
-for (let i = 0; i < 9998; i++) Ed.Store.set(`f${i}.txt`, 'fixture');
+for (let i = 0; i < 9998; i++) Ed.Store.set(fixtureFile(i), 'fixture');
 assert.ok(Ed.Store.list().length >= 10000);
 const origin = Ed.getBufferCreate('picker fixture');
 const target = Ed.getBufferCreate('z');

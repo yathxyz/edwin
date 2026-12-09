@@ -779,6 +779,105 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
       error => { L.apply(exited, [false]); throw error; },
     ) : reading;
   });
+
+/* A live table owns row identity and snapshots for the ranker. Producers own
+   the rows, refresh policy, and I/O; no source is required by this reader. */
+type LiveCompletionRow = [key: string, label: string, value: SchemeValue];
+type LiveCompletionRows = LiveCompletionRow[];
+type LiveCompletionGroup = [prefix: string, rows: LiveCompletionRows];
+type LiveCompletionPatch = [group: number, rows: LiveCompletionRows, replace?: boolean];
+blockingEditorPrimitive('%read-live-candidates', 'PROMPT HISTORY GROUPS SETUP OPTIONS',
+  'Read from GROUPS, a vector of #(PREFIX ROWS), each row #(KEY LABEL VALUE). SETUP receives PUBLISH and STATUS, and returns a cleanup thunk. PUBLISH takes a vector of #(GROUP ROWS [REPLACE?]). OPTIONS: order, annotate (VALUE), on-select (VALUE or #f), on-change (INPUT QUERY GROUP EXACT?), normalize-query (QUERY GROUP). Return the selected VALUE.',
+  async ([prompt, history, inputGroups, setup, options]) => {
+    const owner = E.frame, frame = owner || E.implicit;
+    const groups = (inputGroups as LiveCompletionGroup[]).map(([prefix]) => ({ prefix, keys: [] as string[] }));
+    const rows = new Map<string, { row: LiveCompletionRow; group: number; exact?: string[] }>();
+    let all: string[] | undefined;
+    function store(group: number, batch: LiveCompletionRows, replace: boolean) {
+      const state = groups[group], old = state.keys;
+      if (replace) {
+        if (old.length === batch.length && old.every((key, i) => key === batch[i][0])) return false;
+        for (const key of old) rows.delete(key);
+      }
+      let next = replace ? [] as string[] : undefined;
+      for (const row of batch) {
+        if (rows.has(row[0])) continue;
+        rows.set(row[0], { row, group });
+        (next ??= old.slice()).push(row[0]);
+      }
+      if (!next) return false;
+      state.keys = next;
+      all = undefined;
+      return true;
+    }
+    (inputGroups as LiveCompletionGroup[]).forEach(([, batch], i) => store(i, batch, false));
+    const source = (input: string) => groups.findIndex(g => g.prefix && input.startsWith(g.prefix));
+    const complete = (input: string) => {
+      const exact = rows.get(input);
+      if (exact) return exact.exact ??= [input];
+      return groups[source(input)]?.keys ?? (all ??= groups.length === 1 ? groups[0].keys : groups.flatMap(g => g.keys));
+    };
+    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+    let cleanup: SchemeProcedure | undefined, normalize: SchemeProcedure | undefined, selected: string | null = null;
+    const opts: EdMiniOpts = { kind: str(history), require: true, listOrder: true, incrementalRank: true, cancel,
+      label: key => rows.get(key)!.row[1],
+      group: groups.length > 1 ? key => rows.get(key)!.group : undefined,
+      onExit: () => { if (cleanup) L.apply(cleanup, []); },
+    };
+    const active = () => (!owner || E.frames.includes(owner)) && frame.mini?.opts === opts && !frame.mini.done ? frame.mini : null;
+    const query = (input: string, i: number) => i < 0 ? input : normalize
+      ? str(L.apply(normalize, [input.slice(groups[i].prefix.length), i])) : input.slice(groups[i].prefix.length);
+    opts.query = input => rows.has(input) ? '' : query(input, source(input));
+    for (const entry of arr(options)) {
+      if (!(entry instanceof L.Pair) || !(entry.car instanceof Sym)) return signal('wrong-type-argument', 'Expected a completion option pair', entry);
+      const value = entry.cdr;
+      switch (entry.car.name) {
+        case 'order': opts.keepOrder = value === intern('unfiltered'); opts.listOrder = !opts.keepOrder; break;
+        case 'normalize-query': normalize = L.toFn(value); break;
+        case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [rows.get(key)!.row[2]])); break; }
+        case 'on-select': {
+          const fn = L.toFn(value);
+          opts.onSelect = key => {
+            if (key === selected) return;
+            selected = key;
+            L.apply(fn, [key === null ? false : rows.get(key)?.row[2] ?? false]);
+          };
+          break;
+        }
+        case 'on-change': {
+          const fn = L.toFn(value);
+          opts.onChange = input => { const i = source(input); L.apply(fn, [input, query(input, i), i, rows.has(input)]); };
+          break;
+        }
+        default: return signal('user-error', 'Unknown live completion option', entry.car);
+      }
+    }
+    const publish = ([patches]: SchemeValue[]) => {
+      if (!active()) return false;
+      let changed = false;
+      for (const [i, batch, replace] of patches as LiveCompletionPatch[]) changed = store(i, batch, !!replace) || changed;
+      if (changed) Ed.withFrame(frame, Ed.refreshMini);
+      return false;
+    };
+    const status = ([text]: SchemeValue[]) => {
+      const m = active();
+      if (m) { m.status = text === false ? undefined : ` [${str(text)}]`; Ed.scheduleRender(); }
+      return false;
+    };
+    const answer = Ed.readMini(str(prompt), '', complete, opts);
+    try {
+      if (active() && !L.absent(setup)) {
+        const stop = L.apply(L.toFn(setup), [publish, status]);
+        if (!L.absent(stop)) cleanup = L.toFn(stop);
+      }
+    } catch (error) {
+      cancel.onCancel?.();
+      await answer.catch(() => {});
+      throw error;
+    }
+    return rows.get(await answer)?.row[2] ?? false;
+  });
+
 blockingEditorPrimitive('y-or-n-p', 'PROMPT', 'Read a single y or n in the frame and return a boolean. C-g quits.',
   ([prompt]) => Ed.yesOrNo(str(prompt)));
 
@@ -1242,7 +1341,6 @@ readFileNameProc.gen = function* ([arg]) {
   const first = plan.initial ? (yield new L.S.Block(plan.initial, 'read-file-name')) as EdFileTreeListing : undefined;
   return (yield new L.S.Block(plan.read(first), 'read-file-name')) as string;
 };
-D('file-display-name', 'FILE', 'Display name for a file in a picker.', ([name]) => Stack.displayPath(str(name)));
 function resolveVisitPath(name: string, background: boolean) {
   if (!name) return signal('user-error', 'No file name given');
   return Ed.hooks.findDirectory?.(name, undefined, background);

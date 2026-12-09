@@ -2561,7 +2561,12 @@ function refreshMini() {
   const key = m.cacheKey === input ? m.cache?.[m.index] : undefined;
   if (key !== undefined) m.held = { input, key };
   m.cache = null;
-  miniCandidates();
+  try { miniCandidates(); }
+  catch (error) {
+    // A live producer can publish outside the recursive read, just like a matcher.
+    m.done = { error };
+    wakeUp();
+  }
   scheduleRender();
 }
 

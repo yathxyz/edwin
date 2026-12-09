@@ -200,6 +200,9 @@ No measured median crossed 16 ms from below. The largest Scheme median was
 9.820 ms. The Imenu opening speedup replaces a per-row linear duplicate check
 with a keyed lookup; it is not a language speedup.
 
+The host surfaces below describe the initial port; the review follow-up records
+the replacement of the two source-specific readers and the duplicate formatter.
+
 | Host surface | Why the existing interface wasn't enough |
 |---|---|
 | `completing-read` options | The existing reader didn't expose history/ranking kind, default, display labels, annotations, ordering or selection/exit callbacks. `show-completion-candidates` is point-local Corfu, not the searchable minibuffer. |
@@ -229,3 +232,33 @@ stale-result checks and preview/visit lifecycles in TypeScript. `kill-buffer`
 still owns buffer disposal and reference cleanup in the host. Feature-local
 prompts (for example LSP code actions, Brain editors, themes, snippets, VC and
 layouts) are not part of this general navigation group.
+
+### Review: assemble and refresh navigation sources in Scheme
+
+The host now exposes `%project-inventory` (cancellable vectors of raw paths)
+and `%request-brain-rows` (cancellable query results). The generic
+`%read-live-candidates` accepts ordered groups of caller-supplied rows and
+append/replace batches, then runs the existing ranker and recursive edit.
+Static `completing-read` has no producer lifetime or batch update interface.
+`%make-side-preview` owns only the detached window and cancels superseded
+reads; `%preview-file-annotation` reports backend/visit metadata without
+visiting the file. `picker-project.scm` groups and annotates the rows, derives
+and deduplicates project folders, merges Brain results, and chooses what to
+preview and visit. `file-path-display` replaces `file-display-name`.
+
+The same harness, before (`c8f4814`) and after the reader split. `--wide` also
+puts the fixture files in separate top-level folders, so the project chooser
+ranks up to 5,000 distinct folders. These are **ms** per open / filter / accept
+step, with the same warmups and medians as above. The inventory still settles
+between open and filter, outside the clock; it publishes bounded batches.
+
+| Picker | Fixture | Direct before → after | Generator before → after |
+|---|---|---:|---:|
+| `project-find-file` | original | 2.093 / 0.156 / 0.169 → 2.415 / 0.171 / 0.185 | 2.192 / 0.159 / 0.159 → 1.998 / 0.139 / 0.141 |
+| `project-switch-project` | original | 2.524 / 0.491 / 1.691 → 1.401 / 0.217 / 0.958 | 2.157 / 0.398 / 1.416 → 1.495 / 0.240 / 1.046 |
+| `command-palette` | original | 3.504 / 3.846 / 0.180 → 3.804 / 3.580 / 0.173 | 3.776 / 4.773 / 0.180 → 3.435 / 4.264 / 0.147 |
+| `project-find-file` | wide | 2.788 / 0.134 / 0.144 → 3.286 / 0.149 / 0.170 | 3.053 / 0.151 / 0.137 → 3.926 / 0.164 / 0.196 |
+| `project-switch-project` | wide | 5.708 / 2.485 / 1.460 → 4.964 / 2.346 / 1.230 | 4.327 / 2.290 / 1.020 → 4.662 / 2.310 / 1.046 |
+| `command-palette` | wide | 4.036 / 4.001 / 0.164 → 4.366 / 4.350 / 0.164 | 4.589 / 3.971 / 0.156 → 4.155 / 3.844 / 0.145 |
+
+No measured median step exceeded 16 ms. Both old readers were removed.
