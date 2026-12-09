@@ -838,8 +838,8 @@ interface EdPresence {
   agent?: boolean;
 }
 
-interface EdExcerpt {
-  readonly source: EdBuffer;
+interface EdBufferHandle {
+  readonly source: EdBuffer | null;
 }
 
 interface EdBuffer extends SchemeForeign {
@@ -847,7 +847,7 @@ interface EdBuffer extends SchemeForeign {
   id: number | string;
   name: string;
   rope: Rope;
-  excerpt?: EdExcerpt;
+  excerpt?: EdBufferHandle;
   /* VER counts changes; PIN is a retention hint, not an override of the edit log budget. */
   ver: number;
   log: EdLogEntry[];
@@ -1260,7 +1260,7 @@ interface EdIsearch {
 
 /* Ed.winConfig: the window tree as it was, for restoreWinConfig */
 type EdWinConfig =
-  | { dir?: undefined; buffer: EdBuffer; pt: number; start: number; sel: boolean; popup: boolean }
+  | { dir?: undefined; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
   | { dir: 'h' | 'v'; children: EdWinConfig[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
@@ -1699,6 +1699,7 @@ interface EdApi {
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   releaseExcerpt(b: EdBuffer): void;
+  releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
   checkExcerptSave(b: EdBuffer): void;
   syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;

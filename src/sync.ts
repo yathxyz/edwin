@@ -430,6 +430,7 @@ function failOpen(b: SyncBuffer, error: Error) {
   sync.buffers.delete(b.id);
   b.shared = false;
   E.buffers = E.buffers.filter(x => x !== b);
+  Ed.releaseBufferReferences(b);
   settleOpen(b, error);
 }
 /* Ed.sync.close(buf): the subscription ends and the replica goes with it at once (close has no answer to wait

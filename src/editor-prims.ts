@@ -472,7 +472,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
     E.buffers = E.buffers.filter(x => x !== b);
-    Ed.releaseExcerpt(b);
+    Ed.releaseBufferReferences(b);
     Ed.jobs.cancelOwner(b);
     Ed.syntax?.retire(b);
     Ed.hooks.bufferKilled?.(b);

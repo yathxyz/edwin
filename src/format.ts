@@ -225,7 +225,7 @@ H.formatOnSave = (name: string, args: SchemeValue[]) => {
   if (bs.length === 1 && bs[0].excerpt) {
     Ed.checkExcerptSave(bs[0]);
     if (!Ed.excerptBounds(bs[0])) return null;
-    bs[0] = bs[0].excerpt.source;
+    bs[0] = bs[0].excerpt.source!;
   }
   const targets = bs.filter(formatsOnSave);
   return targets.length ? beforeSave(targets) : null;

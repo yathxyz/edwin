@@ -4,11 +4,8 @@
    so keyboard macros and repeat can push keys back in front of it. */
 (function () {
 'use strict';
-/* editor-core's own types: window configurations, the moved markers of an edit, redisplay's lines, options and
+/* editor-core's own types: the moved markers of an edit, redisplay's lines, options and
    caches, and the fields the core keeps on page elements. */
-type EcWinLeaf = { dir?: undefined; buffer: EdBuffer; pt: number; start: number; sel: boolean; popup: boolean };
-type EcWinSplit = { dir: 'h' | 'v'; children: EcWinConfig[] };
-type EcWinConfig = EcWinLeaf | EcWinSplit;
 type EcMoved = [m: EdMarker | EdTempMarker, pos: number, dead: boolean, to: number][];
 type EcLexInfo = { dirty?: boolean };
 type EcIsearchFrame = { pt: number; str: string; failing: boolean; match: [number, number] | null; dir: number; wrapped: boolean };
@@ -192,6 +189,14 @@ interface EcExcerptState {
 }
 const excerptStates = new WeakMap<EdBuffer, EcExcerptState>();
 const sourceExcerpts = new WeakMap<EdBuffer, Set<EdBuffer>>();
+// Window history and retired views can refer to a live buffer, but neither
+// owns its lifetime. Detach all such references at once on an explicit kill.
+const bufferHandles = new WeakMap<EdBuffer, { source: EdBuffer | null }>();
+function bufferHandle(b: EdBuffer): EdBufferHandle {
+  let handle = bufferHandles.get(b);
+  if (!handle) bufferHandles.set(b, handle = { source: b });
+  return handle;
+}
 function accessibleFence(source: EdBuffer, bounds: EdFenceBody, closeEnd: number) {
   const q = source.restriction;
   return !q || bounds.open >= q.s && closeEnd <= q.e;
@@ -199,7 +204,7 @@ function accessibleFence(source: EdBuffer, bounds: EdFenceBody, closeEnd: number
 function activeExcerpt(b: EdBuffer) {
   const s = excerptStates.get(b);
   if (!s) return null;
-  const source = b.excerpt!.source;
+  const source = b.excerpt!.source!;
   // An early source hook can read while the edit log is ahead of the excerpt update.
   return s.version === source.ver && s.range.rope === source.rope && accessibleFence(source, s.bounds, s.closeEnd) ? s : null;
 }
@@ -212,12 +217,12 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
   let unique = name;
   for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
   const b = new Buffer(unique, false);
-  b.excerpt = { source };
+  const owner = b.excerpt = bufferHandle(source);
   b.mode = 'fundamental-mode';
-  Object.defineProperty(b, 'modified', { get: () => source.modified && E.buffers.includes(source), set() {} });
+  Object.defineProperty(b, 'modified', { get: () => !!owner.source?.modified, set() {} });
   let localReadOnly = false;
   Object.defineProperty(b, 'readOnly', {
-    get: () => localReadOnly || source.readOnly || !!source.shared,
+    get: () => localReadOnly || !excerptStates.has(b) || !owner.source || owner.source.readOnly || !!owner.source.shared,
     set: (value: boolean) => { localReadOnly = value; },
   });
   const reader = globalThis.Rope.view(() => {
@@ -241,7 +246,7 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
 function retireExcerpt(b: EdBuffer) {
   const s = excerptStates.get(b);
   if (!s) return;
-  const { source } = b.excerpt!, views = sourceExcerpts.get(source)!;
+  const source = b.excerpt!.source!, views = sourceExcerpts.get(source)!;
   excerptStates.delete(b);
   views.delete(b);
   if (!views.size) sourceExcerpts.delete(source);
@@ -253,6 +258,11 @@ function retireExcerpt(b: EdBuffer) {
 function releaseExcerpt(b: EdBuffer) {
   if (b.excerpt) retireExcerpt(b);
   else for (const view of sourceExcerpts.get(b) ?? []) retireExcerpt(view);
+}
+function releaseBufferReferences(b: EdBuffer) {
+  releaseExcerpt(b);
+  const handle = bufferHandles.get(b);
+  if (handle) { handle.source = null; bufferHandles.delete(b); }
 }
 /* Replay each splice in its own coordinate space. Prefix edits can move an intact
    token, but even a transient splice through its interior destroys its identity. */
@@ -496,19 +506,20 @@ function deleteOtherWindows(w: EdWindow | null) {
   w.parent = null; E.root = w; selectWindow(w);
 }
 function winConfig() {
-  const snap = (n: EdWindowNode): EcWinConfig => n instanceof Window ? { buffer: n.buffer, pt: n === E.sel ? n.buffer.pt : n.pt, start: n.start, sel: n === E.sel, popup: n.popup }
+  const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? { ref: bufferHandle(n.buffer), pt: n === E.sel ? n.buffer.pt : n.pt, start: n.start, sel: n === E.sel, popup: n.popup }
     : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
   return snap(E.root!);
 }
-function restoreWinConfig(cfg: EcWinConfig) {
+function restoreWinConfig(cfg: EdWinConfig) {
   for (const x of windowList()) {
     globalThis.EdCursors?.discard(x);
     if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   }
   let sel: EdWindow | null = null;
-  const build = (c: EcWinConfig): EdWindowNode => {
+  const build = (c: EdWinConfig): EdWindowNode => {
     if (c.dir) return new Split(c.dir, c.children.map(build));
-    const b = E.buffers.includes(c.buffer) ? c.buffer : (E.buffers.find(x => !x.name.startsWith(' ')) || E.buffers[0]);
+    const saved = c.ref.source;
+    const b = saved && E.buffers.includes(saved) ? saved : (E.buffers.find(x => !x.excerpt && !x.name.startsWith(' ')) || getBufferCreate('*scratch*'));
     const w = new Window(b); w.pt = Math.min(c.pt, b.rope.length); w.start = Math.min(c.start || 0, b.rope.length); w.popup = c.popup; if (c.sel) sel = w; return w;
   };
   E.root = build(cfg); E.root.parent = null;
@@ -845,7 +856,7 @@ const FRAME_CSS = `
 /* A command owns a draft of one raw occurrence, never a second history or a
    writable view rope. Only a source commit publishes deltas. */
 type EcExcerptCommand = {
-  view: EdBuffer; excerpt: EdExcerpt; ver: number; viewVer: number; rope: Rope;
+  view: EdBuffer; source: EdBuffer; ver: number; viewVer: number; rope: Rope;
   window: EdWindow | null; frame: EdFrame | null;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
@@ -868,22 +879,25 @@ function checkExcerptSave(b: EdBuffer) {
   if (command?.attempted && !command.sealed)
     return denyExcerpt(b, 'Cannot save an excerpt in the same command that edits it. Save separately.');
   const { source } = b.excerpt!;
+  if (!source) return denyExcerpt(b, EXCERPT_OWNER_GONE);
   if (source.readOnly || source.fileFormat?.binary) return signal('buffer-read-only', source);
 }
-function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCommand {
-  const excerpt = b.excerpt!, source = excerpt.source;
+function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCommand | undefined {
+  const source = b.excerpt!.source;
+  if (!source) return undefined;
   const window = selWin();
-  const c: EcExcerptCommand = { view: b, excerpt, ver: source.ver, viewVer: b.ver, rope: source.rope,
+  const c: EcExcerptCommand = { view: b, source, ver: source.ver, viewVer: b.ver, rope: source.rope,
     window: window?.buffer === b ? window : null, frame: E.frame,
     pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, name };
   excerptCommands.set(b, c);
   return c;
 }
 let excerptCallbackOutsideCommand = false;
-const visitSource = (b: EdBuffer) => `Visit ${b.excerpt!.source.name} with excerpt-visit-source.`;
+const EXCERPT_OWNER_GONE = 'This excerpt is unavailable: its source was killed.';
+const visitSource = (b: EdBuffer) => b.excerpt?.source ? `Visit ${b.excerpt.source.name} with excerpt-visit-source.` : EXCERPT_OWNER_GONE;
 function checkedExcerpt(c: EcExcerptCommand): EdFenceBody {
-  const b = c.view, source = c.excerpt.source;
-  if (c.failed || b.excerpt !== c.excerpt || b.ver !== c.viewVer ||
+  const b = c.view, source = c.source;
+  if (c.failed || b.excerpt?.source !== source || b.ver !== c.viewVer ||
       source.ver !== c.ver || source.rope !== c.rope ||
       c.window && (c.window !== selWin() || c.window.buffer !== b || c.frame !== E.frame) ||
       !E.buffers.includes(b) || !E.buffers.includes(source))
@@ -975,7 +989,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
   return out;
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
-  const next = hooks.fenceBody?.(c.excerpt.source, d.bounds.open, d.body.rope);
+  const next = hooks.fenceBody?.(c.source, d.bounds.open, d.body.rope);
   if (!next || next.lang !== d.bounds.lang || next.open !== d.bounds.open ||
       next.close !== d.close || next.start !== d.bounds.start)
     return denyExcerpt(c.view, `Edit would change the fence delimiters. ${visitSource(c.view)}`);
@@ -993,14 +1007,17 @@ function withExcerptCommand<T>(b: EdBuffer, f: (c: EcExcerptCommand) => T): T {
     catch (e) { active.failed = true; throw e; }
   }
   const c = openExcerptCommand(b);
+  if (!c) return denyExcerpt(b, EXCERPT_OWNER_GONE);
   try { const result = f(c); finishExcerptCommand(c); return result; }
   finally { discardExcerptDraft(c); excerptCommands.delete(b); }
 }
 
 function checkRO(b: EdBuffer) {
   if (b.excerpt) {
-    if (b.excerpt.source.shared) denyExcerpt(b, `Cannot edit a shared source from a fence view. ${visitSource(b)}`);
-    if (b.readOnly || b.excerpt.source.fileFormat?.binary) denyExcerpt(b, `The fence view or source is read-only. ${visitSource(b)}`);
+    const source = b.excerpt.source;
+    if (!source) denyExcerpt(b, EXCERPT_OWNER_GONE);
+    if (source.shared) denyExcerpt(b, `Cannot edit a shared source from a fence view. ${visitSource(b)}`);
+    if (b.readOnly || source.fileFormat?.binary) denyExcerpt(b, `The fence view or source is read-only. ${visitSource(b)}`);
     return;
   }
   if (b.fileFormat?.binary || b.readOnly && !E.inhibitRO && !(L.get('inhibit-read-only') && (L.get('inhibit-read-only') as SchemeParam).value))
@@ -1089,7 +1106,7 @@ function getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue {
   const run = spanAt(b.textProperties?.get(name), p) ?? (name === 'face' ? spanAt(b.serverFaces, p) : undefined);
   if (!run && b.excerpt) {
     const body = Ed.excerptBounds(b);
-    if (body && p >= 0 && p < body.end - body.start) return getTextProperty(b.excerpt.source, body.start + p, name);
+    if (body && p >= 0 && p < body.end - body.start) return getTextProperty(b.excerpt.source!, body.start + p, name);
   }
   return run ? run.value : false;
 }
@@ -3501,7 +3518,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft) {
 }
 function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number) {
   if (c.draft) checkedExcerpt(c);
-  const d = c.draft ?? beginExcerptDraft(c), b = c.view, source = c.excerpt.source;
+  const d = c.draft ?? beginExcerptDraft(c), b = c.view, source = c.source;
   const previous = d.move, tree = previous?.tree ?? localTree(source).tree;
   if (previous ? previous.undo !== undo : d.ops.length)
     return denyExcerpt(b, `Cannot mix different edits with fence undo or redo. ${visitSource(b)}`);
@@ -3537,7 +3554,7 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
   invalidateExcerptSyntax(b);
 }
 function finishExcerptCommand(c: EcExcerptCommand) {
-  const d = c.draft, b = c.view, source = c.excerpt.source;
+  const d = c.draft, b = c.view, source = c.source;
   if (c.failed && c.attempted) return denyExcerpt(b, `The fence command was not applied. ${visitSource(b)}`);
   if (!d || (!d.ops.length && !d.move)) return;
   if (!d.move && !d.bounds.terminator && d.body.end === d.body.start) { c.draft = undefined; return; }
@@ -4175,7 +4192,7 @@ function textFaceSegment(b: EdBuffer, from: number, to: number, lisp: ArrayLike<
   };
   if (b.excerpt) {
     const body = Ed.excerptBounds(b), source = b.excerpt.source;
-    if (body) { paint(source.serverFaces, body.start); paint(source.textProperties?.get('face'), body.start); }
+    if (body && source) { paint(source.serverFaces, body.start); paint(source.textProperties?.get('face'), body.start); }
   }
   paint(b.serverFaces); paint(b.textProperties?.get('face'));
   return result ?? base;
@@ -5151,7 +5168,7 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd,
-  makeFenceExcerpt, releaseExcerpt, excerptBounds, syncExcerpt, checkExcerptSave,
+  makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, syncExcerpt, checkExcerptSave,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
