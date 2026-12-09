@@ -1,11 +1,36 @@
-;;; Position pickers share a recursive reader; only the selected destination is
-;;; passed to the command. Candidates use whole-buffer positions even when narrowed.
+;;; Position pickers share a recursive reader. Candidates use whole-buffer
+;;; positions even when narrowed.
 
-(define (position-picker--read prompt choices position options)
+(define (position-picker--excerpt-available? origin)
+  (let ((buffer (car origin))
+        (window (cdr origin)))
+    (and (eq? buffer (window-buffer window))
+         (or (eq? window (selected-window)) (memq window (window-list)))
+         (with-current-buffer buffer (excerpt-source-position)))))
+
+(define (position-picker--check-origin origin)
+  ;; The recursive reader can return in a fallback buffer instead of its origin.
+  (when (and origin
+             (not (and (eq? (car origin) (current-buffer))
+                       (eq? (cdr origin) (selected-window))
+                       (position-picker--excerpt-available? origin))))
+    (user-error "The picker’s excerpt is no longer available")))
+
+(define (position-picker--excerpt-origin)
+  (and (excerpt-buffer?)
+       (let ((origin (cons (current-buffer) (selected-window))))
+         (position-picker--check-origin origin)
+         origin)))
+
+(define (position-picker--read prompt choices position options origin)
   (let ((preview (%point-preview)))
+    (define (show key)
+      ;; Even restoring an old preview must not scroll a window that was reused.
+      (when (or (not origin) (position-picker--excerpt-available? origin))
+        (preview (and key (position key)))))
     (picker-read prompt choices #t
-                 `((on-select . ,(lambda (key input) (when key (preview (position key)))))
-                   (on-exit . ,(lambda (choice) (unless choice (preview #f))))
+                 `((on-select . ,(lambda (key input) (when key (show key))))
+                   (on-exit . ,(lambda (choice) (unless choice (show #f))))
                    ,@options))))
 
 (define (position-picker--line-key lines line width)
@@ -21,7 +46,8 @@
         (when key (set! choices (cons key choices)))))))
 
 (define (position-picker--line-arguments)
-  (let* ((buffer (current-buffer))
+  (let* ((origin (position-picker--excerpt-origin))
+         (buffer (current-buffer))
          (current (line-number-at-pos))
          (lines (%buffer-lines))
          (count (vector-length lines))
@@ -33,11 +59,14 @@
       (position-picker--read "Go to line: " (lambda () (position-picker--line-table lines count width))
                              (lambda (key) (%absolute-line-position (line-number key) #f buffer))
                              (if default `((kind . "consult-line") (default . ,default))
-                                 '((kind . "consult-line"))))))))
+                                 '((kind . "consult-line")))
+                             origin))
+     origin)))
 
-(define-command (consult-line line)
+(define-command (consult-line line #!optional origin)
   "Jump to a line chosen by searching its text, with live preview (SPC s s)."
   (interactive (position-picker--line-arguments))
+  (position-picker--check-origin origin)
   (evil-set-jump)
   (goto-char (%absolute-line-position line #t))
   (recenter))
@@ -60,7 +89,7 @@
                        title)))
         (hash-table-set! choices (position-picker--unique-name choices next name (+ i 1)) row)))))
 
-(define (position-picker--imenu-arguments rows prompt headings?)
+(define (position-picker--imenu-arguments rows prompt headings? origin)
   (let ((choices (make-string-hash-table))
         (count (vector-length rows)))
     (when (zero? count)
@@ -70,18 +99,23 @@
           (annotate (if headings? (lambda (key) "heading")
                         (lambda (key) (vector-ref (hash-table-ref choices key) 1)))))
       (list (position (position-picker--read prompt table position
-                                             `((kind . "imenu") (annotate . ,annotate))))))))
+                                             `((kind . "imenu") (annotate . ,annotate))
+                                             origin))
+            origin))))
 
 (define (position-picker--read-definition)
-  (let ((symbols (%lsp-document-symbols)))
-    (cond (symbols (position-picker--imenu-arguments symbols "Go to symbol: " #f))
+  (let* ((origin (position-picker--excerpt-origin))
+         (symbols (%lsp-document-symbols)))
+    (position-picker--check-origin origin)
+    (cond (symbols (position-picker--imenu-arguments symbols "Go to symbol: " #f origin))
           ((derived-mode-p 'markdown-mode)
-           (position-picker--imenu-arguments (%markdown-heading-facts) "Go to heading: " #t))
-          (else (position-picker--imenu-arguments (%buffer-definitions) "Go to definition: " #f)))))
+           (position-picker--imenu-arguments (%markdown-heading-facts) "Go to heading: " #t origin))
+          (else (position-picker--imenu-arguments (%buffer-definitions) "Go to definition: " #f origin)))))
 
-(define-command (consult-imenu position)
+(define-command (consult-imenu position #!optional origin)
   "Jump to a definition or heading in this buffer, with live preview (SPC s i). Use document symbols when its language server provides them."
   (interactive (position-picker--read-definition))
+  (position-picker--check-origin origin)
   (evil-set-jump)
   (goto-char position)
   (evil-scroll-line-to-top))

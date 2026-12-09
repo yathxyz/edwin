@@ -90,7 +90,7 @@ async function mutate(db: IDBDatabase, fn: (store: IDBObjectStore) => void) {
   finally { if (committing === promise) committing = undefined; }
 }
 function eligible(b: EdBuffer) {
-  return !b.shared && !b.minibuf && !b.directory && !b.readOnly && !b.fileFormat?.binary && !b.name.startsWith(' ') &&
+  return !b.excerpt && !b.shared && !b.minibuf && !b.directory && !b.readOnly && !b.fileFormat?.binary && !b.name.startsWith(' ') &&
     !b.compile && !b.brainBody && !b.brainNote && !b.vcMessage && !b.gitTodo &&
     !(b.file && Ed.hooks.remoteFiles?.isPath(b.file));
 }

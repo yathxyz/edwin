@@ -1,5 +1,37 @@
 /* Shared between the classic-script desktop core and edwind's modules. Do not import the editor globals here. */
 type BabelAttr = string | true;
+interface BabelAttrs {
+  id: string | null;
+  classes: string[];
+  attrs: Record<string, BabelAttr>;
+  vars: [string, string][];
+}
+interface BabelFenceCandidate {
+  pos: number;
+  indent: number;
+  ch: string;
+  len: number;
+  open: boolean;
+  close: boolean;
+}
+interface EdFenceBody {
+  open: number;              // 0-based UTF-16 line starts in the source
+  close: number;
+  start: number;             // Half-open body span, excluding the final structural separator
+  end: number;
+  lang: string;
+  terminator: string;        // Original separator, or '' if opener and closer are adjacent
+  openToken: number;         // Half-open spans of the original delimiter runs
+  openTokenEnd: number;
+  closeToken: number;
+  closeTokenEnd: number;
+}
+interface BabelFenceText {
+  readonly length: number;
+  charCodeAt(pos: number): number;
+  indexOf(needle: string, from?: number): number;
+  slice(start: number, end?: number): string;
+}
 interface BabelResult {
   begin: number; end: number; text: string; error: boolean; of: string | null;
   image?: true;
@@ -17,6 +49,7 @@ interface BabelSourceBlock {
   bodyStart: number;        // Half-open span of raw body text, before de-indenting or newline normalization
   bodyEnd: number;
   closed: boolean;
+  fence: EdFenceBody | null;
   body: string;
   result: BabelResult | null;
 }
@@ -41,13 +74,19 @@ interface BabelLisp<V> {
   absent(value: V): boolean;
 }
 interface BabelCoreApi {
+  fenceCandidate(line: string, pos: number, markdown?: RegExp): BabelFenceCandidate | null;
+  fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number): BabelFenceCandidate[];
+  fenceInfo(line: string, fence: BabelFenceCandidate): BabelAttrs & { lang: string };
+  fenceContentEnd(text: BabelFenceText, start: number, close: number): number;
+  fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody;
+  frontMatterFrom(text: BabelFenceText): number;
   parse(text: string): BabelParsed;
   resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
   executionCode(parsed: BabelParsed, b: BabelSourceBlock): string;
   tangleFiles(parsed: BabelParsed, base: string): [string, string][];
   delimited(text: string, sep: string): string[][];
-  markdownAttrs(s?: string): { id: string | null; classes: string[]; attrs: Record<string, BabelAttr>; vars: [string, string][] };
+  markdownAttrs(s?: string): BabelAttrs;
   babelTanglePlan(args: BabelTangleArgs): BabelTanglePlan;
   install<V>(L: BabelLisp<V>, where?: 'server'): void;
 }

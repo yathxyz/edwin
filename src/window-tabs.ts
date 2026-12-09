@@ -35,7 +35,7 @@ function collectGenerated() {
   if (!candidates.size) return;
   const keepConfig = (config: EdWinConfig) => {
     if (config.dir) for (const child of config.children) keepConfig(child);
-    else candidates.delete(config.buffer);
+    else if (config.ref.source) candidates.delete(config.ref.source);
   };
   const keepTab = (tab: EdTab) => {
     for (const w of Ed.leaves(tab.wroot)) {

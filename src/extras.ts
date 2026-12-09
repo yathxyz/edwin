@@ -9,7 +9,7 @@ type ExtrasPrim = (args: SchemeValue[]) => SchemeValue | void | Promise<SchemeVa
 /* The interactive spec CMD takes. */
 type ExtrasSpec = Parameters<LispApi['CMD']>[1];
 /* A bookmark as storage keeps it. */
-interface ExtrasBookmark { buffer: string; file: string | null; pt: number }
+type ExtrasBookmarks = NonNullable<EdState['bookmarks']>;
 const { D, CMD }: {
   D: <F extends ExtrasPrim>(name: string, args: string, doc: string, fn: F) => F;
   CMD: <F extends ExtrasPrim>(name: string, spec: ExtrasSpec, args: string, doc: string, fn: F) => F;
@@ -20,7 +20,6 @@ const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wro
 
 L.defvar('fill-column', 70, 'Column at which fill-paragraph wraps.');
 L.defvar('avy-keys', 'asdfghjklqwertyuiopzxcvbnm', 'Letters used for avy labels, in order of preference.');
-L.defvar('before-save-hook', NIL, 'Procedures called before a buffer is saved.');
 
 /* ---------- avy: jump to a visible place by typing its label ---------- */
 function visibleRange(w: EdWindow) {
@@ -656,24 +655,26 @@ D('evil--visual-line-move', 'COUNT', 'Move COUNT screen lines down (up if COUNT 
   return true;
 });
 Ed.defineMinorMode({ name: 'auto-fill-mode', lighter: ' Fill', pretty: 'Auto fill', doc: 'Toggle wrapping as you type past fill-column (SPC y a). The state is auto-fill-enabled.' });
+function autoFill(b: EdBuffer) {
+  if (E.depth > 0 || !truthy(Ed.localValue(b, 'auto-fill-enabled')) || L.chr(L.get('last-command-event')) !== ' ') return;
+  const t = b.rope, ls = bol(t, b.pt);
+  if (Ed.column(t, b.pt) <= (Number(L.get('fill-column')) || 70)) return;
+  let k = b.pt - 1; while (k > ls && t.at(k) === ' ') k--;
+  while (k > ls && t.at(k) !== ' ') k--;
+  if (k > ls) Ed.replaceText(b, k, k + 1, '\n');
+}
+H.autoFill = autoFill;
 const prevPost2 = H.postCommand;
 H.postCommand = (def, b, failed) => {
   if (prevPost2) prevPost2(def, b, failed);
-  if (failed || E.depth > 0 || !truthy(Ed.localValue(E.current, 'auto-fill-enabled'))) return;
-  if (L.cmdSym(def) === intern('self-insert-command') && L.chr(L.get('last-command-event')) === ' ') {
-    const buf = E.current, t = buf.rope, ls = bol(t, buf.pt);
-    if (Ed.column(t, buf.pt) > (Number(L.get('fill-column')) || 70)) {
-      let k = buf.pt - 1; while (k > ls && t.at(k) === ' ') k--;
-      while (k > ls && t.at(k) !== ' ') k--;
-      if (k > ls) { Ed.replaceText(buf, k, k + 1, '\n'); }
-    }
-  }
+  if (!failed && !E.current.excerpt && L.cmdSym(def) === intern('self-insert-command')) autoFill(E.current);
 };
 const BM = 'edwin:bookmarks';
-function bookmarks(): Record<string, ExtrasBookmark> { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
-function saveBookmarks(m: Record<string, ExtrasBookmark>) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
-const bookmarkRow = (x: ExtrasBookmark): SchemeValue[] => [x.buffer, x.file ?? false, x.pt + 1];
-D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION), with one-based positions. With NAME, return its record or #f.', ([name]) => {
+function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
+function saveBookmarks(m: ExtrasBookmarks) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }
+const bookmarkRow = (x: ExtrasBookmarks[string]): SchemeValue[] => 'excerpt' in x
+  ? [intern('excerpt'), x.excerpt] : [x.buffer, x.file ?? false, x.pt + 1];
+D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(BUFFER FILE-OR-#F POSITION) or #(excerpt LABEL). Positions are one-based. With NAME, return its record or #f.', ([name]) => {
   const saved = bookmarks();
   if (!L.absent(name)) {
     const key = str(name);
@@ -684,25 +685,19 @@ D('bookmark-records', '[NAME]', 'Persistent bookmarks as a table of names to #(B
   return rows;
 });
 D('store-bookmark!', 'NAME RECORD', 'Persist a bookmark record from bookmark-records, or delete NAME if RECORD is #f.', ([name, record]) => {
-  const key = str(name), table: Record<string, ExtrasBookmark> = Object.assign(Object.create(null), bookmarks());
+  const key = str(name), table: ExtrasBookmarks = Object.assign(Object.create(null), bookmarks());
   if (record === false) delete table[key];
   else {
     if (!Array.isArray(record)) return signal('wrong-type-argument', 'Expected a bookmark record', record);
-    const [buffer, file, point] = record;
-    table[key] = { buffer: str(buffer), file: file === false ? null : str(file), pt: L.S.int(point, 'store-bookmark!') - 1 };
+    if (record[0] === intern('excerpt') && record.length === 2) table[key] = { excerpt: str(record[1]) };
+    else {
+      const [buffer, file, point] = record;
+      table[key] = { buffer: str(buffer), file: file === false ? null : str(file), pt: L.S.int(point, 'store-bookmark!') - 1 };
+    }
   }
   saveBookmarks(table);
   return false;
 });
-
-/* ---------- saving: before-save-hook (ws-butler, scm/prog.scm, is on it) ---------- */
-{
-  const save = L.toFn(intern('save-buffer'));
-  CMD('save-buffer', save.interactive as ExtrasSpec, save.params!, save.doc!, args => {
-    L.runHook('before-save-hook');
-    return save(args);
-  });
-}
 
 /* ---------- faces: colours and fonts are CSS variables ---------- */
 D('set-face-color!', 'face color', 'Set the colour of FACE: bg fg dim cursor region kw fn st cm co pa or any CSS token name.', ([f, c]) => { Ed.host.page.setVar(f instanceof L.Sym ? f.name : str(f), str(c)); return false; });

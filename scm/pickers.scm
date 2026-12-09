@@ -4,12 +4,44 @@
 (define (picker-read prompt table require? options)
   (completing-read prompt table #f require? #f options))
 
+;; Keep the buffer objects behind the prompt's names so a selected row cannot
+;; resolve to a different buffer after a kill and name reuse.
+(define (picker--buffer-table prefix)
+  (let ((table (make-string-hash-table)))
+    (for-each (lambda (buffer)
+                (let ((name (buffer-name buffer)))
+                  (unless (string-prefix? " " name)
+                    (let ((key (string-append prefix name)))
+                      (unless (hash-table-contains? table key)
+                        (hash-table-set! table key buffer))))))
+              (buffer-list))
+    table))
+
+(define (picker--read-buffer-arguments prompt table default buffer options)
+  (let ((choice (picker-read prompt table #f (cons (cons 'default default) options))))
+    (list (or (hash-table-ref/default table choice #f)
+              (and (string=? choice default) buffer)
+              choice))))
+
+(define (picker--switch-buffer-arguments)
+  (let* ((buffer (other-buffer))
+         (name (buffer-name buffer))
+         (prompt (if (string=? name "") "Switch to buffer: "
+                     (format #f "Switch to buffer (default ~a): " name))))
+    (picker--read-buffer-arguments
+     prompt (picker--buffer-table "") name buffer
+     `((kind . "buffer") (order . ranked) (annotate . ,buffer-completion-annotation)))))
+
 (define-command (switch-to-buffer buffer-or-name)
   "Display BUFFER-OR-NAME in the window, creating it if needed."
-  (interactive "BSwitch to buffer: ")
+  (interactive (picker--switch-buffer-arguments))
   (let ((buffer (get-buffer-create buffer-or-name)))
+    (when (and (buffer? buffer-or-name) (not (memq buffer (buffer-list))))
+      (user-error "Buffer ~a is no longer live" (buffer-name buffer)))
     (set-window-buffer (selected-window) buffer)
     buffer))
+
+(set-command-cooperative! 'switch-to-buffer)
 
 (define (picker--buffer-key? key) (string-prefix? "b " key))
 (define (picker--file-key? key) (string-prefix? "f " key))
@@ -24,15 +56,16 @@
 (define-command (consult-buffer choice)
   "Switch to a buffer or a saved file, chosen from one list (SPC b b)."
   (interactive
-   (list (picker-read "Switch to: "
-                      (append (map (lambda (name) (string-append "b " name))
-                                   (vector->list (buffer-completion-names)))
-                              (map (lambda (name) (string-append "f " name))
-                                   (vector->list (saved-file-names #t))))
-                      #f `((kind . "consult-buffer") (order . ranked)
-                           (default . ,(string-append "b " (buffer-name (other-buffer))))
-                           (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
-  (cond ((picker--file-key? choice) (visit-file (picker--label choice) #t))
+   (let ((table (picker--buffer-table "b "))
+         (buffer (other-buffer)))
+     (vector-for-each (lambda (name) (hash-table-set! table (string-append "f " name) #f))
+                      (saved-file-names #t))
+     (picker--read-buffer-arguments
+      "Switch to: " table (string-append "b " (buffer-name buffer)) buffer
+      `((kind . "consult-buffer") (order . ranked)
+        (label . ,picker--label) (annotate . ,picker--buffer-annotation)))))
+  (cond ((buffer? choice) (switch-to-buffer choice) #f)
+        ((picker--file-key? choice) (visit-file (picker--label choice) #t))
         ((picker--buffer-key? choice)
          (let* ((name (picker--label choice))
                 (buffer (or (get-buffer name) (user-error "Buffer ~a is no longer live" name))))
@@ -83,26 +116,50 @@
                       `((kind . "file") (label . ,file-path-display) (incremental . #t)))))
   (visit-file file #t))
 
-(define (picker--bookmark-annotation record)
-  (if record
-      (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
-              (- (vector-ref record 2) 1))
-      ""))
+;; An excerpt label describes a place; it cannot identify the occurrence after
+;; the view dies. Mark its bookmark explicitly, even when its owner is gone.
+(defvar-local picker--unavailable-bookmark #f)
 
-(define-command (bookmark-set name)
+(define (picker--show-unavailable-bookmark name)
+  (let ((buffer
+         (or (find (lambda (b) (buffer-local-value 'picker--unavailable-bookmark b)) (buffer-list))
+             (get-buffer-create (generate-new-buffer-name "*Unavailable excerpt bookmark*")))))
+    (switch-to-buffer buffer)
+    (setq-local picker--unavailable-bookmark #t)
+    (set-buffer-read-only! #t)
+    (message "Excerpt of bookmark ~a is unavailable" name)
+    #f))
+
+(define (picker--bookmark-annotation record)
+  (cond ((not record) "")
+        ((eq? (vector-ref record 0) 'excerpt)
+         (string-append (vector-ref record 1) " [unavailable]"))
+        (else (format #f "~a L~a" (or (vector-ref record 1) (vector-ref record 0))
+                      (- (vector-ref record 2) 1)))))
+
+(define (picker--bookmark-location)
+  (if (or (excerpt-buffer?) picker--unavailable-bookmark)
+      (vector 'excerpt (buffer-name))
+      (vector (buffer-name) (buffer-file-name) (point))))
+
+(define-command (bookmark-set name #!optional location)
   "Remember this place under NAME (SPC b m)."
   (interactive
-   (list (picker-read "Bookmark name: " (bookmark-records) #f
-                      `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))))
-  (store-bookmark! name (vector (buffer-name) (buffer-file-name) (point)))
+   (let ((location (picker--bookmark-location)))
+     (list (picker-read "Bookmark name: " (bookmark-records) #f
+                        `((kind . "bookmark") (default . ,(buffer-name)) (order . ranked)))
+           location)))
+  (store-bookmark! name (or location (picker--bookmark-location)))
   (message "Set bookmark ~a" name)
   #f)
 
 (define (picker--land-bookmark name buffer position)
   (unless (buffer? buffer) (user-error "The buffer of bookmark ~a is gone" name))
-  (switch-to-buffer buffer)
-  (goto-char position)
-  (pulse-line))
+  (if (excerpt-buffer? buffer)
+      (picker--show-unavailable-bookmark name)
+      (begin (switch-to-buffer buffer)
+             (goto-char position)
+             (pulse-line))))
 
 (define-command (bookmark-jump name)
   "Go to the bookmark NAME (SPC RET)."
@@ -110,16 +167,16 @@
    (list (picker-read "Jump to bookmark: " (bookmark-records) #t
                       `((kind . "bookmark") (order . ranked)
                         (annotate . ,(lambda (name) (picker--bookmark-annotation (bookmark-records name))))))))
-  (let* ((record (or (bookmark-records name)
-                     (user-error "No bookmark named ~a" name)))
-         (buffer (get-buffer (vector-ref record 0)))
-         (file (vector-ref record 1))
-         (position (vector-ref record 2)))
-    (if (or buffer (not file))
-        (picker--land-bookmark name buffer position)
-        (%call-with-editor-io-or-defer
-         (lambda () (picker--land-bookmark name (call-with-editor-io find-file file) position))))))
-
+  (let ((record (or (bookmark-records name) (user-error "No bookmark named ~a" name))))
+    (if (eq? (vector-ref record 0) 'excerpt)
+        (picker--show-unavailable-bookmark name)
+        (let ((buffer (get-buffer (vector-ref record 0)))
+              (file (vector-ref record 1))
+              (position (vector-ref record 2)))
+          (if (or (and buffer (not (excerpt-buffer? buffer))) (not file))
+              (picker--land-bookmark name buffer position)
+              (%call-with-editor-io-or-defer
+               (lambda () (picker--land-bookmark name (call-with-editor-io find-file file) position))))))))
 (define-command (bookmark-delete name)
   "Forget the bookmark NAME."
   (interactive

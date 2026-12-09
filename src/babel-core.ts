@@ -74,51 +74,107 @@ function markdownAttrs(s: string | undefined): { id: string | null; classes: str
 }
 
 /* ---------- reading ---------- */
-const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})[ \t]*([^\s{`~]*)/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_RUN = /(`{3,}|~{3,})/;
+const FENCE_PREFIX = /^ {0,3}(`{3,}|~{3,})/;
+function fenceCandidate(line: string, pos: number, markdown?: RegExp): BabelFenceCandidate | null {
+  const m = (markdown ?? FENCE_PREFIX).exec(line), run = m && FENCE_RUN.exec(m[0]);
+  if (!m || !run) return null;
+  const indent = m.index + run.index, ch = run[0][0];
+  let end = indent + run[0].length;
+  while (line[end] === ch) end++;
+  const tail = line.slice(end);
+  return { pos, indent, ch, len: end - indent, open: ch === '~' || !tail.includes('`'),
+    close: markdown ? !/\S/.test(tail) : /^[ \t]*$/.test(tail) };
+}
+function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number) {
+  const list: BabelFenceCandidate[] = [];
+  let open: BabelFenceCandidate | null = null;
+  for (const f of candidates) {
+    if (f.pos < from) continue;
+    if (open) {
+      if (!f.close || f.ch !== open.ch || f.len < open.len) continue;
+      open = null;
+    } else {
+      if (!f.open) continue;
+      open = f;
+    }
+    list.push(f);
+  }
+  return list;
+}
+function fenceInfo(line: string, { indent, len }: BabelFenceCandidate) {
+  const tail = line.slice(indent + len), m = /^[ \t]*([^\s{`~]*)/.exec(tail)!;
+  const info = tail.slice(m[0].length).trim();
+  const a = markdownAttrs(info.startsWith('{') && info.endsWith('}') ? info.slice(1, -1) : info);
+  return { ...a, lang: (m[1] || a.classes[0] || '').toLowerCase() };
+}
+function fenceContentEnd(text: BabelFenceText, start: number, close: number) {
+  let end = close;
+  if (end > start && text.charCodeAt(end - 1) === 10) end--;
+  if (end > start && text.charCodeAt(end - 1) === 13) end--;
+  return end;
+}
+function fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody {
+  const end = fenceContentEnd(text, start, close), openToken = open + opener.indent, closeToken = close + closer.indent;
+  return { open, close, start, end, lang, terminator: text.slice(end, close),
+    openToken, openTokenEnd: openToken + opener.len, closeToken, closeTokenEnd: closeToken + closer.len };
+}
+/* Babel's YAML envelope, allowing either --- or ... and only when closed. */
+function frontMatterFrom(text: BabelFenceText) {
+  if (text.slice(0, 3) !== '---') return 0;
+  let cr = text.indexOf('\r'), lf = text.indexOf('\n');
+  for (let pos = 0;;) {
+    const end = Math.min(cr < 0 ? text.length : cr, lf < 0 ? text.length : lf);
+    const next = end === text.length ? end : end + (cr === end && lf === end + 1 ? 2 : 1);
+    const line = text.slice(pos, end);
+    if (pos === 0 && !/^---[ \t]*$/.test(line)) return 0;
+    if (pos !== 0 && /^(---|\.\.\.)[ \t]*$/.test(line)) return next;
+    if (end === text.length) return 0;
+    if (cr >= 0 && cr < next) cr = text.indexOf('\r', next);
+    if (lf >= 0 && lf < next) lf = text.indexOf('\n', next);
+    pos = next;
+  }
+}
+function* lineCandidates(lines: Line[], from: number) {
+  for (let i = from; i < lines.length; i++) {
+    const f = fenceCandidate(lines[i].text, i);
+    if (f) yield f;
+  }
+}
 function parse(text: string): Parsed {
   const ls = linesOf(text);
   const blocks: Block[] = [], results: Result[] = [];
-  let environment: string | null = null;
-  let i = 0;
-  /* YAML front matter: `env:` names the note's environment. */
-  if (ls.length > 1 && /^---[ \t]*$/.test(ls[0].text)) {
-    let j = 1;
-    while (j < ls.length && !/^(---|\.\.\.)[ \t]*$/.test(ls[j].text)) j++;
-    if (j < ls.length) {
-      for (const l of ls.slice(1, j)) { const m = /^env:[ \t]*(.*?)[ \t]*$/.exec(l.text); if (m && m[1]) environment = unquote(m[1]); }
-      i = j + 1;
+  let environment: string | null = null, first = 0;
+  const from = frontMatterFrom(text);
+  if (from) {
+    for (first = 1; first < ls.length && ls[first].start < from; first++) {
+      const m = /^env:[ \t]*(.*?)[ \t]*$/.exec(ls[first].text);
+      if (m && m[1]) environment = unquote(m[1]);
     }
   }
-  for (; i < ls.length; i++) {
-    const m = FENCE_OPEN.exec(ls[i].text);
-    if (!m) continue;
-    const indent = m[1].length, fence = m[2];
-    if (fence[0] === '`' && ls[i].text.indexOf('`', indent + fence.length) !== -1) continue;
-    let j = i + 1;
-    for (; j < ls.length; j++) { const c = FENCE_CLOSE.exec(ls[j].text); if (c && c[1][0] === fence[0] && c[1].length >= fence.length) break; }
-    const closed = j < ls.length;
-    const info = ls[i].text.slice(m[0].length).trim();
-    const a = markdownAttrs(info.startsWith('{') && info.endsWith('}') ? info.slice(1, -1) : info);
-    const lang = (m[3] || a.classes[0] || '').toLowerCase();
-    const end = closed ? ls[j].next : text.length;
-    if (!lang) { i = closed ? j : ls.length; continue; }
+  const fences = fenceDelimiters(lineCandidates(ls, first), first);
+  for (let k = 0; k < fences.length; k += 2) {
+    const opener = fences[k], closer = fences[k + 1], { pos: i, indent } = opener, j = closer?.pos ?? ls.length;
+    const a = fenceInfo(ls[i].text, opener), { lang } = a;
+    if (!lang) continue;
+    const closed = j < ls.length, end = closed ? ls[j].next : text.length;
     const deindent = indent ? new RegExp(`^ {0,${indent}}`) : null;
     const body = ls.slice(i + 1, j).map(l => deindent ? l.text.replace(deindent, '') : l.text).join('\n');
+    const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = closed ? ls[j].start : end;
     if (lang === 'result') {
       const error = a.attrs.error !== undefined;
-      const result: Result = { begin: ls[i].start, end, text: body, error, of: typeof a.attrs.of === 'string' ? a.attrs.of : null };
+      const result: Result = { begin, end, text: body, error, of: typeof a.attrs.of === 'string' ? a.attrs.of : null };
       if (!error && a.attrs.image === true) {
         result.image = true;
-        if (closed && j === i + 2) result.bodyStart = ls[i + 1].start;
+        if (closed && j === i + 2) result.bodyStart = bodyStart;
       }
       results.push(result);
     } else {
       const attrs = environment === null ? a.attrs : { env: environment, ...a.attrs };
       blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars,
-        begin: ls[i].start, end, line: i + 1, bodyStart: ls[i].next, bodyEnd: closed ? ls[j].start : end, closed, body, result: null });
+        begin, end, line: i + 1, bodyStart, bodyEnd, closed, body, result: null,
+        fence: closer ? fenceBodySpan(text, begin, bodyEnd, bodyStart, lang, opener, closer) : null });
     }
-    i = closed ? j : ls.length;
   }
   attach(text, blocks, results);
   return { blocks, results, environment };
@@ -264,5 +320,6 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
     resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error), !L.absent(image) && S.truthy(image)));
 }
 
-return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install };
+return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install,
+  fenceCandidate, fenceDelimiters, fenceInfo, fenceBodySpan, fenceContentEnd, frontMatterFrom };
 })();

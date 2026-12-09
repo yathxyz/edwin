@@ -47,6 +47,7 @@ ${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core'])}
   // A few older core call sites use bare names rather than globalThis properties.
   const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
   if (modal) {
+    globalThis.EdBabelCore = embedBabel;
 ${files(['editor-prims', 'evil-core', 'evil-ex', 'markdown', 'window-tabs'])}
   }
   var EvilCore = globalThis.EvilCore;

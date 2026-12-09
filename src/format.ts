@@ -120,6 +120,7 @@ function keepLines(b: EdBuffer, old: string) {
 interface FormatResult { changed: boolean; failed: boolean; msg: string }
 
 async function runFormatter(b: EdBuffer): Promise<FormatResult> {
+  if (b.excerpt) signal('user-error', 'Visit the source to run a file formatter');
   const why = Ed.proc.refusal();
   if (why) signal('process-error', `format-buffer: ${why}`);
   if (H.remoteFiles?.isPath(b.file)) signal('user-error', 'format-buffer: local formatters do not run on SSH files');
@@ -160,9 +161,11 @@ async function runFormatter(b: EdBuffer): Promise<FormatResult> {
   if (Ed.changedSince(b, ver)) return left(`${b.name} changed while ${prog} ran`);
   if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
   Ed.checkRO(b);
+  const before = b !== E.current && !b.shared ? Ed.snap(b) : null;
   const keep = keepLines(b, text), applied = Ed.applyLineDiff(b, result);
   keep(applied, result);
   if (applied.length) b.modified = true;
+  if (before) Ed.recordUndo(b, before, false);
   return { changed: true, failed: false, msg: `Formatted ${b.name} with ${prog}` };
 }
 
@@ -193,7 +196,7 @@ const SAVES: Record<string, (args: SchemeValue[]) => EdBuffer[]> = {
   'save-buffer': () => [E.current],
   'evil-write': a => (noFile(a[0]) ? [E.current] : []),
   'evil-save-and-quit': () => [E.current],
-  'evil-save-modified-and-close': () => [E.current],
+  'evil-save-modified-and-close': () => (E.current.modified ? [E.current] : []),
   'evil-write-all': () => E.buffers.slice(),
   'evil-save-and-quit-all': () => E.buffers.slice(),
 };
@@ -218,8 +221,14 @@ async function beforeSave(bs: EdBuffer[]): Promise<() => void> {
 H.formatOnSave = (name: string, args: SchemeValue[]) => {
   const pick = SAVES[name];
   if (!pick) return null;
-  const bs = pick(args).filter(formatsOnSave);
-  return bs.length ? beforeSave(bs) : null;
+  const bs = pick(args);
+  if (bs.length === 1 && bs[0].excerpt) {
+    Ed.checkExcerptSave(bs[0]);
+    if (!Ed.excerptBounds(bs[0])) return null;
+    bs[0] = bs[0].excerpt.source!;
+  }
+  const targets = bs.filter(formatsOnSave);
+  return targets.length ? beforeSave(targets) : null;
 };
 
 D('%format-declare', 'MODES COMMAND', 'Declare COMMAND (an argv, or #f) the formatter of MODES (define-formatter, scm/prog.scm).',

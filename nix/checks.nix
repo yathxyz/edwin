@@ -251,6 +251,11 @@ in
   # and the incremental font-lock work bound for a keystroke in 10,000 lines.
   # This suite runs in the headless runtime.
   edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
+  edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR EDWIN_TEST_MODE=gen
+    node --test ${edwin}/edwin/test/markdown-fence-body.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts
+    touch $out
+  '';
 
   # Programming modes in the headless runtime: define-language (scm/prog.scm), each declared file name selecting its
   # mode, with its indent and hooks on a visit; each mode's comment syntax (set-comment-syntax!, found through the

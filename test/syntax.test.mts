@@ -439,7 +439,7 @@ test('Markdown fences: a body in its language\'s grammar\'s faces over the block
   for (const t of ['```python', '~~~SH options', '~~~~']) assert.ok(all.some(([c, s]) => c === 'markdown-fence' && s === t), t);
   // One tree per block, of its body's text only, by the grammar its language names (sh: bash, js: javascript).
   const made = [...trees.entries()].filter(([id]) => !before.has(id)).map(([, t]) => [t.grammar, t.text]);
-  assert.deepEqual(made, [['python', 'def f(x):\n    return "s"\n'], ['bash', 'echo "hi"\n'], ['javascript', '  return "x"\n']]);
+  assert.deepEqual(made, [['python', 'def f(x):\n    return "s"'], ['bash', 'echo "hi"'], ['javascript', '  return "x"']]);
   assert.equal(calls.parse, 3);
   hl = null;
 });

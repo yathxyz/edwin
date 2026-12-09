@@ -448,6 +448,16 @@ D('saved-file-names', '[UNVISITED]', 'Names in the saved-file store. With UNVISI
   return files.filter(file => !visited.has(file));
 });
 D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does not change).', ([b]) => { E.current = Ed.toBuffer(b); return E.current; });
+D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the raw fenced body at POSITION in SOURCE.', ([s, p, n]) => {
+  const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
+});
+D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt, even if its owner is gone?', ([b]) => !!Ed.toBuffer(b).excerpt);
+D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is not an excerpt with a live source.', ([b]) => {
+  const source = Ed.toBuffer(b).excerpt?.source; return source && E.buffers.includes(source) ? source : false;
+});
+D('excerpt-source-position', '', 'Source position corresponding to point in this excerpt, or #f when no longer available.', () => {
+  const b = cur(), body = b.excerpt && Ed.excerptBounds(b); return body ? body.start + clampPos(b, b.pt) + 1 : false;
+});
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => { cur().modified = truthy(f); return f; });
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
@@ -462,6 +472,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
     E.buffers = E.buffers.filter(x => x !== b);
+    Ed.releaseBufferReferences(b);
     Ed.jobs.cancelOwner(b);
     Ed.syntax?.retire(b);
     Ed.hooks.bufferKilled?.(b);
@@ -1547,6 +1558,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
   const name = ssh ? given : fileOf(given);
   if (!ssh && name === b.file && superseded(b)) askSupersession(b);
   if (ensureFinalNewline && b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+    Ed.checkRO(b);
     Ed.editText(b, b.rope.length, 0, '\n');
   }
   if (ssh) return ssh.save(b, name).then(saved => {
@@ -1572,7 +1584,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
-CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
+CMD('save-buffer', async () => (cur().excerpt || cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
@@ -1589,7 +1601,8 @@ CMD('save-buffer', async () => (cur().file || cur().brainNote || cur().brainBody
     if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
-CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
+const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
+CMD('write-file', async () => cur().excerpt ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
   if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
@@ -1608,7 +1621,30 @@ CMD('write-file', async () => [await readFileName('Write file: ')], 'FILENAME', 
 for (const name of ['save-buffer', 'write-file']) {
   const original = L.toFn(intern(name));
   const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
-    const b = cur(), result = original(args);
+    const from = cur(), b = from.excerpt?.source ?? from;
+    if (from.excerpt && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
+    if (from.excerpt) Ed.checkExcerptSave(from);
+    if (from.excerpt && (!E.buffers.includes(b) || !Ed.excerptBounds(from)))
+      return signal('user-error', 'This excerpt is unavailable; visit its source to save');
+    if (from.excerpt && !b.file && !b.brainBody && !b.brainNote && !b.saveLocalBuffer)
+      return signal('user-error', `Visit ${b.name} (M-x excerpt-visit-source) to choose its save target`);
+    // Both hooks, require-final-newline and the backend see the owner, never the projection.
+    // Do not retain a dynamic current-buffer binding while remote/browser I/O is pending.
+    let before: EdSnap | undefined;
+    if (from !== b && !b.shared) { Ed.flushPendingUndo(b); before = Ed.snap(b); }
+    let result: SchemeValue | SchemeTailCall | Promise<SchemeValue | void>;
+    E.current = b;
+    try {
+      if (name === 'save-buffer') L.runHook('before-save-hook');
+      if (from.excerpt) {
+        if (E.current !== b || !E.buffers.includes(b)) return signal('user-error', 'Excerpt source changed during save hook');
+        Ed.checkExcerptSave(from);
+      }
+      result = original(args);
+    } finally {
+      if (from !== b) E.current = from;
+      if (before) Ed.recordUndo(b, before, false);
+    }
     const after = () => {
       const previous = E.current; E.current = b;
       try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = previous; }
@@ -1659,6 +1695,7 @@ D('delete-trailing-blanks', 'RANGES', 'Delete the spaces and tabs at the end of 
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
   const b = cur(), name = str(f), remote = Ed.hooks.remoteFiles;
+  if (b.excerpt) return refuseExcerptWrite();
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const from = s === false ? 0 : pos(b, s), to = e === false ? b.rope.length : pos(b, e);
   const whole = from === 0 && to === b.rope.length, file = b.file;
@@ -1754,7 +1791,7 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
-const modifiedBuffers = () => E.buffers.filter(b => b.modified);
+const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && b.modified);
 function saveFrom(b: EdBuffer) {
   const was = E.current; E.current = b;
   try { return L.call('save-buffer', []); } finally { E.current = was; }
@@ -1905,7 +1942,7 @@ const symName = (x: SchemeValue, who: string) => (x instanceof Sym ? x.name : si
 const bufArg = (b: SchemeValue) => (L.absent(b) ? cur() : Ed.toBuffer(b));
 D('make-local-variable', 'variable', 'Give VARIABLE a value of its own in the current buffer, starting from the default value.', ([v]) => { Ed.makeLocal(cur(), symName(v, 'make-local-variable')); return v; });
 D('make-variable-buffer-local', 'variable', 'Make VARIABLE get a buffer-local value whenever it is set.', ([v]) => { Ed.localize(symName(v, 'make-variable-buffer-local')).auto = true; return v; });
-D('kill-local-variable', 'variable', 'Drop the current buffer’s own value of VARIABLE.', ([v]) => { const b = cur(); if (b.locals) b.locals.delete(symName(v, 'kill-local-variable')); return v; });
+D('kill-local-variable', 'variable', 'Drop the current buffer’s own value of VARIABLE.', ([v]) => { const b = cur(); if (b.locals) Ed.killLocal(b, symName(v, 'kill-local-variable')); return v; });
 D('local-variable-p', 'variable [buffer]', '#t if VARIABLE has a value of its own in BUFFER.', ([v, b]) => { b = bufArg(b); return !!((b as EdBuffer).locals && (b as EdBuffer).locals!.has(symName(v, 'local-variable-p'))); });
 D('buffer-local-value', 'variable buffer', 'The value of VARIABLE in BUFFER.', ([v, b]) => {
   const n = symName(v, 'buffer-local-value'), x = Ed.localValue(Ed.toBuffer(b), n);
@@ -1913,11 +1950,11 @@ D('buffer-local-value', 'variable buffer', 'The value of VARIABLE in BUFFER.', (
 });
 D('buffer-local-variables', '[buffer]', 'An alist of the buffer-local variables of BUFFER and their values.', ([b]) => { b = bufArg(b); return listOf((b as EdBuffer).locals ? [...(b as EdBuffer).locals!].map(([k, x]) => L.cons(intern(k), x)) : []); });
 D('kill-all-local-variables', '', 'Drop every buffer-local value of the current buffer except those whose permanent-local property is set.', () => {
-  const b = cur(); if (b.locals) for (const k of [...b.locals.keys()]) if (!truthy(symProp(k, 'permanent-local'))) b.locals.delete(k); return false;
+  const b = cur(); if (b.locals) for (const k of [...b.locals.keys()]) if (!truthy(symProp(k, 'permanent-local'))) Ed.killLocal(b, k); return false;
 });
 D('default-value', 'variable', 'The default value of VARIABLE, the one buffers without their own see.', ([v]) => { const x = Ed.defaultValue(symName(v, 'default-value')); if (x === undefined) signal('void-variable', v); return x; });
 D('set-default', 'variable value', 'Set the default value of VARIABLE.', ([v, x]) => Ed.setDefault(symName(v, 'set-default'), x));
-D('%set-local!', 'variable value', 'Give VARIABLE the value VALUE in the current buffer only (setq-local).', ([v, x]) => { const n = symName(v, 'setq-local'), b = cur(); Ed.makeLocal(b, n); b.locals!.set(n, x); return x; });
+D('%set-local!', 'variable value', 'Give VARIABLE the value VALUE in the current buffer only (setq-local).', ([v, x]) => Ed.setLocal(cur(), symName(v, 'setq-local'), x));
 D('%defvar', 'variable value-thunk doc local', 'defvar: give VARIABLE the value of VALUE-THUNK unless it is bound; LOCAL makes it buffer-local when set.', ([v, th, doc, local]) => {
   const n = symName(v, 'defvar');
   if (Ed.defaultValue(n) === undefined && L.get(n) === undefined) { const x = typeof th === 'function' ? L.apply(th, []) : false; if (Ed.localized.has(n)) Ed.setDefault(n, x); else L.set(n, x); }
@@ -2193,6 +2230,8 @@ function autoRevert() {
     const differentText = target !== ours;
     const differentFormat = disk && nextCoding && (!prev || nextCoding.encoding !== prev.encoding || nextCoding.bom !== prev.bom ||
       disk.eol !== prev.eol || disk.binary !== prev.binary);
+    // A disk revision carries no occurrence identity, even when the new bytes are identical.
+    Ed.releaseExcerpt(b);
     if (disk && (disk.binary || prev?.binary) && (differentText || differentFormat)) {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
     } else {

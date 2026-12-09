@@ -5,6 +5,7 @@
 /// <reference path="./file-codec.d.ts" />
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
+/// <reference path="./babel-core.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -685,10 +686,21 @@ interface Rope {
   splice(pos: number, del: number, ins: string): string;
   append(s: string): void;
 }
+type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' | 'charAt' | 'at' |
+  'codePointAt' | 'slice' | 'substring' | 'indexOf' | 'lastIndexOf' | 'newlines' | 'lineOf' | 'lineStart'> &
+  { readonly flat: null };
+interface EdTextViewRange {
+  rope: Rope;
+  start: number;
+  end: number;
+  firstLine?: number;
+  lastLine?: number;
+}
 interface RopeConstructor {
   new(s?: string): Rope;
   prototype: Rope;
   from(s: string): Rope;
+  view(read: () => EdTextViewRange | null): EdTextReader;
   /* how many times a rope was flattened (a test counter) */
   flattens: number;
   /* the ops that turn A into B changing only the differing lines, in sequential coordinates; one span past
@@ -826,11 +838,16 @@ interface EdPresence {
   agent?: boolean;
 }
 
+interface EdBufferHandle {
+  readonly source: EdBuffer | null;
+}
+
 interface EdBuffer extends SchemeForeign {
   /* a number; a shared buffer has edwind's string id (sync.ts) */
   id: number | string;
   name: string;
   rope: Rope;
+  excerpt?: EdBufferHandle;
   /* VER counts changes; PIN is a retention hint, not an override of the edit log budget. */
   ver: number;
   log: EdLogEntry[];
@@ -1166,6 +1183,7 @@ interface EdMinorMode {
 interface EdLocalized {
   def: SchemeValue;
   auto: boolean;
+  changed?: (buffer: EdBuffer | null) => void; // null when the default value changes
 }
 
 /* ---------- editor: the minibuffer ---------- */
@@ -1242,7 +1260,7 @@ interface EdIsearch {
 
 /* Ed.winConfig: the window tree as it was, for restoreWinConfig */
 type EdWinConfig =
-  | { dir?: undefined; buffer: EdBuffer; pt: number; start: number; sel: boolean; popup: boolean }
+  | { dir?: undefined; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
   | { dir: 'h' | 'v'; children: EdWinConfig[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
@@ -1434,7 +1452,7 @@ interface EdState {
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
   printed?: unknown;
   nu?: unknown;
-  bookmarks?: Record<string, { buffer: string; file: string | null; pt: number }>;
+  bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }
 
@@ -1462,6 +1480,8 @@ interface EdHistoryOwner {
 interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
+  /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
+  fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
@@ -1475,6 +1495,8 @@ interface EdHooks {
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
   /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
   edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* Excerpts refresh after the source's text and fence index have been updated. */
+  excerptChanged?: (source: EdBuffer, ops: EdAppliedOp[] | null) => void;
   /* The owner of a locally retained file journal (native standalone only). */
   retainedHistory?: (b: EdBuffer) => EdHistoryOwner | null;
   bufferKilled?: (b: EdBuffer) => void;
@@ -1489,6 +1511,8 @@ interface EdHooks {
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
+  /* The space self-insert extension, run before an excerpt draft commits. */
+  autoFill?: (b: EdBuffer) => void;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
@@ -1630,7 +1654,9 @@ interface EdApi {
   localized: Map<string, EdLocalized>;
   localize(name: string): EdLocalized;
   makeLocal(b: EdBuffer, name: string): void;
-  localValue(b: EdBuffer, name: string): SchemeValue;
+  setLocal(b: EdBuffer, name: string, value: SchemeValue): SchemeValue;
+  killLocal(b: EdBuffer, name: string): void;
+  localValue(b: Pick<Partial<EdBuffer>, 'locals'>, name: string): SchemeValue;
   defaultValue(name: string): SchemeValue;
   setDefault<T extends SchemeValue>(name: string, v: T): T;
   minorModes: Map<string, EdMinorMode>;
@@ -1671,6 +1697,12 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
+  releaseExcerpt(b: EdBuffer): void;
+  releaseBufferReferences(b: EdBuffer): void;
+  excerptBounds(b: EdBuffer): EdFenceBody | null;
+  checkExcerptSave(b: EdBuffer): void;
+  syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
@@ -1699,6 +1731,7 @@ interface EdApi {
   /* text helpers: T is a string or a rope */
   bol(t: EdText, p: number): number;
   eol(t: EdText, p: number): number;
+  physicalContentEnd(t: EdText, eol: number): number;
   lineNo(t: EdText, p: number): number;
   column(t: EdText, p: number): number;
   posAtColumn(t: EdText, ls: number, col: number): number;

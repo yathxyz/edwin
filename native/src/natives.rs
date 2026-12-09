@@ -3471,7 +3471,7 @@ mod syntax_tests {
         '# Blocks', 'Plain def text.',
         '```python', '# Inside the fence', 'def f(x):', '    """Doc', '    string."""', '    return x  # note', '```',
         '```nix', '{ pkgs, ... }: let a = "b"; in a', '```',
-        '~~~RUST options', 'fn main() { let v = 1; }', '~~~~',
+        '~~~RUST,no_run options', 'fn main() { let v = 1; }', '~~~~',
         '```sh', 'if true; then echo "x"; fi', '```',
         '- an item', '  ```js', '  const y = "z";', '  ```',
         '- another', '  ```python', '  def h():', '      return "w"', '  ```',
