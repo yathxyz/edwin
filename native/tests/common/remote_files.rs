@@ -153,11 +153,13 @@ fn ssh_named_write_copies_encoded_bytes_and_saves_a_symlink_alias() {
     let mut t = f.start(&[&original]);
     t.ready().wait_for(0, "café".as_bytes());
     t.keys("Ax").esc();
-    ex(&mut t, &format!("w {}", f.name("fake", "alias.txt")), "Wrote");
+    let alias = f.name("fake", "alias.txt");
+    ex(&mut t, &format!("w {alias}"), &format!("Wrote {original}"));
     assert!(fs::symlink_metadata(f.file("alias.txt")).unwrap().is_symlink());
     assert_eq!(fs::read(&disk).unwrap(), b"caf\xe9x\r\n");
     assert_eq!(fs::read(f.file("original.txt~")).unwrap(), b"caf\xe9\r\n");
-    ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
+    let copy = f.name("fake", "copy.txt");
+    ex(&mut t, &format!("w {copy}"), &format!("Wrote {copy}"));
     assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"caf\xe9x\r\n");
     assert_eq!(t.keys(":q\r").exit(), 0);
 }
@@ -512,12 +514,14 @@ fn ssh_alias_buffers_keep_independent_recovery_files() {
         })
     }
     let first = copies(&f, &mut t, 1).pop().unwrap();
-    ex(&mut t, &format!("e {}", f.name("fake", "./alias.txt")), "original");
+    let dotted = f.name("fake", "./alias.txt");
+    ex(&mut t, &format!("e {dotted}"), "alias.txt<2>");
     t.keys("A two").esc();
     let second = copies(&f, &mut t, 2).into_iter().find(|p| *p != first).unwrap();
     assert_eq!(read(&first), "original one\n");
     assert_eq!(read(&second), "original two\n");
-    ex(&mut t, &format!("e {}", f.name("fake", "alias.txt")), "original one");
+    let plain = f.name("fake", "alias.txt");
+    ex(&mut t, &format!("e {plain}"), "original one");
     ex(&mut t, "w", "Wrote");
     assert_eq!(read(f.file("alias.txt")), "original one\n");
     assert!(!first.exists());
@@ -738,7 +742,8 @@ fn ssh_palette_cancels_stalled_inventory_and_preview_without_blocking_keys() {
     t.keys("  f:zz");
     let pid = palette_stall(&mut t, &f, "project-files");
     let from = t.out.len();
-    t.keys("\x15b:"); // C-u replaces the pending file query with the buffer source.
+    t.keys("\x15b:anchor"); // C-u replaces the pending file query with the buffer source.
+    t.wait_for(from, b"b:anchor");
     t.wait_for(from, b"Buffer");
     let from = t.out.len();
     t.keys("\x07");

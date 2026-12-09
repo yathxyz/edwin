@@ -106,6 +106,7 @@ test('the browser project picker streams saved files to the rendered minibuffer'
     await Ed.whenIdle();
     for (const k of 'feature') key(k);
     await Ed.whenIdle();
+    if (Ed.E.minibuf.text !== 'feature') throw Error('project query was not entered');
     const deadline = win.performance.now() + 3000;
     while (win.performance.now() < deadline && !doc.querySelector('#windows').innerText.includes('PROJECT PREVIEW'))
       await new Promise(resolve => win.setTimeout(resolve, 10));
@@ -116,6 +117,7 @@ test('the browser project picker streams saved files to the rendered minibuffer'
     await Ed.whenIdle();
     return JSON.stringify([mini.items.map(row => row.label), excerpt, Ed.E.mini === null]);
   `, false, {
+    'lmacs:file:aaa.txt': 'UNFILTERED PREVIEW',
     'lmacs:file:src/feature.txt': 'PROJECT PREVIEW',
     'lmacs:file:node_modules/feature.txt': 'DEPENDENCY PREVIEW',
   });

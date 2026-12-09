@@ -16,7 +16,7 @@ import type { FakeProc } from './fake-proc.mts';
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -272,9 +272,16 @@ test('an incomplete answer is asked again as the word grows (triggerKind 3), its
 });
 
 test('no server items: the words of the buffers instead (an empty answer, a server with no completion, a word too short)', async t => {
+  // LSP logs its project path in *Messages*, which dabbrev also indexes.
+  // Do not let a random temporary-directory component become a test word.
+  const discardLog = () => {
+    const messages = Ed.getBuffer('*Messages*');
+    if (messages) L.call('kill-buffer', [messages]);
+  };
   const f = fake();
   const pr = project('fallback', { 'a.fake': 'qwzzy qwzzing\n\n' });
   const a = await open(pr['a.fake']);
+  discardLog();
   t.mock.timers.enable({ apis: ['setTimeout'] });
   f.answer(items([]));
   a.pt = a.text.length - 1;
@@ -295,6 +302,7 @@ test('no server items: the words of the buffers instead (an empty answer, a serv
   await keys('ESC');
   const g = fake({ hoverProvider: true });
   const b = await open(path.join(project('nocompletion', { 'a.fake': 'xkcdy xkcding\n\n' }).dir, 'a.fake'));
+  discardLog();
   b.pt = b.text.length - 1;
   await keys('i');
   await type('xkc');

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise an installed edwin, edwinclient and edwind with private Maildirs and a file-only transport."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager, ExitStack
 from email import policy
 from email.headerregistry import Address
@@ -107,10 +108,11 @@ class Terminal:
         self.keys("Enter")
 
     def expect(self, stage, *present, absent=(), log=True):
+        counts = Counter(present)
         deadline = time.monotonic() + TIMEOUT
         while True:
             screen = self.screen()
-            missing = [text for text in present if text not in screen]
+            missing = [text for text, count in counts.items() if screen.count(text) < count]
             unexpected = [text for text in absent if text in screen]
             if not missing and not unexpected:
                 if log:
@@ -329,7 +331,8 @@ def exercise_addresses(term, env):
     term.expect("Read-only buffer refused", "Address target is read-only", "Cc: Lé")
     term.evaluate("(set-buffer-read-only! #f)")
     term.keys("C-c", "Tab")
-    term.expect("Cc matches a partial Unicode display name", lea, "Cc: Lé")
+    # To already contains this address. Wait for a second copy, in the Cc popup.
+    term.expect("Cc matches a partial Unicode display name", "Cc: Lé", lea, lea)
     term.keys("Tab")
     term.expect("Cc completion preserved quoted Unicode name", f"Cc: {lea}")
     term.evaluate(f'(unless (equal? (notmuch--compose-mailboxes {scheme_string(lea)})'

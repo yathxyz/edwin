@@ -35,15 +35,18 @@ fn standalone_agenda_paginates_and_follows_external_changes() {
     t.ready().keys_until("\x1bxbrain-agenda\r", b"all open tasks");
     t.keys("t");
     t.wait_for(0, b"Open tasks (201)");
-    let from = t.out.len();
     go(&mut t, "Original page two task");
-    t.wait_for(from, b"Original page two task");
+    dump(&mut t);
+    assert!(read(dir.join("row.out")).contains("task:20261201-151208 TODO Original page two task"));
 
     let from = t.out.len();
     fs::write(dir.join("tasks-revised"), "").unwrap();
     t.wait_for(from, b"Revised page two task");
-    dump(&mut t);
-    assert!(read(dir.join("row.out")).contains("task:20261201-151208 NEXT Revised page two task"));
+    t.keys("\x18W");
+    t.wait_until("the revised task at the preserved agenda point", |_| {
+        fs::read_to_string(dir.join("row.out")).ok()
+            .filter(|row| row.contains("task:20261201-151208 NEXT Revised page two task"))
+    });
     t.keys("\x18\x03");
     assert_eq!(t.exit(), 0);
 }
@@ -81,6 +84,9 @@ fn setup(name: &str) -> PathBuf {
 (define-command (fixture-back)
   (switch-to-buffer "*Brain Status*")
   (message "Back at Brain status"))
+(define-command (fixture-at-dashboard)
+  (unless (string=? (buffer-name) "*Brain Status*") (error "Not on the dashboard"))
+  (message "Dashboard selected"))
 (define-command (fixture-buffer-info)
   (let ((names (map buffer-name (buffer-list))) (dirty (buffer-modified-p)))
     (with-current-buffer (get-buffer-create " *fixture info*")
@@ -101,6 +107,7 @@ fn setup(name: &str) -> PathBuf {
 (define-key global-map "C-x K" 'fixture-mark)
 (define-key global-map "C-x R" 'fixture-back)
 (define-key global-map "C-x I" 'fixture-buffer-info)
+(define-key global-map "C-x T" 'fixture-at-dashboard)
 (define-key global-map "C-x Y" 'fixture-kill)
 (define-key global-map "C-x J" 'fixture-dump-conflict)
 "#,
@@ -186,8 +193,10 @@ fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
     argv(&dir, r#"["--json","task","add","--tag=default-tag","--","Added from standalone"]"#);
 
     action(&mut t, " ma", b"Agenda: [a] agenda");
-    action(&mut t, "t", b"Captured from standalone");
-    t.wait_for(0, b"Added from standalone");
+    action(&mut t, "t", b"Open tasks (");
+    dump(&mut t);
+    let rows = read(dir.join("status.out"));
+    assert!(rows.contains("Captured from standalone") && rows.contains("Added from standalone"));
     argv(&dir, r#"["--json","tasks","--state=open","--limit=200"]"#);
     action(&mut t, " maa", b"Overdue agenda task");
     assert!(read(dir.join("calls")).lines().any(|line| {
@@ -245,7 +254,7 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","task","set","--base-revision=8","--body-file=-","--","alpha-id"]"#);
     assert_eq!(read(dir.join("alpha-id.stdin")), "Changed: Original task body");
-    action(&mut t, "\x18B", b"Renamed task");
+    action(&mut t, "\x18B\x18T", b"Dashboard selected");
     go(&mut t, "Renamed task");
     action(&mut t, "tw", saved);
     argv(&dir, r#"["--json","task","set","--state=waiting","--base-revision=9","--","alpha-id"]"#);
@@ -267,28 +276,28 @@ fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     let backlinks = read(dir.join("status.out"));
     assert!(backlinks.contains("# Show backlinks: Renamed task"), "{backlinks}");
     assert!(backlinks.contains("- [Incoming note](brain:back-id) · note"), "{backlinks}");
-    t.keys("q");
+    action(&mut t, "q\x18T", b"Dashboard selected");
     go(&mut t, "Renamed task");
     action(&mut t, "l", b"Incoming note");
     go(&mut t, "Incoming note");
     action(&mut t, "\r", b"The incoming note body");
     argv(&dir, r#"["--json","show","--","back-id"]"#);
-    action(&mut t, "\x18B", b"Renamed task");
+    action(&mut t, "\x18B\x18T", b"Dashboard selected");
     go(&mut t, "Renamed task");
     action(&mut t, "o", b"Linked body opened");
     argv(&dir, r#"["--json","show","--","linked-id"]"#);
-    action(&mut t, "\x18B", b"Renamed task");
+    action(&mut t, "\x18B\x18T", b"Dashboard selected");
     go(&mut t, "Renamed task");
     action(&mut t, "\r", b"Original task body");
     argv(&dir, r#"["--json","show","--","alpha-id"]"#);
-    action(&mut t, "\x18B", b"Recent note");
+    action(&mut t, "\x18B\x18T", b"Dashboard selected");
     go(&mut t, "Recent note");
     action(&mut t, "b", b"Original note body");
     t.keys("0iEdited: \x1b[27u");
     action(&mut t, "\x18\x13", saved);
     argv(&dir, r#"["--json","edit","--expect-revision=1","--body-file=-","--","note-id"]"#);
     assert_eq!(read(dir.join("note-id.stdin")), "Edited: Original note body");
-    action(&mut t, "\x18B", b"Recent note");
+    action(&mut t, "\x18B\x18T", b"Dashboard selected");
     action(&mut t, "a-new task\r", b"Added Brain task");
     argv(&dir, r#"["--json","task","add","--state=next","--tag=default-tag","--","-new task"]"#);
     action(&mut t, "nNew note\r", b"Added Brain note");
