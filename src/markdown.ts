@@ -347,6 +347,16 @@ function headingLevel(b: EdBuffer, ls: number) {
   const line = r.slice(ls, Math.min(eol(r, ls), ls + 8)), m = /^#{1,6}(?=[ \t]|$)/.exec(line);
   return m && !inFence(b, ls) ? m[0].length : 0;
 }
+/* The edit notification names exactly one physical line. Its start may be inaccessible;
+   classify that line without widening the buffer or accepting any other query position. */
+D('md-valid-fold-header?', 'HEADER', 'During fold validation, is HEADER the notified Markdown heading or opening fence?', ([p]: SchemeValue[]) => {
+  const b = cur(), ls = b._validatingFoldHeader;
+  if (ls === undefined || p !== ls + 1) return false;
+  if (b.rope.charCodeAt(ls) === 35) return headingLevel(b, ls) > 0;
+  if (!isMd(b)) return false;
+  const list = fenceIndex(b), i = fencesBefore(list, ls);
+  return !(i & 1) && list[i] === ls;
+});
 D('markdown-heading-level', 'POS', 'Level of the Markdown outline heading starting at POS, or 0. Ignores fenced code and front matter.', ([p]: SchemeValue[]) => {
   const b = cur(), at = L.S.int(p) - 1, r = b.rope;
   if (at < (b.restriction?.s ?? 0) || at >= (b.restriction?.e ?? r.length)

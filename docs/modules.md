@@ -113,10 +113,13 @@ use one-based positions in the current buffer:
   in one publication. Supply sorted, disjoint `(start . end)` pairs. If closing
   owners, their ranges win overlaps. Unlike supplied handles, mode folds can end
   at EOF or the accessible end rather than a newline.
-- An optional synchronous, read-only `valid-header?` receives the header line start
-  when an edit touches that header; false drops the fold. Ordinary keystrokes need
-  not run the validator on every fold. `fold-catalogue-generation` lets a mode
-  discard its own cycle state when an external view replaces its targets.
+- An optional synchronous, read-only `valid-header?` receives the **physical** header
+  line start when an edit touches that header; false drops the fold. The buffer stays
+  narrowed: the start may be before `point-min`, and ordinary position queries still
+  respect the restriction. Markdown's validator classifies just the notified line,
+  so editing the visible part of a valid title keeps the body folded.
+  `fold-catalogue-generation` lets a mode discard its own cycle state when an external
+  view replaces its targets.
 
 ## Waiting for local I/O from Scheme
 

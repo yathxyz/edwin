@@ -74,11 +74,11 @@ H.edited = (b, ed) => {
   if (out) publish(b, out);
 };
 function validHeader(b: EdBuffer, predicate: SchemeProcedure, ls: number) {
-  const current = E.current;
-  E.current = b;
+  const current = E.current, outer = b._validatingFoldHeader;
+  E.current = b; b._validatingFoldHeader = ls;
   try { return L.truthy(L.callProc(predicate, [ls + 1])); }
   catch (e) { Ed.reportError(e); return false; }
-  finally { E.current = current; }
+  finally { b._validatingFoldHeader = outer; E.current = current; }
 }
 /* Line motions step over folded lines (evil-core asks when the buffer has folds). */
 H.lineTarget = (b, line, c) => {

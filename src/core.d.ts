@@ -910,6 +910,8 @@ interface EdBuffer extends SchemeForeign {
   folds?: EdFold[] | null;
   _ownerFolds?: EdFold[];
   _foldCatalogueGeneration?: number;
+  /* Physical line start, only while this buffer's touched fold header is being validated. */
+  _validatingFoldHeader?: number;
   restriction?: { s: number; e: number };
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };

@@ -5,10 +5,6 @@
 (define fold-reveal-command-regexp
   (regexp "search|^consult-|occur|bookmark|xref|imenu|^markdown-|^wiki-follow$|^brain-follow$|^find-|^switch-to-buffer"))
 
-(define (md-valid-fold-header? p)
-  (or (> (md-level p) 0)
-      (let ((block (markdown-fence-bounds p))) (and block (= (car block) p)))))
-
 (define (md-hide-range s e)
   (when (< s e) (replace-fold-range! s e #t md-valid-fold-header?)))
 
