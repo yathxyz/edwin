@@ -1028,9 +1028,9 @@ mod tests {
             let mut stream = socket(listener);
             read_head(&mut stream);
             stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n").unwrap();
-            match stream.read(&mut [0]) {
-                Ok(0) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            // Read through EINTR; only EOF or a reset proves the peer disconnected.
+            match stream.read_exact(&mut [0]) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset) => (),
                 other => panic!("HTTP client did not close on cancellation: {other:?}"),
             }
         });
