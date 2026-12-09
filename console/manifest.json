@@ -68,6 +68,9 @@
  ],
  "scm": [
   "scm/emacs.scm",
+  "scm/pickers.scm",
+  "scm/picker-project.scm",
+  "scm/picker-position.scm",
   "scm/evil.scm",
   "scm/dired-view.scm",
   "scm/dired.scm",

@@ -413,6 +413,25 @@ test('served boot binds the palette without enabling Agent Hub commands or keys'
   assert.equal(Ed.lookupKey('C-c a !', E.win), undefined);
 });
 
+test('served M-x and buffer completion reuse a narrowed read-only replica', async () => {
+  const { Ed: core, L: l } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  try {
+    const id = note('picker-replica.txt', 'outside inside outside');
+    const b = await core.sync.visit(id, true);
+    l.evalText('(evil-emacs-state) (narrow-to-region 9 15) (set-buffer-read-only! #t)');
+    core.setWindowBuffer(core.getBufferCreate('picker local origin'));
+    for (const k of ['<cmd:execute-extended-command>', ...'consult-buffer', 'RET']) core.feedKey(k);
+    await until(() => core.E.mini?.prompt === 'Switch to: ', 'buffer picker');
+    for (const k of [...id, 'RET']) core.feedKey(k);
+    await core.whenIdle();
+    assert.equal(core.E.current, b);
+    assert.equal(l.evalText('(buffer-string)'), 'inside');
+    assert.equal(l.evalText('(buffer-read-only?)'), true);
+    assert.equal(await serverText(id), 'outside inside outside');
+  } finally { core.sync.shutdown(); }
+});
+
 test('served palette visits leave typing live and do not replace a subsequent buffer choice', { timeout: 8000 }, async t => {
   const id = note('detached-palette-visit.txt', 'late replica\n');
   const { Ed: core, L: l } = freshFrame();

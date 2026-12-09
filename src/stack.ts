@@ -1,6 +1,6 @@
 /* The rest of the daily desktop stack: savehist, save-place, recentf and prescient persistence,
-   calc, yasnippet, the Modus theme commands, project-find-file / project-find-regexp /
-   project-switch-project, the which-key delay, Evil state cursors and snipe highlights.
+   calc, yasnippet, the Modus theme commands, project inventory and search,
+   the which-key delay, Evil state cursors and snipe highlights.
    Loads before evil-ex.ts (boot evaluates init.scm, which uses define-snippet and the
    variables below), so hooks that evil-ex.ts sets are wrapped once the page has loaded. */
 (function () {
@@ -381,6 +381,7 @@ D('custom-enabled-themes', '', 'The theme in effect, as a one-element list.', ()
 L.defvar('project-root', false, 'The root for project file picks and searches; #f uses the current project or directory.');
 const PROJECT_LIMIT = 5000, PROJECT_WORK = 50_000, PROJECT_BATCH = 128;
 const PROJECT_SKIP: Record<string, true> = { node_modules: true, target: true, result: true, __pycache__: true, dist: true, build: true, vendor: true };
+type ProjectScanContext = Pick<EdJobContext, 'throwIfCancelled' | 'onCancel'>;
 const trimDir = (p: string) => p.replace(/\/+$/, '') || '/';
 const dirOf = (p: string) => {
   const k = p.lastIndexOf('/');
@@ -418,7 +419,7 @@ function projectScope(b: EdBuffer): EdProjectScope {
   return { kind: 'local', root: dir === files.cwd ? null : dir, discover: true };
 }
 
-async function savedProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+async function savedProjectFiles(root: string | null, ctx: ProjectScanContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
   const storage = host.storage, prefix = root && root !== '/' ? trimDir(root) + '/' : '';
   const seen = new Set<string>();
   let batch: string[] = [], count = 0, work = 0, deadline = performance.now() + 6, truncated = false;
@@ -443,7 +444,7 @@ async function savedProjectFiles(root: string | null, ctx: EdJobContext, publish
   return { truncated };
 }
 
-async function browserProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+async function browserProjectFiles(root: string | null, ctx: ProjectScanContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
   const files = host.asyncFiles!, dirs = [root ?? '/browser'];
   let count = 0, work = 0, skippedDirs = 0, truncated = false;
   for (let i = 0; i < dirs.length; i++) {
@@ -473,9 +474,9 @@ async function browserProjectFiles(root: string | null, ctx: EdJobContext, publi
   return { truncated, skippedDirs };
 }
 
-async function servedProjectFiles(root: string | null, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+async function servedProjectFiles(root: string | null, ctx: ProjectScanContext, publish: EdProjectPublish, frame: EdFrame | null): Promise<EdProjectInventory> {
   type Page = EdProjectInventory & { names: string[]; cursor?: string };
-  const sync = Ed.sync, frame = E.frame;
+  const sync = Ed.sync;
   let cursor: string | undefined, stopped: string | undefined, count = 0;
   const stop = () => {
     if (cursor === undefined) return;
@@ -507,11 +508,11 @@ async function servedProjectFiles(root: string | null, ctx: EdJobContext, publis
   } finally { stop(); }
 }
 
-async function projectFiles(scope: EdProjectScope, ctx: EdJobContext, publish: EdProjectPublish): Promise<EdProjectInventory> {
+async function projectFiles(scope: EdProjectScope, ctx: ProjectScanContext, publish: EdProjectPublish, frame = E.frame): Promise<EdProjectInventory> {
   ctx.throwIfCancelled();
   const { root, kind, discover } = scope;
   if (kind === 'ssh') return H.remoteFiles!.projectFiles(root!, publish, ctx.onCancel);
-  if (kind === 'served') return servedProjectFiles(root, ctx, publish);
+  if (kind === 'served') return servedProjectFiles(root, ctx, publish, frame);
   if (kind === 'browser') return browserProjectFiles(root, ctx, publish);
   if (kind === 'local') return await host.files?.projectFiles?.(root, publish, ctx.onCancel, discover) ?? {};
   return savedProjectFiles(root, ctx, publish);
@@ -533,33 +534,97 @@ D('project-folders', '', 'The top-level folders represented in the bounded proje
   await Ed.jobs.wait(job);
   return listOf([...dirs].sort());
 });
-CMD('project-switch-project', async () => {
-  const found = new Set<string>(), frame = E.frame || E.implicit;
-  let dirs = ['/'], job: EdJob<void> | undefined;
-  const opts: EdMiniOpts = { kind: 'project', require: true, incrementalRank: true, keepOrder: true,
-    annotate: d => d === '/' ? 'default project' : '', onExit: () => job?.cancel() };
-  const answer = Ed.readMini('Switch to project: ', '', () => dirs, opts);
-  const scope = projectHome(), active = () => frame.mini?.opts === opts && !frame.mini.done;
-  job = Ed.jobs.start({ name: 'Project folders', quiet: true }, async ctx => {
-    const status = await projectFiles(scope, ctx, names => {
-      const before = found.size;
-      projectFolders(found, names);
-      if (before === found.size || !active()) return;
-      dirs = ['/', ...found];
-      Ed.withFrame(frame, Ed.refreshMini);
-    });
-    if (status.truncated && active()) {
-      frame.mini!.status = ` [Showing first ${dirs.length - 1} project folders found]`;
-      Ed.scheduleRender();
-    }
+D('%project-inventory', 'WORKSPACE?', 'Return #(ROOT-OR-#F BACKEND START) for the workspace or current project. START takes JOB-NAME, ON-BATCH, ON-DONE and returns a cancel procedure. ON-BATCH receives a vector of raw paths; ON-DONE receives TRUNCATED?, SKIPPED-NAMES, SKIPPED-DIRS and may return a progress notice.',
+  ([workspaceArg]: SchemeValue[]) => {
+    const workspace = truthy(workspaceArg), scope = workspace ? projectHome() : projectScope(E.current);
+    const { root, kind } = scope;
+    const start: SchemeProcedure = ([name, batch, done]) => {
+      const ownerFrame = E.frame, frame = ownerFrame || E.implicit, reader = frame.mini;
+      const onBatch = L.toFn(batch), onDone = L.toFn(done);
+      const call = (proc: SchemeProcedure, args: SchemeValue[]) => Ed.withFrame(frame, () => {
+        L.resetOps();
+        return L.apply(proc, args);
+      });
+      const job = Ed.jobs.start({
+        name: str(name), quiet: true,
+        owner: !workspace && kind === 'local' ? host.files!.resolve(root ?? host.files!.cwd) : root,
+        kind: kind === 'served' || kind === 'ssh' ? 'network' : 'work',
+      }, async ctx => {
+        const scan = new ProjectCancel(), pending: string[][] = [];
+        let next = 0, offset = 0, count = 0, first = true, wake: (() => void) | undefined;
+        let outcome: { status: EdProjectInventory } | { error: unknown } | undefined;
+        const notify = () => { const resume = wake; wake = undefined; resume?.(); };
+        ctx.onCancel(() => { scan.cancel(); notify(); });
+        void projectFiles(scope, {
+          onCancel: scan.register,
+          throwIfCancelled() {
+            ctx.throwIfCancelled();
+            if (scan.cancelled) throw new L.SchemeError('job-cancelled', 'Job cancelled', []);
+          },
+        }, (names, total) => {
+          if (scan.cancelled || !names.length) return;
+          if (count !== total) ctx.progress({ count: count = total, message: 'Files indexed' });
+          if (first) {
+            // Make the first page visible to the reader immediately; queue the rest in bounded slices.
+            first = false;
+            try { call(onBatch, [names.length <= PROJECT_BATCH ? names : names.slice(0, PROJECT_BATCH)]); }
+            catch (error) { outcome = { error }; scan.cancel(); notify(); return; }
+            if (names.length <= PROJECT_BATCH) return;
+            offset = PROJECT_BATCH;
+          }
+          pending.push(names);
+          notify();
+        }, ownerFrame).then(
+          status => { outcome ??= { status }; notify(); },
+          error => { outcome ??= { error }; notify(); },
+        );
+        try {
+          // Transport callbacks can deliver a burst. Drain in bounded calls and yield between slices.
+          let deadline = performance.now() + 6;
+          for (;;) {
+            ctx.throwIfCancelled();
+            if (outcome && 'error' in outcome) throw outcome.error;
+            if (next === pending.length) {
+              if (outcome) {
+                const { truncated, skippedNames, skippedDirs } = outcome.status;
+                const notice = call(onDone, [!!truncated, skippedNames ?? 0, skippedDirs ?? 0]);
+                if (typeof notice === 'string') ctx.progress({ count: count || undefined, message: notice });
+                return;
+              }
+              const { promise, resolve } = Promise.withResolvers<void>();
+              wake = resolve;
+              await promise;
+              deadline = performance.now() + 6;
+              continue;
+            }
+            const names = pending[next], end = offset + PROJECT_BATCH;
+            const paths = offset || end < names.length ? names.slice(offset, end) : names;
+            if (end < names.length) offset = end;
+            else { offset = 0; next++; }
+            call(onBatch, [paths]);
+            if (next === pending.length) next = pending.length = 0;
+            else if (performance.now() >= deadline) {
+              await tick();
+              deadline = performance.now() + 6;
+            }
+          }
+        } finally {
+          pending.length = 0;
+          if (!outcome && !scan.cancelled) scan.cancel();
+        }
+      });
+      void job.promise.catch(error => {
+        if (job.state === 'failed' && (!ownerFrame || E.frames.includes(ownerFrame))
+            && frame.mini === reader && !reader?.done && !L.isQuit(error))
+          Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); });
+      });
+      const cancel: SchemeProcedure = () => { job.cancel(); return false; };
+      return cancel;
+    };
+    return [root ?? false, kind, start];
   });
-  void job.promise.catch(error => { if (active() && !L.isQuit(error)) Ed.withFrame(frame, () => { Ed.reportError(error); Ed.scheduleRender(); }); });
-  return [await answer];
-}, 'DIR', 'Switch to a project (/ for the default workspace), opening a file picker unless its project tab already exists (SPC p p).', async ([d]: SchemeValue[]) => {
-  if (Ed.tabs.switchProject(d === '/' ? null : str(d))) return false;
-  await Ed.callInteractively(intern('project-find-file'));
-  return false;
-});
+D('%switch-project-tab', 'ROOT', 'Switch to an existing project tab, or set up ROOT (#f for the default). Return #t if a tab already existed.',
+  ([root]: SchemeValue[]) => Ed.tabs.switchProject(root === false ? null : str(root)));
 const { grepLines, projectGrepJob } = globalThis.EdProjectGrep;
 EdPool.define('project-grep', projectGrepJob, [grepLines]);
 const MAX_PROJECT_HITS = 5000, GREP_IN_FLIGHT = 4;
@@ -567,8 +632,8 @@ type GrepFile = string | EdLocalFileSnapshot | (EdDecodedFile & { revision?: str
 type GrepSource = { buffer: EdBuffer; version: number } | { revision: number | string };
 type GrepMatch = EdProjectGrepHit & { source: GrepSource };
 
-/* Only live reads and scans retain cancellation hooks (readForVisit may register both I/O and decoding). */
-class GrepCancel {
+/* Only active transport work retains cancellation hooks. */
+class ProjectCancel {
   private actions: (() => void)[] = [];
   cancelled = false;
   register: EdRegisterCancel = action => { if (this.cancelled) action(); else this.actions.push(action); };
@@ -617,7 +682,7 @@ async function grepAll(scope: EdProjectScope, pat: string, ctx: EdJobContext): P
   await projectFiles(scope.kind === 'served' ? { kind: 'saved', root: scope.root } : scope, ctx, addNames);
   ctx.throwIfCancelled();
 
-  const total = targets.length, hits: GrepMatch[] = [], running = new Set<GrepCancel>();
+  const total = targets.length, hits: GrepMatch[] = [], running = new Set<ProjectCancel>();
   let count = 0, deadline = performance.now() + 8;
   const useWorkers = EdPool.ok;
   if (!useWorkers && !literal) signal('user-error', 'Regular expressions require a search worker; literal project search is available');
@@ -628,7 +693,7 @@ async function grepAll(scope: EdProjectScope, pat: string, ctx: EdJobContext): P
   progress();
   const scan = async (target: EdBuffer | string): Promise<GrepMatch[]> => {
     ctx.throwIfCancelled();
-    const task = new GrepCancel();
+    const task = new ProjectCancel();
     running.add(task);
     try {
       const b = typeof target === 'string' ? null : target;
@@ -735,7 +800,7 @@ CMD('project-find-regexp', async () => {
   const labels = [...byLabel.keys()], files = host.files, frame = E.frame, owner = frame || E.implicit;
   /* Only the currently selected preview may change this window. It never counts as a file visit. */
   const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start };
-  let temporary: EdBuffer | null = null, displayed = false, selected: GrepMatch | null = null, read: GrepCancel | null = null;
+  let temporary: EdBuffer | null = null, displayed = false, selected: GrepMatch | null = null, read: ProjectCancel | null = null;
   const currentWindow = () => owner.sel === w && (!frame || E.frames.includes(frame));
   const clear = () => {
     read?.cancel();
@@ -764,7 +829,7 @@ CMD('project-find-regexp', async () => {
       return;
     }
     if (grepOpenFile(x.name)) return;
-    const revision = x.source.revision, request = read = new GrepCancel();
+    const revision = x.source.revision, request = read = new ProjectCancel();
     void readGrepFile(files, x.name, request.register).then(file => {
       if (read !== request) return;
       read = null;

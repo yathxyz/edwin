@@ -381,12 +381,16 @@ async function readPathFrom(prompt: string, base: string | null, fs: EdFileTree,
   const path = absolute(effective(text, windows));
   return fs === BROWSER ? browser!.resolve(path) + (path.endsWith('/') ? '/' : '') : path;
 }
-H.readFileName = (prompt, start) => {
+function prepareFileName(prompt: string, start?: string) {
   const d = cur().directory;
   const base = start ?? directoryOf(cur()), origin = start === undefined ? d?.fs : undefined;
   const fs = origin || fsFor(base);
-  return fs ? readPath(prompt, base, fs, origin) : null;
-};
+  return fs ? { initial: pathStart(base, fs), read: (first?: EdFileTreeListing) => readPathFrom(prompt, base, fs, origin, undefined, first) } : null;
+}
+H.readFileName = Object.assign((prompt: string, start?: string) => {
+  const plan = prepareFileName(prompt, start);
+  return plan ? plan.initial ? plan.initial.then(plan.read) : plan.read() : null;
+}, { prepare: prepareFileName });
 /* Outside Dired a local file falls through to the normal visit hook. From Dired a file, like a
    directory, is opened by the same backend that supplied its completion candidates. */
 H.findDirectory = (name, localOnly, background) => {

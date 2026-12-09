@@ -1938,51 +1938,32 @@ function symbolsOf(res: unknown, inPath: string | null): LspSymbol[] {
   return out;
 }
 
-/* B's symbols from its server for consult-imenu (name, kind, offset), in the order of the text; null, for the
+/* B's symbols from its server (name, kind, one-based position), in the order of the text; #f, for the
    buffer's own definitions, when the server is not asked (B has no session, or its server gives no
    documentSymbolProvider, as one still starting gives none) or its answer is not used (an error answer, none in
    timing.request, no symbol of B in it, or B changed while it was asked). The pending change is sent first; C-g
    quits the wait. The answer to a buffer killed or no longer current meanwhile is dropped with a user-error. */
-async function serverImenu(b: EdBuffer): Promise<{ name: string; kind: string; pos: number }[] | null> {
-  const s = ofBuffer.get(b);
-  /* a server has capabilities (and a connection) only while it runs */
-  if (!s || !(s.capabilities || {}).documentSymbolProvider) return null;
-  flush(b);
-  const conn = s.conn!, d = docs.get(b), u = d ? d.uri : fileUri(b), ver = b.ver;
-  /* an error answer, or none in time: no symbol */
-  let res: unknown = null;
-  try { res = await quittable(conn.request('textDocument/documentSymbol', { textDocument: { uri: u } }, { timeout: timing.request })); }
-  catch (e) { if (L.isQuit(e)) throw e; }
-  /* a killed buffer is in no window, so never the current one */
-  if (cur() !== b) return signal('user-error', `Symbols dropped: ${cut(clean(b.name), 200)} is no longer the current buffer`);
-  if (b.ver !== ver) return null;
-  const path = pathOf(u), t = b.text;
-  const items = symbolsOf(res, path).filter(y => y.x.path === path)
-    .map(y => ({ name: y.container ? cutStart(`${y.container}.${y.name}`) : y.name, kind: y.kind, pos: offsetOf(t, y.x) }));
-  /* in the order of the text, symbols at one place in the answer's */
-  items.sort((a, c) => a.pos - c.pos);
-  return items.length ? items : null;
-}
-/* consult-imenu: the server's symbols where serverImenu gives them, else as before (the buffer's own definitions,
-   a Markdown buffer's headings), chosen with the same live preview and visited by the same command. */
-{
-  const orig = L.toFn(intern('consult-imenu'));
-  const spec = async () => {
-    const b = cur(), items = await serverImenu(b);
-    if (!items) return (orig.interactive as () => unknown)();
-    const w = E.sel!, start = b.pt, startScroll = w.start;
-    const names = items.map((it, i) => it.name + (items.findIndex(x => x.name === it.name) !== i ? ' <' + (i + 1) + '>' : ''));
-    let cancelled = true, v;
-    try {
-      v = await Ed.readMini('Go to symbol: ', '', () => names, { kind: 'imenu', require: true, keepOrder: true, annotate: c => items[names.indexOf(c)].kind,
-        onSelect: c => { if (!c) return; b.pt = items[names.indexOf(c)].pos; E.recenter = 'center'; } });
-      cancelled = false;
-    } finally { if (cancelled) { b.pt = start; w.start = startScroll; } }
-    return [items[names.indexOf(v)].pos + 1];
-  };
-  const g: SchemeProcedure = CMD('consult-imenu', spec, orig.params as string, `${orig.doc} In a buffer whose language server gives document symbols, its symbols.`, (args: SchemeValue[]) => orig(args));
-  if (orig.props) g.props = new Map(orig.props);
-}
+Ed.blockingEditorPrimitive('%lsp-document-symbols', '',
+  'Vector of #(NAME KIND POSITION) document symbols from the current buffer’s language server, or #f to use local definitions. C-g cancels the request.', async () => {
+    const b = cur(), s = ofBuffer.get(b);
+    /* a server has capabilities (and a connection) only while it runs */
+    if (!s || !(s.capabilities || {}).documentSymbolProvider) return false;
+    flush(b);
+    const conn = s.conn!, d = docs.get(b), u = d ? d.uri : fileUri(b), ver = b.ver;
+    /* an error answer, or none in time: no symbol */
+    let res: unknown = null;
+    try { res = await quittable(conn.request('textDocument/documentSymbol', { textDocument: { uri: u } }, { timeout: timing.request })); }
+    catch (e) { if (L.isQuit(e)) throw e; }
+    /* a killed buffer is in no window, so never the current one */
+    if (cur() !== b) return signal('user-error', `Symbols dropped: ${cut(clean(b.name), 200)} is no longer the current buffer`);
+    if (b.ver !== ver) return false;
+    const path = pathOf(u), t = b.text, items: [string, string, number][] = [];
+    for (const y of symbolsOf(res, path)) if (y.x.path === path)
+      items.push([y.container ? cutStart(`${y.container}.${y.name}`) : y.name, y.kind, offsetOf(t, y.x) + 1]);
+    /* in the order of the text, symbols at one place in the answer's */
+    items.sort((a, c) => a[2] - c[2]);
+    return items.length ? items : false;
+  });
 
 /* The labels of SYMS for the minibuffer: each its name, numbered when given before (`name (2)`), past a label
    taken. NEXT keeps each name's next number, so many symbols of one name are labelled in linear time. */

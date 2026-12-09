@@ -6,7 +6,7 @@ import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
 type BrainRow = { id: string; kind: string; title: string; annotation: string };
-type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; open(id: string): Promise<Edwin>; today(): Promise<[]> };
+type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; prepareOpen(id: string): Promise<(() => Edwin) | false>; today(): Promise<[]> };
 const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
 const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers: false });
 const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
@@ -28,7 +28,7 @@ function show(name: string, text: string, point = 0) {
 async function input(query: string) { await keys('C-u'); await type(query); }
 async function withBrain(overrides: Partial<Brain>, use: () => Promise<void>) {
   const before = globals.EdBrainPicker;
-  globals.EdBrainPicker = { search: async () => [], preview: async () => '', open: async () => false, today: async () => [], ...overrides };
+  globals.EdBrainPicker = { search: async () => [], preview: async () => '', prepareOpen: async () => false, today: async () => [], ...overrides };
   try { await use(); } finally { globals.EdBrainPicker = before; }
 }
 
@@ -333,7 +333,7 @@ test('Brain previews are actual content and late previews cannot follow selectio
   await withBrain({ search: async () => [note, task], preview: id => {
     requested.push(id);
     return id === note.id ? n.promise : t.promise;
-  }, open: async id => { opened.push(id); return false; } }, async () => {
+  }, prepareOpen: async id => { opened.push(id); return false; } }, async () => {
     await keys('SPC SPC');
     await type('n:needle');
     await input('t:needle');
@@ -371,7 +371,7 @@ test('late Brain search cannot replace a newer match, and TAB keeps the suppleme
     if (q === 'older query') { askedOld.resolve(); return old.promise; }
     if (q === 'fresh query') { askedFresh.resolve(); return fresh.promise; }
     return [];
-  }, preview: async () => 'supplemental preview', open: async id => {
+  }, preview: async () => 'supplemental preview', prepareOpen: async id => () => {
     assert.deepEqual(Ed.windowList(), [origin], 'preview split was removed before Brain open');
     assert.equal(E.win, main);
     opened.push(id);
@@ -466,6 +466,49 @@ test('attached project picker releases a paged inventory while the next page is 
   } finally { Ed.sync = before; }
 });
 
+test('switching project opens the new tab’s file picker once and reuses that tab', async () => {
+  const dir = 'picker-switch-fixture/', path = `${dir}nested/entry.txt`;
+  const before = L.get('project-switch-use-tabs'), root = L.get('project-root');
+  const origin = Ed.getBufferCreate('project switch origin');
+  const frame = Ed.makeFrame(null, { buffer: origin, backend: { size: () => ({ cols: 80, rows: 24 }), draw: () => {} } });
+  Ed.Store.set(path, 'project entry');
+  L.set('project-root', false);
+  L.set('project-switch-use-tabs', true);
+  const inventory = (name: string) => Ed.jobs.list().find((job: { name: string }) => job.name === name).promise;
+  try {
+    const workspace = frame.tab;
+    await keys('<cmd:project-switch-project>');
+    assert.equal(E.mini.prompt, 'Switch to project: ');
+    assert.equal(Ed.miniView().items[0].ann, 'default project');
+    await inventory('Project folders');
+    await type(dir);
+    await keys('RET');
+    const project = frame.tab;
+    assert.notEqual(project, workspace);
+    assert.equal(E.mini.prompt, `Find file in ${dir}: `);
+    await inventory('Project files');
+    await keys('RET');
+    assert.equal(E.current.file, path);
+
+    await keys('<cmd:tab-first>');
+    assert.equal(frame.tab, workspace);
+    await keys('<cmd:project-switch-project>');
+    await inventory('Project folders');
+    await keys('M-p');
+    assert.equal(E.minibuf.text, dir, 'project history is independent of file history');
+    await keys('RET');
+    assert.equal(E.mini, null);
+    assert.equal(frame.tab, project);
+    assert.equal(E.current.file, path);
+  } finally {
+    if (frame.mini) await keys('C-g');
+    L.set('project-switch-use-tabs', before);
+    L.set('project-root', root);
+    frame.destroy();
+    Ed.Store.del(path);
+  }
+});
+
 test('a worker-ranked Brain refresh keeps the highlighted command on RET', { timeout: 5000 }, async () => {
   show('palette-rank-origin', '');
   const brain = Promise.withResolvers<BrainRow[]>(), refreshStarted = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
@@ -484,7 +527,7 @@ test('a worker-ranked Brain refresh keeps the highlighted command on RET', { tim
     return EdFuzzy.rankWithMarks(list, opts);
   };
   try {
-    await withBrain({ search: async q => q ? [] : brain.promise, open: async () => { action = 'note'; return false; } }, async () => {
+    await withBrain({ search: async q => q ? [] : brain.promise, prepareOpen: async () => { action = 'note'; return false; } }, async () => {
       await keys('SPC SPC');
       await type(matches);
       await flush();

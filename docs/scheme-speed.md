@@ -158,3 +158,107 @@ overhead was 8.8% (layout minimum 8.0%, limit 10%); generator/direct was 1.18×
 standalone Chromium frame hid and restored the body in two windows on idle
 fold publication, without a keystroke. The structural suite still had the
 pre-existing `strudel.scm` indentation failure (221/222 passed).
+
+## Picker commands
+
+The first group is `consult-buffer` (C-x b / SPC b b), `find-file`
+(C-x C-f / SPC f f), and `execute-extended-command` (M-x). There is no
+usage telemetry; these are the primary buffer, path and command bindings.
+Scheme chooses the sources, prompts and actions. The host still matches, ranks,
+renders, runs the recursive minibuffer edit and handles file backends.
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/picker-bench.mts direct`
+and repeat with `gen`. For the before column set `EDWIN_ROOT` to a checkout of
+`b585550`. Node 24.22.3, headless Linux x64 on a Core i5-13500; workers off.
+Each run loads 10,000 saved files. Command completion uses the real command
+registry; recent and project sources retain their normal limits. This is not
+a network or paint benchmark. Each entry is the median of 21 samples after five
+warmups, in **ms**: open through the first ranking, type the query through
+ranking, press RET through command idle (or through the next prompt for
+`project-switch-project`). Each acceptance is checked. Project inventory
+settling between opening and typing is outside the clock. The mode is the
+editor's evaluator mode; waiting on minibuffer input uses a cooperative thread
+in either mode.
+
+| Picker | Direct TS → Scheme (open / filter / accept) | Generator TS → Scheme (open / filter / accept) |
+|---|---:|---:|
+| `consult-buffer` | 2.101 / 0.974 / 0.079 → 9.807 / 1.493 / 0.225 | 2.290 / 1.044 / 0.112 → 6.644 / 1.381 / 0.165 |
+| `find-file` | 2.321 / 0.980 / 0.081 → 3.386 / 1.287 / 0.220 | 2.865 / 1.123 / 0.126 → 4.028 / 1.604 / 0.263 |
+| `execute-extended-command` | 0.581 / 0.506 / 0.081 → 0.990 / 0.412 / 0.136 | 0.610 / 0.535 / 0.090 → 1.095 / 0.383 / 0.122 |
+| `switch-to-buffer` | 0.025 / 0.034 / 0.025 → 0.040 / 0.047 / 0.038 | 0.027 / 0.034 / 0.027 → 0.034 / 0.036 / 0.030 |
+| `consult-recent-file` | 0.034 / 0.072 / 0.030 → 0.084 / 0.128 / 0.056 | 0.035 / 0.070 / 0.032 → 0.056 / 0.087 / 0.041 |
+| `bookmark-set` | 0.028 / 0.037 / 0.042 → 0.058 / 0.047 / 0.089 | 0.032 / 0.040 / 0.045 → 0.077 / 0.067 / 0.107 |
+| `bookmark-jump` | 0.023 / 0.028 / 0.030 → 0.049 / 0.038 / 0.064 | 0.022 / 0.026 / 0.026 → 0.048 / 0.042 / 0.054 |
+| `bookmark-delete` | 0.023 / 0.031 / 0.025 → 0.057 / 0.047 / 0.039 | 0.026 / 0.034 / 0.026 → 0.077 / 0.081 / 0.065 |
+| `project-find-file` | 1.136 / 0.059 / 0.048 → 2.230 / 0.142 / 0.146 | 1.216 / 0.073 / 0.060 → 3.202 / 0.217 / 0.186 |
+| `project-switch-project` | 1.075 / 0.140 / 0.665 → 1.829 / 0.230 / 1.058 | 1.137 / 0.142 / 0.660 → 1.413 / 0.243 / 0.924 |
+| `command-palette` | 2.550 / 2.236 / 0.053 → 2.981 / 3.132 / 0.149 | 3.174 / 2.908 / 0.077 → 3.197 / 3.433 / 0.155 |
+| `consult-line` | 1.239 / 1.004 / 0.044 → 6.782 / 1.346 / 0.158 | 1.319 / 1.079 / 0.049 → 8.398 / 1.408 / 0.146 |
+| `consult-imenu` | 128.146 / 1.063 / 0.099 → 6.327 / 1.269 / 0.146 | 133.419 / 1.080 / 0.101 → 9.820 / 1.307 / 0.138 |
+
+No measured median crossed 16 ms from below. The largest Scheme median was
+9.820 ms. The Imenu opening speedup replaces a per-row linear duplicate check
+with a keyed lookup; it is not a language speedup.
+
+The host surfaces below describe the initial port; the review follow-up records
+the replacement of the two source-specific readers and the duplicate formatter.
+
+| Host surface | Why the existing interface wasn't enough |
+|---|---|
+| `completing-read` options | The existing reader didn't expose history/ranking kind, default, display labels, annotations, ordering or selection/exit callbacks. `show-completion-candidates` is point-local Corfu, not the searchable minibuffer. |
+| `command-completion-names`, `buffer-completion-names`, `other-buffer` | Snapshot the minibuffer's actual command registry and eligible buffers, and use the selected window's MRU default. `buffer-list` includes internal buffers and doesn't identify the default. |
+| `command-completion-annotation`, `buffer-completion-annotation`, `file-completion-annotation`, `file-display-name` | Reuse the host's lazy documentation, buffer metadata, file annotations and escaped path display without duplicating them in Scheme. |
+| `saved-file-names` | `directory-files` can read an actual directory on browser or SSH backends; this names the saved-file store and can omit visited paths in one pass. |
+| `read-file-name`, `%resolve-visit-path`, `visit-file` | The path reader handles per-directory completion and backend boundaries; path resolution distinguishes a directory from a file and retains its backend. `visit-file` opens a file without repeating that lookup. A plain minibuffer query and `server-eval-async` cannot cover local, browser, SSH and served backends with the same routing. |
+| `%dispatch-selected-command`, `current-message` | Plain `call-interactively` does not install the selected command's loop identity, preserve the prefix through that invocation, or replay multiple cursors. Scheme uses the echo state to decide whether to offer a key hint. |
+| `bookmark-records`, `store-bookmark!` | No Scheme interface exposed the existing persistent bookmark table. The primitives preserve its disk representation; Scheme chooses how to capture, display, reopen, jump to and forget a record. |
+| `%read-preview-candidate` | Static completion tables do not receive paged inventory updates, keep the same highlight across reranks, or cancel stale remote previews. Scheme declares the sources, filter prefixes and group order; the reader streams candidates and returns data, not an action. |
+| `%read-project-folder`, `%switch-project-tab` | `project-folders` waits for the entire inventory; the reader must offer the default immediately and cancel on exit. The tab primitive exposes the existing lifecycle result so Scheme can decide whether to open the project-file picker. |
+| `%visit-listed-file`, `%open-brain-choice` | A project result must retain its listed local or served backend, not route again by pathname. Brain commands do not expose opening a specified catalogue ID as a buffer data operation. |
+| `%buffer-lines`, `%absolute-line-position`, `%point-preview` | The line picker has always offered absolute lines, even in a narrowed buffer. `buffer-string` is restricted, and `goto-char` in a reader callback would move the minibuffer rather than its originating buffer. The preview restores the old point and window start on request. |
+| `%buffer-definitions`, `%markdown-heading-facts`, `%lsp-document-symbols` | Read bulk facts from the existing grammar tags or fallback lexer, Markdown heading index, or the document's LSP. Existing Markdown positions alone have no display title; the LSP may time out or invalidate its result. Scheme chooses the source, distinguishes duplicate labels and moves point. |
+
+`switch-to-buffer` reuses `get-buffer-create` and `set-window-buffer`;
+`consult-recent-file` reuses `recentf-list` and the file visitor. Neither adds a primitive.
+
+The in-buffer Corfu keys and CAPF sources (word, path, Scheme, Markdown links
+and LSP) stay with the completion engine; these complete text rather than
+dispatching a navigator or a command. `:marks` and `:registers` display reports;
+the mark motions and register commands read one key, not a candidate list.
+
+Outside this group, grep and workspace-symbol pickers (`consult-grep`,
+`project-find-regexp`, `consult-eglot-symbols`) still combine search jobs,
+stale-result checks and preview/visit lifecycles in TypeScript. `kill-buffer`
+still owns buffer disposal and reference cleanup in the host. Feature-local
+prompts (for example LSP code actions, Brain editors, themes, snippets, VC and
+layouts) are not part of this general navigation group.
+
+### Review: assemble and refresh navigation sources in Scheme
+
+The host now exposes `%project-inventory` (cancellable vectors of raw paths)
+and `%request-brain-rows` (cancellable query results). The generic
+`%read-live-candidates` accepts ordered groups of caller-supplied rows and
+append/replace batches, then runs the existing ranker and recursive edit.
+Static `completing-read` has no producer lifetime or batch update interface.
+`%make-side-preview` owns only the detached window and cancels superseded
+reads; `%preview-file-annotation` reports backend/visit metadata without
+visiting the file. `picker-project.scm` groups and annotates the rows, derives
+and deduplicates project folders, merges Brain results, and chooses what to
+preview and visit. `file-path-display` replaces `file-display-name`.
+
+The same harness, before (`c8f4814`) and after the reader split. `--wide` also
+puts the fixture files in separate top-level folders, so the project chooser
+ranks up to 5,000 distinct folders. These are **ms** per open / filter / accept
+step, with the same warmups and medians as above. The inventory still settles
+between open and filter, outside the clock; it publishes bounded batches.
+
+| Picker | Fixture | Direct before → after | Generator before → after |
+|---|---|---:|---:|
+| `project-find-file` | original | 1.673 / 0.072 / 0.091 → 5.006 / 0.073 / 0.090 | 1.408 / 0.065 / 0.072 → 4.794 / 0.096 / 0.095 |
+| `project-switch-project` | original | 1.137 / 0.142 / 0.723 → 3.788 / 0.160 / 0.785 | 1.448 / 0.156 / 0.899 → 3.308 / 0.167 / 0.739 |
+| `command-palette` | original | 2.752 / 2.255 / 0.093 → 10.396 / 2.291 / 0.107 | 2.479 / 2.568 / 0.083 → 9.581 / 2.453 / 0.106 |
+| `project-find-file` | wide | 1.992 / 0.062 / 0.092 → 4.599 / 0.076 / 0.091 | 1.963 / 0.065 / 0.074 → 4.978 / 0.079 / 0.094 |
+| `project-switch-project` | wide | 3.153 / 2.009 / 0.764 → 8.356 / 2.254 / 0.894 | 3.513 / 2.080 / 0.798 → 8.268 / 2.231 / 0.828 |
+| `command-palette` | wide | 3.159 / 2.655 / 0.100 → 10.766 / 2.618 / 0.108 | 3.453 / 2.907 / 0.110 → 9.784 / 2.551 / 0.096 |
+
+No measured median step exceeded 16 ms. Both old readers were removed.

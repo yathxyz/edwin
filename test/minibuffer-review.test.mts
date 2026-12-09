@@ -66,6 +66,42 @@ test('typing a new query clears a pending acceptance', { timeout: 5000 }, async 
   } finally { gate.close(); }
 });
 
+test('a selection callback failure during rank publication rejects the reader and closes the prompt', { timeout: 5000 }, async () => {
+  const gate = holdRank('alpf');
+  const original = E.current, failure = new Error('preview failed');
+  let throwing = true, exits = 0, rejected: unknown, chosen: string | undefined;
+  L.CMD('review-minibuffer-throwing-preview', '', '', 'Open a picker with a failing preview.', async () => {
+    try {
+      chosen = await Ed.readMini('Preview: ', 'alpf', () => many, {
+        require: true,
+        onSelect(cand: string | null) { if (throwing && cand === 'alpha-file') throw failure; },
+        onExit() { exits++; },
+      });
+    } catch (error) { rejected = error; }
+    return false;
+  });
+  try {
+    Ed.feedKey('<cmd:review-minibuffer-throwing-preview>');
+    await gate.requested;
+    await keys('TAB C-x'); // leave a picker action and a prefix key pending
+    gate.release();
+    // Let publication and the reader run without sending another key. node:test also fails on an unhandled rejection.
+    await setImmediate();
+    assert.equal(rejected, failure);
+    assert.equal(exits, 1);
+    assert.equal(E.mini, null);
+    assert.equal(E.current, original);
+    assert.equal(E.minibuf.text, 'alpf', 'the failed preview cannot apply the pending TAB');
+    assert.equal(chosen, undefined);
+
+    throwing = false;
+    Ed.feedKey('<cmd:review-minibuffer-throwing-preview>');
+    await keys('RET');
+    assert.equal(chosen, 'alpha-file');
+    assert.equal(exits, 2);
+  } finally { gate.close(); }
+});
+
 test('ranking updates the owning model frame even while a different frame has focus', { timeout: 5000 }, async () => {
   accepted = undefined;
   const gate = holdRank('alpf');
