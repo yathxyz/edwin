@@ -1211,7 +1211,7 @@ interface EdMini {
   opts: EdMiniOpts;
   histIdx: number;
   history: string[];
-  done: { value: string; quit?: undefined } | { quit: true; value?: undefined } | null;
+  done: { value: string; quit?: undefined } | { quit: true; value?: undefined } | { error: unknown } | null;
   index: number;
   cache: string[] | null;
   cacheKey: string | null;
@@ -1532,7 +1532,7 @@ interface EdHooks {
   miniExit?: ((m: EdMini) => void) | null;
   /* file-tree.ts: read a path with directory completion, or resolve a visit without starting it.
      The visit target is Dired's arguments, a backend-specific file opener or null for a normal visit. */
-  readFileName?: ((prompt: string, base?: string) => Promise<string> | null) | null;
+  readFileName?: EdFileNameReader | null;
   findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdFileTarget | Promise<EdFileTarget>) | null;
   /* The selected Dired directory, when it belongs to a browser store. */
   browserDirectory?: (b: EdBuffer) => string | undefined;
@@ -3361,3 +3361,11 @@ declare var EdNativeFiles: string[] | undefined;
 
 type EdDirectoryArgs = [SchemeValue, string, false];
 type EdFileTarget = EdDirectoryArgs | (() => EdBuffer | Promise<EdBuffer | false | null> | false | null) | null;
+
+interface EdFileNameReader {
+  (prompt: string, base?: string): Promise<string> | null;
+  prepare(prompt: string, base?: string): {
+    initial?: Promise<EdFileTreeListing>;
+    read(first?: EdFileTreeListing): Promise<string>;
+  } | null;
+}

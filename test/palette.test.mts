@@ -6,7 +6,7 @@ import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
 type BrainRow = { id: string; kind: string; title: string; annotation: string };
-type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; open(id: string): Promise<Edwin>; today(): Promise<[]> };
+type Brain = { search(query?: string): Promise<readonly BrainRow[]>; preview(id: string): Promise<string>; prepareOpen(id: string): Promise<(() => Edwin) | false>; today(): Promise<[]> };
 const globals = globalThis as typeof globalThis & { EdBrainPicker?: Brain };
 const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers: false });
 const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
@@ -28,7 +28,7 @@ function show(name: string, text: string, point = 0) {
 async function input(query: string) { await keys('C-u'); await type(query); }
 async function withBrain(overrides: Partial<Brain>, use: () => Promise<void>) {
   const before = globals.EdBrainPicker;
-  globals.EdBrainPicker = { search: async () => [], preview: async () => '', open: async () => false, today: async () => [], ...overrides };
+  globals.EdBrainPicker = { search: async () => [], preview: async () => '', prepareOpen: async () => false, today: async () => [], ...overrides };
   try { await use(); } finally { globals.EdBrainPicker = before; }
 }
 
@@ -333,7 +333,7 @@ test('Brain previews are actual content and late previews cannot follow selectio
   await withBrain({ search: async () => [note, task], preview: id => {
     requested.push(id);
     return id === note.id ? n.promise : t.promise;
-  }, open: async id => { opened.push(id); return false; } }, async () => {
+  }, prepareOpen: async id => { opened.push(id); return false; } }, async () => {
     await keys('SPC SPC');
     await type('n:needle');
     await input('t:needle');
@@ -371,7 +371,7 @@ test('late Brain search cannot replace a newer match, and TAB keeps the suppleme
     if (q === 'older query') { askedOld.resolve(); return old.promise; }
     if (q === 'fresh query') { askedFresh.resolve(); return fresh.promise; }
     return [];
-  }, preview: async () => 'supplemental preview', open: async id => {
+  }, preview: async () => 'supplemental preview', prepareOpen: async id => () => {
     assert.deepEqual(Ed.windowList(), [origin], 'preview split was removed before Brain open');
     assert.equal(E.win, main);
     opened.push(id);
@@ -527,7 +527,7 @@ test('a worker-ranked Brain refresh keeps the highlighted command on RET', { tim
     return EdFuzzy.rankWithMarks(list, opts);
   };
   try {
-    await withBrain({ search: async q => q ? [] : brain.promise, open: async () => { action = 'note'; return false; } }, async () => {
+    await withBrain({ search: async q => q ? [] : brain.promise, prepareOpen: async () => { action = 'note'; return false; } }, async () => {
       await keys('SPC SPC');
       await type(matches);
       await flush();

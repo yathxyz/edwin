@@ -8,6 +8,7 @@ declare var EdBrainPicker: {
   search(query?: string): Promise<readonly BrainPickerRow[]>;
   preview(id: string): Promise<string>;
   open(id: string): Promise<EdBuffer | false>;
+  prepareOpen(id: string, active: () => boolean): Promise<(() => EdBuffer) | false>;
   startAgenda(): Promise<{ today: BrainStartTask[]; next: BrainStartTask[] } | null>;
 };
 
@@ -412,6 +413,29 @@ async function openNoteLocation(hit: NotesLocation, local: boolean, active?: () 
   return b;
 }
 
+function projectedSource(n: BrainNode): string | null {
+  const src = n.kind === 'note' && Array.isArray(n.props?.sources) ? n.props.sources[0] : null;
+  return typeof src === 'string' && src ? src : null;
+}
+
+async function visitProjection(n: BrainNode, src: string, display: boolean, active?: () => boolean): Promise<EdBuffer | false> {
+  /* A visit would recreate a missing projection. Check on the same host that will visit the file. */
+  const at = attached() ? await legacyReply('fs-stat', { path: src }) : null;
+  if (active && !active()) return false;
+  const exists = at ? isObj(at.value) && !!at.value.entry : Ed.host.files ? Ed.host.files.exists(src) : Ed.Store.get(src) !== null;
+  if (!exists) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at?.error ? ` (${at.error.report})` : ''}`);
+  const b = await Notes.visitNote(src, display);
+  return b instanceof Ed.Buffer ? b : false;
+}
+
+function showNode(n: BrainNode): EdBuffer {
+  if (heldNote(n)) return openNoteDraft(n);
+  const b = Ed.getBufferCreate(`*brain: ${oneLine(n.title) || n.id}*`);
+  show(b, recordText(n), { ref: n.id }); b.pt = 0;
+  Ed.setWindowBuffer(b);
+  return b;
+}
+
 /* Local Markdown IDs prefer the files of this session, then the graph, then a local copy in an attached frame. */
 async function open(ref: string, active?: () => boolean): Promise<EdBuffer | false> {
   const id = ref.startsWith(`${NOTE_SCHEME}:`) ? ref.slice(NOTE_SCHEME.length + 1) : null;
@@ -431,23 +455,11 @@ async function open(ref: string, active?: () => boolean): Promise<EdBuffer | fal
     return b || null;
   });
   if (!n || n instanceof Ed.Buffer) return n || false;
-  const src = n.kind === 'note' && n.props && Array.isArray(n.props.sources) ? n.props.sources[0] : null;
   if (active && !active()) return false;
-  if (typeof src === 'string' && src) {
-    /* A visit would recreate a missing projection. Check on the same host that will visit the file. */
-    const at = attached() ? await legacyReply('fs-stat', { path: src }) : null;
-    if (active && !active()) return false;
-    const exists = at ? isObj(at.value) && !!at.value.entry : Ed.host.files ? Ed.host.files.exists(src) : Ed.Store.get(src) !== null;
-    if (!exists) signal('user-error', `brain has the note "${oneLine(n.title)}" in ${src}, and that file is not there${at?.error ? ` (${at.error.report})` : ''}`);
-    const b = await Notes.visitNote(src);
-    if (!(b instanceof Ed.Buffer)) return false;
-    Notes.gotoId(b, noteId(n));
-    return b;
-  }
-  if (heldNote(n)) return openNoteDraft(n);
-  const b = Ed.getBufferCreate(`*brain: ${oneLine(n.title) || n.id}*`);
-  show(b, recordText(n), { ref: n.id }); b.pt = 0;
-  Ed.setWindowBuffer(b);
+  const src = projectedSource(n);
+  if (!src) return showNode(n);
+  const b = await visitProjection(n, src, true, active);
+  if (b) Notes.gotoId(b, noteId(n));
   return b;
 }
 
@@ -1206,6 +1218,20 @@ globalThis.EdBrainPicker = {
     return n.body ?? oneLine(n.title);
   },
   open,
+  async prepareOpen(id, active) {
+    const n = await node(id);
+    if (!active()) return false;
+    const src = projectedSource(n);
+    if (!src) return () => showNode(n);
+    // The projected file can finish loading after the command has quit. Only the resumed command displays it.
+    const b = await visitProjection(n, src, false, active);
+    return b && (() => {
+      Ed.setWindowBuffer(b);
+      const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
+      Notes.gotoId(b, noteId(n));
+      return b;
+    });
+  },
   async startAgenda() {
     if (!useCli()) return null;
     const from = Notes.strftime('%F', Notes.now());

@@ -91,3 +91,21 @@ test('buffer and bookmark pickers select, reopen and forget a recorded file posi
   assert.ok(!Ed.miniCandidates().includes('record-second-line'));
   await keys('C-g');
 });
+
+test('cooperative Scheme gets the buffer, not the Promise, from an alternate file visitor', async t => {
+  const expected = Ed.getBufferCreate('alternate visited file');
+  t.mock.method(Ed.hooks, 'findDirectory', (name: string) =>
+    name === 'alternate' ? () => Promise.resolve(expected) : () => null);
+  const find = ev('(lambda () (vector (find-file "alternate") (find-file "missing-alternate")))');
+  assert.deepEqual(await Ed.callWithEditorIO(find, []), [expected, false]);
+});
+
+test('an unsupported listed-file backend cannot route a visit to edwind', t => {
+  const files = Ed.host.files;
+  Ed.host.files = { resolve: (name: string) => name };
+  t.after(() => { Ed.host.files = files; });
+  let visits = 0;
+  t.mock.method(Ed.sync, 'visit', async () => { visits++; return false; });
+  assert.throws(() => ev('(%visit-listed-file "/local/entry.txt" "unknown")'), /listed.file backend/i);
+  assert.equal(visits, 0);
+});

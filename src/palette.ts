@@ -331,10 +331,20 @@ L.D('%visit-listed-file', 'FILE BACKEND', 'Visit a listed file in the background
   // Listings already identified regular files. Avoid the synchronous Dired stat
   // and attached-frame path routing; keep visits on the listing's backend.
   if (backend === 'local') return Ed.openLocalFile(file as string, true, undefined, true, undefined, true);
+  if (backend !== 'served') return L.signal('user-error', 'Unsupported listed-file backend', backend);
   if (Ed.host.files || Ed.host.asyncFiles) return Ed.sync.visit(file as string, true, true);
   return Ed.visitInBackground(file as string);
 });
 
-Ed.blockingEditorPrimitive('%open-brain-choice', 'ID', 'Open the Brain record ID and return its buffer or #f.',
-  ([id]) => globalThis.EdBrainPicker.open(id as string));
+const openBrainChoice = L.D<SchemeProcedure>('%open-brain-choice', 'ID', 'Open the Brain record ID and return its buffer or #f.',
+  () => L.signal('cannot-block', '%open-brain-choice: this caller cannot wait; use a suspending evaluation'));
+openBrainChoice.gen = function* ([id]) {
+  if (!L.S.canSuspendHere()) return openBrainChoice([]);
+  let waiting = true;
+  try {
+    const prepared = globalThis.EdBrainPicker.prepareOpen(L.S.str(id), () => waiting);
+    const show = (yield new L.S.Block(prepared, '%open-brain-choice')) as Awaited<typeof prepared>;
+    return show ? show() : false;
+  } finally { waiting = false; }
+};
 })();

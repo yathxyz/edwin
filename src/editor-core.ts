@@ -2419,13 +2419,15 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: bo
   const replay = globalThis.EdCursors?.read();
   if (replay !== undefined) return replay;
   const m = opts?.mini;
+  const resume = opts?.commands ? m : undefined;
   for (;;) {
+    if (m?.done && 'error' in m.done) throw m.done.error;
     if (opts?.cancel?.cancelled) quietQuit();
     const sentinel = queue[0]?.k === SENTINEL;
     if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
-    if (m && (m.done || ((!queue.length || sentinel) && m.action && !m.pending && E.mini === m))) return MINI_RESUME;
-    if (queue.length && !(sentinel && m?.action && m.pending)) {
+    if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
+    if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       const it = queue.shift()!;
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
@@ -2472,17 +2474,18 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (cancel) cancel.onCancel = () => {
     if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
   };
+  const keyOpts = { mini: m, commands: true } as const, dispatchOpts = { mini: m, cancel };
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
-      const k = await nextKey({ mini: m, commands: true });
+      const k = await nextKey(keyOpts);
       if (m.done) break;
       const before = mb.text;
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, cancel);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined;
         m.index = miniIndex0(opts, mb.text); m.scroll = 0;
@@ -2490,6 +2493,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       }
       if (E.mini === m && !m.done && opts.onSelect) miniSelect(m, miniCandidates());
     }
+    if ('error' in m.done) throw m.done.error;
   } finally {
     if (cancel) cancel.onCancel = null;
     E.depth--;
@@ -2500,8 +2504,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     }
     E.prefixArg = saved.prefix; E.thisCommand = saved.cmd; E.thisKeys = saved.keys; E.lastCommand = saved.last; owner.miniFlash = '';
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
-    if (opts.onExit) opts.onExit();
-    if (hooks.miniExit) hooks.miniExit(m);
+    try { opts.onExit?.(); } finally { hooks.miniExit?.(m); }
   }
   if (m.done.quit) L.quit(false);
   if (operator) cursors?.recordPrompt(m.done.value);
@@ -2611,12 +2614,17 @@ function miniCandidates(): string[] {
   const publish = (result: FuzzyRanks | null) => {
     m.pending = null;
     if (owner.mini !== m || m.done || (owner instanceof Frame && !E.frames.includes(owner))) return;
-    withFrame(owner, () => {
-      if (owner.minibuf.text === q && m.cache === waiting) {
-        if (result) ranked(result);
-        else { m.rankKeys = null; install([]); owner.miniFlash = ' [Matching worker failed]'; }
-      } else miniCandidates();
-    });
+    try {
+      withFrame(owner, () => {
+        if (owner.minibuf.text === q && m.cache === waiting) {
+          if (result) ranked(result);
+          else { m.rankKeys = null; install([]); owner.miniFlash = ' [Matching worker failed]'; }
+        } else miniCandidates();
+      });
+    } catch (error) {
+      // Publication runs outside readMini; wake that reader to unwind through its cleanup.
+      m.done = { error };
+    }
     if (owner instanceof Frame) owner._rkey = null;
     wakeUp();
     scheduleRender();
@@ -3185,7 +3193,7 @@ function runTimer(fn: () => void) {
     render();
   }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptCancel) {
+async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: { mini: EdMini; cancel?: EdPromptCancel }) {
   if (typeof k !== 'string') {
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
@@ -3207,14 +3215,14 @@ async function dispatch(k: string | EdQueuedClipboardCommand, cancel?: EdPromptC
       const def = lookupKey(seq);
       if (def === undefined && seq === 'ESC') {
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
-        const k2 = await nextKey(cancel ? { cancel } : undefined);
+        const k2 = await nextKey(prompt);
         seq = normKey(k2.startsWith('M-') ? k2 : 'M-' + k2);
         continue;
       }
       if (def === PREFIX) {
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
-        const k2 = await nextKey(cancel ? { cancel } : undefined);
+        const k2 = await nextKey(prompt);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
           E.pendingKeys = ''; E.echo = k2 === 'C-g' ? 'Quit' : '';

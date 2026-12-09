@@ -1228,27 +1228,46 @@ Ed.visitInBackground = name => Ed.visit(name, true, true);
 Ed.servedName = id => { const notes = String(L.get('notes-directory') || ''); return host.files && notes && !/^(\/|~\/)/.test(id) ? notes.replace(/\/?$/, '/') + id : id; };
 /* Where there are directories (dired.ts) the name is read as a path, completed from its directory, and a
    directory is shown as a listing; elsewhere the candidates are the recent files. */
-const readFileName = (prompt: string) => {
-  const path = Ed.hooks.readFileName?.(prompt);
-  if (path) return path;
+const readStoredFileName = (prompt: string) => {
   const files = Ed.hooks.recentFiles ? Ed.hooks.recentFiles() : Ed.Store.list();
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
-blockingEditorPrimitive('read-file-name', 'PROMPT', 'Read a path using the current file backend and its directory completion.', ([prompt]) => readFileName(str(prompt)));
+const readFileName = (prompt: string) => Ed.hooks.readFileName?.(prompt) ?? readStoredFileName(prompt);
+const readFileNameProc = D<SchemeProcedure>('read-file-name', 'PROMPT', 'Read a path using the current file backend and its directory completion.', () => cannotBlock('read-file-name'));
+readFileNameProc.gen = function* ([arg]) {
+  if (!L.S.canSuspendHere()) return cannotBlock('read-file-name');
+  const prompt = str(arg), plan = Ed.hooks.readFileName?.prepare(prompt);
+  if (!plan) return (yield new L.S.Block(readStoredFileName(prompt), 'read-file-name')) as string;
+  // The pending listing must not install a recursive prompt after the wait was interrupted.
+  const first = plan.initial ? (yield new L.S.Block(plan.initial, 'read-file-name')) as EdFileTreeListing : undefined;
+  return (yield new L.S.Block(plan.read(first), 'read-file-name')) as string;
+};
 D('file-display-name', 'FILE', 'Display name for a file in a picker.', ([name]) => Stack.displayPath(str(name)));
 function resolveVisitPath(name: string, background: boolean) {
   if (!name) return signal('user-error', 'No file name given');
   return Ed.hooks.findDirectory?.(name, undefined, background);
 }
+function schemeVisitTarget(target: EdFileTarget | undefined): SchemeValue {
+  if (typeof target !== 'function') return target ?? false;
+  const open: SchemeProcedure = () => {
+    const result = target();
+    return result instanceof Promise ? result.then(buffer => buffer ?? false) : result ?? false;
+  };
+  open.gen = function* (args) {
+    const result = open(args);
+    return result instanceof Promise && L.S.canSuspendHere() ? (yield new L.S.Block(result, 'visit-file')) as SchemeValue : result;
+  };
+  return open;
+}
 D('%resolve-visit-path', 'PATH BACKGROUND', 'Resolve PATH on the current file backend. Return Dired arguments, an alternate visit procedure, #f, or (pending . PROMISE) of one of these.', ([name, background]) => {
   const r = resolveVisitPath(str(name), truthy(background));
   // A queued Scheme continuation might not be running when the lookup fails.
   if (r instanceof Promise) {
-    const pending = r.then(value => value ?? false);
+    const pending = r.then(schemeVisitTarget);
     void pending.catch(() => {});
     return new L.Pair(intern('pending'), pending);
   }
-  return r ?? false;
+  return schemeVisitTarget(r);
 });
 const visitFile = D<SchemeProcedure>('visit-file', 'FILE [BACKGROUND]', 'Visit FILE without testing for a directory. With BACKGROUND, leave input available while opening it.', ([name, background]) =>
   Ed.visit(str(name), true, truthy(background)));

@@ -218,6 +218,33 @@ test('find-file reads a path a name at a time: TAB takes a directory, RET a file
   assert.equal(cur().name, '~/tree/Zed/'); assert.deepEqual(names(), []);
 });
 
+test('C-g during the initial find-file listing does not leave a late path prompt', { timeout: 5000 }, async () => {
+  const origin = Ed.getBufferCreate('cancel slow file picker'), call = sync.call;
+  const listed = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), delivered = Promise.withResolvers<void>();
+  Ed.setWindowBuffer(origin);
+  sync.call = async (options: { cmd: string }) => {
+    const reply = await call(options);
+    if (options.cmd === 'fs-list') { listed.resolve(); await release.promise; delivered.resolve(); }
+    return reply;
+  };
+  try {
+    Ed.feedKey('<cmd:find-file>');
+    await listed.promise;
+    assert.equal(E.mini, null, 'the first listing is still in flight');
+    Ed.feedKey('C-g');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release.resolve();
+    await delivered.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(E.mini?.prompt, undefined, 'the reply cannot install an abandoned minibuffer');
+    assert.equal(cur(), origin);
+  } finally {
+    release.resolve();
+    sync.call = call;
+    if (E.mini) { Ed.feedKey('C-g'); await new Promise<void>(resolve => setImmediate(resolve)); }
+  }
+});
+
 test('what edwind refuses stays refused: no listing of ~/.ssh, no delete of the notes directory', async () => {
   const before = E.buffers.length;
   await dired('.ssh');

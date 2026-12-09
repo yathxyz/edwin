@@ -10,7 +10,7 @@ interface NotesApi {
   keyOf(prompt: string, keys: string[]): Promise<string>;
   addDays(date: Date, days: number): Date;
   createNote(title: string): Promise<{ id: string; file: string; cursor: number }>;
-  visitNote(file: string): EdBuffer | null | Promise<EdBuffer | null | false>;
+  visitNote(file: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   findId(id: string, local?: boolean): Promise<NotesLocation | null>;
   idAtPoint(buffer: EdBuffer): string | null;
   gotoId(buffer: EdBuffer, id: string | null): void;
@@ -124,7 +124,7 @@ CMD('notes-insert-date', '', '', 'Insert a date, including a time if entered, in
 
 const markdownFile = (path: string) => /\.(?:md|markdown)$/i.test(path);
 const attached = () => Ed.sync?.started;
-const visitNote = (file: string) => Ed.visit(attached() ? Ed.servedName(file) : file);
+const visitNote = (file: string, display = true) => Ed.visit(attached() ? Ed.servedName(file) : file, display);
 
 /* Metadata lives in a closed front matter block, not in an arbitrary line named id. */
 const META_DELIM = /^---[ \t]*\r?$/;

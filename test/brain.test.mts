@@ -266,6 +266,7 @@ const watchdogTimer = setTimeout;
 const sleep = (ms: number) => new Promise(r => watchdogTimer(r, ms));
 async function until(pred: () => unknown, what = 'condition', ms = 8000) { const t0 = performance.now(); while (!pred()) { if (performance.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`); await sleep(10); } }
 /* A WebSocket-like object over the unix socket, as frame.test.mts has it. */
+let holdMessage: ((msg: Msg) => Promise<void> | undefined) | undefined;
 function transport(sockPath: string) {
   return () => {
     const s = net.connect(sockPath); s.setEncoding('utf8');
@@ -273,7 +274,17 @@ function transport(sockPath: string) {
       { onopen: null, onmessage: null, onclose: null, onerror: null, send: str => { s.write(str + '\n'); }, close: () => s.destroy() };
     let buf = '';
     s.on('connect', () => ws.onopen && ws.onopen());
-    s.on('data', d => { buf += d; let i: number; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line && ws.onmessage) ws.onmessage({ data: line }); } });
+    s.on('data', d => {
+      buf += d;
+      let i: number;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (!line || !ws.onmessage) continue;
+        const held = holdMessage?.(JSON.parse(line));
+        if (held) void held.then(() => ws.onmessage?.({ data: line }));
+        else ws.onmessage({ data: line });
+      }
+    });
     s.on('close', () => ws.onclose && ws.onclose());
     s.on('error', e => ws.onerror && ws.onerror(e));
     return ws;
@@ -387,6 +398,77 @@ test('brain-node-find: candidates follow the typing, a late answer is dropped, a
   await until(() => cur().id === 'alpha.md', 'the note’s file');
   assert.equal(cur().shared, true); assert.equal(lineAt(), '# Section {#a-section}', 'point is on the heading that holds the ID');
   assert.equal(E.mini, null);
+});
+
+async function paletteBrain(query: string, preview: RegExp) {
+  await keys('SPC SPC');
+  await type(query);
+  await until(() => preview.test((E.frame || E.implicit).preview?.buffer.text ?? ''), `the Brain preview for ${query}`);
+}
+
+test('C-g discards a late palette Brain record without changing either window', { timeout: 5000 }, async t => {
+  const origin = await visit('host.md'), originWindow = E.sel;
+  const other = Ed.getBufferCreate('other Brain test window'), otherWindow = Ed.splitWindow(originWindow, 'right');
+  Ed.setWindowBuffer(other, otherWindow);
+  const arrived = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const call = sync.call;
+  await paletteBrain('t:ship', /Do it\./);
+  t.mock.method(sync, 'call', async (opts: Msg) => {
+    const reply = await call.call(sync, opts);
+    if (opts.cmd === 'brain-node' && opts.args[0] === TASK.id) {
+      arrived.resolve();
+      await release.promise;
+    }
+    return reply;
+  });
+  try {
+    Ed.feedKey('RET');
+    await arrived.promise;
+    Ed.feedKey('C-g');
+    await ioTurn();
+    const detached = E.idle;
+    Ed.selectWindow(otherWindow);
+    release.resolve();
+    await ioTurn();
+    await Ed.whenIdle();
+    assert.equal(originWindow.buffer.name, origin.name);
+    assert.equal(otherWindow.buffer.name, other.name);
+    assert.equal(detached, true, 'C-g returned to input before the reply');
+  } finally {
+    release.resolve();
+    Ed.selectWindow(originWindow);
+    Ed.deleteOtherWindows();
+  }
+});
+
+test('C-g discards a late palette Brain projection visit, and RET can still open its heading', { timeout: 5000 }, async () => {
+  const origin = await visit('host.md');
+  await paletteBrain('n:deep heading', /Down here\./);
+  const arrived = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  holdMessage = msg => {
+    if (msg.t !== 'opened' || msg.buf !== DEEP.path) return undefined;
+    arrived.resolve();
+    return release.promise;
+  };
+  try {
+    Ed.feedKey('RET');
+    await arrived.promise;
+    Ed.feedKey('C-g');
+    await ioTurn();
+    const detached = E.idle;
+    release.resolve();
+    await ioTurn();
+    await Ed.whenIdle();
+    assert.equal(cur().name, origin.name);
+    assert.equal(detached, true, 'C-g returned to input before the projected file finished opening');
+  } finally {
+    holdMessage = undefined;
+    release.resolve();
+  }
+  await paletteBrain('n:deep heading', /Down here\./);
+  await keys('RET');
+  assert.equal(cur().id, DEEP.path);
+  assert.equal(lineAt(), '### Deep heading {#deep-id}');
 });
 
 test('an alias names its note; a file-level note opens at the top', async () => {
