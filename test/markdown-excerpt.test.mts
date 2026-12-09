@@ -1,39 +1,14 @@
 // One image per evaluator process (also run with EDWIN_TEST_MODE=gen).
 import assert from 'node:assert/strict';
-import { after, test } from 'node:test';
-import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
-import { startEdwin, type Edwin } from './headless.mts';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import type { Edwin } from './headless.mts';
+import { excerptFixture } from './excerpt-fixture.mts';
 
-const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
-const { Ed, E, L } = ed, ev = ed.eval;
-const dir = mkdtempSync(join(tmpdir(), 'edwin-excerpt-'));
-const path = (n: string) => resolve(dir, n);
-Ed.host.files = { cwd: dir, resolve: path, label: basename, list: () => [], exists: (n: string) => existsSync(path(n)),
-  read: (n: string) => existsSync(path(n)) ? readFileSync(path(n), 'utf8') : null,
-  write: (n: string, text: string) => writeFileSync(path(n), text) };
-after(() => rmSync(dir, { recursive: true, force: true }));
-ev(`(set! corfu-auto #f) (set! require-final-newline #f)
-    (define-command (excerpt-test-paste-selection) (interactive)
+const { ed, Ed, E, L, ev, command, paste, openNote, groups } = await excerptFixture();
+ev(`(define-command (excerpt-test-paste-selection) (interactive)
       (let ((a (region-beginning)) (z (region-end))) (delete-region a z) (goto-char a) (clipboard-yank)))`);
-const command = (name: string) => ed.keys(`<cmd:${name}>`);
-const paste = (s: string) => { E.pasteText = s; return command('clipboard-yank'); };
-const groups = (b: Edwin) => (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHistory.nodes(b).length;
 const prefix = 'prose 😀\r\n~~~~python {#id}\r\n', suffix = '\r\n~~~~~\r\nafter\r\n';
-let id = 0;
-async function openNote(text: string, point: number) {
-  Ed.deleteOtherWindows(E.sel);
-  const file = path(`note-${++id}.md`); writeFileSync(file, text);
-  const source = L.call('find-file', [file]), main = E.sel;
-  ev('(evil-emacs-state)'); source.pt = point;
-  await command('markdown-edit-code-body');
-  assert.ok(E.current !== source && E.sel !== main, E.echo);
-  assert.ok(main.buffer === source);
-  const view = E.current, pane = E.sel;
-  ev('(evil-emacs-state)');
-  return { file, source, main, view, pane };
-}
 
 test('parent and excerpt share one source history and save the entire note, including collateral edits', async () => {
   const { file, source, main, view, pane } = await openNote(prefix + 'abc' + suffix, prefix.length);
