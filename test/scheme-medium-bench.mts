@@ -88,3 +88,31 @@ else if (group === 'syntax') {
     return [t];
   });
 }
+else if (group === 'registers') {
+  const reset = () => { Ed.setWindowBuffer(b); b.text = 'one two\nthree four\n'; b.pt = 0; ev('(evil-normal-state)'); };
+  reset();
+  for (const [name, run, check] of [
+    ['evil-paste-after', () => keys('" a p'), () => assert.equal(b.text, 'oXne two\nthree four\n')],
+    ['evil-paste-before', () => keys('" a P'), () => assert.equal(b.text, 'Xone two\nthree four\n')],
+    ['evil-visual-paste', () => keys('v l " a p'), () => assert.equal(b.text, 'Xe two\nthree four\n')],
+    ['evil-paste-from-register', () => keys('C-r a'), () => assert.equal(b.text, 'Xone two\nthree four\n')],
+    ['evil-ex-registers', () => command('evil-ex-registers'), () => assert.match(E.current.text, /"a   X/)],
+    ['evil-ex-marks', () => command('evil-ex-marks'), () => assert.match(E.current.text, / a +1 +0 +one two/)],
+  ] as const) await measure(name, async delta => {
+    reset();
+    ev('(evil-set-register #\\a "X") (evil-set-marker #\\a)');
+    if (name === 'evil-paste-from-register') ev('(evil-insert-state)');
+    const t = await delta(run);
+    check();
+    return [t];
+  });
+  await measure('block put (two 10,000-column rows)', async delta => {
+    reset();
+    const row = 'a'.repeat(10_000), at = 9991;
+    b.text = `${row}\n${row}\n`; b.pt = at - 1;
+    ev("(evil-set-register #\\b \"X\\nYZ\" 'block)");
+    const t = await delta(() => keys('" b p'));
+    assert.equal(b.text, `${row.slice(0, at)}X ${row.slice(at)}\n${row.slice(0, at)}YZ${row.slice(at)}\n`);
+    return [t];
+  });
+}

@@ -395,3 +395,29 @@ The existing Scheme interface offered movement commands, not a way to ask
 whether a scan would succeed before moving or editing. Scheme owns counts,
 failures, defun endpoints and the replacement; TS scans the bounded logical
 rope without copying it. No median crossed 16 ms.
+
+## Evil register and mark commands
+
+The `registers` group measures named-register keys and dispatch of the Ex
+reports. Visual put includes entering Visual state and selecting two characters.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| Put after (`"ap`) | 0.073 → 0.174 | 0.059 → 0.104 |
+| Put before (`"aP`) | 0.038 → 0.060 | 0.028 → 0.055 |
+| Visual put | 0.141 → 0.207 | 0.123 → 0.160 |
+| Insert register (`C-r a`) | 0.034 → 0.039 | 0.030 → 0.036 |
+| `:registers` | 0.029 → 0.112 | 0.031 → 0.160 |
+| `:marks` | 0.023 → 0.163 | 0.025 → 0.266 |
+| Block put near column 10,000 (two rows) | 0.305 → 0.600 | 0.306 → 0.541 |
+
+`evil-read-register` returns typed text, borrowing the existing host grant for
+desktop reads. The existing getters only read stored text or its type.
+`evil-store-yank!` uses the existing automatic-register and clipboard write
+policy; `evil-set-register` does not update the automatic registers and kill
+ring as a yank does. Scheme handles range/layout, reporting and put edits.
+Block put uses `move-to-column`, now backed by the host's single-pass
+column walker rather than rescanning the prefix at each column.
+Mark reports list only accessible marks and clip the displayed line to the
+restriction. Emacs kill coalescing, yank-pop state, jump history and macro
+key replay remain host responsibilities. No median crossed 16 ms.

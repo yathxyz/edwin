@@ -208,23 +208,32 @@ D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.'
   }
 }
 
-/* A named ordinary register (including an explicit ") never consults the desktop. For a system
-   register, a failed read must not resurrect old text; only a default put falls back locally. */
-function withPutRegister(r: SchemeValue, readDefault: boolean, insert: (e: EdRegister) => SchemeValue) {
+/* Desktop grants and fallback policy belong here. Return only data so an
+   interrupted Scheme caller never commits an edit from an abandoned read. */
+function putRegisterData(r: SchemeValue, readDefault: SchemeValue, suspend: boolean) {
   const c = regKey(r), local = regGet(r);
-  const apply = (entry: EdRegister | null) => {
-    if (!entry) signal('user-error', `Register ${c} is empty`);
-    return insert(entry!);
-  };
-  const implicit = readDefault && L.absent(r);
-  if (implicit && globalThis.EdCursors?.replaying()) return apply(local);
+  const row = (entry: EdRegister | null): SchemeValue => entry ? [entry.text, intern(entry.type)] : false;
+  const implicit = truthy(readDefault) && L.absent(r);
   const clipboard = E.frame?.backend?.clipboard;
-  if (!clipboard || (!implicit && c !== '+' && c !== '*')) return apply(local);
+  if ((implicit && globalThis.EdCursors?.replaying()) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
+  if (!suspend) return signal('cannot-block', 'Reading a desktop register requires a cooperative command');
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
-    if (!text || (implicit && text === Ed.host.clipboard)) return apply(implicit ? local : null);
-    return apply(local?.text === text ? local : { text, type: 'char' });
+    if (!text || (implicit && text === Ed.host.clipboard)) return row(implicit ? local : null);
+    return row(local?.text === text ? local : { text, type: 'char' });
   });
 }
+const putRegister = D<SchemeProcedure>('evil-read-register', 'REGISTER [DESKTOP-DEFAULT]', 'Read #(TEXT TYPE) from REGISTER, or #f if empty. System registers require the desktop grant. DESKTOP-DEFAULT lets an unspecified register try the desktop before falling back to the unnamed register.', ([r, d]: SchemeValue[]) =>
+  putRegisterData(r, d, false) as SchemeValue);
+putRegister.gen = function* ([r, d]) {
+  const row = putRegisterData(r, d, L.S.canSuspendHere());
+  return row instanceof Promise ? (yield new L.S.Block(row, 'evil-read-register')) as SchemeValue : row;
+};
+D('evil-store-yank!', 'TEXT TYPE REGISTER [DELETE]', 'Store typed TEXT in REGISTER using automatic yank or DELETE registers, updating the kill ring and permitted clipboard selections.', ([text, type, r, del]: SchemeValue[]) => {
+  if (type !== intern('char') && type !== intern('line') && type !== intern('block'))
+    return signal('wrong-type-argument', 'Expected char, line or block register text', type);
+  storeYank(str(text), (type as SchemeSym).name, r, truthy(del));
+  return false;
+});
 
 /* ---------- interactive codes used by evil.el ---------- */
 const sc = Ed.specCodes;
@@ -737,8 +746,6 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
     Ed.unreadKeys(all);
     return false;
   });
-CMD('evil-paste-from-register', async () => [await Ed.readChar('"')], 'REGISTER', 'Insert the text of REGISTER (C-r in Insert state).', ([r]: SchemeValue[]) =>
-  withPutRegister(r, false, e => { Ed.insertText(cur(), e.text); return false; }));
 
 /* ---------- undo, marks and jumps ---------- */
 CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b); clampNormal(b); return false; });
@@ -1048,7 +1055,6 @@ function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] 
   }
   return out;
 }
-function blockText(b: EdBuffer, beg: number, end: number) { return blockRanges(b, beg, end).map(([a, z]) => b.rope.slice(a, z)).join('\n'); }
 D('evil--delete-block', 'BEG END', 'Delete the block from BEG to END and leave point at its top-left corner.', ([s, e]: SchemeValue[]) => {
   const b = cur(), rs = blockRanges(b, num(s) - 1, num(e) - 1);
   for (let i = rs.length - 1; i >= 0; i--) Ed.deleteText(b, rs[i][0], rs[i][1]);
@@ -1066,71 +1072,12 @@ D('evil--change-block', 'BEG END', 'Delete the block from BEG to END, then inser
   return false;
 });
 
-/* ---------- yank and paste ---------- */
-D('evil--yank', 'BEG END TYPE REGISTER &optional DELETE', 'Save the text from BEG to END in REGISTER, with Vim’s register rules. Return the text.', ([s, e, ty, r, del]: SchemeValue[]) => {
-  const b = cur(), beg = num(s) - 1, end = num(e) - 1, type = ty instanceof Sym ? ty.name : 'char';
-  const kind = type === 'line' ? 'line' : type === 'block' ? 'block' : 'char';
-  const text = kind === 'block' ? blockText(b, beg, end) : b.rope.slice(beg, end);
-  storeYank(text, kind, L.absent(r) ? null : regKey(r), truthy(del));
-  b.marks['['] = beg; b.marks[']'] = Math.max(beg, end - 1);
-  const n = (text.match(/\n/g) || []).length + (kind === 'block' ? 1 : 0);
-  if (n > 2) Ed.message(kind === 'block' ? `block of ${n} lines ${truthy(del) ? 'deleted' : 'yanked'}` : truthy(del) ? `${n} fewer lines` : `${n} lines yanked`);
-  return text;
-});
 /* evil-open-below (o) goes here before it opens its line: the new line goes below a closed fold. */
 D('evil--end-of-line-or-fold', '', 'Move point to the end of the line, or of the closed fold that starts there.', () => {
   const b = cur(); let e = eol(b.rope, b.pt);
   if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
   b.pt = e; return false;
 });
-function paste(text: string, type: string, n: SchemeValue, aft: boolean) {
-  const b = cur(), count = Math.max(1, optNum(n, 1));
-  if (!text) return false;
-  const t = b.rope;
-  if (type === 'line') {
-    let body = text.endsWith('\n') ? text : text + '\n'; body = body.repeat(count);
-    let start;
-    if (aft) {
-      /* Below a closed fold (markdown-outline.ts keeps b.folds), not into its hidden lines, as in Vim. */
-      let e = eol(t, b.pt); if (H.foldEnd && b.folds && b.folds.length) e = H.foldEnd(b, e);
-      if (e >= t.length) { b.pt = t.length; Ed.insertText(b, '\n' + body.slice(0, -1)); start = e + 1; }
-      else { b.pt = e + 1; Ed.insertText(b, body); start = e + 1; }
-    } else { start = bol(t, b.pt); b.pt = start; Ed.insertText(b, body); }
-    b.marks['['] = start; b.marks[']'] = Math.max(start, b.pt - 1);
-    b.pt = firstNonBlank(b.rope, start);
-    return false;
-  }
-  if (type === 'block') {
-    const pieces = text.split('\n'), width = Math.max(...pieces.map(p => [...p].length));
-    let col = column(t, b.pt) + (aft && b.pt < t.length && t.at(b.pt) !== '\n' ? 1 : 0);
-    let ls = bol(t, b.pt);
-    const top = ls;
-    for (let i = 0; i < pieces.length; i++) {
-      if (i > 0) { const le = eol(b.rope, ls); if (le >= b.rope.length) { b.pt = b.rope.length; Ed.insertText(b, '\n'); } ls = eol(b.rope, ls) + 1; }
-      const le = eol(b.rope, ls);
-      let p = posAtColumn(b.rope, ls, col);
-      if (column(b.rope, p) < col || p >= le) { b.pt = le; Ed.insertText(b, ' '.repeat(Math.max(0, col - column(b.rope, le)))); p = b.pt; }
-      const after = p < eol(b.rope, ls);
-      b.pt = p; Ed.insertText(b, after ? pieces[i].padEnd(width) : pieces[i].repeat(1));
-    }
-    b.pt = posAtColumn(b.rope, top, col);
-    return false;
-  }
-  const body = text.repeat(count);
-  let pos = b.pt; if (aft && pos < t.length && t.at(pos) !== '\n') pos++;
-  b.pt = pos; Ed.insertText(b, body);
-  b.marks['['] = pos; b.marks[']'] = Math.max(pos, b.pt - 1);
-  b.pt = body.includes('\n') ? pos : Math.max(pos, b.pt - 1);
-  return false;
-}
-D('evil--paste', 'TEXT TYPE COUNT AFTER', 'Insert TEXT of TYPE (char, line or block) COUNT times, after point if AFTER, and place point as Vim does.', ([text, ty, n, after]: SchemeValue[]) =>
-  paste(str(text), ty instanceof Sym ? ty.name : 'char', n, truthy(after)));
-CMD('evil-paste-after', '<c><x>', 'COUNT REGISTER', 'Paste the text of REGISTER after point, COUNT times (p).', ([n, r]: SchemeValue[]) =>
-  withPutRegister(r, true, e => paste(e.text, e.type, n, true)));
-CMD('evil-paste-before', '<c><x>', 'COUNT REGISTER', 'Paste the text of REGISTER before point, COUNT times (P).', ([n, r]: SchemeValue[]) =>
-  withPutRegister(r, true, e => paste(e.text, e.type, n, false)));
-CMD('evil-visual-paste', '<c><x>', 'COUNT REGISTER', 'Replace the selection with the text of REGISTER (p in Visual state). The replaced text goes to the unnamed register.', ([n, r]: SchemeValue[]) =>
-  withPutRegister(r, true, e => L.call('evil--visual-paste', [e.text, intern(e.type), n])));
 D('evil-first-non-blank-position', '&optional POS', 'Position of the first non-blank character on the line of POS.', ([p]: SchemeValue[]) => { const b = cur(); return firstNonBlank(b.rope, L.absent(p) ? b.pt : num(p) - 1) + 1; });
 D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.', ([th]: SchemeValue[]) => {
   const b = cur(), t = b.rope, re = th === intern('word') ? /[\p{L}\p{N}_]/u : /[\p{L}\p{N}_\-+*/<>=!?:&%$^~.]/u;
@@ -1184,5 +1131,5 @@ CMD('evil-scroll-line-to-top', '', '', 'Scroll so the line with point is at the 
 CMD('evil-scroll-line-to-bottom', '', '', 'Scroll so the line with point is at the bottom (zb).', () => { E.recenter = 'bottom'; return false; });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, regGet, storeYank, keysToText, textToKeys, clampNormal, firstNonBlank, blockRanges, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, firstNonBlank, blockRanges, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

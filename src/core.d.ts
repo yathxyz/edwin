@@ -2683,8 +2683,6 @@ interface EvilCoreApi {
   visualBounds(b: EdBuffer): EdRange;
   visualRange(b: EdBuffer, exit?: boolean): EdRange;
   readRange(): Promise<EdRange>;
-  regGet(r?: string | null): EdRegister | null;
-  storeYank(text: string, type: EdRegister['type'], r?: string | null, isDelete?: boolean): void;
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
