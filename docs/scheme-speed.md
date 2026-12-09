@@ -316,6 +316,22 @@ clock. Results are checked after each sample.
 | `other-window` (`C-x o`) | 0.031 → 0.052 | 0.027 → 0.125 |
 | `evil-window-prev` (`C-w W`) | 0.026 → 0.044 | 0.025 → 0.101 |
 | `evil-window-new` (`C-w n`) | 0.040 → 0.060 | 0.078 → 0.062 |
+| `:sort` (10,000 lines) | 4.003 → 4.930 | 4.191 → 4.764 |
+| `:sort! iu` (10,000 lines) | 8.905 → 9.058 | 8.362 → 10.397 |
+| `:sort n` (10,000 lines) | 18.145 → 8.186 | 16.673 → 7.760 |
+| `:4999,5001m5010` (10,000-line buffer) | 0.600 → 0.156 | 0.539 → 0.175 |
+| `:4999,5001t5010` (10,000-line buffer) | 0.560 → 0.125 | 0.527 → 0.148 |
 
 Window selection and the split engine are unchanged; Scheme chooses the next
 view and the buffer to display.
+
+The sort input is deterministically shuffled. Calling Scheme from the sort
+comparator took 37.814 / 32.445 ms for plain sort (direct / generator),
+37.339 / 33.659 ms for `! iu`, and 40.103 / 31.244 ms for `n`. The shipped
+version computes each key once in Scheme and uses the existing native
+`order-by-columns` comparator. It handles infinite numeric keys as well as
+finite ones; lines without a number have key `-inf.0`. Scheme owns sort
+options, deduplication, and the edit. Move and copy reuse the Ex address parser
+through `evil-ex-address-line` (a line number, not an edit operation); the
+existing interactive spec returns the selected range, not a destination
+address. Only the affected accessible span is replaced.

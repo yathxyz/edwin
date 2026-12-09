@@ -179,3 +179,79 @@ test('C-w n creates a fresh buffer below the selected view and one winner undo r
   assert.deepEqual(ev('(list->vector (map window-point (window-list)))'), [8, 12]);
   assert.deepEqual(ev('(vector (point-min) (point-max) (buffer-read-only?))'), [6, 20, true]);
 });
+
+for (const [command, arranged] of [
+  [':2,6sort! iu', 'Z\ny\nx'],
+  [':2,3m/target/', 'Z\ny\nx\n  target\nz\nY'],
+  [':2,3t/target/', 'z\nY\nZ\ny\nx\n  target\nz\nY'],
+]) test(`${command} edits and undoes only the accessible lines, keeping the sibling view on its own line`, async () => {
+  const prefix = 'header\n', body = 'z\nY\nZ\ny\nx\n  target', sibling = '\n  untouched', suffix = '\nhidden';
+  const b = show(command, prefix + body + sibling + suffix);
+  const first = prefix.length + 1, end = first + body.length + sibling.length + 1; // trailing accessible newline
+  const after = command.includes('sort') ? arranged + '\n  target' : arranged;
+  ev(`(evil-normal-state) (narrow-to-region ${first} ${end}) (goto-char ${first})
+      (split-window-below) (set-buffer-read-only! #t)`);
+  const other = Ed.windowList().find((w: { buffer: unknown }) => w !== E.sel);
+  const saved = prefix.length + body.length + 3;
+  other.pt = saved;
+
+  await type(command + '\n');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(b.text, prefix + body + sibling + suffix);
+  assert.equal(other.pt, saved);
+
+  ev('(set-buffer-read-only! #f)');
+  await type(command + '\n');
+  assert.equal(b.text, prefix + after + sibling + suffix);
+  assert.equal(b.rope.slice(other.pt, other.pt + 'untouched'.length), 'untouched');
+  assert.equal(ev('(point-min)'), first);
+  if (!command.includes('sort')) assert.equal(ev('(char=? (char-after) #\\Y)'), true);
+  await keys('<cmd:undo>');
+  assert.equal(b.text, prefix + body + sibling + suffix);
+  assert.equal(other.pt, saved);
+  assert.deepEqual(ev('(vector (point-min) (point-max))'), [first, end]);
+});
+
+test('numeric sort is stable for ties and preserves an absent final newline', async () => {
+  const b = show('numeric line sort', 'b2\nx\n-3\nA2\nB2\n-8\nnone');
+  ev('(evil-normal-state)');
+  await type(':sort niu\n');
+  assert.equal(b.text, 'x\nnone\n-8\n-3\nb2\nA2\nB2');
+});
+
+test('Ex move and copy preserve end-of-file line breaks and reject invalid targets', async () => {
+  const b = show('Ex line moves', 'AA\nBB\n  CC');
+  ev('(evil-normal-state)');
+  await type(':3m0\n');
+  assert.equal(b.text, '  CC\nAA\nBB');
+  assert.equal(b.pt, 2);
+  await type(':1t$\n');
+  assert.equal(b.text, '  CC\nAA\nBB\n  CC');
+  assert.equal(b.pt, b.text.length - 2);
+  await type(':1,2m1\n');
+  assert.match(E.echo, /E134/);
+  await type(':1t99\n');
+  assert.match(E.echo, /E16/);
+  await type(':1m\n');
+  assert.match(E.echo, /E14/);
+  assert.equal(b.text, '  CC\nAA\nBB\n  CC');
+});
+
+test('Ex move and copy do not treat the virtual row after a final newline as a source line', async () => {
+  const b = show('Ex virtual row', 'one\n');
+  ev('(evil-normal-state)');
+  for (const command of [':m0', ':t0', ':m$', ':t$']) {
+    ev('(goto-char (point-max))');
+    await type(command + '\n');
+    assert.equal(b.text, 'one\n', command);
+    assert.equal(b.pt, 0, command);
+  }
+});
+
+test('Ex sort respects narrowing in the middle of the first and last lines', async () => {
+  const b = show('partially visible sort', 'HIDDEN z\nb\na HIDDEN');
+  ev('(evil-normal-state) (narrow-to-region 8 13) (goto-char 8)');
+  await type(':sort\n');
+  assert.equal(b.text, 'HIDDEN a\nb\nz HIDDEN');
+  assert.equal(ev('(buffer-string)'), 'a\nb\nz');
+});
