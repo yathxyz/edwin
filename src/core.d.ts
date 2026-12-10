@@ -1662,6 +1662,8 @@ interface EdHooks {
   recentVisits?: ((verify?: boolean) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
+  /** Checked receipt for an explicit save to the original visited path, before observers can resave. */
+  localExplicitSaved?: (source: EdBuffer, file: string, writtenText: string, revision: EdDiskFileRevision) => void;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
      looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
   filesChanged?: ((changes: { path: string; type: 1 | 2 | 3 }[]) => void) | null;

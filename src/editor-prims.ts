@@ -1944,7 +1944,7 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
   validate();
   write();
 }
-function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projected?: ProjectedSave, checkpoint?: () => void) {
+function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projected?: ProjectedSave, checkpoint?: () => void, explicit = true) {
   if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
@@ -1999,7 +1999,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
             host.files !== permit.files || host.asyncFiles || Ed.hooks.remoteFiles?.isPath(name))
           return signal('user-error', `${name}: save target changed before writing; save again`);
         if (addedNewline) projected?.validate();
-        writeLocalFile(b, name, permit, readOnly);
+        writeLocalFile(b, name, permit, readOnly, explicit);
         if (!projected?.permit) Ed.message(`Wrote ${fileLabel(name)}`);
       } finally { if (E.current === b) E.current = previous; }
     };
@@ -2019,7 +2019,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
 }
 
 /* Install the receipt before notifying observers, which may edit or write the source again. */
-function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean) {
+function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean, explicit: boolean) {
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
   const { file: original, ver, disk, fileFormat: format, text } = b;
   let revision: EdDiskFileRevision;
@@ -2035,6 +2035,9 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
     recordDisk(b, watch ? revision.stamp : undefined, text, format, revision);
     if (watch) armPoll();
     localReadCoding.delete(b);
+    if (explicit && original === file) {
+      try { Ed.hooks.localExplicitSaved?.(b, file, text, revision); } catch (e) { Ed.reportError(e); }
+    }
   }
   try { notify?.([{ path: file, type: expected.kind === 'missing' ? 1 : 2 }]); } catch (e) { Ed.reportError(e); }
   try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
@@ -2276,7 +2279,7 @@ CMD('save-source-at-point', '', '', 'Save only the whole source at point in an e
 
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
-  return writeTo(b, b.file, ensureFinalNewline);
+  return writeTo(b, b.file, ensureFinalNewline, undefined, undefined, false);
 };
 // The save and write-file commands may finish in another buffer after a shared or remote save.
 function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
