@@ -864,8 +864,8 @@ async function watch(on: boolean): Promise<boolean> {
   };
 }
 const prevLexSeg = H.lexSeg;
-H.lexSeg = (b, from, to, seg) => {
-  if (b.mode !== 'brain-agenda-mode' || !b.agenda) return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
+H.lexSeg = (b, from, to, seg, budget) => {
+  if (b.mode !== 'brain-agenda-mode' || !b.agenda) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
   const c = b._balx as AgendaLex | undefined;
   if (c && c.ver === b.ver && c.from === from && c.to === to) return c;
   const lines = (b.agenda as Agenda).lines, text = seg as string, cls = new Uint8Array(text.length);

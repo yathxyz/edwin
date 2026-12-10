@@ -27,6 +27,21 @@ See [Markdown editing and notes](docs/markdown.md) for outline commands, links, 
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
+## Read-only excerpt lists
+
+After a structured `grep` finishes, press `C-c C-l` in `*grep*` to read the matches as live source text.
+`RET` visits the source at point. `C-c C-l` replaces the current 80-hit page with the next;
+`C-c C-r` (Evil `g r`) reruns the search. A hit whose source can no longer be verified is unavailable.
+This is separate from `C-c C-p`, which stages edits to grep results.
+
+For a reading list, select a region and run `M-x excerpt-list-add-region`. Repeat in the desired
+order, including repeated regions or regions in other buffers, then run `M-x excerpt-list-open`.
+If a queued source changes before opening, use `M-x excerpt-list-clear` and select again.
+Opened lists follow source edits. Copy across excerpts and separators, but visit the source to edit,
+undo or save. Killing a source or reloading it does not point an old entry at a replacement.
+Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
+reused when available; cold syntax that would exceed the viewport's context budget stays plain.
+
 ## AI in native Edwin
 
 Standalone `edwin` and `edwin -g` host [AI chat and scoped agent turns](docs/ai-sessions.md)

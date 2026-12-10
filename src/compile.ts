@@ -55,8 +55,18 @@ Ed.modeParents.set('grep-mode', 'compilation-mode');
    /dev/null, and what its exit status means. */
 interface Kind { buffer: string; mode: string; word: string; label: string; owner: string; read: Reader; restarts: boolean; errors: boolean; header: boolean; devNull: boolean; ending(x: EdProcExit, r: Run): string }
 interface GrepCommand { args: string[]; columns: boolean; perMatch: boolean }
+/* One raw rg record can contain many submatches, whether or not --vimgrep repeated its display row. */
+interface GrepHitLine { row: EdGrepRow; label: string; first: number; ranges: number[]; latin: boolean }
+interface GrepExcerptSearch {
+  output: WeakRef<EdBuffer>; ver: number;
+  lines: GrepHitLine[]; count: number; stamps: Map<string, string | null>; token: SchemeValue[];
+}
+const grepExcerpts = new WeakMap<EdBuffer, GrepExcerptSearch>();
+/* Keep the refresh recipe but not an obsolete result set (or killed output buffer) alive from a view. */
+const grepRecipes = new WeakMap<SchemeValue[], { output: WeakRef<EdBuffer>; command: string; dir: string | null }>();
 interface GrepStream {
   cmd: GrepCommand; rows: EdGrepRow[]; stamps: Map<string, string | null>; carry: string; err: string;
+  hits: GrepHitLine[]; hitCount: number;
   nextLine: number; skipping: boolean; invalid: boolean; summary: boolean;
 }
 /* The run of a kind its output buffer shows now. */
@@ -354,9 +364,10 @@ function undisplayGrep(s: string) {
 /* ripgrep represents malformed UTF-8 as base64. Decode paths through the host's OS-string bridge,
    not through a text decoder with replacement characters. */
 type RgBytes = { text?: string; bytes?: string } | null;
+interface RgSubmatch { start?: number; end?: number }
 interface RgEvent {
   type: string;
-  data?: { path?: RgBytes; lines?: RgBytes; line_number?: number | null; submatches?: { start?: number }[] };
+  data?: { path?: RgBytes; lines?: RgBytes; line_number?: number | null; submatches?: RgSubmatch[] };
 }
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 function grepBytes(value: RgBytes | undefined): Uint8Array | null {
@@ -372,6 +383,27 @@ function grepBytes(value: RgBytes | undefined): Uint8Array | null {
     if (j < bytes.length) bytes[j++] = bits;
   }
   return bytes;
+}
+/* Convert both byte boundaries against the raw line in one pass. A hit on a line ending or within a
+   multibyte character has no representable excerpt; keep its slot, but no source coordinates. */
+function grepRanges(text: string, latin: boolean, matches: RgSubmatch[]) {
+  if (!matches.length) return [0, text.length]; // -v has a matching line but no submatch
+  const ranges: number[] = [];
+  let unit = 0, byte = 0;
+  function at(target: number | undefined) {
+    if (target === undefined || !Number.isSafeInteger(target) || target < byte) return -1;
+    while (byte < target && unit < text.length) {
+      const cp = text.codePointAt(unit)!;
+      byte += latin || cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      unit += cp < 0x10000 ? 1 : 2;
+    }
+    return byte === target ? unit : -1;
+  }
+  for (const match of matches) {
+    const start = at(match?.start), end = at(match?.end);
+    ranges.push(start, end >= start ? end : -1);
+  }
+  return ranges;
 }
 function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Place[]) {
   const g = r.grep!;
@@ -420,6 +452,7 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
   /* A relative name without a known absolute cwd is still useful for navigation, not for a write. */
   const editable = text !== null && file.startsWith('/');
   if (!r.cut && !g.invalid && editable && canStamp() && !g.stamps.has(file)) g.stamps.set(file, stampOf(file));
+  const firstRow = g.rows.length;
   for (let i = 0; i < keep; i++) {
     const start = d.submatches[i]?.start ?? 0;
     if (!Number.isSafeInteger(start) || start < 0 || start >= Number.MAX_SAFE_INTEGER) { g.invalid = true; break; }
@@ -429,6 +462,12 @@ function grepRecord(r: Run, raw: string, emit: (line: string) => void, found: Pl
     const visitCol = col !== null && n === 1 && rawText?.startsWith('\ufeff') ? Math.max(1, col - 3) : col;
     if (r.parse.found < MAX_ERRORS) { found.push([file, n, visitCol, msg, col === null || latin ? null : 'byte']); r.parse.found++; }
     emit(prefix + shown);
+  }
+  const row = g.rows[firstRow];
+  if (row && !r.cut && !g.invalid) {
+    const ranges = grepRanges(row.text, latin, d.submatches);
+    g.hits.push({ row, label, ranges, latin, first: g.hitCount });
+    g.hitCount += ranges.length / 2;
   }
 }
 function grepRecords(r: Run, text: string, final: boolean, emit: (line: string) => void, found: Place[]) {
@@ -495,7 +534,7 @@ function flush(r: Run, final = false) {
       batchLines++;
       if (batch.length >= MAX_CHARS || batchLines >= MAX_LINES || (!r.cut && r.lines + batchLines > MAX_LINES)) {
         output(r, batch, false); batch = ''; batchLines = 0;
-        if (r.cut) { g.rows.length = 0; g.stamps.clear(); }
+        if (r.cut) { g.rows.length = 0; g.stamps.clear(); g.hits.length = 0; }
       }
     }, found);
     const err = clean(r, g.err, final).text; g.err = '';
@@ -506,7 +545,7 @@ function flush(r: Run, final = false) {
     }
     if (err || final) scan(r.parse, err, false, final);
     if (batch) output(r, batch, false);
-    if (r.cut || g.invalid) { g.rows.length = 0; g.stamps.clear(); }
+    if (r.cut || g.invalid) { g.rows.length = 0; g.stamps.clear(); g.hits.length = 0; }
   } else {
     const { text, restart } = clean(r, pending, final);
     found = r.kind.errors ? scan(r.parse, text, restart, final) : [];
@@ -586,6 +625,9 @@ function finish(r: Run, x: EdProcExit) {
   append(b, `${out}\n${why} at ${stamp(now)}, duration ${((now - r.started) / 1000).toFixed(2)} s${x.error ? ` (${x.error})` : ''}\n`);
   if (g && !g.invalid && !r.cut && !x.truncated && x.stdoutComplete !== false && !x.error && !x.signal && (x.code === 0 || x.code === 1)) {
     b.grepRows = { rows: g.rows, stamps: g.stamps, ver: b.ver };
+    const token: SchemeValue[] = [], output = new WeakRef(b), { command, dir } = b.compile!;
+    grepRecipes.set(token, { output, command, dir });
+    grepExcerpts.set(b, { output, token, ver: b.ver, lines: g.hits, count: g.hitCount, stamps: g.stamps });
   }
   Ed.message(why);
   Ed.scheduleRender();
@@ -613,14 +655,14 @@ async function start(kind: Kind, command: string, dir?: string | null): Promise<
   /* From here to the spawn nothing waits. */
   stop(kind, 'KILL');
   const b = outputBuffer(kind.buffer);
-  editDone(b); delete b.grepRows;
+  editDone(b); delete b.grepRows; grepExcerpts.delete(b);
   b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
   const header = !kind.header ? '' : `-*- mode: ${kind.word}; default-directory: ${JSON.stringify(where ? abbr(where).replace(/\/?$/, '/') : './')} -*-\n${kind.label} started at ${stamp(Date.now())}\n\n${command}\n`;
   b.text = header; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
   ownedOutput.get(b)!.ver = b.ver;
   b.compile = { command, dir: where };
   const rg = kind === GREP_KIND ? structuredGrep(command) : null;
-  const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
+  const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), hits: [], hitCount: 0, carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
   const r: Run = { kind, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
   /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
   const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
@@ -915,6 +957,144 @@ CMD('grep-change-to-grep-edit-mode', '', '', 'Make *grep* editable, once its gre
 CMD('grep-edit-finish', '', '', 'Write each changed row of *grep* to its file and leave grep-edit-mode (C-c C-c, C-x C-s, ZZ). A file changed since the search, or one whose row lines are no longer what it found, is not written.', () => { editFinish(cur()); return false; });
 CMD('grep-edit-abort', '', '', 'Give up the edits in *grep* not yet written and leave grep-edit-mode (C-c C-k, ZQ).', () => { editAbort(cur()); return false; });
 for (const n of ['grep-change-to-grep-edit-mode', 'grep-edit-finish', 'grep-edit-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
+
+/* ---- Raw matches for read-only grep excerpts ---- */
+function checkedGrepOutput(b: EdBuffer | undefined) {
+  const g = b && grepExcerpts.get(b);
+  return g && b && reusableOutput(b) && b.mode === GREP_KIND.mode && !b.grepEdit && b.ver === g.ver ? g : null;
+}
+function excerptGrep(token: SchemeValue) {
+  const recipe = Array.isArray(token) && grepRecipes.get(token);
+  if (!recipe) return signal('user-error', 'Not a live grep excerpt list');
+  return recipe;
+}
+D('%grep-excerpt-search', 'GREP', 'Identify the complete structured search GREP currently displays.', ([b]: SchemeValue[]) => {
+  const output = Ed.toBuffer(b), search = checkedGrepOutput(output);
+  if (search) return search.token;
+  if (runs.get(GREP_KIND)?.buffer === output) return signal('user-error', 'Wait for grep to finish before opening live excerpts');
+  return signal('user-error', 'Live excerpts need complete, unchanged results from a supported ripgrep command');
+});
+
+interface GrepExcerptPage {
+  search: GrepExcerptSearch; from: number; to: number; first: number;
+  visitors: Map<string, EdBuffer | string>;
+}
+const grepPages = new WeakMap<SchemeValue[], GrepExcerptPage>();
+const servedFile = (file: string) => !!(Ed.sync?.started && H.servedPath?.(file));
+function hitStamp(search: GrepExcerptSearch, file: string) {
+  const expected = search.stamps.get(file);
+  return expected && !servedFile(file) && stampOf(file) === expected ? expected : null;
+}
+function hitLineAt(lines: GrepHitLine[], at: number) {
+  let lo = 0, hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1, line = lines[mid];
+    if (line.first + line.ranges.length / 2 <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+Ed.blockingEditorPrimitive('%grep-excerpt-fetch', 'SEARCH FROM COUNT', 'Prepare at most COUNT grep hits, opening only the source files of this page without selecting them.', async ([token, from, count]) => {
+  const recipe = excerptGrep(token), search = checkedGrepOutput(recipe.output.deref());
+  if (!search || search.token !== token) return signal('user-error', 'These grep results have changed; refresh the live excerpts');
+  if (typeof from !== 'number' || !Number.isSafeInteger(from) || from < 0 || from > search.count ||
+      typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 128)
+    return signal('user-error', 'Invalid grep excerpt page');
+  const to = Math.min(search.count, from + count), first = hitLineAt(search.lines, from);
+  const visitors: GrepExcerptPage['visitors'] = new Map();
+  for (let i = first; i < search.lines.length && search.lines[i].first < to; i++) {
+    const { file } = search.lines[i].row;
+    if (visitors.has(file)) continue;
+    if (!hitStamp(search, file)) {
+      visitors.set(file, 'file changed, missing, or not verifiable'); continue;
+    }
+    try {
+      const b = await Ed.openLocalFile(file, false);
+      visitors.set(file, b || 'file is unavailable');
+    } catch (e) {
+      visitors.set(file, `cannot visit file: ${displayGrep(clip(thrown(e)))}`);
+    }
+  }
+  const page: SchemeValue[] = [to, search.count];
+  grepPages.set(page, { search, from, to, first, visitors });
+  return page;
+});
+
+function verifiedVisitor(search: GrepExcerptSearch, file: string, b: EdBuffer | string) {
+  if (typeof b === 'string') return b;
+  const stamp = hitStamp(search, file);
+  if (!stamp || (b.disk && b.disk.stamp !== stamp)) return 'file changed since grep';
+  if (!E.buffers.includes(b) || !b.file || b.shared || servedFile(b.file) || b.directory || b.excerpt || b.excerptList)
+    return 'source visitor is unavailable';
+  if (b.file !== file) {
+    const fs = Ed.host.files!;
+    if (H.remoteFiles?.isPath(b.file) || stampOf(b.file) !== stamp) return 'source visitor no longer visits this file';
+    try { if (fs.truename(b.file) !== fs.truename(file)) return 'source visitor no longer visits this file'; }
+    catch (e) { return 'source filename cannot be verified'; }
+  }
+  if (b.modified) return 'source has unsaved changes';
+  return b;
+}
+
+/* Verify the full recorded line and its terminator in the actual visitor, but read only that line.
+   The reader may have removed a UTF-8 BOM and normalized all-CRLF files. */
+function verifiedHitLine(b: EdBuffer, { row, latin }: GrepHitLine): { start: number; bom: number } | string {
+  const format = b.fileFormat;
+  if (format?.binary || format?.encoding === 'utf-16le' || format?.encoding === 'utf-16be' ||
+      (latin && format?.encoding !== 'latin-1')) return 'source coding does not match grep';
+  const rope = b.rope, start = rope.lineStart(row.n);
+  if (rope.lineOf(start) !== row.n) return 'recorded line is no longer present';
+  const norm = format?.eol === 'crlf';
+  const bom = Number(row.n === 1 && !!format?.bom);
+  const end = start + row.text.length - bom;
+  const eol = row.eol === '' ? end === rope.length
+    : row.eol === '\r\n' && !norm ? rope.charCodeAt(end) === 13 && rope.charCodeAt(end + 1) === 10
+      : (row.eol === '\r\n') === norm && rope.charCodeAt(end) === 10;
+  if (!eol || (bom && row.text.charCodeAt(0) !== 0xfeff) || rope.slice(start, end) !== row.text.slice(bom))
+    return 'source line differs from grep';
+  return { start, bom };
+}
+
+D('%grep-excerpt-pieces', 'PAGE', 'Revalidate PAGE just before composing it; return checked source ranges and literal labels or unavailable rows.', ([ticket]: SchemeValue[]) => {
+  const page = Array.isArray(ticket) ? grepPages.get(ticket) : undefined;
+  if (!page || !Array.isArray(ticket)) return signal('user-error', 'Not a prepared grep excerpt page');
+  grepPages.delete(ticket);
+  const { search, from, to, first, visitors } = page;
+  if (checkedGrepOutput(search.output.deref()) !== search) return signal('user-error', 'These grep results have changed; refresh the live excerpts');
+  for (const [file, b] of visitors) visitors.set(file, verifiedVisitor(search, file, b));
+  const pieces: SchemeValue[] = [];
+  for (let i = first; i < search.lines.length && search.lines[i].first < to; i++) {
+    const hit = search.lines[i], { row, label, first, ranges } = hit;
+    const visitor = visitors.get(row.file)!;
+    const loc = typeof visitor === 'string' ? visitor : verifiedHitLine(visitor, hit);
+    for (let j = Math.max(0, from - first) * 2; j < Math.min(ranges.length, (to - first) * 2); j += 2) {
+      const a = ranges[j], z = ranges[j + 1];
+      let why: string | undefined;
+      if (typeof loc === 'string') why = loc;
+      else if (a < loc.bom || z < a) why = 'match has no text range in this visitor';
+      else if (a === z) why = 'empty match';
+      else if (typeof visitor !== 'string') {
+        const start = loc.start + a - loc.bom, end = loc.start + z - loc.bom;
+        const rest = visitor.restriction;
+        if (rest && (start < rest.s || end > rest.e)) why = 'match is outside source narrowing';
+        else pieces.push([visitor, start + 1, end + 1, Ed.excerptSourceToken(visitor)]);
+      }
+      if (why) pieces.push(`[Unavailable: ${why}]`);
+      pieces.push(`   — ${label}:${row.n}\n`);
+    }
+  }
+  return listOf(pieces);
+});
+
+Ed.blockingEditorPrimitive('%grep-excerpt-refresh', 'SEARCH', 'Run the exact search again in its original directory, and wait for complete results.', async ([token]) => {
+  const recipe = excerptGrep(token);
+  if (running(GREP_KIND)) return signal('user-error', 'A grep is still running; wait for it before refreshing');
+  const r = await start(GREP_KIND, recipe.command, recipe.dir);
+  await r.exit;
+  const search = checkedGrepOutput(r.buffer);
+  return search ? search.token : signal('user-error', 'Grep did not finish with usable results; see its output');
+});
 
 /* ---- Shell commands: M-!, M-&, M-|, :! and the ! operator ----
 

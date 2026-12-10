@@ -188,6 +188,7 @@ function eligibleBody(h: BodyHandle) {
     h.s.root === rootOf(h.owner) && !occupied(Ed.host.files!, h.path);
 }
 function bodyBounds(b: EdBuffer) {
+  if (b.excerptList) return null;
   if (b.excerpt) return Ed.excerptBounds(b);
   const f = b.pt && H.fenceBody?.(b, b.pt);
   return f && b.pt >= f.start && b.pt <= f.end && b.pt < f.close ? f : null;

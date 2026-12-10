@@ -662,6 +662,129 @@ C-c C-k aborts the rebase."
 (define-key grep-edit-mode-map "C-x C-s" 'grep-edit-finish)
 (define-key grep-edit-mode-map "C-c C-k" 'grep-edit-abort)
 
+(define-derived-mode excerpt-list-mode special-mode "Live Excerpts"
+  "Read selections from their live source buffers. RET visits the source at point."
+  #f)
+(defvar-local excerpt-list--grep-page #f)
+(defvar excerpt-list--draft '())
+
+(define (excerpt-list--show name pieces grep-page offset)
+  (let ((view (compose-excerpts name pieces)))
+    (with-current-buffer view
+      (excerpt-list-mode)
+      (setq-local excerpt-list--grep-page grep-page))
+    (switch-to-buffer view)
+    (goto-char (+ (point-min) offset))
+    view))
+
+(define-command (excerpt-list-go-to-origin)
+  "Visit the live source character at point. Labels, separators and unavailable ranges have no origin."
+  (let ((origin (projection-location (current-buffer) (point))))
+    (unless origin
+      (if excerpt-list--grep-page
+          (user-error "No live source at point; C-c C-r refreshes the search")
+          (user-error "No live source at point")))
+    (switch-to-buffer (car origin))
+    (goto-char (cdr origin))))
+
+(define (excerpt-list--show-grep from window search start replace?)
+  (let* ((page (%grep-excerpt-fetch search start 80))
+         (end (vector-ref page 0))
+         (total (vector-ref page 1)))
+    ;; Never steal a window back after a source visit or refresh waited for I/O.
+    (when (and (eq? window (selected-window)) (eq? from (window-buffer window))
+               (memq from (buffer-list)))
+      (let* ((header (if (= total 0)
+                         "No recorded hits. C-c C-r reruns grep.\n"
+                         (format "Hits ~a-~a of ~a. RET visits a hit; C-c C-r reruns grep.\n"
+                                 (+ start 1) end total)))
+             (hits (%grep-excerpt-pieces page))
+             (pieces (cons header (if (< end total)
+                                     (append hits (list "\nC-c C-l loads the next page.\n"))
+                                     hits)))
+             (view (excerpt-list--show "*Grep Excerpts*" pieces (vector search end total)
+                                       (if (= total 0) 0 (string-length header)))))
+        (when replace? (kill-buffer from))
+        view))))
+
+(define-command (grep-open-live-excerpts)
+  "Open the first page of live match excerpts from this completed structured grep (C-c C-l).
+RET on a match visits its source; C-c C-l loads the next page, C-c C-r reruns the same search.
+Changed or unverifiable hits are shown as unavailable. The excerpt list is read-only."
+  (let ((from (current-buffer)))
+    (%call-with-editor-io-or-defer excerpt-list--show-grep from (selected-window)
+                                   (%grep-excerpt-search from) 0 #f)))
+
+(define-command (excerpt-list-load-more)
+  "Replace this grep excerpt page with the next page; only displayed matches keep live ranges."
+  (let ((page (or excerpt-list--grep-page (user-error "Not a grep excerpt list"))))
+    (when (= (vector-ref page 1) (vector-ref page 2)) (user-error "No more grep hits"))
+    (%call-with-editor-io-or-defer excerpt-list--show-grep (current-buffer) (selected-window)
+                                   (vector-ref page 0) (vector-ref page 1) #t)))
+
+(define (excerpt-list--refresh from window search)
+  (excerpt-list--show-grep from window (%grep-excerpt-refresh search) 0 #t))
+
+(define-command (excerpt-list-refresh)
+  "Rerun the same grep in its original directory and open a fresh first page (C-c C-r, Evil g r).
+Refreshing never reverts or saves a source buffer."
+  (let ((page (or excerpt-list--grep-page (user-error "Not a grep excerpt list"))))
+    (%call-with-editor-io-or-defer excerpt-list--refresh (current-buffer) (selected-window)
+                                   (vector-ref page 0))))
+
+(define-command (excerpt-list-add-region begin end)
+  "Queue the active region for a reading list. Repeat to add ranges in order, even from different buffers.
+Source edits before opening invalidate their queued ranges; open with excerpt-list-open."
+  (interactive (if (region-active?) (list (region-beginning) (region-end))
+                   (user-error "Select a region to add to the excerpt list")))
+  (let ((source (current-buffer)))
+    (when (excerpt-buffer? source) (user-error "Select the region in its source buffer"))
+    (unless (<= (point-min) begin end (point-max)) (user-error "Region is outside the accessible source"))
+    (when (= begin end) (user-error "Select a nonempty region"))
+    (set! excerpt-list--draft
+          (cons (vector source begin end (excerpt-source-token source)) excerpt-list--draft))
+    (message "Region queued; M-x excerpt-list-open opens the reading list")))
+
+;; Keep a stale slot to refuse the draft as a whole, not a reference to a killed buffer.
+(define (excerpt-list--unqueue-killed)
+  (let ((dead (current-buffer)))
+    (set! excerpt-list--draft
+          (map (lambda (entry) (and entry (not (eq? dead (vector-ref entry 0))) entry))
+               excerpt-list--draft))))
+(add-hook! 'kill-buffer-hook excerpt-list--unqueue-killed)
+
+(define-command (excerpt-list-clear)
+  "Discard all queued regions without touching their source buffers or open excerpt lists."
+  (set! excerpt-list--draft '())
+  (message "Excerpt queue cleared"))
+
+(define-command (excerpt-list-open)
+  "Open a read-only reading list from the queued regions in their original order, then clear the queue.
+RET visits the source at point. If a queued region became stale, clear the queue and select it again."
+  (when (null? excerpt-list--draft) (user-error "No queued regions; use excerpt-list-add-region"))
+  (let ((live (buffer-list)))
+    (let loop ((entries (reverse excerpt-list--draft)) (pieces '()))
+      (if (null? entries)
+          (let ((view (excerpt-list--show "*Reading Excerpts*" (reverse pieces) #f 0)))
+            (set! excerpt-list--draft '())
+            view)
+          (let* ((entry (car entries))
+                 (source (and entry (vector-ref entry 0))))
+            (unless (and source (memq source live)
+                         (= (excerpt-source-token source) (vector-ref entry 3))
+                         (with-current-buffer source
+                           (<= (point-min) (vector-ref entry 1) (vector-ref entry 2) (point-max))))
+              (user-error "Queued regions are stale; use excerpt-list-clear and select them again"))
+            (loop (cdr entries)
+                  (cons entry
+                        (if (pair? pieces) (cons "\n\n---\n\n" pieces) pieces))))))))
+
+(for-each set-command-cooperative! '(grep-open-live-excerpts excerpt-list-load-more excerpt-list-refresh))
+(define-key grep-mode-map "C-c C-l" 'grep-open-live-excerpts)
+(define-key excerpt-list-mode-map "RET" 'excerpt-list-go-to-origin)
+(define-key excerpt-list-mode-map "C-c C-l" 'excerpt-list-load-more)
+(define-key excerpt-list-mode-map "C-c C-r" 'excerpt-list-refresh)
+
 ;; *xref* (src/lsp.ts), out of Evil and in Emacs state: RET visits the row at point, o shows it
 (define-key xref-mode-map "RET" 'xref-goto-xref)
 (define-key xref-mode-map "o" 'xref-show-location-at-point)

@@ -109,12 +109,14 @@ const FACES = ['', 'vc-message-summary', 'vc-message-warning', 'cm'];
 const F = { SUMMARY: 1, WARNING: 2, COMMENT: 3 };
 interface VcLex { ver: number; from: number; to: number; max: number; comment: string; cls: Uint8Array; names: string[] }
 const prevLexSeg = H.lexSeg;
-H.lexSeg = (b, from, to, seg) => {
-  if (b.mode !== 'vc-message-mode') return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
+H.lexSeg = (b, from, to, seg, budget) => {
+  if (b.mode !== 'vc-message-mode') return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
   const comment = b.vcMessage ? b.vcMessage.comment : '#', max = maxLength();
   const c = b._vlx as VcLex | undefined;
   if (c && c.ver === b.ver && c.from === from && c.to === to && c.max === max && c.comment === comment) return c;
-  const all = b.text, text = seg as string, cls = new Uint8Array(text.length);
+  if (budget && b.rope.length > budget.remaining) return null;
+  if (budget) budget.remaining -= b.rope.length;
+  const all = budget ? b.rope.slice() : b.text, text = seg, cls = new Uint8Array(text.length);
   /* The summary line: the first that is neither blank nor a comment; the line after it is the second. */
   let summary = -1, second = -1;
   for (let ls = 0; ls < all.length;) {
