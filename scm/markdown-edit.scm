@@ -167,4 +167,78 @@
 
 (set-command-cooperative! 'markdown-insert-link)
 
+;; The lexer supplies physical row bounds, delimiter tokens and measured cells.
+;; Only a non-delimiter header followed by a matching delimiter starts a table.
+;; A column style records a leading colon as 1 and a trailing colon as 2.
+(define (md-edit--table-widths rows styles)
+  (let* ((n (vector-length styles)) (count (vector-length rows))
+         (minimum (vector-map (lambda (style) (case style ((0) 3) ((3) 5) (else 4))) styles)))
+    ;; Reduce corresponding columns in batches to bound the number of arguments to max.
+    (let scan ((j 0) (widths minimum) (batch '()) (size 0) (previous #f))
+      (cond ((= j count) (if (null? batch) widths (apply vector-map max widths batch)))
+            ((= size 128) (scan j (apply vector-map max widths batch) '() 0 previous))
+            ((= j 1) (scan (+ j 1) widths batch size previous))
+            (else (let ((sizes (vector-ref (vector-ref rows j) 2)))
+                    (if (eq? sizes previous) (scan (+ j 1) widths batch size previous)
+                        (let* ((missing (- n (vector-length sizes)))
+                               (complete (if (> missing 0) (vector-append sizes (make-vector missing 0)) sizes)))
+                          (scan (+ j 1) widths (cons complete batch) (+ size 1) sizes)))))))))
+
+(define (md-edit--table-ruler prefix styles widths)
+  (let row ((i (- (vector-length styles) 1)) (out '()))
+    (if (< i 0) (string-append prefix (string-join out " | ") " |")
+        (let* ((style (vector-ref styles i)) (left (or (= style 1) (= style 3))) (right (>= style 2))
+               (dashes (- (vector-ref widths i) (if left 1 0) (if right 1 0))))
+          (row (- i 1) (cons (string-append (if left ":" "") (make-string dashes #\-) (if right ":" "")) out))))))
+
+(define (md-edit--table-data prefix row styles widths)
+  (let* ((cells (vector-ref row 1)) (sizes (vector-ref row 2))
+         (n (vector-length widths)) (count (vector-length cells)) (common (min n count))
+         (trailing (if (= n count) '()
+                       (let fill ((i (- (max n count) 1)) (out '()))
+                         (if (< i common) out
+                             (fill (- i 1) (cons (if (< i count) (vector-ref cells i) (make-string (vector-ref widths i))) out)))))))
+    (let cell ((i (- common 1)) (out trailing))
+      (if (< i 0) (string-append prefix (string-join out " | ") " |")
+          (let ((word (vector-ref cells i)) (pad (- (vector-ref widths i) (vector-ref sizes i))))
+            (cell (- i 1)
+                  (cons (if (= pad 0) word
+                            (case (vector-ref styles i)
+                              ((2) (string-append (make-string pad) word))
+                              ((3) (let ((before (quotient pad 2)))
+                                     (string-append (make-string before) word (make-string (- pad before)))))
+                              (else (string-append word (make-string pad)))))
+                        out)))))))
+
+(define (md-edit--table-text rows indent ruler)
+  (let* ((n (vector-length ruler)) (styles (make-vector n)) (prefix (string-append indent "| ")))
+    (do ((i 0 (+ i 1))) ((= i n))
+      (let ((word (vector-ref ruler i)))
+        (vector-set! styles i (+ (if (string-prefix? ":" word) 1 0) (if (string-suffix? ":" word) 2 0)))))
+    (let* ((widths (md-edit--table-widths rows styles))
+           (body (map-columns (lambda (row) (md-edit--table-data prefix row styles widths)) (vector-copy rows 2))))
+      (string-join (cons (md-edit--table-data prefix (vector-ref rows 0) styles widths)
+                         (cons (md-edit--table-ruler prefix styles widths) (vector->list body))) "\n"))))
+
+(define (%markdown-table-align)
+  "Align the Markdown table at point, returning #f if there is no table."
+  ;; A named command also works on ordinary text, but a code body owns its editing mode.
+  (let ((facts (and (or (not (excerpt-buffer?)) (derived-mode-p 'markdown-mode))
+                    (markdown-table-rows (point)))))
+    (and facts
+         (let ((rows (vector-ref facts 4)))
+           (and (>= (vector-length rows) 2)
+                (let* ((header (vector-ref rows 0)) (ruler (vector-ref rows 1)) (cells (vector-ref ruler 1)))
+                  (and (not (vector-ref header 0)) (vector-ref ruler 0)
+                       (= (vector-length (vector-ref header 1)) (vector-length cells))
+                       (let* ((start (vector-ref facts 0)) (end (vector-ref facts 1))
+                              (text (md-edit--table-text rows (vector-ref facts 3) cells)))
+                         (unless (string=? text (buffer-substring start end))
+                           (let ((column (- (point) (line-beginning-position))))
+                             (replace-region start end text)
+                             (goto-char start)
+                             (forward-line (vector-ref facts 2))
+                             (goto-char (min (+ (point) column) (line-end-position)))))
+                         #t))))))))
+
 (provide 'markdown-edit)

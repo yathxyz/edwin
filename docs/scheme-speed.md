@@ -492,10 +492,36 @@ for the parent checkbox count and table alignment. Medians in milliseconds:
 | Previous task keyword | 0.040 → 0.061 | 0.033 → 0.098 |
 | Align a table (discarded port) | 2.823 → 11.810 | 3.136 → 27.477 |
 
-Table alignment stays in TypeScript: the trial crossed 16 ms in generator
-mode. `markdown-line-context` and `markdown-list-match` let the accepted
+The discarded table trial crossed 16 ms in generator mode.
+`markdown-line-context` and `markdown-list-match` let the accepted list
 edits share the cached lexer and configured grammar instead of rescanning
 fences or maintaining a second parser. They return facts, not edits.
+
+The discarded format pass is superseded by the batched table port below.
+
+## Markdown table alignment
+
+`test/markdown-table-bench.mts MODE [--distinct] ROWS`, compared with
+`main-9`. Numbers are **first key / median / p95**, milliseconds:
+
+| Fixture | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| 200 distinct rows | 4.249 / 0.317 / 2.997 → 11.120 / 1.274 / 4.197 | 4.471 / 0.384 / 3.103 → 11.844 / 0.899 / 4.827 |
+| 200 repeated rows | 4.268 / 0.262 / 2.668 → 4.917 / 0.309 / 1.810 | 4.396 / 0.348 / 2.894 → 5.685 / 0.434 / 1.648 |
+| 2,000 distinct rows | 9.699 / 2.431 / 10.815 → 20.150 / 6.444 / 10.470 | 9.736 / 2.548 / 10.888 → 19.769 / 6.115 / 10.100 |
+| 2,000 repeated rows | 7.822 / 2.026 / 10.439 → 6.067 / 1.185 / 4.131 | 8.806 / 1.931 / 10.360 → 4.849 / 1.258 / 8.019 |
+
+All measured 200-row keystrokes fit the 16 ms budget, including first keys
+on the distinct fixture. The first key on 2,000 distinct rows exceeds it.
+
+In a reconstructed generator trial (2,000 rows), formatting took 6.366 ms,
+discovery 2.450 ms, width reduction 1.916 ms and replacement/caret work
+0.577 ms. The formatter's per-cell calls and intermediate strings, not
+buffer publication, were the largest cost. `markdown-table-rows` batches
+bounded row discovery, delimiter tokens and cached display widths. Existing
+Scheme bulk combinators handle column maxima and row traversal. Scheme
+still decides which rows form a table, padding, alignment and point
+placement, and uses one existing `replace-region` to commit.
 
 ## Local Ex options and buffer cycling
 

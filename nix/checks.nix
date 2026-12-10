@@ -276,7 +276,7 @@ in
   edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
     node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts \
-      ${edwin}/edwin/test/cursor-commands.test.mts
+      ${edwin}/edwin/test/markdown-table-commands.test.mts ${edwin}/edwin/test/cursor-commands.test.mts
     touch $out
   '';
 
