@@ -28,6 +28,11 @@ function pos(b: EdBuffer, x: SchemeValue, number = num) {
   return p;
 }
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue, number = num) { const a = pos(b, s, number), z = pos(b, e, number); return a <= z ? [a, z] : [z, a]; }
+function orderedPositions(b: EdBuffer, s: SchemeValue, e: SchemeValue): [number, number] {
+  const a = pos(b, s, positionNumber), z = pos(b, e, positionNumber);
+  if (a > z) signal('args-out-of-range', 'Expected ordered endpoints', s, e);
+  return [a, z];
+}
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
 /* D and CMD as this file uses them: a procedure takes the argument array. */
@@ -1433,24 +1438,33 @@ CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else 
   });
 });
 D('syntax-indentation', 'START END ENGINE', 'Leading-whitespace proposals #(START END TEXT) for lines in the accessible range. ENGINE is lisp or tree; #f when no tree rules are available. Does not move point or edit.', ([s, e, engine]) => {
-  const b = cur(), [a, z] = region(b, s, e, positionNumber), last = Math.max(a, z - 1);
-  if (engine === intern('lisp')) return Ed.lispIndentEdits(b, a, last).map(([p, q, text]) => [p + 1, q + 1, text]);
+  const b = cur(), [a, z] = orderedPositions(b, s, e), last = Math.max(a, z - 1);
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const proposal = (p: number, q: number, text: string) => {
+    if (p < lo || q > hi) return signal('user-error', 'Indentation margin extends beyond the accessible region');
+    return [p + 1, q + 1, text];
+  };
+  if (engine === intern('lisp')) return Ed.lispIndentEdits(b, a, last).map(([p, q, text]) => proposal(p, q, text));
   if (engine !== intern('tree')) return signal('wrong-type-argument', 'expected lisp or tree indentation', engine);
   const rows = Ed.syntax?.indents(b, a, last, undefined, true);
   if (!rows) return false;
-  const t = b.rope, proposals: SchemeValue[] = [];
+  const proposals: SchemeValue[] = [];
   for (let i = 0; i < rows.starts.length; i++) {
     const text = rows.want[i], p = rows.starts[i];
     if (text === null) continue;
     let q = p;
     while (t.charCodeAt(q) === 32 || t.charCodeAt(q) === 9) q++;
-    if (q < Ed.physicalContentEnd(t, Ed.eol(t, p))) proposals.push([p + 1, q + 1, text]);
+    if (q < Ed.physicalContentEnd(t, Ed.eol(t, p))) {
+      if (p >= lo && q <= hi) proposals.push(proposal(p, q, text));
+      else if (t.slice(p, q) !== text) proposal(p, q, text);
+    }
   }
   return proposals;
 });
-D('check-edit-line-range!', 'START LAST', 'Require the full lines containing START through LAST to be visible in one excerpt-list occurrence. In other buffers only validate the bounds.', ([start, last]) => {
-  const b = cur(), [s, e] = region(b, start, last, positionNumber);
-  Ed.resolveListLineRange(b, (t, offset) => [Ed.bol(t, s + offset), Ed.physicalContentEnd(t, Ed.eol(t, e + offset))]);
+D('check-edit-line-range!', 'START LAST [EXACT?]', 'Require full natural lines or, with EXACT?, the exact half-open span to fit in one excerpt-list occurrence. In other buffers only validate the bounds.', ([start, last, exact]) => {
+  const b = cur(), requested = orderedPositions(b, start, last), [s, e] = requested;
+  Ed.resolveListLineRange(b, truthy(exact) ? (_t, offset) => [s + offset, e + offset] :
+    (t, offset) => [Ed.bol(t, s + offset), Ed.physicalContentEnd(t, Ed.eol(t, e + offset))], requested);
   return false;
 });
 

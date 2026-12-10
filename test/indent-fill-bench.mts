@@ -11,7 +11,8 @@ const { Ed, keys, type, eval: ev } = await startEdwin({ mode, workers: false });
 const b = Ed.getBufferCreate('indent-fill-bench');
 Ed.setWindowBuffer(b);
 ev('(set! corfu-auto #f)');
-const rows = Array.from({ length: 200 }, (_, i) => `word${i}\n`);
+const rowCount = family === 'indent-large' ? Number(process.argv[4] ?? 2_000) : 200;
+const rows = Array.from({ length: rowCount }, (_, i) => `word${i}\n`);
 const flat = rows.join(''), indented = rows.map(row => '  ' + row).join('');
 const lisp = ['(begin\n', ...rows.slice(0, -1), 'last)\n'].join('');
 const lispIndent = '(begin\n' + indented.slice(0, indented.lastIndexOf('  word')) + '  last)\n';
@@ -36,7 +37,8 @@ if (family === 'fill' || family === 'fill-existing') {
     ['gqG', 'text-mode', paragraph, filled, 'g q', 'G'],
     ['gwG', 'text-mode', paragraph, filled, 'g w', 'G'],
   );
-} else assert.equal(family, 'indent');
+} else if (family === 'indent-large') cases = cases.slice(0, 1);
+else assert.equal(family, 'indent');
 for (const [label, major, before, after, prepare, key] of cases) {
   const times = [];
   for (let i = -4; i < 21; i++) {

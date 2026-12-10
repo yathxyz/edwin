@@ -1801,7 +1801,7 @@ interface EdApi {
   listLanguageDisplay(b: EdBuffer): EdBuffer | null;
   failedTextWrite(b: EdBuffer): void;
   readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
-  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null;
+  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, requested?: readonly [number, number]): [number, number] | null;
   planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
   checkListSave(b: EdBuffer): void;
   excerptSourceToken(source: EdBuffer): number;

@@ -370,7 +370,7 @@ function listWholeLines(b: EdBuffer, first: number, last: number, count = 1) {
         end = Math.min(t.length, lineEndWithFold(owner, eol(t, end)) + 1);
     }
     return [bol(t, first + offset), end];
-  });
+  }, [first, last]);
 }
 function listLineEnd(b: EdBuffer, count: number) {
   return Ed.resolveListLineRange(b, (t, offset) => {
@@ -391,7 +391,7 @@ D('evil--list-line-delete-start', 'BEG END', 'Include the preceding line break o
     const a = bol(t, beg + offset), z = Math.min(t.length, eol(t, Math.max(a, end + offset - 1)) + 1);
     const start = a > 0 && z === t.length && t.charCodeAt(z - 1) !== 10 ? Ed.physicalContentEnd(t, a - 1) : a;
     return [start, z];
-  });
+  }, [beg, end]);
   return r ? r[0] + 1 : false;
 });
 function lineRange(b: EdBuffer, count: number | null, editing: boolean): EdRange {

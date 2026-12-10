@@ -1223,7 +1223,7 @@ function boundedListOccurrence(display: EdBuffer) {
 
 // Edit ranges, unlike motion keys, use natural line endpoints and must fit
 // in the active hit. A slice boundary is neither a line break nor EOF.
-function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null {
+function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, requested?: readonly [number, number]): [number, number] | null {
   const t = inlineRunning?.view === b && inlineRunning.list ? inlineRunning : null;
   const display = t?.source ?? b;
   if (!display.excerptList) return null;
@@ -1244,6 +1244,8 @@ function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [n
     lo = Math.max(lo, item.lo - offset);
     hi = Math.min(hi, item.hi - offset + rope.length - owner.rope.length);
   }
+  if (requested && requested.some(p => p < lo || p > hi))
+    return denyList(display, 'The requested line edit extends beyond the accessible occurrence');
   const [a, z] = resolve(rope, offset, owner);
   if (Math.min(a, z) - offset < lo || Math.max(a, z) - offset > hi)
     return denyList(display, 'The requested line edit extends beyond the accessible occurrence');
@@ -3336,7 +3338,10 @@ function ropeOf(t: EdText) {
   return null;
 }
 const lineNo = (t: EdText, p: number) => { const r = ropeOf(t); if (r) return r.lineOf(p); let n = 1; for (let k = t.indexOf('\n'); k >= 0 && k < p; k = t.indexOf('\n', k + 1)) n++; return n; };
-function column(t: EdPhysicalText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
+function column(t: EdPhysicalText, p: number, from = bol(t, p), c = 0) {
+  for (let k = from; k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1;
+  return c;
+}
 /* Position of COL on the line starting at LS (clamped to the line end). */
 function posAtColumn(t: EdPhysicalText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
 /* Number of the last line that holds text: a final newline ends the last line rather than starting a new one. */
@@ -4059,18 +4064,24 @@ function listHead(t: EdText, cls: ArrayLike<number>, open: number): [number, num
   let h = f; while (h < fe && (cls[h] === C.QUO || t.charAt(h) === '#')) h++;
   return [f, fe, t.slice(h, fe)];
 }
+interface LispIndentLayout {
+  column(p: number): number;
+  enclosing(p: number): number | null;
+}
 /* The column for the line that starts at LS in a Lisp text, or null to leave it: it starts in a string or a
    comment over lines (#| |#, a #; datum), or with ;;; (Emacs leaves those). DIALECT is the text's (lispDialect's):
    Scheme and Emacs Lisp as Emacs's calculate-lisp-indent with scheme-mode's scheme-indent-function or
    emacs-lisp-mode's lisp-indent-function, Common Lisp with lisp-mode's common-lisp-indent-function, Clojure with
    clojure-mode's clojure-indent-function. */
-function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 'scheme') {
+function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 'scheme', layout?: LispIndentLayout) {
   if (ls > 0 && (inStr(cls[ls - 1]) || cls[ls - 1] === C.CMT) && (inStr(cls[ls]) || cls[ls] === C.CMT)) return null;
   let ie = ls; while (ie < t.length && (t.charAt(ie) === ' ' || t.charAt(ie) === '\t')) ie++;
   if (t.charAt(ie) === ';' && t.charAt(ie + 1) === ';' && t.charAt(ie + 2) === ';') return null;
-  const open = upList(t, cls, ls);
+  const enclosing = layout?.enclosing ?? ((p: number) => upList(t, cls, p));
+  const col = layout?.column ?? ((p: number) => column(t, p));
+  const open = enclosing(ls);
   if (open === null) return 0;
-  const oc = column(t, open);
+  const oc = col(open);
   /* The last whole sexp before the line; none: under the open paren's next character. */
   const last = backwardSexp(t, cls, ls);
   if (last === null || last <= open) return oc + 1;
@@ -4082,18 +4093,18 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
   /* normal-indent: on the head's line under the first argument, but under the head when it is alone there or the
      open paren is followed by a blank; on later lines under the line before's first sexp. */
   let normal: number;
-  if (!fLine) normal = column(t, firstSexpOnLine(t, cls, last));
-  else if (f === last || /\s/.test(t.charAt(open + 1))) normal = column(t, f);
-  else normal = column(t, backwardSexp(t, cls, forwardSexp(t, cls, fe)!)!);
-  if (dialect === 'clojure') return cljIndentFor(t, cls, ls, open, oc, f, fe, normal);
+  if (!fLine) normal = col(firstSexpOnLine(t, cls, last));
+  else if (f === last || /\s/.test(t.charAt(open + 1))) normal = col(f);
+  else normal = col(backwardSexp(t, cls, forwardSexp(t, cls, fe)!)!);
+  if (dialect === 'clojure') return cljIndentFor(t, cls, ls, open, oc, f, fe, normal, col, enclosing);
   /* The head is no symbol (a list, a vector, a string): under it, or under the line before's first sexp; in Common
      Lisp under it past its prefix (cl-indent puts the line after (#(a) at 2, after (#'(a) at 3), and the lists around
      may still decide (a lambda list that starts with a specialized parameter). */
   if (fc === '(' || fc === '[' || fc === '"') {
-    const under = column(t, fLine ? (dialect === 'cl' ? h : f) : firstSexpOnLine(t, cls, last));
-    return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under) : under;
+    const under = col(fLine ? (dialect === 'cl' ? h : f) : firstSexpOnLine(t, cls, last));
+    return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under, col, enclosing) : under;
   }
-  if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal);
+  if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal, col, enclosing);
   const head = t.slice(h, fe), elisp = dialect === 'elisp', table = elisp ? ELISP_INDENT : SCHEME_INDENT;
   let method: IndentMethod | undefined = own(table, head);
   if (method === undefined && !elisp && head.length > 3 && head.startsWith('def')) method = 'defun';
@@ -4115,7 +4126,7 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
   if (t.charAt(ie) === ':') {
     let p = last;
     while (!blankTo(t, bol(t, p), p) && !blankTo(t, open + 1, p)) { const q = backwardSexp(t, cls, p); if (q === null || q <= open) break; p = q; }
-    if (p > f && t.charAt(p) === ':') return column(t, p);
+    if (p > f && t.charAt(p) === ':') return col(p);
   }
   return normal;
 }
@@ -4130,15 +4141,16 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
    CL_INNER names, which are defun-like, and for a lambda list: the argument CL_LAMBDA names, or the first argument
    of a CL_INNER subform. A def head of no entry counts only if nothing around it decides. A method's qualifiers
    (defmethod foo :around ...), the atoms after its name, are distinguished arguments of their own. */
-function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, normal: number) {
+function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, normal: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing']) {
   const rule = (o: number, fe: number, method: number, first = 4) => {
     const n = 1 + sexpsBefore(t, cls, fe, ls, method + 1);
-    return n <= method ? column(t, o) + (n === 1 ? first : 4) : n === method + 1 ? column(t, o) + 2 : normal;
+    return n <= method ? col(o) + (n === 1 ? first : 4) : n === method + 1 ? col(o) + 2 : normal;
   };
   /* lisp-indent-tagbody, for the line that is the Nth element of the list at O: a tag at +1, a statement at +STATEMENT. */
   const tagbody = (o: number, statement: number) => {
     let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
-    return column(t, o) + (CL_TAG.test(t.slice(ie, ie + 1)) ? 1 : statement);
+    return col(o) + (CL_TAG.test(t.slice(ie, ie + 1)) ? 1 : statement);
   };
   /* The index of the element of the list at O that starts at X, the head 0. */
   const index = (o: number, x: number) => {
@@ -4156,12 +4168,12 @@ function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number
   const lambdaList = () => {
     let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
     if (LAMBDA_LEAD.test(t.slice(ie, eol(t, ie)))) return oc + 1;
-    let col = oc + 1;
-    for (const m of t.slice(open, ls - 1).matchAll(LAMBDA_KEY)) col = column(t, open + m.index) + 2;
-    return col;
+    let margin = oc + 1;
+    for (const m of t.slice(open, ls - 1).matchAll(LAMBDA_KEY)) margin = col(open + m.index) + 2;
+    return margin;
   };
   let tentative: number | null = null, grand = open, child = open, o: number | null = open;
-  for (let depth = 0; o !== null && depth < 3; depth++, grand = child, child = o, o = upList(t, cls, o)) {
+  for (let depth = 0; o !== null && depth < 3; depth++, grand = child, child = o, o = enclosing(o)) {
     const q = o > 0 ? t.charAt(o - 1) : '';
     if ((q === "'" && (o < 2 || t.charAt(o - 2) !== '#')) || q === '#') return oc + 1;
     const hd = listHead(t, cls, o);
@@ -4201,13 +4213,14 @@ function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number
    lists around it (clojure--find-indent-spec-backtracking), decides: N puts the arguments up to the Nth at +4, the
    next at +2 and the rest at NORMAL; defn puts the body at +2. With no spec a head that starts with def (not
    default) or with-, after any namespace, takes the body at +2, and any other NORMAL. */
-function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, f: number, fe: number, normal: number) {
+function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, f: number, fe: number, normal: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing']) {
   const bracket = t.charAt(open);
   let q = open; while (q > 0 && t.charAt(q - 1) === '@') q--;
   const reader = q > 1 && t.charAt(q - 1) === '?' && t.charAt(q - 2) === '#';
   if (bracket === '[' || bracket === '{' || reader || f !== open + 1 || /[(["`~^@;\\,{]/.test(t.charAt(f))) return oc + 1;
   const name = t.slice(f, fe);
-  let method = cljSpecAt(t, cls, open, name, 0);
+  let method = cljSpecAt(t, cls, open, name, 0, col, enclosing);
   if (Array.isArray(method)) method = method.length === 1 && typeof method[0] === 'number' ? method[0] : null;
   if (typeof method === 'number') {
     const pos = 1 + sexpsBefore(t, cls, fe, ls, method + 2);
@@ -4221,15 +4234,16 @@ function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: numbe
    is the POSth element of its parent's list when DEPTH > 0: the head's own, or else what the lists around it give
    for this element, read as clojure-mode does (a spec of one element applies to the list itself, or to every element
    when it is a list; a longer one to the element at its position, the last element to the rest). */
-function cljSpecAt(t: EdText, cls: ArrayLike<number>, open: number, name: string | null, depth: number, pos = 0): CljSpec | undefined {
+function cljSpecAt(t: EdText, cls: ArrayLike<number>, open: number, name: string | null, depth: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing'], pos = 0): CljSpec | undefined {
   let method = name ? cljMethod(name) : undefined;
   if (method === undefined && depth < 3) {
-    const up = upList(t, cls, open);
-    if (up !== null && column(t, open) > 0) {
+    const up = enclosing(open);
+    if (up !== null && col(open) > 0) {
       let k = 0, p = up + 1;
       for (let e = forwardSexp(t, cls, p); e !== null && e <= open; p = e, e = forwardSexp(t, cls, p)) k++;
       const hd = listHead(t, cls, up);
-      method = cljSpecAt(t, cls, up, hd && !/^[(["{`~^@\\]/.test(t.charAt(hd[0])) ? t.slice(hd[0], hd[1]) : null, depth + 1, k);
+      method = cljSpecAt(t, cls, up, hd && !/^[(["{`~^@\\]/.test(t.charAt(hd[0])) ? t.slice(hd[0], hd[1]) : null, depth + 1, col, enclosing, k);
     }
   }
   if (typeof method === 'number') method = [method];
@@ -4252,37 +4266,44 @@ function indentLine(b: EdBuffer) {
   } else if (offset < 0) b.pt = ie;
 }
 
-/* Collect changed Lisp margins in original coordinates. Later rules can refer
-   to an earlier margin, so run the lexer on a private evolving rope. */
+/* Margin edits don't change Lisp tokens. Use the original lex and coordinates,
+   but measure columns after any earlier planned margin on the same row. */
 function lispIndentEdits(b: EdBuffer, from: number, to: number) {
   const source = b.rope, last = bol(source, to), dialect = lispDialect(b) || 'scheme';
-  const rows: [number, number, string][] = [];
-  let scratch: Buffer | undefined, delta = 0, units = 0;
+  type Margin = [number, number, string];
+  const rows: Margin[] = [], changed = new Map<number, Margin>();
+  const cls = lexOf(b)!, stack: number[] = [];
+  const parents = dialect === 'cl' || dialect === 'clojure' ? new Map<number, number | null>() : null;
+  let line = -1, bracket = cls.indexOf(C.PAR), units = 0;
+  const layout: LispIndentLayout = {
+    column: p => {
+      const start = bol(source, p), row = changed.get(start);
+      return row && p >= row[1] ? column(source, p, row[1], row[2].length) : column(source, p, start);
+    },
+    enclosing: p => p === line ? stack.at(-1) ?? null : parents?.get(p) ?? null,
+  };
   for (let s = bol(source, from); ;) {
+    line = s;
+    while (bracket >= 0 && bracket < s) {
+      if (openAt(source, bracket)) {
+        parents?.set(bracket, stack.at(-1) ?? null);
+        stack.push(bracket);
+      } else stack.pop();
+      bracket = cls.indexOf(C.PAR, bracket + 1);
+    }
     const e = eol(source, s);
     if (physicalContentEnd(source, e) > s) {
-      const t = scratch?.rope ?? source, ls = s + delta;
-      const want = lispIndentFor(t, lexOf(scratch ?? b)!, ls, dialect);
+      const want = lispIndentFor(source, cls, s, dialect, layout);
       if (want !== null) {
-        let p = ls;
-        while (t.charCodeAt(p) === 32 || t.charCodeAt(p) === 9) p++;
-        if (column(t, p) !== want) {
-          units += p - ls + want + 32;
+        let p = s;
+        while (source.charCodeAt(p) === 32 || source.charCodeAt(p) === 9) p++;
+        if (column(source, p, s) !== want) {
+          units += p - s + want + 32;
           if (units > LOG_UNITS / 2 || rows.length >= LOG_EDITS / 2)
             return signal('user-error', 'Lisp indentation exceeds its edit budget');
-          const text = ' '.repeat(want);
-          rows.push([s, p - delta, text]);
-          if (s < last && e < source.length) {
-            if (!scratch) {
-              scratch = new Buffer(' *indentation*', false);
-              scratch.mode = b.mode;
-              scratch.rope = b.excerpt || rawLanguageBuffers.has(b) ? new globalThis.Rope(source.slice()) : source.fork();
-            }
-            const del = scratch.rope.splice(ls, p - ls, text);
-            // Only lexOf consumes this log. It uses just the edit since the last calculation.
-            scratch.log[0] = { v: ++scratch.ver, pos: ls, del, ins: text, len: scratch.rope.length, o: 'local' };
-            delta += text.length - del.length;
-          }
+          const row: Margin = [s, p, ' '.repeat(want)];
+          rows.push(row);
+          changed.set(s, row);
         }
       }
     }

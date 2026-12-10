@@ -935,10 +935,19 @@ resulting text and excludes input before the final key.
 | `200>>` | 0.477 / 2.334 → 0.409 / 0.807 | 0.485 / 1.860 → 0.385 / 1.312 |
 | `200<<` | 0.506 / 2.132 → 0.544 / 1.345 | 0.520 / 6.906 → 0.514 / 1.683 |
 
-Lisp's syntax pass reads a private evolving rope because one row's
-indentation may depend on the adjusted margin of an earlier row. Only the
-resulting whitespace changes reach the original buffer. Shifts need no
-parser. Refused plans leave prior rows and undo untouched.
+The Lisp syntax pass lexes once, walks the enclosing-list stack forward
+and measures columns through the planned margins. Only the resulting
+whitespace changes reach the original buffer. Shifts need no parser.
+
+Review benchmark: `test/indent-fill-bench.mts MODE indent-large ROWS`,
+one enclosing form, checked output, p50 / p95 milliseconds.
+
+| Body rows | Mode | `main-17` | `d3c2bf2` | One lex |
+|---:|---|---:|---:|---:|
+| 200 | Direct | 6.641 / 13.243 | 8.934 / 13.079 | 2.180 / 5.190 |
+| 200 | Generator | 8.667 / 13.608 | 8.842 / 12.697 | 1.589 / 6.146 |
+| 2,000 | Direct | 592.090 / 667.520 | 653.662 / 1106.428 | 5.579 / 23.828 |
+| 2,000 | Generator | 700.120 / 732.830 | 687.373 / 735.848 | 6.286 / 21.312 |
 
 ## Filling
 
