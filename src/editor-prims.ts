@@ -42,6 +42,8 @@ const checkedEdit = (f: SyncEdit): SyncEdit => args => {
 };
 const defEdit = (name: string, args: string, doc: string, f: SyncEdit) => D(name, args, doc, checkedEdit(f));
 const cmdEdit = (name: string, spec: string, args: string, doc: string, f: SyncEdit) => CMD(name, spec, args, doc, checkedEdit(f));
+defEdit('call-with-checked-text-write', 'THUNK', 'Abort an enclosing mapped edit if synchronous THUNK signals an error.', ([fn]) =>
+  L.callProc(L.toFn(fn), []));
 const getter = L.magic;
 
 /* ---------- variables that reflect editor state ---------- */
@@ -430,7 +432,9 @@ Ed.pushKill = (text: string) => {
   if (ring.length >= limit) ring.length = limit - 1;
   ring.unshift(text); E.killIdx = 0;
 };
-function toClipboard(s: string) { if (!globalThis.EdCursors?.secondary()) host.setClipboard(s); }
+function toClipboard(s: string) {
+  if (!globalThis.EdCursors?.secondary()) Ed.afterTextPublication(cur(), () => host.setClipboard(s));
+}
 D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { const text = str(s); Ed.pushKill(text); toClipboard(text); return false; });
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
   const text = str(s);

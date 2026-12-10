@@ -177,7 +177,7 @@
     (unwind-protect
      (begin
        ;; Target the original first character, not a copy inserted at its gap.
-       (for-each (lambda (pos) (set! markers (cons (copy-marker pos #t) markers))) targets)
+       (for-each (lambda (start) (set! markers (cons (copy-marker start #t) markers))) targets)
        (let replay ((left markers) (slice (+ (performance-now) 4)))
          (unless (null? left)
            (let ((mark (car left)))
@@ -213,13 +213,14 @@
          (text (if (and regexp (not (string-null? regexp))) regexp (vector-ref (evil-search-state) 0)))
          (suffix (string-trim (vector-ref parsed 1)))
          (command (if (string-null? suffix) "p" suffix))
-         (low (max beg (point-min))) (high (min end (point-max))))
+         (low (max beg (point-min))) (high (min end (point-max)))
+         (binding (evil-ex-command command)))
     (unless text (user-error "E35: No previous regular expression"))
+    (unless (eq? binding 'evil-ex-print) (check-buffer-writable! #t))
     (let ((pattern (search-compile text 'vim evil-ex-search-case)))
       (evil-search-state text 1)
       (let ((targets (if (or (< low high) (zero? (buffer-size #f #t)))
-                         (ex--global-targets pattern low high (or invert? (evil-ex-bang?))) '()))
-            (binding (evil-ex-command command)))
+                         (ex--global-targets pattern low high (or invert? (evil-ex-bang?))) '())))
         (when (null? targets) (user-error "E486: Pattern not found: ~a" text))
         (if (eq? binding 'evil-ex-print)
             (begin
@@ -250,7 +251,10 @@
 (for-each (lambda (cmd) (put cmd 'ex-project #t) (put cmd 'checked-edit-replay #t))
           '(evil-ex-global evil-ex-vglobal evil-ex-print))
 (for-each (lambda (cmd)
-            (set-command-cooperative! cmd) (put cmd 'input-at-origin #t) (put cmd 'evil-repeat 'abort))
+            (set-command-cooperative! cmd)
+            (put cmd 'input-at-origin #t)
+            (put cmd 'list-search-display #t)
+            (put cmd 'evil-repeat 'abort))
           '(evil-ex-global evil-ex-vglobal))
 
 ;; Only buffer-local commands can run against a private replay draft.

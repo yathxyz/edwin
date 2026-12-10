@@ -179,17 +179,19 @@ test('Visual line put on the last unterminated row preserves a preceding CRLF as
   assert.equal(b.text, 'first\r\nsecond\r\nlast', E.echo);
 });
 
-test('an excerpt list still supports copying and automatic read-only kills, not put or yank', async () => {
+test('a read-only list supports explicit copying but never turns a refused kill into a copy', async () => {
   const source = open('alpha beta', 'txt');
   const list = L.call('compose-excerpts', ['Readings', L.list([source, 1, 6], ' + ', [source, 7, 11])]);
+  list.readOnly = true;
   Ed.setWindowBuffer(list);
   ev('(evil-emacs-state) (goto-char 2) (set-mark 5)');
   await keys('C-w');
-  assert.equal(ev('(current-kill 0)'), 'lph');
-  assert.match(E.echo, /read.only/i);
+  assert.equal(ev('(current-kill 0)'), 'new');
+  assert.match(E.echo, /read.only|writable local occurrence/i);
   ev('(goto-char 7) (set-mark 9)');
   await command('kill-ring-save');
   assert.equal(ev('(current-kill 0)'), '+ ');
+  list.pt = 0;
   await keys('C-y');
   assert.match(E.echo, /read.only/i);
   ev('(evil-normal-state) (evil-set-register #\\a "NO")');
@@ -274,21 +276,21 @@ for (const focused of [false, true]) {
   });
 }
 
-test('native yank-pop uses occurrence-local offsets when an earlier duplicate also grows', async () => {
-  Ed.selectFrame(frame);
+test('yank-pop uses occurrence-local offsets when an earlier duplicate also grows', async () => {
+  Ed.selectFrame(local);
   const owner = Ed.getBufferCreate('repeated yank hit');
   owner.text = 'prefix:abcdefghijk:suffix';
   const piece = { source: owner, start: 7, end: 18 };
   const v = Ed.makeExcerptList('duplicate yank', [piece, '|', piece]);
-  Ed.setWindowBuffer(v); ed.eval('(evil-emacs-state)');
+  Ed.setWindowBuffer(v); ev('(evil-emacs-state)');
   v.pt = 12 + 5;
   L.call('kill-new', ['old']); L.call('kill-new', ['new']);
-  await ed.keys('C-y');
+  await keys('C-y');
   assert.equal(owner.text, 'prefix:abcdenewfghijk:suffix', E.echo);
-  await ed.keys('M-y');
+  await keys('M-y');
   assert.equal(owner.text, 'prefix:abcdeoldfghijk:suffix', E.echo);
   assert.equal(v.text, 'abcdeoldfghijk|abcdeoldfghijk');
   Ed.editText(owner, 0, 0, '!');
-  await ed.keys('M-y');
+  await keys('M-y');
   assert.equal(owner.text, '!prefix:abcdeoldfghijk:suffix');
 });

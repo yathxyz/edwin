@@ -43,6 +43,11 @@ Neither interface grants file or process authority or edits several buffers;
 composing edits for rows 17–19 still needs document revisions and checked
 multi-buffer transactions.
 
+Editable excerpt lists accept one-occurrence block edits, puts, kills and yanks
+through the checked source writer. Interactive block insert/append/change and
+modifying Ex global commands ask to visit the source; global printing can span
+the list.
+
 Next: explicit region indentation is the remaining standalone local editing
 family that can reuse existing primitives. The larger typing, TAB, and modal
 replay paths still depend on native input or syntax state. Defer notes until

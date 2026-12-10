@@ -532,6 +532,7 @@ class CursorDraft {
           const mark = p.mark === null ? null : rebase(p.mark) ?? (v.cursor ? v.cursor.mark?.pos ?? null : b.mark);
           finish(v, { ...p, pt: rebase(p.pt)!, mark });
         }
+        for (const v of visits) for (const publish of v.publications ?? []) publish();
       });
       return;
     }

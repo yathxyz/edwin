@@ -162,7 +162,7 @@ test('a block replace awaiting its character cannot use a later revision', async
   assert.equal(b.text, 'abc\nabc\nlater\n');
 });
 
-test('read-only excerpt lists are not editable block insertion targets', async () => {
+test('block insertion, append and change in an excerpt list ask to visit the source', async () => {
   Ed.deleteOtherWindows(E.sel);
   const source = Ed.getBufferCreate('rectangle-list-source.txt'), text = 'left\nright\n';
   source.text = text;
@@ -170,8 +170,13 @@ test('read-only excerpt lists are not editable block insertion targets', async (
   Ed.setWindowBuffer(view); view.pt = 0;
   ev('(evil-normal-state)');
   const before = groups(source);
-  await keys('C-v j I');
-  assert.match(E.echo, /read.only|not editable/i);
+  assert.equal(view.readOnly, false);
+  for (const key of ['I', 'A', 'c']) {
+    await keys('ESC'); view.pt = 0;
+    await keys(`C-v j ${key}`);
+    assert.match(E.echo, /Visit the source.*visual block/i);
+    assert.notEqual(view.evilState, 'insert');
+  }
   assert.equal(view.text, text);
   assert.equal(source.text, text);
   assert.equal(groups(source), before);

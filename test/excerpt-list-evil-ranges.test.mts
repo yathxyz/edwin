@@ -197,3 +197,122 @@ test('a successful Evil delete publishes the same text in a list and its real so
   }
   assert.equal(source.text, 'c');
 });
+
+for (const [label, keys, result] of [
+  ['delete', 'C-v j d', 'bc\nde\n'],
+  ['case', 'C-v j g U', 'Abc\nAde\n'],
+  ['replace', 'C-v j r X', 'Xbc\nXde\n'],
+  ['put', '" a p', 'aKbc\naLde\n'],
+  ['visual put', 'C-v j " a p', 'Kbc\nLde\n'],
+] as const) {
+  test(`Visual block ${label} stays in one occurrence and source undo group`, async () => {
+    const body = 'abc\nade\n', text = `before\n${body}after\n`;
+    const { source, other, list } = hit('mapped-block', text, 7, 7 + body.length);
+    show(list);
+    ev('(evil-set-register #\\a "K\\nL" \'block)');
+    const before = [groups(source), groups(other)];
+    await ed.keys(keys);
+    assert.equal(source.text, `before\n${result}after\n`, E.echo);
+    assert.equal(list.text, `${result}|XYZ`);
+    assert.deepEqual([groups(source), groups(other)], [before[0] + 1, before[1]]);
+    list.pt = 0;
+    await command('undo');
+    assert.equal(source.text, text);
+    assert.equal(other.text, 'XYZ');
+  });
+}
+
+for (const refusal of ['seam', 'source hook', 'read-only text'] as const) {
+  test(`refused visual block delete (${refusal}) publishes neither text nor yank`, async () => {
+    const text = 'abc\nade\n', source = open('refused-block', text), other = open('refused-block-peer', 'xyz\n');
+    const list = Ed.makeExcerptList('Refused block', [piece(source, 0, refusal === 'seam' ? 4 : text.length), piece(other, 0, 4)]);
+    show(list);
+    ev('(kill-new "keep") (evil-set-register #\\- "small") (evil-set-register #\\1 "numbered") (evil-set-register #\\a "named")');
+    if (refusal === 'read-only text')
+      L.call('put-text-property', [5, 6, L.intern('read-only'), true, source]);
+    const before = [groups(source), groups(other)];
+    const clip = ed.host.clipboard, priorWrite = ed.host.setClipboard, priorCheck = Ed.hooks.checkEdit;
+    const writes: string[] = [];
+    ed.host.setClipboard = value => { writes.push(value); priorWrite.call(ed.host, value); };
+    if (refusal === 'source hook') Ed.hooks.checkEdit = (b: Edwin, pos: number, del: number, ins: string) => {
+      if (b === source && pos === 0) throw new Error('test late rectangle refusal');
+      priorCheck?.(b, pos, del, ins);
+    };
+    try {
+      await ed.keys('C-v j');
+      assert.equal(list.pt, 4, `block end for ${refusal}: ${E.echo}`);
+      await ed.keys('" a d');
+      assert.match(E.echo, /boundary|late rectangle refusal|text is read.only/i);
+      assert.deepEqual([source.text, other.text], [text, 'xyz\n']);
+      assert.deepEqual([groups(source), groups(other)], before);
+      assert.deepEqual([ev('(evil-get-register #\\")'), ev('(evil-get-register #\\-)'),
+        ev('(evil-get-register #\\1)'), ev('(evil-get-register #\\a)'), E.killRing[0], ed.host.clipboard, writes],
+        ['keep', 'small', 'numbered', 'named', 'keep', clip, []]);
+    } finally { Ed.hooks.checkEdit = priorCheck; ed.host.setClipboard = priorWrite; }
+  });
+}
+
+test('kill, yank and yank-pop edit only one visible hit and create separate source undo groups', async () => {
+  const { source, other, list } = hit('mapped-yank', 'xxabcdefyy', 2, 8);
+  show(list, 1, false);
+  ev('(kill-new "old") (set-mark 5)');
+  const count = groups(source), peer = groups(other);
+  await ed.keys('C-w');
+  assert.equal(source.text, 'xxaefyy', E.echo);
+  assert.equal(E.killRing[0], 'bcd');
+  await ed.keys('C-y');
+  assert.equal(source.text, 'xxabcdefyy', E.echo);
+  await ed.keys('M-y');
+  assert.equal(source.text, 'xxaoldefyy', E.echo);
+  assert.equal(groups(source), count + 3);
+  assert.equal(groups(other), peer);
+  await command('undo');
+  assert.equal(source.text, 'xxabcdefyy');
+});
+
+test('a seam-crossing kill and a paste on a separator publish no text, history or yank', async () => {
+  const { source, other, list } = hit('mapped-yank-seam', 'abcdef', 0, 6);
+  show(list, 2, false);
+  ev('(kill-new "keep") (set-mark 9)');
+  const history = [groups(source), groups(other)], clip = ed.host.clipboard;
+  await ed.keys('C-w');
+  assert.match(E.echo, /crosses|boundary/i);
+  list.pt = 6;
+  await ed.keys('C-y');
+  assert.match(E.echo, /No writable live excerpt|separator/i);
+  assert.deepEqual([source.text, other.text], ['abcdef', 'XYZ']);
+  assert.deepEqual([groups(source), groups(other)], history);
+  assert.equal(E.killRing[0], 'keep');
+  assert.equal(ed.host.clipboard, clip);
+});
+
+test('multiple cursors kill, yank and undo inside one occurrence', async () => {
+  const { source, other, list } = hit('mapped-multi-yank', 'xabc\ndefy', 1, 8);
+  show(list, 1, false);
+  ev('(kill-new "keep") (set-mark 3) (add-cursor 6 7)');
+  const before = [groups(source), groups(other)];
+  await ed.keys('C-w');
+  assert.equal(source.text, 'xac\ndfy', E.echo);
+  assert.equal(ed.host.clipboard, 'b');
+  await ed.keys('C-y');
+  assert.equal(source.text, 'xabc\ndefy', E.echo);
+  assert.deepEqual([groups(source), groups(other)], [before[0] + 2, before[1]]);
+  ev("(cursor-set 'set #())"); // Source history is traversed by one caret.
+  await command('undo');
+  assert.equal(source.text, 'xac\ndfy', E.echo);
+});
+
+test('catching a refused Scheme kill still discards an earlier mapped splice', async () => {
+  const { source, list } = hit('caught-kill', 'abc', 0, 3);
+  show(list, 0, false);
+  const before = groups(source);
+  ev(`(kill-new "keep")
+      (define-command (caught-mapped-kill)
+        (insert "Z")
+        (guard (e (else #f)) (kill-region 0 2)))`);
+  await command('caught-mapped-kill');
+  assert.match(E.echo, /not applied/i);
+  assert.equal(source.text, 'abc');
+  assert.equal(groups(source), before);
+  assert.equal(E.killRing[0], 'keep');
+});

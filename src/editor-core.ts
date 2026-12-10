@@ -1487,6 +1487,7 @@ class BufferEditTarget implements EdBufferEditTarget {
   readonly buffer = E.current;
   readonly version = this.buffer.ver;
   private readonly rope = this.buffer.rope;
+  private readonly list = this.buffer.excerptList;
   private readonly restriction = this.buffer.restriction;
   private readonly low = this.restriction?.s;
   private readonly high = this.restriction?.e;
@@ -1501,7 +1502,8 @@ class BufferEditTarget implements EdBufferEditTarget {
     const b = this.buffer;
     return (E.current === b || editReplay?.pin === this && E.current === editReplay.draft) &&
       this.generation === selectionGeneration && E.frame === this.frame && selWin() === this.window &&
-      this.window?.buffer === this.shown && b.ver === this.version && b.rope === this.rope &&
+      this.window?.buffer === this.shown && b.ver === this.version &&
+      (b.rope === this.rope || staged && !!this.list && b.excerptList === this.list && !!readableListDraft(b)) &&
       (staged || b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
       (this.mini ? E.mini === this.mini && b === E.minibuf :
         this.fence ? this.fence(b) : inBufferEditPlan(b) || E.buffers.includes(b));
@@ -1550,6 +1552,7 @@ type EcExcerptDraft = {
 // Scheme may catch a primitive's argument error before the writer sees a
 // splice. Refusing that write still aborts the command's entire mapped draft.
 function failedTextWrite(b: EdBuffer) {
+  if (inBufferEditPlan(b)) editReplay!.failed = true;
   const c = excerptCommands.get(b) ?? listCommands.get(listLanguageDisplay(b) ?? b);
   if (c) c.failed = c.attempted = true;
 }
@@ -1562,11 +1565,12 @@ function denyExcerpt(b: EdBuffer, why: string): never {
 // change and publication succeeds. Outside a draft the bytes are already live.
 function afterTextPublication(b: EdBuffer, f: () => void) {
   if (inBufferEditPlan(b)) { editReplay!.effects.push(f); return; }
+  if (globalThis.EdCursors?.afterPublication?.(b, f)) return;
   const d = excerptCommands.get(b)?.draft ?? readableListDraft(b);
   if (d) {
     const previous = d.published;
     d.published = previous ? () => { previous(); f(); } : f;
-  } else if (!globalThis.EdCursors?.afterPublication?.(b, f)) f();
+  } else f();
 }
 
 // These effects belong to a successful transaction, even if a later splice
@@ -2575,16 +2579,18 @@ function beginBufferEditPlan() {
     let completed = false;
     return { commit() { completed = true; }, close() { if (!completed) d.failed = true; } };
   }
+  const list = listLanguageDisplay(E.current) ?? (E.current.excerptList ? E.current : null);
+  if (list) return denyList(list, 'Visit the source to run a nested edit plan');
   const pin = captureBufferEditTarget(), b = pin.buffer;
   pin.validate();
   const draft = new Buffer(' *edit plan*', false);
-  const projection = b.excerpt || b.excerptList;
+  const projection = b.excerpt;
   if (projection && b.rope.length > LOG_UNITS)
     return signal('user-error', 'Projected text exceeds the checked replay budget');
   draft.rope = projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
   draft.pt = b.pt; draft.mark = b.mark; draft.markActive = b.markActive;
   draft.visual = b.visual; draft.mode = b.mode; draft.evilState = b.evilState;
-  draft.readOnly = b.readOnly; draft.excerptList = b.excerptList;
+  draft.readOnly = b.readOnly;
   draft.restriction = b.restriction && { ...b.restriction };
   draft.locals = b.locals && new Map(b.locals);
   for (const k in b.marks) draft.marks[k] = b.marks[k];
@@ -2786,6 +2792,19 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
    drafts and cursor visits already stage all edits before publishing them.
    Else use the disjoint-splice path and call observers only after the commit. */
 function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEditPin) {
+  if (b.excerptList && !globalThis.EdCursors?.replaying()) {
+    pin?.validate();
+    const ops = edits.map(({ pos, del, ins }): EdEditOp => [pos, del, ins]).reverse();
+    if (!pin) { applyOps(b, ops); return; }
+    applyCheckedListOps(b, ops, () => pin.validate(true));
+    return;
+  }
+  if (rawLanguageBuffers.has(b)) {
+    pin?.validate();
+    checkRO(b);
+    applyOps(b, edits.map(({ pos, del, ins }): EdEditOp => [pos, del, ins]).reverse());
+    return;
+  }
   const preflight = () => {
     checkRO(b);
     for (const { pos, del, ins } of edits) {
@@ -4249,6 +4268,8 @@ function listLanguageMaps(t: InlineTarget, ownerMaps: EdKeymap[]) {
 function listProjectsCommand(t: InlineTarget, def: SchemeValue, local = false) {
   const cmd = L.cmdSym(def);
   if (fencePolicy('fence-container-commands', cmd) || listDisplayCommand(cmd)) return false;
+  if (t.list?.raw && (cmd === intern('kill-region') || cmd === intern('kill-line') ||
+      t.source.visual === 'block' && fencePolicy('excerpt-list-block-commands', cmd))) return false;
   if (cmd === intern('self-insert-command') &&
       ((globalThis.EdCursors?.count(t.window) ?? 1) > 1 || t.list?.raw && !modeChain(t.view.mode).includes('prog-mode'))) return false;
   return local || fencePolicy('fence-editing-commands', cmd);
@@ -5439,11 +5460,13 @@ function finishListCommand(c: EcListCommand) {
   for (const [p, del, ins] of d.ops) hooks.checkEdit?.(source, p, del.length, ins);
   d.validate?.();
   checkedList(c);
+  const changes = textChanges(d.ops);
+  for (const { oldStart, oldEnd } of changes) checkWritableText(source, oldStart, oldEnd);
   const delta = d.rope.length - source.rope.length;
   if (pt < occ.base || pt > occ.base + occ.end - occ.start + delta || b.pt !== pt)
     return denyList(b, 'Edit would leave the active occurrence');
   discardListDraft(c, true);
-  if (!d.move && !delta && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
+  if (!d.move && !delta && changes.every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.rope.slice(start, end))) return;
   c.committing = true;
   if (d.markerBindings) c.markerProjection = { bindings: d.markerBindings, end: occ.base + d.rope.local.length };

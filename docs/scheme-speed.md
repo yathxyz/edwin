@@ -843,6 +843,13 @@ a 500 ms search budget. Matching and nested replay give the input loop turns;
 the clock above includes those turns. Print needs no edit draft; modifying
 commands publish one checked change or discard the draft on failure.
 
+Step 7 rebase, same benchmark and sample counts: 200-row global print was
+3.066 / 19.615 ms p50 / p95 in direct mode and 2.545 / 6.173 ms in generator
+mode. Returning line ends in the scan batch gave 2.962 / 19.180 and
+1.684 / 3.982 ms. Also skipping per-line capture assembly gave 1.912 / 19.450
+and 1.061 / 4.097 ms. Neither brought direct p95 below 16 ms; the print
+path was left unchanged.
+
 ## Visual blocks
 
 `node --random-seed=1 --no-concurrent-recompilation test/rectangle-bench.mts MODE`.

@@ -274,8 +274,13 @@ test('global print can read a composed excerpt list without acquiring edit autho
   Ed.setWindowBuffer(list); ev('(evil-normal-state)');
   await ex('g/hit/p');
   assert.equal(E.echo, 'hit shown\nhit second');
-  await ex('g/hit/d');
-  assert.match(E.echo, /read.only|excerpt list/i);
+  assert.equal(list.readOnly, false);
+  for (const [command, echo] of [['v/missing/p', 'hit shown\nhit second'], ['g/hit/d', /Visit the source/],
+    ['v/missing/d', /Visit the source/]] as const) {
+    await ex(command);
+    if (typeof echo === 'string') assert.equal(E.echo, echo);
+    else assert.match(E.echo, echo);
+  }
   assert.equal(list.text, text);
   assert.deepEqual([a.text, z.text], ['hidden hit\nhit shown\nafter', 'hit second\nhidden hit']);
   assert.deepEqual([groups(a), groups(z)], histories);
