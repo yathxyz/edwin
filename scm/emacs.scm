@@ -90,25 +90,54 @@ minibuffer aside."
 
 ;;;; Words
 
+(define (text--high-surrogate? c) (and c (<= #xd800 (char->integer c) #xdbff)))
+(define (text--low-surrogate? c) (and c (<= #xdc00 (char->integer c) #xdfff)))
+
+(define (text--next-unit p c hi)
+  (min hi (+ p (if (or (> (char->integer c) #xffff)
+                       (and (eqv? c #\return) (eqv? (char-after (+ p 1)) #\newline)))
+                   2 1))))
+
+(define (text--previous-unit p lo)
+  (let ((c (char-before p)))
+    (- p (if (and (>= (- p 2) lo)
+                  (or (and (text--low-surrogate? c) (let ((first (char-after (- p 2))))
+                                                      (and first (> (char->integer first) #xffff))))
+                      (and (eqv? c #\newline) (eqv? (char-after (- p 2)) #\return))))
+             2 1))))
+
+(define (text--unit-range p count bound)
+  (let loop ((p p) (left (abs count)))
+    (cond ((or (zero? left) (= p bound)) p)
+          ((negative? count) (loop (text--previous-unit p bound) (- left 1)))
+          (else (loop (text--next-unit p (char-after p) bound) (- left 1))))))
+
+(define (text--content-end e)
+  (if (and (eqv? (char-after e) #\newline) (eqv? (char-before e) #\return)) (- e 1) e))
+
+(define (word--position p n)
+  (let* ((forward? (positive? n)) (limit (if forward? (point-max) (point-min))))
+    (define (skip p word?)
+      (if (= p limit) p
+          (let* ((at (if forward? p (text--previous-unit p limit))) (c (char-after at)))
+            (if (eq? word? (word-char? c))
+                (skip (if forward? (text--next-unit p c limit) at) word?)
+                p))))
+    (let loop ((p p) (left (abs n)))
+      (if (or (zero? left) (= p limit)) p
+          (loop (skip (skip p #f) #t) (- left 1))))))
+
 (define-command (forward-word #!optional n)
   "Move point forward N words, or backward if N is negative."
   (interactive "^p")
-  (let ((n (or n 1)))
-    (if (< n 0)
-        (backward-word (- n))
-        (dotimes (_ n)
-          (while (and (not (eobp)) (not (word-char? (char-after)))) (forward-char 1))
-          (while (and (not (eobp)) (word-char? (char-after))) (forward-char 1))))))
+  (goto-char (word--position (point) (or n 1)))
+  #f)
 
 (define-command (backward-word #!optional n)
   "Move point backward N words."
   (interactive "^p")
-  (let ((n (or n 1)))
-    (if (< n 0)
-        (forward-word (- n))
-        (dotimes (_ n)
-          (while (and (not (bobp)) (not (word-char? (char-before)))) (backward-char 1))
-          (while (and (not (bobp)) (word-char? (char-before))) (backward-char 1))))))
+  (goto-char (word--position (point) (- (or n 1))))
+  #f)
 
 (define-command (kill-word n)
   "Kill text from point to the end of the Nth word."
@@ -126,21 +155,39 @@ minibuffer aside."
         (let ((n (quotient (+ lo hi 1) 2)))
           (if (equal-edge? n) (loop n hi) (loop lo (- n 1)))))))
 
-(define (case--region start end convert)
-  (let* ((old (buffer-substring start end))
-         (new (convert old)))
-    (unless (string=? old new)
-      ;; Leave anchors on unchanged text alone, even for a sparse edit in a long region.
-      (let* ((beg (min (if (marker? start) (marker-position start) (truncate start))
-                       (if (marker? end) (marker-position end) (truncate end))))
-             (old-len (string-length old))
-             (new-len (string-length new))
-             (common (min old-len new-len))
-             (pre (case--common-length common (lambda (n) (string-prefix? (substring old 0 n) new))))
-             (suf (case--common-length (- common pre) (lambda (n) (string-suffix? (substring old (- old-len n)) new)))))
-        (save-excursion
-          (replace-region (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf)))))))
+(define (case--slice-edge text index)
+  (if (and (> index 0) (< index (string-length text))
+           (text--high-surrogate? (string-ref text (- index 1)))
+           (text--low-surrogate? (string-ref text index)))
+      (- index 1) index))
+
+(define (case--region start end convert . place)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target)) (old (buffer-substring start end))
+            (new (convert old))
+            (p (if (null? place) (point) (car place)))
+            (beg (min (if (marker? start) (marker-position start) (truncate start))
+                      (if (marker? end) (marker-position end) (truncate end))))
+            (old-len (string-length old)) (new-len (string-length new)))
+       (unless (zero? old-len) (check-edit-line-range! beg (+ beg old-len -1)))
+       (if (string=? old new)
+           (goto-char p)
+           ;; Keep the unchanged edges, but never leave half a scalar behind.
+           (let* ((common (min old-len new-len))
+                  (pre (case--slice-edge old
+                                         (case--common-length common (lambda (n) (string-prefix? (substring old 0 n) new)))))
+                  (suffix (case--common-length (- common pre) (lambda (n) (string-suffix? (substring old (- old-len n)) new))))
+                  (stop (- old-len suffix))
+                  (suf (if (= (case--slice-edge old stop) stop) suffix (- suffix 1)))
+                  (point (if (and (pair? place) (>= p (+ beg old-len))) (+ p (- new-len old-len)) p)))
+             (apply-buffer-edits! (vector (vector (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf))))
+                                  target (lambda () (goto-char point))))))))
   #f)
+
+(define (case--word n convert)
+  (let* ((p (point)) (end (word--position p n)))
+    (case--region p end convert end)))
 
 (define-command (upcase-region start end)
   "Convert the region to upper case."
@@ -160,17 +207,17 @@ minibuffer aside."
 (define-command (upcase-word n)
   "Convert the next N words to upper case."
   (interactive "*p")
-  (upcase-region (point) (begin (forward-word n) (point))))
+  (case--word n string-upcase))
 
 (define-command (downcase-word n)
   "Convert the next N words to lower case."
   (interactive "*p")
-  (downcase-region (point) (begin (forward-word n) (point))))
+  (case--word n string-downcase))
 
 (define-command (capitalize-word n)
   "Capitalize the next N words."
   (interactive "*p")
-  (capitalize-region (point) (begin (forward-word n) (point))))
+  (case--word n string-titlecase))
 
 ;;;; Indentation
 
@@ -228,9 +275,7 @@ minibuffer aside."
                 (begin
                   (goto-char p)
                   (let* ((line-end (line-end-position))
-                         (e (min (point-max) (if (and (eqv? (char-after line-end) #\newline)
-                                                      (eqv? (char-before line-end) #\return))
-                                                 (- line-end 1) line-end)))
+                         (e (min (point-max) (text--content-end line-end)))
                          (row
                           (cond ((>= p e) #f)
                                 ((positive? columns) (vector p p spaces))
@@ -377,8 +422,7 @@ minibuffer aside."
                          (cons (fill--paragraph-edge bol lo -1 line-beginning-position max)
                                (fill--paragraph-edge eol hi 1 line-end-position min))))
                 (beg (car range)) (stop (cdr range))
-                (end (if (and (eqv? (char-after stop) #\newline) (eqv? (char-before stop) #\return))
-                         (- stop 1) stop))
+                (end (text--content-end stop))
                 (row (fill--row beg (buffer-substring beg end) (fill--column))))
            (check-edit-line-range! beg end)
            (when row
@@ -422,15 +466,103 @@ deletes nothing, and the brackets stay balanced (electric-pair-delete)."
         ((electric-pair-delete n #t) #t)
         (else (delete-char n))))
 
+;; Keep the separator at its original logical place and validate both
+;; replacements before changing either.
+(define (transpose--exchange a b s e p)
+  (unless (<= a b s e) (user-error "The ranges to transpose overlap"))
+  (check-edit-line-range! a (max a (- e 1)))
+  (let* ((target (capture-buffer-edit-target))
+         (left (buffer-substring a b)) (right (buffer-substring s e)))
+    (apply-buffer-edits! (if (string=? left right) '#()
+                             (vector (vector a b right) (vector s e left)))
+                         target (lambda () (goto-char p)))))
+
+(define (transpose--mark)
+  (or (mark) (user-error "Set the mark to choose the other item")))
+
+(define (transpose--unit p)
+  (let ((c (char-after p)))
+    (unless c (user-error "Not enough accessible characters to transpose"))
+    (text--next-unit p c (point-max))))
+
 (define-command (transpose-chars n)
-  "Swap the characters around point, then move forward.  At the end
-of a line, swap the two characters before point."
+  "Move the character before point across N characters (default one).
+On a line end with N=1 swap the two before it. With zero, swap the characters at point and mark."
   (interactive "*p")
-  (when (eolp) (backward-char 1))
-  (let ((c (char-before)))
-    (delete-char -1)
-    (forward-char 1)
-    (insert c)))
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((p (point)) (lo (point-min)) (hi (point-max))
+            (at-end? (and (= n 1) (= p (min hi (text--content-end (line-end-position))))))
+            (b (if (and at-end? (> p lo)) (text--previous-unit p lo) p))
+            (a (text--unit-range b -1 lo)))
+       (cond ((zero? n)
+              (let* ((m (transpose--mark)) (start (min p m)) (next (max p m)))
+                (unless (= start next)
+                  (transpose--exchange start (transpose--unit start) next (transpose--unit next) p))))
+             ((= a b) (user-error "Not enough accessible characters to transpose"))
+             ((positive? n)
+              (let ((end (text--unit-range b n hi)))
+                (when (= b end) (user-error "Not enough accessible characters to transpose"))
+                (transpose--exchange a b b end end)))
+             (else
+              (let ((start (text--unit-range a n lo)))
+                (when (= start a) (user-error "Not enough accessible characters to transpose"))
+                (transpose--exchange start a a b start))))))))
+
+(define (transpose--word p)
+  (let* ((a (word--position p -1)) (b (word--position a 1)))
+    (unless (< a b) (user-error "Not enough accessible words to transpose"))
+    (cons a b)))
+
+(define-command (transpose-words n)
+  "Drag the word preceding point across N words, keeping the separator.
+With zero, exchange the words preceding point and mark."
+  (interactive "*p")
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((p (point)) (word (transpose--word p)) (a (car word)) (b (cdr word)))
+       (cond ((zero? n)
+              (let* ((other (transpose--word (transpose--mark)))
+                     (left (if (< a (car other)) word other)) (right (if (eq? left word) other word)))
+                (unless (= (car left) (car right))
+                  (transpose--exchange (car left) (cdr left) (car right) (cdr right) p))))
+             ((positive? n)
+              (let* ((next (word--position (word--position b 1) -1)) (end (word--position b n)))
+                (unless (<= b next (- end 1)) (user-error "Not enough accessible words to transpose"))
+                (transpose--exchange a b next end end)))
+             (else
+              (let* ((start (word--position a n)) (end (word--position (word--position a -1) 1)))
+                (unless (<= start (- end 1) (- a 1)) (user-error "Not enough accessible words to transpose"))
+                (transpose--exchange start end a b start))))))))
+
+(define (transpose--line p offset)
+  (save-excursion
+    (goto-char p)
+    (unless (zero? (forward-line offset)) (user-error "Not enough accessible lines to transpose"))
+    (let ((a (line-beginning-position)) (b (line-end-position)))
+      (unless (<= (point-min) a b (point-max)) (user-error "Line crosses the accessible range"))
+      (cons a (text--content-end b)))))
+
+(define-command (transpose-lines n)
+  "Move the line before point across N lines, keeping their line endings.
+With a negative N move the current line backward; with zero exchange the lines at point and mark."
+  (interactive "*p")
+  (call-with-checked-text-write
+   (lambda ()
+     (let ((p (point)))
+       (cond ((zero? n)
+              (let* ((m (transpose--mark)) (left (transpose--line (min p m) 0)) (right (transpose--line (max p m) 0)))
+                (unless (= (car left) (car right))
+                  (transpose--exchange (car left) (cdr left) (car right) (cdr right) p))))
+             ((positive? n)
+              (let* ((left (transpose--line p -1)) (right (transpose--line p 0))
+                     (end (cdr (transpose--line p (- n 1)))) (terminator (char-after end)))
+                (transpose--exchange (car left) (cdr left) (car right) end
+                                     (if terminator (text--next-unit end terminator (point-max)) end))))
+             (else
+              (let ((start (car (transpose--line p n))) (end (cdr (transpose--line p -1)))
+                    (right (transpose--line p 0)))
+                (transpose--exchange start end (car right) (cdr right) start))))))))
 
 (define-command (back-to-indentation)
   "Move point to the first non-blank character on this line."
@@ -683,6 +815,7 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
    ("C-x C-x" . exchange-point-and-mark)
    ("C-x h" . mark-whole-buffer)
    ("C-t" . transpose-chars)         ("M-z" . zap-to-char)
+   ("M-t" . transpose-words)         ("C-x C-t" . transpose-lines)
    ("M-u" . upcase-word)             ("M-l" . downcase-word)
    ("M-c" . capitalize-word)
    ("M-\\" . delete-horizontal-space) ("M-SPC" . just-one-space)

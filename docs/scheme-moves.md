@@ -7,7 +7,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 
 | Order | Feature and remaining TypeScript | Rough TS lines | Host interface still missing | Main migration risks |
 |---|---|---:|---|---|
-| 1 ✓ | Region case conversion is in Scheme; word commands and Evil operators already call it from Scheme | 8 | None: Unicode string primitives and `replace-region` | Unicode length changes; preserve point, narrow bounds, undo, and unaffected anchors in other windows |
+| 1 ✓ | Region and word case, Evil `~ g~ gu gU`, and character, word and line transposes are Scheme | 0 TS changed | None; character classification and checked splices are already available | UTF-16 boundaries, length changes, CRLF and point placement. Transpose keeps separators outside the edit ranges. |
 | 2 ✓ | `fill-paragraph`, `fill-region`, `gq`, `gw` and auto-fill are Scheme | −25 / +8 TS | `self-insert-handlers` lets a synchronous handler take over one typed insertion; key dispatch stays native | Preserve inferred prefixes, line endings and blank separators; one checked edit per command |
 | 3 ✓ | `:join` and the shared Normal/Visual line-join routine are in Scheme | 22 | None: line bounds, character access, `replace-region` and the existing Ex interactive spec | Preserve spacing, count, point and dot-repeat policy; narrow bounds; large counts |
 | 4 ✓ | Window cycling, previous window and new window now in Scheme | 3 | None; splitting, selecting and displaying a window stay in the host | Follow live window ordering; selecting a window changes which point is current |
@@ -48,6 +48,5 @@ through the checked source writer. Interactive block insert/append/change and
 modifying Ex global commands ask to visit the source; global printing can span
 the list.
 
-Next: the remaining local case and transpose policy. TAB and modal replay
-still depend on native input or syntax state. Defer notes until
-its owner resolves the design.
+TAB arbitration and modal replay still depend on native input or syntax
+state. Defer notes until its owner resolves the design.

@@ -188,7 +188,8 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         eglot-rename eglot-code-actions eglot-code-action-quickfix eglot-code-action-organize-imports
                         eglot-format-buffer eglot-format-region
                         delete-char delete-backward-char delete-forward-char kill-line kill-word backward-kill-word kill-region
-                        transpose-chars delete-horizontal-space just-one-space delete-trailing-whitespace
+                        transpose-chars transpose-words transpose-lines
+                        delete-horizontal-space just-one-space delete-trailing-whitespace
                         upcase-region downcase-region capitalize-region upcase-word downcase-word capitalize-word comment-line
                         forward-sexp backward-sexp backward-up-list up-list down-list forward-list backward-list
                         beginning-of-defun end-of-defun transpose-sexps kill-sexp

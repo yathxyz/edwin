@@ -293,25 +293,28 @@ On whole lines the first line and its indentation stay."
 (for-each (lambda (command) (put command 'input-at-origin #t))
           '(evil-fill evil-fill-and-keep-point))
 
+(define (evil--case beg end type convert)
+  (if (eq? type 'block) (evil--transform-block beg end convert)
+      (case--region beg end convert beg)))
+
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."
-  (if (eq? type 'block) (evil--transform-block beg end string-upcase)
-      (begin (upcase-region beg end) (goto-char beg))))
+  (evil--case beg end type string-upcase))
 
 (evil-define-operator (evil-downcase beg end type)
   "Make the text from BEG to END lower case (gu)."
-  (if (eq? type 'block) (evil--transform-block beg end string-downcase)
-      (begin (downcase-region beg end) (goto-char beg))))
+  (evil--case beg end type string-downcase))
 
 (evil-define-operator (evil-invert-case beg end type)
   "Toggle the case of the text from BEG to END (g~)."
-  (if (eq? type 'block) (evil--transform-block beg end (lambda (s) (string-map evil--invert-char-case s)))
-      (begin (evil--transform-region beg end evil--invert-char-case) (goto-char beg))))
+  (evil--case beg end type (lambda (s) (string-map evil--invert-char-case s))))
 
 (evil-define-operator (evil-rot13 beg end type)
   "Rotate the letters from BEG to END by 13 places (g?)."
-  (if (eq? type 'block) (evil--transform-block beg end (lambda (s) (string-map evil--rot13-char s)))
-      (begin (evil--transform-region beg end evil--rot13-char) (goto-char beg))))
+  (evil--case beg end type (lambda (s) (string-map evil--rot13-char s))))
+
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-upcase evil-downcase evil-invert-case evil-rot13))
 
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
@@ -399,8 +402,8 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
-  (let ((end (min (+ (point) (or count 1)) (line-end-position))))
-    (evil--transform-region (point) end evil--invert-char-case)
-    (goto-char end)))
+  (let* ((beg (point))
+         (end (text--unit-range beg (or count 1) (text--content-end (min (point-max) (line-end-position))))))
+    (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
 
 (provide 'evil-edit)

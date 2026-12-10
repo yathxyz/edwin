@@ -961,3 +961,29 @@ Auto-fill and the space it handles are one plan. A refused wrap publishes
 neither change, including in an ordinary buffer. Reflow uses the paragraph's
 line terminator, preserves inferred prefixes, and leaves blank separators
 outside the edit ranges.
+
+## Case and transpose
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-moves-bench.mts MODE case transpose`.
+Use only `case` on the previous tree. Node 24, 21 samples after five
+warm-ups, p50 / p95 milliseconds. Tests verify the resulting text inside a
+20,000-line wrapper, including a one-character change in 64,001 characters.
+Case was already in Scheme. The changed commands now use checked writes
+and no supplementary character is treated as two independent UTF-16 units.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Upcase region | 0.285 / 0.662 → 0.344 / 0.768 | 0.255 / 0.974 → 0.298 / 0.912 |
+| Downcase region | 0.286 / 0.530 → 0.244 / 0.512 | 0.249 / 0.828 → 0.236 / 0.554 |
+| Capitalize region | 0.203 / 0.892 → 0.228 / 0.832 | 0.233 / 0.559 → 0.242 / 0.776 |
+| Sparse upcase region | 0.606 / 1.052 → 0.581 / 1.072 | 0.655 / 1.283 → 0.724 / 1.212 |
+| `M-u` | 0.265 / 0.481 → 0.458 / 0.675 | 0.292 / 0.506 → 0.424 / 1.027 |
+| `M-l` | 0.224 / 0.456 → 0.447 / 0.726 | 0.256 / 0.643 → 0.398 / 1.317 |
+| `M-c` | 0.275 / 3.035 → 0.301 / 0.979 | 0.273 / 1.045 → 0.323 / 0.914 |
+| `gUw` | 0.238 / 0.430 → 0.250 / 0.415 | 0.290 / 2.103 → 0.298 / 0.760 |
+| `guw` | 0.185 / 0.529 → 0.211 / 2.368 | 0.228 / 0.630 → 0.260 / 0.832 |
+| `g~w` | 0.175 / 0.651 → 0.212 / 0.528 | 0.205 / 0.715 → 0.287 / 0.844 |
+| `5~` | 0.166 / 0.207 → 0.241 / 0.819 | 0.179 / 0.227 → 0.301 / 0.856 |
+| Transpose characters | 0.115 / 0.224 → 0.208 / 0.767 | 0.134 / 0.287 → 0.261 / 0.923 |
+| Transpose words (new) | 0.288 / 1.107 | 0.587 / 1.413 |
+| Transpose lines (new) | 0.203 / 1.028 | 0.236 / 1.100 |

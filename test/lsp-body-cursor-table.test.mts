@@ -183,6 +183,18 @@ for (const excerpt of [false, true]) {
     } finally { ev('(set! fill-column 70)'); }
   });
 
+  test(`${surface}: transpose-words commits one logical edit to an attached document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { b, checkText, checkChange } = await openFence(surface + '-transpose', excerpt,
+      ['sentinel alpha'], 'sentinel');
+    ev('(evil-emacs-state)');
+    b.pt = point(b, 'sentinel') + 'sentinel'.length;
+    await command('transpose-words');
+    const expected = ['alpha sentinel'];
+    checkText(expected);
+    await checkChange(expected);
+  });
+
   test(`${surface}: Vim search stays inside the attached logical document`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(list sentinel target)', '(target)'];

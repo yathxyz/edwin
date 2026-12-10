@@ -132,14 +132,6 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
             (save-excursion (goto-char (max beg (- end 1)))
                             (min (point-max) (+ 1 (line-end-position)))))))
 
-(define (evil--transform-region beg end f)
-  "Replace the text from BEG to END with the result of F on each character."
-  (let ((s (buffer-substring beg end)))
-    (save-excursion
-      (delete-region beg end)
-      (goto-char beg)
-      (insert (string-map f s)))))
-
 (define (evil--invert-char-case c)
   (if (char-upper-case? c) (char-downcase c) (char-upcase c)))
 

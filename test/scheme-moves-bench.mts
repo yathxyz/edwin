@@ -30,6 +30,11 @@ const cases = [
   ['case', 'capitalize-word (M-c)', phrase, 'Hello Straße Σ', 'emacs', 'M-c'],
   ['case', 'evil-upcase (gUw)', phrase, 'HELLO Straße Σ', 'g U', 'w'],
   ['case', 'evil-downcase (guw)', phrase, 'hello Straße Σ', 'g u', 'w'],
+  ['case', 'evil-invert-case (g~w)', phrase, 'HellO Straße Σ', 'g ~', 'w'],
+  ['case', 'evil-invert-char (5~)', phrase, 'HellO Straße Σ', '5', '~'],
+  ['case', 'transpose-chars', 'abcd', 'acbd', 'char-transpose', '<cmd:transpose-chars>'],
+  ['transpose', 'transpose-words', 'alpha, beta', 'beta, alpha', 'word-transpose', '<cmd:transpose-words>'],
+  ['transpose', 'transpose-lines', 'alpha\nbeta', 'beta\nalpha', 'line-transpose', '<cmd:transpose-lines>'],
   ['fill', 'fill-paragraph (SPC y w)', paragraph, filled, 'SPC y', 'w'],
   ['join', 'evil-join (12J)', lines, joined, '1 2', 'J'],
   ['join', 'evil-join-whitespace (12gJ)', lines, raw, '1 2 g', 'J'],
@@ -43,8 +48,11 @@ for (const [group, name, input, output, setup, trigger] of cases) {
     b.text = before + input + after;
     Ed.clearUndo(b);
     b.pt = before.length;
-    ev(group === 'case' && (setup === 'emacs' || setup === 'mark') ? '(evil-emacs-state)' : '(evil-normal-state)');
-    if (setup === 'mark') ev(`(set-mark ${before.length + input.length + 1})`);
+    ev(setup === 'emacs' || setup === 'mark' || setup.endsWith('-transpose') ? '(evil-emacs-state)' : '(evil-normal-state)');
+    if (setup === 'char-transpose') b.pt += 2;
+    else if (setup === 'word-transpose') b.pt += 5;
+    else if (setup === 'line-transpose') b.pt += 6;
+    else if (setup === 'mark') ev(`(set-mark ${before.length + input.length + 1})`);
     else if (setup.startsWith(':')) await type(setup);
     else if (setup !== 'emacs') await keys(setup);
     const start = performance.now();
@@ -54,5 +62,5 @@ for (const [group, name, input, output, setup, trigger] of cases) {
     if (i >= 0) samples.push(elapsed);
   }
   samples.sort((a, b) => a - b);
-  console.log(`${mode} ${name}: ${samples[10].toFixed(3)} ms median`);
+  console.log(`${mode} ${name}: ${samples[10].toFixed(3)} / ${samples[19].toFixed(3)} ms p50 / p95`);
 }
