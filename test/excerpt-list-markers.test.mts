@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import type { Edwin } from './headless.mts';
 
-const { ed, Ed, E, L, ev, command } = await excerptFixture();
+const { ed, Ed, E, L, ev, command, openNote } = await excerptFixture();
 function open(name: string, text: string) {
   const file = join(Ed.host.files.cwd, name);
   writeFileSync(file, text);
@@ -138,4 +138,17 @@ test('an aborted list draft detaches new markers and restores existing bindings'
     ev('(marker-buffer incoming-marker)') === source, ev('(marker-position incoming-marker)'),
     ev('(marker-position moved-marker)'), ev('(marker-position released-marker)')];
   assert.deepEqual(afterAbort, ['abcd|end', 'abcd', 1, false, false, true, 4, 4, 2]);
+});
+
+test('an aborted fence draft detaches the new marker and restores a released one', async () => {
+  const note = 'pre\n~~~text\nabcd\n~~~\n';
+  const { source, view } = await openNote(note, note.indexOf('abcd') + 1);
+  view.pt = 1;
+  ev(`(set! released-marker (copy-marker 2))
+      (define-command (marker-fence-abort) (interactive)
+        (insert "123456") (set! draft-marker (point-marker))
+        (set-marker released-marker #f) (error "abort draft"))`);
+  await command('marker-fence-abort');
+  assert.equal(source.text, note);
+  assert.deepEqual([view.pt, ev('(marker-position draft-marker)'), ev('(marker-position released-marker)')], [1, false, 2]);
 });

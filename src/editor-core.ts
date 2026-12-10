@@ -86,10 +86,8 @@ class Buffer {
   marker(pos: number | null, type?: 'before' | 'after') {
     const m = new Marker(this, pos, type);
     this.markers.add(m);
-    if (this.excerptList) {
-      const d = readableListDraft(this);
-      if (d) (d.markerBindings ??= new Map()).set(m, null);
-    }
+    const d = markerDraft(this);
+    if (d) (d.markerBindings ??= new Map()).set(m, null);
     return m;
   }
   /* The mark is a before marker; b.mark reads and sets its position (null when unset). */
@@ -120,7 +118,7 @@ class Marker {
   binding = 0;
   constructor(buffer: EdBuffer | null, pos: number | null, type?: 'before' | 'after') { this.buffer = buffer; this.pos = pos; this.type = type === 'after' ? 'after' : 'before'; }
   set(buffer: EdBuffer | null, pos: number | null) {
-    trackListMarker(this, buffer);
+    trackDraftMarker(this, buffer);
     this.binding++;
     if (this.buffer && (this.buffer !== buffer || pos === null)) this.buffer.markers.delete(this);
     this.buffer = pos === null ? null : buffer; this.pos = pos;
@@ -1506,6 +1504,7 @@ type EcExcerptDraft = {
   bounds: EdFenceBody; body: EdTextViewRange;
   close: number; terminator: string; ops: EdAppliedOp[]; units: number;
   rollback: () => void;
+  markerBindings?: DraftMarkerBindings;
   validate?: () => void;
   published?: () => void;
   materialization?: EcMaterialization;
@@ -1592,7 +1591,7 @@ function excerptCoordinateBackup(c: Pick<EcExcerptCommand, 'view' | 'pt' | 'mark
   const markers = [...b.markers].map(m => [m, m.pos, m.dead] as const);
   const windows = allWindows().filter(w => w.buffer === b).map(w => [w, w.pt, w.start] as const);
   const properties = b.textProperties && new Map([...b.textProperties].map(([k, spans]) => [k, spans.map(r => ({ ...r }))]));
-  return (keep?: EcListMarkerBindings) => {
+  return (keep?: DraftMarkerBindings) => {
     b.pt = c.pt; b.markActive = c.active; b.visual = c.visual;
     b.restriction = q; b.textProperties = properties; b.lastStart = lastStart;
     for (const [w, pt, start] of windows) if (w.buffer === b) { w.pt = pt; w.start = start; }
@@ -1619,7 +1618,11 @@ function beginExcerptDraft(c: EcExcerptCommand): EcExcerptDraft {
 }
 function discardExcerptDraft(c: EcExcerptCommand) {
   const draft = c.draft;
-  if (draft) { c.draft = undefined; draft.rollback(); scheduleRender(); }
+  if (!draft) return;
+  c.draft = undefined;
+  if (draft.markerBindings) restoreDraftMarkers(c.view, draft.markerBindings);
+  draft.rollback();
+  scheduleRender();
 }
 function excerptGap(r: EdPhysicalText, pos: number) {
   return !globalThis.EdOT.splitsPair(r, pos) && !(r.charCodeAt(pos - 1) === 13 && r.charCodeAt(pos) === 10);
@@ -1838,24 +1841,27 @@ type EcListCommand = Omit<EcExcerptCommand, 'draft'> & {
   markerProjection?: EcListMarkerProjection;
 };
 type EcListDraft = {
-  rope: EdRopeWindow; reader: EdTextReader; ops: EdAppliedOp[]; units: number; rollback: (keep?: EcListMarkerBindings) => void;
-  markerBindings?: EcListMarkerBindings;
+  rope: EdRopeWindow; reader: EdTextReader; ops: EdAppliedOp[]; units: number; rollback: (keep?: DraftMarkerBindings) => void;
+  markerBindings?: DraftMarkerBindings;
   validate?: () => void; published?: () => void; move?: LocalListHistoryMove;
 };
 const listCommands = new WeakMap<EdBuffer, EcListCommand>();
 const listAffinity = new WeakMap<EdWindow, { view: EdBuffer; id: number; gen: number }>();
 // Explicit bindings in the draft must not be replayed as if they were old
 // display coordinates. On abort restore the binding before restoring offsets.
-type EcListMarkerBindings = Map<Marker, { buffer: EdBuffer | null; pos: number | null; dead?: boolean; binding: number; ver?: number } | null>;
-type EcListMarkerProjection = { bindings: EcListMarkerBindings; end: number };
-function trackListMarker(m: Marker, target: EdBuffer | null) {
+type DraftMarkerBindings = Map<Marker, { buffer: EdBuffer | null; pos: number | null; dead?: boolean; binding: number; ver?: number } | null>;
+type EcListMarkerProjection = { bindings: DraftMarkerBindings; end: number };
+function markerDraft(b: EdBuffer | null) {
+  return b?.excerptList ? readableListDraft(b) : b?.excerpt ? readableExcerptDraft(b) : undefined;
+}
+function trackDraftMarker(m: Marker, target: EdBuffer | null) {
   const b = m.buffer;
-  const d = (b?.excerptList && readableListDraft(b)) ?? (target?.excerptList && readableListDraft(target));
+  const d = markerDraft(b) ?? markerDraft(target);
   if (!d) return;
   const bindings = d.markerBindings ??= new Map();
   if (!bindings.has(m)) bindings.set(m, { buffer: b, pos: m.pos, dead: m.dead, binding: m.binding, ver: b?.ver });
 }
-function restoreListMarkers(view: EdBuffer, bindings: EcListMarkerBindings) {
+function restoreDraftMarkers(view: EdBuffer, bindings: DraftMarkerBindings) {
   for (const [m, before] of bindings) {
     const b = before?.buffer;
     if (before && b && (b === view || b.ver === before.ver && E.buffers.includes(b))) {
@@ -2015,7 +2021,7 @@ function discardListDraft(c: EcListCommand, keepMarkers = false) {
   const d = c.draft;
   if (!d) return;
   c.draft = undefined;
-  if (!keepMarkers && d.markerBindings) restoreListMarkers(c.view, d.markerBindings);
+  if (!keepMarkers && d.markerBindings) restoreDraftMarkers(c.view, d.markerBindings);
   d.rollback(keepMarkers ? d.markerBindings : undefined);
   scheduleRender();
 }
@@ -2290,7 +2296,7 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
    - point and the points of the other windows on the buffer are after markers.
    A marker whose character was deleted is flagged dead (the :g and :normal line markers skip it).
    Markers a deletion moved are remembered by ENTRY, the log entry, so undo puts them back. */
-function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved, excerpt = false, keep?: EcListMarkerBindings) {
+function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved, excerpt = false, keep?: DraftMarkerBindings) {
   if (b.textProperties) shiftTextProperties(b, pos, del, ins);
   const e = pos + del, d = ins - del;
   const after = (p: number) => (p < pos ? p : p > e || (del && p === e) ? p + d : pos + ins);
@@ -5292,7 +5298,7 @@ function finishListCommand(c: EcListCommand) {
   } finally {
     if (c.markerProjection) {
       c.markerProjection = undefined;
-      restoreListMarkers(b, d.markerBindings!);
+      restoreDraftMarkers(b, d.markerBindings!);
       d.rollback();
     }
     c.committing = false;
