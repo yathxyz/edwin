@@ -464,7 +464,7 @@ test('completion bounds server text before normalizing or keeping it', async t =
   });
   t.mock.method(String.prototype, 'replace', function (this: string, search: string | RegExp, value: string) {
     if (this === label || this === detail) units.display += this.length;
-    return replace.call(this, search, value);
+    return Reflect.apply(replace, this, [search, value]);
   });
   t.mock.method(String.prototype, 'indexOf', function (this: string, needle: string, start?: number) {
     if (this === snippet && needle === '|}') units.snippet += this.length - (start ?? 0);

@@ -131,6 +131,7 @@ test('TypeScript: scope of script-mode fence documents in the same project', {
   Ed.lsp.define(server.name, server.modes, [process.env.EDWIN_LSP_BODY_TYPESCRIPT, ...server.argv.slice(1)], server.settings);
   t.after(() => Ed.lsp.shutdownAll());
   const b = L.call('find-file', [file]);
+  const before = sent('textDocument/didOpen').length;
   for (const marker of ['absentOne', 'absentTwo']) {
     b.pt = b.text.indexOf(marker);
     await command('eglot');
@@ -138,7 +139,8 @@ test('TypeScript: scope of script-mode fence documents in the same project', {
   const ds = () => Ed.lsp.diagnostics(b) as { start: number; end: number; message: string }[];
   await until(() => ['absentOne', 'absentTwo'].every(name => ds().some(d => d.message.includes(name))),
     'semantic diagnostics from both scripts', 12_000);
-  assert.equal(new Set(sent('textDocument/didOpen').filter(m => m.textDocument?.text?.includes('const local = ')).map(m => m.textDocument?.uri)).size, 2);
+  const opens = sent('textDocument/didOpen').slice(before).filter(m => m.textDocument?.languageId === 'typescript');
+  assert.equal(new Set(opens.map(m => m.textDocument!.uri)).size, 2);
   await until(() => ds().filter(d => /redeclar/i.test(d.message) && b.text.slice(d.start, d.end) === 'local').length === 2,
     'both const declarations share TypeScript script scope');
 });

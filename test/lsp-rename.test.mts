@@ -408,7 +408,8 @@ test('B5: didOpen without didChange keeps its original edit baseline', async () 
   ] } } });
   a.pt = 0; Ed.insertText(a, 'XX'); Ed.lsp.flush(a);
   await rename('X', true);
-  assert.match(E.echo, /has changed since the server made the edit/);
+  assert.match(E.echo, /not synchronized/);
+  assert.equal(f.of('textDocument/rename').length, 0, 'refuse before sending an unsynchronized position');
   assert.equal(a.text, 'XXthing\n');
   assert.deepEqual(f.of('textDocument/didChange'), []);
   Ed.deleteText(a, 0, 2); Ed.lsp.flush(a);

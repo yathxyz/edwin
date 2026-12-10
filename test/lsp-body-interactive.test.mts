@@ -454,13 +454,18 @@ async function quotedNote(name: string) {
 
 test('explicit hover on a quote prefix does not start a fence server', async () => {
   const note = await quotedNote('prefix-hover.md');
+  // A declared Markdown server can already be opening the real note. Take the
+  // baseline after its didOpen; the prefix must ask neither it nor Python.
+  const markdown = Ed.lsp.sessionOf(note);
+  if (markdown) await Ed.lsp.ready(markdown);
+  const sessions = Ed.lsp.sessions().slice();
   const starts = sent('initialize').length, opens = sent('textDocument/didOpen').length;
   const hovers = sent(HOVER).length;
   note.pt = note.text.indexOf('> call');
   await command('eldoc');
   assert.equal(sent('initialize').length, starts, 'refusal must precede server startup');
   assert.equal(sent('textDocument/didOpen').length, opens, 'refusal must precede document attachment');
-  assert.equal(Ed.lsp.sessions().length, 0, 'no fence session was allocated');
+  assert.deepEqual(Ed.lsp.sessions(), sessions, 'no fence session was allocated');
   assert.equal(sent(HOVER).length, hovers);
   assert.match(E.echo, /outside the logical fence body/i);
 

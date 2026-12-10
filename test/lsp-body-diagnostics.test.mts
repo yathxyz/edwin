@@ -218,6 +218,7 @@ test('project diagnostics for an adjacent empty body visit the excerpt, not the 
   const session = Ed.lsp.sessionOf(view);
   await Ed.lsp.ready(session);
   const doc = bodyOpen();
+  assert.ok(doc, E.echo);
   assert.equal(doc.text, '');
   await publish(session, doc.uri, [diagnostic(0, 0, 0, 0, 'missing expression')]);
   assert.deepEqual(placed(view), [[0, 0, 1, 'missing expression']]);
