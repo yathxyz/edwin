@@ -1179,7 +1179,7 @@ function prepareJump(w: EdWindow, b: EdBuffer, pos: number, fence?: EdBuffer) {
     return commitJump(w, place, false, false);
   };
 }
-D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a counted jump in the selected window.', ([position, count, backward]) => {
+D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a counted jump in the selected window.', ([position, count, backward]: SchemeValue[]) => {
   const w = E.sel!, append = count === false || truthy(backward) && w.jumpIdx === w.jumps.length;
   const origin = append ? jumpOrigin(cur(), displayGap(cur(), position)) : null;
   return commitJump(w, origin, count === false ? false : L.S.int(count), truthy(backward));
