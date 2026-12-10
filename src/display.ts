@@ -603,7 +603,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     });
   } else for (let tries = 0; tries < 4; tries++) {
     w.start = Ed.vLineStart(b, startLine);
-    lines = Ed.renderBuffer(b, { ...opts, showJobEnd, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, cache: w._mcache });
+    lines = Ed.renderBuffer(b, { ...opts, showJobEnd, runs: true, html: false, from: w.start, count: Math.max(1, textRows) + 1, excerptCols: cols, cache: w._mcache });
     w._mcache = lines.cache;
     laid = lines.map(l => {
       // Leave the payload editable when a cursor is on the actual result body row.

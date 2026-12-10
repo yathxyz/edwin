@@ -10,6 +10,7 @@
   "src/fuzzy.js",
   "src/undo-tree.js",
   "src/editor-core.js",
+  "src/excerpt-list.js",
   "src/multiple-cursors.js",
   "src/editor-prims.js",
   "src/evil-core.js",

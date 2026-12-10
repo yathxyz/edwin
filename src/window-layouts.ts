@@ -69,7 +69,7 @@ function nameKey(name: SchemeValue) {
   return key;
 }
 function ref(b: EdBuffer): BufferRef {
-  if (b.excerpt) return { kind: 'excerpt', name: b.name }; // Label only: neither the occurrence nor its offset can be restored.
+  if (b.excerpt || b.excerptList) return { kind: 'excerpt', name: b.name }; // Label only, not a restorable occurrence.
   if (b.shared) return { kind: 'shared', name: String(b.id), source: connection() ?? null };
   if (b.file) return { kind: 'file', name: b.file };
   return missing.get(b) ?? { kind: 'buffer', name: b.name };
@@ -215,9 +215,9 @@ async function install({ layout, refs }: DecodedLayout) {
     const name = target?.kind === 'remote' ? r.name.split('/').pop() || r.name :
       r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
     const existing = r.kind === 'buffer' ? Ed.getBuffer(name) : null;
-    const excerptUnavailable = r.kind === 'excerpt' || !!existing?.excerpt;
+    const excerptUnavailable = r.kind === 'excerpt' || !!(existing?.excerpt || existing?.excerptList);
     try {
-      if (excerptUnavailable) why = 'Fence excerpt is unavailable in saved layouts';
+      if (excerptUnavailable) why = 'Excerpt is unavailable in saved layouts';
       else if (!target) {
         b = existing && !existing.file && !missing.has(existing) ? existing :
           Ed.hooks.startScreenBuffer?.(name) ?? Ed.tabs.newGenerated(name);

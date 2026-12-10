@@ -891,8 +891,11 @@ function buildMessage(job: PoolJob, s: PoolSlot): PoolJobMsg {
 }
 function dispatch(s: PoolSlot, job: PoolJob) {
   let msg: PoolJobMsg;
-  try { msg = buildMessage(job, s); }
-  catch (e) { rejectJob(job, e instanceof Error ? e : mkErr('ship-error', String(e))); return; }
+  try {
+    msg = buildMessage(job, s);
+    // A worker mirror is a single revision of an owned buffer, never a concatenation of live slices.
+    for (const b of job.buffers) if (b.excerptList) throw mkErr('ship-error', 'Pass the excerpt sources, not the excerpt list, to a worker');
+  } catch (e) { rejectJob(job, e instanceof Error ? e : mkErr('ship-error', String(e))); return; }
   for (const b of job.buffers) { syncTo(s, b); jobsOf(b).set(job.req, b.ver); }
   s.busy = job; s.lastUse = ++useTick; job.slot = s; job.gen = s.gen; job.status = 'running';
   if (job.affinity !== undefined) lastSlotFor.set(job.affinity, s.k);

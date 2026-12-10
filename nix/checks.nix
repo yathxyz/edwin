@@ -84,6 +84,15 @@ let
       node --test ${lib.concatMapStringsSep " " (f: "${edwin}/edwin/test/${f}") files}
       touch $out
     '';
+  excerptLists = mode: pkgs.runCommand "edwin-excerpt-lists-${mode}" {
+    nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep ];
+  } ''
+    export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
+    export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+    export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
+    node --test ${edwin}/edwin/test/excerpt-list*.test.mts
+    touch $out
+  '';
   lspBodies =
     mode:
     pkgs.runCommand "edwin-lsp-bodies-${mode}"
@@ -107,6 +116,9 @@ let
       '';
 in
 {
+  edwin-excerpt-lists-direct = excerptLists "direct";
+  edwin-excerpt-lists-gen = excerptLists "gen";
+
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [
     "headless.test.mts"

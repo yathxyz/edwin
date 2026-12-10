@@ -1213,7 +1213,7 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
   #:no-repeat
   (interactive "<f><!>")
   (cond (file (if (buffer-file-name) (write-region #f #f file) (write-file file)))
-        ((or (buffer-file-name) (excerpt-source-buffer) (brain-note-buffer?)) (save-buffer))
+        ((or (buffer-file-name) (excerpt-buffer?) (brain-note-buffer?)) (save-buffer))
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
@@ -1286,7 +1286,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   #:no-repeat
   (if (brain-note-buffer?)
       (%brain-note-save-and-quit)
-      (%after-file-save (when (and (or (buffer-file-name) (excerpt-source-buffer)) (buffer-modified?)) (save-buffer))
+      (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
                         (lambda () (evil-quit #f)))))
 
 (evil-define-command (evil-quit-without-saving)
@@ -1707,7 +1707,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "RET" 'evil-buffer-menu-visit)
 
 (set! evil-motion-state-modes (append evil-motion-state-modes '(git-status-mode git-log-mode git-revision-mode git-blame-mode
-                                                                jj-log-mode jj-change-mode)))
+                                                                jj-log-mode jj-change-mode excerpt-list-mode)))
 
 ;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
 ;; the section at point, g r reads the repository again, C-j and C-k step
@@ -1889,7 +1889,14 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 
 ;; *grep* can be edited once its grep has ended, as wgrep (C-c C-p) does it: C-c C-c,
 ;; C-x C-s or ZZ write the changed rows to their files, C-c C-k or ZQ give the edits up.
-(evil-define-key 'motion 'grep-mode "C-c C-p" 'grep-change-to-grep-edit-mode)
+(evil-define-key 'motion 'grep-mode
+  "C-c C-p" 'grep-change-to-grep-edit-mode
+  "C-c C-l" 'grep-open-live-excerpts)
+(evil-define-key 'motion 'excerpt-list-mode
+  "RET" 'excerpt-list-go-to-origin
+  "C-c C-l" 'excerpt-list-load-more
+  "C-c C-r" 'excerpt-list-refresh
+  "g r" 'excerpt-list-refresh)
 (evil-define-key '(normal insert visual) 'grep-edit-mode
   "C-c C-c" 'grep-edit-finish
   "C-x C-s" 'grep-edit-finish

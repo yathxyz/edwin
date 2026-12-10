@@ -763,7 +763,7 @@ H.edited = (b, ed, batch) => {
 const grammarFaces = ['kw', 'fn', 'st', 'dc', 'cm', 'co', 'nu', 'ty', 'bi', 'pr', 'pa'];
 const grammarClass = new Map(grammarFaces.map((face, i) => [face, FACES.length + i]));
 FACES.push(...grammarFaces.map(face => 'markdown-code-block ' + face));
-function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
+function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array, budget?: EdLexBudget) {
   const syn = Ed.syntax;
   if (!syn) return;
   // Coloring follows Markdown even while the closing delimiter is being typed. It grants no write access.
@@ -774,8 +774,10 @@ function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
     if (limit <= from) continue;
     const start = opener.next, end = limit > r.length ? r.length : fenceContentEnd(r, start, limit);
     if (start >= to || end <= Math.max(start, from)) continue;
+    if (budget && opener.line.length + end - start > budget.remaining) continue;
     const lang = fenceGrammarLabel(opener);
     if (!lang || lang === 'result') continue;
+    if (budget) budget.remaining -= opener.line.length + end - start;
     // Clip only the painting, not the lexer's input. Strings and comments can begin above the window.
     let spans: { physical: number; logical: number; length: number }[] | undefined;
     const project = opener.prefix ? () => {
@@ -808,8 +810,16 @@ function highlightCode(b: EdBuffer, from: number, to: number, cls: Uint8Array) {
   }
 }
 /* ---------- the lexer ---------- */
-function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number, query?: MdLinkQuery, images?: MdImage[]) {
-  const n = seg.length, cls = new Uint8Array(n), r = b.rope, kw = taskKeywords(), folds = !images && b.folds && b.folds.length ? b.folds : null;
+type MdLexBudget = EdLexBudget & { incomplete: boolean };
+const indexedBol = (r: Rope, p: number) => r.lineStart(r.lineOf(p));
+const indexedEol = (r: Rope, p: number) => {
+  const ln = r.lineOf(p);
+  return ln <= r.newlines() ? r.lineStart(ln + 1) - 1 : r.length;
+};
+function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: number, query?: MdLinkQuery, images?: MdImage[],
+                  budget?: MdLexBudget) {
+  const n = seg.length, cls = new Uint8Array(n), r = b.rope, kw = taskKeywords();
+  const folds = !budget && !images && b.folds && b.folds.length ? b.folds : null;
   const { ranges, re: FENCE } = fenceCache(b), fm = frontMatterEnd(b), refs: MdRef[] = [];
   const WIKI = rx('notes-wiki-link-regexp', 'g'), REF = rx('notes-block-ref-regexp', 'g'), INLINE = rx('notes-inline-link-regexp', 'g');
   const ANCHOR = rx('notes-anchor-regexp'), FIELD = rx('notes-field-regexp');
@@ -883,9 +893,17 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     while ((m = TAG.exec(s))) { const i = m.index + m[0].indexOf('#'); if (free(i, i + 1 + m[1].length)) fill(off + i, off + i + 1 + m[1].length, F.tag); }
     emphasize(s, cls, off, base, free);
   };
-  /* The text of the line after LE (a segment offset), from the rope: Setext underlines sit on it. */
-  const nextLine = (le: number) => { const p = from + le + 1; if (p >= r.length) return null; return r.slice(p, eol(r, p)); };
-  const prevLine = (ls: number) => { const p = from + ls; if (p === 0) return null; const q = bol(r, p - 1); return r.slice(q, p - 1); };
+  /* The line after LE (a segment offset) may hold a Setext underline. Context
+     reads in a projected view are bounded, including look-behind in tables. */
+  const readContext = (s: number, e: number) => {
+    if (!budget) return r.slice(s, e);
+    if (e - s > budget.remaining) { budget.incomplete = true; return ''; }
+    budget.remaining -= e - s;
+    return r.slice(s, e);
+  };
+  const rowStart = budget ? indexedBol : bol, rowEnd = budget ? indexedEol : eol;
+  const nextLine = (le: number) => { const p = from + le + 1; if (p >= r.length) return null; return readContext(p, rowEnd(r, p)); };
+  const prevLine = (ls: number) => { const p = from + ls; if (p === 0) return null; return readContext(rowStart(r, p - 1), p - 1); };
   const setextOf = (line: string, under: string | null) => setextLevel(line, under, SETEXT, ITEM, FENCE);
   const pipeRow = (line: string) => tablePipe(line) >= 0 && !HEAD.test(line) && !ITEM.test(line) && !/^\s*>/.test(line) && !FENCE.test(line);
   /* Recover context past the viewport or a fold. Cache it for all visited positions, so another
@@ -904,19 +922,19 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     const visited: number[] = [];
     for (let p = pos; p > 0; ) {
       visited.push(p);
-      const end = p - 1; p = bol(r, end);
-      const line = r.slice(p, end);
+      const end = p - 1; p = rowStart(r, end);
+      const line = readContext(p, end);
       MD.stats.tableRows++;
       if (!pipeRow(line)) break;
       if (TABLE_DELIM_RE.test(line)) {
-        if (p > 0) { MD.stats.tableRows++; body = pipeRow(r.slice(bol(r, p - 1), p - 1)); }
+        if (p > 0) { MD.stats.tableRows++; body = pipeRow(readContext(rowStart(r, p - 1), p - 1)); }
         break;
       }
       body = tableRows.get(p);
       if (body !== undefined) break;
     }
     body ??= false;
-    for (const p of visited) tableRows.set(p, body);
+    if (!budget?.incomplete) for (const p of visited) tableRows.set(p, body);
     return body;
   };
   let inTable: 'header' | 'body' | false | undefined;
@@ -925,11 +943,11 @@ function lexMdSeg(b: EdBuffer, from: number, to: number, seg: string, ptLine: nu
     const previousTable = inTable;
     inTable = false;
     if (fm >= 0 && bp <= fm) { fill(ls, le, F['front-matter']); return; }
-    const row = ls === 0 ? bol(r, bp) : bp, fence = fenceAt(ranges, row);
+    const row = ls === 0 ? rowStart(r, bp) : bp, fence = fenceAt(ranges, row);
     if (fence) {
       const delimiter = fence.opener.pos === row ? fence.opener : fence.closer?.pos === row ? fence.closer : null;
       const prefix = delimiter ? delimiter.line : !fence.opener.prefix ? '' :
-        row < bp || le === n ? r.slice(row, eol(r, bp)) : line;
+        !budget && (row < bp || le === n) ? r.slice(row, eol(r, bp)) : line;
       const omit = delimiter ? delimiter.indent
         : globalThis.EdBabelCore.fenceLinePrefix(prefix, fence.opener.prefix, 0, fence.opener.quotePadding) ?? 0;
       for (let k = Math.max(0, bp - row); k < omit && row + k < from + le; k++)
@@ -1014,9 +1032,26 @@ function imagesInLine(b: EdBuffer, line: string, ls: number): MdImage[] {
   return images;
 }
 const prevLexSeg = H.lexSeg;
-H.lexSeg = (b, from, to, seg) => {
-  if (!isMd(b)) return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
-  const ptl = bol(b.rope, b.pt), fv = b._foldVer || 0, kw = L.get('notes-task-keywords'), c = b._mlx as MdLex | undefined;
+H.lexSeg = (b, from, to, seg, budget) => {
+  if (!isMd(b)) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
+  const r = b.rope, ptl = (budget ? indexedBol : bol)(r, b.pt), fv = b._foldVer || 0, kw = L.get('notes-task-keywords'), c = b._mlx as MdLex | undefined;
+  if (budget) {
+    if (c && c.ver === b.ver && c.fv === fv && c.ptl === ptl && !b.folds?.length && c.kw === kw && from >= c.from && to <= c.to &&
+        indexedBol(r, c.from) === c.from && (c.to === r.length || r.charCodeAt(c.to - 1) === 10))
+      return { cls: c.cls.subarray(from - c.from, to - c.from), names: FACES };
+    // Inline markup takes complete physical rows (including tokens straddling a seam).
+    // Use the sparse fence catalogue if warm, but do not build it by walking a big owner.
+    const a = indexedBol(r, from), z = Math.min(r.length, indexedEol(r, to - 1) + 1);
+    const index = b._mdf as MdFences | undefined;
+    const cold = index?.rope !== r || index.ver !== b.ver || index.re !== fenceRegexp(b);
+    const cost = Math.max(0, z - a - seg.length) + (cold ? r.length : 0);
+    if (cost > budget.remaining) return null;
+    const local = { remaining: budget.remaining - cost, incomplete: false };
+    const { cls } = lexMdSeg(b, a, z, a === from && z === to ? seg : r.slice(a, z), ptl, undefined, undefined, local);
+    if (!local.incomplete) highlightCode(b, a, z, cls, local);
+    budget.remaining = local.remaining;
+    return local.incomplete ? null : { cls: cls.subarray(from - a, to - a), names: FACES };
+  }
   if (c && c.ver === b.ver && c.from === from && c.to === to && c.fv === fv && c.ptl === ptl && c.kw === kw) return c;
   // Apply the body grammar once per intersecting block, independent of the viewport's first line.
   const { cls, refs } = lexMdSeg(b, from, to, seg as string, ptl);

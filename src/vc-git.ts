@@ -2699,9 +2699,9 @@ Ed.MODE_NAMES['git-blame-mode'] = 'Git Blame';
 /* ---------- faces ---------- */
 interface GitLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
 const prevLexSeg = H.lexSeg;
-H.lexSeg = (b, from, to, seg) => {
+H.lexSeg = (b, from, to, seg, budget) => {
   const gv = b.gitView as GitView | undefined;
-  if (!gv || !(VIEW_MODES.has(b.mode) || gv.kind === 'ext' && gv.ext.mode === b.mode)) return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
+  if (!gv || !(VIEW_MODES.has(b.mode) || gv.kind === 'ext' && gv.ext.mode === b.mode)) return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
   const c = b._glx as GitLex | undefined;
   if (c && c.ver === b.ver && c.from === from && c.to === to) return c;
   const v = gv, text = seg as string, cls = new Uint8Array(text.length);

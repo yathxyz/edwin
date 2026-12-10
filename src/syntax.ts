@@ -32,7 +32,7 @@ function forget(b: EdBuffer, k: Kept) {
 
 /* B's tree with GRAMMAR, brought up to B's version: its number for the host's queries, null when there is no
    tree-sitter or the incremental reparse timed out. Throws what a whole parse throws. */
-function tree(b: EdBuffer, grammar: string): number | null {
+function tree(b: EdBuffer, grammar: string, budget?: EdLexBudget): number | null {
   const syn = Ed.host.syntax;
   if (!syn || retired.has(b)) return null;
   const retry = timedOut.get(b);
@@ -44,6 +44,9 @@ function tree(b: EdBuffer, grammar: string): number | null {
     const span = Ed.spanOf(b, k.ver), len = b.rope.length;
     const del = span ? k.len - span.pre - span.suf : -1;
     if (span && del >= 0 && span.pre + span.suf <= len) {
+      const size = len - span.pre - span.suf;
+      if (budget && size + del > budget.remaining) return null;
+      if (budget) budget.remaining -= size + del;
       try {
         if (syn.edit(k.tree, span.pre, del, b.rope.slice(span.pre, len - span.suf)) === false) {
           kept.delete(b); // the host freed it; don't spend another parse on this revision
@@ -56,8 +59,10 @@ function tree(b: EdBuffer, grammar: string): number | null {
       } catch (e) { /* refused: a whole parse below */ }
     }
   }
+  if (budget && b.rope.length > budget.remaining) return null;
   if (k) forget(b, k);
-  const text = b.rope.toString();
+  if (budget) budget.remaining -= b.rope.length;
+  const text = budget ? b.rope.slice() : b.rope.toString();
   const id = syn.parse(grammar, text);
   kept.set(b, { syn, grammar, tree: id, ver: b.ver, len: text.length });
   return id;
@@ -130,10 +135,10 @@ const failed = new WeakMap<EdBuffer, string>();
 
 type Lex = { ver: number; from: number; to: number; grammar: string; cls: Uint8Array; names: string[] };
 /* The classes of B's shown segment FROM..TO from its grammar's highlights query (paint). */
-function highlight(b: EdBuffer, grammar: string, from: number, to: number): Lex | null {
+function highlight(b: EdBuffer, grammar: string, from: number, to: number, budget?: EdLexBudget): Lex | null {
   let cls: Uint8Array;
   try {
-    const id = tree(b, grammar);
+    const id = tree(b, grammar, budget);
     if (id === null) return null;
     cls = paint(Ed.host.syntax!, id, grammar, from, to);
   } catch (e) {
@@ -921,15 +926,18 @@ function indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: In
 }
 
 const H = Ed.hooks, prevLexSeg = H.lexSeg;
-H.lexSeg = (b, from, to, seg) => {
+H.lexSeg = (b, from, to, seg, budget) => {
   const grammar = Ed.host.syntax && !b.minibuf ? grammarOf(b.mode) : null;
   if (grammar && failed.get(b) !== grammar && b.rope.length <= MAX_CHARS && to - from <= MAX_SHOWN) {
     const c = b._sxl as Lex | undefined;
-    if (c && c.ver === b.ver && c.from === from && c.to === to && c.grammar === grammar) return c;
-    const lx = highlight(b, grammar, from, to);
+    if (c && c.ver === b.ver && c.grammar === grammar) {
+      if (c.from === from && c.to === to) return c;
+      if (budget && from >= c.from && to <= c.to) return { cls: c.cls.subarray(from - c.from, to - c.from), names: c.names };
+    }
+    const lx = highlight(b, grammar, from, to, budget);
     if (lx) return b._sxl = lx;
   }
-  return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
+  return prevLexSeg ? prevLexSeg(b, from, to, seg, budget) : null;
 };
 
 Ed.syntax = { tree, grammarOf, imenu, definitions, nodes, indents, indent, blockClasses, invalidate, retire };

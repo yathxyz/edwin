@@ -9,6 +9,7 @@ pub const JS: &[(&str, &str)] = &[
     ("fuzzy", include_str!("../../src/fuzzy.js")),
     ("undo-tree", include_str!("../../src/undo-tree.js")),
     ("editor-core", include_str!("../../src/editor-core.js")),
+    ("excerpt-list", include_str!("../../src/excerpt-list.js")),
     ("multiple-cursors", include_str!("../../src/multiple-cursors.js")),
     ("editor-prims", include_str!("../../src/editor-prims.js")),
     ("evil-core", include_str!("../../src/evil-core.js")),

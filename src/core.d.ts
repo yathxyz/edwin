@@ -690,6 +690,27 @@ interface Rope {
 type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' | 'charAt' | 'at' |
   'codePointAt' | 'slice' | 'substring' | 'indexOf' | 'lastIndexOf' | 'newlines' | 'lineOf' | 'lineStart'> &
   { readonly flat: null };
+
+/* Ordered, read-only UTF-16 slices of ordinary live buffers and synthetic text. */
+type EdExcerptPiece = string | { source: EdBuffer; start: number; end: number };
+type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, retired?: true];
+interface EdExcerptList extends EdTextReader {
+  readonly modified: boolean;
+  location(p: number, side?: 'left' | 'right'): { source: EdBuffer; pos: number; id: number } | null;
+  positions(source: EdBuffer, p: number): number[];
+  spans(from: number, to: number, visit: (source: EdBuffer | null, sourceStart: number, viewStart: number, length: number) => void): void;
+  dispose(): void;
+}
+declare var EdExcerptLists: {
+  readonly limits: { readonly occurrences: number; readonly pieces: number; readonly literalUnits: number };
+  /* Endpoint visits on owner updates, and work requested from the viewport reader; resettable for measurements. */
+  readonly stats: { anchorVisits: number; visibleUnits: number; spanVisits: number };
+  create(pieces: readonly EdExcerptPiece[], changed: (edits: readonly EdExcerptListEdit[]) => void): EdExcerptList;
+  has(source: EdBuffer): boolean;
+  pending(source: EdBuffer): void;
+  changed(source: EdBuffer, ops: EdAppliedOp[] | null): void;
+  release(source: EdBuffer): void;
+};
 interface EdRopeWindow extends EdPhysicalText {
   readonly local: Rope;
   readonly offset: number;
@@ -877,6 +898,7 @@ interface EdBuffer extends SchemeForeign {
   name: string;
   rope: Rope;
   excerpt?: EdBufferHandle;
+  excerptList?: EdExcerptList;
   /* VER counts changes; PIN is a retention hint, not an override of the edit log budget. */
   ver: number;
   log: EdLogEntry[];
@@ -1302,6 +1324,9 @@ interface EdRenderedLine {
   text?: string;
 }
 type EdRenderedLines = EdRenderedLine[] & { seg?: string; cache?: Map<string, unknown> | null };
+/* Remaining UTF-16 units of extra source context for one projection render.
+   When a lexer cannot get exact context within this budget it may leave its faces unset. */
+interface EdLexBudget { remaining: number }
 /* A run of a rendered line: S..E with classes CLS; K marks the cursor, end-of-line and other pieces, T their text. */
 interface EdRun {
   s: number;
@@ -1578,8 +1603,8 @@ interface EdHooks {
   logFloor?: ((b: EdBuffer) => number) | null;
   /* the look of window W on B */
   look?: ((b: EdBuffer, w?: EdWindow) => EdLook) | null;
-  /* the lexer for a segment: classes and names for Markdown text */
-  lexSeg?: ((b: EdBuffer, from: number, to: number, seg: unknown) => unknown) | null;
+  /* The mode's lexer for a segment. Projected requests come with a budget for extra source context. */
+  lexSeg?: ((b: EdBuffer, from: number, to: number, seg: string, budget?: EdLexBudget) => unknown) | null;
   /* folding (markdown-outline.ts) */
   ellipsis?: ((b?: EdBuffer) => string) | null;
   foldEnd?: ((b: EdBuffer, e: number) => number) | null;
@@ -1732,6 +1757,8 @@ interface EdApi {
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
+  makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer;
+  excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
   releaseExcerpt(b: EdBuffer): void;

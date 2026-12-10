@@ -504,7 +504,42 @@ D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does no
 D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the logical fenced body at POSITION in SOURCE.', ([s, p, n]) => {
   const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
 });
-D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt, even if its owner is gone?', ([b]) => !!Ed.toBuffer(b).excerpt);
+D('compose-excerpts', 'NAME PIECES', 'Create a fileless read-only excerpt list. Each piece is a literal or #(LIVE-BUFFER BEGIN END [SOURCE-TOKEN]), with one-based, end-exclusive positions. A stale token refuses the entire recipe.', ([n, rows]) => {
+  if (!globalThis.EdExcerptLists) return signal('user-error', 'Excerpt lists are not available in this host');
+  const pieces: EdExcerptPiece[] = [];
+  while (rows instanceof L.Pair) {
+    if (pieces.length === globalThis.EdExcerptLists.limits.pieces) return signal('user-error', 'Too many pieces in this excerpt page');
+    const piece = rows.car; rows = rows.cdr;
+    if (typeof piece === 'string') pieces.push(piece);
+    else {
+      if (!Array.isArray(piece) || (piece.length !== 3 && piece.length !== 4) || !(piece[0] instanceof Ed.Buffer))
+        return signal('wrong-type-argument', 'Expected a literal or #(LIVE-BUFFER BEGIN END [SOURCE-TOKEN])');
+      if (piece.length === 4 && piece[3] !== Ed.excerptSourceToken(piece[0]))
+        return signal('user-error', 'Excerpt source changed; refresh the results or select the regions again');
+      pieces.push({ source: piece[0], start: L.S.int(piece[1]) - 1, end: L.S.int(piece[2]) - 1 });
+    }
+  }
+  if (rows !== NIL) return signal('wrong-type-argument', 'Expected a proper list of pieces');
+  return Ed.makeExcerptList(str(n), pieces);
+});
+D('projection-location', 'VIEW POSITION [SIDE]', 'Return (SOURCE . POSITION) in the live occurrence, or #f on synthetic, masked or retired text. SIDE at a seam is left or right (default: right, left at EOF).', ([v, p, side]) => {
+  if (!(v instanceof Ed.Buffer) || !v.excerptList || !E.buffers.includes(v)) return false;
+  const at = L.S.int(p) - 1, q = v.restriction;
+  if (q && (at < q.s || at > q.e)) return false;
+  if (!L.absent(side) && side !== intern('left') && side !== intern('right'))
+    return signal('wrong-type-argument', 'Expected left or right');
+  const affinity = L.absent(side) ? (q && at === q.e ? 'left' : undefined) : side === intern('left') ? 'left' : 'right';
+  if (q && (at === q.s && affinity === 'left' || at === q.e && affinity === 'right')) return false;
+  const target = v.excerptList.location(at, affinity);
+  return target ? L.cons(target.source, target.pos + 1) : false;
+});
+D('excerpt-source-token', 'BUFFER', 'An identity token for a queued source range; compare again after any wait, even if a reload left the same bytes.', ([b]) => {
+  if (!(b instanceof Ed.Buffer) || b.excerpt || b.excerptList || !E.buffers.includes(b)) return false;
+  return Ed.excerptSourceToken(b);
+});
+D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt or an ordered excerpt list, including an unavailable one?', ([b]) => {
+  const view = Ed.toBuffer(b); return !!(view.excerpt || view.excerptList);
+});
 D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is not an excerpt with a live source.', ([b]) => {
   const source = Ed.toBuffer(b).excerpt?.source; return source && E.buffers.includes(source) ? source : false;
 });
@@ -512,7 +547,10 @@ D('excerpt-source-position', '', 'Source position corresponding to point in this
   const b = cur(), p = Ed.excerptSourcePoint(b, b.pt); return p === null ? false : p + 1;
 });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
-D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => { cur().modified = truthy(f); return f; });
+D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => {
+  const b = cur(); if (b.excerptList) Ed.checkRO(b);
+  b.modified = truthy(f); return f;
+});
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
@@ -1674,6 +1712,7 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
   return false;
 }
 function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
+  if (b.excerptList) Ed.checkRO(b);
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
   const name = ssh ? given : fileOf(given);
@@ -1705,7 +1744,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
-CMD('save-buffer', async () => (cur().excerpt || cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
+CMD('save-buffer', async () => (cur().excerptList || cur().excerpt || cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
   Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
   '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
     const b = cur();
@@ -1723,7 +1762,7 @@ CMD('save-buffer', async () => (cur().excerpt || cur().file || cur().brainNote |
     return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
 const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
-CMD('write-file', async () => cur().excerpt ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
+CMD('write-file', async () => cur().excerptList ? [] : cur().excerpt ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
   if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
@@ -1743,6 +1782,7 @@ for (const name of ['save-buffer', 'write-file']) {
   const original = L.toFn(intern(name));
   const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
     const from = cur(), b = from.excerpt?.source ?? from;
+    if (from.excerptList) Ed.checkRO(from);
     if (from.excerpt && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
     if (from.excerpt) Ed.checkExcerptSave(from);
     if (from.excerpt && (!E.buffers.includes(b) || !Ed.excerptBounds(from)))
@@ -1812,6 +1852,7 @@ D('apply-buffer-edits!', 'EDITS', 'Apply a vector of #(BEG END TEXT) splices to 
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
   const b = cur(), name = str(f), remote = Ed.hooks.remoteFiles;
+  if (b.excerptList) Ed.checkRO(b);
   if (b.excerpt) return refuseExcerptWrite();
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const from = s === false ? 0 : pos(b, s), to = e === false ? b.rope.length : pos(b, e);
@@ -1908,7 +1949,7 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
 const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
-const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && b.modified);
+const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && b.modified);
 function saveFrom(b: EdBuffer) {
   const was = E.current; E.current = b;
   try { return L.call('save-buffer', []); } finally { E.current = was; }
