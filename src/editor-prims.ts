@@ -3841,12 +3841,14 @@ function wire(f: EdFrame) {
     /* Focus follows the textarea: the frame becomes the selected one, and a minibuffer left open in another
        frame is abandoned (one command loop serves every frame). */
     const prev = E.frame;
-    if (prev && prev !== f && prev.mini) { prev.mini.done = { quit: true }; Ed.feedKey('<cmd:ignore>'); }
+    if (prev && prev !== f && prev.mini) { prev.mini.done = { quit: true }; Ed.wakeInput(); }
     if (E.frames.includes(f)) Ed.selectFrame(f);
     f.focused = true; focusHook('focus-in-hook'); Ed.frameEvent('focus', f); Ed.render();
   };
   on(ta, 'focus', onFocus);
-  on(ta, 'blur', () => { f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
+  let compositionToken: object | undefined;
+  let ximCommit = false;
+  on(ta, 'blur', () => { compositionToken = undefined; f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
   let composing = false, leaderSaid = false;
   const ctrl = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="ctrl"]') : null;
   const meta = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="meta"]') : null;
@@ -3872,7 +3874,16 @@ function wire(f: EdFrame) {
   };
   const softKey = (key: string, ctrlKey = false, altKey = false, event?: Event) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false }, event);
   on(ta, 'keydown', e => {
-    if (!composing && !e.isComposing) send(e, e);
+    if (composing || e.isComposing) return;
+    // X11 Compose can give Chromium just a Compose release and a nameless
+    // placeholder keydown. Let the browser deliver the actual committed text.
+    ximCommit = e.key === '\0' && !e.code;
+    if (ximCommit) return;
+    compositionToken = undefined;
+    send(e, e);
+  });
+  on(ta, 'keyup', e => {
+    if (!composing && e.key === 'Compose') compositionToken = e.isTrusted ? Ed.confirmationToken(f) : undefined;
   });
   on(ta, 'beforeinput', e => {
     if (composing || e.isComposing) return;
@@ -3881,7 +3892,7 @@ function wire(f: EdFrame) {
     if (!key) return;
     e.preventDefault();
     if (pressed(ctrl) || pressed(meta)) softKey(key);
-    else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET');
+    else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET', false, f);
   });
   let warnedClipboardEncoding = false;
   const feedText = (v: string, typed = false) => {
@@ -3892,13 +3903,26 @@ function wire(f: EdFrame) {
   };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at
      compositionend. */
-  on(ta, 'compositionstart', () => { composing = true; ta.value = ''; });
-  on(ta, 'compositionend', e => { composing = false; const v = e.data !== undefined && e.data !== null ? e.data : ta.value; ta.value = ''; if (v) feedText(v); });
+  on(ta, 'compositionstart', e => {
+    composing = true; ximCommit = false; ta.value = '';
+    compositionToken = e.isTrusted ? Ed.confirmationToken(f) : undefined;
+  });
+  on(ta, 'compositionend', e => {
+    composing = false;
+    const v = e.data ?? ta.value;
+    const typed = e.isTrusted && !!compositionToken && compositionToken === Ed.confirmationToken(f) &&
+      e.data === v && /^.$/su.test(v);
+    compositionToken = undefined; ta.value = '';
+    if (v) feedText(v, typed);
+  });
   on(ta, 'input', e => {
     if (composing || (e && (e as InputEvent).isComposing)) return;
     const v = ta.value; ta.value = '';
     const input = e as InputEvent;
-    feedText(v, input.isTrusted && input.inputType === 'insertText' && input.data === v && v.length === 1);
+    const typed = input.isTrusted && input.inputType === 'insertText' && input.data === v && /^.$/su.test(v) &&
+      (!ximCommit || !!compositionToken && compositionToken === Ed.confirmationToken(f));
+    ximCommit = false; compositionToken = undefined;
+    feedText(v, typed);
   });
   on(ta, 'paste', e => {
     e.preventDefault();
@@ -3909,7 +3933,7 @@ function wire(f: EdFrame) {
       warnedClipboardEncoding = true;
       Ed.message('Clipboard text contained malformed Unicode; replaced invalid characters');
     }
-    Ed.feedKey('<cmd:clipboard-yank>');
+    Ed.feedKey('<cmd:clipboard-yank>', false, f);
   });
   let dragFrom: number | null = null, dragWin: EdWindow | null = null;
   globalThis.EdWidgets?.wire(f, root);

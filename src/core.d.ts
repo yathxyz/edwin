@@ -1247,6 +1247,8 @@ interface EdQueuedKey {
   noRecord?: boolean;
   frame?: EdFrame | null;
   generation?: number;
+  resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
+  pasteText?: string;
   confirmation?: object;
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
@@ -1946,6 +1948,7 @@ interface EdApi {
   QUIET: SchemeSym;
   /* The job registry intercepts C-g while an interactive job wait is pending. */
   feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null): void;
+  confirmationToken(frame: EdFrame | null): object | undefined;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   replayMacro(keys: string[], count: number): void;
