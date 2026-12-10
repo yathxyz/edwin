@@ -695,8 +695,14 @@ type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' 
 type EdExcerptPiece = string | { source: EdBuffer; start: number; end: number };
 type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, occurrence: number, retired?: true];
 type EdListOccurrence = { source: EdBuffer; id: number; start: number; end: number; base: number; lo: number; hi: number };
+interface EdTangleList {
+  readonly generation: number;
+  origin(p: number): { source: EdBuffer; pos: number } | null;
+  validate(occ: EdListOccurrence, draft: EdRopeWindow, ops: EdAppliedOp[]): void;
+}
 interface EdExcerptList extends EdTextReader {
   readonly modified: boolean;
+  readonly tangle?: EdTangleList;
   location(p: number, side?: 'left' | 'right'): { source: EdBuffer; pos: number; id: number } | null;
   occurrence(id: number): EdListOccurrence | null;
   anchors(id: number): readonly [EdMarker, EdMarker];
@@ -713,6 +719,8 @@ declare var EdExcerptLists: {
   /* Endpoint visits on owner updates, and work requested from the viewport reader; resettable for measurements. */
   readonly stats: { anchorVisits: number; visibleUnits: number; spanVisits: number };
   create(pieces: readonly EdExcerptPiece[], changed: (edits: readonly EdExcerptListEdit[]) => void): EdExcerptList;
+  createTangle(note: EdBuffer, base: string, target: string, changed: (edits: readonly EdExcerptListEdit[]) => void,
+    mapToken: (pos: number, width: number, ops: EdAppliedOp[]) => number | null): EdExcerptList;
   has(source: EdBuffer): boolean;
   pending(source: EdBuffer): void;
   authorize(ops: EdAppliedOp[], id: number): void;
@@ -1227,6 +1235,7 @@ interface EdQueuedKey {
   real: boolean;
   noRecord?: boolean;
   clipboard?: EdQueuedClipboardCommand;
+  tangleInput?: () => boolean;
 }
 /* The lexer's character classes (Ed.C). */
 interface EdLexClasses {
@@ -1794,6 +1803,8 @@ interface EdApi {
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer;
+  makeTanglePreview(note: EdBuffer, base: string, target: string): EdBuffer;
+  tangleOrigin(view: EdBuffer, p: number): { source: EdBuffer; pos: number } | null;
   listOccurrence(b: EdBuffer): EdListOccurrence | null;
   captureListTarget(b: EdBuffer, exactPoint?: boolean): (() => boolean) | null;
   captureListWindow(b: EdBuffer): () => boolean;
