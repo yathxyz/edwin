@@ -36,19 +36,51 @@ function visibleRanges(w: EdWindow, lines: EdVisibleSpan[][], join: boolean) {
   }
   return spans;
 }
-D('window-visible-line-ranges', '[JOIN?]', 'Inclusive labelable start/end positions on each displayed logical line. With JOIN?, return contiguous half-open search regions instead, including visible newline characters.', ([joined]) => {
-  const w = E.sel!;
-  if (w.buffer !== cur()) return signal('user-error', 'The current buffer is not displayed in the selected window');
-  const join = truthy(joined), out: SchemeValue[] = [];
+
+// Intersect the actual display spans with the current language projection.
+// Invert monotone gap maps with indexed lookups, not a walk through hidden
+// prefixes or a copy of the source. Never join across an invisible gap.
+function projectVisibleRanges(b: EdBuffer, spans: EdVisibleSpan[], toDisplay: (p: number) => number | null) {
+  const lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
+  const first = toDisplay(lo), last = toDisplay(hi), out: EdVisibleSpan[] = [];
+  if (first === null || last === null) return out;
+  const locate = (p: number) => {
+    let a = lo, z = hi;
+    while (a < z) {
+      const m = a + Math.floor((z - a) / 2), at = toDisplay(m);
+      if (at === null) return null;
+      if (at < p) a = m + 1; else z = m;
+    }
+    return a;
+  };
+  for (const { start, end, eol } of spans) {
+    if (end < first || start > last) continue;
+    const a = locate(start), z = locate(end);
+    if (a === null || z === null) continue;
+    const s = EC.graphemeEdge(b, a, false, LABEL_SEGMENT_LIMIT) === a ? a : EC.graphemeEdge(b, a, true, LABEL_SEGMENT_LIMIT);
+    const e = EC.graphemeEdge(b, z, false, LABEL_SEGMENT_LIMIT);
+    const visibleEnd = eol && toDisplay(e) === end;
+    if (s < e || s === e && visibleEnd) out.push({ start: s, end: e, eol: visibleEnd });
+  }
+  return out;
+}
+D('window-visible-line-ranges', '[JOIN?]', 'Inclusive labelable start/end positions on each displayed logical line, in the current buffer or its active language projection. With JOIN?, return contiguous half-open search regions instead, including visible newline characters.', ([joined]) => {
+  const b = cur(), w = E.sel!, join = truthy(joined), out: SchemeValue[] = [];
+  const inline = Ed.inlineSource(b), list = Ed.listLanguageDisplay(b);
+  if (w.buffer !== b && w.buffer !== (inline ?? list))
+    return signal('user-error', 'The current buffer is not displayed in the selected window');
+  const spans = visibleRanges(w, Ed.visibleTextRows(w), join);
+  const rows = inline ? projectVisibleRanges(b, spans, p => Ed.excerptSourcePoint(b, p)) :
+    list ? Ed.readListLanguage(list, (_, toDisplay) => projectVisibleRanges(b, spans, toDisplay)) ?? [] : spans;
   let line = 0;
-  for (const s of visibleRanges(w, Ed.visibleTextRows(w), join)) {
+  for (const s of rows) {
     if (s.start > s.end || s.start === s.end && (!s.eol || join)) continue;
     if (!join) {
-      const n = Ed.lineNoB(w.buffer, s.start);
+      const n = Ed.lineNoB(b, s.start);
       if (line === n) continue;
       line = n;
     }
-    const end = join || s.eol ? s.end : EC.graphemeEdge(w.buffer, s.end - 1, false, LABEL_SEGMENT_LIMIT);
+    const end = join || s.eol ? s.end : EC.graphemeEdge(b, s.end - 1, false, LABEL_SEGMENT_LIMIT);
     out.push(L.cons(s.start + 1, end + 1));
   }
   return listOf(out);
