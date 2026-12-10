@@ -4,14 +4,14 @@ import { syncProject } from './lsp-sync-project.mts';
 
 const { Ed, E, L, server, put, opened, command, close, sent } = await syncProject();
 after(close);
+Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
 const history = (globalThis as typeof globalThis & { EdHistory: { nodes(b: unknown): unknown[] } }).EdHistory;
 const ev = (s: string) => { L.resetOps(); return L.evalText(s); };
 async function keys(sequence: string) { for (const k of Ed.kbd(sequence).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); }
 function buffer(name: string, text: string) {
   Ed.deleteOtherWindows(E.sel);
   const b = Ed.getBufferCreate(name); Ed.setWindowBuffer(b); b.text = text; b.pt = 0;
-  E.sel.lastLine = b.rope.newlines() + 1; E.sel.start = 0;
-  ev('(evil-normal-state)'); return b;
+  ev('(evil-normal-state)'); Ed.render(); return b;
 }
 const positions = (): number[] => [...(E.avy?.labels.keys() ?? [])];
 
@@ -21,9 +21,8 @@ test('Avy preserves case-insensitive, overlapping UTF-16 matches and the Evil sy
   assert.deepEqual(positions(), [3, 4]); await keys('s'); assert.equal(b.pt, 4);
   await keys('<cmd:avy-goto-char-2> 𐐀 𐐀');
   assert.deepEqual(positions(), [15, 17]); await keys('s'); assert.equal(b.pt, 17);
-  for (const cmd of ['SPC s', '<cmd:avy-goto-word-1>']) {
-    b.pt = 0; await keys(`${cmd} a`); assert.equal(b.pt, 11); // ! and / continue a symbol.
-  }
+  b.pt = 0; await keys('SPC s a'); assert.equal(b.pt, 11); // ! and / continue a symbol.
+  await keys('<cmd:avy-goto-word-1> a s'); assert.equal(b.pt, 8);
   ev('(evil-emacs-state)'); // Normal point cannot remain on a nonempty line's newline.
   await keys('<cmd:avy-goto-char-2> RET x'); assert.equal(b.pt, 12);
   await keys('<cmd:avy-goto-char> A'); await keys('ESC'); assert.equal(b.pt, 12); assert.equal(E.avy, null);
@@ -48,23 +47,23 @@ test('Avy sees only accessible lines and lands on the accessible first nonblank 
   assert.equal(other.pt, b.text.indexOf('q')); assert.equal(b.ver, version); assert.equal(history.nodes(b).length, undo);
 });
 
-test('deep labels keep all targets reachable; an oversized logical row refuses without jumping', async () => {
+test('deep labels keep all displayed targets reachable; an oversized row is clipped', async () => {
   const b = buffer('avy deep labels', 'xxxxxx');
   ev('(set! avy-keys "as")');
   try { await keys('SPC a x s s s'); assert.equal(b.pt, 5); assert.equal(E.avy, null); }
   finally { ev('(set! avy-keys "asdfghjklqwertyuiopzxcvbnm")'); }
   b.text = '.'.repeat(100_000) + 'z'; b.pt = 0;
-  await keys('SPC a z'); assert.match(E.echo, /too much text/i); assert.equal(b.pt, 0);
+  await keys('SPC a z'); assert.match(E.echo, /no matches/i); assert.equal(b.pt, 0);
   Ed.restrictBuffer(b, 99_990, 100_001); await keys('SPC a z'); assert.equal(b.pt, 100_000);
 });
 
-test('Avy lands on grapheme and CRLF boundaries and refuses an unbounded Unicode row even through narrowing', async () => {
+test('Avy lands on grapheme and CRLF boundaries, including a locally segmentable cluster on a long narrowed row', async () => {
   const b = buffer('avy text units', 'Ae\u0301\r\nZ'); ev('(evil-emacs-state)');
   await keys('<cmd:avy-goto-char> \u0301'); assert.equal(b.pt, 1);
   await keys('<cmd:avy-goto-char> RET'); assert.equal(b.pt, 3);
   b.text = '.'.repeat(100_000) + 'e\u0301';
-  Ed.restrictBuffer(b, 99_990, b.rope.length); const before = b.pt;
-  await keys('<cmd:avy-goto-char> \u0301'); assert.equal(b.pt, before); assert.match(E.echo, /line too large/i);
+  Ed.restrictBuffer(b, 99_990, b.rope.length);
+  await keys('<cmd:avy-goto-char> \u0301'); assert.equal(b.pt, 100_000);
 });
 
 for (const stage of ['SPC a', '<cmd:avy-goto-char-2> t', 'SPC a t']) {
@@ -95,7 +94,7 @@ for (const inline of [false, true]) test(`Avy in ${inline ? 'inline' : 'focused'
   const doc = await opened('python'); assert.equal(doc.text, code);
   const before = sent('textDocument/didChange', doc.uri).length;
   const undo = history.nodes(source).length;
-  E.sel.lastLine = b.rope.newlines() + 1; ev('(evil-normal-state)'); source.readOnly = true;
+  ev('(evil-normal-state)'); source.readOnly = true; Ed.render();
   await keys('SPC a x s'); assert.equal(b.pt, b.text.lastIndexOf('x'), E.echo);
   assert.equal(E.pulse?.b, b); assert.equal(source.text, text);
   assert.equal(history.nodes(source).length, undo);

@@ -7028,7 +7028,7 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
     const rel = lines ? ls : 0;
     const words = o.diffWords?.get(ls);
     let word = 0, emphasis = '';
-    const widgets = wantHtml && !o.avy && o.widgetFrame ? globalThis.EdWidgets?.at(b, ls) : undefined;
+    const widgets = wantHtml && o.widgetFrame ? globalThis.EdWidgets?.at(b, ls) : undefined;
     if (widgets?.length) out.hasWidgets = true;
     let widget = 0;
     /* The keys (class, flags, depth) of the line's characters and of its end, read once. */
@@ -7068,11 +7068,13 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
       while (words && words[word] <= k - ls) { flush(k); start = k; emphasis = ++word % 2 ? ' diff-word' : ''; }
       if (o.avy && o.avy.has(k)) {
         flush(k);
-        const lab = o.avy.get(k)!, w = Math.min(lab.length, Math.max(1, le - k));
-        if (R) R.push({ s: k - ls, e: k - ls + w, cls: 'avy', k: 'avy', t: lab.slice(0, w) });
-        if (wantHtml) html += `<span class="avy" data-o="${k - rel}">${esc(lab.slice(0, w))}</span>`;
-        while (secondaryAt < k + w) secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
-        start = k + w; k += w - 1; continue;
+        const label = String.fromCodePoint(o.avy.get(k)!.codePointAt(0)!);
+        const end = k === le ? k : Math.min(le, EvilCore.graphemeEdge(b, k, true));
+        if (R) R.push({ s: k - ls, e: end - ls, cls: 'avy', k: 'avy', t: label });
+        // The real cluster provides the advance (including tab stops); the next key is paint only.
+        if (wantHtml) html += `<span data-o="${k - rel}" data-len="${end - k}" style="position:relative;color:transparent">${esc(t.slice(k, end))}<span class="avy" style="position:absolute;left:0;top:0;${end > k ? 'width:100%;overflow:hidden' : 'width:1ch'}">${esc(label)}</span></span>`;
+        while (secondaryAt < end) secondaryAt = ++cursorIndex < cursorEnd ? secondaryPoints![cursorIndex] : Infinity;
+        start = end; k = Math.max(k, end - 1); continue;
       }
       const secondary = k === secondaryAt;
       if (k === pt || secondary) {
@@ -7464,6 +7466,65 @@ function addInlineAssets(f: EdFrame, b: EdBuffer, lines: EcRendered, width: numb
   }
   return found;
 }
+function appendVisibleSpan(row: EdVisibleSpan[], start: number, end: number, eol = false) {
+  const prev = row.at(-1);
+  if (prev && prev.end === start) { prev.end = end; prev.eol = eol; }
+  else row.push({ start, end, eol });
+}
+/* Capture source spans only on request, from the layout that actually paints this window.
+   A command can run before the queued redisplay (e.g. macro/typeahead), so draw synchronously. */
+function visibleTextRows(w: EdWindow): EdVisibleSpan[][] {
+  const f = E.frame;
+  if (!f) return [];
+  let rows: EdVisibleSpan[][] = [];
+  const prev = w.onVisibleRows;
+  w.onVisibleRows = drawn => { rows = drawn; prev?.(drawn); };
+  try { renderFrame(f); } finally { w.onVisibleRows = prev; }
+  return rows;
+}
+/* CSS, rather than a second wrapping algorithm, decides where a page glyph fits.
+   Accept or skip whole runs when possible; bisect only spans crossing a row or clip edge. */
+function pageTextRows(w: EdWindow, view: EcView, m: EcMetrics) {
+  const rows: EdVisibleSpan[][] = [], clip = view.getBoundingClientRect(), scale = viewScale(view);
+  const right = clip.left + view.clientWidth * scale, bottom = clip.top + view.clientHeight * scale;
+  const range = view.ownerDocument.createRange();
+  for (const line of view.children as HTMLCollectionOf<EcLineEl>) {
+    const ls = line._o!;
+    let baseline = -Infinity, row: EdVisibleSpan[];
+    const add = (y: number, start: number, end: number, eol = false) => {
+      if (Math.abs(baseline - y) > m.lh * scale / 2) { row = []; rows.push(row); baseline = y; }
+      appendVisibleSpan(row, start, end, eol);
+    };
+    const rope = w.buffer.rope, lineNo = rope.lineOf(ls);
+    const le = Math.min(lineNo <= rope.newlines() ? rope.lineStart(lineNo + 1) - 1 : rope.length, w.buffer.restriction?.e ?? rope.length);
+    let gap: DOMRect | undefined;
+    for (const el of line.children as HTMLCollectionOf<HTMLElement>) {
+      const node = el.firstChild;
+      if (el.dataset.o === undefined || el.matches('.eolsel,.scheme-result,.scheme-error,.fold-ellipsis,.inline-ghost,.ed-widget')) continue;
+      const base = ls + Number(el.dataset.o);
+      if (base === le) { gap = el.getBoundingClientRect(); continue; }
+      if (!node || node.nodeType !== 3) continue;
+      const n = Math.min((node as Text).length, el.dataset.len === undefined ? Infinity : Number(el.dataset.len));
+      const scan = (a: number, z: number) => {
+        range.setStart(node, a); range.setEnd(node, z);
+        const r = range.getBoundingClientRect();
+        if (!r.width || r.right <= clip.left || r.left >= right || r.bottom <= clip.top || r.top >= bottom) return;
+        if (r.height <= m.lh * scale + 1 && r.left >= clip.left - 0.01 && r.right <= right + 0.01)
+          add(r.top, base + a, base + z);
+        else if (z - a > 1) { const mid = a + Math.floor((z - a) / 2); scan(a, mid); scan(mid, z); }
+      };
+      if (n) scan(0, n);
+      if (base + n === le) { range.setStart(node, n); range.collapse(true); gap = range.getBoundingClientRect(); }
+    }
+    if (!gap && ls === le && !line.querySelector('.inline-assets')) {
+      const box = line.getBoundingClientRect(), pad = parseFloat(view.ownerDocument.defaultView!.getComputedStyle(line).paddingLeft) || 0;
+      gap = new DOMRect(box.left + pad * scale, box.top, 0, m.lh * scale);
+    }
+    if (gap && gap.height && gap.left >= clip.left && gap.left + m.ch * scale <= right + 0.01 && gap.top < bottom && gap.bottom > clip.top)
+      add(gap.top, le, le, true);
+  }
+  return rows;
+}
 function renderWindow(f: EdFrame, w: EdWindow) {
   if (w.previewLayout) {
     const m = metrics(w);
@@ -7566,9 +7627,10 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     }
   }
   const shown = Math.min(lastLine - startLine + 1, lines.length);
-  w.lastLine = foldsOf(b) && shown > 0 ? lineNoB(b, lines[shown - 1].o) : lastLine; w.rows = rows;
+  w.lastLine = shown > 0 ? lineNoB(b, lines[shown - 1].o) : 0; w.rows = rows;
   }
   view._lines = lines;
+  if (w.onVisibleRows) w.onVisibleRows(pageTextRows(w, view, m));
   /* The modeline fields are set only when they change: a DOM write dirties the layout even when
      the text is the same. */
   const ml = modelineFields(w, st, ptLine), q = (c: string) => modelineElement(w, c);
@@ -7937,6 +7999,7 @@ globalThis.Ed = {
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState,
+  visibleTextRows, appendVisibleSpan,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,

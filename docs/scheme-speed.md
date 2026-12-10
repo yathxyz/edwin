@@ -1085,18 +1085,21 @@ work assertions were unchanged.
 
 ## Avy visible-position jumps
 
-`test/avy-bench.mts MODE`, p95 milliseconds, `main-19` → Scheme.
-Each sequence is trigger, query key(s), then label key(s).
+`test/avy-bench.mts MODE`, p95 milliseconds, `main-19` → Scheme, Node 24.22.3.
+Both versions draw the same 100-column model frame with 20 visible text rows.
+Keys drive the command; expected positions come from the fixture, independently of
+label assignment. Each sequence is trigger, query key(s), then label key(s).
 
 | Command | Direct | Generator |
 |---|---|---|
-| Character | .162/.187/.027/.123 → .220/1.566/.057/.298 | .164/.200/.029/.126 → .204/.777/.051/.293 |
-| Pair | .021/.012/.031/.008/.034 → .061/.014/1.127/.035/.179 | .016/.011/.038/.008/.026 → .050/.015/.262/.016/.102 |
-| Line | .074/.045 → .217/.222 | .066/.026 → .127/.105 |
-| Symbol | .048/.111/.007/.027 → .142/1.519/.041/.210 | .035/.116/.009/.027 → .087/.314/.029/.108 |
-| Word | .015/.062/.013/.021 → .058/.941/.034/.156 | .015/.042/.014/.020 → .038/.343/.027/.099 |
-| Character, 660 labels | .073/.195/.049/.059 → .144/4.416/.088/.220 | .042/.125/.017/.035 → .093/.830/.061/.109 |
+| Character | .580/.638/.593/.880 → 1.068/3.968/.862/.839 | .784/1.433/.974/1.052 → .565/2.314/.706/.625 |
+| Pair | .372/.440/.645/.559/.626 → .295/.251/1.475/.465/.416 | .266/.867/.457/.408/.505 → .315/.299/1.562/.368/.399 |
+| Line | .498/.361 → 1.051/.398 | .407/.359 → 1.243/.446 |
+| Symbol | .532/.494/.497/.554 → .313/3.536/.275/.365 | .448/.690/.527/.521 → .480/2.086/.309/.455 |
+| Word | .369/.853/.325/.495 → .252/2.789/.262/.324 | .482/.555/.526/.399 → .280/2.022/.471/.456 |
+| Character, 660 labels | .222/.457/.302/.256 → .304/3.556/.254/.289 | .238/.364/.279/.263 → .256/1.848/.369/.388 |
 
-A character probe refuses rather than reading more than 16,384 UTF-16
-units of displayed logical text. The old implementation probed all
-100,001 units of the long-row fixture and could jump to its offscreen end.
+The last query key includes finding and labeling matches. The literal search
+budget is 16,384 UTF-16 units of visible text, excluding clipped or hidden
+content. Earlier measurements with a manually assigned last line did not
+include redisplay and are not comparable to this fixture.

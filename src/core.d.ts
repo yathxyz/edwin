@@ -1065,6 +1065,8 @@ interface EdMarkerConstructor {
 
 /* ---------- editor: windows and frames ---------- */
 
+/* Half-open source text occupying one visual row. eol: the end gap is visible too. */
+interface EdVisibleSpan { start: number; end: number; eol: boolean }
 interface EdJumpEntry {
   display: EdBuffer;
   marker: EdMarker; // physical source gap, or the display gap for literal text
@@ -1082,6 +1084,7 @@ interface EdWindow extends SchemeForeign {
   start: number;
   lastLine: number;
   rows: number;
+  onVisibleRows?: (rows: EdVisibleSpan[][]) => void;
   /* the buffers it showed, for previous-buffer */
   prev: EdBuffer[];
   /* made by popToBuffer */
@@ -1499,7 +1502,7 @@ interface EdState {
   /* set by editor-core as it runs */
   /* who makes the edit being applied: local, remote, server, agent, disk */
   editOrigin: string;
-  avy?: { win: EdWindow; labels: unknown } | null;
+  avy?: { win: EdWindow; labels: Map<number, string> } | null;
   /* the line pulse-momentary-highlight lights: buffer B, line start LS, since T */
   pulse?: { b: EdBuffer; ls: number; t: number } | null;
   metricsGen: number;
@@ -1831,6 +1834,8 @@ interface EdApi {
   afterTextPublication(b: EdBuffer, f: () => void): void;
   afterMappedEdit(b: EdBuffer, publish: () => void): void;
   invalidateInputTarget(): void;
+  visibleTextRows(w: EdWindow): EdVisibleSpan[][];
+  appendVisibleSpan(row: EdVisibleSpan[], start: number, end: number, eol?: boolean): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
   fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, sourcePos: number): boolean;

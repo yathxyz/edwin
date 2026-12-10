@@ -18,24 +18,38 @@ const cur = () => E.current;
 const { bol, eol } = Ed;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 
-/* The window reports logical line extents, not a reconstruction of its text.
-   Jump by the rope's newline index (including over folds), never scan a long row to find its end. */
-D('window-visible-line-ranges', '', 'Inclusive (START . END) position ranges for the displayed logical lines, in order, clipped to point-min and point-max. END is the position of the newline or point-max.', () => {
-  const w = E.sel!, b = w.buffer, t = b.rope, q = b.restriction;
-  if (b !== cur()) return signal('user-error', 'The current buffer is not displayed in the selected window');
-  const from = Math.max(q?.s ?? 0, w.start), to = q?.e ?? t.length;
-  let line = Ed.lineNoB(b, from);
-  const last = w.lastLine || line, count = t.newlines() + 1, folded = Ed.foldsOf(b);
-  const first = folded ? Ed.vLineNo(b, from) : line;
-  const out: SchemeValue[] = [];
-  for (let i = 0; line <= last && line <= count && i < w.rows; i++) {
-    const start = folded ? Ed.vLineStart(b, first + i) : Ed.lineStartB(b, line);
-    if (folded) line = Ed.lineNoB(b, start);
-    if (start > to || line > last) break;
-    const end = Math.min(to, line < count ? Ed.lineStartB(b, line + 1) - 1 : t.length);
-    out.push(L.cons(Math.max(from, start) + 1, end + 1));
-    if (end === to || line === last) break;
-    line++;
+/* Join only touching source intervals. In particular a visible heading LF is
+   searchable, but cannot supply lookahead from the hidden line after it. */
+const LABEL_SEGMENT_LIMIT = 16384;
+function visibleRanges(w: EdWindow, lines: EdVisibleSpan[][], join: boolean) {
+  const b = w.buffer, limit = b.restriction?.e ?? b.rope.length;
+  const spans: EdVisibleSpan[] = [];
+  for (const row of lines) for (const s of row) {
+    const lf = join && s.eol && s.end < limit && b.rope.charCodeAt(s.end) === 10;
+    Ed.appendVisibleSpan(spans, s.start, s.end + Number(lf), s.eol);
+  }
+  for (const s of spans) {
+    // Drop partial clusters at clipped edges (including a restriction in the middle of one).
+    if (EC.graphemeEdge(b, s.start, false, LABEL_SEGMENT_LIMIT) !== s.start)
+      s.start = EC.graphemeEdge(b, s.start, true, LABEL_SEGMENT_LIMIT);
+    s.end = EC.graphemeEdge(b, s.end, false, LABEL_SEGMENT_LIMIT);
+  }
+  return spans;
+}
+D('window-visible-line-ranges', '[JOIN?]', 'Inclusive labelable start/end positions on each displayed logical line. With JOIN?, return contiguous half-open search regions instead, including visible newline characters.', ([joined]) => {
+  const w = E.sel!;
+  if (w.buffer !== cur()) return signal('user-error', 'The current buffer is not displayed in the selected window');
+  const join = truthy(joined), out: SchemeValue[] = [];
+  let line = 0;
+  for (const s of visibleRanges(w, Ed.visibleTextRows(w), join)) {
+    if (s.start > s.end || s.start === s.end && (!s.eol || join)) continue;
+    if (!join) {
+      const n = Ed.lineNoB(w.buffer, s.start);
+      if (line === n) continue;
+      line = n;
+    }
+    const end = join || s.eol ? s.end : EC.graphemeEdge(w.buffer, s.end - 1, false, LABEL_SEGMENT_LIMIT);
+    out.push(L.cons(s.start + 1, end + 1));
   }
   return listOf(out);
 });
@@ -45,6 +59,8 @@ D('window-visible-line-ranges', '', 'Inclusive (START . END) position ranges for
 function positionLabels(w: EdWindow, positions: SchemeValue[], alphabet: string) {
   const keys = [...new Set(alphabet)], k = keys.length, n = positions.length;
   if (!k || k < 2 && n > 1) return signal('user-error', 'At least two distinct label keys are needed');
+  if (keys.some(key => Ed.display.charWidth(key.codePointAt(0)!) !== 1 || /[\p{C}\s]/u.test(key)))
+    return signal('user-error', 'Labels need printable single-cell keys');
   let width = 1, capacity = k;
   while (capacity * k < n) { capacity *= k; width++; }
   const short = capacity - Math.ceil(Math.max(0, n - capacity) / Math.max(1, k - 1));
@@ -68,6 +84,38 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
     if (cur() !== w.buffer) return signal('user-error', 'The current buffer is not displayed in the selected window');
     const labels = positionLabels(w, arr(positions), str(alphabet));
     if (!labels.size) return signal('user-error', 'No positions to label');
+    const origin = Ed.captureKeyOrigin(), rows = Ed.visibleTextRows(w);
+    const visible = visibleRanges(w, rows, true);
+    for (const pos of labels.keys()) {
+      let a = 0, z = visible.length;
+      while (a < z) { const i = (a + z) >>> 1; if (visible[i].start <= pos) a = i + 1; else z = i; }
+      const s = visible[a - 1];
+      if (!s || pos >= s.end && !(pos === s.end && s.eol && pos === (w.buffer.restriction?.e ?? w.buffer.rope.length)) ||
+          EC.graphemeEdge(w.buffer, pos, false, LABEL_SEGMENT_LIMIT) !== pos)
+        return signal('user-error', 'Position does not label a visible grapheme', pos + 1);
+    }
+    const fold = w.buffer._foldVer, start = w.start, hs = w._hs, left = w.view?.scrollLeft, top = w.view?.scrollTop;
+    const backend = E.frame?.backend, size = backend?.size(), cols = size?.cols, height = size?.rows;
+    const width = w.view?.clientWidth, viewHeight = w.view?.clientHeight, metrics = E.metricsGen;
+    let stale = false;
+    const input = () => {
+      if (stale || !origin() || w.buffer._foldVer !== fold || w.start !== start || w._hs !== hs ||
+          w.view?.scrollLeft !== left || w.view?.scrollTop !== top || w.view?.clientWidth !== width ||
+          w.view?.clientHeight !== viewHeight || E.metricsGen !== metrics) return false;
+      const now = backend?.size();
+      return now?.rows === height && now?.cols === cols;
+    };
+    // Redisplay can detect a change inside nextKey, just before it installs its waiter.
+    const invalidate = () => { if (!stale) { stale = true; queueMicrotask(Ed.wakeInput); } };
+    const watch = w.onVisibleRows;
+    w.onVisibleRows = drawn => {
+      watch?.(drawn);
+      if (!stale && (!input() || drawn.length !== rows.length || drawn.some((row, i) =>
+        row.length !== rows[i].length || row.some((s, j) => {
+          const r = rows[i][j]; return s.start !== r.start || s.end !== r.end || s.eol !== r.eol;
+        })))) invalidate();
+    };
+    w.view?.addEventListener('scroll', invalidate);
     // The reader owns C-g even on a cooperative command thread.
     const owner = E.frame || E.implicit, saved = owner.prompt;
     owner.prompt = '';
@@ -75,7 +123,7 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
     let typed = '';
     try {
       while (labels.size > 1) {
-        const k = await Ed.nextKey();
+        const k = await Ed.nextKey({ input });
         if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
         const ch = Ed.keyChar(k);
         if (!ch) continue;
@@ -87,7 +135,10 @@ Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
         if (!labels.size) return signal('user-error', 'No match for ' + typed);
       }
       return labels.keys().next().value! + 1;
-    } finally { E.avy = null; owner.prompt = saved; }
+    } finally {
+      w.view?.removeEventListener('scroll', invalidate);
+      w.onVisibleRows = watch; E.avy = null; owner.prompt = saved;
+    }
   });
 function pulse(b: EdBuffer) { E.pulse = { b, ls: Ed.lineStartB(b, Ed.lineNoB(b, b.pt)), t: Date.now() }; setTimeout(() => { if (E.pulse && Date.now() - E.pulse.t >= 350) { E.pulse = null; Ed.render(); } }, 400); }
 D('pulse-line', '', 'Flash the line at point for a moment.', () => { pulse(cur()); return false; });

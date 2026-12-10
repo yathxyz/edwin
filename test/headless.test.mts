@@ -1133,7 +1133,9 @@ test('ws-butler: saving a Scheme buffer drops its trailing blanks', async () => 
   assert.equal(ed.E.current.modified, false);
 });
 
-test('avy-goto-char-2 jumps to the only visible pair, matched without case', async () => {
+test('avy-goto-char-2 jumps to the only visible pair, matched without case', async t => {
+  const frame = ed.Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => ed.Ed.deleteFrame(frame));
   await fresh();
   await ed.type('ione Two three'); await ed.keys('ESC'); await ed.type('0');
   await ed.keys('M-x'); await ed.type('avy-goto-char-2\ntw');

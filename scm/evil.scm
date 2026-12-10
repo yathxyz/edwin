@@ -1872,25 +1872,36 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 ;;; Avy jumps search only the selected window, in screen order. The key reader
 ;;; owns the temporary labels; it knows nothing about words, lines, or jumps.
 (defvar avy-keys "asdfghjklqwertyuiopzxcvbnm" "Letters used for Avy labels, in order of preference.")
-(define avy--symbol-prefix "(?<![\\p{L}\\p{N}_!?*<>=+/\\-])")
+(define avy--symbol-punctuation (string->list "!?*<>=+/-"))
+(define (avy--symbol-char? ch)
+  (or (word-char? ch) (and (char? ch) (memv ch avy--symbol-punctuation))))
 (define avy--ink (regexp "[^ \\t]"))
 (define avy--search-limit 16384)
 
-(define (avy--matches rows prefix query stride)
-  (let ((rx (regexp (string-append prefix (regexp-quote query)) "iu"))
-        (limit (point-max)) (extra (string-length query)))
+(define (avy--prefix? constituent? p)
+  ;; At a left clip edge the preceding character may be outside the visible
+  ;; span. Classify it, but never let a literal match start there.
+  (or (not constituent?)
+      (and (constituent? (char-after p))
+           (or (= p (point-min))
+               (let ((wide (and (> p (+ 1 (point-min))) (char-after (- p 2)))))
+                 (not (constituent? (if (and wide (> (char->integer wide) #xffff))
+                                        wide (char-before p)))))))))
+
+(define (avy--matches rows constituent? query stride)
+  (let ((rx (regexp (regexp-quote query) "iu")))
     (let scan ((rest rows) (out '()) (budget avy--search-limit))
       (if (null? rest) (reverse out)
-          (let* ((row (car rest)) (beg (car row)) (end (cdr row))
-                 (stop (min limit (+ end extra))) (left (- budget (- stop beg))))
-            ;; Redisplay reports logical lines; an enormous wrapped line is
-            ;; not a license to copy its (mostly offscreen) text or label it.
-            (when (< left 0) (user-error "Too much text on the visible lines to label; narrow the buffer"))
-            (let ((text (buffer-substring beg stop)))
+          (let* ((row (car rest)) (beg (car row)) (end (cdr row)) (left (- budget (- end beg))))
+            (when (< left 0) (user-error "Too much visible text to label"))
+            (let ((text (buffer-substring beg end)))
               (let hits ((at 0) (out out))
                 (let ((i (regexp-match-index rx text at)))
-                  (if (and i (<= (+ beg i) end))
-                      (hits (+ i stride) (cons (+ beg i) out))
+                  (if i
+                      (let* ((p (+ beg i)) (landing (and (avy--prefix? constituent? p)
+                                                         (grapheme-start-position p avy--search-limit))))
+                        (hits (+ i stride) (if (and landing (or (null? out) (not (= landing (car out)))))
+                                               (cons landing out) out)))
                       (scan (cdr rest) out left))))))))))
 
 (define (avy--choose choices)
@@ -1898,10 +1909,10 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
         ((null? (cdr choices)) (car choices))
         (else (read-position-label choices avy-keys))))
 
-(define (avy--jump first second symbol?)
-  (let* ((target (capture-buffer-edit-target)) (rows (window-visible-line-ranges))
+(define (avy--jump first second constituent?)
+  (let* ((target (capture-buffer-edit-target)) (rows (window-visible-line-ranges (and first #t)))
          (p (avy--choose
-             (if first (avy--matches rows (if symbol? avy--symbol-prefix "") (string first (or second ""))
+             (if first (avy--matches rows constituent? (if second (string first second) (string first))
                                      (string-length (string first)))
                  (map car rows)))))
     (unless (buffer-edit-target-live? target) (user-error "The jump target changed"))
@@ -1911,9 +1922,10 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
                        (cond (ink (+ p ink)) ((= stop end) end)
                              (else (user-error "Too much indentation on the selected line"))))))
            (landing (grapheme-start-position dest avy--search-limit)))
-      (evil-set-jump)
-      (goto-char landing)
-      (pulse-line))))
+      (unless (= landing (point))
+        (evil-set-jump)
+        (goto-char landing)
+        (pulse-line)))))
 
 (define-command (avy-goto-char char)
   "Jump to a visible occurrence of CHAR, chosen by its label (SPC a)."
@@ -1929,16 +1941,15 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (define-command (avy-goto-symbol-1 char)
   "Jump to a visible symbol starting with CHAR (SPC s)."
   (interactive "cchar: ")
-  (avy--jump char #f #t))
+  (avy--jump char #f avy--symbol-char?))
 (define-command (avy-goto-word-1 char)
   "Jump to a visible word starting with CHAR."
   (interactive "cchar: ")
-  (avy--jump char #f #t))
+  (avy--jump char #f word-char?))
 
 (for-each (lambda (cmd)
-            (put cmd 'evil-jump #t)
             (put cmd 'evil-repeat 'abort)
-            (put cmd 'input-at-origin 'snapshot)
+            (put cmd 'input-at-origin 'key-snapshot)
             (set-command-cooperative! cmd))
           '(avy-goto-char avy-goto-char-2 avy-goto-line avy-goto-symbol-1 avy-goto-word-1))
 
