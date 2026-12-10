@@ -3134,9 +3134,10 @@ Ed.prepareBrowserConfig = async () => {
 };
 const savedConfig = (name: string) => host.asyncFiles ? browserConfig.get(name)?.text ?? null
   : host.files ? null : Ed.Store.get(name);
+const missingConfig = (name: string) => `Missing shipped Scheme file: ${name}`;
 function loadConfig(name: string, lazy?: string | boolean) {
   const saved = savedConfig(name), orig = shipped(name);
-  if (orig === null) return null;
+  if (orig === null) return missingConfig(name);
   const text = saved ?? orig;
   if (!lazy) {
     const b = Ed.getBufferCreate(name);
@@ -3273,6 +3274,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const errors = [];
   if (browserConfigError) errors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) {
+    if (host.bootIncludes && !host.bootIncludes(name)) continue;
     if (lazy === 'after-snapshot' && opts.deferUserInit) {
       (deferredConfig ??= []).push(name);
       continue;
@@ -3285,7 +3287,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
         CMD(markdownMode, '', '', 'Switch the current buffer to Markdown mode.', () => switchMajorMode(cur(), markdownMode));
         try { for (const lib of markdownLibraries) L.call('require', [intern(lib)]); }
         catch (e) { errors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
-      }
+      } else errors.push(missingConfig(name));
       continue;
     }
     const err = loadConfig(name, lazy || servedBoot);

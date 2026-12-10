@@ -2461,6 +2461,8 @@ interface EdHost {
   pageStorage?: EdHostStorage;
   /* the shipped Scheme file NAME, the user's own, and a file by path (null: none) */
   config(name: string): string | null;
+  /* A self-contained embed uses only the boot files bundled by its exporter. Full hosts omit this filter. */
+  bootIncludes?(name: string): boolean;
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
   loadLocalImage?(path: string): Promise<EdInlineImageLoadResult>;

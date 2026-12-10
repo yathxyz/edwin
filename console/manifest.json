@@ -70,8 +70,11 @@
  ],
  "scm": [
   "scm/emacs.scm",
+  "scm/kill-ring.scm",
   "scm/search.scm",
+  "scm/ex-editing.scm",
   "scm/appearance.scm",
+  "scm/calc.scm",
   "scm/pickers.scm",
   "scm/picker-project.scm",
   "scm/picker-position.scm",
