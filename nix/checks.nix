@@ -90,7 +90,8 @@ let
     export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts
+    node --test ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts \
+      ${edwin}/edwin/test/tangle-selected-org.test.mts
     touch $out
   '';
   lspBodies =
