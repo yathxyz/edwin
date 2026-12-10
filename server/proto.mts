@@ -147,7 +147,7 @@ export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean; rep
 /* A buffer's meta (§7.3), as SBuf.meta() builds it. */
 export interface WireAnchor { id: string; pos: number; label?: string }
 export interface Meta {
-  incarnation: string;
+  incarnation?: string;
   file: string | null;
   mode: string;
   modified: boolean;
@@ -182,7 +182,7 @@ export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
 export type ResultMsg = { t: 'result'; rid?: string } & ({ value: unknown; error?: never; msg?: string; out?: string } | { error: Condition; value?: never; msg?: string; out?: string });
-export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number; incarnation: string }
+export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number; incarnation?: string }
 export interface SnapMsg { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: Meta; more?: true }
 export interface ChunkMsg { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean }
 export type MetaMsg = { t: 'meta'; buf: string } & Meta;

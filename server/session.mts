@@ -94,6 +94,7 @@ export class Client {
     return { kind: 'web', cid: this.cid, device: this.device };
   }
   deadlineMs(): number { return this.kind === 'cli' ? DEADLINE_CLI_MS : DEADLINE_FRAME_MS; }
+  get guardedEdits(): boolean { return this.kind === 'frame' && this.caps.guardedEdit === true; }
 
   /* A queued command cannot inherit a later subscription after close/open on the same connection. */
   guardedSource(sb: SBuf): object | undefined {
@@ -211,7 +212,7 @@ export class Client {
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
-    if (kind === 'frame' && this.caps.guardedEdit === true) caps.guardedEdit = true;
+    if (this.guardedEdits) caps.guardedEdit = true;
     this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
@@ -267,7 +268,7 @@ export class Client {
   private async onProjectedSave(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), file = str(msg, 'file');
     const incarnation = str(msg, 'incarnation'), base = int(msg, 'base'), permit = str(msg, 'permit', true);
-    if (this.kind !== 'frame' || this.caps.guardedEdit !== true || !rid || !Number.isSafeInteger(base))
+    if (!this.guardedEdits || !rid || !Number.isSafeInteger(base))
       throw new ProtoError('bad_request', 'projected-save needs negotiated guarded editing, a rid, and an exact source version');
     const buffers = this.server.buffers, sb = buffers.live(buf);
     if (!sb) throw new ProtoError('no_buffer', `${file}: no live source to save`);

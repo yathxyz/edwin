@@ -192,7 +192,7 @@ export class SBuf {
   /* meta (§7.3). */
   meta(): Meta {
     return {
-      incarnation: this.incarnation, file: this.file, mode: this.ed.mode, modified: this.modified, readOnly: this.readOnly, saved: this.savedVer,
+      file: this.file, mode: this.ed.mode, modified: this.modified, readOnly: this.readOnly, saved: this.savedVer,
       diskChanged: this.diskChanged, eol: this.ed.fileFormat?.eol ?? 'lf', fileFormat: this.ed.fileFormat ?? null,
       anchors: publicAnchors(this), locals: {}, ver: this.ver,
       ...(this.ed.textFaceTick && !this.hold?.ops.length && !this.history.entries.get(this.ver)?.pending ? { textFaces: this.faceRanges() } : {}),
@@ -626,16 +626,17 @@ export class Buffers {
     } else {
       this.snapshot(client, sb, rid);
     }
-    client.send({ t: 'opened', rid, buf: sb.id, ver: sb.ver, incarnation: sb.incarnation });
+    client.send({ t: 'opened', rid, buf: sb.id, ver: sb.ver, incarnation: client.guardedEdits ? sb.incarnation : undefined });
     this.index.set(sb.indexEntry());
   }
   /* snap, in 1 MiB pieces (R14.14). */
   snapshot(client: Client, sb: SBuf, rid?: string): void {
-    const text = sb.text;
-    if (text.length <= CHUNK) { client.sendBulk({ t: 'snap', rid, buf: sb.id, ver: sb.ver, text, meta: sb.meta() }); return; }
+    const text = sb.text, meta = sb.meta();
+    if (client.guardedEdits) meta.incarnation = sb.incarnation;
+    if (text.length <= CHUNK) { client.sendBulk({ t: 'snap', rid, buf: sb.id, ver: sb.ver, text, meta }); return; }
     const pieces: string[] = [];
     for (let i = 0; i < text.length;) { let j = Math.min(text.length, i + CHUNK); if (OT.splitsPair(text, j)) j--; pieces.push(text.slice(i, j)); i = j; }
-    client.sendBulk({ t: 'snap', rid, buf: sb.id, ver: sb.ver, text: pieces[0], meta: sb.meta(), more: true });
+    client.sendBulk({ t: 'snap', rid, buf: sb.id, ver: sb.ver, text: pieces[0], meta, more: true });
     for (let k = 1; k < pieces.length; k++) client.sendBulk({ t: 'chunk', rid, buf: sb.id, text: pieces[k], more: k < pieces.length - 1 });
   }
   close(client: Client, sb: SBuf): void { sb.clients.delete(client); client.buffers.delete(sb); client.detachGuardedSource(sb); }

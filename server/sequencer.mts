@@ -179,7 +179,7 @@ export class Sequencer {
   /* A checked physical-source write, never OT. A hold releases only after sequencing its own
      edits; a tentative head is not a valid precondition until its journal promise settles. */
   async guardedEdit(client: Client, msg: GuardedEditMsg): Promise<number> {
-    if (client.kind !== 'frame' || client.caps.guardedEdit !== true)
+    if (!client.guardedEdits)
       throw new ProtoError('bad_request', 'guarded-edit requires an editor frame that negotiated it');
     const { buf, incarnation, base, rid, ops, undo } = msg;
     const { server } = client, buffers = server.buffers;

@@ -14,7 +14,7 @@ const reply = (c: EditClient, rid: string) => c.next(m => m.rid === rid && (m.t 
 const send = (c: EditClient, ...frames: Msg[]) => c.sock.write(frames.map(m => JSON.stringify(m) + '\n').join(''));
 const guard = (rid: string, incarnation: string, base: number, ops: Op[]): GuardedEditMsg =>
   ({ t: 'guarded-edit', rid, buf, incarnation, base, ops, undo: { g: 'guard:' + rid } });
-async function snapshot(c: EditClient): Promise<Msg> {
+async function snapshot(c: EditClient, guarded = true): Promise<Msg> {
   const rid = c.newRid();
   c.send({ t: 'open', rid, buf });
   const snap = await c.next(m => m.rid === rid);
@@ -23,7 +23,7 @@ async function snapshot(c: EditClient): Promise<Msg> {
   assert.equal(opened.t, 'opened');
   assert.equal(opened.ver, snap.ver);
   assert.equal(opened.incarnation, snap.meta.incarnation);
-  assert.ok(opened.incarnation);
+  assert.equal(typeof opened.incarnation, guarded ? 'string' : 'undefined');
   return snap;
 }
 function journal(dir: TestDir): string {
@@ -129,7 +129,7 @@ test('guarded write needs negotiation, the source subscription and write authori
   const f = await fixture(t), a = await f.connect(), stranger = await f.connect();
   const old = await f.connect({}, false), cli = await f.connect({ kind: 'cli' });
   const { meta: { incarnation } } = await snapshot(a);
-  await snapshot(old); await snapshot(cli);
+  await snapshot(old, false); await snapshot(cli, false);
   const request = guard('authority', incarnation, 0, [[0, '', '?']]);
   for (const c of [old, cli]) assert.equal((await c.request(request)).code, 'bad_request');
   if (process.platform !== 'win32') {
