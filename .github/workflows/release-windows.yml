@@ -32,6 +32,9 @@ jobs:
       - name: Install daemon runtime dependencies
         working-directory: server
         run: npm ci --omit=dev --ignore-scripts --no-bin-links
+      - name: Build exclusive file rename binding
+        working-directory: server
+        run: npm run build:rename
       - name: Strip JavaScript sources and embed standalone AI modules
         run: node tools/strip.mts --in-place src native/js
       - name: Build GUI editor

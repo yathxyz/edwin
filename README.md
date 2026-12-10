@@ -457,6 +457,10 @@ stale `.js`) and the nix packages all strip first. In a checkout:
 `host-node.cts` loads a `.js` only when it is at least as new as its `.ts`, and strips the `.ts` itself otherwise,
 so edwind and the suites need no step. `src/host-node.cts` is checked with the server (`tsc -p .`).
 
+Packaged edwind includes an exclusive-rename binding for a first save on filesystems without
+hard links. For the same capability in a source checkout, run `npm run --prefix server build:rename`
+with node-gyp's Python and C/C++ toolchain installed. Without the binding, first saves require hard links.
+
 The strip step also prepares the shared AI modules for native V8. Direct Cargo
 builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
 
@@ -511,6 +515,7 @@ Studio x64 C++ build tools (including their redistributable files). From the rep
 
 ```powershell
 npm ci --prefix server --omit=dev --ignore-scripts --no-bin-links
+npm run --prefix server build:rename
 node tools/strip.mts --in-place src native/js
 cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
 ./tools/package-windows.ps1 -OutputDirectory ../edwin-windows

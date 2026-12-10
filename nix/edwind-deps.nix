@@ -14,6 +14,7 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../server/package.json
       ../server/package-lock.json
+      ../server/rename-noreplace.c
     ];
   };
   npmDeps = importNpmLock {
@@ -29,5 +30,7 @@ stdenv.mkDerivation {
   installPhase = ''
     mkdir -p $out
     cp -r node_modules $out/
+    $CC -std=c11 -O2 -fPIC ${if stdenv.hostPlatform.isDarwin then "-bundle -undefined dynamic_lookup" else "-shared"} \
+      -I${nodejs}/include/node rename-noreplace.c -o $out/rename_noreplace.node
   '';
 }

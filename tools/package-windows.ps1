@@ -67,6 +67,10 @@ try {
     [IO.Directory]::CreateDirectory($server) > $null
     Copy-Item -Path (Join-Path $root 'server/*.mts') -Destination $server
     Copy-Item -LiteralPath (Join-Path $root 'server/package.json'), (Join-Path $root 'server/node_modules') -Destination $server -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'server/binding.gyp'), (Join-Path $root 'server/rename-noreplace.c') -Destination $server
+    $binding = Join-Path $server 'build/Release'
+    [IO.Directory]::CreateDirectory($binding) > $null
+    Copy-Item -LiteralPath (Join-Path $root 'server/build/Release/rename_noreplace.node') -Destination $binding
     [IO.File]::WriteAllText((Join-Path $stage 'edwind.cmd'), ($shim -replace '\r?\n', "`r`n") + "`r`n")
     [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), "$version`r`n")
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
