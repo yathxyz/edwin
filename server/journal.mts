@@ -227,7 +227,7 @@ export async function appendCompactionTail(source: string, staged: string, from:
   try {
     const output = await fs.promises.open(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
     try {
-      const data = Buffer.allocUnsafe(Math.min(COMPACT_CHUNK, through - from));
+      const data = Buffer.allocUnsafe(Math.min(64 * 1024, through - from));
       while (from < through) {
         const { bytesRead } = await input.read(data, 0, Math.min(data.length, through - from), from);
         if (!bytesRead) throw new Error('incomplete journal compaction tail');
