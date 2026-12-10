@@ -192,6 +192,10 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         transpose-chars transpose-words transpose-lines
                         delete-horizontal-space just-one-space delete-trailing-whitespace
                         upcase-region downcase-region capitalize-region upcase-word downcase-word capitalize-word comment-line
+                        move-beginning-of-line move-end-of-line next-line previous-line scroll-up-command scroll-down-command
+                        evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line
+                        evil-scroll-down evil-scroll-up evil-scroll-page-down evil-scroll-page-up
+                        evil-scroll-line-down evil-scroll-line-up
                         forward-sexp backward-sexp backward-up-list up-list down-list forward-list backward-list
                         beginning-of-defun end-of-defun transpose-sexps kill-sexp
                         lispy-slurp lispy-barf lispy-raise-sexp lispy-raise-list lispy-splice lispy-split lispy-join

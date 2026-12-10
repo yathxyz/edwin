@@ -86,6 +86,332 @@ D('window-visible-line-ranges', '[JOIN?]', 'Inclusive labelable start/end positi
   return listOf(out);
 });
 
+/* A revision-pinned text row, independent of cursor paint and overlay rows. */
+const ROW_WORK = 4096, ROW_SEGMENT = 8192, DENSE_ROW_LIMIT = 131072;
+const physical = intern('physical'), visible = intern('visible'), screen = intern('screen'), edgeOnly = intern('edge');
+const integer = (x: SchemeValue) => typeof x === 'number' && Number.isSafeInteger(x) ? x : signal('args-out-of-range', x);
+function rowTarget(target: SchemeValue) {
+  if (!Ed.isBufferEditTarget(target) || !target.live()) return signal('user-error', 'The text row target changed');
+  return target;
+}
+function rowBounds(b: EdBuffer) {
+  const q = b.restriction, t = b.rope;
+  const item = b.excerptList && Ed.listOccurrence(b);
+  if (b.excerptList && !item) return signal('user-error', 'No active source occurrence at point');
+  return [Math.max(q?.s ?? 0, item ? item.base + item.lo - item.start : 0),
+    Math.min(q?.e ?? t.length, item ? item.base + item.hi - item.start : t.length)] as const;
+}
+function rowGap(b: EdBuffer, value: SchemeValue, lo: number, hi: number) {
+  const p = value instanceof Ed.Marker ? value.buffer === b ? value.pos : null : integer(value) - 1;
+  if (p === null || p < lo || p > hi) return signal('args-out-of-range', value);
+  return p;
+}
+function wholeGap(b: EdBuffer, p: number) {
+  if (EC.graphemeEdge(b, p, false, ROW_SEGMENT) !== p) return signal('user-error', 'The text row range splits a grapheme');
+  return p;
+}
+function lowerIndex(values: readonly number[], p: number) {
+  let a = 0, z = values.length;
+  while (a < z) { const m = (a + z) >>> 1; if (values[m] <= p) a = m + 1; else z = m; }
+  return a - 1;
+}
+
+function fieldRun(b: EdBuffer, p: number, lo: number, hi: number): [number, number, SchemeValue] {
+  const spans = b.textProperties?.get('field');
+  if (!spans?.length) return [lo, hi, false];
+  let a = 0, z = spans.length;
+  while (a < z) { const m = (a + z) >>> 1; if (spans[m].e <= p) a = m + 1; else z = m; }
+  const next = spans[a];
+  return next && next.s <= p ? [Math.max(lo, next.s), Math.min(hi, next.e), next.value] :
+    [Math.max(lo, spans[a - 1]?.e ?? lo), Math.min(hi, next?.s ?? hi), false];
+}
+D('buffer-field-span', 'TARGET POSITION AFFINITY', 'Return #(BEG END FIELD) on the left or right of a pinned gap, clipped to narrowing and the active occurrence. O(log field runs), plus log projection lookups for a fence.', ([pin, position, side]) => {
+  const b = rowTarget(pin).buffer, [lo, hi] = rowBounds(b), p = rowGap(b, position, lo, hi);
+  if (side !== intern('left') && side !== intern('right')) return signal('wrong-type-argument', 'Expected left or right affinity', side);
+  if (lo === hi || p === lo && side === intern('left') || p === hi && side === intern('right')) return [p + 1, p + 1, false];
+  const at = p - Number(side === intern('left'));
+  let [s, e, value] = fieldRun(b, at, lo, hi);
+  const item = b.excerptList && Ed.listOccurrence(b);
+  if (value === false && item) {
+    const offset = item.start - item.base;
+    [s, e, value] = fieldRun(item.source, at + offset, s + offset, e + offset);
+    s -= offset; e -= offset;
+  } else if (value === false && b.excerpt?.source) {
+    const source = b.excerpt.source, mapped = Ed.excerptSourcePoint(b, at);
+    if (mapped !== null) {
+      const [first, last, field] = fieldRun(source, mapped, 0, source.rope.length);
+      const invert = (gap: number) => {
+        let a = s, z = e;
+        while (a < z) { const m = (a + z) >>> 1; if (Ed.excerptSourcePoint(b, m)! < gap) a = m + 1; else z = m; }
+        return a;
+      };
+      const start = invert(first), end = invert(last);
+      s = start; e = end; value = field;
+    }
+  }
+  return [s + 1, e + 1, value];
+});
+
+type RowWork = { remaining: number; until: number };
+function spend(work: RowWork) {
+  return work.remaining-- > 0 && ((work.remaining & 63) !== 63 || performance.now() < work.until);
+}
+class CellRows {
+  private readonly ascii: string | null;
+  private readonly dense: boolean;
+  private complete = false;
+  // Dense single-cell, unbreakable text needs neither per-grapheme nor per-row entries.
+  private readonly points: number[];
+  private readonly columns = [0];
+  private readonly spaces: number[] = [];
+  private readonly rows = [0];
+  private readonly b: EdBuffer;
+  readonly start: number;
+  readonly end: number;
+  private readonly width: number;
+  constructor(b: EdBuffer, start: number, end: number, width: number) {
+    this.b = b; this.start = start; this.end = end; this.width = width;
+    this.points = [start];
+    const text = end - start <= DENSE_ROW_LIMIT ? b.rope.slice(start, end) : null;
+    this.ascii = text !== null && !/[^ -~]/.test(text) ? text : null;
+    this.dense = this.ascii !== null && (!width || !this.ascii.includes(' '));
+  }
+  finish(work: RowWork) {
+    if (this.dense || this.complete) return true;
+    if (this.ascii !== null) {
+      for (let a = this.rows.at(-1)!; a + this.width < this.ascii.length;) {
+        if (!spend(work)) return false;
+        const space = this.ascii.slice(a, a + this.width).lastIndexOf(' ');
+        this.rows.push(a += space > 0 ? space + 1 : this.width);
+      }
+      return this.complete = true;
+    }
+    const t = this.b.rope, points = this.points, cols = this.columns;
+    for (let p = points.at(-1)!; p < this.end;) {
+      if (!spend(work)) return false;
+      const cp = t.charCodeAt(p), next = EC.graphemeEdge(this.b, p, true, ROW_SEGMENT), col = cols.at(-1)!;
+      if (cp === 32 && next === p + 1) this.spaces.push(points.length - 1);
+      const width = cp === 9 ? 8 - col % 8 : cp < 32 || cp === 127 ? 2 :
+        cp < 127 && next === p + 1 ? 1 : Math.max(1, Ed.display.strWidth(t.slice(p, next)));
+      points.push(p = next); cols.push(col + width);
+    }
+    if (this.width) {
+      let a = this.rows.at(-1)!, end = points.length - 1;
+      while (a < end) {
+        if (!spend(work)) return false;
+        let z = lowerIndex(cols, cols[a] + this.width);
+        if (z >= end) break;
+        const space = this.spaces[lowerIndex(this.spaces, z - 1)];
+        // Same word break as the cell renderer: after the last fitting
+        // space, or break an unspaced run at the width limit.
+        if (space > a) z = space + 1;
+        this.rows.push(a = Math.max(a + 1, z));
+      }
+    }
+    return this.complete = true;
+  }
+  get count() {
+    return this.dense && this.width ? Math.max(1, Math.ceil((this.end - this.start) / this.width)) : this.rows.length;
+  }
+  rowAt(p: number) {
+    return this.dense ? this.width ? Math.min(this.count - 1, Math.floor((p - this.start) / this.width)) : 0 :
+      lowerIndex(this.rows, this.ascii !== null ? p - this.start : lowerIndex(this.points, p));
+  }
+  startOf(row: number) {
+    return this.dense ? this.start + row * this.width :
+      this.ascii !== null ? this.start + this.rows[row] : this.points[this.rows[row]];
+  }
+  endOf(row: number) { return row + 1 < this.count ? this.startOf(row + 1) : this.end; }
+  column(row: number, p: number) {
+    return this.ascii !== null ? p - this.startOf(row) : this.columns[lowerIndex(this.points, p)] - this.columns[this.rows[row]];
+  }
+  atColumn(row: number, col: number) {
+    if (this.ascii !== null) return Math.min(this.endOf(row), this.startOf(row) + col);
+    const at = lowerIndex(this.columns, this.columns[this.rows[row]] + col);
+    return Math.min(this.endOf(row), this.points[at]);
+  }
+}
+const rowIndexes = new WeakMap<EdBuffer, { ver: number; rope: EdBuffer['rope']; rows: Map<string, CellRows> }>();
+function cellRows(b: EdBuffer, start: number, end: number, width: number) {
+  let cached = rowIndexes.get(b);
+  if (!cached || cached.ver !== b.ver || cached.rope !== b.rope)
+    rowIndexes.set(b, cached = { ver: b.ver, rope: b.rope, rows: new Map() });
+  const key = `${start}:${end}:${width}`, hit = cached.rows.get(key);
+  if (hit) return hit;
+  if (cached.rows.size === 24) cached.rows.delete(cached.rows.keys().next().value!);
+  const rows = new CellRows(b, start, end, width);
+  cached.rows.set(key, rows);
+  return rows;
+}
+class TextRowCursor {
+  readonly fold;
+  readonly metrics = E.metricsGen;
+  readonly win = E.sel;
+  readonly point;
+  readonly width;
+  readonly lo;
+  readonly hi;
+  readonly first;
+  readonly last;
+  readonly target: EdBufferEditTarget;
+  readonly origin: number;
+  readonly offset: number;
+  readonly kind: SchemeSym;
+  readonly goal: number | false | SchemeSym;
+  private readonly display: EdBuffer;
+  private readonly project: ((p: number) => number) | null;
+  private readonly displayOrigin: number;
+  private readonly logicalLo: number;
+  private readonly logicalHi: number;
+  private line;
+  private index: number | null = null;
+  private column: number | null = null;
+  private left: number;
+  constructor(target: EdBufferEditTarget, origin: number, offset: number, kind: SchemeSym, goal: number | false | SchemeSym) {
+    this.target = target; this.origin = origin; this.offset = offset; this.kind = kind; this.goal = goal;
+    const b = target.buffer;
+    [this.logicalLo, this.logicalHi] = rowBounds(b);
+    this.width = this.columns();
+    const inline = this.width && Ed.inlineSource(b), list = this.width && Ed.listLanguageDisplay(b);
+    this.display = inline || list || b;
+    this.project = inline ? p => Ed.excerptSourcePoint(b, p) ?? signal('user-error', 'The fence lost its displayed row') :
+      list ? Ed.readListLanguage(list, (_, toDisplay) => toDisplay) : null;
+    if (this.display !== b && !this.project) signal('user-error', 'The excerpt lost its displayed row');
+    const map = this.project;
+    this.lo = map ? map(this.logicalLo) : this.logicalLo;
+    this.hi = map ? map(this.logicalHi) : this.logicalHi;
+    this.displayOrigin = map ? map(origin) : origin;
+    this.fold = this.display._foldVer;
+    this.point = b.pt;
+    this.line = this.lineAt(this.displayOrigin); this.first = this.lineAt(this.lo); this.last = this.lineAt(this.hi);
+    this.left = offset;
+  }
+  __print() { return '#<text-row-cursor>'; }
+  private logical(p: number) {
+    if (!this.project) return p;
+    let a = this.logicalLo, z = this.logicalHi;
+    while (a < z) { const mid = a + Math.floor((z - a) / 2); if (this.project(mid) < p) a = mid + 1; else z = mid; }
+    return wholeGap(this.target.buffer, a);
+  }
+  private columns() {
+    if (this.kind !== screen || !this.win || this.target.buffer.minibuf) return 0;
+    const b = this.target.buffer, shown = Ed.inlineSource(b) ?? Ed.listLanguageDisplay(b) ?? b;
+    if (this.win.buffer !== shown) return signal('user-error', 'The target is not displayed in the selected window');
+    return Ed.display.textColumns(this.win);
+  }
+  private lineAt(p: number) {
+    const b = this.display;
+    return this.kind === physical ? b.rope.lineOf(p) : Ed.vLineNo(b, p);
+  }
+  private lineStart(line: number) {
+    const b = this.display;
+    return this.kind === physical ? b.rope.lineStart(line) : Ed.vLineStart(b, line);
+  }
+  resume(work: RowWork): SchemeValue {
+    const b = this.display, t = b.rope;
+    if (this.point !== this.target.buffer.pt || this.fold !== b._foldVer || this.metrics !== E.metricsGen || this.width !== this.columns())
+      return signal('user-error', 'The text row layout or point changed');
+    for (;;) {
+      const start = wholeGap(b, Math.max(this.project ? (b.restriction?.s ?? 0) : this.lo, this.lineStart(this.line)));
+      const end = wholeGap(b, Math.max(start, Math.min(this.hi, Ed.physicalContentEnd(t, eol(t, start)))));
+      // Physical edge-only queries and counted physical jumps need no line text.
+      if (!this.width && this.index === null && this.left && (this.goal === edgeOnly || typeof this.goal === 'number')) {
+        const next = Math.max(this.first, Math.min(this.last, this.line + this.left));
+        this.left -= next - this.line;
+        if (next !== this.line) { this.line = next; this.index = 0; continue; }
+      }
+      const rows = this.width || this.goal !== edgeOnly ? cellRows(b, start, end, this.width) : null;
+      if (rows && !rows.finish(work)) return this;
+      const count = rows?.count ?? 1;
+      const index: number = this.index === -1 ? count - 1 : this.index ?? rows?.rowAt(Math.min(end, this.displayOrigin)) ?? 0;
+      if (this.column === null && rows && this.goal === false) this.column = rows.column(index, Math.min(end, this.displayOrigin));
+      const at = Math.max(0, Math.min(count - 1, index + this.left));
+      this.left -= at - index;
+      const dir = Math.sign(this.left);
+      if (dir && this.line + dir >= this.first && this.line + dir <= this.last) {
+        this.index = at;
+        if (!spend(work) || performance.now() >= work.until) return this;
+        if (!this.width) {
+          const next = Math.max(this.first, Math.min(this.last, this.line + this.left));
+          this.left -= next - this.line; this.line = next; this.index = 0;
+        } else {
+          this.left -= dir; this.line += dir; this.index = dir > 0 ? 0 : -1;
+        }
+        continue;
+      }
+      const row = at;
+      const beg = rows?.startOf(row) ?? start, last = rows?.endOf(row) ?? end;
+      const next = row + 1 < count ? last : this.line < this.last ? Math.max(this.lo, this.lineStart(this.line + 1)) : null;
+      const goal = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
+      const dest = rows?.atColumn(row, goal) ?? beg;
+      return [this.logical(beg) + 1, this.logical(last) + 1, next === null ? false : this.logical(wholeGap(b, next)) + 1,
+        goal, this.logical(dest) + 1, this.left];
+    }
+  }
+}
+D('window-text-row', 'TARGET POSITION OFFSET KIND BUDGET [CURSOR [COLUMN]]',
+  'Return #(BEG END NEXT COLUMN LANDING SHORT) or an opaque continuation. KIND is physical, visible (logical, skipping folds) or screen. Pass #f for the original column, edge for no column work, or a cell column. Each call does at most BUDGET (1–4096) index steps, with a 2 ms deadline sampled every 64 steps. Cached rows use indexed gap/column lookup.',
+  ([target, position, offset, kind, budget, cursor, col]) => {
+    const pin = rowTarget(target), b = pin.buffer, [lo, hi] = rowBounds(b);
+    if (kind !== physical && kind !== visible && kind !== screen) return signal('wrong-type-argument', 'Expected physical, visible or screen rows', kind);
+    const p = wholeGap(b, rowGap(b, position, lo, hi)), n = integer(offset), steps = integer(budget);
+    if (steps < 1 || steps > ROW_WORK) return signal('args-out-of-range', budget);
+    const goal = L.absent(col) ? false : col === edgeOnly ? col : integer(col);
+    if (typeof goal === 'number' && goal < 0) return signal('args-out-of-range', col);
+    if (!L.absent(cursor) && (!(cursor instanceof TextRowCursor) || cursor.target !== pin || cursor.origin !== p ||
+        cursor.offset !== n || cursor.kind !== kind || cursor.goal !== goal))
+      return signal('args-out-of-range', 'Continuation does not belong to this text row query', cursor);
+    const scan = cursor instanceof TextRowCursor ? cursor : new TextRowCursor(pin, p, n, kind as SchemeSym, goal as number | false | SchemeSym);
+    return scan.resume({ remaining: steps, until: performance.now() + 2 });
+  });
+
+const windowGoals = new WeakMap<EdWindow, NonNullable<EdState['cursorGoal']>>();
+D('window-goal-column', 'KIND [COLUMN]', 'Read the goal for the current window/buffer/caret and KIND at point; with COLUMN, remember it at the current point. Constant-time lookup.', ([kind, col]) => {
+  const b = cur(), w = E.sel;
+  if (kind !== physical && kind !== visible && kind !== screen) return signal('wrong-type-argument', 'Expected a row kind', kind);
+  const secondary = globalThis.EdCursors?.secondary();
+  const saved = secondary || !w ? E.cursorGoal : windowGoals.get(w);
+  if (col === undefined) return saved && saved[0] === b && saved[1] === kind && saved[2] === b.pt ? saved[3] : false;
+  if (col !== intern('end') && integer(col) < 0) return signal('args-out-of-range', col);
+  const state = [b, kind, b.pt, col] as const;
+  if (secondary || !w) E.cursorGoal = state; else windowGoals.set(w, state);
+  return false;
+});
+
+D('scroll-linked-windows!', 'COUNT MOVE-POINT?', 'Scroll the selected linked comparison by COUNT rows. Return #f when no comparison owns scrolling. The comparison backend bounds viewport work.', ([n, move]) => {
+  const count = integer(n), w = E.sel;
+  if (move !== true && move !== false) return signal('wrong-type-argument', 'Expected a boolean', move);
+  return !!w && !!globalThis.EdSideDiff?.scroll(w, count, move === true);
+});
+
+D('window-text-start', 'TARGET [POSITION]', 'Read or set the selected text viewport’s logical start, clipped to TARGET. A supplied position must be the accessible beginning of a row. O(log text), plus log projection lookups for a fence.', ([pin, position]) => {
+  const b = rowTarget(pin).buffer, w = E.sel, [lo, hi] = rowBounds(b);
+  if (!w || b.minibuf) return signal('user-error', 'The target has no text viewport');
+  const access = (toDisplay: (p: number) => number | null) => {
+    if (position === undefined) {
+      let a = lo, z = hi;
+      while (a < z) { const mid = a + Math.floor((z - a) / 2); if (toDisplay(mid)! < w.start) a = mid + 1; else z = mid; }
+      return wholeGap(b, Math.max(lo, bol(b.rope, a))) + 1;
+    }
+    const gap = wholeGap(b, rowGap(b, position, lo, hi));
+    if (gap !== Math.max(lo, bol(b.rope, gap))) return signal('args-out-of-range', 'Expected the beginning of a row', position);
+    const at = toDisplay(gap);
+    if (at === null) return signal('user-error', 'No displayed position for the text viewport');
+    w.start = Math.max(w.buffer.restriction?.s ?? 0, bol(w.buffer.rope, at));
+    return false;
+  };
+  if (w.buffer === b) {
+    if (position === undefined) return wholeGap(b, Math.max(lo, bol(b.rope, Math.min(hi, w.start)))) + 1;
+    return access(p => p);
+  }
+  if (w.buffer === Ed.inlineSource(b)) return access(p => Ed.excerptSourcePoint(b, p));
+  if (w.buffer === Ed.listLanguageDisplay(b)) {
+    const result = Ed.readListLanguage(w.buffer, (_, toDisplay) => access(toDisplay));
+    if (result !== null) return result;
+  }
+  return signal('user-error', 'The target is not displayed in the selected window');
+});
+
 // Keep the familiar mixed one-/two-key labels on ordinary screens. Larger sets
 // use the same prefix-free assignment a level deeper instead of losing targets.
 function positionLabels(w: EdWindow, positions: SchemeValue[], alphabet: string) {
@@ -520,35 +846,7 @@ the accessible region. Otherwise return #f when no such fact is accessible.`,
   if (end === null) return scanFail();
   return [start + 1, bracketStart(t, start, o) + 1, o + 1, end + 1];
 });
-/* ---------- centred view and bookmarks ---------- */
-const VERT = ['evil-next-line', 'evil-previous-line', 'evil-next-visual-line', 'evil-previous-visual-line'];
-/* Move by screen rows using the rendered lines: the row below or above the cursor at the same x, kept
-   as a goal across consecutive j and k. Rows that are not on screen fall back to buffer lines. */
-D('evil--visual-line-move', 'COUNT', 'Move COUNT screen lines down (up if COUNT is negative) in a visual-line-mode buffer, keeping the x position; #f when this buffer is not in visual-line-mode.', ([n]) => {
-  const b = cur(), w = E.sel, c = Number(n) || 0;
-  if (!truthy(Ed.localValue(b, 'visual-line-enabled')) || !w || w.buffer !== b || !w.view) return false;
-  const last = E.lastCommand instanceof L.Sym ? E.lastCommand.name : '';
-  if (!VERT.includes(last)) E.goalX = null;
-  const st = EC.stateOf(b), dir = c > 0 ? 1 : -1, t = b.rope;
-  const rest = (k: number) => L.call('evil--line-move', [dir * (Math.abs(c) - k)]);
-  for (let k = 0; k < Math.abs(c); k++) {
-    Ed.render();
-    const el = w.view.querySelector('.cur');
-    if (!el) { rest(k); break; }
-    const r = el.getBoundingClientRect(), lh = Ed.metrics(w).lh, vr = w.view.getBoundingClientRect();
-    if (E.goalX === null || E.goalX === undefined) E.goalX = r.left + 1;
-    const y = dir > 0 ? r.bottom + lh / 2 : r.top - lh / 2;
-    if (y < vr.top || y > vr.bottom) { rest(k); break; }
-    let q = Ed.posFromPoint(E.goalX, y, w);
-    if (q === null) { rest(k); break; }
-    const ls = bol(t, q), le = eol(t, q);
-    if ((st === 'normal' || st === 'motion') && q >= le && le > ls) q = le - 1;
-    if (q === b.pt) { rest(k); break; }
-    b.pt = q;
-  }
-  L.set('evil-this-type', intern('exclusive'));
-  return true;
-});
+/* ---------- bookmarks ---------- */
 const BM = 'edwin:bookmarks';
 function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
 function saveBookmarks(m: ExtrasBookmarks) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }

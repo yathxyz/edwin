@@ -1128,6 +1128,8 @@ interface EdMetrics {
   key: string;
   lh: number;
   ch0: number;
+  cw: number;
+  ch: number;
   [field: string]: unknown;
 }
 
@@ -1477,7 +1479,7 @@ interface EdState {
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
-  goalCol: number | null;
+  cursorGoal: readonly [EdBuffer, SchemeValue, number, SchemeValue] | null;
   inhibitRO: boolean;
   pasteText: string;
   /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
@@ -1533,7 +1535,6 @@ interface EdState {
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   lastEx?: string | null;
-  goalX?: number | null;
   /* complete.ts: the completion popup */
   corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown } | null;
   /* editor-prims.ts: the board leader key */
@@ -1647,7 +1648,6 @@ interface EdHooks {
   /* folding (markdown-outline.ts) */
   ellipsis?: ((b?: EdBuffer) => string) | null;
   foldEnd?: ((b: EdBuffer, e: number) => number) | null;
-  lineTarget?: ((b: EdBuffer, line: number, c: unknown) => unknown) | null;
   /* the mouse (evil-ex.ts, markdown.ts) */
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
@@ -2829,6 +2829,7 @@ interface EdDisplayApi {
   strWidth(s: string): number;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
+  textColumns(w: EdWindow): number;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;

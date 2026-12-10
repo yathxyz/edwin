@@ -99,22 +99,6 @@ function validHeader(b: EdBuffer, predicate: SchemeProcedure, ls: number) {
   catch (e) { Ed.reportError(e); return false; }
   finally { b._validatingFoldHeader = outer; E.current = current; }
 }
-/* Line motions step over folded lines (evil-core asks when the buffer has folds). */
-H.lineTarget = (b, line, c) => {
-  const r = b.rope, last = lineNoB(b, Ed.lastLineStart(r));
-  if (inComparison(b)) return Math.max(1, Math.min(last, line + Number(c)));
-  let ln = line;
-  if ((c as number) > 0) for (let i = 0; i < (c as number); i++) {
-    let nx = ln + 1; if (nx > last) break;
-    const f = foldHiding(b, lineStartB(b, nx)); if (f) { nx = lineNoB(b, f.e) + 1; if (nx > last) break; }
-    ln = nx;
-  } else for (let i = 0; i < -(c as number); i++) {
-    let pv = ln - 1; if (pv < 1) break;
-    const f = foldHiding(b, lineStartB(b, pv)); if (f) pv = lineNoB(b, f.s);
-    ln = pv;
-  }
-  return ln;
-};
 /* A search or a jump that leaves point inside a fold opens it, as isearch and outline context do.
    Any other command (w, b, }, G, %, a mark) moves point to the edge of the fold and keeps it closed,
    as Emacs adjusts point out of invisible text. */

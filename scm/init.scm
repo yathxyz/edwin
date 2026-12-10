@@ -76,23 +76,6 @@
 (define-key evil-insert-state-map "C-u"
   (if evil-want-C-u-delete 'evil-delete-back-to-indentation 'universal-argument))
 
-;; j and k follow screen lines in a visual-line-mode buffer; g j and g k stay on buffer lines.
-(evil-define-motion (evil-next-visual-line count)
-  "Move down COUNT screen lines in a visual-line-mode buffer, else COUNT lines (j)."
-  #:type line
-  (unless (and evil-respect-visual-line-mode (evil--visual-line-move (or count 1)))
-    (evil--line-move (or count 1))))
-
-(evil-define-motion (evil-previous-visual-line count)
-  "Move up COUNT screen lines in a visual-line-mode buffer, else COUNT lines (k)."
-  #:type line
-  (unless (and evil-respect-visual-line-mode (evil--visual-line-move (- (or count 1))))
-    (evil--line-move (- (or count 1)))))
-
-(when evil-respect-visual-line-mode
-  (define-key evil-motion-state-map "j" 'evil-next-visual-line)
-  (define-key evil-motion-state-map "k" 'evil-previous-visual-line))
-
 ;; C-n and C-p are free in Insert, Motion and Emacs state (next-line and
 ;; previous-line from the global map, or the completion popup).
 (define-key evil-insert-state-map "C-n" #f)

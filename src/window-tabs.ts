@@ -108,7 +108,6 @@ function activate(f: EdFrameState, index: number) {
     E.current = f.mini ? f.minibuf : b;
     globalThis.EdCursors?.activate(w);
     E.isearch = null;
-    E.goalCol = null;
     if (useProjects()) setProject(f.tab);
     if (E.frame) Ed.frameEvent('point', E.frame, b);
   }

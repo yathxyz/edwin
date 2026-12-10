@@ -76,7 +76,7 @@ declare var EdCursors: EdCursorApi | undefined;
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 const { intern, signal, D } = L;
 
-type Local = Pick<EdState, 'killRing' | 'killIdx' | 'registers' | 'ins' | 'goalCol' | 'goalX'> & {
+type Local = Pick<EdState, 'killRing' | 'killIdx' | 'registers' | 'ins' | 'cursorGoal'> & {
   lastVisual: EdBuffer['lastVisual'];
 };
 interface Cursor {
@@ -298,7 +298,7 @@ function restore(b: EdBuffer, snap: EdCursorSnapshot) {
     const c = make(b, p, p.id);
     c.local = locals.get(c.id) ?? (p.kill && {
       ...p.kill, killRing: p.kill.killRing.slice(), registers: { ...p.kill.registers },
-      ins: null, goalCol: null, goalX: null, lastVisual: undefined,
+      ins: null, cursorGoal: null, lastVisual: undefined,
     });
     return c;
   });
@@ -326,15 +326,15 @@ function read() {
 }
 function local(b: EdBuffer): Local {
   return { killRing: E.killRing, killIdx: E.killIdx, registers: E.registers, ins: E.ins,
-    goalCol: E.goalCol, goalX: E.goalX, lastVisual: b.lastVisual };
+    cursorGoal: E.cursorGoal, lastVisual: b.lastVisual };
 }
 function use(b: EdBuffer, d: Local) {
   E.killRing = d.killRing; E.killIdx = d.killIdx; E.registers = d.registers; E.ins = d.ins;
-  E.goalCol = d.goalCol; E.goalX = d.goalX; b.lastVisual = d.lastVisual;
+  E.cursorGoal = d.cursorGoal; b.lastVisual = d.lastVisual;
 }
 function copyLocal(d: Local, newCursor = false): Local {
   return { ...d, killRing: d.killRing.slice(), registers: { ...d.registers },
-    goalCol: newCursor ? null : d.goalCol, goalX: newCursor ? null : d.goalX,
+    cursorGoal: newCursor ? null : d.cursorGoal,
     ins: d.ins && { ...d.ins, finish: newCursor ? null : d.ins.finish, replaced: d.ins.replaced.slice() } };
 }
 /* All visits start at the same text revision. Each command can read back its

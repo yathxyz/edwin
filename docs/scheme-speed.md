@@ -1129,3 +1129,38 @@ and unchanged text for every sample. Key p95 in milliseconds, `main-21` → Sche
 Both use the same rendered fixture. The new Snipe searches at most 16,384
 visible UTF-16 units without flattening the buffer. `H`/`M`/`L` count visible
 logical rows, excluding folded-away text. Rendering remains native.
+
+## Fields, vertical motion and scrolling
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-line-motion-bench.mts MODE`.
+For the baseline set `BASELINE=1 EDWIN_ROOT=/path/to/main-22`. Node 24.22.3,
+a model frame with 120 columns and 20 text rows, four warm-ups and 21 samples
+per key. The long fixture has a 100,000-character wrapped row and a short
+neighbor. Each sample checks the landing position and unchanged text.
+For `gj`/`gk` the timed key is `j`/`k` after sending `g`.
+Key p95 in milliseconds, `main-22` → Scheme:
+
+| Key | 10,000 lines direct | 10,000 lines generator | Long wrap direct | Long wrap generator |
+|---|---:|---:|---:|---:|
+| `C-a` | 1.279 → 2.703 | 1.290 → 2.491 | 8.247 → 13.489 | 16.592 → 12.075 |
+| `C-e` | 3.456 → 7.293 | 3.584 → 6.610 | 9.280 → 4.015 | 20.000 → 3.826 |
+| `C-n` | .933 → 1.692 | .518 → 1.819 | 11.560 → 2.979 | 23.677 → 2.732 |
+| `C-p` | .619 → 1.406 | .589 → 1.266 | 8.742 → 3.998 | 19.902 → 4.169 |
+| `j` | .988 → 1.869 | .948 → 1.989 | 6.645 → 5.014 | 20.905 → 4.499 |
+| `k` | .540 → 1.049 | .825 → .896 | 8.922 → 3.476 | 19.877 → 3.233 |
+| `gj` | .758 → 1.623 | .764 → 1.714 | 4.558 → 3.602 | 20.520 → 2.973 |
+| `gk` | .770 → 3.059 | .925 → 2.436 | 10.704 → 3.249 | 24.235 → 3.550 |
+| `C-v` | .301 → 1.301 | .297 → 1.033 | 9.134 → 3.024 | 23.936 → 2.574 |
+| `M-v` | 2.875 → 5.791 | 2.171 → 5.251 | 12.632 → 3.179 | 19.290 → 3.077 |
+| `C-d` (Evil) | .383 → 1.205 | .461 → 1.758 | .593 → 3.543 | .611 → 3.505 |
+| `C-u` (Evil) | .447 → 1.737 | .485 → 1.598 | 4.550 → 3.276 | 18.590 → 3.194 |
+| `C-f` (Evil) | .461 → 1.649 | .499 → 1.351 | .346 → 3.644 | .623 → 2.647 |
+| `C-b` (Evil) | 1.310 → 3.026 | 1.350 → 2.627 | 9.754 → 6.581 | 20.413 → 3.496 |
+| `C-e` (Evil) | .412 → 2.816 | .510 → 2.858 | .494 → .698 | .839 → 1.099 |
+| `C-y` (Evil) | .313 → 4.066 | .593 → 2.458 | 4.443 → 2.030 | 19.347 → 2.905 |
+
+The old long-fixture commands often took a different path (logical rather
+than screen rows). In particular, forward page keys could leave the long row
+and no longer draw it. The grid now generates glyphs only for painted rows
+of a long uniform wrap, instead of allocating one object per character on
+every key. Complex rows still use bounded geometry queries and can refuse.

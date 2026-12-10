@@ -56,6 +56,7 @@ interface DispImage { value: EdInlineImageView; w: number; h: number }
 interface DispPicture { picture: EdDrawingPicture; w: number; h: number }
 interface DispLaid {
   line: EdRenderedLine; gl: DispGlyph[]; rows: DispGlyph[][]; images?: DispImage[]; height: number;
+  uniform?: DispUniformWrap;
   drawing?: DispPicture;
   tone?: SideDiffTone; gap?: boolean; message?: string;
 }
@@ -463,6 +464,35 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
   return rows;
 }
 
+/* Long runs with no possible word break don't need one glyph object per
+   character. Their grid rows are affine spans; paint only rows we use. */
+type DispUniformWrap = { count: number; cursor: number; row(i: number): DispGlyph[] };
+function uniformWrap(line: EdRenderedLine, cols: number): DispUniformWrap | undefined {
+  const text = line.text!, runs = line.runs!;
+  if (text.length < 4096 || runs.length > 128 || /[^!-~]/.test(text)) return;
+  for (const r of runs) if (r.k && r.k !== 'cur' && r.k !== 'secondary' || special(r.cls)) return;
+  const final = runs.at(-1), count = Math.ceil((text.length + Number(final?.s === text.length)) / cols);
+  const point = runs.find(r => r.k === 'cur');
+  return {
+    count, cursor: point ? Math.floor(point.s / cols) : -1,
+    row(i) {
+      const start = i * cols, end = start + cols, out: DispGlyph[] = [];
+      for (const r of runs) {
+        if (r.e < start) continue;
+        if (r.s >= end) break;
+        const cur = r.k === 'cur', k = cur ? r.cls.split(' ').filter(c => c && !CURSOR_CLS.has(c)).join(' ') : r.cls;
+        if (r.s === r.e) {
+          out.push({ t: ' ', w: 1, p: r.s, k, cur });
+          continue;
+        }
+        for (let p = Math.max(start, r.s); p < Math.min(end, r.e); p++)
+          out.push({ t: text[p], w: 1, p, k, cur, end: p + 1 });
+      }
+      return out;
+    },
+  };
+}
+
 /* Rebuild only the point line, bypassing the glyph cache. Hard preview breaks make additional
    visual rows of that line; the real suffix and its tab stops continue on the last one. */
 function previewRows(line: EdRenderedLine, text: string, cols: number, nowrap: boolean,
@@ -565,6 +595,30 @@ function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLo
   return { color: tone && tone !== 'transparent' ? over(tone, job!.mix, c as DispRGBA) : toHex(c as DispRGBA), fg: fg || toHex(chainColor('cursor-fg', theme) as DispRGBA) };
 }
 
+function textWidth(width: number, st: EdWindowState) {
+  const gutter = st.numbers ? Math.max(2, String(Ed.lineCountB(st.b)).length) + 1 : 0;
+  const available = width - (gutter < width ? gutter : 0);
+  return st.centered ? Math.min(available, Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100))) : available;
+}
+
+function textColumns(w: EdWindow) {
+  const st = Ed.windowState(w);
+  if (st.nowrap) return 0;
+  if (w.view) {
+    const m = Ed.metrics(w), gutter = st.numbers ? Math.max(2, String(Ed.lineCountB(st.b)).length) + 2 : 0;
+    const n = Math.floor(m.cw / m.ch) - gutter;
+    return Math.max(1, st.centered ? Math.min(n, Number(host.page.getVar('center-cols')) || 100) : n) | 0;
+  }
+  const f = E.frame, size = f?.backend?.size();
+  if (!f || !size) return 0; // A detached editor has no wrapping surface.
+  const drawn = f._layout as DispLayout | undefined;
+  const root = Ed.displayRoot(f);
+  let width = size.cols;
+  if (drawn?.cols === width && drawn.root === root) width = drawn.rects.find(r => r.win === w)?.w ?? width;
+  else if (root) layout(root, 0, 0, width, size.rows, (win, _x, _y, cols) => { if (win === w) width = cols; });
+  return Math.max(1, textWidth(width, st));
+}
+
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
@@ -578,8 +632,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const textRows = Math.max(0, r.h - 1);
   const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
   const gw = gutter < r.w ? gutter : 0;
-  let x0 = r.x + gw, cols = r.w - gw;
-  if (centered) { const cap = Math.max(1, Math.floor(Number(host.page.getVar('center-cols')) || 100)); if (cols > cap) { x0 += Math.floor((cols - cap) / 2); cols = cap; } }
+  const cols = textWidth(r.w, st);
+  const x0 = r.x + gw + (centered ? Math.floor((r.w - gw - cols) / 2) : 0);
   const ptLine = Ed.vLineNo(b, pt), diff = globalThis.EdSideDiff?.viewport(w, textRows);
   const ghost = st.active && !diff && !b.fileFormat?.binary && globalThis.EdInline?.ghost(w);
   // Images consume variable-height rows; comparisons show the source instead.
@@ -625,12 +679,13 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         return { line: l, gl: [], rows: [], drawing: { picture, w, h }, height: h };
       }
       const controls = widgets?.at(b, l.o);
-      const gl = controls?.length ? glyphsOf1(l, undefined, controls, controlFrame, drag) : glyphsOf(l);
+      const uniform = !nowrap && !controls?.length && !(ghost && l.cl) ? uniformWrap(l, cols) : undefined;
+      const gl = uniform ? [] : controls?.length ? glyphsOf1(l, undefined, controls, controlFrame, drag) : glyphsOf(l);
       const previews = hasImages ? Ed.inlineImages.at(f, b, l.o) : undefined;
       const replace = previews && l.o !== ptStart && previews.some(im => im.replace) && !l.runs?.some(run => run.k === 'secondary');
-      const rows = replace ? [] : ghost && l.cl && gl.some(glyph => glyph.cur)
+      const rows = replace || uniform ? [] : ghost && l.cl && gl.some(glyph => glyph.cur)
         ? previewRows(l, ghost, cols, nowrap, controls, controlFrame, drag) : wrap(gl, cols, nowrap);
-      let height = rows.length;
+      let height = replace ? 0 : uniform?.count ?? rows.length;
       let pics: DispImage[] | undefined;
       if (previews?.length) {
         const cap = Math.max(1, Math.min(12, Math.floor((textRows - 1) / previews.length)));
@@ -642,10 +697,14 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
           return { value, w, h };
         });
       }
-      return { line: l, gl, rows, images: pics, height };
+      return { line: l, gl, rows, uniform: replace ? undefined : uniform, images: pics, height };
     });
     let row = 0; curRow = -1;
-    for (const x of laid) { const i = x.rows.findIndex(rw => rw.some(y => y.cur)); if (i >= 0) { curRow = row + i; break; } row += x.height; }
+    for (const x of laid) {
+      const i = x.uniform?.cursor ?? x.rows.findIndex(rw => rw.some(y => y.cur));
+      if (i >= 0) { curRow = row + i; break; }
+      row += x.height;
+    }
     if (curRow < textRows || ptLine <= startLine) break;
     let need = curRow - textRows + 1, k = 0, acc = 0;
     while (k < laid.length - 1 && acc < need) { acc += laid[k].height; k++; }
@@ -674,9 +733,10 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
     let coveredUntil = -1;
-    for (let i = 0; i < x.rows.length && y < r.y + textRows; i++) {
-      if (skip > 0) { skip--; continue; }
-      const rw = x.rows[i];
+    const rowCount = x.uniform?.count ?? x.rows.length;
+    for (let i = 0; i < rowCount && y < r.y + textRows; i++) {
+      if (skip > 0) { const n = Math.min(rowCount - i, skip); skip -= n; i += n - 1; continue; }
+      const rw = x.uniform?.row(i) ?? x.rows[i];
       const spans: EdVisibleSpan[] | undefined = visible && [];
       keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
@@ -719,7 +779,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         lastP = p;
         cx += gl.w;
       }
-      const last = i === x.rows.length - 1;
+      const last = i === rowCount - 1;
       if ((spans || labels) && last && !x.gap) {
         const end = l.o + l.text!.length;
         const atEol = end === (b.restriction?.e ?? b.rope.length) || b.rope.charCodeAt(end) === 10;
@@ -1317,5 +1377,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

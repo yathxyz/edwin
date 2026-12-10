@@ -132,28 +132,6 @@ function forwardLine(b: EdBuffer, n: number) {
   b.pt = clampPos(b, p); return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
 }
 CMD('forward-line', '^p', '&optional N', 'Move to the start of the Nth next line. Return the count of lines not moved.', ([n]) => forwardLine(cur(), optNum(n, 1)));
-function lineMove(n: number) {
-  const b = cur();
-  const vert = [intern('next-line'), intern('previous-line')];
-  if (!vert.includes(E.lastCommand as SchemeSym) || E.goalCol === null) E.goalCol = Ed.column(b.rope, b.pt);
-  const short = forwardLine(b, n);
-  b.pt = moveToCol(b, E.goalCol);
-  if (short) signal(n > 0 ? 'end-of-buffer' : 'beginning-of-buffer');
-  return false;
-}
-CMD('next-line', '^p', '&optional N', 'Move down N lines, keeping the goal column.', ([n]) => lineMove(optNum(n, 1)));
-CMD('previous-line', '^p', '&optional N', 'Move up N lines, keeping the goal column.', ([n]) => lineMove(-optNum(n, 1)));
-function visibleLines() { return Math.max(1, (E.sel!.rows || Ed.windowRows(E.sel!)) - 2); }
-CMD('scroll-up-command', '^P', '&optional ARG', 'Scroll the text up nearly a full screen.', ([a]) => {
-  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
-  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, n, true)) return false;
-  const b = cur(); if (b.pt === b.rope.length) signal('end-of-buffer'); forwardLine(b, n); E.recenter = 'center'; return false;
-});
-CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a full screen.', ([a]) => {
-  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
-  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, -n, true)) return false;
-  const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -n); E.recenter = 'center'; return false;
-});
 D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center or bottom of the window.', ([alignment]) => {
   const where = alignment instanceof Sym ? alignment.name : '';
   if (where !== 'top' && where !== 'center' && where !== 'bottom') return signal('wrong-type-argument', 'expected top, center or bottom', alignment);
@@ -488,18 +466,18 @@ D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring
 getter('kill-ring-index', () => E.killIdx, v => { E.killIdx = num(v); });
 D('%push-kill!', 'TEXT', 'Remember TEXT in the current kill ring without writing to the clipboard.', ([text]) => { Ed.pushKill(str(text)); return false; });
 
-const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable.', ([selection]) =>
-  clipboardText(selection, false) as SchemeValue);
-function clipboardText(selection: SchemeValue, suspend: boolean) {
+const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION [CHANGED?]', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable. CHANGED? ignores a clipboard that still matches the editor’s last write.', ([selection, changed]) =>
+  clipboardText(selection, changed, false) as SchemeValue);
+function clipboardText(selection: SchemeValue, changed: SchemeValue, suspend: boolean) {
   const clipboard = E.frame?.backend?.clipboard;
   const name = selection === intern('clipboard') ? 'clipboard' : selection === intern('primary') ? 'primary' :
     signal('wrong-type-argument', 'Expected clipboard or primary', selection);
   if (!clipboard || name === 'primary' && !clipboard.primary) return false;
   if (!suspend) return signal('cannot-block', 'Reading the native clipboard requires a cooperative command');
-  return Ed.display.readClipboard(name, text => text || false);
+  return Ed.display.readClipboard(name, text => text && (!truthy(changed) || text !== Ed.host.clipboard) ? text : false);
 }
-readClipboard.gen = function* ([selection]) {
-  const text = clipboardText(selection, L.S.canSuspendHere());
+readClipboard.gen = function* ([selection, changed]) {
+  const text = clipboardText(selection, changed, L.S.canSuspendHere());
   return text instanceof Promise ? (yield new L.S.Block(text, 'read-clipboard')) as SchemeValue : text;
 };
 Ed.yankText = text => { L.call('emacs--yank-clipboard-text', [text]); };

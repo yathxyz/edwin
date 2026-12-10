@@ -115,32 +115,94 @@
   (let ((label (string-trim (display->string name))))
     (%set-selected-tab-name! (and (not (string-null? label)) label))))
 
+(define (window--page-size)
+  (max 1 (- (window-row-count) 2)))
+
+(define (window--emacs-page count)
+  (unless (or (zero? count) (scroll-linked-windows! count #t))
+    (let* ((target (capture-buffer-edit-target)) (p (point))
+           (row (motion--row target p count (motion--emacs-row-kind) 'edge)))
+      (when (= count (vector-ref row 5)) (motion--boundary count))
+      (goto-char (vector-ref row 0))
+      (recenter-point 'center)))
+  #f)
+
+(define-command (scroll-up-command #!optional arg)
+  "Scroll the text up nearly a full screen, or ARG rows."
+  (interactive "^P")
+  (window--emacs-page (if arg (prefix-numeric-value arg) (window--page-size))))
+
+(define-command (scroll-down-command #!optional arg)
+  "Scroll the text down nearly a full screen, or ARG rows."
+  (interactive "^P")
+  (window--emacs-page (- (if arg (prefix-numeric-value arg) (window--page-size)))))
+
+(define window--ink (regexp "[^ \\t]"))
+
+(define (window--row-first-ink row)
+  (let* ((beg (vector-ref row 0)) (end (vector-ref row 1))
+         (stop (min end (+ beg 4096)))
+         (at (regexp-match-index window--ink (buffer-substring beg stop))))
+    (cond (at (grapheme-start-position (+ beg at) 8192))
+          ((= stop end) (if (= beg end) beg (grapheme-offset-position end -1 beg)))
+          (else (user-error "Too much indentation on the selected row")))))
+
+(define (window--evil-scroll count advance?)
+  (unless (or (zero? count) (scroll-linked-windows! count advance?))
+    (let* ((target (capture-buffer-edit-target)) (p (point))
+           (old-top (window-text-start target))
+           (start (motion--row target old-top count 'visible 'edge))
+           (top (vector-ref start 0))
+           (place (cond (advance?
+                         (let ((row (motion--row target p count 'screen 'edge)))
+                           (if (= count (vector-ref row 5)) p (window--row-first-ink row))))
+                        ((= old-top top) p)
+                        ((< p top) (window--row-first-ink start))
+                        (else
+                         (let ((bottom (motion--row target top (- (max 1 (window-row-count)) 1) 'screen 'edge)))
+                           (if (> p (vector-ref bottom 1)) (window--row-first-ink bottom) p))))))
+      (window-text-start target top)
+      (goto-char place)))
+  #f)
+
 (define (window--scroll-half count)
   (or count (max 1 (quotient (window-row-count) 2))))
 
 (define (window--scroll-page count)
-  (* (- (window-row-count) 2) (or count 1)))
+  (* (window--page-size) (motion--count count)))
 
 (define-command (evil-scroll-down #!optional count)
   "Scroll the window and point down half a screen (C-d)."
   (interactive "<c>")
-  (scroll-window-by-lines (window--scroll-half count) #t))
+  (window--evil-scroll (window--scroll-half count) #t))
 (define-command (evil-scroll-up #!optional count)
   "Scroll the window and point up half a screen (C-u)."
   (interactive "<c>")
-  (scroll-window-by-lines (- (window--scroll-half count)) #t))
+  (window--evil-scroll (- (window--scroll-half count)) #t))
 (define-command (evil-scroll-page-down #!optional count)
   "Scroll down a screen (C-f)."
   (interactive "<c>")
-  (scroll-window-by-lines (window--scroll-page count) #t))
+  (window--evil-scroll (window--scroll-page count) #t))
 (define-command (evil-scroll-page-up #!optional count)
   "Scroll up a screen (C-b)."
   (interactive "<c>")
-  (scroll-window-by-lines (- (window--scroll-page count)) #t))
+  (window--evil-scroll (- (window--scroll-page count)) #t))
 (define-command (evil-scroll-line-down #!optional count)
   "Scroll the text up COUNT lines, keeping point on screen (C-e)."
   (interactive "<c>")
-  (scroll-window-by-lines (or count 1)))
+  (window--evil-scroll (motion--count count) #f))
+
+(define-command (evil-scroll-line-up #!optional count)
+  "Scroll the text down COUNT lines (C-y). Unprefixed native C-y yanks newer clipboard text instead."
+  (interactive "<c>")
+  (let* ((p (point)) (target (capture-buffer-edit-target))
+         (text (and (not count) (eq? last-command-event 'C-y) (not (buffer-read-only?))
+                    (read-clipboard 'clipboard #t))))
+    (unless (and (= p (point)) (buffer-edit-target-live? target))
+      (user-error "The scroll target changed"))
+    (if text (emacs--yank-clipboard-text text target)
+        (window--evil-scroll (- (motion--count count)) #f))))
+(set-command-cooperative! 'evil-scroll-line-up)
 
 (define-command (evil-scroll-line-to-top)
   "Scroll so the line with point is at the top (zt)."

@@ -46,6 +46,43 @@ pair and refuses insertion text with unpaired surrogates.
 natural line limits; `EXACT?` checks just the half-open span instead. In an
 excerpt list the checked span must fit in the active occurrence.
 
+`buffer-field-span TARGET POSITION AFFINITY` reads `#(BEG END FIELD)`, with
+`left` or `right` affinity at a field edge. `TARGET` comes from
+`capture-buffer-edit-target`. The query checks identity, revision and accessible
+occurrence; it reads the field run (or unpropertized gap) clipped to that
+range. Cost: O(log property runs), plus log projection lookups for a fence.
+
+`window-text-row TARGET POSITION OFFSET KIND BUDGET [CURSOR [COLUMN]]`
+traverses `physical`, `visible` (logical with folds applied), or `screen`
+(wrapped text) rows. It returns `#(BEG END NEXT COLUMN LANDING SHORT)`.
+`NEXT` is `#f` on the last row; `SHORT` is the signed count left over.
+`COLUMN` can be `#f` to use the origin's display column, a nonnegative cell
+column, or `edge` when only the row edges are needed. Positions are whole
+grapheme and CRLF gaps. The query checks the live target, bounds, marker
+ownership, point, folds and display geometry. A continuation belongs to
+one query; resumption may change the budget but not the other arguments.
+No query moves point or the viewport.
+
+Cached rows use indexed line, gap and column lookups. An uncached call takes
+at most 4,096 index steps, with a 2 ms deadline sampled at checkpoints.
+Plain ASCII detection reads at most 128 Ki UTF-16 units per newly indexed
+line; an unbreakable single-cell run uses arithmetic instead of per-cell
+entries. Scheme commands try at most four slices per row query before
+refusing. Screen rows describe text, not image, widget or comparison
+spacer rows. Browser wrapping uses the page's measured text width and cell
+metrics; proportional fallback glyphs or width-changing decorations can
+paint different breaks from the cell model.
+
+`window-goal-column KIND [COLUMN]` reads or remembers a column (`end` is also
+valid) at the current gap, isolated by window, buffer and editing cursor.
+Lookup and update are constant-time. `window-text-start TARGET [POSITION]`
+reads or sets the logical viewport anchor, checking the same target and a
+whole accessible row start before storing it. It uses indexed line and
+projection lookups. `scroll-linked-windows! COUNT MOVE-POINT?` delegates
+only to an active linked comparison, which already bounds viewport work.
+`read-clipboard SELECTION [CHANGED?]` can ignore the last text the editor
+wrote; this adds only a text comparison and does not change clipboard grants.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.

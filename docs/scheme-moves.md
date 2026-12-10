@@ -1,6 +1,6 @@
 # What remains in the TypeScript editor
 
-Inventory of shipped command policy, updated on `scheme-small-round`.
+Inventory of shipped command policy, updated on `scheme-fields-and-screen-lines`.
 Checked rows are complete. Lines are approximate source spans for command policy and its immediate helpers,
 not estimated savings; mixed rows include host code that stays. Rows can overlap.
 “None” means the current Scheme interface can implement the command policy.
@@ -36,7 +36,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | Moved | Emacs character and line-edge motions, Evil line-local `f/F/t/T` and repeats, and Avy character, pair, line and symbol/word jumps are Scheme. Evil paragraph motions were already Scheme; there are no standalone sentence commands. | Basic motions: −22 TS. Avy: −68 / +82 TS | Basic motions reuse grapheme, line and literal scans. Avy uses `window-visible-line-ranges` and `read-position-label`: the host owns visible geometry, label input and overlays. | Accessible bounds, folded lines, Unicode positions, and keeping a waiting motion bound to its original target |
 | Moved | `comment-line` (`M-;`) and Evil `gc` now use one checked Scheme plan. No `comment-dwim` or `comment-region` command is shipped. | 0 TS changed | Existing delimiter facts and pinned batch writer; the syntax lexer stays native. | No partial toggle on read-only text or a seam; retain CRLF and point |
 | Moved | Screen-wide Snipe (`s`/`S`, optional `f`/`F`/`t`/`T`, `;`/`,`) and Evil `H`/`M`/`L` are Scheme. | −36 / +39 TS | No new primitives. `window-visible-line-ranges` supplies clipped intervals in the active display or language projection. | Overlapping literal matches, folds, projection seams, counted motions and pending input. |
-| Host | Rope traversal, syntax caches, screen-line/fold geometry and vertical goal columns (`editor-prims.ts`, `evil-core.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Field boundaries and indexed screen rows beyond the viewport. Keep scan kernels and display state native. | Per-keystroke cost, accessible bounds, cached syntax invalidation and window-local goals |
+| Moved | Field-aware `C-a`/`C-e`, `C-n`/`C-p`, Evil `j`/`k`/`gj`/`gk`, and Emacs and Evil scroll commands are Scheme. | −148 / +415 TS for this round | Field and row queries, viewport and caret-goal state, and linked diff and clipboard access remain native. | Bounded wrap indexing, whole-grapheme display columns, independent windows, and refusal before changing point or start |
 | Host | Ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: define small facts and checked commits at the boundary, not a second editor engine | Preserve authority and atomicity; no full-rope copying, repaint or round-trip per character |
 | Moved | Explicit region indentation and rigid shifts, including Evil `>` `<` `=`, plan and publish in Scheme. | −26 / +73 TS | `syntax-indentation` supplies Lisp or tree-derived margins without editing; `check-edit-line-range!` checks natural rows in a list occurrence. TAB and native Lisp and tree rules stay. | One undo group, narrow boundaries, checked fence/excerpt writes |
 
@@ -54,8 +54,8 @@ the list.
 TAB arbitration and modal replay still depend on native input or syntax
 state. Defer notes until its owner resolves the design.
 
-The small pass of local command policy is complete. Further moves need
-interface-first rounds: fields and screen rows, layout and buffer lifecycle,
-process and history views, LSP, version control, notes, and agent views.
+Fields and screen rows were the first interface round. The remaining rounds
+wait for owner review: layout and buffer lifecycle, process and history views,
+LSP, version control, notes, and agent views.
 That does not count the renderer, authority checks, storage, or other host
 mechanisms as migration work.
