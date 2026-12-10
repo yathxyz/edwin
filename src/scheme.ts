@@ -486,9 +486,10 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
   }
   function eof() { throw new SchemeError('end-of-file', 'Unexpected end of input'); }
   function readString(end = '"') {
-    i++; let s = '';
+    let start = ++i, s = '';
     while (i < src.length && src[i] !== end) {
       if (src[i] === '\\') {
+        s += src.slice(start, i);
         i++; const e = src[i++];
         if (e === undefined) eof();
         if (e === 'n') s += '\n'; else if (e === 't') s += '\t'; else if (e === 'r') s += '\r'; else if (e === 'e') s += '\x1b'; else if (e === 'a') s += '\x07';
@@ -505,10 +506,11 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
         }
         else if (e === '\n') { while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++; }
         else s += e;
-      } else s += src[i++];
+        start = i;
+      } else i++;
     }
     if (i >= src.length) eof();
-    i++; return s;
+    return s + src.slice(start, i++);
   }
   function readChar() {
     i += 2;
