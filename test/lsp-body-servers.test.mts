@@ -159,6 +159,7 @@ test('TypeScript: rename and organize imports write only the quoted Markdown bod
     "> import { zebra as stripes, apple } from './constants';",
     '> const ordinaryName = stripes + apple;',
     '  > console.log(ordinaryName);',
+    '> const checkImport: "ready" = stripes;',
     '> ```', '', 'Keep this prose and ordinaryName unchanged.', '',
   ].join('\n');
   const file = put('writes/notes.md', original);
@@ -180,6 +181,11 @@ test('TypeScript: rename and organize imports write only the quoted Markdown bod
   const virtual = fileURLToPath(uri);
   assert.equal(dirname(virtual), root);
   assert.equal(existsSync(virtual), false);
+  // didOpen and a local rename can both precede semantic project loading.
+  // This diagnostic requires resolving the alias to the real export: `any`
+  // would be assignable and would not produce it.
+  await until(() => Ed.lsp.diagnostics(view).some((d: { message: string }) =>
+    d.message.includes('not assignable') && d.message.includes('"ready"')), 'semantic analysis of the real import', 12_000);
 
   const type = (text: string) => { for (const ch of text) Ed.feedKey(ch === ' ' ? 'SPC' : ch); };
   const done = async () => { await until(() => E.running === 0, 'body edit to finish'); await Ed.whenIdle(); };
