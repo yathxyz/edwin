@@ -290,10 +290,11 @@ test('R16.7 a full disk during save: the client gets an error, the file keeps it
   fs.rmSync(dir.root, { recursive: true, force: true });
 });
 
-test('R16.7 a full disk during journal append: the edit is refused and rolled back, the buffer goes read-only until a save', async () => {
+test('R16.7 a full journal rolls back edits and refuses a clean save receipt until recovery', async t => {
   const dir = makeDir();
   fs.writeFileSync(path.join(dir.dirs.notes, 'j.md'), 'text\n');
   let child = await startEdwind(dir);
+  t.after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const a = new EditClient(dir.cfg.socket); await a.connect(); await a.hello();
   await a.open('j.md');
   assert.equal((await a.edit('j.md', 0, [[0, '', 'ok ']])).t, 'ack');
@@ -314,21 +315,23 @@ test('R16.7 a full disk during journal append: the edit is refused and rolled ba
   // The resend of the refused batch is refused the same way (nothing was recorded for its seq).
   b.send({ t: 'edit', buf: 'j.md', base: 1, seq: 1, ops: [[0, '', 'lost ']] });
   assert.equal((await b.next(m => m.t === 'error' || m.t === 'ack')).code, 'read_only');
-  // A save (which needs no journal append) clears the condition and compacts; the next append fails again
-  // only because the fault is still injected, which is what a still-full disk does.
+  // The owner volume has room, but recording its new receipt requires a journal append.
   const s = await b.request({ t: 'save', buf: 'j.md' });
-  assert.equal(s.value.saved, true);
-  const m2 = await c.next(m => m.t === 'meta' && m.buf === 'j.md' && m.readOnly === false);
-  assert.equal(m2.readOnly, false);
+  assert.equal(s.t, 'error');
+  assert.equal(s.written, true);
+  assert.match(s.msg, /written.*reconcil/i);
+  assert.equal(fs.readFileSync(path.join(dir.dirs.notes, 'j.md'), 'utf8'), 'ok text\n');
   b.close(); c.close(); await stopEdwind(child);
-  // With space again: the journal is whole and the buffer takes edits.
+  // With space again, the unproved receipt still requires reconciliation, not another write.
   child = await startEdwind(dir);
   assert.equal(checkOk(dir.file).ok, true);
   const d = new EditClient(dir.cfg.socket); await d.connect(); await d.hello();
   const o2 = await d.open('j.md'); assert.equal(o2.text, 'ok text\n'); assert.equal(o2.meta!.readOnly, false);
+  assert.equal(o2.meta!.modified, true);
+  assert.equal((await d.request({ t: 'save', buf: 'j.md' })).t, 'error');
+  assert.equal((await d.request({ t: 'revert', buf: 'j.md' })).value.saved, true);
   assert.equal((await d.edit('j.md', o2.ver!, [[0, '', 'again ']])).t, 'ack');
   d.close(); await stopEdwind(child);
-  fs.rmSync(dir.root, { recursive: true, force: true });
 });
 
 test('R16.7 a journal write that fails after its bytes landed is truncated, so a restart never replays a refused edit', async () => {
