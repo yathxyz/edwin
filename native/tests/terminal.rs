@@ -4032,7 +4032,9 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     t.esc();
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();
-    t.keys_until(":wq\r", b"not quitting");
+    // :wq now awaits the save itself; the file error returns before quit is called.
+    t.keys_until(":wq\r", b"file-error:");
+    assert!(b.is_dir(), "the refused save must not replace the new occupant");
     t.reap(false);
     assert!(t.status.is_none(), "edwinclient quit after a refused save");
     t.keys(":q!\r");
