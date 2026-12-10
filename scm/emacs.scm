@@ -752,16 +752,30 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
                          (if suffix (cons (vector end end suffix) plan) plan))))
           (loop (cdr rows) (cons (if uncomment? (vector beg a "") (vector beg beg prefix)) tail))))))
 
+(define (comment--check-block-row text open close start end a)
+  ;; Only strip a single, non-overlapping pair. A stray token (even in a
+  ;; quoted string) could terminate a newly inserted comment or become code.
+  (when (if a
+            (let ((body (+ start (string-length open))) (tail (- end (string-length close))))
+              (or (> body tail)
+                  (not (equal? tail (buffer-find-string close body end)))
+                  (buffer-find-string open body tail)))
+            (or (string-contains text open) (string-contains text close)))
+    (user-error "Cannot toggle ambiguous block comment delimiters")))
+
 (define (comment--plan beg lines)
   (let* ((delims (comment-delimiters)) (open (car delims)) (close (cdr delims))
          (prefix (string-append open " ")) (suffix (and (not (string-null? close)) (string-append " " close)))
-         (leader (regexp (string-append "^([ \t]*)(" (comment--opener-re open) " ?)?")))
+         (leader (regexp (string-append "^([ \t]*)(" (if suffix (regexp-quote open) (comment--opener-re open)) " ?)?")))
          (list? (excerpt-list-buffer?)) (hi (point-max)) (size (buffer-size #f #t)))
     (save-excursion
+      (check-edit-line-range! beg beg #t)
       (goto-char beg)
       ;; A hit can look like EOF even when the counted line is hidden.
       (when list? (evil--list-line-end lines))
       (let ((first (line-beginning-position)))
+        (when (and suffix (block-comment-continuation? first open close))
+          (user-error "Cannot toggle lines inside a block comment"))
         (let scan ((s first) (left lines) (rows '()) (uncomment? #t))
           (let* ((eol (line-end-position))
                  (end (if (and (<= eol size) (string=? (%line-terminator) "\r\n")) (- eol 1) eol))
@@ -773,23 +787,27 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
                  (z (if (and a suffix (<= a (- end (string-length close))))
                         (max a (- end (string-length (if (string-suffix? suffix text) suffix close)))) end))
                  (blank? (= start end))
-                 (rows (if blank? rows (cons (vector start end a z) rows)))
-                 (uncomment? (and uncomment? (or blank? a))))
+                 (next-rows (if blank? rows (cons (vector start end a z) rows)))
+                 (all-commented? (and uncomment? (or blank? a))))
+            (when (and suffix (not blank?))
+              (when (and (pair? rows) (if a (not uncomment?) uncomment?))
+                (user-error "Cannot mix block comments with uncommented lines"))
+              (comment--check-block-row text open close start end a))
             (if (or (= left 1) (>= eol hi))
                 (begin
                   (when list?
                     (check-edit-line-range! first s)
                     (check-edit-line-range! first end #t))
-                  (comment--splices rows uncomment? prefix suffix))
+                  (comment--splices next-rows all-commented? prefix suffix))
                 (begin
                   (goto-char (+ eol 1))
-                  (scan (point) (- left 1) rows uncomment?)))))))))
+                  (scan (point) (- left 1) next-rows all-commented?)))))))))
 
 (define (comment-toggle-lines beg lines)
   "Comment out the LINES lines from the one BEG is on, in the mode's comment syntax, or back in when every
 non-blank one is commented. An opener of one character repeated counts and strips with any more of it, and ;;
-as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not; a block opener (<!--) counts only as
-itself. gc and M-; both use this."
+as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not. Block delimiters must be a single
+pair on every non-blank line or absent from every line; ambiguous or mixed blocks are refused. gc and M-; both use this."
   (when (positive? lines)
     (call-with-checked-text-write
      (lambda ()

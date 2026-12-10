@@ -1139,6 +1139,25 @@ D('syntax-text-class-at', 'POSITION', 'Class of the character at POSITION (code,
   const cls = Ed.isLisp(b) ? Ed.lexOf(b) : codeClasses(b);
   return cls ? intern(cls[p] === Ed.C.CMT ? 'comment' : cls[p] === Ed.C.STR || cls[p] === Ed.C.DOC ? 'string' : 'code') : false;
 });
+D('block-comment-continuation?', 'BOL OPEN CLOSE', 'Could a non-nesting OPEN … CLOSE block begun on an earlier row enclose this line? Uses the owning text, including context outside a narrowed range or excerpt-list occurrence.', ([position, opening, closing]: SchemeValue[]) => {
+  const b = cur(), p = displayGap(b, position), open = str(opening), close = str(closing);
+  if (!open || !close) return signal('args-out-of-range', 'Expected nonempty block delimiters');
+  let inside = false;
+  const inspect: EdListLineRangeResolver = (text, offset, owner) => {
+    const bol = p + offset;
+    if (bol && text.charCodeAt(bol - 1) !== 10) return signal('user-error', 'Block comment needs a complete line');
+    const last = bol < open.length ? -1 : text.lastIndexOf(open, bol - open.length);
+    if (last >= 0 && (bol < close.length || text.lastIndexOf(close, bol - close.length) < last + open.length)) {
+      // Disambiguate an apparent opener inside a program string. In prose or
+      // an unpublished draft there is no trustworthy lexer: stay conservative.
+      inside = text !== owner.rope || !Ed.modeChain(owner.mode).includes('prog-mode') ||
+        Ed.codeLexOf(owner, null, open, close)[bol - 1] === Ed.C.CMT;
+    }
+    return [bol, bol];
+  };
+  if (!Ed.resolveListLineRange(b, inspect, [p, p])) inspect(b.rope, 0, b);
+  return inside;
+});
 /* The bracket matching the bracket at K, counting only the brackets CODE (codeClasses) classes as code. */
 function matchBracket(b: EdBuffer, k: number, code: Uint8Array | null): number | null {
   const t = b.rope, ch = t.at(k)!;

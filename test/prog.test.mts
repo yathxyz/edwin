@@ -104,10 +104,14 @@ test('gc in Markdown wraps each line in an HTML comment and unwraps it; a line i
   assert.equal(ed.text(), '<!-- one -->\n  <!-- two -->\n');
   await ed.type('Vjgc');
   assert.equal(ed.text(), 'one\n  two\n');
-  // A line that opens but does not close a comment is not commented, so the range is commented again.
-  await buffer('md', '<!-- a\nb -->\n');
-  await ed.type('Vjgc');
-  assert.equal(ed.text(), '<!-- <!-- a -->\n<!-- b --> -->\n');
+  // The range crosses a single multiline block; gc must not nest a pair around each row.
+  const b = await buffer('md', '<!-- a\nb -->\n');
+  await ed.type('Vj');
+  const selection = [b.visual, b.pt, b.mark, b.markActive];
+  await ed.type('gc');
+  assert.equal(ed.text(), '<!-- a\nb -->\n');
+  assert.deepEqual([b.visual, b.pt, b.mark, b.markActive], selection);
+  assert.match(ed.E.echo, /block comment/i);
 });
 
 test('a mode with block comments only: gc and M-; use its delimiters', async () => {
@@ -139,10 +143,11 @@ test('M-; (comment-line) uses the mode: ;; in Scheme, # in .nix, <!-- --> in Mar
   assert.equal(ed.text(), '<!-- one -->\n');
   await ed.keys('M-;');
   assert.equal(ed.text(), 'one\n');
-  // As gc: a line that opens a comment but does not close it is not commented, so M-; wraps it again.
+  // Toggling just the opener of a multiline comment must not wrap it, either.
   await buffer('md', '<!-- a\nb -->\n');
   await ed.keys('M-;');
-  assert.equal(ed.text(), '<!-- <!-- a -->\nb -->\n');
+  assert.equal(ed.text(), '<!-- a\nb -->\n');
+  assert.match(ed.E.echo, /block comment/i);
 });
 
 test('M-; still strips any run of a one-character opener: ;;; Header and ; x', async () => {
