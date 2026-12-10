@@ -500,6 +500,13 @@ test('explicit formatting in an inline fence never gives the formatter the Markd
   await command('format-buffer');
   assert.equal(note.text, original, 'explicit format-buffer must not replace the note');
   assert.match(E.echo, /source.*formatter/i);
+  // An unknown language has no inline editing facade to intercept M-x.
+  Ed.replaceText(note, note.text.indexOf('python'), note.text.indexOf('python') + 6, 'unrecognized');
+  place('abc', 1);
+  const unknown = note.text;
+  await command('format-buffer');
+  assert.equal(note.text, unknown);
+  assert.match(E.echo, /source.*formatter/i);
 });
 
 test('real-file hover refuses unsent changes instead of mixing the caret and didOpen snapshots', async () => {

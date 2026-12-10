@@ -119,8 +119,12 @@ function keepLines(b: EdBuffer, old: string) {
    words on what was left). */
 interface FormatResult { changed: boolean; failed: boolean; msg: string }
 
-async function runFormatter(b: EdBuffer): Promise<FormatResult> {
-  if (b.excerpt) signal('user-error', 'Visit the source to run a file formatter');
+async function runFormatter(b: EdBuffer, onSave = false): Promise<FormatResult> {
+  // Unknown fence languages have no inline facade. The explicit command still
+  // cannot hand their note to a formatter; an intentional file save can.
+  const body = !onSave && !b.excerpt && H.fenceBody?.(b, b.pt);
+  if (b.excerpt || body && b.pt >= body.start && b.pt < body.close)
+    signal('user-error', 'Visit the source outside the fence to run a file formatter');
   const why = Ed.proc.refusal();
   if (why) signal('process-error', `format-buffer: ${why}`);
   if (H.remoteFiles?.isPath(b.file)) signal('user-error', 'format-buffer: local formatters do not run on SSH files');
@@ -209,7 +213,7 @@ async function beforeSave(bs: EdBuffer[]): Promise<() => void> {
   for (const b of bs) {
     if (!E.buffers.includes(b) || !formatsOnSave(b)) continue;
     try {
-      const r = await runFormatter(b);
+      const r = await runFormatter(b, true);
       if (r.failed) why.push(`${r.msg}; ${b.name} is saved as it was`);
     } catch (e) {
       if (L.isQuit(e)) throw e;
