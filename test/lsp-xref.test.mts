@@ -534,6 +534,35 @@ test('inline definition jumps within the original note after unchanged relocatio
   assert.equal(note.pt, note.text.indexOf('use'), E.echo);
 });
 
+test('body definitions accept equivalent localhost file URIs', async () => {
+  const f = fake();
+  const pr = project('body-localhost', { 'note.md': noteText });
+  const note = visitNote(pr['note.md']);
+  const req = await askBody(f, 'M-.', DEFINITION);
+  const alias = req.textDocument.uri.replace('file://', 'file://LOCALHOST').replace(/\.ts$/, '.%74s');
+  f.answer({ [DEFINITION]: { result: { uri: alias, range: range(0, 2, 0, 5) } } });
+  await done();
+  assert.equal(E.current, note);
+  assert.equal(note.pt, note.text.indexOf('def'), E.echo);
+});
+
+test('an allocated body basename is an ordinary file name in another directory', async () => {
+  const f = fake();
+  const pr = project('body-same-basename', { 'note.md': noteText });
+  const note = visitNote(pr['note.md']);
+  const req = await askBody(f, 'M-.', DEFINITION);
+  const dir = path.join(pr.dir, 'other');
+  fs.mkdirSync(dir);
+  const target = path.join(dir, path.basename(fileURLToPath(req.textDocument.uri)));
+  fs.writeFileSync(target, 'ordinary file\n');
+  f.answer({ [DEFINITION]: { result: loc(target, 0, 2) } });
+  await done();
+  assert.notEqual(E.current, note, E.echo);
+  assert.equal(E.current.file, target);
+  assert.equal(E.current.pt, 2);
+  assert.ok(Ed.lsp.sessionOf(E.current), 'the visited file can use its own language server');
+});
+
 test('explicit body references validate every UTF-16 range and keep RET, next-error and back in the fileless view', async () => {
   const f = fake();
   const pr = project('body-references', { 'note.md': noteText });
@@ -628,7 +657,8 @@ test('live other occurrences, stale xref rows, and tombstoned URIs never fall ba
   assert.equal(E.current, xr);
   assert.match(E.echo, /code body location is no longer available/);
   const real = L.call('find-file', [pr['code.fake']]) as Buf;
-  f.answer({ [DEFINITION]: { result: loc(p, 0, 0) }, 'workspace/symbol': { result: [
+  const localhost = { ...loc(p, 0, 0), uri: u.replace('file://', 'file://localhost') };
+  f.answer({ [DEFINITION]: { result: localhost }, 'workspace/symbol': { result: [
     { name: 'wrong', kind: 12, location: loc(p, 0, 0) },
     { name: 'right', kind: 12, location: loc(real.file!, 0, 0) },
   ] } });

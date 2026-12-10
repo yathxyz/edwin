@@ -73,8 +73,8 @@ Edwin chooses the sibling's extension for the editing mode or a recognized
 dialect (for example, `.sh` for Bash and `.cs` for C#). It refuses attachment
 when no extension is known, even if a server is configured for the mode.
 
-The server sees one unsaved sibling document per occurrence, with the
-language's extension, no Markdown prefixes and no file on disk. Two views of
+The server sees one unsaved sibling document per occurrence, with no
+Markdown prefixes and no file created by Edwin. Two views of
 the same block share diagnostics and a document. Relative imports resolve
 from the note's directory. Distinct documents do not imply distinct language
 scopes: for example, TypeScript treats top-level declarations in script-mode
@@ -84,6 +84,12 @@ Changing the language or retiring the occurrence closes the document.
 A maximum of 16 body documents can be open at once. The next attachment is
 refused rather than evicting an active block. Use `C-u 0 M-x eglot-mode` in a
 block, or close its note, to free a slot.
+
+Edwin watches for a real file appearing at an active sibling name. When it
+detects one, it closes the body document and never reuses that name for a
+body. This is observation, not a file lock: another process can create the
+file, and a server reading directly from disk could see it before Edwin
+detects the collision.
 
 Late answers are discarded when the initiating window, occurrence, or text
 changes. Definitions in real files retain the usual file-visit protections;

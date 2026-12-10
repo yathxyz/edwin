@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import type { Edwin } from './headless.mts';
@@ -188,6 +188,22 @@ test('unsent edits, old/future versions, ambiguous publishes, restart and close 
   await command('flymake-show-project-diagnostics');
   assert.equal(E.current.text, 'No diagnostics\n', 'a late publish on a retired URI is not a real-file diagnostic');
   assertNoVisit(doc.uri);
+});
+
+test('renaming a real file onto an idle body clears its diagnostics and closes it', async t => {
+  t.after(() => Ed.lsp.shutdownAll());
+  const { note, doc, session } = await openNote('collision.md');
+  await publish(session, doc.uri, [diagnostic(0, 2, 0, 5, 'before collision')], doc.version);
+  assert.match(counts(), /\bE1\b/);
+
+  const sibling = fileURLToPath(doc.uri);
+  renameSync(put('incoming.scm', 'real file\n'), sibling);
+  await until(() => sent('textDocument/didClose', doc.uri).length === 1, 'collision to close the idle body', 1500);
+  assert.doesNotMatch(counts(), /\bE1\b/);
+  assert.deepEqual(placed(note), []);
+  await publish(session, doc.uri.replace('file://', 'file://localhost'),
+    [diagnostic(0, 2, 0, 5, 'after collision')], doc.version);
+  assert.deepEqual(placed(note), [], 'late diagnostics cannot revive the retired overlay');
 });
 
 test('project diagnostics for an adjacent empty body visit the excerpt, not the closer', async t => {

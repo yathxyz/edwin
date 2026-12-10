@@ -137,11 +137,11 @@ fs.writeFileSync(script, FAKE);
 let logs = 0;
 type Line = { pid: number; method: string; params: Record<string, unknown> | string };
 /* A fresh log, and the stand-in declared for MODE with textDocumentSync SYNC. */
-function fake(sync: unknown, { mode = 'fake-mode', name = 'fake', crash = '' } = {}) {
+function fake(sync: unknown, { mode = 'fake-mode', name = 'fake', crash = '', settings = '#f' } = {}) {
   const log = path.join(tmp, `log-${++logs}`);
   fs.writeFileSync(log, '');
   const argv = [process.execPath, script, log, sync === undefined ? 'absent' : JSON.stringify(sync), ...(crash ? [crash] : [])];
-  L.evalText(`(define-language-server '${name} :modes '(${mode}) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')}))`);
+  L.evalText(`(define-language-server '${name} :modes '(${mode}) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')})${settings === '#f' ? '' : ` :settings ${settings}`})`);
   const lines = (): Line[] => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => {
     const [pid, method] = l.split(' ', 2), rest = l.slice(pid.length + method.length + 2);
     return { pid: Number(pid), method, params: method === 'error' ? rest : JSON.parse(rest) };
@@ -337,6 +337,104 @@ test('fenced document limit refuses the next block without eviction; releasing o
   const opens = f.of('textDocument/didOpen').map(o => o.textDocument.uri);
   assert.equal(new Set(opens).size, 17); assert.deepEqual(f.of('textDocument/didClose'), [{ textDocument: { uri: opens[0] } }]);
 });
+test('fenced startup releases a document when initialization reveals it cannot sync', async () => {
+  const f = fake(0, { mode: 'python-mode' });
+  const b = fencedNote('fenced incapable startup', '~~~python\nx\n~~~\n');
+  b.pt = b.text.indexOf('x');
+  const launching = run('eglot', b);
+  const s = Ed.lsp.sessionOf(b);
+  await launching;
+  await Ed.lsp.ready(s);
+  assert.equal(Ed.lsp.sessionOf(b), null, 'the first attachment is not retained');
+  assert.match(E.echo, /cannot sync this unsaved fence document/);
+  await s.conn.request('fake/text', { uri: '' });
+  assert.deepEqual(f.of('textDocument/didOpen'), []);
+});
+test('fenced attachments to an already-running incapable server are refused without filling the slots', async () => {
+  const f = fake(0, { mode: 'python-mode' });
+  const g = fake(1, { mode: 'typescript-mode', name: 'another' });
+  const b = fencedNote('fenced incapable running', '~~~python\nx\n~~~\n'.repeat(16) + '~~~typescript\ny\n~~~\n'.repeat(16));
+  const rows = [...b.text.matchAll(/\n[x-y]\n/g)].map((m: RegExpMatchArray) => m.index! + 1);
+  b.pt = rows[0];
+  await run('eglot', b);
+  const s = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(s);
+  const responses = [];
+  for (const pt of rows.slice(1, 16)) {
+    b.pt = pt;
+    try { await run('eglot', b); responses.push(null); }
+    catch (e) { responses.push(String(e)); }
+  }
+  for (const pt of rows.slice(16)) { b.pt = pt; await run('eglot', b); }
+  const capable = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(capable);
+  await capable.conn.request('fake/text', { uri: '' });
+  assert.equal(g.of('textDocument/didOpen').length, 16);
+  assert.ok(responses.every(response => /cannot sync this unsaved fence document/.test(response ?? '')), JSON.stringify(responses));
+  await s.conn.request('fake/text', { uri: '' });
+  assert.deepEqual(f.of('textDocument/didOpen'), []);
+});
+test('fenced attachment reserves the last slot during reentrant settings and frees it when settings throw', async () => {
+  const f = fake(1, { mode: 'python-mode' });
+  const b = fencedNote('fenced reserve slot', '~~~python\nx\n~~~\n'.repeat(16) + '~~~typescript\ny\n~~~\n');
+  const rows = [...b.text.matchAll(/\n[x-y]\n/g)].map((m: RegExpMatchArray) => m.index! + 1);
+  const nested = Ed.makeFenceExcerpt(b, rows[15], 'nested settings target');
+  for (const pt of rows.slice(0, 15)) { b.pt = pt; await run('eglot', b); }
+  const python = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(python);
+  let refusal = '';
+  L.D('test-fence-reserve-last-slot', '', '', () => {
+    try { Ed.lsp.start(nested); } catch (e) { refusal = Ed.errorText(e); }
+    return false;
+  });
+  const g = fake(1, { mode: 'typescript-mode', name: 'another', settings: '(lambda (root) (test-fence-reserve-last-slot))' });
+  b.pt = rows[16];
+  await run('eglot', b);
+  const typescript = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(typescript);
+  await python.conn.request('fake/text', { uri: '' });
+  await typescript.conn.request('fake/text', { uri: '' });
+  assert.equal(f.of('textDocument/didOpen').length + g.of('textDocument/didOpen').length, 16, 'settings must not open a seventeenth fence');
+  assert.match(refusal, /16 fence documents/);
+
+  run('eglot-mode', b, [0]);
+  const failing = { mode: 'typescript-mode', name: 'fenced-failing-settings' };
+  fake(1, { ...failing, settings: '(lambda (root) (error "fence settings failed"))' });
+  assert.throws(() => run('eglot', b), /fence settings failed/);
+  assert.equal(Ed.lsp.sessionOf(b), null);
+  const fixed = fake(1, failing);
+  await run('eglot', b);
+  const retried = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(retried);
+  await retried.conn.request('fake/text', { uri: '' });
+  assert.equal(fixed.of('textDocument/didOpen')[0].textDocument.text, 'y');
+});
+test('fenced settings cannot reentrantly attach an excerpt of the same occurrence after it moves', async () => {
+  const b = fencedNote('fenced reserve occurrence', '~~~python\nx\n~~~\n');
+  b.pt = b.text.indexOf('x');
+  const v = Ed.makeFenceExcerpt(b, b.pt, 'same occurrence');
+  let attempted = false, refusal = '', nested: Edwin;
+  L.D('test-fence-reserve-occurrence', '', '', () => {
+    if (attempted) return false;
+    attempted = true;
+    Ed.replaceText(b, 0, 0, 'intro\n');
+    try { nested = Ed.lsp.start(v); } catch (e) { refusal = Ed.errorText(e); }
+    return false;
+  });
+  const f = fake(1, { mode: 'python-mode', settings: '(lambda (root) (test-fence-reserve-occurrence))' });
+  const outer = Ed.lsp.start(b);
+  try {
+    for (const s of new Set([outer, nested].filter(Boolean))) {
+      await Ed.lsp.ready(s);
+      await s.conn.request('fake/text', { uri: '' });
+    }
+    assert.deepEqual(f.of('textDocument/didOpen').map(o => o.textDocument.text), ['x']);
+    assert.match(refusal, /fence attachment is already in progress/);
+    assert.equal(Ed.lsp.sessionOf(v), outer);
+  } finally {
+    if (nested && nested !== outer) await Ed.lsp.shutdown(nested);
+  }
+});
 test('fenced documents can read a read-only source; masking or a sibling file collision closes the handle', async () => {
   const f = fake(1, { mode: 'python-mode' });
   const b = fencedNote('fenced mask', '~~~python\nabc\n~~~\n');
@@ -357,7 +455,7 @@ test('fenced documents can read a read-only source; masking or a sibling file co
   assert.notEqual(second.uri, first.uri);
   const actual = new URL(second.uri);
   fs.writeFileSync(actual, 'a real file now occupies this name');
-  Ed.lsp.flush(v); await barrier();
+  await until(() => f.of('textDocument/didClose').some(m => m.textDocument.uri === second.uri), 'idle collision to close the body', 1500);
   assert.equal(await s.conn.request('fake/text', { uri: second.uri }), null);
   assert.equal(Ed.lsp.sessionOf(v), null);
   await run('eglot', v); await barrier();

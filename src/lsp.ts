@@ -143,18 +143,44 @@ interface Doc {
 
 /* A reader pins the existing excerpt projection, not its own editable copy.
    The pin, not the note or any particular window, occupies one session slot. */
-interface BodyHandle { view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; uri: string; s: Session }
+interface BodyHandle { view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; s: Session }
 const BODY_LIMIT = 16;
+const BODY_SYNC_ERROR = 'The server cannot sync this unsaved fence document';
 const bodyHandles = new Map<string, BodyHandle>(), byReader = new WeakMap<EdBuffer, BodyHandle>();
+/* Reservations are visible to nested starts, but not usable as attached documents. */
+const pendingBodies = new Set<{ owner: EdBuffer; open: number; view: EdBuffer | null }>();
+/* Keep allocated names after close: a late URI must never become an ordinary file target. */
+const allocatedBodyPaths = new Set<string>();
 let bodyNamespace = '', bodySequence = 0;
-const reservedBodyPath = (p: string) => !!bodyNamespace && p.slice(p.lastIndexOf('/') + 1).startsWith(bodyNamespace);
+const reservedBodyPath = (p: string) => allocatedBodyPaths.has(p);
+let bodyWatch: ReturnType<typeof setInterval> | null = null;
 // lstat when available: a dangling symlink also occupies the sibling name.
 const occupied = (f: EdHostFiles, p: string) => f.tree ? !!f.tree.entry(p) : f.exists(p);
-function ownsBody(h: BodyHandle) {
-  return h.owner.file === h.file && h.owner.mode === h.ownerMode && !h.owner.shared && !h.owner.fileFormat?.binary;
+function allocateBodyPath(f: EdHostFiles, file: string, ext: string) {
+  bodyNamespace ||= 'edwin-fence-' + crypto.randomUUID() + '-';
+  const dir = parentOf(f.resolve(file));
+  let path: string;
+  do { path = join(dir, bodyNamespace + (++bodySequence) + '.' + ext); }
+  while (occupied(f, path) || E.buffers.some(b => b.file && f.resolve(b.file) === path));
+  return path;
+}
+function trackBody(h: BodyHandle) {
+  allocatedBodyPaths.add(h.path);
+  bodyHandles.set(h.path, h); byReader.set(h.view, h);
+  if (bodyWatch !== null) return;
+  // The host can stat exact names even when nothing visits the directory or watches it for the server.
+  bodyWatch = setInterval(() => {
+    const f = Ed.host.files!;
+    for (const body of bodyHandles.values()) if (occupied(f, body.path)) releaseBody(body);
+  }, 250);
+  rewatch();
+}
+function ownsBody(owner: EdBuffer, file: string, mode: string) {
+  return owner.file === file && owner.mode === mode && !owner.shared && !owner.fileFormat?.binary;
 }
 function eligibleBody(h: BodyHandle) {
-  return ownsBody(h) && !!Ed.excerptBounds(h.view) && h.s.root === rootOf(h.owner) && !occupied(Ed.host.files!, h.path);
+  return ownsBody(h.owner, h.file, h.ownerMode) && !!Ed.excerptBounds(h.view) &&
+    h.s.root === rootOf(h.owner) && !occupied(Ed.host.files!, h.path);
 }
 function bodyBounds(b: EdBuffer) {
   if (b.excerpt) return Ed.excerptBounds(b);
@@ -174,14 +200,21 @@ function existingBody(b: EdBuffer) {
 function releaseBody(h: BodyHandle) {
   if (bodyHandles.get(h.path) !== h) return;
   bodyHandles.delete(h.path);
-  detach(h.view);
-  byReader.delete(h.view);
-  Ed.releaseExcerpt(h.view);
+  if (!bodyHandles.size) {
+    clearInterval(bodyWatch!);
+    bodyWatch = null;
+    rewatch();
+  }
+  try { detach(h.view); }
+  finally {
+    byReader.delete(h.view);
+    Ed.releaseExcerpt(h.view);
+  }
 }
 function readerChanged(b: EdBuffer, available: boolean) {
   const h = byReader.get(b);
   if (!h) return;
-  if (!available || !ownsBody(h)) { releaseBody(h); return; }
+  if (!available || !ownsBody(h.owner, h.file, h.ownerMode)) { releaseBody(h); return; }
   const d = docs.get(b);
   if (d && d.checked !== b.ver) scheduleChange(b, d);
   bodyDiagnosticsChanged(h);
@@ -206,35 +239,61 @@ function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle 
   }
   const bounds = saved && (b.excerpt ? H.fenceBody?.(owner, saved.open) : saved);
   if (!bounds) return signal('user-error', 'This fence is unavailable');
-  const mode = L.call('fence-language-mode', [bounds.lang]);
-  const server = mode instanceof L.S.Sym && serverForMode(mode.name);
+  for (const p of pendingBodies) if (p.owner === owner && (p.view ? Ed.excerptBounds(p.view)?.open : p.open) === bounds.open)
+    return signal('user-error', 'This fence attachment is already in progress');
+  const file = owner.file, ownerMode = owner.mode, version = owner.ver;
+  let mode: SchemeValue = false;
   if (had) {
+    mode = L.call('fence-language-mode', [bounds.lang]);
+    const server = mode instanceof L.S.Sym && serverForMode(mode.name);
     if (server && had.s.name === server.name && eligibleBody(had)) {
       if (had.s.state === 'failed') sessionAt(server, root, interactive);
       return had;
     }
     releaseBody(had);
   }
-  if (!(mode instanceof L.S.Sym) || !server) return signal('user-error', `No language server is declared for fence language ${bounds.lang}`);
-  if (bodyHandles.size >= BODY_LIMIT) return signal('user-error', `The ${BODY_LIMIT} fence documents are in use; turn off eglot-mode in one to release it`);
-  const ext = L.call('fence-document-extension', [mode, bounds.lang]);
-  if (typeof ext !== 'string' || !/^[a-z0-9]+$/i.test(ext)) return signal('user-error', 'No safe file extension for this fence mode');
-  bodyNamespace ||= 'edwin-fence-' + crypto.randomUUID() + '-';
-  const dir = parentOf(f.resolve(owner.file));
-  let path: string;
-  do { path = join(dir, bodyNamespace + (++bodySequence) + '.' + ext); }
-  while (occupied(f, path) || E.buffers.some(buf => buf.file && f.resolve(buf.file) === path));
-  const view = Ed.observeFence(owner, bounds, readerChanged);
+  if (bodyHandles.size + pendingBodies.size >= BODY_LIMIT)
+    return signal('user-error', `The ${BODY_LIMIT} fence documents are in use; turn off eglot-mode in one to release it`);
+  const pending = { owner, open: bounds.open, view: null as EdBuffer | null };
+  pendingBodies.add(pending);
+  let s: Session | undefined, h: BodyHandle;
   try {
-    const s = sessionAt(server, root, interactive);
-    const h = { view, owner, file: owner.file, ownerMode: owner.mode, path, uri: uri(path), s };
-    bodyHandles.set(path, h); byReader.set(view, h); attach(s, view);
-    return h;
-  } catch (e) { Ed.releaseExcerpt(view); throw e; }
+    if (!had) mode = L.call('fence-language-mode', [bounds.lang]);
+    const server = mode instanceof L.S.Sym && serverForMode(mode.name);
+    if (!(mode instanceof L.S.Sym) || !server)
+      return signal('user-error', `No language server is declared for fence language ${bounds.lang}`);
+    const ext = L.call('fence-document-extension', [mode, bounds.lang]);
+    if (typeof ext !== 'string' || !/^[a-z0-9]+$/i.test(ext)) return signal('user-error', 'No safe file extension for this fence mode');
+    if (owner.ver !== version) return signal('user-error', 'This fence is unavailable');
+    const view = pending.view = Ed.observeFence(owner, bounds, readerChanged);
+    s = sessionAt(server, root, interactive);
+    if (!ownsBody(owner, file, ownerMode) || !Ed.excerptBounds(view) || s.root !== rootOf(owner))
+      return signal('user-error', 'This fence is unavailable');
+    h = { view, owner, file, ownerMode, path: allocateBodyPath(f, file, ext), s };
+  } catch (e) {
+    if (pending.view) Ed.releaseExcerpt(pending.view);
+    if (s) idleWhenUnused(s);
+    throw e;
+  } finally { pendingBodies.delete(pending); }
+  let refused: boolean;
+  try {
+    trackBody(h);
+    refused = attach(h.s, h.view) === false;
+  } catch (e) {
+    releaseBody(h);
+    idleWhenUnused(h.s);
+    throw e;
+  }
+  if (refused) return signal('user-error', BODY_SYNC_ERROR);
+  if (bodyHandles.get(h.path) !== h) return signal('user-error', 'This fence document is no longer available');
+  return h;
 }
 function bodyCurrent(h: BodyHandle, d: Doc) {
-  return docs.get(h.view) === d && bodyHandles.get(h.path) === h && ofBuffer.get(h.view) === h.s && live(d) &&
-    d.checked === h.view.ver && eligibleBody(h);
+  if (docs.get(h.view) !== d || bodyHandles.get(h.path) !== h || ofBuffer.get(h.view) !== h.s ||
+      !live(d) || d.checked !== h.view.ver) return false;
+  if (eligibleBody(h)) return true;
+  releaseBody(h);
+  return false;
 }
 
 const lspError = (msg: string) => new L.S.SchemeError('lsp-error', msg, []);
@@ -424,9 +483,10 @@ function spawnServer(s: Session, gen: number, argv: string[], env: Record<string
     } catch (e) { lost(s, gen, Ed.errorText(e)); return; }
     if (!starting()) return;
     s.state = 'running'; s.why = null;
-    for (const b of s.buffers) openDoc(s, b);
+    let refused = false;
+    for (const b of s.buffers) if (openDoc(s, b) === false) refused = true;
     if (s.gen !== gen || s.conn !== conn || conn.closed() !== null) return;
-    Ed.message(`${label(s)}: ready`);
+    Ed.message(`${label(s)}: ${refused ? BODY_SYNC_ERROR : 'ready'}`);
     settleWaiters(s);
   }, e => { if (s.gen === gen) lost(s, gen, Ed.errorText(e)); });
 }
@@ -518,7 +578,10 @@ function attach(s: Session, b: EdBuffer) {
   if (was === s) return;
   s.buffers.add(b); ofBuffer.set(b, s);
   if (s.idle) { clearTimeout(s.idle); s.idle = null; }
-  if (s.state === 'running') openDoc(s, b);
+  if (s.state === 'running' && openDoc(s, b) === false) {
+    Ed.message(`${label(s)}: ${BODY_SYNC_ERROR}`);
+    return false;
+  }
 }
 /* B no longer uses its session: its document closed, eglot-mode off. A session no buffer uses is shut down after
    timing.idle. */
@@ -586,11 +649,12 @@ function openDoc(s: Session, b: EdBuffer) {
   const h = byReader.get(b);
   if (h && !eligibleBody(h)) { releaseBody(h); return; }
   if (b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) { detach(b); return; }
+  const sync = syncOf(s.capabilities);
+  if (h && (!sync.openClose || !sync.change)) { releaseBody(h); return false; }
   forgetDoc(b);
   place(s, b);
-  const sync = syncOf(s.capabilities);
   const file = h?.path ?? b.file;
-  if (!sync.openClose || h && !sync.change || !s.conn || !file) return;
+  if (!sync.openClose || !s.conn || !file) return;
   const text = b.text, f = Ed.host.files!, path = f.resolve(file);
   const version = h ? 1 : b.ver;
   const d: Doc = { s, gen: s.gen, file, mode: b.mode, uri: uri(path), path, canonical: h ? null : f.truename?.(path) ?? null,
@@ -848,21 +912,28 @@ function watches(s: Session, p: string, type: number) {
   }
   return false;
 }
-/* The changes CHANGES (absolute paths) told to each running server that watches them, one notification a server. */
+/* Retire any colliding body before telling the running servers that watch the changed paths. */
 function filesChanged(changes: { path: string; type: 1 | 2 | 3 }[]) {
   try {
-    const looked = changes.filter(c => !H.remoteFiles?.isPath(c.path) && Ed.looksAt(c.path));
+    if (bodyHandles.size) for (const { path, type } of changes) if (type !== 3) {
+      const body = bodyHandles.get(path);
+      if (body) releaseBody(body);
+    }
+    let looked: typeof changes | undefined;
     for (const s of sessions.values()) {
       if (s.state !== 'running' || !s.conn || !s.watched.size) continue;
+      looked ??= changes.filter(c => !H.remoteFiles?.isPath(c.path) && Ed.looksAt(c.path));
       const out = looked.filter(c => watches(s, c.path, c.type)).map(c => ({ uri: uri(c.path), type: c.type }));
       if (out.length) try { s.conn.notify(WATCH_METHOD, { changes: out }); } catch (e) { /* lost */ }
     }
   } catch (e) { Ed.message(`eglot: ${Ed.errorText(e)}`); }
 }
-/* The hook is set only while some server watches files, so with none a write, a look and a listing do no more
-   than before. */
+/* Observe editor file events only while a server watches them or a body name might collide. */
 function rewatch() {
-  H.filesChanged = [...sessions.values()].some(s => s.watched.size) ? filesChanged : null;
+  if (!bodyHandles.size) {
+    for (const s of sessions.values()) if (s.watched.size) { H.filesChanged = filesChanged; return; }
+    H.filesChanged = null;
+  } else H.filesChanged = filesChanged;
 }
 
 /* B on the session its server and root give now: it stays where it is when that is its session (its document
@@ -872,7 +943,7 @@ function rewatch() {
    with MAYSTART false only a session already kept there is used, none started. Visiting a file and changing a
    major mode call this: eglot-mode turns on per language, once a server is declared for its mode. */
 function ensure(b: EdBuffer, mayStart = true) {
-  if (b.file && bodyNamespace && Ed.host.files) {
+  if (b.file && allocatedBodyPaths.size && Ed.host.files) {
     const path = Ed.host.files.resolve(b.file);
     if (reservedBodyPath(path)) { const h = bodyHandles.get(path); if (h) releaseBody(h); detach(b); return; }
   }
@@ -1113,7 +1184,7 @@ function places(res: unknown, body: XrefBody | null) {
     if (seen.has(key)) continue;
     const x: Xref = { path, ...start };
     if (reservedBodyPath(path)) {
-      if (!body || bodyHandles.get(path) !== body.h || body.h.uri !== u ||
+      if (!body || bodyHandles.get(path) !== body.h ||
           (link && o.targetSelectionRange !== undefined && r !== o.targetSelectionRange)) { rejected++; continue; }
       const bounds = range(r), enclosing = link && r !== o.targetRange && o.targetRange !== undefined ? range(o.targetRange) : undefined;
       if (!bounds || enclosing === null || (enclosing && (bounds[0] < enclosing[0] || bounds[1] > enclosing[1])) ||
