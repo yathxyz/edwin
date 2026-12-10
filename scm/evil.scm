@@ -133,7 +133,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
                             (min (point-max) (+ 1 (line-end-position)))))))
 
 (define (evil--invert-char-case c)
-  (if (char-upper-case? c) (char-downcase c) (char-upcase c)))
+  (if (char-upper-case? c) (string-downcase (string c)) (string-upcase (string c))))
 
 (define (evil--rot13-char c)
   (let ((n (char->integer c)))
@@ -145,18 +145,18 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 
 (evil-define-motion (evil-backward-char count)
   "Move left COUNT characters, staying on this line (h)."
-  (let ((bol (line-beginning-position)))
-    (when (= (point) bol) (signal 'beginning-of-line))
-    (goto-char (max bol (- (point) (or count 1))))))
+  (let ((bol (max (point-min) (line-beginning-position))))
+    (when (<= (point) bol) (signal 'beginning-of-line))
+    (goto-char (grapheme-offset-position (point) (- (or count 1)) bol))))
 
 (evil-define-motion (evil-forward-char count)
   "Move right COUNT characters, staying on this line (l)."
-  (let* ((eol (line-end-position))
-         (limit (if (or (evil-operator-state?) (evil-insert-state?))
-                    eol
-                    (max (line-beginning-position) (- eol 1)))))
+  (let* ((eol (min (point-max) (text--content-end (line-end-position))))
+         (bol (max (point-min) (line-beginning-position)))
+         (limit (if (or (evil-operator-state?) (evil-insert-state?)) eol
+                    (grapheme-offset-position eol -1 bol))))
     (when (>= (point) limit) (signal 'end-of-line))
-    (goto-char (min limit (+ (point) (or count 1))))))
+    (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
 (evil-define-motion (evil-next-line count)
   "Move down COUNT lines, keeping the column (j)."

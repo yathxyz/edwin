@@ -418,7 +418,7 @@ On whole lines the first line and its indentation stay."
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
   (let* ((beg (point))
-         (end (text--unit-range beg (or count 1) (text--content-end (min (point-max) (line-end-position))))))
+         (end (grapheme-offset-position beg (or count 1) (min (point-max) (text--content-end (line-end-position))))))
     (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
 
 (provide 'evil-edit)

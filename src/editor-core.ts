@@ -2908,8 +2908,8 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
 function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEditPin, finish?: () => void) {
   checkReplayWrite(b);
   for (const { pos, del, ins } of edits) {
-    if (globalThis.EdOT.splitsPair(b.rope, pos) || globalThis.EdOT.splitsPair(b.rope, pos + del) || !ins.isWellFormed())
-      signal('user-error', 'Edit crosses a Unicode scalar boundary');
+    if (!excerptGap(b.rope, pos) || !excerptGap(b.rope, pos + del) || !ins.isWellFormed())
+      signal('user-error', 'Edit crosses a CRLF or Unicode scalar boundary');
   }
   if (b.excerptList && !globalThis.EdCursors?.replaying()) {
     pin?.validate();
