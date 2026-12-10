@@ -302,7 +302,7 @@ export class Client {
     if (!sb) throw new ProtoError('no_buffer', `${file}: no live source to save`);
     const request = { client: this, buf, file, incarnation, base };
     const value = permit === undefined ? await buffers.prepareProjectionSave(sb, request)
-      : await buffers.save(sb, undefined, { projection: { ...request, permit } });
+      : await buffers.save(sb, undefined, { projection: { ...request, permit }, publication: this.saveFrame(msg) });
     if (permit !== undefined && sb.serverEdit) sb.serverEdit.saved = true;
     this.send({ t: 'result', rid, value });
   }
@@ -313,7 +313,7 @@ export class Client {
     if (msg.t === 'set-file-coding' && coding === undefined) throw new ProtoError('bad_request', 'A file coding system is required');
     if (msg.t === 'save' && coding !== undefined) throw new ProtoError('bad_request', 'Set the file coding system before saving');
     const buffers = this.server.buffers, sb = buffers.get(buf), grant = buffers.sourceGrant(this, sb);
-    const value = msg.t === 'save' ? await buffers.save(sb, undefined, { grant })
+    const value = msg.t === 'save' ? await buffers.save(sb, undefined, { grant, publication: this.saveFrame(msg) })
       : msg.t === 'revert' ? await buffers.revert(sb, coding, grant)
       : await buffers.setFileCoding(sb, coding!, grant);
     if (msg.t === 'save' && sb.serverEdit) sb.serverEdit.saved = true;
@@ -323,6 +323,15 @@ export class Client {
     const rid = ridOf(msg), from = int(msg, 'from');
     const value = this.server.image.sendAfter(this, from);
     this.send({ t: 'result', rid, value });
+  }
+
+  // Approval belongs to this connection's live EditorFrame, not its announced
+  // label, a frame on another connection, or a fresh frame with a reused number.
+  private saveFrame(msg: WireMessage): EditorFrame | undefined {
+    if (msg.frame === undefined) return undefined;
+    const frame = this.kind === 'frame' && this.frames.get(int(msg, 'frame'));
+    if (!frame || frame.closed) throw new ProtoError('bad_request', 'Saving editor frame is unavailable');
+    return frame;
   }
 
   private callingFrame(id: unknown): EditorFrame | null {

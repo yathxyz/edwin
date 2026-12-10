@@ -2110,7 +2110,7 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
   return null;
 }
 function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-save', buffer: EdBuffer | string | undefined,
-    options?: { coding?: EdFileCoding; incarnation?: string; base?: number; file?: string; permit?: string }) {
+    options?: { coding?: EdFileCoding; incarnation?: string; base?: number; file?: string; permit?: string; frame?: number }) {
   const b = typeof buffer === 'string' ? sync.buffers.get(buffer) : buffer;
   if (!b) return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'no such buffer' } });
   if (options?.coding !== undefined && sync.welcome?.caps.fileCoding !== true)
@@ -2145,11 +2145,16 @@ async function prepareProjectionSave(b: EdBuffer): Promise<string> {
   if (typeof permit !== 'string' || !permit) return signal('file-error', `${state.file}: edwind did not verify the save target`);
   return permit;
 }
-async function saveProjection(b: EdBuffer, permit: string): Promise<void> {
+// Only a live, already announced frame can have an approval. Do not allocate a
+// frame identity for saves, or resurrect one after its connection disappeared.
+function savingFrame(input?: EdSaveInput) {
+  return input?.current() ? editorFrames.get(input.frame) : undefined;
+}
+async function saveProjection(b: EdBuffer, permit: string, input?: EdSaveInput): Promise<void> {
   const state = projectionSaveState(b), id = b.id;
   b.saving = true; b.saveError = null;
   try {
-    const r = await fileOperation('projected-save', b, { ...state, permit });
+    const r = await fileOperation('projected-save', b, { ...state, permit, frame: savingFrame(input) });
     const receipt = r.value as { buf?: string; saved?: boolean; ver?: number } | undefined;
     if (r.error || receipt?.saved !== true || receipt.buf !== id || receipt.ver !== state.base) {
       b.saveError = r.error?.report ?? `${state.file}: edwind did not confirm the source save`;
@@ -2170,17 +2175,17 @@ function waitForQueuedEdits(buffer: EdBuffer) {
 }
 /* In-flight edits are already ahead of a save on the wire. If more edits are
    still queued locally, drain the queue before marking saved or continuing :wq. */
-function saveShared(b: SyncBuffer): boolean | Promise<boolean> {
+function saveShared(b: SyncBuffer, input?: EdSaveInput): boolean | Promise<boolean> {
   if (b.fileFormat?.binary) { Ed.message(Ed.fileNotice(b) || 'Binary file (read-only)'); return false; }
   if (b.queue.length) {
     return Promise.resolve(waitForQueuedEdits(b)).then(sent => {
       if (sent === 'timeout') return signal('user-error', `${b.name}: timed out waiting for edwind to confirm edits; not saving`);
-      return sent ? saveShared(b) : signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
+      return sent ? saveShared(b, input) : signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
     });
   }
   if (!host.asyncFiles) b.modified = false;
   b.saving = true; b.saveError = null;
-  const committed = save(b).then(r => {
+  const committed = fileOperation('save', b, { frame: savingFrame(input) }).then(r => {
     b.saving = false;
     if (r.error) { b.modified = true; b.saveError = r.error.report; }
     Ed.scheduleRender();
@@ -2487,7 +2492,7 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
     globalThis.EdSchemeDev.remoteInterrupt = remoteInterrupt;
   }
   Ed.hooks.visit = visit;
-  Ed.hooks.saveShared = b => saveShared(b as SyncBuffer);
+  Ed.hooks.saveShared = (b, input) => saveShared(b as SyncBuffer, input);
   Ed.hooks.revertShared = revertShared;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);

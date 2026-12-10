@@ -13,6 +13,7 @@ test('review belongs to its window; an approved target follows an explicit per-s
   note(id, text); writeFileSync(file, 'previous output\n');
   const b = await author.sync.open(id), replica = await peer.sync.open(id);
   const other = await peer.sync.open('out.sh');
+  await author.sync.open('out.sh'); // Source access alone does not grant the target.
   const { Ed } = author;
   let reviewId: string | undefined, reply: Msg | undefined;
   author.wire.outgoing = (m, send) => { if (m.t === 'call' && m.cmd === 'babel-tangle-arm-on-save') reviewId = m.rid; send(); };

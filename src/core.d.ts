@@ -270,6 +270,7 @@ interface SchemeForeign {
 /* A procedure: primitives (def, D, CMD) and closures alike are JS functions taking the argument array. A
    result may be a tail call (closures), or a promise (async commands; the command loop awaits it). The
    properties are set by def and the evaluator, and by runtime.ts and editor-prims.ts for commands. */
+type EdSaveInput = { frame: EdFrame | null; current: () => boolean };
 interface SchemeProcedure {
   (args: SchemeValue[]): SchemeValue | SchemeTailCall | Promise<SchemeValue | void>;
   /* its name, for printing and backtraces */
@@ -293,6 +294,8 @@ interface SchemeProcedure {
   interactive?: string | SchemeValue | ((...args: unknown[]) => unknown);
   /* for an interactive function spec: it is JS, called with no arguments (runtime.ts CMD) */
   jsSpec?: boolean;
+  /** Host-only entry for an actual save keystroke. Scheme application never supplies this proof. */
+  inputSave?: (args: SchemeValue[], origin: EdSaveInput) => SchemeValue | void | Promise<unknown>;
   /* (:where 'server): the command runs in edwind */
   where?: string;
   /* the server image's definer of a primitive, file:line (R4.48) */
@@ -1662,8 +1665,9 @@ interface EdHooks {
   recentVisits?: ((verify?: boolean) => string[]) | null;
   visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
-  /** Checked receipt for an explicit save to the original visited path, before observers can resave. */
-  localExplicitSaved?: (source: EdBuffer, file: string, writtenText: string, revision: EdDiskFileRevision) => void;
+  /** A direct save command wrote this exact revision, before observers can resave. Null denotes the implicit frame. */
+  localExplicitSaved?: (source: EdBuffer, file: string, writtenText: string, revision: EdDiskFileRevision, frame: EdFrame | null) => void;
+  sourceInvalidated?: (source: EdBuffer, reason: string) => void;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
      looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
   filesChanged?: ((changes: { path: string; type: 1 | 2 | 3 }[]) => void) | null;
@@ -1692,7 +1696,7 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
-  saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
+  saveShared?: ((b: EdBuffer, input?: EdSaveInput) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -2250,7 +2254,7 @@ interface EdSyncApi {
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
-  saveProjection(b: EdBuffer, permit: string): Promise<void>;
+  saveProjection(b: EdBuffer, permit: string, input?: EdSaveInput): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
   setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
   anchorAdd(buf: EdBuffer | string, pos: number, label: string, id?: string): Promise<unknown>;

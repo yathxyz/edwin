@@ -470,8 +470,9 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
         (babel-execute-buffer))))
 
 (define (babel--with-save-target target choose action)
-  (unless (and (derived-mode-p 'markdown-mode) (buffer-file-name) (not (buffer-narrowed?)))
-    (user-error "Visit and widen the source Markdown file to manage its outputs"))
+  (unless (and (buffer-file-name) (not (buffer-narrowed?))
+               (or (derived-mode-p 'markdown-mode) (string-suffix? ".org" (string-downcase (buffer-file-name)))))
+    (user-error "Visit and widen the source Markdown or Org file to manage its outputs"))
   (unless (bound? '%babel-arm-target)
     (user-error "This host cannot provide checked tangle-on-save writes"))
   (let* ((note (current-buffer)) (token (excerpt-source-token note))

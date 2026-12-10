@@ -447,6 +447,7 @@ function excerptSourceToken(b: EdBuffer) {
   return token;
 }
 function releaseRawExcerpts(source: EdBuffer) {
+  hooks.sourceInvalidated?.(source, 'source replaced or retired');
   excerptTokens.delete(source);
   globalThis.EdExcerptLists?.release(source);
 }
@@ -5312,19 +5313,19 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
   return runCooperativeCommand(L.toFn(proc), args, true);
 }
 
-async function callInteractively(cmd: SchemeValue) {
+async function callInteractively(cmd: SchemeValue, save?: EdSaveInput) {
   requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
   const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
   const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
-  if (!input && !previous) return invokeInteractive(cmd, f);
+  if (!input && !previous) return invokeInteractive(cmd, f, undefined, save);
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   commandInput = input ?? (inBufferEditPlan() || motion ? previous : undefined);
-  try { return await invokeInteractive(cmd, f, input); }
+  try { return await invokeInteractive(cmd, f, input, save); }
   finally { commandInput = previous; }
 }
-async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget) {
+async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, save?: EdSaveInput) {
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const listCheck = E.current.excerptList && pendingFenceInput();
   const occurrence = !target && E.current.excerpt && excerptCommands.get(E.current);
@@ -5368,6 +5369,11 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (choosing) checkInlineTarget(choosing);
   requireInputTarget(input);
   L.resetOps();
+  if (save && f.inputSave && save.current() && E.current === selWin()?.buffer) {
+    const result = await f.inputSave(args, save);
+    said?.();
+    return result as SchemeValue;
+  }
   const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
@@ -5375,7 +5381,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
-async function callInteractivelySafe(cmd: SchemeValue) { try { return await callInteractively0(cmd); } catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; } }
+async function callInteractivelySafe(cmd: SchemeValue, save?: EdSaveInput) { try { return await callInteractively0(cmd, save); } catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; } }
 
 /* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
@@ -6054,14 +6060,18 @@ function runSelectedCommand(def: SchemeValue) {
   const invoke = () => callInteractively(def);
   return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
 }
-function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean): Promise<void> {
+function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean, userInput = false): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
+  // Capture before pre-command hooks; no ambient flag for a nested Scheme call,
+  // timer or save hook to inherit. Synthetic replay keys cannot mint a receipt.
+  const save = userInput && !E.depth && E.lastKeyReal && L.toFn(def).inputSave
+    ? { frame: E.frame, current: captureListWindow(E.current) } : undefined;
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
-  if (target?.list) return executeCommand(def, keys, clipboard);
+  if (target?.list) return executeCommand(def, keys, clipboard, undefined, save);
   if (target && (projected ?? namedFenceCommand(target, def)))
     return runInline(target, def, keys, clipboard);
-  return executeCommand(def, keys, clipboard);
+  return executeCommand(def, keys, clipboard, undefined, save);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -6177,7 +6187,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   }
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
-    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>) {
+    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, save?: EdSaveInput) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -6218,7 +6228,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
         const c = list ?? excerpt;
         const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
           !typedHandler(keys);
-        const result = await callInteractivelySafe(def);
+        const result = await callInteractivelySafe(def, save);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
@@ -6367,7 +6377,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
   }
-  if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), ''); return; }
+  if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), '', undefined, undefined, undefined, true); return; }
   if (!inBufferEditPlan() && E.frame && globalThis.EdWidgets) {
     const widgetKey = EdWidgets.key(E.frame, k);
     if (widgetKey && await widgetKey) return;
@@ -6419,7 +6429,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;
       }
-      await runCommand(def, seq, undefined, target, binding?.projected);
+      await runCommand(def, seq, undefined, target, binding?.projected, true);
       return;
     }
   } finally {
