@@ -121,6 +121,21 @@ async function openFence(name: string, excerpt: boolean, lines: string[], at: st
 
 for (const excerpt of [false, true]) {
   const surface = excerpt ? 'excerpt' : 'inline';
+  test(`${surface}: incremental search remains in the LSP document and publishes no change`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(display "😀 sentinel")', '(target first)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-search', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    b.pt = point(b, 'sentinel');
+    await key('<cmd:isearch-forward>');
+    for (const k of 'target') await key(k);
+    await key('RET');
+    checkText(start);
+    assert.equal(b.pt, point(b, 'target first') + 'target'.length);
+    assert.deepEqual(changes(), []);
+    await checkHover(1, 7);
+  });
+
   test(`${surface}: cursor sets use visible coordinates without granting a fence edit`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(display "😀 sentinel")', '  target first', '  target second', '  target third'];

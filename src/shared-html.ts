@@ -7,7 +7,7 @@ const json = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c'
 
 function makeBundle(js: (name: string) => string, scm: (name: string) => string) {
   const files = (names: string[]) => names.map(js).join('\n;\n');
-  const sources = Object.fromEntries(['emacs', 'evil', 'notes-syntax', 'address', 'markdown'].map(name => {
+  const sources = Object.fromEntries(['emacs', 'search', 'evil', 'notes-syntax', 'address', 'markdown'].map(name => {
     const file = name + '.scm';
     return [file, scm(file)];
   }));
@@ -48,7 +48,7 @@ ${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core'])}
   const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
   if (modal) {
     globalThis.EdBabelCore = embedBabel;
-${files(['editor-prims', 'evil-core', 'evil-ex', 'markdown', 'window-tabs'])}
+${files(['editor-prims', 'evil-core', 'evil-ex', 'search-matches', 'markdown', 'window-tabs'])}
   }
   var EvilCore = globalThis.EvilCore;
 }

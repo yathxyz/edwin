@@ -8,7 +8,6 @@
    caches, and the fields the core keeps on page elements. */
 type EcMoved = [m: EdMarker | EdTempMarker, pos: number, dead: boolean, to: number][];
 type EcLexInfo = { dirty?: boolean };
-type EcIsearchFrame = { pt: number; str: string; failing: boolean; match: [number, number] | null; dir: number; wrapped: boolean };
 type EcLineBoth = { html: string; runs: EdRun[] };
 type EcLineVal = string | EdRun[] | EcLineBoth;
 type EcLineCache = Map<string, EcLineVal> & { names?: string[] };
@@ -19,7 +18,7 @@ type EcLexSeg = { cls: ArrayLike<number>; names: string[] };
 type EcPulse = { b: EdBuffer; ls: number };
 interface EcRenderOpts extends EdRenderOpts {
   active?: boolean; numbers?: 'relative' | 'absolute' | null; cursorClass?: string; onChar?: boolean; hl?: RegExp | null;
-  current?: [number, number] | null; isearch?: EdIsearch | null; avy?: Map<number, string> | null; pulse?: number; cache?: Map<string, EcLineVal> | null;
+  current?: [number, number] | null; isearch?: EdIsearch | null; search?: EdSearchPaint; avy?: Map<number, string> | null; pulse?: number; cache?: Map<string, EcLineVal> | null;
   unfolded?: boolean; phantom?: boolean; diffWords?: Map<number, readonly number[]>;
   widgetFrame?: EdFrame;
   excerptCols?: number;
@@ -4039,16 +4038,32 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   if (S.mode === 'gen') state.sliceEnd = performance.now() + 64;
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const check = pendingFenceInput();
-  let resumed = false;
+  let resumed = false, fenceFailure: unknown;
   for (;;) {
-    if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
-    if (resumed) check?.();
+    if (!fenceFailure) try {
+      if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+      if (resumed) check?.();
+    } catch (error) {
+      if (!resumed) throw error;
+      // Unwind the suspended Scheme reader before denying the command. The
+      // cancellation still reaches the caller even if Scheme catches it.
+      value = fenceFailure = error;
+      rejected = true;
+    }
     resumed = true;
     const previous = S.switchTo(state);
     let step: IteratorResult<unknown, SchemeValue>;
     try { step = rejected ? gen.throw(value) : gen.next(value); }
     finally { S.switchTo(previous); }
-    if (step.done) return step.value;
+    if (step.done) {
+      if (fenceFailure) throw fenceFailure;
+      return step.value;
+    }
+    if (fenceFailure && step.value instanceof S.Block) {
+      value = fenceFailure;
+      rejected = true;
+      continue;
+    }
     if (step.value === S.PREEMPT) {
       await yieldCommand();
       value = takeCommandInterrupt(state); rejected = value !== undefined;
@@ -4775,110 +4790,7 @@ async function executeKeys(keys: string[]) {
   } finally { E.depth--; }
 }
 
-/* ---------- incremental search (Emacs style) ---------- */
-function isearchStart(dir: number) {
-  E.isearch = { dir, str: '', origin: E.current.pt, stack: [], failing: false, wrapped: false, match: null };
-}
-/* Start of the last match of the global regexp RE (matches at most LEN long) at or before FROM,
-   scanning back in windows (slices of a flat string are O(1)), so the cost follows the distance
-   to the match, not the size of the text. */
-function lastMatch(str: string, re: RegExp, from: number, len: number, win?: number) {
-  win = win || 65536;
-  for (let hi = from; hi >= 0; hi -= win) {
-    const ws = Math.max(0, hi - win + 1), sub = str.slice(ws, Math.min(str.length, hi + len));
-    let last = -1, m: RegExpExecArray | null;
-    re.lastIndex = 0;
-    while ((m = re.exec(sub)) && ws + m.index <= hi) { last = m.index; re.lastIndex = m.index + 1; }
-    if (last >= 0) return ws + last;
-  }
-  return -1;
-}
-/* Probe around point before materializing a recently edited buffer. A far search still
-   gets the native flat-string scan and subsequent prefixes can reuse the joined text.
-   Overlap by len - 1 so a match starting at the last probed offset is complete. */
-function isearchIndex(b: EdBuffer, re: RegExp | null, needle: string, from: number, dir: number) {
-  const r = b.rope, len = needle.length;
-  // Only integer buffer offsets are chunk coordinates. Otherwise preserve the flat search's coercions.
-  const indexed = Number.isInteger(from) && from >= 0 && from <= r.length;
-  if (!re) {
-    const text = indexed ? r : b.text;
-    return dir > 0 ? text.indexOf(needle, from) : text.lastIndexOf(needle, from);
-  }
-  if (indexed && r.flat === null) {
-    const lo = dir > 0 ? from : Math.max(0, from - 2047);
-    const hi = dir > 0 ? Math.min(r.length, from + 2047) : from;
-    const sub = r.slice(lo, Math.min(r.length, hi + len));
-    const hit = dir > 0 ? re.exec(sub)?.index ?? -1 : lastMatch(sub, re, hi - lo, len);
-    if (hit >= 0) return lo + hit;
-    if (dir > 0 ? hi + len >= r.length : lo === 0) return -1;
-    from = dir > 0 ? hi + 1 : lo - 1;
-  }
-  if (dir < 0) return lastMatch(b.text, re, from, len);
-  re.lastIndex = Math.max(0, from);
-  return re.exec(b.text)?.index ?? -1;
-}
-function isearchFind(next: boolean) {
-  const s = E.isearch!, b = E.current;
-  if (!s.str) { s.match = null; s.failing = false; return; }
-  /* Case folding with a regular expression, not by lowercasing a copy of the whole buffer. */
-  const fold = s.str === s.str.toLowerCase();
-  const needle = s.str;
-  const re = fold ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
-  let i: number; const q = b.restriction, min = q?.s ?? 0, max = q?.e ?? b.rope.length;
-  if (s.dir > 0) {
-    const from = s.failing && next ? min : next ? b.pt : (s.match ? s.match[0] : s.origin);
-    if (s.failing && next) s.wrapped = true;
-    i = isearchIndex(b, re, needle, from, 1);
-    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = s.match[1]; s.failing = false; } else s.failing = true;
-  } else {
-    const from = s.failing && next ? (q ? max - needle.length : max) : next ? (s.match ? s.match[0] - 1 : b.pt - 1) : (s.match ? s.match[0] : s.origin);
-    if (s.failing && next) s.wrapped = true;
-    const start = q ? Math.min(from, max - needle.length) : from;
-    i = start < min ? -1 : isearchIndex(b, re, needle, start, -1);
-    if (i >= 0 && (!q || i >= min && i + needle.length <= max)) { s.match = [i, i + needle.length]; b.pt = i; s.failing = false; } else s.failing = true;
-  }
-}
-function isearchExit() {
-  const s = E.isearch!, b = E.current;
-  if (s.str) E.lastSearch = s.str;
-  if (b.pt !== s.origin) { b.mark = s.origin; b.markActive = false; E.echo = 'Mark saved where search started'; }
-  E.isearch = null;
-}
-function isearchKey(k: string) {
-  const s = E.isearch!, b = E.current;
-  const def = lookupKey(k);
-  const name = def instanceof L.Sym ? def.name : '';
-  const save = () => s.stack.push({ pt: b.pt, str: s.str, failing: s.failing, match: s.match, dir: s.dir, wrapped: s.wrapped });
-  if (k === 'C-g') {
-    if (s.failing && s.stack.length) { while (s.failing && s.stack.length) Object.assign(s, s.stack.pop()), b.pt = s.match ? (s.dir > 0 ? s.match[1] : s.match[0]) : s.origin; return true; }
-    b.pt = s.origin; E.isearch = null; E.echo = 'Quit'; return true;
-  }
-  if (name === 'isearch-forward' || name === 'isearch-backward') {
-    save();
-    const dir = name === 'isearch-forward' ? 1 : -1;
-    if (!s.str) { s.str = E.lastSearch; s.dir = dir; isearchFind(false); return true; }
-    if (dir !== s.dir) { s.dir = dir; s.failing = false; }
-    isearchFind(true); return true;
-  }
-  if (k === 'DEL') { const p = s.stack.pop() as EcIsearchFrame | undefined; if (p) { Object.assign(s, p); b.pt = p.pt; } else ding(); return true; }
-  if (k === 'RET') { isearchExit(); return true; }
-  if (k === 'C-w') {
-    const end = s.match ? s.match[1] : b.pt; const max = b.restriction?.e ?? b.rope.length; let e = end; while (e < max && /\w/.test(b.rope.at(e)!)) e++;
-    if (e === end && e < max) e++;
-    save(); s.str += b.rope.slice(end, e); isearchFind(false); return true;
-  }
-  const ch = keyChar(k);
-  if (ch !== null && ch !== '\n' && ch !== '\t') { save(); s.str += ch; isearchFind(false); return true; }
-  isearchExit();
-  return false;
-}
-async function isearch(dir: number) {
-  isearchStart(dir);
-  while (E.isearch) {
-    const k = await nextKey();
-    if (!isearchKey(k)) { unreadKeys([k], E.lastKeyReal); break; }
-  }
-}
+const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();
 
 /* ---------- redisplay ---------- */
 const esc = (s: string) => s.replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
@@ -4929,11 +4841,24 @@ function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number,
   if (opts.cursors) for (const cursor of opts.cursors) markRegion(t, cursor, from, to, mark, !!b.excerptList);
   if (slice === undefined) slice = t.slice(from, to);
   if (opts.hl) { const r = new RegExp(opts.hl.source, opts.hl.flags.includes('g') ? opts.hl.flags : opts.hl.flags + 'g'); let m: RegExpExecArray | null, count = 0; while ((m = r.exec(slice)) && count++ < 3000) { if (m[0] === '') { r.lastIndex++; continue; } mark(from + m.index, from + m.index + m[0].length, FLAG.LAZY); } }
-  if (opts.isearch && opts.isearch.str) {
-    const s = opts.isearch, fold = s.str === s.str.toLowerCase();
-    const hay = fold ? slice.toLowerCase() : slice, needle = fold ? s.str.toLowerCase() : s.str;
-    for (let k = hay.indexOf(needle); k >= 0; k = hay.indexOf(needle, k + 1)) mark(from + k, from + k + needle.length, FLAG.LAZY);
-    if (s.match && !s.failing) mark(s.match[0], s.match[1], FLAG.MATCH);
+  const searchMark = (owner: EdBuffer, s: number, e: number, flag: number) => {
+    if (owner === b) { mark(s, e, flag); return; }
+    if (owner.excerpt?.source !== b) return;
+    const a = excerptSourcePoint(owner, s), z = excerptSourcePoint(owner, e);
+    if (a !== null && z !== null) mark(a, z, flag);
+  };
+  const paint = opts.search;
+  if (paint && paint.b.ver === paint.ver) {
+    for (const [s, e] of paint.spans) searchMark(paint.b, s, e, FLAG.LAZY);
+    if (paint.current) searchMark(paint.b, ...paint.current, FLAG.MATCH);
+  }
+  if (opts.isearch && opts.isearch.str && opts.isearch.ver === opts.isearch.b.ver) {
+    const s = opts.isearch, r = s.b.restriction;
+    const fence = s.b !== b && s.b.excerpt?.source === b ? excerptBounds(s.b) : null;
+    const lo = s.b === b ? Math.max(from, r?.s ?? 0) : fence ? Math.max(from, fence.start) : to;
+    const hi = s.b === b ? Math.min(to, r?.e ?? t.length) : fence ? Math.min(to, fence.end) : to;
+    if (lo < hi) for (const [a, z] of Ed.searchLiteralSpans(t, s.str, lo, hi, 3000)) mark(a, z, FLAG.LAZY);
+    if (s.match && !s.failing) searchMark(s.b, ...s.match, FLAG.MATCH);
   }
   if (opts.current) mark(opts.current[0], opts.current[1], FLAG.MATCH);
   return flags;
@@ -5687,7 +5612,7 @@ function windowState(w: EdWindow): EcWindowState {
   const active = selected && !E.mini && E.focused;
   const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
   const pt = Math.min(selected ? b.pt : primaryRegion?.pt ?? w.pt, b.rope.length);
-  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: hooks.schemeHighlight?.(b) ?? (selected ? look.current as [number, number] | null : null), isearch: selected ? E.isearch : null, pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
+  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: hooks.schemeHighlight?.(b) ?? (selected ? look.current as [number, number] | null : null), isearch: selected && E.isearch?.w === w ? E.isearch : null, search: searchPaint.get(w), pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
   return { b, selected, look, numbers, centered, nowrap, active, pt, opts };
 }
 /* The first shown line (shown-line numbers: folds hide some) of a window ROWS rows tall with point on shown
@@ -6228,14 +6153,14 @@ globalThis.Ed = {
   captureFenceTarget, afterTextPublication, invalidateInputTarget,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
-  insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
+  insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, render, renderBuffer,
   runSelectedCommand,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },

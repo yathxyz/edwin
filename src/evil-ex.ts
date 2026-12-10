@@ -85,8 +85,8 @@ function convert(p: string, st: EvilReState) {
   return out;
 }
 const reCache = new Map<string, RegExp>();
-function vimRegex(pat: string) {
-  const key = pat + '\u0000' + pr(L.get('evil-ex-search-case'));
+function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 'user-error') {
+  const key = pat + '\u0000' + pr(mode);
   if (reCache.has(key)) return reCache.get(key)!;
   const st: EvilReState = { very: false, icase: null };
   let source;
@@ -98,16 +98,16 @@ function vimRegex(pat: string) {
   } else source = convert(pat, st);
   let icase = st.icase;
   if (icase === null) {
-    const mode = L.get('evil-ex-search-case');
     icase = mode === intern('insensitive') ? true : mode === intern('sensitive') ? false : !/[A-Z]/.test(pat.replace(/\\./g, ''));
   }
   let re!: RegExp;
   try { re = new RegExp(source, 'gmu' + (icase ? 'i' : '')); }
-  catch (e) { signal('user-error', `E383: Invalid search string: ${pat}`); }
+  catch (e) { signal(condition, `E383: Invalid search string: ${pat}`); }
   if (reCache.size > 200) reCache.clear();
   reCache.set(key, re);
   return re;
 }
+Ed.vimSearchRegex = (source, casing) => vimRegex(source, intern(casing), 'invalid-regexp');
 /* Search T (a string or the buffer's rope) for RE from FROM. A pattern that cannot match across a
    line end (no newline classes, no lookaround, no s flag) is run on pieces of whole lines, about 64K
    at a time, outward from FROM: the matches are the same as in a scan of the whole text, but the

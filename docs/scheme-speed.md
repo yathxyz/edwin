@@ -734,3 +734,22 @@ top/bottom recentering. `window-row-count`, `scroll-window-by-lines` and
 `recenter-point` expose those operations, keeping comparison panes and display
 updates native. Read-only uses the existing predicate and setter. Evil `C-y`
 keeps its native clipboard gesture path.
+
+## Incremental search
+
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE isearch`.
+Headless key to idle, 21 samples after four warm-ups; median (p95), ms:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Start | 0.020 (0.046) → 0.102 (0.205) | 0.024 (0.053) → 0.154 (0.323) |
+| Near hit | 0.008 (0.084) → 0.111 (1.013) | 0.011 (0.092) → 0.101 (0.480) |
+| Repeat | 0.007 (0.012) → 0.074 (0.561) | 0.009 (0.015) → 0.065 (0.410) |
+| Miss on 4 MiB | 0.167 (0.171) → 1.756 (6.462) | 0.169 (0.175) → 1.376 (3.229) |
+| Accept | 0.010 (0.016) → 0.059 (0.094) | 0.013 (0.021) → 0.104 (0.129) |
+
+The first port's direct-mode 4 MiB miss reached 16.347 ms p95. The final
+iterator retains the 2 KiB near probe but scans further forward in 64 KiB
+rope slices, reporting progress in bounded batches. It does not flatten a
+recently edited buffer. Scheme owns the key stack, wrap, repeat and exit;
+the host supplies raw input events, revision-bound matches and display.

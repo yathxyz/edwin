@@ -2,6 +2,7 @@
 interface EdApi {
   pushKill(text: string): void;
   splitsEditingUnit(t: EdText, pos: number): boolean;
+  emacsSearchSource(source: string): string;
 }
 
 (function () {
@@ -246,6 +247,7 @@ function emacsRe(src: string) {
     if (inClass) {
       if (src.startsWith('[:', k)) {
         const e = src.indexOf(':]', k);
+        if (e < 0) return signal('invalid-regexp', 'Unterminated character class');
         const nm = src.slice(k + 2, e);
         out += ({ space: '\\s', alpha: '\\p{L}', digit: '0-9', alnum: '\\p{L}\\p{N}', upper: '\\p{Lu}', lower: '\\p{Ll}', word: '\\w', blank: ' \\t', punct: '\\p{P}' } as Record<string, string>)[nm] || '';
         k = e + 2; continue;
@@ -273,6 +275,7 @@ function emacsRe(src: string) {
   try { return new RegExp(out, 'mu'); }
   catch (e) { signal('invalid-regexp', e.message); }
 }
+Ed.emacsSearchSource = source => emacsRe(source)!.source;
 /* The groups of the last match: [start, end] each, or null for a group that did not take part. */
 let matchData: ([number, number] | null)[] = [];
 /* A match, or the one-string array searchStr makes for a plain search. */
@@ -871,6 +874,79 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 }
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
+blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
+  const saved = E.prompt;
+  E.prompt = L.absent(prompt) ? '' : str(prompt);
+  try {
+    const key = await Ed.nextKey(), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
+    return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
+  } finally { E.prompt = saved; }
+});
+D('unread-editor-key!', 'KEY REAL?', 'Return a raw KEY to the command loop without recording it twice.', ([key, real]) => {
+  Ed.unreadKeys([str(key)], truthy(real));
+  return false;
+});
+blockingEditorPrimitive('yield-editor-input', '', 'Give the input backend a turn; queued quit interrupts cooperative commands.', async () => {
+  await Ed.yieldCommand();
+  return false;
+});
+
+class SearchDisplay implements SchemeForeign {
+  readonly b = cur();
+  readonly w = E.sel;
+  readonly ver = this.b.ver;
+  readonly generation = Ed.inputGeneration();
+  readonly fence = Ed.captureFenceTarget();
+  state: EdIsearch | null = null;
+  live() {
+    return this.w === E.sel && this.b === cur() && this.ver === this.b.ver &&
+      this.generation === Ed.inputGeneration() && (!this.fence || this.fence());
+  }
+  __print() { return '#<search-display>'; }
+}
+const searchDisplay = (v: SchemeValue) => {
+  if (!(v instanceof SearchDisplay)) return signal('wrong-type-argument', 'expected a search display', v) as never;
+  return v;
+};
+D('search-display', '', 'Capture the current window and revision for an incremental search display.', () => new SearchDisplay());
+D('search-display-live?', 'DISPLAY', 'Whether DISPLAY still owns the current window and revision.', ([display]) => {
+  const d = searchDisplay(display);
+  return d.state === E.isearch && d.live();
+});
+D('search-display!', 'DISPLAY TEXT DIRECTION FAILED? WRAPPED? MATCH POSITION', 'Update the incremental search display and optional point in its owning view.', ([display, text, dir, failed, wrapped, match, pt]) => {
+  const d = searchDisplay(display);
+  if (!d.live()) return signal('search-stale', 'Search window or buffer changed');
+  if (E.isearch !== d.state) return false;
+  if (typeof pt === 'number') d.b.pt = pt - 1;
+  E.isearch = d.state = { b: d.b, w: d.w, ver: d.ver, str: str(text), dir: num(dir),
+    failing: truthy(failed), wrapped: truthy(wrapped),
+    match: match === false ? null : [(match as number[])[0] - 1, (match as number[])[1] - 1] };
+  return true;
+});
+D('search-display-close!', 'DISPLAY', 'Remove only the incremental search display created by DISPLAY.', ([display]) => {
+  const d = searchDisplay(display);
+  if (E.isearch === d.state) E.isearch = null;
+  return false;
+});
+D('search-history', '[TEXT]', 'Most recent accepted incremental search text; with TEXT set it.', ([text]) => {
+  if (text !== undefined) E.lastSearch = str(text);
+  return E.lastSearch;
+});
+D('search-highlights!', 'SPANS [CURRENT]', 'Set the selected window’s search highlights to a vector of #(BEG END), or clear with #f.', ([rows, current]) => {
+  const b = cur(), w = E.sel;
+  if (!w) return signal('user-error', 'There is no window for search highlights');
+  if (rows === false) { Ed.searchPaint.delete(w); return false; }
+  if (!Array.isArray(rows) || rows.length > 3000) return signal('args-out-of-range', 'Expected at most 3000 search spans');
+  const span = (r: SchemeValue): [number, number] => {
+    if (!Array.isArray(r) || r.length < 2) return signal('wrong-type-argument', 'expected #(BEG END)', r) as never;
+    const a = num(r[0]) - 1, z = num(r[1]) - 1;
+    if (a < (b.restriction?.s ?? 0) || a > z || z > (b.restriction?.e ?? b.rope.length)) return signal('args-out-of-range', r) as never;
+    return [a, z];
+  };
+  Ed.searchPaint.set(w, { b, ver: b.ver, spans: rows.map(span), current: L.absent(current) ? null : span(current) });
+  return false;
+});
+
 blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, or a history name. C-g quits.',
   ([prompt, initial, changed, history]) => {
     if (!E.frame && L.fnOrNull(intern('%image-server?'))?.([])) return signal('user-error', 'There is no frame for minibuffer input');
@@ -1058,8 +1134,6 @@ D('cancel-timer', 'TIMER', 'Stop TIMER.', ([t]) => {
 });
 
 /* ---------- incremental search and minibuffer commands ---------- */
-CMD('isearch-forward', '', '', 'Search forward as you type. C-s again for the next match, RET to stop, C-g to go back.', () => Ed.isearch(1));
-CMD('isearch-backward', '', '', 'Search backward as you type.', () => Ed.isearch(-1));
 CMD('exit-minibuffer', '', '', 'Accept the highlighted candidate, or the input when none is highlighted (RET).', () => { Ed.exitMini(false); return false; });
 CMD('exit-minibuffer-input', '', '', 'Accept the input exactly as typed, ignoring the candidates (M-RET).', () => { Ed.exitMini(true); return false; });
 CMD('minibuffer-next', 'p', 'n', 'Highlight the next candidate (C-n, <down>).', ([n]) => { Ed.miniMove(optNum(n, 1)); return false; });
@@ -2596,7 +2670,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');

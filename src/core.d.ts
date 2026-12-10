@@ -1295,16 +1295,22 @@ interface EdMini {
   pending?: Promise<void> | null;
 }
 interface EdPrescientState { tick: number; kinds: Record<string, Record<string, [number, number]>> }
-/* E.isearch: an incremental search in progress. */
+/* Display of a recursive search; command state (keys, retries, history) is Scheme-owned. */
 interface EdIsearch {
   dir: number;
   str: string;
-  origin: number;
-  stack: unknown[];
   failing: boolean;
   wrapped: boolean;
   match: [number, number] | null;
-  [field: string]: unknown;
+  b: EdBuffer;
+  w: EdWindow | null;
+  ver: number;
+}
+interface EdSearchPaint {
+  b: EdBuffer;
+  ver: number;
+  spans: [number, number][];
+  current: [number, number] | null;
 }
 
 /* ---------- editor: redisplay ---------- */
@@ -1799,7 +1805,6 @@ interface EdApi {
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;
   metrics(w: EdWindow): EdMetrics;
-  lastMatch(str: string, re: RegExp, from: number, len: number, win?: number): number;
   /* text helpers: T is a string or a rope */
   bol(t: EdPhysicalText, p: number): number;
   eol(t: EdPhysicalText, p: number): number;
@@ -1926,7 +1931,7 @@ interface EdApi {
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
-  isearch(dir: number): Promise<void>;
+  searchPaint: WeakMap<EdWindow, EdSearchPaint>;
   /* redisplay */
   render(): void;
   /* the lines, or their HTML joined when neither lines nor runs are wanted */

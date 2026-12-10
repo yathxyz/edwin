@@ -40,6 +40,13 @@ import '../src/side-diff-algorithm.ts';
 const { job: sideDiffJob } = globalThis.EdSideDiffAlgorithm;
 export { sideDiffJob as 'side-diff' };
 
+/* Loaded as a classic script in worker.mts, like the lexer below. */
+interface SearchJobRealm { EdSearchMatchJob(job: unknown): unknown }
+function searchMatchJob(job: unknown) {
+  return (globalThis as typeof globalThis & SearchJobRealm).EdSearchMatchJob(job);
+}
+export { searchMatchJob as 'search-matches' };
+
 /* What a job gets besides its arguments (see above); A is the type of the shared args of a map. */
 export interface JobCtx<A = unknown> {
   buffer(id: string): string;
