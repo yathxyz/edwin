@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
+import { test, type TestContext } from 'node:test';
+import { Buffers, type SBuf } from '../server/buffers.mts';
+import { checkSaveRevision, missingSaveRevision, newFileState, readText, saveAtomic } from '../server/files.mts';
+import { Authority } from '../server/paths.mts';
+import { Scheduler, type Thread } from '../server/threads.mts';
+import { makeDir } from './edit-client.mts';
+import { startEdwin } from './headless.mts';
+
+const checked = { skip: process.platform !== 'linux' || !fs.existsSync('/proc/self/fd') };
+const { Ed } = await startEdwin({ workers: false, mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
+function fixture(t: TestContext, exists = true) {
+  const dir = makeDir(), file = path.join(dir.dirs.notes, 'note');
+  if (exists) { fs.writeFileSync(file, 'original\n'); fs.chmodSync(file, 0o640); }
+  const log = { info() {}, warn() {}, error() {}, debug() {} };
+  const registry = () => new Buffers({ Ed, auth: new Authority(dir.cfg), stateDir: dir.dirs.state, log });
+  let B = registry();
+  const sb = B.resolve(file, true) as SBuf;
+  // Control the order of observation, not the clock.
+  B.watcher.close();
+  t.after(async () => { await B.shutdown(); fs.rmSync(dir.root, { recursive: true, force: true }); });
+  return { B, sb, file, edit: (text = 'edited\n') => B.replaceText(sb, text, { kind: 'server' }),
+    async restart(change?: () => void) {
+      await B.shutdown(); change?.(); B = registry(); await B.reload(); B.watcher.close();
+      return B.get(sb.id);
+    } };
+}
+
+test('ordinary save refuses unsequenced held text', async t => {
+  const { B, sb, file } = fixture(t);
+  const scheduler = Object.assign(Object.create(Scheduler.prototype), { server: { buffers: B }, log: B.log }) as Scheduler;
+  const thread = { held: new Set(), by: { kind: 'server' } } as unknown as Thread;
+  const hold = scheduler.hold(thread, sb);
+  Ed.editText(sb.ed, 0, 0, 'tentative'); hold.ops.push([0, '', 'tentative']);
+  try { await assert.rejects(B.save(sb), /held|unsequenced|pending/); }
+  finally { scheduler.release(thread); await Promise.all(thread.flushes ?? []); }
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+for (const rollback of [false, true]) test(`ordinary save waits for the journal and ${rollback ? 'refuses a rolled-back version' : 'writes the durable version'}`, async t => {
+  const { B, sb, file, edit } = fixture(t), gate = Promise.withResolvers<void>();
+  const journal = sb.journal!, append = journal.append.bind(journal);
+  journal.append = async line => {
+    if (line.t === 'b') {
+      await gate.promise;
+      if (rollback) throw journal.failed = new Error('injected batch failure');
+    }
+    return append(line);
+  };
+  const changed = edit(), saving = B.save(sb);
+  const saved: number[] = []; B.on('saved', b => saved.push(b.savedVer));
+  await turn(); assert.deepEqual(saved, []); assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+  gate.resolve();
+  if (rollback) {
+    await Promise.all([assert.rejects(changed, /batch failure/), assert.rejects(saving, /rolled back|batch failure/)]);
+    assert.deepEqual(saved, []); assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+  } else {
+    await changed; await saving;
+    assert.deepEqual(saved, [1]); assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+  }
+});
+
+for (const transition of ['content', 'identity', 'permission', 'link count', 'new occupant'] as const) test(`ordinary save refuses unobserved ${transition} change`, checked, async t => {
+  const { B, sb, file, edit } = fixture(t, transition !== 'new occupant'); await edit();
+  if (transition === 'identity') { fs.writeFileSync(file + '.new', 'original\n', { mode: 0o640 }); fs.renameSync(file + '.new', file); }
+  if (transition === 'content' || transition === 'new occupant') fs.writeFileSync(file, 'external\n');
+  if (transition === 'permission') fs.chmodSync(file, 0o660);
+  if (transition === 'link count') fs.linkSync(file, file + '.link');
+  const st = fs.statSync(file), contents = fs.readFileSync(file);
+  await assert.rejects(B.save(sb), /disk|changed|occupied|ambiguous/);
+  assert.equal(sb.modified, true); assert.equal(sb.savedVer, 0);
+  assert.deepEqual(fs.readFileSync(file), contents); assert.equal(fs.statSync(file).ino, st.ino);
+});
+
+for (const request of ['ordinary', 'automatic', 'export', 'coding'] as const) test(`missing baseline cannot fall back to unchecked ${request} save`, checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  if (request === 'coding') await B.setFileCoding(sb, 'utf-16le');
+  delete sb.fileState!.disk.revision;
+  await assert.rejects(B.save(sb, request === 'export' ? { file, ver: sb.ver, format: sb.ed.fileFormat! } : undefined,
+    request === 'automatic' ? { automatic: true } : {}), /baseline|verif/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n'); assert.equal(sb.modified, true);
+});
+
+for (const changedAgain of [false, true]) test(`explicit save of an observed conflict checks the observed entry (${changedAgain ? 'later change' : 'unchanged'})`, checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  fs.writeFileSync(file, 'outside\n'); B.watcher.check(sb); await sb.drainFileOps();
+  assert.equal(sb.diskChanged, 'conflict');
+  await assert.rejects(B.save(sb, undefined, { automatic: true }), /conflict/);
+  await assert.rejects(B.save(sb, { file, ver: sb.ver, format: sb.ed.fileFormat! }), /disk|conflict/);
+  if (changedAgain) {
+    fs.writeFileSync(file, 'new outside\n');
+    await assert.rejects(B.save(sb), /disk|conflict/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new outside\n');
+  } else {
+    await B.save(sb); assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+  }
+});
+
+test('a reported deletion does not authorize replacing a later occupant', checked, async t => {
+  const { B, sb, file } = fixture(t); fs.unlinkSync(file); B.watcher.check(sb);
+  assert.equal(sb.diskChanged, 'deleted'); fs.writeFileSync(file, 'returned\n');
+  await assert.rejects(B.save(sb), /disk|changed|occup/); assert.equal(fs.readFileSync(file, 'utf8'), 'returned\n');
+});
+
+for (const exists of [true, false]) test(`export preflight and final check reject folded sibling for ${exists ? 'existing' : 'absent'} exact leaf`, checked, t => {
+  const { file } = fixture(t, exists), other = path.join(path.dirname(file), 'NOTE');
+  const disk = exists ? readText(file).disk : { ...newFileState().disk, revision: missingSaveRevision(file) };
+  fs.writeFileSync(other, 'separate');
+  assert.throws(() => checkSaveRevision(file, disk.revision, true), /case|spelling/i); fs.unlinkSync(other);
+  assert.throws(() => saveAtomic(file, 'new', disk.format, disk, () => { fs.writeFileSync(other, 'separate'); }, 'export'), /case|spelling/i);
+  assert.equal(fs.existsSync(file) && fs.readFileSync(file, 'utf8'), exists && 'original\n');
+});
+
+for (const exists of [true, false]) test(`staging permissions cannot become the accepted baseline (${exists ? 'replacement' : 'new'})`, checked, t => {
+  const { file, sb } = fixture(t, exists), disk = sb.fileState!.disk, sync = fs.fsyncSync;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.fstatSync(fd).isFile()) fs.fchmodSync(fd, 0o666); // change before the metadata sample
+    sync(fd);
+  });
+  assert.throws(() => saveAtomic(file, 'new bytes', disk.format, disk, () => {}), /permission|mode|stage/i);
+  assert.equal(fs.existsSync(file) && fs.readFileSync(file, 'utf8'), exists && 'original\n');
+});
+
+test('shared-mode replacement remains inaccessible to other users throughout staging', checked, t => {
+  const { file } = fixture(t), dir = path.dirname(file), disk = readText(file).disk;
+  saveAtomic(file, 'new', disk.format, disk, () => {
+    for (const n of fs.readdirSync(dir)) if (n !== 'note') {
+      const st = fs.lstatSync(path.join(dir, n));
+      assert.equal(st.mode & 0o077, 0, 'public permission bits on exposed stage');
+    }
+  });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+});
+
+for (const mask of [0, 0o027, 0o400]) test(`new ordinary file uses 0600 narrowed by umask ${mask.toString(8)}`, checked, t => {
+  const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, old = process.umask(mask);
+  try { saveAtomic(file, 'new', disk.format, disk, () => {}); } finally { process.umask(old); }
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600 & ~mask);
+});
+
+test('directory-sync failure after replacement is reported as written, never a successful save', checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  let saved = 0; B.on('saved', () => { saved++; });
+  const sync = fs.fsyncSync, targetDir = fs.statSync(path.dirname(file));
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    const st = fs.fstatSync(fd);
+    if (st.ino === targetDir.ino && st.dev === targetDir.dev) throw new Error('directory sync fault');
+    sync(fd);
+  });
+  await assert.rejects(B.save(sb), { extra: { written: true }, message: /written.*durability|durability.*unconfirmed/i });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(sb.modified, true); assert.equal(saved, 0);
+  await assert.rejects(B.save(sb), /revert|reconcil/i);
+});
+
+test('checked creation does not acknowledge a committed inode with extra links', checked, t => {
+  const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, link = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (from: string, to: string) => {
+    link(from, to); link(to, file + '.extra');
+  });
+  assert.throws(() => saveAtomic(file, 'complete', disk.format, disk, () => {}), /written.*reconcil/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'complete\n');
+});
+
+test('checked stage verifies bytes even if an equal-length write reports success', checked, t => {
+  const { file, sb } = fixture(t), disk = sb.fileState!.disk, sync = fs.fsyncSync;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.fstatSync(fd).isFile()) fs.writeSync(fd, 'wrong\n', 0);
+    sync(fd);
+  });
+  assert.throws(() => saveAtomic(file, 'right', disk.format, disk, () => {}), /stag/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+test('a failed export version is not saved by a later autosave', checked, async t => {
+  const { B, sb, file } = fixture(t);
+  const entry = await B.replaceText(sb, 'output\n', { kind: 'server' }, { sourceWrite: true });
+  await assert.rejects(B.save(sb, { file, ver: entry!.ver - 1, format: sb.ed.fileFormat! }), /changed/);
+  await assert.rejects(B.save(sb, undefined, { automatic: true }), /autosave/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+test('observing a permission transition does not accept it on behalf of dirty text', checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  fs.chmodSync(file, 0o660); fs.writeFileSync(file, 'original\n');
+  B.watcher.check(sb); await sb.drainFileOps();
+  await assert.rejects(B.save(sb), /disk|permission|revert/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+test('restart refuses an unchecked external revision under replayed local edits', checked, async t => {
+  const { restart, file, edit } = fixture(t); await edit();
+  const sb = await restart(() => fs.writeFileSync(file, 'outside\n'));
+  await assert.rejects(sb.owner.save(sb), /disk|conflict/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'outside\n'); assert.equal(sb.text, 'edited\n');
+});
+
+test('restart keeps the explicit-save requirement of an unsaved export edit', checked, async t => {
+  const { B, sb, file, restart } = fixture(t); await B.replaceText(sb, 'output\n', { kind: 'server' }, { sourceWrite: true });
+  const recovered = await restart();
+  await assert.rejects(recovered.owner.save(recovered, undefined, { automatic: true }), /autosave/);
+  assert.equal(recovered.text, 'output\n'); assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+test('an identical replacement does not silently authorize autosave of dirty text onto its new inode', checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  fs.writeFileSync(file + '.other', 'original\n'); fs.chmodSync(file + '.other', 0o640); fs.renameSync(file + '.other', file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  await assert.rejects(B.save(sb, undefined, { automatic: true }), /disk|conflict/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+});
+
+test('ordinary save detaches an unchanged multiply-linked visit without modifying its sibling', checked, async t => {
+  const { B, file } = fixture(t); fs.linkSync(file, file + '.link');
+  const sb = B.resolve(file + '.link') as SBuf;
+  await B.replaceText(sb, 'my file\n', { kind: 'server' }); await B.save(sb);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n'); assert.equal(fs.readFileSync(file + '.link', 'utf8'), 'my file\n');
+  assert.notEqual(fs.statSync(file).ino, fs.statSync(file + '.link').ino);
+});
+
+test('an empty export to an accepted absent file creates it before reporting success', checked, async t => {
+  const { B, sb, file } = fixture(t, false);
+  await B.save(sb, { file, ver: sb.ver, format: sb.ed.fileFormat! });
+  assert.equal(fs.readFileSync(file, 'utf8'), '');
+});
+
+test('failure to unlink a new file stage is a committed error, not a pre-write refusal', checked, t => {
+  const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, unlink = fs.unlinkSync;
+  let fault = true;
+  t.mock.method(fs, 'unlinkSync', (p: string) => {
+    if (fault && fs.existsSync(file)) { fault = false; throw new Error('injected unlink failure'); }
+    unlink(p);
+  });
+  assert.throws(() => saveAtomic(file, 'complete', disk.format, disk, () => {}), /written.*reconcil/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'complete\n');
+});
+
+test('a legacy dirty journal without an accepted file state cannot adopt a new startup baseline', checked, async t => {
+  const { sb, restart, file, edit } = fixture(t); await edit();
+  const journal = sb.journal!.file;
+  const recovered = await restart(() => {
+    const lines = fs.readFileSync(journal, 'utf8').split('\n'), header = JSON.parse(lines[0]);
+    delete header.fileState; lines[0] = JSON.stringify(header);
+    fs.writeFileSync(journal, lines.join('\n')); fs.writeFileSync(file, 'outside\n');
+  });
+  await assert.rejects(recovered.owner.save(recovered), /disk|baseline/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'outside\n'); assert.equal(recovered.text, 'edited\n');
+});
