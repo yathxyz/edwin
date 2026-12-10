@@ -533,3 +533,20 @@ directional run samples laid-out rectangles, not DOM creation.
 has no geometry. `set-window-point!` changes an unselected window without
 stealing focus. `tab-count` and `tab-position` provide the tab index and
 selection operation while keeping tab activation and lifecycle in the host.
+
+## Adjacent-line cursors
+
+`test/cursor-commands-bench.mts MODE placement`; median milliseconds:
+
+| Key | Active carets | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|---:|
+| Next line | 32 | 0.087 → 0.163 | 0.095 → 0.275 |
+| Previous line | 32 | 0.028 → 0.078 | 0.029 → 0.124 |
+| Next line | 5,000 | 1.531 → 3.065 | 1.306 → 4.133 |
+| Previous line | 5,000 | 0.638 → 2.261 | 0.633 → 3.803 |
+
+No new primitives. Match, skip and region-line commands still need an
+atomic cursor-set update. In the `sets` run, applying 1,024 precomputed
+points one at a time took 59.680 / 34.718 ms (direct / generator), before
+search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
+the last match without losing its marker identity.

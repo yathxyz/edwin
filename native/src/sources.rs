@@ -202,6 +202,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("syntax-motion.scm", include_str!("../../scm/syntax-motion.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),
     ("window-commands.scm", include_str!("../../scm/window-commands.scm")),
+    ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),
 ];
 
 pub fn js(name: &str) -> Option<&'static str> {

@@ -113,6 +113,7 @@ in
     "fuzzy.test.mts"
     "minibuffer-review.test.mts"
     "multiple-cursors.test.mts"
+    "cursor-commands.test.mts"
     "palette.test.mts"
     "pickers.test.mts"
     "picker-position.test.mts"
@@ -274,7 +275,8 @@ in
   edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
   edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts
+    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts \
+      ${edwin}/edwin/test/cursor-commands.test.mts
     touch $out
   '';
 
