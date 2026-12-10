@@ -257,6 +257,71 @@ test('fenced documents: two excerpts and the note share a stripped CRLF document
   assert.equal(fs.existsSync(filename), false); assert.equal(fs.existsSync(new URL(u2)), false);
   assert.deepEqual(f.errors(), []); assert.deepEqual(g.errors(), []);
 });
+test('fenced reconnect: failing replacement settings release every preserved attachment', async () => {
+  const f = fake(1, { mode: 'python-mode' });
+  const b = fencedNote('fenced reconnect failure', '~~~python\nx\n~~~\n'.repeat(16));
+  const rows = [...b.text.matchAll(/\nx\n/g)].map((m: RegExpMatchArray) => m.index! + 1);
+  for (const pt of rows.slice(0, 2)) { b.pt = pt; await run('eglot', b); }
+  const stopped = Ed.lsp.sessionOf(b);
+  await Ed.lsp.ready(stopped);
+  await stopped.conn.request('fake/text', { uri: '' });
+  const original = new Set(f.of('textDocument/didOpen').map(o => o.textDocument.uri));
+  L.evalText(`(define-language-server 'fake :modes '(python-mode) :command '("unused")
+    :settings (lambda (root) (error "bad reconnect settings")))`);
+  await assert.rejects(() => run('eglot-reconnect', b), /bad reconnect settings/);
+  for (const pt of rows.slice(0, 2)) {
+    b.pt = pt;
+    assert.equal(Ed.lsp.sessionOf(b), null, 'no occurrence is still attached to the stopped server');
+  }
+
+  const replacement = fake(1, { mode: 'python-mode' });
+  for (const pt of rows) { b.pt = pt; await run('eglot', b); }
+  const fresh = Ed.lsp.sessionOf(b);
+  assert.notEqual(fresh, stopped);
+  await Ed.lsp.ready(fresh);
+  await fresh.conn.request('fake/text', { uri: '' });
+  const opened = new Set(replacement.of('textDocument/didOpen').map(o => o.textDocument.uri));
+  assert.equal(opened.size, rows.length, 'all slots are reusable');
+  for (const old of original) assert.ok(!opened.has(old), 'a new attachment gets a new document identity');
+});
+
+for (const markdownOn of [true, false]) {
+  test(`fenced inline eglot-mode toggles the occurrence with Markdown ${markdownOn ? 'on' : 'off'}`, async () => {
+    const python = fake(1, { mode: 'python-mode' });
+    fake(1, { mode: 'markdown-mode', name: 'fake-markdown' });
+    const b = fencedNote(`fenced toggle ${markdownOn}`, 'prose\n~~~python\nfirst\n~~~\n~~~python\nsecond\n~~~\n');
+    const point = b.text.indexOf('first'), other = b.text.indexOf('second');
+    if (markdownOn) run('eglot-mode', b, [1]);
+    const markdown = Ed.lsp.sessionOf(b);
+    if (markdown) await Ed.lsp.ready(markdown);
+    assert.equal(on(b), markdownOn);
+    b.pt = other;
+    await run('eglot', b);
+    const s = Ed.lsp.sessionOf(b);
+    await Ed.lsp.ready(s);
+    await s.conn.request('fake/text', { uri: '' });
+    const [original] = python.of('textDocument/didOpen');
+    const toggle = async () => {
+      b.pt = point;
+      await Ed.runCommand(L.intern('eglot-mode'));
+      await s.conn.request('fake/text', { uri: '' });
+      assert.equal(on(b), markdownOn, 'the note mode flag does not change');
+      b.pt = 0;
+      assert.equal(Ed.lsp.sessionOf(b), markdown, 'the note attachment does not change');
+      b.pt = point;
+    };
+
+    await toggle();
+    assert.equal(Ed.lsp.sessionOf(b), s, 'the first toggle attaches this occurrence');
+    const opened = python.of('textDocument/didOpen').find(o => o.textDocument.text === 'first')!;
+    assert.ok(opened);
+    await toggle();
+    assert.deepEqual(python.of('textDocument/didClose'), [{ textDocument: { uri: opened.textDocument.uri } }]);
+    assert.equal(Ed.lsp.sessionOf(b), markdown, 'the second toggle detaches this occurrence');
+    assert.equal((await s.conn.request('fake/text', { uri: original.textDocument.uri })).text, 'second');
+  });
+}
+
 test('fenced document limit refuses the next block without eviction; releasing one frees one slot', async () => {
   const f = fake(1, { mode: 'python-mode' });
   const b = fencedNote('fenced limit', '~~~python\nx\n~~~\n'.repeat(17));

@@ -2176,6 +2176,8 @@ const modeVariable = (name: string) => name.replace(/-mode$/, '') + '-enabled';
 interface PrimsMinorMode {
   name: string; variable?: string | null; doc?: string; pretty?: string; global?: boolean; init?: boolean; lighter?: string;
   keymap?: SchemeValue; body?: ((on: boolean, b: EdBuffer) => unknown) | null;
+  /* When the command acts on a different target, resolve the argument against its state and return the new state. */
+  redirect?: (b: EdBuffer, decide: (was: boolean) => boolean) => boolean | undefined;
 }
 function defineMinorMode(o: PrimsMinorMode) {
   const name = o.name, v = o.variable || modeVariable(name);
@@ -2187,9 +2189,14 @@ function defineMinorMode(o: PrimsMinorMode) {
   Ed.minorModes.set(name, { name, variable: v, global: !!o.global, lighter: o.lighter || '' });
   const spec = async () => [E.prefixArg === null || E.prefixArg === undefined ? intern('toggle') : E.prefixArg];
   CMD(name, spec, '&optional ARG', o.doc || `Toggle ${name}.`, ([arg]) => {
-    const b = cur(), was = o.global ? truthy(L.get(v)) : truthy(Ed.localValue(b, v)), on = modeArgOn(arg, was);
-    if (o.global) Ed.setDefault(v, on); else { Ed.makeLocal(b, v); b.locals!.set(v, on); }
-    if (o.body) o.body(on, b);
+    const b = cur();
+    let on = o.redirect?.(b, was => modeArgOn(arg, was));
+    if (on === undefined) {
+      const was = o.global ? truthy(L.get(v)) : truthy(Ed.localValue(b, v));
+      on = modeArgOn(arg, was);
+      if (o.global) Ed.setDefault(v, on); else { Ed.makeLocal(b, v); b.locals!.set(v, on); }
+      if (o.body) o.body(on, b);
+    }
     L.runHook(name + '-hook');
     L.runHook(name + (on ? '-on-hook' : '-off-hook'));
     if (arg === intern('toggle')) Ed.message(`${o.pretty || name} ${on ? 'enabled' : 'disabled'}${o.global ? '' : ' in current buffer'}`);

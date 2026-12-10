@@ -956,16 +956,23 @@ async function reconnect(s: Session, interactive = false): Promise<Session | nul
   const why = Ed.proc.refusal();
   if (why) signal('process-error', why);
   const bs = [...s.buffers], down = allDown;
-  await shutdown(s, true);
-  if (allDown !== down) {
-    for (const b of bs) { const h = byReader.get(b); if (h) releaseBody(h); }
-    Ed.message(`${label(s)}: not started again: every language server was shut down`); return null;
+  let fresh: Session | null = null;
+  try {
+    await shutdown(s, true);
+    if (allDown !== down) {
+      Ed.message(`${label(s)}: not started again: every language server was shut down`); return null;
+    }
+    fresh = sessionAt(servers.get(s.name)!, s.root, interactive);   // a declared name is only ever replaced, never removed
+  } finally {
+    if (!fresh) for (const b of bs) {
+      const h = byReader.get(b);
+      if (h?.s === s) releaseBody(h);
+    }
   }
-  const fresh = sessionAt(servers.get(s.name)!, s.root, interactive);   // a declared name is only ever replaced, never removed
   for (const b of bs) {
     const h = byReader.get(b);
-    if (h) { h.s = fresh; attach(fresh, b); }
-    else if (E.buffers.includes(b)) attach(fresh, b);
+    if (h?.s === s) { h.s = fresh; attach(fresh, b); }
+    else if (!h && E.buffers.includes(b)) attach(fresh, b);
   }
   idleWhenUnused(fresh);
   return fresh;
@@ -3023,13 +3030,17 @@ L.addHook('find-file-hook', intern('lsp--ensure'));
 L.addHook('after-change-major-mode-hook', intern('lsp--ensure'));
 
 Ed.defineMinorMode({ name: 'eglot-mode', variable: MODE_VAR, pretty: 'Eglot',
-  doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. Visiting a file turns it on when a server is declared for the file's mode. The state is eglot-enabled.",
+  doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. In a code fence or its excerpt, toggle that occurrence instead of the note. Visiting a file turns it on when a server is declared for the file's mode. The buffer state is eglot-enabled.",
+  redirect: (b: EdBuffer, decide: (was: boolean) => boolean) => {
+    if (!inFenceBody(b)) return undefined;
+    const had = existingBody(b), on = decide(!!had);
+    try {
+      if (on) bodyFor(b, true, true);
+      else if (had) releaseBody(had);
+    } finally { if (b.excerpt) setFlag(b, !!existingBody(b)); }
+    return on;
+  },
   body: (on: boolean, b: EdBuffer) => {
-    if (inFenceBody(b)) {
-      try { const h = bodyFor(b, on, true); if (!on && h) releaseBody(h); }
-      finally { setFlag(b, b.excerpt ? !!existingBody(b) : ofBuffer.has(b)); }
-      return;
-    }
     if (!on) { detach(b); return; }
     try { start(b, true); } catch (e) { setFlag(b, false); throw e; }
   } });
