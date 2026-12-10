@@ -1977,8 +1977,9 @@ async function serverCommand(name: string, f?: SchemeProcedure) {
   if (b.shared && b.queue?.length && await waitForQueuedEdits(b) !== true)
     return signal('user-error', `${name}: queued edits could not be sent to edwind`);
   const p = call({ cmd: name, args: [], buf: b, ctx, frame }).then(r => {
-    if (r.error) Ed.message(r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}`);
-    else if (r.msg) Ed.message(r.msg);
+    if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
+    const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
+    if (text) Ed.withFrame(frame, () => Ed.message(text));
     Ed.scheduleRender();
   });
   // A motion cannot prompt: the next key must see the cursor it selected.

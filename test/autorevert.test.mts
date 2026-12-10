@@ -54,7 +54,7 @@ const ev = (src: string) => { L.resetOps(); return L.evalText(src); };
 /* The timer never fires in the tests that look by hand. */
 ev('(set! auto-revert-interval 3600)');
 
-const feed = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k); await Ed.whenIdle(); };
+const feed = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k, true); await Ed.whenIdle(); };
 const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const look = (): number => L.call('auto-revert-buffers', []);

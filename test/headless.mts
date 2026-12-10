@@ -78,7 +78,7 @@ export async function startEdwin(opts: HostOptions & { mode?: 'direct' | 'gen' }
   const Ed = loadEdwin(host, { mode: opts.mode });
   Ed.boot({ host });
   await Ed.whenIdle();
-  const feed = async (keys: string[]) => { for (const k of keys) Ed.feedKey(k); await Ed.whenIdle(); };
+  const feed = async (keys: string[]) => { for (const k of keys) Ed.feedKey(k, true); await Ed.whenIdle(); };
   return {
     Ed, E: Ed.E, host, L: (globalThis as unknown as EdwinGlobals).L,
     keys: (s: string) => feed(Ed.kbd(s).split(' ')),

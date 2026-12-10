@@ -2255,7 +2255,7 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
   if (b.file === name && b.browserRevision !== undefined) {
     const disk = await host.asyncFiles!.entry(name);
     const revision = disk?.revision ?? (disk && (await host.asyncFiles!.read(name))?.revision) ?? null;
-    if (revision !== b.browserRevision && !await Ed.yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`))
+    if (revision !== b.browserRevision && !await yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`, undefined, true))
       return signal('file-error', `${fileLabel(name)} was not saved`);
   }
   const ver = b.ver, format = b.fileFormat;
@@ -2305,7 +2305,7 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
         (view && (shown!.excerptList !== view || shown!.pt !== viewPt || shown!.ver !== viewVer)))
       return signal('user-error', `${fileLabel(name)}: save target changed while awaiting confirmation; save again`);
   };
-  if (!await yesOrNo(`${fileLabel(name)} ${reason}; save anyway?`, validate))
+  if (!await yesOrNo(`${fileLabel(name)} ${reason}; save anyway?`, validate, true))
     return signal('file-error', `${fileLabel(name)} not saved`);
   validate();
   write();
@@ -2610,7 +2610,7 @@ async function saveList(view: EdBuffer, single: boolean) {
         let answer: string | undefined;
         for (;;) {
           const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? (y, n, ! or q) `;
-          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin))?.toLowerCase();
+          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin, true))?.toLowerCase();
           if (answer === 'y' || answer === 'n' || answer === '!' || answer === 'q') break;
           checkPending(target, true);
           Ed.ding();
@@ -2634,6 +2634,7 @@ async function saveList(view: EdBuffer, single: boolean) {
   return false;
 }
 CMD('save-source-at-point', '', '', 'Save only the whole source at point in an excerpt list, including its changes outside the excerpts.', () => {
+  Ed.checkSaveContext();
   const view = cur();
   if (Ed.listLanguageDisplay(view)) return refusePrivateListSave();
   if (!view.excerptList) return signal('user-error', 'This command needs an excerpt list');
@@ -2641,6 +2642,7 @@ CMD('save-source-at-point', '', '', 'Save only the whole source at point in an e
 });
 
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
+  Ed.checkSaveContext();
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
@@ -2648,6 +2650,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
 function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
     save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void, fromExcerpt?: boolean) => SchemeValue | void | Promise<unknown>) {
   CMD(name, spec, params, doc, args => {
+    Ed.checkSaveContext();
     const from = cur(), b = from.excerpt?.source ?? from;
     if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
     if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
@@ -2772,6 +2775,7 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoi
 });
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
+  Ed.checkSaveContext();
   const b = cur();
   if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
   const name = str(f), remote = Ed.hooks.remoteFiles;
@@ -3222,10 +3226,10 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
-async function yesOrNo(prompt: string, validate?: () => void) {
+async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false) {
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate));
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate, freshInputOnly));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();
@@ -3857,10 +3861,10 @@ function wire(f: EdFrame) {
     }
     if (k === 'C-v' && Ed.hooks.nativePaste && Ed.hooks.nativePaste()) return true;
     event?.preventDefault();
-    Ed.feedKey(k);
+    Ed.feedKey(k, event?.isTrusted, f);
     return true;
   };
-  const softKey = (key: string, ctrlKey = false, altKey = false) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false });
+  const softKey = (key: string, ctrlKey = false, altKey = false, event?: Event) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false }, event);
   on(ta, 'keydown', e => {
     if (!composing && !e.isComposing) send(e, e);
   });
@@ -3874,10 +3878,10 @@ function wire(f: EdFrame) {
     else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET');
   });
   let warnedClipboardEncoding = false;
-  const feedText = (v: string) => {
+  const feedText = (v: string, typed = false) => {
     for (const ch of v) {
       if ((pressed(ctrl) || pressed(meta)) && softKey(ch === '\n' ? 'Enter' : ch === '\t' ? 'Tab' : ch)) continue;
-      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch);
+      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch, typed, f);
     }
   };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at
@@ -3887,7 +3891,8 @@ function wire(f: EdFrame) {
   on(ta, 'input', e => {
     if (composing || (e && (e as InputEvent).isComposing)) return;
     const v = ta.value; ta.value = '';
-    feedText(v);
+    const input = e as InputEvent;
+    feedText(v, input.isTrusted && input.inputType === 'insertText' && input.data === v && v.length === 1);
   });
   on(ta, 'paste', e => {
     e.preventDefault();
@@ -4016,7 +4021,7 @@ function wire(f: EdFrame) {
       const key = btn.dataset.touchKey, chord = btn.dataset.chord;
       if (!key) return;
       if (chord || key === 'Escape') clearModifiers();
-      softKey(key, chord === 'ctrl', chord === 'meta');
+      softKey(key, chord === 'ctrl', chord === 'meta', e);
     });
     on(frame, 'mousedown', e => {
       if ((e.target as Element).closest('#touch-keys, .miniline, button.cand, button.wk')) e.preventDefault();
@@ -4055,7 +4060,7 @@ function wire(f: EdFrame) {
   on(echo, 'mousedown', e => { if ((e.target as Element).closest('[data-prompt-key]')) e.preventDefault(); });
   on(echo, 'click', e => {
     const key = (e.target as Element).closest<HTMLElement>('[data-prompt-key]')?.dataset.promptKey;
-    if (key) { focus(); Ed.feedKey(key); }
+    if (key) { focus(); Ed.feedKey(key, e.isTrusted, f); }
   });
   for (const btn of frame.querySelectorAll<HTMLElement>('[data-key], [data-cmd]')) {
     on(btn, 'mousedown', e => e.preventDefault());

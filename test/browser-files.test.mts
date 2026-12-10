@@ -213,12 +213,25 @@ test('touch pickers visit and write through granted browser handles', { timeout:
   await tap(button('save-buffer'));
   await echo(/Wrote picked\.txt \[Device\]/);
   assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit');
+
+  // Another writer replaced these bytes. A scripted button activation must
+  // not grant overwrite; the same button pressed by the user must still work.
+  await evaluate(`(async () => { const w = await fixture.createWritable(); await w.write('External version'); await w.close(); })()`);
+  await key('A', 'KeyA', 65, 8, 'A'); await text(' again'); await key('Escape', 'Escape', 27);
+  await tap(button('save-buffer')); await echo(/Overwrite it/);
+  await evaluate(`document.querySelector(${JSON.stringify(yes)}).click()`);
+  await until(() => evaluate('Ed.E.prompt === null && Ed.E.running === 0'), 'overwrite command finished');
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'External version');
+  assert.equal(await evaluate('Ed.E.current.modified'), true);
+  await tap(button('save-buffer')); await echo(/Overwrite it/); await tap(yes);
+  await echo(/Wrote picked\.txt \[Device\]/);
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit again');
   await tap(button('open-device-folder'));
   await until(() => evaluate('Ed.E.current.mode === "dired-mode" && Ed.E.current.text.includes("picked.txt")'), 'Device folder listing');
   assert.equal(await evaluate('document.querySelector(".ml-sync").textContent'), 'Device');
   await key('Enter', 'Enter', 13);
   await until(() => evaluate('Ed.E.current.file?.endsWith("/picked.txt")'), 'file opened from the granted folder');
-  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit again');
 });
 
 test('attached console uses real edwind files and keeps browser files separate', { timeout: 30000, skip: !web }, async t => {

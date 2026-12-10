@@ -2659,6 +2659,12 @@ function checkReplayWrite(b: EdBuffer) {
   }
 }
 const inBufferEditPlan = (b = E.current) => editReplay?.draft === b;
+function checkSaveContext() {
+  if (inBufferEditPlan() || ownsEditReplay()) {
+    editReplay!.failed = true;
+    signal('user-error', 'Cannot save during a checked edit draft');
+  }
+}
 const inputBuffer = () => inBufferEditPlan() ? editReplay!.pin.buffer : E.current;
 function typedEditSource(b: EdBuffer) {
   return editReplay?.handler && editReplay.draft === b ? editReplay.pin.buffer : b;
@@ -4783,9 +4789,12 @@ function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
 let interruptWait: (() => boolean) | undefined;
-function feedKey(k: string) {
+// A recording flag is not an answer to a prompt. Only device input arriving
+// while this particular reader is on screen carries its single-read token.
+let confirmation: object | undefined;
+function feedKey(k: string, deviceInput = false, frame = E.frame) {
   if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.())) return;
-  enqueueKey({ k, real: true });
+  enqueueKey({ k, real: true, frame, confirmation: deviceInput ? confirmation : undefined });
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit() {
@@ -4850,7 +4859,7 @@ function replayMacro(keys: string[], count: number) {
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; recipe?: () => boolean };
+type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; recipe?: () => boolean; frame?: EdFrame | null; confirmation?: object };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
@@ -4867,9 +4876,12 @@ async function nextKey(opts?: KeyReadOpts) {
     requireInputTarget(input, m);
     if (!opts?.topLevel && editReplay) editReplay.pin.validate();
     const replay = globalThis.EdCursors?.read();
-    if (replay !== undefined) { check?.(replay); return replay; }
+    if (replay !== undefined) {
+      if (opts?.confirmation) signal('user-error', 'Confirmation requires fresh input in this frame');
+      check?.(replay); return replay;
+    }
     const queued = queue[0], macro = queued?.macro, exhausted = macro && macro.at === macro.keys.length;
-    const sentinel = queue[0]?.k === SENTINEL || !!exhausted;
+    const sentinel = queued?.k === SENTINEL || !!exhausted;
     if (opts?.topLevel && !queue.length && deferredCommands.length && !E.running) return DEFERRED_COMMAND;
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
@@ -4887,6 +4899,11 @@ async function nextKey(opts?: KeyReadOpts) {
         continue;
       }
       const it: EdQueuedKey = macro ? { k: macro.keys[macro.at++], real: false, tangleInput: queued.tangleInput } : queue.shift()!;
+      if (it.frame !== undefined && it.frame !== E.frame) {
+        message('Typeahead cancelled: its frame changed'); continue;
+      }
+      if (opts?.confirmation && it.k !== 'ESC' && it.k !== 'C-g' && it.k !== SENTINEL && it.confirmation !== opts.confirmation)
+        signal('user-error', 'Confirmation requires fresh input in this frame');
       const pin = queuedPins.get(it);
       if (pin && !validSharedInput(pin)) {
         let text = keyChar(it.k) ?? '', n = 0;
@@ -4904,7 +4921,7 @@ async function nextKey(opts?: KeyReadOpts) {
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       check?.(it.k);
-      if (opts?.commands) opts.recipe = it.tangleInput;
+      if (opts?.commands) { opts.recipe = it.tangleInput; opts.frame = it.frame; }
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
@@ -4965,7 +4982,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts, keyOpts.recipe);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts, keyOpts.recipe, keyOpts.frame);
       requireInputTarget(input, m);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined; m.lostSelection = false;
@@ -5208,20 +5225,24 @@ async function readKeySeq(prompt: string) {
   } finally { owner.prompt = saved; }
 }
 const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>();
-async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void) {
+async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly = false) {
   if (cancel?.cancelled) quietQuit();
   const owner = FS(), saved = owner.prompt;
+  const prior = confirmation, token = freshInputOnly ? {} : undefined;
   owner.prompt = prompt || '';
   if (choices) charChoices.set(owner, choices);
   if (cancel) cancel.onCancel = wakeUp;
   try {
     const checkInput = validate && ((key: string) => { if (key !== 'C-g' && key !== 'ESC') validate(); });
-    const k = await nextKey(cancel || checkInput ? { cancel, checkInput } : undefined);
+    if (token) { render(); confirmation = token; }
+    const k = await nextKey({ cancel, checkInput, confirmation: token });
+    if (token && FS() !== owner) signal('user-error', 'Confirmation frame changed');
     if (k === 'C-g' || k === 'ESC') quietQuit();
     const ch = keyChar(k);
     if (ch === null) signal('error', 'Non-character input event: ' + k);
     return L.mkchar(ch!);
   } finally {
+    if (token) confirmation = prior;
     if (cancel) cancel.onCancel = null;
     if (choices) charChoices.delete(owner);
     owner.prompt = saved;
@@ -6274,12 +6295,15 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   let editedExcerptRevision: number | undefined;
   const outerRecipe = replayRecipe;
   replayRecipe ??= captureRecipeInput();
+  const singleSave = b.excerptList && E.thisCommand === intern('save-source-at-point');
+  const saveOrigin = singleSave && listLease(b, false);
   E.running++;
   try {
     restoreRowGoal = hooks.resetRowGoal?.(def, b);
     if (hooks.preCommand) hooks.preCommand(def, b);
     try { L.resetOps(); L.runHook('pre-command-hook'); }
     catch (e) { if (excerpt) excerpt.failed = true; if (list) list.failed = true; reportError(e); }
+    if (saveOrigin && !saveOrigin()) signal('user-error', 'The save occurrence changed before the command began');
     layout = windowLayout();
     const cursors = globalThis.EdCursors;
     if (clipboard && !clipboard.valid()) quietQuit();
@@ -6297,6 +6321,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
           for (let i = 1; i < SELF_INSERT_LIMIT && c.guard() && !c.failed; i++) {
             const it = queue[0], w = selWin(), reader = E.current;
             if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || typedHandler(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
+                it.frame !== undefined && it.frame !== E.frame ||
                 (queuedPins.has(it) && !validSharedInput(queuedPins.get(it)!)) ||
                 it.tangleInput && !it.tangleInput() ||
                 lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
@@ -6429,7 +6454,8 @@ function runTimer(fn: () => void) {
     render();
   }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>, recipe?: () => boolean) {
+async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>, recipe?: () => boolean, frame?: EdFrame | null) {
+  if (frame !== undefined && E.frame !== frame) return message('Typeahead cancelled: its frame changed');
   if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
   const cancelledModal = !E.mini && hooks.cancelStaleFenceModal?.();
   // Named dispatch is a fresh command, not another keystroke for the cancelled session.
@@ -6444,6 +6470,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     if (widgetKey && await widgetKey) return;
   }
   if (hooks.beforeKey && await hooks.beforeKey(k)) return;
+  if (frame !== undefined && E.frame !== frame) return message('Typeahead cancelled: its frame changed');
   if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
   if (E.uArg && /^(-|[0-9])$/.test(k)) {
     E.uDigits = (E.uDigits || '') + k;
@@ -6508,7 +6535,7 @@ async function commandLoop() {
       if (k === DEFERRED_COMMAND) {
         E.running++;
         try { await deferredCommands.shift()!(); } finally { E.running--; }
-      } else if (k !== SENTINEL) await dispatch(k, undefined, opts.recipe);
+      } else if (k !== SENTINEL) await dispatch(k, undefined, opts.recipe, opts.frame);
     }
     catch (e) { reportError(e); flushReplay(); }
   }
@@ -6524,7 +6551,7 @@ async function executeKeys(keys: string[]) {
       replay?.pin.validate();
       const k = await nextKey(opts);
       if (k === SENTINEL) break;
-      try { await dispatch(k, undefined, opts.recipe); }
+      try { await dispatch(k, undefined, opts.recipe, opts.frame); }
       catch (e) {
         if (replay) throw e;
         reportError(e);
@@ -8005,7 +8032,7 @@ globalThis.Ed = {
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
-  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay,
+  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay, checkSaveContext,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

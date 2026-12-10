@@ -93,7 +93,7 @@ function frame(device: string, dial: () => FakeSocket) {
     return view as Edwin;
   }
   return { Ed, L, sync, wire, attach, show, list,
-    async key(key: string) { Ed.feedKey(key); await Ed.whenIdle(); },
+    async key(key: string) { Ed.feedKey(key, true); await Ed.whenIdle(); },
     async command(name: string) { Ed.feedKey(`<cmd:${name}>`); await Ed.whenIdle(); } };
 }
 

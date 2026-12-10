@@ -19,8 +19,8 @@ function projectKey(path: string) {
   return file.replace(/[/\\]+$/, '') || '/';
 }
 const feed = Ed.feedKey;
-Ed.feedKey = k => {
-  if (k !== 'C-g' || !waiters.size) { feed(k); return; }
+Ed.feedKey = (k, deviceInput, frame) => {
+  if (k !== 'C-g' || !waiters.size) { feed(k, deviceInput, frame); return; }
   for (const quit of waiters) quit();
 };
 const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');

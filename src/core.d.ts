@@ -1245,6 +1245,8 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  frame?: EdFrame | null;
+  confirmation?: object;
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1755,6 +1757,7 @@ interface EdApi {
   dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void): boolean;
   typedEditSource(b: EdBuffer): EdBuffer;
   inBufferEditPlan(b?: EdBuffer): boolean;
+  checkSaveContext(): void;
   requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
@@ -1941,7 +1944,7 @@ interface EdApi {
   quietQuit(): never;
   QUIET: SchemeSym;
   /* The job registry intercepts C-g while an interactive job wait is pending. */
-  feedKey(k: string): void;
+  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null): void;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   replayMacro(keys: string[], count: number): void;
@@ -1970,7 +1973,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly?: boolean): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];

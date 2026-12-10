@@ -411,7 +411,7 @@ async function upload(name: string, b: EdBuffer, from: number, to: number, forma
       const result = await Ed.jobs.wait(job);
       if (!result) return false;
       for (;;) {
-        const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`))?.toLowerCase();
+        const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`, undefined, undefined, undefined, true))?.toLowerCase();
         if (ch === 'n') return signal('user-error', 'Remote file not saved; buffer unchanged');
         if (ch === 'y') break;
         Ed.ding();
