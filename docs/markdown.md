@@ -98,9 +98,10 @@ In the note or a focused excerpt, `completion-at-point` can apply a server's
 replacement, additional edits (for example an import), and snippet fields.
 Numbered snippet fields are prompted before any text is inserted; `$0` sets
 the final caret inside the expansion.
-Use `eglot-rename` for a rename confined to this block, `eglot-code-actions`
-for edit-only actions, and `eglot-format-region` or `eglot-format-buffer`
-to ask the server to format the selected code or the whole logical body.
+Use `eglot-rename` for a rename confined to this block and `eglot-code-actions`
+for edit-only actions. Use `eglot-code-action-organize-imports` to request
+import organization from servers that offer it only when asked explicitly.
+`eglot-format-region` and `eglot-format-buffer` format the selection or the whole logical body.
 These are not the external `format-buffer` command. Formatting preserves
 line endings and the spelling of surviving Markdown prefixes wherever the
 new code can be represented with them. New rows use the fence's indentation.

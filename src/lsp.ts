@@ -2692,9 +2692,7 @@ async function bodyActions(b: EdBuffer, only: string[] | null, sole: boolean) {
   }
   const res = await requestBodyEdit(t, 'textDocument/codeAction', {
     range: { start: position(text, lo), end: position(text, hi) },
-    // The empty kind is the root: explicitly include source actions, which
-    // servers may omit when no kind filter was requested.
-    context: { diagnostics, only: only ?? [''], triggerKind: 1 },
+    context: { diagnostics, ...(only ? { only } : {}), triggerKind: 1 },
   });
   checkBodySelection(b, span);
   const a = await chooseAction(actionsOf(res, only, true), only, sole);
@@ -2726,6 +2724,7 @@ async function codeActions(only: string[] | null, sole: boolean) {
 }
 CMD('eglot-code-actions', '', '', "Choose one of the code actions this buffer's language server offers at point (or for the region) and carry it out. In a code fence, only edits to that fence are allowed, and no commands. In an ordinary file, the edit is applied to every file it names or none, and a server command is run only once you say yes. Each buffer's part is one undo step; nothing is saved.", () => codeActions(null, false));
 CMD('eglot-code-action-quickfix', '', '', 'Carry out the quick fix this buffer\'s language server offers for the diagnostics at point (or in the region): a single one at once, else the one chosen; as eglot-code-actions does.', () => codeActions(['quickfix'], true));
+CMD('eglot-code-action-organize-imports', '', '', "Request the language server's organize-imports action explicitly. The same document and command checks apply as for eglot-code-actions.", () => codeActions(['source.organizeImports'], true));
 
 /* ---- symbols ---- */
 

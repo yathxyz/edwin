@@ -224,12 +224,7 @@ test('TypeScript: rename and organize imports write only the quoted Markdown bod
   assert.ok(!E.buffers.some((b: { file?: string }) => b.file === sibling), 'no automatic file visit');
 
   view.pt = 0;
-  Ed.feedKey('<cmd:eglot-code-actions>');
-  await until(() => E.mini?.prompt === 'Code action: ', 'TypeScript code action picker');
-  assert.ok(Ed.miniCandidates(true).includes('Organize Imports'));
-  type('Organize Imports');
-  Ed.feedKey('RET');
-  await done();
+  await command('eglot-code-action-organize-imports');
   assert.equal(sent('textDocument/codeAction', uri).length, 1);
   assert.equal(note.text, original.replace('zebra as stripes, apple', 'apple, zebra as stripes'), E.echo);
   await undoFromOwner();

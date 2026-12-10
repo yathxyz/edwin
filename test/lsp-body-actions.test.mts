@@ -27,14 +27,16 @@ process.stdin.on('data', chunk => {
     input = input.subarray(end + 4 + size);
     if (method === 'exit') process.exit(0);
     if (method === 'textDocument/rename' || method === 'textDocument/codeAction') {
-      pending.set(method, id);
+      pending.set(method, { id, params });
       continue;
     }
     if (method === 'test/reply') {
       const target = pending.get(params.method);
       if (target === undefined) throw Error('no pending ' + params.method);
       pending.delete(params.method);
-      send({ id: target, result: params.result });
+      const only = params.filterKinds && target.params.context.only;
+      send({ id: target.id, result: only ? params.result.filter(a =>
+        only.some(k => a.kind === k || a.kind.startsWith(k + '.'))) : params.result });
     }
     if (method === 'test/publish') send({ method: 'textDocument/publishDiagnostics', params });
     if (method === 'test/applyEdit') {
@@ -177,7 +179,7 @@ for (const focused of [false, true]) {
     start('eglot-code-actions');
     await nextRequest(ACTION, doc.uri, 0);
     assert.deepEqual(sent(ACTION).at(-1), { textDocument: { uri: doc.uri }, range: range(0, 2, 1, 4),
-      context: { diagnostics: [diag], only: [''], triggerKind: 1 },
+      context: { diagnostics: [diag], triggerKind: 1 },
     });
     await reply(ACTION, [{ title: 'Fix selected body', kind: 'refactor.rewrite', edit: { changes: { [doc.uri]: [
       edit(1, 0, 1, 5, '(ok)\r\n(next)'), edit(0, 2, 0, 5, 'ok'),
@@ -299,6 +301,21 @@ test('fenced rename refuses a second document and resource operations atomically
   assert.equal(note.text, exact);
   assert.equal(note.modified, false);
   assert.equal(readFileSync(file, 'utf8'), exact);
+});
+
+test('the general action menu works with servers that filter requested kinds', async () => {
+  const { doc, call } = await openNote('strict-kinds', true);
+  start('eglot-code-actions');
+  await nextRequest(ACTION, doc.uri, 0);
+  const result = ['quickfix', 'refactor.rewrite', 'source.organizeImports'].map(kind => ({
+    title: kind, kind, edit: single(doc.uri),
+  }));
+  await call('test/reply', { method: ACTION, result, filterKinds: true });
+  await until(() => E.mini || E.running === 0, 'general code action answer');
+  assert.ok(E.mini, E.echo);
+  assert.deepEqual(Ed.miniCandidates(true).sort(), result.map(a => a.title).sort());
+  Ed.feedKey('C-g');
+  await done();
 });
 
 test('a quickfix computed for another virtual version is refused, even on an unchanged owner', async () => {
