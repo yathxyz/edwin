@@ -949,6 +949,7 @@ interface EdBuffer extends SchemeForeign {
   serverFaces?: EdTextSpan[];
   textFaceTick?: number;
   mode: string;
+  readonly keyModeVersion: number;
   file: string | null;
   modified: boolean;
   readOnly: boolean;
@@ -1934,8 +1935,12 @@ interface EdApi {
   feedKey(k: string): void;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
+  replayMacro(keys: string[], count: number): void;
+  captureKeyOrigin(): () => boolean;
+  withKeyOrigin<T>(read: () => Promise<T>): Promise<T>;
+  wakeInput(): void;
   flushReplay(): void;
-  nextKey(opts?: { sentinel?: boolean }): Promise<string>;
+  nextKey(opts?: { sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;

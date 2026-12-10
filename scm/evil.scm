@@ -396,7 +396,7 @@ After an operator, a word at the end of a line stops at the line end, as in Vim.
   (set! evil-last-find (list char #f #t))
   (evil--find count char #f #t #f))
 
-(for-each (lambda (cmd) (put cmd 'input-at-origin #t))
+(for-each (lambda (cmd) (put cmd 'input-at-origin 'key-snapshot))
           '(evil-find-char evil-find-char-backward evil-find-char-to evil-find-char-to-backward))
 
 (evil-define-motion (evil-repeat-find-char count)
@@ -1010,6 +1010,9 @@ go as ds OLD takes them, and the lines inside stay."
   "Jump to just after the COUNTth CHAR behind on screen (T under evil-snipe-override-mode)."
   (interactive "<c><C>")
   (evil--snipe-1 count char #f #t))
+
+(for-each (lambda (cmd) (put cmd 'input-at-origin 'key-snapshot))
+          '(evil-snipe-s evil-snipe-S evil-snipe-f evil-snipe-F evil-snipe-t evil-snipe-T))
 
 (define evil--snipe-override #f
   "Non-#f while evil-snipe-override-mode is on.")

@@ -443,34 +443,36 @@ async function readRange(): Promise<EdRange> {
   const count1 = E.prefixArg === null ? null : Ed.prefixNumeric(E.prefixArg);
   setState(b, 'operator');
   E.opShow = opKeys.join('');
-  let count2 = '', forced: string | null = null, seq = '';
-  try {
-    for (;;) {
-      const k = await Ed.nextKey();
-      if (!seq) {
-        if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
-        if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
-        if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
-            (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
-          L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
-          throw new OpDone();
-        }
-        if (k === 'v' || k === 'V' || k === 'C-v') { forced = ({ v: 'char', V: 'line', 'C-v': 'block' } as Record<string, string>)[k]; E.opShow += k; continue; }
-      }
-      seq = seq ? seq + ' ' + k : k;
-      E.opShow += k.length > 1 ? `<${k}>` : k;
-      const count = count1 === null && !count2 ? null : (count1 || 1) * (+count2 || 1);
-      if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
-      const def = Ed.lookupWith(opMaps(b), seq);
-      if (def === Ed.PREFIX) continue;
-      if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
-      Ed.requireLocalReplay(def as SchemeValue);
-      if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
-      return await motionRange(b, def as SchemeValue, count, forced, opSym);
-    }
-  } finally {
+  try { return await Ed.withKeyOrigin(() => readOperatorMotion(b, opSym, opKeys, count1, editing)); }
+  finally {
     if (stateOf(b) === 'operator') b.evilState = 'normal';
     E.opShow = ''; E.prefixArg = null;
+  }
+}
+async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: string[], count1: number | null, editing: boolean): Promise<EdRange> {
+  let count2 = '', forced: string | null = null, seq = '';
+  for (;;) {
+    const k = await Ed.nextKey();
+    if (!seq) {
+      if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
+      if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
+      if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
+          (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
+        L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
+        throw new OpDone();
+      }
+      if (k === 'v' || k === 'V' || k === 'C-v') { forced = ({ v: 'char', V: 'line', 'C-v': 'block' } as Record<string, string>)[k]; E.opShow += k; continue; }
+    }
+    seq = seq ? seq + ' ' + k : k;
+    E.opShow += k.length > 1 ? `<${k}>` : k;
+    const count = count1 === null && !count2 ? null : (count1 || 1) * (+count2 || 1);
+    if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
+    const def = Ed.lookupWith(opMaps(b), seq);
+    if (def === Ed.PREFIX) continue;
+    if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+    Ed.requireLocalReplay(def as SchemeValue);
+    if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
+    return await motionRange(b, def as SchemeValue, count, forced, opSym);
   }
 }
 /* ys{motion}{char}, ds{char} and cs{old}{new}: the s after an operator means surround. ys takes a count before
@@ -800,6 +802,7 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
 });
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
+  Ed.wakeInput();
   if (E.evil) for (const b of E.buffers) b.evilState = undefined; else for (const b of E.buffers) { b.visual = null; }
   cancelInsert(); fenceModal = null;
   Ed.message(E.evil ? 'Evil mode enabled' : 'Evil mode disabled: plain Emacs keys'); return false;
@@ -1033,9 +1036,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
       keys = e.keys || textToKeys(e.text);
     }
     E.lastMacro = c;
-    const all: string[] = [];
-    for (let k = 0; k < (count as number); k++) all.push(...keys);
-    Ed.unreadKeys(all);
+    Ed.replayMacro(keys, count as number);
     return false;
   });
 
