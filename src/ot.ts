@@ -382,7 +382,10 @@ function undoOps(group: OTGroup, history: EdOTBatch[], text: EdText) {
   throw new Error('Synchronous undo suspended');
 }
 
-const OT = { OTError, apply, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
+/* One UTF-8 NDJSON frame, including its newline: the budget for a checked plan,
+   sequenced publication and an otherwise empty client's edit queue. */
+const editWireBytes = 4 * 1024 * 1024;
+const OT = { editWireBytes, OTError, apply, applyOp, checkOp, check, invert, delta, fromOps, toOps, applyOperation, compose, transform, transformOps, rebase, shiftMarker, killsMarker, hash, splitsPair, undoOps, undoSteps, textBefore, Op, retain, insert, del };
 if (typeof module !== 'undefined' && module.exports) module.exports = OT;
 root.EdOT = OT;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

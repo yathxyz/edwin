@@ -218,9 +218,9 @@ test('guarded source replica', { timeout: 5000 }, async t => {
   await t.test('a dropped reply on a live connection recovers only from the verified sequenced batch', async ctx => {
     const b = await source('dropped-reply');
     let deliveryAttempts = 0;
+    ctx.mock.timers.enable({ apis: ['setTimeout'] });
     const { pending, request } = guarded(b, [[1, 'b', 'confirmed']], undefined, () => { deliveryAttempts++; return false; });
     const sentN = count('guarded-edit');
-    ctx.mock.timers.enable({ apis: ['setTimeout'] });
     try {
       sequenced(request);
       assert.equal(b.sync.guardedPending, true);

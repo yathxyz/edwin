@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import { before, test, type TestContext } from 'node:test';
+import { readFileSync, rmSync } from 'node:fs';
+import { Socket } from 'node:net';
+import { join } from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
+import { startEdwin, type Edwin } from './headless.mts';
+import { makeDir, type FakeSocket, type Msg } from './edit-client.mts';
+import { Server, loadConfig, makeLog } from '../server/main.mts';
+import { Buffers, type SBuf } from '../server/buffers.mts';
+import { Client } from '../server/session.mts';
+import { CLIENT_QUEUE_CAP, encode, type GuardedEditMsg, type Op } from '../server/proto.mts';
+
+let Ed: Edwin;
+before(async () => { ({ Ed } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false })); });
+
+// Real sequencer, journal and session lifecycle, without opening a listening socket.
+function local(t: TestContext, version = 0, text = '') {
+  const dir = makeDir(), server = new Server(loadConfig(dir.file), makeLog('error'));
+  server.Ed = Ed;
+  const buffers = server.buffers = new Buffers({ Ed, auth: server.auth, stateDir: dir.dirs.state, log: server.log });
+  const sb = buffers.create({ id: 'name:wire', jid: 'wire', name: 'wire', file: null, text });
+  sb.ver = version; buffers.startJournal(sb);
+  const clients: Client[] = [];
+  t.after(async () => {
+    for (const c of clients) if (!c.closed) c.onClose();
+    sb.hold = null; buffers.seq.drainHeld(sb);
+    await buffers.shutdown(); rmSync(dir.root, { recursive: true, force: true });
+  });
+  function client(receive?: (msg: Msg) => void) {
+    const socket = new Socket(); t.mock.method(socket, 'write', (raw: string | Buffer) => { if (receive) receive(JSON.parse(String(raw))); return true; });
+    const c = new Client(server, socket); clients.push(c);
+    c.onHello({ t: 'hello', proto: 1, cid: 'abcd1234', device: 'büro 🎵', kind: 'frame', caps: { guardedEdit: true, writerIdentity: true } });
+    return c;
+  }
+  return { sb, buffers, client, journal: () => readFileSync(join(dir.dirs.state, 'buffers', 'wire.jsonl')) };
+}
+function guard(sb: SBuf, rid: number, ops: Op[]): GuardedEditMsg {
+  return { t: 'guarded-edit', rid: String(rid), buf: sb.id, incarnation: sb.incarnation, base: sb.ver, ops, undo: { g: 'guarded-' + rid } };
+}
+function watch(p: Promise<unknown>) {
+  let value = 'waiting';
+  void p.then(() => { value = 'success'; }, (e: Error & { code?: string }) => { value = e.code || e.message; });
+  return () => value;
+}
+function hold(sb: SBuf) { sb.hold = { ops: [] } as NonNullable<SBuf['hold']>; }
+
+for (const kind of ['ordinary', 'guarded'] as const) test(`12: ${kind} held edit is released on close, before hold release`, async t => {
+  const { sb, buffers, client } = local(t), c = client();
+  await buffers.open(c, { buf: sb.id }, {}); hold(sb);
+  const ops: Op[] = [[0, '', 'not sequenced']];
+  const outcome = watch(kind === 'ordinary' ? buffers.seq.edit(c, sb, { ops, base: 0, seq: 1, undo: undefined }) : buffers.seq.guardedEdit(c, guard(sb, 1, ops)));
+  if (kind === 'ordinary') c.onClose(); else buffers.close(c, sb);
+  await turn();
+  assert.equal(outcome(), 'no_buffer');
+  sb.hold = null; buffers.seq.drainHeld(sb); await turn();
+  assert.equal(sb.ver, 0); assert.equal(sb.text, '');
+});
+
+test('12: held ordinary and guarded requests share a bounded retained-byte budget', async t => {
+  const { sb, buffers, client } = local(t), a = client(), b = client();
+  for (const c of [a, b]) await buffers.open(c, { buf: sb.id }, {});
+  hold(sb);
+  const ops: Op[] = [[0, '', '\u0001'.repeat(Math.ceil(CLIENT_QUEUE_CAP / 12))]];
+  const first = watch(buffers.seq.edit(a, sb, { base: 0, seq: 1, ops, undo: undefined }));
+  const second = watch(buffers.seq.guardedEdit(b, guard(sb, 1, ops)));
+  await turn(); assert.equal(first(), 'waiting'); assert.equal(second(), 'too_large');
+  buffers.close(a, sb); await turn(); assert.equal(first(), 'no_buffer');
+  const next = watch(buffers.seq.guardedEdit(b, guard(sb, 2, ops)));
+  await turn(); assert.equal(next(), 'waiting', 'closing the first grant returns its byte allowance');
+  buffers.close(b, sb); await turn(); assert.equal(next(), 'no_buffer'); assert.equal(sb.ver, 0);
+});
+
+test('12: held ordinary admission charges the framed length, not a reconstruction', async t => {
+  const { sb, buffers, client } = local(t), c = client();
+  await buffers.open(c, { buf: sb.id }, {}); hold(sb);
+  const outcome = watch(c.onEdit({ t: 'edit', buf: sb.id, base: 0, seq: 1, ops: [[0, '', '!']] }, CLIENT_QUEUE_CAP + 1));
+  await turn(); assert.equal(outcome(), 'too_large'); assert.equal(sb.ver, 0);
+});
+
+test('12: a tentative head does not retain unbounded guarded requests outside hold accounting', async t => {
+  const { sb, buffers, client } = local(t), c = client();
+  await buffers.open(c, { buf: sb.id }, {});
+  const entry = buffers.seq.applyBatch(sb, [[0, '', 'pending']], { kind: 'server' });
+  const sync = Promise.withResolvers<void>(); entry.pending = sync.promise;
+  const outcome = watch(buffers.seq.guardedEdit(c, guard(sb, 1, [[7, '', '!']])));
+  try { await turn(); assert.equal(outcome(), 'stale_base'); }
+  finally { buffers.close(c, sb); delete entry.pending; sync.resolve(); }
+  assert.equal(sb.ver, 1); assert.equal(sb.text, 'pending');
+});
+
+test('12: tiny ordinary held requests are limited by count and expire without a hold release', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sb, buffers, client } = local(t), c = client();
+  await buffers.open(c, { buf: sb.id }, {}); hold(sb);
+  const waiters = Array.from({ length: 65 }, (_, i) => watch(buffers.seq.edit(c, sb, { base: 0, seq: i + 1, ops: [[0, '', 'a']], undo: undefined })));
+  await turn();
+  assert.equal(waiters[0](), 'waiting'); assert.equal(waiters.at(-1)!(), 'too_large');
+  t.mock.timers.tick(10000); await turn();
+  assert.notEqual(waiters[0](), 'waiting'); assert.equal(sb.ver, 0);
+});
+
+// Fill a genuine encoded envelope up to a known boundary. The last bytes depend
+// on attribution, undo, version, framing and (when due) the decimal text hash.
+for (const over of [true, false]) test(`13: hash-due guarded publication ${over ? 'one byte over' : 'at'} the wire budget`, async t => {
+  const old = '🎵\u0001'.repeat(32), { sb, buffers, client, journal } = local(t, 49, old), c = client();
+  await buffers.open(c, { buf: sb.id }, {});
+  const ops: Op[] = [[0, old, '!']], msg = guard(sb, 1, ops);
+  msg.undo.of = 'previous';
+  const h = Math.imul(0x811c9dc5 ^ '!'.charCodeAt(0), 0x01000193) >>> 0; // FNV-1a, a nine-digit hash
+  const packet = { t: 'edits', buf: sb.id, ver: 50, by: c.by(), ops, guarded: true, undo: msg.undo, h };
+  const pad = CLIENT_QUEUE_CAP - Buffer.byteLength(encode(packet)) + Number(over);
+  // The text ops are small in this fixture; the device metadata is also part of fan-out.
+  c.device += 'x'.repeat(pad);
+  const before = journal();
+  const outcome = await buffers.seq.guardedEdit(c, msg).then(() => 'success', e => e.code);
+  assert.equal(outcome, over ? 'too_large' : 'success');
+  assert.equal(sb.ver, over ? 49 : 50); assert.equal(sb.text, over ? old : '!');
+  if (over) assert.ok(journal().equals(before), 'refuse before journal append');
+});
+
+test('13: legacy oversized replay falls back to one complete snapshot', async t => {
+  const old = '\u0001'.repeat(Math.ceil(CLIENT_QUEUE_CAP / 6)), { sb, buffers, client } = local(t, 0, old);
+  const entry = buffers.seq.applyBatch(sb, [[0, old, 'now']], { kind: 'server' });
+  await buffers.seq.commit(sb, entry, null);
+  const frames: Msg[] = [], c = client(m => frames.push(m));
+  await buffers.open(c, { buf: sb.id }, { since: 0 });
+  assert.equal(c.closed, false);
+  assert.deepEqual(frames.filter(m => m.t === 'snap' || m.t === 'edits').map(m => [m.t, m.ver, m.text]), [['snap', 1, 'now']]);
+});
+
+test('guard submission and receipt deadlines', async t => {
+  let socket!: FakeSocket;
+  const sent: Msg[] = [], writer = 'abcd1234';
+  const starting = Ed.sync.start({ cid: writer, transport() {
+    return socket = { onopen: null, onmessage: null, onclose: null, onerror: null,
+      close() { socket.onclose?.(); }, send(raw) { sent.push(JSON.parse(raw)); } };
+  } });
+  t.after(() => Ed.sync.shutdown());
+  const receive = (msg: Msg) => socket.onmessage!({ data: JSON.stringify(msg) });
+  socket.onopen!(); receive({ t: 'welcome', proto: 1, boot: 'same', imageEpoch: 'image', writer, resume: 'private', caps: { guardedEdit: true } }); await starting;
+  async function source(buf: string) {
+    const p = Ed.sync.open(buf), { rid } = sent.at(-1)!;
+    receive({ t: 'snap', buf, rid, ver: 0, text: 'a', meta: { incarnation: 'test', ver: 0, mode: 'text-mode', anchors: [], locals: {} } });
+    receive({ t: 'opened', buf, rid, ver: 0, incarnation: 'test' }); return await p;
+  }
+  const count = () => sent.filter(m => m.t === 'guarded-edit').length;
+  await t.test('13: escaped paste is refused before sending a packet', async () => {
+    const b = await source('name:wire-paste'), n = count();
+    const p = Ed.hooks.commitGuarded(b, Ed.hooks.guardShared(b), [[1, '', '\u0002'.repeat(Math.ceil(CLIENT_QUEUE_CAP / 6))]]);
+    const outcome = watch(p); await turn();
+    assert.equal(count(), n); assert.equal(outcome(), 'too_large'); assert.equal(b.text, 'a');
+  });
+  for (const action of ['silent', 'cancel', 'result-only', 'disconnect']) await t.test(`12: ${action} guard wait ends explicitly without retry`, async ctx => {
+    const b = await source(`name:wire-${action}`), n = count();
+    ctx.mock.timers.enable({ apis: ['setTimeout'] });
+    let deliveries = 0;
+    const p = Ed.hooks.commitGuarded(b, Ed.hooks.guardShared(b), [[1, '', 'draft']], undefined, () => { deliveries++; return false; });
+    const request = sent.at(-1)!;
+    let error = ''; void p.catch((e: Error) => { error = e.message; });
+    if (action === 'result-only') receive({ t: 'result', rid: request.rid, value: { ver: 1 } });
+    if (action === 'cancel') Ed.hooks.cancelGuarded?.(b);
+    if (action === 'disconnect') socket.close();
+    if (action !== 'cancel') ctx.mock.timers.tick(5000);
+    await turn();
+    assert.match(error, action === 'result-only' ? /accepted.*not confirm.*inspect/i : /outcome is unknown.*inspect/i);
+    assert.equal(b.sync.guardedPending, false);
+    assert.equal(b.text, 'a'); assert.equal(count(), n + 1);
+    if (action === 'silent' || action === 'result-only') {
+      const late = { t: 'edits', buf: b.id, ver: 1, ops: request.ops, undo: request.undo, by: { kind: 'frame', cid: writer }, guarded: true };
+      receive(late); receive(late);
+      assert.equal(b.text, 'adraft'); assert.equal(deliveries, 0);
+    } else if (action === 'cancel') {
+      const sentBefore = sent.length;
+      receive({ t: 'error', rid: request.rid, buf: b.id, code: 'stale_base', msg: 'late refusal' });
+      assert.equal(sent.length, sentBefore, 'a late refusal is not ordinary OT divergence');
+    }
+  });
+});

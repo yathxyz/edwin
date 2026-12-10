@@ -1555,6 +1555,7 @@ interface EdHooks {
   guardShared?: (source: EdBuffer) => (() => boolean) | null;
   planGuardedHistory?: (source: EdBuffer, undo: boolean, branch?: number) => EdGuardHistory;
   commitGuarded?: (source: EdBuffer, valid: () => boolean, ops: EdAppliedOp[], history?: EdGuardHistory, delivery?: EdGuardDelivery) => Promise<void>;
+  cancelGuarded?: (source: EdBuffer) => boolean;
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
@@ -2541,6 +2542,7 @@ interface EdOTError extends Error {
   code: string;
 }
 interface EdOTApi {
+  readonly editWireBytes: number;
   OTError: SchemeClass<EdOTError, [code: string, msg: string]>;
   apply(text: string, ops: EdOTOp[]): string;
   applyOp(text: string, op: EdOTOp): string;

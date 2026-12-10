@@ -4,12 +4,12 @@
 // sender and sent as `edits` to everyone else. Server-made batches (disk reverts, merges, undo) take
 // the same path from applyBatch.
 import { createRequire } from 'node:module';
-import { ProtoError } from './proto.mts';
+import { CLIENT_QUEUE_CAP, encode, ProtoError } from './proto.mts';
 import { sha256 } from './files.mts';
 import { randomId } from './journal.mts';
 import type { BatchLine } from './journal.mts';
 import { afterOps as anchorsAfterOps, snapshot as anchorsSnapshot } from './anchors.mts';
-import type { By, EditsMsg, GuardedEditMsg, Op, Undo } from './proto.mts';
+import type { AckMsg, By, EditsMsg, GuardedEditMsg, Op, Undo } from './proto.mts';
 import type { HistEntry, SBuf, SourceGrant, UndoTag } from './buffers.mts';
 import type { Client } from './session.mts';
 import type { Thread } from './threads.mts';
@@ -53,6 +53,8 @@ const sameOps = (a: Op[], b: Op[]) => a.length === b.length && a.every(([p, d, i
 export class Sequencer {
   declare Ed: Ed;
   declare log: Log;
+  private readonly held = new Set<{ sb: SBuf; client: Client; settle(error?: ProtoError): void }>();
+  private heldBytes = 0;
   private readonly guardedResults = new WeakMap<SBuf, Map<string, GuardedResult>>();
   /* Installed by threads.mts (R4.41). */
   declare holdOf: ((sb: SBuf) => Thread | null) | undefined;
@@ -148,9 +150,35 @@ export class Sequencer {
     sb.touched();
     return entry;
   }
-  /* Client edits wait while a thread holds SB; drainHeld lets them go on, in arrival order. */
-  async waitHeld(sb: SBuf): Promise<void> { while (sb.hold) await new Promise<void>(r => { (sb.heldQueue || (sb.heldQueue = [])).push(r); }); }
-  drainHeld(sb: SBuf): void { const q = sb.heldQueue; if (!q) return; sb.heldQueue = null; for (const r of q) r(); }
+  /* Bound the whole daemon's waiting commands, not just one client's share of
+     one source. A held request retains the incoming frame until dispatch ends. */
+  async waitHeld(sb: SBuf, client: Client, bytes = 0): Promise<void> {
+    const until = performance.now() + 5000;
+    const timedOut = () => new ProtoError('bad_request', 'timed out waiting for the held source');
+    while (sb.hold) {
+      if (client.closed) throw unsubscribed(sb.id);
+      const remaining = until - performance.now();
+      if (remaining <= 0) throw timedOut();
+      if (this.held.size >= 64 || bytes > CLIENT_QUEUE_CAP - this.heldBytes)
+        throw new ProtoError('too_large', 'the held request queue is full');
+      await new Promise<void>((resolve, reject) => {
+        const waiter = { sb, client, settle: (error?: ProtoError) => {
+          clearTimeout(timer);
+          this.held.delete(waiter); this.heldBytes -= bytes;
+          if (error) reject(error); else resolve();
+        } };
+        const timer = setTimeout(() => waiter.settle(timedOut()), remaining);
+        timer.unref();
+        this.held.add(waiter); this.heldBytes += bytes;
+      });
+    }
+  }
+  drainHeld(sb: SBuf): void {
+    for (const w of this.held) if (w.sb === sb) w.settle();
+  }
+  cancelHeld(client: Client, sb?: SBuf): void {
+    for (const w of this.held) if (w.client === client && (!sb || w.sb === sb)) w.settle(unsubscribed(w.sb.id));
+  }
 
   /* Drop only durable batches, preserving a version and its text at the retained base (R7.17). */
   trim(sb: SBuf): void {
@@ -185,7 +213,7 @@ export class Sequencer {
   }
 
   /* One `edit` from CLIENT (R7.11, R7.15). Resolves after the ack is queued. */
-  async edit(client: Client, sb: SBuf, msg: EditRequest): Promise<void> {
+  async edit(client: Client, sb: SBuf, msg: EditRequest, wireBytes?: number): Promise<void> {
     const { base, seq, ops, undo } = msg;
     const knownVer = sb.seqIndex.get(client.cid!)?.get(seq);
     if (knownVer !== undefined) return this.ackResend(client, sb, msg, knownVer, grant);
@@ -196,10 +224,11 @@ export class Sequencer {
 
   /* A checked physical-source write, never OT. A hold releases only after sequencing its own
      edits; a tentative head is not a valid precondition until its journal promise settles. */
-  async guardedEdit(client: Client, msg: GuardedEditMsg): Promise<number> {
+  async guardedEdit(client: Client, msg: GuardedEditMsg, wireBytes = Buffer.byteLength(encode(msg))): Promise<number> {
     if (!client.guardedEdits)
       throw new ProtoError('bad_request', 'guarded-edit requires an editor frame that negotiated it');
     const { buf, incarnation, base, rid, ops, undo } = msg;
+    if (wireBytes > CLIENT_QUEUE_CAP) throw new ProtoError('too_large', 'guarded edit exceeds the encoded byte budget');
     const { server } = client, buffers = server.buffers;
     const sb = buffers.byId.get(buf);
     if (!sb) throw unsubscribed(buf);
@@ -217,17 +246,17 @@ export class Sequencer {
           throw new ProtoError('bad_request', 'guarded-edit rid was already used for a different edit');
         return known.ver;
       }
-      if (sb.hold) { await this.waitHeld(sb); continue; }
-      const pending = sb.history.entries.get(sb.ver)?.pending;
-      if (pending) {
-        try { await pending; } catch { /* the failed batch rolls back and the buffer becomes read-only */ }
-        continue;
-      }
+      if (sb.hold) { await this.waitHeld(sb, client, wireBytes); continue; }
+      // Exact-base work cannot use a tentative head. Do not retain another
+      // unaccounted queue of command payloads behind the journal promise.
+      if (sb.history.entries.get(sb.ver)?.pending)
+        throw new ProtoError('stale_base', 'the source has an unacknowledged change');
       if (base !== sb.ver) throw new ProtoError('stale_base', `expected source version ${base}, found ${sb.ver}`);
       buffers.checkSourceWrite(sb, grant, ops, 'guarded');
       if (!sb.journal) throw new ProtoError('read_only', 'the source is not journaled');
       if (!ops.some(([, del, ins]) => del || ins)) throw new ProtoError('bad_edit', 'guarded-edit needs a text change');
       const entry = this.prepareBatch(sb, ops, client.by(), { cid: client.cid, undo, guarded: true });
+      this.checkPublication(sb, entry);
       const fingerprint = guardedFingerprint(msg);
       // Do not expose a tentative rope to a thread, snapshot, or later writer. The exact checked
       // ops are journaled and applied in one turn, with no modifying hooks and no rollback needed.
@@ -314,13 +343,24 @@ export class Sequencer {
     return msg;
   }
 
+  /* Include the actual attribution and undo envelope, not just the splice text.
+     Near a hash boundary, only compute the post-edit hash if its decimal width
+     decides whether this frame fits. Nothing has been journaled at this point. */
+  private checkPublication(sb: SBuf, entry: HistEntry): void {
+    const room = CLIENT_QUEUE_CAP - Buffer.byteLength(encode(this.editsMessage(sb, entry, undefined)));
+    if (room >= 15) return; // ',"h":' + at most 10 digits for uint32
+    if (room >= 0 && (!hashDue(entry.ver, entry.len + OT.delta(entry.ops)) ||
+        room >= 6 && room >= 5 + String(OT.hash(OT.apply(sb.ed.rope, entry.ops))).length)) return;
+    throw new ProtoError('too_large', 'sequenced edit exceeds the encoded byte budget');
+  }
+
   /* Replay client edits as acknowledgments and server-made batches as edits, even to their author. */
-  replay(client: Client, sb: SBuf, since: number): void {
+  *replayMessages(client: Client, sb: SBuf, since: number): Generator<AckMsg | EditsMsg> {
     for (let ver = since + 1; ver <= sb.ver; ver++) {
       const b = sb.history.entries.get(ver)!;
       const h = b.ver === sb.ver && hashDue(b.ver, sb.ed.rope.length) ? OT.hash(sb.ed.rope) : undefined;
-      if (b.seq !== null && b.cid === client.cid) client.send(h === undefined ? { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver } : { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver, h });
-      else client.sendBulkish(this.editsMessage(sb, b, h));
+      if (b.seq !== null && b.cid === client.cid) yield { t: 'ack', buf: sb.id, seq: b.seq, ver: b.ver, h };
+      else yield this.editsMessage(sb, b, h);
     }
   }
 

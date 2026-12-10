@@ -144,7 +144,7 @@ export class SBuf {
   declare special: boolean; declare writers: By[]; declare serverEdit: ServerEdit | null;
   declare anchors: Anchor[]; declare anchorsDirty: boolean;
   declare replayMeta?: boolean;
-  declare hold?: Hold | null; declare heldQueue?: (() => void)[] | null;
+  declare hold?: Hold | null;
   constructor(owner: Buffers, { id, jid, name, file, ed }: SBufInit) {
     this.owner = owner; this.id = id; this.jid = jid; this.name = name; this.file = file; this.ed = ed;
     this.ver = 0; this.history = new BufferHistory(); this.seqIndex = new Map();
@@ -648,8 +648,8 @@ export class Buffers {
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
-    if (since !== undefined && (incarnation === undefined || incarnation === sb.incarnation) && this.seq.inHistory(sb, since) && this.mayReplay(sb, since)) {
-      this.seq.replay(client, sb, since);
+    if (since !== undefined && (incarnation === undefined || incarnation === sb.incarnation) && this.seq.inHistory(sb, since) &&
+        this.mayReplay(sb, since) && client.sendReplay(this.seq.replayMessages(client, sb, since))) {
       if (sb.file || sb.replayMeta || sb.ed.textFaceTick) client.send({ t: 'meta', buf: sb.id, ...sb.meta() });
     } else {
       this.snapshot(client, sb, rid);

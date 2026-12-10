@@ -56,7 +56,7 @@ export class Client {
   declare buffers: Set<SBuf>;
   declare closed: boolean;
   declare hello: boolean;
-  declare queue: string[];
+  declare queue: (string | Buffer)[]; // byte buffers count against the edit budget
   declare queued: number;
   declare writing: boolean;
   declare bulk: string[];
@@ -75,7 +75,7 @@ export class Client {
     this.buffers = new Set(); this.closed = false; this.hello = false;
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
     this.selTimes = [];
-    this.reader = new LineReader(line => this.onLine(line),
+    this.reader = new LineReader((line, bytes) => this.onLine(line, bytes),
       () => this.send({ t: 'error', code: 'too_large', msg: `line longer than ${MAX_LINE} bytes` }),
       () => this.send({ t: 'error', code: 'not_text', msg: 'Protocol frame is not valid UTF-8' }));
     socket.on('data', (chunk: Buffer) => { try { this.reader.push(chunk); } catch (e) { this.fail(e); } });
@@ -101,8 +101,8 @@ export class Client {
   /* edits, sel and msg count toward the slow-client cap (R14.14). */
   sendBulkish(obj: OutMessage): void {
     if (this.closed) return;
-    const line = this.encode(obj);
-    this.queued += line.length;
+    const line = Buffer.from(this.encode(obj));
+    this.queued += line.byteLength;
     /* Everything not yet on the wire counts: our queue and what Node holds for a socket that stopped draining. */
     const held = this.queued + this.socket.writableLength;
     if (held > CLIENT_QUEUE_CAP) {
@@ -113,19 +113,35 @@ export class Client {
     }
     this.queue.push(line); this.pump();
   }
+  /* A resume is one burst; if its encoded history (including any older large
+     entry) won't fit, send none of it and let open choose a chunked snapshot. */
+  sendReplay(messages: Iterable<OutMessage>): boolean {
+    const lines: Buffer[] = [];
+    let remaining = CLIENT_QUEUE_CAP - this.queued - this.socket.writableLength;
+    for (const msg of messages) {
+      const line = Buffer.from(this.encode(msg));
+      if ((remaining -= line.byteLength) < 0) return false;
+      lines.push(line);
+    }
+    for (const line of lines) {
+      this.queue.push(line); this.queued += line.byteLength; this.pump();
+    }
+    return true;
+  }
   /* Bulk frames (snap, chunk, image): written one at a time, each after the previous one drained. */
   sendBulk(obj: OutMessage): void { if (this.closed) return; this.queue.push(this.encode(obj)); this.pump(); }
   pump() {
     if (this.closed || this.writing) return;
     while (this.queue.length && !this.closed) {
       const line = this.queue.shift()!;
-      if (this.queued) this.queued = Math.max(0, this.queued - line.length);
+      if (typeof line !== 'string') this.queued -= line.byteLength;
       if (!this.socket.write(line)) { this.writing = true; return; } // the drain event resumes
     }
   }
   destroy(): void { if (this.closed) return; this.closed = true; try { this.socket.end(); } catch (e) { /* closing */ } setTimeout(() => this.socket.destroy(), 100).unref(); }
   onClose(): void {
     this.closed = true; clearTimeout(this.helloTimer); clearInterval(this.pinger);
+    this.server.buffers.seq.cancelHeld(this);
     for (const frame of this.frames.values()) frame.close();
     this.frames.clear();
     this.server.buffers.detachAll(this);
@@ -136,14 +152,14 @@ export class Client {
   fail(e: any): void { this.log.error('client', { cid: this.cid, error: e.stack || String(e) }); this.destroy(); } // any: whatever a data handler threw
 
   /* ---------- receiving ---------- */
-  onLine(line: string): void {
+  onLine(line: string, wireBytes: number): void {
     if (!line.trim()) return;
     if (this.server.onInput) this.server.onInput(this);
     let msg: unknown;
     try { msg = JSON.parse(line); } catch (e) { this.send({ t: 'error', code: 'bad_request', msg: 'not JSON' }); return; }
     if (!isObj(msg) || typeof msg.t !== 'string') { this.send({ t: 'error', code: 'bad_request', msg: 'a message is an object with t' }); return; }
     const rid = (() => { try { return ridOf(msg); } catch (e) { return undefined; } })();
-    const p = this.dispatch(msg as WireMessage);
+    const p = this.dispatch(msg as WireMessage, wireBytes);
     if (p && typeof (p as Promise<unknown>).then === 'function') (p as Promise<unknown>).catch(e => this.reportError(e, rid, msg as WireMessage));
   }
   reportError(e: any, rid: string | undefined, msg: WireMessage | undefined): void { // any: whatever dispatch threw
@@ -153,7 +169,7 @@ export class Client {
     if (rid !== undefined) out.rid = rid;
     this.send(out);
   }
-  dispatch(msg: WireMessage): unknown {
+  dispatch(msg: WireMessage, wireBytes?: number): unknown {
     try {
       if (!this.hello) { if (msg.t !== 'hello') throw new ProtoError('bad_request', 'hello comes first'); return this.onHello(msg); }
       switch (msg.t) {
@@ -167,8 +183,8 @@ export class Client {
           catch (e) { if (!(e instanceof ProtoError) || e.code !== 'no_buffer') throw e; }
           return;
         }
-        case 'edit': return this.onEdit(msg);
-        case 'guarded-edit': return this.onGuardedEdit(msg);
+        case 'edit': return this.onEdit(msg, wireBytes);
+        case 'guarded-edit': return this.onGuardedEdit(msg, wireBytes);
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
         case 'projected-save': return this.onProjectedSave(msg);
@@ -234,18 +250,18 @@ export class Client {
       throw new ProtoError('bad_request', 'Invalid bounded open');
     return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, incarnation, create: msg.create === true, boundedBytes });
   }
-  onEdit(msg: WireMessage): Promise<void> {
+  onEdit(msg: WireMessage, wireBytes?: number): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');
     const ops = opsOf(msg), undo = undoOf(msg);
     const sb = this.server.buffers.get(buf);
-    return this.server.buffers.seq.edit(this, sb, { base, seq, ops, undo }).catch(e => { if (e instanceof ProtoError) { e.extra = { buf: sb.id, seq, ...e.extra }; } throw e; });
+    return this.server.buffers.seq.edit(this, sb, { base, seq, ops, undo }, wireBytes).catch(e => { if (e instanceof ProtoError) { e.extra = { buf: sb.id, seq, ...e.extra }; } throw e; });
   }
-  private async onGuardedEdit(msg: WireMessage): Promise<void> {
+  private async onGuardedEdit(msg: WireMessage, wireBytes?: number): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), incarnation = str(msg, 'incarnation'), base = int(msg, 'base');
     const ops = opsOf(msg), undo = undoOf(msg);
     if (!rid || !incarnation || !Number.isSafeInteger(base) || !undo)
       throw new ProtoError('bad_request', 'guarded-edit needs a rid, source incarnation, exact base and undo group');
-    const ver = await this.server.buffers.seq.guardedEdit(this, { t: 'guarded-edit', rid, buf, incarnation, base, ops, undo });
+    const ver = await this.server.buffers.seq.guardedEdit(this, { t: 'guarded-edit', rid, buf, incarnation, base, ops, undo }, wireBytes);
     this.send({ t: 'result', rid, value: { ver } });
   }
   onSel(msg: WireMessage): void {

@@ -49,7 +49,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   // An uncommitted version can disappear on a write failure. Do not hand it out as a cursor or
   // let a restore race it. A thread may also have unsequenced edits in the live rope while held.
   for (let pending; sb.hold || (pending = history.entries.get(sb.ver)?.pending);) {
-    if (sb.hold) await seq.waitHeld(sb);
+    if (sb.hold) await seq.waitHeld(sb, client);
     else { try { await pending; } catch { /* The sequencer rolled the group back. */ } }
     ensureLive();
   }

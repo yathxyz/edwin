@@ -225,12 +225,26 @@ const guardedRequests = new Map<string, GuardRequest>();
 let guardedPrefix: string | undefined;
 function setState(s: string) { if (sync.state === s) return; sync.state = s; sync.emit('state', s); statusChanged(); }
 function statusChanged() { for (const f of E.frames) Ed.frameEvent('status', f); Ed.scheduleRender(); }
-function send(obj: SyncOut) {
+function send(obj: SyncOut | string) {
   const s = sync.sock;
   if (!s || !sync.sockOpen) return false;
   const state = s.readyState;
   if (state !== undefined && state !== 1) return false;
-  try { s.send!(JSON.stringify(obj)); return true; } catch (e) { return false; }
+  try { s.send!(typeof obj === 'string' ? obj : JSON.stringify(obj)); return true; } catch (e) { return false; }
+}
+function guardLineFits(line: string) {
+  // JSON.stringify already escaped control characters and lone surrogates.
+  // Only count UTF-8 explicitly when the cheap UTF-16 bounds straddle the cap.
+  if (line.length >= OT.editWireBytes) return false;
+  if (3 * line.length + 1 <= OT.editWireBytes) return true;
+  let bytes = 1; // NDJSON newline added by the transport
+  for (let i = 0; i < line.length; i++) {
+    const cp = line.codePointAt(i)!;
+    bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes > OT.editWireBytes) return false;
+    if (cp > 0xffff) i++;
+  }
+  return true;
 }
 const jobPeer: EdJobPeer = {
   buffer: id => sync.buffers.get(id),
@@ -758,17 +772,7 @@ function onEdits(msg: SyncEditsMsg) {
       return;
     }
     ownGuard.installed = true;
-    // The durable edit is also proof if its separate result never arrives.
-    // A disconnected replica instead completes recovery at its next opened.
-    if (!ownGuard.reconcile) {
-      if (ownGuard.result) finishGuard(ownGuard);
-      else {
-        ownGuard.resultTimer = setTimeout(() => {
-          if (!ownGuard.reconcile) finishGuard(ownGuard);
-        }, 5000);
-        ownGuard.resultTimer.unref?.();
-      }
-    }
+    if (ownGuard.result && !ownGuard.reconcile) finishGuard(ownGuard);
   }
   touchPresence(b, msg.by);
   anchorsChanged(b);
@@ -851,7 +855,7 @@ type GuardRequest = PromiseWithResolvers<void> & {
   buffer: SyncBuffer; rid: string; tag: SyncUndo & { g: string }; socket: EdTransport;
   incarnation: string; base: number; visibleVer: number; ops: EdOTOp[];
   result?: boolean; installed?: boolean; reconcile?: boolean;
-  resultTimer?: SyncTimer;
+  deadline?: SyncTimer;
   history?: GuardHistory; delivery?: EdGuardDelivery; deferred?: SharedGroup[];
 };
 const guardedHistory = new WeakMap<EdGuardHistory, GuardHistory>();
@@ -892,6 +896,8 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
     throw guardError(b, 'the guarded history edge is no longer current', 'stale_guard');
   const rid = `${guardedPrefix ??= randomHex(32)}-${newRid()}`, g = `guarded-${rid}`;
   const tag = planned?.move.undo ? { g, of: planned.group.key } : { g };
+  const line = JSON.stringify({ t: 'guarded-edit', rid, buf: b.id, incarnation: s.incarnation, base: b.sver, ops, undo: tag });
+  if (!guardLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
   const request: GuardRequest = {
     ...Promise.withResolvers<void>(), buffer: b, rid, tag, socket: sync.sock!, incarnation: s.incarnation!,
     base: b.sver, visibleVer: b.ver, ops, history: planned, delivery,
@@ -899,8 +905,11 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
   s.g = undefined;
   s.guarded = request; s.guardedPending = true;
   guardedRequests.set(rid, request);
-  if (!send({ t: 'guarded-edit', rid, buf: b.id, incarnation: request.incarnation, base: request.base, ops, undo: tag }))
-    finishGuard(request, 'could not send the guarded edit to edwind', 'disconnected');
+  // Start at submission, not delivery. A silent socket and an unavailable daemon
+  // both have to release the command (and its captured view) without a resend.
+  request.deadline = setTimeout(() => stopWaiting(request, 'timed out waiting for edwind'), 5000);
+  request.deadline.unref?.();
+  if (!send(line)) finishGuard(request, 'could not send the guarded edit to edwind', 'disconnected');
   else statusChanged();
   return request.promise;
 }
@@ -911,7 +920,7 @@ function publishDeferredGroups(guard: GuardRequest) {
 }
 function finishGuard(guard: GuardRequest, why?: string, code = 'guarded_unknown') {
   guardedRequests.delete(guard.rid);
-  if (guard.resultTimer) clearTimeout(guard.resultTimer);
+  clearTimeout(guard.deadline);
   const b = guard.buffer;
   publishDeferredGroups(guard);
   b.sync.guarded = undefined; b.sync.guardedPending = false;
@@ -923,6 +932,14 @@ function unknownGuard(guard: GuardRequest, why: string) {
   finishGuard(guard, guard.result || guard.installed ?
     `edwind accepted the guarded edit, but the current replica could not confirm it (${why}); inspect the source before retrying` :
     `guarded edit outcome is unknown (${why}); inspect the source before retrying`);
+}
+function stopWaiting(guard: GuardRequest, why: string) {
+  if (guard.installed && !guard.reconcile) { finishGuard(guard); return; } // exact durable delivery, even without the reply
+  const b = guard.buffer;
+  unknownGuard(guard, why);
+  // The missing batch may already be durable. Reopen for history, never resend
+  // the command, and don't reuse a projection callback on any late delivery.
+  if (sync.state === 'online' && !b.sync.opening) sendOpen(b);
 }
 
 function checkGuardedHistoryIdle(b: SyncBuffer) {
@@ -972,6 +989,12 @@ function applyGuardHistory(guard: GuardRequest, from: number) {
   else { node.data.group = group; tree.move(node); }
 }
 H.guardShared = b => guardShared(b as SyncBuffer);
+H.cancelGuarded = source => {
+  const guard = (source as SyncBuffer).sync?.guarded;
+  if (!guard) return false;
+  stopWaiting(guard, 'stopped waiting for edwind');
+  return true;
+};
 H.commitGuarded = (b, valid, ops, history, delivery) => commitGuarded(b as SyncBuffer, valid, ops, history, delivery);
 H.planGuardedHistory = (b, undo, branch) => planGuardedHistory(b as SyncBuffer, undo, branch);
 
@@ -1556,6 +1579,9 @@ function onError(msg: SyncErrorMsg) {
     Ed.message(`${b.name}: ${msg.msg || code}`);
     Ed.scheduleRender(); return;
   }
+  // Guard requests use decimal rids; ordinary edits are correlated by seq.
+  // An expired/cancelled guard's late refusal must not reset newer ordinary OT.
+  if (msg.rid && /^[1-9]\d*$/.test(msg.rid) && Number(msg.rid) <= guardHigh) return;
   switch (code) {
     case 'bad_edit':
       if (b) divergence(b, `the server refused an edit (${msg.msg})`);

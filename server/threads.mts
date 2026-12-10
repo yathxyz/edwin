@@ -735,7 +735,7 @@ export async function install(server: Server): Promise<void> {
   seq.holdOf = (sb: SBuf) => (sb.hold ? sb.hold.thread : null);
   seq.flushHold = (sb: SBuf) => sched.flush(sb);
   const edit0 = seq.edit.bind(seq);
-  seq.edit = async (client, sb, msg) => { const t0 = performance.now(); const r = await edit0(client, sb, msg); sched.noteAck(performance.now() - t0); return r; };
+  seq.edit = async (client, sb, msg, wireBytes) => { const t0 = performance.now(); const r = await edit0(client, sb, msg, wireBytes); sched.noteAck(performance.now() - t0); return r; };
   server.statusProviders.push(() => sched.status());
   server.onMessage('answer', (client, msg) => sched.onAnswer(client, msg));
   server.onMessage('interrupt', (client, msg) => sched.onInterrupt(client, msg));
