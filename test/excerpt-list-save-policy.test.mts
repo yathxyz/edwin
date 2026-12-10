@@ -1,23 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { Edwin } from './headless.mts';
 
-const { ed, Ed, E, L, ev, command, paste } = await excerptFixture();
-const files = Ed.host.files;
-const codec = globalThis.EdFileCodec;
-function stamp(name: string) {
-  if (!existsSync(name)) return null;
-  const s = statSync(name, { bigint: true });
-  return `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
-}
-Object.assign(files, {
-  stamp,
-  readDisk: (name: string) => existsSync(name) ? codec.decode(readFileSync(name)) : null,
-});
+const { ed, Ed, E, L, ev, command, paste, files } = await excerptFixture({ checkedFiles: true });
+
 function open(name: string, text: string) {
   const file = join(files.cwd, name);
   writeFileSync(file, text);
@@ -113,6 +103,44 @@ test('ordinary format-on-save keeps the written and pre-format undo states befor
   await command('undo');
   assert.equal(source.text, 'text\n');
   assert.equal(source.modified, true);
+});
+
+test('ordinary save refuses a destination changed by its before-save hook', async t => {
+  const source = show(dirty('hook-original.txt'));
+  const original = source.file, redirected = join(files.cwd, 'hook-redirected.txt');
+  L.D('save-policy-retarget', '', '', () => {
+    source.file = redirected;
+    source.disk = undefined;
+    return false;
+  });
+  ev("(setq-local before-save-hook (list save-policy-retarget))");
+  t.after(async () => { if (E.prompt) await ed.keys('C-g'); });
+  await ed.keys('C-x C-s');
+  assert.equal(readFileSync(original, 'utf8'), 'text\n');
+  assert.equal(existsSync(redirected), false);
+  assert.equal(source.modified, true);
+  assert.match(E.echo, /Source changed during save hook/);
+});
+
+test('write-file updates the name and mode after confirming a relative destination', async t => {
+  const source = show(dirty('write-relative-original.txt'));
+  const original = source.file, relative = 'write-relative-destination.md';
+  const destination = join(files.cwd, relative);
+  writeFileSync(destination, 'old destination\n');
+  const readFileName = Ed.hooks.readFileName;
+  Ed.hooks.readFileName = async () => relative;
+  t.after(async () => {
+    Ed.hooks.readFileName = readFileName;
+    if (E.prompt) await ed.keys('C-g');
+  });
+  await ed.keys('C-x C-w');
+  assert.match(E.prompt, /write-relative-destination\.md.*already exists/);
+  await ed.keys('y');
+  assert.equal(readFileSync(original, 'utf8'), 'text\n');
+  assert.equal(readFileSync(destination, 'utf8'), 'text\nhidden\n');
+  assert.equal(source.file, destination);
+  assert.equal(source.name, relative);
+  assert.equal(source.mode, 'markdown-mode');
 });
 
 test('list save skips a declined source, prompts once for a repeated source, and stops on q', async t => {

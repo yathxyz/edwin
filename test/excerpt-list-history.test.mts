@@ -1,21 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import type { Edwin } from './headless.mts';
 
-const { ed, Ed, E, L, ev, command, paste, groups } = await excerptFixture();
-const files = Ed.host.files;
-files.stamp = (file: string) => {
-  try {
-    const s = statSync(files.resolve(file), { bigint: true });
-    return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null;
-  } catch { return null; }
-};
+const { ed, Ed, E, L, ev, command, paste, groups, files } = await excerptFixture({ checkedFiles: true });
 function open(name: string, text: string) {
   const file = join(files.cwd, name);
   writeFileSync(file, text);
+  if (text.includes('\r\n')) return Ed.openLocalFile(file, true, () => text); // Exercise literal CRLF gaps before decoding.
   return L.call('find-file', [file]);
 }
 const piece = (source: Edwin, start: number, end: number) => ({ source, start, end });

@@ -211,7 +211,7 @@ pub fn ai_file_identity(path: &Path, directory: bool) -> Option<String> {
     (if directory { m.is_dir() } else { m.is_file() }).then(|| format!("{}:{}", m.dev(), m.ino()))
 }
 
-fn stamp(m: &std::fs::Metadata) -> String {
+pub(super) fn stamp(m: &std::fs::Metadata) -> String {
     format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
 
@@ -266,7 +266,7 @@ pub fn file_stamp_if_revision(file: &std::fs::File, expected: &str) -> std::io::
     Ok((revision(&m) == expected).then(|| stamp(&m)))
 }
 
-fn revision(m: &std::fs::Metadata) -> String {
+pub(super) fn revision(m: &std::fs::Metadata) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}:{}",
         m.dev(),

@@ -151,6 +151,23 @@ test('host-native.ts: Windows verbatim drives reach the module loader, but UNC a
   assert.deepEqual(resolved, [local]);
 });
 
+test('host-native.ts refuses an unpaired surrogate before saving a new file without a format', () => {
+  let written: Buffer | undefined;
+  const ctx = vm.createContext({ TextEncoder, TextDecoder, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
+    moduleSuffix: () => null,
+    writeCheckedDisk: (_path: string, bytes: Uint8Array) => { written = Buffer.from(bytes); },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files: EdHostFiles = ctx.EdNativeHost.createHost().files;
+  const missing: EdDiskMissingRevision = { kind: 'missing', parent: 'work' };
+  assert.throws(() => files.writeChecked!('new.txt', '\ud800', undefined, missing), /unpaired surrogate/);
+  assert.equal(written, undefined);
+  files.writeChecked!('new.txt', 'café\n', undefined, missing);
+  assert.deepEqual(written, Buffer.from('café\n'));
+});
+
 test('host-native.ts routes previews through the native response callback without visiting the file', async () => {
   const replies: ((bytes: Uint8Array | null) => void)[] = [];
   const ctx = vm.createContext({ __n: {

@@ -991,10 +991,8 @@ interface EdBuffer extends SchemeForeign {
   restriction?: { s: number; e: number };
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
-  /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
-     was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
-     since; absent when the file is not looked at (editor-prims.ts) */
-  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean; merged?: boolean };
+  /* The accepted disk snapshot, independent of versions auto-revert has merely noticed. */
+  disk?: { stamp: string | null; revision?: EdWritableDiskRevision; watch?: false; seen?: string; conflict?: string; gone?: boolean; merged?: boolean };
   /* The filesystem authority and directory associated with a directory view. */
   directory?: EdDirectoryContext;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
@@ -2024,8 +2022,8 @@ interface EdApi {
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
-  /* B now holds its file as it is on disk: its stamp is taken again, or is STAMP taken before the read. */
-  noteDisk(b: EdBuffer, stamp?: string | null): void;
+  /* Install an accepted baseline. A stamp alone can report changes but cannot authorize a checked write. */
+  noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision): void;
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
@@ -2353,17 +2351,23 @@ interface EdSyntaxApi {
    next level down. */
 type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
-type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string };
+type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
+type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
+type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string; diskRevision?: EdDiskFileRevision };
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
-  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null>;
+  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  diskState?(name: string): EdDiskRevision;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
   write(name: string, text: string, format?: EdFileFormat): void;
+  /* Verify expected at the write and return the revision of the object written, not a later pathname lookup. */
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean): EdDiskFileRevision;
   /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
@@ -3174,7 +3178,11 @@ interface EdNatives extends EdNativeFileDecoder {
   /* With SINGLELINK, also refuse any hard link on the opened file. */
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
-  visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
+  visitFile(path: string, receive: (...args:
+    [bytes: null, revision: null, error: string] |
+    [bytes: null, revision: null, error: null, diskRevision: EdDiskMissingRevision] |
+    [bytes: Uint8Array, revision: string, error: null, diskRevision: EdDiskFileRevision]
+  ) => void): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
@@ -3182,6 +3190,10 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
+  diskState(path: string): EdDiskRevision;
+  readCheckedDisk(path: string): [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
+  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
+    ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;

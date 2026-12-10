@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { merge3 } from '../src/disk-merge.mts';
@@ -7,34 +7,13 @@ import { excerptFixture } from './excerpt-fixture.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { Edwin } from './headless.mts';
 
-const { ed, Ed, E, L, ev, command } = await excerptFixture();
-const files = Ed.host.files;
+const { ed, Ed, E, L, ev, command, files } = await excerptFixture({ checkedFiles: true });
 const file = (name: string) => join(files.cwd, name);
 const codec = globalThis.EdFileCodec;
-function stamp(name: string) {
-  try {
-    const s = statSync(name, { bigint: true });
-    return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
-  }
-}
 function replace(name: string, text: string | Uint8Array) {
   writeFileSync(name + '.replacement', text);
   renameSync(name + '.replacement', name);
 }
-Object.assign(files, {
-  stamp,
-  truename: (name: string) => existsSync(name) ? realpathSync(name) : name,
-  sameFile(a: string, b: string) {
-    if (!existsSync(a) || !existsSync(b)) return false;
-    const x = statSync(a, { bigint: true }), y = statSync(b, { bigint: true });
-    return x.dev === y.dev && x.ino === y.ino;
-  },
-  readDisk: (name: string) => existsSync(name) ? codec.decode(readFileSync(name)) : null,
-  write: (name: string, text: string, format?: EdFileFormat) => replace(name, format ? codec.encode(text, format) : text),
-});
 Ed.hooks.mergeDisk = merge3;
 ev('(set! auto-revert-interval 3600)');
 after(() => L.call('global-auto-revert-mode', [0]));

@@ -22,8 +22,6 @@ gui = [
     "dep:png", "dep:zune-core", "dep:zune-jpeg",
     "windows-sys/Win32_UI_WindowsAndMessaging", "windows-sys/Win32_System_DataExchange",
     "windows-sys/Win32_System_Memory",
-    "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem",
-    "windows-sys/Wdk_System_SystemServices", "windows-sys/Win32_System_IO",
 ]
 
 [dependencies]
@@ -59,6 +57,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes",
     "Win32_System_JobObjects", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse",
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_System_IO",
 ] }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -87,6 +86,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes",
     "Win32_System_JobObjects", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse",
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO",
 ] }
 
 [profile.release.build-override]
