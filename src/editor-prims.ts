@@ -420,15 +420,6 @@ D('region-active-p', '', 'Non-nil if the region is active.', () => bool(cur().ma
 alias('use-region-p', 'region-active-p');
 D('deactivate-mark!', '', 'Deactivate the mark without changing its position.', () => { cur().markActive = false; return false; });
 D('activate-mark', '', 'Activate the mark.', () => { const b = cur(); if (b.mark !== null) { b.markActive = true; E.keepMark = true; } return false; });
-CMD('set-mark-command', 'P', 'ARG', 'Set the mark where point is and activate it. With C-u, jump to the mark.', ([a]) => {
-  const b = cur();
-  if (truthy(a)) { if (b.mark === null) signal('user-error', 'No mark set in this buffer'); b.pt = b.mark!; b.markActive = false; return false; }
-  b.mark = b.pt; b.markActive = true; E.keepMark = true; Ed.message('Mark set'); return false;
-});
-CMD('exchange-point-and-mark', '', '', 'Put the mark where point is and point where the mark was.', () => {
-  const b = cur(); if (b.mark === null) signal('user-error', 'No mark set in this buffer');
-  [b.pt, b.mark] = [b.mark!, b.pt]; b.markActive = true; E.keepMark = true; return false;
-});
 Ed.pushKill = (text: string) => {
   const ring = E.killRing, limit = 60;
   if (ring.length >= limit) ring.length = limit - 1;

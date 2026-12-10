@@ -88,6 +88,28 @@ minibuffer aside."
       (values (region-beginning) (region-end))
       (values (line-beginning-position) (min (point-max) (+ 1 (line-end-position))))))
 
+;;;; Mark and point
+
+(define (mark--checked-position pos)
+  (unless pos (user-error "No mark set in this buffer"))
+  (unless (= pos (grapheme-start-position pos))
+    (user-error "The marked position splits a grapheme"))
+  pos)
+
+(define-command (set-mark-command #!optional arg)
+  "Set the mark where point is and activate it. With C-u, jump to the mark."
+  (interactive "P")
+  (if arg
+      (begin (goto-char (mark--checked-position (mark))) (deactivate-mark!))
+      (push-mark (mark--checked-position (point)) #f #t)))
+
+(define-command (exchange-point-and-mark)
+  "Put the mark where point is and point where the mark was."
+  (let ((dest (mark--checked-position (mark))))
+    (set-mark (mark--checked-position (point)))
+    (goto-char dest)
+    #f))
+
 ;;;; Words
 
 (define (text--high-surrogate? c) (and c (<= #xd800 (char->integer c) #xdbff)))

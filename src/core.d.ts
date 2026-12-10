@@ -823,8 +823,6 @@ interface EdMarker extends SchemeForeign {
   pos: number | null;
   type: 'before' | 'after';
   dead?: boolean;
-  /* on the buffer's jump list */
-  jump?: boolean;
   set(buffer: EdBuffer | null, pos: number | null): EdMarker;
   release(): void;
 }
@@ -942,7 +940,8 @@ interface EdBuffer extends SchemeForeign {
   /* Evil's marks (positions by name) and the jump list */
   marks: Record<string, number | undefined>;
   /* the jump list; the setter also takes positions (it makes markers of them) */
-  jumps: EdMarker[];
+  get jumps(): EdMarker[];
+  set jumps(entries: (EdMarker | number)[]);
   jumpIdx: number;
   /* buffer-local variables */
   locals: Map<string, SchemeValue> | null;

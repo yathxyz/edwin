@@ -98,11 +98,14 @@ class Buffer {
   set marks(o: Record<string, number | undefined>) { for (const m of this._marks.values()) this.markers.delete(m); this._marks.clear(); for (const k in o) this.marks[k] = o[k]; }
   /* The jump list: an array of before markers. Assigning it drops the markers left out. */
   get jumps() { return this._jumps; }
-  set jumps(a: EdMarker[]) {
-    const keep = new Set<EdMarker>();
-    this._jumps = a.map((x: EdMarker | number) => { const m = x instanceof Marker ? x : this.marker(x as number); keep.add(m); return m; });
-    for (const m of this.markers) if ((m as EdMarker).jump && !keep.has(m as EdMarker)) this.markers.delete(m);
-    for (const m of keep) { m.jump = true; this.markers.add(m); }
+  set jumps(entries: (EdMarker | number)[]) {
+    const dropped = new Set(this._jumps);
+    this._jumps = entries.map(x => {
+      if (typeof x === 'number') return this.marker(x);
+      dropped.delete(x); return x;
+    });
+    for (const m of dropped) this.markers.delete(m);
+    this.jumpIdx = Math.min(this.jumpIdx, entries.length);
   }
   /* The whole text as one string (built once per change, then cached). Hot paths read the rope. */
   get text() { return this.rope.toString(); }

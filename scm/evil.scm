@@ -429,6 +429,52 @@ With COUNT, move to COUNT percent of the way through the buffer."
   (goto-char (evil--window-line #\L count))
   (evil--first-non-blank))
 
+;;;; Marks and the jump list
+
+;; Preserve marker identity for the retained slots, even if an edit has
+;; temporarily collapsed several markers onto the same gap. The latest
+;; position replaces all entries on its line, not just its predecessor.
+(define (evil--jump-slots points pos)
+  (let ((line (line-number-at-pos pos #t)))
+    (let loop ((i (- (vector-length points) 1)) (room 99) (slots (list (vector pos))))
+      (cond ((or (negative? i) (zero? room)) (list->vector slots))
+            ((= (line-number-at-pos (vector-ref points i) #t) line) (loop (- i 1) room slots))
+            (else (loop (- i 1) (- room 1) (cons i slots)))))))
+
+(define (evil-set-jump #!optional position)
+  "Record POSITION (default point) in the jump list."
+  (let* ((pos (if position (truncate position) (point)))
+         (slots (evil--jump-slots (vector-ref (%buffer-jump-state) 1) pos)))
+    (%set-buffer-jump-state! (vector-length slots) slots)
+    (evil-set-marker #\` pos)))
+
+(define (evil--jump-step count backward?)
+  (let* ((state (%buffer-jump-state)) (idx (vector-ref state 0)) (points (vector-ref state 1))
+         (len (vector-length points)) (origin (point))
+         ;; A first C-o includes the current line so C-i can return to it.
+         ;; Stage that change: a refused destination must not consume a jump.
+         (slots (and backward? (>= idx len) (evil--jump-slots points origin)))
+         (size (if slots (vector-length slots) len)) (from (if slots (- size 1) idx))
+         (n (truncate (or count 1))) (to (+ from (if backward? (- n) n))))
+    (when (< to 0) (user-error "At the start of the jump list"))
+    (when (>= to size) (user-error "At the end of the jump list"))
+    (let* ((slot (if slots (vector-ref slots to) to))
+           (dest (mark--checked-position (if (vector? slot) origin (vector-ref points slot)))))
+      (%set-buffer-jump-state! to slots)
+      (when slots (evil-set-marker #\` origin))
+      (goto-char dest)
+      #f)))
+
+(evil-define-command (evil-jump-backward #!optional count)
+  "Go to an older position in the jump list (C-o)."
+  (interactive "<c>")
+  (evil--jump-step count #t))
+
+(evil-define-command (evil-jump-forward #!optional count)
+  "Go to a newer position in the jump list (C-i or TAB)."
+  (interactive "<c>")
+  (evil--jump-step count #f))
+
 (evil-define-command (evil-set-mark char)
   "Set mark CHAR at point (m)."
   #:no-repeat

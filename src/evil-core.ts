@@ -1054,23 +1054,29 @@ CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeVa
   if (!b.excerptList) clampNormal(b);
   return false;
 });
-function pushJump(b: EdBuffer, pos: number) {
-  const t = b.rope, ln = lineNo(t, pos);
-  const js: (EdMarker | number)[] = b.jumps.filter(j => lineNo(t, j.pos!) !== ln);
-  js.push(pos); b.jumps = (js.length > 100 ? js.slice(-100) : js) as EdMarker[];
-  b.jumpIdx = b.jumps.length; b.marks['`'] = pos;
+// Host jump notifications can refer to the buffer a picker just left.
+function pushJump(b: EdBuffer, pos = b.pt) {
+  const saved = E.current; E.current = b;
+  try { L.call('evil-set-jump', [pos + 1]); } finally { E.current = saved; }
 }
-D('evil-set-jump', '&optional POS', 'Record POS (default point) in the jump list.', ([p]: SchemeValue[]) => { const b = cur(); pushJump(b, L.absent(p) ? b.pt : num(p) - 1); return false; });
-CMD('evil-jump-backward', '<c>', '&optional COUNT', 'Go to an older position in the jump list (C-o).', ([n]: SchemeValue[]) => {
-  const b = cur(), c = optNum(n, 1);
-  if (b.jumpIdx >= b.jumps.length) { pushJump(b, b.pt); b.jumpIdx = b.jumps.length - 1; }
-  const k = b.jumpIdx - c; if (k < 0) signal('user-error', 'At the start of the jump list');
-  b.jumpIdx = k; b.pt = Math.min(b.jumps[k].pos!, b.rope.length); return false;
+D('%buffer-jump-state', '', 'The history cursor and a snapshot of its tracked positions as #(INDEX POSITIONS).', () => {
+  const b = cur(); return [b.jumpIdx, b.jumps.map(m => m.pos! + 1)];
 });
-CMD('evil-jump-forward', '<c>', '&optional COUNT', 'Go to a newer position in the jump list (C-i or TAB).', ([n]: SchemeValue[]) => {
-  const b = cur(), k = b.jumpIdx + optNum(n, 1);
-  if (k >= b.jumps.length) signal('user-error', 'At the end of the jump list');
-  b.jumpIdx = k; b.pt = Math.min(b.jumps[k].pos!, b.rope.length); return false;
+D('%set-buffer-jump-state!', 'INDEX [SLOTS]', 'Set the history cursor. Optional SLOTS replaces the history: each entry retains an old zero-based slot or creates a new marker at #(POSITION).', ([index, slots]) => {
+  const b = cur(), k = L.S.int(index), old = b.jumps;
+  if (!L.absent(slots) && !Array.isArray(slots)) return signal('wrong-type-argument', 'Expected a vector of jump slots');
+  const rows = Array.isArray(slots) ? slots : null;
+  if (k < 0 || k > (rows ?? old).length) return signal('args-out-of-range', index);
+  if (rows) {
+    // Validate the entire replacement before allocating or releasing a marker.
+    b.jumps = rows.map((row): EdMarker | number => {
+      if (!Array.isArray(row)) return old[L.S.int(row)] ?? signal('args-out-of-range', row);
+      const p = L.S.int(row[0]) - 1;
+      if (row.length !== 1 || p < 0 || p > b.rope.length) return signal('args-out-of-range', row);
+      return p;
+    });
+  }
+  b.jumpIdx = k; return false;
 });
 D('evil-set-marker', 'CHAR &optional POS', 'Set mark CHAR at POS (default point).', ([c, p]: SchemeValue[]) => {
   const ch = chr(c), b = cur();
