@@ -45,14 +45,18 @@ function retreat(text: Pick<EdPhysicalText, 'charCodeAt'>, at: number) {
   return at - (splitsPair(text, at - 1) ? 2 : 1);
 }
 
+function scanRegexp(source: string, flags: string, vim: boolean, sticky: boolean) {
+  // Keep even empty hits and backreferences at real Vim text gaps.
+  const gap = '(?!(?<=\\r)\\n)';
+  return new RegExp(vim ? `${gap}(?:${source})${gap}` : source, flags + (sticky ? 'y' : 'g'));
+}
+
 /* Regexps are global in the worker. On the editor thread this same loop is
    only called with a proven simple regexp, and uses sticky probes so even a
    polynomial miss in the unanchored engine cannot monopolize the thread. */
-function scanRegex(job: RegexScan, deadline: number, sticky: boolean): ScanResult {
+function scanRegex(job: RegexScan, deadline: number, sticky: boolean, compiled?: RegExp): ScanResult {
   const { text, source, flags, from, direction, limit, vim } = job, reverse = direction < 0;
-  // Keep even empty hits and backreferences at real Vim text gaps.
-  const gap = '(?!(?<=\\r)\\n)';
-  const re = new RegExp(vim ? `${gap}(?:${source})${gap}` : source, flags + (sticky ? 'y' : 'g'));
+  const re = compiled ?? scanRegexp(source, flags, vim, sticky);
   const retained: RegExpExecArray[] = [];
   let at = reverse ? 0 : from, count = 0, units = 0;
   const stop = reverse ? from : text.length;
@@ -107,7 +111,7 @@ const FORWARD_BUDGET = 262144, SMALL_BUDGET = 32768;
 const more = L.intern('more'), done = L.intern('done');
 type Batch = [typeof more, Row[]];
 const workers = globalThis.EdPool;
-if (workers && (Ed.host.kind !== 'node' || workers.ok)) workers.define(JOB, searchMatchJob, [splitsPair, advance, scanRegex]);
+if (workers && (Ed.host.kind !== 'node' || workers.ok)) workers.define(JOB, searchMatchJob, [splitsPair, advance, scanRegexp, scanRegex]);
 S.defineConditionType('search-timeout', 'timeout');
 S.defineConditionType('search-stale', 'error');
 S.defineConditionType('search-budget', 'error');
@@ -193,8 +197,10 @@ class Pattern {
   readonly simple: boolean;
   readonly boundary: boolean;
   readonly vim: boolean;
+  readonly probe: RegExp | undefined;
   constructor(source: string, literal: boolean, flags: string, fold: boolean, simple: boolean, boundary = false, vim = false) {
     this.source = source; this.literal = literal; this.flags = flags; this.fold = fold; this.simple = simple; this.boundary = boundary; this.vim = vim;
+    this.probe = simple && !literal ? scanRegexp(source, flags, vim, true) : undefined;
   }
   __print() { return '#<search-pattern>'; }
   get __type() { return 'search-pattern'; }
@@ -276,7 +282,7 @@ class Search {
     const window = this.window?.deref() ?? null, frame = this.frame?.deref() ?? null;
     if (b !== E.current || Ed.inputGeneration() !== this.generation ||
         E.sel !== window || E.frame !== frame || window && window.buffer !== this.display?.deref()) return false;
-    if (!b.excerpt) return E.buffers.includes(b);
+    if (!b.excerpt) return E.buffers.includes(b) || Ed.inBufferEditPlan(b);
     const source = this.source?.deref();
     return !!source && b.excerpt.source === source && source.ver === this.sourceVersion && source.restriction === this.sourceRestriction &&
       this.projection !== null && Ed.excerptBounds(b) === this.projection && !!Ed.captureFenceTarget()?.();
@@ -519,7 +525,7 @@ function syncNext(iterator: Search, limit: number, expires: number): Batch {
     if (iterator.pattern.literal) return literalNext(iterator, b, limit, expires);
     if (!localRegex(iterator)) return L.signal(workers?.ok ? 'cannot-block' : 'no-worker', 'This regexp search requires a worker and a suspending caller');
     const job = regexpJob(iterator, b, limit, expires);
-    return job ? acceptRegex(iterator, scanRegex(job, expires, true), expires) : [done, []];
+    return job ? acceptRegex(iterator, scanRegex(job, expires, true, iterator.pattern.probe), expires) : [done, []];
   } catch (error) {
     if (error?.kind === 'search-timeout') iterator.close();
     throw error;
@@ -572,13 +578,44 @@ function* nextBatch(iterator: Search, limit: number, expires: number): Generator
     if (iterator.pending === pending) iterator.pending = null;
   }
 }
+
+// Each line is a separate input to the same matcher: anchors and lookaround
+// cannot see neighboring lines. Retain one bit per row, not captures.
+const scanLines = L.D('search-line-batch', 'ITER START LIMIT MS',
+  'Return #(NEXT ROWS), each row #(POSITION MATCHED?). Test each accessible line separately. NEXT is #f at the end. LIMIT caps rows; a partial batch yields to the caller.',
+  () => L.signal('cannot-block', 'Line searches need a cooperative caller')) as SchemeProcedure;
+scanLines.gen = function* ([value, start, max, ms]) {
+  const owner = iteratorOf(value), b = checkOwner(owner), stop = owner.scan.end;
+  const limit = rowLimit(max), expires = deadline(ms), slice = performance.now() + 4;
+  let at = S.int(start) - 1;
+  if (at < owner.low || at > owner.high) return L.signal('args-out-of-range', start);
+  at = Math.max(at, owner.scan.beg);
+  if (at > stop) return [false, []];
+  const rows: [number, boolean][] = [];
+  do {
+    const lf = Math.min(stop, Ed.eol(b.rope, at));
+    const next = lf < stop && b.rope.charCodeAt(lf) === 10 ? lf + 1 : stop;
+    const end = lf < next && lf > at && b.rope.charCodeAt(lf - 1) === 13 ? lf - 1 : lf;
+    const line = new Search(owner.pattern, b, at, end, at, 1, false, owner.sourceToken !== null);
+    try {
+      for (;;) {
+        const [state, found] = yield* nextBatch(line, 1, expires);
+        if (found.length || state === done) { rows.push([at + 1, found.length !== 0]); break; }
+        yield new S.Block(Ed.yieldCommand(), 'search line');
+      }
+    } finally { line.close(); }
+    checkOwner(owner);
+    at = next;
+  } while (at < stop && rows.length < limit && performance.now() < slice);
+  return [at < stop ? at + 1 : false, rows];
+};
 L.D('search-valid?', 'ITER', 'Whether the search still owns the same buffer revision and accessible range, and for window scans the same window and projection.',
   ([value]: SchemeValue[]) => iteratorOf(value).valid());
 Ed.searchEditPin = value => {
   const iterator = iteratorOf(value), buffer = checkOwner(iterator);
   if (iterator.sourceToken !== null) return L.signal('wrong-type-argument', 'expected a window search iterator', value);
   return {
-    buffer, version: iterator.version,
+    buffer, version: iterator.version, normalizeNewlines: true,
     validate(staged) {
       // The command closes its iterator before a fence draft is published.
       // The draft can move its own restriction; the physical source still

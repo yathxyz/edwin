@@ -191,11 +191,11 @@ function publishRegister(selection: EdClipboardSelection, entry: EdRegister) {
   const clipboard = E.frame?.backend?.clipboard, primary = !globalThis.EdCursors?.secondary();
   if (selection === 'primary' && clipboard?.primary) {
     E.registers['*'] = entry;
-    if (primary) clipboard.write('primary', entry.text);
+    if (primary) Ed.afterTextPublication(E.current, () => { clipboard.write('primary', entry.text); });
     return;
   }
   if (clipboard) E.registers['+'] = entry;
-  if (primary) Ed.host.setClipboard(entry.text);
+  if (primary) Ed.afterTextPublication(E.current, () => Ed.host.setClipboard(entry.text));
 }
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
 function clipboardRegister(c: string) {
@@ -329,6 +329,7 @@ sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
 function exRange(whole: boolean): [number, number] {
   const b = cur(), t = b.rope;
+  const accessible = (s: number, e: number): [number, number] => [Ed.clampPoint(b, s), Ed.clampPoint(b, e)];
   if (E.ex?.lines) {
     let [l1, l2] = E.ex.lines;
     if (E.ex.owner !== b && b.excerpt?.source === E.ex.owner) {
@@ -339,10 +340,10 @@ function exRange(whole: boolean): [number, number] {
       l2 = Math.min(lineNo(t, t.length), l2 - first + 1);
       if (l1 > l2) return signal('user-error', 'E16: Ex range is outside the fence body') as never;
     }
-    return [lineStartOf(t, l1), Math.min(t.length, eol(t, lineStartOf(t, l2)) + 1)];
+    return accessible(lineStartOf(t, l1), Math.min(t.length, eol(t, lineStartOf(t, l2)) + 1));
   }
-  if (whole) return [0, t.length];
-  const s = bol(t, b.pt), e = eol(t, b.pt); return [s, Math.min(t.length, e + 1)];
+  if (whole) return accessible(0, t.length);
+  const s = bol(t, b.pt), e = eol(t, b.pt); return accessible(s, Math.min(t.length, e + 1));
 }
 
 /* ---------- the operator-pending reader ---------- */
@@ -434,7 +435,8 @@ async function readRange(): Promise<EdRange> {
       if (!seq) {
         if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
         if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
-        if (opSym === intern('evil-delete') && opKeys.join(' ') === 'd' && (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
+        if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
+            (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
           L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
           throw new OpDone();
         }
@@ -447,6 +449,7 @@ async function readRange(): Promise<EdRange> {
       const def = Ed.lookupWith(opMaps(b), seq);
       if (def === Ed.PREFIX) continue;
       if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+      Ed.requireLocalReplay(def as SchemeValue);
       if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
       return await motionRange(b, def as SchemeValue, count, forced, opSym);
     }

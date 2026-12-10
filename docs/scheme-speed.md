@@ -824,3 +824,21 @@ and sample counts as above; median (p95) milliseconds:
 
 The 400-change Ex cases reached 20–28 ms p95 in an earlier run of the
 review changes; the byte-preserving commit still runs as one atomic batch.
+
+## Ex addresses and global replay
+
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE ex`.
+Node 24, 200 lines, 100 matches, 21 samples after four warm-ups. Median
+(p95) milliseconds from RET to completion, `e49b347` → checked replay:
+
+| Ex operation | Direct | Generator |
+|---|---:|---:|
+| `/keep/` address | 0.119 (0.444) → 0.311 (2.187) | 0.117 (0.344) → 0.311 (0.657) |
+| `g/^drop/p` | 1.640 (3.064) → 3.041 (16.109) | 1.200 (3.120) → 2.592 (7.930) |
+| `g/^drop/d` | 3.325 (7.105) → 6.429 (12.519) | 3.137 (6.847) → 4.334 (11.864) |
+
+Direct global print crossed 16 ms at p95, not at the median. Line batches
+reuse the deadline-aware iterator's safe local or worker matcher and share
+a 500 ms search budget. Matching and nested replay give the input loop turns;
+the clock above includes those turns. Print needs no edit draft; modifying
+commands publish one checked change or discard the draft on failure.

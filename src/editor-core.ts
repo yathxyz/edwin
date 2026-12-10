@@ -1458,7 +1458,7 @@ function captureFenceTarget(): ((current?: EdBuffer) => boolean) | null {
   const source = view?.excerpt?.source, window = selWin();
   if (!view || !source || !window) return null;
   const gen = selectionGeneration, ver = source.ver, inline = inlineFacades.has(view);
-  return (current = E.current) => {
+  return (current = inputBuffer()) => {
     const owner = view.excerpt?.source, state = activeExcerpt(view);
     if (gen !== selectionGeneration || !owner || owner.ver !== ver || !state || window !== selWin()) return false;
     return inline ? window.buffer === owner && (current === owner || current === view) &&
@@ -1482,6 +1482,36 @@ function pendingFenceInput() {
   const valid = captureFenceTarget(), b = E.current;
   return valid && (() => { if (!valid()) denyExcerpt(b, 'Fence command cancelled: its source or window changed'); });
 }
+
+class BufferEditTarget implements EdBufferEditTarget {
+  readonly buffer = E.current;
+  readonly version = this.buffer.ver;
+  private readonly rope = this.buffer.rope;
+  private readonly restriction = this.buffer.restriction;
+  private readonly low = this.restriction?.s;
+  private readonly high = this.restriction?.e;
+  private readonly window = selWin();
+  private readonly shown = this.window?.buffer;
+  private readonly frame = E.frame;
+  private readonly mini = this.buffer === E.minibuf ? E.mini : null;
+  private readonly generation = selectionGeneration;
+  private readonly fence = inBufferEditPlan(this.buffer) ? null : captureFenceTarget();
+  __print() { return '#<buffer-edit-target>'; }
+  live(staged = false) {
+    const b = this.buffer;
+    return (E.current === b || editReplay?.pin === this && E.current === editReplay.draft) &&
+      this.generation === selectionGeneration && E.frame === this.frame && selWin() === this.window &&
+      this.window?.buffer === this.shown && b.ver === this.version && b.rope === this.rope &&
+      (staged || b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
+      (this.mini ? E.mini === this.mini && b === E.minibuf :
+        this.fence ? this.fence(b) : inBufferEditPlan(b) || E.buffers.includes(b));
+  }
+  validate(staged = false) {
+    if (!this.live(staged)) signal('user-error', this.fence ?
+      'Fence command cancelled: its source or window changed' : 'Edit target changed before publication');
+  }
+}
+const captureBufferEditTarget = () => new BufferEditTarget();
 // The command owns a draft of one occurrence, never an independent history.
 type EcExcerptCommand = {
   view: EdBuffer; source: EdBuffer; ver: number; viewVer: number; rope: Rope;
@@ -1531,8 +1561,12 @@ function denyExcerpt(b: EdBuffer, why: string): never {
 // Keep state derived from these exact bytes only if this splice is the last
 // change and publication succeeds. Outside a draft the bytes are already live.
 function afterTextPublication(b: EdBuffer, f: () => void) {
+  if (inBufferEditPlan(b)) { editReplay!.effects.push(f); return; }
   const d = excerptCommands.get(b)?.draft ?? readableListDraft(b);
-  if (d) d.published = f; else f();
+  if (d) {
+    const previous = d.published;
+    d.published = previous ? () => { previous(); f(); } : f;
+  } else if (!globalThis.EdCursors?.afterPublication?.(b, f)) f();
 }
 
 // These effects belong to a successful transaction, even if a later splice
@@ -2466,6 +2500,7 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
    reverts and undo all come through here; hooks.applied tells the protocol client (sync.ts). Returns
    the ops as applied, with the removed text read from the buffer. */
 function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string) {
+  if (inBufferEditPlan(b)) return stageReplayOps(editReplay!, ops);
   if (b.excerptList) {
     if ((origin ?? E.editOrigin) !== 'local') return denyList(b, 'Only local commands can edit an excerpt list');
     return globalThis.EdCursors?.preview(b, ops, origin) ?? withListCommand(b, c => stageListOps(c, ops));
@@ -2494,6 +2529,103 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   if (whole !== undefined && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
   return out;
+}
+
+type EditReplay = {
+  pin: BufferEditTarget; draft: EdBuffer; ops: EdAppliedOp[]; units: number;
+  messages: string[]; messageUnits: number; effects: (() => void)[]; failed: boolean;
+};
+let editReplay: EditReplay | undefined;
+const inBufferEditPlan = (b = E.current) => editReplay?.draft === b;
+const inputBuffer = () => inBufferEditPlan() ? editReplay!.pin.buffer : E.current;
+function requireLocalReplay(cmd: SchemeValue) {
+  if (inBufferEditPlan() && (!L.prop(cmd, 'checked-edit-replay') || E.register === '+' || E.register === '*'))
+    signal('user-error', `${L.cmdName(cmd)} is not available in a checked buffer replay`);
+}
+
+function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
+  const b = d.draft, out: EdAppliedOp[] = [];
+  d.pin.validate();
+  checkRO(b);
+  for (const [pos, del, ins] of ops) {
+    const n = typeof del === 'string' ? del.length : del;
+    if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > b.rope.length)
+      return signal('user-error', 'Checked replay edit is outside the buffer');
+    checkRestriction(b, pos, pos + n);
+    checkWritableText(b, pos, pos + n);
+    if (!n && !ins) continue;
+    d.units += n + ins.length + 32;
+    if (d.units > LOG_UNITS) signal('user-error', 'Checked replay exceeds the undo budget');
+    const removed = b.rope.splice(pos, n, ins);
+    const op: EdAppliedOp = [pos, removed, ins];
+    d.ops.push(op); out.push(op);
+    b.ver++;
+    moveRestriction(b, pos, n, ins.length);
+    if (b.textProperties) shiftTextProperties(b, pos, n, ins.length);
+    shiftMarkers(b, pos, n, ins.length);
+    b.modified = true;
+  }
+  return out;
+}
+
+function beginBufferEditPlan() {
+  if (editReplay) {
+    if (!inBufferEditPlan()) return signal('user-error', 'Another checked replay owns this command');
+    const d = editReplay;
+    let completed = false;
+    return { commit() { completed = true; }, close() { if (!completed) d.failed = true; } };
+  }
+  const pin = captureBufferEditTarget(), b = pin.buffer;
+  pin.validate();
+  const draft = new Buffer(' *edit plan*', false);
+  const projection = b.excerpt || b.excerptList;
+  if (projection && b.rope.length > LOG_UNITS)
+    return signal('user-error', 'Projected text exceeds the checked replay budget');
+  draft.rope = projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
+  draft.pt = b.pt; draft.mark = b.mark; draft.markActive = b.markActive;
+  draft.visual = b.visual; draft.mode = b.mode; draft.evilState = b.evilState;
+  draft.readOnly = b.readOnly; draft.excerptList = b.excerptList;
+  draft.restriction = b.restriction && { ...b.restriction };
+  draft.locals = b.locals && new Map(b.locals);
+  for (const k in b.marks) draft.marks[k] = b.marks[k];
+  if (b.textProperties) draft.textProperties = new Map([...b.textProperties].map(([key, runs]) => [key, runs.map(r => ({ ...r }))]));
+  const d: EditReplay = { pin, draft, ops: [], units: 0, messages: [], messageUnits: 0, effects: [], failed: false };
+  const saved = [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
+    E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] as const;
+  const event = L.get('last-command-event');
+  E.registers = { ...E.registers };
+  E.killRing = E.killRing.slice(); E.ins = null;
+  E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null;
+  editReplay = d; E.current = draft;
+  const close = () => {
+    if (editReplay !== d) return;
+    editReplay = undefined;
+    if (E.current === draft) E.current = b;
+    [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
+      E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] = saved;
+    L.set('last-command-event', event);
+  };
+  return {
+    close,
+    commit() {
+      pin.validate();
+      if (d.failed) return signal('user-error', 'A nested edit was refused; nothing was applied');
+      const registers = E.registers, kills = E.killRing, killIdx = E.killIdx;
+      const edits: EdCursorPatch[] = [];
+      for (const { start, end, oldStart, oldEnd } of textChanges(d.ops)) {
+        const ins = draft.rope.slice(start, end);
+        if (ins !== b.rope.slice(oldStart, oldEnd)) edits.push({ pos: oldStart, del: oldEnd - oldStart, ins, target: start });
+      }
+      close();
+      if (edits.length) applyBufferEdits(b, edits, pin);
+      b.pt = clampPoint(b, draft.pt); b.mark = draft.mark; b.markActive = draft.markActive;
+      afterTextPublication(b, () => {
+        E.registers = registers; E.killRing = kills; E.killIdx = killIdx;
+        for (const effect of d.effects) effect();
+        for (const text of d.messages) message(text);
+      });
+    },
+  };
 }
 
 /* A server edit targets checked local buffers only. Preflight all ranges and commit all ropes, markers
@@ -2662,9 +2794,29 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEdi
       hooks.checkEdit?.(b, pos, del, ins);
     }
   };
+  if (edits.some(({ del, ins }) => !del && !ins)) {
+    pin?.validate();
+    checkRO(b);
+    for (const { pos, del, ins } of edits) if (!del && !ins) {
+      checkRestriction(b, pos, pos);
+      checkWritableText(b, pos, pos);
+      if (b.excerpt) {
+        const physical = excerptSourcePoint(b, pos);
+        if (physical === null) return denyExcerpt(b, 'Insertion site is outside the accessible fence body');
+        checkWritableText(b.excerpt.source!, physical, physical);
+      }
+    }
+    edits = edits.filter(({ del, ins }) => del || ins);
+  }
   if (!edits.length) { pin?.validate(); checkRO(b); return; }
-  if (pin && globalThis.EdCursors?.replaying())
-    return signal('user-error', 'A pinned edit cannot be replayed at multiple cursors');
+  if (inBufferEditPlan(b)) {
+    pin?.validate();
+    const d = editReplay!, owner = d.pin.buffer;
+    const bounds = pin?.normalizeNewlines && owner.excerpt ? excerptBounds(owner) : null;
+    stageReplayOps(d, edits.map(({ pos, del, ins }): EdEditOp =>
+      [pos, del, bounds ? fenceNewlines(b, owner, bounds, pos, ins) : ins]).reverse());
+    return;
+  }
   if (pin && b.excerpt) {
     pin.validate();
     checkRO(b);
@@ -2672,15 +2824,7 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEdi
     if (!bounds) return denyExcerpt(b, 'Fence command cancelled: its source or window changed');
     const ops = edits.map(({ pos, del, ins }): EdEditOp => {
       checkWritableText(b, pos, pos + del);
-      if (ins.includes('\n')) {
-        // A bare newline follows the row it splits. The last logical row
-        // omits the structural separator, whose byte spelling is still known.
-        const end = eol(b.rope, pos);
-        const crlf = end < b.rope.length ? b.rope.charCodeAt(end - 1) === 13 :
-          bounds.terminator === '\r\n' || (!bounds.terminator && b.excerpt!.source!.rope.charCodeAt(bounds.start - 2) === 13);
-        if (crlf) ins = ins.replace(/(?<!\r)\n/g, '\r\n');
-      }
-      return [pos, del, ins];
+      return [pos, del, pin.normalizeNewlines ? fenceNewlines(b, b, bounds, pos, ins) : ins];
     }).reverse();
     applyCheckedExcerptOps(b, ops, () => pin.validate(true));
     return;
@@ -2696,6 +2840,13 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEdi
     }
   }
   applyCursorEdits(b, edits, undefined, preflight, pin);
+}
+function fenceNewlines(view: EdBuffer, owner: EdBuffer, bounds: EdFenceBody, pos: number, ins: string) {
+  if (!ins.includes('\n')) return ins;
+  const end = eol(view.rope, pos);
+  const crlf = end < view.rope.length ? view.rope.charCodeAt(end - 1) === 13 :
+    bounds.terminator === '\r\n' || (!bounds.terminator && owner.excerpt!.source!.rope.charCodeAt(bounds.start - 2) === 13);
+  return crlf ? ins.replace(/(?<!\r)\n/g, '\r\n') : ins;
 }
 /* The per-op entry the server and the editing primitives use: one change at POS of N characters into INS;
    the origin is the current one (Ed.withOrigin). Returns the removed text. */
@@ -4183,6 +4334,12 @@ const keyChar = (k: string) => k === 'SPC' ? ' ' : k === 'RET' ? '\n' : k === 'T
 
 /* ---------- echo area and messages ---------- */
 function message(s: string) {
+  if (inBufferEditPlan()) {
+    const d = editReplay!;
+    if ((d.messageUnits += s.length + 1) > LOG_UNITS) signal('user-error', 'Checked replay output is too large');
+    if (s) d.messages.push(s);
+    return;
+  }
   E.echo = s;
   if (s) {
     const m = getBufferCreate('*Messages*');
@@ -4222,7 +4379,7 @@ function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineR
   const live: InputTarget = mini => {
     if (generation !== selectionGeneration || frame !== (E.frame || E.implicit) ||
         frame.sel !== window || window?.buffer !== shown ||
-        (mini ? frame.mini !== mini || E.current !== frame.minibuf : E.current !== b)) return false;
+        (mini ? frame.mini !== mini || E.current !== frame.minibuf : (inBufferEditPlan(b) ? E.current : inputBuffer()) !== b)) return false;
     if (inline) return inlineStillHere(inline);
     if (listSearch) return b === shown && b.ver === ver && b.restriction === restriction;
     if (fence) return fence(b);
@@ -4320,6 +4477,7 @@ async function nextKey(opts?: KeyReadOpts) {
     if (m?.done && 'error' in m.done) throw m.done.error;
     if (opts?.cancel?.cancelled) quietQuit();
     requireInputTarget(input, m);
+    if (!opts?.topLevel && editReplay) editReplay.pin.validate();
     const replay = globalThis.EdCursors?.read();
     if (replay !== undefined) { check?.(replay); return replay; }
     const sentinel = queue[0]?.k === SENTINEL;
@@ -4361,6 +4519,7 @@ function whenIdle() {
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
+  if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
   const input = commandInput;
@@ -4747,11 +4906,13 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   if (S.mode === 'gen') state.sliceEnd = performance.now() + 64;
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const check = pendingFenceInput(), input = commandInput;
+  const replay = inBufferEditPlan() ? editReplay : undefined;
   let resumed = false, inputFailure: unknown;
   for (;;) {
     if (!inputFailure) try {
       requireInputTarget(input);
-      if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+      if (replay) replay.pin.validate();
+      if (target) { checkInlineTarget(target); if (inputBuffer() !== target.view) quietQuit(); }
       if (resumed) check?.();
     } catch (error) {
       if (!resumed) throw error;
@@ -4798,12 +4959,13 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
 }
 
 async function callInteractively(cmd: SchemeValue) {
+  requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
   const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
   const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
   if (!input && !previous) return invokeInteractive(cmd, f);
-  commandInput = input;
+  commandInput = input ?? (inBufferEditPlan() ? previous : undefined);
   try { return await invokeInteractive(cmd, f, input); }
   finally { commandInput = previous; }
 }
@@ -5407,6 +5569,7 @@ function runSelectedCommand(def: SchemeValue) {
   return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
 }
 function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean): Promise<void> {
+  if (inBufferEditPlan()) return replayKeysCommand(def, keys);
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
   if (target?.list) return executeCommand(def, keys, clipboard);
@@ -5476,6 +5639,18 @@ async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValu
     inlineRunning = null;
     if (E.current === view) E.current = E.mini ? E.minibuf : E.win!;
   }
+}
+async function replayKeysCommand(def: SchemeValue, keys?: string) {
+  const d = editReplay!;
+  d.pin.validate();
+  const ch = keys ? keyChar(keys) : null;
+  L.set('last-command-event', ch ? L.mkchar(ch) : keys ? intern(keys) : false);
+  E.thisCommand = L.cmdSym(def); E.thisKeys = keys || ''; E.keepPrefix = false;
+  await callInteractivelySafe(def);
+  d.pin.validate();
+  E.lastCommand = E.thisCommand;
+  if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
+  hooks.clampPoint?.(d.draft);
 }
 async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
   const { source, view, window } = t;
@@ -5676,7 +5851,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     return;
   }
   if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), ''); return; }
-  if (E.frame && globalThis.EdWidgets) {
+  if (!inBufferEditPlan() && E.frame && globalThis.EdWidgets) {
     const widgetKey = EdWidgets.key(E.frame, k);
     if (widgetKey && await widgetKey) return;
   }
@@ -5720,6 +5895,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
       E.pendingKeys = '';
       if (def === undefined) {
         if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) { await runCommand(intern('self-insert-command'), k, undefined, target); return; }
+        if (inBufferEditPlan()) return signal('user-error', `${seq} is undefined in checked replay`);
         message(seq + ' is undefined'); ding();
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;
@@ -5748,18 +5924,26 @@ async function commandLoop() {
 }
 /* Run KEYS as if typed, in a nested loop, and return when they are used up (for :normal). */
 async function executeKeys(keys: string[]) {
+  const replay = inBufferEditPlan() ? editReplay : undefined;
   pushSentinel(keys);
   E.depth++;
   try {
     for (;;) {
+      replay?.pin.validate();
       const k = await nextKey({ sentinel: true, commands: true });
       if (k === SENTINEL) break;
       try { await dispatch(k); }
       catch (e) {
+        if (replay) throw e;
         reportError(e);
         while (queue.length && queue[0].k !== SENTINEL) queue.shift();
       }
     }
+  } catch (e) {
+    if (replay) {
+      while (queue.length && !queue[0].real && queue.shift()!.k !== SENTINEL) { /* discard unused replay */ }
+    }
+    throw e;
   } finally { E.depth--; }
 }
 
@@ -7145,6 +7329,8 @@ globalThis.Ed = {
   openListCursorDraft,
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
+  isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
+  captureBufferEditTarget, beginBufferEditPlan, inBufferEditPlan, requireLocalReplay,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

@@ -96,7 +96,11 @@ D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return b
 D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.bol(b.rope, b.pt) + 1; b.pt = save; return r; });
 D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.eol(b.rope, b.pt) + 1; b.pt = save; return r; });
 alias('pos-bol', 'line-beginning-position'); alias('pos-eol', 'line-end-position');
-D('line-number-at-pos', '&optional POS', 'Line number of POS.', ([p]) => { const b = cur(); return Ed.lineNo(b.rope, L.absent(p) ? b.pt : pos(b, p)); });
+D('line-number-at-pos', '&optional POS ABSOLUTE?', 'Line number of POS. ABSOLUTE? permits positions outside the restriction.', ([p, absolute]) => {
+  const b = cur(), at = L.absent(p) ? b.pt : truthy(absolute) ? num(p) - 1 : pos(b, p);
+  if (at < 0 || at > b.rope.length) return signal('args-out-of-range', p);
+  return Ed.lineNo(b.rope, at);
+});
 D('count-lines', 'START END', 'Number of lines between START and END.', ([s, e]) => {
   const b = cur(), [a, z] = region(b, s, e); if (a === z) return 0;
   let n = 0; for (let k = a; k < z; k++) if (b.rope.at(k) === '\n') n++;
@@ -2289,10 +2293,25 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
-  if (!L.absent(iterator)) requireReplacementSource(cur());
+D('capture-buffer-edit-target', '', 'Capture the current window, buffer, revision and accessible bounds for a later checked edit.', () => Ed.captureBufferEditTarget());
+D('buffer-edit-target-live?', 'TARGET', 'Whether the same buffer, accessible revision and window still own TARGET.', ([target]) =>
+  Ed.isBufferEditTarget(target) && target.live());
+D('after-buffer-edit!', 'THUNK', 'Run THUNK synchronously after publication of the current text edit. Does not run for a discarded draft.', ([fn]) => {
+  const thunk = L.toFn(fn);
+  Ed.afterTextPublication(cur(), () => { L.callProc(thunk, []); });
+  return false;
+});
+const checkedReplay = D('call-with-buffer-edit-plan!', 'THUNK', 'Run THUNK in a private editing draft and publish its text as one checked edit if it succeeds.', () => cannotBlock('call-with-buffer-edit-plan!')) as SchemeProcedure;
+checkedReplay.gen = function* ([fn]) {
+  if (!L.S.canSuspendHere()) return cannotBlock('call-with-buffer-edit-plan!');
+  const thunk = L.toFn(fn), plan = Ed.beginBufferEditPlan();
+  try { const result = yield* L.S.applyG(thunk, []); plan.commit(); return result; }
+  finally { plan.close(); }
+};
+defEdit('apply-buffer-edits!', 'EDITS [TARGET]', 'Apply ascending disjoint #(BEG END TEXT) splices as one change. TARGET is a captured edit target or a search iterator. An empty insertion validates its site without editing. Pinned fence edits use the checked mapped writer.', ([edits, target]) => {
+  if (!L.absent(target) && !Ed.isBufferEditTarget(target)) requireReplacementSource(cur());
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
-  const pin = L.absent(iterator) ? undefined : Ed.searchEditPin(iterator);
+  const pin = L.absent(target) ? undefined : Ed.isBufferEditTarget(target) ? target : Ed.searchEditPin(target);
   const b = pin?.buffer ?? cur(), patches: EdCursorPatch[] = [];
   let start = -1, end = 0, delta = 0;
   for (const row of edits) {
@@ -2300,7 +2319,6 @@ defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(B
     const a = pos(b, row[0], positionNumber), z = pos(b, row[1], positionNumber), text = str(row[2]);
     if (z < a || a < end || a <= start) return signal('user-error', 'Edit ranges are reversed, overlapping or unordered');
     start = a; end = z;
-    if (z === a && !text) continue;
     patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
     delta += text.length - (z - a);
   }
@@ -2521,6 +2539,7 @@ for (const [a, b] of [['bob?', 'bobp'], ['eob?', 'eobp'], ['bol?', 'bolp'], ['eo
 D('buffer-file-name', '[buffer]', 'Name of the file BUFFER visits, or #f.', ([b]) => Ed.toBuffer(b === undefined ? false : b).file ?? false);
 D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to brain rather than to a file.', () => !!cur().brainNote);
 D('buffer-read-only?', '[buffer]', '#t if BUFFER is read-only.', ([b]) => Ed.toBuffer(b === undefined ? false : b).readOnly);
+D('buffer-narrowed?', '', 'Is the current buffer restricted, even if the restriction spans its entire text?', () => !!cur().restriction);
 D('set-buffer-read-only!', 'flag [buffer]', 'Make the buffer read-only or not.', ([f, b]) => { Ed.toBuffer(b === undefined ? false : b).readOnly = truthy(f); return false; });
 D('major-mode', '[buffer]', 'The major mode of BUFFER as a symbol.', ([b]) => intern(Ed.toBuffer(b === undefined ? false : b).mode));
 D('buffer-mode-name', '[BUFFER]', 'Human-readable name of BUFFER’s major mode.', ([b]) => { const mode = Ed.toBuffer(b).mode; return Ed.MODE_NAMES[mode] || mode; });
@@ -2548,6 +2567,7 @@ D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER 
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });
 D('marker-buffer', 'marker', 'The buffer MARKER points into, or #f.', ([m]) => toMarker(m, 'marker-buffer').buffer || false);
+D('marker-deleted?', 'MARKER', 'Whether an edit deleted the position tracked by MARKER.', ([m]) => !!toMarker(m, 'marker-deleted?').dead);
 D('marker-insertion-type', 'marker', '#t if MARKER advances past text inserted at it.', ([m]) => toMarker(m, 'marker-insertion-type').type === 'after');
 D('set-marker-insertion-type', 'marker type', 'TYPE non-#f makes MARKER advance past text inserted at it; #f keeps it before.', ([m, t]) => { toMarker(m, 'set-marker-insertion-type').type = markerType(t); return t; });
 
@@ -3111,7 +3131,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');

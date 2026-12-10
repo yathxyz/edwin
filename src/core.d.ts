@@ -795,6 +795,16 @@ type EdEditOp = [pos: number, del: number | string, ins: string];
 /* An edit applied: the removed text itself. */
 type EdAppliedOp = [pos: number, del: string, ins: string];
 
+interface EdBufferEditTarget extends EdBufferEditPin, SchemeForeign {
+  live(): boolean;
+}
+interface EdBufferEditPin {
+  readonly buffer: EdBuffer;
+  readonly version: number;
+  readonly normalizeNewlines?: boolean;
+  validate(staged?: boolean): void;
+}
+
 interface EdMarker extends SchemeForeign {
   buffer: EdBuffer | null;
   pos: number | null;
@@ -1512,7 +1522,6 @@ interface EdState {
   leaderKey?: string;
   /* stack.ts and others */
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
-  printed?: unknown;
   bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }
@@ -1714,6 +1723,11 @@ interface EdApi {
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
+  captureBufferEditTarget(): EdBufferEditTarget;
+  isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;
+  beginBufferEditPlan(): { commit(): void; close(): void };
+  inBufferEditPlan(b?: EdBuffer): boolean;
+  requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
@@ -2820,7 +2834,6 @@ interface EvilCoreApi {
 interface EvilExApi {
   vimRegex(pat: string): RegExp;
   exExecute(line: string): Promise<unknown>;
-  parseRange(b: EdBuffer, s: string): unknown;
   resolveEx(name: string): unknown;
 }
 /* complete.ts: the in-buffer completion popup (corfu). */

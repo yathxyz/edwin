@@ -1,4 +1,4 @@
-// Node 24: node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts direct|gen [isearch|replace|evil]
+// Node 24: node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts direct|gen [isearch|replace|evil|reports|ex]
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
@@ -79,4 +79,16 @@ if (group === 'isearch') {
     () => assert.equal(Ed.miniCandidates().length, rows), () => keys('C-g'));
   await measure('highlight-all (400 spans)', () => ready('highlight-all'), () => keys('RET'),
     () => assert.equal(Ed.searchPaint.get(E.sel)?.spans.length, 2 * rows));
+} else if (group === 'ex') {
+  const rows = 200, text = 'drop this\nkeep this\n'.repeat(rows / 2);
+  const prepare = async (command: string) => {
+    b.text = text; b.pt = 0; ev('(evil-normal-state)');
+    await keys(`: ${[...command].join(' ')}`);
+  };
+  await measure('Ex regexp address (200 lines)', () => prepare('/keep/'), () => keys('RET'),
+    () => assert.equal(b.pt, text.indexOf('keep')));
+  await measure('Ex global print (200 lines, 100 matches)', () => prepare('g/^drop/p'), () => keys('RET'),
+    () => assert.equal(E.echo, Array(100).fill('drop this').join('\n')));
+  await measure('Ex global delete (200 lines, 100 matches)', () => prepare('g/^drop/d'), () => keys('RET'),
+    () => assert.equal(b.text, 'keep this\n'.repeat(100)));
 } else assert.fail(`unknown group ${group}`);

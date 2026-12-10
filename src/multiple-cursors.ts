@@ -23,11 +23,6 @@ interface EdApi {
   applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void): void;
   applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEditPin): void;
 }
-interface EdBufferEditPin {
-  readonly buffer: EdBuffer;
-  readonly version: number;
-  validate(staged?: boolean): void;
-}
 interface EdCursorPatch { pos: number; del: number; ins: string; target: number }
 interface EdListCursorDraft {
   edit(ops: EdEditOp[]): EdAppliedOp[];
@@ -59,6 +54,7 @@ interface EdCursorApi {
   pointMoved(w: EdWindow, pt: number): void;
   edited(b: EdBuffer): void;
   preview(b: EdBuffer, ops: EdEditOp[], origin?: string): EdAppliedOp[] | undefined;
+  afterPublication?(b: EdBuffer, f: () => void): boolean;
   snapshot(b: EdBuffer, window?: number): EdCursorSnapshot | undefined;
   restore(b: EdBuffer, snap: EdCursorSnapshot): void;
   run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>): Promise<SchemeValue>;
@@ -629,6 +625,7 @@ const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
   'query-replace', 'replace-string', 'evil-ex-substitute', 'evil-ex-repeat-substitute',
+  'evil-ex-global', 'evil-ex-vglobal',
   'evil-search-forward', 'evil-search-backward', 'evil-search-next', 'evil-search-previous',
   'evil-search-word-forward', 'evil-search-word-backward', 'evil-ex-nohighlight',
   'occur', 'highlight-all',

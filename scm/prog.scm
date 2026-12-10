@@ -205,6 +205,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
                         query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
+                        evil-ex-global evil-ex-vglobal evil-ex-print
                         evil-search-forward evil-search-backward evil-search-next evil-search-previous
                         evil-search-word-forward evil-search-word-backward
                         occur highlight-all
