@@ -410,13 +410,17 @@ test('tangle protects the target across journal and file waits; linked operands 
     // after replacement but before the versioned file operation can commit.
     const draft = path.join(d.dirs.config, 'draft');
     fs.writeFileSync(draft, 'draft'); await editor.open(draft);
+    const draftVisitor = B.get(draft);
     assert.equal((await editor.edit(draft, 0, [[0, '', 'unsaved ']])).t, 'ack');
     const held = waitForSave(), competing = run(tangler, 'competing');
     await reached(held.waiting, competing);
     fs.unlinkSync(draft); fs.symlinkSync(output, draft); held.release();
     assert.match((await competing).error?.report ?? 'export succeeded', /modified.*alias/i);
     assert.equal(fs.readFileSync(output, 'utf8'), 'first\n');
-    assert.equal(B.get(draft).text, 'unsaved draft');
+    // The absolute spelling can now resolve to the output (~-relative buffer IDs).
+    assert.equal(B.byJid.get(draftVisitor.jid), draftVisitor);
+    assert.equal(draftVisitor.text, 'unsaved draft');
+    assert.equal(draftVisitor.modified, true);
     fs.unlinkSync(draft); fs.writeFileSync(draft, 'draft');
     await B.revert(target);
 
