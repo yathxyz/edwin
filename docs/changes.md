@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.8.0
+
+- A Markdown code block is edited in its own language, inline or in a focused excerpt
+  (`M-x markdown-edit-code-body`): its major mode, indentation, comments and keys apply
+  to the body only. A language server attaches to the block for diagnostics, hover,
+  completion, definition and references, and its edits (completion, rename within the
+  block, formatting, code actions) are applied through one checked writer that keeps
+  quote prefixes and line endings and refuses anything that reaches outside the block.
+- `C-c C-l` in a finished `*grep*` opens the hits as a read-only list of live excerpts
+  from the source files; `RET` visits the place. `M-x excerpt-list-add-region` and
+  `M-x excerpt-list-open` collect selections across buffers into one list.
+- More of the editor is written in its own Scheme: themes, Lisp motions, registers and
+  marks, snippet expansion, help (`C-h k`, `C-h f`, where-is, apropos), buffer lists,
+  Lispy edits, Markdown lists, Evil text objects, window commands, multiple cursors and
+  table alignment. [scheme-moves.md](scheme-moves.md) has what remains in TypeScript.
+- Snippets from a language server keep mirrored fields and the final cursor position;
+  an item with snippet syntax Edwin does not support cannot be accepted.
+- The general code-action menu no longer hides actions behind a kind filter.
+- Tests that failed under load are deterministic.
+
 ## 0.7.0
 
 - `*scratch*` starts empty in Markdown mode, ready for notes. `initial-major-mode` and
