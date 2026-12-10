@@ -51,8 +51,23 @@ Undo and redo act on the source under point. If its next group reaches hidden te
 source instead. `C-c C-s` saves only the source at point, **including** hidden edits; `C-x C-s`
 asks about each dirty source once in display order: `y` saves it, `n` skips it, `!` saves it
 and the rest without asking again, and `q` stops. A conflict stops the remaining saves; earlier
-successful writes stand. Closing the list saves nothing. Shared sources are view-only. Killing
-or reloading a source never retargets an old hit; refresh to select it again.
+successful writes stand. Closing the list saves nothing. Killing or reloading a source never
+retargets an old hit; refresh to select it again.
+
+On an attached frame, a list edit or bounded fence edit waits for edwind to commit one
+change to the source. It needs a connected, caught-up replica and a daemon supporting
+guarded edits. If another writer got there first, the command refuses; it never retries
+at a new location. `C-g` stops waiting. If delivery was uncertain, the daemon may
+already have committed the edit: check the source before inserting it again.
+`*Refused shared input*` keeps the proposed insertion for copying. Queued editing
+keys never fall through to prose when their excerpt disappears. Undo in an excerpt
+refuses intervening shared history; visit the source for ordinary collaborative
+undo. Save explicitly; the daemon, not the frame, writes its source file.
+A local frame refuses an excerpt save if another dirty buffer in that frame visits
+the same file. A matching path on an SSH host is not a local alias. For an existing
+file, another program can still change its directory entry between the daemon's
+final check and rename. That entry is replaced; if it is now a symlink, its target
+is not followed. Creating a new file never overwrites a competing entry.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 
@@ -381,7 +396,8 @@ replacement before reporting it saved. If the file changed or vanished, Edwin as
 replacing it; `M-x remote-check-file` checks without writing. Edwin saves to the same directory
 serialize. New files never overwrite a racing creation. For an existing file, an external writer
 that ignores the lock can still win the window between Edwin's final version check and rename;
-POSIX has no conditional replacement.
+POSIX has no conditional replacement. A symlink substituted in that interval is
+itself replaced; Edwin does not follow it to overwrite its target.
 
 Before commit authorization, cancelling the upload cannot publish it. After authorization the
 job waits for acknowledgement; a lost acknowledgement or forced exit reports an unknown outcome.

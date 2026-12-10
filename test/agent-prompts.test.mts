@@ -271,7 +271,7 @@ test('exact blocks, private per-edit persistence, attachments, named reuse, kill
   assert.ok((await value('agent-prompt-list')).includes('review carefully'));
   const reused = await value('agent-prompt-load', ['review carefully', [target('alpha')]]);
   assert.deepEqual((await value('agent-prompt-preview', [reused])).blocks, exact.blocks);
-  assert.equal((await client.request({ t: 'save', buf: retained })).error, undefined, 'scoped draft save bypasses no general writable root');
+  assert.equal((await client.request({ t: 'save', buf: retained })).value?.saved, true, 'scoped draft save bypasses no general writable root');
   await value('agent-prompt-abandon', [retained]); await value('kill-buffer', [retained]);
   await value('agent-prompt-open', [retained]); assert.deepEqual(await value('agent-prompt-preview', [retained]), exact);
   client.close(); await stopEdwind(child); child = await startPromptDaemon(); client = await connect();
@@ -430,7 +430,8 @@ test('an acknowledged prompt stays excluded after receipt persistence fails and 
   client.close(); await stopEdwind(child, 'SIGKILL'); child = await startPromptDaemon(); client = await connect();
   const recovered = await value('agent-prompt-preview', [id]);
   assert.deepEqual(recovered.targets, [beta]); assert.deepEqual(recovered.possiblySent, [alpha]);
-  assert.equal((await client.request({ t: 'save', buf: id })).error, undefined);
+  assert.equal((await client.open(id)).error, null);
+  assert.equal((await client.request({ t: 'save', buf: id })).value?.saved, true);
   await value('agent-prompt-save', [id, 'receipt failure keeps blocks']);
   await value('agent-prompt-abandon', [id]); await value('kill-buffer', [id]); await value('agent-prompt-open', [id]);
   const retarget = await client.call('agent-prompt-targets', [id, [alpha, beta]]);

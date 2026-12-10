@@ -69,13 +69,13 @@ test('replica replacements retire views without breaking the retained-pending sn
     t.mock.timers.enable({ apis: ['setTimeout'] });
     try { socket.close(); t.mock.timers.runAll(); } finally { t.mock.timers.reset(); }
     socket.onopen!();
-    deliver({ t: 'welcome', proto: 1, boot, imageEpoch: 'image', caps: {} });
+    deliver({ t: 'welcome', proto: 1, boot, imageEpoch: 'image', writer: 'writer-1', resume: 'private', caps: {} });
     snapshot(text);
   }
   const starting = Ed.sync.start({ cid: 'local', transport: () => socket });
   t.after(() => Ed.sync.shutdown());
   socket.onopen!();
-  deliver({ t: 'welcome', proto: 1, boot: 'first', imageEpoch: 'image', caps: {} });
+  deliver({ t: 'welcome', proto: 1, boot: 'first', imageEpoch: 'image', writer: 'writer-1', resume: 'private', caps: {} });
   await starting;
   const opening = Ed.sync.open(id);
   snapshot(fence);
@@ -101,8 +101,8 @@ test('replica replacements retire views without breaking the retained-pending sn
   assert.equal(resend.seq, pending.seq);
   deliver({ t: 'ack', buf: id, seq: resend.seq, ver: 1 });
   assert.equal(source.text, fence + 'pending\n');
-  assert.equal(ev('(excerpt-source-buffer)'), source);
-  assert.equal(view.text, 'old');
+  assert.equal(ev('(excerpt-source-position)'), false);
+  assert.equal(view.text, '', 'the pending edit survives, not the pre-snapshot occurrence');
 
   await t.test('fresh snapshot containing a different fence body', () => {
     reload('fresh-copy', newFence + 'pending\n');

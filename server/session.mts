@@ -47,7 +47,7 @@ export class Client {
   declare socket: net.Socket;
   declare log: Log;
   private readonly encode: (obj: OutMessage) => string;
-  /* Set by hello (§7.2). */
+  /* The daemon-issued public writer ID, not the label announced in hello.cid. */
   declare cid: string | null;
   declare kind: ClientKind | null;
   declare device: string | null;
@@ -55,8 +55,9 @@ export class Client {
   declare caps: Record<string, unknown>;
   declare buffers: Set<SBuf>;
   declare closed: boolean;
+  private detached = false;
   declare hello: boolean;
-  declare queue: string[];
+  declare queue: (string | Buffer)[]; // byte buffers count against the edit budget
   declare queued: number;
   declare writing: boolean;
   declare bulk: string[];
@@ -75,7 +76,7 @@ export class Client {
     this.buffers = new Set(); this.closed = false; this.hello = false;
     this.queue = []; this.queued = 0; this.writing = false; this.bulk = [];
     this.selTimes = [];
-    this.reader = new LineReader(line => this.onLine(line),
+    this.reader = new LineReader((line, bytes) => this.onLine(line, bytes),
       () => this.send({ t: 'error', code: 'too_large', msg: `line longer than ${MAX_LINE} bytes` }),
       () => this.send({ t: 'error', code: 'not_text', msg: 'Protocol frame is not valid UTF-8' }));
     socket.on('data', (chunk: Buffer) => { try { this.reader.push(chunk); } catch (e) { this.fail(e); } });
@@ -88,11 +89,11 @@ export class Client {
   }
   /* Attribution (§7.9, R13.2). */
   by(): By {
-    if (this.kind === 'frame') return { kind: 'frame', cid: this.cid, device: this.device };
-    if (this.kind === 'cli') return this.session ? { kind: 'cli', device: this.device, session: this.session } : { kind: 'cli', device: this.device };
-    return { kind: 'web', cid: this.cid, device: this.device };
+    return { kind: this.kind!, cid: this.cid, device: this.device,
+      ...(this.kind === 'cli' && this.session ? { session: this.session } : {}) };
   }
   deadlineMs(): number { return this.kind === 'cli' ? DEADLINE_CLI_MS : DEADLINE_FRAME_MS; }
+  get guardedEdits(): boolean { return this.kind === 'frame' && this.caps.writerIdentity === true && this.caps.guardedEdit === true; }
 
   /* ---------- sending ---------- */
   /* Small frames: queued and written as the socket allows. */
@@ -100,8 +101,8 @@ export class Client {
   /* edits, sel and msg count toward the slow-client cap (R14.14). */
   sendBulkish(obj: OutMessage): void {
     if (this.closed) return;
-    const line = this.encode(obj);
-    this.queued += line.length;
+    const line = Buffer.from(this.encode(obj));
+    this.queued += line.byteLength;
     /* Everything not yet on the wire counts: our queue and what Node holds for a socket that stopped draining. */
     const held = this.queued + this.socket.writableLength;
     if (held > CLIENT_QUEUE_CAP) {
@@ -112,19 +113,42 @@ export class Client {
     }
     this.queue.push(line); this.pump();
   }
+  /* A resume is one burst; if its encoded history (including any older large
+     entry) won't fit, send none of it and let open choose a chunked snapshot. */
+  sendReplay(messages: Iterable<OutMessage>): boolean {
+    const lines: Buffer[] = [];
+    let remaining = CLIENT_QUEUE_CAP - this.queued - this.socket.writableLength;
+    for (const msg of messages) {
+      const line = Buffer.from(this.encode(msg));
+      if ((remaining -= line.byteLength) < 0) return false;
+      lines.push(line);
+    }
+    for (const line of lines) {
+      this.queue.push(line); this.queued += line.byteLength; this.pump();
+    }
+    return true;
+  }
   /* Bulk frames (snap, chunk, image): written one at a time, each after the previous one drained. */
   sendBulk(obj: OutMessage): void { if (this.closed) return; this.queue.push(this.encode(obj)); this.pump(); }
   pump() {
     if (this.closed || this.writing) return;
     while (this.queue.length && !this.closed) {
       const line = this.queue.shift()!;
-      if (this.queued) this.queued = Math.max(0, this.queued - line.length);
+      if (typeof line !== 'string') this.queued -= line.byteLength;
       if (!this.socket.write(line)) { this.writing = true; return; } // the drain event resumes
     }
   }
-  destroy(): void { if (this.closed) return; this.closed = true; try { this.socket.end(); } catch (e) { /* closing */ } setTimeout(() => this.socket.destroy(), 100).unref(); }
+  destroy(): void {
+    if (this.closed) return;
+    this.onClose();
+    try { this.socket.end(); } catch (e) { /* closing */ }
+    setTimeout(() => this.socket.destroy(), 100).unref();
+  }
   onClose(): void {
+    if (this.detached) return;
+    this.detached = true;
     this.closed = true; clearTimeout(this.helloTimer); clearInterval(this.pinger);
+    this.server.buffers.seq.cancelHeld(this);
     for (const frame of this.frames.values()) frame.close();
     this.frames.clear();
     this.server.buffers.detachAll(this);
@@ -135,14 +159,14 @@ export class Client {
   fail(e: any): void { this.log.error('client', { cid: this.cid, error: e.stack || String(e) }); this.destroy(); } // any: whatever a data handler threw
 
   /* ---------- receiving ---------- */
-  onLine(line: string): void {
-    if (!line.trim()) return;
+  onLine(line: string, wireBytes: number): void {
+    if (this.closed || !line.trim()) return;
     if (this.server.onInput) this.server.onInput(this);
     let msg: unknown;
     try { msg = JSON.parse(line); } catch (e) { this.send({ t: 'error', code: 'bad_request', msg: 'not JSON' }); return; }
     if (!isObj(msg) || typeof msg.t !== 'string') { this.send({ t: 'error', code: 'bad_request', msg: 'a message is an object with t' }); return; }
     const rid = (() => { try { return ridOf(msg); } catch (e) { return undefined; } })();
-    const p = this.dispatch(msg as WireMessage);
+    const p = this.dispatch(msg as WireMessage, wireBytes);
     if (p && typeof (p as Promise<unknown>).then === 'function') (p as Promise<unknown>).catch(e => this.reportError(e, rid, msg as WireMessage));
   }
   reportError(e: any, rid: string | undefined, msg: WireMessage | undefined): void { // any: whatever dispatch threw
@@ -152,18 +176,26 @@ export class Client {
     if (rid !== undefined) out.rid = rid;
     this.send(out);
   }
-  dispatch(msg: WireMessage): unknown {
+  dispatch(msg: WireMessage, wireBytes?: number): unknown {
     try {
+      if (this.closed) return;
       if (!this.hello) { if (msg.t !== 'hello') throw new ProtoError('bad_request', 'hello comes first'); return this.onHello(msg); }
       switch (msg.t) {
         case 'hello': throw new ProtoError('bad_request', 'already said hello');
         case 'ping': this.send({ t: 'pong', rid: msg.rid as string | undefined }); return;
         case 'pong': return;
         case 'open': return this.onOpen(msg);
-        case 'close': { const sb = this.server.buffers.live(str(msg, 'buf')); if (sb) this.server.buffers.close(this, sb); return; }
-        case 'edit': return this.onEdit(msg);
+        case 'close': {
+          const buffers = this.server.buffers, id = str(msg, 'buf');
+          try { buffers.close(this, buffers.get(id)); }
+          catch (e) { if (!(e instanceof ProtoError) || e.code !== 'no_buffer') throw e; }
+          return;
+        }
+        case 'edit': return this.onEdit(msg, wireBytes);
+        case 'guarded-edit': return this.onGuardedEdit(msg, wireBytes);
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
+        case 'projected-save': return this.onProjectedSave(msg);
         case 'call': return this.onCall(msg);
         case 'editor-frame-close': {
           const id = int(msg, 'frame');
@@ -185,12 +217,20 @@ export class Client {
     const proto = msg.proto;
     if (!Number.isInteger(proto)) throw new ProtoError('bad_request', 'hello.proto must be an integer');
     if (proto !== PROTO && proto !== PROTO - 1) { this.send({ t: 'error', code: 'proto', msg: `protocol ${proto} is not supported; this edwind speaks ${PROTO}` }); this.destroy(); return; }
-    const cid = str(msg, 'cid');
-    if (!/^[0-9a-fA-F]{8,64}$/.test(cid)) throw new ProtoError('bad_request', 'cid must be 8 to 64 hex digits');
+    const label = str(msg, 'cid');
+    if (!/^(?:[0-9a-fA-F]{8,64}|w-[0-9a-f]{32})$/.test(label)) throw new ProtoError('bad_request', 'invalid client label');
     const kind = str(msg, 'kind');
     if (!(['frame', 'cli', 'web'] as string[]).includes(kind)) throw new ProtoError('bad_request', 'kind must be frame, cli or web');
-    this.cid = cid; this.kind = kind as ClientKind; this.device = str(msg, 'device', true) || kind + ':' + cid.slice(0, 8);
+    const device = str(msg, 'device', true) || kind + ':' + label.slice(0, 8);
+    const identity = this.server.writers.identify(kind as ClientKind, msg.writer, msg.resume);
+    this.kind = kind as ClientKind; this.device = device;
     this.session = str(msg, 'session', true) || null; this.caps = isObj(msg.caps) ? msg.caps : {};
+    this.cid = identity.writer;
+    if (msg.resume !== undefined)
+      for (const other of this.server.clients) if (other !== this && other.cid === this.cid && !other.closed) {
+        other.send({ t: 'error', code: 'writer_replaced', msg: 'Another connection resumed this writer. Reopen this frame.' });
+        other.destroy();
+      }
     this.hello = true; clearTimeout(this.helloTimer);
     const resume = this.caps.bootstrap;
     const bootstrap = kind === 'frame' && isObj(resume);
@@ -198,8 +238,9 @@ export class Client {
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
-    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
-    this.log.info('client', { event: 'connect', cid, kind, device: this.device });
+    if (this.guardedEdits) caps.guardedEdit = true;
+    this.send({ t: 'welcome', proto: PROTO, ...identity, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
+    this.log.info('client', { event: 'connect', cid: this.cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
     if (bootstrap) {
       const gen = resume.gen;
@@ -218,17 +259,28 @@ export class Client {
   }
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
+    const incarnation = str(msg, 'incarnation', true);
+    if (since !== undefined && this.kind === 'frame' && this.caps.writerIdentity !== true)
+      throw new ProtoError('proto', 'Frame replay requires authenticated writer continuity. Upgrade the frame.');
     this.server.debugger?.checkViewAccess(this, buf);
     const boundedBytes = int(msg, 'boundedBytes', true);
     if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
       throw new ProtoError('bad_request', 'Invalid bounded open');
-    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create: msg.create === true, boundedBytes });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, incarnation, create: msg.create === true, boundedBytes });
   }
-  onEdit(msg: WireMessage): Promise<void> {
+  onEdit(msg: WireMessage, wireBytes?: number): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');
     const ops = opsOf(msg), undo = undoOf(msg);
     const sb = this.server.buffers.get(buf);
-    return this.server.buffers.seq.edit(this, sb, { base, seq, ops, undo }).catch(e => { if (e instanceof ProtoError) { e.extra = { buf: sb.id, seq, ...e.extra }; } throw e; });
+    return this.server.buffers.seq.edit(this, sb, { base, seq, ops, undo }, wireBytes).catch(e => { if (e instanceof ProtoError) { e.extra = { buf: sb.id, seq, ...e.extra }; } throw e; });
+  }
+  private async onGuardedEdit(msg: WireMessage, wireBytes?: number): Promise<void> {
+    const rid = ridOf(msg), buf = str(msg, 'buf'), incarnation = str(msg, 'incarnation'), base = int(msg, 'base');
+    const ops = opsOf(msg), undo = undoOf(msg);
+    if (!rid || !incarnation || !Number.isSafeInteger(base) || !undo)
+      throw new ProtoError('bad_request', 'guarded-edit needs a rid, source incarnation, exact base and undo group');
+    const ver = await this.server.buffers.seq.guardedEdit(this, { t: 'guarded-edit', rid, buf, incarnation, base, ops, undo }, wireBytes);
+    this.send({ t: 'result', rid, value: { ver } });
   }
   onSel(msg: WireMessage): void {
     const buf = str(msg, 'buf');
@@ -241,16 +293,29 @@ export class Client {
     const out: SelOutMsg = { t: 'sel', buf: sb.id, by: this.by(), ranges: msg.ranges };
     for (const c of sb.clients) if (c !== this) c.sendBulkish(out);
   }
+  private async onProjectedSave(msg: WireMessage): Promise<void> {
+    const rid = ridOf(msg), buf = str(msg, 'buf'), file = str(msg, 'file');
+    const incarnation = str(msg, 'incarnation'), base = int(msg, 'base'), permit = str(msg, 'permit', true);
+    if (!this.guardedEdits || !rid || !Number.isSafeInteger(base))
+      throw new ProtoError('bad_request', 'projected-save needs negotiated guarded editing, a rid, and an exact source version');
+    const buffers = this.server.buffers, sb = buffers.live(buf);
+    if (!sb) throw new ProtoError('no_buffer', `${file}: no live source to save`);
+    const request = { client: this, buf, file, incarnation, base };
+    const value = permit === undefined ? await buffers.prepareProjectionSave(sb, request)
+      : await buffers.save(sb, undefined, { projection: { ...request, permit } });
+    if (permit !== undefined && sb.serverEdit) sb.serverEdit.saved = true;
+    this.send({ t: 'result', rid, value });
+  }
   async onFileOperation(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf');
     let coding: EdFileCoding | undefined;
     try { coding = fileCoding(msg.coding); } catch (e) { throw new ProtoError('bad_request', e.message); }
     if (msg.t === 'set-file-coding' && coding === undefined) throw new ProtoError('bad_request', 'A file coding system is required');
     if (msg.t === 'save' && coding !== undefined) throw new ProtoError('bad_request', 'Set the file coding system before saving');
-    const sb = this.server.buffers.get(buf);
-    const value = msg.t === 'save' ? await this.server.buffers.save(sb)
-      : msg.t === 'revert' ? await this.server.buffers.revert(sb, coding)
-      : await this.server.buffers.setFileCoding(sb, coding!);
+    const buffers = this.server.buffers, sb = buffers.get(buf), grant = buffers.sourceGrant(this, sb);
+    const value = msg.t === 'save' ? await buffers.save(sb, undefined, { grant })
+      : msg.t === 'revert' ? await buffers.revert(sb, coding, grant)
+      : await buffers.setFileCoding(sb, coding!, grant);
     if (msg.t === 'save' && sb.serverEdit) sb.serverEdit.saved = true;
     this.send({ t: 'result', rid, value });
   }

@@ -96,7 +96,7 @@ test('R4.14, R4.15, R4.16, R4.18, R13.9, Q2, A4: definitions from wb eval reach 
   const entries = (await a.call('image-entries')).value;
   assert.deepEqual(entries.map((e: Msg) => e.form), ['(define (f1) 1)', '(define-key global-map "C-c t" (lambda () (insert "x")))', '(defvar-shared shared-count 1 "The count.")', '(set! shared-count 41)', '(on-server (define (srv-secret) 42))', '(on-frames (define (frame-only) 3))', '(define uses-helper (helper))']);
   assert.deepEqual(entries.map((e: Msg) => e.gen), [1, 2, 3, 4, 5, 6, 7]);
-  for (const e of entries) { assert.deepEqual(e.by, { kind: 'cli', device: a.device, session: 'acp-1' }); assert.equal(e.origin, 'cli:acp-1'); assert.ok(Number.isInteger(e.at)); }
+  for (const e of entries) { assert.deepEqual(e.by, { kind: 'cli', cid: a.cid, device: a.device, session: 'acp-1' }); assert.equal(e.origin, 'cli:acp-1'); assert.ok(Number.isInteger(e.at)); }
   for (const f of frames) {
     assert.deepEqual(f.applied, entries.map((e: Msg) => e.form).filter((t: string) => !t.startsWith('(on-server')).filter((t: string) => !t.startsWith('(define uses-helper')), 'every logged form, in order');
     assert.deepEqual(f.skipped, ['(on-server (define (srv-secret) 42))']);

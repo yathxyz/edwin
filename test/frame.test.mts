@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { setImmediate as ioTurn } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
@@ -14,12 +13,13 @@ import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edi
 import { rng, randOp } from './ot-sim.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
 import { makeDocument, assertOrdinaryFrameInput, type FakeEvent } from './frame-input.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 type Batch = { seq: number; base: number; ops: EditOp[] };
 
 const require = createRequire(import.meta.url);
-const { createHost, loadEdwin, memoryStorage, coreSource, FILES } = require('../src/host-node.cts');
+const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
@@ -35,15 +35,6 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const show = (b: EdwinCore) => { Ed.setWindowBuffer(b); E.current = b; };
 const messages = () => Ed.getBuffer('*Messages*').text;
 async function serverText(id: string) { const c = await client(); const o = await c.open(id); c.close(); return o.text; }
-
-function freshFrame() {
-  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, TextEncoder, TextDecoder, EdHost: createHost({ workers: false }) });
-  for (const name of FILES) {
-    const { text, filename } = coreSource(name);
-    vm.runInContext(text, ctx, { filename });
-  }
-  return ctx;
-}
 
 test('a legacy welcome rejects boot instead of leaving an online, unready frame', { timeout: 3000 }, async () => {
   const { Ed } = freshFrame();
@@ -80,7 +71,7 @@ test('an epoch change halfway through boot rejects the obsolete frame without ap
       send(data) {
         resumes.push(JSON.parse(data).caps.bootstrap);
         const recv = (msg: Msg) => ws.onmessage!({ data: JSON.stringify(msg) });
-        recv({ t: 'welcome', proto: 1, imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
+        recv({ t: 'welcome', proto: 1, writer: 'epoch-writer', resume: 'private', imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
         recv({ t: 'bootstrap-init', userInit: null });
         recv({ t: 'image', gen: 3, forms: [`(define image-probe "${epoch}")`] });
         if (first) ws.onclose!();
@@ -533,7 +524,7 @@ test('served inventory fails on a rejected root and reports skipped descendants'
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
-  assert.equal(sync.state, 'online'); assert.equal(sync.cid.length, 32); assert.equal(sync.ready, true);
+  assert.equal(sync.state, 'online'); assert.equal(sync.cid, sync.welcome.writer); assert.equal(sync.ready, true);
   assert.ok(L.get('evil-mode') !== undefined || L.fnOrNull(L.intern('evil-normal-state')), 'evil.scm loaded');
   assert.equal(L.get('wiki-candidates') !== undefined, true);
   assert.equal(L.truthy(L.evalText('(image-server?)')), false, 'a frame is not the image server');
@@ -924,7 +915,7 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   await type('A2'); await keys('ESC');
   assert.ok(b.inflight, 'held while offline'); assert.equal(b.text, '1keep2\n');
   assert.ok(b.sync.sverText instanceof b.rope.constructor, 'the acknowledged text is a rope before export');
-  assert.equal(sync.exportPending().find((p: Msg) => p.buf === id).sverText, '1keep\n', 'pending state exports text, not the rope');
+  assert.equal(sync.exportPending().buffers.find((p: Msg) => p.buf === id).sverText, '1keep\n', 'pending state exports text, not the rope');
   assert.ok(Ed.hooks.modeStatus(b).includes('•') && Ed.hooks.modeStatus(b).includes('offline'));
   child = await startEdwind(dir);
   await until(() => sync.state === 'online', 'online again', 15000);
@@ -1300,7 +1291,7 @@ test('an attached REPL keeps its last value across source evaluations and releas
 test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async () => {
   const id = note('e.md', 'safe\n');
   const b = await sync.open(id); show(b);
-  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: ++b.sync.seq, ops: [[999, '', 'x']], undo: { g: 1 } }));
+  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: 1, ops: [[999, '', 'x']], undo: { g: 1 } }));
   await until(() => /refused an edit/.test(messages()), 'bad_edit reported');
   await settled(b);
   assert.equal(b.text, 'safe\n'); assert.equal(b.shared, true);

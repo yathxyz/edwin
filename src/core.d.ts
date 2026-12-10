@@ -794,6 +794,10 @@ interface EdSnap {
 type EdEditOp = [pos: number, del: number | string, ins: string];
 /* An edit applied: the removed text itself. */
 type EdAppliedOp = [pos: number, del: string, ins: string];
+/* Captured only on an acknowledged replica. History is an exact source group,
+   not an inverse transformed across peer edits to preserve a projection. */
+interface EdGuardHistory { ops: EdAppliedOp[]; g: string | number }
+type EdGuardDelivery = (group: string) => boolean;
 
 interface EdBufferEditTarget extends EdBufferEditPin, SchemeForeign {
   live(): boolean;
@@ -855,11 +859,9 @@ interface EdAgentSessionState {
 
 /* A shared buffer's sync state (sync.ts). */
 interface EdBufferSync {
+  guardedPending?: boolean;
   /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
   sverText: EdText;
-  seq: number;
-  /* the seqs edwind acknowledged (null: an ack of a batch with no seq) */
-  acked: Set<number | null>;
   gCount: number;
   create?: boolean;
   /* the rid of the open on its way */
@@ -1550,6 +1552,10 @@ interface EdHistoryOwner {
 interface EdFormatSaveApproval { source: EdBuffer; check: () => void; changed: () => void }
 
 interface EdHooks {
+  guardShared?: (source: EdBuffer) => (() => boolean) | null;
+  planGuardedHistory?: (source: EdBuffer, undo: boolean, branch?: number) => EdGuardHistory;
+  commitGuarded?: (source: EdBuffer, valid: () => boolean, ops: EdAppliedOp[], history?: EdGuardHistory, delivery?: EdGuardDelivery) => Promise<void>;
+  cancelGuarded?: (source: EdBuffer) => boolean;
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
@@ -1721,7 +1727,11 @@ interface EdApi {
   Marker: EdMarkerConstructor;
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
+  planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]): boolean;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
+  checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
+  installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): number;
+  notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   captureBufferEditTarget(): EdBufferEditTarget;
   isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;
@@ -2223,6 +2233,8 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
+  prepareProjectionSave(b: EdBuffer): Promise<string>;
+  saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
   setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
   anchorAdd(buf: EdBuffer | string, pos: number, label: string, id?: string): Promise<unknown>;
@@ -2533,6 +2545,7 @@ interface EdOTError extends Error {
   code: string;
 }
 interface EdOTApi {
+  readonly editWireBytes: number;
   OTError: SchemeClass<EdOTError, [code: string, msg: string]>;
   apply(text: string, ops: EdOTOp[]): string;
   applyOp(text: string, op: EdOTOp): string;

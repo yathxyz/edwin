@@ -16,6 +16,8 @@ interface EdFrameState {
 interface EdTabItem { tab: EdTab; label: string; selected: boolean; modified: boolean }
 interface EdHooks {
   servedFileId?: (path: string) => string | null;
+  /** Shared file paths are in this frame's local filesystem, not behind an SSH or browser transport. */
+  localDaemonFiles?: boolean;
   startScreenBuffer?: (name: string) => EdBuffer | undefined;
 }
 interface EdApi {

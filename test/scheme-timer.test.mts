@@ -85,7 +85,7 @@ test('a frame timer sends its own undo group; remote edits remain visible across
     onopen: null, onmessage: null, onclose: null, onerror: null, close() {},
     send(raw) {
       const m = JSON.parse(raw);
-      if (m.t === 'hello') queueMicrotask(() => deliver({ t: 'welcome', proto: 1, boot: 'boot', imageEpoch: 'image', caps: {} }));
+      if (m.t === 'hello') queueMicrotask(() => deliver({ t: 'welcome', proto: 1, writer: 'timer-writer', resume: 'private', boot: 'boot', imageEpoch: 'image', caps: {} }));
       if (m.t === 'open') queueMicrotask(() => {
         deliver({ t: 'snap', rid: m.rid, buf: id, ver: 0, text: '', meta: { file: id, readOnly: false, locals: {} } });
         deliver({ t: 'opened', rid: m.rid, buf: id, ver: 0 });

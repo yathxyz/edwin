@@ -16,11 +16,13 @@ export class FileError extends Error {
   declare code: FileErrorCode;
   constructor(code: FileErrorCode, msg: string) { super(msg); this.code = code; }
 }
+export class FileReadLimit extends FileError {}
 
-export const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
-export interface DiskFormat { format: EdFileFormat; coding?: EdFileCoding; trailing: boolean; identity: DiskState | null }
-export interface FileState { disk: DiskFormat; writeCoding?: EdFileCoding }
+export interface SaveRevision { parent: string; entry: string | null; content?: string }
+export interface DiskFormat { format: EdFileFormat; coding?: EdFileCoding; trailing: boolean; identity: DiskState | null; revision?: SaveRevision }
+export interface FileState { disk: DiskFormat; writeCoding?: EdFileCoding; explicitSaveThrough?: number }
 export const newFileState = (): FileState => ({ disk: { format: { encoding: 'utf-8', bom: false, eol: 'lf', binary: false }, trailing: true, identity: null } });
 export const sameFormat = (a: EdFileFormat, b: EdFileFormat): boolean => a.encoding === b.encoding && a.bom === b.bom && a.eol === b.eol && a.binary === b.binary;
 export function fileCoding(coding: unknown): EdFileCoding | undefined {
@@ -72,18 +74,29 @@ function readAtMost(fd: number, initial: number, limit: number, exceeded: () => 
 
 export interface TextFile { text: string; disk: DiskFormat; bytes: number }
 export interface TextReadOptions { limit?: number; coding?: EdFileCoding; known?: DiskFormat; check?: (fd: number) => void; followSymlink?: boolean }
+
+const checkedSaves = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+const permissions = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}`;
+const entryRevision = (s: fs.BigIntStats) => `${permissions(s)}:${s.nlink}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+export function missingSaveRevision(real: string): SaveRevision | undefined {
+  if (checkedSaves) return { parent: permissions(fs.statSync(path.dirname(real), { bigint: true })), entry: null };
+}
 export function readText(real: string, { limit, coding, known, check, followSymlink }: TextReadOptions = {}): TextFile {
   const cap = limit ?? BIG;
-  const exceeded = () => new FileError('refused_path', `${real}: file exceeds the ${limit === undefined ? `${BIG >> 20} MiB` : 'layout'} read limit`);
+  const exceeded = () => new FileReadLimit('refused_path', `${real}: file exceeds the ${limit === undefined ? `${BIG >> 20} MiB` : 'layout'} read limit`);
   try {
     return withRegularRead(real, (fd, stat) => {
       check?.(fd);
       if (stat.size > cap) throw exceeded();
       const identity = diskState(stat);
+      const parent = missingSaveRevision(real)?.parent;
+      const entry = parent && entryRevision(fs.fstatSync(fd, { bigint: true }));
       const selected = coding ?? (known && sameDisk(identity, known.identity) ? known.coding : undefined);
       const bytes = readAtMost(fd, stat.size, cap, exceeded);
       const { text, ...format } = globalThis.EdFileCodec.decode(bytes, selected);
-      return { text, disk: { format, coding: selected, trailing: !bytes.length || text.endsWith('\n'), identity }, bytes: bytes.length };
+      const revision = entry && entry === entryRevision(fs.fstatSync(fd, { bigint: true }))
+        ? { parent: parent!, entry, content: sha256(bytes) } : undefined;
+      return { text, disk: { format, coding: selected, trailing: !bytes.length || text.endsWith('\n'), identity, revision }, bytes: bytes.length };
     }, followSymlink);
   } catch (e) {
     if (e instanceof FileError || e instanceof PathError || !e.code) throw e;
@@ -100,13 +113,115 @@ export function legacyMixedText(disk: TextFile): string | undefined {
   }
 }
 
+/* Pin each component so neither staging, publishing nor cleanup follows a directory replacement.
+   The final check is optimistic for an existing file; external writers hold no common lock. */
+function withSaveDirectory<T>(real: string, use: (anchor: string, parent: string, check: () => void) => T): T {
+  if (!checkedSaves) throw new FileError('refused_path', `${real}: cannot verify save authority on this host`);
+  const dir = path.dirname(real);
+  const flags = 0o10000000 /* Linux O_PATH */ | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  let fd = fs.openSync('/', flags);
+  try {
+    for (const part of dir.split('/')) {
+      if (!part) continue;
+      const child = fs.openSync(`/proc/self/fd/${fd}/${part}`, flags);
+      fs.closeSync(fd); fd = child;
+    }
+    const anchor = `/proc/self/fd/${fd}`, stat = fs.fstatSync(fd, { bigint: true }), parent = permissions(stat);
+    if (!(stat.mode & 0o222n)) throw new FileError('refused_path', `${real}: save directory is read-only`);
+    fs.accessSync(anchor, fs.constants.W_OK | fs.constants.X_OK);
+    const check = () => {
+      if (canonicalFilePath(anchor) !== dir || permissions(fs.statSync(dir, { bigint: true })) !== parent)
+        throw new FileError('refused_path', `${real}: save directory changed`);
+    };
+    check();
+    return use(anchor, parent, check);
+  } finally { fs.closeSync(fd); }
+}
+
+function checkedEntry(real: string, target: string, parent: string, expected: SaveRevision | undefined, content: boolean) {
+  const fail = (reason: string): never => { throw new FileError('refused_path', `${real}: ${reason}; disk contents kept`); };
+  if (!expected || expected.parent !== parent) return fail('save directory or accepted disk baseline could not be verified');
+  let st: fs.BigIntStats | undefined;
+  try { st = fs.lstatSync(target, { bigint: true }); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (!st) {
+    if (expected.entry !== null) return fail('deleted on disk');
+    return undefined;
+  }
+  if (!st.isFile()) return fail('a link or non-regular file occupies the save target');
+  if (st.nlink !== 1n) return fail('ambiguous writers for the same file (hard-linked target)');
+  if (!(st.mode & 0o222n)) return fail('file is read-only on disk');
+  fs.accessSync(target, fs.constants.W_OK);
+  if (entryRevision(st) !== expected.entry) return fail('changed on disk since it was read');
+  if (content) withRegularRead(target, (fd, stat) => {
+    const current = () => entryRevision(fs.fstatSync(fd, { bigint: true }));
+    // BIG bounds visiting/decoding, not streaming verification of a previously saved revision.
+    if (current() !== expected.entry || !expected.content) return fail('cannot verify disk content');
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(Math.min(stat.size + 1, 64 * 1024));
+    for (let count = 0, n; (n = fs.readSync(fd, buf, 0, buf.length, null)) !== 0;) {
+      count += n;
+      if (count > stat.size) return fail('changed on disk since it was read');
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+    if (hash.digest('hex') !== expected.content || current() !== expected.entry ||
+        entryRevision(fs.lstatSync(target, { bigint: true })) !== expected.entry)
+      return fail('changed on disk since it was read');
+  });
+  return st;
+}
+
+export function checkSaveRevision(real: string, revision: SaveRevision | undefined): void {
+  withSaveDirectory(real, (anchor, parent) => {
+    checkedEntry(real, path.join(anchor, path.basename(real)), parent, revision, true);
+  });
+}
+
 /* Write TEXT to REAL atomically (R8.7): fsync a temp file in the same directory, then rename.
    Preserve Unix mode bits (new files 0600) and fsync the directory on Unix; on Windows the
    temp file inherits the directory's ACL. Returns bytes written and a hash of the buffer text.
    Throws the fs error (ENOSPC among them) with nothing half-written. */
-export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean }
-export function saveAtomic(real: string, text: string, format: EdFileFormat, before: DiskFormat): Saved {
+export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean; revision?: SaveRevision }
+export function saveAtomic(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority?: () => void): Saved {
+  if (checkAuthority) return withSaveDirectory(real, (anchor, parent, checkDir) => {
+    const target = path.join(anchor, path.basename(real));
+    const expected = before.revision;
+    const existing = checkedEntry(real, target, parent, expected, false);
+    const stage = path.join(anchor, `.edwind-save-${randomBytes(16).toString('hex')}`);
+    const append = (existing?.size ? before.trailing : true) && text.length > 0 && !text.endsWith('\n');
+    const bytes = globalThis.EdFileCodec.encode(append ? text + '\n' : text, format);
+    const fd = fs.openSync(stage, 'wx', 0o600);
+    const inStage = (current: fs.BigIntStats) => {
+      const st = fs.lstatSync(stage, { bigint: true, throwIfNoEntry: false });
+      return st !== undefined && st.dev === current.dev && st.ino === current.ino;
+    };
+    try {
+      writeSaveBytes(fd, bytes);
+      if (existing) {
+        const owner = fs.fstatSync(fd);
+        const uid = Number(existing.uid), gid = Number(existing.gid);
+        if (owner.uid !== uid || owner.gid !== gid) fs.fchownSync(fd, uid, gid);
+        fs.fchmodSync(fd, Number(existing.mode & 0o7777n));
+      }
+      fs.fsyncSync(fd);
+      const staged = fs.fstatSync(fd, { bigint: true });
+      checkAuthority();
+      checkDir();
+      checkedEntry(real, target, parent, expected, true);
+      if (entryRevision(fs.lstatSync(stage, { bigint: true })) !== entryRevision(staged))
+        throw new FileError('refused_path', `${real}: staging file changed`);
+      if (existing) fs.renameSync(stage, target);
+      else { fs.linkSync(stage, target); fs.unlinkSync(stage); } // no replace, including dangling links
+      fsyncDir(anchor);
+      const stat = fs.fstatSync(fd);
+      const revision = { parent, entry: entryRevision(fs.fstatSync(fd, { bigint: true })), content: sha256(bytes) };
+      return { bytes: bytes.length, stat, hash: sha256(text), trailing: !bytes.length || append || text.endsWith('\n'), revision };
+    } finally {
+      try { if (inStage(fs.fstatSync(fd, { bigint: true }))) fs.unlinkSync(stage); }
+      finally { fs.closeSync(fd); }
+    }
+  });
   const dir = path.dirname(real);
+  const parent = missingSaveRevision(real)?.parent;
   let existing: fs.Stats | null = null;
   try { existing = fs.statSync(real); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   if (existing && !existing.isFile()) throw new FileError('refused_path', `${real}: not a regular file`);
@@ -131,23 +246,33 @@ export function saveAtomic(real: string, text: string, format: EdFileFormat, bef
   const buf = globalThis.EdFileCodec.encode(appendNewline ? text + '\n' : text, format);
   const tmp = path.join(dir, `.${path.basename(real)}.edwind-${process.pid}-${randomBytes(4).toString('hex')}~`);
   const fd = fs.openSync(tmp, 'wx', 0o600);
+  let closed = false;
   try {
-    let off = 0;
-    /* Test hook (R16.7): EDWIND_FAULT=enospc-save makes the disk fill half way through the write. */
-    if (process.env.EDWIND_FAULT === 'enospc-save') { fs.writeSync(fd, buf, 0, buf.length >> 1); throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); }
-    while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
-    fs.fsyncSync(fd);
+    writeSaveBytes(fd, buf);
     if (existing && !windows) fs.fchmodSync(fd, existing.mode & 0o7777);
+    fs.fsyncSync(fd);
+    // On Linux keep the staging descriptor until publication and record its inode,
+    // not whatever an outside writer put at the pathname after the rename.
+    if (!parent) { fs.closeSync(fd); closed = true; }
+    fs.renameSync(tmp, real);
+    fsyncDir(dir);
+    const stat = parent ? fs.fstatSync(fd) : fs.statSync(real);
+    const revision = parent ? { parent, entry: entryRevision(fs.fstatSync(fd, { bigint: true })), content: sha256(buf) } : undefined;
+    return { bytes: buf.length, stat, hash: sha256(text), trailing: !buf.length || appendNewline || text.endsWith('\n'), revision };
   } catch (e) {
-    try { fs.closeSync(fd); } catch (x) { /* already closed */ }
     try { fs.unlinkSync(tmp); } catch (x) { /* nothing to remove */ }
     throw e;
+  } finally { if (!closed) fs.closeSync(fd); }
+}
+
+function writeSaveBytes(fd: number, buf: Uint8Array): void {
+  let off = 0;
+  /* Test hook (R16.7): simulate a full disk after a partial staging write. */
+  if (process.env.EDWIND_FAULT === 'enospc-save') {
+    fs.writeSync(fd, buf, 0, buf.length >> 1);
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
   }
-  fs.closeSync(fd);
-  try { fs.renameSync(tmp, real); } catch (e) { try { fs.unlinkSync(tmp); } catch (x) { /* gone */ } throw e; }
-  fsyncDir(dir);
-  const stat = fs.statSync(real);
-  return { bytes: buf.length, stat, hash: sha256(text), trailing: !buf.length || appendNewline || text.endsWith('\n') };
+  while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
 }
 
 /* REAL is an authorised, canonical destination. Pin its directory one component at a

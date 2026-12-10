@@ -75,12 +75,12 @@ export async function install(srv: Server): Promise<void> {
           ctx.setPlaceholder({ buffer: sb.ed, position: () => 0 });
           ctx.progress({ count: ids.length, total: files.length, message: `Writing ${sb.id}` });
           try {
-            srv.buffers.checkHistoryWrite(sb);
+            srv.buffers.checkSourceWrite(sb);
             if (sb.hold) srv.buffers.seq.flushHold?.(sb);
             const before = sb.ver;
             const pending = sb.history.entries.get(before)?.pending;
             // Once replaced, finish saving this version even if cancelled.
-            const entry = await srv.buffers.replaceText(sb, t, by);
+            const entry = await srv.buffers.replaceText(sb, t, by, { sourceWrite: true });
             // A no-op only owns the version it observed if that version survives its journal commit.
             if (!entry && pending) await pending;
             await srv.buffers.save(sb, { file, ver: entry?.ver ?? before });

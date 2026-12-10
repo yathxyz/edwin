@@ -323,10 +323,10 @@ test('§11.3 notes-task-set edits the task line and its fields as one edit batch
   const a = await client(), b = await client({ kind: 'frame' });
   const o = await b.open('tasks.md');
   const ver0 = o.ver;
-  const r = await value(a, 'notes-task-set', [{ id: 'tasks.md:3', kw: 'NEXT', set: { session: 'tmux:agent-9', dispatched: '2026-10-14T10:00' }, by: { kind: 'agent', agent: 'tester' } }]);
+  const r = await value(a, 'notes-task-set', [{ id: 'tasks.md:3', kw: 'NEXT', set: { session: 'tmux:agent-9', dispatched: '2026-10-14T10:00' }, by: { kind: 'agent', agent: 'tester', cid: b.cid } }]);
   assert.equal(r.kw, 'NEXT'); assert.equal(r.fields.session, 'tmux:agent-9'); assert.equal(r.fields.dispatched, '2026-10-14T10:00'); assert.equal(r.id, 'tasks.md:3');
   const ed = await b.next(m => m.t === 'edits' && m.buf === 'tasks.md');
-  assert.deepEqual(ed.by, { kind: 'agent', agent: 'tester' });
+  assert.deepEqual(ed.by, { kind: 'agent', agent: 'tester', cid: a.cid });
   assert.equal(ed.ver, ver0! + 1, 'one batch');
   const now = (await b.open('tasks.md')).text!;
   assert.match(now, /^- NEXT Ship it \^t1\n  session:: tmux:agent-9\n  dispatched:: 2026-10-14T10:00\n  target:: @devbox\n  priority:: B\n/m, 'existing fields are replaced in place');
@@ -390,7 +390,7 @@ test('§11.3 notes-append appends as an edit to the buffer, creating the file; p
   const r2 = await value(a, 'notes-append', [{ path: 'inbox/cards.md', text: '## λόγος again ^zz10\ncard:: basic\ndeck:: inbox\nback:: word', by: { kind: 'agent', agent: 'helper' } }]);
   assert.equal(r2.path, 'inbox/cards.md');
   const ed = await b.next(m => m.t === 'edits' && m.buf === 'inbox/cards.md');
-  assert.deepEqual(ed.by, { kind: 'agent', agent: 'helper' });
+  assert.deepEqual(ed.by, { kind: 'agent', agent: 'helper', cid: a.cid });
   assert.equal((await b.open('inbox/cards.md')).text, block + '## λόγος again ^zz10\ncard:: basic\ndeck:: inbox\nback:: word\n', 'newline-separated');
   /* Indexed at once: the review deck sees the new cards. */
   const cards = (await value(a, 'notes-cards')).cards;

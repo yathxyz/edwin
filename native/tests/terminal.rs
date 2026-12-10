@@ -3726,7 +3726,7 @@ fn edwinclient_without_an_edwind_says_so_and_leaves_the_terminal_alone() {
 
 const TEST_WELCOME_MS: u64 = 500;
 const WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{}}\n";
-const FRAME_WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{\"bootstrap\":true}}\n";
+const FRAME_WELCOME: &[u8] = b"{\"t\":\"welcome\",\"proto\":1,\"writer\":\"terminal-writer\",\"resume\":\"private\",\"build\":\"test\",\"boot\":\"boot\",\"imageEpoch\":\"epoch\",\"gen\":0,\"caps\":{\"bootstrap\":true}}\n";
 
 fn accept_peer(listener: &UnixListener) -> BufReader<UnixStream> {
     let mut fd = libc::pollfd {

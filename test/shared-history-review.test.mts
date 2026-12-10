@@ -36,7 +36,7 @@ async function replica(t: TestContext, clock: { now(): number } = performance) {
     close() { socket.onclose?.(); },
     send(raw) {
       const m = JSON.parse(raw);
-      if (m.t === 'hello') queueMicrotask(() => deliver({ t: 'welcome', proto: 1, boot: 'boot', imageEpoch: 'image', caps: {} }));
+      if (m.t === 'hello') queueMicrotask(() => deliver({ t: 'welcome', proto: 1, writer: 'history-writer', resume: 'private', boot: 'boot', imageEpoch: 'image', caps: {} }));
       if (m.t === 'open') queueMicrotask(() => {
         const ver = entries.length;
         deliver({ t: 'snap', rid: m.rid, buf: id, ver, text: shadow, meta: { file: id, readOnly: false, locals: {} } });
