@@ -766,6 +766,15 @@ function onEdits(msg: SyncEditsMsg) {
       }
       // The bounded log need not retain large splices. Only then compare whole texts.
       if (exact && missingLog) exact = b.text === String(base);
+    } else if (msg.guarded || ownGuard) {
+      // A peer (or a sender that left the view) gets the same publication
+      // boundary as the mapped writer: no observer between replay splices.
+      const origin = originOf(msg.by);
+      Ed.checkSequencedOps(b, applied, origin);
+      if (!tracked || b.ver !== visibleVer) { divergence(b, 'the replica changed before guarded delivery'); return; }
+      count = Ed.installSequencedOps(b, applied, origin);
+      exact = count >= 0 && b.rope.length === base.length;
+      if (exact) Ed.notifySequencedOps(b, applied, origin);
     } else {
       const out = Ed.applyOps(b, applied, originOf(msg.by));
       count = out.length;

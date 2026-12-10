@@ -2712,15 +2712,20 @@ function checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
 }
 /* The sequencer has proved these sequential splices against this physical rope.
    Do not call out (even for log maintenance) between splices. The matching
-   version and history must be published before observers can run. */
+   version and history must be published before observers can run. A replica
+   also verifies the deleted bytes: -1 means resnapshot, not publication. */
 function installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
-  withOrigin(origin, () => {
+  return withOrigin(origin, () => {
+    let count = 0, exact = true;
     for (const [pos, del, ins] of ops) {
       if (!del && !ins) continue;
-      b.rope.splice(pos, del.length, ins);
-      const entry = logEdit(b as Buffer, pos, del, ins, true, true);
-      shiftMarkers(b, pos, del.length, ins.length, entry);
+      const removed = b.rope.splice(pos, del.length, ins);
+      if (removed !== del) exact = false;
+      const entry = logEdit(b as Buffer, pos, removed, ins, true, true);
+      shiftMarkers(b, pos, removed.length, ins.length, entry);
+      count++;
     }
+    return exact ? count : -1;
   });
 }
 function notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {

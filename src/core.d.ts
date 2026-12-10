@@ -1730,7 +1730,7 @@ interface EdApi {
   planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]): boolean;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
   checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
-  installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
+  installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): number;
   notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   captureBufferEditTarget(): EdBufferEditTarget;
