@@ -1063,7 +1063,7 @@ function pushJump(b: EdBuffer, pos = b.pt) {
 D('%buffer-jump-state', '', 'The history cursor and a snapshot of its tracked positions as #(INDEX POSITIONS).', () => {
   const b = cur(); return [b.jumpIdx, b.jumps.map(m => m.pos! + 1)];
 });
-D('%set-buffer-jump-state!', 'INDEX [SLOTS]', 'Set the history cursor. Optional SLOTS replaces the history: each entry retains an old zero-based slot or creates a new marker at #(POSITION).', ([index, slots]) => {
+D('%set-buffer-jump-state!', 'INDEX [SLOTS]', 'Set the history cursor. Optional SLOTS replaces the history: each entry retains an old zero-based slot or creates a new marker at #(POSITION).', ([index, slots]: SchemeValue[]) => {
   const b = cur(), k = L.S.int(index), old = b.jumps;
   if (!L.absent(slots) && !Array.isArray(slots)) return signal('wrong-type-argument', 'Expected a vector of jump slots');
   const rows = Array.isArray(slots) ? slots : null;

@@ -97,7 +97,7 @@ class Buffer {
   get marks() { return this._marksView || (this._marksView = marksView(this)); }
   set marks(o: Record<string, number | undefined>) { for (const m of this._marks.values()) this.markers.delete(m); this._marks.clear(); for (const k in o) this.marks[k] = o[k]; }
   /* The jump list: an array of before markers. Assigning it drops the markers left out. */
-  get jumps() { return this._jumps; }
+  get jumps(): EdMarker[] { return this._jumps; }
   set jumps(entries: (EdMarker | number)[]) {
     const dropped = new Set(this._jumps);
     this._jumps = entries.map(x => {
