@@ -9,9 +9,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startEdwin } from './headless.mts';
-import { assertCpuScaling } from './work-cost.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const ev = (src: string) => ed.eval(src);
 ev('(set! corfu-auto #f)');
 type Api = { properties(file: string, read: (p: string) => string | null, name?: string): Map<string, string>; matches(glob: string, rel: string): boolean; MAX_FILE: number; MAX_GLOBS: number; SECTION_COST: number };
@@ -104,38 +103,74 @@ test('globs: a leading **/ or /**/ matches in the directory itself too, as the c
   assert.equal(EC.matches('/**/a', 'b/a'), true);
 });
 
-test('globs: a hostile pattern against a long path costs its length times the path\'s, not a backtracking search', () => {
-  const hostile = (stars: number, length: number, end = 'b') => EC.matches('*a'.repeat(stars) + end, 'a'.repeat(length));
-  // A small failing input exposes exponential backtracking before trying the 4,000-character path.
-  assertCpuScaling(() => hostile(12, 24, 'a'), () => hostile(12, 24), 6, 'failed vs successful hostile glob', 8);
-  assert.equal(hostile(2000, 4000), false);
-  assertCpuScaling(() => hostile(500, 4000), () => hostile(2000, 4000), 7, '4× pattern length');
-  assertCpuScaling(() => hostile(2000, 1000), () => hostile(2000, 4000), 7, '4× path length');
-  // Such sections up to the bound on section names in a .editorconfig in each of 20 directories, for a file
-  // 4000 characters deep: the files past the bound are not read.
-  const section = `[${'{a,*a}'.repeat(40)}b]\nk=v\n`, globLength = section.indexOf(']') - 1;
-  const text = section.repeat(Math.floor(EC.MAX_GLOBS / (globLength + EC.SECTION_COST)));
+// Meter the real DP table rather than estimating work from its dimensions or timing the host's allocator.
+// Only the synchronous matcher call sees the proxy; there is no instrumentation in the production hot loop.
+function withTableBudget<T>(budget: number, run: () => T) {
+  let work = 0, allocated = 0;
+  const charge = (n: number) => {
+    work += n;
+    if (work > budget) assert.fail(`glob table work ${work} exceeds ${budget} cells allocated/read/written`);
+  };
+  const Table = Uint8Array;
+  globalThis.Uint8Array = new Proxy(Table, {
+    construct(_, [size]: [number]) {
+      assert.equal(typeof size, 'number', 'the meter expects a cell count');
+      charge(size);
+      allocated += size;
+      return new Proxy(new Table(size), {
+        get(t, k) { charge(1); return Reflect.get(t, k, t); },
+        set(t, k, v) { charge(1); return Reflect.set(t, k, v, t); },
+      });
+    },
+  });
+  try { const result = run(); return { result, probes: work - allocated }; }
+  finally { globalThis.Uint8Array = Table; }
+}
+
+// For these literal/star/binary-alternative fixtures: at most one node per pattern character plus the
+// implicit directory prefix (four nodes) and accept node. Each (node, position) needs one zeroed cell,
+// at most two successor reads and one write; one final read yields the answer. Count code points (ASCII here).
+const tableBudget = (globLength: number, pathLength: number, sections = 1) =>
+  sections * (4 * (globLength + 5) * (pathLength + 2) + 1);
+
+test('globs: wildcard dependencies cost at most constant work per pattern and path position', () => {
+  const match = (stars: number, length: number, end: string) => {
+    const glob = '*a'.repeat(stars) + end, rel = 'a'.repeat(length);
+    return withTableBudget(tableBudget(glob.length, rel.length), () => EC.matches(glob, rel));
+  };
+  // Fail closed on an unmetered matcher before running larger ambiguous patterns.
+  const control = match(6, 12, 'a');
+  assert.equal(control.result, true);
+  assert.ok(control.probes > 0, 'the work meter must observe matcher table accesses');
+  for (const [stars, length] of [[12, 24], [32, 64], [128, 64], [32, 256]])
+    assert.equal(match(stars, length, 'b').result, false, `${stars} stars, ${length} characters`);
+});
+
+test('globs: only sections within the cumulative section budget incur matching work', () => {
   const dirs = Array.from({ length: 20 }, (_, k) => '/h' + '/d'.repeat(k));
-  const file = dirs[19] + '/' + 'a'.repeat(4000);
+  const rel = 'a'.repeat(64), file = dirs[19] + '/' + rel;
   const read: string[] = [];
-  assert.equal(EC.properties(file, p => { read.push(p); return p.endsWith('/.editorconfig') ? text : null; }).size, 0);
-  const properties = (nameLength: number, conf: string, dir = '/h') =>
-    EC.properties(dir + '/' + 'a'.repeat(nameLength), () => conf);
-  assertCpuScaling(() => properties(1000, text, dirs[19]), () => properties(4000, text, dirs[19]), 7, '4× path with alternatives');
-  assert.deepEqual(read, [dirs[19] + '/.editorconfig', dirs[18] + '/.editorconfig']);
-  // Many short sections cost their nodes, not only their names: a whole file of empty and one-character ones, in
-  // each of 20 directories, the same.
-  for (const one of ['[]\nk=v\n', '[a]\nk=v\n']) {
-    const many = one.repeat(Math.floor(EC.MAX_FILE / one.length));
+  const props = (conf: string) => EC.properties(file, p => { read.push(p); return conf; });
+  // Just over the bound: not even one matcher table may be allocated for any discarded section.
+  for (const glob of ['', 'a']) {
+    const one = `[${glob}]\nk=v\n`, fits = Math.floor(EC.MAX_GLOBS / (glob.length + EC.SECTION_COST));
     read.length = 0;
-    assert.equal(EC.properties(file, p => { read.push(p); return p.endsWith('/.editorconfig') ? many : null; }).size, 0);
-    assertCpuScaling(() => properties(1, many), () => properties(4000, many), 3, 'oversized config never matches its sections');
-    assert.deepEqual(read, [dirs[19] + '/.editorconfig'], 'the first file is past the bound already');
+    assert.equal(withTableBudget(0, () => props(one.repeat(fits + 1))).result.size, 0);
+    assert.deepEqual(read, [dirs[19] + '/.editorconfig']);
   }
-  const fits = '[a]\nk=v\n'.repeat(Math.floor(EC.MAX_GLOBS / (1 + EC.SECTION_COST)));
-  assert.equal(properties(4000, fits).size, 0);
-  const quarter = '[a]\nk=v\n'.repeat(Math.floor(EC.MAX_GLOBS / (4 * (1 + EC.SECTION_COST))));
-  assertCpuScaling(() => properties(4000, quarter), () => properties(4000, fits), 7, '4× short sections within the bound');
+  const fits = Math.floor(EC.MAX_GLOBS / (1 + EC.SECTION_COST));
+  read.length = 0;
+  const short = withTableBudget(tableBudget(1, rel.length, fits), () => props('[*]\nk=v\n'.repeat(fits)));
+  assert.deepEqual([...short.result], [['k', 'v']]);
+  assert.ok(short.probes > 0, 'the work meter must also observe table accesses through properties()');
+  assert.deepEqual(read, [dirs[19] + '/.editorconfig', dirs[18] + '/.editorconfig']);
+  const glob = '{a,*a}'.repeat(8) + 'b', section = `[${glob}]\nk=v\n`;
+  const count = Math.floor(EC.MAX_GLOBS / (glob.length + EC.SECTION_COST));
+  const text = section.repeat(count);
+  read.length = 0;
+  assert.equal(withTableBudget(tableBudget(glob.length, rel.length, count), () => props(text)).result.size, 0);
+  assert.deepEqual(read, [dirs[19] + '/.editorconfig', dirs[18] + '/.editorconfig']);
+
   // Within the bound the search goes on up; past the size bound a file is skipped, as if absent.
   assert.deepEqual([...EC.properties('/h/d/x', p => (p === '/h/d/.editorconfig' ? `[${'x'.repeat(EC.MAX_GLOBS - 2 * EC.SECTION_COST - 1)}]\nk=1\n` : p === '/h/.editorconfig' ? '[*]\nk=2\nj=2\n' : null))], [['k', '2'], ['j', '2']]);
   assert.deepEqual([...EC.properties('/h/d/x', p => (p === '/h/d/.editorconfig' ? `[${'x'.repeat(EC.MAX_GLOBS - 2 * EC.SECTION_COST)}]\nk=1\n` : p === '/h/.editorconfig' ? '[*]\nk=2\nj=2\n' : null))], []);
