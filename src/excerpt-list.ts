@@ -367,7 +367,7 @@ class ExcerptList extends ListReader implements EdExcerptList {
         p.width = p.literal.length;
         p.lines = 0;
         edits.length = from;
-        edits.push([pos, oldWidth, p.width, p.id]);
+        edits.push([pos, oldWidth, p.width, p.id, true]);
       }
       if (p.width !== oldWidth) this.#width.add(p.index, p.width - oldWidth);
       if (p.lines !== oldLines) this.#lines.add(p.index, p.lines - oldLines);
@@ -492,6 +492,7 @@ class ExcerptList extends ListReader implements EdExcerptList {
     return piece?.mapped && readable(piece.owner!)
       ? describe(piece, this.#width.before(piece.index)) : null;
   }
+  anchors(id: number): readonly [EdMarker, EdMarker] { return this.#ids.get(id)!.anchors!; }
   emptyOccurrenceAt(p: number, side: Side = 'right') {
     if (!this.#validGap(p)) return null;
     let i = p ? this.#width.find(p - 1) + 1 : 0;
@@ -541,15 +542,15 @@ function advance(p: Piece, ops: EdAppliedOp[] | null, base: number, edits: EdExc
     const b = end < at ? end : end >= stop ? end + delta : at + ins;
     const from = Math.max(start, at), gone = Math.max(0, Math.min(end, stop) - from);
     const added = b - a - (end - start) + gone;
-    if (gone || added) edits.push([base + from - start, gone, added]);
+    if (gone || added) edits.push([base + from - start, gone, added, p.id]);
     start = a; end = b;
   }
   if (s === null || e === null || s < 0 || s > e || e > o.length || splitGap(r, s) || splitGap(r, e)) return false;
   if (s !== start || e !== end) {
-    if (s >= end || e <= start) edits.push([base, end - start, e - s]);
+    if (s >= end || e <= start) edits.push([base, end - start, e - s, p.id]);
     else {
-      if (s !== start) edits.push([base, Math.max(0, s - start), Math.max(0, start - s)]);
-      if (e !== end) edits.push([base + Math.min(e, end) - s, Math.max(0, end - e), Math.max(0, e - end)]);
+      if (s !== start) edits.push([base, Math.max(0, s - start), Math.max(0, start - s), p.id]);
+      if (e !== end) edits.push([base + Math.min(e, end) - s, Math.max(0, end - e), Math.max(0, e - end), p.id]);
     }
   }
   p.start = s; p.end = e; p.width = e - s;

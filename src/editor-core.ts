@@ -83,7 +83,15 @@ class Buffer {
     this.jumpIdx = 0;
     this.visual = null; this.evilState = undefined; this._lv = -1; this._lc = null;
   }
-  marker(pos: number | null, type?: 'before' | 'after') { const m = new Marker(this, pos, type); this.markers.add(m); return m; }
+  marker(pos: number | null, type?: 'before' | 'after') {
+    const m = new Marker(this, pos, type);
+    this.markers.add(m);
+    if (this.excerptList) {
+      const d = readableListDraft(this);
+      if (d) (d.markerBindings ??= new Map()).set(m, null);
+    }
+    return m;
+  }
   /* The mark is a before marker; b.mark reads and sets its position (null when unset). */
   get mark() { return this._mark.pos; }
   set mark(v: number | null) { this._mark.pos = v === null || v === undefined ? null : v; }
@@ -112,13 +120,14 @@ class Marker {
   binding = 0;
   constructor(buffer: EdBuffer | null, pos: number | null, type?: 'before' | 'after') { this.buffer = buffer; this.pos = pos; this.type = type === 'after' ? 'after' : 'before'; }
   set(buffer: EdBuffer | null, pos: number | null) {
+    trackListMarker(this, buffer);
     this.binding++;
-    if (this.buffer && this.buffer !== buffer) this.buffer.markers.delete(this);
+    if (this.buffer && (this.buffer !== buffer || pos === null)) this.buffer.markers.delete(this);
     this.buffer = pos === null ? null : buffer; this.pos = pos;
     if (this.buffer) this.buffer.markers.add(this);
     return this;
   }
-  release() { this.binding++; if (this.buffer) this.buffer.markers.delete(this); this.buffer = null; this.pos = null; }
+  release() { this.set(null, null); }
   __print() { return this.buffer && this.pos !== null ? `#<marker at ${this.pos + 1} in ${this.buffer.name}>` : '#<marker in no buffer>'; }
   get __type() { return 'marker'; }
 }
@@ -446,14 +455,19 @@ function makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer {
   const list = globalThis.EdExcerptLists.create(pieces, edits => {
     const pending = listCommands.get(b);
     if (pending && !pending.committing) { pending.failed = true; discardListDraft(pending); }
-    for (const [pos, del, ins, retired] of edits) {
+    const projection = pending?.markerProjection;
+    if (projection) {
+      pending!.markerProjection = undefined;
+      projectListMarkers(pending!, projection, edits);
+    }
+    for (const [pos, del, ins, id, retired] of edits) {
       // Replacing a dead occurrence by its label must not advance an
       // interior caret into the next (possibly adjacent) live occurrence.
       const onRetired = (pt: number, w: EdWindow | null) => pos <= pt && (pt < pos + del ||
-        pt === pos + del && !!w && listAffinity.get(w)?.id === retired);
+        pt === pos + del && !!w && listAffinity.get(w)?.id === id);
       const here = retired && onRetired(b.pt, selWin());
       const windows = retired ? allWindows().filter(w => w.buffer === b && onRetired(w.pt, w)) : null;
-      shiftMarkers(b, pos, del, ins);
+      shiftMarkers(b, pos, del, ins, undefined, undefined, false, projection?.bindings);
       moveRestriction(b, pos, del, ins);
       shiftExcerptStarts(b, pos, del, ins);
       if (here) b.pt = pos;
@@ -1533,12 +1547,12 @@ function excerptCoordinateBackup(c: Pick<EcExcerptCommand, 'view' | 'pt' | 'mark
   const markers = [...b.markers].map(m => [m, m.pos, m.dead] as const);
   const windows = allWindows().filter(w => w.buffer === b).map(w => [w, w.pt, w.start] as const);
   const properties = b.textProperties && new Map([...b.textProperties].map(([k, spans]) => [k, spans.map(r => ({ ...r }))]));
-  return () => {
+  return (keep?: EcListMarkerBindings) => {
     b.pt = c.pt; b.markActive = c.active; b.visual = c.visual;
     b.restriction = q; b.textProperties = properties; b.lastStart = lastStart;
     for (const [w, pt, start] of windows) if (w.buffer === b) { w.pt = pt; w.start = start; }
-    for (const [m, pos, dead] of markers) if (b.markers.has(m)) { m.pos = pos; m.dead = dead; }
-    b.mark = c.mark;
+    for (const [m, pos, dead] of markers) if (b.markers.has(m) && !keep?.has(m as Marker)) { m.pos = pos; m.dead = dead; }
+    if (!keep?.has((b as Buffer)._mark as Marker)) b.mark = c.mark;
     b._tab = undefined;
     invalidateExcerptSyntax(b);
   };
@@ -1776,13 +1790,58 @@ function withExcerptCommand<T>(b: EdBuffer, f: (c: EcExcerptCommand) => T): T {
 // concatenation. Its private reader substitutes that slice until publication.
 type EcListCommand = Omit<EcExcerptCommand, 'draft'> & {
   occ: EdListOccurrence; draft?: EcListDraft; sourceRestriction: EdBuffer['restriction']; viewRestriction: EdBuffer['restriction']; publishedVer?: number;
+  markerProjection?: EcListMarkerProjection;
 };
 type EcListDraft = {
-  rope: EdRopeWindow; reader: EdTextReader; ops: EdAppliedOp[]; units: number; rollback: () => void;
+  rope: EdRopeWindow; reader: EdTextReader; ops: EdAppliedOp[]; units: number; rollback: (keep?: EcListMarkerBindings) => void;
+  markerBindings?: EcListMarkerBindings;
   validate?: () => void; published?: () => void; move?: LocalListHistoryMove;
 };
 const listCommands = new WeakMap<EdBuffer, EcListCommand>();
 const listAffinity = new WeakMap<EdWindow, { view: EdBuffer; id: number; gen: number }>();
+// Explicit bindings in the draft must not be replayed as if they were old
+// display coordinates. On abort restore the binding before restoring offsets.
+type EcListMarkerBindings = Map<Marker, { buffer: EdBuffer | null; pos: number | null; dead?: boolean; binding: number; ver?: number } | null>;
+type EcListMarkerProjection = { bindings: EcListMarkerBindings; end: number };
+function trackListMarker(m: Marker, target: EdBuffer | null) {
+  const b = m.buffer;
+  const d = (b?.excerptList && readableListDraft(b)) ?? (target?.excerptList && readableListDraft(target));
+  if (!d) return;
+  const bindings = d.markerBindings ??= new Map();
+  if (!bindings.has(m)) bindings.set(m, { buffer: b, pos: m.pos, dead: m.dead, binding: m.binding, ver: b?.ver });
+}
+function restoreListMarkers(view: EdBuffer, bindings: EcListMarkerBindings) {
+  for (const [m, before] of bindings) {
+    const b = before?.buffer;
+    if (before && b && (b === view || b.ver === before.ver && E.buffers.includes(b))) {
+      if (m.buffer && m.buffer !== b) m.buffer.markers.delete(m);
+      m.buffer = b; m.pos = before.pos; m.dead = before.dead; m.binding = before.binding;
+      b.markers.add(m);
+    } else {
+      m.release();
+      if (before) { m.dead = before.dead; m.binding = before.binding; }
+    }
+  }
+}
+function projectListMarkers(c: EcListCommand, projection: EcListMarkerProjection, edits: readonly EdExcerptListEdit[]) {
+  const { occ, view } = c;
+  let baseDelta = 0;
+  for (const [, del, ins, id] of edits) {
+    if (id === occ.id) break;
+    baseDelta += ins - del;
+  }
+  for (const m of projection.bindings.keys()) {
+    let p = m.pos;
+    if (m.buffer !== view || p === null || !view.markers.has(m)) continue;
+    if (p >= occ.base && p <= projection.end) p += baseDelta;
+    else for (const [at, del, ins, id] of edits) {
+      if (id === occ.id) continue; // This slice already has its draft width.
+      if (p >= at && p < at + del) m.dead = true;
+      p = globalThis.EdOT.shiftMarker(p, m.type, at, del, ins);
+    }
+    m.pos = p;
+  }
+}
 function rememberListOccurrence(b: EdBuffer, id: number) {
   const w = selWin();
   if (w?.buffer === b) listAffinity.set(w, { view: b, id, gen: selectionGeneration });
@@ -1869,18 +1928,32 @@ function rawEndpointOK(c: EcListCommand, d: EcListDraft, p: number) {
   const rightUnit = p === right ? c.rope.charCodeAt(end) : d.rope.charCodeAt(p);
   return !(leftUnit === 13 && rightUnit === 10 || leftUnit >= 0xd800 && leftUnit <= 0xdbff && rightUnit >= 0xdc00 && rightUnit <= 0xdfff);
 }
-function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, history = false) {
+function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, history?: readonly EdLogEntry[]) {
   checkedList(c);
   const d = c.draft ?? beginListDraft(c), { view, occ } = c;
   if (d.move && !history || d.validate || validate && d.ops.length) return denyList(view, 'Cannot mix checked edits, undo or redo with other edits');
   d.validate = validate; d.published = undefined;
   const applied: EdAppliedOp[] = [];
-  for (const [pos, del, ins] of ops) {
+  const anchors = history && view.excerptList!.anchors(occ.id);
+  for (let i = 0; i < ops.length; i++) {
+    const [pos, del, ins] = ops[i];
     const a = occ.start + pos - occ.base, n = typeof del === 'string' ? del.length : del;
     checkRestriction(view, pos, pos + n);
     if (!excerptGap(d.reader, pos) || !excerptGap(d.reader, pos + n) || !rawEndpointOK(c, d, a) || !rawEndpointOK(c, d, a + n))
       return denyList(view, 'Edit crosses a CRLF or Unicode scalar boundary in the list');
     const limit = occ.hi + d.rope.length - c.rope.length;
+    if (history) {
+      const undo = d.move!.undo, right = occ.start + d.rope.local.length;
+      const moved = replayMarkerMoves(history[undo ? history.length - i - 1 : i], undo);
+      if (moved) for (const [m, p, , q] of moved) {
+        // Raw staging assumes the old start stays and the end moves by
+        // the splice delta. A recovered endpoint inside this splice would
+        // hide restored bytes or leave the projected occurrence unprovable.
+        if (m === anchors![0] && q === occ.start && p !== q ||
+            m === anchors![1] && q === right && p !== q + ins.length - n)
+          return denyList(view, 'History would recover text outside the accessible excerpt.');
+      }
+    }
     const gone = stageMappedSplice(d, d.rope, occ.lo, limit, a, del, ins, why => denyList(view, why));
     if (!gone && !ins) continue;
     if (!rawEndpointOK(c, d, a) || !rawEndpointOK(c, d, a + ins.length))
@@ -1893,9 +1966,13 @@ function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, 
   }
   return applied;
 }
-function discardListDraft(c: EcListCommand) {
+function discardListDraft(c: EcListCommand, keepMarkers = false) {
   const d = c.draft;
-  if (d) { c.draft = undefined; d.rollback(); scheduleRender(); }
+  if (!d) return;
+  c.draft = undefined;
+  if (!keepMarkers && d.markerBindings) restoreListMarkers(c.view, d.markerBindings);
+  d.rollback(keepMarkers ? d.markerBindings : undefined);
+  scheduleRender();
 }
 function withListCommand<T>(b: EdBuffer, f: (c: EcListCommand) => T): T {
   const active = listCommands.get(b);
@@ -2168,7 +2245,7 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
    - point and the points of the other windows on the buffer are after markers.
    A marker whose character was deleted is flagged dead (the :g and :normal line markers skip it).
    Markers a deletion moved are remembered by ENTRY, the log entry, so undo puts them back. */
-function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved, excerpt = false) {
+function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved, excerpt = false, keep?: EcListMarkerBindings) {
   if (b.textProperties) shiftTextProperties(b, pos, del, ins);
   const e = pos + del, d = ins - del;
   const after = (p: number) => (p < pos ? p : p > e || (del && p === e) ? p + d : pos + ins);
@@ -2179,7 +2256,7 @@ function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?
   let moved: EcMoved | null = null;
   for (const m of b.markers) {
     const p = m.pos;
-    if (p === null || p < pos) continue;
+    if (p === null || p < pos || keep?.has(m as Marker)) continue;
     if (p > e || (del && p === e)) {
       if (p === e && del) (moved || (moved = [])).push([m, p, !!m.dead, p + d]);
       m.pos = p + d; continue;
@@ -2194,9 +2271,12 @@ function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?
 /* Markers a deletion moved, by log entry: [marker, old position, old dead flag, new position]. */
 const markersMoved = new WeakMap<EdLogEntry, EcMoved>();
 const inverseMarkersMoved = new WeakMap<EdLogEntry, EcMoved>();
+function replayMarkerMoves(entry: EdLogEntry, undo: boolean) {
+  return (undo ? markersMoved : inverseMarkersMoved).get(entry);
+}
 /* Restore positions moved by the opposite direction when nothing has moved them since. */
 function replayMarkers(b: EdBuffer, entry: EdLogEntry, undo: boolean) {
-  const moved = (undo ? markersMoved : inverseMarkersMoved).get(entry);
+  const moved = replayMarkerMoves(entry, undo);
   const back = moved ? moved.filter(([m, , , q]) => b.markers.has(m) && m.pos === q) : null;
   shiftMarkers(b, entry.pos, (undo ? entry.ins : entry.del).length, (undo ? entry.del : entry.ins).length,
     entry, undo ? inverseMarkersMoved : markersMoved);
@@ -4961,7 +5041,7 @@ function stageListHistory(c: EcListCommand, undo: boolean, branch?: number) {
     ops.push([occ.base + e.pos - occ.start, undo ? e.ins : e.del, undo ? e.del : e.ins]);
   }
   d.move = { tree, from: previous?.from ?? current, to: node, undo };
-  stageListOps(c, ops, undefined, true);
+  stageListOps(c, ops, undefined, entries);
 }
 function checkoutListHistory(c: EcListCommand, d: EcListDraft) {
   const { tree, from, to, undo } = d.move!, { source, occ } = c;
@@ -5130,7 +5210,8 @@ function reportListHook(c: EcListCommand, version: number, delta: number, availa
 function finishListCommand(c: EcListCommand) {
   const { view: b, source, occ, draft: d } = c;
   if (c.failed && c.attempted) return denyList(b, 'Excerpt command was not applied');
-  if (!d || (!d.ops.length && !d.move)) return;
+  if (!d) return;
+  if (!d.ops.length && !d.move) { discardListDraft(c, true); return; }
   checkedList(c);
   const pt = b.pt, mark = b.mark, active = b.markActive, visual = b.visual;
   for (const [p, del, ins] of d.ops) hooks.checkEdit?.(source, p, del.length, ins);
@@ -5139,10 +5220,11 @@ function finishListCommand(c: EcListCommand) {
   const delta = d.rope.length - source.rope.length;
   if (pt < occ.base || pt > occ.base + occ.end - occ.start + delta || b.pt !== pt)
     return denyList(b, 'Edit would leave the active occurrence');
-  discardListDraft(c);
+  discardListDraft(c, true);
   if (!d.move && !delta && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.rope.slice(start, end))) return;
   c.committing = true;
+  if (d.markerBindings) c.markerProjection = { bindings: d.markerBindings, end: occ.base + d.rope.local.length };
   try {
     if (d.move) checkoutListHistory(c, d);
     else {
@@ -5160,7 +5242,14 @@ function finishListCommand(c: EcListCommand) {
       c.publishedVer = source.ver;
       d.published?.();
     }
-  } finally { c.committing = false; }
+  } finally {
+    if (c.markerProjection) {
+      c.markerProjection = undefined;
+      restoreListMarkers(b, d.markerBindings!);
+      d.rollback();
+    }
+    c.committing = false;
+  }
 }
 function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldEnd: number, newEnd: number) {
   try {

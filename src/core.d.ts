@@ -693,12 +693,13 @@ type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' 
 
 /* Ordered, read-only UTF-16 slices of ordinary live buffers and synthetic text. */
 type EdExcerptPiece = string | { source: EdBuffer; start: number; end: number };
-type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, retiredId?: number];
+type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, occurrence: number, retired?: true];
 type EdListOccurrence = { source: EdBuffer; id: number; start: number; end: number; base: number; lo: number; hi: number };
 interface EdExcerptList extends EdTextReader {
   readonly modified: boolean;
   location(p: number, side?: 'left' | 'right'): { source: EdBuffer; pos: number; id: number } | null;
   occurrence(id: number): EdListOccurrence | null;
+  anchors(id: number): readonly [EdMarker, EdMarker];
   occurrenceAt(p: number, side?: 'left' | 'right', emptyId?: number): EdListOccurrence | null;
   emptyOccurrenceAt(p: number, side?: 'left' | 'right'): EdListOccurrence | null;
   sources(): readonly EdBuffer[];
