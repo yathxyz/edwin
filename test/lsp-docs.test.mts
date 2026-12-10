@@ -26,7 +26,7 @@ const fc = require('fast-check'); // any: fast-check's types are not resolvable 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -123,6 +123,8 @@ process.stdin.on('data', d => {
     if (m.method !== 'fake/text') note((m.method || 'answer') + ' ' + JSON.stringify(m.params === undefined ? null : m.params));
     if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: caps } });
     else if (m.method === 'fake/text') send({ jsonrpc: '2.0', id: m.id, result: docs.get(m.params.uri) || null });
+    else if (m.method === 'fake/edit') send({ jsonrpc: '2.0', id: 'edit:' + m.id, method: 'workspace/applyEdit', params: { edit: m.params } });
+    else if (!m.method && String(m.id).startsWith('edit:')) send({ jsonrpc: '2.0', id: Number(m.id.slice(5)), result: m.result });
     else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit') process.exit(0);
     else apply(m);
@@ -194,6 +196,129 @@ test('visiting a file whose mode has a server turns eglot-mode on; didOpen once 
   assert.equal(Ed.lsp.languageId('c++-mode'), 'cpp');
   assert.equal(Ed.lsp.languageId('tsx-mode'), 'typescriptreact');
   assert.equal(Ed.lsp.languageId('nix-mode'), 'nix');
+});
+
+/* Deliberately keep Markdown's own LSP session out of these wire traces.
+   The test file lives in a real project; its body is never a visited file. */
+function fencedNote(name: string, text: string) {
+  const file = project(name, 'notes/note.md', text), b = Ed.getBufferCreate(file);
+  b.file = file; b.mode = 'markdown-mode'; b.text = text; b.modified = false;
+  Ed.setWindowBuffer(b);
+  return b;
+}
+test('fenced documents: two excerpts and the note share a stripped CRLF document; changes, restart, re-language, kill', async () => {
+  const f = fake(2, { mode: 'python-mode' }), g = fake(1, { mode: 'typescript-mode', name: 'another' });
+  const b = fencedNote('fenced sync', 'intro\r\n> ~~~python\r\n> one😀\r\n>two\r\n> ~~~\r\n');
+  b.pt = b.text.indexOf('one');
+  const a = Ed.makeFenceExcerpt(b, b.pt, 'first'), c = Ed.makeFenceExcerpt(b, b.pt, 'second');
+  assert.equal(Ed.lsp.sessions().length, 0, 'creating or displaying an excerpt starts no child');
+  await run('eglot', a);
+  const s = Ed.lsp.sessionOf(a);
+  await Ed.lsp.ready(s);
+  await run('eglot', c); await run('eglot', b);
+  const barrier = () => s.conn.request('fake/text', { uri: '' });
+  await barrier();
+  const [op] = f.of('textDocument/didOpen'), u = op.textDocument.uri, filename = new URL(u);
+  assert.equal(f.of('textDocument/didOpen').length, 1);
+  assert.equal(op.textDocument.text, 'one😀\r\ntwo'); assert.equal(op.textDocument.languageId, 'python');
+  assert.equal(op.textDocument.version, 1); assert.equal(path.extname(filename.pathname), '.py');
+  assert.equal(path.dirname(decodeURIComponent(filename.pathname)), path.dirname(b.file));
+  assert.equal(fs.existsSync(filename), false);
+  Ed.lsp.timing.change = 5;
+  Ed.replaceText(b, 0, 0, 'above\n'); await barrier();
+  b.pt = b.text.indexOf('two');
+  Ed.insertText(b, 'T');
+  await until(() => f.of('textDocument/didChange').length, 'changed body');
+  const [ch] = f.of('textDocument/didChange');
+  assert.equal(ch.textDocument.version, 2);
+  assert.deepEqual(ch.contentChanges, [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, text: 'T' }]);
+  assert.equal((await s.conn.request('fake/text', { uri: u })).text, 'one😀\r\nTtwo');
+  await run('save-buffer', c); await barrier();
+  assert.equal(f.of('textDocument/didSave').length, 0); assert.equal(fs.existsSync(filename), false);
+  await run('eglot-reconnect', c);
+  const fresh = Ed.lsp.sessionOf(c); await Ed.lsp.ready(fresh);
+  assert.equal((await fresh.conn.request('fake/text', { uri: u })).text, 'one😀\r\nTtwo');
+  assert.equal(f.of('textDocument/didOpen').length, 2);
+  const before = b.text;
+  const at = { line: 0, character: 0 };
+  const edit = { changes: { [u]: [{ range: { start: at, end: at }, newText: 'unrequested!' }] } };
+  assert.equal((await fresh.conn.request('fake/edit', edit)).applied, false);
+  assert.equal(b.text, before);
+  Ed.replaceText(b, b.text.indexOf('python'), b.text.indexOf('python') + 6, 'typescript');
+  assert.equal(await fresh.conn.request('fake/text', { uri: u }), null);
+  assert.equal(Ed.lsp.sessionOf(a), null);
+  b.pt = b.text.indexOf('one'); await run('eglot', b);
+  const ts = Ed.lsp.sessionOf(b); await Ed.lsp.ready(ts);
+  await ts.conn.request('fake/text', { uri: '' });
+  const u2 = g.of('textDocument/didOpen')[0].textDocument.uri;
+  assert.notEqual(u, u2); assert.ok(u2.endsWith('.ts'));
+  b.modified = false; L.call('kill-buffer', [b]);
+  assert.equal(await ts.conn.request('fake/text', { uri: u2 }), null);
+  assert.equal(fs.existsSync(filename), false); assert.equal(fs.existsSync(new URL(u2)), false);
+  assert.deepEqual(f.errors(), []); assert.deepEqual(g.errors(), []);
+});
+test('fenced document limit refuses the next block without eviction; releasing one frees one slot', async () => {
+  const f = fake(1, { mode: 'python-mode' });
+  const b = fencedNote('fenced limit', '~~~python\nx\n~~~\n'.repeat(17));
+  const rows = [...b.text.matchAll(/\nx\n/g)].map((m: RegExpMatchArray) => m.index! + 1);
+  for (const pt of rows.slice(0, 16)) { b.pt = pt; await run('eglot', b); }
+  const s = Ed.lsp.sessionOf(b); await Ed.lsp.ready(s);
+  b.pt = rows[16];
+  await assert.rejects(async () => run('eglot', b), /16 fence documents/);
+  await s.conn.request('fake/text', { uri: '' });
+  assert.equal(f.of('textDocument/didOpen').length, 16); assert.equal(f.of('textDocument/didClose').length, 0);
+  b.pt = rows[0]; run('eglot-mode', b, [0]);
+  b.pt = rows[16]; await run('eglot', b); await s.conn.request('fake/text', { uri: '' });
+  const opens = f.of('textDocument/didOpen').map(o => o.textDocument.uri);
+  assert.equal(new Set(opens).size, 17); assert.deepEqual(f.of('textDocument/didClose'), [{ textDocument: { uri: opens[0] } }]);
+});
+test('fenced documents can read a read-only source; masking or a sibling file collision closes the handle', async () => {
+  const f = fake(1, { mode: 'python-mode' });
+  const b = fencedNote('fenced mask', '~~~python\nabc\n~~~\n');
+  b.pt = b.text.indexOf('abc'); b.readOnly = true;
+  const v = Ed.makeFenceExcerpt(b, b.pt, 'read-only body');
+  await run('eglot', v);
+  const s = Ed.lsp.sessionOf(v); await Ed.lsp.ready(s);
+  const barrier = () => s.conn.request('fake/text', { uri: '' });
+  await barrier();
+  const first = f.of('textDocument/didOpen')[0].textDocument;
+  assert.equal(first.text, 'abc');
+  Ed.restrictBuffer(b, b.pt, b.pt + 3);
+  assert.equal(await s.conn.request('fake/text', { uri: first.uri }), null);
+  await assert.rejects(async () => run('eglot', v), /unavailable/);
+  Ed.restrictBuffer(b);
+  await run('eglot', v); await barrier();
+  const second = f.of('textDocument/didOpen')[1].textDocument;
+  assert.notEqual(second.uri, first.uri);
+  const actual = new URL(second.uri);
+  fs.writeFileSync(actual, 'a real file now occupies this name');
+  Ed.lsp.flush(v); await barrier();
+  assert.equal(await s.conn.request('fake/text', { uri: second.uri }), null);
+  assert.equal(Ed.lsp.sessionOf(v), null);
+  await run('eglot', v); await barrier();
+  assert.notEqual(f.of('textDocument/didOpen')[2].textDocument.uri, second.uri);
+  assert.equal(fs.readFileSync(actual, 'utf8'), 'a real file now occupies this name');
+  assert.equal(b.text, '~~~python\nabc\n~~~\n');
+});
+test('fenced reads cannot bypass file/process policy and writes never go to the Markdown server', async t => {
+  const b = fencedNote('fenced policy', '~~~python\nabc\n~~~\n');
+  b.pt = b.text.indexOf('abc');
+  const v = Ed.makeFenceExcerpt(b, b.pt, 'policy');
+  for (const display of [b, v]) {
+    await assert.rejects(async () => run('eglot-rename', display, ['bad']), /disabled in code fences/);
+    await assert.rejects(async () => run('eglot-code-actions', display), /disabled in code fences/);
+  }
+  const before = proc.calls.length, real = b.file;
+  const remote = Ed.hooks.remoteFiles;
+  Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') ?? false };
+  t.after(() => { Ed.hooks.remoteFiles = remote; });
+  for (const [k, x] of [['file', null], ['shared', {}], ['fileFormat', { binary: true }], ['file', '/ssh:test:/private.md']] as const) {
+    const old = b[k]; b[k] = x;
+    try { await assert.rejects(async () => run('eglot', v), /local, non-shared source/); }
+    finally { b[k] = old; }
+  }
+  assert.equal(b.file, real); assert.equal(proc.calls.length, before);
+  assert.equal(b.text, '~~~python\nabc\n~~~\n');
 });
 
 test('known answers: incremental ranges in UTF-16 units, across an astral character, a combining mark, \\r\\n and a lone \\r', async t => {

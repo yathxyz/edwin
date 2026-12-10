@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { existsSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { bodyProject } from './lsp-body-project.mts';
+
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const { Ed, E, L, sent, until, command, put, close } = await bodyProject(mode);
+after(close);
+const script = put('interactive.cjs', String.raw`
+const fs = require('node:fs');
+const answers = process.argv[2];
+const pending = new Map();
+const send = (id, result) => {
+  const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  process.stdout.write('Content-Length: ' + body.length + '\r\n\r\n');
+  process.stdout.write(body);
+};
+let buf = Buffer.alloc(0);
+process.stdin.on('data', data => {
+  buf = Buffer.concat([buf, data]);
+  for (;;) {
+    const head = buf.indexOf('\r\n\r\n');
+    if (head < 0) return;
+    const length = Number(/Content-Length: (\d+)/i.exec(buf.subarray(0, head).toString('ascii'))[1]);
+    if (buf.length < head + 4 + length) return;
+    const m = JSON.parse(buf.subarray(head + 4, head + 4 + length).toString('utf8'));
+    buf = buf.subarray(head + 4 + length);
+    if (m.method === 'initialize') send(m.id, { capabilities: {
+      textDocumentSync: 1, hoverProvider: true, signatureHelpProvider: {}, completionProvider: {},
+    } });
+    else if (m.method === 'exit') process.exit(0);
+    else if (m.method === 'test/reply') {
+      const { method, index, result } = m.params;
+      send(pending.get(method)[index], result);
+    } else if (m.id !== undefined) {
+      const response = JSON.parse(fs.readFileSync(answers, 'utf8'))[m.method];
+      if (response !== 'hold') send(m.id, response ?? null);
+      else {
+        if (!pending.has(m.method)) pending.set(m.method, []);
+        pending.get(m.method).push(m.id);
+      }
+    }
+  }
+});
+`);
+const answers = put('interactive-answers.json', '{}');
+const answer = (replies: Record<string, unknown>) => writeFileSync(answers, JSON.stringify(replies));
+const HOVER = 'textDocument/hover', SIG = 'textDocument/signatureHelp', COMPLETE = 'textDocument/completion';
+const key = async (k: string) => { Ed.feedKey(k); await Ed.whenIdle(); };
+const pos = (line: number, character: number) => ({ line, character });
+const range = (line: number, a: number, z: number) => ({ start: pos(line, a), end: pos(line, z) });
+
+async function noteCase(name: string, focused: boolean, code: string[]) {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  L.evalText('(set! corfu-auto #f)');
+  Ed.lsp.timing.eldoc = 30;
+  Ed.lsp.timing.completion = 30;
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  const file = put(name + '.md', ['Prose', '  ```python', ...code.map(l => '  ' + l), '  ```', 'Tail', ''].join('\r\n'));
+  const note = L.call('find-file', [file]);
+  note.pt = note.text.indexOf(code[0]);
+  await key('ESC');
+  if (focused) await command('markdown-edit-code-body');
+  const b = E.current;
+  if (focused) { assert.notEqual(b, note, E.echo); assert.ok(!b.file); }
+  const place = (part: string, offset = 0) => { b.pt = b.text.indexOf(part) + offset; };
+  const session = () => Ed.lsp.sessionOf(b);
+  const reply = async (method: string, index: number, result: unknown) => {
+    const conn = session().conn;
+    conn.notify('test/reply', { method, index, result });
+    await conn.request('test/barrier');
+  };
+  return { b, note, place, reply };
+}
+
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  test(`${surface}: K and signature help use the compact body and UTF-16 caret`, async () => {
+    const { note, b, place, reply } = await noteCase(surface + '-hover', focused, ['value = "😀"', 'call("😀", arg)']);
+    const n = sent(HOVER).length;
+    answer({ [HOVER]: 'hold', [SIG]: 'hold' });
+    place('arg');
+    Ed.feedKey('K');
+    await until(() => sent(HOVER).length === n + 1, 'hover request');
+    const { textDocument, position } = sent(HOVER).at(-1)!;
+    assert.ok(textDocument);
+    const uri = textDocument.uri;
+    assert.deepEqual(position, pos(1, 'call("😀", '.length));
+    assert.equal(sent('textDocument/didOpen', uri)[0].textDocument?.text?.replaceAll('\r\n', '\n'), 'value = "😀"\ncall("😀", arg)');
+    assert.equal(existsSync(fileURLToPath(uri)), false);
+    Ed.applyOps(note, [[0, 0, 'Intro\n']]);
+    place('arg');
+    await reply(HOVER, 0, { contents: 'relocated hover', range: range(1, position!.character, position!.character + 3) });
+    await Ed.whenIdle();
+    assert.equal(E.echo, 'relocated hover');
+    assert.equal(sent('textDocument/didChange', uri).length, 0);
+
+    answer({ [HOVER]: { contents: 'invalid range', range: range(0, 'value = "'.length + 1, 'value = "😀'.length) }, [SIG]: 'hold' });
+    await key('K');
+    assert.doesNotMatch(E.echo, /invalid range/);
+
+    await key('i');
+    await until(() => sent(SIG, uri).length === 1, 'initial signature request');
+    await key('x');
+    await until(() => sent(SIG, uri).length === 2, 'signature after typing');
+    assert.deepEqual(sent(SIG, uri).at(-1)?.position, pos(1, 'call("😀", x'.length));
+    assert.equal(sent('textDocument/didChange', uri).length, 1, 'the edit was flushed before signature help');
+    await reply(SIG, 0, { signatures: [{ label: 'wrong old signature' }] });
+    assert.doesNotMatch(E.echo, /wrong old signature/);
+    await reply(SIG, 1, { signatures: [{ label: 'call(a, b)', parameters: [{ label: 'a' }, { label: 'b' }] }], activeParameter: 1 });
+    assert.match(E.echo, /^call\(a, ‹b›\)$/);
+    await key('ESC');
+    assert.notEqual(note.file, fileURLToPath(uri));
+    if (focused) assert.ok(!b.file);
+  });
+
+  test(`${surface}: plain completion is explicit; server edits cannot escape or fall through`, async () => {
+    const { note, place } = await noteCase(surface + '-completion', focused, ['value = "😀"; priNT']);
+    const exact = note.text;
+    place('priNT', 3);
+    answer({ [COMPLETE]: [{ label: 'print', insertText: 'printer' }] });
+    await command('completion-at-point');
+    assert.equal(note.text, exact, 'request must not insert the sole candidate');
+    assert.equal(E.corfu?.cands[0].text, 'print');
+    const request = sent(COMPLETE).at(-1)!;
+    assert.deepEqual(request.position, pos(0, 'value = "😀"; pri'.length));
+    await key('RET');
+    assert.equal(note.text, exact.replace('priNT', 'printerNT'));
+    await command('undo');
+    assert.equal(note.text, exact);
+
+    const edit = { range: range(0, 0, 5), newText: 'outside prefix' };
+    for (const result of [
+      [{ label: 'print', textEdit: edit }],
+      [{ label: 'print', additionalTextEdits: [edit] }],
+      [{ label: 'print', command: { title: 'server write', command: 'server-write' } }],
+      [{ label: 'print', insertText: '${1:snippet}', insertTextFormat: 2 }],
+      { items: [{ label: 'print' }], itemDefaults: { editRange: edit.range } },
+    ]) {
+      answer({ [COMPLETE]: result });
+      place('priNT', 3);
+      await command('completion-at-point');
+      assert.match(E.corfu?.cands[0].ann ?? '', /read-only/);
+      await key('RET');
+      assert.match(E.echo, /read-only/);
+      assert.equal(note.text, exact);
+    }
+    assert.equal(sent('workspace/executeCommand').length, 0);
+
+    answer({ [COMPLETE]: [{ label: 'print' }] });
+    await command('completion-at-point');
+    assert.ok(E.corfu);
+    Ed.applyOps(note, [[0, 0, 'Changed prose\n']]);
+    place('priNT', 3);
+    await key('RET');
+    assert.equal(note.text, 'Changed prose\n' + exact, 'same logical prefix is not an exact source revision');
+
+    await command('completion-at-point');
+    assert.ok(E.corfu);
+    const here = E.sel, there = Ed.windowList().find((w: { buffer: unknown }) => w !== here) ?? Ed.splitWindow(here, 'above');
+    Ed.selectWindow(there);
+    Ed.selectWindow(here);
+    place('priNT', 3);
+    await key('RET');
+    assert.equal(note.text, 'Changed prose\n' + exact, 'leaving and returning to the same window invalidates selection');
+
+    L.evalText('(set! corfu-auto #t)');
+    answer({ [COMPLETE]: [{ label: 'prixChosen' }] });
+    const n = sent(COMPLETE).length;
+    await key('i');
+    await key('x');
+    await until(() => E.corfu?.cands[0].text === 'prixChosen', 'automatic body candidates');
+    assert.equal(sent(COMPLETE).length, n + 1);
+    assert.equal(note.text, 'Changed prose\n' + exact.replace('priNT', 'prixNT'), 'an automatic candidate also waits for selection');
+    await key('RET');
+    assert.equal(note.text, 'Changed prose\n' + exact.replace('priNT', 'prixChosenNT'));
+    await key('ESC');
+  });
+}
+
+test('switching windows or removing a fence drops a pending hover', async () => {
+  const { note, place, reply } = await noteCase('removed-hover', false, ['call(arg)']);
+  const n = sent(HOVER).length;
+  answer({ [HOVER]: 'hold' });
+  place('arg');
+  Ed.feedKey('K');
+  await until(() => sent(HOVER).length === n + 1, 'hover before changing windows');
+  const here = E.sel, there = Ed.splitWindow(here, 'above');
+  Ed.selectWindow(there);
+  Ed.selectWindow(here);
+  place('arg');
+  await reply(HOVER, 0, { contents: 'wrong initiating window' });
+  await Ed.whenIdle();
+  assert.doesNotMatch(E.echo, /wrong initiating window/);
+
+  Ed.feedKey('K');
+  await until(() => sent(HOVER).length === n + 2, 'hover before removing the fence');
+  const conn = Ed.lsp.sessionOf(note).conn;
+  const start = note.text.indexOf('  ```');
+  Ed.applyOps(note, [[start, note.text.indexOf('Tail') - start, '']]);
+  conn.notify('test/reply', { method: HOVER, index: 1, result: { contents: 'obsolete hover' } });
+  await conn.request('test/barrier');
+  await Ed.whenIdle();
+  assert.doesNotMatch(E.echo, /obsolete hover/);
+  assert.equal(note.text.includes('call(arg)'), false);
+});

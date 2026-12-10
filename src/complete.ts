@@ -119,7 +119,7 @@ function candidates(b: EdBuffer, prefix: string) {
 function open(b: EdBuffer, auto: boolean, min?: number) {
   const r = completionAt(b, min || 1);
   if (!r) { close(); return false; }
-  const popup = show(r.p.start, r.p.text, r.cs, auto);
+  const popup = show(r.p.start, r.p.text, r.cs, auto, b);
   if (H.loadPrimitiveDocs && !r.p.file && Ed.isLisp(b)) {
     for (const c of r.cs) {
       if (!c.ann.startsWith('proc ')) continue;
@@ -145,8 +145,7 @@ function open(b: EdBuffer, auto: boolean, min?: number) {
 }
 /* The popup over CANDS, completing the text from START (PREFIX) to point. */
 const bodyCompletions = new WeakMap<object, { b: EdBuffer; ver: number; sourceVer: number; pt: number; window: EdWindow | null }>();
-function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean) {
-  const b = cur();
+function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b = cur()) {
   const popup = E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
   if (b.excerpt?.source) bodyCompletions.set(popup, { b, ver: b.ver, sourceVer: b.excerpt.source.ver, pt: b.pt, window: E.sel });
   return popup;

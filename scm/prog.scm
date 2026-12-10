@@ -131,6 +131,16 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   (let ((mode (%fence-language-mode-name label)))
     (and mode (or (eq? mode 'scheme-mode) (assq mode languages)) mode)))
 
+;; The extension is an editor choice, not a path supplied by a note. These
+;; differ from the mode stem but select the same language as an ordinary file.
+(define (fence-document-extension mode)
+  (case mode
+    ((python-mode) "py") ((typescript-mode) "ts") ((tsx-mode) "tsx")
+    ((js-mode) "js") ((rust-mode) "rs") ((c++-mode) "cpp")
+    ((terraform-mode) "tf") ((scheme-mode) "scm") ((racket-mode) "rkt")
+    ((clojure-mode) "clj") ((emacs-lisp-mode) "el") ((yaml-mode) "yaml")
+    (else #f)))
+
 (define (fence-language-setup mode)
   "Set up the current fileless fence buffer as MODE, without running mode bodies, hooks or file-visit logic."
   (set-major-mode! mode)
@@ -151,6 +161,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   '(save-buffer write-file save-buffers-kill-terminal revert-buffer
                 evil-write evil-write-all evil-save-and-quit evil-save-modified-and-close evil-save-and-quit-all
                 undo undo-redo evil-undo evil-redo
+                eldoc xref-find-definitions xref-find-references eglot eglot-reconnect eglot-shutdown
                 babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle
                 markdown-select-code-body markdown-edit-code-body excerpt-visit-source))
 

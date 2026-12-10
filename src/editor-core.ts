@@ -194,6 +194,9 @@ const sourceExcerpts = new WeakMap<EdBuffer, Set<EdBuffer>>();
 // Private inline facades have the same lifetime and write gate as visible ones,
 // but are not buffers one can switch to by name.
 const inlineFacades = new WeakSet<EdBuffer>();
+// Readers own a separate pin, independent of the inline command cache and of
+// any visible excerpt. An unavailable notification ends the reader's lease.
+const fenceReaders = new WeakMap<EdBuffer, (view: EdBuffer, available: boolean) => void>();
 function languageMode(label: string) {
   const fn = L.get('fence-language-mode');
   if (typeof fn !== 'function') return null;
@@ -329,7 +332,8 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
   if (!bounds) return signal('user-error', 'No closed code fence here');
   return createFenceFacade(source, bounds, name, false, languageMode(bounds.lang));
 }
-function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, privateView: boolean, mode: ReturnType<typeof languageMode>): EdBuffer {
+function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, privateView: boolean, mode: ReturnType<typeof languageMode>,
+    readerChanged?: (view: EdBuffer, available: boolean) => void): EdBuffer {
   const rope = source.rope, closeEnd = physicalContentEnd(rope, eol(rope, bounds.close));
   if (!accessibleFence(source, bounds, closeEnd)) signal('user-error', 'Code fence is outside the narrowed source');
   const range = excerptRange(rope, bounds.start, bounds.end, bounds, !bounds.terminator);
@@ -366,12 +370,16 @@ function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, 
     }
   }
   views.add(b);
-  if (privateView) inlineFacades.add(b);
+  if (readerChanged) { fenceReaders.set(b, readerChanged); b.readOnly = true; }
+  else if (privateView) inlineFacades.add(b);
   else {
     E.buffers.push(b);
     if (E.booted) runHookSafely('buffer-list-update-hook', []);
   }
   return b;
+}
+function observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void) {
+  return createFenceFacade(source, bounds, ' *fence reader*', true, languageMode(bounds.lang), changed);
 }
 function retireExcerpt(b: EdBuffer) {
   const s = excerptStates.get(b);
@@ -385,6 +393,8 @@ function retireExcerpt(b: EdBuffer) {
     globalThis.Ed.syncExcerpt(b, s.range, null, null);
     scheduleRender();
   }
+  fenceReaders.get(b)?.(b, false);
+  fenceReaders.delete(b);
 }
 function releaseExcerpt(b: EdBuffer) {
   if (b.excerpt) retireExcerpt(b);
@@ -458,6 +468,7 @@ hooks.excerptChanged = (source, ops) => {
     }
     if (old || s.visible) syncExcerpt(b, old ? oldRange : null, s.visible ? s.range : null,
       ops && version + ops.length === source.ver ? ops : null, prev.openToken);
+    fenceReaders.get(b)?.(b, !!s.visible);
   }
 };
 /* signal does not return */
@@ -589,7 +600,7 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
 }
 function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
-  if (inlineFacades.has(b)) signal('user-error', 'Use markdown-edit-code-body to display a fence');
+  if (inlineFacades.has(b) || fenceReaders.has(b)) signal('user-error', 'Use markdown-edit-code-body to display a fence');
   w = w || E.sel!;
   if (w.buffer && w.buffer !== b) {
     if (w === selWin()) invalidateInputTarget();
@@ -3167,7 +3178,7 @@ function fenceBinding(t: InlineTarget, seq: string, ownerMaps: EdKeymap[], owner
   if (def === PREFIX) return { def, projected: false };
   const key = seq.split(' ');
   const local = def && maps.some(m => !ownerMaps.includes(m) && lookupIn(m, key) === def);
-  if (local) return { def, projected: true };
+  if (local) return { def, projected: !fencePolicy('fence-container-commands', def) };
   if (seq === 'TAB' || seq === 'RET') {
     const fallback = L.call('fence-editing-key', [seq, E.evil && t.view.evilState ? intern(t.view.evilState) : false]);
     if (fallback instanceof Sym && (!def || !owner || owner !== def)) return { def: fallback, projected: true };
@@ -5801,6 +5812,7 @@ globalThis.Ed = {
   physicalContentEnd,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, syncExcerpt, checkExcerptSave,
   captureFenceTarget, afterTextPublication, invalidateInputTarget,
+  observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,

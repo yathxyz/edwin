@@ -1725,6 +1725,8 @@ interface EdApi {
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
+  observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
+  inputGeneration(): number;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
@@ -2754,7 +2756,7 @@ interface EvilExApi {
 interface CompleteApi {
   open(b: EdBuffer, auto?: boolean, min?: number): boolean;
   /* the popup over CANDS, completing the text from START (PREFIX) to point */
-  show(start: number, prefix: string, cands: EdCompletion[], auto: boolean): void;
+  show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b?: EdBuffer): void;
   close(): void;
   accept(): boolean | void;
   /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */
