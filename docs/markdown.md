@@ -91,13 +91,29 @@ body. This is observation, not a file lock: another process can create the
 file, and a server reading directly from disk could see it before Edwin
 detects the collision.
 
-Late answers are discarded when the initiating window, occurrence, or text
-changes. Definitions in real files retain the usual file-visit protections;
-a virtual name never opens a file. Server workspace edits, rename and code
-actions are not available in a fence. Signature help follows the typing
-caret. With `completion-at-point`, selecting a plain candidate replaces
-only the local prefix through the fence's normal editor. Candidates that
-require server edits, commands or snippets are read-only.
+Definitions in real files retain the usual file-visit protections; a
+virtual name never opens a file. Signature help follows the typing caret.
+
+In the note or a focused excerpt, `completion-at-point` can apply a server's
+replacement, additional edits (for example an import), and snippet fields.
+Numbered snippet fields are prompted before any text is inserted; `$0` sets
+the final caret inside the expansion.
+Use `eglot-rename` for a rename confined to this block and `eglot-code-actions`
+for edit-only actions. Use `eglot-code-action-organize-imports` to request
+import organization from servers that offer it only when asked explicitly.
+`eglot-format-region` and `eglot-format-buffer` format the selection or the whole logical body.
+These are not the external `format-buffer` command. Formatting preserves
+line endings and the spelling of surviving Markdown prefixes wherever the
+new code can be represented with them. New rows use the fence's indentation.
+
+The editor checks every range against the document sent to the server.
+Changing the note, losing the initiating window, or retiring the occurrence
+cancels the edit, including while a prompt or menu is open. Success is one
+undo step on the note; the edit does not save it. A range outside the body
+or restriction, another document, a file operation, or an attached server
+command refuses the whole edit. Unsolicited `workspace/applyEdit` requests
+have no originating editor action and are refused. For a project-wide
+rename, start from an actual code file instead.
 
 ## Links, notes and tasks
 

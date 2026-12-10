@@ -14,12 +14,7 @@ for (const inline of [false, true]) {
     Ed.selectWindow(origin);
     ev('(evil-emacs-state)');
     const buffer = origin.buffer;
-    if (inline) {
-      // A language command selected for the logical body, not the Markdown note's container binding.
-      ev(`(let ((old fence-editing-commands))
-             (set! fence-editing-commands
-               (lambda () (append '(markdown-toggle-checkbox markdown-todo-cycle markdown-outline-enter markdown-outdent-list) (old)))))`);
-    } else {
+    if (!inline) {
       ev(`(narrow-to-region ${body.indexOf('- group') + 1} ${body.indexOf('- tail') + 1})`);
     }
     const sibling = Ed.splitWindow(origin, 'below');

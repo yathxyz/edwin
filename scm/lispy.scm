@@ -32,6 +32,10 @@ buffer (lisp-buffer?); turned off, > and < shift lines again.")
 (define (lispy--count count)
   (if (and (integer? count) (> count 0)) count 1))
 
+(define (lispy--line-break? ch p)
+  (or (eqv? ch #\newline)
+      (and (eqv? ch #\return) (eqv? (char-after (+ p 1)) #\newline))))
+
 ;; Indent nonblank lines that start strictly inside the edit. Keep the cursor on
 ;; its character (or move it to the first nonblank when it was in indentation).
 (define (lispy--reindent start end)
@@ -44,7 +48,7 @@ buffer (lisp-buffer?); turned off, > and < shift lines again.")
             (goto-char line)
             (skip-chars-forward " \t")
             (let ((first (point)) (next (char-after)))
-              (if (or (not next) (eqv? next #\newline))
+              (if (or (not next) (lispy--line-break? next first))
                   (loop (+ 1 (line-end-position)) end cursor)
                   (begin
                     (lisp-indent-line)
@@ -153,7 +157,7 @@ buffer (lisp-buffer?); turned off, > and < shift lines again.")
         (let ((next (scan-syntax 'sexp end 1)))
           (and next
                (let* ((from (lispy--skip-forward end " \t" next))
-                      (gap (if (or empty? (eqv? (char-after from) #\newline)) "" " "))
+                      (gap (if (or empty? (lispy--line-break? (char-after from) from)) "" " "))
                       (body (string-append gap (buffer-substring from next)))
                       (cursor (if on-bracket? (+ close (string-length body)) (point))))
                  (replace-region close next (string-append body (char->string (char-after close))))
@@ -249,8 +253,9 @@ split the string (M-S)."
          (str (and (> p (point-min)) (lisp-syntax-facts 'string (- p 1)))))
     (cond
      ((and str (or (< p (lispy--datum-end str)) (not (vector-ref str 2))))
-      (let ((cut (if (lispy--escaped? p) (+ p 1) p)))
-        (lispy--replace cut cut "\"\n\"" (+ cut 2))))
+      (let* ((cut (if (lispy--escaped? p) (+ p 1) p))
+             (nl (%line-terminator cut)))
+        (lispy--replace cut cut (string-append "\"" nl "\"") (+ cut 1 (string-length nl)))))
      ((lisp-syntax-facts 'in-comment p) (user-error "Cannot split a comment"))
      (else
       (let* ((bracket (and (memv (char-after p) '(#\) #\] #\})) (lisp-syntax-facts 'bracket-list p)))
@@ -267,8 +272,9 @@ split the string (M-S)."
                     trimmed))
              (b (lispy--skip-forward cut lispy--blanks close))
              (head (buffer-substring start head-end))
-             (next (+ a 2)))
-        (replace-region a b (string-append (char->string (char-after close)) "\n" head))
+             (nl (%line-terminator a))
+             (next (+ a 1 (string-length nl))))
+        (replace-region a b (string-append (char->string (char-after close)) nl head))
         (goto-char next)
         (lispy--reindent start (or (scan-syntax 'sexp (+ next (string-length head) -1) 1)
                                    (signal 'scan-error))))))))
@@ -348,7 +354,8 @@ whose opening bracket the cursor is on or the list around point (M-v)."
          (span (lispy--datum))
          (start (lispy--start span)) (end (lispy--datum-end span))
          (column-zero? (save-excursion (goto-char start) (= start (line-beginning-position))))
-         (text (lispy--repeat-text (string-append (if column-zero? "\n\n" "\n")
+         (nl (%line-terminator end))
+         (text (lispy--repeat-text (string-append (if column-zero? (string-append nl nl) nl)
                                                   (buffer-substring start end)) count)))
     (lispy--replace end end text cursor)))
 

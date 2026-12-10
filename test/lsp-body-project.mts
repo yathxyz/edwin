@@ -13,6 +13,7 @@ interface Message {
     textDocument?: { uri: string; languageId?: string; text?: string; version?: number };
     contentChanges?: { text: string }[];
     position?: { line: number; character: number };
+    range?: { start: { line: number; character: number }; end: { line: number; character: number } };
   };
 }
 

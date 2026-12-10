@@ -252,16 +252,24 @@ function fenceBodySpan(text: BabelFenceText, open: number, close: number, start:
     terminator: text.slice(end, close),
     openToken, openTokenEnd: openToken + opener.len, closeToken, closeTokenEnd: closeToken + closer.len };
 }
+function hasFrontMatterOpener(text: BabelFenceText) {
+  if (text.slice(0, 3) !== '---') return false;
+  for (let p = 3; p < text.length; p++) {
+    const ch = text.charCodeAt(p);
+    if (ch !== 32 && ch !== 9) return ch === 13 || ch === 10;
+  }
+  return true;
+}
+// A Markdown physical row may contain several Babel lines separated by bare CR.
+const hasFrontMatterCloser = (row: string) => /(?:^|\r)(?:---|\.\.\.)[ \t]*(?:\r|$)/.test(row);
 /* Babel's YAML envelope, allowing either --- or ... and only when closed. */
 function frontMatterFrom(text: BabelFenceText) {
-  if (text.slice(0, 3) !== '---') return 0;
+  if (!hasFrontMatterOpener(text)) return 0;
   let cr = text.indexOf('\r'), lf = text.indexOf('\n');
   for (let pos = 0;;) {
     const end = Math.min(cr < 0 ? text.length : cr, lf < 0 ? text.length : lf);
     const next = end === text.length ? end : end + (cr === end && lf === end + 1 ? 2 : 1);
-    const line = text.slice(pos, end);
-    if (pos === 0 && !/^---[ \t]*$/.test(line)) return 0;
-    if (pos !== 0 && /^(---|\.\.\.)[ \t]*$/.test(line)) return next;
+    if (pos !== 0 && hasFrontMatterCloser(text.slice(pos, end))) return next;
     if (end === text.length) return 0;
     if (cr >= 0 && cr < next) cr = text.indexOf('\r', next);
     if (lf >= 0 && lf < next) lf = text.indexOf('\n', next);
@@ -455,5 +463,6 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
 }
 
 return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install,
-  fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd, frontMatterFrom };
+  fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd,
+  frontMatterFrom, hasFrontMatterOpener, hasFrontMatterCloser };
 })();

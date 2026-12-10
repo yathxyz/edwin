@@ -489,6 +489,7 @@ function retireExcerpt(b: EdBuffer) {
   }
   fenceReaders.get(b)?.(b, false);
   fenceReaders.delete(b);
+  frameEvent('excerpt-retired', E.frame, b);
 }
 function releaseExcerpt(b: EdBuffer) {
   if (b.excerpt) retireExcerpt(b);
@@ -597,7 +598,10 @@ class Split { constructor(dir: 'h' | 'v', children: EdWindowNode[]) { this.dir =
    parts. With no frame (headless: edwind, the tests, a served runtime before its first card) the
    implicit state E.implicit holds one window tree, so the core works unchanged. */
 let selectionGeneration = 0;
-function invalidateInputTarget() { selectionGeneration++; }
+function invalidateInputTarget() {
+  selectionGeneration++;
+  frameEvent('input-target-invalidated', E.frame);
+}
 interface FrameState extends EdFrameState {}
 class FrameState {
   constructor() {
@@ -986,8 +990,7 @@ function deleteFrame(f: EdFrame) {
   frameEvent('blur', f);
   return true;
 }
-/* Ed.onFrameEvent(fn): fn({type, frame, buffer}) for edited, point, focus, blur and status (the page's title,
-   snapshot and status refresh). */
+/* Editor lifecycle events for frame observers, including changes to the current input target. */
 const frameListeners: ((ev: EdFrameEvent) => void)[] = [];
 function onFrameEvent(fn: (ev: EdFrameEvent) => void) { frameListeners.push(fn); return () => { const i = frameListeners.indexOf(fn); if (i >= 0) frameListeners.splice(i, 1); }; }
 function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null) {
@@ -1219,6 +1222,7 @@ type EcExcerptDraft = {
   bounds: EdFenceBody; body: EdTextViewRange;
   close: number; terminator: string; ops: EdAppliedOp[]; units: number;
   rollback: () => void;
+  validate?: () => void;
   published?: () => void;
   materialization?: EcMaterialization;
   boundaries?: Map<number, EcSpliceBoundary>;
@@ -1359,20 +1363,11 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
     return denyExcerpt(c.view, 'The text to replace in the fence view no longer matches.');
 
   const parts = ins.split('\n'), final = parts.length - 1;
-  if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
-    // Both sides of the splice are complete rows. Keep the surviving right
-    // row outside the edit, including its original prefix if it has one.
-    let rows = '';
-    for (let k = 0; k < final; k++) rows += prefix + parts[k] + '\n';
-    stageSourceSplice(c, d, r.start + a.start, z.start - a.start, rows);
-    (d.boundaries ??= new Map()).set(d.ops.length - 1, 'row-starts');
-    return removed;
-  }
   const oldPrefix = rope.slice(r.start + a.start, aSource);
   // Splitting at a nonempty line's start leaves the existing text and its
   // original spelling of the prefix together on the right.
-  const rightEdge = final > 0 && i === j && pos === a.logical && last === pos &&
-    to < Math.min(r.end, physicalContentEnd(rope, eol(rope, to)));
+  const tail = final > 0 && to < Math.min(r.end, physicalContentEnd(rope, eol(rope, to)));
+  const rightEdge = final > 0 && i === j && pos === a.logical && tail && (last === pos || !!d.validate);
   const { minIndent, quotePadding } = d.bounds, limit = excerptPrefixLimit(prefix);
   const spellPrefix = (original: string, leading: string, code: string, tail: boolean) => {
     if (original === prefix) return original;
@@ -1380,9 +1375,31 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
     // edited row in that container; elsewhere the bounded head suffices.
     const rest = tail && (minIndent || code.length < limit)
       ? rope.slice(to, Math.min(eol(rope, to), r.end, minIndent ? r.end : to + limit)) : '';
-    const row = original + leading + (minIndent ? code : code.slice(0, limit)) + rest;
-    return fenceLinePrefix(row, prefix, minIndent, quotePadding) === original.length ? original : prefix;
+    const body = leading + (minIndent ? code : code.slice(0, limit)) + rest;
+    const spells = (head: string) => fenceLinePrefix(head + body, prefix, minIndent, quotePadding) === head.length;
+    if (spells(original)) return original;
+    // Only the trailing structural spaces can be missing. Fill that width
+    // without replacing the older row's spelling of its quote nesting.
+    const extra = prefix.length - prefix.lastIndexOf('>') - (original.length - original.lastIndexOf('>'));
+    if (extra > 0) {
+      const extended = original + ' '.repeat(extra);
+      if (spells(extended)) return extended;
+    }
+    return denyExcerpt(c.view, "Edit cannot preserve the row prefix in the fence's Markdown container.");
   };
+  if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
+    // Both sides are complete rows. Preserve the surviving right row, and
+    // in a checked batch retain the prefix spelling of each replaced row.
+    let rows = '';
+    for (let k = 0; k < final; k++) {
+      const l = d.validate && i + k < j ? m.at(i + k) : null;
+      const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], false) : prefix;
+      rows += head + parts[k] + '\n';
+    }
+    stageSourceSplice(c, d, r.start + a.start, z.start - a.start, rows);
+    (d.boundaries ??= new Map()).set(d.ops.length - 1, 'row-starts');
+    return removed;
+  }
   const firstPrefix = term || rightEdge ? prefix : pos === a.logical
     ? spellPrefix(oldPrefix, '', parts[0], !final)
     : minIndent && oldPrefix !== prefix ? spellPrefix(oldPrefix, rope.slice(aSource, from), parts[0], !final) : oldPrefix;
@@ -1392,8 +1409,10 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   const before = oldPrefix.length - shared, after = firstPrefix.length - shared;
   const separate = pos !== a.logical && (before !== 0 || after !== 0);
   let encoded = (separate ? '' : firstPrefix.slice(shared)) + parts[0];
+  const keepRight = j > i && (!d.validate || tail || last === z.logical);
+  const paired = keepRight ? j - i - 1 : j - i;
   for (let k = 1; k <= final; k++) {
-    const l = k === final && (j > i || rightEdge) ? z : i + k < j ? m.at(i + k) : undefined;
+    const l = k === final && (keepRight || rightEdge) ? z : k <= paired ? m.at(i + k) : undefined;
     const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], k === final) : prefix;
     encoded += '\n' + head + parts[k];
   }
@@ -1411,9 +1430,11 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   return removed;
 }
 
-function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
+function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[], validate?: () => void) {
   if (c.draft) checkedExcerpt(c);
   const d = c.draft ?? beginExcerptDraft(c), b = c.view;
+  if (d.validate) return denyExcerpt(b, 'Cannot combine a checked fence edit with other edits');
+  d.validate = validate;
   d.published = undefined;
   if (d.move) return denyExcerpt(b, 'Cannot mix undo or redo with edits to a fence view');
   const out: EdAppliedOp[] = [];
@@ -1461,6 +1482,17 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
     out.push([pos, removed, ins]);
   }
   return out;
+}
+
+// A batch computed against published text cannot consume an earlier private
+// draft. Recheck its external authority after synchronous edit hooks, just
+// before publishing. The mapping, rollback and undo are the ordinary ones.
+function applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void) {
+  if (!b.excerpt || E.editOrigin !== 'local') return signal('user-error', 'Expected a local fence editing command');
+  withExcerptCommand(b, c => {
+    if (c.draft) denyExcerpt(b, 'A checked edit requires an unchanged fence body');
+    stageExcerptOps(c, ops, validate);
+  });
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
   checkExcerptLocation(c);
@@ -2121,6 +2153,7 @@ function restrictBuffer(b: EdBuffer, s?: number, e?: number) {
   b.pt = clampPoint(b, b.pt);
   for (const w of allWindows()) if (w.buffer === b) { w.pt = clampPoint(b, w.pt); w.start = clampPoint(b, w.start); }
   if (!b.excerpt) hooks.excerptChanged?.(b, null);
+  frameEvent('restriction', E.frame, b);
   scheduleRender();
 }
 function insertText(b: EdBuffer, s: string) {
@@ -4264,11 +4297,20 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   const d = c.draft, b = c.view, source = c.source;
   if (c.failed && c.attempted) return denyExcerpt(b, `The fence command was not applied. ${visitSource(b)}`);
   if (!d || (!d.ops.length && !d.move)) return;
-  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) { c.draft = undefined; return; }
+  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) {
+    discardExcerptDraft(c); d.published?.(); return;
+  }
   const next = parseExcerptDraft(c, d);
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
+  const pt = b.pt, lo = b.restriction?.s, hi = b.restriction?.e;
   for (const [pos, del, ins] of d.ops) hooks.checkEdit?.(source, pos, del.length, ins);
+  if (d.validate) {
+    if (b.pt !== pt || b.restriction?.s !== lo || b.restriction?.e !== hi)
+      return denyExcerpt(b, 'Fence edit cancelled: the caret or restriction changed during validation');
+    if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
+    d.validate();
+  }
   checkedExcerpt(c);
   const move = d.move;
   if (move && (localTree(source).tree !== move.tree || move.tree.current !== move.from))
@@ -4283,7 +4325,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   c.draft = undefined;
   if (!move && len === oldLen && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.body.rope.slice(start, end))) {
-    d.published?.(); return;
+    d.rollback(); d.published?.(); return;
   }
   const pin = source.pin;
   c.committing = true;
@@ -5976,6 +6018,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  applyCheckedExcerptOps,
   applyCursorEdits,
   applyBufferEdits,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,

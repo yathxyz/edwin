@@ -29,6 +29,7 @@ process.stdin.on('data', data => {
     buf = buf.subarray(head + 4 + length);
     if (m.method === 'initialize') send(m.id, { capabilities: {
       textDocumentSync: JSON.parse(fs.readFileSync(answers, 'utf8')).sync ?? 1, hoverProvider: true, signatureHelpProvider: {}, completionProvider: {},
+      documentFormattingProvider: true, documentRangeFormattingProvider: true,
     } });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'test/reply') {
@@ -201,11 +202,16 @@ for (const focused of [false, true]) {
     assert.equal(note.text, exact);
 
     const edit = { range: range(0, 0, 5), newText: 'outside prefix' };
+    answer({ [COMPLETE]: [{ label: 'print', textEdit: edit }] });
+    await command('completion-at-point');
+    await key('RET');
+    assert.match(E.echo, /around where it was asked/);
+    assert.equal(note.text, exact);
+
     for (const result of [
-      [{ label: 'print', textEdit: edit }],
-      [{ label: 'print', additionalTextEdits: [edit] }],
+      [{ label: 'print', additionalTextEdits: [{ range: edit.range }] }],
       [{ label: 'print', command: { title: 'server write', command: 'server-write' } }],
-      [{ label: 'print', insertText: '${1:snippet}', insertTextFormat: 2 }],
+      [{ label: 'print', insertText: 'print', insertTextMode: 2 }],
       { items: [{ label: 'print' }], itemDefaults: { editRange: edit.range } },
     ]) {
       answer({ [COMPLETE]: result });
@@ -214,11 +220,13 @@ for (const focused of [false, true]) {
       assert.match(E.corfu?.cands[0].ann ?? '', /read-only/);
       await key('RET');
       assert.match(E.echo, /read-only/);
+      if (Array.isArray(result) && 'command' in result[0]) assert.match(E.echo, /server commands are not run/);
       assert.equal(note.text, exact);
     }
     assert.equal(sent('workspace/executeCommand').length, 0);
 
-    answer({ [COMPLETE]: [{ label: 'print' }] });
+    const column = 'value = "😀"; '.length;
+    answer({ [COMPLETE]: [{ label: 'print', textEdit: { range: range(0, column, column + 3), newText: 'print' } }] });
     note.readOnly = true;
     await command('completion-at-point');
     assert.equal(E.corfu?.cands[0].text, 'print', 'showing a candidate does not require writability');
@@ -254,7 +262,153 @@ for (const focused of [false, true]) {
     assert.equal(note.text, 'Changed prose\n' + exact.replace('priNT', 'prixChosenNT'));
     await key('ESC');
   });
+
+  test(`${surface}: snippet InsertReplaceEdit with out-of-order imports is one CRLF-preserving body edit`, async () => {
+    const code = ['# start', 'value = "😀"; priNT', '# end'], name = `snippet-${surface}`;
+    const { note, b, place } = await noteCase(name, false, code);
+    const raw = ['Prose', '> - ~~~python', '>   ' + code[0], '  >   ' + code[1], '>   ' + code[2], '>   ~~~', 'Tail', ''].join('\r\n');
+    note.text = raw; // Visiting decodes CRLF; exercise CRLF in the wire text and physical source.
+    place('priNT', 3);
+    const observer = Ed.makeFenceExcerpt(note, note.pt, `Observer ${surface}`);
+    if (focused) await command('markdown-edit-code-body');
+    const active = focused ? E.current : b;
+    active.pt = active.text.indexOf('priNT') + 3;
+    const start = 'value = "😀"; '.length;
+    answer({ [COMPLETE]: [{
+      label: 'print', insertTextFormat: 2,
+      textEdit: {
+        insert: range(1, start, start + 3), replace: range(1, start, start + 5),
+        newText: 'print(${2:right}, ${1:left}, $1)\r\n$0done()',
+      },
+      additionalTextEdits: [
+        { range: range(2, 0, 0), newText: 'import late\r\n' },
+        { range: range(0, 0, 0), newText: 'import early\r\n' },
+      ],
+    }] });
+    await command('completion-at-point');
+    assert.equal(E.corfu?.cands[0].text, 'print');
+    const request = sent(COMPLETE).at(-1)!;
+    const uri = request.textDocument!.uri;
+    assert.deepEqual(request.position, pos(1, start + 3));
+    assert.equal(sent('textDocument/didOpen', uri).at(-1)?.textDocument?.text, code.join('\r\n'));
+    Ed.feedKey('RET');
+    await until(() => E.mini?.prompt === 'Snippet field 1 (left): ', 'first snippet field');
+    await key('C-u');
+    await key('z');
+    await key('RET');
+    assert.equal(E.mini?.prompt, 'Snippet field 2 (right): ');
+    assert.equal(note.text, raw, 'neither the main edit nor imports are published while fields are open');
+    await key('RET');
+
+    const logical = ['import early', '# start', 'value = "😀"; print(right, z, z)', 'done()NT', 'import late', '# end'].join('\r\n');
+    assert.equal(observer.text, logical, 'the second view observes the whole transaction');
+    assert.equal(note.text, raw.replace('>   # start', '>   import early\r\n>   # start')
+      .replace('priNT', 'print(right, z, z)\r\n>   done()NT').replace('>   # end', '>   import late\r\n>   # end'), E.echo);
+    assert.equal(active.pt, active.text.indexOf('done()NT'), 'point is at $0, adjusted for preceding imports and CRLF');
+    assert.equal(existsSync(fileURLToPath(uri)), false);
+    await command('undo');
+    assert.equal(note.text, raw, 'one undo restores the exact note, including quote prefixes and endings');
+    assert.equal(observer.text, code.join('\r\n'));
+  });
+
+  test(`${surface}: completion rejects overlapping and invalid edits without an import or partial replacement`, async () => {
+    const { note, place } = await noteCase(`invalid-completion-${surface}`, focused, ['"😀"; priNT', '# end']);
+    const exact = note.text, ver = note.ver, start = '"😀"; '.length;
+    const edit = { range: range(0, start, start + 3), newText: 'print' };
+    const extra = { range: range(1, 0, 0), newText: 'import io\n' };
+    for (const [textEdit, additional, reason] of [
+      [edit, [{ range: range(0, start + 1, start + 2), newText: '?' }, extra], /overlap/],
+      [edit, [extra, extra], /overlap/],
+      [edit, [extra, { range: range(2, 0, 0), newText: 'prose?' }], /invalid range|last line/],
+      [edit, [extra, { range: range(0, 2, 3), newText: '?' }], /invalid range|UTF-16/],
+      [{ newText: 'print', insert: edit.range, replace: range(0, start + 1, start + 5) }, [extra], /prefix of its replace range/],
+    ] as const) {
+      place('priNT', 3);
+      answer({ [COMPLETE]: [{ label: 'print', textEdit, additionalTextEdits: additional }] });
+      await command('completion-at-point');
+      assert.equal(E.corfu?.cands[0].text, 'print');
+      await key('RET');
+      assert.match(E.echo, reason);
+      assert.equal(note.text, exact);
+      assert.equal(note.ver, ver, 'reject before publishing any source revisions');
+    }
+    answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText: 'p\r$0\nr', additionalTextEdits: [extra] }] });
+    await command('completion-at-point');
+    await key('RET');
+    assert.match(E.echo, /tabstop splits/);
+    assert.equal(note.ver, ver);
+  });
+
+  for (const where of ['primary', 'additional']) {
+    for (const [field, value] of [['annotationId', 'confirmation-required'], ['snippet', { value: '$1' }]] as const) {
+      test(`${surface}: completion refuses ${field} metadata on the ${where} edit`, async () => {
+        const { note, place } = await noteCase(`${surface}-${where}-${field}`, focused, ['priNT', '# end']);
+        const exact = note.text, ver = note.ver;
+        const primary = { range: range(0, 0, 3), newText: 'print' };
+        const additional = { range: range(1, 0, 0), newText: 'import io\n' };
+        const metadata = { [field]: value };
+        place('priNT', 3);
+        answer({ [COMPLETE]: [{ label: 'print',
+          textEdit: { ...primary, ...(where === 'primary' ? metadata : {}) },
+          additionalTextEdits: [{ ...additional, ...(where === 'additional' ? metadata : {}) }],
+        }] });
+        await command('completion-at-point');
+        assert.equal(E.corfu?.cands[0].text, 'print');
+        await key('RET');
+        assert.equal(note.text, exact, 'neither the completion nor its additional edit may run');
+        assert.equal(note.ver, ver);
+        assert.match(E.echo, /read-only/);
+      });
+    }
+  }
+
+  test(`${surface}: a pending snippet cannot edit another identical occurrence`, async () => {
+    const { note } = await noteCase(`wrong-completion-${surface}`, false, ['pri!']);
+    const exact = note.text + note.text;
+    note.text = exact;
+    const first = exact.indexOf('pri!') + 3, second = exact.lastIndexOf('pri!') + 3;
+    note.pt = first;
+    const other = focused ? Ed.makeFenceExcerpt(note, second, `Wrong ${surface}`) : note;
+    if (focused) {
+      await command('markdown-edit-code-body');
+      E.current.pt = 3;
+    }
+    answer({ [COMPLETE]: [{
+      label: 'print', insertText: '${1:field}$0', insertTextFormat: 2,
+      additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+    }] });
+    await command('completion-at-point');
+    Ed.feedKey('RET');
+    await until(() => E.mini?.prompt === 'Snippet field 1 (field): ', 'snippet field over original occurrence');
+    if (focused) {
+      other.pt = 3;
+      Ed.setWindowBuffer(other, E.sel);
+    } else {
+      note.pt = second;
+      Ed.frameEvent('point', E.frame, note);
+    }
+    await until(() => E.mini === null && E.running === 0, 'snippet prompt release');
+    assert.match(E.echo, /changed|cancelled/i);
+    assert.equal(note.text, exact, 'neither the original occurrence nor the second one may be edited');
+  });
 }
+
+test('focused completion refuses an unused replace range outside the restriction', async () => {
+  const { note, b } = await noteCase('completion-narrow-replace', true, ['priNT']);
+  const exact = note.text, ver = note.ver;
+  L.evalText('(narrow-to-region 1 4) (goto-char 4)');
+  answer({ [COMPLETE]: [{ label: 'print',
+    textEdit: { insert: range(0, 0, 3), replace: range(0, 0, 5), newText: 'print' },
+  }] });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'print');
+  assert.deepEqual(sent(COMPLETE).at(-1)?.position, pos(0, 3));
+  await key('RET');
+  assert.equal(note.text, exact);
+  assert.equal(note.ver, ver);
+  assert.equal(b.pt, 3);
+  assert.match(E.echo, /outside the accessible fence range/);
+});
 
 test('switching windows or removing a fence drops a pending hover', async () => {
   const { note, place, reply } = await noteCase('removed-hover', false, ['call(arg)']);
@@ -529,3 +683,288 @@ test('real-file hover refuses unsent changes instead of mixing the caret and did
   await command('eldoc');
   assert.deepEqual(sent(HOVER, u).at(-1)?.position, pos(0, 3));
 });
+
+const FORMAT = 'textDocument/formatting', REGION = 'textDocument/rangeFormatting';
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  test(`${surface}: LSP formatting preserves the note's actual CRLF and nonuniform quote/list prefixes`, async () => {
+    await Ed.lsp.shutdownAll();
+    Ed.deleteOtherWindows(E.sel);
+    answer({});
+    Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+    const raw = ['Prose 😀', '> - ~~~python', '>   a="😀"', '  >   b=2', '>   ~~~', 'Tail', ''].join('\r\n');
+    const note = L.call('find-file', [put(`format-${surface}.md`, raw)]);
+    // Visiting decodes CRLF; exercise CRLF in the actual logical document too.
+    note.text = raw;
+    note.pt = raw.indexOf('b=2');
+    const sibling = Ed.makeFenceExcerpt(note, note.pt, `Observer ${surface}`);
+    if (focused) await command('markdown-edit-code-body');
+    const b = E.current;
+    assert.equal(sibling.text, 'a="😀"\r\nb=2');
+    answer({ [FORMAT]: [
+      { range: range(1, 1, 2), newText: ' = ' },
+      { range: range(0, 1, 2), newText: ' = ' },
+    ] });
+    await command('eglot-format-buffer');
+    assert.equal(note.text, raw.replace('a=', 'a = ').replace('b=', 'b = '), E.echo);
+    assert.equal(sibling.text, 'a = "😀"\r\nb = 2');
+    await command('undo');
+    assert.equal(note.text, raw, 'one undo restores both original physical rows');
+    assert.equal(sibling.text, 'a="😀"\r\nb=2');
+    answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(1, 3) }, newText: 'a = "😀"\nb = 2' }] });
+    await command('eglot-format-buffer');
+    assert.equal(note.text, raw.replace('a=', 'a = ').replace('b=', 'b = '), 'whole-body LF response must not normalize the note');
+    await command('undo');
+    assert.equal(note.text, raw);
+
+    const select = () => { b.pt = b.text.indexOf('b=2') + 1; b.mark = b.pt + 1; b.markActive = true; };
+    select();
+    const before = note.ver;
+    // The change after trimming would fit, but the specified range does not.
+    answer({ [REGION]: [{ range: range(1, 0, 3), newText: 'b = 2' }] });
+    await command('eglot-format-region');
+    assert.equal(note.ver, before, E.echo);
+    assert.match(E.echo, /outside the accessible fence range/i);
+    select();
+    answer({ [REGION]: [{ range: range(1, 1, 2), newText: ' = ' }] });
+    await command('eglot-format-region');
+    assert.deepEqual(sent(REGION).at(-1)?.range, range(1, 1, 2));
+    assert.equal(note.text, raw.replace('b=2', 'b = 2'), E.echo);
+    await command('undo');
+    assert.equal(note.text, raw);
+
+    const ver = note.ver;
+    for (const [invalid, reason] of [
+      [{ range: range(0, 4, 5), newText: '?' }, /UTF-16/], // inside 😀
+      [{ range: range(0, 99, 99), newText: 'x' }, /UTF-16/],
+      [{ range: range(1, 0, 2), newText: 'three' }, /overlap/],
+      [{ range: range(0, 0, 0), newText: '~~~\r\n' }, /fence|delimiter/i],
+    ] as const) {
+      answer({ [FORMAT]: [{ range: range(1, 1, 2), newText: ' = ' }, invalid] });
+      await command('eglot-format-buffer');
+      assert.equal(note.ver, ver, E.echo);
+      assert.equal(note.text, raw);
+      assert.match(E.echo, reason);
+    }
+    note.readOnly = true;
+    answer({ [FORMAT]: [{ range: range(1, 1, 2), newText: ' = ' }] });
+    await command('eglot-format-buffer');
+    assert.equal(note.ver, ver);
+    assert.match(E.echo, /read.only/i);
+  });
+}
+
+test('a neutral completion restores markers but honors its explicit final tabstop', async () => {
+  const { b, note, place } = await noteCase('neutral-completion', true, ['a']);
+  place('a', 1);
+  const bytes = note.text, ver = note.ver, mark = b.marker(0, 'before');
+  answer({ [COMPLETE]: [{ label: 'apple', insertTextFormat: 2, textEdit: { range: range(0, 1, 1), newText: '$0a' },
+    additionalTextEdits: [{ range: range(0, 0, 1), newText: '' }] }] });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'apple');
+  await key('RET');
+  assert.equal(note.text, bytes);
+  assert.equal(note.ver, ver);
+  assert.equal(b.pt, 0, E.echo);
+  assert.deepEqual([mark.pos, !!mark.dead], [0, false]);
+});
+
+for (const focused of [false, true]) {
+  test(`format publication checks the ${focused ? 'focused restriction' : 'inline source caret'} after edit hooks`, async () => {
+    const { note, b } = await noteCase('format-publish-' + focused, focused, ['abc', 'second']);
+    if (!focused) {
+      note.text += note.text;
+      note.pt = note.text.indexOf('abc');
+    }
+    const original = note.text, ver = note.ver, prev = Ed.hooks.checkEdit;
+    answer({ [FORMAT]: [{ range: range(0, 0, 3), newText: 'ABC' }] });
+    let hooks = 0;
+    Ed.hooks.checkEdit = (owner: unknown, _pos: number, _del: number, ins: string) => {
+      if (owner !== note || ins !== 'ABC') return;
+      hooks++;
+      if (focused) Ed.restrictBuffer(b, b.text.indexOf('second'), b.text.length);
+      else note.pt = note.text.lastIndexOf('abc');
+    };
+    try { await command('eglot-format-buffer'); }
+    finally { Ed.hooks.checkEdit = prev; }
+    assert.equal(hooks, 1, E.echo);
+    assert.equal(note.text, original, E.echo);
+    assert.equal(note.ver, ver);
+    assert.match(E.echo, /changed|cancelled/i);
+  });
+}
+
+test('checked publication revalidates the allocated URI after source edit hooks', async () => {
+  const { note } = await noteCase('format-commit-collision', true, ['code']);
+  await command('eglot');
+  const conn = Ed.lsp.sessionOf(E.current);
+  await Ed.lsp.ready(conn);
+  const doc = sent('textDocument/didOpen').at(-1)!.textDocument!;
+  const exact = note.text, orig = Ed.hooks.checkEdit;
+  Ed.hooks.checkEdit = () => writeFileSync(fileURLToPath(doc.uri), 'real file at allocated path');
+  try {
+    answer({ [FORMAT]: [{ range: range(0, 0, 4), newText: 'changed' }] });
+    await command('eglot-format-buffer');
+    assert.ok(existsSync(fileURLToPath(doc.uri)), 'collision occurred between planning and publication');
+    assert.equal(note.text, exact, E.echo);
+    assert.equal(sent('textDocument/didClose', doc.uri).length, 1);
+  } finally { Ed.hooks.checkEdit = orig; }
+});
+
+test('review 1: a whole-body format keeps shifted rows, their prefix and EOL, and both views’ markers', async () => {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({});
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  const opener = '> ~~~python\r\n', closer = '\r\n> ~~~\r\n';
+  const raw = opener + '> a\r\n  > keep\n> z' + closer;
+  const note = L.call('find-file', [put('format-shifted-row.md', raw)]);
+  note.text = raw;
+  note.pt = raw.indexOf('keep') + 1;
+  const sibling = Ed.makeFenceExcerpt(note, note.pt, 'Observer of shifted row');
+  await command('markdown-edit-code-body');
+  const b = E.current;
+  const logical = 'a\r\nkeep\nz';
+  assert.equal(b.text, logical);
+  const offset = logical.indexOf('keep') + 2;
+  const markers = [b.marker(offset, 'before'), sibling.marker(offset, 'after')];
+  answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(2, 1) }, newText: 'A\nnew\nkeep\nZ' }] });
+  await command('eglot-format-buffer');
+  const formatted = 'A\r\nnew\r\nkeep\nZ';
+  assert.equal(note.text, opener + '> A\r\n> new\r\n  > keep\n> Z' + closer, E.echo);
+  assert.equal(b.text, formatted);
+  assert.equal(sibling.text, formatted);
+  assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), markers.map(() => [formatted.indexOf('keep') + 2, false]));
+  await command('undo');
+  assert.equal(note.text, raw);
+  assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), markers.map(() => [offset, false]));
+
+  answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(2, 1) }, newText: 'a\nkeep\nz\n' }] });
+  await command('eglot-format-buffer');
+  assert.equal(b.text, logical + '\r\n', E.echo);
+  assert.equal(note.text, raw.slice(0, -closer.length) + '\r\n> ' + closer);
+});
+
+test('review 2: formatting extends a compact quote prefix without dropping its indentation', async () => {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({});
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  const opener = '> ~~~python\n', closer = '\n> ~~~\n';
+  const raw = opener + '  >x' + closer;
+  const note = L.call('find-file', [put('format-compact-prefix.md', raw)]);
+  note.pt = raw.indexOf('x');
+  await command('markdown-edit-code-body');
+  const b = E.current;
+  assert.equal(b.text, 'x');
+  answer({ [FORMAT]: [{ range: range(0, 0, 0), newText: ' ' }] });
+  await command('eglot-format-buffer');
+  assert.equal(note.text, opener + '  >  x' + closer, E.echo);
+  assert.equal(b.text, ' x');
+  await command('undo');
+  assert.equal(note.text, raw);
+});
+
+test('snippet 12: real completion renders mirrors and places point at $0 after earlier edits', async () => {
+  const exact = 'Header\npri!\n';
+  const { b } = await realCase('real-snippet-mirrors', exact);
+  b.pt = exact.indexOf('!');
+  answer({ [COMPLETE]: [{
+    label: 'print', insertTextFormat: 2, insertText: '${1:x} = $1;$0tail',
+    additionalTextEdits: [{ range: range(0, 0, 0), newText: 'Import\n' }],
+  }] });
+  await command('completion-at-point');
+  assert.equal(b.text, 'Import\nHeader\nx = x;tail!\n');
+  assert.equal(b.pt, b.text.indexOf('tail'));
+  await command('undo');
+  assert.equal(b.text, exact);
+});
+
+test('snippet 12: real completion refuses a final tabstop inside CRLF', async () => {
+  const exact = 'pri!\n';
+  const { b } = await realCase('real-snippet-boundary', exact);
+  b.pt = exact.indexOf('!');
+  answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText: 'p\r$0\nr' }] });
+  await command('completion-at-point');
+  assert.equal(b.text, exact);
+  assert.match(E.echo, /tabstop splits/);
+});
+
+for (const surface of ['real', 'inline', 'focused'] as const) {
+  test(`snippet 13: ${surface} completion refuses a transform without prompts or edits`, async () => {
+    const { b, note } = surface === 'real'
+      ? { ...await realCase('real-snippet-transform', 'pri!\n'), note: undefined }
+      : await noteCase(`${surface}-snippet-transform`, surface === 'focused', ['pri!']);
+    const source = note ?? b, exact = source.text, version = source.ver;
+    b.pt = b.text.indexOf('pri!') + 3;
+    answer({ [COMPLETE]: [{
+      label: 'print', insertTextFormat: 2, insertText: '${1:foo}-${1/(.*)/X/}',
+      additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+    }, { label: 'printf' }] });
+    await command('completion-at-point');
+    assert.equal(E.corfu?.cands[0].text, 'print');
+    try {
+      await key('RET');
+      assert.equal(E.mini?.prompt ?? null, null, 'unsupported syntax must be refused before reading any field');
+      assert.equal(source.text, exact);
+      assert.equal(source.ver, version);
+      assert.match(E.echo, /read-only.*snippet/i);
+    } finally { if (E.mini) await key('ESC'); }
+  });
+}
+
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  for (const [part, insertText, want, firstKeys, second] of [
+    ['explicit empty', '${1:name} = $1', ' = ', ['C-u'], false],
+    ['discarded nested field', '${1:${2:x}}', 'z', ['C-u', 'z'], false],
+    ['kept nested default', '${1:${2:x}}', 'y', [], true],
+    ['surviving mirror', '${1:${2:x}}-$2', 'z-y', ['C-u', 'z'], true],
+  ] as const) {
+    test(`snippet 14: ${surface} completion handles ${part}`, async () => {
+      const { note, place } = await noteCase(`${surface}-snippet-${part.replaceAll(' ', '-')}`, focused, ['pri!']);
+      const exact = note.text;
+      place('pri!', 3);
+      answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText }] });
+      await command('completion-at-point');
+      try {
+        await key('RET');
+        assert.match(E.mini?.prompt ?? '', /^Snippet field 1 /);
+        for (const k of firstKeys) await key(k);
+        await key('RET');
+        if (second) {
+          assert.match(E.mini?.prompt ?? '', /^Snippet field 2 /);
+          await key('C-u');
+          await key('y');
+          await key('RET');
+        }
+        assert.equal(E.mini?.prompt ?? null, null, 'only reachable fields may be prompted');
+        assert.equal(note.text, exact.replace('pri!', want + '!'));
+      } finally { if (E.mini) await key('ESC'); }
+    });
+  }
+
+  for (const cause of ['window change', 'fence retirement'] as const) {
+    test(`snippet 15: ${surface} field closes without input on ${cause}`, async () => {
+      const { note, place } = await noteCase(`${surface}-snippet-${cause.replaceAll(' ', '-')}`, focused, ['pri!']);
+      const other = Ed.splitWindow(E.sel, 'above');
+      place('pri!', 3);
+      answer({ [COMPLETE]: [{
+        label: 'print', insertTextFormat: 2, insertText: '${1:field}$0',
+        additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+      }] });
+      await command('completion-at-point');
+      try {
+        await key('RET');
+        assert.match(E.mini?.prompt ?? '', /^Snippet field 1 /);
+        const exact = cause === 'window change' ? note.text : note.text.replace('```python', 'not a fence');
+        const ver = note.ver;
+        if (cause === 'window change') Ed.selectWindow(other);
+        else note.text = exact;
+        await until(() => E.mini === null && E.running === 0, `snippet release after ${cause}`, 500);
+        assert.equal(note.text, exact);
+        if (cause === 'window change') assert.equal(note.ver, ver);
+      } finally { if (E.mini) await key('ESC'); }
+    });
+  }
+}

@@ -8,7 +8,13 @@
 (define md-edit--list-box (regexp "^([ \\t]*)(?:[-+*]|\\d+[.)])[ \\t]+(?:(\\[[ xX]\\])(?:[ \\t]+|$))?"))
 (define md-edit--counter (regexp " \\(\\d+/\\d+\\)(?=[ \\t]*$)"))
 
-(define (md-edit--line p) (buffer-substring p (md-eol p)))
+(define (md-edit--eol p)
+  (let ((end (md-eol p)))
+    (if (and (< p end) (eqv? (char-after end) #\newline) (eqv? (char-before end) #\return))
+        (- end 1)
+        end)))
+
+(define (md-edit--line p) (buffer-substring p (md-edit--eol p)))
 (define (md-edit--ordinary? p) (eq? (markdown-line-context p) 'text))
 
 (define (markdown-list-continuation . literal)
