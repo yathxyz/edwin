@@ -5,9 +5,11 @@
 // the same path from applyBatch.
 import { createRequire } from 'node:module';
 import { ProtoError } from './proto.mts';
+import { sha256 } from './files.mts';
 import { randomId } from './journal.mts';
+import type { BatchLine } from './journal.mts';
 import { afterOps as anchorsAfterOps, snapshot as anchorsSnapshot } from './anchors.mts';
-import type { By, EditsMsg, Op, Undo } from './proto.mts';
+import type { By, EditsMsg, GuardedEditMsg, Op, Undo } from './proto.mts';
 import type { HistEntry, SBuf, UndoTag } from './buffers.mts';
 import type { Client } from './session.mts';
 import type { Thread } from './threads.mts';
@@ -27,19 +29,28 @@ export const HASH_EVERY = 50;
    event loop and on every frame's main thread, so a 10 MB buffer stalled every client for 200 ms each 50 edits.
    The interval stays a multiple of HASH_EVERY, and a client checks a hash only when one is sent (R7.14). */
 export const HASH_SPAN = 256 * 1024;
+/* Successful guarded replies retained per live source, in commit order. */
+const GUARDED_RESULTS = 1024;
 export const hashDue = (ver: number, len: number): boolean => ver % (HASH_EVERY * Math.max(1, Math.ceil(len / HASH_SPAN))) === 0;
 
 /* An edit as the session checked it (R7.11). */
 export interface EditRequest { base: number; seq: number; ops: Op[]; undo: Undo | undefined }
-export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null; replayAt?: number }
+export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null; replayAt?: number; guarded?: true }
 /* An undo group (R6.19). */
 export interface UndoGroup { cid: string | null; g: string | number }
 
 const originOf = (by: By) => (by.kind === 'disk' ? 'disk' : by.kind === 'server' ? 'server' : by.kind === 'agent' ? 'agent' : 'remote');
 
+interface GuardedResult { fingerprint: string; ver: number }
+const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringify([msg.base, msg.ops, msg.undo.g, msg.undo.of]));
+const batchLine = ({ ver, cid, seq, by, ops, undo, at, guarded }: HistEntry): BatchLine =>
+  ({ t: 'b', ver, cid, seq, by, ops, undo, at, guarded });
+const unsubscribed = (buf: string): ProtoError => new ProtoError('no_buffer', `no subscribed source ${JSON.stringify(buf)}`);
+
 export class Sequencer {
   declare Ed: Ed;
   declare log: Log;
+  private readonly guardedResults = new WeakMap<SBuf, Map<string, GuardedResult>>();
   /* Installed by threads.mts (R4.41). */
   declare holdOf: ((sb: SBuf) => Thread | null) | undefined;
   declare flushHold: ((sb: SBuf) => void) | undefined;
@@ -68,32 +79,43 @@ export class Sequencer {
   /* Check and apply OPS (already against the current text) to SB as one sequenced batch by BY.
      Returns the history entry. Throws ProtoError bad_edit with nothing applied (every op is checked
      against the text before the rope changes). */
-  applyBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null, replayAt }: BatchOpts = {}): HistEntry {
-    const Ed = this.Ed;
+  applyBatch(sb: SBuf, ops: Op[], by: By, opts: BatchOpts = {}): HistEntry {
     /* A thread holding SB (R4.41) has its pending edits sequenced first, so the history stays in rope order. */
     if (sb.hold && this.flushHold) this.flushHold(sb);
+    const entry = this.prepareBatch(sb, ops, by, opts);
+    this.applyPreparedBatch(sb, entry, opts.replayAt !== undefined);
+    return entry;
+  }
+
+  private prepareBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null, replayAt, guarded }: BatchOpts): HistEntry {
     /* OT.check reads one op off the rope itself; joining the rope into a string first cost a 10 MB buffer 5 ms
        an edit. */
     try { OT.check(sb.ed.rope, ops); } catch (e) { throw new ProtoError('bad_edit', e.message); }
-    const len = sb.ed.rope.length;
-    const anchorsBefore = anchorsSnapshot(sb);
+    return { ver: sb.ver + 1, cid, seq, by, ops, undo: undo || undefined, at: replayAt ?? Date.now(), len: sb.ed.rope.length, bytes: JSON.stringify(ops).length, guarded };
+  }
+
+  private applyPreparedBatch(sb: SBuf, entry: HistEntry, replaying: boolean): void {
+    const { by, ops, guarded, ver, cid, seq } = entry, Ed = this.Ed;
+    // Guarded text is already durable: unlike an ordinary tentative batch, it cannot roll back.
+    const anchorsBefore = !guarded && !replaying ? anchorsSnapshot(sb) : null;
     Ed.withOrigin(originOf(by), () => {
-      const save = Ed.E.inhibitRO; Ed.E.inhibitRO = true;
+      const save = Ed.E.inhibitRO, hooks = Ed.E.inhibitModHooks;
+      Ed.E.inhibitRO = true;
+      if (guarded) Ed.E.inhibitModHooks = true; // Hooks must not change the checked splice sequence.
       try { for (const [pos, del, ins] of ops) Ed.editText(sb.ed, pos, del.length, ins); }
-      finally { Ed.E.inhibitRO = save; }
+      finally { Ed.E.inhibitRO = save; if (guarded) Ed.E.inhibitModHooks = hooks; }
     });
-    sb.ver++;
-    const entry: HistEntry = { ver: sb.ver, cid, seq, by, ops, undo: undo || undefined, at: replayAt ?? Date.now(), len, bytes: JSON.stringify(ops).length };
+    sb.ver = ver;
     /* The shared anchors follow the batch (R9.12); the copy lets a failed journal line roll them back. */
-    if (anchorsBefore) { entry.anchorsBefore = anchorsBefore; anchorsAfterOps(sb, ops, by); }
+    if (anchorsBefore) entry.anchorsBefore = anchorsBefore;
+    anchorsAfterOps(sb, ops, by);
     /* The clients attached now get this batch as edits once it is journaled; one that opens in between gets
        it from the replay instead (open{since} reads the history), so nobody sees it twice. */
-    if (replayAt === undefined) entry.recipients = [...sb.clients];
+    if (!replaying && !guarded) entry.recipients = [...sb.clients];
     sb.history.push(entry, sb.ed.rope);
     if (cid !== null && seq !== null) { let m = sb.seqIndex.get(cid); if (!m) { m = new Map(); sb.seqIndex.set(cid, m); } m.set(seq, sb.ver); }
-    if (replayAt === undefined) sb.touched();
-    else this.trim(sb);
-    return entry;
+    if (replaying) this.trim(sb);
+    else if (!guarded) sb.touched();
   }
 
   /* Record OPS, already applied to SB's rope by a thread (R4.41), as one sequenced batch by BY: the history
@@ -154,6 +176,56 @@ export class Sequencer {
     await this.commit(sb, entry, client);
   }
 
+  /* A checked physical-source write, never OT. A hold releases only after sequencing its own
+     edits; a tentative head is not a valid precondition until its journal promise settles. */
+  async guardedEdit(client: Client, msg: GuardedEditMsg): Promise<number> {
+    if (client.kind !== 'frame' || client.caps.guardedEdit !== true)
+      throw new ProtoError('bad_request', 'guarded-edit requires an editor frame that negotiated it');
+    const { buf, incarnation, base, rid, ops, undo } = msg;
+    const { server } = client, buffers = server.buffers;
+    const sb = buffers.byId.get(buf);
+    const subscription = sb && client.guardedSource(sb);
+    if (!sb || !subscription) throw unsubscribed(buf);
+    const key = `${client.cid}:${rid}`;
+    for (;;) {
+      if (server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
+      server.debugger?.checkViewAccess(client, buf);
+      if (buffers.byId.get(buf) !== sb || client.guardedSource(sb) !== subscription) throw unsubscribed(buf);
+      if (sb.incarnation !== incarnation) throw new ProtoError('stale_base', 'source incarnation changed');
+      const results = this.guardedResults.get(sb);
+      const known = results?.get(key);
+      if (known) {
+        if (known.fingerprint !== guardedFingerprint(msg))
+          throw new ProtoError('bad_request', 'guarded-edit rid was already used for a different edit');
+        return known.ver;
+      }
+      if (sb.hold) { await this.waitHeld(sb); continue; }
+      const pending = sb.history.entries.get(sb.ver)?.pending;
+      if (pending) {
+        try { await pending; } catch { /* the failed batch rolls back and the buffer becomes read-only */ }
+        continue;
+      }
+      if (base !== sb.ver) throw new ProtoError('stale_base', `expected source version ${base}, found ${sb.ver}`);
+      buffers.checkHistoryWrite(sb);
+      if (sb.ed.readOnly || !sb.journal) throw new ProtoError('read_only', 'the source is not writable and journaled');
+      if (!ops.some(([, del, ins]) => del || ins)) throw new ProtoError('bad_edit', 'guarded-edit needs a text change');
+      const entry = this.prepareBatch(sb, ops, client.by(), { cid: client.cid, undo, guarded: true });
+      const fingerprint = guardedFingerprint(msg);
+      // Do not expose a tentative rope to a thread, snapshot, or later writer. The exact checked
+      // ops are journaled and applied in one turn, with no modifying hooks and no rollback needed.
+      try { sb.journal.appendSynced(batchLine(entry)); }
+      catch (e) { throw this.journalFailure(sb, entry, e); }
+      this.applyPreparedBatch(sb, entry, false);
+      const cache = results ?? new Map<string, GuardedResult>();
+      if (!results) this.guardedResults.set(sb, cache);
+      cache.set(key, { fingerprint, ver: entry.ver });
+      // A successful batch advanced the exact base. Eviction can lose the reply, never reapply it.
+      if (cache.size > GUARDED_RESULTS) cache.delete(cache.keys().next().value!);
+      this.finishCommit(sb, entry, null, sb.clients, this.hashIf(sb));
+      return entry.ver;
+    }
+  }
+
   /* Undo ENTRY, the newest batch of SB, in place: the inverse ops applied as the server, the history entry and
      its (cid, seq) forgotten, the version stepped back. Nothing has been sent about it yet. */
   rollback(sb: SBuf, entry: HistEntry): void {
@@ -180,26 +252,35 @@ export class Sequencer {
     return true;
   }
 
+  private journalFailure(sb: SBuf, entry: HistEntry, e: NodeJS.ErrnoException): ProtoError {
+    const error = e.code || e.message;
+    this.log.error('journal', { buf: sb.id, error });
+    const reason = `journal write failed: ${error}`;
+    sb.setReadOnly(reason);
+    return new ProtoError('read_only', reason, entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
+  }
+
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */
   async commit(sb: SBuf, entry: HistEntry, sender: Client | null): Promise<void> {
     const h = this.hashIf(sb);
     const recipients = entry.recipients!; delete entry.recipients;
     if (sb.journal) {
-      try { entry.pending = sb.journal.append({ t: 'b', ver: entry.ver, cid: entry.cid, seq: entry.seq, by: entry.by, ops: entry.ops, undo: entry.undo, at: entry.at }); await entry.pending; delete entry.pending; }
+      try { entry.pending = sb.journal.append(batchLine(entry)); await entry.pending; delete entry.pending; }
       catch (e) {
         delete entry.pending;
-        /* The line did not reach the disk (ENOSPC): the batch is rolled back, so nothing is applied that a
-           restart would lose and a resend is applied afresh; the buffer goes read-only with the reason until
-           a save or restart (R16.7). */
-        this.log.error('journal', { buf: sb.id, error: e.code || e.message });
+        /* None of the failed journal group is durable (R16.7). Restore the last committed version. */
         this.rollbackThrough(sb, entry);
-        sb.setReadOnly(`journal write failed: ${e.code || e.message}`);
-        throw new ProtoError('read_only', `journal write failed: ${e.code || e.message}`, { buf: sb.id, seq: entry.seq });
+        throw this.journalFailure(sb, entry, e);
       }
-      if (entry.ver === sb.ver) this.trim(sb);
-      if (sb.journal.needsCompaction()) sb.owner.compactSoon(sb);
-    } else if (entry.ver === sb.ver) this.trim(sb);
+    }
+    this.finishCommit(sb, entry, sender, recipients, h);
+  }
+
+  private finishCommit(sb: SBuf, entry: HistEntry, sender: Client | null, recipients: Iterable<Client>, h: number | undefined): void {
+    if (entry.ver === sb.ver) this.trim(sb);
+    if (sb.journal?.needsCompaction()) sb.owner.compactSoon(sb);
     delete entry.anchorsBefore;
+    if (entry.guarded) { sb.lastGuardedSaveVersion = entry.ver; sb.touched(); }
     if (sender) sender.send(h === undefined ? { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver } : { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver, h });
     const edits = this.editsMessage(sb, entry, h);
     for (const c of recipients) if (c !== sender) c.sendBulkish(edits);
@@ -210,6 +291,7 @@ export class Sequencer {
     const msg: EditsMsg = { t: 'edits', buf: sb.id, ver: entry.ver, ops: entry.ops, by: entry.by };
     // A frame does not know the group for work performed on its behalf by the daemon.
     if (entry.seq === null && entry.undo) msg.undo = entry.undo;
+    if (entry.guarded) msg.guarded = true;
     if (h !== undefined) msg.h = h;
     return msg;
   }

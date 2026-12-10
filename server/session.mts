@@ -63,6 +63,7 @@ export class Client {
   declare selTimes: number[];
   private readonly calls = new Set<string>();
   private readonly frames = new Map<number, EditorFrame>();
+  private guardedSources?: WeakMap<SBuf, object>;
   private frameHigh = 0;
   private liveRid: string | null = null;
   declare reader: LineReader;
@@ -93,6 +94,16 @@ export class Client {
     return { kind: 'web', cid: this.cid, device: this.device };
   }
   deadlineMs(): number { return this.kind === 'cli' ? DEADLINE_CLI_MS : DEADLINE_FRAME_MS; }
+
+  /* A queued command cannot inherit a later subscription after close/open on the same connection. */
+  guardedSource(sb: SBuf): object | undefined {
+    if (this.closed || !this.buffers.has(sb)) return undefined;
+    const sources = this.guardedSources ??= new WeakMap();
+    let token = sources.get(sb);
+    if (!token) sources.set(sb, token = {});
+    return token;
+  }
+  detachGuardedSource(sb: SBuf): void { this.guardedSources?.delete(sb); }
 
   /* ---------- sending ---------- */
   /* Small frames: queued and written as the socket allows. */
@@ -162,8 +173,10 @@ export class Client {
         case 'open': return this.onOpen(msg);
         case 'close': { const sb = this.server.buffers.live(str(msg, 'buf')); if (sb) this.server.buffers.close(this, sb); return; }
         case 'edit': return this.onEdit(msg);
+        case 'guarded-edit': return this.onGuardedEdit(msg);
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
+        case 'projected-save': return this.onProjectedSave(msg);
         case 'call': return this.onCall(msg);
         case 'editor-frame-close': {
           const id = int(msg, 'frame');
@@ -198,6 +211,7 @@ export class Client {
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
+    if (kind === 'frame' && this.caps.guardedEdit === true) caps.guardedEdit = true;
     this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
@@ -218,17 +232,26 @@ export class Client {
   }
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
+    const incarnation = str(msg, 'incarnation', true);
     this.server.debugger?.checkViewAccess(this, buf);
     const boundedBytes = int(msg, 'boundedBytes', true);
     if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
       throw new ProtoError('bad_request', 'Invalid bounded open');
-    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, create: msg.create === true, boundedBytes });
+    return this.server.buffers.open(this, msg as WireMessage & { buf: string }, { rid, since, incarnation, create: msg.create === true, boundedBytes });
   }
   onEdit(msg: WireMessage): Promise<void> {
     const buf = str(msg, 'buf'), base = int(msg, 'base'), seq = int(msg, 'seq');
     const ops = opsOf(msg), undo = undoOf(msg);
     const sb = this.server.buffers.get(buf);
     return this.server.buffers.seq.edit(this, sb, { base, seq, ops, undo }).catch(e => { if (e instanceof ProtoError) { e.extra = { buf: sb.id, seq, ...e.extra }; } throw e; });
+  }
+  private async onGuardedEdit(msg: WireMessage): Promise<void> {
+    const rid = ridOf(msg), buf = str(msg, 'buf'), incarnation = str(msg, 'incarnation'), base = int(msg, 'base');
+    const ops = opsOf(msg), undo = undoOf(msg);
+    if (!rid || !incarnation || !Number.isSafeInteger(base) || !undo)
+      throw new ProtoError('bad_request', 'guarded-edit needs a rid, source incarnation, exact base and undo group');
+    const ver = await this.server.buffers.seq.guardedEdit(this, { t: 'guarded-edit', rid, buf, incarnation, base, ops, undo });
+    this.send({ t: 'result', rid, value: { ver } });
   }
   onSel(msg: WireMessage): void {
     const buf = str(msg, 'buf');
@@ -240,6 +263,19 @@ export class Client {
     if (!sb || !Array.isArray(msg.ranges)) return;
     const out: SelOutMsg = { t: 'sel', buf: sb.id, by: this.by(), ranges: msg.ranges };
     for (const c of sb.clients) if (c !== this) c.sendBulkish(out);
+  }
+  private async onProjectedSave(msg: WireMessage): Promise<void> {
+    const rid = ridOf(msg), buf = str(msg, 'buf'), file = str(msg, 'file');
+    const incarnation = str(msg, 'incarnation'), base = int(msg, 'base'), permit = str(msg, 'permit', true);
+    if (this.kind !== 'frame' || this.caps.guardedEdit !== true || !rid || !Number.isSafeInteger(base))
+      throw new ProtoError('bad_request', 'projected-save needs negotiated guarded editing, a rid, and an exact source version');
+    const buffers = this.server.buffers, sb = buffers.live(buf);
+    if (!sb) throw new ProtoError('no_buffer', `${file}: no live source to save`);
+    const request = { client: this, buf, file, incarnation, base };
+    const value = permit === undefined ? await buffers.prepareProjectionSave(sb, request)
+      : await buffers.save(sb, undefined, { projection: { ...request, permit } });
+    if (permit !== undefined && sb.serverEdit) sb.serverEdit.saved = true;
+    this.send({ t: 'result', rid, value });
   }
   async onFileOperation(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf');

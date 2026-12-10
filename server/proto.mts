@@ -147,6 +147,7 @@ export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean; rep
 /* A buffer's meta (§7.3), as SBuf.meta() builds it. */
 export interface WireAnchor { id: string; pos: number; label?: string }
 export interface Meta {
+  incarnation: string;
   file: string | null;
   mode: string;
   modified: boolean;
@@ -165,14 +166,15 @@ export interface Meta {
 export interface HelloMsg { t: 'hello'; proto: number; cid: string; kind: ClientKind; device?: string; session?: string; caps?: Record<string, unknown>; client?: string }
 export interface PingMsg { t: 'ping'; rid?: string }
 export interface PongMsg { t: 'pong'; rid?: string }
-export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number; create?: boolean }
+export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number; incarnation?: string; create?: boolean }
 export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
+export interface GuardedEditMsg { t: 'guarded-edit'; rid: string; buf: string; incarnation: string; base: number; ops: Op[]; undo: Undo }
 export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
 export interface SaveMsg { t: 'save' | 'revert' | 'set-file-coding'; rid?: string; buf: string; coding?: EdFileCoding }
 export interface CallMsg { t: 'call'; rid: string; frame?: number; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
-export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;
+export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;
 
 /* Server → client. */
 export interface WelcomeMsg { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
@@ -180,14 +182,14 @@ export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
 export type ResultMsg = { t: 'result'; rid?: string } & ({ value: unknown; error?: never; msg?: string; out?: string } | { error: Condition; value?: never; msg?: string; out?: string });
-export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number }
+export interface OpenedMsg { t: 'opened'; rid?: string; buf: string; ver: number; incarnation: string }
 export interface SnapMsg { t: 'snap'; rid?: string; buf: string; ver: number; text: string; meta: Meta; more?: true }
 export interface ChunkMsg { t: 'chunk'; rid?: string; buf: string; text: string; more: boolean }
 export type MetaMsg = { t: 'meta'; buf: string } & Meta;
 export interface MovedMsg { t: 'moved'; buf: string; to: string }
 export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
-export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number }
+export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number; guarded?: true }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
 export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number; rid?: string }

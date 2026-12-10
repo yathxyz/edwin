@@ -19,9 +19,9 @@ export const COMPACT_BYTES = 4 * 1024 * 1024;
 export const COMPACT_LINES = 20000;
 
 /* ---------- the journal format (R8.1) ---------- */
-export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
+export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; lastGuardedSaveVersion?: number; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
-export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState }
+export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState; guarded?: true }
 /* A rename of the buffer (R6.1). */
 export interface MvLine { t: 'mv'; id: string; file: string | null; name: string; at: number }
 /* The shared anchors as of version ver (anchors.mts). */
@@ -46,12 +46,11 @@ export class Journal {
   declare timer: NodeJS.Timeout | null;
   declare lines: number;
   declare bytes: number;
-  declare syncing: Promise<void> | null;
   declare closed: boolean;
   declare failed: Error | undefined;
   private compactBytes = COMPACT_BYTES;
   private compactLines = COMPACT_LINES;
-  constructor(file: string) { this.file = file; this.fd = null; this.pending = []; this.timer = null; this.lines = 0; this.bytes = 0; this.syncing = null; this.closed = false; }
+  constructor(file: string) { this.file = file; this.fd = null; this.pending = []; this.timer = null; this.lines = 0; this.bytes = 0; this.closed = false; }
   open(): this {
     if (this.fd === null) {
       this.fd = fs.openSync(this.file, 'a', 0o600);
@@ -112,39 +111,43 @@ export class Journal {
       if (!this.timer) this.timer = setTimeout(() => this.flush(), GROUP_COMMIT_MS);
     });
   }
+  /* A guarded edit must know the sync outcome before touching the rope. Keep any earlier journal
+     lines ordered before it in the same disk write. */
+  appendSynced(obj: JournalLine): void {
+    this.open();
+    if (!this.failed) this.flush(JSON.stringify(obj) + '\n');
+    if (this.failed) throw this.failed;
+  }
   /* Write every pending line, one fdatasync for all of them. */
-  flush(): Promise<void> {
+  private flush(finalLine = ''): void {
+    clearTimeout(this.timer ?? undefined);
     this.timer = null;
     const batch = this.pending; this.pending = [];
-    if (!batch.length) return Promise.resolve();
-    const run = async () => {
-      let failed: Error | null = null, start: number | null = null;
-      try {
-        const data = Buffer.from(batch.map(b => b.line).join(''), 'utf8');
-        start = fs.fstatSync(this.fd!).size;
-        /* Test hooks (R16.7): EDWIND_FAULT=enospc-journal fails every append as a full disk does;
-           enospc-journal-partial writes the lines and then fails, as a failing fdatasync does. */
-        const fault = process.env.EDWIND_FAULT;
-        if (fault === 'enospc-journal') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-        let off = 0;
-        while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);
-        if (fault === 'enospc-journal-partial') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-        fs.fdatasyncSync(this.fd!);
-        this.lines += batch.length; this.bytes += data.length;
-      } catch (e) {
-        failed = e;
-        /* Whatever of the group reached the file is taken back, so a restart never replays a batch that was
-           refused; from here on every append fails until a save makes a new journal. */
-        if (start !== null) { try { fs.ftruncateSync(this.fd!, start); fs.fdatasyncSync(this.fd!); } catch (e2) { /* the disk is in trouble */ } }
-        this.failed = e;
-      }
-      for (const b of batch) failed ? b.reject(failed) : b.resolve();
-    };
-    this.syncing = run();
-    return this.syncing;
+    if (!batch.length && !finalLine) return;
+    let failed: Error | null = null, start: number | null = null;
+    try {
+      const data = Buffer.from(batch.length ? batch.map(b => b.line).join('') + finalLine : finalLine, 'utf8');
+      start = fs.fstatSync(this.fd!).size;
+      /* Test hooks (R16.7): EDWIND_FAULT=enospc-journal fails every append as a full disk does;
+         enospc-journal-partial writes the lines and then fails, as a failing fdatasync does. */
+      const fault = process.env.EDWIND_FAULT;
+      if (fault === 'enospc-journal') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      let off = 0;
+      while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);
+      if (fault === 'enospc-journal-partial') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      fs.fdatasyncSync(this.fd!);
+      this.lines += batch.length + Number(!!finalLine); this.bytes += data.length;
+    } catch (e) {
+      failed = e;
+      /* Whatever of the group reached the file is taken back, so a restart never replays a batch that was
+         refused; from here on every append fails until a save makes a new journal. */
+      if (start !== null) { try { fs.ftruncateSync(this.fd!, start); fs.fdatasyncSync(this.fd!); } catch (e2) { /* the disk is in trouble */ } }
+      this.failed = e;
+    }
+    for (const b of batch) failed ? b.reject(failed) : b.resolve();
   }
-  /* Flush now and wait (shutdown). */
-  async drain(): Promise<void> { if (this.timer) { clearTimeout(this.timer); this.timer = null; } await this.flush(); }
+  /* Flush now (shutdown). */
+  async drain(): Promise<void> { this.flush(); }
   close(): void { if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* closed */ } this.fd = null; } this.closed = true; }
   needsCompaction(): boolean { return this.bytes > this.compactBytes || this.lines > this.compactLines; }
 }
