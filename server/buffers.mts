@@ -740,7 +740,10 @@ export class Buffers {
       let r: ReturnType<typeof saveAtomic>;
       const checked = !!projection || sb.requiresExplicitSave || (automatic && !!before.revision);
       try { r = saveAtomic(file, text, format, before, checked ? () => { this.checkSavePath(sb); } : undefined); }
-      catch (e) { this.log.error('save', { buf: sb.id, error: e.code || e.message }); throw new ProtoError('refused_path', `save failed: ${osMessage(e)}`); }
+      catch (e) {
+        this.log.error('save', { buf: sb.id, error: e.code || e.message });
+        throw new ProtoError('refused_path', `save failed: ${checked ? osMessage(e) : e.code || e.message}`);
+      }
       const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
       const state = {
         disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision },
