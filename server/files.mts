@@ -75,7 +75,7 @@ function readAtMost(fd: number, initial: number, limit: number, exceeded: () => 
 export interface TextFile { text: string; disk: DiskFormat; bytes: number }
 export interface TextReadOptions { limit?: number; coding?: EdFileCoding; known?: DiskFormat; check?: (fd: number) => void; followSymlink?: boolean }
 
-const checkedSaves = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+export const checkedSaves = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
 const permissions = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}`;
 const entryRevision = (s: fs.BigIntStats) => `${permissions(s)}:${s.nlink}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 // A frame may compare these receipts without performing I/O. Old journals or
@@ -217,9 +217,12 @@ export function saveAtomic(real: string, text: string, format: EdFileFormat, bef
       }
       fs.fsyncSync(fd);
       const staged = fs.fstatSync(fd, { bigint: true });
+      checkedEntry(real, target, parent, expected, true);
       checkAuthority();
       checkDir();
-      checkedEntry(real, target, parent, expected, true);
+      // Check other pathnames (e.g. a source and target's spelling) after the potentially
+      // long content hash, then cheaply test the same entry again before publication.
+      checkedEntry(real, target, parent, expected, false);
       if (entryRevision(fs.lstatSync(stage, { bigint: true })) !== entryRevision(staged))
         throw new FileError('refused_path', `${real}: staging file changed`);
       if (existing) fs.renameSync(stage, target);

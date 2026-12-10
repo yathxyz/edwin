@@ -194,7 +194,7 @@ export interface KilledMsg { t: 'killed'; buf: string }
 export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number }
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number; guarded?: true }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
-export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
+export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number; tangleDiff?: string }
 export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number; rid?: string }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }

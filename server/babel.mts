@@ -10,6 +10,7 @@ import { checkSaveRevision, FileError, sameFormat, tangleEntryKey } from './file
 import type { Server, SchemeValue } from './main.mts';
 import type { SBuf, Moved } from './buffers.mts';
 import type { SchemeGen } from './threads.mts';
+import { installMaterialization } from './babel-materialize.mts';
 import type { By } from './proto.mts';
 
 import '../src/babel-core.ts';
@@ -23,6 +24,13 @@ export async function install(srv: Server): Promise<void> {
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
   const jobs: EdJobs = srv.Ed.jobs;
   const targetWrites = new Map<string, Promise<void>>();
+  const serialize = (file: string, write: () => Promise<void>) => {
+    const work = (targetWrites.get(file) ?? Promise.resolve()).then(write);
+    const tail = work.catch(() => {});
+    targetWrites.set(file, tail);
+    return work.finally(() => { if (targetWrites.get(file) === tail) targetWrites.delete(file); });
+  };
+  installMaterialization(srv, serialize);
 
   installReader(L, 'server');
   const drawing = globalThis.EdDrawing;
@@ -83,7 +91,7 @@ export async function install(srv: Server): Promise<void> {
       const ids: string[] = [];
       for (const { sb, f, file, t, format } of targets) {
         // Resolve aliases before queuing, and serialize only this target. Ordinary edits can still run.
-        writing = (targetWrites.get(file) ?? Promise.resolve()).then(async () => {
+        writing = serialize(file, async () => {
           ctx.throwIfCancelled();
           if (sb.file !== file || srv.buffers.byJid.get(sb.jid) !== sb)
             throw new S.SchemeError('file-error', `${f}: tangle target moved or closed`, []);
@@ -106,11 +114,8 @@ export async function install(srv: Server): Promise<void> {
             throw e;
           }
         });
-        const tail = writing.catch(() => {});
-        targetWrites.set(file, tail);
         try { await writing; }
         finally {
-          if (targetWrites.get(file) === tail) targetWrites.delete(file);
           ctx.setPlaceholder();
           writing = undefined;
         }

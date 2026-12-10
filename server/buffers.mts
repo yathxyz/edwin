@@ -236,7 +236,9 @@ export interface BufferEvents {
   afterBatch: [sb: SBuf, entry: HistEntry];
   killed: [sb: SBuf];
   created: [sb: SBuf];
+  closed: [sb: SBuf, client: Client];
   saved: [sb: SBuf];
+  explicitSave: [sb: SBuf, file: string, ver: number, text: string];
   renamed: [fromReal: string, toReal: string];
 }
 type Listener = (...args: any[]) => void; // any: one map holds the listeners of every event
@@ -739,6 +741,7 @@ export class Buffers {
   close(client: Client, sb: SBuf): void {
     sb.clients.delete(client); client.buffers.delete(sb); sb.grants.delete(client);
     this.seq.cancelHeld(client, sb);
+    this.emit('closed', sb, client);
   }
   detachAll(client: Client): void { for (const sb of client.buffers) this.close(client, sb); }
   /* A loaded buffer by id, else no_buffer. */
@@ -872,6 +875,9 @@ export class Buffers {
       this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
       this.watcher.add(sb);
       this.emit('saved', sb);
+      // Only a subscriber's explicit save (ordinary or projected). `saved` also reports
+      // auto-reverts, autosaves and programmatic writes; none may drive derived outputs.
+      if (grant && !automatic && !expected) this.emit('explicitSave', sb, file, ver, text);
       if (sb.journal) await this.compact(sb).catch(e => this.log.error('compact', { buf: sb.id, error: e.code || e.message }));
       return { buf: sb.id, ver, saved: true };
     });
@@ -926,6 +932,12 @@ export class Buffers {
     else if (sb.journal) this.writeSaved(sb);
     sb.setDiskChanged(null);
     this.emit('saved', sb);
+  }
+  /* Adopt our own checked output exactly like a disk refresh. Caller holds the file queue;
+     install the known disk identity before the first journal wait or watcher notification. */
+  adoptMaterialized(sb: SBuf, published: TextFile, hash: string): Promise<void> {
+    sb.disk = published.disk.identity;
+    return this.takeDisk(sb, published, published.text, hash, undefined);
   }
   diskChanged(sb: SBuf, r: TextFile): void {
     sb.runFileOp(async () => {
