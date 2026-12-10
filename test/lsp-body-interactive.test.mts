@@ -728,3 +728,57 @@ test('checked publication revalidates the allocated URI after source edit hooks'
     assert.equal(sent('textDocument/didClose', doc.uri).length, 1);
   } finally { Ed.hooks.checkEdit = orig; }
 });
+
+test('review 1: a whole-body format keeps shifted rows, their prefix and EOL, and both views’ markers', async () => {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({});
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  const opener = '> ~~~python\r\n', closer = '\r\n> ~~~\r\n';
+  const raw = opener + '> a\r\n  > keep\n> z' + closer;
+  const note = L.call('find-file', [put('format-shifted-row.md', raw)]);
+  note.text = raw;
+  note.pt = raw.indexOf('keep') + 1;
+  const sibling = Ed.makeFenceExcerpt(note, note.pt, 'Observer of shifted row');
+  await command('markdown-edit-code-body');
+  const b = E.current;
+  const logical = 'a\r\nkeep\nz';
+  assert.equal(b.text, logical);
+  const offset = logical.indexOf('keep') + 2;
+  const markers = [b.marker(offset, 'before'), sibling.marker(offset, 'after')];
+  answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(2, 1) }, newText: 'A\nnew\nkeep\nZ' }] });
+  await command('eglot-format-buffer');
+  const formatted = 'A\r\nnew\r\nkeep\nZ';
+  assert.equal(note.text, opener + '> A\r\n> new\r\n  > keep\n> Z' + closer, E.echo);
+  assert.equal(b.text, formatted);
+  assert.equal(sibling.text, formatted);
+  assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), markers.map(() => [formatted.indexOf('keep') + 2, false]));
+  await command('undo');
+  assert.equal(note.text, raw);
+  assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), markers.map(() => [offset, false]));
+
+  answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(2, 1) }, newText: 'a\nkeep\nz\n' }] });
+  await command('eglot-format-buffer');
+  assert.equal(b.text, logical + '\r\n', E.echo);
+  assert.equal(note.text, raw.slice(0, -closer.length) + '\r\n> ' + closer);
+});
+
+test('review 2: formatting extends a compact quote prefix without dropping its indentation', async () => {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({});
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  const opener = '> ~~~python\n', closer = '\n> ~~~\n';
+  const raw = opener + '  >x' + closer;
+  const note = L.call('find-file', [put('format-compact-prefix.md', raw)]);
+  note.pt = raw.indexOf('x');
+  await command('markdown-edit-code-body');
+  const b = E.current;
+  assert.equal(b.text, 'x');
+  answer({ [FORMAT]: [{ range: range(0, 0, 0), newText: ' ' }] });
+  await command('eglot-format-buffer');
+  assert.equal(note.text, opener + '  >  x' + closer, E.echo);
+  assert.equal(b.text, ' x');
+  await command('undo');
+  assert.equal(note.text, raw);
+});

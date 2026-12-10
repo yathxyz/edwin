@@ -1363,8 +1363,8 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   const oldPrefix = rope.slice(r.start + a.start, aSource);
   // Splitting at a nonempty line's start leaves the existing text and its
   // original spelling of the prefix together on the right.
-  const rightEdge = final > 0 && i === j && pos === a.logical && last === pos &&
-    to < Math.min(r.end, physicalContentEnd(rope, eol(rope, to)));
+  const tail = final > 0 && to < Math.min(r.end, physicalContentEnd(rope, eol(rope, to)));
+  const rightEdge = final > 0 && i === j && pos === a.logical && tail && (last === pos || !!d.validate);
   const { minIndent, quotePadding } = d.bounds, limit = excerptPrefixLimit(prefix);
   const spellPrefix = (original: string, leading: string, code: string, tail: boolean) => {
     if (original === prefix) return original;
@@ -1372,8 +1372,17 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
     // edited row in that container; elsewhere the bounded head suffices.
     const rest = tail && (minIndent || code.length < limit)
       ? rope.slice(to, Math.min(eol(rope, to), r.end, minIndent ? r.end : to + limit)) : '';
-    const row = original + leading + (minIndent ? code : code.slice(0, limit)) + rest;
-    return fenceLinePrefix(row, prefix, minIndent, quotePadding) === original.length ? original : prefix;
+    const body = leading + (minIndent ? code : code.slice(0, limit)) + rest;
+    const spells = (head: string) => fenceLinePrefix(head + body, prefix, minIndent, quotePadding) === head.length;
+    if (spells(original)) return original;
+    // Only the trailing structural spaces can be missing. Fill that width
+    // without replacing the older row's spelling of its quote nesting.
+    const extra = prefix.length - prefix.lastIndexOf('>') - (original.length - original.lastIndexOf('>'));
+    if (extra > 0) {
+      const extended = original + ' '.repeat(extra);
+      if (spells(extended)) return extended;
+    }
+    return denyExcerpt(c.view, "Edit cannot preserve the row prefix in the fence's Markdown container.");
   };
   if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
     // Both sides are complete rows. Preserve the surviving right row, and
@@ -1397,8 +1406,10 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   const before = oldPrefix.length - shared, after = firstPrefix.length - shared;
   const separate = pos !== a.logical && (before !== 0 || after !== 0);
   let encoded = (separate ? '' : firstPrefix.slice(shared)) + parts[0];
+  const keepRight = j > i && (!d.validate || tail || last === z.logical);
+  const paired = keepRight ? j - i - 1 : j - i;
   for (let k = 1; k <= final; k++) {
-    const l = k === final && (j > i || rightEdge) ? z : i + k < j ? m.at(i + k) : undefined;
+    const l = k === final && (keepRight || rightEdge) ? z : k <= paired ? m.at(i + k) : undefined;
     const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], k === final) : prefix;
     encoded += '\n' + head + parts[k];
   }

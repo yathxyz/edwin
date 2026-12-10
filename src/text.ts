@@ -49,6 +49,7 @@ class Rope {
   declare static diffLines: (a: string, b: string, limit?: number) => [number, number, string][];
   declare static view: (read: () => EdTextViewRange | null) => EdTextReader;
   declare static changedLines: (a: string, b: string, limit?: number) => [number, number][];
+  declare static lineHunks: RopeConstructor['lineHunks'];
   constructor(s?: string) {
     this.ch = []; this.nl = [];
     this.off = new Int32Array(16); this.nlo = new Int32Array(16);
@@ -496,7 +497,7 @@ function lines(s: string) {
   for (let i = 0; ;) { const j = s.indexOf('\n', i); if (j < 0) { if (i < s.length) out.push(s.slice(i)); return out; } out.push(s.slice(i, j + 1)); i = j + 1; }
 }
 /* Hunks [a0, a1, b0, b1] (A[a0, a1) replaced by B[b0, b1)) of line arrays A and B, or null past the limits. */
-function hunks(A: string[], B: string[], limit: number): number[][] | null {
+function hunks(A: string[], B: string[], limit = LIMIT): EdLineHunk[] | null {
   let pre = 0; while (pre < A.length && pre < B.length && A[pre] === B[pre]) pre++;
   let suf = 0; while (suf < A.length - pre && suf < B.length - pre && A[A.length - 1 - suf] === B[B.length - 1 - suf]) suf++;
   const N = A.length - pre - suf, M = B.length - pre - suf;
@@ -505,7 +506,10 @@ function hunks(A: string[], B: string[], limit: number): number[][] | null {
   const ids = new Map<string, number>(), a = new Int32Array(N), b = new Int32Array(M);
   const id = (l: string) => { let k = ids.get(l); if (k === undefined) ids.set(l, k = ids.size); return k; };
   for (let i = 0; i < N; i++) a[i] = id(A[pre + i]);
-  for (let i = 0; i < M; i++) b[i] = id(B[pre + i]);
+  const distinct = ids.size;
+  let shared = false;
+  for (let i = 0; i < M; i++) if ((b[i] = id(B[pre + i])) < distinct) shared = true;
+  if (!shared) return [[pre, pre + N, pre, pre + M]];
   const MAX = Math.min(N + M, MAX_D), off = MAX + 1, V = new Int32Array(2 * MAX + 3);
   /* trace[d]: V before step d, the band of diagonals -d-1 .. d+1 that step reads */
   const trace: Int32Array[] = [];
@@ -523,7 +527,7 @@ function hunks(A: string[], B: string[], limit: number): number[][] | null {
   }
   if (!done) return null;
   /* Walk back from (N, M), one edit per step; consecutive edits join into one hunk. */
-  const out: number[][] = [];
+  const out: EdLineHunk[] = [];
   let x = N, y = M;
   for (let d = trace.length - 1; d > 0; d--) {
     const v = trace[d], at = (k: number) => v[k + d + 1], k = x - y;
@@ -539,6 +543,7 @@ function hunks(A: string[], B: string[], limit: number): number[][] | null {
   for (const h of out) { h[0] += pre; h[1] += pre; h[2] += pre; h[3] += pre; }
   return out;
 }
+Rope.lineHunks = hunks;
 const isLow = (c: number) => c >= 0xDC00 && c <= 0xDFFF;
 function diffLines(a: string, b: string, limit = LIMIT) {
   const ops: [number, number, string][] = [];

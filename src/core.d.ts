@@ -719,6 +719,7 @@ interface EdTextViewMap {
   at(i: number): EdTextViewLine;
   lineAt(p: number, key?: 'logical' | 'start'): number;
 }
+type EdLineHunk = [a0: number, a1: number, b0: number, b1: number];
 interface RopeConstructor {
   new(s?: string): Rope;
   prototype: Rope;
@@ -731,6 +732,8 @@ interface RopeConstructor {
   diffLines(a: string, b: string, limit?: number): [pos: number, del: number, ins: string][];
   /* the lines of B that differ from A, as [first, end) ranges of B's lines from 0; a deletion changes none */
   changedLines(a: string, b: string, limit?: number): [first: number, end: number][];
+  /* changed runs in two arrays of row identities, in ascending order, or null past the work limit */
+  lineHunks(a: string[], b: string[], limit?: number): EdLineHunk[] | null;
 }
 
 /* ---------- editor: buffers and markers (editor-core.ts) ---------- */

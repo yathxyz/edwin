@@ -2210,6 +2210,65 @@ function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): F
   return out;
 }
 
+function addTrimmedOp(ops: EdEditOp[], at: number, old: string, text: string) {
+  const n = Math.min(old.length, text.length);
+  let pre = 0; while (pre < n && old.charCodeAt(pre) === text.charCodeAt(pre)) pre++;
+  if (pre && (!textGap(old, pre) || !textGap(text, pre))) pre--;
+  let suf = 0; while (suf < n - pre && old.charCodeAt(old.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
+  if (suf && (!textGap(old, old.length - suf) || !textGap(text, text.length - suf))) suf--;
+  if (pre + suf !== old.length || pre + suf !== text.length)
+    ops.push([at + pre, old.length - pre - suf, text.slice(pre, text.length - suf)]);
+}
+
+function formattingRows(text: string) {
+  const rows: string[] = [], starts: number[] = [];
+  let p = 0;
+  for (const m of text.matchAll(/\r\n|[\r\n]/g)) {
+    starts.push(p); rows.push(text.slice(p, m.index));
+    p = m.index + m[0].length;
+  }
+  if (p < text.length) { starts.push(p); rows.push(text.slice(p)); }
+  starts.push(text.length);
+  return { rows, starts, end: (i: number) => starts[i] + rows[i].length };
+}
+
+/* Find the untouched rows before assigning endings, so neither their actual
+   endings nor their code and Markdown prefixes go through a splice. */
+function addFormattingOps(ops: EdEditOp[], at: number, old: string, text: string, eol: string) {
+  const a = formattingRows(old), b = formattingRows(text);
+  const hunks = globalThis.Rope.lineHunks(a.rows, b.rows);
+  if (!hunks) return 'too many differing rows to match the unchanged fence code';
+  for (let [i, i1, j, j1] of hunks) {
+    let start = a.starts[i], replacement = '';
+    // A matched final row can gain or lose an ending. Include just that
+    // ending with the adjacent hunk, not any of the row's matched content.
+    if (i && j) {
+      const ae = a.end(i - 1), be = b.end(j - 1);
+      if (ae === start && be < b.starts[j]) replacement = eol;
+      if (ae < start && be === b.starts[j]) start = ae;
+    }
+    // Pair changed complete rows here. Besides retaining their own EOLs,
+    // this keeps each row's surviving physical prefix outside the splice.
+    while (i < i1 && j < j1 && a.end(i) < a.starts[i + 1] && b.end(j) < b.starts[j + 1]) {
+      addTrimmedOp(ops, at + start, a.rows[i], b.rows[j]);
+      start = a.starts[++i];
+      j++;
+    }
+    for (let k = j; k < j1; k++) {
+      replacement += b.rows[k];
+      if (b.end(k) < b.starts[k + 1]) replacement += eol;
+    }
+    addTrimmedOp(ops, at + start, old.slice(start, a.starts[i1]), replacement);
+  }
+  // When the matched row is last on both sides, there is no adjacent hunk
+  // to carry the insertion or deletion of its ending.
+  const last = hunks.at(-1), n = a.rows.length, m = b.rows.length;
+  if (n > (last?.[1] ?? 0) && m > (last?.[3] ?? 0)) {
+    const end = a.end(n - 1), ended = b.end(m - 1) < text.length;
+    if ((end < old.length) !== ended) ops.push([at + end, old.length - end, ended ? eol : '']);
+  }
+}
+
 /* Validate against real line ends, rejecting out-of-bounds and surrogate-interior positions rather than
    translating them to a different edit. Trim only unchanged, whole characters and keep insertion order. */
 function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: readonly [number, number], formatEol?: string): EdEditOp[] | string {
@@ -2226,34 +2285,21 @@ function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: read
       if ((newUnits += x.text.length) > 2 * 1024 * 1024) return 'the fence edit is too large';
       if (!x.text.isWellFormed()) return 'the replacement contains an invalid UTF-16 sequence';
     }
-    let text = x.text;
-    if (formatEol && /[\r\n]/.test(text)) {
-      // Formatters often return LF even for CRLF input. Keep the endings of
-      // replaced rows in order. New rows inherit the local line ending.
-      let row = x.start.line;
-      text = text.replace(/\r\n|[\r\n]/g, () => {
-        const next = row + 1 < lines ? at(row + 1, 0) : -1;
-        if (row < x.end.line) row++;
-        return next < 0 ? formatEol : t.charCodeAt(next - 1) === 10 && t.charCodeAt(next - 2) === 13 ? '\r\n' : t[next - 1];
-      });
-    }
-    es.push({ s, e, text, i });
+    es.push({ s, e, text: x.text, i });
   }
   /* by place; at one place an insertion first, then the server's order */
   es.sort((a, c) => a.s - c.s || (a.e === a.s ? 0 : 1) - (c.e === c.s ? 0 : 1) || a.i - c.i);
   for (let k = 1; k < es.length; k++) if (es[k].s < es[k - 1].e) return `two edits of ${nm(fe.path)} overlap`;
-  const split = (p: number) => { const a = t.charCodeAt(p - 1), b = t.charCodeAt(p); return (isHigh(a) && isLow(b)) || (a === 13 && b === 10); };
   const ops: EdEditOp[] = [];
-  for (let k = es.length - 1; k >= 0; k--) {
-    const { s, e, text } = es[k], old = t.slice(s, e), n = Math.min(old.length, text.length);
-    let pre = 0; while (pre < n && old.charCodeAt(pre) === text.charCodeAt(pre)) pre++;
-    let suf = 0; while (suf < n - pre && old.charCodeAt(old.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
-    if (pre > 0 && split(s + pre)) pre--;
-    if (suf > 0 && split(e - suf)) suf--;
-    if (pre + suf === old.length && pre + suf === text.length) continue;
-    ops.push([s + pre, old.length - pre - suf, text.slice(pre, text.length - suf)]);
+  for (const { s, e, text } of es) {
+    const old = t.slice(s, e);
+    if (old === text) continue;
+    if (formatEol && (/[\r\n]/.test(old) || /[\r\n]/.test(text))) {
+      const failure = addFormattingOps(ops, s, old, text, formatEol);
+      if (failure) return failure;
+    } else addTrimmedOp(ops, s, old, text);
   }
-  return ops;
+  return ops.reverse();
 }
 
 /* The read target can follow an unchanged body after intervening prose edits.

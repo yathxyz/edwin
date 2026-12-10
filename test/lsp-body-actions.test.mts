@@ -322,3 +322,29 @@ test('a sole quickfix can edit the fence, but not via applyEdit or an action wit
   assert.equal(note.text, exact);
   assert.equal(note.modified, false);
 });
+
+test('review 5: a code action can replace a complete LF with CRLF', async () => {
+  Ed.deleteOtherWindows(E.sel);
+  const opener = '~~~scheme\n', closer = '\n~~~\n';
+  const raw = opener + 'a\nb' + closer;
+  const note = L.call('find-file', [put('actions-lf-to-crlf.md', raw)]);
+  note.pt = opener.length;
+  await command('markdown-edit-code-body');
+  const b = E.current;
+  const before = sent('textDocument/didOpen').length;
+  await command('eglot');
+  const opened = () => sent('textDocument/didOpen').slice(before).find(m => m.textDocument?.text === 'a\nb')?.textDocument;
+  await until(opened, 'LF body didOpen');
+  const { uri } = opened()!;
+  const conn = Ed.lsp.sessionOf(b).conn;
+  start('eglot-code-action-quickfix');
+  await nextRequest(ACTION, uri, 0);
+  await conn.request('test/reply', {
+    method: ACTION, result: [quickfix({ changes: { [uri]: [edit(0, 0, 1, 1, 'a\r\nb')] } })],
+  }, { timeout: 5000 });
+  await done();
+  assert.equal(note.text, opener + 'a\r\nb' + closer, E.echo);
+  assert.equal(b.text, 'a\r\nb');
+  await command('undo');
+  assert.equal(note.text, raw);
+});
