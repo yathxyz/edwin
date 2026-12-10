@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, diskObjectKey, tangleEntryKey, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
+import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, savedObjectKey, tangleEntryKey, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
@@ -880,7 +880,7 @@ export class Buffers {
       const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
       const state = {
         disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
-          fileIdentity: r.revision?.entry ? 'file:' + r.revision.entry.split(':', 2).join(':') : diskObjectKey(r.stat) },
+          fileIdentity: savedObjectKey(r) },
         explicitSaveThrough: sb.requiresExplicitSave ? ver : sb.fileState!.explicitSaveThrough,
       };
       sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;

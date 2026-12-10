@@ -12,7 +12,7 @@ test('Org publishes the approved literal body but an affiliated header edit cann
   note(out, 'previous\n');
   const read = () => readFileSync(join(dir.dirs.notes, out), 'utf8');
   const source = await author.sync.open(id), replica = await peer.sync.open(id);
-  await author.sync.open(out);
+  const target = await author.sync.open(out);
   await oracle.form('(set! debug-on-error #f)');
   author.show(source);
   const arm: Promise<Msg> = author.sync.call({ cmd: 'babel-tangle-arm-on-save', buf: source, args: [out] });
@@ -24,6 +24,9 @@ test('Org publishes the approved literal body but an affiliated header edit cann
   author.show(source, source.text.indexOf('word')); await author.key('X');
   await until(() => replica.text.includes('Xword'), 'source edit settled');
   await author.command('save-buffer'); await until(() => read() === 'Xword\n', 'approved Org bytes');
+  await until(() => target.text === 'Xword\n' && !target.modified, 'target adoption');
+  const preview = author.Ed.makeTanglePreview(source, 'paper', out);
+  assert.equal(author.L.call('tangle-preview-bytes', [preview]), Buffer.from(read()).toString('hex'));
   const p = source.text.indexOf('paper');
   // The committed bytes look identical afterward. The reviewed header did not survive.
   let disarmed = false;

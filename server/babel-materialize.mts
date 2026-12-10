@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkedSaves, checkSaveRevision, diskState, foldMaterializationName as fold, MaterializationCommittedError, readMaterialization, sameFormat,
-  saveMaterialization, sameVisitedEntry, visitCouldAlias, type DiskFormat, type SaveRevision } from './files.mts';
+  saveMaterialization, savedObjectKey, sameVisitedEntry, visitCouldAlias, type DiskFormat, type SaveRevision } from './files.mts';
 import { canonicalFilePath, under } from './paths.mts';
 import { randomId } from './journal.mts';
 import { checkProtected } from './agent-files.mts';
@@ -255,7 +255,8 @@ export function installMaterialization(srv: Server, serialize: (real: string, wr
           check();
           if (a.disk.revision?.entry && a.accepted === text) { checkSaveRevision(a.real, a.disk.revision, true); return; }
           const saved = saveMaterialization(a.real, text, a.disk.format, a.disk, check);
-          a.disk = { format: a.disk.format, coding: a.disk.coding, trailing: saved.trailing, identity: diskState(saved.stat), revision: saved.revision };
+          a.disk = { format: a.disk.format, coding: a.disk.coding, trailing: saved.trailing, identity: diskState(saved.stat),
+            revision: saved.revision, fileIdentity: savedObjectKey(saved) };
           a.accepted = text;
           try {
             const adopted = B.adoptMaterialized(a.target, { text, bytes: saved.bytes, disk: a.disk }, saved.hash);

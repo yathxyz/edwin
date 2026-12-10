@@ -270,6 +270,9 @@ export function checkSaveRevision(real: string, revision: SaveRevision | undefin
    temp file inherits the directory's ACL. Returns bytes written and a hash of the buffer text.
    Throws the fs error (ENOSPC among them) with nothing half-written. */
 export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean; revision?: SaveRevision }
+export function savedObjectKey(s: Saved): string | null {
+  return s.revision?.entry ? 'file:' + inodeOf(s.revision.entry) : diskObjectKey(s.stat);
+}
 export class MaterializationCommittedError extends Error {}
 
 export function saveMaterialization(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority: () => void): Saved {
