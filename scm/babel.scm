@@ -487,7 +487,7 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
   "Review and arm one target of this note. Only explicit source saves can write it."
   (interactive) (:where 'server)
   (let ((path (babel--with-save-target target babel--choose-tangle-target
-                (lambda (base name) (%babel-arm-target base name)))))
+                                       (lambda (base name) (%babel-arm-target base name)))))
     (if path (message "Tangle on save armed: ~a" path) (message "Tangle on save cancelled"))
     path))
 
@@ -495,15 +495,15 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
   "Stop updating TARGET on save. Disarming never writes a file."
   (interactive) (:where 'server)
   (let ((path (babel--with-save-target target
-                (lambda (_note _base) (read-string "Disarm tangle target (as named in the note): "))
-                (lambda (base name) (%babel-disarm-target base name)))))
+                                       (lambda (_note _base) (read-string "Disarm tangle target (as named in the note): "))
+                                       (lambda (base name) (%babel-disarm-target base name)))))
     (message "Tangle on save disarmed: ~a" path)
     path))
 
 (when (bound? '%babel-localize)
   (require 'process)
   (for-each %babel-localize '(babel-execute-src-block %babel-execute-widget-block babel-execute-buffer babel-tangle
-                              babel-tangle-arm-on-save babel-tangle-disarm-on-save babel-run))
+                                                      babel-tangle-arm-on-save babel-tangle-disarm-on-save babel-run))
   (for-each (lambda (c) (set-command-where! c 'frame)) '(babel-remove-result babel-reset-environment)))
 
 ;;;; Keys
@@ -535,7 +535,7 @@ Point may be on its opener, including for an empty body. Delimiters and the fina
 (define-key markdown-mode-map "C-c C-v s" 'markdown-select-code-body)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
           '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment
-            babel-tangle babel-tangle-preview babel-tangle-arm-on-save babel-tangle-disarm-on-save markdown-select-code-body))
+                                   babel-tangle babel-tangle-preview babel-tangle-arm-on-save babel-tangle-disarm-on-save markdown-select-code-body))
 
 (provide 'babel)
 ;;; babel.scm ends here
