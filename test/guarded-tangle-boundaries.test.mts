@@ -25,7 +25,7 @@ async function fixture(t: TestContext, source = block('out'), exists = true) {
   const B = new Buffers({ Ed, auth, stateDir: dir.dirs.state, log });
   const old = Ed.hooks.edited;
   t.after(async () => { Ed.hooks.edited = old; await B.shutdown(); fs.rmSync(dir.root, { recursive: true, force: true }); });
-  const server = { Ed, L, buffers: B, auth, log } as Server, c = new Client(server, new Socket());
+  const server = { Ed, L, buffers: B, auth, log } as unknown as Server, c = new Client(server, new Socket());
   clearInterval(c.pinger); clearTimeout(c.helloTimer);
   c.kind = 'frame'; c.cid = 'subscriber'; c.caps = { guardedEdit: true, writerIdentity: true };
   const messages: Msg[] = []; c.send = c.sendBulk = c.sendBulkish = m => { messages.push(m); };
@@ -133,10 +133,10 @@ test('unsafe unselected paths are not expanded or probed to detect aliases', che
   const stat = fs.lstatSync, realpath = fs.realpathSync.native;
   let looked = false;
   const observe = (p: fs.PathLike) => { if (/^\/foreign(?:\/|$)/.test(String(p))) { looked = true; throw Error('forbidden lookup'); } };
-  fs.lstatSync = ((p, ...args) => { observe(p); return stat(p, ...args); }) as typeof stat;
-  fs.realpathSync.native = ((p, ...args) => { observe(p); return realpath(p, ...args); }) as typeof realpath;
-  try { try { f.arm(); } catch { /* a lexical rejection is permitted */ } assert.equal(looked, false); }
-  finally { fs.lstatSync = stat; fs.realpathSync.native = realpath; }
+  t.mock.method(fs, 'lstatSync', new Proxy(stat, { apply(fn, self, args) { observe(args[0]); return Reflect.apply(fn, self, args); } }));
+  t.mock.method(fs.realpathSync, 'native', new Proxy(realpath, { apply(fn, self, args) { observe(args[0]); return Reflect.apply(fn, self, args); } }));
+  assert.throws(f.arm, /literal|unsafe|path/i);
+  assert.equal(looked, false);
 });
 
 test('reverting unchanged source bytes still retires approval and pre-revert queued work', checked, async t => {

@@ -46,11 +46,19 @@ test('review belongs to its window; an approved target follows an explicit per-s
   t.diagnostic(`${mode}: explicit shared save to published tangle, two frames: ${(performance.now() - start).toFixed(2)} ms`);
   assert.equal(readFileSync(path, 'utf8'), text.replace('alpha', 'aXlpha'));
   assert.equal(readFileSync(file, 'utf8'), 'echo aXlpha\n');
+  let reloaded = false;
+  author.wire.incoming = (m, deliver) => {
+    if (m.t === 'msg' && /disarmed: The visited file changed on disk/.test(m.text)) reloaded = true;
+    deliver();
+  };
   writeFileSync(file, 'outside owner\n');
-  await author.key('Y'); await author.command('save-source-at-point');
-  await until(() => Ed.E.buffers.some((v: Edwin) => v.name.startsWith('*Tangle Conflict*')), 'addressed conflict report');
+  await author.key('Y'); await until(() => replica.text.includes('aXYlpha'), 'second guarded edit');
+  await author.command('save-source-at-point');
+  // The target watcher can reload the file first, which retires approval immediately.
+  await until(() => reloaded || Ed.E.buffers.some((v: Edwin) => v.name.startsWith('*Tangle Conflict*')), 'addressed conflict or reload notice');
   const report = Ed.E.buffers.find((v: Edwin) => v.name.startsWith('*Tangle Conflict*'));
-  assert.equal(report.readOnly, true); assert.match(report.text, /outside owner/); assert.match(report.text, /aXYlpha/);
+  if (!reloaded) { assert.equal(report.readOnly, true); assert.match(report.text, /outside owner/); assert.match(report.text, /aXYlpha/); }
+  assert.equal(readFileSync(path, 'utf8'), text.replace('alpha', 'aXYlpha'));
   assert.equal(readFileSync(file, 'utf8'), 'outside owner\n');
   assert.equal(peer.Ed.E.buffers.some((v: Edwin) => v.name.startsWith('*Tangle Conflict*')), false);
 });

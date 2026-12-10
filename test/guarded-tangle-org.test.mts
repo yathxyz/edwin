@@ -32,8 +32,8 @@ test('Org publishes the approved literal body but an affiliated header edit cann
     deliver();
   };
   const changed = await oracle.open(id);
-  const ack = await oracle.edit(id, changed.ver!, [[p, 'paper', ''], [p, 0, 'paper']]);
-  assert.equal(ack.t, 'ack'); await until(() => source.sver === ack.ver, 'retouched header delivered');
+  const ack = await oracle.edit(id, changed.ver!, [[p, 'paper', ''], [p, '', 'paper']]);
+  assert.equal(ack.t, 'ack', JSON.stringify(ack)); await until(() => source.sver === ack.ver, 'retouched header delivered');
   await until(() => disarmed, 'reviewing frame told its Org header was retired');
   author.show(source, source.text.indexOf('Xword')); await author.key('Y');
   await until(() => replica.text.includes('YXword'), 'later edit settled');
