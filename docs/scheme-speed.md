@@ -1103,3 +1103,29 @@ The last query key includes finding and labeling matches. The literal search
 budget is 16,384 UTF-16 units of visible text, excluding clipped or hidden
 content. Earlier measurements with a manually assigned last line did not
 include redisplay and are not comparable to this fixture.
+
+## Screen motions and Snipe
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-screen-motion-bench.mts MODE`.
+Node 24.22.3; 10,000 logical lines, a 120-column model frame with 20 displayed
+text rows, 21 samples after four warm-ups. The benchmark checks the landing
+and unchanged text for every sample. Key p95 in milliseconds, `main-21` → Scheme:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| `s`, last query key | 4.400 → 5.839 | 7.071 → 5.881 |
+| `S`, last query key | 1.635 → 2.515 | 1.755 → 3.779 |
+| `1000s`, overlapping pair | 1.375 → 4.511 | 1.679 → 6.354 |
+| Screen `f` | 0.974 → 1.149 | 0.897 → 2.629 |
+| Screen `F` | 1.220 → 1.433 | 0.991 → 1.120 |
+| Screen `t` | 1.793 → 1.395 | 1.679 → 1.294 |
+| Screen `T` | 1.375 → 0.957 | 1.325 → 1.312 |
+| `;` | 1.360 → 1.203 | 1.599 → 1.414 |
+| `,` | 1.230 → 1.260 | 1.354 → 1.610 |
+| `H` | 0.627 → 1.710 | 1.660 → 1.783 |
+| `M` | 0.597 → 0.964 | 0.644 → 0.942 |
+| `L` | 0.600 → 1.469 | 1.021 → 1.161 |
+
+Both use the same rendered fixture. The new Snipe searches at most 16,384
+visible UTF-16 units without flattening the buffer. `H`/`M`/`L` count visible
+logical rows, excluding folded-away text. Rendering remains native.

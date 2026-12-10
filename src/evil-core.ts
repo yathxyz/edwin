@@ -1274,23 +1274,6 @@ function matchBracket(b: EdBuffer, k: number, code: Uint8Array | null): number |
   if (CLOSE[ch]) { let d = 0; for (let j = k; j >= 0; j--) { if (!counts(j)) continue; if (t.at(j) === ch) d++; else if (t.at(j) === CLOSE[ch] && --d === 0) return j; } return null; }
   return null;
 }
-D('evil--find-string', 'COUNT STRING FORWARD &optional REPEAT TILL', 'Position of the COUNTth STRING on screen after (or before) point, for snipe; #f when none. TILL stops next to it (evil-snipe-t), and a repeat then skips the match beside point.', ([n, s, fwd, rep, till]: SchemeValue[]) => {
-  const b = cur(), t = b.text, f = truthy(fwd);
-  const view = E.sel!.view;
-  let first = 0, last = t.length;
-  { const v = visibleLines(); first = v.first; last = v.last; }
-  const needle = str(s), fold = needle === needle.toLowerCase();
-  const hay = fold ? t.toLowerCase() : t, nd = fold ? needle.toLowerCase() : needle;
-  let p = b.pt, cnt = optNum(n, 1);
-  const tl = truthy(till);
-  if (truthy(rep) && tl) p += f ? 1 : -1;
-  for (; cnt > 0; cnt--) {
-    p = f ? hay.indexOf(nd, p + 1) : hay.lastIndexOf(nd, p - 1);
-    if (p < 0 || (f ? p > last : p < first)) return false;
-  }
-  if (tl) p += f ? -1 : nd.length;
-  return p + 1;
-});
 D('symbol-bounds-at-point', '', 'Start and end (exclusive) of the symbol at point as a list, or #f.', () => {
   const b = cur(), t = b.rope, re = Ed.isLisp(b) ? /[\p{L}\p{N}_\-+*\/<>=!?:&%$^~.]/u : /[\p{L}\p{N}_]/u;
   let s = b.pt, e = b.pt;
@@ -1557,18 +1540,6 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
 });
 
 /* ---------- the window: screen lines and scrolling ---------- */
-function visibleLines() {
-  const w = E.sel!, b = w.buffer, t = b.text;
-  const first = w.start, lastLs = Ed.lineStartB(b, Math.max(1, w.lastLine || Ed.lineNoB(b, w.start)));
-  return { first, last: eol(t, lastLs), n: w.rows || Ed.windowRows(w), t };
-}
-D('evil--window-line', 'WHICH &optional COUNT', 'Start of the top (H), middle (M) or bottom (L) line on screen.', ([w, n]: SchemeValue[]) => {
-  const v = visibleLines(), t = cur().rope, c = optNum(n, 1) - 1;
-  const l1 = lineNo(t, v.first), l2 = lineNo(t, v.last);
-  const which = chr(w);
-  const line = which === 'H' ? Math.min(l2, l1 + c) : which === 'L' ? Math.max(l1, l2 - c) : Math.floor((l1 + l2) / 2);
-  return lineStartOf(t, line) + 1;
-});
 function scrollBy(lines: number, movePoint: boolean) {
   const w = E.sel!, b = cur();
   if (globalThis.EdSideDiff?.scroll(w, lines, movePoint)) return;

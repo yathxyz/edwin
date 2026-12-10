@@ -434,23 +434,31 @@ With COUNT, move to COUNT percent of the way through the buffer."
     (while (and (not (bobp)) (evil--empty-line?)) (forward-line -1))
     (while (and (not (bobp)) (not (evil--empty-line?))) (forward-line -1))))
 
+(define (evil--screen-line edge count)
+  (let* ((rows (window-visible-line-ranges)) (size (length rows))
+         (offset (- (max 1 (motion--count count)) 1)))
+    (when (zero? size) (user-error "No text lines on screen"))
+    (let ((row (list-ref rows (case edge
+                                ((top) (min (- size 1) offset))
+                                ((bottom) (max 0 (- size 1 offset)))
+                                (else (quotient (- size 1) 2))))))
+      (goto-char (car row))
+      (skip-chars-forward " \t" (cdr row)))))
+
 (evil-define-motion (evil-window-top count)
   "Move to the COUNTth line from the top of the window (H)."
   #:type line #:jump
-  (goto-char (evil--window-line #\H count))
-  (evil--first-non-blank))
+  (evil--screen-line 'top count))
 
 (evil-define-motion (evil-window-middle count)
   "Move to the middle line of the window (M)."
   #:type line #:jump
-  (goto-char (evil--window-line #\M))
-  (evil--first-non-blank))
+  (evil--screen-line 'middle #f))
 
 (evil-define-motion (evil-window-bottom count)
   "Move to the COUNTth line from the bottom of the window (L)."
   #:type line #:jump
-  (goto-char (evil--window-line #\L count))
-  (evil--first-non-blank))
+  (evil--screen-line 'bottom count))
 
 ;;;; Marks and the jump list
 
@@ -930,14 +938,58 @@ go as ds OLD takes them, and the lines inside stay."
 
 (define evil-snipe-last #f "The last snipe as (STRING FORWARD TILL).")
 
+(define evil--screen-search-limit 16384)
+
+;; Split at zero-width literal matches so pair starts can overlap. JS split
+;; drops the zero-width boundary at offset zero; account for it explicitly.
+(define (evil--snipe-in-span pattern text count forward)
+  (let ((first (regexp-match-index pattern text)))
+    (cond ((not first) (values #f count))
+          ((and forward (= count 1)) (values first 0))
+          (else
+           (let* ((parts (regexp-split pattern text))
+                  (leading? (zero? first))
+                  (hits (- (length parts) (if leading? 0 1))))
+             (if (< hits count) (values #f (- count hits))
+                 (let locate ((rest parts) (at 0)
+                              (n (- (if forward count (+ 1 (- hits count))) (if leading? 1 0))))
+                   (if (zero? n) (values at 0)
+                       (locate (cdr rest) (+ at (string-length (car rest))) (- n 1))))))))))
+
+(define (evil--snipe-position count needle forward repeat till)
+  (let* ((pattern (regexp (string-append "(?=" (regexp-quote needle) ")")
+                          (if (string=? needle (string-downcase needle)) "iu" "u")))
+         (rows (window-visible-line-ranges #t))
+         (p (point))
+         (edge (cond (forward (grapheme-offset-position p (if (and repeat till) 2 1) (point-max)))
+                     ((and repeat till) (grapheme-offset-position p -1 (point-min)))
+                     (else p)))
+         (width (string-length needle)))
+    ;; Scan only displayed contiguous spans; a match cannot cross a fold.
+    (let scan ((rest (if forward rows (reverse rows))) (left count) (budget evil--screen-search-limit))
+      (and (pair? rest)
+           (let* ((row (car rest))
+                  (lo (if forward (max (car row) edge) (car row)))
+                  (hi (if forward (cdr row) (min (cdr row) (+ edge width -1))))
+                  (units (- hi lo)))
+             (cond ((< units width) (scan (cdr rest) left budget))
+                   ((> units budget) (user-error "Too much visible text to search"))
+                   (else
+                    (let-values (((offset remaining) (evil--snipe-in-span pattern (buffer-substring lo hi) left forward)))
+                      (if offset (+ lo offset)
+                          (scan (cdr rest) remaining (- budget units)))))))))))
+
 (define (evil--snipe count string forward repeat . till)
   (let ((n (motion--count count))
         (before (and (pair? till) (car till))))
     (when (negative? n) (user-error "Find count must be nonnegative"))
     (unless (zero? n)
-      (let ((pos (evil--find-string n string forward repeat before)))
+      (let ((pos (evil--snipe-position n string forward repeat before)))
         (unless pos (signal 'search-failed string))
-        (goto-char (grapheme-start-position pos))
+        (let ((at (grapheme-start-position pos evil--screen-search-limit)))
+          (goto-char (if before
+                         (grapheme-offset-position at (if forward -1 1) (if forward (point-min) (point-max)))
+                         at)))
         (set! evil-this-type (if forward 'inclusive 'exclusive))
         (unless repeat
           (evil--publish-motion
@@ -1876,7 +1928,6 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (define (avy--symbol-char? ch)
   (or (word-char? ch) (and (char? ch) (memv ch avy--symbol-punctuation))))
 (define avy--ink (regexp "[^ \\t]"))
-(define avy--search-limit 16384)
 
 (define (avy--prefix? constituent? p)
   ;; At a left clip edge the preceding character may be outside the visible
@@ -1890,7 +1941,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 
 (define (avy--matches rows constituent? query stride)
   (let ((rx (regexp (regexp-quote query) "iu")))
-    (let scan ((rest rows) (out '()) (budget avy--search-limit))
+    (let scan ((rest rows) (out '()) (budget evil--screen-search-limit))
       (if (null? rest) (reverse out)
           (let* ((row (car rest)) (beg (car row)) (end (cdr row)) (left (- budget (- end beg))))
             (when (< left 0) (user-error "Too much visible text to label"))
@@ -1899,7 +1950,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
                 (let ((i (regexp-match-index rx text at)))
                   (if i
                       (let* ((p (+ beg i)) (landing (and (avy--prefix? constituent? p)
-                                                         (grapheme-start-position p avy--search-limit))))
+                                                         (grapheme-start-position p evil--screen-search-limit))))
                         (hits (+ i stride) (if (and landing (or (null? out) (not (= landing (car out)))))
                                                (cons landing out) out)))
                       (scan (cdr rest) out left))))))))))
@@ -1917,11 +1968,11 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
                  (map car rows)))))
     (unless (buffer-edit-target-live? target) (user-error "The jump target changed"))
     (let* ((dest (if first p
-                     (let* ((end (cdr (assv p rows))) (stop (min end (+ p avy--search-limit)))
+                     (let* ((end (cdr (assv p rows))) (stop (min end (+ p evil--screen-search-limit)))
                             (ink (regexp-match-index avy--ink (buffer-substring p stop))))
                        (cond (ink (+ p ink)) ((= stop end) end)
                              (else (user-error "Too much indentation on the selected line"))))))
-           (landing (grapheme-start-position dest avy--search-limit)))
+           (landing (grapheme-start-position dest evil--screen-search-limit)))
       (unless (= landing (point))
         (evil-set-jump)
         (goto-char landing)
