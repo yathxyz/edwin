@@ -58,8 +58,10 @@ enum Entry {
 
 #[derive(Clone, Copy)]
 enum Access {
+    Metadata,
     Read,
     Write,
+    #[cfg(unix)]
     Stage { mode: u32 },
 }
 
@@ -222,21 +224,44 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn create_stage(&self, mode: u32, mut random: impl FnMut() -> io::Result<u64>) -> io::Result<(platform::Stage, File)> {
+    fn stage_candidate<T>(&self, mut random: impl FnMut() -> io::Result<u64>,
+        mut create: impl FnMut(&OsStr) -> io::Result<T>) -> io::Result<T> {
         loop {
             let name = platform::stage_name(random()?);
             if self.name.eq_ignore_ascii_case(OsStr::new(&name)) { continue }
-            match self.dir.create_stage(OsStr::new(&name), mode) {
+            match create(OsStr::new(&name)) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 result => return result,
             }
         }
     }
 
+    fn create_stage(&self, mode: u32, random: impl FnMut() -> io::Result<u64>) -> io::Result<(platform::Stage, File)> {
+        self.stage_candidate(random, |name| self.dir.create_stage(name, mode))
+    }
+
+    fn check_export_metadata(&self, _original: &File, meta: &Meta) -> io::Result<()> {
+        meta.check_export()?;
+        #[cfg(unix)]
+        {
+            if self.dir.ordinary_stage_owner(meta.owner)? { return Ok(()) }
+            // The group can depend on the directory, mount policy, or synthesized metadata.
+            // Probe the same private path as the writer, but never write any output.
+            let (stage, file) = self.create_stage(0o600, random_stage_name)?;
+            let result = platform::check_stage_owner(&file, meta);
+            stage.discard(&self.dir, file)?;
+            result
+        }
+        #[cfg(windows)]
+        self.stage_candidate(random_stage_name, |name| self.dir.check_export_owner(name, _original))
+    }
+
     fn stage(&self, bytes: &[u8], original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<File> {
         let replacing = original.is_some();
         let mode = if replacing { 0o600 } else if self.for_export { 0o644 } else { 0o666 };
-        let (stage, mut file) = self.create_stage(mode, || getrandom::u64().map_err(|e| Error::other(e.to_string())))?;
+        #[cfg(unix)]
+        let sync_dir = self.dir.prepare_sync()?;
+        let (stage, mut file) = self.create_stage(mode, random_stage_name)?;
         #[cfg(windows)]
         let mut stage = stage;
         let result = (|| {
@@ -277,16 +302,12 @@ impl<'a> Target<'a> {
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
-        let cleanup = stage.cleanup(&self.dir, &file, result.is_ok());
-        match result {
-            Err(e) => { cleanup?; Err(e) }
-            Ok(()) => {
-                cleanup.map_err(published("staging cleanup failed"))?;
-                let written = finish_write(file).map_err(published("could not finish the written file"))?;
-                self.dir.sync().map_err(published("directory durability unconfirmed"))?;
-                Ok(written)
-            }
-        }
+        if let Err(e) = result { stage.discard(&self.dir, file)?; return Err(e) }
+        stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
+        let written = finish_write(file).map_err(published("could not finish the written file"))?;
+        #[cfg(unix)]
+        sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
+        Ok(written)
     }
 
     fn revision(&self, location: String, meta: Meta, content: String, writable: bool) -> DiskFileRevision {
@@ -300,6 +321,19 @@ impl<'a> Target<'a> {
 pub(crate) use platform::entry_identity;
 #[cfg(all(test, unix))]
 pub(crate) use tests::at_next_commit;
+
+fn random_stage_name() -> io::Result<u64> {
+    getrandom::u64().map_err(|e| Error::other(e.to_string()))
+}
+
+pub(crate) fn preflight_export_metadata(path: &Path, parent: &str, identity: &str) -> io::Result<()> {
+    let target = Target::pin(path, true)?;
+    if target.parent != parent { return Err(changed()) }
+    let file = target.dir.open_file(target.name, Access::Metadata, false)?;
+    let meta = metadata(&file)?;
+    if meta.identity != identity { return Err(changed()) }
+    target.check_export_metadata(&file, &meta)
+}
 
 pub(crate) fn read_checked_disk<T>(
     path: &Path,
@@ -564,7 +598,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // Isolate process-global umask from all other tests.
         let Ok(mask) = std::env::var("EDWIN_TEST_STAGE_UMASK") else {
-            for mask in ["000", "027"] {
+            for mask in ["000", "027", "777"] {
                 assert!(std::process::Command::new(std::env::current_exe().unwrap())
                     .arg("checked_staging_is_private_through_final_validation").arg("--nocapture")
                     .env("EDWIN_TEST_STAGE_UMASK", mask).status().unwrap().success());
@@ -572,8 +606,8 @@ mod tests {
             return;
         };
         let mask = u32::from_str_radix(&mask, 8).unwrap();
-        unsafe { libc::umask(mask as _) };
         let dir = test_directory("private-stage");
+        unsafe { libc::umask(mask as _) };
         let path = dir.join("note");
         for (for_export, replacing) in [(false, false), (false, true), (true, false), (true, true)] {
             if replacing { fs::set_permissions(&path, fs::Permissions::from_mode(0o754)).unwrap(); }
@@ -608,9 +642,8 @@ mod tests {
         let mut candidates = [1, 2, 3].into_iter();
         let (stage, file) = target.create_stage(0o600, || Ok(candidates.next().unwrap())).unwrap();
         assert!(!path.exists(), "staging must never reserve the target itself");
-        stage.cleanup(&target.dir, &file, false).unwrap();
+        stage.discard(&target.dir, file).unwrap();
         assert_eq!(fs::read(&occupied).unwrap(), b"keep");
-        drop(file);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -751,7 +784,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn checked_directory_sync_failure_is_not_a_clean_save() {
+    fn checked_directory_sync_unavailable_leaves_destination_untouched() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 { return }
         let dir = test_directory("dir-sync");
@@ -761,8 +794,47 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
         let saved = write_checked_disk(&path, b"complete", ExpectedDisk::Missing { parent: &missing }, 1024, false, false);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!path.exists(), "an unavailable sync handle must refuse before publication");
+        assert!(matches!(saved, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_directory_sync_uses_its_precommit_handle() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return }
+        let dir = test_directory("held-sync");
+        let path = dir.join("note");
+        let DiskRead::Missing(missing) = observe(&path) else { panic!("expected missing") };
+        let parent = dir.clone();
+        at_next_commit(false, move || fs::set_permissions(parent, fs::Permissions::from_mode(0o300)).unwrap());
+        let saved = write_checked_disk(&path, b"complete", ExpectedDisk::Missing { parent: &missing }, 1024, false, false);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        saved.unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
-        assert!(matches!(saved, Err(e) if e.to_string().contains("File was written")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_metadata_preflight_refuses_unpreservable_export_owner_and_group() {
+        let dir = test_directory("owner-preflight");
+        let path = dir.join("later");
+        fs::write(&path, "original").unwrap();
+        let target = Target::pin(&path, true).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut original = metadata(&file).unwrap();
+        let (uid, gid) = original.owner;
+        // Most CI workers cannot chown a fixture. Vary the observed original owner, leaving
+        // the staging filesystem and its actual uid/gid untouched.
+        for owner in [(uid.wrapping_add(1), gid), (uid, gid.wrapping_add(1))] {
+            original.owner = owner;
+            let result = target.check_export_metadata(&file, &original);
+            assert!(matches!(result, Err(e) if e.to_string().contains("ownership")));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"original");
         fs::remove_dir_all(dir).unwrap();
     }
 

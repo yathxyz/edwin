@@ -93,6 +93,12 @@ impl Dir {
     pub(super) fn open_file(&self, name: &OsStr, access: Access, follow: bool) -> io::Result<File> {
         let name = c_name(name)?;
         let (access, mode): (_, libc::c_uint) = match access {
+            #[cfg(target_os = "linux")]
+            Access::Metadata => (libc::O_PATH, 0),
+            #[cfg(target_os = "macos")]
+            Access::Metadata => (libc::O_EVTONLY, 0),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Access::Metadata => (libc::O_RDONLY, 0),
             Access::Read => (libc::O_RDONLY, 0),
             Access::Write => (libc::O_RDWR, 0),
             Access::Stage { mode } => (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode),
@@ -108,29 +114,86 @@ impl Dir {
         Ok(entry.st_dev as u64 == fd.dev() && entry.st_ino as u64 == fd.ino())
     }
 
+    fn remove_created_dir(&self, name: &std::ffi::CStr, created: &libc::stat) -> io::Result<()> {
+        let now = self.stat(name, false)?;
+        if (now.st_dev, now.st_ino) != (created.st_dev, created.st_ino) {
+            return Err(Error::other("staging directory changed; not removed"));
+        }
+        Ok(rustix::fs::unlinkat(&self.file, name, rustix::fs::AtFlags::REMOVEDIR)?)
+    }
+
     pub(super) fn create_stage(&self, name: &OsStr, mode: u32) -> io::Result<(Stage, File)> {
         use rustix::fs::{mkdirat, openat, Mode, OFlags};
         let name = c_name(name)?;
         mkdirat(&self.file, &*name, Mode::RWXU)?;
-        let file = File::from(openat(&self.file, &*name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW |
-            OFlags::CLOEXEC, Mode::empty())?);
-        let m = file.metadata()?;
-        if m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
-            return Err(Error::other("could not secure staging directory"));
+        // mkdirat doesn't return a handle. Record the identity before any fallible open or
+        // permission repair; don't clean up another user's entry if the name was switched.
+        let created = self.stat(&name, false)?;
+        if created.st_mode & libc::S_IFMT != libc::S_IFDIR || created.st_uid != unsafe { libc::geteuid() } {
+            return Err(Error::other("staging directory changed"));
         }
-        let dir = Dir { file, identity: format!("{}:{}", m.dev(), m.ino()) };
-        let stage = Stage { dir, name };
-        match stage.dir.open_file(OsStr::from_bytes(DATA.to_bytes()), Access::Stage { mode }, false) {
-            Ok(data) => Ok((stage, data)),
-            Err(e) => { stage.remove_directory(self)?; Err(e) }
+        #[cfg(target_os = "linux")]
+        let access = OFlags::PATH;
+        #[cfg(target_os = "macos")]
+        let access = OFlags::from_bits_retain(libc::O_EVTONLY as _);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let access = OFlags::RDONLY;
+        let file = match openat(&self.file, &*name, access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(e) => { self.remove_created_dir(&name, &created)?; return Err(e.into()) }
+        };
+        // Keep the pin alive even while handling an error (the unlinked inode must not be reused).
+        let dir = Dir { file, identity: format!("{}:{}", created.st_dev, created.st_ino) };
+        let open = || -> io::Result<File> {
+            #[cfg(test)]
+            STAGE_OPENED.with_borrow_mut(|hook| if let Some(hook) = hook.take() { hook() });
+            let file = &dir.file;
+            let m = file.metadata()?;
+            if (m.dev(), m.ino()) != (created.st_dev as u64, created.st_ino as u64) || m.uid() != created.st_uid || m.mode() & 0o077 != 0 {
+                return Err(Error::other("could not secure staging directory"));
+            }
+            if m.mode() & 0o700 != 0o700 {
+                repair_owner_access(file, m.mode() & 0o7000 | 0o700)?;
+                if file.metadata()?.mode() & 0o777 != 0o700 {
+                    return Err(Error::other("could not secure staging directory"));
+                }
+            }
+            dir.open_file(OsStr::from_bytes(DATA.to_bytes()), Access::Stage { mode }, false)
+        };
+        match open() {
+            Ok(data) => Ok((Stage { dir, name }, data)),
+            Err(e) => { self.remove_created_dir(&name, &created)?; Err(e) }
         }
     }
 
-    pub(super) fn sync(&self) -> io::Result<()> {
+    pub(super) fn ordinary_stage_owner(&self, owner: (u32, u32)) -> io::Result<bool> {
+        // Both usual Unix group policies yield the requested group. Otherwise use the kernel's
+        // actual choice; guessing from the setgid bit alone is wrong on grpid mounts.
+        Ok(owner == unsafe { (libc::geteuid(), libc::getegid()) } && self.file.metadata()?.gid() == owner.1)
+    }
+
+    pub(super) fn prepare_sync(&self) -> io::Result<File> {
         let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
             rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
-        File::from(fd).sync_all()
+        let dir = File::from(fd);
+        dir.sync_all()?;
+        Ok(dir)
     }
+}
+
+fn repair_owner_access(dir: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    {
+        // fchmod cannot operate on O_PATH. AT_EMPTY_PATH (or the kernel's descriptor symlink
+        // on older systems) changes the pinned directory, never a freshly resolved stage name.
+        if unsafe { libc::fchmodat(dir.as_raw_fd(), c"".as_ptr(), mode, libc::AT_EMPTY_PATH) } == 0 { return Ok(()) }
+        let e = Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOENT | libc::EOPNOTSUPP)) { return Err(e) }
+        std::fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), Permissions::from_mode(mode))
+    }
+    #[cfg(not(target_os = "linux"))]
+    dir.set_permissions(Permissions::from_mode(mode))
 }
 
 impl Stage {
@@ -178,7 +241,11 @@ impl Stage {
         Ok(())
     }
 
-    pub(super) fn cleanup(&self, parent: &Dir, file: &File, _committed: bool) -> io::Result<()> {
+    pub(super) fn discard(self, parent: &Dir, file: File) -> io::Result<()> {
+        self.cleanup(parent, &file)
+    }
+
+    pub(super) fn cleanup(&self, parent: &Dir, file: &File) -> io::Result<()> {
         match self.dir.is_stage(DATA, file) {
             Ok(true) => rustix::fs::unlinkat(&self.dir.file, DATA, rustix::fs::AtFlags::empty())?,
             Ok(false) => return Err(Error::other("staging entry changed; not removed")),
@@ -214,14 +281,46 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
     })
 }
 
+pub(super) fn check_stage_owner(file: &File, original: &Meta) -> io::Result<()> {
+    let m = file.metadata()?;
+    if (m.uid(), m.gid()) != original.owner { return Err(Error::other("cannot preserve export target ownership")) }
+    Ok(())
+}
+
 pub(super) fn prepare_stage(file: &File, original: &Meta, for_export: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if for_export && metadata(file)?.owner != original.owner {
-        return Err(Error::other("cannot preserve export target ownership"));
-    }
+    if for_export { check_stage_owner(file, original)?; }
     file.set_permissions(Permissions::from_mode(original.mode))
 }
 
 pub(super) fn finish_write(file: File) -> io::Result<File> {
     Ok(file)
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAGE_OPENED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[test]
+fn checked_early_insecure_directory_is_retired_without_removing_a_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    for replace in [false, true] {
+        let root = std::env::temp_dir().join(format!("edwin-stage-access-{}-{replace}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = Dir::open(&root).unwrap();
+        let stage = root.join("stage");
+        let candidate = stage.clone();
+        STAGE_OPENED.set(Some(Box::new(move || {
+            std::fs::set_permissions(&candidate, Permissions::from_mode(0o755)).unwrap();
+            if replace {
+                std::fs::rename(&candidate, candidate.with_file_name("moved")).unwrap();
+                std::fs::create_dir(&candidate).unwrap();
+            }
+        })));
+        assert!(dir.create_stage(OsStr::new("stage"), 0o600).is_err());
+        assert_eq!(stage.exists(), replace, "retire only the rejected staging directory");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
