@@ -199,3 +199,114 @@ test('reading lists preserve recorded order and repeats, stay live, and reject s
   assert.equal(view.text.includes('αλγ'), false, 'a source reset retires its live slots');
   assert.equal(origin(view, 0), false);
 });
+
+test('literal search pages preserve exact repeated Unicode ranges in a narrowed source', async () => {
+  Ed.deleteOtherWindows();
+  const source = Ed.getBufferCreate('narrowed live search'), hit = '🎯é.';
+  const hidden = `${hit} hidden\n`, lead = 'é🙂 ';
+  const first = `${lead}${hit} ${hit}!\n`.repeat(40) + `${lead}🎯é? not a literal match\n`;
+  const rest = `${'x'.repeat(280_000)}\n${lead}${hit} ${hit}`;
+  const accessible = first + rest;
+  source.text = hidden + accessible + '\n' + hidden;
+  Ed.setWindowBuffer(source);
+  L.call('narrow-to-region', [hidden.length + 1, hidden.length + accessible.length + 1]);
+  // Neither current point nor the eventual display window determines which range is scanned.
+  source.pt = hidden.length + accessible.length;
+  const owner = E.sel, other = Ed.splitWindow(owner, 'below');
+  await keys(`<cmd:search-open-live-excerpts> 🎯 é . RET`);
+  const page = currentView();
+  assert.match(page.text, /^Matches 1-80\./);
+  const starts = Array.from(accessible.matchAll(/🎯é\./g), m => hidden.length + m.index);
+  const checkMatches = (view: Edwin, expect: number[]) => {
+    const matches = Array.from((view.text as string).matchAll(/🎯é\./g));
+    assert.equal(matches.length, expect.length);
+    for (const [i, match] of matches.entries()) {
+      const location = origin(view, match.index + 2); // first UTF-16 gap after the emoji
+      assert.equal(location.car, source);
+      assert.equal(location.cdr, expect[i] + 3);
+    }
+  };
+  checkMatches(page, starts.slice(0, 80));
+  Ed.selectWindow(other); Ed.setWindowBuffer(page);
+  await keys('C-c C-l');
+  const next = currentView();
+  assert.equal(E.sel, other);
+  assert.match(next.text, /^Matches 81-82\./);
+  checkMatches(next, starts.slice(80));
+  assert.ok(!E.buffers.includes(page));
+  await keys('C-c C-l');
+  assert.equal(E.current, next); assert.match(E.echo, /No more matches/);
+  next.pt = next.text.lastIndexOf(hit) + 2;
+  await keys('RET');
+  assert.equal(E.current, source);
+  assert.equal(source.pt, starts.at(-1)! + 2);
+});
+
+test('exhausting a full page continuation keeps the displayed matches', async () => {
+  const source = Ed.getBufferCreate('exact literal search page');
+  source.text = 'hit '.repeat(80) + 'trailing text';
+  Ed.setWindowBuffer(source);
+  await keys('<cmd:search-open-live-excerpts> h i t RET');
+  const page = currentView();
+  const shown = page.text;
+  assert.match(shown, /^Matches 1-80\./);
+  for (let i = 0; i < 2; i++) {
+    await keys('C-c C-l');
+    assert.equal(E.current, page); assert.equal(page.text, shown);
+    assert.match(E.echo, /No more matches/);
+  }
+});
+
+for (const change of ['edit', 'widen', 'kill'] as const) {
+  test(`literal search will not resume after source ${change}`, async () => {
+    Ed.deleteOtherWindows();
+    const source = Ed.getBufferCreate(`stale search (${change})`);
+    const text = 'hit '.repeat(82);
+    source.text = text;
+    Ed.setWindowBuffer(source);
+    if (change === 'widen') L.call('narrow-to-region', [1, text.length]);
+    await keys('<cmd:search-open-live-excerpts> h i t RET');
+    const page = currentView();
+    assert.match(page.text, /^Matches 1-80\./);
+    if (change === 'edit') {
+      Ed.editText(source, text.length - 4, 3, 'new');
+    } else if (change === 'widen') {
+      Ed.setWindowBuffer(source);
+      L.call('widen', []);
+      Ed.setWindowBuffer(page);
+    } else {
+      const name = source.name;
+      L.call('kill-buffer', [source]);
+      Ed.getBufferCreate(name).text = text;
+      assert.ok(!page.text.includes('hit'), 'the old page must not retarget a replacement buffer');
+    }
+    await keys('C-c C-l');
+    assert.equal(E.current, page);
+    assert.match(E.echo, /search is stale; rerun search-open-live-excerpts/);
+    assert.match(page.text, /^Matches 1-80\./);
+  });
+}
+
+test('literal search discards a continuation that loses focus before publication', async () => {
+  Ed.deleteOtherWindows();
+  const source = Ed.getBufferCreate('sparse live search'), unrelated = Ed.getBufferCreate('other focus');
+  source.text = 'hit '.repeat(80) + 'x'.repeat(280_000) + 'hit';
+  Ed.setWindowBuffer(source);
+  const owner = E.sel, other = Ed.splitWindow(owner, 'below');
+  Ed.setWindowBuffer(unrelated, other);
+  await keys('<cmd:search-open-live-excerpts> h i t RET');
+  const page = currentView();
+  const yieldCommand = Ed.yieldCommand;
+  Ed.yieldCommand = () => {
+    Ed.selectWindow(other);
+    return yieldCommand();
+  };
+  try { await keys('C-c C-l'); }
+  finally { Ed.yieldCommand = yieldCommand; }
+  assert.equal(E.current, unrelated);
+  assert.equal(owner.buffer, page);
+  Ed.selectWindow(owner);
+  await keys('C-c C-l');
+  assert.equal(E.current, page);
+  assert.match(E.echo, /search is stale; rerun search-open-live-excerpts/);
+});

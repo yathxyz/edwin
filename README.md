@@ -34,6 +34,11 @@ After a structured `grep` finishes, press `C-c C-l` in `*grep*` to read the matc
 `C-c C-r` (Evil `g r`) reruns the search. A hit whose source can no longer be verified is unavailable.
 This is separate from `C-c C-p`, which stages edits to grep results.
 
+In an ordinary source buffer, run `M-x search-open-live-excerpts` to list **literal text**
+matches within the accessible part of that buffer. `RET` visits a match; `C-c C-l` continues
+the search and replaces the page with up to 80 more matches. If the source changes, run
+the command again from the source; the existing page still shows its live ranges.
+
 For a reading list, select a region and run `M-x excerpt-list-add-region`. Repeat in the desired
 order, including repeated regions or regions in other buffers, then run `M-x excerpt-list-open`.
 If a queued source changes before opening, use `M-x excerpt-list-clear` and select again.

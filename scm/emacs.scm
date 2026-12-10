@@ -659,13 +659,15 @@ C-x C-s asks about each dirty whole source in display order:
 y saves it, n skips it, ! saves it and the remaining sources, and q stops."
   #f)
 (defvar-local excerpt-list--grep-page #f)
+(defvar-local excerpt-list--search-page #f)
 (defvar excerpt-list--draft '())
 
-(define (excerpt-list--show name pieces grep-page offset)
+(define (excerpt-list--show name pieces grep-page offset #!optional search-page)
   (let ((view (compose-excerpts name pieces)))
     (with-current-buffer view
       (excerpt-list-mode)
-      (setq-local excerpt-list--grep-page grep-page))
+      (setq-local excerpt-list--grep-page grep-page)
+      (setq-local excerpt-list--search-page search-page))
     (switch-to-buffer view)
     (goto-char (+ (point-min) offset))
     view))
@@ -708,12 +710,108 @@ Edits apply to the source under point. Changed or unverifiable hits are shown as
     (%call-with-editor-io-or-defer excerpt-list--show-grep from (selected-window)
                                    (%grep-excerpt-search from) 0 #f)))
 
+;; Only unfinished scans are registered: #(source page-or-#f cursor).
+;; A closed page keeps neither its source object nor its iterator.
+(define excerpt-list--search-scans '())
+(define excerpt-list--page-size 80)
+
+(define (excerpt-list--close-search! scan status)
+  (when (memq scan excerpt-list--search-scans)
+    (search-close! (vector-ref scan 2))
+    (vector-set! scan 0 #f)
+    (vector-set! scan 1 #f)
+    (vector-set! scan 2 status)
+    (set! excerpt-list--search-scans (delq scan excerpt-list--search-scans))))
+
+(add-hook! 'kill-buffer-hook
+           (lambda ()
+             (let ((dead (current-buffer)))
+               (for-each (lambda (scan)
+                           (when (or (eq? dead (vector-ref scan 0)) (eq? dead (vector-ref scan 1)))
+                             (excerpt-list--close-search! scan 'stale)))
+                         excerpt-list--search-scans))))
+
+(define (excerpt-list--search-stale)
+  (user-error "Live excerpt search is stale; rerun search-open-live-excerpts in the source"))
+
+(define (excerpt-list--still-showing? from window)
+  (and (eq? window (selected-window)) (eq? from (current-buffer))
+       (eq? from (window-buffer window))))
+
+(define (excerpt-list--show-search scan from window shown)
+  (let ((keep? #f))
+    (unwind-protect
+     (let collect ((cursor (vector-ref scan 2)) (room excerpt-list--page-size) (pieces '()))
+       (when (excerpt-list--still-showing? from window)
+         (unless (search-valid? cursor) (excerpt-list--search-stale))
+         (let* ((result (search-next cursor room 120))
+                (source (vector-ref result 2))
+                (token (vector-ref result 3))
+                (next (vector-ref result 4)))
+           (vector-for-each
+            (lambda (row)
+              (set! pieces (cons "\n" (cons (vector source (vector-ref row 0) (vector-ref row 1) token) pieces)))
+              (set! room (- room 1)))
+            (vector-ref result 1))
+           (cond ((and next (positive? room))
+                  (yield-editor-input)
+                  (collect next room pieces))
+                 ((excerpt-list--still-showing? from window)
+                  (unless (search-valid? cursor) (excerpt-list--search-stale))
+                  (cond ((null? pieces)
+                         (excerpt-list--close-search! scan #f)
+                         (message (if shown "No more matches" "No matching text")))
+                        (else
+                         (let* ((end (+ (or shown 0) (- excerpt-list--page-size room)))
+                                (header (format "Matches ~a-~a. RET visits a match.~a\n"
+                                                (+ (or shown 0) 1) end
+                                                (if next " C-c C-l continues the search." "")))
+                                (view (excerpt-list--show "*Search Excerpts*" (cons header (reverse pieces))
+                                                         #f (string-length header) (cons scan end))))
+                           (if next
+                               (begin
+                                 (vector-set! scan 1 view)
+                                 (vector-set! scan 2 next)
+                                 (set! keep? #t))
+                               (excerpt-list--close-search! scan #f))
+                           (when shown (kill-buffer from))
+                           view))))))))
+     (unless keep? (excerpt-list--close-search! scan 'stale)))))
+
+(define (excerpt-list--open-search source window pattern)
+  (when (excerpt-list--still-showing? source window)
+    (let* ((low (point-min))
+           (scan (vector source #f (search-open pattern low (point-max) low 1 source))))
+      (set! excerpt-list--search-scans (cons scan excerpt-list--search-scans))
+      (excerpt-list--show-search scan source window #f))))
+
+(define-command (search-open-live-excerpts text)
+  "Open an editable page of literal TEXT matches from the accessible source buffer.
+RET visits a match; C-c C-l continues the search. If the source changes, run this command again."
+  (interactive "sLive excerpts (literal text): ")
+  (when (excerpt-buffer? (current-buffer)) (user-error "Search from the physical source buffer"))
+  (when (string-null? text) (user-error "Search string is empty"))
+  (%call-with-editor-io-or-defer excerpt-list--open-search (current-buffer) (selected-window)
+                                 (search-compile text 'literal (if case-fold-search 'smart 'sensitive))))
+(put 'search-open-live-excerpts 'input-at-origin #t)
+
+(define (excerpt-list--next-search from window page)
+  (let* ((scan (car page)) (cursor (vector-ref scan 2)))
+    (cond ((eq? cursor 'stale) (excerpt-list--search-stale))
+          ((not cursor) (user-error "No more matches"))
+          (else (excerpt-list--show-search scan from window (cdr page))))))
+
 (define-command (excerpt-list-load-more)
-  "Replace this grep excerpt page with the next page; only displayed matches keep live ranges."
-  (let ((page (or excerpt-list--grep-page (user-error "Not a grep excerpt list"))))
-    (when (= (vector-ref page 1) (vector-ref page 2)) (user-error "No more grep hits"))
-    (%call-with-editor-io-or-defer excerpt-list--show-grep (current-buffer) (selected-window)
-                                   (vector-ref page 0) (vector-ref page 1) #t)))
+  "Replace this match page with the next page; only displayed matches keep live ranges."
+  (cond (excerpt-list--search-page
+         (%call-with-editor-io-or-defer excerpt-list--next-search (current-buffer) (selected-window)
+                                        excerpt-list--search-page))
+        (excerpt-list--grep-page
+         (let ((page excerpt-list--grep-page))
+           (when (= (vector-ref page 1) (vector-ref page 2)) (user-error "No more grep hits"))
+           (%call-with-editor-io-or-defer excerpt-list--show-grep (current-buffer) (selected-window)
+                                          (vector-ref page 0) (vector-ref page 1) #t)))
+        (else (user-error "Not a search excerpt list"))))
 
 (define (excerpt-list--refresh from window search)
   (excerpt-list--show-grep from window (%grep-excerpt-refresh search) 0 #t))
@@ -772,7 +870,8 @@ RET visits the source at point. If a queued region became stale, clear the queue
                   (cons entry
                         (if (pair? pieces) (cons "\n\n---\n\n" pieces) pieces))))))))
 
-(for-each set-command-cooperative! '(grep-open-live-excerpts excerpt-list-load-more excerpt-list-refresh))
+(for-each set-command-cooperative!
+          '(grep-open-live-excerpts search-open-live-excerpts excerpt-list-load-more excerpt-list-refresh))
 (define-key grep-mode-map "C-c C-l" 'grep-open-live-excerpts)
 (define-key excerpt-list-mode-map "RET" 'excerpt-list-go-to-origin)
 (define-key excerpt-list-mode-map "C-c C-l" 'excerpt-list-load-more)
