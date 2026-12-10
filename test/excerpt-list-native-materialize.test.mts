@@ -366,9 +366,9 @@ test('show existing mode, refuse unsafe modes and show missing-file creation pol
   const name = 'executable.scm', path = files.resolve(name), b = open('mode.md', note(name, 'code'));
   writeFileSync(path, 'old'); chmodSync(path, 0o750);
   try { assert.match(await question(b), /0750/); } finally { if (E.mini) await ed.keys('n o RET'); }
-  for (const mode of [0o6770, 0o666]) {
-    chmodSync(path, mode); await refused(b, /unsafe|permissions|mode/);
-  }
+  // The host rejects set-ID bits before returning a snapshot (covered by checked I/O
+  // tests). Exercise the same refusal at the prompt with a mode sandbox users can set.
+  chmodSync(path, 0o666); await refused(b, /unsafe|permissions|mode/);
   unlinkSync(path);
   try { assert.match(await question(b), /0644.*umask/); } finally { if (E.mini) await ed.keys('n o RET'); }
 });

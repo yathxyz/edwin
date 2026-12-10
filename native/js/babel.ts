@@ -139,10 +139,11 @@ function tangleTarget(source: string, named: string, readFormat: boolean) {
     return signal('file-error', `${target}: visited target changed on disk; revert it before tangling`);
   return { target, canonical, b, format, revision };
 }
-function sameRevision(a: EdWritableDiskRevision | null, b: EdWritableDiskRevision | null) {
+function sameRevision(a: EdDiskRevision | null | undefined, b: EdWritableDiskRevision | null) {
   if (!a || !b) return a === b;
   return a.kind === b.kind && a.parent === b.parent && (a.kind === 'missing' || b.kind === 'file' &&
-    a.location === b.location && a.identity === b.identity && a.content === b.content && a.permissions === b.permissions);
+    a.location === b.location && a.identity === b.identity && a.stamp === b.stamp &&
+    a.content === b.content && a.permissions === b.permissions);
 }
 blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tangled files on the desktop. Return the written paths.', function* ([text, base, _dir, note]) {
   const b = localBuffer(), source = localPath(S.str(note));
@@ -220,10 +221,6 @@ function validNames(index: BabelTangleIndex, named: string) {
 // Only already visited names may be inspected for visitor aliases. An unchecked tangle
 // operand, including its parent, NEVER goes through truename: the host walks it no-follow.
 function visitorEntry(p: string) { return H.join(files.truename(H.dirname(p)), leaf(p)); }
-function sameRevision(a: EdDiskRevision | undefined, b: EdWritableDiskRevision) {
-  return a?.kind === b.kind && a.parent === b.parent && (a.kind === 'missing' || b.kind === 'file' &&
-    a.location === b.location && a.identity === b.identity && a.stamp === b.stamp && a.content === b.content && a.permissions === b.permissions);
-}
 const noteMode = (b: EdBuffer) => /\.org$/i.test(b.file ?? '') || Ed.modeChain(b.mode).includes('markdown-mode');
 function sourceBuffer() {
   noReplay();
