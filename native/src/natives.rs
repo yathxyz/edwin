@@ -3784,9 +3784,10 @@ mod syntax_tests {
       for (const mode of modes.filter(m => Ed.syntax.grammarOf(m) && !ruled.includes(m))) {
         const text = 'a:\n   b: 1\n', b = buffer(mode, text);
         if (Ed.syntax.indents(b, 0, text.length) !== null) errors.push(`${mode}: indents without rules`);
-        S.evalString("(evil-indent 1 (point-max) 'line)");
-        if (!Ed.E.echo.includes('No indentation rules') || b.rope.toString() !== text)
-          errors.push(`${mode}: = without rules: ${JSON.stringify(b.rope.toString())}`);
+        const point = b.pt = text.indexOf('1');
+        const refusal = S.evalString("(guard (e ((user-error? e) (error-message e))) (evil-indent 1 (point-max) 'line) #f)");
+        if (refusal !== `No indentation rules for ${mode}` || b.rope.toString() !== text || b.pt !== point)
+          errors.push(`${mode}: = without rules: ${JSON.stringify([refusal, b.rope.toString(), b.pt])}`);
         b.pt = text.indexOf('1') + 1;
         S.evalString('(evil-newline-and-indent)');
         if (b.rope.toString() !== 'a:\n   b: 1\n   \n') errors.push(`${mode}: RET without rules: ${JSON.stringify(b.rope.toString())}`);

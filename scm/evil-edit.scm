@@ -237,27 +237,42 @@ On whole lines the first line and its indentation stay."
     (else (evil-delete beg end type register)
           (evil-insert-state))))
 
-(define (evil--shift beg end count right)
-  "Shift the lines from BEG to END by COUNT steps of evil-shift-width."
-  (indent--shift beg end (* (or count 1) evil-shift-width (if right 1 -1)) #f)
-  (goto-char beg)
-  (evil--first-non-blank))
+(define (evil--shift-block beg end columns)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target))
+            (rows (evil--block-ranges beg end)) (edge (evil--block-left-column beg end))
+            (edits (save-excursion
+                     (filter-map (lambda (r)
+                                   (let ((p (car r)))
+                                     (goto-char p)
+                                     (indent--margin p (vector-ref (display-row-at p) 0) columns #f edge)))
+                                 rows))))
+       (apply-buffer-edits! (list->vector edits) target)
+       (goto-char (caar rows))))))
+
+(define (evil--shift beg end count right #!optional type)
+  "Shift the lines or block from BEG to END by COUNT steps of evil-shift-width."
+  (let ((columns (* (or count 1) evil-shift-width (if right 1 -1))))
+    (if (eq? type 'block) (evil--shift-block beg end columns)
+        (begin (indent--shift beg end columns #f)
+               (goto-char beg)
+               (evil--first-non-blank)))))
 
 (evil-define-operator (evil-shift-right beg end type count)
   "Indent the lines from BEG to END by evil-shift-width columns (>)."
   (interactive "<R><c>")
-  (evil--shift beg end count #t))
+  (evil--shift beg end count #t type))
 
 (evil-define-operator (evil-shift-left beg end type count)
   "Remove evil-shift-width columns of indentation from the lines (<)."
   (interactive "<R><c>")
-  (evil--shift beg end count #f))
+  (evil--shift beg end count #f type))
 
 (evil-define-operator (evil-indent beg end type)
   "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
-  (if (indent--by-mode beg end #f)
-      (when (lisp-buffer?) (deactivate-mark!))
-      (message "No indentation rules for ~a" (major-mode)))
+  (indent--by-mode beg end)
+  (when (lisp-buffer?) (deactivate-mark!))
   (goto-char beg)
   (evil--first-non-blank))
 

@@ -802,7 +802,11 @@ function textToKeys(text: string) {
   }
   return out;
 }
+// Synthetic replay keys are not recorded as a new change. Publish a count
+// or register override only if their completed change would qualify for dot.
+let repeating: { dot: EvilDot; keys: string[]; read: number } | null = null;
 H.recordKey = it => {
+  if (repeating && (it.real || repeating.keys[repeating.read++] !== it.k)) repeating = null;
   if (E.macro && it.real) E.macro.keys.push(it.k);
   if (E.dotCand && it.real) E.dotCand.keys.push(it.k);
   if (E.ins && !E.ins.replaying) E.ins.keys.push(it.k);
@@ -920,10 +924,12 @@ H.postCommand = (def, b, failed) => {
     E.oneShot = 0;
   }
   const cs = stateOf(E.current);
+  const replay = repeating && repeating.read === repeating.keys.length ? repeating.dot : null;
+  if (failed || replay) repeating = null;
   if (E.dotCand && cs !== 'insert' && cs !== 'replace' && !E.oneShot) {
     const c = E.dotCand; E.dotCand = null;
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
-    if (!failed && !abort && c.keys.length && Ed.changedSince(c.buf, c.startVer)) E.dotLast = finishDot(c);
+    if (!failed && !abort && (replay || c.keys.length) && Ed.changedSince(c.buf, c.startVer)) E.dotLast = replay ?? finishDot(c);
   }
   if (cs === 'normal' || cs === 'motion') clampNormal(E.current);
   if (cs === 'visual' && E.current.mark === null) setState(E.current, 'normal');
@@ -934,9 +940,11 @@ H.postCommand = (def, b, failed) => {
 CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change.', ([count]: SchemeValue[]) => {
   const d = E.dotLast as EvilDot;
   if (!d) signal('user-error', 'Nothing to repeat');
-  if (count !== false) d.count = count as number;
-  if (d.reg && /^[1-8]$/.test(d.reg)) d.reg = String(+d.reg + 1);
-  Ed.unreadKeys([...d.pre, ...(d.reg ? ['"', d.reg] : []), ...(d.count ? String(d.count).split('') : []), ...d.keys]);
+  const n = count === false ? d.count : count as number;
+  const reg = d.reg && /^[1-8]$/.test(d.reg) ? String(+d.reg + 1) : d.reg;
+  const keys = [...d.pre, ...(reg ? ['"', reg] : []), ...(n ? String(n).split('') : []), ...d.keys];
+  if (n !== d.count || reg !== d.reg) repeating = { dot: { ...d, count: n, reg }, keys, read: 0 };
+  Ed.unreadKeys(keys);
   return false;
 });
 CMD('evil-record-macro', async () => E.macro ? [false] : [await Ed.readChar('')], 'REGISTER', 'Record keys into REGISTER until q is pressed again.', ([r]: SchemeValue[]) => {

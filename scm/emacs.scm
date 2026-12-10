@@ -234,40 +234,54 @@ minibuffer aside."
       (let ((s (line-beginning-position)))
         (cons (if (< s (point-min)) (+ (line-end-position) 1) s) last)))))
 
-(define (indent--by-mode beg end fallback?)
+(define (indent--by-mode beg end)
   (call-with-checked-text-write
    (lambda ()
      (let* ((target (capture-buffer-edit-target)) (p (point))
             (range (indent--range beg end)) (a (car range)) (z (cdr range))
-            (tree (and (not (lisp-buffer?))
-                       (if (> a z) '#() (syntax-indentation a (min (point-max) (+ z 1)) 'tree))))
-            (rows (or tree (and (or fallback? (lisp-buffer?))
-                                (if (> a z) '#() (syntax-indentation a (min (point-max) (+ z 1)) 'lisp))))))
-       (and rows
-            (let loop ((i 0) (delta 0) (point (and (not tree) p)) (edits '()))
-              (if (= i (vector-length rows))
-                  (begin
-                    (apply-buffer-edits! (list->vector (reverse edits)) target
-                                         (and point (lambda () (goto-char point))))
-                    #t)
-                  (let* ((row (vector-ref rows i)) (s (vector-ref row 0)) (e (vector-ref row 1))
-                         (text (vector-ref row 2)) (len (string-length text))
-                         (changed? (or (not tree) (not (string=? text (buffer-substring s e))))))
-                    (loop (+ i 1) (+ delta (- len (- e s)))
-                          (if (and tree (<= s p e)) (+ s delta len) point)
-                          (if changed? (cons row edits) edits))))))))))
+            (lisp? (lisp-buffer?))
+            (rows (syntax-indentation (min a z) (min (point-max) (+ z 1)) (if lisp? 'lisp 'tree))))
+       (unless rows (user-error "No indentation rules for ~a" (major-mode)))
+       (cond
+        ((> a z) #f) ; the only row's margin was outside the restriction
+        (lisp? (apply-buffer-edits! rows target (lambda () (goto-char p))))
+        (else
+         (let loop ((i 0) (delta 0) (point #f) (edits '()))
+           (if (= i (vector-length rows))
+               (apply-buffer-edits! (list->vector (reverse edits)) target
+                                    (and point (lambda () (goto-char point))))
+               (let* ((row (vector-ref rows i)) (s (vector-ref row 0)) (e (vector-ref row 1))
+                      (text (vector-ref row 2)) (len (string-length text)))
+                 (loop (+ i 1) (+ delta (- len (- e s)))
+                       (if (<= s p e) (+ s delta len) point)
+                       (if (string=? text (buffer-substring s e)) edits (cons row edits))))))))))))
 
-(define-command (indent-region beg end)
-  "Indent each line in the region using its mode's indentation rules."
-  (interactive "*r")
-  (indent--by-mode beg end #t)
-  (deactivate-mark!))
+;; Physical tabs occupy cells up to the next multiple of eight, independently
+;; of tab-width (the interval used by the soft TAB command).
+(define (indent--padding from to)
+  (let ((tabs (if indent-tabs-mode (- (quotient to 8) (quotient from 8)) 0)))
+    (if (zero? tabs) (make-string (- to from) #\space)
+        (string-append (make-string tabs #\tab) (make-string (modulo to 8) #\space)))))
 
-(define (indent--shift beg end columns rigid?)
+;; Shift the whitespace at P, never taking cells before the requested EDGE
+;; (which can land inside a tab). The caller preserves point over the scan.
+(define (indent--margin p end columns absolute? edge)
+  (and (< p end) (or absolute? (not (zero? columns)))
+       (let ((start (displayed-column-at p)))
+         (skip-chars-forward " \t" end)
+         (let* ((q (point))
+                (old (if (= p q) start (vector-ref (scan-display-column p q start +inf.0) 1)))
+                (floor (if edge (max start (min edge old)) start))
+                (to (if absolute? (+ start columns) (max floor (+ old columns)))))
+           (and (or absolute? (not (= old to)))
+                (let ((text (indent--padding start to)))
+                  (and (or (not (= old to)) (not (string=? text (buffer-substring p q))))
+                       (vector p q text))))))))
+
+(define (indent--shift beg end columns absolute?)
   (call-with-checked-text-write
    (lambda ()
-     (let ((target (capture-buffer-edit-target)) (range (indent--range beg end))
-           (spaces (make-string (max 0 columns) #\space)))
+     (let ((target (capture-buffer-edit-target)) (range (indent--range beg end)))
        (apply-buffer-edits!
         (save-excursion
           (let loop ((p (car range)) (plan '()))
@@ -276,27 +290,28 @@ minibuffer aside."
                   (goto-char p)
                   (let* ((line-end (line-end-position))
                          (e (min (point-max) (text--content-end line-end)))
-                         (row
-                          (cond ((>= p e) #f)
-                                ((positive? columns) (vector p p spaces))
-                                ((zero? columns) #f)
-                                (else
-                                 (skip-chars-forward " \t" (if rigid? e (min e (- p columns))))
-                                 (let ((q (point)))
-                                   (and (> q p)
-                                        (vector p q (if rigid? (make-string (max 0 (+ columns (current-column))) #\space)
-                                                        ""))))))))
+                         (row (indent--margin p e columns absolute? #f)))
                     (loop (+ line-end 1) (if row (cons row plan) plan)))))))
         target)))))
 
+(define-command (indent-region beg end #!optional column)
+  "Indent the region by its mode's rules, or to an absolute COLUMN with a prefix."
+  (interactive "*r\nP")
+  (if column
+      (let ((col (if (vector? column) (prefix-numeric-value column) column)))
+        (unless (and (exact-integer? col) (>= col 0)) (user-error "Expected a non-negative indentation column"))
+        (indent--shift beg end col #t))
+      (indent--by-mode beg end))
+  (deactivate-mark!))
+
 (define-command (indent-rigidly beg end columns)
   "Shift the lines in the region by COLUMNS, negative to remove indentation."
-  (interactive "*rp")
-  (indent--shift beg end columns #t))
+  (interactive "*r\np")
+  (indent--shift beg end columns #f))
 
 (define-command (dedent-region beg end columns)
   "Remove COLUMNS of leading indentation from the lines in the region."
-  (interactive "*rp")
+  (interactive "*r\np")
   (indent-rigidly beg end (- (abs columns))))
 
 ;;;; Paragraphs
