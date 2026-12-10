@@ -73,6 +73,7 @@
   "scm/picker-project.scm",
   "scm/picker-position.scm",
   "scm/evil-registers.scm",
+  "scm/evil-ex-local.scm",
   "scm/help.scm",
   "scm/evil.scm",
   "scm/dired-view.scm",
@@ -82,6 +83,7 @@
   "scm/notes-syntax.scm",
   "scm/address.scm",
   "scm/markdown.scm",
+  "scm/markdown-edit.scm",
   "scm/outline-headings.scm",
   "scm/outline-folds.scm",
   "scm/outline-edit.scm",
@@ -97,6 +99,9 @@
   "scm/lsp.scm",
   "scm/lispy.scm",
   "scm/debug.scm",
+  "scm/window-commands.scm",
+  "scm/cursor-commands.scm",
+  "scm/evil-edit.scm",
   "modules/notmuch/1.0.0/notmuch.scm"
  ]
 }

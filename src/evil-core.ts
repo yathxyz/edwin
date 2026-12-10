@@ -543,7 +543,9 @@ CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.'
   b.mark = Math.min(v.mark, b.rope.length); b.pt = Math.min(v.pt, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
 });
-D('evil-visual-range', '', 'Selection as (BEG END TYPE), and leave Visual state.', () => { const [s, e, t] = visualRange(cur(), true); return L.list(s + 1, e + 1, intern(t)); });
+D('evil-visual-range', '[KEEP]', 'Selection as (BEG END TYPE). Leave Visual state unless KEEP is true.', ([keep]: SchemeValue[]) => {
+  const [s, e, t] = visualRange(cur(), !truthy(keep)); return L.list(s + 1, e + 1, intern(t));
+});
 D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to RANGE. Return RANGE.', ([r]: SchemeValue[]) => {
   const b = cur(), a = arr(r);
   if (stateOf(b) !== 'visual' || a.length < 2) return r;
@@ -1001,25 +1003,13 @@ D('evil--jump-item', '', 'Position of the bracket matching the first bracket at 
   if (k >= le) return false;
   const m = matchBracket(b, k, code); return m === null ? false : m + 1;
 });
-function wordObject(b: EdBuffer, count: number, big: boolean, outer: boolean): [number, number] | null {
-  const t = b.rope, p = b.pt, ls = bol(t, p), le = eol(t, p);
-  if (p >= le) return null;
-  const cl = (q: number) => cclass(t.at(q), big);
-  const runEnd = (q: number) => { const c = cl(q); while (q < le && cl(q) === c) q++; return q; };
-  const runStart = (q: number) => { const c = cl(q); while (q > ls && cl(q - 1) === c) q--; return q; };
-  let beg = runStart(p), end = runEnd(p);
-  if (!outer) { for (let i = 1; i < count && end < le; i++) end = runEnd(end); return [beg, end]; }
-  if (cl(p) === 0) { for (let i = 0; i < count && end < le; i++) { end = runEnd(end); if (i + 1 < count && end < le && cl(end) === 0) end = runEnd(end); } return [beg, end]; }
-  for (let i = 0; i < count; i++) {
-    if (i > 0) { if (end < le && cl(end) === 0) end = runEnd(end); if (end < le) end = runEnd(end); }
-  }
-  if (end < le && cl(end) === 0) end = runEnd(end);
-  else if (beg > ls && cl(beg - 1) === 0 && runStart(beg - 1) > ls) beg = runStart(beg - 1);
-  return [beg, end];
-}
-D('evil--word-object', 'COUNT BIG OUTER', 'Range (BEG END) of COUNT words at point for iw, aw, iW and aW.', ([n, big, outer]: SchemeValue[]) => {
-  const r = wordObject(cur(), optNum(n, 1), truthy(big), truthy(outer));
-  return r ? L.list(r[0] + 1, r[1] + 1, intern('exclusive')) : false;
+D('evil--class-run-boundary', 'POSITION LIMIT BIG', 'Scan the character class adjacent to POSITION toward LIMIT and return the run boundary. BIG treats all nonblank characters except newlines as one class.', ([at, to, big]: SchemeValue[]) => {
+  const b = cur(), t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  let p = Math.max(lo, Math.min(hi, num(at) - 1));
+  const limit = Math.max(lo, Math.min(hi, num(to) - 1)), step = p <= limit ? 1 : -1;
+  const edge = step > 0 ? 0 : -1, wide = truthy(big), kind = cclass(t.at(p + edge), wide);
+  while (p !== limit && cclass(t.at(p + edge), wide) === kind) p += step;
+  return p + 1;
 });
 /* The COUNTth pair of OPEN and CLOSE around P, as the positions of its two delimiters, or null. Only the positions
    REAL accepts are delimiters; the scan stays within LO and HI. */
@@ -1049,9 +1039,10 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
 /* In programming buffers only code delimiters count (in Lisp, ( ) [ ] must be of class PAR). With point in a
    string or comment, pairs inside it count first, so di( still works in a commented-out form; a count beyond
    them goes on among the pairs around it. */
-function pairObject(b: EdBuffer, open: string | null, close: string | null, count: number, outer: boolean): EdRange | null {
-  if (open === null || close === null) return null;
-  const t = b.rope, p = b.pt, min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length;
+D('delimiter-pair-at', 'OPEN CLOSE POSITION [COUNT]', 'Bounded delimiter positions as (OPEN . CLOSE) for the COUNTth enclosing pair. Use the programming syntax cache when available.', ([a, z, position, n]: SchemeValue[]) => {
+  const b = cur(), open = chr(a), close = chr(z), count = optNum(n, 1), p = num(position) - 1;
+  const t = b.rope, min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length;
+  if (open === null || close === null || p < min || p > max) return false;
   const lisp = Ed.isLisp(b), cls = lisp ? Ed.lexOf(b)! : codeClasses(b);
   let pair: [number, number] | null;
   if (cls) {
@@ -1075,32 +1066,7 @@ function pairObject(b: EdBuffer, open: string | null, close: string | null, coun
     if (owed > 0) pair = scanPair(t, open, close, owed, from, min, max,
       brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; });
   } else pair = scanPair(t, open, close, count, p, min, max, () => true);
-  if (pair === null) return null;
-  const [o, cl] = pair;
-  if (outer) return [o, cl + 1, 'exclusive'];
-  const beg = o + 1;
-  if (t.at(beg) === '\n' && /^[ \t]*$/.test(t.slice(bol(t, cl), cl)) && bol(t, cl) > beg) return [beg + 1, bol(t, cl), 'line'];
-  return [beg, cl, 'exclusive'];
-}
-D('evil--pair-object', 'OPEN CLOSE COUNT OUTER', 'Range of the COUNTth pair of OPEN and CLOSE around point.', ([o, c, n, outer]: SchemeValue[]) => {
-  const r = pairObject(cur(), chr(o), chr(c), optNum(n, 1), truthy(outer));
-  return r ? L.list(r[0] + 1, r[1] + 1, intern(r[2])) : false;
-});
-D('evil--pair-text-object', 'OPEN CLOSE COUNT OUTER', 'Range of the pair of OPEN and CLOSE for i( a( and the like: in Visual state with more than one character selected, the COUNTth pair that strictly contains the selection, so a( again grows it.', ([o, c, n, outer]: SchemeValue[]) => {
-  const b = cur(), open = chr(o), close = chr(c), count = optNum(n, 1), out = truthy(outer);
-  let r = pairObject(b, open, close, count, out);
-  if (r && stateOf(b) === 'visual' && b.mark !== b.pt) {
-    /* Linewise Visual selects whole lines. */
-    const t = b.rope, line = b.visual === 'line';
-    const s = line ? bol(t, Math.min(b.mark!, b.pt)) : Math.min(b.mark!, b.pt);
-    const e = line ? Math.min(t.length, eol(t, Math.max(b.mark!, b.pt)) + 1) : Math.max(b.mark!, b.pt) + 1;
-    for (let k = 1; ; k++) {
-      const q = pairObject(b, open, close, k, out);
-      if (!q) { r = null; break; }
-      if (q[0] <= s && q[1] >= e && (q[0] < s || q[1] > e)) { r = count === 1 ? q : pairObject(b, open, close, k + count - 1, out); break; }
-    }
-  }
-  return r ? L.list(r[0] + 1, r[1] + 1, intern(r[2])) : false;
+  return pair ? new L.Pair(pair[0] + 1, pair[1] + 1) : false;
 });
 /* Whether the character at K is escaped: an odd run of backslashes before it. */
 function escaped(t: EdText, k: number) { let n = 0; while (k - n > 0 && t.at(k - n - 1) === '\\') n++; return n % 2 === 1; }
@@ -1133,16 +1099,12 @@ function quoteObject(b: EdBuffer, ch: string, p: number): [number, number] | nul
   for (let i = 0; i + 1 < qs.length; i += 2) if (qs[i] > p) return [qs[i], qs[i + 1]];
   return null;
 }
-D('evil--quote-object', 'QUOTE OUTER', 'Range of the QUOTE-delimited string around or after point: in Lisp the string the lexer sees, else on this line.', ([q, outer]: SchemeValue[]) => {
-  const b = cur(), t = b.rope, pair = quoteObject(b, chr(q)!, b.pt);
-  if (!pair) return false;
-  let [a, z] = pair;
-  if (!truthy(outer)) return L.list(a + 2, z + 1, intern('exclusive'));
-  const ls = bol(t, a), le = eol(t, z);
-  let e = z + 1;
-  if (e < le && /[ \t]/.test(t.at(e)!)) { while (e < le && /[ \t]/.test(t.at(e)!)) e++; }
-  else { while (a > ls && /[ \t]/.test(t.at(a - 1)!)) a--; }
-  return L.list(a + 1, e + 1, intern('exclusive'));
+D('quote-pair-at', 'QUOTE POSITION', 'Bounded quote delimiter positions as (OPEN . CLOSE) for the string at or after POSITION. In Lisp a double quote uses the lexer when not in a comment.', ([q, position]: SchemeValue[]) => {
+  const b = cur(), p = num(position) - 1, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
+  const quote = chr(q);
+  if (quote === null || p < lo || p >= hi) return false;
+  const pair = quoteObject(b, quote, p);
+  return pair && pair[0] >= lo && pair[1] < hi ? new L.Pair(pair[0] + 1, pair[1] + 1) : false;
 });
 D('evil--block-ranges', 'BEG END', 'List of (LINE-BEG . LINE-END) pieces of the block from BEG to END.', ([s, e]: SchemeValue[]) => listOf(blockRanges(cur(), num(s) - 1, num(e) - 1).map(([a, z]) => new L.Pair(a + 1, z + 1))));
 function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] {
@@ -1163,11 +1125,6 @@ function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] 
   }
   return out;
 }
-D('evil--delete-block', 'BEG END', 'Delete the block from BEG to END and leave point at its top-left corner.', ([s, e]: SchemeValue[]) => {
-  const b = cur(), rs = blockRanges(b, num(s) - 1, num(e) - 1);
-  for (let i = rs.length - 1; i >= 0; i--) Ed.deleteText(b, rs[i][0], rs[i][1]);
-  b.pt = rs[0][0]; return false;
-});
 D('evil--change-block', 'BEG END', 'Delete the block from BEG to END, then insert on each of its lines.', ([s, e]: SchemeValue[]) => {
   const b = cur(), beg = num(s) - 1, end = num(e) - 1, rs = blockRanges(b, beg, end);
   const block = E.blockCols, source = Ed.inlineSource(b), t = source?.rope ?? b.rope;
@@ -1243,12 +1200,12 @@ function scrollBy(lines: number, movePoint: boolean) {
     if (l < l1) b.pt = firstNonBlank(b.rope, w.start); else if (l > l2) b.pt = firstNonBlank(b.rope, Ed.lineStartB(b, l2));
   }
 }
-const half = () => Math.max(1, Math.floor(visibleLines().n / 2));
-CMD('evil-scroll-down', '<c>', '&optional COUNT', 'Scroll the window and point down half a screen (C-d).', ([n]: SchemeValue[]) => { scrollBy(n === false ? half() : num(n), true); return false; });
-CMD('evil-scroll-up', '<c>', '&optional COUNT', 'Scroll the window and point up half a screen (C-u).', ([n]: SchemeValue[]) => { scrollBy(-(n === false ? half() : num(n)), true); return false; });
-CMD('evil-scroll-page-down', '<c>', '&optional COUNT', 'Scroll down a screen (C-f).', ([n]: SchemeValue[]) => { scrollBy((visibleLines().n - 2) * optNum(n, 1), true); return false; });
-CMD('evil-scroll-page-up', '<c>', '&optional COUNT', 'Scroll up a screen (C-b).', ([n]: SchemeValue[]) => { scrollBy(-(visibleLines().n - 2) * optNum(n, 1), true); return false; });
-CMD('evil-scroll-line-down', '<c>', '&optional COUNT', 'Scroll the text up COUNT lines, keeping point on screen (C-e).', ([n]: SchemeValue[]) => { scrollBy(optNum(n, 1), false); return false; });
+D('scroll-window-by-lines', 'LINES [MOVE-POINT]', 'Scroll the selected window, advancing point by LINES when MOVE-POINT is true, otherwise keeping it on screen.', ([n, move]: SchemeValue[]) => {
+  scrollBy(num(n), truthy(move));
+  const b = cur();
+  b.pt = Ed.clampPoint(b, b.pt);
+  return false;
+});
 CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y). In a native window, unprefixed C-y yanks newer system clipboard text.', ([n]: SchemeValue[]) => {
   if (E.thisKeys === 'C-y' && L.absent(n) && !cur().readOnly && E.frame?.backend?.clipboard) {
     return Ed.display.readClipboard('clipboard', text => {
@@ -1259,9 +1216,6 @@ CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT
   }
   scrollBy(-optNum(n, 1), false); return false;
 });
-CMD('evil-scroll-line-to-center', '', '', 'Scroll so the line with point is in the middle (zz).', () => { E.recenter = 'center'; return false; });
-CMD('evil-scroll-line-to-top', '', '', 'Scroll so the line with point is at the top (zt).', () => { E.recenter = 'top'; return false; });
-CMD('evil-scroll-line-to-bottom', '', '', 'Scroll so the line with point is at the bottom (zb).', () => { E.recenter = 'bottom'; return false; });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
 globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, firstNonBlank, blockRanges, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };

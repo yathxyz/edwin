@@ -1480,8 +1480,7 @@ LEADER   SPC f f find file   SPC b b switch buffer   SPC SPC palette
 FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
          and init.scm are the configuration; :w saves your copy and it
          loads next time.  M-x reset-config restores the shipped ones.
-"
-  "The text :h shows.")
+")
 
 (evil-define-command (evil-help topic)
   "Show the key reference, or describe the procedure TOPIC (:h)."

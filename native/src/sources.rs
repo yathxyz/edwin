@@ -171,6 +171,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("dired-view.scm", include_str!("../../scm/dired-view.scm")),
     ("dired.scm", include_str!("../../scm/dired.scm")),
     ("emacs.scm", include_str!("../../scm/emacs.scm")),
+    ("evil-ex-local.scm", include_str!("../../scm/evil-ex-local.scm")),
     ("evil-registers.scm", include_str!("../../scm/evil-registers.scm")),
     ("evil.scm", include_str!("../../scm/evil.scm")),
     ("gptel.scm", include_str!("../../scm/gptel.scm")),
@@ -178,6 +179,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("init.scm", include_str!("../../scm/init.scm")),
     ("lsp.scm", include_str!("../../scm/lsp.scm")),
     ("lispy.scm", include_str!("../../scm/lispy.scm")),
+    ("markdown-edit.scm", include_str!("../../scm/markdown-edit.scm")),
     ("markdown.scm", include_str!("../../scm/markdown.scm")),
     ("models.scm", include_str!("../../scm/models.scm")),
     ("next-error.scm", include_str!("../../scm/next-error.scm")),
@@ -199,6 +201,9 @@ pub const SCM: &[(&str, &str)] = &[
     ("strudel.scm", include_str!("../../scm/strudel.scm")),
     ("syntax-motion.scm", include_str!("../../scm/syntax-motion.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),
+    ("window-commands.scm", include_str!("../../scm/window-commands.scm")),
+    ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),
+    ("evil-edit.scm", include_str!("../../scm/evil-edit.scm")),
 ];
 
 pub fn js(name: &str) -> Option<&'static str> {

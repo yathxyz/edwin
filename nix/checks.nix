@@ -113,6 +113,7 @@ in
     "fuzzy.test.mts"
     "minibuffer-review.test.mts"
     "multiple-cursors.test.mts"
+    "cursor-commands.test.mts"
     "palette.test.mts"
     "pickers.test.mts"
     "picker-position.test.mts"
@@ -274,7 +275,8 @@ in
   edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
   edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts
+    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts \
+      ${edwin}/edwin/test/cursor-commands.test.mts
     touch $out
   '';
 
@@ -325,12 +327,17 @@ in
   # TypeScript's template strings, Nix's '' strings, interpolations as code), with bounded work on 10,000 lines.
   edwin-structural = suite "structural" [ "structural.test.mts" ];
 
-  # Structural editing of Lisp code (scm/lispy.scm, src/extras.ts's lispy--edit): lispy-mode on in every Lisp buffer,
+  # Structural editing of Lisp code (scm/lispy.scm): lispy-mode on in every Lisp buffer,
   # *scratch* among them, and off elsewhere; slurp, barf, raise, raise-list, splice, split, join, convolute, clone and
   # wrap on fixtures by their Normal-state keys, their counts, . and u, each refusal leaving text and point as they
   # were, atoms with escaped brackets, and the property that every command at random points of random balanced
   # Scheme, Emacs Lisp and Clojure text, with random counts, leaves it balanced.
-  edwin-lispy = suite "lispy" [ "lispy.test.mts" ];
+  edwin-lispy = suite "lispy" [ "lispy.test.mts" "lispy-policy.test.mts" ];
+  edwin-lispy-gen = pkgs.runCommand "edwin-lispy-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR EDWIN_TEST_MODE=gen
+    node --test ${edwin}/edwin/test/lispy.test.mts ${edwin}/edwin/test/lispy-policy.test.mts
+    touch $out
+  '';
 
   # The tree-sitter grammar bundle (nix/grammars.nix, test/grammars.py): one grammar for each mode scm/prog.scm
   # declares; each library loads with py-tree-sitter, exports its symbol and has an ABI version tree-sitter

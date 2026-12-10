@@ -641,28 +641,16 @@ function cancel() {
   Ed.scheduleRender(); return true;
 }
 
-function add(w: EdWindow, p: EdCursorPosition) { const s = ensure(w), c = make(s.b, p); s.extras.push(c); return c; }
+function add(s: SetOfCursors, p: EdCursorPosition) { const c = make(s.b, p); s.extras.push(c); return c; }
 function caret(pt: number): EdCursorPosition { return { pt, mark: null, markActive: false, visual: null }; }
 function toggle(w: EdWindow, pos: number) {
   if (pass || !Number.isSafeInteger(pos) || pos < 0 || pos > w.buffer.rope.length) return;
   const s = ensure(w), hit = s.extras.find(c => c.pt.pos === pos);
   if (hit) remove(s, hit);
-  else if (pos !== main(w, s).pt) add(w, caret(pos));
+  else if (pos !== main(w, s).pt) add(s, caret(pos));
   else return;
   E.lastCommand = false;
   s.match = undefined; normalize(w, s); Ed.scheduleRender();
-}
-function line(dir: number) {
-  const w = currentWindow(), s = ensure(w), b = s.b, t = b.rope;
-  const primary = main(w, s);
-  let extreme = primary.pt;
-  for (const c of s.extras) if ((c.pt.pos! - extreme) * dir > 0) extreme = c.pt.pos!;
-  const here = Ed.bol(t, extreme), end = Ed.eol(t, here);
-  if (dir < 0 ? here === 0 : end >= t.length) return false;
-  const start = dir < 0 ? Ed.bol(t, here - 1) : end + 1;
-  let pt = Ed.posAtColumn(t, start, Ed.column(t, primary.pt));
-  if (E.evil && (b.evilState === 'normal' || b.evilState === 'motion') && pt > start && (pt === t.length || t.at(pt) === '\n')) pt--;
-  add(w, caret(pt)); s.match = undefined; normalize(w, s); Ed.scheduleRender(); return false;
 }
 const word = (c: string) => /^[\p{L}\p{N}\p{M}_]$/u.test(c);
 function wordAt(text: string, pt: number): [number, number] {
@@ -689,14 +677,14 @@ function matches(dir: -1 | 0 | 1, skip = false) {
   let target: number | undefined;
   for (let p = text.indexOf(needle); p !== -1; p = text.indexOf(needle, p + needle.length)) {
     if (occupied.has(p) || (m.word && (word(text.charAt(p - 1)) || word(text.charAt(p + needle.length))))) continue;
-    if (!dir) m.last = add(w, selection(p));
+    if (!dir) m.last = add(s, selection(p));
     else if (dir > 0 ? p > from : p < from) { target = p; if (dir > 0) break; }
   }
   if (dir && target === undefined) return signal('user-error', dir > 0 ? 'No next match' : 'No previous match');
   if (target !== undefined) {
     if (skip && m.last) remove(s, m.last);
     if (skip && from === lo) { setMain(w, s, selection(target)); m.last = null; }
-    else m.last = add(w, selection(target));
+    else m.last = add(s, selection(target));
   }
   if (!(skip && from === lo && target !== undefined)) setMain(w, s, selection(lo));
   if (visual) b.evilState = 'visual';
@@ -710,7 +698,7 @@ function regionLines() {
   const col = Ed.column(t, p.pt);
   for (let start = first; start <= last; start = Ed.eol(t, start) + 1) {
     const next = caret(Ed.posAtColumn(t, start, col));
-    if (start === primary) setMain(w, s, next); else add(w, next);
+    if (start === primary) setMain(w, s, next); else add(s, next);
   }
   if (b.evilState === 'visual') b.evilState = 'normal';
   s.match = undefined; normalize(w, s); Ed.scheduleRender(); return false;
@@ -728,10 +716,12 @@ D('cursors', '', 'Return the window cursors as (POINT MARK ACTIVE MAIN), main fi
 });
 D('add-cursor', 'POINT &optional MARK', 'Add a cursor at POINT and optionally an active MARK.', ([p, m]: SchemeValue[]) => {
   if (pass) return signal('user-error', 'Cannot change the cursor set during replay');
-  const w = currentWindow(), b = w.buffer, mark = L.absent(m) ? null : schemePos(m, b);
-  add(w, { ...caret(schemePos(p, b)), mark, markActive: mark !== null });
+  const w = currentWindow(), b = w.buffer, mark = L.absent(m) ? null : schemePos(m, b), pt = schemePos(p, b);
+  const s = ensure(w);
+  add(s, { ...caret(pt), mark, markActive: mark !== null });
+  s.match = undefined;
   E.lastCommand = false;
-  normalize(w); Ed.scheduleRender(); return false;
+  normalize(w, s); Ed.scheduleRender(); return false;
 });
 D('remove-cursor', 'POINT', 'Remove a secondary cursor at POINT, leaving the main cursor alone.', ([p]: SchemeValue[]) => {
   if (pass) return signal('user-error', 'Cannot change the cursor set during replay');
@@ -745,8 +735,6 @@ D('for-each-cursor', 'THUNK', 'Call THUNK at each cursor of the selected window,
   return s?.extras.length ? each(w, s, invoke, false) : invoke();
 });
 for (const [name, doc, fn] of [
-  ['add-next-line', 'Add a cursor on the next line at the same column.', () => line(1)],
-  ['add-previous-line', 'Add a cursor on the previous line at the same column.', () => line(-1)],
   ['add-next-match', 'Select the next occurrence of the word or active region.', () => matches(1)],
   ['add-previous-match', 'Select the previous occurrence of the word or active region.', () => matches(-1)],
   ['add-all-matches', 'Select all occurrences of the word or active region.', () => matches(0)],

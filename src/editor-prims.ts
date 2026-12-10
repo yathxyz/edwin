@@ -138,8 +138,12 @@ CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a
   if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, -n, true)) return false;
   const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -n); E.recenter = 'center'; return false;
 });
-CMD('recenter', 'P', '&optional ARG', 'Scroll so that the line with point is in the middle of the window.', () => { E.recenter = 'center'; return false; });
-alias('recenter-top-bottom', 'recenter');
+D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center or bottom of the window.', ([alignment]) => {
+  const where = alignment instanceof Sym ? alignment.name : '';
+  if (where !== 'top' && where !== 'center' && where !== 'bottom') return signal('wrong-type-argument', 'expected top, center or bottom', alignment);
+  E.recenter = where;
+  return false;
+});
 
 /* ---------- insertion and deletion ---------- */
 const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signal('wrong-type-argument', 'insert: expected a string or character, got', x);
@@ -385,7 +389,7 @@ D('region-beginning', '', 'Start of the region.', () => { const b = cur(); if (b
 D('region-end', '', 'End of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.max(b.pt, b.mark!) + 1; });
 D('region-active-p', '', 'Non-nil if the region is active.', () => bool(cur().markActive && cur().mark !== null));
 alias('use-region-p', 'region-active-p');
-D('deactivate-mark', '', 'Deactivate the mark.', () => { cur().markActive = false; return false; });
+D('deactivate-mark!', '', 'Deactivate the mark without changing its position.', () => { cur().markActive = false; return false; });
 D('activate-mark', '', 'Activate the mark.', () => { const b = cur(); if (b.mark !== null) { b.markActive = true; E.keepMark = true; } return false; });
 CMD('set-mark-command', 'P', 'ARG', 'Set the mark where point is and activate it. With C-u, jump to the mark.', ([a]) => {
   const b = cur();
@@ -474,6 +478,7 @@ CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earli
 /* ---------- buffers ---------- */
 D('current-buffer', '', 'The current buffer.', () => cur());
 D('buffer-name', '&optional BUFFER', 'Name of BUFFER.', ([b]) => Ed.toBuffer(b).name);
+D('buffer-id', '[BUFFER]', 'The stable identity of BUFFER: a local creation number or a shared string ID.', ([b]) => Ed.toBuffer(b).id);
 D('get-buffer', 'NAME', 'The buffer named NAME, or nil.', ([n]) => n instanceof Ed.Buffer ? n : (Ed.getBuffer(str(n)) || false));
 D('get-buffer-create', 'NAME', 'The buffer named NAME, created if needed.', ([n]) => n instanceof Ed.Buffer ? n : Ed.getBufferCreate(str(n)));
 D('bufferp', 'OBJECT', 'Non-nil if OBJECT is a buffer.', ([b]) => bool(b instanceof Ed.Buffer));
@@ -542,7 +547,6 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
 CMD('rename-buffer', 'sRename buffer (to new name): ', 'NEWNAME', 'Change the current buffer’s name.', ([n]) => {
   if (Ed.getBuffer(str(n))) signal('error', `Buffer name ‘${n}’ is in use`); cur().name = n as string; return n;
 });
-CMD('read-only-mode', '', '', 'Toggle whether the current buffer is read-only.', () => { const b = cur(); b.readOnly = !b.readOnly; Ed.message(b.readOnly ? 'Read-Only mode enabled in current buffer' : 'Read-Only mode disabled in current buffer'); return false; });
 CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was opened for it, else show the previous buffer.', () => {
   const w = E.sel!;
   if (w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
@@ -581,6 +585,10 @@ withCurrentBuffer.gen = function* ([bufArg, f]) {
 D('selected-window', '', 'The selected window.', () => E.sel);
 D('window-list', '', 'Every window, top to bottom, left to right.', () => listOf(Ed.windowList()));
 D('window-buffer', '[window]', 'The buffer WINDOW shows.', ([w]) => (w instanceof Ed.Window ? w : E.sel!).buffer);
+D('window-row-count', '[WINDOW]', 'Number of displayed text rows in WINDOW.', ([w]) => {
+  const win = w instanceof Ed.Window ? w : E.sel!;
+  return win.rows || Ed.windowRows(win);
+});
 D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });
@@ -591,6 +599,14 @@ D('set-window-buffer', 'window buffer', 'Show BUFFER in WINDOW of the active tab
   return false;
 });
 D('window-point', '[window]', 'Point in WINDOW.', ([w]) => { const win = w instanceof Ed.Window ? w : E.sel!; return (win === E.sel ? win.buffer.pt : win.pt) + 1; });
+D('set-window-point!', 'WINDOW POSITION', 'Set WINDOW’s point to an accessible POSITION without selecting it.', ([w, p]) => {
+  if (!(w instanceof Ed.Window)) return signal('wrong-type-argument', 'expected a window, got', w);
+  const win = w as EdWindow;
+  Ed.requireWindow(win);
+  win.pt = clampPos(win.buffer, num(p) - 1);
+  if (win === E.sel) win.buffer.pt = win.pt;
+  return false;
+});
 D('pop-to-buffer', 'buffer [select]', 'Show BUFFER in another window (splitting if needed) and select it unless SELECT is #f.', ([b, sel]) => { const buf = b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)); return Ed.popToBuffer(buf, sel === undefined || truthy(sel)); });
 D('display-buffer', 'buffer', 'Show BUFFER in another window without selecting it.', ([b]) => Ed.popToBuffer(b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)), false));
 CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one above the other (C-x 2).', () => { Ed.splitWindow(E.sel, 'below'); return E.sel; });
@@ -605,31 +621,19 @@ CMD('winner-redo', '', '', 'Go forward again after winner-undo (C-c <right>).', 
   if (!E.winFuture.length) signal('user-error', 'No later window configuration');
   E.winHistory.push(Ed.winConfig()); Ed.restoreWinConfig(E.winFuture.pop()!); return false;
 });
-function windowRect(w: EdWindow) { if (!w.el) Ed.ensureWindowDom(); return w.el!.getBoundingClientRect(); }
-function windowInDirection(dir: string) {
-  if (E.frame?.root && E.frame.preview) { Ed.ensureWindowDom(); Ed.scheduleRender(); }
-  const me = windowRect(E.sel!), cx = (me.left + me.right) / 2, cy = (me.top + me.bottom) / 2;
-  let best: EdWindow | null = null, bestD = Infinity;
-  for (const w of Ed.windowList()) {
-    if (w === E.sel) continue;
-    const r = windowRect(w);
-    const ok = dir === 'left' ? r.right <= me.left + 1 && r.bottom > me.top && r.top < me.bottom
-      : dir === 'right' ? r.left >= me.right - 1 && r.bottom > me.top && r.top < me.bottom
-      : dir === 'up' ? r.bottom <= me.top + 1 && r.right > me.left && r.left < me.right
-      : r.top >= me.bottom - 1 && r.right > me.left && r.left < me.right;
-    if (!ok) continue;
-    const d = Math.hypot((r.left + r.right) / 2 - cx, (r.top + r.bottom) / 2 - cy);
-    if (d < bestD) { bestD = d; best = w; }
+D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
+  const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
+  if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
+  if (preview) Ed.scheduleRender();
+  const rows: SchemeValue[] = [];
+  for (const w of windows) {
+    if (!w.el) continue;
+    const r = w.el.getBoundingClientRect();
+    rows.push([w, r.left, r.top, r.right, r.bottom]);
   }
-  return best;
-}
-for (const dir of ['left', 'right', 'up', 'down'])
-  CMD(`windmove-${dir}`, '', '', `Select the window ${dir === 'up' ? 'above' : dir === 'down' ? 'below' : 'to the ' + dir} (C-w ${dir[0] === 'l' ? 'h' : dir === 'right' ? 'l' : dir === 'up' ? 'k' : 'j'}).`, () => {
-    const w = windowInDirection(dir); if (!w) signal('user-error', `No window ${dir}`); Ed.selectWindow(w!); return false;
-  });
-alias('evil-window-left', 'windmove-left'); alias('evil-window-right', 'windmove-right'); alias('evil-window-up', 'windmove-up'); alias('evil-window-down', 'windmove-down');
+  return listOf(rows);
+});
 alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
-CMD('evil-window-rotate-downwards', '', '', 'Rotate the buffers through the windows (C-w r).', () => { const ws = Ed.windowList(); if (ws.length < 2) return false; const bs = ws.map(w => w.buffer), ps = ws.map(w => w === E.sel ? w.buffer.pt : w.pt); ws.forEach((w, i) => { Ed.setWindowBuffer(bs[(i - 1 + ws.length) % ws.length], w); w.pt = ps[(i - 1 + ws.length) % ws.length]; if (w === E.sel) w.buffer.pt = w.pt; }); return false; });
 
 /* ---------- keymaps ---------- */
 function keymapOf(x: SchemeValue): EdKeymap;
@@ -834,7 +838,7 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
       onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
   });
 blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
-  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
+  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), include-history (prepend accepted inputs for that kind), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
   ([prompt, table, predicate, require, initial, options]) => {
     const pred = L.absent(predicate) ? null : L.toFn(predicate);
     const snapshot = typeof table === 'function' ? L.apply(table, []) : table;
@@ -845,12 +849,14 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         return key instanceof Sym ? key.name : str(key);
       });
     const opts: EdMiniOpts = { require: !L.absent(require), keepOrder: true, history: [] };
+    let includeHistory = false;
     let onExit: SchemeProcedure | undefined;
     if (!L.absent(options)) for (const entry of arr(options)) {
       if (!(entry instanceof L.Pair) || !(entry.car instanceof Sym)) return signal('wrong-type-argument', 'Expected a completion option pair', entry);
       const value = entry.cdr;
       switch (entry.car.name) {
         case 'kind': opts.kind = str(value); opts.history = undefined; break;
+        case 'include-history': includeHistory = truthy(value); break;
         case 'default': opts.def = str(value); break;
         case 'label': { const fn = L.toFn(value); opts.label = key => str(L.apply(fn, [key])); break; }
         case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [key])); break; }
@@ -865,7 +871,9 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         default: return signal('user-error', 'Unknown completion option', entry.car);
       }
     }
-    const reading = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices, opts), exited = onExit;
+    const history = includeHistory && opts.kind ? Ed.historyFor(opts.kind) : undefined;
+    const candidates = history?.length ? history.concat(choices) : choices;
+    const reading = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => candidates, opts), exited = onExit;
     return exited ? reading.then(
       value => { L.apply(exited, [value]); return value; },
       error => { L.apply(exited, [false]); throw error; },
@@ -2547,7 +2555,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');

@@ -1,15 +1,14 @@
 // Structural editing of Lisp code (lang-lispy-structural): scm/lispy.scm's lispy-mode, on in every Lisp buffer, and
-// its commands, slurp, barf, raise, raise-list, splice, split, join, convolute, clone and wrap (src/extras.ts's
-// lispy--edit), each on fixtures by its key in Normal state, each refusal, . and u, and a property: every command at
-// random points of random balanced Lisp text, with random counts, leaves the text balanced or refuses, changing
-// nothing, and leaves point in the buffer.
+// its commands, slurp, barf, raise, raise-list, splice, split, join, convolute, clone and wrap, each on fixtures by
+// its key in Normal state, each refusal, . and u, and a property: every command at random points of random balanced
+// Lisp text, with random counts, leaves the text balanced or refuses, changing nothing, with point in the buffer.
 // One Edwin per process, so the cases run in order on fresh buffers.
 // Run: node --test test/lispy.test.mts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const ev = (src: string) => ed.eval(src);
 ev('(set! corfu-auto #f)');
 const stateOf = () => (globalThis as typeof globalThis & { EvilCore: { stateOf(b: unknown): string } }).EvilCore.stateOf(ed.E.current);
@@ -307,16 +306,14 @@ test('refusals: nothing to act on, a comment, and outside a Lisp buffer', async 
   await refused('(a ‸b c', '>', 'Unbalanced parentheses');
   await refused('a b‸) c', '>', 'Unbalanced parentheses');
   await buffer('(a ‸b) c', 'txt');
-  assert.throws(() => ev("(lispy--edit 'slurp 1)"), /Not a Lisp buffer/);
+  assert.throws(() => ev('(lispy-slurp 1)'), /Not a Lisp buffer/);
   assert.equal(shown(), '(a ‸b) c');
-  await buffer('(a ‸b) c');
-  assert.throws(() => ev("(lispy--edit 'nonsense 1)"), /no such edit/);
   // The minibuffer's mode reads as Scheme, but it is not a Lisp buffer to edit.
   await ed.keys('M-x');
   assert.equal(ed.E.current.minibuf, true);
   ev('(insert "(a b) c")');
   ed.E.current.pt = 2;
-  assert.throws(() => ev("(lispy--edit 'slurp 1)"), /Not a Lisp buffer/);
+  assert.throws(() => ev('(lispy-slurp 1)'), /Not a Lisp buffer/);
   assert.equal(ed.text(), '(a b) c');
   await ed.keys('C-g');
 });

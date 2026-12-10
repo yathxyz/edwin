@@ -184,3 +184,159 @@ else if (group === 'help') {
     return [t];
   });
 }
+else if (group === 'markdown-edit') {
+  ev('(markdown-mode) (evil-emacs-state)');
+  const rows = Number(process.env.EDWIN_BENCH_ROWS || 250);
+  const task = '- group\n' + '  - [ ] child\n'.repeat(rows);
+  const table = '| a | b |\n| --- | :---: |\n' + '| long cell | x |\n'.repeat(rows);
+  for (const [name, text, point, result] of [
+    ['markdown-outline-enter', '19. Entry', 9, /19\. Entry\n20\. /],
+    ['markdown-toggle-checkbox', task, 12, new RegExp(`group \\(1/${rows}\\)\\n  - \\[x\\]`)],
+    ['markdown-tab', table, 0, /\| a {8} \|/],
+    ['markdown-insert-tab', '- entry', 0, /^  - /],
+    ['markdown-outdent-list', '  - entry', 0, /^- /],
+    ['markdown-todo-cycle', '- TODO entry', 0, /^- NEXT /],
+    ['markdown-todo-cycle-backward', '- NEXT entry', 0, /^- TODO /],
+  ] as const) {
+    await measure(name, async delta => {
+      b.text = text; b.pt = point;
+      const t = await delta(() => command(name));
+      assert.match(b.text, result, name);
+      return [t];
+    });
+  }
+}
+else if (group === 'ex-local') {
+  const neighbor = Ed.getBufferCreate('bench-buffer-neighbor');
+  await measure(':set (open / RET)', async delta => {
+    Ed.setWindowBuffer(b);
+    ev('(evil-normal-state)');
+    const open = await delta(() => keys(':'));
+    await type('set rnu nornu sw=4 sw?');
+    const accept = await delta(() => keys('RET'));
+    assert.match(E.echo, /shiftwidth=4/);
+    return [open, accept];
+  });
+  for (const [name, from, to] of [['evil-next-buffer', b, neighbor], ['evil-prev-buffer', neighbor, b]]) {
+    await measure(name, async delta => {
+      Ed.setWindowBuffer(from);
+      const step = await delta(() => command(name));
+      assert.equal(E.current, to);
+      return [step];
+    });
+  }
+}
+else if (group === 'window-local') {
+  const first = E.sel, second = Ed.splitWindow(first, 'right');
+  const other = Ed.getBufferCreate('bench-window-two');
+  b.text = 'first window\n'; other.text = 'second window\n';
+  const rect = (left: number, top: number, right: number, bottom: number) => ({ getBoundingClientRect: () => ({ left, top, right, bottom }) });
+  for (const [direction, from, to, vertical, backwards] of [
+    ['right', first, second, false, false], ['left', second, first, false, true],
+    ['down', first, second, true, false], ['up', second, first, true, true],
+  ] as const) {
+    await measure(`windmove-${direction}`, async delta => {
+      first.el = rect(0, 0, 30, 30);
+      second.el = vertical ? rect(0, 30, 30, 60) : rect(30, 0, 60, 30);
+      Ed.selectWindow(backwards ? second : first);
+      const step = await delta(() => command(`windmove-${direction}`));
+      assert.equal(E.sel, to);
+      assert.notEqual(E.sel, from);
+      return [step];
+    });
+  }
+  await measure('evil-window-rotate-downwards', async delta => {
+    Ed.selectWindow(first); Ed.setWindowBuffer(b, first); Ed.setWindowBuffer(other, second);
+    const step = await delta(() => command('evil-window-rotate-downwards'));
+    assert.equal(first.buffer, other); assert.equal(second.buffer, b);
+    return [step];
+  });
+  await command('tab-new');
+  for (const [name, to] of [['tab-next', 1], ['tab-previous', 0], ['tab-first', 0], ['tab-last', 1], ['evil-tab-next', 1]] as const) {
+    await measure(name, async delta => {
+      await command(to ? 'tab-first' : 'tab-last');
+      const step = await delta(() => command(name));
+      assert.equal(E.implicit.tabIndex, to);
+      return [step];
+    });
+  }
+  await measure('tab-select (open / RET)', async delta => {
+    await command('tab-first');
+    const open = await delta(() => command('tab-select'));
+    await type('2');
+    const step = await delta(() => keys('RET'));
+    assert.equal(E.implicit.tabIndex, 1);
+    return [open, step];
+  });
+}
+else if (group === 'evil-local') {
+  for (const [source, cases] of [
+    ['one two! three\n', [['diw', 'one ! three\n'], ['daw', 'one! three\n'], ['diW', 'one  three\n'], ['daW', 'one three\n']]],
+    ['one ' + 'x'.repeat(10000) + ' three\n', [['diw', 'one  three\n'], ['daw', 'one three\n']]],
+  ] as const) {
+    for (const [key, expected] of cases) await measure(`${key} (${source.length} chars)`, async delta => {
+      b.text = source; b.pt = 4;
+      ev('(evil-normal-state)');
+      const step = await delta(() => keys(key.replaceAll('', ' ').trim()));
+      assert.equal(b.text, expected);
+      return [step];
+    });
+  }
+  await measure('Visual-block delete (128 rows)', async delta => {
+    b.text = 'abcde\n'.repeat(128); b.pt = 1;
+    ev('(evil-normal-state)'); await keys('C-v 1 2 7 j l');
+    const step = await delta(() => keys('d'));
+    assert.equal(b.text, 'ade\n'.repeat(128));
+    return [step];
+  });
+}
+else if (group === 'delimiters') {
+  ev('(scheme-mode)');
+  for (const [label, source, needle, key, expected] of [
+    ['inner pair', '(begin (one two))\n', 'two', 'd i (', '(begin ())\n'],
+    ['outer pair', '(begin (one two))\n', 'two', 'd a (', '(begin )\n'],
+    ['linewise inner pair', '(\n  (list 1)\n)\n', 'list', 'd 2 i (', '(\n)\n'],
+    ['inner quote (10,000 chars)', '("'+ 'x'.repeat(10000) + '" next)\n', 'xxx', 'd i "', '("" next)\n'],
+    ['outer quote', '(a "a\\\"b" c)\n', 'a\\', 'd a "', '(a c)\n'],
+  ] as const) {
+    await measure(label, async delta => {
+      b.text = source; b.pt = source.indexOf(needle);
+      ev('(evil-normal-state)');
+      const step = await delta(() => keys(key));
+      assert.equal(b.text, expected);
+      return [step];
+    });
+  }
+}
+else if (group === 'view-controls') {
+  const w = E.sel, source = 'abc\n'.repeat(200);
+  w.rows = 20;
+  for (const [name, position] of [
+    ['evil-scroll-down', 280], ['evil-scroll-up', 200], ['evil-scroll-page-down', 312], ['evil-scroll-page-up', 168],
+    ['evil-scroll-line-down', 240],
+  ] as const) {
+    await measure(name, async delta => {
+      b.text = source; b.pt = 240; w.start = 236;
+      const step = await delta(() => command(name));
+      assert.equal(b.pt, position);
+      return [step];
+    });
+  }
+  for (const [name, where] of [
+    ['evil-scroll-line-to-top', 'top'], ['evil-scroll-line-to-center', 'center'], ['evil-scroll-line-to-bottom', 'bottom'],
+    ['recenter', 'center'],
+  ] as const) {
+    await measure(name, async delta => {
+      E.recenter = null;
+      const step = await delta(() => command(name));
+      assert.equal(E.recenter, where);
+      return [step];
+    });
+  }
+  await measure('read-only-mode', async delta => {
+    b.readOnly = false;
+    const step = await delta(() => command('read-only-mode'));
+    assert.ok(b.readOnly);
+    return [step];
+  });
+}

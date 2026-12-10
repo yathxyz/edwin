@@ -1477,7 +1477,6 @@ interface EdState {
   /* stack.ts and others */
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
   printed?: unknown;
-  nu?: unknown;
   bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }
@@ -1787,9 +1786,9 @@ interface EdApi {
      C.PLAIN in code) by its mode's quotes and the comment syntax LINE OPEN CLOSE, kept for B's version */
   codeLexOf(b: EdBuffer, line: string | null, open: string | null, close: string | null): Uint8Array;
   markDocstrings(t: string, cls: Uint8Array, from?: number, to?: number, base?: number, dialect?: string): Uint8Array;
-  forwardSexp(t: EdText, cls: ArrayLike<number>, p: number): number | null;
-  backwardSexp(t: EdText, cls: ArrayLike<number>, p: number): number | null;
-  upList(t: EdText, cls: ArrayLike<number>, p: number): number | null;
+  forwardSexp(t: EdText, cls: ArrayLike<number>, p: number, hi?: number, lo?: number): number | null;
+  backwardSexp(t: EdText, cls: ArrayLike<number>, p: number, lo?: number, hi?: number): number | null;
+  upList(t: EdText, cls: ArrayLike<number>, p: number, lo?: number): number | null;
   matchParen(t: EdText, cls: ArrayLike<number>, k: number): number | null;
   /* Lisp brackets: the string holding the character at K as [start, end, closed]; whether P is in a string, in a
      comment, or K a backslash that escapes the next character */

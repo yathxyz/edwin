@@ -476,3 +476,182 @@ crossed 16 ms.
 The native startup heap does not retain the parsed help library. Native
 Edwin loads it after restoring the snapshot, before user init and image
 replay, so commands are registered before the first input.
+
+## Markdown list and task edits
+
+`test/scheme-medium-bench.mts MODE markdown-edit`, with `EDWIN_BENCH_ROWS=2000`
+for the parent checkbox count and table alignment. Medians in milliseconds:
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Continue a numbered list | 0.086 → 0.126 | 0.087 → 0.304 |
+| Toggle a checkbox and recount its siblings | 0.752 → 5.690 | 0.645 → 5.772 |
+| Indent a list item | 0.031 → 0.035 | 0.028 → 0.055 |
+| Dedent a list item | 0.038 → 0.035 | 0.025 → 0.060 |
+| Next task keyword | 0.043 → 0.060 | 0.044 → 0.080 |
+| Previous task keyword | 0.040 → 0.061 | 0.033 → 0.098 |
+| Align a table (discarded port) | 2.823 → 11.810 | 3.136 → 27.477 |
+
+Table alignment stays in TypeScript: the trial crossed 16 ms in generator
+mode. `markdown-line-context` and `markdown-list-match` let the accepted
+edits share the cached lexer and configured grammar instead of rescanning
+fences or maintaining a second parser. They return facts, not edits.
+
+## Local Ex options and buffer cycling
+
+`test/scheme-medium-bench.mts MODE ex-local`; values are median milliseconds.
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `:set` (open / RET after options and query) | 0.118 / 0.352 → 0.106 / 0.559 | 0.066 / 0.224 → 0.063 / 0.394 |
+| `evil-next-buffer` | 0.055 → 0.126 | 0.020 → 0.115 |
+| `evil-prev-buffer` | 0.048 → 0.120 | 0.031 → 0.135 |
+
+`buffer-id` provides the creation/served identity not exposed by `buffer-name`.
+The Scheme cycle walks the live list once per transition; it does not sort
+or pass buffer names back into the host. Ex still owns address resolution,
+recursive input and dispatch but gets option completion names from Scheme.
+
+## Directional windows, rotation and tab navigation
+
+`test/scheme-medium-bench.mts MODE window-local`, median milliseconds. The
+directional run samples laid-out rectangles, not DOM creation.
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `windmove-right` | 0.033 → 0.069 | 0.029 → 0.057 |
+| `windmove-left` | 0.015 → 0.023 | 0.014 → 0.037 |
+| `windmove-down` | 0.013 → 0.021 | 0.012 → 0.024 |
+| `windmove-up` | 0.013 → 0.020 | 0.012 → 0.027 |
+| Rotate window buffers and points | 0.016 → 0.024 | 0.015 → 0.025 |
+| Tab next / previous | 0.015 / 0.014 → 0.020 / 0.017 | 0.015 / 0.015 → 0.027 / 0.024 |
+| Tab first / last | 0.012 / 0.012 → 0.012 / 0.012 | 0.012 / 0.012 → 0.016 / 0.015 |
+| `gt` | 0.015 → 0.015 | 0.012 → 0.022 |
+| `tab-select` (open / RET) | 0.014 / 0.024 → 0.016 / 0.024 | 0.016 / 0.027 → 0.021 / 0.033 |
+
+`window-geometry` snapshots visible rectangles; the existing window list
+has no geometry. `set-window-point!` changes an unselected window without
+stealing focus. `tab-count` and `tab-position` provide the tab index and
+selection operation while keeping tab activation and lifecycle in the host.
+
+## Adjacent-line cursors
+
+`test/cursor-commands-bench.mts MODE placement`; median milliseconds:
+
+| Key | Active carets | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|---:|
+| Next line | 32 | 0.087 → 0.163 | 0.095 → 0.275 |
+| Previous line | 32 | 0.028 → 0.078 | 0.029 → 0.124 |
+| Next line | 5,000 | 1.531 → 3.065 | 1.306 → 4.133 |
+| Previous line | 5,000 | 0.638 → 2.261 | 0.633 → 3.803 |
+
+No new primitives. Match, skip and region-line commands still need an
+atomic cursor-set update. In the `sets` run, applying 1,024 precomputed
+points one at a time took 59.680 / 34.718 ms (direct / generator), before
+search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
+the last match without losing its marker identity.
+
+## Lispy structural edits
+
+`test/lispy-bench.mts MODE`; median milliseconds:
+
+| Edit | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Wrap | 0.293 → 0.328 | 0.247 → 0.209 |
+| Clone | 0.168 → 0.124 | 0.181 → 0.205 |
+| Raise twice | 0.158 → 0.099 | 0.115 → 0.133 |
+| Raise-list | 0.088 → 0.057 | 0.082 → 0.094 |
+| Splice | 0.185 → 0.105 | 0.138 → 0.195 |
+| Convolute | 0.099 → 0.049 | 0.073 → 0.089 |
+| Split | 0.122 → 0.108 | 0.098 → 0.149 |
+| Join | 0.091 → 0.074 | 0.113 → 0.103 |
+| Slurp twice | 0.165 → 0.100 | 0.187 → 0.077 |
+| Barf twice | 0.125 → 0.062 | 0.155 → 0.078 |
+| Slurp, 24 lines | 1.400 → 1.686 | 1.187 → 1.848 |
+| Barf, 24 lines | 3.384 → 3.120 | 2.904 → 3.443 |
+
+`lisp-syntax-facts` exposes the accessible datum at a position, list and
+reader-prefix boundaries, string bounds and lexical trivia. `scan-syntax`
+does not distinguish those cases, in particular blanks that are escaped
+and comments that move with delimiters. Replacement and indentation use
+the existing Scheme operations; no command dispatcher remains in the host.
+
+## Evil text objects and Visual-block delete
+
+`test/scheme-medium-bench.mts MODE evil-local` and `MODE delimiters`;
+median milliseconds:
+
+| Key / object | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `diw`, `daw` (short line) | 0.132 / 0.079 → 0.142 / 0.114 | 0.139 / 0.114 → 0.156 / 0.156 |
+| `diW`, `daW` | 0.050 / 0.045 → 0.087 / 0.066 | 0.080 / 0.071 → 0.148 / 0.115 |
+| `diw`, `daw` (10,000-character word) | 0.221 / 0.229 → 0.254 / 0.219 | 0.256 / 0.276 → 0.304 / 0.305 |
+| Visual-block `d` (128 rows) | 0.496 → 0.507 | 0.647 → 0.710 |
+| Inner / outer pair | 0.205 / 0.113 → 0.379 / 0.217 | 0.435 / 0.296 → 0.247 / 0.181 |
+| Linewise inner pair | 0.100 → 0.263 | 0.311 → 0.254 |
+| Inner quote (10,000 characters) | 0.358 → 0.345 | 0.741 → 0.399 |
+| Outer quote | 0.093 → 0.094 | 0.269 → 0.155 |
+
+`evil--class-run-boundary` scans a homogeneous run in one rope walk.
+`delimiter-pair-at` and `quote-pair-at` return the delimiter positions,
+not Evil ranges; existing Scheme syntax scans do not handle these
+language/quote distinctions. `evil-visual-range` can now inspect an
+active selection without exiting it. Scheme chooses whitespace,
+linewise vs characterwise bounds, and Visual growth. Block delete uses
+the existing displayed-row ranges and performs the deletes bottom-up;
+block change still owns Insert-state multi-caret setup in the host.
+
+## Tab move, rename and close
+
+`test/tab-commands-bench.mts MODE`, median milliseconds for submission:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `C-x t m` | 0.037 → 0.048 | 0.040 → 0.061 |
+| `C-x t r` | 0.031 → 0.047 | 0.059 → 0.049 |
+| `C-x t 0` | 0.037 → 0.048 | 0.043 → 0.070 |
+| `:tabmove 0` | 0.110 → 0.155 | 0.147 → 0.266 |
+| `:tabrename` | 0.087 → 0.104 | 0.111 → 0.138 |
+| `:tabclose 1` | 0.070 → 0.083 | 0.086 → 0.110 |
+
+Tab indices, title, move and close are now Scheme-accessible; the existing
+count/selection operations could neither reorder nor title a tab. Host
+operations still commit these changes to the live layout. Scheme owns the
+prompts, number bounds and Emacs/Vim index conventions.
+
+## Markdown link insertion
+
+`test/markdown-excerpt-link-bench.mts MODE SURFACE`, 10,000 saved-file
+candidates, median milliseconds:
+
+| Evaluator / surface | Open | Filter | Accept target | Edit description | Commit |
+|---|---:|---:|---:|---:|---:|
+| Direct / excerpt | 2.511 → 3.341 | 2.389 → 1.688 | 0.097 → 0.184 | 0.049 → 0.073 | 0.266 → 0.490 |
+| Direct / inline | 2.372 → 2.852 | 2.341 → 1.586 | 0.064 → 0.143 | 0.039 → 0.055 | 0.184 → 0.292 |
+| Generator / excerpt | 2.569 → 3.882 | 2.318 → 2.111 | 0.075 → 0.334 | 0.046 → 0.106 | 0.249 → 0.476 |
+| Generator / inline | 2.494 → 3.817 | 2.332 → 1.767 | 0.080 → 0.215 | 0.043 → 0.072 | 0.199 → 0.466 |
+
+First-run and p95 measurements after the move were all below 8 ms.
+`completing-read` can include the named history in its candidates; previously
+history was recall-only unless the caller could read native history state.
+`deactivate-mark!` gives mark deactivation a name distinct from the variable
+of the same purpose. URL and file opening are unchanged.
+
+## Scrolling, recentering and read-only toggle
+
+`test/scheme-medium-bench.mts MODE view-controls`, median milliseconds:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Half-screen down / up | 0.045 / 0.016 → 0.059 / 0.019 | 0.054 / 0.017 → 0.063 / 0.021 |
+| Page down / up | 0.015 / 0.015 → 0.014 / 0.015 | 0.015 / 0.015 → 0.018 / 0.020 |
+| Line down | 0.012 → 0.012 | 0.012 → 0.015 |
+| Recenter top / center / bottom | 0.008 / 0.008 / 0.008 → 0.009 / 0.009 / 0.008 | 0.009 / 0.009 / 0.008 → 0.010 / 0.013 / 0.012 |
+| `recenter` | 0.008 → 0.008 | 0.008 → 0.014 |
+| `read-only-mode` | 0.019 → 0.029 | 0.020 → 0.030 |
+
+Scheme had no displayed row count, scrolling operation or way to request
+top/bottom recentering. `window-row-count`, `scroll-window-by-lines` and
+`recenter-point` expose those operations, keeping comparison panes and display
+updates native. Read-only uses the existing predicate and setter. Evil `C-y`
+keeps its native clipboard gesture path.
