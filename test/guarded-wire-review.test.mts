@@ -43,7 +43,9 @@ function watch(p: Promise<unknown>) {
   void p.then(() => { value = 'success'; }, (e: Error & { code?: string }) => { value = e.code || e.message; });
   return () => value;
 }
-function hold(sb: SBuf) { sb.hold = { ops: [] } as NonNullable<SBuf['hold']>; }
+function hold(sb: SBuf) {
+  sb.hold = { ops: [], get thread(): never { throw new Error('request admission must not run the holder'); } };
+}
 
 for (const kind of ['ordinary', 'guarded'] as const) test(`12: ${kind} held edit is released on close, before hold release`, async t => {
   const { sb, buffers, client } = local(t), c = client();
