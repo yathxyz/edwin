@@ -51,13 +51,35 @@ for (const surface of ['focused', 'ordinary'] as const) test(`${surface} isearch
   } finally { await keys('RET'); }
 });
 
-test('multiline Vim preview paints only the visible pieces of an inline match', async () => {
+test('multiline Vim preview paints only the visible pieces of an inline match', async t => {
   const w = await open('inline');
   ev('(evil-normal-state)');
+  // This checks the painting, not whether the OS scheduled a 3 ms probe.
+  t.mock.method(performance, 'now', () => 0);
   try {
     await type('/left\\nright');
     assert.deepEqual(painted(w, 'im'), ['left', 'right']);
     assert.deepEqual(painted(w, 'lz'), ['left', 'right', 'left', 'right']);
     assert.deepEqual(painted(w, 'im', { from: w.buffer.text.indexOf('> right'), count: 1 }), ['right']);
   } finally { await keys('C-g'); }
+});
+
+test('a completed regexp match is discarded if its deadline expires', async t => {
+  const { buffer } = await open('ordinary');
+  buffer.text = 'one\nleft\nright\nlast';
+  const origin = buffer.pt;
+  let now = 0, hits = 0;
+  t.mock.method(performance, 'now', () => now);
+  const exec = RegExp.prototype.exec;
+  t.mock.method(RegExp.prototype, 'exec', function (this: RegExp, text: string) {
+    const result = exec.call(this, text);
+    if (result?.[0] === 'left\nright') { hits++; now += 4; }
+    return result;
+  });
+  assert.throws(() => ev(`(let ((iter (search-open (search-compile ${JSON.stringify('left\\nright')} 'vim 'sensitive)
+                                                  (point-min) (point-max) (point-min) 1)))
+                            (unwind-protect (search-next iter 1 3) (search-close! iter)))`),
+    { kind: 'search-timeout' });
+  assert.equal(hits, 1, 'matching completed, then the deadline expired');
+  assert.equal(buffer.pt, origin);
 });
