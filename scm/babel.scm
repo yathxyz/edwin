@@ -403,6 +403,46 @@ the first that fails (C-c C-v b)."
          (j (string-search-backward "." f (string-length f))))
     (if (and j (> j 1)) (substring f 0 (- j 1)) f)))
 
+(define-derived-mode tangle-preview-mode excerpt-list-mode "Tangle Preview"
+  "Live output of one tangle target. Edit a literal to change the note; RET visits the origin."
+  #f)
+
+(define-command (tangle-preview-go-to-origin)
+  "Visit the source of the literal or generated output at point."
+  (interactive)
+  (let ((origin (tangle-origin (current-buffer) (point))))
+    (unless origin (user-error "This output no longer has a live origin; reopen its preview"))
+    (switch-to-buffer (car origin))
+    (goto-char (cdr origin))))
+
+(define-key tangle-preview-mode-map "RET" 'tangle-preview-go-to-origin)
+
+(define (babel--choose-tangle-target note base)
+  (let ((names (tangle-target-names note base)))
+    (unless (pair? names) (user-error "No block of this note has tangle="))
+    (if (null? (cdr names)) (car names) (completing-read "Tangle target: " names #f #t))))
+
+(define (babel--read-target)
+  (let* ((note (current-buffer)) (win (selected-window))
+         (token (excerpt-source-token note))
+         (base (babel--base-name (or (buffer-file-name) (buffer-name))))
+         (name (babel--choose-tangle-target note base)))
+    (unless (and (eq? win (selected-window)) (eq? note (window-buffer win))
+                 (eq? token (excerpt-source-token note)))
+      (user-error "The source or window changed; choose the target again"))
+    (list name)))
+
+(define-command (babel-tangle-preview target)
+  "Show TARGET's live export without writing a file or executing any block."
+  (interactive (babel--read-target))
+  (let* ((note (current-buffer))
+         (base (babel--base-name (or (buffer-file-name) (buffer-name))))
+         (view (make-tangle-preview note base target)))
+    (with-current-buffer view (tangle-preview-mode))
+    (switch-to-buffer view)
+    view))
+(set-command-cooperative! 'babel-tangle-preview)
+
 (define-command (babel-tangle)
   "Write the blocks that have tangle= to files relative to the Markdown note (C-c C-v t). Return their paths."
   (interactive) (:where 'server)
@@ -452,6 +492,7 @@ Point may be on its opener, including for an empty body. Delimiters and the fina
 (define-key markdown-mode-map "C-c C-v e" 'babel-execute-src-block)
 (define-key markdown-mode-map "C-c C-v b" 'babel-execute-buffer)
 (define-key markdown-mode-map "C-c C-v t" 'babel-tangle)
+(define-key markdown-mode-map "C-c C-v p" 'babel-tangle-preview)
 (define-key markdown-mode-map "C-c C-v k" 'babel-remove-result)
 (define-key markdown-mode-map "C-c C-v r" 'babel-reset-environment)
 (define-key markdown-mode-map "C-c C-v s" 'markdown-select-code-body)
