@@ -250,6 +250,24 @@ test('auto-revert names merged, conflicted and missing sources without losing lo
   assert.ok(!a.modified && b.modified && c.modified);
 });
 
+test('without a merge provider only listed dirty sources acquire a disk conflict', async () => {
+  const a = open('listed-no-merge.txt', 'listed\n'), b = open('ordinary-no-merge.txt', 'ordinary\n');
+  const list = view(piece(a));
+  append(a, 'ours\n'); append(b, 'also ours\n');
+  replace(a.file, 'theirs\n'); replace(b.file, 'unrelated\n');
+  const merge = Ed.hooks.mergeDisk;
+  try {
+    Ed.hooks.mergeDisk = undefined;
+    L.call('auto-revert-buffers', []);
+    assert.ok(a.disk.conflict); assert.ok(!b.disk.conflict);
+    list.pt = 1;
+    await saveAtPoint();
+    assert.match(E.echo, /listed-no-merge\.txt.*conflict/i);
+    assert.equal(a.text, 'listed\nours\n'); assert.equal(b.text, 'ordinary\nalso ours\n');
+    assert.equal(disk(a), 'theirs\n'); assert.equal(disk(b), 'unrelated\n');
+  } finally { Ed.hooks.mergeDisk = merge; }
+});
+
 test('a language edit command cannot export private projection text with write-region', async () => {
   const source = open('private-language.scm', '(list 1 2)\n');
   const output = file('private-language-output.txt');

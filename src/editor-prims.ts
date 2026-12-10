@@ -2690,6 +2690,9 @@ function autoRevert() {
     if (!state || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
     looked = true;
     const dirty = b.modified, base = dirty && merge ? diskBases.get(state) : undefined;
+    // Ordinary dirty buffers without a merge base are not polled. A live list
+    // also needs conflict/deletion status for its explicit whole-file save.
+    if (dirty && !base && !globalThis.EdExcerptLists?.has(b)) continue;
     if (b.pendingUndo || Ed.hooks.inSession?.(b)) continue;
     let now: string | null;
     try { now = host.files!.stamp!(b.file); } catch (e) { continue; }
