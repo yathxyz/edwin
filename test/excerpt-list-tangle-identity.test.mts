@@ -143,6 +143,66 @@ test('a dequeued key waiting in beforeKey and the rest of the queue cannot write
   } finally { finish.resolve(); Ed.hooks.beforeKey = prior; }
 });
 
+test('a macro edits only a writable literal and keeps its recipe through its own edits', async () => {
+  const generated = block('#part', 'constant');
+  const text = generated + block('noweb tangle=out', '<<part>>:abcd');
+  const { note, view } = make(text);
+  ev('(evil-normal-state) (evil-set-register #\\a "xx")');
+  const before = [note.ver, groups(note)];
+  view.pt = 2; // The noweb expansion is generated, not a writable occurrence.
+  await ed.keys('@ a');
+  assert.equal(note.text, text);
+  assert.deepEqual([note.ver, groups(note)], before);
+  view.pt = view.text.indexOf('abcd') + 1;
+  await ed.keys('@ a');
+  assert.equal(note.text, generated + block('noweb tangle=out', '<<part>>:ad'), E.echo);
+  assert.equal(view.text, 'constant:ad\n');
+});
+
+test('a changed recipe cancels both a dequeued macro key and the rest of its frame', async () => {
+  const { note, view } = make(literal);
+  ev('(evil-normal-state) (evil-set-register #\\a "xx")');
+  view.pt = 1;
+  const prior = Ed.hooks.beforeKey;
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const other = block('tangle=out', 'NEW');
+  let visits = 0;
+  Ed.hooks.beforeKey = async (k: string) => {
+    if (k === 'x' && ++visits === 1) { entered.resolve(); await finish.promise; }
+    return prior?.(k);
+  };
+  try {
+    const playing = ed.keys('3 @ a');
+    await Promise.race([entered.promise, playing.then(() => assert.fail('macro did not reach its first edit'))]);
+    Ed.applyOps(note, [[0, 0, other]]);
+    view.pt = 1;
+    finish.resolve();
+    await playing;
+    assert.equal(note.text, other + literal);
+    assert.equal(visits, 1, 'no more keys of the stale macro reached dispatch');
+    await ed.keys('x');
+    assert.equal(note.text, other.replace('NEW', 'NW') + literal, E.echo);
+  } finally { finish.resolve(); Ed.hooks.beforeKey = prior; }
+});
+
+for (const rebuild of [false, true]) {
+  test(`preview operator releases its live key after ${rebuild ? 'a recipe rebuild' : 'point moves'}`, async () => {
+    const text = block('tangle=out', 'a x tail\nb x end');
+    const { note, view } = make(text);
+    ev('(evil-normal-state)');
+    view.pt = 0;
+    await ed.keys('d f'); assert.equal(E.current.evilState, 'operator', E.echo);
+    const other = rebuild ? block('tangle=out', 'NEW') : '';
+    if (other) Ed.applyOps(note, [[0, 0, other]]);
+    view.pt = view.text.indexOf('b x');
+    const before = groups(note);
+    await ed.keys('x');
+    assert.equal(note.text, other + text.replace('b x', ' x'), E.echo);
+    assert.equal(groups(note), before + 1);
+    assert.equal(view.evilState, 'normal');
+  });
+}
+
 test('the sequencer, not the preview, publishes an edit, its undo and a race with a changed target', async t => {
   const { author, peer, note, stop } = await sharedFrames({}); t.after(stop);
   const id = 'tangle-preview.md'; note(id, literal);
