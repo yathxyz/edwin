@@ -140,3 +140,47 @@ else if (group === 'snippets') {
     return [open, select, commit];
   });
 }
+else if (group === 'help') {
+  b.text = '(one)\n(two)';
+  ev('(defvar help-bench-variable 42 "Example setting.")');
+  const reset = () => { Ed.setWindowBuffer(b); ev('(scheme-mode) (evil-emacs-state)'); };
+  for (const [name, needle] of [
+    ['describe-bindings', /Key bindings for/], ['list-buffers', /CRM Buffer/], ['view-messages', /benchmark message/],
+    ['describe-browser-keys', /Keys the browser keeps/], ['edwin-getting-started', /Motions:/],
+  ] as const) await measure(name, async delta => {
+    reset();
+    if (name === 'view-messages') ev('(message "benchmark message")');
+    const t = await delta(() => command(name));
+    assert.match(E.current.text, needle);
+    return [t];
+  });
+  for (const [name, input, needle] of [
+    ['describe-function', 'forward-sexp', /Move forward over/],
+    ['describe-variable', 'help-bench-variable', /help-bench-variable’s value is 42/],
+    ['where-is', 'forward-char', /forward-char is on/],
+  ] as const) await measure(`${name} (open / RET)`, async delta => {
+    reset();
+    const open = await delta(() => command(name));
+    assert.ok(E.mini);
+    await type(input);
+    const accept = await delta(() => keys('RET'));
+    assert.match(name === 'where-is' ? E.echo : E.current.text, needle);
+    return [open, accept];
+  });
+  for (const name of ['describe-key', 'describe-key-briefly']) await measure(`${name} (open / key)`, async delta => {
+    reset();
+    const open = await delta(() => command(name));
+    const accept = await delta(() => keys('C-f'));
+    assert.match(name === 'describe-key' ? E.current.text : E.echo, /C-f runs the command forward-char/);
+    return [open, accept];
+  });
+  reset();
+  const map = L.get('scheme-mode-map');
+  for (let i = 0; i < 10_000; i++) Ed.defineKey(map, `C-c <fixture-${i.toString().padStart(5, '0')}>`, L.intern('forward-char'));
+  await measure('describe-bindings (10,000 custom keys)', async delta => {
+    reset();
+    const t = await delta(() => command('describe-bindings'));
+    assert.match(E.current.text, /C-c <fixture-09999> *forward-char/);
+    return [t];
+  });
+}

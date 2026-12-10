@@ -651,6 +651,56 @@ D('lookup-key', 'KEYMAP KEY', 'The binding of KEY in KEYMAP.', ([m, k]) => { con
 D('key-binding', 'KEY', 'The command KEY runs in the current buffer.', ([k]) => { const d = Ed.lookupKey(Ed.kbd(str(k))); return d === undefined || d === Ed.PREFIX ? false : d; });
 D('where-is-internal', 'COMMAND', 'List of keys that run COMMAND.', ([c]) => listOf(Ed.whereIs(c)));
 
+type ActiveBinding = [key: string, definition: SchemeValue, owner: string];
+function activeBindings(maps: EdKeymap[], grouped: boolean): SchemeValue[] {
+  const out: SchemeValue[] = [], leaves = new Set<string>(), prefixes = new Set<string>(), ancestors = new Set<EdKeymap>();
+  const walk = (start: EdKeymap, prefix: string, owner: string, rows: ActiveBinding[]) => {
+    if (ancestors.has(start)) return;
+    ancestors.add(start);
+    // At each level lookup-in prefers a child entry to the same inherited key.
+    const seen = start.parent ? new Set<string>() : null;
+    const parents = start.parent ? new Set<EdKeymap>() : null;
+    for (let map: EdKeymap | null | undefined = start; map && !parents?.has(map); map = map.parent) {
+      parents?.add(map);
+      for (const [key, raw] of map.map) {
+        if (seen?.has(key)) continue;
+        seen?.add(key);
+        const seq = prefix ? prefix + ' ' + key : key;
+        if (leaves.has(seq)) continue;
+        const target = raw instanceof Sym ? L.get(raw.name) : raw;
+        if (target instanceof Ed.Keymap) {
+          prefixes.add(seq);
+          walk(target, seq, owner, rows);
+        } else if (raw !== false && !prefixes.has(seq)) {
+          leaves.add(seq);
+          rows.push([seq, raw, owner]);
+        }
+      }
+    }
+    ancestors.delete(start);
+  };
+  for (const map of maps) {
+    const rows: ActiveBinding[] = [];
+    walk(map, '', map.name || 'keymap', rows);
+    rows.sort((a, b) => a[0].localeCompare(b[0]));
+    if (grouped) { if (rows.length) out.push([rows[0][2], rows]); }
+    else for (const row of rows) out.push(row);
+  }
+  return out;
+}
+D('active-bindings', '[BUFFER [SELECTOR]]', 'Vector of #(KEY DEFINITION OWNER) for effective bindings in BUFFER, in active map order. A key sequence returns at most its row; the symbol grouped returns #(OWNER ROWS) groups. A leaf shadows lower map prefixes, and a prefix shadows a lower leaf at that key.', ([buffer, key]) => {
+  const maps = Ed.activeMaps(Ed.toBuffer(buffer));
+  if (L.absent(key) || key === intern('grouped')) return activeBindings(maps, key === intern('grouped'));
+  const seq = Ed.kbd(str(key)), parts = seq.split(' ');
+  for (let i = 1; i < parts.length; i++) if (Ed.lookupWith(maps, parts.slice(0, i).join(' ')) !== Ed.PREFIX) return [];
+  for (const map of maps) {
+    const def = Ed.lookupIn(map, parts);
+    if (def instanceof Ed.Keymap) return [];
+    if (def !== undefined && def !== false) return [[seq, def, map.name || 'keymap']];
+  }
+  return [];
+});
+
 /* ---------- command loop from Lisp ---------- */
 D('commandp', 'FUNCTION', 'Non-nil if FUNCTION can be called interactively.', ([f]) => bool(Ed.isCommand(f)));
 D('prefix-numeric-value', 'RAW', 'Numeric value of a raw prefix argument.', ([p]) => Ed.prefixNumeric(p));
@@ -1197,93 +1247,28 @@ CMD('indent-region', '*r', 'START END', 'Indent each line in the region: as Lisp
   b.pt = Math.min(save, b.rope.length); b.markActive = false; return false;
 });
 
-/* ---------- help ---------- */
-function helpBuffer(text: string) {
-  const h = Ed.getBufferCreate('*Help*'); h.mode = 'special-mode'; h.readOnly = true;
-  h.text = text; h.pt = 0; h.mark = null; h.modified = false; Ed.clearUndo(h);
-  Ed.popToBuffer(h, true);
-  Ed.message('Type q to close');
+/* ---------- procedure inspection ---------- */
+function procedureInfo(designator: SchemeValue) {
+  const f = L.fnOrNull(designator);
+  if (!f) return false;
+  const arity = f.arity ?? 0;
+  const module = f.nativeModule ? [f.nativeModule, arity, f.rest ? false : arity + (f.optional ?? 0)] : false;
+  const advice = Ed.adviceOf(L.cmdName(designator)).map(a => [intern(a.how), a.name ? intern(a.name) : a.fn]);
+  return [f, f.params ?? false, f.where ? intern(f.where) : false, module, advice, f.props ? [...f.props] : []];
 }
-function signature(name: string, f: SchemeProcedure) {
-  if (f.params !== undefined && f.params !== null && typeof f.params !== 'string') return pr(L.cons(intern(name), f.params), true);
-  return `(${name}${f.params ? ' ' + f.params : ''})`;
-}
-function describeFn(sym: SchemeValue) {
-  const name = L.cmdName(sym);
-  if (L.S.macros.has(name)) return `${name} is a macro.\n\n${L.S.gdoc.get(name) || 'Not documented.'}\n`;
-  let f: SchemeProcedure; try { f = L.toFn(sym); } catch (e) { return `${name} is not defined as a procedure.`; }
-  const scheme = typeof f.params !== 'string';
-  const kind = f.nativeModule ? 'a native module primitive' : scheme ? 'a procedure defined in Scheme' : 'a built-in procedure written in JavaScript';
-  const inter = Ed.isCommand(f) ? 'an interactive command, ' + kind : kind;
-  const keys = Ed.whereIs(sym);
-  let out = `${name} is ${inter}.\n\n`;
-  /* Where it runs (R4.48, R4.27): a primitive's or command's where mark; plain Scheme runs in every runtime. */
-  const where = f.where || (scheme || f.nativeModule ? null : 'both');
-  if (where) out += `It runs ${where === 'server' ? 'on the server' : where === 'frame' ? 'in frames' : 'in every runtime'}.\n\n`;
-  if (f.nativeModule) {
-    const min = f.arity!, max = min + f.optional!;
-    out += `It runs in this native editor; loaded from ${f.nativeModule}.\n`;
-    out += `Arity: ${f.rest ? `${min} or more` : min === max ? min : `${min} to ${max}`}.\n\n`;
-  }
-  if (keys.length) out += `It is bound to ${keys.join(', ')}.\n\n`;
-  out += signature(name, f) + '\n\n' + (f.doc || 'Not documented.') + '\n';
-  const ads = Ed.adviceOf(name);
-  if (ads.length) out += '\nThis procedure has advice:\n' + ads.map(a => `  ${a.how} ${a.name || (a.fn as SchemeProcedure).procName || pr(a.fn, true)}`).join('\n') + '\n';
-  if (f.props && f.props.size) out += '\nProperties: ' + [...f.props].map(([k, v]) => `${(k as SchemeSym).name} = ${pr(v, true)}`).join(', ') + '\n';
-  if (f.procName && f.procName !== name) out = `${name} is an alias for ‘${f.procName}’.\n\n` + out;
-  return out;
-}
-function showFunctionHelp(sym: SchemeValue, heading = '') {
-  const f = L.fnOrNull(sym);
-  const pending = f && Ed.hooks.loadPrimitiveDocs?.(f);
-  if (pending) return pending.then(() => { helpBuffer(heading + describeFn(sym)); return false; });
-  helpBuffer(heading + describeFn(sym)); return false;
-}
-CMD('describe-function', 'aDescribe function: ', 'FUNCTION', 'Show the documentation of FUNCTION.', ([s]) => showFunctionHelp(s));
-CMD('describe-variable', 'vDescribe variable: ', 'VARIABLE', 'Show the value and documentation of VARIABLE.', ([s]) => {
-  let v: SchemeValue; try { v = L.get((s as SchemeSym).name); } catch (e) { v = undefined; }
-  helpBuffer(`${(s as SchemeSym).name}’s value is ${v === undefined ? 'unbound' : pr(v, true)}\n\n${L.S.gdoc.get((s as SchemeSym).name) || 'Not documented as a variable.'}\n`); return false;
+const inspectProcedure = D<SchemeProcedure>('call-with-procedure-info', 'DESIGNATOR RECEIVER', 'Call RECEIVER with #(PROCEDURE ARGUMENTS RUNTIME NATIVE ADVICE PROPERTIES), or #f for a non-procedure. NATIVE is #f or #(MODULE MIN MAX) with #f for an unbounded maximum. Advice and properties are vectors of pairs as two-element vectors. Fetch native documentation on demand, reusing the attached frame’s cache.', ([designator, receiver]) => {
+  const f = L.fnOrNull(designator), pending = f && Ed.hooks.loadPrimitiveDocs?.(f);
+  const deliver = () => L.apply(receiver, [procedureInfo(designator)]);
+  // Host callers of help can await a pending read as before. Interactive
+  // Scheme commands use the generator below and receive an ordinary value.
+  return pending ? pending.then(deliver) : deliver();
 });
-CMD('describe-key', 'kDescribe key: ', 'KEY', 'Show which command KEY runs, with its documentation.', ([k]) => {
-  const d = Ed.lookupKey(k as string, E.win!);
-  if (d === undefined || d === Ed.PREFIX) { Ed.message(`${k} is undefined`); return false; }
-  return showFunctionHelp(d, `${k} runs the command ${L.cmdName(d)} (found in ${keyOwner(k as string)}).\n\n`);
-});
-CMD('describe-key-briefly', 'kDescribe key briefly: ', 'KEY', 'Show which command KEY runs in the echo area.', ([k]) => {
-  const d = Ed.lookupKey(k as string, E.win!); Ed.message(d === undefined || d === Ed.PREFIX ? `${k} is undefined` : `${k} runs the command ${pr(d)}`); return false;
-});
-function keyOwner(k: string) { for (const m of Ed.activeMaps(E.win!)) { const d = Ed.lookupIn(m, k.split(' ')); if (d !== undefined && !(d instanceof Ed.Keymap)) return m.name || 'a keymap'; } return 'global-map'; }
-CMD('where-is', 'CWhere is command: ', 'COMMAND', 'Show the keys that run COMMAND.', ([c]) => {
-  const k = Ed.whereIs(c); Ed.message(k.length ? `${L.cmdName(c)} is on ${k.join(', ')}` : `${L.cmdName(c)} is not on any key`); return false;
-});
-CMD('describe-bindings', '', '', 'List every key binding active in the current buffer.', () => {
-  const b = E.win!, seen = new Set<string>();
-  let out = `Key bindings for ${b.name}\n\n`;
-  for (const m of Ed.activeMaps(b)) {
-    const rows: [string, string][] = [];
-    const walk = (km: EdKeymap, pre: string) => {
-      for (const [k, d] of km.map) {
-        const seq = pre ? pre + ' ' + k : k;
-        if (d instanceof Ed.Keymap) walk(d, seq);
-        else if (!seen.has(seq)) { seen.add(seq); rows.push([seq, L.cmdName(d)]); }
-      }
-      if (km.parent) walk(km.parent, pre);
-    };
-    walk(m, '');
-    if (!rows.length) continue;
-    rows.sort((x, y) => x[0].localeCompare(y[0]));
-    out += `${m.name || 'keymap'}\n${'-'.repeat((m.name || 'keymap').length)}\n` + rows.map(([k, c]) => k.padEnd(18) + c).join('\n') + '\n\n';
-  }
-  helpBuffer(out); return false;
-});
-CMD('list-buffers', '', '', 'Show a list of buffers.', () => {
-  const rows = E.buffers.filter(b => !b.name.startsWith(' ')).map(b =>
-    `${b === E.win ? '.' : ' '}${b.readOnly ? '%' : ' '}${b.modified ? '*' : ' '} ${b.name.padEnd(18)} ${String(b.rope.length).padStart(7)}  ${(Ed.MODE_NAMES[b.mode] || b.mode).padEnd(17)} ${b.file || ''}`);
-  const h = Ed.getBufferCreate('*Buffer List*'); h.mode = 'special-mode'; h.readOnly = true;
-  h.text = `CRM Buffer                Size  Mode              File\n--- ------                ----  ----              ----\n${rows.join('\n')}\n`;
-  h.pt = 0; h.modified = false; Ed.popToBuffer(h, true); return false;
-});
-CMD('view-messages', '', '', 'Show the *Messages* buffer.', () => { Ed.setWindowBuffer(Ed.getBufferCreate('*Messages*')); return false; });
+inspectProcedure.gen = function* ([designator, receiver]) {
+  const f = L.fnOrNull(designator);
+  const pending = f && L.S.canSuspendHere() && Ed.hooks.loadPrimitiveDocs?.(f);
+  if (pending) yield new L.S.Block(pending, 'procedure documentation');
+  return yield* L.S.applyG(L.toFn(receiver), [procedureInfo(designator)]);
+};
 
 /* ---------- files ---------- */
 /* Once attached, ordinary paths belong to the server. An explicit browser path or a relative
@@ -2017,6 +2002,7 @@ D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to brain rather
 D('buffer-read-only?', '[buffer]', '#t if BUFFER is read-only.', ([b]) => Ed.toBuffer(b === undefined ? false : b).readOnly);
 D('set-buffer-read-only!', 'flag [buffer]', 'Make the buffer read-only or not.', ([f, b]) => { Ed.toBuffer(b === undefined ? false : b).readOnly = truthy(f); return false; });
 D('major-mode', '[buffer]', 'The major mode of BUFFER as a symbol.', ([b]) => intern(Ed.toBuffer(b === undefined ? false : b).mode));
+D('buffer-mode-name', '[BUFFER]', 'Human-readable name of BUFFER’s major mode.', ([b]) => { const mode = Ed.toBuffer(b).mode; return Ed.MODE_NAMES[mode] || mode; });
 D('set-major-mode!', 'mode [buffer]', 'Set the major mode of BUFFER.', ([m, b]) => { Ed.toBuffer(b === undefined ? false : b).mode = (m as SchemeSym).name; return m; });
 D('mark-active?', '', '#t if the mark is active.', () => cur().markActive);
 
@@ -2549,27 +2535,13 @@ D('frame-text-size', '[PIXELS]', 'Read #(CURRENT BASELINE) logical pixels in the
   return size;
 });
 CMD('ignore', '', '', 'Do nothing.', () => false);
-/* The keys most browsers keep for themselves (R9.8), with what to press instead. */
-const BROWSER_KEYS = [
-  ['C-w', 'closes the tab', 'C-<backspace> or M-DEL deletes a word; in Evil, C-w in Insert state works only in the installed app'],
-  ['C-t', 'opens a tab', 'C-x C-t (transpose-lines) is reachable; use M-x transpose-chars'],
-  ['C-n', 'opens a window', 'use <down> or j; C-x b for buffers'],
-  ['C-q', 'quits the browser (some)', 'use M-x quoted-insert'],
-  ['C-S-v', 'the browser pastes', 'the pasted text goes to the buffer, as a paste event'],
-  ['M-<left> M-<right>', 'history navigation (some browsers)', 'use M-b and M-f, or C-<left> and C-<right>'],
-  ['F1 ... F12', 'browser functions (some)', 'rebind with (global-set-key "<f5>" ...) where the browser lets the key through'],
-];
-CMD('describe-browser-keys', '', '', 'List the keys the browser keeps for itself and their alternatives (R9.8). The installed app (PWA) gets most of them.', () => {
-  const rows = BROWSER_KEYS.map(([k, what, alt]) => `${k.padEnd(20)} ${what.padEnd(34)} ${alt}`).join('\n');
-  helpBuffer(`Keys the browser keeps (they never reach Edwin in a tab; the installed app gets most of them):\n\n${'Key'.padEnd(20)} ${'The browser'.padEnd(34)} Instead\n${rows}\n\nThe board leader (${E.leaderKey}) is released to the page: set-mark-command stays on C-@.\n`);
-  return false;
-});
+D('frame-released-key', '', 'Key the frame releases to the containing application.', () => E.leaderKey);
 
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
-/* "lazy" keeps shipped config out of the buffer list. Markdown also defers evaluation until a Markdown
-   buffer needs the mode. Its other features (notes, outline commands, Brain, Babel and pi) can be used
-   independently and still load before user init. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+/* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
+   native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
 const markdownLibraries = ['notes-syntax', 'address', 'outline-headings', 'outline-folds', 'outline-edit', 'brain', 'babel', 'pi'];
@@ -2627,6 +2599,15 @@ function loadConfig(name: string, lazy?: string | boolean) {
     const why = Ed.errorText(e);
     if (saved !== null) { try { evalText(orig, `edwin:scm/${name}`); } catch (e2) { /* keep going */ } }
     return `Error in ${name}: ${why}${saved !== null ? ' (loaded the shipped version instead; M-x reset-config discards your copies)' : ''}`;
+  }
+}
+function loadDeferredConfig() {
+  if (!deferredConfig) return;
+  const names = deferredConfig;
+  deferredConfig = undefined;
+  for (const name of names) {
+    const error = loadConfig(name, true);
+    if (error) Ed.message(error);
   }
 }
 /* R4.11: after the shipped files, the user's own init.scm (~/.config/edwin/init.scm), when the host has one. */
@@ -2716,42 +2697,11 @@ function prepareBuffer(b: EdBuffer) {
 }
 Ed.hooks.prepareBuffer = prepareBuffer;
 Ed.finishStartup = () => {
+  loadDeferredConfig();
   deferScratchMode = false;
   if (E.win) prepareBuffer(E.win);
 };
 
-CMD('edwin-getting-started', '', '', 'Show the Vim quick reference and examples for scripting Edwin in Scheme.', () => {
-  helpBuffer(`Edwin: a small Emacs in the browser, scripted in Scheme, driven by Vim keys.
-
-You are in Normal state.  i a o enter Insert state; ESC returns.
-Motions: h j k l w b e 0 $ gg G f t % { }   Search: / ? n N * #
-Operators take a motion or text object: dw ci( yap >ip gUiw
-Visual: v V C-v.  Repeat: .   Macros: qa ... q @a   Undo: u C-r
-Ex: :w :e file :b name :s/a/b/g :%s :g/re/d :normal :sort :ls :h
-
-Every key runs a Scheme procedure.  evil.scm defines the Vim layer,
-emacs.scm the plain Emacs commands, init.scm your settings and the
-SPC leader keys (SPC f f, SPC b b, SPC h k ...).  Open one with
-:e evil.scm, change it, then :w and :source.
-In the browser, C-z switches the buffer between Evil and plain Emacs keys.
-
-Try the examples in a Scheme buffer (M-x scheme-interaction-mode).
-Evaluate Scheme: put point on a closing paren and press C-x C-e,
-press C-j to insert the value, or type :(+ 1 2) at the ex prompt.
-
-(+ 1 2 3)
-
-(define-command (shout count)
-  "Upcase the next COUNT words, then say so."
-  (interactive "<c>")
-  (let ((n (or count 1)))
-    (upcase-word n)
-    (message "Shouted ~a word~a" n (if (= n 1) "" "s"))))
-
-(evil-define-key 'normal 'global "SPC s" 'shout)
-`);
-  return false;
-});
 /* Ed.boot({host, frame}) starts the editor once all core files have loaded (R9.1). The host is the one
    the core loaded with; FRAME, when given, is the frame to draw into and take keys from. With no frame
    the implicit window tree is built (headless, or a served runtime before its first card: Ed.bootServed). */
@@ -2773,6 +2723,10 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const errors = [];
   if (browserConfigError) errors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) {
+    if (lazy === 'after-snapshot' && opts.deferUserInit) {
+      (deferredConfig ??= []).push(name);
+      continue;
+    }
     if (name === markdownConfig) {
       if (shipped(name) !== null) {
         L.set('markdown-mode-map', new Ed.Keymap('markdown-mode-map'));
@@ -2805,6 +2759,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
 }
 Ed.boot = boot;
 Ed.loadUserInit = () => {
+  loadDeferredConfig();
   const err = loadUserInit();
   if (err) Ed.message(err);
   applyInitialScratchOptions();

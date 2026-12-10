@@ -174,6 +174,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("evil-registers.scm", include_str!("../../scm/evil-registers.scm")),
     ("evil.scm", include_str!("../../scm/evil.scm")),
     ("gptel.scm", include_str!("../../scm/gptel.scm")),
+    ("help.scm", include_str!("../../scm/help.scm")),
     ("init.scm", include_str!("../../scm/init.scm")),
     ("lsp.scm", include_str!("../../scm/lsp.scm")),
     ("lispy.scm", include_str!("../../scm/lispy.scm")),

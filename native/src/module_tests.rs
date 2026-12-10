@@ -94,6 +94,10 @@ fn exercise(dir: Option<&Path>) {
         let file = dir.join(name);
         assert!(file.is_file(), "missing module fixture: {}", file.display());
     }
+    // This fixture restores the heap without running native/main. Complete startup
+    // so the module is inspected in the same editor environment as a live frame.
+    let setup = v8::String::new(scope, "Ed.finishStartup()").unwrap();
+    v8::Script::compile(scope, setup, None).unwrap().run(scope).unwrap();
     let code = v8::String::new(scope, "source => L.write(L.evalText(source))").unwrap();
     let evaluator = v8::Local::<v8::Function>::try_from(
         v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap(),
