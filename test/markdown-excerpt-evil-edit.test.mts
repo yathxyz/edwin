@@ -53,6 +53,44 @@ for (const inline of [false, true]) {
     assert.equal(E.sel, origin);
   });
 
+  test(`${surface}: Visual-block change deletes in one step and preserves the fence's insert undo steps`, async () => {
+    const body = 'abcd one\nx\nabcd two', note = prefix + body + '\n```\nafter\n';
+    const { source, main, pane, view } = await openNote(note, prefix.length);
+    const origin = inline ? main : pane, b = origin.buffer, offset = inline ? prefix.length : 0;
+    Ed.selectWindow(origin);
+    const other = Ed.splitWindow(origin, 'right');
+    const point = offset + 1;
+    other.pt = offset + body.indexOf('two');
+    b.pt = point;
+    if (!inline) ev(`(narrow-to-region 2 ${body.length + 1})`);
+    ev('(evil-normal-state)');
+    const history = groups(source);
+    source.readOnly = true;
+    await ed.keys('C-v j j l c');
+    assert.equal(source.text, note);
+    assert.equal(groups(source), history);
+    source.readOnly = false;
+    await ed.keys('ESC');
+    b.pt = point;
+    await ed.keys('C-v j j l c');
+    const deleted = 'ad one\nx\nad two';
+    assert.equal(view.text, deleted);
+    assert.equal(groups(source), history + 1);
+    await ed.keys('Z ESC');
+    const result = 'aZd one\nxZ\naZd two';
+    assert.equal(source.text, prefix + result + '\n```\nafter\n');
+    assert.equal(view.text, result);
+    assert.equal(groups(source), history + 3);
+    assert.equal(b.text.slice(other.pt, other.pt + 3), 'two');
+    await command('undo');
+    assert.equal(view.text, 'aZd one\nx\nad two');
+    await command('undo');
+    assert.equal(view.text, deleted);
+    await command('undo');
+    assert.equal(source.text, note);
+    assert.equal(E.sel, origin);
+  });
+
   test(`${surface}: delimiter objects use syntax, grow Visual selections, and stay in the narrowed body`, async () => {
     const body = '(begin (list \"a)b\" other))', note = prefix + body + '\n```\nafter\n';
     const { source, main, pane, view } = await openNote(note, prefix.length);

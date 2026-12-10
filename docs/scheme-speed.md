@@ -545,11 +545,10 @@ selection operation while keeping tab activation and lifecycle in the host.
 | Next line | 5,000 | 1.531 → 3.065 | 1.306 → 4.133 |
 | Previous line | 5,000 | 0.638 → 2.261 | 0.633 → 3.803 |
 
-No new primitives. Match, skip and region-line commands still need an
-atomic cursor-set update. In the `sets` run, applying 1,024 precomputed
-points one at a time took 59.680 / 34.718 ms (direct / generator), before
-search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
-the last match without losing its marker identity.
+This initial move added no primitives. At the time, applying 1,023
+precomputed secondary placements one at a time took 59.680 / 34.718 ms
+(direct / generator), before search. The atomic interface below replaces
+that path for bulk placement.
 
 ## Atomic cursor sets and match commands
 
@@ -575,6 +574,25 @@ changing any markers, then normalizes and schedules redisplay once.
 Stable secondary IDs let Scheme implement skip even after an intervening
 edit shifts the selection. Marker ownership, replay and fence edit guards
 remain in the host.
+
+## Atomic single-buffer text edits
+
+`test/atomic-edit-bench.mts MODE`, 200 rows; median milliseconds:
+
+| Edit | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Trim the specified lines | 0.354 → 0.986 | 0.501 → 0.985 |
+| Visual-block change, deletion step | 1.065 → 1.147 | 1.433 → 1.661 |
+
+`apply-buffer-edits!` validates ascending, disjoint ranges in the original
+revision. Unlike repeated `replace-region`, it shifts the points/markers
+and publishes the complete batch once. Fence drafts use their existing
+staging path, with no additional permission to write outside the body.
+Whitespace trimming supplies the ranges on behalf of ws-butler and
+EditorConfig. Visual-block change also supplies the post-delete insertion
+positions; the host still owns Insert-state input and marker lifetime.
+In a fence, deletion, primary typing and replica insertion retain their
+existing separate undo edges.
 
 ## Lispy structural edits
 
