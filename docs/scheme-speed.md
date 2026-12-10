@@ -971,6 +971,18 @@ neither change, including in an ordinary buffer. Reflow uses the paragraph's
 line terminator, preserves inferred prefixes, and leaves blank separators
 outside the edit ranges.
 
+After review, the same benchmark with comment boundaries, prefix handling,
+display columns and checked typed-handler staging measured:
+
+| Operation | Direct p50 / p95 (ms) | Generator p50 / p95 (ms) |
+|---|---:|---:|
+| `fill-paragraph` | 2.753 / 6.134 | 3.619 / 6.668 |
+| Auto-fill space | 0.183 / 0.299 | 0.191 / 0.403 |
+| Non-space self-insert | 0.047 / 0.071 | 0.060 / 0.102 |
+| `fill-region` | 1.006 / 2.789 | 0.893 / 5.316 |
+| `gqG` | 0.946 / 2.626 | 1.095 / 5.583 |
+| `gwG` | 0.872 / 1.937 | 0.801 / 1.600 |
+
 ## Case and transpose
 
 `node --random-seed=1 --no-concurrent-recompilation test/scheme-moves-bench.mts MODE case transpose`.

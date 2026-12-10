@@ -47,6 +47,14 @@ test('Lisp planner never proposes an inaccessible natural margin', () => {
   assert.equal(b.text, '  x');
 });
 
+test('indent-region keeps point on its original grapheme when a Lisp margin shrinks', async () => {
+  const b = buffer('Lisp margin and emoji', ' 😀😀\n');
+  ev('(scheme-mode) (evil-emacs-state) (set-mark (point-min)) (goto-char 4)');
+  await command('indent-region');
+  assert.equal(b.text, '😀😀\n', Ed.E.echo);
+  assert.equal(b.pt, 2);
+});
+
 test('one large Lisp form uses changed margins for its nested body and one undo', async () => {
   const body = '(list\ny)\nx\n'.repeat(650);
   const original = `(begin\n${body}z)\n`;

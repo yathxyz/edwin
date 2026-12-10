@@ -39,8 +39,12 @@ A replacement core must also support the editor's extension groups: feature load
 Editor positions are one-based UTF-16 gaps within the accessible buffer.
 In `apply-buffer-edits!` and the checked position and range helpers, markers
 must point into the target buffer; a foreign marker is not an integer offset.
-Batch edit and display-scan ranges must be ordered and accessible.
-`apply-buffer-edits!` also refuses splices that split a surrogate pair.
+Batch edit, display-scan and syntax-indentation ranges must be ordered and
+accessible. `apply-buffer-edits!` refuses splices inside CRLF or a surrogate
+pair and refuses insertion text with unpaired surrogates.
+`check-edit-line-range!` checks both supplied positions before finding the
+natural line limits; `EXACT?` checks just the half-open span instead. In an
+excerpt list the checked span must fit in the active occurrence.
 
 ## Running the contract
 

@@ -229,7 +229,7 @@ minibuffer aside."
        (unless rows (user-error "No indentation rules for ~a" (major-mode)))
        (cond
         ((> a z) #f) ; the only row's margin was outside the restriction
-        (lisp? (apply-buffer-edits! rows target (lambda () (goto-char p))))
+        (lisp? (apply-buffer-edits! rows target))
         (else
          (let loop ((i 0) (delta 0) (point #f) (edits '()))
            (if (= i (vector-length rows))
