@@ -4856,15 +4856,14 @@ function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
-  const caller = !opts?.topLevel && !opts?.mini ? commandInput : undefined;
-  const input = opts?.input, origin = !opts?.topLevel ? keyInput : undefined;
+  const input = opts?.input ?? (!opts?.topLevel && !opts?.mini ? commandInput : undefined);
+  const origin = !opts?.topLevel ? keyInput : undefined;
   const m = opts?.mini;
   const resume = opts?.commands ? m : undefined;
   for (;;) {
     if (m?.done && 'error' in m.done) throw m.done.error;
     if (opts?.cancel?.cancelled) quietQuit();
     requireInputTarget(origin, m);
-    if (caller !== input) requireInputTarget(caller, m);
     requireInputTarget(input, m);
     if (!opts?.topLevel && editReplay) editReplay.pin.validate();
     const replay = globalThis.EdCursors?.read();
@@ -5388,7 +5387,6 @@ async function callInteractively(cmd: SchemeValue) {
   if (!input && !previous) return invokeInteractive(cmd, f);
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   const previousKeys = keyInput;
-  if (previous && input) keyInput = bothInputs(keyInput, previous);
   if (keysOnly) keyInput = bothInputs(keyInput, input);
   commandInput = keysOnly ? undefined : input ?? (inBufferEditPlan() || motion ? previous : undefined);
   try { return await invokeInteractive(cmd, f, input); }
