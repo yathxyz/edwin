@@ -82,7 +82,7 @@ async function jjSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { 
 async function working(path: string) {
   localFiles(path);
   if (Ed.hooks.servedFileId?.(path) != null) return fail('Version-control comparisons require a local working buffer, not an edwind file');
-  const disk = EdSideDiff.readLocal(path, FILE_LIMIT, false);
+  const disk = EdSideDiff.readLocal(path, FILE_LIMIT, 'visit-no-follow');
   const b = disk === null ? await Ed.visit(path, false) : Ed.openLocalFile(path, false, () => disk);
   if (!b) return fail(`Cannot visit working file ${shown(path)}`);
   if (b.shared) return fail('Version-control comparisons require a local working buffer, not an edwind file');

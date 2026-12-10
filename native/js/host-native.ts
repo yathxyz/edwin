@@ -92,6 +92,12 @@ function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCod
   const [diskRevision, bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision, diskRevision };
 }
+function readForBoundedVisit(name: string, maxBytes: number, followLinks: boolean) {
+  const snapshot = N.readCheckedDisk(checkedPath(resolve(name)), maxBytes, followLinks);
+  if (snapshot.length === 1) return null;
+  const [diskRevision, bytes, revision] = snapshot;
+  return { ...EdFileCodec.decode(bytes), bytes: bytes.byteLength, revision, diskRevision };
+}
 const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(checkedPath(resolve(name)), maxBytes);
 function readRegularDisk(name: string, maxBytes: number) {
   const bytes = readRegularBytes(name, maxBytes);
@@ -199,6 +205,7 @@ const files: EdHostFiles = {
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
+  readForBoundedVisit,
   readForVisit,
   async preview(name, register) {
     const path = checkedPath(resolve(name));

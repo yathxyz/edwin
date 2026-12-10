@@ -8,11 +8,12 @@ interface SideDiffViewport {
   count: number;
   words?: Map<number, readonly number[]>;
 }
+type SideDiffDiskRead = 'visit' | 'visit-no-follow' | 'snapshot';
 interface SideDiffApi {
   open(inputs: SideDiffInput[], options?: { focus?: number }): Promise<EdBuffer[]>;
   openConflict(buffer: EdBuffer, label: string): Promise<EdBuffer[]>;
   openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
-  readLocal(path: string, maxBytes: number, followLinks?: boolean): EdDecodedFile | string | null;
+  readLocal(path: string, maxBytes: number, mode?: SideDiffDiskRead): EdDecodedFile | string | null;
   prepare(selected: EdWindow, point: number, rows: number): void;
   viewport(window: EdWindow, rows: number): SideDiffViewport | null;
   windowRebound(window: EdWindow): void;

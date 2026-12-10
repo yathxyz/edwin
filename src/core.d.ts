@@ -2359,6 +2359,8 @@ interface EdHostFiles {
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
+  readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
   diskState?(name: string): EdDiskRevision;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
@@ -3191,7 +3193,8 @@ interface EdNatives extends EdNativeFileDecoder {
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
   diskState(path: string): EdDiskRevision;
-  readCheckedDisk(path: string): [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
+  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean]):
+    [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
   writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
     ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;

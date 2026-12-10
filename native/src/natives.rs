@@ -428,18 +428,17 @@ fn read_regular_with(file: &std::fs::File, max_bytes: u64, reader: impl Read) ->
     Ok(bytes)
 }
 
+fn file_byte_limit(value: v8::Local<v8::Value>) -> Option<u64> {
+    let max = v8::Local::<v8::Number>::try_from(value).ok()?.value();
+    ((0.0..=9_007_199_254_740_991.0).contains(&max) && max.fract() == 0.0).then_some(max as u64)
+}
+
 fn read_regular_file_bytes(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let Ok(max) = v8::Local::<v8::Number>::try_from(args.get(1)) else {
-        return throw(scope, "invalid file byte limit");
-    };
-    let max = max.value();
-    if !(0.0..=9_007_199_254_740_991.0).contains(&max) || max.fract() != 0.0 {
-        return throw(scope, "invalid file byte limit");
-    }
+    let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let path = Path::new(&path);
     #[cfg(unix)]
@@ -465,7 +464,7 @@ fn read_regular_file_bytes(
     let expected = args.get(3);
     let result = (|| {
         if expected.is_undefined() {
-            return read_regular_bytes(&file, max as u64);
+            return read_regular_bytes(&file, max);
         }
         let expected = expected.try_cast::<v8::String>()
             .map_err(|_| std::io::Error::other("invalid expected file stamp"))?
@@ -475,7 +474,7 @@ fn read_regular_file_bytes(
         if sys::file_stamp_if_revision(&file, &revision)?.as_deref() != Some(&expected) {
             return Err(changed());
         }
-        let bytes = read_regular_bytes(&file, max as u64)?;
+        let bytes = read_regular_bytes(&file, max)?;
         if sys::file_revision(&file)? != revision {
             return Err(changed());
         }
@@ -520,10 +519,10 @@ impl<R: Read> Read for VisitReader<'_, R> {
     }
 }
 
-fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<VisitSnapshot> {
+fn read_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool) -> std::io::Result<VisitSnapshot> {
     check_read_cancelled(cancelled)?;
-    sys::read_checked_disk(path, |file| {
-        let bytes = read_regular_with(file, MAX_FILE_BYTES, VisitReader { reader: file, cancelled })?;
+    sys::read_checked_disk(path, follow_links, |file| {
+        let bytes = read_regular_with(file, max_bytes, VisitReader { reader: file, cancelled })?;
         check_read_cancelled(cancelled)?;
         let digest = sys::disk_digest(&bytes);
         Ok((bytes, digest))
@@ -960,7 +959,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
                 FileWork::Visit(path) => {
-                    let result = read_visit(&path, &cancelled);
+                    let result = read_visit(&path, &cancelled, MAX_FILE_BYTES, true);
                     let result = if cancelled.load(Ordering::Relaxed) {
                         Ok(None)
                     } else {
@@ -1327,7 +1326,7 @@ mod file_io_tests {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_preview(&path), None);
-        assert!(matches!(read_visit(&path, &AtomicBool::new(false)),
+        assert!(matches!(read_visit(&path, &AtomicBool::new(false), MAX_FILE_BYTES, true),
             Ok(sys::DiskRead::Other("not a regular file"))));
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -1546,7 +1545,7 @@ fn disk_file_revision<'s>(scope: &mut v8::HandleScope<'s>, disk: &sys::DiskFileR
 
 fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    let result = sys::read_checked_disk(Path::new(&path), |file| Ok(((), sys::digest_file(file, MAX_FILE_BYTES)?)));
+    let result = sys::read_checked_disk(Path::new(&path), true, |file| Ok(((), sys::digest_file(file, MAX_FILE_BYTES)?)));
     let value = match result {
         Ok(sys::DiskRead::Missing(parent)) => disk_state_object(scope, "missing", &[("parent", &parent)]),
         Ok(sys::DiskRead::Other(_)) => disk_state_object(scope, "other", &[]),
@@ -1558,7 +1557,11 @@ fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
 
 fn read_checked_disk(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    let result = read_visit(Path::new(&path), &AtomicBool::new(false));
+    let (max_bytes, follow_links) = if args.get(1).is_undefined() { (MAX_FILE_BYTES, true) } else {
+        let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
+        (max, args.get(2).is_true())
+    };
+    let result = read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links);
     match result {
         Ok(sys::DiskRead::Missing(parent)) => {
             let value = disk_state_object(scope, "missing", &[("parent", &parent)]);

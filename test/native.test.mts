@@ -14,6 +14,7 @@ const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 interface HostFiles {
   cwd: string;
   resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string, format?: EdFileFormat): void; remove(n: string): void;
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision;
   preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
   pathFromBytes?(bytes: Uint8Array): string | null;
@@ -160,7 +161,7 @@ test('host-native.ts refuses an unpaired surrogate before saving a new file with
   } });
   vm.runInContext(coreSource('file-codec').text, ctx);
   vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
-  const files: EdHostFiles = ctx.EdNativeHost.createHost().files;
+  const files: HostFiles = ctx.EdNativeHost.createHost().files;
   const missing: EdDiskMissingRevision = { kind: 'missing', parent: 'work' };
   assert.throws(() => files.writeChecked!('new.txt', '\ud800', undefined, missing), /unpaired surrogate/);
   assert.equal(written, undefined);

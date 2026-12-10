@@ -214,12 +214,14 @@ impl<'a> Target<'a> {
 
 pub(crate) fn read_checked_disk<T>(
     path: &Path,
+    follow_links: bool,
     read: impl FnOnce(&File) -> io::Result<(T, String)>,
 ) -> io::Result<DiskRead<T>> {
     let target = Target::pin(path)?;
     let link = match target.dir.entry(target.name, false)? {
         Entry::Missing => return Ok(DiskRead::Missing(target.parent)),
         Entry::Other(reason) => return Ok(DiskRead::Other(reason)),
+        Entry::Link if !follow_links => return Ok(DiskRead::Other("not a regular file")),
         Entry::Link => {
             match target.dir.entry(target.name, true)? {
                 Entry::File => {}
@@ -351,7 +353,7 @@ mod tests {
     }
 
     fn observe(path: &Path) -> DiskRead<()> {
-        read_checked_disk(path, |file| Ok(((), digest_file(file, 1024)?))).unwrap()
+        read_checked_disk(path, true, |file| Ok(((), digest_file(file, 1024)?))).unwrap()
     }
 
     fn revision(path: &Path) -> DiskFileRevision {
@@ -415,6 +417,8 @@ mod tests {
         assert!(write_checked_disk(&alias, b"wrong", ExpectedDisk::Missing { parent: &missing }, 1024, false).is_err());
         assert!(!path.exists());
         fs::write(&path, "old").unwrap();
+        assert!(matches!(read_checked_disk(&alias, false, |file| Ok(((), digest_file(file, 1024)?))).unwrap(),
+            DiskRead::Other("not a regular file")));
         let hard = dir.join("hard");
         fs::hard_link(&path, &hard).unwrap();
         let visit = revision(&alias);
