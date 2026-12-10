@@ -338,6 +338,29 @@ for (const focused of [false, true]) {
     assert.equal(note.ver, ver);
   });
 
+  for (const where of ['primary', 'additional']) {
+    for (const [field, value] of [['annotationId', 'confirmation-required'], ['snippet', { value: '$1' }]] as const) {
+      test(`${surface}: completion refuses ${field} metadata on the ${where} edit`, async () => {
+        const { note, place } = await noteCase(`${surface}-${where}-${field}`, focused, ['priNT', '# end']);
+        const exact = note.text, ver = note.ver;
+        const primary = { range: range(0, 0, 3), newText: 'print' };
+        const additional = { range: range(1, 0, 0), newText: 'import io\n' };
+        const metadata = { [field]: value };
+        place('priNT', 3);
+        answer({ [COMPLETE]: [{ label: 'print',
+          textEdit: { ...primary, ...(where === 'primary' ? metadata : {}) },
+          additionalTextEdits: [{ ...additional, ...(where === 'additional' ? metadata : {}) }],
+        }] });
+        await command('completion-at-point');
+        assert.equal(E.corfu?.cands[0].text, 'print');
+        await key('RET');
+        assert.equal(note.text, exact, 'neither the completion nor its additional edit may run');
+        assert.equal(note.ver, ver);
+        assert.match(E.echo, /read-only/);
+      });
+    }
+  }
+
   test(`${surface}: a pending snippet cannot edit another identical occurrence`, async () => {
     const { note } = await noteCase(`wrong-completion-${surface}`, false, ['pri!']);
     const exact = note.text + note.text;
@@ -367,6 +390,23 @@ for (const focused of [false, true]) {
     assert.equal(note.text, exact, 'neither the original occurrence nor the second one may be edited');
   });
 }
+
+test('focused completion refuses an unused replace range outside the restriction', async () => {
+  const { note, b } = await noteCase('completion-narrow-replace', true, ['priNT']);
+  const exact = note.text, ver = note.ver;
+  L.evalText('(narrow-to-region 1 4) (goto-char 4)');
+  answer({ [COMPLETE]: [{ label: 'print',
+    textEdit: { insert: range(0, 0, 3), replace: range(0, 0, 5), newText: 'print' },
+  }] });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'print');
+  assert.deepEqual(sent(COMPLETE).at(-1)?.position, pos(0, 3));
+  await key('RET');
+  assert.equal(note.text, exact);
+  assert.equal(note.ver, ver);
+  assert.equal(b.pt, 3);
+  assert.match(E.echo, /outside the accessible fence range/);
+});
 
 test('switching windows or removing a fence drops a pending hover', async () => {
   const { note, place, reply } = await noteCase('removed-hover', false, ['call(arg)']);

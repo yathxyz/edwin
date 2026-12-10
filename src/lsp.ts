@@ -1081,14 +1081,15 @@ const back: (EdMarker | (() => XrefDestination | null))[] = [];
 /* The local absolute path a file: URI names (with no host, or localhost); null for another scheme, an SSH
    path or a malformed URI. */
 function pathOf(u: string): string | null {
-  const m = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(u);
-  if (!m || m[1].length > 4096 * 12) return null;
+  const text = /^file:(?:\/\/(?:localhost)?)?(\/[^?#]*)$/i.exec(u)?.[1];
+  // Only literal slashes separate path segments, even when the path is decoded as raw bytes.
+  if (!text || text.length > 4096 * 12 || /\/\/|%2f/i.test(text)) return null;
   let p: string | null;
-  try { p = decodeURIComponent(m[1]); }
-  catch (e) {
+  try { p = decodeURIComponent(text); }
+  catch {
     const fromBytes = Ed.host.files?.pathFromBytes;
-    if (!fromBytes || /%(?![0-9a-f]{2})/i.test(m[1]) || !m[1].isWellFormed()) return null;
-    const text = m[1], bytes = new Uint8Array(text.length * 3), encoder = new TextEncoder();
+    if (!fromBytes || /%(?![0-9a-f]{2})/i.test(text) || !text.isWellFormed()) return null;
+    const bytes = new Uint8Array(text.length * 3), encoder = new TextEncoder();
     let end = 0;
     for (const part of text.match(/%[0-9a-f]{2}|[^%]+/gi) ?? []) {
       if (part[0] === '%') bytes[end++] = parseInt(part.slice(1), 16);
@@ -1097,7 +1098,7 @@ function pathOf(u: string): string | null {
     p = fromBytes(bytes.subarray(0, end));
   }
   if (p === null) return null;
-  return p.length > 4096 || p.includes('\0') || /\/\/|(?:^|\/)\.\.?(?:\/|$)/.test(p) || H.remoteFiles?.isPath(p) ? null : p;
+  return p.length > 4096 || p.includes('\0') || /\/\.\.?(?:\/|$)/.test(p) || H.remoteFiles?.isPath(p) ? null : p;
 }
 /* The offset in T of the LSP position POS, lines ending at \n, \r\n or a lone \r as position counts them: a line
    past the last is T's end, a character past its line's end that end, one between the halves of a surrogate pair
@@ -2156,6 +2157,8 @@ const EDIT_FILES_MAX = 1000, EDIT_EDITS_MAX = 100_000;
 interface FileEdit { path: string; version: number | null; edits: { start: { line: number; character: number }; end: { line: number; character: number }; text: string }[] }
 /* Why an edit is not applied: a refusal says it and nothing has changed. */
 const refuse = (why: string): never => signal('user-error', `The server's edit is not applied: ${why}`) as never;
+const hasUnsupportedEditMetadata = (e: unknown) =>
+  !!e && typeof e === 'object' && ('annotationId' in e || 'snippet' in e);
 
 /* The files of a WorkspaceEdit, as documentChanges (preferred when both are given) or changes give them. A
    resource operation (creating, renaming or deleting a file: never offered), a document that is no file, one
@@ -2191,13 +2194,14 @@ function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): F
                          : 'a fence document cannot be edited from another document');
     if (seen.has(path)) return refuse(`it names ${nm(path)} twice`);
     seen.add(path);
-    if (p.version !== null && p.version !== undefined && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
+    if (p.version === undefined) return refuse(`the version of ${nm(path)} is missing`);
+    if (p.version !== null && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
     if (!Array.isArray(p.edits)) return refuse(`its edits of ${nm(path)} are not a list`);
     if ((n += p.edits.length) > EDIT_EDITS_MAX) return refuse(`it makes more than ${EDIT_EDITS_MAX} edits`);
     if (body && n > 2048) return refuse('too many fence edits');
     const edits: FileEdit['edits'] = [];
     for (const e of p.edits) {
-      if (body && e && typeof e === 'object' && ('annotationId' in e || 'snippet' in e))
+      if (body && hasUnsupportedEditMetadata(e))
         return refuse('annotated or interactive workspace text edits are not supported in a fence');
       const r = e && typeof e === 'object' ? (e as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } } }).range : undefined;
       const text = e && typeof e === 'object' ? (e as { newText?: unknown }).newText : undefined;
@@ -2205,7 +2209,7 @@ function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): F
       if (!st || !en || !isCount(st.line) || !isCount(st.character) || !isCount(en.line) || !isCount(en.character) || typeof text !== 'string') return refuse(`an edit of ${nm(path)} is malformed`);
       edits.push({ start: { line: st.line, character: st.character }, end: { line: en.line, character: en.character }, text });
     }
-    out.push({ path, version: p.version === null || p.version === undefined ? null : p.version as number, edits });
+    out.push({ path, version: p.version as number | null, edits });
   }
   return out;
 }
@@ -3017,6 +3021,7 @@ function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): Completi
     range = rangeOf(te.range !== undefined ? te.range : te.insert);
     if (!range) return readOnly();
     if (mode === 'body') {
+      if (hasUnsupportedEditMetadata(te)) return readOnly('annotated or interactive text edits are not supported in a fence');
       if (te.range === undefined) {
         replace = rangeOf(te.replace) ?? undefined;
         if (!replace) return readOnly();
@@ -3029,6 +3034,8 @@ function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): Completi
   if (o.additionalTextEdits != null) {
     if (!Array.isArray(o.additionalTextEdits) || o.additionalTextEdits.length > COMPLETION_EDITS_MAX) return readOnly();
     for (const e of o.additionalTextEdits) {
+      if (mode === 'body' && hasUnsupportedEditMetadata(e))
+        return readOnly('annotated or interactive text edits are not supported in a fence');
       const range = rangeOf(e?.range), newText: unknown = e?.newText;
       if (!range || typeof newText !== 'string' || newText.length > COMPLETION_TEXT_MAX) return readOnly();
       extra.push({ range, newText });
@@ -3176,13 +3183,12 @@ async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, v
     refuseItem('its edit is not on the line of point, around where it was asked');
   const { at } = offsetsIn(t.text), start = at(range.start.line, range.start.character, true);
   const end = at(range.end.line, range.end.character, true);
-  if (start < 0 || end < 0) refuseItem('its edit has an invalid UTF-16 position');
-  if (it.replace) {
-    const r = it.replace;
-    if (byPlace(r.start, range.start) !== 0 || r.end.line !== here.line ||
-        byPlace(r.end, range.end) < 0 || at(r.end.line, r.end.character, true) < 0)
-      refuseItem('its insert range is not a prefix of its replace range');
-  }
+  const r = it.replace;
+  if (r && (byPlace(r.start, range.start) !== 0 || r.end.line !== here.line || byPlace(r.end, range.end) < 0))
+    refuseItem('its insert range is not a prefix of its replace range');
+  const replaceEnd = r ? at(r.end.line, r.end.character, true) : end;
+  if (start < 0 || end < 0 || replaceEnd < 0) refuseItem('its edit has an invalid UTF-16 position');
+  if (t.access && (start < t.access.s || replaceEnd > t.access.e)) refuseItem('its edit is outside the accessible fence range');
   // Account for earlier splices when placing point in the inserted text. The common writer checks the
   // entire batch before applying it. Completion also forbids two insertions at the same offset.
   let point = start;

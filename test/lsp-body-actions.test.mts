@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { after, afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bodyProject } from './lsp-body-project.mts';
 
 const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
-const { Ed, E, L, put, sent, until, command, close } = await bodyProject(mode);
+const { Ed, E, L, dir, put, sent, until, command, close } = await bodyProject(mode);
 after(close);
 
 const server = put('actions-server.cjs', String.raw`
@@ -81,10 +81,10 @@ const menu = () => until(() => E.mini?.prompt === 'Code action: ', 'code action 
 const single = (uri: string) => ({ changes: { [uri]: [edit(0, 2, 0, 5, 'fresh')] } });
 const quickfix = (edit: unknown) => ({ title: 'Fix body', kind: 'quickfix', edit });
 
-async function openNote(name: string, focused: boolean) {
+async function openNote(name: string, focused: boolean, write = put) {
   Ed.deleteOtherWindows(E.sel);
   const before = sent('textDocument/didOpen').length;
-  const file = put(name + '.md', exact), note = L.call('find-file', [file]);
+  const file = write(name + '.md', exact), note = L.call('find-file', [file]);
   note.pt = exact.indexOf('bad');
   Ed.feedKey('ESC');
   await Ed.whenIdle();
@@ -277,6 +277,106 @@ test('a quickfix computed for another virtual version is refused, even on an unc
   assert.match(E.echo, /stale fence document version/);
   assert.equal(note.ver, before);
   assert.equal(b.text, logical);
+});
+
+for (const version of ['missing', 'null'] as const) {
+  test(`fence TextDocumentEdit distinguishes a ${version} version`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { note, doc, reply } = await openNote(`document-version-${version}`, true);
+    const before = note.ver;
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, 0);
+    const textDocument = { uri: doc.uri, ...(version === 'null' ? { version: null } : {}) };
+    await reply(ACTION, [quickfix({ documentChanges: [{ textDocument, edits: single(doc.uri).changes[doc.uri] }] })]);
+    await done();
+    if (version === 'null') {
+      assert.equal(note.text, exact.replace('😀bad', '😀fresh'), E.echo);
+    } else {
+      assert.equal(note.text, exact, 'a missing version is not an explicitly unversioned edit');
+      assert.equal(note.ver, before);
+      assert.match(E.echo, /version/);
+    }
+  });
+}
+
+for (const [id, name, alias] of [
+  ['absolute', 'local file:/ spelling', (uri: string) => uri.replace('file://', 'file:')],
+  ['localhost', 'localhost authority', (uri: string) => uri.replace('file://', 'file://localhost')],
+] as const) {
+  test(`fence WorkspaceEdit accepts the equivalent ${name}`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { note, doc, reply } = await openNote(`uri-equivalent-${id}`, true);
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, 0);
+    await reply(ACTION, [quickfix(single(alias(doc.uri)))]);
+    await done();
+    assert.equal(note.text, exact.replace('😀bad', '😀fresh'), E.echo);
+  });
+}
+
+const encodeLastSlash = (uri: string) => uri.replace(/\/([^/]+)$/, '%2f$1');
+for (const [name, alias] of [
+  ['encoded separator', encodeLastSlash],
+  ['nonlocal authority', (uri: string) => uri.replace('file://', 'file://elsewhere')],
+  ['dot segment', (uri: string) => uri.replace(/\/([^/]+)$/, '/%2e/$1')],
+  ['dot-dot segment', (uri: string) => uri.replace(/\/([^/]+)$/, '/unused/../$1')],
+  ['duplicate separator', (uri: string) => uri.replace(/\/([^/]+)$/, '//$1')],
+  ['duplicate target', (uri: string) => uri.replace('file://', 'file://localhost')],
+] as const) {
+  test(`fence WorkspaceEdit refuses ${name === 'encoded separator' ? 'an' : 'a'} ${name}`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { note, doc, reply } = await openNote(`uri-rejected-${name}`, true);
+    const before = note.ver, aliased = single(alias(doc.uri));
+    const change = name === 'duplicate target' ? { changes: { ...single(doc.uri).changes, ...aliased.changes } } : aliased;
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, 0);
+    await reply(ACTION, [quickfix(change)]);
+    await done();
+    assert.equal(note.text, exact);
+    assert.equal(note.ver, before);
+    assert.match(E.echo, name === 'duplicate target' ? /twice/ : /is not a file/);
+  });
+}
+
+test('fence WorkspaceEdit preserves raw path bytes but refuses encoded separators on that path', async () => {
+  const files = Ed.host.files!;
+  const parent = `${dir}/raw-%-😀-\udcff`;
+  // The headless Node host adapts the Unix surrogateescaped name to a byte path.
+  const bytesOf = (p: string) => Buffer.concat(p.split('\udcff').flatMap((part, i) =>
+    i === 0 ? [Buffer.from(part)] : [Buffer.from([0xff]), Buffer.from(part)]));
+  const pathFromBytes = (bytes: Uint8Array) => {
+    const p = Buffer.from(bytes), at = p.indexOf(0xff);
+    return at < 0 ? p.toString('utf8') : p.toString('utf8', 0, at) + '\udcff' + p.toString('utf8', at + 1);
+  };
+  mkdirSync(bytesOf(parent));
+  Ed.host.files = { ...files, pathFromBytes, exists: (p: string) => existsSync(bytesOf(p)),
+    read: (p: string) => existsSync(bytesOf(p)) ? readFileSync(bytesOf(p), 'utf8') : null,
+    truename: (p: string) => existsSync(bytesOf(p)) ? pathFromBytes(realpathSync.native(bytesOf(p), { encoding: 'buffer' })) : p,
+  };
+  try {
+    const { note, doc, reply } = await openNote('byte-uri', true, (name, text) => {
+      const file = `${parent}/${name}`;
+      writeFileSync(bytesOf(file), text);
+      return file;
+    });
+    assert.match(doc.uri, /\/raw-%25-%F0%9F%98%80-%FF\//);
+
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, 0);
+    await reply(ACTION, [quickfix(single(encodeLastSlash(doc.uri)))]);
+    await done();
+    assert.equal(note.text, exact);
+    assert.match(E.echo, /is not a file/);
+
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, 1);
+    await reply(ACTION, [quickfix(single(doc.uri))]);
+    await done();
+    assert.equal(note.text, exact.replace('😀bad', '😀fresh'), E.echo);
+  } finally {
+    await Ed.lsp.shutdownAll();
+    Ed.host.files = files;
+  }
 });
 
 test('a pending rename cannot follow unchanged code into a re-languaged occurrence', async () => {
