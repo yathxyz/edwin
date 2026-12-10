@@ -7,7 +7,7 @@ after(close);
 Ed.lsp.define('motion-guard', ['python-mode'], [process.execPath, server]);
 for (const inline of [false, true]) test(`motions keep the LSP fence unchanged (${inline ? 'inline' : 'focused'})`, async () => {
   Ed.deleteOtherWindows(E.sel);
-  const quoted = '> ```python\r\n> x = "😀 end"\r\n> y = 0\r\n> ```\r\n';
+  const quoted = '> ```python\r\n> x = "😀 end"\r\n> y = 0\r\n> # 界abc\r\n> # pqrs\r\n> ```\r\n';
   const source = L.call('find-file', [put(`motion-${inline}.md`, quoted)]);
   source.pt = quoted.indexOf('😀');
   if (!inline) await command('markdown-edit-code-body');
@@ -24,6 +24,12 @@ for (const inline of [false, true]) test(`motions keep the LSP fence unchanged (
   const p = b.text.indexOf('😀'); b.pt = p;
   Ed.feedKey('C-f'); await Ed.whenIdle(); assert.equal(b.pt, p + 2, E.echo);
   Ed.feedKey('C-e'); await Ed.whenIdle(); assert.equal(b.pt, b.text.indexOf('"', p + 2) + 1, E.echo);
+  L.evalText('(evil-normal-state)');
+  b.pt = b.text.indexOf('abc');
+  Ed.feedKey('C-v'); await Ed.whenIdle();
+  b.pt = b.text.indexOf('pqrs') + 3;
+  Ed.feedKey('O'); await Ed.whenIdle();
+  assert.deepEqual([b.mark, b.pt], [b.text.indexOf('abc') + 1, b.text.indexOf('pqrs') + 2], E.echo);
   Ed.lsp.flush(source);
   assert.equal(Ed.lsp.sessionOf(b), session);
   assert.equal(E.sel, window);

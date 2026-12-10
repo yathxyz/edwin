@@ -141,6 +141,33 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
           ((and (>= n 65) (<= n 90)) (integer->char (+ 65 (modulo (+ (- n 65) 13) 26))))
           (else c))))
 
+;;;; Visual selection corners
+
+(define (evil--place-corners cursor anchor)
+  (push-mark anchor #t (mark-active?))
+  (goto-char cursor)
+  #f)
+
+(define-command (evil-visual-exchange-corners)
+  "Move point to the other end of the selection."
+  (let ((anchor (mark)))
+    (when anchor
+      (evil--place-corners
+       (grapheme-start-position (max (point-min) (min (point-max) anchor)))
+       (grapheme-start-position (point)))))
+  #f)
+
+(define-command (evil-visual-rotate)
+  "In a block, move point to the other side of the same line."
+  (if (eq? (evil-visual-kind) 'block)
+      (let ((cursor (point)) (anchor (mark)))
+        (when anchor
+          (evil--place-corners
+           (vector-ref (display-row-at cursor (displayed-column-at anchor)) 2)
+           (vector-ref (display-row-at anchor (displayed-column-at cursor)) 2))))
+      (evil-visual-exchange-corners))
+  #f)
+
 ;;;; Motions: characters and lines
 
 (evil-define-motion (evil-backward-char count)

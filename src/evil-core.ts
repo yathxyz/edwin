@@ -692,12 +692,9 @@ CMD('evil-visual-char', '', '', 'Start or end characterwise Visual state.', () =
 CMD('evil-visual-line', '', '', 'Start or end linewise Visual state.', () => { enterVisual(cur(), 'line'); return false; });
 CMD('evil-visual-block', '', '', 'Start or end blockwise Visual state.', () => { enterVisual(cur(), 'block'); return false; });
 CMD('evil-exit-visual-state', '', '', 'Leave Visual state.', () => { setState(cur(), 'normal'); return false; });
-CMD('evil-visual-exchange-corners', '', '', 'Move point to the other end of the selection.', () => { const b = cur(); if (b.mark !== null) [b.pt, b.mark] = [b.mark, b.pt]; return false; });
-CMD('evil-visual-rotate', '', '', 'In a block, move point to the other side of the same line.', () => {
-  const b = cur(), t = b.rope;
-  if (b.visual !== 'block') { [b.pt, b.mark] = [b.mark!, b.pt]; return false; }
-  const cp = column(t, b.pt), cm = column(t, b.mark!);
-  b.pt = posAtColumn(t, bol(t, b.pt), cm); b.mark = posAtColumn(t, bol(t, b.mark!), cp); return false;
+D('evil-visual-kind', '', 'Selection shape (char, line, block), or #f with no Visual selection.', () => {
+  const shape = cur().visual;
+  return shape ? intern(shape) : false;
 });
 CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.', () => {
   const b = cur(), v = b.lastVisual;

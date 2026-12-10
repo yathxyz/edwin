@@ -46,3 +46,20 @@ for (const [label, original, start, state, prefix, key, want] of paths) {
   times.sort((a, z) => a - z);
   console.log(`${mode} ${label}: ${times[10].toFixed(3)} / ${times[19].toFixed(3)} ms`);
 }
+
+b.text = 'abcd\npqrs';
+for (const [key, point, mark] of [['o', 1, 8], ['O', 6, 3]] as const) {
+  const times = [];
+  for (let i = -4; i < 21; i++) {
+    ev('(evil-normal-state)'); b.pt = 1;
+    await keys('C-v'); b.pt = 8;
+    const begin = performance.now();
+    await keys(key);
+    const ms = performance.now() - begin;
+    assert.deepEqual([b.pt, b.mark], [point, mark], key);
+    assert.equal(b.text, 'abcd\npqrs');
+    if (i >= 0) times.push(ms);
+  }
+  times.sort((a, z) => a - z);
+  console.log(`${mode} Visual ${key}: ${times[10].toFixed(3)} / ${times[19].toFixed(3)} ms`);
+}
