@@ -53,7 +53,7 @@ process.stdin.on('data', chunk => {
   }
 });
 `);
-Ed.lsp.define('fake-body-actions', ['scheme-mode', 'markdown-mode'], [process.execPath, server]);
+Ed.lsp.define('fake-body-actions', ['scheme-mode', 'markdown-mode', 'js-mode'], [process.execPath, server]);
 
 const RENAME = 'textDocument/rename', ACTION = 'textDocument/codeAction';
 const exact = 'Before.\r\n\r\n> - ~~~scheme\r\n>   😀bad\r\n>   (bad)\r\n>   tail\r\n>   ~~~\r\n\r\nAfter.\r\n';
@@ -102,6 +102,43 @@ async function openNote(name: string, focused: boolean) {
   const reply = (method: string, result: unknown) => call('test/reply', { method, result });
   return { file, note, b, doc, call, reply };
 }
+
+test('a quickfix cannot close previously unclosed Babel front matter around its own fence', async () => {
+  Ed.deleteOtherWindows(E.sel);
+  const raw = '---\rx: 1\n~~~js\ncode\n~~~\n';
+  const file = put('quickfix-babel-front-matter.md', raw), note = L.call('find-file', [file]);
+  assert.equal(note.text, raw);
+  const babel = (globalThis as typeof globalThis & { EdBabelCore: typeof Ed }).EdBabelCore;
+  const before = babel.parse(note.text);
+  assert.equal(before.blocks[0]?.body, 'code');
+  assert.deepEqual(babel.parse(raw.replace('code', '---\ncode')).blocks, []);
+  note.pt = raw.indexOf('code');
+  await command('eglot');
+  const opened = () => sent('textDocument/didOpen').find(m => m.textDocument?.languageId === 'javascript')?.textDocument;
+  await until(opened, 'mixed-ending JavaScript occurrence opened');
+  const doc = opened()!;
+  assert.equal(doc.text, 'code');
+  const conn = Ed.lsp.sessionOf(note).conn;
+
+  const insert = async (text: string, n: number) => {
+    start('eglot-code-action-quickfix');
+    await nextRequest(ACTION, doc.uri, n);
+    await conn.request('test/reply', { method: ACTION, result: [
+      quickfix({ changes: { [doc.uri]: [edit(0, 0, 0, 0, text)] } }),
+    ] }, { timeout: 5000 });
+    await done();
+  };
+  await insert('---\n', 0);
+  assert.deepEqual(babel.parse(note.text), before, E.echo);
+  assert.equal(note.text, raw);
+  assert.equal(note.modified, false);
+
+  await insert('// comment\n', 1);
+  const updated = raw.replace('code', '// comment\ncode');
+  assert.equal(note.text, updated, E.echo);
+  assert.equal(babel.parse(note.text).blocks[0]?.body, '// comment\ncode');
+  assert.equal(readFileSync(file, 'utf8'), raw);
+});
 
 for (const focused of [false, true]) {
   const surface = focused ? 'focused' : 'inline';

@@ -542,7 +542,7 @@ H.fenceBody = (b, pos, r = b.rope) => {
   return body && pos <= (ls === body.open ? physicalContentEnd(r, body.start - 1) : body.end) ? body : null;
 };
 /* The caller splices only inside PREV's body (including inserting its separator when adjacent).
-   The unchanged prefix of the document proves front matter and container entry for both readers. */
+   The unchanged prefix of the document proves container entry for both readers. */
 H.fenceDraftBody = (b, prev, r, close, rows) => {
   if (!isMd(b) || close < prev.start || close > r.length || bol(r, close) !== close) return null;
   const c = fenceCache(b), md = fenceAt(c.ranges, prev.open), base = fenceAt(c.babelRanges, prev.open);
@@ -555,9 +555,18 @@ H.fenceDraftBody = (b, prev, r, close, rows) => {
       || current.terminator !== prev.terminator) return null;
   const end = eol(r, close);
   if (r.slice(prev.open, prev.start - 1) !== md!.opener.line || r.slice(close, end) !== md!.closer!.line) return null;
+  const { fenceDelimiters, hasFrontMatterOpener, hasFrontMatterCloser } = globalThis.EdBabelCore;
+  // The draft contains only the fence window. If the published note has an
+  // unclosed Babel header, any new closer must touch a dirty row after the opener.
+  if (!c.babelFrom && hasFrontMatterOpener(b.rope)) {
+    for (const { start, end } of rows) for (let p = start; p < end;) {
+      const le = eol(r, p);
+      if (hasFrontMatterCloser(r.slice(p, le))) return null;
+      p = le + 1;
+    }
+  }
   const markdown = c.markdown.fork(), babel = c.babel.fork(), draft = { bareCr: c.bareCr?.fork() };
   patchCandidates(r, rows, markdown, babel, draft.bareCr);
-  const { fenceDelimiters } = globalThis.EdBabelCore;
   const pair = (index: MdIndex<BabelFenceCandidate>, old: BabelFenceRange, re?: RegExp) =>
     fenceDelimiters(index.from(index.lowerBound(prev.start)), prev.start, fenceRows(r, !re, end + 1), re, old.opener, {
       floor: prev.open, seed: [], validatedThrough: reuseFenceRows(old, rows),

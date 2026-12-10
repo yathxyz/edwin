@@ -112,6 +112,8 @@ interface BabelCoreApi {
   fenceContentEnd(text: BabelFenceText, start: number, close: number): number;
   fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceDelimiter, closer: BabelFenceDelimiter): EdFenceBody;
   frontMatterFrom(text: BabelFenceText): number;
+  hasFrontMatterOpener(text: BabelFenceText): boolean;
+  hasFrontMatterCloser(row: string): boolean;
   parse(text: string): BabelParsed;
   resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
