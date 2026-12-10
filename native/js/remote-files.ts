@@ -364,7 +364,7 @@ function armAutoSave(b: EdBuffer, s: State) {
   }, delay * 1000);
 }
 const prevEdited = H.edited;
-H.edited = (b, entry) => { prevEdited?.(b, entry); const s = states.get(b); if (s && s.name === b.file) armAutoSave(b, s); };
+H.edited = (b, entry, batch) => { prevEdited?.(b, entry, batch); const s = states.get(b); if (s && s.name === b.file) armAutoSave(b, s); };
 const prevLook = H.look;
 H.look = (b, w) => {
   const look = prevLook?.(b, w) || {}, s = states.get(b), mark = s?.name === b.file ? s?.mark : undefined;

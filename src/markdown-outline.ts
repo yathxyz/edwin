@@ -60,7 +60,9 @@ H.edited = (b, ed, batch) => {
         const change = changes[i++];
         shift = change.end - change.oldEnd;
       }
-      if (i < changes.length && changes[i].oldStart <= f.e) continue;
+      const change = changes[i];
+      if (change && change.oldStart <= f.e && !(change.oldStart === f.e && change.oldEnd === f.e &&
+          b.rope.charCodeAt(change.start) === 10)) continue;
       const s = f.s + shift, e = f.e + shift, header = bol(b.rope, s);
       if (eol(b.rope, header) !== s || (i > 0 && changes[i - 1].end >= header && f.validHeader && !validHeader(b, f.validHeader, header))) continue;
       kept.push(s === f.s ? f : { ...f, s, e });

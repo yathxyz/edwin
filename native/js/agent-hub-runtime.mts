@@ -207,8 +207,8 @@ export function installStandaloneAgentHub(raw: unknown, stateDir: string | undef
       },
     }, hub, { steer: config.steer === true, requireIdempotency: true, scope });
     const edited = hooks.edited;
-    hooks.edited = (b, entry) => {
-      edited?.(b, entry);
+    hooks.edited = (b, entry, batch) => {
+      edited?.(b, entry, batch);
       const d = drafts.get(b);
       if (d && d.timer === undefined) d.timer = setTimeout(() => {
         try { d.flush(); } catch { Ed.message('Could not retain agent prompt draft'); }

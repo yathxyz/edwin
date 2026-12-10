@@ -163,7 +163,7 @@
                     (when (> n 0)
                       (let ((delta 0))
                         (vector-for-each (lambda (row)
-                                          (set! delta (+ delta (string-length to) (vector-ref row 0) (- (vector-ref row 1))))) rows)
+                                           (set! delta (+ delta (string-length to) (vector-ref row 0) (- (vector-ref row 1))))) rows)
                         (goto-char (+ (vector-ref (vector-ref rows (- n 1)) 1) delta))))
                     (message "Replaced ~a occurrence~a" n (if (= n 1) "" "s"))))))
 (set-command-cooperative! 'query-replace)
@@ -213,7 +213,7 @@
            (let* ((last (vector-ref (vector-ref rows (- n 1)) 1))
                   (at last))
              (vector-for-each (lambda (row) (set! at (+ at (string-length (vector-ref row 2))
-                                                       (vector-ref row 0) (- (vector-ref row 1))))) plan)
+                                                        (vector-ref row 0) (- (vector-ref row 1))))) plan)
              (goto-char at) (beginning-of-line) (skip-chars-forward " \t" (line-end-position)))
            (when (or (> n 1) (> lines 1))
              (message "~a substitution~a on ~a line~a" n (if (= n 1) "" "s") lines (if (= lines 1) "" "s"))))))))))
@@ -333,7 +333,7 @@
 
 (for-each set-command-cooperative!
           '(evil-search-forward evil-search-backward evil-search-next evil-search-previous
-            evil-search-word-forward evil-search-word-backward))
+                                evil-search-word-forward evil-search-word-backward))
 
 (define-command (evil-ex-nohighlight)
   "Hide search highlighting in the selected window until the next search (:noh)."

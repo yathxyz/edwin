@@ -351,9 +351,9 @@ test('define: an exported name is accepted, a LOCAL_ONLY name runs on the main t
   assert.throws(() => P.define('not-a-job', (a: unknown) => a), /not shipped to a thread.*jobs\.mts/);
   assert.throws(() => P.define('not-a-job', (a: unknown) => a, []), /export the job as "not-a-job"/);
   assert.ok(!P.stats().defs.includes('not-a-job'));
-  P.define('subst', (it: { x: number }) => ({ out: 'main thread ' + it.x }));
-  assert.deepEqual(await P.run('subst', { x: 1 }), { out: 'main thread 1' });
-  assert.deepEqual(await P.map('subst', [{ x: 2 }, { x: 3 }]), [{ out: 'main thread 2' }, { out: 'main thread 3' }]);
+  P.define('gptel-grep', (it: { x: number }) => ({ out: 'main thread ' + it.x }));
+  assert.deepEqual(await P.run('gptel-grep', { x: 1 }), { out: 'main thread 1' });
+  assert.deepEqual(await P.map('gptel-grep', [{ x: 2 }, { x: 3 }]), [{ out: 'main thread 2' }, { out: 'main thread 3' }]);
   await assert.rejects(P.run('no-such-job', {}), /no such job/);
 });
 
@@ -423,7 +423,7 @@ test('createHost: the worker switch, the job table and the thread factory are th
   assert.equal(h.workers, false);
   assert.equal(typeof h.makeWorker, 'function');
   assert.ok(h.jobs!.fns.has('words'));
-  assert.ok(h.jobs!.localOnly.has('subst'));
+  assert.ok(h.jobs!.localOnly.has('gptel-grep'));
   assert.equal(h.workerCount, workerCount());
 });
 

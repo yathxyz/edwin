@@ -839,6 +839,8 @@ test('a warm row cache preserves spans and runs across cursor moves, folds and h
   const eol = text.indexOf('\n', 1);
   b.folds = [{ s: text.indexOf('\nhidden'), e: text.indexOf('\nend') }];
   type Rendered = unknown[] & { seg: unknown; cache: Map<string, unknown> };
+  L.call('search-highlights!', [[]]);
+  const empty = Ed.windowState(E.sel).opts.search;
   for (const format of [{}, { runs: true }, { runs: true, html: false }]) {
     let cache: Map<string, unknown> | null = null;
     for (const pt of [0, 1, 2.5, 7, eol, eol + 124, b.folds[0].s, text.length]) {
@@ -846,20 +848,22 @@ test('a warm row cache preserves spans and runs across cursor moves, folds and h
       const o = { active: pt % 2 === 0, numbers: 'relative', count: 12, cursorClass: 'bar', ...format };
       const rows: Rendered = Ed.renderBuffer(b, { ...o, cache });
       // A fresh render with a highlight that matches nothing must draw exactly the same rows.
-      const classified: Rendered = Ed.renderBuffer(b, { ...o, hl: /(?!)/g });
+      const classified: Rendered = Ed.renderBuffer(b, { ...o, search: empty });
       assert.deepEqual([...rows], [...classified]);
       assert.equal(rows.seg, classified.seg);
       cache = rows.cache;
     }
   }
-  assert.equal(Ed.renderBuffer(b, { lines: false }), Ed.renderBuffer(b, { lines: false, hl: /(?!)/g }));
+  assert.equal(Ed.renderBuffer(b, { lines: false }), Ed.renderBuffer(b, { lines: false, search: empty }));
   // Cached rows must not mask later search highlighting or a selection past end-of-line.
   const before = Ed.renderBuffer(b, { count: 2 });
   b.mark = 1; b.pt = eol + 1; b.markActive = true;
-  const marked = Ed.renderBuffer(b, { count: 2, hl: /</g, cache: before.cache });
+  L.call('search-highlights!', [[[2, 3]]]);
+  const marked = Ed.renderBuffer(b, { count: 2, search: Ed.windowState(E.sel).opts.search, cache: before.cache });
   assert.match(marked[1].html, /class="rg lz"/);
   assert.match(marked[1].html, /class="rg eolsel"/);
   b.markActive = false;
+  L.call('search-highlights!', [false]);
 });
 
 for (const change of ['rename', 'fill used hole', 'wide cursor ID']) {

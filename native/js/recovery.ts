@@ -190,7 +190,7 @@ L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved loc
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
 const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled;
-hooks.edited = (b, entry) => { edited?.(b, entry); queue(b); };
+hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); queue(b); };
 hooks.visited = (b, name, fresh) => {
   visited?.(b, name, fresh);
   if (!fresh || !enabled() || !fileOf(b)) return;

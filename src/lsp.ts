@@ -716,8 +716,8 @@ function scheduleChange(b: EdBuffer, d: Doc) {
   if (!d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
 }
 const prevEdited = H.edited;
-H.edited = (b, entry) => {
-  prevEdited?.(b, entry);
+H.edited = (b, entry, batch) => {
+  prevEdited?.(b, entry, batch);
   const d = docs.get(b);
   if (d) scheduleChange(b, d);
 };

@@ -1357,12 +1357,10 @@ interface EdRenderOpts {
   primaryRegion?: EdRenderCursor | null;
   [opt: string]: unknown;
 }
-/* What hooks.look gives a window: the cursor, highlights and the echo/modeline parts the modes add. */
+/* What hooks.look gives a window: cursor and echo/modeline parts the modes add. */
 interface EdLook {
   cursor?: string;
   onChar?: boolean;
-  hl?: unknown;
-  current?: unknown;
   tag?: string;
   state?: string;
   extra?: string;
