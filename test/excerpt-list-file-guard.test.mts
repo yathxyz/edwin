@@ -31,16 +31,29 @@ function view(b: Edwin, listed: boolean) {
   ev('(evil-emacs-state)');
   selected.pt = 0;
 }
-const save = (listed: boolean) => command(listed ? 'save-source-at-point' : 'save-buffer');
+const save = (listed: boolean) => listed ? command('save-source-at-point') : ed.keys('C-x C-s');
 async function declineConflict(listed: boolean) {
-  if (!listed && E.prompt) await ed.keys('n');
+  if (listed) {
+    assert.match(E.echo, /changed on disk|disk changes conflict/i);
+  } else {
+    assert.match(E.prompt, /changed on disk.*save anyway/i);
+    await ed.keys('n');
+  }
 }
 
 for (const listed of [false, true]) {
   const kind = listed ? 'list' : 'ordinary';
   test(`${kind} save refuses a dangling link created after visiting a missing file`, { skip: process.platform === 'win32' }, async () => {
     const b = open(`${kind}-missing.txt`), outside = path(`${kind}-elsewhere.txt`);
-    modify(b, 'new\n'); view(b, listed);
+    if (listed) {
+      modify(b, 'new\n'); view(b, true);
+    } else {
+      view(b, false);
+      await ed.type('old\n');
+      await ed.keys('M-< <cmd:replace-string> o l d RET n e w RET');
+      assert.equal(b.text, 'new\n', E.echo);
+      assert.equal(existsSync(b.file), false, 'replacement must not create the visited file');
+    }
     symlinkSync(outside, b.file);
     await save(listed);
     assert.ok(!existsSync(outside), 'a missing-file save must not create the link target');
@@ -53,7 +66,14 @@ for (const listed of [false, true]) {
     const name = `${kind}-same-stamp.txt`, p = path(name);
     writeWithFixedTime(p, 'before\n');
     const b = open(name), oldStamp = stamp(p);
-    modify(b); view(b, listed);
+    if (listed) {
+      modify(b); view(b, true);
+    } else {
+      view(b, false);
+      await ed.keys('M-% b e f o r e RET l o c a l RET !');
+      assert.equal(b.text, 'local\n', E.echo);
+      assert.equal(readFileSync(p, 'utf8'), 'before\n', 'query-replace must not write the visited file');
+    }
     writeWithFixedTime(p, 'theirs\n');
     assert.equal(stamp(p), oldStamp, 'fixture reproduces the ambiguous polling stamp');
     await save(listed);
@@ -64,18 +84,31 @@ for (const listed of [false, true]) {
 
   test(`${kind} save does not adopt a later writer's pathname revision`, async () => {
     const format: EdFileFormat = { encoding: 'utf-16be', eol: 'crlf', bom: true, binary: false };
-    const b = open(`${kind}-receipt.txt`, codec.encode('café\n', format));
-    modify(b); view(b, listed);
-    const outsider = Buffer.from(codec.encode('café\nother\n', format));
+    const b = open(`${kind}-receipt.txt`, codec.encode('café old\n', format));
+    const written = Buffer.from(codec.encode(listed ? 'café old\n local\n' : 'café local\n', format));
+    if (listed) {
+      modify(b); view(b, true);
+    } else {
+      view(b, false);
+      await ed.keys('<cmd:replace-string> o l d RET l o c a l RET');
+      assert.equal(b.text, 'café local\n', E.echo);
+      assert.deepEqual(readFileSync(b.file), Buffer.from(codec.encode('café old\n', format)));
+    }
+    const outsider = Buffer.from(codec.encode('café other\n', format));
     files.afterWrite = name => {
       assert.equal(name, b.file);
-      assert.deepEqual(readFileSync(name), Buffer.from(codec.encode('café\n local\n', format)));
+      assert.deepEqual(readFileSync(name), written);
       replace(name, outsider);
     };
     try { await save(listed); } finally { files.afterWrite = undefined; }
     assert.deepEqual(readFileSync(b.file), outsider);
     assert.ok(!b.modified, 'the first write was successful');
-    modify(b, 'newer\n');
+    if (listed) {
+      modify(b, 'newer\n');
+    } else {
+      await ed.keys('<cmd:replace-string> l o c a l RET n e w e r RET');
+      assert.equal(b.text, 'café newer\n', E.echo);
+    }
     await save(listed);
     await declineConflict(listed);
     assert.deepEqual(readFileSync(b.file), outsider, 'the replacement was never accepted');
@@ -84,23 +117,41 @@ for (const listed of [false, true]) {
 
   test(`${kind} save requires affirmative approval to replace a newly read-only file and preserves its mode`,
     { skip: process.platform === 'win32' }, async () => {
-    const b = open(`${kind}-permission.txt`, 'before\n');
-    modify(b); view(b, listed);
+    const before = 'before before\n', after = listed ? 'before before\n local\n' : 'local local\n';
+    const b = open(`${kind}-permission.txt`, before);
+    const write = () => listed ? save(true) : ed.type(':w\n');
+    if (listed) {
+      modify(b); view(b, true);
+    } else {
+      view(b, false);
+      ev('(evil-normal-state)');
+      await ed.type(':%s/before/local/g\n');
+      assert.equal(b.text, after, E.echo);
+    }
     chmodSync(b.file, 0o444);
     try {
-      await save(listed);
-      assert.equal(readFileSync(b.file, 'utf8'), 'before\n', 'no write before affirmative consent');
+      await write();
+      assert.equal(readFileSync(b.file, 'utf8'), before, 'no write before affirmative consent');
       assert.ok(b.modified);
       assert.match(E.prompt, /read.only on disk.*save anyway/i);
       await ed.keys('n');
-      assert.equal(readFileSync(b.file, 'utf8'), 'before\n');
+      assert.equal(readFileSync(b.file, 'utf8'), before);
       assert.ok(b.modified);
-      await save(listed);
+      await write();
       assert.match(E.prompt, /read.only on disk.*save anyway/i);
       await ed.keys('y');
-      assert.equal(readFileSync(b.file, 'utf8'), 'before\n local\n');
+      assert.equal(readFileSync(b.file, 'utf8'), after);
       assert.equal(statSync(b.file).mode & 0o777, 0o444);
       assert.equal(b.modified, false);
+      if (!listed) {
+        await ed.keys('u');
+        assert.equal(b.text, before, 'one undo restores both substitutions');
+        assert.equal(b.modified, true, 'undo crosses the save point');
+        assert.equal(readFileSync(b.file, 'utf8'), after, 'undo changes the buffer, not the file');
+        await ed.keys('C-r');
+        assert.equal(b.text, after);
+        assert.equal(b.modified, false, 'redo returns to the saved revision');
+      }
     } finally { chmodSync(b.file, 0o644); }
   });
 
@@ -150,19 +201,26 @@ for (const listed of [false, true]) {
 }
 
 test('ordinary conflict approval cannot authorize a later version, but a fresh approval saves it', async () => {
-  const b = open('superseded-confirmation.txt', 'before\n');
-  modify(b); view(b, false);
-  replace(b.file, 'conflicting version\n');
+  const name = 'superseded-confirmation.txt', p = path(name);
+  writeWithFixedTime(p, 'before\n');
+  const b = open(name);
+  view(b, false);
+  await ed.keys('M-% b e f o r e RET l o c a l RET !');
+  assert.equal(b.text, 'local\n', E.echo);
+  writeWithFixedTime(p, 'theirs\n');
+  const approvedStamp = stamp(p);
   await save(false);
   assert.match(E.prompt, /changed on disk.*save anyway/i);
-  replace(b.file, 'latest version\n');
+  writeWithFixedTime(p, 'latest\n');
+  assert.equal(stamp(p), approvedStamp, 'the later bytes preserve the stamp of the version in the prompt');
   await ed.keys('y');
-  assert.equal(readFileSync(b.file, 'utf8'), 'latest version\n');
+  assert.equal(readFileSync(p, 'utf8'), 'latest\n');
+  assert.match(E.echo, /changed on disk before writing/i);
   assert.ok(b.modified);
   await save(false);
   assert.match(E.prompt, /changed on disk.*save anyway/i);
   await ed.keys('y');
-  assert.equal(readFileSync(b.file, 'utf8'), 'before\n local\n');
+  assert.equal(readFileSync(p, 'utf8'), 'local\n');
   assert.equal(b.modified, false);
 });
 
