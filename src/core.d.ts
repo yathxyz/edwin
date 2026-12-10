@@ -1246,6 +1246,7 @@ interface EdQueuedKey {
   real: boolean;
   noRecord?: boolean;
   frame?: EdFrame | null;
+  generation?: number;
   confirmation?: object;
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;

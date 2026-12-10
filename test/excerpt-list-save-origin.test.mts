@@ -63,6 +63,16 @@ test('a queued save chord does not save the selected buffer of a different frame
   } finally { other.destroy(); origin.destroy(); }
 });
 
+for (const queued of ['chord', 'unread event']) test(`a queued ${queued} cannot save a replacement window buffer`, async () => {
+  const a = dirty(`queued-from-${queued}`), b = dirty(`queued-to-${queued}`);
+  Ed.setWindowBuffer(a);
+  if (queued === 'chord') { Ed.feedKey('C-x', true); Ed.feedKey('C-s', true); }
+  else ev('(unread-editor-key! "<cmd:save-buffer>" #t)');
+  Ed.setWindowBuffer(b); await Ed.whenIdle();
+  assert.deepEqual([disk(a), disk(b)], ['original\n', 'original\n']);
+  await ed.keys('C-x C-s'); assert.equal(disk(b), b.text);
+});
+
 test('a checked handler cannot flush its real buffer even after catching a save error', async () => {
   const b = dirty('checked-handler'), handlers = L.get('self-insert-handlers'), key = 'λ', previous = handlers.get(key);
   try {
