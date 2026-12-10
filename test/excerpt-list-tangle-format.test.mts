@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import vm from 'node:vm';
 import { coreSource } from './headless.mts';
 import { excerptFixture } from './excerpt-fixture.mts';
@@ -64,6 +64,11 @@ for (const alias of ['./out', 'other']) test(`export preflights every destinatio
 const { Ed, L, files, ed } = await excerptFixture({ checkedFiles: true });
 Object.assign(globalThis, { EdNativeHost: { dirname, join: resolve } });
 vm.runInThisContext(coreSource('babel', new URL('../native/js', import.meta.url).pathname).text);
+// A stale visitor from another case can name a subsequently reused inode.
+const bootBuffers = new Set(Ed.E.buffers);
+afterEach(() => {
+  for (const b of Ed.E.buffers) if (!bootBuffers.has(b)) L.call('kill-buffer', [b]);
+});
 const visit = (name: string) => L.call('find-file', [files.resolve(name)]);
 const runNative = async (n: ReturnType<typeof visit>, confirm: () => void = () => {}) => {
   const old = Ed.readChar; Ed.readChar = async () => { confirm(); return 'y'; };
@@ -167,6 +172,7 @@ test('a dirty visitor acquiring another target spelling refuses standalone expor
   const n = visit('competing.md');
   try {
     await assert.rejects(runNative(n, () => { unlinkSync(draft); symlinkSync(file, draft); }), /dirty|modified|alias|link/i);
+    assert.equal(readlinkSync(draft), file, 'refusal must occur after the reviewed visitor is retargeted');
     assert.equal(readFileSync(file, 'utf8'), 'original'); assert.equal(writer.text, 'unsaved draft');
   } finally { unlinkSync(draft); writeFileSync(draft, 'draft'); }
 });
