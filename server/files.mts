@@ -90,6 +90,13 @@ export function tangleEntryKey(real: string, missingOnly = false): string | null
   const parent = diskObjectKey(fs.statSync(path.dirname(real), { bigint: true }));
   return parent && globalThis.EdBabelCore.missingTangleKey(`${parent}/${path.basename(real)}`);
 }
+// Both receipt strings begin with the decimal device and inode followed by a colon.
+const inodeOf = (receipt: string) => receipt.slice(0, receipt.indexOf(':', receipt.indexOf(':') + 1));
+export const foldMaterializationName = (s: string) => s.normalize('NFD').toUpperCase();
+export function sameVisitedEntry(a: SaveRevision, b: SaveRevision, leafA: string, leafB: string): boolean {
+  if (a.entry !== null && b.entry !== null) return inodeOf(a.entry) === inodeOf(b.entry);
+  return inodeOf(a.parent) === inodeOf(b.parent) && foldMaterializationName(leafA) === foldMaterializationName(leafB);
+}
 export function missingSaveRevision(real: string): SaveRevision | undefined {
   if (checkedSaves) return { parent: permissions(fs.statSync(path.dirname(real), { bigint: true })), entry: null };
 }
@@ -128,7 +135,7 @@ export function legacyMixedText(disk: TextFile): string | undefined {
 
 /* Pin each component so neither staging, publishing nor cleanup follows a directory replacement.
    The final check is optimistic for an existing file; external writers hold no common lock. */
-function withSaveDirectory<T>(real: string, use: (anchor: string, parent: string, check: () => void) => T): T {
+function withPinnedDirectory<T>(real: string, access: 'inspect' | 'write', use: (anchor: string, parent: string, check: () => void) => T): T {
   if (!checkedSaves) throw new FileError('refused_path', `${real}: cannot verify save authority on this host`);
   const dir = path.dirname(real);
   const flags = 0o10000000 /* Linux O_PATH */ | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
@@ -140,8 +147,10 @@ function withSaveDirectory<T>(real: string, use: (anchor: string, parent: string
       fs.closeSync(fd); fd = child;
     }
     const anchor = `/proc/self/fd/${fd}`, stat = fs.fstatSync(fd, { bigint: true }), parent = permissions(stat);
-    if (!(stat.mode & 0o222n)) throw new FileError('refused_path', `${real}: save directory is read-only`);
-    fs.accessSync(anchor, fs.constants.W_OK | fs.constants.X_OK);
+    if (access === 'write') {
+      if (!(stat.mode & 0o222n)) throw new FileError('refused_path', `${real}: save directory is read-only`);
+      fs.accessSync(anchor, fs.constants.W_OK | fs.constants.X_OK);
+    }
     const check = () => {
       if (canonicalFilePath(anchor) !== dir || permissions(fs.statSync(dir, { bigint: true })) !== parent)
         throw new FileError('refused_path', `${real}: save directory changed`);
@@ -149,6 +158,16 @@ function withSaveDirectory<T>(real: string, use: (anchor: string, parent: string
     check();
     return use(anchor, parent, check);
   } finally { fs.closeSync(fd); }
+}
+
+/* For an already visited pathname only. A symlink (even dangling) is a possible
+   competing visitor; never open it, read its target, or use this test to grant access. */
+export function visitCouldAlias(real: string): boolean {
+  return withPinnedDirectory(real, 'inspect', (anchor, _parent, checkDir) => {
+    const leaf = fs.lstatSync(path.join(anchor, path.basename(real)), { throwIfNoEntry: false });
+    checkDir();
+    return leaf?.isSymbolicLink() === true;
+  });
 }
 
 function materializable(real: string, st: fs.BigIntStats) {
@@ -173,7 +192,7 @@ function requireExactLeaf(anchor: string, real: string) {
 /* The caller binds an authorized canonical parent and a literal leaf (not its realpath).
    Inspect and decode only a no-follow descriptor for that entry under the pinned parent. */
 export function readMaterialization(real: string, options: Omit<TextReadOptions, 'followSymlink'> = {}): TextFile & { mode: number | null } {
-  return withSaveDirectory(real, (anchor, parent, checkDir) => {
+  return withPinnedDirectory(real, 'write', (anchor, parent, checkDir) => {
     const target = path.join(anchor, path.basename(real));
     const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
     if (!st) {
@@ -237,7 +256,7 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
 }
 
 export function checkSaveRevision(real: string, revision: SaveRevision | undefined, materialize = false): void {
-  withSaveDirectory(real, (anchor, parent, checkDir) => {
+  withPinnedDirectory(real, 'write', (anchor, parent, checkDir) => {
     const existing = checkedEntry(real, path.join(anchor, path.basename(real)), parent, revision, true, materialize);
     if (materialize) {
       if (existing) requireExactLeaf(anchor, real);
@@ -258,7 +277,7 @@ export function saveMaterialization(real: string, text: string, format: EdFileFo
 }
 function checkedSave(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority: () => void, materialize: boolean): Saved {
   let published = false;
-  try { return withSaveDirectory(real, (anchor, parent, checkDir) => {
+  try { return withPinnedDirectory(real, 'write', (anchor, parent, checkDir) => {
     const target = path.join(anchor, path.basename(real));
     const expected = before.revision;
     const existing = checkedEntry(real, target, parent, expected, false, materialize);

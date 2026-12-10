@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { checkedSaves, readText as readBaseline, readMaterialization as inspect, saveMaterialization as publish } from '../server/files.mts';
+import { checkedSaves, missingSaveRevision, readText as readBaseline, readMaterialization as inspect, sameVisitedEntry, saveMaterialization as publish, visitCouldAlias } from '../server/files.mts';
 
 const checked = { skip: !checkedSaves };
 function fixture(t: TestContext) {
@@ -98,3 +98,25 @@ for (const operation of ['review', 'publish'] as const) {
     assert.equal(fs.readFileSync(file, 'utf8'), 'original');
   });
 }
+
+test('a visited dangling alias is distinguishable from a missing leaf in a non-writable directory', checked, t => {
+  const file = fixture(t), alias = file + '-alias', dir = path.dirname(file);
+  fs.symlinkSync(path.basename(file), alias);
+  fs.chmodSync(dir, 0o555);
+  try {
+    assert.equal(visitCouldAlias(alias), true);
+    assert.equal(visitCouldAlias(file), false);
+  } finally { fs.chmodSync(dir, 0o700); }
+});
+
+test('visitor aliases compare existing inodes or missing names under the same parent identity', checked, t => {
+  const file = fixture(t), alias = fixture(t), missing = missingSaveRevision(file)!;
+  assert.equal(sameVisitedEntry(missing, missingSaveRevision(alias)!, 'Output', 'OUTPUT'), false);
+  fs.writeFileSync(file, 'original');
+  const first = readBaseline(file).disk.revision!;
+  fs.linkSync(file, alias);
+  const second = readBaseline(alias).disk.revision!;
+  assert.equal(sameVisitedEntry(first, second, 'output', 'another-name'), true);
+  assert.equal(sameVisitedEntry(missing, first, 'Output', 'OUTPUT'), true);
+  assert.equal(sameVisitedEntry(missing, first, 'one', 'another'), false);
+});
