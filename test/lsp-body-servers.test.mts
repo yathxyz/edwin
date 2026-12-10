@@ -116,3 +116,29 @@ for (const lang of languages) test(`${lang.server}: nonexistent fence document r
   assert.equal(readFileSync(file, 'utf8'), original);
   assert.equal(readFileSync(sibling, 'utf8'), lang.declaration);
 });
+
+test('TypeScript: scope of script-mode fence documents in the same project', {
+  skip: !process.env.EDWIN_LSP_BODY_TYPESCRIPT, timeout: 30_000,
+}, async t => {
+  const { Ed, L, dir, put, until, command, sent } = fixture!;
+  const root = join(dir, 'scripts');
+  mkdirSync(join(root, '.git'), { recursive: true });
+  put('scripts/tsconfig.json', '{"compilerOptions":{"moduleDetection":"legacy"},"include":["*.ts"]}');
+  put('scripts/project.ts', '// A real project member\n');
+  const file = put('scripts/script.md', ['~~~ts', 'const local = 1;', 'absentOne;', '~~~', '',
+    '~~~ts', 'const local = 2;', 'absentTwo;', '~~~'].join('\n'));
+  const server = Ed.lsp.servers().find((s: { name: string }) => s.name === 'typescript-language-server');
+  Ed.lsp.define(server.name, server.modes, [process.env.EDWIN_LSP_BODY_TYPESCRIPT, ...server.argv.slice(1)], server.settings);
+  t.after(() => Ed.lsp.shutdownAll());
+  const b = L.call('find-file', [file]);
+  for (const marker of ['absentOne', 'absentTwo']) {
+    b.pt = b.text.indexOf(marker);
+    await command('eglot');
+  }
+  const ds = () => Ed.lsp.diagnostics(b) as { start: number; end: number; message: string }[];
+  await until(() => ['absentOne', 'absentTwo'].every(name => ds().some(d => d.message.includes(name))),
+    'semantic diagnostics from both scripts', 12_000);
+  assert.equal(new Set(sent('textDocument/didOpen').filter(m => m.textDocument?.text?.includes('const local = ')).map(m => m.textDocument?.uri)).size, 2);
+  await until(() => ds().filter(d => /redeclar/i.test(d.message) && b.text.slice(d.start, d.end) === 'local').length === 2,
+    'both const declarations share TypeScript script scope');
+});

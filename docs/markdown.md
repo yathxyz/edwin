@@ -73,7 +73,10 @@ displayed. Fileless, remote, shared and binary sources cannot start a server.
 The server sees one unsaved sibling document per occurrence, with the
 language's extension, no Markdown prefixes and no file on disk. Two views of
 the same block share diagnostics and a document. Relative imports resolve
-from the note's directory; unrelated blocks do not share definitions.
+from the note's directory. Distinct documents do not imply distinct language
+scopes: for example, TypeScript treats top-level declarations in script-mode
+fences as globals in the same project. An explicit `export {}` makes a
+TypeScript fence a module when its declarations should stay private.
 Changing the language or retiring the occurrence closes the document.
 A maximum of 16 body documents can be open at once. The next attachment is
 refused rather than evicting an active block. Use `C-u 0 M-x eglot-mode` in a
