@@ -8,15 +8,12 @@ const bool = (b: unknown) => !!b, T = true;
 const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
 const { bol, eol, lineNo, lastLineStart, lineStartOf } = Ed;
 const cur = () => E.current;
-const num = (x: SchemeValue) => { if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number); };
-const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
 /* The flags \v and \c set as a pattern is converted. */
 interface EvilReState { very: boolean; icase: boolean | null }
 type EvilSpan = { s: number; e: number };
 type EvilMatch = { s: number; e: number; wrapped: boolean };
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
-interface EvilPreview { re: RegExp; match: [number, number] | null; b: EdBuffer }
 
 /* ---------- Vim regular expressions ---------- */
 const POSIX: Record<string, string | undefined> = { alpha: '\\p{L}', digit: '0-9', alnum: '\\p{L}\\p{N}', space: '\\s', upper: '\\p{Lu}', lower: '\\p{Ll}', blank: ' \\t', punct: '\\p{P}', xdigit: '0-9A-Fa-f', word: '\\w' };
@@ -184,13 +181,13 @@ function scanBackward(t: EdText, r: RegExp, from: number): EvilSpan | null {
     E = S - 1;
   }
 }
-const escapeVim = (s: string) => s.replace(/[\\\/.*$^~\[\]]/g, '\\$&');
 D('evil-regexp-to-js', 'PATTERN', 'The JavaScript source of the Vim regular expression PATTERN.', ([p]: SchemeValue[]) => vimRegex(p as string).source);
 
-/* ---------- / ? n N * # ---------- */
+/* Shared with Ex addresses, global, and the search register. */
 function rememberSearch(pattern: string, dir: number) {
-  E.search = { pattern, dir }; E.hlOff = false;
-  if (E.searchHistory![0] !== pattern) E.searchHistory!.unshift(pattern);
+  E.search = { pattern, dir };
+  const history = Ed.historyFor('vim-search');
+  if (history[0] !== pattern) { history.unshift(pattern); if (history.length > 100) history.pop(); }
 }
 D('evil-search-state', '[PATTERN DIRECTION]', 'Read the last Vim search as #(PATTERN DIRECTION), or record the supplied search.', ([pat, dir]: SchemeValue[]) => {
   if (!L.absent(pat)) {
@@ -199,75 +196,6 @@ D('evil-search-state', '[PATTERN DIRECTION]', 'Read the last Vim search as #(PAT
   }
   return [E.search.pattern ?? false, E.search.dir];
 });
-function searchMotion(b: EdBuffer, pattern: string, dir: number, count: number) {
-  const re = vimRegex(pattern);
-  let pos = b.pt, wrapped = false;
-  for (let i = 0; i < count; i++) {
-    const m = findBufferMatch(b, re, dir > 0 ? pos + 1 : pos, dir, truthy(L.get('evil-search-wrap')));
-    if (!m) signal('user-error', `E486: Pattern not found: ${pattern}`);
-    if (m!.wrapped) wrapped = true;
-    pos = m!.s;
-  }
-  b.pt = pos;
-  E.echo = wrapped ? (dir > 0 ? 'search hit BOTTOM, continuing at TOP' : 'search hit TOP, continuing at BOTTOM') : (dir > 0 ? '/' : '?') + pattern;
-  return false;
-}
-async function readSearch(dir: number) {
-  const b = cur(), origin = b.pt;
-  try {
-    return await Ed.readMini(dir > 0 ? '/' : '?', '', null, {
-      history: E.searchHistory,
-      onChange: text => {
-        E.preview = null;
-        if (!text) return;
-        let re; try { re = vimRegex(text); } catch (e) { return; }
-        const m = findBufferMatch(b, re, dir > 0 ? origin + 1 : origin, dir, true);
-        E.preview = { re, match: m ? [m.s, m.e] : null, b };
-      },
-    });
-  } finally { E.preview = null; }
-}
-function searchCmd(dir: number) {
-  return async () => {
-    const c = E.prefixArg === null ? 1 : Ed.prefixNumeric(E.prefixArg);
-    return [c, await readSearch(dir)];
-  };
-}
-function doSearch(count: number, pattern: string | null, dir: number) {
-  if (!pattern) { pattern = E.search.pattern; if (!pattern) signal('user-error', 'E35: No previous regular expression'); }
-  vimRegex(pattern!);
-  rememberSearch(pattern!, dir);
-  return searchMotion(cur(), pattern!, dir, count);
-}
-CMD('evil-search-forward', searchCmd(1), 'COUNT PATTERN', 'Search forward for the Vim regexp PATTERN (/).', ([c, p]: SchemeValue[]) => doSearch(c as number, p as string | null, 1));
-CMD('evil-search-backward', searchCmd(-1), 'COUNT PATTERN', 'Search backward for the Vim regexp PATTERN (?).', ([c, p]: SchemeValue[]) => doSearch(c as number, p as string | null, -1));
-CMD('evil-search-next', '<c>', '&optional COUNT', 'Repeat the last search in the same direction (n).', ([n]: SchemeValue[]) => {
-  if (!E.search.pattern) signal('user-error', 'E35: No previous regular expression');
-  E.hlOff = false; return searchMotion(cur(), E.search.pattern!, E.search.dir, optNum(n, 1));
-});
-CMD('evil-search-previous', '<c>', '&optional COUNT', 'Repeat the last search in the other direction (N).', ([n]: SchemeValue[]) => {
-  if (!E.search.pattern) signal('user-error', 'E35: No previous regular expression');
-  E.hlOff = false; return searchMotion(cur(), E.search.pattern!, -E.search.dir, optNum(n, 1));
-});
-function searchWord(dir: number, count: number) {
-  const b = cur(), t = b.rope, le = eol(t, b.pt), isK = (ch: string | undefined) => ch !== undefined && /[\p{L}\p{N}_]/u.test(ch);
-  let s = b.pt;
-  while (s < le && !isK(t.at(s))) s++;
-  if (s >= le) signal('user-error', 'E348: No string under cursor');
-  let a = s, z = s;
-  while (a > bol(t, s) && isK(t.at(a - 1))) a--;
-  while (z < le && isK(t.at(z))) z++;
-  const pattern = `\\<${escapeVim(t.slice(a, z))}\\>`;
-  rememberSearch(pattern, dir);
-  b.pt = a;
-  return searchMotion(b, pattern, dir, count);
-}
-CMD('evil-search-word-forward', '<c>', '&optional COUNT', 'Search forward for the word under point (*).', ([n]: SchemeValue[]) => searchWord(1, optNum(n, 1)));
-CMD('evil-search-word-backward', '<c>', '&optional COUNT', 'Search backward for the word under point (#).', ([n]: SchemeValue[]) => searchWord(-1, optNum(n, 1)));
-for (const n of ['evil-search-forward', 'evil-search-backward', 'evil-search-next', 'evil-search-previous', 'evil-search-word-forward', 'evil-search-word-backward']) {
-  put(n, 'evil-motion-type', intern('exclusive')); put(n, 'evil-jump', T);
-}
-CMD('evil-ex-nohighlight', '', '', 'Hide the search highlighting until the next search (:noh).', () => { E.hlOff = true; return false; });
 
 /* ---------- the : command line ---------- */
 function exTable() {
@@ -634,8 +562,6 @@ H.look = b => {
   if (st) { o.state = st; o.tag = st === 'visual' ? VNAMES[b.visual!] || 'VISUAL' : NAMES[st]; }
   o.cursor = st === 'insert' ? 'bar' : st === 'replace' ? 'hbar' : st === 'operator' ? 'half' : st === null && !E.evil ? 'bar' : '';
   o.onChar = !!st && st !== 'insert' && st !== 'emacs';
-  if (E.preview && (E.preview as EvilPreview).b === b) { o.hl = (E.preview as EvilPreview).re; o.current = (E.preview as EvilPreview).match; }
-  else if (truthy(L.get('evil-ex-search-highlight-all')) && !E.hlOff && E.search.pattern) { try { o.hl = vimRegex(E.search.pattern); } catch (e) { /* ignore */ } }
   o.extra = E.macro ? `recording @${E.macro.reg}` : '';
   o.stateEcho = st === 'insert' ? (E.oneShot ? '-- (insert) --' : '-- INSERT --') : st === 'replace' ? '-- REPLACE --' : st === 'visual' ? `-- ${({ char: 'VISUAL', line: 'VISUAL LINE', block: 'VISUAL BLOCK' })[b.visual!] || 'VISUAL'} --` : '';
   if (E.macro && o.stateEcho) o.stateEcho += 'recording @' + E.macro.reg;

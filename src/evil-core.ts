@@ -29,8 +29,8 @@ interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; end
 interface EvilDot { pre: string[]; keys: string[]; count: number | null; reg: string | null }
 
 E.evil = true;
-E.registers = {}; E.search = { pattern: null, dir: 1 }; E.hlOff = false; E.preview = null;
-E.searchHistory = []; E.exHistory = []; E.dotLast = null; E.dotCand = null; E.macro = null; E.lastMacro = null;
+E.registers = {}; E.search = { pattern: null, dir: 1 };
+E.exHistory = []; E.dotLast = null; E.dotCand = null; E.macro = null; E.lastMacro = null;
 E.ins = null; E.countStr = ''; E.register = null; E.opShow = ''; E.ex = null; E.oneShot = 0;
 E.aux = new Map(); E.blockCols = null;
 
@@ -39,7 +39,7 @@ defvar('evil-motion-state-modes', listOf([intern('special-mode')]), 'Major modes
 defvar('evil-emacs-state-modes', NIL, 'Major modes whose buffers start in Emacs state.');
 defvar('evil-shift-width', 2, 'Columns that > and < shift by.');
 defvar('evil-ex-search-case', intern('smart'), 'Case sensitivity of / and :s: smart, sensitive or insensitive.');
-defvar('evil-ex-search-highlight-all', true, 'Non-#f to highlight every match of the last search.');
+defvar('evil-ex-search-highlight-all', true, 'Non-#f to highlight a bounded set of matches of the last search in its window.');
 defvar('evil-search-wrap', true, 'Non-#f to let searches wrap around the end of the buffer.');
 defvar('evil-this-type', false, 'Set by a motion to override its type for this use: exclusive, inclusive or line.');
 defvar('display-line-numbers', false, "#f, #t for absolute numbers, or 'relative.");

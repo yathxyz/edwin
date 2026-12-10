@@ -1311,6 +1311,8 @@ interface EdSearchPaint {
   ver: number;
   spans: [number, number][];
   current: [number, number] | null;
+  option: string | null;
+  restriction: EdBuffer['restriction'];
 }
 
 /* ---------- editor: redisplay ---------- */
@@ -1482,9 +1484,6 @@ interface EdState {
   evil?: boolean;
   registers: Record<string, EdRegister | undefined>;
   search: { pattern: string | null; dir: number } & Record<string, unknown>;
-  hlOff?: boolean;
-  preview?: unknown;
-  searchHistory?: string[];
   exHistory?: string[];
   dotLast?: unknown;
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
@@ -1932,6 +1931,7 @@ interface EdApi {
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
   searchPaint: WeakMap<EdWindow, EdSearchPaint>;
+  searchPreviewPaint: WeakMap<EdWindow, EdSearchPaint>;
   /* redisplay */
   render(): void;
   /* the lines, or their HTML joined when neither lines nor runs are wanted */

@@ -4,7 +4,7 @@
   (let ((iterator (search-open pattern low high start direction)))
     (unwind-protect
      (let scan ((quota 64))
-       (let* ((result (search-next iterator 1 4)) (rows (vector-ref result 1)))
+       (let* ((result (search-next iterator 1 120)) (rows (vector-ref result 1)))
          (cond ((positive? (vector-length rows)) (vector-ref rows 0))
                ((eq? (vector-ref result 0) 'done) #f)
                ((zero? quota) (yield-editor-input) (scan 64))
@@ -99,7 +99,7 @@
 
 (define (search--confirm row prompt)
   (goto-char (vector-ref row 0))
-  (search-highlights! #() row)
+  (search-highlights! #() row #f #f #t)
   (let ask ()
     (let ((key (vector-ref (read-editor-key prompt) 0)))
       (cond ((member key '("y" "SPC")) 'yes)
@@ -141,7 +141,7 @@
          (set! complete? #t)
          (finish! rows plan n lines)))
      (when confirm?
-       (search-highlights! #f #f window)
+       (search-highlights! #f #f window #f #t)
        (when (and (not complete?) (search-valid? iterator)) (goto-char origin)))
      (search-close! iterator))))
 
@@ -239,5 +239,104 @@
   (evil--repeat-substitution beg end (or flags "")))
 (for-each (lambda (cmd) (set-command-cooperative! cmd) (put cmd 'ex-project #t) (put cmd 'evil-repeat 'abort))
           '(evil-ex-substitute evil-ex-repeat-substitute))
+
+(define (search--sample pattern low high from direction limit)
+  (let ((iterator (search-open pattern low high from direction)))
+    (unwind-protect (vector-ref (search-next iterator limit 3) 1)
+                    (search-close! iterator))))
+
+(define (evil--search-position pattern low high origin direction wrap?)
+  (let ((row (search--first pattern low high (+ origin direction) direction)))
+    (cond (row (cons row #f))
+          (wrap? (let ((wrapped (search--first pattern low high (if (positive? direction) low high) direction)))
+                   (and wrapped (cons wrapped #t))))
+          (else #f))))
+
+(define (evil--paint-search pattern current)
+  ;; Automatic highlights are a bounded sample. A complex/large regexp can
+  ;; still be accepted via its worker, but repaint never executes that regexp.
+  (let ((rows (ignore-errors (search--sample pattern (point-min) (point-max) (point-min) 1 256))))
+    (search-highlights! (or rows #()) current #f 'evil-ex-search-highlight-all)))
+
+(define (evil--search count query direction remember?)
+  (let* ((old (evil-search-state)) (text (if (or (not query) (string-null? query)) (vector-ref old 0) query))
+         (low (point-min)) (high (point-max)))
+    (unless text (user-error "E35: No previous regular expression"))
+    (let ((pattern (search-compile text 'vim evil-ex-search-case)) (last #f) (wrapped? #f) (at (point)))
+      (when remember? (evil-search-state text direction))
+      (do ((i (or count 1) (- i 1))) ((<= i 0))
+        (let ((candidate (evil--search-position pattern low high at direction evil-search-wrap)))
+          (unless candidate (user-error "E486: Pattern not found: ~a" text))
+          (set! last (car candidate))
+          (set! at (vector-ref last 0))
+          (set! wrapped? (or wrapped? (cdr candidate)))))
+      (goto-char at)
+      (evil--paint-search pattern #f)
+      (message "~a" (if wrapped?
+                        (if (positive? direction) "search hit BOTTOM, continuing at TOP" "search hit TOP, continuing at BOTTOM")
+                        (string-append (if (positive? direction) "/" "?") text)))))
+  #f)
+
+(define (evil--read-search direction)
+  (let ((origin (point)) (window (selected-window)))
+    (unwind-protect
+     (read-minibuffer-string
+      (if (positive? direction) "/" "?") #f
+      (lambda (text)
+        (search-highlights! #f #f #f #f #t)
+        (unless (string-null? text)
+          (ignore-errors
+            (let* ((handle (search-compile text 'vim evil-ex-search-case)) (low (point-min)) (high (point-max))
+                   (hits (search--sample handle low high (+ origin direction) direction 1))
+                   (first (if (> (vector-length hits) 0) hits
+                              (search--sample handle low high (if (positive? direction) low high) direction 1))))
+              (search-highlights! (search--sample handle low high low 1 256)
+                                  (and (> (vector-length first) 0) (vector-ref first 0)) #f #f #t)))))
+      "vim-search" #t)
+     (search-highlights! #f #f window #f #t))))
+
+(evil-define-motion (evil-search-forward count pattern)
+  "Search forward for the Vim regexp PATTERN (/)."
+  (interactive (list (prefix-numeric-value current-prefix-arg) (evil--read-search 1))) #:jump
+  (evil--search count pattern 1 #t))
+(evil-define-motion (evil-search-backward count pattern)
+  "Search backward for the Vim regexp PATTERN (?)."
+  (interactive (list (prefix-numeric-value current-prefix-arg) (evil--read-search -1))) #:jump
+  (evil--search count pattern -1 #t))
+(evil-define-motion (evil-search-next . counts)
+  "Repeat the last search in the same direction (n)." #:jump
+  (evil--search (and (pair? counts) (car counts)) #f (vector-ref (evil-search-state) 1) #f))
+(evil-define-motion (evil-search-previous . counts)
+  "Repeat the last search in the other direction (N)." #:jump
+  (evil--search (and (pair? counts) (car counts)) #f (- (vector-ref (evil-search-state) 1)) #f))
+
+(define evil--search-word-character (regexp "^[\\p{L}\\p{N}_]$"))
+(define (evil--word-char-at? at)
+  (let ((ch (char-after at))) (and ch (regexp-match-index evil--search-word-character (string ch)))))
+(define (evil--search-word count direction)
+  (let* ((low (max (point-min) (line-beginning-position))) (high (min (point-max) (line-end-position)))
+         (at (let seek ((p (point)))
+               (cond ((>= p high) (user-error "E348: No string under cursor"))
+                     ((evil--word-char-at? p) p)
+                     (else (seek (+ p 1))))))
+         (beg (let seek ((p at)) (if (and (> p low) (evil--word-char-at? (- p 1))) (seek (- p 1)) p)))
+         (end (let seek ((p at)) (if (and (< p high) (evil--word-char-at? p)) (seek (+ p 1)) p))))
+    (goto-char beg)
+    (evil--search count (string-append "\\<" (buffer-substring beg end) "\\>") direction #t)))
+
+(evil-define-motion (evil-search-word-forward . counts)
+  "Search forward for the word under point (*)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) 1))
+(evil-define-motion (evil-search-word-backward . counts)
+  "Search backward for the word under point (#)." #:jump
+  (evil--search-word (and (pair? counts) (car counts)) -1))
+
+(for-each set-command-cooperative!
+          '(evil-search-forward evil-search-backward evil-search-next evil-search-previous
+            evil-search-word-forward evil-search-word-backward))
+
+(define-command (evil-ex-nohighlight)
+  "Hide search highlighting in the selected window until the next search (:noh)."
+  (search-highlights! #f))
 
 (provide 'search)

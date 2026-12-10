@@ -17,7 +17,7 @@ type EcRendered = EcLine[] & { seg?: string; cache?: Map<string, EcLineVal> | nu
 type EcLexSeg = { cls: ArrayLike<number>; names: string[] };
 type EcPulse = { b: EdBuffer; ls: number };
 interface EcRenderOpts extends EdRenderOpts {
-  active?: boolean; numbers?: 'relative' | 'absolute' | null; cursorClass?: string; onChar?: boolean; hl?: RegExp | null;
+  active?: boolean; numbers?: 'relative' | 'absolute' | null; cursorClass?: string; onChar?: boolean;
   current?: [number, number] | null; isearch?: EdIsearch | null; search?: EdSearchPaint; avy?: Map<number, string> | null; pulse?: number; cache?: Map<string, EcLineVal> | null;
   unfolded?: boolean; phantom?: boolean; diffWords?: Map<number, readonly number[]>;
   widgetFrame?: EdFrame;
@@ -762,6 +762,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
   if (w.buffer && w.buffer !== b) {
     if (w === selWin()) invalidateInputTarget();
     globalThis.EdCursors?.discard(w);
+    searchPaint.delete(w); searchPreviewPaint.delete(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
     globalThis.EdSideDiff?.windowRebound(w);
@@ -4795,20 +4796,13 @@ async function executeKeys(keys: string[]) {
 }
 
 const searchPaint = new WeakMap<EdWindow, EdSearchPaint>();
+const searchPreviewPaint = new WeakMap<EdWindow, EdSearchPaint>();
 
 /* ---------- redisplay ---------- */
 const esc = (s: string) => s.replace(/[&<>"]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;');
 const CLS_NAMES = ['', 'cm', 'st', 'pa', 'nu', 'kw', 'fn', 'co', 'qu', 'dc'];
 const FLAG = { REGION: 1, MATCH: 2, LAZY: 4, PAREN: 8, MISMATCH: 16 };
 E.avy = null; E.pulse = null;
-function markMatches(t: string, flags: Uint8Array, re: RegExp, limit: number) {
-  const r = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
-  let m: RegExpExecArray | null, count = 0;
-  while ((m = r.exec(t)) && count++ < limit) {
-    if (m[0] === '') { r.lastIndex++; continue; }
-    for (let j = m.index; j < m.index + m[0].length; j++) flags[j] |= FLAG.LAZY;
-  }
-}
 // For an exceptionally long projected row, display only a marked window onto the text.
 // The reader, point, selections and copies still use the full row.
 const EXCERPT_ROW_UNITS = 2048;
@@ -4837,14 +4831,12 @@ function markRegion(t: EdBuffer['rope'], { pt, mark: anchor, markActive, visual 
   } else mark(s, e, FLAG.REGION);
 }
 /* Display flags for the text from FROM to TO only; the array is indexed from FROM. */
-function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number, slice?: string) {
+function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number) {
   const t = b.rope, flags = new Uint8Array(to - from + 1);
   const mark = (a: number, z: number, f: number) => { a = Math.max(a, from); z = Math.min(z, to); for (let k = a; k < z; k++) flags[k - from] |= f; };
   const primary = opts.primaryRegion === undefined ? b : opts.primaryRegion;
   if (primary) markRegion(t, primary, from, to, mark, !!b.excerptList);
   if (opts.cursors) for (const cursor of opts.cursors) markRegion(t, cursor, from, to, mark, !!b.excerptList);
-  if (slice === undefined) slice = t.slice(from, to);
-  if (opts.hl) { const r = new RegExp(opts.hl.source, opts.hl.flags.includes('g') ? opts.hl.flags : opts.hl.flags + 'g'); let m: RegExpExecArray | null, count = 0; while ((m = r.exec(slice)) && count++ < 3000) { if (m[0] === '') { r.lastIndex++; continue; } mark(from + m.index, from + m.index + m[0].length, FLAG.LAZY); } }
   const searchMark = (owner: EdBuffer, s: number, e: number, flag: number) => {
     if (owner === b) { mark(s, e, flag); return; }
     if (owner.excerpt?.source !== b) return;
@@ -4852,7 +4844,7 @@ function computeFlags(b: EdBuffer, opts: EcRenderOpts, from: number, to: number,
     if (a !== null && z !== null) mark(a, z, flag);
   };
   const paint = opts.search;
-  if (paint && paint.b.ver === paint.ver) {
+  if (paint && paint.b.ver === paint.ver && paint.b.restriction === paint.restriction && (!paint.option || truthy(L.get(paint.option)))) {
     for (const [s, e] of paint.spans) searchMark(paint.b, s, e, FLAG.LAZY);
     if (paint.current) searchMark(paint.b, ...paint.current, FLAG.MATCH);
   }
@@ -5231,7 +5223,7 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
   const ellT = folds ? String(hooks.ellipsis ? hooks.ellipsis(b) : '...') : '';
   const adornments = lines ? hooks.lineAdornments?.(b) : undefined;
   const ell = folds ? `<span class="fold-ellipsis">${esc(ellT)}</span>` : '';
-  const flags = computeFlags(b, o, from, to, seg);
+  const flags = computeFlags(b, o, from, to);
   if (cls && o.active) parenFlags(b, cls, flags, o.onChar, from, to);
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
   const key = (k: number) => ((ecls ? ecls[k - from] || 0 : cls && k < n ? cls[k] : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
@@ -5616,7 +5608,7 @@ function windowState(w: EdWindow): EcWindowState {
   const active = selected && !E.mini && E.focused;
   const cursors = globalThis.EdCursors, primaryRegion = cursors?.primaryRegion(w);
   const pt = Math.min(selected ? b.pt : primaryRegion?.pt ?? w.pt, b.rope.length);
-  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, hl: look.hl as RegExp | null | undefined, current: hooks.schemeHighlight?.(b) ?? (selected ? look.current as [number, number] | null : null), isearch: selected && E.isearch?.w === w ? E.isearch : null, search: searchPaint.get(w), pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
+  const opts: EcRenderOpts = { active, numbers, cursorClass: look.cursor || '', onChar: look.onChar, current: hooks.schemeHighlight?.(b), isearch: selected && E.isearch?.w === w ? E.isearch : null, search: searchPreviewPaint.get(w) ?? searchPaint.get(w), pt, avy: E.avy && E.avy.win === w ? E.avy.labels as Map<number, string> : null, pulse: selected && E.pulse && (E.pulse as EcPulse).b === b ? (E.pulse as EcPulse).ls : -1, cursors: cursors?.overlays(w), primaryRegion };
   return { b, selected, look, numbers, centered, nowrap, active, pt, opts };
 }
 /* The first shown line (shown-line numbers: folds hide some) of a window ROWS rows tall with point on shown
@@ -6164,7 +6156,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },

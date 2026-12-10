@@ -158,3 +158,37 @@ test('Ex count-only and backreferences preserve the flag and capture semantics',
   await type(':%s/\\(o\\)ne/\\u\\1K/\n');
   assert.equal(b.text, 'OK one\ntwo OK\n', E.echo);
 });
+
+test('Vim motions wrap, retain preview history and paint only the owning read-only window', async () => {
+  const b = Ed.getBufferCreate('vim-search');
+  Ed.setWindowBuffer(b, E.sel);
+  Ed.deleteOtherWindows(E.sel);
+  b.text = 'target outside\ntarget targets target\ntarget outside\n';
+  const text = b.text, lo = text.indexOf('\ntarget') + 1, high = text.lastIndexOf('\n', text.length - 2);
+  const w = E.sel, sibling = Ed.splitWindow(w, 'below'), ver = b.ver;
+  const last = text.lastIndexOf('target', high);
+  sibling.pt = lo; b.pt = lo; b.readOnly = true;
+  ev(`(evil-normal-state) (narrow-to-region ${lo + 1} ${high + 1})`);
+  const flags = (window: unknown) => Ed.renderBuffer(b, Ed.windowState(window).opts).map((row: { html: string }) => row.html).join('');
+  await keys('*');
+  assert.equal(b.pt, last, E.echo);
+  assert.match(flags(w), /class="[^"]*\blz\b/);
+  assert.doesNotMatch(flags(sibling), /class="[^"]*\blz\b/);
+  await keys('/ t a r g e t');
+  assert.match(flags(w), /class="[^"]*\bim\b/);
+  await keys('C-g');
+  assert.equal(b.pt, last);
+  assert.match(flags(w), /class="[^"]*\blz\b/, 'cancelling the preview preserves the accepted highlights');
+  await keys('n');
+  assert.equal(b.pt, lo);
+  await keys('N');
+  assert.equal(b.pt, last);
+  await keys('#');
+  assert.equal(b.pt, lo);
+  await type(':noh\n');
+  assert.doesNotMatch(flags(w), /class="[^"]*\blz\b/);
+  assert.equal(sibling.pt, lo);
+  assert.equal(b.ver, ver);
+  b.readOnly = false;
+  ev('(widen)');
+});

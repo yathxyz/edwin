@@ -160,6 +160,22 @@ for (const excerpt of [false, true]) {
     await checkHover(0, 12);
   });
 
+  test(`${surface}: Vim search stays inside the attached logical document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel target)', '(target)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-vim-search', excerpt, start, 'sentinel');
+    ev('(evil-normal-state)');
+    for (const k of [...'/target', 'RET']) await key(k);
+    assert.equal(b.pt, point(b, 'target)'), E.echo);
+    await key('n');
+    assert.equal(b.pt, point(b, '(target)') + 1);
+    await key('n');
+    assert.equal(b.pt, point(b, 'target)'), E.echo);
+    checkText(start);
+    assert.deepEqual(changes(), []);
+    await checkHover(0, 15);
+  });
+
   test(`${surface}: cursor sets use visible coordinates without granting a fence edit`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(display "😀 sentinel")', '  target first', '  target second', '  target third'];

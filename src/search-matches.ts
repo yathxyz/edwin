@@ -174,8 +174,9 @@ class Pattern {
   readonly flags: string;
   readonly fold: boolean;
   readonly simple: boolean;
-  constructor(source: string, literal: boolean, flags: string, fold: boolean, simple: boolean) {
-    this.source = source; this.literal = literal; this.flags = flags; this.fold = fold; this.simple = simple;
+  readonly boundary: boolean;
+  constructor(source: string, literal: boolean, flags: string, fold: boolean, simple: boolean, boundary = false) {
+    this.source = source; this.literal = literal; this.flags = flags; this.fold = fold; this.simple = simple; this.boundary = boundary;
   }
   __print() { return '#<search-pattern>'; }
   get __type() { return 'search-pattern'; }
@@ -260,7 +261,7 @@ class Search {
    only the starts examined in this window; no join or lowercasing of the rope. */
 function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: RegExp | null, limit: number,
   deadline: number, row: (beg: number, end: number, part: string, origin: number) => T,
-  budget = scan.dir > 0 ? FORWARD_BUDGET : SMALL_BUDGET): T[] {
+  budget = scan.dir > 0 ? FORWARD_BUDGET : SMALL_BUDGET, accept?: (s: number, e: number) => boolean): T[] {
   const out: T[] = [];
   const { beg, end, dir } = scan, len = needle.length;
   const last = end - len;
@@ -287,6 +288,7 @@ function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: R
         if (re) { re.lastIndex = i; hit = re.exec(part)?.index ?? -1; }
         else hit = part.indexOf(needle, i);
         if (hit < 0) break;
+        if (accept && !accept(lo + hit, lo + hit + len)) { i = advance(part, hit); continue; }
         out.push(row(lo + hit, lo + hit + len, part, lo));
         i = hit + len;
         if (out.length === limit || i > hi - lo) { scan.at = lo + i; break; }
@@ -297,6 +299,7 @@ function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: R
       for (let i = hi - lo; i >= 0;) {
         const hit = part.lastIndexOf(needle, i);
         if (hit < 0) break;
+        if (accept && !accept(lo + hit, lo + hit + len)) { i = hit - 1; continue; }
         out.push(row(lo + hit, lo + hit + len, part, lo));
         i = hit - 1;
         if (out.length === limit) { scan.at = lo + i; break; }
@@ -305,7 +308,7 @@ function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: R
       // On a single-row probe prefer the inclusive start and avoid enumerating
       // all of this window if it's already a match.
       re.lastIndex = hi - lo;
-      if (out.length + 1 === limit && re.exec(part)?.index === hi - lo) {
+      if (out.length + 1 === limit && re.exec(part)?.index === hi - lo && (!accept || accept(hi, hi + len))) {
         out.push(row(hi, hi + len, part, lo));
         scan.at = hi - 1;
         break;
@@ -314,6 +317,10 @@ function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: R
       let n = 0, match: RegExpExecArray | null, hit = -1;
       re.lastIndex = 0;
       while ((match = re.exec(part))) {
+        if (accept && !accept(lo + match.index, lo + match.index + len)) {
+          re.lastIndex = re.unicode ? advance(part, match.index) : match.index + 1;
+          continue;
+        }
         hit = match.index;
         if (hits) hits[n++ % keep] = hit;
         re.lastIndex = re.unicode ? advance(part, hit) : hit + 1;
@@ -348,9 +355,10 @@ function compile(source: SchemeValue, syntax: SchemeValue, mode: SchemeValue) {
   if (syntax === L.intern('vim')) re = Ed.vimSearchRegex(source, casing);
   else if (syntax === L.intern('emacs')) re = new RegExp(Ed.emacsSearchSource(source), 'mu' + (fold ? 'i' : ''));
   else return L.signal('wrong-type-argument', 'expected a search syntax: literal, emacs or vim', syntax);
-  const fixed = fixedSource(re.source), flags = re.flags.replace('g', '');
-  return fixed === null ? new Pattern(re.source, false, flags, re.ignoreCase, simpleRegex(re.source))
-    : new Pattern(fixed, true, flags, re.ignoreCase, true);
+  const raw = re.source, boundary = raw.startsWith('\\b') && raw.endsWith('\\b') && raw.length > 4;
+  const fixed = fixedSource(boundary ? raw.slice(2, -2) : raw), flags = re.flags.replace('g', '');
+  return fixed === null || (boundary && !fixed) ? new Pattern(raw, false, flags, re.ignoreCase, simpleRegex(raw))
+    : new Pattern(fixed, true, flags, re.ignoreCase, true, boundary);
 }
 function patternOf(value: SchemeValue): Pattern {
   return value instanceof Pattern ? value : L.signal('wrong-type-argument', 'expected a search pattern', value);
@@ -392,10 +400,17 @@ function checkOwner(iterator: Search) {
 }
 function literalNext(iterator: Search, b: EdBuffer, limit: number, expires: number): SchemeValue {
   const { scan, re, pattern } = iterator;
+  const word = (i: number) => {
+    if (i < scan.beg || i >= scan.end) return false;
+    const c = b.rope.charCodeAt(i);
+    return c === 95 || c >= 48 && c <= 57 || (c | 32) >= 97 && (c | 32) <= 122 ||
+      pattern.fold && (c === 0x17f || c === 0x212a);
+  };
+  const accept = pattern.boundary ? (s: number, e: number) => word(s - 1) !== word(s) && word(e - 1) !== word(e) : undefined;
   const rows = literalBatch<Row>(b.rope, scan, pattern.source, re, limit, expires, (beg, end, part, origin) => {
     const shift = beg >= iterator.legacyAfter ? iterator.legacyShift : 0;
     return [beg + shift + 1, end + shift + 1, [re ? part.slice(beg - origin, end - origin) : pattern.source]];
-  });
+  }, undefined, accept);
   return [scan.exhausted ? done : more, rows];
 }
 function regexpJob(iterator: Search, b: EdBuffer, limit: number, expires: number): RegexScan | null {

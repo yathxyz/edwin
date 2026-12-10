@@ -58,4 +58,8 @@ if (group === 'isearch') {
   for (const [command, pos] of [['n', 12], ['N', 0]] as const) {
     await measure(command, async () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); await keys('*'); b.pt = command === 'n' ? 0 : 12; }, () => keys(command), () => assert.equal(b.pt, pos));
   }
+  const ready = () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); };
+  await measure('/ preview key', async () => { ready(); await keys('/ o n'); }, () => keys('e'), () => assert.equal(b.pt, 0), () => keys('C-g'));
+  await measure('/ accept', async () => { ready(); await keys('/ o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 12));
+  await measure('? accept', async () => { ready(); b.pt = 12; await keys('? o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 0));
 } else assert.fail(`unknown group ${group}`);

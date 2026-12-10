@@ -37,6 +37,16 @@ test('literal batches resume across rope windows and retain Vim case flags', () 
   assert.equal(E.current.rope.flat, null);
 });
 
+test('a fixed word match crosses rope chunks but not adjacent words', () => {
+  const gap = (2 << 20) + 2;
+  setText('One ones ' + ' '.repeat(gap) + 'ſ kelvinK one ones');
+  const at = E.current.text.lastIndexOf(' one ones') + 1;
+  const iter = open('\\<one\\>', 'vim', 'smart', at - 1);
+  assert.deepEqual(call('search-next', iter, 8, 1000)[1], [[at + 1, at + 4, ['one']]]);
+  const last = open('\\<s\\>', 'vim', 'smart', at, -1);
+  assert.deepEqual(call('search-next', last, 1, 1000)[1], [[10 + gap, 11 + gap, ['ſ']]]);
+});
+
 test('narrowing invalidates an iterator even if its window and revision survive', () => {
   setText('x aba y');
   const iter = open('aba', 'literal');

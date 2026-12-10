@@ -68,15 +68,15 @@ function extra(name: string) { try { return arr(L.get('savehist-additional-varia
     for (const [k, v] of Object.entries(saved.kinds || {})) fill(Ed.historyFor(k), v);
     fill(E.history, saved.mini);
     if (E.exHistory) fill(E.exHistory, saved.ex);
-    if (E.searchHistory && extra('search-ring')) fill(E.searchHistory, saved.search);
+    if (extra('search-ring')) fill(Ed.historyFor('vim-search'), saved.search);
     if (extra('kill-ring') && !E.killRing.length) E.killRing.push(...strings(saved.kills));
   });
   const write = () => {
     if (!truthy(L.get('savehist-mode'))) return;
     const kinds: Record<string, string[]> = {};
-    for (const [k, v] of Ed.histories) if (v.length) kinds[k] = v.slice(0, 100);
+    for (const [k, v] of Ed.histories) if (k !== 'vim-search' && v.length) kinds[k] = v.slice(0, 100);
     Meta.set('savehist', { kinds, mini: E.history.slice(0, 100), ex: (E.exHistory || []).slice(0, 100),
-      search: extra('search-ring') ? (E.searchHistory || []).slice(0, 100) : [], kills: extra('kill-ring') ? strings(E.killRing.slice(0, 40)) : [] });
+      search: extra('search-ring') ? Ed.historyFor('vim-search').slice(0, 100) : [], kills: extra('kill-ring') ? strings(E.killRing.slice(0, 40)) : [] });
   };
   const save = later(write, 500);
   const prev = H.miniExit;

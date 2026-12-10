@@ -571,6 +571,8 @@ const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
   'query-replace', 'evil-ex-substitute', 'evil-ex-repeat-substitute',
+  'evil-search-forward', 'evil-search-backward', 'evil-search-next', 'evil-search-previous',
+  'evil-search-word-forward', 'evil-search-word-backward', 'evil-ex-nohighlight',
   'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
   'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
   'revert-buffer-with-coding-system', 'set-buffer-file-coding-system',

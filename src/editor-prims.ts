@@ -895,12 +895,13 @@ class SearchDisplay implements SchemeForeign {
   readonly b = cur();
   readonly w = E.sel;
   readonly ver = this.b.ver;
+  readonly restriction = this.b.restriction;
   readonly generation = Ed.inputGeneration();
   readonly fence = Ed.captureFenceTarget();
   state: EdIsearch | null = null;
   live() {
     return this.w === E.sel && this.b === cur() && this.ver === this.b.ver &&
-      this.generation === Ed.inputGeneration() && (!this.fence || this.fence());
+      this.restriction === this.b.restriction && this.generation === Ed.inputGeneration() && (!this.fence || this.fence());
   }
   __print() { return '#<search-display>'; }
 }
@@ -932,10 +933,11 @@ D('search-history', '[TEXT]', 'Most recent accepted incremental search text; wit
   if (text !== undefined) E.lastSearch = str(text);
   return E.lastSearch;
 });
-D('search-highlights!', 'SPANS [CURRENT [WINDOW]]', 'Set search highlight spans in the selected window, or clear WINDOW with #f.', ([rows, current, window]) => {
+D('search-highlights!', 'SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]', 'Set search highlight spans in the selected window, or clear WINDOW with #f. OPTION is a symbol enabling the set. PREVIEW? selects a temporary layer.', ([rows, current, window, option, preview]) => {
   const b = cur(), w = L.absent(window) ? E.sel : window;
   if (!(w instanceof Ed.Window)) return signal('wrong-type-argument', 'expected a window');
-  if (rows === false) { Ed.searchPaint.delete(w); return false; }
+  const sets = truthy(preview) ? Ed.searchPreviewPaint : Ed.searchPaint;
+  if (rows === false) { sets.delete(w); return false; }
   if (w !== E.sel) return signal('user-error', 'Highlights can only be installed in the selected window');
   if (!Array.isArray(rows) || rows.length > 3000) return signal('args-out-of-range', 'Expected at most 3000 search spans');
   const span = (r: SchemeValue): [number, number] => {
@@ -944,17 +946,27 @@ D('search-highlights!', 'SPANS [CURRENT [WINDOW]]', 'Set search highlight spans 
     if (a < (b.restriction?.s ?? 0) || a > z || z > (b.restriction?.e ?? b.rope.length)) return signal('args-out-of-range', r) as never;
     return [a, z];
   };
-  Ed.searchPaint.set(w, { b, ver: b.ver, spans: rows.map(span), current: L.absent(current) ? null : span(current) });
+  if (!L.absent(option) && !(option instanceof Sym)) return signal('wrong-type-argument', 'expected a highlight option symbol');
+  sets.set(w, { b, ver: b.ver, restriction: b.restriction, spans: rows.map(span),
+    current: L.absent(current) ? null : span(current), option: option instanceof Sym ? option.name : null });
   return false;
 });
 
-blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, or a history name. C-g quits.',
-  ([prompt, initial, changed, history]) => {
+blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [HISTORY [AT-ORIGIN?]]]]', 'Read a string. Call ON-CHANGE with the initial and each edited string. HISTORY: #f to forget, #t for general input, or a history name. AT-ORIGIN? runs the synchronous callback in the original view, only while it is still live. C-g quits.',
+  ([prompt, initial, changed, history, atOrigin]) => {
     if (!E.frame && L.fnOrNull(intern('%image-server?'))?.([])) return signal('user-error', 'There is no frame for minibuffer input');
     const callback = L.absent(changed) ? null : L.toFn(changed);
-    return Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
+    const origin = callback && truthy(atOrigin) ? new SearchDisplay() : null;
+    const result = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
       history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
-      onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
+      onChange: callback ? text => {
+        if (!origin) { L.apply(callback, [text]); return; }
+        const mini = E.current;
+        E.current = origin.b;
+        try { if (origin.live()) L.apply(callback, [text]); }
+        finally { E.current = mini; }
+      } : undefined });
+    return origin ? result.then(text => origin.live() ? text : signal('search-stale', 'Search window or buffer changed')) : result;
   });
 blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
   'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), include-history (prepend accepted inputs for that kind), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',

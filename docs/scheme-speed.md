@@ -771,3 +771,23 @@ accumulate a checked plan in original coordinates; C-g discards it, and
 the other exits publish with `apply-buffer-edits!` once. The existing Ex
 parser and Vim replacement-template grammar supply typed fields and expanded
 capture strings; they do not choose matches or edit buffers.
+
+## Vim search motions
+
+`test/search-bench.mts MODE evil` on a short buffer; median (p95) ms:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `*` | 0.066 (0.143) → 0.312 (1.484) | 0.073 (0.159) → 0.263 (0.637) |
+| `#` | 0.037 (0.121) → 0.209 (0.688) | 0.031 (0.095) → 0.200 (0.833) |
+| `n` | 0.026 (0.322) → 0.120 (0.425) | 0.025 (0.318) → 0.136 (0.500) |
+| `N` | 0.021 (0.152) → 0.149 (0.585) | 0.022 (0.156) → 0.153 (0.430) |
+| `/` preview key | 0.020 (0.047) → 0.069 (0.246) | 0.019 (0.039) → 0.063 (0.366) |
+| `/` RET | 0.025 (0.034) → 0.154 (0.850) | 0.025 (0.139) → 0.102 (0.497) |
+| `?` RET | 0.024 (0.128) → 0.139 (0.667) | 0.025 (0.135) → 0.089 (0.613) |
+
+Fixed word patterns keep the rope path, including case folding at chunk
+boundaries. On each typed key the preview samples only patterns safe on the
+editor thread; other patterns use a deadline-limited worker on RET.
+Accepted highlights are a bounded sample in the originating window.
+Redisplay never executes a user-supplied regexp.
