@@ -44,7 +44,7 @@ test('aggregate generated output is cut off before a later malformed contributor
 });
 
 test('a trailing expansion newline replaced by the final separator is counted only once', () => {
-  const b = Ed.getBufferCreate('suffix-budget.md'), size = EdExcerptLists.limits.literalUnits;
+  const b = Ed.getBufferCreate('suffix-budget.md'), size = 65_536; // documented generated-text budget
   const content = 'x'.repeat(size - 1) + '\n';
   b.text = md('#row', content) + md('noweb tangle=b', '<<row>>');
   const v = Ed.makeTanglePreview(b, 'suffix-budget', 'b');
