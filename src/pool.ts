@@ -2074,6 +2074,7 @@ CMD('consult-grep', async () => [await Ed.readMini('Grep: ', '', null, { history
   }
   if (!items.length) L.signal('user-error', 'No matches for ' + pat);
   const w = E.sel!, start = w.buffer, startPt = start.pt, startScroll = w.start;
+  const pushJump = EvilCore.prepareJump(w, start, startPt);
   const at = new Map<string, number>(); items.forEach((it, i) => { if (!at.has(it)) at.set(it, i); });
   let picked: string | null = null;
   try {
@@ -2083,10 +2084,10 @@ CMD('consult-grep', async () => [await Ed.readMini('Grep: ', '', null, { history
     if (picked === null) { if (w.buffer !== start && E.buffers.includes(start)) Ed.setWindowBuffer(start, w); start.pt = startPt; w.start = startScroll; }
   }
   const loc = locs[at.get(picked!)!];
-  if (loc.target instanceof Ed.Buffer) { if (E.buffers.includes(loc.target)) { EvilCore.pushJump(start, startPt); Ed.setWindowBuffer(loc.target, w); loc.target.pt = loc.pos; } }
+  if (loc.target instanceof Ed.Buffer) { if (E.buffers.includes(loc.target)) { pushJump(); Ed.setWindowBuffer(loc.target, w); loc.target.pt = loc.pos; } }
   else if (typeof loc.target === 'string') {
     const b = await Ed.visit(loc.target);
-    if (b) b.pt = Math.min(b.rope.length, loc.pos);
+    if (b) { pushJump(); b.pt = Math.min(b.rope.length, loc.pos); }
   }
   E.recenter = 'center';
   return false;

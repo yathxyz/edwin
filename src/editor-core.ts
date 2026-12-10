@@ -63,7 +63,7 @@ const Store = {
 
 /* ---------- buffers ---------- */
 let wake: (() => void) | null = null;
-interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _jumps: EdMarker[]; _lv: number; _history?: LocalHistory; _logUnits: number }
+interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
 class Buffer {
   declare static count: number | undefined;
@@ -88,11 +88,10 @@ class Buffer {
     /* Markers (R6.11): every position that must follow edits, in one set that shiftMarkers moves.
        Plain { pos } objects in it (temps) are before markers. Point is an after marker, kept as a number. */
     this.markers = new Set(); this.temps = this.markers;
-    this._mark = this.marker(null); this._marks = new Map(); this._jumps = []; this.locals = null;
+    this._mark = this.marker(null); this._marks = new Map(); this.locals = null;
     this.name = name; this.pt = 0; this.markActive = false;
     this._mode = modeFor(name); this.file = null; this.modified = false; this.readOnly = false;
     this.pendingUndo = null; this.scroll = 0;
-    this.jumpIdx = 0;
     this.visual = null; this.evilState = undefined; this._lv = -1; this._lc = null;
   }
   marker(pos: number | null, type?: 'before' | 'after') {
@@ -108,17 +107,6 @@ class Buffer {
   /* Evil's marks: a table of before markers, read and written as positions (b.marks[k] = pos). */
   get marks() { return this._marksView || (this._marksView = marksView(this)); }
   set marks(o: Record<string, number | undefined>) { for (const m of this._marks.values()) this.markers.delete(m); this._marks.clear(); for (const k in o) this.marks[k] = o[k]; }
-  /* The jump list: an array of before markers. Assigning it drops the markers left out. */
-  get jumps(): EdMarker[] { return this._jumps; }
-  set jumps(entries: (EdMarker | number)[]) {
-    const dropped = new Set(this._jumps);
-    this._jumps = entries.map(x => {
-      if (typeof x === 'number') return this.marker(x);
-      dropped.delete(x); return x;
-    });
-    for (const m of dropped) this.markers.delete(m);
-    this.jumpIdx = Math.min(this.jumpIdx, entries.length);
-  }
   /* The whole text as one string (built once per change, then cached). Hot paths read the rope. */
   get text() { return this.rope.toString(); }
   set text(v: string) { setText(this, String(v)); }
@@ -607,6 +595,7 @@ function releaseExcerpt(b: EdBuffer) {
   else for (const view of sourceExcerpts.get(b) ?? []) retireExcerpt(view);
 }
 function releaseBufferReferences(b: EdBuffer) {
+  forgetBufferJumps(b);
   b.excerptList?.dispose();
   releaseExcerpt(b);
   const handle = bufferHandles.get(b);
@@ -696,6 +685,8 @@ function toBuffer(x: SchemeValue) {
 interface Window extends EdWindow {}
 class Window {
   declare static count: number | undefined;
+  jumps: (EdJumpEntry | null)[] = [];
+  jumpIdx = 0;
   constructor(buffer: EdBuffer) {
     this.id = Window.count = (Window.count || 0) + 1;
     this.buffer = buffer; this.pt = buffer ? buffer.pt : 0; this.start = 0; this.lastLine = 0; this.rows = 20; this.prev = []; this.popup = false;
@@ -866,12 +857,27 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   else { const parent = w.parent; const sp = new Split(axis, [w, nw]); sp.parent = parent; if (!parent) E.root = sp; else parent.children[parent.children.indexOf(w)] = sp; }
   return nw;
 }
+// Leave tombstones until traversal: a killed current slot still has an older
+// and a newer neighbour, even though its marker must stop retaining the buffer.
+function forgetBufferJumps(b: EdBuffer) {
+  for (const w of allWindows()) for (let i = 0; i < w.jumps.length; i++) {
+    const entry = w.jumps[i];
+    if (entry && (entry.display === b || entry.marker.buffer === b || entry.fence === b)) {
+      entry.marker.release(); w.jumps[i] = null;
+    }
+  }
+}
+function discardWindowState(w: EdWindow) {
+  globalThis.EdCursors?.discard(w);
+  for (const entry of w.jumps) entry?.marker.release();
+  w.jumps = []; w.jumpIdx = 0;
+}
 function deleteWindow(w: EdWindow | null) {
   w = w || E.sel!;
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
   saveWinConfig();
-  globalThis.EdCursors?.discard(w);
+  discardWindowState(w);
   const p = w.parent!;
   p.children.splice(p.children.indexOf(w), 1);
   if (p.children.length === 1) replaceNode(p, p.children[0]);
@@ -885,7 +891,7 @@ function deleteOtherWindows(w: EdWindow | null) {
   if (windowList().length === 1) return;
   saveWinConfig();
   for (const x of windowList()) if (x !== w) {
-    globalThis.EdCursors?.discard(x);
+    discardWindowState(x);
     if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   }
   w.parent = null; E.root = w; selectWindow(w);
@@ -897,7 +903,7 @@ function winConfig() {
 }
 function restoreWinConfig(cfg: EdWinConfig) {
   for (const x of windowList()) {
-    globalThis.EdCursors?.discard(x);
+    discardWindowState(x);
     if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   }
   let sel: EdWindow | null = null;
@@ -1077,8 +1083,8 @@ function selectFrame(f: EdFrame) {
 function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
-  for (const tab of f.tabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
-  for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  for (const tab of f.tabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
+  for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
   const windows = f.el('windows');
   if (windows) watchWindowDom(windows, false);
   if (f.mini) { f.mini.action = undefined; f.mini.done = { quit: true }; wakeUp(); }
@@ -3131,6 +3137,7 @@ function resetLocalText(b: EdBuffer, rope: Rope) {
   if (b.excerptList) refuseListWrite();
   releaseRawExcerpts(b);
   if (b.excerpt) denyExcerpt(b, 'Cannot install a text snapshot in a fence view');
+  forgetBufferJumps(b);
   globalThis.EdPool?.release(b);
   b.rope = rope;
   b.restriction = undefined;
@@ -7929,6 +7936,7 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
+  discardWindowState,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,

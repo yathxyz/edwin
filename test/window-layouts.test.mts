@@ -357,7 +357,9 @@ test('grep preview and jump use the actual buffer mirror version scanned by the 
   assert.match(E.echo, /Project match is stale/);
   assert.equal(E.win, origin, 'accepting a stale result cannot jump');
   assert.equal(origin.pt, 4);
-  assert.equal(origin.jumps.length, 0);
+  Ed.setWindowBuffer(fresh);
+  await keys('C-o');
+  assert.equal(E.win, fresh, 'no origin was recorded for the refused jump');
 });
 
 test('a layout prefers the dirty live local file after it was removed from disk', async t => {

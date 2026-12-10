@@ -1436,7 +1436,7 @@ function list(xs: Xref[], root: string, what: string, body: XrefBody | null, ski
 /* KIND about point in the current buffer: a single place of a definition's kind visited, else the places listed;
    point's place recorded first either way (xref-go-back, and C-o in the buffer). */
 async function find(name: string) {
-  const kind = XREF_KINDS[name], display = E.sel!.buffer, target = readTarget(cur());
+  const kind = XREF_KINDS[name], window = E.sel!, display = window.buffer, target = readTarget(cur());
   const s = ofBuffer.get(documentBuffer(target)), pt = target.pt;
   const answer = await askRead(target, kind.method, kind.cap, kind.what,
     kind === XREF_KINDS.references ? { context: { includeDeclaration: true } } : {});
@@ -1450,11 +1450,12 @@ async function find(name: string) {
   const skipped = rejected ? ` (skipped ${rejected} unverified code body location${rejected === 1 ? '' : 's'})` : '';
   const f = Ed.host.files!, x = xs[0], one = xs.length === 1 && !kind.list && (x.virtual || inProject(f, x.path, s.root));
   if (one && !x.virtual && !f.exists(x.path)) return signal('user-error', `${oneLine(abbr(x.path), 200)}: no such file`);
+  const pushJump = EvilCore.prepareJump(window, display, origin, body?.h.view);
   if (one) visitXref(x, s.root, false);
   if (target.list) pushBack(display, origin);
   else if (body) recordBack(bindXref(body.anchor, pt));
   else pushBack(display, pt);
-  EvilCore.pushJump(display, origin);
+  pushJump();
   if (!one) list(xs, s.root, kind.what, body, skipped);
   else if (skipped) Ed.message(skipped.trim());
   return false;
@@ -3055,7 +3056,7 @@ function labelSymbols(syms: LspSymbol[]) {
    error answer is flashed after the input. The one chosen is visited as a definition is (its place recorded for
    xref-go-back and C-o). Leaving the minibuffer cancels what is pending. */
 async function workspaceSymbols() {
-  const b = cur(), target = b.excerptList ? readTarget(b) : null;
+  const b = cur(), window = E.sel!, target = b.excerptList ? readTarget(b) : null;
   const s = await readyFor(target ? documentBuffer(target) : b, 'workspaceSymbolProvider', 'workspace symbols');
   if (target && !target.valid()) return false;
   const top = s.root.replace(/\/+$/, '') + '/';
@@ -3100,10 +3101,10 @@ async function workspaceSymbols() {
   finally { stop(); }
   if (target && !target.valid()) return false;
   const y = shown.by.get(label)!;   // require: one of them
-  const pt = b.pt;
+  const pt = b.pt, pushJump = EvilCore.prepareJump(window, b, pt);
   visitXref(y.x, s.root, true);
   pushBack(b, pt);
-  EvilCore.pushJump(b, pt);
+  pushJump();
   return false;
 }
 CMD('consult-eglot-symbols', '', '', "Visit a symbol of the workspace, chosen from those this buffer's language server finds for what is typed (SPC p s), asked again as it changes; point's place is recorded first, for xref-go-back (M-,).", () => workspaceSymbols());

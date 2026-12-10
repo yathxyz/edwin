@@ -96,12 +96,40 @@ minibuffer aside."
     (user-error "The marked position splits a grapheme"))
   pos)
 
+;; Language settings can be shared by two focused views of the same fence;
+;; mark history, like the mark itself, belongs to the actual buffer object.
+(defvar mark--rings (make-weak-hash-table))
+(define (mark-ring) (hash-table-ref/default mark--rings (current-buffer) '()))
+
+(define (push-mark #!optional pos nomsg activate)
+  "Push the old mark and set the mark at POS (default point)."
+  (let ((old (%push-mark! pos nomsg activate)))
+    (when old
+      (let ((ring (cons old (mark-ring))))
+        (when (> (length ring) 16)
+          (let ((tail (list-tail ring 15)))
+            (set-marker (cadr tail) #f)
+            (set-cdr! tail '())))
+        (hash-table-set! mark--rings (current-buffer) ring)))
+    #f))
+
+(define (pop-mark)
+  "Rotate the mark ring, installing the next older mark without activating it."
+  (let ((ring (mark-ring)))
+    (when (pair? ring)
+      (let ((old (and (mark) (copy-marker (mark-marker)))) (next (car ring)))
+        (set-marker (mark-marker) next)
+        (set-marker next #f)
+        (hash-table-set! mark--rings (current-buffer) (if old (append (cdr ring) (list old)) (cdr ring))))))
+  (deactivate-mark!))
+
 (define-command (set-mark-command #!optional arg)
-  "Set the mark where point is and activate it. With C-u, jump to the mark."
+  "Activate the mark at point; repeat to deactivate. With C-u visit the current mark and pop the ring."
   (interactive "P")
-  (if arg
-      (begin (goto-char (mark--checked-position (mark))) (deactivate-mark!))
-      (push-mark (mark--checked-position (point)) #f #t)))
+  (cond (arg (goto-char (mark--checked-position (mark))) (pop-mark))
+        ((and (eq? last-command 'set-mark-command) (mark-active?) (= (point) (mark)))
+         (deactivate-mark!))
+        (else (push-mark (mark--checked-position (point)) #f #t))))
 
 (define-command (exchange-point-and-mark)
   "Put the mark where point is and point where the mark was."

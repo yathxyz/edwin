@@ -216,7 +216,7 @@ async function exExecute(line: string) {
   if (!command || command === '|') {
     if (!range) return;
     const [, end] = checked(range);
-    EC.pushJump(b, b.pt);
+    L.call('evil-set-jump', [b.pt + 1]);
     b.pt = Ed.clampPoint(b, firstNonBlank(b.rope, lineStartOf(b.rope, end)));
     return;
   }

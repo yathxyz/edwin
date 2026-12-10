@@ -124,8 +124,8 @@ function select(index: number, f = frame()) {
 function replace(f: EdFrameState, tabs: EdTab[], selected: number) {
   requireIdle(f);
   const old = f.tabs;
-  for (const tab of old) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
-  for (const { tab } of f.closedTabs) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  for (const tab of old) if (!tabs.includes(tab)) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
+  for (const { tab } of f.closedTabs) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
   f.tabs = tabs;
   f.closedTabs = [];
   activate(f, selected);
@@ -189,8 +189,8 @@ function close(index: number) {
     }
   } else f.closedTabs.push({ tab, index });
   const evicted = f.closedTabs.length > 20 && f.closedTabs.shift();
-  if (evicted) for (const w of Ed.leaves(evicted.tab.wroot)) globalThis.EdCursors?.discard(w);
-  if (temporary) for (const w of Ed.leaves(tab.wroot)) globalThis.EdCursors?.discard(w);
+  if (evicted) for (const w of Ed.leaves(evicted.tab.wroot)) Ed.discardWindowState(w);
+  if (temporary) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
   const previous = temporary ? f.tabs.indexOf(temporary.previous) : -1;
   if (tab === active) activate(f, previous < 0 ? Math.min(index, f.tabs.length - 1) : previous);
   else { f.tabIndex = f.tabs.indexOf(active); Ed.scheduleRender(); }

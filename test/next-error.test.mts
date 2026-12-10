@@ -213,13 +213,13 @@ test('a refused step records no jump', async () => {
   ev('(goto-char 1)');
   await from('M-g n');
   assert.deepEqual(here(), ['ne-a.rs', 3, 5]);
-  const jumps = () => ed.E.current.jumps.map((j: { pos: number } | number) => (typeof j === 'number' ? j : j.pos));
   ev('(forward-line -1)');
-  const before = jumps();
   await from('M-g n');
   assert.equal(lastMessage(), '(2 of 2) ne-gone.rs: no such file');
   assert.deepEqual(here(), ['ne-a.rs', 2, 1]);
-  assert.deepEqual(jumps(), before, 'no jump at the unmoved point');
+  ev('(forward-line 2)'); // A spurious entry on line 2 must not be deduplicated by C-o.
+  await from('C-o');
+  assert.deepEqual(here(), ['ne-a.rs', 1, 1], 'C-o still visits the successful step’s origin');
 });
 
 test('a column counts characters, a surrogate pair being one; a bignum line or column is clamped', async () => {

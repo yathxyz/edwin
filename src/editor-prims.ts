@@ -420,10 +420,12 @@ defEdit('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match w
 /* ---------- mark, region, kill ring ---------- */
 D('mark', '&optional FORCE', 'Position of the mark, or nil if it is not set.', () => cur().mark === null ? false : cur().mark! + 1);
 D('set-mark', 'POS', 'Set the mark to POS and activate it.', ([p]) => { const b = cur(); if (p === false) { b.mark = null; b.markActive = false; } else { b.mark = pos(b, p); b.markActive = true; E.keepMark = true; } return p; });
-D('push-mark', '&optional POS NOMSG ACTIVATE', 'Set the mark at POS (default point).', ([p, nomsg, act]) => {
-  const b = cur(); b.mark = L.absent(p) ? b.pt : pos(b, p); b.markActive = truthy(act);
+D('%push-mark!', '&optional POS NOMSG ACTIVATE', 'Install the new mark and return a tracked copy of the displaced mark, or #f.', ([p, nomsg, act]) => {
+  const b = cur(), at = L.absent(p) ? b.pt : pos(b, p);
+  const previous = b.mark !== null && b.mark !== at ? b.marker(b.mark) : false;
+  b.mark = at; b.markActive = truthy(act);
   if (b.markActive) E.keepMark = true;
-  if (!truthy(nomsg)) Ed.message('Mark set'); return false;
+  if (!truthy(nomsg)) Ed.message('Mark set'); return previous;
 });
 D('region-beginning', '', 'Start of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.min(b.pt, b.mark!) + 1; });
 D('region-end', '', 'End of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.max(b.pt, b.mark!) + 1; });
@@ -1757,7 +1759,7 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
     return signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`);
   }
   noteDisk(b, stamp, diskRevision);
-  b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+  b.fileCodingVersion = undefined; b.marks = {};
   Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
 }
 async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCoding) {
@@ -1769,7 +1771,7 @@ async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCodin
     b.browserRevision = snapshot.revision;
     if (coding) localReadCoding.set(b, { coding, revision: snapshot.revision });
     else if (known?.revision !== snapshot.revision) localReadCoding.delete(b);
-    b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+    b.fileCodingVersion = undefined; b.marks = {};
     await globalThis.EdBrowserRecovery?.discard(b);
     Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`);
     return false;
@@ -2627,13 +2629,14 @@ D('point-marker', '', 'A new marker at point in the current buffer.', () => cur(
 D('mark-marker', '', 'The marker of the mark in the current buffer (it moves with the mark).', () => cur()._mark);
 D('copy-marker', 'position [type]', 'A new marker at POSITION (a number or marker); TYPE non-#f makes it advance past text inserted at it.', ([p, t]) => {
   const b = p instanceof Ed.Marker ? p.buffer || cur() : cur();
-  return b.marker(clampPos(b, num(p) - 1), markerType(t));
+  return b.marker(p instanceof Ed.Marker && p.buffer ? p.pos : clampPos(b, num(p) - 1), markerType(t));
 });
 D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER (default current); POSITION #f makes it point nowhere.', ([m, p, buf]) => {
   m = toMarker(m, 'set-marker');
   if (p === false || p === NIL) { (m as EdMarker).release(); return m; }
   const b = L.absent(buf) ? (p instanceof Ed.Marker && p.buffer ? p.buffer : cur()) : Ed.toBuffer(buf);
-  return (m as EdMarker).set(b, clampPos(b, num(p) - 1));
+  // Copying a marker in its own buffer preserves its binding even outside narrowing.
+  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? p.pos : clampPos(b, num(p) - 1));
 });
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });

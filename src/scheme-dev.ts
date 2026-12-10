@@ -65,11 +65,12 @@ async function sourceBuffer(file: string) {
 }
 async function visitDefinition(loc: EdSchemeLocation) {
   if (!loc.file) return false;
+  const pushJump = globalThis.EvilCore?.prepareJump(E.sel!, E.current, E.current.pt);
   const b = await sourceBuffer(loc.file);
   if (!b) return false;
   const p = position(b, loc);
   if (p === null) return false;
-  globalThis.EvilCore?.pushJump(E.current, E.current.pt);
+  pushJump?.();
   const w = Ed.windowFor(b);
   if (w) Ed.selectWindow(w); else Ed.setWindowBuffer(b);
   b.pt = p; Ed.scheduleRender();

@@ -207,6 +207,8 @@ test('g d: a pending edit is sent first, the position is in UTF-16 units, one pl
   assert.equal(b.file, pr['lib/b.fake']);
   assert.equal(b.text.slice(b.pt), 'thing = 1\n', E.echo);
   assert.equal(Ed.windowList().length, 1, 'visited in the selected window');
+  await keys('C-o'); assert.equal(E.current, a); assert.equal(a.text.slice(a.pt), 'thing here\n');
+  await keys('C-i'); assert.equal(E.current, b); assert.equal(b.text.slice(b.pt), 'thing = 1\n');
   await keys('C-t');
   assert.equal(E.current, a);
   assert.equal(a.text.slice(a.pt), 'thing here\n');

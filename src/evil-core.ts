@@ -960,6 +960,7 @@ function guardVisual(b: EdBuffer) {
     pt.release(); mark.release(); for (const [, m] of saved) m?.release();
   };
 }
+let jumpFrom: { window: EdWindow; b: EdBuffer; pt: number; place: JumpPoint } | null = null;
 H.preCommand = (def, b) => {
   if (!E.depth && b.visual && !Ed.inlineSource(b) &&
       (truthy(get(def, 'evil-operator')) || truthy(get(def, 'evil-keep-visual-on-error'))))
@@ -976,8 +977,10 @@ H.preCommand = (def, b) => {
         width: b.visual === 'block' ? Math.abs(cellColumn(t, pt) - cellColumn(t, mark!)) + 1 : 0, toEol: blockToEol.has(owner) };
     }
   }
-  if (truthy(get(def, 'evil-jump')) && E.depth === 0) E.jumpFrom = { b, pt: b.pt };
-  else E.jumpFrom = null;
+  // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
+  // A motion can still repair it; it must not make that invalid gap a jump.
+  if (!E.depth) jumpFrom = E.sel && truthy(get(def, 'evil-jump')) && graphemeEdge(b, b.pt, false) === b.pt
+    ? { window: E.sel, b, pt: b.pt, place: jumpOrigin(b, b.pt) } : null;
 };
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
@@ -993,8 +996,9 @@ H.postCommand = (def, b, failed) => {
   finishVisual?.(failed); finishVisual = undefined;
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';
-  if (E.jumpFrom && E.jumpFrom.b === E.current && E.current.pt !== E.jumpFrom.pt && !failed) pushJump(E.jumpFrom.b, E.jumpFrom.pt);
-  E.jumpFrom = null;
+  const origin = jumpFrom; jumpFrom = null;
+  if (!failed && origin && origin.window === E.sel && (origin.b !== E.current || origin.pt !== E.current.pt))
+    commitJump(origin.window, origin.place, false, false);
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) b.marks['.'] = b.pt;
   b._lastVer = b.ver;
@@ -1083,29 +1087,102 @@ CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeVa
   if (!b.excerptList) clampNormal(b);
   return false;
 });
-// Host jump notifications can refer to the buffer a picker just left.
-function pushJump(b: EdBuffer, pos = b.pt) {
-  const saved = E.current; E.current = b;
-  try { L.call('evil-set-jump', [pos + 1]); } finally { E.current = saved; }
+type JumpPoint = Omit<EdJumpEntry, 'marker'> & { marker: Pick<EdMarker, 'buffer' | 'pos'> };
+function inaccessibleJump(): never { return signal('user-error', 'Jump target is not accessible'); }
+function checkedJumpGap(b: EdBuffer, p: number) {
+  if (!Number.isSafeInteger(p) || p !== Ed.clampPoint(b, p)) return inaccessibleJump();
+  if (graphemeEdge(b, p, false) !== p) return signal('user-error', 'Jump position splits a grapheme');
 }
-D('%buffer-jump-state', '', 'The history cursor and a snapshot of its tracked positions as #(INDEX POSITIONS).', () => {
-  const b = cur(); return [b.jumpIdx, b.jumps.map(m => m.pos! + 1)];
-});
-D('%set-buffer-jump-state!', 'INDEX [SLOTS]', 'Set the history cursor. Optional SLOTS replaces the history: each entry retains an old zero-based slot or creates a new marker at #(POSITION).', ([index, slots]: SchemeValue[]) => {
-  const b = cur(), k = L.S.int(index), old = b.jumps;
-  if (!L.absent(slots) && !Array.isArray(slots)) return signal('wrong-type-argument', 'Expected a vector of jump slots');
-  const rows = Array.isArray(slots) ? slots : null;
-  if (k < 0 || k > (rows ?? old).length) return signal('args-out-of-range', index);
-  if (rows) {
-    // Validate the entire replacement before allocating or releasing a marker.
-    b.jumps = rows.map((row): EdMarker | number => {
-      if (!Array.isArray(row)) return old[L.S.int(row)] ?? signal('args-out-of-range', row);
-      const p = L.S.int(row[0]) - 1;
-      if (row.length !== 1 || p < 0 || p > b.rope.length) return signal('args-out-of-range', row);
-      return p;
-    });
+function jumpOrigin(b: EdBuffer, p: number, fence?: EdBuffer): JumpPoint {
+  checkedJumpGap(b, p);
+  const list = Ed.listLanguageDisplay(b), inline = Ed.inlineSource(b);
+  const display = list ?? inline ?? b;
+  if (!E.buffers.includes(display)) return inaccessibleJump();
+  if (list) {
+    p = Ed.readListLanguage(list, (_, toDisplay) => toDisplay(p)) ?? inaccessibleJump();
+    if (b.excerpt) fence = b;
+  } else if (inline || b.excerpt) {
+    fence = b;
+    p = Ed.excerptSourcePoint(b, p) ?? inaccessibleJump();
   }
-  b.jumpIdx = k; return false;
+  const occ = display.excerptList && (p === display.pt ? Ed.listOccurrence(display) : display.excerptList.occurrenceAt(p));
+  if (occ) p += occ.start - occ.base;
+  const owner = occ?.source ?? display.excerpt?.source ?? display;
+  return { display, marker: { buffer: owner, pos: p }, occurrence: occ?.id, fence };
+}
+// Resolve by the original owner and occurrence, never by buffer name or by
+// the first occurrence of a source. An unavailable view is not a new place.
+function jumpPosition(entry: JumpPoint, check: boolean) {
+  const { display, marker, fence, occurrence } = entry, owner = marker.buffer!, p = marker.pos!;
+  if (check) checkedJumpGap(owner, p);
+  let at: number | null = p;
+  if (fence && (fence.excerpt?.source !== owner || Ed.excerptPoint(fence, p) === null)) at = null;
+  else if (occurrence !== undefined) {
+    const o = display.excerptList?.occurrence(occurrence);
+    at = o && o.source === owner && p >= (check ? o.lo : o.start) && p <= (check ? o.hi : o.end)
+      ? p + o.base - o.start : null;
+  } else if (display.excerpt) at = Ed.excerptPoint(display, p);
+  if (check) {
+    if (at === null || !E.buffers.includes(display)) return inaccessibleJump();
+    if (display !== owner) checkedJumpGap(display, at);
+  }
+  return at;
+}
+function commitJump(w: EdWindow, origin: JumpPoint | null, count: number | false, backward: boolean) {
+  if (w !== E.sel && !Ed.windowList().includes(w)) return inaccessibleJump();
+  const old = w.jumps, at = origin && jumpPosition(origin, true)!;
+  const line = origin && origin.display.rope.lineOf(at!);
+  const entries = old.map(entry => {
+    if (!entry) return false;
+    if (entry.display !== origin?.display) return true;
+    const p = jumpPosition(entry, false);
+    return p !== null && entry.display.rope.lineOf(p) === line ? intern('same-line') : true;
+  });
+  const [index, slots] = L.call('evil--jump-plan', [w.jumpIdx, entries, count, backward]) as [number, false | number[]];
+  const k = slots ? slots[index] : index;
+  const dest = count === false ? null : k === -1 ? origin : old[k];
+  let point = dest && jumpPosition(dest, true);
+  if (count !== false && (!dest || point === null)) return inaccessibleJump();
+  if (dest) {
+    const b = cur(), inline = Ed.inlineSource(b), list = Ed.listLanguageDisplay(b);
+    if (inline || list) {
+      if (dest.display !== (inline ?? list)) return inaccessibleJump();
+      if (inline) point = Ed.excerptPoint(b, point!) ?? inaccessibleJump();
+      else {
+        const o = Ed.listOccurrence(list!);
+        if (!o || o.id !== dest.occurrence) return inaccessibleJump();
+        point = b.excerpt ? Ed.excerptPoint(b, dest.marker.pos!) ?? inaccessibleJump() : dest.marker.pos! - o.lo;
+      }
+      checkedJumpGap(b, point);
+    } else if (dest.display !== w.buffer) {
+      if (w.dedicated) return inaccessibleJump();
+      Ed.setWindowBuffer(dest.display, w);
+    }
+    (inline || list ? b : dest.display).pt = point!;
+  }
+  if (slots) {
+    const retained = new Set(slots);
+    w.jumps = slots.map(i => i === -1
+      ? { ...origin!, marker: origin!.marker.buffer!.marker(origin!.marker.pos) } : old[i]);
+    for (let i = 0; i < old.length; i++) if (!retained.has(i)) old[i]?.marker.release();
+    origin!.display.marks['`'] = at!;
+  }
+  w.jumpIdx = index;
+  return false;
+}
+// Pickers can preview another buffer or change selection before acceptance.
+// Capture the occurrence now; cancellation creates no tracked marker.
+function prepareJump(w: EdWindow, b: EdBuffer, pos: number, fence?: EdBuffer) {
+  const place = jumpOrigin(b, pos, fence), owner = place.marker.buffer!, version = owner.ver;
+  return () => {
+    if (owner.ver !== version || !E.buffers.includes(owner)) return inaccessibleJump();
+    return commitJump(w, place, false, false);
+  };
+}
+D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a counted jump in the selected window.', ([position, count, backward]) => {
+  const w = E.sel!, append = count === false || truthy(backward) && w.jumpIdx === w.jumps.length;
+  const origin = append ? jumpOrigin(cur(), displayGap(cur(), position)) : null;
+  return commitJump(w, origin, count === false ? false : L.S.int(count), truthy(backward));
 });
 D('evil-set-marker', 'CHAR &optional POS', 'Set mark CHAR at POS (default point).', ([c, p]: SchemeValue[]) => {
   const ch = chr(c), b = cur();
@@ -1520,5 +1597,5 @@ CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

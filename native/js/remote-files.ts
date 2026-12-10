@@ -457,7 +457,7 @@ async function revert(b: EdBuffer, coding?: EdFileCoding) {
     const r = await read(ctx, name, undefined, coding, old);
     if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
     if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
-    Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+    Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
     use(b, name, r);
     await removeRecovery(ctx, old);
     Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);

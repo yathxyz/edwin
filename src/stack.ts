@@ -708,11 +708,11 @@ function showGrepHit(b: EdBuffer, x: { line: number; col: number }, w = E.sel!) 
 
 CMD('project-find-regexp', async () => {
   const scope = projectScope(cur()), dir = scope.root, remote = H.remoteFiles;
+  const w = E.sel!, pushJump = EC.prepareJump(w, cur(), cur().pt);
   const at = dir && quoteGrepField(dir);
   const pat = await Ed.readMini(`Find regexp${at ? ' in ' + at : ''}: `, '', null, { kind: 'grep' });
   if (!pat.trim()) signal('user-error', 'No pattern');
   if (remote?.isPath(dir)) {
-    const origin = cur(), pt = origin.pt;
     const results = await remote.grep(dir, pat);
     if (!results.length) signal('user-error', `No matches for ${pat}`);
     const hits = new Map<string, EdProjectGrepHit>();
@@ -720,7 +720,7 @@ CMD('project-find-regexp', async () => {
     const labels = [...hits.keys()];
     const picked = await Ed.readMini('Match: ', '', () => labels, { kind: 'grep-match', require: true, keepOrder: true });
     const x = hits.get(picked)!;
-    return [x.name, x.line, x.col, origin, pt];
+    return [x.name, x.line, x.col, w, pushJump];
   }
   const job = Ed.jobs.start({ name: 'Project search', owner: dir, foreground: true }, ctx => grepAll(scope, pat, ctx));
   const results = await Ed.jobs.wait(job);
@@ -729,7 +729,7 @@ CMD('project-find-regexp', async () => {
   for (const x of results) { const l = `${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`; byLabel.set(l, x); }
   const labels = [...byLabel.keys()], files = host.files, frame = E.frame, owner = frame || E.implicit;
   /* Only the currently selected preview may change this window. It never counts as a file visit. */
-  const w = E.sel!, orig = { b: w.buffer, pt: w.buffer.pt, start: w.start };
+  const orig = { b: w.buffer, pt: w.buffer.pt, start: w.start };
   let temporary: EdBuffer | null = null, displayed = false, selected: GrepMatch | null = null, read: ProjectCancel | null = null;
   const currentWindow = () => owner.sel === w && (!frame || E.frames.includes(frame));
   const clear = () => {
@@ -799,12 +799,14 @@ CMD('project-find-regexp', async () => {
     H.visited?.(b, b.name, false);
     Ed.runFileVisitHooks(b);
   }
-  return [x.name, x.line, x.col, orig.b, orig.pt, b, version];
-}, 'FILE LINE COL', 'Search the current project directory, or saved and open files. Pick a match and jump to it (SPC p g).', ([name, line, col, ob, opt, target, version]: SchemeValue[]) => {
+  return [x.name, x.line, x.col, w, pushJump, b, version];
+}, 'FILE LINE COL', 'Search the current project directory, or saved and open files. Pick a match and jump to it (SPC p g).', ([name, line, col, window, record, target, version]: SchemeValue[]) => {
+  const pushJump = typeof record === 'function' ? () => L.apply(record) : EC.prepareJump(E.sel!, cur(), cur().pt);
   const go = (b: EdBuffer | null | false) => {
     if (!b) return false;
     if (target && (!E.buffers.includes(b) || b.ver !== version || (b.file || b.name) !== name)) return grepStale();
-    if (ob instanceof Ed.Buffer && E.buffers.includes(ob)) EC.pushJump(ob, opt as number);
+    if (window instanceof Ed.Window && window !== E.sel) return grepStale();
+    pushJump();
     showGrepHit(b, { line: line as number, col: col as number });
     return false;
   };
@@ -812,7 +814,6 @@ CMD('project-find-regexp', async () => {
   const b = target instanceof Ed.Buffer ? target : E.buffers.find(x => x.file === name) || Ed.getBuffer(name as string) || Ed.visit(name as string);
   return b instanceof Promise ? b.then(go) : go(b);
 });
-L.put(intern('project-find-regexp'), 'evil-jump', true);
 L.addHook('post-command-pulse', intern('project-find-regexp'));
 globalThis.Stack = { grepLines, Meta, places: () => places, recent: () => recent, projectScope, projectFiles, displayPath };
 
