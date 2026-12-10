@@ -30,6 +30,7 @@ const checkOk = (cfg: string) => { const lines: string[] = []; const ok = check(
 class LiveClient extends SimClient {
   declare buf: string; declare sockPath: string; declare conn: EditClient | null; declare versions: number[];
   declare trace?: string[]; declare replaying?: boolean; declare pumping?: Promise<void>; declare failure?: Error;
+  private resume?: string;
   constructor(cid: string, buf: string, text: string, ver: number, sock: string) {
     super(cid, { text, ver, out: new Map() } as Server, []);
     this.buf = buf; this.sockPath = sock; this.conn = null; this.versions = [];
@@ -44,8 +45,8 @@ class LiveClient extends SimClient {
   }
   async connect() {
     const c = new EditClient(this.sockPath, { cid: this.cid, kind: 'frame' });
-    await c.connect(); const w = await c.hello(); assert.equal(w.t, 'welcome');
-    this.conn = c;
+    await c.connect(); const w = await c.hello(this.resume ? { writer: this.cid, resume: this.resume } : {}); assert.equal(w.t, 'welcome');
+    this.conn = c; this.cid = c.cid; this.resume = c.resume;
     const rid = c.newRid();
     c.send({ t: 'open', rid, buf: this.buf, since: this.sver });
     for (;;) {
@@ -65,7 +66,7 @@ class LiveClient extends SimClient {
 test('R16.5 the first ack survives SIGKILL before the index is written', async () => {
   const dir = makeDir(), id = '~/first.md', index = path.join(dir.dirs.state, 'index.json');
   fs.writeFileSync(path.join(dir.dirs.home, 'first.md'), 'start\n');
-  const a = new EditClient(dir.cfg.socket), b = new EditClient(dir.cfg.socket, { cid: a.cid });
+  const a = new EditClient(dir.cfg.socket), b = new EditClient(dir.cfg.socket);
   let child;
   try {
     child = await startEdwind(dir, { env: { EDWIND_FAULT: 'skip-index-timer' } });
@@ -77,7 +78,7 @@ test('R16.5 the first ack survives SIGKILL before the index is written', async (
     assert.equal(fs.existsSync(index), false, 'no index was written before the kill');
 
     child = await startEdwind(dir);
-    await b.connect(); await b.hello();
+    await b.connect(); await b.hello({ writer: a.cid, resume: a.resume });
     const resumed = await b.open(id, { since: 1 });
     assert.equal(resumed.error, null);
     assert.equal(resumed.ver, 1);

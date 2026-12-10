@@ -33,7 +33,7 @@ export interface TestDir {
 export type EdwindChild = ChildProcessByStdio<null, Readable, Readable> & { logs: string; ready?: boolean };
 interface LaunchOptions { nodeArgs?: string[]; main?: string }
 export interface StartOptions extends LaunchOptions { env?: Record<string, string | undefined> }
-export interface ClientOptions { kind?: string; cid?: string; device?: string }
+export interface ClientOptions { kind?: string; cid?: string; device?: string; resumeFrom?: EditClient }
 /* A pending next(): resolved by the first message PRED accepts. */
 export interface Waiter { pred: (m: Msg) => boolean; resolve: (m: Msg) => void; reject: (e: Error) => void }
 /* What open collects. */
@@ -132,9 +132,12 @@ export class EditClient {
   declare sock: net.Socket;
   /* The welcome, for a suite that keeps it on the client. */
   declare welcome?: Msg;
-  constructor(sockPath: string, { kind = 'cli', cid = randomBytes(16).toString('hex'), device }: ClientOptions = {}) {
-    this.path = sockPath; this.kind = kind; this.cid = cid; this.device = device || `${kind}:${cid.slice(0, 6)}`;
+  resume?: string;
+  private guardHigh = 0;
+  constructor(sockPath: string, { resumeFrom, kind = resumeFrom?.kind ?? 'cli', cid = resumeFrom?.cid ?? randomBytes(16).toString('hex'), device = resumeFrom?.device }: ClientOptions = {}) {
+    this.path = sockPath; this.kind = kind; this.cid = cid; this.device = device || `${kind}:${cid.slice(0, 6)}`; this.resume = resumeFrom?.resume;
     this.queue = []; this.waiters = []; this.buf = ''; this.closed = false; this.rid = 0;
+    if (resumeFrom) { this.guardHigh = resumeFrom.guardHigh; this.seqs = new Map(resumeFrom.seqs); }
   }
   connect(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -152,6 +155,7 @@ export class EditClient {
   }
   sendRaw(obj: Msg): void { this.sock.write(JSON.stringify(obj) + '\n'); }
   send(obj: Msg): void {
+    if (obj.t === 'guarded-edit' && Number.isSafeInteger(Number(obj.rid))) this.guardHigh = Math.max(this.guardHigh, Number(obj.rid));
     this.sendRaw((obj.t === 'call' || obj.t === 'answer') && this.kind === 'frame' && !Object.hasOwn(obj, 'frame') ? { ...obj, frame: 1 } : obj);
   }
   /* The next message matching PRED (queued or future). */
@@ -165,10 +169,19 @@ export class EditClient {
       w.resolve = m => { clearTimeout(t); resolve(m); };
     });
   }
-  async hello(extra: Msg = {}): Promise<Msg> { this.send({ t: 'hello', proto: 1, cid: this.cid, kind: this.kind, device: this.device, caps: {}, ...extra }); return this.next(m => m.t === 'welcome' || m.t === 'error'); }
+  async hello(extra: Msg = {}): Promise<Msg> {
+    this.send({ t: 'hello', proto: 1, cid: this.cid, kind: this.kind, device: this.device,
+      ...(this.resume ? { writer: this.cid, resume: this.resume } : {}), ...extra, caps: { writerIdentity: true, ...extra.caps } });
+    const w = await this.next(m => m.t === 'welcome' || m.t === 'error');
+    if (w.t === 'welcome') { this.cid = w.writer; this.resume = w.resume; }
+    return w;
+  }
   newRid(): string { return 'r' + (++this.rid); }
   /* A request with a rid; resolves with the matching result or error. */
-  async request(msg: Msg): Promise<Msg> { const rid = this.newRid(); this.send({ ...msg, rid }); return this.next(m => m.rid === rid && (m.t === 'result' || m.t === 'error')); }
+  async request(msg: Msg): Promise<Msg> {
+    const rid = msg.t === 'guarded-edit' ? msg.rid ?? String(this.guardHigh + 1) : this.newRid();
+    this.send({ ...msg, rid }); return this.next(m => m.rid === rid && (m.t === 'result' || m.t === 'error'));
+  }
   /* open: collects snap/chunk/edits/acks until opened; returns {text, ver, meta, edits, acks, error}. */
   async open(buf: string, { since, create }: { since?: number; create?: boolean } = {}): Promise<OpenResult> {
     const rid = this.newRid();

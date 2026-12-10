@@ -71,7 +71,7 @@ test('an epoch change halfway through boot rejects the obsolete frame without ap
       send(data) {
         resumes.push(JSON.parse(data).caps.bootstrap);
         const recv = (msg: Msg) => ws.onmessage!({ data: JSON.stringify(msg) });
-        recv({ t: 'welcome', proto: 1, imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
+        recv({ t: 'welcome', proto: 1, writer: 'epoch-writer', resume: 'private', imageEpoch: epoch, boot: epoch, caps: { bootstrap: true } });
         recv({ t: 'bootstrap-init', userInit: null });
         recv({ t: 'image', gen: 3, forms: [`(define image-probe "${epoch}")`] });
         if (first) ws.onclose!();
@@ -524,7 +524,7 @@ test('served inventory fails on a rejected root and reports skipped descendants'
 
 test('R4.11 served boot: no frame, the shipped Scheme loaded, nothing read from browser stores, candidates set', async () => {
   assert.equal(E.frames.length, 0); assert.equal(E.frame, null);
-  assert.equal(sync.state, 'online'); assert.equal(sync.cid.length, 32); assert.equal(sync.ready, true);
+  assert.equal(sync.state, 'online'); assert.equal(sync.cid, sync.welcome.writer); assert.equal(sync.ready, true);
   assert.ok(L.get('evil-mode') !== undefined || L.fnOrNull(L.intern('evil-normal-state')), 'evil.scm loaded');
   assert.equal(L.get('wiki-candidates') !== undefined, true);
   assert.equal(L.truthy(L.evalText('(image-server?)')), false, 'a frame is not the image server');
@@ -915,7 +915,7 @@ test('R7.16 reconnect after edwind restarts: the unacknowledged batch is resent 
   await type('A2'); await keys('ESC');
   assert.ok(b.inflight, 'held while offline'); assert.equal(b.text, '1keep2\n');
   assert.ok(b.sync.sverText instanceof b.rope.constructor, 'the acknowledged text is a rope before export');
-  assert.equal(sync.exportPending().find((p: Msg) => p.buf === id).sverText, '1keep\n', 'pending state exports text, not the rope');
+  assert.equal(sync.exportPending().buffers.find((p: Msg) => p.buf === id).sverText, '1keep\n', 'pending state exports text, not the rope');
   assert.ok(Ed.hooks.modeStatus(b).includes('•') && Ed.hooks.modeStatus(b).includes('offline'));
   child = await startEdwind(dir);
   await until(() => sync.state === 'online', 'online again', 15000);

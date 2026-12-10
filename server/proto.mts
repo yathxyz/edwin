@@ -164,12 +164,13 @@ export interface Meta {
 }
 
 /* Client → server. */
-export interface HelloMsg { t: 'hello'; proto: number; cid: string; kind: ClientKind; device?: string; session?: string; caps?: Record<string, unknown>; client?: string }
+export interface HelloMsg { t: 'hello'; proto: number; cid: string; writer?: string; resume?: string; kind: ClientKind; device?: string; session?: string; caps?: Record<string, unknown>; client?: string }
 export interface PingMsg { t: 'ping'; rid?: string }
 export interface PongMsg { t: 'pong'; rid?: string }
 export interface OpenMsg { t: 'open'; rid?: string; buf: string; since?: number; incarnation?: string; create?: boolean }
 export interface CloseMsg { t: 'close'; buf: string }
 export interface EditMsg { t: 'edit'; buf: string; base: number; seq: number; ops: Op[]; undo?: Undo }
+/* rid is a positive, strictly increasing safe integer encoded as a canonical decimal string. */
 export interface GuardedEditMsg { t: 'guarded-edit'; rid: string; buf: string; incarnation: string; base: number; ops: Op[]; undo: Undo }
 export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
 export interface SaveMsg { t: 'save' | 'revert' | 'set-file-coding'; rid?: string; buf: string; coding?: EdFileCoding }
@@ -178,7 +179,7 @@ export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
 export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | CallMsg | ImageQueryMsg;
 
 /* Server → client. */
-export interface WelcomeMsg { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
+export interface WelcomeMsg { t: 'welcome'; proto: number; writer: string; resume: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
 export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null; userInitError?: string }
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }

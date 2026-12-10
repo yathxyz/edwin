@@ -23,6 +23,7 @@ import { agentEncoder } from './agent-wire.mts';
 import { Buffers } from './buffers.mts';
 import { bufferHistory } from './buffer-history.mts';
 import { Client } from './session.mts';
+import { WriterIssuer, writerKeyDir } from './writer-identity.mts';
 import { ImageLog, randomId, readJournal, jidPath, SNAP_NEW } from './journal.mts';
 import { ProtoError } from './proto.mts';
 import { legacyMixedText, readText, sha256 } from './files.mts';
@@ -44,7 +45,7 @@ import * as agentSessionsModule from './agent-sessions.mts';
 import { isPromptDraft } from './agent-prompts.mts';
 import { TAG } from '../src/note-projector.mts';
 import { lockdown, lockdownState } from './lockdown.mts';
-import type { By, CallCtx, CallResult, Condition, SchemeEvaluation, WireMessage } from './proto.mts';
+import type { CallCtx, CallResult, Condition, SchemeEvaluation, WireMessage } from './proto.mts';
 import type { HistEntry, Moved, SBuf } from './buffers.mts';
 import type { Scheduler } from './threads.mts';
 import type { Debugger } from './debug.mts';
@@ -206,6 +207,7 @@ export class Server {
   declare build: string;
   declare boot: string;
   declare clients: Set<Client>;
+  readonly writers: WriterIssuer;
   declare stopping: boolean;
   declare auth: Authority;
   declare commands: Map<string, CommandFn>;
@@ -238,7 +240,8 @@ export class Server {
     /* The credential files are edwind's to read and nobody's to visit: a buffer of one would hand a key to every
        frame, and to a model through pi's tools (R14.6). */
     const credentials = modelsModule.credentialsDirectory();
-    const roots = credentials ? { ...cfg, refusePaths: [...cfg.refusePaths, credentials] } : cfg;
+    this.writers = new WriterIssuer(cfg.stateDir);
+    const roots = { ...cfg, refusePaths: [...cfg.refusePaths, writerKeyDir(cfg.stateDir), ...(credentials ? [credentials] : [])] };
     this.auth = cfg.agentHub ? new AgentAuthority(roots, cfg.agentHub.tokenFile, cfg.configFile) : new Authority(roots);
     /* Extension points for the E2 modules (notes, models, hub, image, threads): server commands by name
        (§4.6; `call{cmd}` reaches them after the E1 switch in command()), handlers for message types the
@@ -462,11 +465,15 @@ export class Server {
         const grant = B.sourceGrant(client, sb);
         B.checkSourceWrite(sb, grant);
         const me = client.by();
-        const same = (a: By, b: By) => a.kind === b.kind && (a.device || null) === (b.device || null) && (a.cid || null) === (b.cid || null);
         let pick: (b: HistEntry) => unknown;
-        if (cmd === 'undo') pick = b => b.by && (b.by.device ? b.by.device === me.device : same(b.by, me));
+        if (cmd === 'undo') pick = b => b.by.cid === client.cid;
         else if (cmd === 'undo-global') pick = b => b.by && b.by.kind !== 'disk';
-        else { const w = args[0] && typeof args[0] === 'object' ? args[0] : null; if (!w) throw new ProtoError('bad_request', 'undo-writer needs a writer (a by value)'); pick = b => b.by && JSON.stringify(b.by) === JSON.stringify(w); }
+        else {
+          const w = args[0];
+          if (!w || typeof w !== 'object') throw new ProtoError('bad_request', 'undo-writer needs a writer (a by value)');
+          if ('cid' in w && typeof w.cid === 'string') pick = b => b.by.cid === w.cid;
+          else { const tag = JSON.stringify(w); pick = b => JSON.stringify(b.by) === tag; }
+        }
         const r = await B.undoWhere(sb, pick, me, client.cid, grant);
         if (!r) return { value: false, msg: 'No further undo information' };
         const msg = r.partial ? `Undo (partial: changed by ${r.by && r.by.kind})` : 'Undo';
@@ -476,7 +483,7 @@ export class Server {
       case 'list-writers': {
         const sb = B.get((buf || args[0]) as string), seen = new Map();
         B.checkHistoryWrite(sb);
-        for (const b of sb.history.entries.values()) seen.set(JSON.stringify(b.by), b.by);
+        for (const b of sb.history.entries.values()) seen.set(b.by.cid ?? JSON.stringify(b.by), b.by);
         return { value: [...seen.values()] };
       }
       case 'kill-buffer': { const sb = B.get((typeof args[0] === 'string' ? args[0] : buf) as string); B.kill(sb); return { value: true }; }

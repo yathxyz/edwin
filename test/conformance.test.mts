@@ -77,7 +77,7 @@ test('§7.3 open, snap, edit, ack, edits to others, close; every op kind', async
   assert.deepEqual(ack, { t: 'ack', buf: id, seq: 1, ver: 1 });
   const ed = await b.next(m => m.t === 'edits' && m.buf === id);
   assert.equal(ed.ver, 1); assert.equal(OT.apply('hello\nworld\n', ed.ops), 'HELLO\n😀 \n', 'the edits carry the batch in canonical form');
-  assert.deepEqual(ed.by, { kind: 'cli', device: a.device });
+  assert.deepEqual(ed.by, { kind: 'cli', cid: a.cid, device: a.device });
   assert.equal((await b.open(id)).text, 'HELLO\n😀 \n');
   // The sender gets no edits of its own.
   assert.equal(a.queue.filter(m => m.t === 'edits').length, 0);
@@ -130,7 +130,7 @@ test('R7.15 an edit resent with the same (cid, seq) gets the original ack and is
   a.close();
 });
 
-test('R7.16 reconnect with the same cid and open{since}: own batches come back as ack, others as edits', async () => {
+test('R7.16 reconnect with writer proof and open{since}: own batches come back as ack, others as edits', async () => {
   const id = note('t5.md', 'base\n');
   const a = await client(), b = await client();
   await a.open(id); await b.open(id);
@@ -138,7 +138,7 @@ test('R7.16 reconnect with the same cid and open{since}: own batches come back a
   await b.edit(id, 1, [[0, '', 'B1 ']]);
   await a.edit(id, 2, [[0, '', 'A2 ']]);
   a.close();
-  const a2 = new EditClient(dir.cfg.socket, { cid: a.cid }); await a2.connect(); await a2.hello();
+  const a2 = new EditClient(dir.cfg.socket, { resumeFrom: a }); await a2.connect(); await a2.hello();
   const o = await a2.open(id, { since: 0 });
   assert.equal(o.text, null, 'no snap inside the history');
   assert.deepEqual(o.acks.map(x => [x.seq, x.ver]), [[1, 1], [2, 3]]);

@@ -65,7 +65,7 @@ test('guarded duplicates, lost reply and replay deliver one exact sequenced batc
   const start = await snapshot(a);
   assert.equal((await snapshot(peer)).meta.incarnation, start.meta.incarnation);
   const prefix = journal(f.dir);
-  const msg = guard('write', start.meta.incarnation, 0, [[0, 'a', 'XY'], [3, 'c', 'C']]);
+  const msg = guard('1', start.meta.incarnation, 0, [[0, 'a', 'XY'], [3, 'c', 'C']]);
   send(a, msg, msg); // both requests outstanding before either result is delivered
   const first = await a.next(m => edits(m) || m.rid === msg.rid);
   assert.deepEqual(first, { t: 'edits', buf, ver: 1, ops: msg.ops, undo: msg.undo, guarded: true,
@@ -77,16 +77,16 @@ test('guarded duplicates, lost reply and replay deliver one exact sequenced batc
   const committed = journal(f.dir);
   assert.ok(committed.startsWith(prefix));
   assert.deepEqual(JSON.parse(committed.slice(prefix.length)).undo, msg.undo);
-  assert.equal((await peer.request(guard('peer', start.meta.incarnation, 0, [[0, '', '?']]))).code, 'stale_base');
+  assert.equal((await peer.request(guard('1', start.meta.incarnation, 0, [[0, '', '?']]))).code, 'stale_base');
   send(a, { ...msg, ops: [[0, 'a', 'reuse']] });
   assert.equal((await reply(a, msg.rid)).code, 'bad_request');
   // Lose the response to a second write: only the observing peer reads the frames it produced.
-  const lost = guard('lost', start.meta.incarnation, 1, [[2, 'b', 'B']]);
+  const lost = guard('2', start.meta.incarnation, 1, [[2, 'b', 'B']]);
   a.send(lost);
   const second = await peer.next(edits);
   assert.equal(second.ver, 2);
   a.close();
-  const reconnected = await f.connect({ cid: a.cid, device: a.device });
+  const reconnected = await f.connect({ resumeFrom: a });
   const resume = reconnected.newRid();
   reconnected.send({ t: 'open', rid: resume, buf, since: 1, incarnation: start.meta.incarnation });
   assert.deepEqual(await reconnected.next(m => edits(m) || m.rid === resume), second);
@@ -106,7 +106,7 @@ test('the exact revision is rechecked after a thread flush, and a new subscripti
   const f = await fixture(t), a = await f.connect();
   const { meta: { incarnation } } = await snapshot(a);
   const at = text.indexOf('```');
-  const held = 'held-delete', listed = 'list-holds', changed = guard('guarded-race', incarnation, 0, [[at, '', 'not in prose']]);
+  const held = 'held-delete', listed = 'list-holds', changed = guard('1', incarnation, 0, [[at, '', 'not in prose']]);
   send(a, { t: 'call', rid: held, form: `(goto-char ${at + 1}) (delete-char 3) 'deleted`, buf },
     { t: 'call', rid: listed, cmd: 'thread-list' }, changed);
   assert.deepEqual((await reply(a, listed)).value.find((th: Msg) => th.rid === held)?.held, [buf]);
@@ -114,7 +114,7 @@ test('the exact revision is rechecked after a thread flush, and a new subscripti
   assert.equal((await reply(a, changed.rid)).code, 'stale_base');
   assert.deepEqual((await a.next(edits)).ops, [[at, '```', '']]);
   const holdAgain = 'held-without-edit', reopened = 'different-subscription';
-  const queued = guard('queued', incarnation, 1, [[0, '', 'not authorized']]);
+  const queued = guard('2', incarnation, 1, [[0, '', 'not authorized']]);
   send(a, { t: 'call', rid: holdAgain, form: '(buffer-size)', buf }, queued,
     { t: 'close', buf }, { t: 'open', rid: reopened, buf, since: 1, incarnation });
   assert.equal((await a.next(m => m.rid === reopened)).incarnation, incarnation);
@@ -130,7 +130,7 @@ test('guarded write needs negotiation, the source subscription and write authori
   const old = await f.connect({}, false), cli = await f.connect({ kind: 'cli' });
   const { meta: { incarnation } } = await snapshot(a);
   await snapshot(old, false); await snapshot(cli, false);
-  const request = guard('authority', incarnation, 0, [[0, '', '?']]);
+  const request = guard('1', incarnation, 0, [[0, '', '?']]);
   for (const c of [old, cli]) assert.equal((await c.request(request)).code, 'bad_request');
   if (process.platform !== 'win32') {
     // The source is still subscribed, but its path now resolves to a refused target.
@@ -165,21 +165,21 @@ test('validation is all-or-none: exact deleted strings, UTF-16 gaps, and no modi
   const f = await fixture(t), a = await f.connect();
   const { meta: { incarnation } } = await snapshot(a);
   const before = journal(f.dir);
-  const bad = guard('bad', incarnation, 0, [[0, 'a', 'XY'], [3, 'not c', 'changed']]);
+  const bad = guard('1', incarnation, 0, [[0, 'a', 'XY'], [3, 'not c', 'changed']]);
   assert.equal((await a.request(bad)).code, 'bad_edit');
-  const split = guard('surrogate', incarnation, 0, [[text.indexOf('🍏') + 1, '', 'split']]);
+  const split = guard('2', incarnation, 0, [[text.indexOf('🍏') + 1, '', 'split']]);
   assert.equal((await a.request(split)).code, 'bad_edit');
   assert.equal(journal(f.dir), before);
   assert.equal((await snapshot(a)).text, text);
 
   const hooks = await a.request({ t: 'call', buf, form: "(add-hook! 'before-change-functions (lambda (beg end) (goto-char beg) (insert \"!\")))" });
   assert.equal(hooks.error, undefined);
-  assert.deepEqual((await a.request(guard('checked', incarnation, 0, [[0, 'a', 'A']]))).value, { ver: 1 });
+  assert.deepEqual((await a.request(guard('3', incarnation, 0, [[0, 'a', 'A']]))).value, { ver: 1 });
   assert.equal((await snapshot(a)).text, 'A' + text.slice(1));
 
   const peer = await f.connect();
   await snapshot(peer);
-  const contenders = [guard('left', incarnation, 1, [[1, '', 'L']]), guard('right', incarnation, 1, [[1, '', 'R']])];
+  const contenders = [guard('4', incarnation, 1, [[1, '', 'L']]), guard('1', incarnation, 1, [[1, '', 'R']])];
   const results = await Promise.all([a.request(contenders[0]), peer.request(contenders[1])]);
   const winner = results.findIndex(r => r.t === 'result');
   assert.notEqual(winner, -1);
@@ -191,11 +191,11 @@ test('validation is all-or-none: exact deleted strings, UTF-16 gaps, and no modi
 test('incarnation changes over restart and kill; an old resume receives a fresh physical snapshot', async t => {
   const f = await fixture(t), a = await f.connect();
   const { meta: { incarnation } } = await snapshot(a);
-  const first = guard('persisted', incarnation, 0, [[0, 'a', 'A']]);
+  const first = guard('1', incarnation, 0, [[0, 'a', 'A']]);
   a.send(first);
   assert.deepEqual((await reply(a, first.rid)).value, { ver: 1 });
   a.close(); await f.restart();
-  const b = await f.connect({ cid: a.cid });
+  const b = await f.connect({ resumeFrom: a });
   const resume = b.newRid();
   b.send({ t: 'open', rid: resume, buf, since: 0, incarnation });
   const snap = await b.next(m => edits(m) || m.rid === resume);
@@ -205,7 +205,7 @@ test('incarnation changes over restart and kill; an old resume receives a fresh 
   const reopened = await b.next(m => m.rid === resume);
   assert.equal(reopened.incarnation, snap.meta.incarnation);
   assert.notEqual(reopened.incarnation, incarnation);
-  assert.equal((await b.request(guard('same-version', incarnation, 1, [[0, 'A', 'bad']]))).code, 'stale_base');
+  assert.equal((await b.request(guard('2', incarnation, 1, [[0, 'A', 'bad']]))).code, 'stale_base');
   assert.equal((await b.call('kill-buffer', [], {}, buf)).value, true);
   const fresh = await snapshot(b);
   assert.equal(fresh.ver, 0);
@@ -222,7 +222,7 @@ test('partial journal failure refuses every copy without edits, text, marker or 
   const marker = await a.request({ t: 'call', buf, form: '(define guard-marker (copy-marker 2)) (marker-position guard-marker)' });
   assert.equal(marker.value, '2');
   const before = journal(f.dir);
-  const msg = guard('failed', incarnation, 0, [[0, 'abc', 'A'], [1, ' ', ':']]);
+  const msg = guard('1', incarnation, 0, [[0, 'abc', 'A'], [1, ' ', ':']]);
   send(a, msg, msg);
   for (let i = 0; i < 2; i++) {
     const error = await a.next(m => edits(m) || m.rid === msg.rid);
@@ -246,13 +246,13 @@ test('dedup result eviction does not let an old request mutate its original base
   const f = await fixture(t), a = await f.connect();
   const { meta: { incarnation } } = await snapshot(a);
   for (let v = 0; v <= 1024; v++) {
-    const change = guard('evict-' + v, incarnation, v, [[0, v % 2 ? 'A' : 'a', v % 2 ? 'a' : 'A']]);
+    const change = guard(String(v + 1), incarnation, v, [[0, v % 2 ? 'A' : 'a', v % 2 ? 'a' : 'A']]);
     a.send(change);
     assert.equal((await a.next(edits)).ver, v + 1);
     assert.deepEqual((await reply(a, change.rid)).value, { ver: v + 1 });
   }
-  const old = guard('evict-0', incarnation, 0, [[0, 'a', 'A']]);
-  const kept = guard('evict-1', incarnation, 1, [[0, 'A', 'a']]);
+  const old = guard('1', incarnation, 0, [[0, 'a', 'A']]);
+  const kept = guard('2', incarnation, 1, [[0, 'A', 'a']]);
   send(a, old, kept);
   assert.equal((await reply(a, old.rid)).code, 'stale_base');
   assert.deepEqual((await reply(a, kept.rid)).value, { ver: 2 });

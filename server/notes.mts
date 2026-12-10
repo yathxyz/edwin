@@ -414,12 +414,13 @@ export class Notes extends NotesIndex {
   exists(): boolean { try { return fs.statSync(this.root).isDirectory(); } catch (e) { return false; } }
 
   /* ---------- the writes (R11.9): edits to buffers, never direct file writes ---------- */
-  /* Attribution of a write made for a web client: its by when it names one, else the client's own. */
+  /* A display attribution may name the acting agent, never another connection's writer ID. */
   byOf(by: unknown, client: Client): By {
     if (by && typeof by === 'object' && typeof (by as By).kind === 'string' && ['agent', 'frame', 'web', 'cli'].includes((by as By).kind)) {
-      const out: Record<string, string> = {}; for (const [k, v] of Object.entries(by)) if (typeof v === 'string' && k.length <= 32 && v.length <= 256) out[k] = v; return out as unknown as By;
+      const out: Record<string, string> = {}; for (const [k, v] of Object.entries(by)) if (typeof v === 'string' && k.length <= 32 && v.length <= 256) out[k] = v;
+      return { ...out, cid: client.cid } as By;
     }
-    if (typeof by === 'string' && by) return { kind: 'agent', agent: by.slice(0, 256) };
+    if (typeof by === 'string' && by) return { kind: 'agent', agent: by.slice(0, 256), cid: client.cid };
     return client.by();
   }
   /* The buffer of the notesDir-relative ID (opened or created); a path outside notesDir is bad_request. */

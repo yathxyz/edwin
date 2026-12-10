@@ -40,7 +40,8 @@ export interface UndoGroup { cid: string | null; g: string | number }
 
 const originOf = (by: By) => (by.kind === 'disk' ? 'disk' : by.kind === 'server' ? 'server' : by.kind === 'agent' ? 'agent' : 'remote');
 
-interface GuardedResult { fingerprint: string; ver: number }
+interface GuardedResult { rid: number; fingerprint: string; ver: number }
+interface GuardedReceipts { recent: Map<string, GuardedResult>; latest: Map<string, GuardedResult> }
 const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringify([msg.base, msg.ops, msg.undo.g, msg.undo.of]));
 const batchLine = ({ ver, cid, seq, by, ops, undo, at, guarded }: HistEntry): BatchLine =>
   ({ t: 'b', ver, cid, seq, by, ops, undo, at, guarded });
@@ -54,7 +55,7 @@ export class Sequencer {
   declare log: Log;
   private readonly held = new Set<{ sb: SBuf; client: Client; settle(error?: ProtoError): void }>();
   private heldBytes = 0;
-  private readonly guardedResults = new WeakMap<SBuf, Map<string, GuardedResult>>();
+  private readonly guardedResults = new WeakMap<SBuf, GuardedReceipts>();
   /* Installed by threads.mts (R4.41). */
   declare holdOf: ((sb: SBuf) => Thread | null) | undefined;
   declare flushHold: ((sb: SBuf) => void) | undefined;
@@ -239,19 +240,24 @@ export class Sequencer {
     const sb = buffers.byId.get(buf);
     if (!sb) throw unsubscribed(buf);
     const grant = buffers.sourceGrant(client, sb);
-    const key = `${client.cid}:${rid}`;
+    const n = Number(rid);
+    if (!Number.isSafeInteger(n) || n < 1 || String(n) !== rid)
+      throw new ProtoError('bad_request', 'guarded-edit rid must be a positive decimal safe integer');
+    const writer = client.cid!, key = `${writer}:${rid}`;
     for (;;) {
       if (server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
       buffers.checkGrant(sb, grant);
       if (sb.id !== buf) throw unsubscribed(buf);
       if (sb.incarnation !== incarnation) throw new ProtoError('stale_base', 'source incarnation changed');
       const results = this.guardedResults.get(sb);
-      const known = results?.get(key);
+      const high = results?.latest.get(writer);
+      const known = high?.rid === n ? high : results?.recent.get(key);
       if (known) {
         if (known.fingerprint !== guardedFingerprint(msg))
           throw new ProtoError('bad_request', 'guarded-edit rid was already used for a different edit');
         return known.ver;
       }
+      if (high && n <= high.rid) throw new ProtoError('stale_base', 'guarded-edit rid is older than the retained receipts');
       if (sb.hold) { await this.waitHeld(sb, client, wireBytes); continue; }
       // Exact-base work cannot use a tentative head. Do not retain another
       // unaccounted queue of command payloads behind the journal promise.
@@ -273,11 +279,12 @@ export class Sequencer {
       try { sb.journal.appendSynced(batchLine(entry)); }
       catch (e) { throw this.journalFailure(sb, entry, e); }
       this.applyPreparedBatch(sb, entry, false);
-      const cache = results ?? new Map<string, GuardedResult>();
+      const cache = results ?? { recent: new Map<string, GuardedResult>(), latest: new Map<string, GuardedResult>() };
       if (!results) this.guardedResults.set(sb, cache);
-      cache.set(key, { fingerprint, ver: entry.ver });
-      // A successful batch advanced the exact base. Eviction can lose the reply, never reapply it.
-      if (cache.size > GUARDED_RESULTS) cache.delete(cache.keys().next().value!);
+      const receipt = { rid: n, fingerprint, ver: entry.ver };
+      cache.latest.set(writer, receipt); // Never forget the high-water or the last retry for this writer.
+      cache.recent.set(key, receipt);
+      if (cache.recent.size > GUARDED_RESULTS) cache.recent.delete(cache.recent.keys().next().value!);
       this.finishCommit(sb, entry, null, sb.clients, this.hashIf(sb));
       return entry.ver;
     }

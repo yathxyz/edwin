@@ -12,7 +12,7 @@ test('guarded source replica', { timeout: 5000 }, async t => {
   const { Ed, E, L, eval: evaluate } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
   const sent: Msg[] = [];
   let socket!: FakeSocket;
-  const starting = Ed.sync.start({ cid, transport() {
+  const starting = Ed.sync.start({ cid: 'public-label', transport() {
     socket = {
       onopen: null, onmessage: null, onclose: null, onerror: null,
       close() { socket.onclose?.(); },
@@ -25,7 +25,7 @@ test('guarded source replica', { timeout: 5000 }, async t => {
   function welcome(guarded = true) {
     socket.onopen!();
     assert.equal(sent.at(-1)?.caps.guardedEdit, true);
-    receive({ t: 'welcome', proto: 1, boot: 'same-daemon', imageEpoch: 'image', caps: { guardedEdit: guarded } });
+    receive({ t: 'welcome', proto: 1, boot: 'same-daemon', imageEpoch: 'image', writer: cid, resume: 'private', caps: { guardedEdit: guarded } });
   }
   welcome();
   await starting;

@@ -28,7 +28,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   else if (t === 'hello') {
     assert.equal(kind, 'frame');
     assert.deepEqual(caps?.bootstrap, reconnected ? undefined : { epoch: null, gen: 0 });
-    send({ t: 'welcome', proto: 1, build: 'test', boot: 'test', imageEpoch: 'test', gen: 0, caps: { bootstrap: true } });
+    send({ t: 'welcome', proto: 1, writer: 'ssh-writer', resume: 'private', build: 'test', boot: 'test', imageEpoch: 'test', gen: 0, caps: { bootstrap: true } });
     if (!reconnected) {
       send({ t: 'bootstrap-init', userInit: null });
       send({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: '/notes' });

@@ -19,7 +19,7 @@ type SyncBy = {
 type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number; incarnation?: string };
-type SyncWelcomeMsg = { t: 'welcome'; proto: number; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
+type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
 type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null; userInitError?: string };
 type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
@@ -72,6 +72,7 @@ type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
 type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
+type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number };
 type SyncListener = (...args: unknown[]) => unknown;
 /* a replica's protocol state (b.sync) */
 type SharedCursors = { before: EdCursorSnapshot; after: EdCursorSnapshot; ver: number };
@@ -158,6 +159,7 @@ type SyncClient = {
   askPending: boolean;
   startP?: Promise<SyncWelcomeMsg>;
   firstWelcome?: ((m: SyncWelcomeMsg) => void) | null;
+  rejectWelcome?: (e: Error) => void;
   /* the buffer this file is changing, so hooks.applied ignores it */
   applying?: EdBuffer | null;
   booted?: boolean;
@@ -222,7 +224,7 @@ function nextSeq() {
   return ++ordinarySeq;
 }
 const guardedRequests = new Map<string, GuardRequest>();
-let guardedPrefix: string | undefined;
+let clientLabel: string, resumeCredential: string | undefined, guardHigh = 0;
 function setState(s: string) { if (sync.state === s) return; sync.state = s; sync.emit('state', s); statusChanged(); }
 function statusChanged() { for (const f of E.frames) Ed.frameEvent('status', f); Ed.scheduleRender(); }
 function send(obj: SyncOut | string) {
@@ -259,8 +261,9 @@ function start({ transport, device, cid }: { transport?: () => EdTransport; devi
   if (sync.started) return sync.startP;
   if (typeof transport !== 'function') throw new Error('Ed.sync.start needs a transport factory');
   sync.started = true; sync.transport = transport;
-  sync.cid = cid || sync.cid || randomHex(32); sync.device = device || 'frame:' + sync.cid.slice(0, 8);
-  sync.startP = new Promise(resolve => { sync.firstWelcome = resolve; });
+  clientLabel = cid || randomHex(32); sync.device = device || 'frame:' + clientLabel.slice(0, 8);
+  const { promise, resolve, reject } = Promise.withResolvers<SyncWelcomeMsg>();
+  sync.startP = promise; sync.firstWelcome = resolve; sync.rejectWelcome = reject;
   connect();
   return sync.startP;
 }
@@ -275,7 +278,9 @@ function connect() {
     if (sync.sock !== s) return;
     editorFrames.clear();
     sync.sockOpen = true;
-    send({ t: 'hello', proto: 1, cid: sync.cid, kind: 'frame', device: sync.device, caps: { boundedOpen: true, editorJobs: true, guardedEdit: true,
+    send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
+      ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
+      caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -318,7 +323,9 @@ function close() {
   if (sync.sock) { try { sync.sock.close!(); } catch (e) { /* closing */ } }
 }
 function failBootstrap(message: string) {
-  bootstrap?.reject(new Error(message));
+  const error = new Error(message);
+  sync.rejectWelcome?.(error); sync.rejectWelcome = undefined;
+  bootstrap?.reject(error);
   bootstrap = undefined;
   close();
   sync.sock = null; sync.sockOpen = false;
@@ -388,11 +395,18 @@ function dispatch(msg: SyncServerMsg) {
   }
 }
 function onWelcome(msg: SyncWelcomeMsg) {
+  const resume = msg.resume;
+  delete msg.resume; // The welcome is observable by editor hooks; only the transport retains this proof.
   sync.emit('welcome');
   if (bootstrap && msg.caps.bootstrap !== true) {
     failBootstrap('This edwind does not support frame bootstrap. Upgrade edwind to match this frame.');
     return;
   }
+  if (!msg.writer || !resume || (resumeCredential && (sync.cid !== msg.writer || resumeCredential !== resume))) {
+    refuseWriter('This edwind did not establish the authenticated writer. Reopen the frame with a matching edwind.');
+    return;
+  }
+  sync.cid = msg.writer; resumeCredential = resume;
   const previousAgent = sync.welcome?.caps.agentHub;
   sync.welcome = msg;
   if (sync.epoch && (msg.imageEpoch !== sync.epoch || previousAgent?.steer !== msg.caps.agentHub?.steer)) {
@@ -408,7 +422,7 @@ function onWelcome(msg: SyncWelcomeMsg) {
   for (const b of sync.buffers.values()) sendOpen(b);
   if (msg.caps.editorJobs === true) send({ t: 'editor-jobs-subscribe' });
   if (!first && !bootstrap) imageQuery(sync.gen).catch(() => {});
-  if (sync.firstWelcome) { const r = sync.firstWelcome; sync.firstWelcome = null; r(msg); }
+  if (sync.firstWelcome) { const r = sync.firstWelcome; sync.firstWelcome = null; sync.rejectWelcome = undefined; r(msg); }
 }
 function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
   const s = b.sync, rid = newRid();
@@ -894,7 +908,8 @@ async function commitGuarded(b: SyncBuffer, valid: () => boolean, ops: EdApplied
   const planned = history && guardedHistory.get(history);
   if (history && (!planned || planned.base !== b.sver || !guardHistoryCurrent(b, planned) || !sameGuardOps(planned.ops, ops)))
     throw guardError(b, 'the guarded history edge is no longer current', 'stale_guard');
-  const rid = `${guardedPrefix ??= randomHex(32)}-${newRid()}`, g = `guarded-${rid}`;
+  if (guardHigh === Number.MAX_SAFE_INTEGER) throw guardError(b, 'guarded command sequence exhausted', 'bad_request');
+  const rid = String(++guardHigh), g = `guarded-${rid}`;
   const tag = planned?.move.undo ? { g, of: planned.group.key } : { g };
   const line = JSON.stringify({ t: 'guarded-edit', rid, buf: b.id, incarnation: s.incarnation, base: b.sver, ops, undo: tag });
   if (!guardLineFits(line)) throw guardError(b, 'guarded edit exceeds the encoded byte budget', 'too_large');
@@ -1558,8 +1573,17 @@ function imageQuery(from: number) {
     if (!send({ t: 'image?', rid, from })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }
+function refuseWriter(reason: string) {
+  for (const b of sync.buffers.values()) offlineCopy(b, reason);
+  Ed.message(reason);
+  failBootstrap(reason);
+}
 function onError(msg: SyncErrorMsg) {
   const code = msg.code || 'bad_request';
+  if (code === 'writer_replaced' || (!msg.rid && sync.state === 'connecting' && (code === 'bad_request' || code === 'proto'))) {
+    refuseWriter(msg.msg || 'edwind refused this writer');
+    return;
+  }
   const guard = msg.rid && guardedRequests.get(msg.rid);
   if (guard) {
     if (guard.installed) unknownGuard(guard, 'edwind reported a contradictory result');
@@ -2433,9 +2457,21 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
   Ed.hooks.revertShared = revertShared;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
-  if (pending) importPending(pending as (SyncPending | null)[]);
+  if (pending) {
+    // Older frames exported only the OT queues. Preserve them as local drafts; never
+    // resubmit an ambiguous inflight edit under a fresh writer identity.
+    const transfer = pending as SyncTransfer;
+    if (Array.isArray(pending)) {
+      importPending(pending);
+      for (const b of sync.buffers.values()) { offlineCopy(b, 'no writer credential'); discardPending(b); b.sver = -1; }
+    } else if (transfer.writer && transfer.resume && Number.isSafeInteger(transfer.guardHigh) && transfer.guardHigh >= 0) {
+      sync.cid = transfer.writer; resumeCredential = transfer.resume; guardHigh = transfer.guardHigh;
+      importPending(transfer.buffers);
+    }
+  }
   const { promise } = bootstrap = { ...Promise.withResolvers<void>(), deferScratchMode };
-  start({ transport, device, cid });
+  // bootstrap rejects independently (including errors after the first welcome).
+  void start({ transport, device, cid })!.catch(() => {});
   await promise;
   return sync as SyncClient & EdSyncApi;
 }
@@ -2465,7 +2501,9 @@ function resolveRef(addr: string) {
 function exportPending() {
   const out: SyncPending[] = [];
   for (const b of sync.buffers.values()) if (b.inflight || b.queue.length) out.push({ buf: b.id, sver: b.sver, incarnation: b.sync.incarnation, sverText: String(b.sync.sverText), seq: ordinarySeq, inflight: b.inflight, queue: b.queue });
-  return out;
+  return out.length && sync.cid && resumeCredential
+    ? { buffers: out, writer: sync.cid, resume: resumeCredential, guardHigh } satisfies SyncTransfer
+    : out;
 }
 function restorePendingGroups(b: SyncBuffer) {
   const { inflight, queue, sync: s } = b;

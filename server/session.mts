@@ -47,7 +47,7 @@ export class Client {
   declare socket: net.Socket;
   declare log: Log;
   private readonly encode: (obj: OutMessage) => string;
-  /* Set by hello (§7.2). */
+  /* The daemon-issued public writer ID, not the label announced in hello.cid. */
   declare cid: string | null;
   declare kind: ClientKind | null;
   declare device: string | null;
@@ -55,6 +55,7 @@ export class Client {
   declare caps: Record<string, unknown>;
   declare buffers: Set<SBuf>;
   declare closed: boolean;
+  private detached = false;
   declare hello: boolean;
   declare queue: (string | Buffer)[]; // byte buffers count against the edit budget
   declare queued: number;
@@ -88,12 +89,11 @@ export class Client {
   }
   /* Attribution (§7.9, R13.2). */
   by(): By {
-    if (this.kind === 'frame') return { kind: 'frame', cid: this.cid, device: this.device };
-    if (this.kind === 'cli') return this.session ? { kind: 'cli', device: this.device, session: this.session } : { kind: 'cli', device: this.device };
-    return { kind: 'web', cid: this.cid, device: this.device };
+    return { kind: this.kind!, cid: this.cid, device: this.device,
+      ...(this.kind === 'cli' && this.session ? { session: this.session } : {}) };
   }
   deadlineMs(): number { return this.kind === 'cli' ? DEADLINE_CLI_MS : DEADLINE_FRAME_MS; }
-  get guardedEdits(): boolean { return this.kind === 'frame' && this.caps.guardedEdit === true; }
+  get guardedEdits(): boolean { return this.kind === 'frame' && this.caps.writerIdentity === true && this.caps.guardedEdit === true; }
 
   /* ---------- sending ---------- */
   /* Small frames: queued and written as the socket allows. */
@@ -140,6 +140,8 @@ export class Client {
   }
   destroy(): void { if (this.closed) return; this.closed = true; try { this.socket.end(); } catch (e) { /* closing */ } setTimeout(() => this.socket.destroy(), 100).unref(); }
   onClose(): void {
+    if (this.detached) return;
+    this.detached = true;
     this.closed = true; clearTimeout(this.helloTimer); clearInterval(this.pinger);
     this.server.buffers.seq.cancelHeld(this);
     for (const frame of this.frames.values()) frame.close();
@@ -153,7 +155,7 @@ export class Client {
 
   /* ---------- receiving ---------- */
   onLine(line: string, wireBytes: number): void {
-    if (!line.trim()) return;
+    if (this.closed || !line.trim()) return;
     if (this.server.onInput) this.server.onInput(this);
     let msg: unknown;
     try { msg = JSON.parse(line); } catch (e) { this.send({ t: 'error', code: 'bad_request', msg: 'not JSON' }); return; }
@@ -171,6 +173,7 @@ export class Client {
   }
   dispatch(msg: WireMessage, wireBytes?: number): unknown {
     try {
+      if (this.closed) return;
       if (!this.hello) { if (msg.t !== 'hello') throw new ProtoError('bad_request', 'hello comes first'); return this.onHello(msg); }
       switch (msg.t) {
         case 'hello': throw new ProtoError('bad_request', 'already said hello');
@@ -209,12 +212,20 @@ export class Client {
     const proto = msg.proto;
     if (!Number.isInteger(proto)) throw new ProtoError('bad_request', 'hello.proto must be an integer');
     if (proto !== PROTO && proto !== PROTO - 1) { this.send({ t: 'error', code: 'proto', msg: `protocol ${proto} is not supported; this edwind speaks ${PROTO}` }); this.destroy(); return; }
-    const cid = str(msg, 'cid');
-    if (!/^[0-9a-fA-F]{8,64}$/.test(cid)) throw new ProtoError('bad_request', 'cid must be 8 to 64 hex digits');
+    const label = str(msg, 'cid');
+    if (!/^(?:[0-9a-fA-F]{8,64}|w-[0-9a-f]{32})$/.test(label)) throw new ProtoError('bad_request', 'invalid client label');
     const kind = str(msg, 'kind');
     if (!(['frame', 'cli', 'web'] as string[]).includes(kind)) throw new ProtoError('bad_request', 'kind must be frame, cli or web');
-    this.cid = cid; this.kind = kind as ClientKind; this.device = str(msg, 'device', true) || kind + ':' + cid.slice(0, 8);
+    const device = str(msg, 'device', true) || kind + ':' + label.slice(0, 8);
+    const identity = this.server.writers.identify(kind as ClientKind, msg.writer, msg.resume);
+    this.kind = kind as ClientKind; this.device = device;
     this.session = str(msg, 'session', true) || null; this.caps = isObj(msg.caps) ? msg.caps : {};
+    this.cid = identity.writer;
+    if (msg.resume !== undefined)
+      for (const other of this.server.clients) if (other !== this && other.cid === this.cid && !other.closed) {
+        other.send({ t: 'error', code: 'writer_replaced', msg: 'Another connection resumed this writer. Reopen this frame.' });
+        other.destroy();
+      }
     this.hello = true; clearTimeout(this.helloTimer);
     const resume = this.caps.bootstrap;
     const bootstrap = kind === 'frame' && isObj(resume);
@@ -223,8 +234,8 @@ export class Client {
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
     if (this.guardedEdits) caps.guardedEdit = true;
-    this.send({ t: 'welcome', proto: PROTO, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
-    this.log.info('client', { event: 'connect', cid, kind, device: this.device });
+    this.send({ t: 'welcome', proto: PROTO, ...identity, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
+    this.log.info('client', { event: 'connect', cid: this.cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
     if (bootstrap) {
       const gen = resume.gen;
@@ -244,6 +255,8 @@ export class Client {
   onOpen(msg: WireMessage): Promise<void> {
     const rid = ridOf(msg), buf = str(msg, 'buf'), since = int(msg, 'since', true);
     const incarnation = str(msg, 'incarnation', true);
+    if (since !== undefined && this.kind === 'frame' && this.caps.writerIdentity !== true)
+      throw new ProtoError('proto', 'Frame replay requires authenticated writer continuity. Upgrade the frame.');
     this.server.debugger?.checkViewAccess(this, buf);
     const boundedBytes = int(msg, 'boundedBytes', true);
     if (boundedBytes !== undefined && (boundedBytes < 1 || boundedBytes > 16 * 1024 * 1024 || msg.create === true))
