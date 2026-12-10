@@ -109,6 +109,7 @@ for (const focused of [false, true]) {
     assert.equal(source.text, note);
     assert.equal(groups(source), before);
     assert.equal(ev('(evil-get-register #\\")'), 'untouched');
+    if (b.visual) await keys('ESC');
   });
 }
 

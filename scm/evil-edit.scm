@@ -26,13 +26,6 @@
                        (else (let ((before (and (> beg lo) (blank? (- beg 1)) (start-of-run beg))))
                                (list (if (and before (> before lo)) before beg) stop 'exclusive))))))))))))
 
-(define (evil--accessible-block-rows beg end)
-  (let ((rows (evil--block-ranges beg end)))
-    (if (buffer-narrowed?)
-        (let ((lo (point-min)) (hi (point-max)))
-          (map (lambda (r) (cons (max lo (min hi (car r))) (max lo (min hi (cdr r))))) rows))
-        rows)))
-
 (define (evil--block-text rows)
   (string-join (map (lambda (r) (buffer-substring (car r) (cdr r))) rows) "\n"))
 
@@ -79,7 +72,7 @@
 (define (evil--block-delete-or-change beg end register change?)
   (when change? (evil--check-block-insert!))
   (let* ((target (capture-buffer-edit-target))
-         (rows (evil--accessible-block-rows beg end))
+         (rows (evil--block-ranges beg end))
          (text (evil--block-text rows))
          (column (and change? (evil--block-left-column beg end)))
          (mark-end (max beg (- end 1))))
@@ -103,7 +96,7 @@
 
 (define (evil--transform-block beg end f #!optional target)
   (let ((target (or target (capture-buffer-edit-target)))
-        (rows (evil--accessible-block-rows beg end)))
+        (rows (evil--block-ranges beg end)))
     (apply-buffer-edits!
      (list->vector
       (filter-map (lambda (r)
@@ -145,6 +138,9 @@
   "Append at the right edge of the selection (on every line of a block)."
   (interactive "")
   (evil--visual-insert-at-edge #t))
+
+(for-each (lambda (command) (put command 'evil-keep-visual-on-error #t))
+          '(evil-visual-insert evil-visual-append))
 
 (define (evil--pair-object open close count outer)
   (let ((pair (delimiter-pair-at open close (point) (or count 1))))
@@ -193,7 +189,7 @@
 (define (evil--delete-lines beg end)
   (let ((beg (or (evil--list-line-delete-start beg end)
                  (if (and (= end (point-max)) (> beg (point-min)) (not (eqv? (char-before end) #\newline)))
-                     (- beg 1)
+                     (- beg (if (and (> (- beg 1) (point-min)) (eqv? (char-before (- beg 1)) #\return)) 2 1))
                      beg))))
     (delete-region beg end)
     (goto-char (min beg (point-max)))
@@ -299,9 +295,11 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
   (interactive "<R><edit-char>")
-  (let ((replace (lambda (c) (if (eqv? c #\newline) c char))))
-    (if (eq? type 'block) (evil--transform-block beg end (lambda (s) (string-map replace s)) target)
-        (begin (evil--transform-region beg end replace) (goto-char beg)))))
+  (let ((replace (lambda (s) (string-map (lambda (c) (if (eqv? c #\newline) c char)) s))))
+    (if (eq? type 'block) (evil--transform-block beg end replace target)
+        (begin (apply-buffer-edits! (vector (vector beg end (replace (buffer-substring beg end))))
+                                    (or target (capture-buffer-edit-target)))
+               (goto-char beg)))))
 
 (put 'evil-replace-region 'input-at-origin #t)
 

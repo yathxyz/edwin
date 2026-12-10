@@ -1206,7 +1206,7 @@ const FRAME_CSS = `
 type InlineTarget = { source: EdBuffer; view: EdBuffer; window: EdWindow; frame: EdFrame | null; generation: number; ver: number; point: number; failed?: boolean; list?: ListLanguage };
 type RawLanguage = { view: Buffer; range: EdTextViewRange | null; revision: number; ownerId: EdBuffer['id']; start: number; end: number };
 type ListLanguage = { item: EdListOccurrence; valid: () => boolean; mode: string; raw?: RawLanguage;
-  draft?: { rope: EdRopeWindow; ops: EdAppliedOp[]; units: number } };
+  draft?: { rope: EdRopeWindow; ops: EdAppliedOp[]; units: number; published?: () => void } };
 const rawListReaders = new WeakMap<EdBuffer, Map<number, RawLanguage>>();
 const rawLanguageBuffers = new WeakSet<EdBuffer>();
 let inlineRunning: InlineTarget | null = null;
@@ -1334,7 +1334,8 @@ function stageRawLanguage(t: InlineTarget, ops: EdEditOp[]) {
   if (E.current !== t.view || timerActive || excerptCallbackOutsideCommand || source.readOnly || source.shared || t.source.readOnly)
     return denyList(t.source, 'Excerpt language editing requires a writable local occurrence');
   const b = l.raw!.view;
-  const d = l.draft ??= { rope: source.rope.stage(lo, hi), ops: [], units: 0 };
+  const d: NonNullable<ListLanguage['draft']> = l.draft ??= { rope: source.rope.stage(lo, hi), ops: [], units: 0 };
+  d.published = undefined;
   const result: EdAppliedOp[] = [];
   for (const [pos, del, ins] of ops) {
     const n = typeof del === 'string' ? del.length : del;
@@ -1574,7 +1575,7 @@ function afterTextPublication(b: EdBuffer, f: () => void) {
   const notify = () => notifyPublication(f);
   if (inBufferEditPlan(b)) { editReplay!.effects.push(notify); return; }
   if (globalThis.EdCursors?.afterPublication?.(b, notify)) return;
-  const d = excerptCommands.get(b)?.draft ?? readableListDraft(b);
+  const d = excerptCommands.get(b)?.draft ?? readableListDraft(b) ?? (inlineRunning?.view === b ? inlineRunning.list?.draft : undefined);
   if (d) {
     const previous = d.published;
     d.published = previous ? () => { previous(); notify(); } : notify;
@@ -5702,6 +5703,8 @@ async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValu
     if (newMark !== null || mark !== null) display.mark = newMark;
     display.markActive = view.markActive; display.visual = view.visual; display.evilState = view.evilState;
     rememberListOccurrence(display, item.id);
+    const published = c?.draft?.published ?? language.draft?.published;
+    if (published) afterTextPublication(display, published);
     return result;
   } finally {
     if (c) { discardExcerptDraft(c); excerptCommands.delete(view); }

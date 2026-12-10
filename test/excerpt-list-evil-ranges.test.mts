@@ -249,6 +249,7 @@ for (const refusal of ['seam', 'source hook', 'read-only text'] as const) {
         ev('(evil-get-register #\\1)'), ev('(evil-get-register #\\a)'), E.killRing[0], ed.host.clipboard, writes],
         ['keep', 'small', 'numbered', 'named', 'keep', clip, []]);
     } finally { Ed.hooks.checkEdit = priorCheck; ed.host.setClipboard = priorWrite; }
+    if (list.visual) await ed.keys('ESC');
   });
 }
 
