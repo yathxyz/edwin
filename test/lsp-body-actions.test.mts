@@ -86,22 +86,23 @@ const menu = () => until(() => E.mini?.prompt === 'Code action: ', 'code action 
 const single = (uri: string) => ({ changes: { [uri]: [edit(0, 2, 0, 5, 'fresh')] } });
 const quickfix = (edit: unknown) => ({ title: 'Fix body', kind: 'quickfix', edit });
 
-async function openNote(name: string, focused: boolean, write = put) {
+async function openNote(name: string, focused: boolean, write = put,
+                        { source = exact, body = logical, at = 'bad' } = {}) {
   Ed.deleteOtherWindows(E.sel);
   const before = sent('textDocument/didOpen').length;
-  const file = write(name + '.md', exact), note = L.call('find-file', [file]);
-  note.pt = exact.indexOf('bad');
+  const file = write(name + '.md', source), note = L.call('find-file', [file]);
+  note.pt = source.indexOf(at);
   Ed.feedKey('ESC');
   await Ed.whenIdle();
   if (focused) await command('markdown-edit-code-body');
   const b = E.current;
-  if (focused) { assert.notEqual(b, note, E.echo); assert.equal(b.text, logical); }
-  b.pt = b.text.indexOf('bad');
+  if (focused) { assert.notEqual(b, note, E.echo); assert.equal(b.text, body); }
+  b.pt = b.text.indexOf(at);
   await command('eglot');
   const opened = () => sent('textDocument/didOpen').slice(before).find(m => m.textDocument?.languageId === 'scheme')?.textDocument;
   await until(opened, 'this occurrence opened');
   const doc = opened()!;
-  assert.equal(doc.text, logical);
+  assert.equal(doc.text, body);
   const conn = Ed.lsp.sessionOf(b).conn;
   const call = (method: string, params: unknown) => conn.request(method, params, { timeout: 5000 });
   const reply = (method: string, result: unknown) => call('test/reply', { method, result });
@@ -227,6 +228,44 @@ for (const focused of [false, true]) {
   });
 }
 
+const quotedCRLFSource = (body: string) =>
+  'Before.\r\n\r\n> - ~~~scheme\r\n>   ' + body.replaceAll('\r\n', '\r\n>   ') + '\r\n>   ~~~\r\n\r\nAfter.\r\n';
+const listBody = '- group (0/1)\r\n  8) [ ] child\r\n- TODO entry\r\n- NEXT\r\n- \r\n- tail';
+const listSource = quotedCRLFSource(listBody);
+const listCases = [
+  ['markdown-outline-enter', 'child', '  8) [ ] child', '  8) [ ] child\r\n  9) [ ] ', 'child'.length],
+  ['markdown-outline-enter', '- tail', '- tail', '- tail\r\n- ', '- tail'.length],
+  ['markdown-outline-enter', '- \r\n', '- \r\n', '\r\n', '- '.length],
+  ['markdown-insert-tab', 'child', '  8) [ ] child', '    8) [ ] child'],
+  ['markdown-outdent-list', 'child', '  8) [ ] child', '8) [ ] child'],
+  ['markdown-toggle-checkbox', '[ ] child', '- group (0/1)\r\n  8) [ ] child', '- group (1/1)\r\n  8) [x] child'],
+  ['markdown-todo-cycle', 'TODO entry', '- TODO entry', '- NEXT entry'],
+  ['markdown-todo-cycle-backward', 'NEXT', '- NEXT', '- TODO '],
+] as const;
+for (const [i, [name, at, before, after, offset = 0]] of listCases.entries()) {
+  for (const focused of [false, true]) {
+    const surface = focused ? 'excerpt' : 'inline';
+    test(`${surface}: attached Markdown list ${name} at ${JSON.stringify(at)}`, async () => {
+      const expected = listBody.replace(before, after);
+      const { b, note, doc } = await openNote(`${surface}-list-${i}`, focused, put, { source: listSource, body: listBody, at });
+      b.pt += offset;
+      await command(name);
+      assert.equal(note.text, quotedCRLFSource(expected), E.echo);
+      if (focused) assert.equal(b.text, expected);
+      assert.equal(E.current, b);
+      const changes = () => sent('textDocument/didChange', doc.uri).map(p => 'contentChanges' in p && p.contentChanges);
+      Ed.lsp.flush(note);
+      assert.deepEqual(changes(), [[{ text: expected }]]);
+
+      await command('undo');
+      assert.equal(note.text, listSource, E.echo);
+      if (focused) assert.equal(b.text, listBody);
+      Ed.lsp.flush(note);
+      assert.deepEqual(changes(), [[{ text: expected }], [{ text: listBody }]]);
+    });
+  }
+}
+
 test('inline rename cannot resume after a round trip between windows showing the same source and point', async () => {
   const { note, doc } = await openNote('rename-window', false);
   const here = E.sel, there = Ed.splitWindow(here, 'below');
@@ -239,6 +278,61 @@ test('inline rename cannot resume after a round trip between windows showing the
   assert.equal(sent(RENAME, doc.uri).length, 0);
   assert.equal(note.text, exact);
 });
+
+for (const [name, key, initial, result] of [
+  ['slurp', '>', '(let ((x 1))‸)\r\n(f x)', '(let ((x 1))\r\n  (f x)‸)'],
+  ['barf', '<', '(f a\r\n   ;; c\r\n   b‸)', '(f a‸)\r\n;; c\r\nb'],
+  ['raise-sexp', 'M-r', '(f (a b‸c d))', '(f b‸c)'],
+  ['raise-list', 'M-R', '(let ((x 1))\r\n  (when x\r\n    (f ‸x)))', '(let ((x 1))\r\n  (f ‸x))'],
+  ['splice', 'M-s', "(f '‸( a b ))", '(f ‸a b)'],
+  ['split-list', 'M-S', '(f (a ; c\r\n   ‸b))', '(f (a ; c\r\n    )\r\n   ‸(b))'],
+  ['split-string', 'M-S', '(f "😀b‸cd")', '(f "😀b"\r\n   ‸"cd")'],
+  ['join', 'M-J', '(f (a)\r\n   ‸(b c))', '(f ‸(a\r\n    b c))'],
+  ['convolute', 'M-v', '(let ((x 1))\r\n  (when x\r\n    ‸(bar)))', '(when x\r\n  ‸(let ((x 1))\r\n    (bar)))'],
+  ['clone', '<cmd:lispy-clone>', '(f ‸(g x\r\n\r\n      y))', '(f ‸(g x\r\n\r\n      y)\r\n   (g x\r\n\r\n      y))'],
+  ['clone-top-level', '<cmd:lispy-clone>', '‸(f x)', '‸(f x)\r\n\r\n(f x)'],
+  ['wrap', 'M-(', "(f '‸(a))", "(f (‸ '(a)))"],
+] as const) {
+  for (const focused of [false, true]) {
+    const surface = focused ? 'focused' : 'inline';
+    test(`${surface}: attached Lispy ${name} edits the quoted CRLF body and undoes once`, async () => {
+      const body = initial.replace('‸', ''), source = quotedCRLFSource(body);
+      const edited = result.replace('‸', '');
+      const { b, note, doc } = await openNote(`lispy-${name}-${surface}`, focused, put, {
+        source, body, at: body.split('\r\n', 1)[0]!,
+      });
+      b.pt = (focused ? initial : quotedCRLFSource(initial)).indexOf('‸');
+      const changes = () => sent('textDocument/didChange', doc.uri);
+      const synced = async (text: string, before: number) => {
+        Ed.lsp.flush(note);
+        await until(() => changes().length > before, 'the attached body changed');
+        const change = changes().at(-1)!;
+        assert.ok('contentChanges' in change);
+        assert.deepEqual(change.contentChanges, [{ text }]);
+      };
+
+      const before = changes().length;
+      Ed.feedKey(key);
+      await done();
+      assert.equal(note.text, quotedCRLFSource(edited), E.echo);
+      if (focused) assert.equal(b.text, edited);
+      assert.equal(b.pt, (focused ? result : quotedCRLFSource(result)).indexOf('‸'));
+      await synced(edited, before);
+      if (name === 'wrap') {
+        assert.equal(b.evilState, 'insert');
+        Ed.feedKey('ESC');
+        await done();
+      }
+
+      const beforeUndo = changes().length;
+      await command('undo');
+      assert.equal(note.text, source);
+      assert.equal(note.modified, false);
+      if (focused) assert.equal(b.text, body);
+      await synced(body, beforeUndo);
+    });
+  }
+}
 
 test('focused rename cannot reuse a prompt after only prose changed', async () => {
   const { note, b, doc } = await openNote('rename-prose', true);

@@ -178,9 +178,11 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                 markdown-select-code-body markdown-edit-code-body excerpt-visit-source))
 
 (define (fence-editing-commands)
-  "Editing commands inherited from global and Evil maps that operate on one logical fence body."
+  "Editing commands that operate on one logical fence body, including named invocations."
   '(self-insert-command clipboard-yank system-clipboard-yank primary-yank yank yank-pop
                         newline open-line indent-for-tab-command lisp-indent-line indent-region format-buffer
+                        markdown-outline-enter markdown-insert-tab markdown-outdent-list markdown-toggle-checkbox
+                        markdown-todo-cycle markdown-todo-cycle-backward
                         eglot-rename eglot-code-actions eglot-code-action-quickfix eglot-code-action-organize-imports
                         eglot-format-buffer eglot-format-region
                         delete-char delete-backward-char delete-forward-char kill-line kill-word backward-kill-word kill-region

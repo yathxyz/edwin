@@ -25,15 +25,16 @@ Markup stays editable and headings and fences fold. Also supports [[wiki links]]
   "RET in a list: a new sibling bullet (a numbered one counts up, a task bullet keeps its [ ]), or on an
 empty item outdent it or end the list; elsewhere a plain newline."
   (interactive)
-  (let ((item (and (or (not (region-active-p)) (= (point) (mark)))
-                   (markdown-list-continuation))))
+  (let* ((item (and (or (not (region-active-p)) (= (point) (mark)))
+                    (markdown-list-continuation)))
+         (start (and item (vector-ref item 2) (md-bol (point))))
+         (end (and start (md-edit--eol start))))
     (cond ((not item) (if (evil-insert-state?) (evil-newline-and-indent) (newline)))
-          ((and (vector-ref item 2) (eolp))
-           (let ((ls (line-beginning-position)))
-             (if (>= (vector-ref item 1) 2)
-                 (delete-region ls (+ ls 2))
-                 (replace-region ls (point) ""))))
-          (else (insert "\n" (vector-ref item 0))))))
+          ((and end (>= (point) end))
+           (if (>= (vector-ref item 1) 2)
+               (delete-region start (+ start 2))
+               (replace-region start end "")))
+          (else (%insert-line-break) (insert (vector-ref item 0))))))
 
 (define-command (markdown-insert-tab)
   "Align a table, indent a list item, or use ordinary indentation."

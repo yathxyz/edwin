@@ -148,14 +148,18 @@ D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center o
 /* ---------- insertion and deletion ---------- */
 const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signal('wrong-type-argument', 'insert: expected a string or character, got', x);
 const splitsCRLF = (t: EdText, p: number) => t.charCodeAt(p) === 10 && t.charCodeAt(p - 1) === 13;
-function lineTerminator(b: EdBuffer) {
-  const t = b.rope, e = Ed.eol(t, b.pt);
+function lineTerminator(b: EdBuffer, p = b.pt) {
+  const t = b.rope, e = Ed.eol(t, p);
   if (e < t.length) return splitsCRLF(t, e) ? '\r\n' : '\n';
   // The last logical row excludes the separator that keeps the closer on its own row.
   const fence = b.excerpt && Ed.excerptBounds(b), source = b.excerpt?.source;
   if (fence && source) return fence.terminator || (splitsCRLF(source.rope, fence.start - 1) ? '\r\n' : '\n');
-  return b.pt > 0 && splitsCRLF(t, t.lastIndexOf('\n', b.pt - 1)) ? '\r\n' : '\n';
+  return p > 0 && splitsCRLF(t, t.lastIndexOf('\n', p - 1)) ? '\r\n' : '\n';
 }
+D('%line-terminator', '&optional POS', 'Line ending to insert at POS, defaulting to point.', ([p]) => {
+  const b = cur();
+  return lineTerminator(b, L.absent(p) ? b.pt : pos(b, p, positionNumber));
+});
 D('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using the current line ending; non-#f STAY leaves point before them.', ([n, stay]) => {
   const count = optNum(n, 1);
   if (count <= 0) return false;
