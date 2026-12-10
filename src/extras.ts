@@ -1,5 +1,5 @@
 /* Editing extras that need the display or the key queue: avy jumps, pulse after a jump,
-   electric pairs and balanced brackets in Lisp, auto-fill, centered view, bookmarks, the save hook, face colours. */
+   electric pairs and balanced brackets in Lisp, bookmarks, the save hook, face colours. */
 (function () {
 'use strict';
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
@@ -18,7 +18,6 @@ const cur = () => E.current;
 const { bol, eol, lineNo } = Ed;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 
-L.defvar('fill-column', 70, 'Column at which fill-paragraph wraps.');
 L.defvar('avy-keys', 'asdfghjklqwertyuiopzxcvbnm', 'Letters used for avy labels, in order of preference.');
 
 /* ---------- avy: jump to a visible place by typing its label ---------- */
@@ -158,17 +157,20 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
   const spec = async () => {
     const args = await Ed.specArgs(sic.interactive as string);
     const b = cur(), ch = L.chr(L.get('last-command-event'));
-    if (ch === '\\' && lispBrackets(b) && EC.stateOf(b) !== 'replace' && !Ed.inCommentAt(b.rope, Ed.lexOf(b)!, b.pt)) {
-      const k = await Ed.nextKey(), c = Ed.keyChar(k);
-      if (c === null) { Ed.unreadKeys([k], E.lastKeyReal); args.push(false); } else args.push(L.mkchar(c));
-    }
+    if (ch === '\\' && lispBrackets(b) && EC.stateOf(b) !== 'replace' && !Ed.inCommentAt(b.rope, Ed.lexOf(b)!, b.pt))
+      args.push(true); // Read the escape only if the typed handler declines.
     return args;
   };
-  CMD('self-insert-command', spec, sic.params!, sic.doc!, ([n, esc]) => {
+  function checkTypedBalance(b: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) {
+    const first = edits[0], last = edits[edits.length - 1], end = last.pos + last.del;
+    const cls = Ed.lexOf(b)!, dialect = dia(b), span = Ed.balanceSpan(b.rope, cls, first.pos, end, dialect);
+    if (span && !Ed.keepsBalance(b.rope, cls, span, first.pos, end,
+        draft.rope.slice(first.target, last.target + last.ins.length), dialect)) unbalanced();
+  }
+  function insertNormally(n: SchemeValue, esc?: SchemeValue) {
     const b = cur(), ch = L.chr(L.get('last-command-event'));
     const st = EC.stateOf(b);
     const count = Math.max(1, L.absent(n) ? 1 : n as number);
-    if (esc === false) return false;
     if (ch && st === 'replace' && lispBrackets(b)) {
       /* Replace state overwrites the character at point, as evil-core's command does, or inserts at a line's end:
          each such edit is judged by the guard first and refused when it would unbalance the brackets. */
@@ -200,6 +202,17 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
       }
     }
     return sic([n]);
+  }
+  CMD('self-insert-command', spec, sic.params!, sic.doc!, ([n, esc]) => {
+    const b = cur(), ch = L.chr(L.get('last-command-event'));
+    if (ch && EC.stateOf(b) !== 'replace' && Ed.dispatchTypedHandler(ch, L.absent(n) ? 1 : Math.max(0, L.S.int(n)),
+        lispBrackets(b) ? checkTypedBalance : undefined)) return false;
+    if (esc !== true) return esc === false ? false : insertNormally(n, esc);
+    return Ed.nextKey().then(k => {
+      const c = Ed.keyChar(k);
+      if (c === null) { Ed.unreadKeys([k], E.lastKeyReal); return false; }
+      return insertNormally(n, L.mkchar(c));
+    });
   });
 }
 /* DEL in Replace state puts back the character the last replacement took, before point wherever point now is: in a
@@ -414,7 +427,7 @@ the accessible region. Otherwise return #f when no such fact is accessible.`,
   if (end === null) return scanFail();
   return [start + 1, bracketStart(t, start, o) + 1, o + 1, end + 1];
 });
-/* ---------- centred view, auto-fill, bookmarks ---------- */
+/* ---------- centred view and bookmarks ---------- */
 const VERT = ['evil-next-line', 'evil-previous-line', 'evil-next-visual-line', 'evil-previous-visual-line'];
 /* Move by screen rows using the rendered lines: the row below or above the cursor at the same x, kept
    as a goal across consecutive j and k. Rows that are not on screen fall back to buffer lines. */
@@ -443,21 +456,6 @@ D('evil--visual-line-move', 'COUNT', 'Move COUNT screen lines down (up if COUNT 
   L.set('evil-this-type', intern('exclusive'));
   return true;
 });
-Ed.defineMinorMode({ name: 'auto-fill-mode', lighter: ' Fill', pretty: 'Auto fill', doc: 'Toggle wrapping as you type past fill-column (SPC y a). The state is auto-fill-enabled.' });
-function autoFill(b: EdBuffer) {
-  if (E.depth > 0 || !truthy(Ed.localValue(b, 'auto-fill-enabled')) || L.chr(L.get('last-command-event')) !== ' ') return;
-  const t = b.rope, ls = bol(t, b.pt);
-  if (Ed.column(t, b.pt) <= (Number(L.get('fill-column')) || 70)) return;
-  let k = b.pt - 1; while (k > ls && t.at(k) === ' ') k--;
-  while (k > ls && t.at(k) !== ' ') k--;
-  if (k > ls) Ed.replaceText(b, k, k + 1, '\n');
-}
-H.autoFill = autoFill;
-const prevPost2 = H.postCommand;
-H.postCommand = (def, b, failed) => {
-  if (prevPost2) prevPost2(def, b, failed);
-  if (!failed && !E.current.excerpt && !E.current.excerptList && L.cmdSym(def) === intern('self-insert-command')) autoFill(E.current);
-};
 const BM = 'edwin:bookmarks';
 function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
 function saveBookmarks(m: ExtrasBookmarks) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }

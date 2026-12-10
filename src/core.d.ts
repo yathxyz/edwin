@@ -1592,8 +1592,6 @@ interface EdHooks {
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
-  /* The space self-insert extension, run before an excerpt draft commits. */
-  autoFill?: (b: EdBuffer) => void;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
@@ -1736,6 +1734,8 @@ interface EdApi {
   captureBufferEditTarget(): EdBufferEditTarget;
   isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;
   beginBufferEditPlan(): { commit(): void; close(): void };
+  dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void): boolean;
+  typedEditSource(b: EdBuffer): EdBuffer;
   inBufferEditPlan(b?: EdBuffer): boolean;
   requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
@@ -1803,7 +1803,7 @@ interface EdApi {
   listLanguageDisplay(b: EdBuffer): EdBuffer | null;
   failedTextWrite(b: EdBuffer): void;
   readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
-  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null;
+  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, requested?: readonly [number, number]): [number, number] | null;
   planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
   checkListSave(b: EdBuffer): void;
   excerptSourceToken(source: EdBuffer): number;
@@ -1892,6 +1892,7 @@ interface EdApi {
   indentLine(b: EdBuffer): void;
   /* null inside a string: leave the line alone */
   lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect?: string): number | null;
+  lispIndentEdits(b: EdBuffer, from: number, to: number): [number, number, string][];
   isLisp(b: EdBuffer): boolean;
   /* the buffer's Lisp dialect by its major mode, or null in a buffer of no Lisp */
   lispDialect(b: EdBuffer): 'scheme' | 'elisp' | 'cl' | 'clojure' | null;
@@ -2366,7 +2367,7 @@ interface EdSyntaxApi {
   /* the leading blanks each line from the one holding FROM to the one holding TO should have by the grammar's
      indents query or the lexical Python rules (STARTS the lines' starts, null in WANT for a line the rules
      leave alone); null when B has no rules; HOW for Python's statement lines */
-  indents(b: EdBuffer, from: number, to: number, how?: IndentHow): { starts: number[]; want: (string | null)[] } | null;
+  indents(b: EdBuffer, from: number, to: number, how?: IndentHow, strict?: boolean): { starts: number[]; want: (string | null)[] } | null;
   /* re-indent those lines (the blank ones too when BLANKS): the number given blanks, null when B has no rules */
   indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null;
   /* Color the visible overlap of a fenced block. PROJECT, if provided, lazily returns the logical

@@ -919,3 +919,92 @@ timed; each sample checks the source text and single undo group.
 Private visits reuse a marker set and track explicit rebindings. The same
 workload traversed 399,000 view-marker entries on both older revisions and
 799 after the fix. Generator p95 remains above 16 ms; its median fell.
+
+## Region indentation
+
+`node --random-seed=1 --no-concurrent-recompilation test/indent-fill-bench.mts MODE indent`.
+Node 24, 200 changed rows, four warm-ups and 21 samples. p50 / p95 in
+milliseconds, `711db4a` → checked indentation. The benchmark checks the
+resulting text and excludes input before the final key.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Lisp `indent-region` | 7.562 / 14.584 → 7.014 / 10.400 | 7.873 / 12.290 → 6.998 / 10.072 |
+| Lisp `=G` | 6.541 / 10.981 → 5.666 / 7.747 | 6.886 / 11.501 → 5.624 / 7.581 |
+| Python `indent-region` (lexical rules) | 1.242 / 5.349 → 1.575 / 4.625 | 1.303 / 5.788 → 1.313 / 4.587 |
+| `200>>` | 0.477 / 2.334 → 0.409 / 0.807 | 0.485 / 1.860 → 0.385 / 1.312 |
+| `200<<` | 0.506 / 2.132 → 0.544 / 1.345 | 0.520 / 6.906 → 0.514 / 1.683 |
+
+The Lisp syntax pass lexes once, walks the enclosing-list stack forward
+and measures columns through the planned margins. Only the resulting
+whitespace changes reach the original buffer. Shifts need no parser.
+
+Review benchmark: `test/indent-fill-bench.mts MODE indent-large ROWS`,
+one enclosing form, checked output, p50 / p95 milliseconds.
+
+| Body rows | Mode | `main-17` | `d3c2bf2` | One lex |
+|---:|---|---:|---:|---:|
+| 200 | Direct | 6.641 / 13.243 | 8.934 / 13.079 | 2.180 / 5.190 |
+| 200 | Generator | 8.667 / 13.608 | 8.842 / 12.697 | 1.589 / 6.146 |
+| 2,000 | Direct | 592.090 / 667.520 | 653.662 / 1106.428 | 5.579 / 23.828 |
+| 2,000 | Generator | 700.120 / 732.830 | 687.373 / 735.848 | 6.286 / 21.312 |
+
+## Filling
+
+`node --random-seed=1 --no-concurrent-recompilation test/indent-fill-bench.mts MODE fill`;
+use `fill-existing` on the previous tree. Node 24, p50 / p95 milliseconds,
+four warm-ups and 21 samples. Explicit reflow uses 96 comment-prefixed
+rows; typing cases use a single line and time one key. No Edit/Undo
+policy is in the host key router.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| `fill-paragraph` | 1.056 / 4.611 → 2.388 / 8.922 | 1.240 / 4.341 → 1.336 / 3.987 |
+| Auto-fill space | 0.226 / 0.410 → 0.207 / 0.594 | 0.095 / 0.225 → 0.124 / 0.231 |
+| Non-space self-insert, auto-fill on | 0.120 / 0.238 → 0.100 / 0.415 | 0.062 / 0.198 → 0.042 / 0.137 |
+| `fill-region` (new) | 1.111 / 3.050 | 0.354 / 1.129 |
+| `gqG` (new) | 1.505 / 4.298 | 0.369 / 1.855 |
+| `gwG` (new) | 0.919 / 1.180 | 0.337 / 3.380 |
+
+Auto-fill and the space it handles are one plan. A refused wrap publishes
+neither change, including in an ordinary buffer. Reflow uses the paragraph's
+line terminator, preserves inferred prefixes, and leaves blank separators
+outside the edit ranges.
+
+After review, the same benchmark with comment boundaries, prefix handling,
+display columns and checked typed-handler staging measured:
+
+| Operation | Direct p50 / p95 (ms) | Generator p50 / p95 (ms) |
+|---|---:|---:|
+| `fill-paragraph` | 2.753 / 6.134 | 3.619 / 6.668 |
+| Auto-fill space | 0.183 / 0.299 | 0.191 / 0.403 |
+| Non-space self-insert | 0.047 / 0.071 | 0.060 / 0.102 |
+| `fill-region` | 1.006 / 2.789 | 0.893 / 5.316 |
+| `gqG` | 0.946 / 2.626 | 1.095 / 5.583 |
+| `gwG` | 0.872 / 1.937 | 0.801 / 1.600 |
+
+## Case and transpose
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-moves-bench.mts MODE case transpose`.
+Use only `case` on the previous tree. Node 24, 21 samples after five
+warm-ups, p50 / p95 milliseconds. Tests verify the resulting text inside a
+20,000-line wrapper, including a one-character change in 64,001 characters.
+Case was already in Scheme. The changed commands now use checked writes
+and no supplementary character is treated as two independent UTF-16 units.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Upcase region | 0.285 / 0.662 → 0.344 / 0.768 | 0.255 / 0.974 → 0.298 / 0.912 |
+| Downcase region | 0.286 / 0.530 → 0.244 / 0.512 | 0.249 / 0.828 → 0.236 / 0.554 |
+| Capitalize region | 0.203 / 0.892 → 0.228 / 0.832 | 0.233 / 0.559 → 0.242 / 0.776 |
+| Sparse upcase region | 0.606 / 1.052 → 0.581 / 1.072 | 0.655 / 1.283 → 0.724 / 1.212 |
+| `M-u` | 0.265 / 0.481 → 0.458 / 0.675 | 0.292 / 0.506 → 0.424 / 1.027 |
+| `M-l` | 0.224 / 0.456 → 0.447 / 0.726 | 0.256 / 0.643 → 0.398 / 1.317 |
+| `M-c` | 0.275 / 3.035 → 0.301 / 0.979 | 0.273 / 1.045 → 0.323 / 0.914 |
+| `gUw` | 0.238 / 0.430 → 0.250 / 0.415 | 0.290 / 2.103 → 0.298 / 0.760 |
+| `guw` | 0.185 / 0.529 → 0.211 / 2.368 | 0.228 / 0.630 → 0.260 / 0.832 |
+| `g~w` | 0.175 / 0.651 → 0.212 / 0.528 | 0.205 / 0.715 → 0.287 / 0.844 |
+| `5~` | 0.166 / 0.207 → 0.241 / 0.819 | 0.179 / 0.227 → 0.301 / 0.856 |
+| Transpose characters | 0.115 / 0.224 → 0.208 / 0.767 | 0.134 / 0.287 → 0.261 / 0.923 |
+| Transpose words (new) | 0.288 / 1.107 | 0.587 / 1.413 |
+| Transpose lines (new) | 0.203 / 1.028 | 0.236 / 1.100 |

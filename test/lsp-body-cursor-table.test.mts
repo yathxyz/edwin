@@ -160,6 +160,41 @@ for (const excerpt of [false, true]) {
     await checkHover(0, 12);
   });
 
+  test(`${surface}: indentation publishes one logical revision to the attached server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { checkText, checkChange } = await openFence(surface + '-indent', excerpt, ['(begin', 'sentinel)'], '(begin');
+    ev('(evil-normal-state)');
+    await key('='); await key('j');
+    const expected = ['(begin', '  sentinel)'];
+    checkText(expected);
+    await checkChange(expected);
+  });
+
+  test(`${surface}: fill-paragraph sends only the wrapped logical document to the attached server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { checkText, checkChange } = await openFence(surface + '-fill', excerpt,
+      [';; sentinel alpha beta gamma', ';; delta'], 'sentinel');
+    ev('(set! fill-column 16)');
+    try {
+      await command('fill-paragraph');
+      const expected = [';; sentinel', ';; alpha beta', ';; gamma delta'];
+      checkText(expected);
+      await checkChange(expected);
+    } finally { ev('(set! fill-column 70)'); }
+  });
+
+  test(`${surface}: transpose-words commits one logical edit to an attached document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { b, checkText, checkChange } = await openFence(surface + '-transpose', excerpt,
+      ['sentinel alpha'], 'sentinel');
+    ev('(evil-emacs-state)');
+    b.pt = point(b, 'sentinel') + 'sentinel'.length;
+    await command('transpose-words');
+    const expected = ['alpha sentinel'];
+    checkText(expected);
+    await checkChange(expected);
+  });
+
   test(`${surface}: Vim search stays inside the attached logical document`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(list sentinel target)', '(target)'];

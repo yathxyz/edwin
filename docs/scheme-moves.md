@@ -7,8 +7,8 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 
 | Order | Feature and remaining TypeScript | Rough TS lines | Host interface still missing | Main migration risks |
 |---|---|---:|---|---|
-| 1 ✓ | Region case conversion is in Scheme; word commands and Evil operators already call it from Scheme | 8 | None: Unicode string primitives and `replace-region` | Unicode length changes; preserve point, narrow bounds, undo, and unaffected anchors in other windows |
-| 2 ✓ | Explicit paragraph wrapping (`fill-paragraph`) is in Scheme; auto-fill stays in the host | 20 | None: existing bounded text reads and string operations | Long paragraphs, indentation and comment prefixes; never edit hidden text; preserve one undo step |
+| 1 ✓ | Region and word case, Evil `~ g~ gu gU`, and character, word and line transposes are Scheme | 0 TS changed | None; character classification and checked splices are already available | UTF-16 boundaries, length changes, CRLF and point placement. Transpose keeps separators outside the edit ranges. |
+| 2 ✓ | `fill-paragraph`, `fill-region`, `gq`, `gw` and auto-fill are Scheme | −25 / +8 TS | `self-insert-handlers` lets a synchronous handler take over one typed insertion; key dispatch stays native | Preserve inferred prefixes, line endings and blank separators; one checked edit per command |
 | 3 ✓ | `:join` and the shared Normal/Visual line-join routine are in Scheme | 22 | None: line bounds, character access, `replace-region` and the existing Ex interactive spec | Preserve spacing, count, point and dot-repeat policy; narrow bounds; large counts |
 | 4 ✓ | Window cycling, previous window and new window now in Scheme | 3 | None; splitting, selecting and displaying a window stay in the host | Follow live window ordering; selecting a window changes which point is current |
 | 5 ✓ | Ex sort, move, and copy now in Scheme; no align command to move | 41 | Added `evil-ex-address-line`; sort comparisons reuse host `order-by-columns` | Stable sort/unique/reverse; edits stay within the accessible range |
@@ -33,9 +33,9 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | 24 Host | Start screen, browser device/recovery, images and widgets (`start-screen.ts`, `browser-*`, `inline-images.ts`, `widgets.ts`) | 800+ | Renderable view snapshot with permission-scoped action handles | Gesture authorization, asynchronous load, responsive layout and frame lifetime; DOM and rasterization stay host-side |
 | Moved | Multiple-cursor matching, skipping and line placement are Scheme. The window snapshot and atomic set/add/remove, mouse, replay and undo live in `multiple-cursors.ts` | — | `cursor-set` supplies stable identities and commits one normalized set | Preserve one redisplay, edit guards, and independent points in different windows |
 | Partial | Evil words, text objects, Visual-block edits, buffer cycling, Ex print, options and search policy are Scheme. No standalone rectangle commands were registered. Modal input, macro execution and `:normal` range replay stay native. | Block edits and shared put planner: −111 / +118 TS | Typed display-column projections, Insert exit callbacks, and checked edits are available. Standalone macro or `:normal` policy would need a public pinned key-replay interface | Clipboard grants, dot-repeat, operator-pending input and window-local cursor positions |
-| Host | Motion, comment and fill engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed: keep rope scans, layout-dependent movement, syntax caches and automatic text updates native | Per-keystroke cost, accessible bounds, cached syntax invalidation and window-local goals |
+| Host | Motion, comment and syntax engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed: keep rope scans, layout-dependent movement and syntax caches native | Per-keystroke cost, accessible bounds, cached syntax invalidation and window-local goals |
 | Host | Ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: define small facts and checked commits at the boundary, not a second editor engine | Preserve authority and atomicity; no full-rope copying, repaint or round-trip per character |
-| Next local | Explicit region indentation (`indent-region`, with `lisp-indent-line` and `syntax-indent-region` as existing primitives); keep TAB's snippet/completion arbitration separate | ~12 | None for the region policy; retain lexer, line indentation and syntax queries in the host | Single undo group, narrow boundaries and tree-backed fence indentation |
+| Moved | Explicit region indentation and rigid shifts, including Evil `>` `<` `=`, plan and publish in Scheme. | −26 / +73 TS | `syntax-indentation` supplies Lisp or tree-derived margins without editing; `check-edit-line-range!` checks natural rows in a list occurrence. TAB and native Lisp and tree rules stay. | One undo group, narrow boundaries, checked fence/excerpt writes |
 
 `apply-buffer-edits!` now owns local replacement, block and yank plans.
 `call-with-buffer-edit-plan!` stages nested Ex editing against one revision.
@@ -48,7 +48,5 @@ through the checked source writer. Interactive block insert/append/change and
 modifying Ex global commands ask to visit the source; global printing can span
 the list.
 
-Next: explicit region indentation is the remaining standalone local editing
-family that can reuse existing primitives. The larger typing, TAB, and modal
-replay paths still depend on native input or syntax state. Defer notes until
-its owner resolves the design.
+TAB arbitration and modal replay still depend on native input or syntax
+state. Defer notes until its owner resolves the design.

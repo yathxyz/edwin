@@ -237,60 +237,96 @@ On whole lines the first line and its indentation stay."
     (else (evil-delete beg end type register)
           (evil-insert-state))))
 
-(define (evil--shift beg end count right)
-  "Shift the lines from BEG to END by COUNT steps of evil-shift-width."
-  (let* ((width (* (or count 1) evil-shift-width))
-         (l1 (line-number-at-pos beg))
-         (l2 (line-number-at-pos (max beg (- end 1)))))
-    (goto-char beg)
-    (dotimes (_ (+ 1 (- l2 l1)))
-      (beginning-of-line)
-      (if right
-          (unless (eolp) (insert (make-string width #\space)))
-          (let ((s (point)))
-            (skip-chars-forward " \t" (min (line-end-position) (+ s width)))
-            (delete-region s (point))))
-      (forward-line 1))
-    (goto-char beg)
-    (evil--first-non-blank)))
+(define (evil--shift-block beg end columns)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target))
+            (rows (evil--block-ranges beg end)) (edge (evil--block-left-column beg end))
+            (edits (save-excursion
+                     (filter-map (lambda (r)
+                                   (let ((p (car r)))
+                                     (goto-char p)
+                                     (indent--margin p (vector-ref (display-row-at p) 0) columns #f edge)))
+                                 rows))))
+       (apply-buffer-edits! (list->vector edits) target)
+       (goto-char (caar rows))))))
+
+(define (evil--shift beg end count right #!optional type)
+  "Shift the lines or block from BEG to END by COUNT steps of evil-shift-width."
+  (let ((columns (* (or count 1) evil-shift-width (if right 1 -1))))
+    (if (eq? type 'block) (evil--shift-block beg end columns)
+        (begin (indent--shift beg end columns #f)
+               (goto-char beg)
+               (evil--first-non-blank)))))
 
 (evil-define-operator (evil-shift-right beg end type count)
   "Indent the lines from BEG to END by evil-shift-width columns (>)."
   (interactive "<R><c>")
-  (evil--shift beg end count #t))
+  (evil--shift beg end count #t type))
 
 (evil-define-operator (evil-shift-left beg end type count)
   "Remove evil-shift-width columns of indentation from the lines (<)."
   (interactive "<R><c>")
-  (evil--shift beg end count #f))
+  (evil--shift beg end count #f type))
 
 (evil-define-operator (evil-indent beg end type)
   "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
-  (cond ((lisp-buffer?) (indent-region beg end))
-        ((syntax-indent-region beg end))
-        (else (message "No indentation rules for ~a" (major-mode))))
+  (indent--by-mode beg end)
+  (when (lisp-buffer?) (deactivate-mark!))
   (goto-char beg)
   (evil--first-non-blank))
 
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-shift-right evil-shift-left evil-indent))
+
+(define (evil--fill beg end save-place?)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target))
+            (p (point))
+            (a (max (point-min) (%absolute-line-position (line-number-at-pos beg))))
+            (z (save-excursion
+                 (goto-char (max beg (- end 1)))
+                 (min (point-max) (+ 1 (line-end-position)))))
+            (groups (fill--region-groups a z)))
+       (fill--apply groups target (if save-place? p z))
+       (unless save-place?
+         (when (and (> (point) a) (bolp)) (backward-char 1))
+         (back-to-indentation))))))
+
+(evil-define-operator (evil-fill beg end type)
+  "Fill the lines selected by the motion or selection (gq)."
+  (evil--fill beg end #f))
+
+(evil-define-operator (evil-fill-and-keep-point beg end type)
+  "Fill the selected lines, keeping the cursor on its original text (gw)."
+  (evil--fill beg end #t))
+
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-fill evil-fill-and-keep-point))
+
+(define (evil--case beg end type convert)
+  (if (eq? type 'block) (evil--transform-block beg end convert)
+      (case--region beg end convert beg)))
+
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."
-  (if (eq? type 'block) (evil--transform-block beg end string-upcase)
-      (begin (upcase-region beg end) (goto-char beg))))
+  (evil--case beg end type string-upcase))
 
 (evil-define-operator (evil-downcase beg end type)
   "Make the text from BEG to END lower case (gu)."
-  (if (eq? type 'block) (evil--transform-block beg end string-downcase)
-      (begin (downcase-region beg end) (goto-char beg))))
+  (evil--case beg end type string-downcase))
 
 (evil-define-operator (evil-invert-case beg end type)
   "Toggle the case of the text from BEG to END (g~)."
-  (if (eq? type 'block) (evil--transform-block beg end (lambda (s) (string-map evil--invert-char-case s)))
-      (begin (evil--transform-region beg end evil--invert-char-case) (goto-char beg))))
+  (evil--case beg end type (lambda (s) (string-map evil--invert-char-case s))))
 
 (evil-define-operator (evil-rot13 beg end type)
   "Rotate the letters from BEG to END by 13 places (g?)."
-  (if (eq? type 'block) (evil--transform-block beg end (lambda (s) (string-map evil--rot13-char s)))
-      (begin (evil--transform-region beg end evil--rot13-char) (goto-char beg))))
+  (evil--case beg end type (lambda (s) (string-map evil--rot13-char s))))
+
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-upcase evil-downcase evil-invert-case evil-rot13))
 
 (evil-define-operator (evil-replace-region beg end type char #!optional target)
   "Replace every character from BEG to END with CHAR (r in Visual state)."
@@ -378,8 +414,8 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-invert-char count)
   "Toggle the case of COUNT characters and move past them (~)."
   (interactive "<c>")
-  (let ((end (min (+ (point) (or count 1)) (line-end-position))))
-    (evil--transform-region (point) end evil--invert-char-case)
-    (goto-char end)))
+  (let* ((beg (point))
+         (end (grapheme-offset-position beg (or count 1) (min (point-max) (text--content-end (line-end-position))))))
+    (case--region beg end (lambda (s) (string-map evil--invert-char-case s)) end)))
 
 (provide 'evil-edit)

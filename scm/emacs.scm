@@ -90,25 +90,39 @@ minibuffer aside."
 
 ;;;; Words
 
+(define (text--high-surrogate? c) (and c (<= #xd800 (char->integer c) #xdbff)))
+(define (text--low-surrogate? c) (and c (<= #xdc00 (char->integer c) #xdfff)))
+
+(define (text--content-end e)
+  (if (and (eqv? (char-after e) #\newline) (eqv? (char-before e) #\return)) (- e 1) e))
+
+(define (word--position p n #!optional exact?)
+  (let* ((forward? (positive? n)) (limit (if forward? (point-max) (point-min)))
+         (step (if forward? 1 -1)))
+    ;; An attached accent belongs to its letter; an isolated accent isn't a word.
+    (define (skip p word?)
+      (if (= p limit) p
+          (let* ((next (or (grapheme-offset-position p step limit #t)
+                           (user-error "The accessible range splits a grapheme")))
+                 (at (if forward? p next)))
+            (if (eq? word? (word-char? (char-after at))) (skip next word?) p))))
+    (let loop ((p p) (left (abs n)))
+      (if (zero? left) p
+          (let ((start (skip p #f)))
+            (if (= start limit) (and (not exact?) limit)
+                (loop (skip start #t) (- left 1))))))))
+
 (define-command (forward-word #!optional n)
   "Move point forward N words, or backward if N is negative."
   (interactive "^p")
-  (let ((n (or n 1)))
-    (if (< n 0)
-        (backward-word (- n))
-        (dotimes (_ n)
-          (while (and (not (eobp)) (not (word-char? (char-after)))) (forward-char 1))
-          (while (and (not (eobp)) (word-char? (char-after))) (forward-char 1))))))
+  (goto-char (word--position (point) (or n 1)))
+  #f)
 
 (define-command (backward-word #!optional n)
   "Move point backward N words."
   (interactive "^p")
-  (let ((n (or n 1)))
-    (if (< n 0)
-        (forward-word (- n))
-        (dotimes (_ n)
-          (while (and (not (bobp)) (not (word-char? (char-before)))) (backward-char 1))
-          (while (and (not (bobp)) (word-char? (char-before))) (backward-char 1))))))
+  (goto-char (word--position (point) (- (or n 1))))
+  #f)
 
 (define-command (kill-word n)
   "Kill text from point to the end of the Nth word."
@@ -126,21 +140,39 @@ minibuffer aside."
         (let ((n (quotient (+ lo hi 1) 2)))
           (if (equal-edge? n) (loop n hi) (loop lo (- n 1)))))))
 
-(define (case--region start end convert)
-  (let* ((old (buffer-substring start end))
-         (new (convert old)))
-    (unless (string=? old new)
-      ;; Leave anchors on unchanged text alone, even for a sparse edit in a long region.
-      (let* ((beg (min (if (marker? start) (marker-position start) (truncate start))
-                       (if (marker? end) (marker-position end) (truncate end))))
-             (old-len (string-length old))
-             (new-len (string-length new))
-             (common (min old-len new-len))
-             (pre (case--common-length common (lambda (n) (string-prefix? (substring old 0 n) new))))
-             (suf (case--common-length (- common pre) (lambda (n) (string-suffix? (substring old (- old-len n)) new)))))
-        (save-excursion
-          (replace-region (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf)))))))
+(define (case--slice-edge text index)
+  (if (and (> index 0) (< index (string-length text))
+           (text--high-surrogate? (string-ref text (- index 1)))
+           (text--low-surrogate? (string-ref text index)))
+      (- index 1) index))
+
+(define (case--region start end convert #!optional place)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target)) (old (buffer-substring start end))
+            (new (convert old))
+            (beg (min (if (marker? start) (marker-position start) (truncate start))
+                      (if (marker? end) (marker-position end) (truncate end))))
+            (old-len (string-length old)) (new-len (string-length new)))
+       (check-edit-line-range! beg (+ beg old-len) #t)
+       (if (string=? old new)
+           (when place (goto-char (grapheme-start-position place)))
+           ;; Keep the unchanged edges, but never leave half a scalar behind.
+           (let* ((common (min old-len new-len))
+                  (pre (case--slice-edge old
+                                         (case--common-length common (lambda (n) (string-prefix? (substring old 0 n) new)))))
+                  (suffix (case--common-length (- common pre) (lambda (n) (string-suffix? (substring old (- old-len n)) new))))
+                  (stop (- old-len suffix))
+                  (suf (if (= (case--slice-edge old stop) stop) suffix (- suffix 1)))
+                  (mapped (and place (if (>= place (+ beg old-len)) (+ place (- new-len old-len)) place))))
+             (apply-buffer-edits!
+              (vector (vector (+ beg pre) (+ beg (- old-len suf)) (substring new pre (- new-len suf))))
+              target (lambda () (goto-char (grapheme-start-position (or mapped (point)))))))))))
   #f)
+
+(define (case--word n convert)
+  (let* ((p (point)) (end (word--position p n)))
+    (case--region p end convert (if (negative? n) p end))))
 
 (define-command (upcase-region start end)
   "Convert the region to upper case."
@@ -160,64 +192,334 @@ minibuffer aside."
 (define-command (upcase-word n)
   "Convert the next N words to upper case."
   (interactive "*p")
-  (upcase-region (point) (begin (forward-word n) (point))))
+  (case--word n string-upcase))
 
 (define-command (downcase-word n)
   "Convert the next N words to lower case."
   (interactive "*p")
-  (downcase-region (point) (begin (forward-word n) (point))))
+  (case--word n string-downcase))
 
 (define-command (capitalize-word n)
   "Capitalize the next N words."
   (interactive "*p")
-  (capitalize-region (point) (begin (forward-word n) (point))))
+  (case--word n string-titlecase))
+
+;;;; Indentation
+
+(define (indent--range beg end)
+  ;; Check marker ownership before converting either endpoint.
+  (line-number-at-pos beg)
+  (line-number-at-pos end)
+  (let* ((a (if (marker? beg) (marker-position beg) (truncate beg)))
+         (z (if (marker? end) (marker-position end) (truncate end)))
+         (lo (min a z)) (last (max lo (- (max a z) 1))))
+    (check-edit-line-range! lo last)
+    (save-excursion
+      (goto-char lo)
+      (let ((s (line-beginning-position)))
+        (cons (if (< s (point-min)) (+ (line-end-position) 1) s) last)))))
+
+(define (indent--by-mode beg end)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target)) (p (point))
+            (range (indent--range beg end)) (a (car range)) (z (cdr range))
+            (lisp? (lisp-buffer?))
+            (rows (syntax-indentation (min a z) (min (point-max) (+ z 1)) (if lisp? 'lisp 'tree))))
+       (unless rows (user-error "No indentation rules for ~a" (major-mode)))
+       (cond
+        ((> a z) #f) ; the only row's margin was outside the restriction
+        (lisp? (apply-buffer-edits! rows target))
+        (else
+         (let loop ((i 0) (delta 0) (point #f) (edits '()))
+           (if (= i (vector-length rows))
+               (apply-buffer-edits! (list->vector (reverse edits)) target
+                                    (and point (lambda () (goto-char point))))
+               (let* ((row (vector-ref rows i)) (s (vector-ref row 0)) (e (vector-ref row 1))
+                      (text (vector-ref row 2)) (len (string-length text)))
+                 (loop (+ i 1) (+ delta (- len (- e s)))
+                       (if (<= s p e) (+ s delta len) point)
+                       (if (string=? text (buffer-substring s e)) edits (cons row edits))))))))))))
+
+;; Physical tabs occupy cells up to the next multiple of eight, independently
+;; of tab-width (the interval used by the soft TAB command).
+(define (indent--padding from to)
+  (let ((tabs (if indent-tabs-mode (- (quotient to 8) (quotient from 8)) 0)))
+    (if (zero? tabs) (make-string (- to from) #\space)
+        (string-append (make-string tabs #\tab) (make-string (modulo to 8) #\space)))))
+
+;; Shift the whitespace at P, never taking cells before the requested EDGE
+;; (which can land inside a tab). The caller preserves point over the scan.
+(define (indent--margin p end columns absolute? edge)
+  (and (< p end) (or absolute? (not (zero? columns)))
+       (let ((start (displayed-column-at p)))
+         (skip-chars-forward " \t" end)
+         (let* ((q (point))
+                (old (if (= p q) start (vector-ref (scan-display-column p q start +inf.0) 1)))
+                (floor (if edge (max start (min edge old)) start))
+                (to (if absolute? (+ start columns) (max floor (+ old columns)))))
+           (and (or absolute? (not (= old to)))
+                (let ((text (indent--padding start to)))
+                  (and (or (not (= old to)) (not (string=? text (buffer-substring p q))))
+                       (vector p q text))))))))
+
+(define (indent--shift beg end columns absolute?)
+  (call-with-checked-text-write
+   (lambda ()
+     (let ((target (capture-buffer-edit-target)) (range (indent--range beg end)))
+       (apply-buffer-edits!
+        (save-excursion
+          (let loop ((p (car range)) (plan '()))
+            (if (> p (cdr range)) (list->vector (reverse plan))
+                (begin
+                  (goto-char p)
+                  (let* ((line-end (line-end-position))
+                         (e (min (point-max) (text--content-end line-end)))
+                         (row (indent--margin p e columns absolute? #f)))
+                    (loop (+ line-end 1) (if row (cons row plan) plan)))))))
+        target)))))
+
+(define-command (indent-region beg end #!optional column)
+  "Indent the region by its mode's rules, or to an absolute COLUMN with a prefix."
+  (interactive "*r\nP")
+  (if column
+      (let ((col (if (vector? column) (prefix-numeric-value column) column)))
+        (unless (and (exact-integer? col) (>= col 0)) (user-error "Expected a non-negative indentation column"))
+        (indent--shift beg end col #t))
+      (indent--by-mode beg end))
+  (deactivate-mark!))
+
+(define-command (indent-rigidly beg end columns)
+  "Shift the lines in the region by COLUMNS, negative to remove indentation."
+  (interactive "*r\np")
+  (indent--shift beg end columns #f))
+
+(define-command (dedent-region beg end columns)
+  "Remove COLUMNS of leading indentation from the lines in the region."
+  (interactive "*r\np")
+  (indent-rigidly beg end (- (abs columns))))
 
 ;;;; Paragraphs
 
-(define fill--indent (regexp "^[ \t]*"))
-(define fill--opener (regexp "^[ \t]*((?:;+|#+|//+|>)\\s?)"))
-(define fill--whitespace (regexp "\\s+"))
+(defvar fill-column 70 "Column at which to wrap paragraphs or auto-fill.")
+(defvar fill-prefix #f "An explicit leader repeated when filling lines that start with it.")
+(defvar sentence-end-double-space #t "Preserve two spaces after sentence punctuation when filling.")
 
-(define (fill--paragraph-edge pos bound step line-edge clamp)
-  (let loop ((pos pos))
-    (if (= pos bound) pos
-        (let ((next (+ pos step)))
-          (goto-char next)
-          (let ((edge (clamp bound (line-edge))))
-            (if (string-null? (string-trim (buffer-substring next edge))) pos (loop edge)))))))
+(define-minor-mode auto-fill-mode
+  "Toggle wrapping as you type past fill-column (SPC y a). The state is auto-fill-enabled."
+  :pretty "Auto fill" :lighter " Fill")
 
-(define (fill--wrap paragraph width)
-  (let* ((open (regexp-match fill--opener paragraph))
-         (prefix (if open (cadr open) ""))
-         (leader (string-append (car (regexp-match fill--indent paragraph)) prefix))
-         (strip (if open (regexp (string-append "^[ \t]*(?:" (regexp-quote (string-trim prefix)) "\\s?)?"))
-                    fill--indent))
-         (body (string-join (map (lambda (line) (regexp-replace strip line "")) (string-split paragraph #\newline)) " "))
-         (available (- width (string-length leader))))
-    (let loop ((words (regexp-split fill--whitespace (string-trim body))) (line "") (lines '()))
-      (cond ((null? words)
-             (string-join (reverse (if (string-null? line) lines (cons (string-append leader line) lines))) "\n"))
-            ((string-null? line) (loop (cdr words) (car words) lines))
-            ((> (+ (string-length line) 1 (string-length (car words))) available)
-             (loop (cdr words) (car words) (cons (string-append leader line) lines)))
-            (else (loop (cdr words) (string-append line " " (car words)) lines))))))
+(define (fill--column)
+  (let ((n (if (string? fill-column) (string->number fill-column) fill-column)))
+    (if (and (real? n) (not (nan? n)) (not (zero? n))) n 70)))
+
+(define (fill--typed-space spaces)
+  (and auto-fill-enabled
+       (let* ((p (point)) (start (max (point-min) (line-beginning-position)))
+              (text (buffer-substring start p)))
+         (and (> (display-string-column spaces (display-string-column text)) (fill--column))
+              (let ((row (fill--line start text (fill--rules) #t)))
+                (and row
+                     (let* ((body (+ start (string-length (vector-ref row 2))))
+                            (break (save-excursion
+                                     (skip-chars-backward " \t" body)
+                                     (skip-chars-backward "^ \t" body)
+                                     (let ((end (point)))
+                                       (skip-chars-backward " \t" body)
+                                       (and (> (point) body) (cons (point) end))))))
+                       (and break
+                            (begin
+                              (call-with-checked-text-write
+                               (lambda ()
+                                 (check-edit-line-range! p p)
+                                 (apply-buffer-edits!
+                                  (vector (vector (car break) (cdr break)
+                                                  (string-append (%line-terminator p) (vector-ref row 3)))
+                                          (vector p p spaces))
+                                  (capture-buffer-edit-target))))
+                              #t)))))))))
+
+(unless self-insert-handlers (set! self-insert-handlers (make-string-hash-table)))
+(defvar fill--installed-space-handler #f)
+(let ((previous (hash-table-ref/default self-insert-handlers " " #f)))
+  (unless (and previous (eq? previous fill--installed-space-handler))
+    (set! fill--installed-space-handler
+          (lambda (spaces) (or (fill--typed-space spaces) (and previous (previous spaces)))))
+    (hash-table-set! self-insert-handlers " " fill--installed-space-handler)))
+
+(define fill--prose-leader (regexp "^([ \t]*)(;+|#+|//+|>+)?[ \t]*"))
+(define fill--item (regexp "^(?:[-+*]|[0-9]+[.)])(?:[ \t]+|$)"))
+(define fill--spaces (regexp "(\\s+)"))
+(define fill--newline (regexp "(\\r?\\n)"))
+(define fill--sentence-end (regexp "[.!?][\"')\\]]*$"))
+
+(define (fill--rules)
+  ;; In prose the conventional punctuation is literal. In a language mode
+  ;; it must also be that mode's line opener, in an actual comment.
+  (and (or (lisp-buffer?) (derived-mode-p 'prog-mode))
+       (let* ((syntax (comment-syntax)) (open (car syntax)))
+         (cons (regexp (string-append "^([ \t]*)(" (if open (comment--opener-re open) "(?!)") ")?[ \t]*"))
+               syntax))))
+
+(define (fill--line start text rules typed?)
+  ;; A row records its source position, bytes, first and continuation leaders.
+  ;; A separator (including a bare comment opener or list marker) has no row.
+  (let* ((m (regexp-match (if rules (car rules) fill--prose-leader) text))
+         (base (car m)) (marker (caddr m))
+         (rest (substring text (string-length base)))
+         (list-marker (regexp-match fill--item rest))
+         (configured (and (string? fill-prefix) (not (string-null? fill-prefix))
+                          (not (string-contains fill-prefix "\n")) (not (string-contains fill-prefix "\r"))
+                          fill-prefix))
+         (explicit? (and configured (not list-marker) (string-prefix? configured text)
+                         (or (not marker) (string-prefix? (string-trim-right base) configured))))
+         (prefix (if explicit? configured base))
+         (tail (if explicit? (substring text (string-length prefix)) rest))
+         (item (or list-marker (and explicit? (regexp-match fill--item tail))))
+         (leader (if item (string-append prefix (car item)) prefix)))
+    (and (not (string-null? (string-trim (if item (substring tail (string-length (car item))) tail))))
+         (not (and configured (string=? (string-trim-right text) (string-trim-right configured))))
+         (or (not rules)
+             (let ((kind (syntax-text-class-at (+ start (string-length (cadr m))))))
+               (if marker
+                   (and (eq? kind 'comment)
+                        (not (and (cadddr rules) (string-contains text (cadddr rules)))))
+                   (and (not typed?) (eq? kind 'code)
+                        ;; An inline opener or block delimiter must not move
+                        ;; to another row or swallow the following code.
+                        (not (any (lambda (delim) (and delim (string-contains text delim))) (cdr rules)))))))
+         (vector start text leader
+                 (cond (item (string-append prefix
+                                            (make-string (- (display-string-column leader)
+                                                            (display-string-column prefix)) #\space)))
+                       ;; A prose paragraph may have an unprefixed first row
+                       ;; and an explicit hanging prefix. Never introduce a
+                       ;; comment or list marker this way.
+                       ((and configured (not explicit?) (not rules) (not marker)
+                             (not (caddr (regexp-match fill--prose-leader configured)))
+                             (not (regexp-match fill--item (string-trim configured)))) configured)
+                       (else leader))))))
+
+(define (fill--continues? left right)
+  (and left right (string=? (vector-ref left 3) (vector-ref right 2))))
+
+(define (fill--region-groups beg end)
+  (unless (= beg end) (check-edit-line-range! beg (- end 1)))
+  (let ((rules (fill--rules)))
+    (let loop ((lines (regexp-split fill--newline (buffer-substring beg end)))
+               (at beg) (group '()) (groups '()))
+      (let* ((text (car lines)) (row (fill--line at text rules #f))
+             (join? (and (pair? group) (fill--continues? (car group) row)))
+             (groups (if (or join? (null? group)) groups (cons (reverse group) groups)))
+             (group (cond (join? (cons row group)) (row (list row)) (else '()))))
+        (if (null? (cdr lines)) (reverse (if (null? group) groups (cons (reverse group) groups)))
+            (loop (cddr lines) (+ at (string-length text) (string-length (cadr lines))) group groups))))))
+
+(define (fill--paragraph-rows)
+  (let ((lo (point-min)) (hi (point-max)) (rules (fill--rules)))
+    (define (row)
+      (let ((s (max lo (line-beginning-position)))
+            (e (min hi (text--content-end (line-end-position)))))
+        (fill--line s (buffer-substring s e) rules #f)))
+    (save-excursion
+      (let ((here (row)) (p (point)))
+        (and here
+             (let above ((rows (list here)))
+               (let ((prev (and (> (vector-ref (car rows) 0) lo)
+                                (begin (goto-char (- (vector-ref (car rows) 0) 1)) (row)))))
+                 (if (fill--continues? prev (car rows)) (above (cons prev rows))
+                     (begin
+                       (goto-char p)
+                       (let below ((last here) (rest '()))
+                         (let* ((e (line-end-position))
+                                (next (and (< e hi) (begin (goto-char (+ e 1)) (row)))))
+                           (if (fill--continues? last next) (below next (cons next rest))
+                               (append rows (reverse rest))))))))))))))
+
+(define (fill--wrap rows width newline point)
+  ;; While emitting each unchanged word, translate an interior point by its
+  ;; offset in that word rather than its old offset in the paragraph.
+  (let* ((row (car rows)) (start (vector-ref row 0)) (leader (vector-ref row 2))
+         (continuation (vector-ref row 3)) (line-break (string-append newline continuation))
+         (margin (display-string-column continuation))
+         (initial (save-excursion
+                    (goto-char start)
+                    (let ((bol (max (point-min) (line-beginning-position))))
+                      (if (= bol start) 0 (display-string-column (buffer-substring bol start))))))
+         (column (display-string-column leader initial))
+         (used (string-length leader)) (parts (list leader)) (previous #f)
+         (mapped (and (<= start point (+ start used)) (- point start))))
+    (for-each
+     (lambda (row)
+       (let* ((prefix (string-length (vector-ref row 2)))
+              (at (+ (vector-ref row 0) prefix))
+              (body (substring (vector-ref row 1) prefix)))
+         (let loop ((tokens (regexp-split fill--spaces body)) (at at) (gap "\n"))
+           (let* ((word (car tokens)) (length (string-length word)))
+             (unless (zero? length)
+               (let* ((sep (cond ((not previous) "")
+                                 ((and sentence-end-double-space
+                                       (or (> (string-length gap) 1) (string=? gap "\n"))
+                                       (regexp-match fill--sentence-end previous)) "  ")
+                                 (else " ")))
+                      (cells (display-string-column word))
+                      (next (+ column (string-length sep) cells))
+                      (wrap? (and previous (> next width)))
+                      (before (if wrap? line-break sep))
+                      (offset (+ used (string-length before))))
+                 (when (and (not mapped) (<= start point (+ at length)))
+                   (set! mapped (+ offset (max 0 (- point at)))))
+                 (set! parts (cons word (cons before parts)))
+                 (set! used (+ offset length))
+                 (set! column (if wrap? (+ margin cells) next))
+                 (set! previous word)))
+             (when (pair? (cdr tokens))
+               (let ((gap (cadr tokens)))
+                 (loop (cddr tokens) (+ at length (string-length gap)) gap)))))))
+     rows)
+    (cons (string-join (reverse parts) "") (or mapped used))))
+
+(define (fill--apply groups target p)
+  (let ((width (fill--column)))
+    (let loop ((groups groups) (plan '()) (delta 0) (point p))
+      (if (null? groups)
+          (let ((place (lambda () (goto-char (grapheme-start-position point)))))
+            (if (null? plan) (place)
+                (apply-buffer-edits! (list->vector (reverse plan)) target place)))
+          (let* ((rows (car groups)) (a (vector-ref (car rows) 0))
+                 (last (car (last-pair rows))) (z (+ (vector-ref last 0) (string-length (vector-ref last 1))))
+                 (result (fill--wrap rows width (%line-terminator a) p))
+                 (text (car result))
+                 (change (- (string-length text) (- z a))))
+            (if (and (zero? change) (string=? (buffer-substring a z) text))
+                (loop (cdr groups) plan delta point)
+                (loop (cdr groups) (cons (vector a z text) plan) (+ delta change)
+                      (cond ((>= p z) (+ point change)) ((>= p a) (+ a delta (cdr result))) (else point)))))))))
+
+(define-command (fill-region beg end)
+  "Wrap paragraphs in the region to fill-column, preserving separators, comment and list leaders."
+  (interactive "*r")
+  (call-with-checked-text-write
+   (lambda ()
+     (line-number-at-pos beg)
+     (line-number-at-pos end)
+     (let* ((target (capture-buffer-edit-target)) (p (point))
+            (a (if (marker? beg) (marker-position beg) (truncate beg)))
+            (z (if (marker? end) (marker-position end) (truncate end)))
+            (groups (fill--region-groups (min a z) (max a z))))
+       (fill--apply groups target p))))
+  #f)
 
 (define-command (fill-paragraph)
   "Re-wrap the accessible paragraph at point to fill-column (SPC y w)."
   (interactive "*")
-  (let* ((lo (point-min)) (hi (point-max))
-         (bol (max lo (line-beginning-position)))
-         (eol (min hi (line-end-position))))
-    (unless (string-null? (string-trim (buffer-substring bol eol)))
-      (let* ((range (save-excursion
-                      (cons (fill--paragraph-edge bol lo -1 line-beginning-position max)
-                            (fill--paragraph-edge eol hi 1 line-end-position min))))
-             (beg (car range)) (end (cdr range))
-             (paragraph (buffer-substring beg end))
-             (column (if (string? fill-column) (string->number fill-column) fill-column))
-             (text (fill--wrap paragraph (if (and (real? column) (not (zero? column))) column 70))))
-        (unless (string=? paragraph text)
-          (replace-region beg end text)))))
+  (call-with-checked-text-write
+   (lambda ()
+     (let ((target (capture-buffer-edit-target)) (rows (fill--paragraph-rows)))
+       (when rows
+         (let* ((final (car (last-pair rows))) (end (+ (vector-ref final 0) (string-length (vector-ref final 1)))))
+           (check-edit-line-range! (vector-ref (car rows) 0) (- end 1))
+           (fill--apply (list rows) target (point)))))))
   #f)
 
 ;;;; Lines and editing
@@ -256,15 +558,97 @@ deletes nothing, and the brackets stay balanced (electric-pair-delete)."
         ((electric-pair-delete n #t) #t)
         (else (delete-char n))))
 
+;; Keep the separator at its original logical place and validate both
+;; replacements before changing either.
+(define (transpose--exchange a b s e p #!optional lines?)
+  (unless (<= a b s e) (user-error "The ranges to transpose overlap"))
+  (if lines? (check-edit-line-range! a (max a (- e 1))) (check-edit-line-range! a e #t))
+  (let* ((target (capture-buffer-edit-target))
+         (left (buffer-substring a b)) (right (buffer-substring s e)))
+    (apply-buffer-edits! (if (string=? left right) '#()
+                             (vector (vector a b right) (vector s e left)))
+                         target (lambda () (goto-char (grapheme-start-position p))))))
+
+(define (transpose--mark)
+  (or (mark) (user-error "Set the mark to choose the other item")))
+
+(define (transpose--units p n bound)
+  (or (grapheme-offset-position p n bound #t) (user-error "Not enough accessible characters to transpose")))
+
 (define-command (transpose-chars n)
-  "Swap the characters around point, then move forward.  At the end
-of a line, swap the two characters before point."
+  "Move the character before point across N characters (default one).
+On a line end with N=1 swap the two before it. With zero, swap the characters at point and mark."
   (interactive "*p")
-  (when (eolp) (backward-char 1))
-  (let ((c (char-before)))
-    (delete-char -1)
-    (forward-char 1)
-    (insert c)))
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((p (grapheme-start-position (point))) (lo (point-min)) (hi (point-max)))
+       (if (zero? n)
+           (let* ((m (grapheme-start-position (transpose--mark))) (start (min p m)) (next (max p m)))
+             (unless (= start next)
+               (transpose--exchange start (transpose--units start 1 hi) next (transpose--units next 1 hi) p)))
+           (let* ((at-end? (and (= n 1) (= p (min hi (text--content-end (line-end-position))))))
+                  (b (if at-end? (transpose--units p -1 lo) p))
+                  (a (transpose--units b -1 lo)))
+             (if (positive? n)
+                 (let ((end (transpose--units b n hi))) (transpose--exchange a b b end end))
+                 (let ((start (transpose--units a n lo))) (transpose--exchange start a a b start)))))))))
+
+(define (transpose--word-position p n)
+  (or (word--position p n #t) (user-error "Not enough accessible words to transpose")))
+
+(define (transpose--word p)
+  (let ((a (transpose--word-position p -1)))
+    (cons a (transpose--word-position a 1))))
+
+(define-command (transpose-words n)
+  "Drag the word preceding point across N words, keeping the separator.
+With zero, exchange the words preceding point and mark."
+  (interactive "*p")
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((p (point)) (word (transpose--word p)) (a (car word)) (b (cdr word)))
+       (cond ((zero? n)
+              (let* ((other (transpose--word (transpose--mark)))
+                     (left (if (< a (car other)) word other)) (right (if (eq? left word) other word)))
+                (unless (= (car left) (car right))
+                  (transpose--exchange (car left) (cdr left) (car right) (cdr right) p))))
+             ((positive? n)
+              (let* ((first (transpose--word-position b 1)) (next (transpose--word-position first -1))
+                     (end (if (= n 1) first (transpose--word-position first (- n 1)))))
+                (transpose--exchange a b next end end)))
+             (else
+              (let* ((previous (transpose--word-position a -1)) (end (transpose--word-position previous 1))
+                     (start (if (= n -1) previous (transpose--word-position previous (+ n 1)))))
+                (transpose--exchange start end a b start))))))))
+
+(define (transpose--line p offset)
+  (save-excursion
+    (goto-char p)
+    (unless (zero? (forward-line offset)) (user-error "Not enough accessible lines to transpose"))
+    (let ((a (line-beginning-position)) (b (line-end-position)))
+      (unless (<= (point-min) a b (point-max)) (user-error "Line crosses the accessible range"))
+      (cons a (text--content-end b)))))
+
+(define-command (transpose-lines n)
+  "Move the line before point across N lines, keeping their line endings.
+With a negative N move the current line backward; with zero exchange the lines at point and mark."
+  (interactive "*p")
+  (call-with-checked-text-write
+   (lambda ()
+     (let ((p (point)))
+       (cond ((zero? n)
+              (let* ((m (transpose--mark)) (left (transpose--line (min p m) 0)) (right (transpose--line (max p m) 0)))
+                (unless (= (car left) (car right))
+                  (transpose--exchange (car left) (cdr left) (car right) (cdr right) p #t))))
+             ((positive? n)
+              (let* ((left (transpose--line p -1)) (right (transpose--line p 0))
+                     (end (cdr (transpose--line p (- n 1)))))
+                (transpose--exchange (car left) (cdr left) (car right) end
+                                     (grapheme-offset-position end 1 (point-max)) #t)))
+             (else
+              (let ((start (car (transpose--line p n))) (end (cdr (transpose--line p -1)))
+                    (right (transpose--line p 0)))
+                (transpose--exchange start end (car right) (cdr right) start #t))))))))
 
 (define-command (back-to-indentation)
   "Move point to the first non-blank character on this line."
@@ -517,6 +901,7 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
    ("C-x C-x" . exchange-point-and-mark)
    ("C-x h" . mark-whole-buffer)
    ("C-t" . transpose-chars)         ("M-z" . zap-to-char)
+   ("M-t" . transpose-words)         ("C-x C-t" . transpose-lines)
    ("M-u" . upcase-word)             ("M-l" . downcase-word)
    ("M-c" . capitalize-word)
    ("M-\\" . delete-horizontal-space) ("M-SPC" . just-one-space)

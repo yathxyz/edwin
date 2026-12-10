@@ -7623,9 +7623,9 @@ indent queries and the editorconfig width, with rules for Rust, TypeScript and T
   A level is a tab under `indent-tabs-mode`, else `evil-shift-width` spaces: the language's `:indent`, or the
   `.editorconfig`'s `indent_size` and `indent_style`, which are applied after the mode. Only lines whose blanks
   differ are edited, so re-indenting formatted text makes no edit and leaves the buffer unmodified. The Scheme
-  primitives are `syntax-indent-line` and `syntax-indent-region BEG END` (`src/evil-core.ts`). They change only
-  leading blanks; nothing new reaches a process, a file or the network. One query covers the lines and the
-  non-blank line before them; what a base needs on one of those lines (its `@hang` nodes, a chain's roots, its
+  side uses `syntax-indent-line` for a typed line and `syntax-indentation START END 'tree` to plan
+  region edits. Both use the same leading-blank rules; no process, file or network access is involved.
+  One query covers the lines and the non-blank line before them; what a base needs on one of those lines (its `@hang` nodes, a chain's roots, its
   holder) comes from that query. One more query covers each line above them that a base is looked up on, and
   one each ERROR, once a re-indent (`errorOpens`, keyed by the ERROR's extent, the nested ERRORs it finds kept
   too). The review's first run queried the ERROR again from each line a base was looked up on, and a one-line

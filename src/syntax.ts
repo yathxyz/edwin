@@ -10,8 +10,8 @@
 
    Only the desktop program has host.syntax: in a web frame and in edwind (the Node host) Ed.syntax.tree gives
    null. Scheme reaches two things here: the extents of the nodes around a range (syntax-node-bounds, for expreg),
-   which only reads the tree, and the indentation of lines (syntax-indent-line, syntax-indent-region), which
-   changes only their leading blanks; nothing here starts a process or reads a file: the grammar is named, and the
+   which only reads the tree, and the leading whitespace proposed by its indentation rules. Nothing
+   here starts a process or reads a file: the grammar is named, and the
    native side loads it from the program's own bundle. What uses the trees: highlighting (lexSeg), imenu
    (consult-imenu's definitions, from the grammar's tags query), expreg (the nodes a selection grows by),
    indentation (TAB, =, RET, o and O, from the grammar's indents query) and fenced Markdown code (blockClasses:
@@ -900,9 +900,11 @@ function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shif
   }
 }
 
-function indents(b: EdBuffer, from: number, to: number, how?: IndentHow): Indents | null {
+function indents(b: EdBuffer, from: number, to: number, how?: IndentHow, strict = false): Indents | null {
   const r = indentPlan(b, from, to, how);
-  return r === TOO_MUCH_INDENT ? null : r;
+  if (r !== TOO_MUCH_INDENT) return r;
+  if (strict) return L.signal('user-error', 'Syntax indentation exceeds its output limit');
+  return null;
 }
 
 /* Re-indent the lines from the one holding FROM to the one holding TO by B's indents query, the blank ones too
@@ -910,8 +912,7 @@ function indents(b: EdBuffer, from: number, to: number, how?: IndentHow): Indent
    when B has none (indents; HOW as there). An oversized plan errors without changing the buffer. Point in a
    line's blanks goes to its first non-blank character. */
 function indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null {
-  const r = indentPlan(b, from, to, how);
-  if (r === TOO_MUCH_INDENT) return L.signal('user-error', 'Syntax indentation exceeds its output limit');
+  const r = indents(b, from, to, how, true);
   if (!r) return null;
   let n = 0;
   for (let i = r.starts.length - 1; i >= 0; i--) {

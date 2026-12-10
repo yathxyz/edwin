@@ -3779,13 +3779,15 @@ mod syntax_tests {
       const have = [...Object.keys(FIXTURES), 'python-mode'];
       if (JSON.stringify([...ruled].sort()) !== JSON.stringify([...have].sort()))
         errors.push(`modes with indents ${ruled} but fixtures for ${have}`);
-      /* The modes left without rules keep each line's blanks: no indents, = (syntax-indent-region) says it has none
-         and changes nothing, and RET takes the line above's blanks. */
+      /* Modes without a query keep each line's blanks: = reports that it has
+         no rules, and RET takes the line above's blanks. */
       for (const mode of modes.filter(m => Ed.syntax.grammarOf(m) && !ruled.includes(m))) {
         const text = 'a:\n   b: 1\n', b = buffer(mode, text);
         if (Ed.syntax.indents(b, 0, text.length) !== null) errors.push(`${mode}: indents without rules`);
-        if (S.evalString('(syntax-indent-region 1 (point-max))') !== false || b.rope.toString() !== text)
-          errors.push(`${mode}: = without rules: ${JSON.stringify(b.rope.toString())}`);
+        const point = b.pt = text.indexOf('1');
+        const refusal = S.evalString("(guard (e ((user-error? e) (error-message e))) (evil-indent 1 (point-max) 'line) #f)");
+        if (refusal !== `No indentation rules for ${mode}` || b.rope.toString() !== text || b.pt !== point)
+          errors.push(`${mode}: = without rules: ${JSON.stringify([refusal, b.rope.toString(), b.pt])}`);
         b.pt = text.indexOf('1') + 1;
         S.evalString('(evil-newline-and-indent)');
         if (b.rope.toString() !== 'a:\n   b: 1\n   \n') errors.push(`${mode}: RET without rules: ${JSON.stringify(b.rope.toString())}`);
@@ -3795,7 +3797,7 @@ mod syntax_tests {
         b.modified = false;
         const want = Ed.syntax.indents(b, 0, text.length);
         if (!want) { errors.push(`${mode}: no indent rules`); continue; }
-        if (Ed.syntax.indent(b, 0, text.length, false) === null) errors.push(`${mode}: no indent rules`);
+        S.evalString('(indent-region 1 (point-max))');
         if (b.ver !== ver || b.modified || b.rope.toString() !== text)
           errors.push(`${mode}: re-indenting the formatted text changed it: ${firstDiff(b.rope.toString(), text)}`);
         /* Its blanks taken away but where the rules keep them; in an offside language only in the lines that begin
@@ -3803,7 +3805,7 @@ mod syntax_tests {
         const lines = text.split('\n'), inside = OFFSIDE.has(mode) ? bracketed(text) : null;
         const bare = lines.map((l, i) => want.want[i] === null || (inside && !inside[i]) ? l : l.replace(/^[ \t]+/, '')).join('\n');
         const r = buffer(mode, bare);
-        Ed.syntax.indent(r, 0, bare.length, false);
+        S.evalString('(indent-region 1 (point-max))');
         if (r.rope.toString() !== text) errors.push(`${mode}: re-indenting the bare text as a region: ${firstDiff(r.rope.toString(), text)}`);
         const l = buffer(mode, bare);
         for (let ls = 0; ls < l.rope.length; ls = Ed.eol(l.rope, ls) + 1) Ed.syntax.indent(l, ls, ls, false);

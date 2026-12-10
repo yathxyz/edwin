@@ -133,6 +133,7 @@ test('isearch preserves flat-string start semantics for non-index points', async
     for (const k of [`<cmd:isearch-${dir}>`, key, 'RET']) ed.Ed.feedKey(k);
     await ed.Ed.whenIdle();
     assert.equal(b.pt, point);
+    assert.doesNotMatch(ed.E.echo, /Internal error/);
   });
   await t.test('backward from a fraction beyond the last 64 Ki window', async () => {
     b.text = 'x'.repeat(69999) + 'A';

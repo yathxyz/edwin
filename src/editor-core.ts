@@ -1223,9 +1223,11 @@ function boundedListOccurrence(display: EdBuffer) {
 
 // Edit ranges, unlike motion keys, use natural line endpoints and must fit
 // in the active hit. A slice boundary is neither a line break nor EOF.
-function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null {
-  const t = inlineRunning?.view === b && inlineRunning.list ? inlineRunning : null;
-  const display = t?.source ?? b;
+function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, requested?: readonly [number, number]): [number, number] | null {
+  const typed = inBufferEditPlan(b) && editReplay!.handler ? editReplay : undefined;
+  const context = typed?.pin.buffer ?? b;
+  const t = inlineRunning?.view === context && inlineRunning.list ? inlineRunning : null;
+  const display = t?.source ?? context;
   if (!display.excerptList) return null;
   const command = listCommands.get(display), language = t?.list;
   const item = language?.item ?? command?.occ ?? listOccurrence(display);
@@ -1236,14 +1238,17 @@ function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [n
     owner = item.source;
     rope = owner.rope;
     const draft = language ? language.draft : command?.draft;
-    if (draft?.ops.length) {
-      rope = rope.fork();
-      for (const [pos, del, ins] of draft.ops) rope.splice(pos, del.length, ins);
-    }
     offset = language ? item.lo : item.start - item.base;
+    if (draft?.ops.length || typed?.ops.length) {
+      rope = rope.fork();
+      if (draft) for (const [pos, del, ins] of draft.ops) rope.splice(pos, del.length, ins);
+      if (typed) for (const [pos, del, ins] of typed.ops) rope.splice(pos + offset, del.length, ins);
+    }
     lo = Math.max(lo, item.lo - offset);
     hi = Math.min(hi, item.hi - offset + rope.length - owner.rope.length);
   }
+  if (requested && requested.some(p => p < lo || p > hi))
+    return denyList(display, 'The requested line edit extends beyond the accessible occurrence');
   const [a, z] = resolve(rope, offset, owner);
   if (Math.min(a, z) - offset < lo || Math.max(a, z) - offset > hi)
     return denyList(display, 'The requested line edit extends beyond the accessible occurrence');
@@ -1515,7 +1520,7 @@ class BufferEditTarget implements EdBufferEditTarget {
       (b.rope === this.rope || staged && !!this.list && b.excerptList === this.list && !!readableListDraft(b)) &&
       (staged || b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
       (this.mini ? E.mini === this.mini && b === E.minibuf :
-        this.fence ? this.fence(b) : inBufferEditPlan(b) || E.buffers.includes(b));
+        this.fence ? this.fence(b) : inBufferEditPlan(b) || editReplay?.outer?.draft === b || E.buffers.includes(b));
   }
   validate(staged = false) {
     if (!this.live(staged)) signal('user-error', this.fence ?
@@ -1528,6 +1533,7 @@ type EcExcerptCommand = {
   view: EdBuffer; source: EdBuffer; ver: number; viewVer: number; rope: Rope;
   window: EdWindow | null; frame: EdFrame | null; generation: number;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
+  evilState: EdBuffer['evilState'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
   guard?: (() => boolean) | null; sharedHistory?: EdGuardHistory; historyUndo?: boolean; delivered?: number;
   afterEdit?: (() => void)[];
@@ -1620,7 +1626,7 @@ function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCo
     window: window?.buffer === b || inlineFacades.has(b) && window?.buffer === source ? window : null, frame: E.frame,
     guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     generation: selectionGeneration,
-    pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, name };
+    pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, evilState: b.evilState, name };
   excerptCommands.set(b, c);
   return c;
 }
@@ -2008,7 +2014,7 @@ function openListCommand(b: EdBuffer, name: SchemeValue = false) {
   const c: EcListCommand = { view: b, occ, source, ver: source.ver, rope: source.rope, sourceRestriction: source.restriction,
     guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     viewVer: b.ver, viewRestriction: b.restriction, window: selWin(), frame: E.frame, generation: selectionGeneration, pt: b.pt,
-    mark: b.mark, active: b.markActive, visual: b.visual, name };
+    mark: b.mark, active: b.markActive, visual: b.visual, evilState: b.evilState, name };
   listCommands.set(b, c);
   return c;
 }
@@ -2599,6 +2605,8 @@ type EditReplay = {
   pin: BufferEditTarget; draft: EdBuffer; ops: EdAppliedOp[]; units: number;
   threads: WeakSet<SchemeThreadState>; marks: Set<string>;
   messages: string[]; messageUnits: number; effects: (() => void)[]; failed: boolean;
+  outer?: EditReplay;
+  handler?: { writer?: Rope; offset: number; occurrence?: EdListOccurrence };
 };
 let editReplay: EditReplay | undefined;
 // Scheme always has a thread state here, including its synchronous main thread.
@@ -2611,6 +2619,9 @@ function checkReplayWrite(b: EdBuffer) {
 }
 const inBufferEditPlan = (b = E.current) => editReplay?.draft === b;
 const inputBuffer = () => inBufferEditPlan() ? editReplay!.pin.buffer : E.current;
+function typedEditSource(b: EdBuffer) {
+  return editReplay?.handler && editReplay.draft === b ? editReplay.pin.buffer : b;
+}
 function requireLocalReplay(cmd: SchemeValue) {
   if ((inBufferEditPlan() || ownsEditReplay()) && (!L.prop(cmd, 'checked-edit-replay') || E.register === '+' || E.register === '*'))
     signal('user-error', `${L.cmdName(cmd)} is not available in a checked buffer replay`);
@@ -2629,7 +2640,24 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
     if (!n && !ins) continue;
     d.units += n + ins.length + 32;
     if (d.units > LOG_UNITS) signal('user-error', 'Checked replay exceeds the undo budget');
-    const removed = b.rope.splice(pos, n, ins);
+    const h = d.handler;
+    if (h && !h.writer) {
+      const owner = d.pin.buffer, o = h.occurrence;
+      if (owner.excerptList) {
+        if (!o) return denyList(owner, 'No writable live excerpt at point');
+        h.writer = o.source.rope.stage(o.start, o.end).local;
+        b.rope = owner.excerptList.draftReader(o, h.writer) as Rope;
+      } else if (owner.excerpt || rawLanguageBuffers.has(owner)) {
+        const range = rawLanguageBuffers.has(owner) ? inlineRunning?.list?.raw?.range : activeExcerpt(owner)?.range;
+        h.writer = b.rope = range && !range.projection && range.rope instanceof globalThis.Rope
+          ? range.rope.stage(range.start, range.end).local : new globalThis.Rope(b.rope.slice());
+      } else h.writer = b.rope = b.rope.fork();
+    }
+    const writer = h?.writer ?? b.rope, at = pos - (h?.offset ?? 0);
+    if (h?.occurrence && (at < h.occurrence.lo - h.occurrence.start ||
+        at + n > writer.length - (h.occurrence.end - h.occurrence.hi)))
+      return denyList(d.pin.buffer, 'Edit crosses the accessible excerpt occurrence');
+    const removed = writer.splice(at, n, ins);
     const op: EdAppliedOp = [pos, removed, ins];
     d.ops.push(op); out.push(op);
     b.ver++;
@@ -2640,22 +2668,25 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
   return out;
 }
 
-function beginBufferEditPlan() {
-  if (editReplay) {
-    if (!inBufferEditPlan()) return signal('user-error', 'Another checked replay owns this command');
-    const d = editReplay;
+function beginBufferEditPlan() { return openEditPlan(); }
+function openEditPlan(handler = false) {
+  const outer = editReplay;
+  if (outer && !inBufferEditPlan()) return signal('user-error', 'Another checked replay owns this command');
+  if (outer && !handler) {
+    const d = outer;
     let completed = false;
     return { commit() { completed = true; }, close() { if (!completed) d.failed = true; } };
   }
   const list = listLanguageDisplay(E.current) ?? (E.current.excerptList ? E.current : null);
-  if (list) return denyList(list, 'Visit the source to run a nested edit plan');
+  if (list && !handler) return denyList(list, 'Visit the source to run a nested edit plan');
   const pin = captureBufferEditTarget(), b = pin.buffer;
   pin.validate();
   const draft = new Buffer(' *edit plan*', false);
   const projection = b.excerpt;
-  if (projection && b.rope.length > LOG_UNITS)
+  if (!handler && projection && b.rope.length > LOG_UNITS)
     return signal('user-error', 'Projected text exceeds the checked replay budget');
-  draft.rope = projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
+  // A declining handler (usually a space below fill-column) need not copy any text.
+  draft.rope = handler ? b.rope : projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
   draft.pt = b.pt; draft.mark = b.mark; draft.markActive = b.markActive;
   draft.visual = b.visual; draft.mode = b.mode; draft.evilState = b.evilState;
   draft.readOnly = b.readOnly;
@@ -2665,6 +2696,11 @@ function beginBufferEditPlan() {
   if (b.textProperties) draft.textProperties = new Map([...b.textProperties].map(([key, runs]) => [key, runs.map(r => ({ ...r }))]));
   const d: EditReplay = { pin, draft, ops: [], units: 0, messages: [], messageUnits: 0, effects: [], failed: false,
     threads: new WeakSet([L.S.threadState!]), marks: new Set() };
+  if (handler) {
+    const occurrence = b.excerptList ? listCommands.get(b)?.occ ?? listOccurrence(b) ?? undefined : undefined;
+    d.handler = { occurrence, offset: occurrence?.base ?? 0 };
+    d.outer = outer;
+  }
   const saved = [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
     E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] as const;
   const event = L.get('last-command-event');
@@ -2674,7 +2710,7 @@ function beginBufferEditPlan() {
   editReplay = d; E.current = draft;
   const close = () => {
     if (editReplay !== d) return;
-    editReplay = undefined;
+    editReplay = outer;
     if (E.current === draft) E.current = b;
     [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
       E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] = saved;
@@ -2682,7 +2718,7 @@ function beginBufferEditPlan() {
   };
   return {
     close,
-    commit() {
+    commit(check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
       pin.validate();
       if (d.failed) return signal('user-error', 'A nested edit was refused; nothing was applied');
       const registers = E.registers, kills = E.killRing, killIdx = E.killIdx;
@@ -2692,6 +2728,7 @@ function beginBufferEditPlan() {
         if (ins !== b.rope.slice(oldStart, oldEnd)) edits.push({ pos: oldStart, del: oldEnd - oldStart, ins, target: start });
       }
       close();
+      if (edits.length) check?.(b, draft, edits);
       const placed = () => {
         b.pt = clampPoint(b, draft.pt); b.mark = draft.mark; b.markActive = draft.markActive;
         afterTextPublication(b, () => {
@@ -2708,6 +2745,30 @@ function beginBufferEditPlan() {
       if (edits.length) applyBufferEdits(b, edits, pin, placed); else placed();
     },
   };
+}
+
+function typedHandler(ch: string) {
+  const table = L.get('self-insert-handlers');
+  return table instanceof Map && table.get(ch);
+}
+let invokingTypedHandler = false;
+function dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
+  if (E.depth || invokingTypedHandler || count <= 0) return false;
+  const hook = typedHandler(ch);
+  if (!hook) return false;
+  const plan = openEditPlan(true), keepMark = E.keepMark;
+  invokingTypedHandler = true;
+  let committed = false;
+  try {
+    const handled = L.callProc(L.toFn(hook), [ch.repeat(count)]);
+    if (handled instanceof Promise) return signal('user-error', 'A self-insert handler must be synchronous');
+    if (handled === false) return false;
+    plan.commit(check);
+    return committed = true;
+  } finally {
+    plan.close(); invokingTypedHandler = false;
+    if (!committed) E.keepMark = keepMark;
+  }
 }
 
 function checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
@@ -2905,8 +2966,8 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
 function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEditPin, finish?: () => void) {
   checkReplayWrite(b);
   for (const { pos, del, ins } of edits) {
-    if (globalThis.EdOT.splitsPair(b.rope, pos) || globalThis.EdOT.splitsPair(b.rope, pos + del) || !ins.isWellFormed())
-      signal('user-error', 'Edit crosses a Unicode scalar boundary');
+    if (!excerptGap(b.rope, pos) || !excerptGap(b.rope, pos + del) || !ins.isWellFormed())
+      signal('user-error', 'Edit crosses a CRLF or Unicode scalar boundary');
   }
   if (b.excerptList && !globalThis.EdCursors?.replaying()) {
     pin?.validate();
@@ -3335,7 +3396,10 @@ function ropeOf(t: EdText) {
   return null;
 }
 const lineNo = (t: EdText, p: number) => { const r = ropeOf(t); if (r) return r.lineOf(p); let n = 1; for (let k = t.indexOf('\n'); k >= 0 && k < p; k = t.indexOf('\n', k + 1)) n++; return n; };
-function column(t: EdPhysicalText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
+function column(t: EdPhysicalText, p: number, from = bol(t, p), c = 0) {
+  for (let k = from; k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1;
+  return c;
+}
 /* Position of COL on the line starting at LS (clamped to the line end). */
 function posAtColumn(t: EdPhysicalText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
 /* Number of the last line that holds text: a final newline ends the last line rather than starting a new one. */
@@ -4058,18 +4122,24 @@ function listHead(t: EdText, cls: ArrayLike<number>, open: number): [number, num
   let h = f; while (h < fe && (cls[h] === C.QUO || t.charAt(h) === '#')) h++;
   return [f, fe, t.slice(h, fe)];
 }
+interface LispIndentLayout {
+  column(p: number): number;
+  enclosing(p: number): number | null;
+}
 /* The column for the line that starts at LS in a Lisp text, or null to leave it: it starts in a string or a
    comment over lines (#| |#, a #; datum), or with ;;; (Emacs leaves those). DIALECT is the text's (lispDialect's):
    Scheme and Emacs Lisp as Emacs's calculate-lisp-indent with scheme-mode's scheme-indent-function or
    emacs-lisp-mode's lisp-indent-function, Common Lisp with lisp-mode's common-lisp-indent-function, Clojure with
    clojure-mode's clojure-indent-function. */
-function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 'scheme') {
+function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 'scheme', layout?: LispIndentLayout) {
   if (ls > 0 && (inStr(cls[ls - 1]) || cls[ls - 1] === C.CMT) && (inStr(cls[ls]) || cls[ls] === C.CMT)) return null;
   let ie = ls; while (ie < t.length && (t.charAt(ie) === ' ' || t.charAt(ie) === '\t')) ie++;
   if (t.charAt(ie) === ';' && t.charAt(ie + 1) === ';' && t.charAt(ie + 2) === ';') return null;
-  const open = upList(t, cls, ls);
+  const enclosing = layout?.enclosing ?? ((p: number) => upList(t, cls, p));
+  const col = layout?.column ?? ((p: number) => column(t, p));
+  const open = enclosing(ls);
   if (open === null) return 0;
-  const oc = column(t, open);
+  const oc = col(open);
   /* The last whole sexp before the line; none: under the open paren's next character. */
   const last = backwardSexp(t, cls, ls);
   if (last === null || last <= open) return oc + 1;
@@ -4081,18 +4151,18 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
   /* normal-indent: on the head's line under the first argument, but under the head when it is alone there or the
      open paren is followed by a blank; on later lines under the line before's first sexp. */
   let normal: number;
-  if (!fLine) normal = column(t, firstSexpOnLine(t, cls, last));
-  else if (f === last || /\s/.test(t.charAt(open + 1))) normal = column(t, f);
-  else normal = column(t, backwardSexp(t, cls, forwardSexp(t, cls, fe)!)!);
-  if (dialect === 'clojure') return cljIndentFor(t, cls, ls, open, oc, f, fe, normal);
+  if (!fLine) normal = col(firstSexpOnLine(t, cls, last));
+  else if (f === last || /\s/.test(t.charAt(open + 1))) normal = col(f);
+  else normal = col(backwardSexp(t, cls, forwardSexp(t, cls, fe)!)!);
+  if (dialect === 'clojure') return cljIndentFor(t, cls, ls, open, oc, f, fe, normal, col, enclosing);
   /* The head is no symbol (a list, a vector, a string): under it, or under the line before's first sexp; in Common
      Lisp under it past its prefix (cl-indent puts the line after (#(a) at 2, after (#'(a) at 3), and the lists around
      may still decide (a lambda list that starts with a specialized parameter). */
   if (fc === '(' || fc === '[' || fc === '"') {
-    const under = column(t, fLine ? (dialect === 'cl' ? h : f) : firstSexpOnLine(t, cls, last));
-    return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under) : under;
+    const under = col(fLine ? (dialect === 'cl' ? h : f) : firstSexpOnLine(t, cls, last));
+    return dialect === 'cl' ? clIndentFor(t, cls, ls, open, oc, under, col, enclosing) : under;
   }
-  if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal);
+  if (dialect === 'cl') return clIndentFor(t, cls, ls, open, oc, normal, col, enclosing);
   const head = t.slice(h, fe), elisp = dialect === 'elisp', table = elisp ? ELISP_INDENT : SCHEME_INDENT;
   let method: IndentMethod | undefined = own(table, head);
   if (method === undefined && !elisp && head.length > 3 && head.startsWith('def')) method = 'defun';
@@ -4114,7 +4184,7 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
   if (t.charAt(ie) === ':') {
     let p = last;
     while (!blankTo(t, bol(t, p), p) && !blankTo(t, open + 1, p)) { const q = backwardSexp(t, cls, p); if (q === null || q <= open) break; p = q; }
-    if (p > f && t.charAt(p) === ':') return column(t, p);
+    if (p > f && t.charAt(p) === ':') return col(p);
   }
   return normal;
 }
@@ -4129,15 +4199,16 @@ function lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect = 
    CL_INNER names, which are defun-like, and for a lambda list: the argument CL_LAMBDA names, or the first argument
    of a CL_INNER subform. A def head of no entry counts only if nothing around it decides. A method's qualifiers
    (defmethod foo :around ...), the atoms after its name, are distinguished arguments of their own. */
-function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, normal: number) {
+function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, normal: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing']) {
   const rule = (o: number, fe: number, method: number, first = 4) => {
     const n = 1 + sexpsBefore(t, cls, fe, ls, method + 1);
-    return n <= method ? column(t, o) + (n === 1 ? first : 4) : n === method + 1 ? column(t, o) + 2 : normal;
+    return n <= method ? col(o) + (n === 1 ? first : 4) : n === method + 1 ? col(o) + 2 : normal;
   };
   /* lisp-indent-tagbody, for the line that is the Nth element of the list at O: a tag at +1, a statement at +STATEMENT. */
   const tagbody = (o: number, statement: number) => {
     let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
-    return column(t, o) + (CL_TAG.test(t.slice(ie, ie + 1)) ? 1 : statement);
+    return col(o) + (CL_TAG.test(t.slice(ie, ie + 1)) ? 1 : statement);
   };
   /* The index of the element of the list at O that starts at X, the head 0. */
   const index = (o: number, x: number) => {
@@ -4155,12 +4226,12 @@ function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number
   const lambdaList = () => {
     let ie = ls; while (t.charAt(ie) === ' ' || t.charAt(ie) === '\t') ie++;
     if (LAMBDA_LEAD.test(t.slice(ie, eol(t, ie)))) return oc + 1;
-    let col = oc + 1;
-    for (const m of t.slice(open, ls - 1).matchAll(LAMBDA_KEY)) col = column(t, open + m.index) + 2;
-    return col;
+    let margin = oc + 1;
+    for (const m of t.slice(open, ls - 1).matchAll(LAMBDA_KEY)) margin = col(open + m.index) + 2;
+    return margin;
   };
   let tentative: number | null = null, grand = open, child = open, o: number | null = open;
-  for (let depth = 0; o !== null && depth < 3; depth++, grand = child, child = o, o = upList(t, cls, o)) {
+  for (let depth = 0; o !== null && depth < 3; depth++, grand = child, child = o, o = enclosing(o)) {
     const q = o > 0 ? t.charAt(o - 1) : '';
     if ((q === "'" && (o < 2 || t.charAt(o - 2) !== '#')) || q === '#') return oc + 1;
     const hd = listHead(t, cls, o);
@@ -4200,13 +4271,14 @@ function clIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number
    lists around it (clojure--find-indent-spec-backtracking), decides: N puts the arguments up to the Nth at +4, the
    next at +2 and the rest at NORMAL; defn puts the body at +2. With no spec a head that starts with def (not
    default) or with-, after any namespace, takes the body at +2, and any other NORMAL. */
-function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, f: number, fe: number, normal: number) {
+function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: number, oc: number, f: number, fe: number, normal: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing']) {
   const bracket = t.charAt(open);
   let q = open; while (q > 0 && t.charAt(q - 1) === '@') q--;
   const reader = q > 1 && t.charAt(q - 1) === '?' && t.charAt(q - 2) === '#';
   if (bracket === '[' || bracket === '{' || reader || f !== open + 1 || /[(["`~^@;\\,{]/.test(t.charAt(f))) return oc + 1;
   const name = t.slice(f, fe);
-  let method = cljSpecAt(t, cls, open, name, 0);
+  let method = cljSpecAt(t, cls, open, name, 0, col, enclosing);
   if (Array.isArray(method)) method = method.length === 1 && typeof method[0] === 'number' ? method[0] : null;
   if (typeof method === 'number') {
     const pos = 1 + sexpsBefore(t, cls, fe, ls, method + 2);
@@ -4220,15 +4292,16 @@ function cljIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, open: numbe
    is the POSth element of its parent's list when DEPTH > 0: the head's own, or else what the lists around it give
    for this element, read as clojure-mode does (a spec of one element applies to the list itself, or to every element
    when it is a list; a longer one to the element at its position, the last element to the rest). */
-function cljSpecAt(t: EdText, cls: ArrayLike<number>, open: number, name: string | null, depth: number, pos = 0): CljSpec | undefined {
+function cljSpecAt(t: EdText, cls: ArrayLike<number>, open: number, name: string | null, depth: number,
+  col: LispIndentLayout['column'], enclosing: LispIndentLayout['enclosing'], pos = 0): CljSpec | undefined {
   let method = name ? cljMethod(name) : undefined;
   if (method === undefined && depth < 3) {
-    const up = upList(t, cls, open);
-    if (up !== null && column(t, open) > 0) {
+    const up = enclosing(open);
+    if (up !== null && col(open) > 0) {
       let k = 0, p = up + 1;
       for (let e = forwardSexp(t, cls, p); e !== null && e <= open; p = e, e = forwardSexp(t, cls, p)) k++;
       const hd = listHead(t, cls, up);
-      method = cljSpecAt(t, cls, up, hd && !/^[(["{`~^@\\]/.test(t.charAt(hd[0])) ? t.slice(hd[0], hd[1]) : null, depth + 1, k);
+      method = cljSpecAt(t, cls, up, hd && !/^[(["{`~^@\\]/.test(t.charAt(hd[0])) ? t.slice(hd[0], hd[1]) : null, depth + 1, col, enclosing, k);
     }
   }
   if (typeof method === 'number') method = [method];
@@ -4249,6 +4322,52 @@ function indentLine(b: EdBuffer) {
     const save = b.pt; b.pt = ls; deleteText(b, ls, ie); b.pt = ls; insertText(b, ' '.repeat(want));
     b.pt = offset > 0 ? ls + want + offset : ls + want; void save;
   } else if (offset < 0) b.pt = ie;
+}
+
+/* Margin edits don't change Lisp tokens. Use the original lex and coordinates,
+   but measure columns after any earlier planned margin on the same row. */
+function lispIndentEdits(b: EdBuffer, from: number, to: number) {
+  const source = b.rope, last = bol(source, to), dialect = lispDialect(b) || 'scheme';
+  type Margin = [number, number, string];
+  const rows: Margin[] = [], changed = new Map<number, Margin>();
+  const cls = lexOf(b)!, stack: number[] = [];
+  const parents = dialect === 'cl' || dialect === 'clojure' ? new Map<number, number | null>() : null;
+  let line = -1, bracket = cls.indexOf(C.PAR), units = 0;
+  const layout: LispIndentLayout = {
+    column: p => {
+      const start = bol(source, p), row = changed.get(start);
+      return row && p >= row[1] ? column(source, p, row[1], row[2].length) : column(source, p, start);
+    },
+    enclosing: p => p === line ? stack.at(-1) ?? null : parents?.get(p) ?? null,
+  };
+  for (let s = bol(source, from); ;) {
+    line = s;
+    while (bracket >= 0 && bracket < s) {
+      if (openAt(source, bracket)) {
+        parents?.set(bracket, stack.at(-1) ?? null);
+        stack.push(bracket);
+      } else stack.pop();
+      bracket = cls.indexOf(C.PAR, bracket + 1);
+    }
+    const e = eol(source, s);
+    if (physicalContentEnd(source, e) > s) {
+      const want = lispIndentFor(source, cls, s, dialect, layout);
+      if (want !== null) {
+        let p = s;
+        while (source.charCodeAt(p) === 32 || source.charCodeAt(p) === 9) p++;
+        if (column(source, p, s) !== want) {
+          units += p - s + want + 32;
+          if (units > LOG_UNITS / 2 || rows.length >= LOG_EDITS / 2)
+            return signal('user-error', 'Lisp indentation exceeds its edit budget');
+          const row: Margin = [s, p, ' '.repeat(want)];
+          rows.push(row);
+          changed.set(s, row);
+        }
+      }
+    }
+    if (s >= last || e >= source.length) return rows;
+    s = e + 1;
+  }
 }
 
 /* ---------- keymaps ---------- */
@@ -5160,7 +5279,8 @@ async function callInteractively(cmd: SchemeValue) {
   const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
   const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
   if (!input && !previous) return invokeInteractive(cmd, f);
-  commandInput = input ?? (inBufferEditPlan() ? previous : undefined);
+  const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
+  commandInput = input ?? (inBufferEditPlan() || motion ? previous : undefined);
   try { return await invokeInteractive(cmd, f, input); }
   finally { commandInput = previous; }
 }
@@ -5574,11 +5694,13 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
   if (c.sharedHistory && (c.sharedHistory.ops.length !== d.ops.length ||
       c.sharedHistory.ops.some(([p, del, ins], i) => p !== d.ops[i][0] || del !== d.ops[i][1] || ins !== d.ops[i][2])))
     return signal('user-error', `${source.name}: mapped replay differs from the shared history group.`);
+  const evilState = b.evilState;
   const resume = excerptCoordinateBackup({ view: b, pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual });
   const bindings: DraftMarkerBindings = new Map();
   for (const m of d.markerBindings?.keys() ?? [])
     bindings.set(m, { buffer: m.buffer, pos: m.pos, dead: m.dead, binding: m.binding, ver: m.buffer?.ver });
   if ('occ' in c) discardListDraft(c); else discardExcerptDraft(c);
+  b.evilState = c.evilState;
   const restriction = b.restriction, sourceRestriction = source.restriction, s = restriction?.s, e = restriction?.e;
   const point = b.pt, sourcePoint = source.pt, inline = inlineFacades.has(b);
   c.sealed = true;
@@ -5589,10 +5711,12 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
     if (c.failed || c.ver !== source.ver || c.viewVer !== b.ver || c.rope !== source.rope ||
         c.generation !== selectionGeneration || c.frame !== E.frame || window !== selWin() ||
         window.buffer !== (inline ? source : b) || E.current !== b || b.pt !== point || inline && source.pt !== sourcePoint ||
+        b.evilState !== c.evilState ||
         b.restriction !== restriction || restriction?.s !== s || restriction?.e !== e || source.restriction !== sourceRestriction ||
         ('occ' in c ? !b.excerptList?.occurrence(c.occ.id) : !excerptBounds(b))) return false;
     restoreDraftMarkers(b, bindings);
     resume();
+    b.evilState = evilState;
     const origin = c.sharedHistory ? guardedEdges.get(source)?.get(c.sharedHistory.g) : edge;
     if (origin) rememberGuardedEdge(source, group, origin);
     install();
@@ -6045,16 +6169,18 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (clipboard && !clipboard.valid()) quietQuit();
     const invoke = async () => {
       if (!clipboard) {
-        const result = await callInteractivelySafe(def);
         const c = list ?? excerpt;
+        const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
+          !typedHandler(keys);
+        const result = await callInteractivelySafe(def);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
-        if (c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
+        if (plainBurst && c?.guard &&
             E.lastKeyReal && !E.depth && !E.prefixArg && (cursors?.count(c.window!) ?? 1) === 1) {
           for (let i = 1; i < SELF_INSERT_LIMIT && c.guard() && !c.failed; i++) {
             const it = queue[0], w = selWin(), reader = E.current;
-            if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
+            if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || typedHandler(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
                 (queuedPins.has(it) && !validSharedInput(queuedPins.get(it)!)) ||
                 lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
                 hooks.canSelfInsert && !hooks.canSelfInsert(E.current)) break;
@@ -6075,7 +6201,6 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     const run = around ? () => around(invoke) : invoke;
     if (cursors) await cursors.run(def, b, run); else await run();
     if (list && !outerList) {
-      if (!list.failed && list.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command')) hooks.autoFill?.(b);
       const request = finishListCommand(list, true);
       if (request) await request;
       if (!list.failed && !list.attempted && list.pt !== b.pt && list.viewVer === b.ver && list.window === selWin() &&
@@ -6084,9 +6209,6 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     }
     if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
     if (excerpt && !outerExcerpt) {
-      // Auto-fill belongs to self-insert, not to the observers of the finished command.
-      if (!excerpt.failed && excerpt.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command'))
-        hooks.autoFill?.(b);
       const revision = excerpt.source.ver;
       const request = finishExcerptCommand(excerpt, true);
       if (request) await request;
@@ -7678,13 +7800,13 @@ globalThis.Ed = {
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
-  captureBufferEditTarget, beginBufferEditPlan, inBufferEditPlan, requireLocalReplay,
+  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,
-  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
+  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,

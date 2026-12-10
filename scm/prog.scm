@@ -181,12 +181,15 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   "Editing commands that operate on one logical fence body, including named invocations."
   '(self-insert-command clipboard-yank system-clipboard-yank primary-yank yank yank-pop
                         newline open-line indent-for-tab-command lisp-indent-line indent-region format-buffer
+                        indent-rigidly dedent-region
+                        fill-paragraph fill-region evil-fill evil-fill-and-keep-point
                         markdown-outline-enter markdown-insert-tab markdown-outdent-list markdown-toggle-checkbox
                         markdown-todo-cycle markdown-todo-cycle-backward
                         eglot-rename eglot-code-actions eglot-code-action-quickfix eglot-code-action-organize-imports
                         eglot-format-buffer eglot-format-region
                         delete-char delete-backward-char delete-forward-char kill-line kill-word backward-kill-word kill-region
-                        transpose-chars delete-horizontal-space just-one-space delete-trailing-whitespace
+                        transpose-chars transpose-words transpose-lines
+                        delete-horizontal-space just-one-space delete-trailing-whitespace
                         upcase-region downcase-region capitalize-region upcase-word downcase-word capitalize-word comment-line
                         forward-sexp backward-sexp backward-up-list up-list down-list forward-list backward-list
                         beginning-of-defun end-of-defun transpose-sexps kill-sexp

@@ -28,6 +28,11 @@ function pos(b: EdBuffer, x: SchemeValue, number = num) {
   return p;
 }
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue, number = num) { const a = pos(b, s, number), z = pos(b, e, number); return a <= z ? [a, z] : [z, a]; }
+function orderedPositions(b: EdBuffer, s: SchemeValue, e: SchemeValue): [number, number] {
+  const a = pos(b, s, positionNumber), z = pos(b, e, positionNumber);
+  if (a > z) signal('args-out-of-range', 'Expected ordered endpoints', s, e);
+  return [a, z];
+}
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
 /* D and CMD as this file uses them: a procedure takes the argument array. */
@@ -173,7 +178,7 @@ function lineTerminator(b: EdBuffer, p = b.pt) {
   const t = b.rope, e = Ed.eol(t, p);
   if (e < t.length) return splitsCRLF(t, e) ? '\r\n' : '\n';
   // The last logical row excludes the separator that keeps the closer on its own row.
-  const fence = b.excerpt && Ed.excerptBounds(b), source = b.excerpt?.source;
+  const owner = Ed.typedEditSource(b), fence = owner.excerpt && Ed.excerptBounds(owner), source = owner.excerpt?.source;
   if (fence && source) return fence.terminator || (splitsCRLF(source.rope, fence.start - 1) ? '\r\n' : '\n');
   return p > 0 && splitsCRLF(t, t.lastIndexOf('\n', p - 1)) ? '\r\n' : '\n';
 }
@@ -239,10 +244,12 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
 });
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
 defEdit('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
+L.defvar('self-insert-handlers', false, 'Table of typed characters (strings) to synchronous procedures. A handler receives the repeated text; its staged edits are applied only on a non-#f return, before ordinary self insertion, and it is not redispatched recursively.');
 cmdEdit('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
-  Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1)))); return false;
+  Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1))));
+  return false;
 });
 CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); Ed.pushKill(s); } return false; });
 D('skip-chars-forward', 'STRING &optional LIM', 'Move forward over characters in STRING (a set like "a-z" or "^ \\n").', ([s, lim]) => skipChars(s, lim, 1));
@@ -644,7 +651,7 @@ for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode'
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current;
   try { return L.apply(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 });
 D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([bufArg, f]) => {
   const saved = E.current;
@@ -657,7 +664,7 @@ saveExcursion.slicesCalls = true;
 saveExcursion.gen = function* ([f]) {
   const b = cur(), p = b.pt, w = E.current;
   try { return yield* L.S.applyG(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 };
 const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
 withCurrentBuffer.slicesCalls = true;
@@ -1427,17 +1434,35 @@ CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else 
     return tab();
   });
 });
-CMD('indent-region', '*r', 'START END', 'Indent each line in the region: as Lisp in Scheme buffers, else by the buffer\'s tree where its grammar has indent rules.', ([s, e]) => {
-  const b = cur(), [a, z0] = region(b, s, e); let z = z0;
-  if (!Ed.isLisp(b) && (Ed.syntax?.indent(b, a, Math.max(a, z0 - 1), false) ?? null) !== null) { b.markActive = false; return false; }
-  const save = b.pt; b.pt = a;
-  for (;;) {
-    /* An empty line stays empty, as in Emacs. */
-    const ls = Ed.bol(b.rope, b.pt);
-    if (Ed.eol(b.rope, ls) > ls) { const len = b.rope.length; Ed.indentLine(b); z += b.rope.length - len; }
-    const nx = b.rope.indexOf('\n', b.pt); if (nx < 0 || nx + 1 >= z) break; b.pt = nx + 1;
+D('syntax-indentation', 'START END ENGINE', 'Leading-whitespace proposals #(START END TEXT) for lines in the accessible range. ENGINE is lisp or tree; #f when no tree rules are available. Does not move point or edit.', ([s, e, engine]) => {
+  const b = cur(), [a, z] = orderedPositions(b, s, e), last = Math.max(a, z - 1);
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const proposal = (p: number, q: number, text: string) => {
+    if (p < lo || q > hi) return signal('user-error', 'Indentation margin extends beyond the accessible region');
+    return [p + 1, q + 1, text];
+  };
+  if (engine === intern('lisp')) return Ed.lispIndentEdits(b, a, last).map(([p, q, text]) => proposal(p, q, text));
+  if (engine !== intern('tree')) return signal('wrong-type-argument', 'expected lisp or tree indentation', engine);
+  const rows = Ed.syntax?.indents(b, a, last, undefined, true);
+  if (!rows) return false;
+  const proposals: SchemeValue[] = [];
+  for (let i = 0; i < rows.starts.length; i++) {
+    const text = rows.want[i], p = rows.starts[i];
+    if (text === null) continue;
+    let q = p;
+    while (t.charCodeAt(q) === 32 || t.charCodeAt(q) === 9) q++;
+    if (q < Ed.physicalContentEnd(t, Ed.eol(t, p))) {
+      if (p >= lo && q <= hi) proposals.push(proposal(p, q, text));
+      else if (t.slice(p, q) !== text) proposal(p, q, text);
+    }
   }
-  b.pt = Math.min(save, b.rope.length); b.markActive = false; return false;
+  return proposals;
+});
+D('check-edit-line-range!', 'START LAST [EXACT?]', 'Require full natural lines or, with EXACT?, the exact half-open span to fit in one excerpt-list occurrence. In other buffers only validate the bounds.', ([start, last, exact]) => {
+  const b = cur(), requested = orderedPositions(b, start, last), [s, e] = requested;
+  Ed.resolveListLineRange(b, truthy(exact) ? (_t, offset) => [s + offset, e + offset] :
+    (t, offset) => [Ed.bol(t, s + offset), Ed.physicalContentEnd(t, Ed.eol(t, e + offset))], requested);
+  return false;
 });
 
 /* ---------- procedure inspection ---------- */
