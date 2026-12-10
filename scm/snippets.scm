@@ -5,7 +5,7 @@
 (define snippet--leading (regexp "^[ \t]*"))
 (define snippet--cursor (string (integer->char 0)))
 
-(define (snippet--read-fields template)
+(define (snippet--read-fields template validate!)
   (let ((defaults (make-string-hash-table)) (keys '()) (answers (make-string-hash-table)))
     (regexp-replace snippet--fields template
                     (lambda (whole key default)
@@ -15,6 +15,7 @@
                       ""))
     (for-each
      (lambda (key)
+       (validate!)
        (let* ((default (hash-table-ref defaults key))
               (answer (read-minibuffer-string (string-append default ": ") "" #f (string-append "snippet " default))))
          (hash-table-set! answers key (if (string=? answer "") default answer))))
@@ -27,52 +28,62 @@
                                   (lambda (whole key default) (hash-table-ref/default answers key default)))
                   (lambda (whole key) (if (string=? key "0") snippet--cursor (hash-table-ref/default answers key "")))))
 
-(define (snippet--indent-text text start)
-  (let* ((bol (max (point-min) (line-beginning-position)))
-         (prefix (car (regexp-match snippet--leading (buffer-substring bol start)))))
+(define (snippet--indent-text text bol start)
+  (let ((prefix (car (regexp-match snippet--leading (buffer-substring bol start)))))
     (if (string=? prefix "") text (string-replace text "\n" (string-append "\n" prefix)))))
 
 (define (snippet--replace start end text lisp?)
-  (let* ((cursor (or (string-contains text snippet--cursor) (string-length text)))
-         (before (substring text 0 cursor))
-         (text (string-replace text snippet--cursor ""))
-         (line (string-count before #\newline))
-         (from-end (- (or (string-index text #\newline cursor) (string-length text)) cursor))
-         (first (max (point-min) (line-beginning-position)))
-         (lines (+ 1 (string-count text #\newline))))
-    (replace-region start end (if (and (not lisp?) (> lines 1)) (snippet--indent-text text start) text))
-    (when lisp?
-      (goto-char first)
-      (let loop ((left lines))
-        (when (>= (line-beginning-position) (point-min)) (lisp-indent-line))
-        (when (> left 1) (forward-line 1) (loop (- left 1)))))
-    (goto-char first)
-    (forward-line line)
-    (goto-char (max (point-min) (line-beginning-position) (- (min (point-max) (line-end-position)) from-end)))
+  (let* ((first (max (point-min) (line-beginning-position)))
+         (text (if (and (not lisp?) (string-search-forward "\n" text 0))
+                   (snippet--indent-text text first start)
+                   text))
+         (cursor (string-contains text snippet--cursor))
+         (text (if cursor (string-replace text snippet--cursor "") text))
+         (at (+ start (or cursor (string-length text)))))
+    (replace-region start end text)
+    (if lisp?
+        ;; Track $0 through indentation, not relative to the line's end:
+        ;; the line can also contain text outside the replacement.
+        (let ((marker (copy-marker at #t)))
+          (dynamic-wind
+              (lambda () #f)
+              (lambda ()
+                (goto-char first)
+                (let loop ((from 0))
+                  (when (>= (line-beginning-position) (point-min)) (lisp-indent-line))
+                  (let ((next (string-search-forward "\n" text from)))
+                    (when next (forward-line 1) (loop (+ next 1)))))
+                (goto-char (marker-position marker)))
+              (lambda () (set-marker marker #f))))
+        (goto-char at))
     #t))
 
-(define (snippet--at-origin? buffer window)
-  (and (eq? buffer (current-buffer)) (eq? window (selected-window))
-       (memq buffer (buffer-list))
-       (or (not (excerpt-buffer? buffer)) (excerpt-source-position))))
-
-;; Keep both ends through the reader. A replaced key, a changed view or a
-;; cancelled field cannot turn the eventual replacement into an unrelated edit.
 (define (snippet--with-target start end read-template)
-  (let ((buffer (current-buffer)) (window (selected-window))
-        (key (buffer-substring start end)) (lisp? (lisp-dialect))
-        (first (copy-marker start)) (last (copy-marker end #t)))
+  (let* ((buffer (current-buffer)) (window (selected-window)) (displayed (window-buffer window))
+         (key (buffer-substring start end)) (lisp? (lisp-dialect)) (excerpt? (excerpt-buffer? buffer))
+         ;; A fence command pins its occurrence and version. Keep its logical
+         ;; offsets; ordinary buffers use markers to follow unrelated edits.
+         (first (and (not excerpt?) (copy-marker start)))
+         (last (and (not excerpt?) (copy-marker end #t))))
+    (define (validate!)
+      (let ((a (if first (marker-position first) start)) (z (if last (marker-position last) end)))
+        (unless (and (eq? buffer (current-buffer)) (eq? window (selected-window))
+                     (eq? displayed (window-buffer window))
+                     ;; A private inline fence is not in the live buffer list.
+                     (if excerpt? (excerpt-source-position) (memq buffer (buffer-list)))
+                     a z (= z (point)) (<= (point-min) a z (point-max))
+                     (string=? key (buffer-substring a z)))
+          (user-error "The snippet target changed while reading input"))
+        (set! start a)
+        (set! end z)))
     (dynamic-wind
         (lambda () #f)
         (lambda ()
-          (let* ((template (read-template)) (answers (snippet--read-fields template))
-                 (a (marker-position first)) (z (marker-position last)))
-            (unless (and (snippet--at-origin? buffer window) a z (= z (point))
-                         (<= (point-min) a z (point-max))
-                         (string=? key (buffer-substring a z)))
-              (user-error "The snippet target changed while reading input"))
-            (snippet--replace a z (snippet--render template answers) lisp?)))
-        (lambda () (set-marker first #f) (set-marker last #f)))))
+          (let* ((template (read-template)) (answers (snippet--read-fields template validate!))
+                 (text (snippet--render template answers)))
+            (validate!)
+            (snippet--replace start end text lisp?)))
+        (lambda () (when first (set-marker first #f) (set-marker last #f))))))
 
 (define (snippet--expand-key start end template)
   (snippet--with-target start end (lambda () template)))
@@ -84,7 +95,7 @@
 
 (define (snippet--read-template)
   (let ((keys (snippet-keys)) (buffer (current-buffer)))
-    (when (null? keys) (user-error "No snippets for ~a" major-mode))
+    (when (null? keys) (user-error "No snippets for ~a" (major-mode)))
     (let ((templates (make-string-hash-table)))
       (for-each (lambda (key) (hash-table-set! templates key (snippet-definition key buffer))) keys)
       (vector-ref

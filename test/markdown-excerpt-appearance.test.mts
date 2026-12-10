@@ -37,6 +37,26 @@ test('appearance commands affect the view, not the narrowed read-only note or it
   assert.equal(groups(source), history);
 });
 
+test('appearance at an inline fence sets the theme on the frame and the mode on the note', async () => {
+  const text = 'prose\n> ~~~python\n> value = 1\n> ~~~\nafter\n', at = text.indexOf('value');
+  const { source, main, view } = await openNote(text, at);
+  Ed.selectWindow(main);
+  source.pt = at;
+  const history = groups(source);
+  await command('load-theme');
+  await ed.type('modus-vivendi');
+  await ed.keys('RET');
+  assert.equal(ed.host.page.getAttr('theme'), 'dark');
+  await command('centered-view-mode');
+  assert.equal(ev("(minor-mode-active-p 'centered-view-mode)"), true);
+  assert.equal(E.current, source);
+  assert.equal(source.pt, at);
+  assert.equal(source.text, text);
+  assert.equal(view.text, 'value = 1');
+  assert.equal(groups(source), history);
+  await command('disable-theme');
+});
+
 test('zoom retains fractional deltas and the frame’s original fractional size', async () => {
   const original = E.frame;
   let px = 13.75;
