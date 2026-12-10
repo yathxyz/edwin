@@ -1120,9 +1120,16 @@ function places(res: unknown, body: XrefBody | null) {
 
 /* P, which C-g quits (cancelling it when it can be), as the command loop holds every key while a command waits. */
 const quittable = <T>(p: Promise<T> & { cancel?: () => void }) => Ed.jobs.waitFor(p, p.cancel ? () => { p.cancel!(); } : undefined);
+// With openClose but no changes, the server can still be holding didOpen.
+// Undoing back to exactly those bytes makes its positions usable again.
+function checkSentText(b: EdBuffer, d: Doc | undefined) {
+  if (d && !d.sync.change && d.sent !== b.ver && d.text !== b.text)
+    signal('user-error', 'The buffer is not synchronized with its language server');
+}
 /* B's document and point as its server holds them (once flush has sent the pending change). */
 function docParams(b: EdBuffer) {
   const d = docs.get(b);
+  checkSentText(b, d);
   return { textDocument: { uri: d ? d.uri : fileUri(b) }, position: position(b.text, b.pt) };
 }
 /* B's session once its server is ready (waiting at most timing.request; C-g quits the wait), when its
@@ -1160,6 +1167,7 @@ async function askRead(t: ReadTarget, method: string, cap: string, what: string,
   flush(b);
   const d = docs.get(b);
   if (t.body && (!d || !bodyCurrent(t.body, d))) return signal('user-error', 'The server cannot sync this unsaved fence document');
+  if (!t.body) checkSentText(b, d);
   const text = d ? d.text : b.text, p = t.pt;
   if (t.body && (p < 0 || p > text.length || (isHigh(text.charCodeAt(p - 1)) && isLow(text.charCodeAt(p))) ||
       (text.charCodeAt(p - 1) === 13 && text.charCodeAt(p) === 10))) return signal('user-error', 'Point is not an LSP text boundary');

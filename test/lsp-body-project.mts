@@ -22,6 +22,7 @@ export async function bodyProject(mode: 'direct' | 'gen') {
   const trace: { onSend?: (message: Message) => void } = {};
   const host = Object.assign(createHost({ configDir: null, workers: false }), {
     proc: { ...proc, write(id: number, frame: string) {
+      if (!frame.startsWith('Content-Length:')) return proc.write(id, frame); // external formatter stdin
       const message: Message = JSON.parse(frame.slice(frame.indexOf('\r\n\r\n') + 4));
       traffic.push(message);
       const wrote = proc.write(id, frame);

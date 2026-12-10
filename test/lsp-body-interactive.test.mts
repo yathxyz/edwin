@@ -27,7 +27,7 @@ process.stdin.on('data', data => {
     const m = JSON.parse(buf.subarray(head + 4, head + 4 + length).toString('utf8'));
     buf = buf.subarray(head + 4 + length);
     if (m.method === 'initialize') send(m.id, { capabilities: {
-      textDocumentSync: 1, hoverProvider: true, signatureHelpProvider: {}, completionProvider: {},
+      textDocumentSync: JSON.parse(fs.readFileSync(answers, 'utf8')).sync ?? 1, hoverProvider: true, signatureHelpProvider: {}, completionProvider: {},
     } });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'test/reply') {
@@ -212,4 +212,31 @@ test('switching windows or removing a fence drops a pending hover', async () => 
   await Ed.whenIdle();
   assert.doesNotMatch(E.echo, /obsolete hover/);
   assert.equal(note.text.includes('call(arg)'), false);
+});
+
+test('explicit formatting in an inline fence never gives the formatter the Markdown file', async () => {
+  const { note, place } = await noteCase('format-note', false, ['abc']);
+  const original = note.text;
+  L.evalText(`(define-formatter 'markdown-mode '("sh" "-c" "printf overwritten"))`);
+  Ed.host.storage.set(`project-trust:${Ed.host.files.cwd}`, 'yes');
+  place('abc', 1);
+  await command('format-buffer');
+  assert.equal(note.text, original, 'explicit format-buffer must not replace the note');
+  assert.match(E.echo, /source.*formatter/i);
+});
+
+test('real-file hover refuses unsent changes instead of mixing the caret and didOpen snapshots', async () => {
+  await Ed.lsp.shutdownAll();
+  answer({ sync: { openClose: true, change: 0 }, [HOVER]: { contents: 'old bytes' } });
+  Ed.lsp.define('no-changes', ['python-mode'], [process.execPath, script, answers]);
+  const b = L.call('find-file', [put('unsent.py', 'abc')]);
+  await Ed.lsp.ready(Ed.lsp.sessionOf(b));
+  const u = Ed.lsp.uri(b.file), before = sent(HOVER, u).length;
+  Ed.applyOps(b, [[0, 0, '\n']]); b.pt = b.text.length;
+  await command('eldoc');
+  assert.equal(sent(HOVER, u).length, before, 'no position from bytes the server never received');
+  assert.match(E.echo, /not synchroni[sz]ed/i);
+  Ed.applyOps(b, [[0, 1, '']]); b.pt = 3;
+  await command('eldoc');
+  assert.deepEqual(sent(HOVER, u).at(-1)?.position, pos(0, 3));
 });
