@@ -1137,6 +1137,12 @@ function codeClasses(b: EdBuffer): Uint8Array | null {
   const [line, open, close] = arr(L.call('comment-syntax', [])).map(s => typeof s === 'string' ? s : null);
   return Ed.codeLexOf(b, line ?? null, open ?? null, close ?? null);
 }
+D('syntax-text-class-at', 'POSITION', 'Class of the character at POSITION (code, comment or string) from the programming lexer, or #f without a character or lexer.', ([position]: SchemeValue[]) => {
+  const b = cur(), p = displayGap(b, position);
+  if (p === (b.restriction?.e ?? b.rope.length)) return false;
+  const cls = Ed.isLisp(b) ? Ed.lexOf(b) : codeClasses(b);
+  return cls ? intern(cls[p] === Ed.C.CMT ? 'comment' : cls[p] === Ed.C.STR || cls[p] === Ed.C.DOC ? 'string' : 'code') : false;
+});
 /* The bracket matching the bracket at K, counting only the brackets CODE (codeClasses) classes as code. */
 function matchBracket(b: EdBuffer, k: number, code: Uint8Array | null): number | null {
   const t = b.rope, ch = t.at(k)!;
@@ -1361,6 +1367,10 @@ function prefixColumn(b: EdBuffer, start: number) {
   const original = b.pt; b.pt = start;
   try { return Ed.displayedColumn(b); } finally { b.pt = original; }
 }
+D('display-string-column', 'STRING [INITIAL]', 'Ending display column of a single-row STRING starting at INITIAL (default zero), including tab stops and grapheme widths.', ([text, initial]: SchemeValue[]) => {
+  const s = str(text);
+  return scanCells(s, 0, s.length, L.absent(initial) ? 0 : displayGoal(initial), Infinity)[1];
+});
 D('displayed-column-at', 'POSITION [AFTER]', 'Displayed column at POSITION, or just after its grapheme when AFTER is true.', ([pos, after]: SchemeValue[]) => {
   const b = cur(), t = b.rope, p = displayGap(b, pos), start = bol(t, p), limit = Ed.physicalContentEnd(t, eol(t, p));
   const [at, col] = scanCells(t, start, limit, prefixColumn(b, start), Infinity, Math.min(limit, p));
