@@ -2425,7 +2425,8 @@ interface EdHostFiles {
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
-  diskState?(name: string, forExport?: boolean): EdDiskRevision;
+  /* With a reviewed export file, also verify that its replacement can retain ownership. */
+  diskState?(name: string, forExport?: boolean, reviewed?: EdDiskFileRevision): EdDiskRevision;
   entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
@@ -3273,7 +3274,7 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
-  diskState(path: string, forExport?: boolean): EdDiskRevision;
+  diskState(path: string, forExport?: boolean, reviewedParent?: string, reviewedIdentity?: string): EdDiskRevision;
   entryIdentity(path: string): string | null;
   readCheckedDisk(path: string, maxBytes?: number, followLinks?: boolean, forExport?: boolean):
     [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];

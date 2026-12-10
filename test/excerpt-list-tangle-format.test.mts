@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, test } from 'node:test';
 import vm from 'node:vm';
@@ -107,7 +107,6 @@ for (const alias of ['./out', 'other']) test(`export preflights every destinatio
 const { Ed, L, files, ed } = await excerptFixture({ checkedFiles: true });
 Object.assign(globalThis, { EdNativeHost: { dirname, join: resolve } });
 vm.runInThisContext(coreSource('babel', new URL('../native/js', import.meta.url).pathname).text);
-// A stale visitor from another case can name a subsequently reused inode.
 const bootBuffers = new Set(Ed.E.buffers);
 afterEach(() => {
   for (const b of Ed.E.buffers) if (!bootBuffers.has(b)) L.call('kill-buffer', [b]);
@@ -202,6 +201,42 @@ test('a reentrant edit during export adoption is not marked saved', async t => {
   assert.equal(readFileSync(file, 'utf8'), 'new\n');
   assert.match(target.text, /mine/); assert.equal(target.modified, true);
   assert.equal(target.disk, prior, 'do not adopt the receipt for different text');
+});
+
+test('standalone export preflights replacement ownership before publishing an earlier file', async t => {
+  const early = files.resolve('early-owned'), foreign = files.resolve('foreign-owned');
+  writeFileSync(early, 'keep'); writeFileSync(foreign, 'foreign');
+  writeFileSync(files.resolve('owners.md'), block('early-owned', 'one') + block('foreign-owned', 'two'));
+  // Model a host that can open the later file for write but cannot preserve its
+  // principals on a replacement. Both its metadata probe and its writer refuse.
+  const checkOwner = (name: string) => { if (name === foreign) throw new Error('cannot preserve export target ownership'); };
+  const state = files.diskState, write = files.writeChecked;
+  t.mock.method(files, 'diskState', (name: string, forExport?: boolean, reviewed?: EdDiskFileRevision) => {
+    if (reviewed) checkOwner(name);
+    return state(name, forExport);
+  });
+  t.mock.method(files, 'writeChecked', (...args: Parameters<typeof write>) => {
+    checkOwner(args[0]);
+    return write(...args);
+  });
+  await assert.rejects(runNative(visit('owners.md')), /ownership/i);
+  assert.equal(readFileSync(early, 'utf8'), 'keep');
+  assert.equal(readFileSync(foreign, 'utf8'), 'foreign');
+});
+
+for (const state of ['clean', 'dirty']) test(`standalone export ignores a ${state} visitor whose cached inode moved`, async () => {
+  const original = files.resolve(`stale-${state}`), moved = original + '-moved';
+  writeFileSync(original, 'visited');
+  const visitor = visit(original);
+  if (state === 'dirty') ed.eval('(goto-char 1) (insert "draft ")');
+  renameSync(original, moved);
+  writeFileSync(original, 'a different file');
+  writeFileSync(original + '.md', block(`stale-${state}-moved`, 'exported'));
+  await runNative(visit(original + '.md'));
+  assert.equal(readFileSync(moved, 'utf8'), 'exported\n');
+  assert.equal(readFileSync(original, 'utf8'), 'a different file');
+  assert.equal(visitor.text, state === 'dirty' ? 'draft visited' : 'visited');
+  assert.equal(visitor.modified, state === 'dirty');
 });
 
 test('a dirty visitor acquiring another target spelling refuses standalone export', async () => {

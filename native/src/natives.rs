@@ -1560,7 +1560,16 @@ fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
     let value = match result {
         Ok(sys::DiskRead::Missing(parent)) => disk_state_object(scope, "missing", &[("parent", &parent)]),
         Ok(sys::DiskRead::Other(_)) => disk_state_object(scope, "other", &[]),
-        Ok(sys::DiskRead::File { disk, .. }) => disk_file_revision(scope, &disk),
+        Ok(sys::DiskRead::File { disk, .. }) => {
+            if args.get(1).is_true() && !args.get(2).is_undefined() {
+                let parent = arg_str(scope, &args, 2);
+                let identity = arg_str(scope, &args, 3);
+                if let Err(e) = sys::preflight_export_metadata(Path::new(&path), &parent, &identity) {
+                    return throw(scope, &sys_msg(&e));
+                }
+            }
+            disk_file_revision(scope, &disk)
+        }
         Err(e) => return throw(scope, &sys_msg(&e)),
     };
     rv.set(value.into());

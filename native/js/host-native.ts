@@ -214,7 +214,7 @@ function rename(src: string, dst: string) {
 const files: EdHostFiles = {
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
-  diskState: (name, forExport) => N.diskState(checkedPath(resolve(name), forExport), forExport),
+  diskState: (name, forExport, reviewed) => N.diskState(checkedPath(resolve(name), forExport), forExport, reviewed?.parent, reviewed?.identity),
   entryIdentity: name => directIdentity(resolve(name)),
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,

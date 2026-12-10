@@ -109,7 +109,7 @@ interface Target {
   target: string; canonical: string; probe: string; revision: EdWritableDiskRevision;
   b?: EdBuffer; version?: number; disk?: EdBuffer['disk']; format?: EdFileFormat;
 }
-function tangleTarget(source: string, named: string, output: string, readFormat: boolean): Target {
+function tangleTarget(source: string, named: string, output: string, readFormat: boolean, reviewed?: EdDiskFileRevision): Target {
   const target = localPath(named, H.dirname(source));
   if (target === source || target === files.truename(source)) return signal('file-error', `${target}: a note cannot tangle onto itself`);
   // Only inspect direct target entries. In particular, never canonicalize an
@@ -139,7 +139,7 @@ function tangleTarget(source: string, named: string, output: string, readFormat:
       if (b && b.text !== read.text) return signal('file-error', `${target}: visited target differs from disk`);
     } else if (b?.text) return signal('file-error', `${target}: missing target has buffer text`);
   } else {
-    const now = io(() => files.diskState!(probe, true));
+    const now = io(() => files.diskState!(probe, true, probe === target ? reviewed : undefined));
     if (now.kind === 'other' || probe !== target && now.kind !== 'missing')
       return signal('file-error', `${probe}: not a direct tangle destination`);
     revision = now;
@@ -167,11 +167,11 @@ function checkVisitors(targets: readonly Target[]) {
   for (const b of E.buffers) {
     if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
     const disk = b.disk?.revision;
-    let alias = paths.get(EdBabelCore.missingTangleKey(b.file)) ?? (disk && objects.get(disk.kind === 'file' ? disk.identity : disk.parent));
-    if (!alias && (b.modified || b.fileCodingVersion !== undefined)) {
-      // The saved receipt cannot exclude a newly retargeted dirty visit.
-      // A metadata-only no-follow lookup is allowed for this visited spelling;
-      // never read the link's payload (or the file it now names).
+    let alias = paths.get(EdBabelCore.missingTangleKey(b.file));
+    if (!alias && (b.modified || b.fileCodingVersion !== undefined || disk && objects.has(disk.kind === 'file' ? disk.identity : disk.parent))) {
+      // A cached match may have moved elsewhere (or its inode been reused),
+      // and a dirty visit may have acquired a target since its last receipt.
+      // Resolve the direct entry without opening or following its leaf.
       const identity = io(() => files.entryIdentity!(b.file!));
       if (identity) alias = objects.get(identity);
       else {
@@ -207,14 +207,16 @@ blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tan
   });
   checkVisitors(targets);
   if (!(yield* confirm(`Tangle into ${targets.map(t => S.write(t.canonical)).join(', ')}? This may overwrite those files.`, b, true))) return false;
-  const recheck = (t: typeof targets[number]) => {
+  const recheck = (t: typeof targets[number], reviewed?: EdDiskFileRevision) => {
     if (!E.buffers.includes(b) || b.file !== source || b.ver !== version || b.restriction) return signal('file-error', 'The tangle source changed');
-    const now = tangleTarget(source, t.name, t.output, false);
+    const now = tangleTarget(source, t.name, t.output, false, reviewed);
     if (now.canonical !== t.canonical || now.probe !== t.probe || now.b !== t.b || now.version !== t.version ||
         now.disk !== t.disk || (t.b && now.format !== t.format) || !sameRevision(now.revision, t.revision))
       return signal('file-error', `${t.target}: tangle target changed during confirmation`);
   };
-  for (const t of targets) recheck(t);
+  // The writer checks the first file before publishing anything. Probe ownership
+  // for later replacements now, after consent, before an earlier output can land.
+  for (const t of targets) recheck(t, t !== targets[0] && t.revision.kind === 'file' ? t.revision : undefined);
   checkVisitors(targets);
   for (const t of targets) {
     if (t.probe === t.target) continue;
