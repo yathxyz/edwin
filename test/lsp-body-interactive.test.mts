@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { existsSync, writeFileSync } from 'node:fs';
+import { dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bodyProject } from './lsp-body-project.mts';
 
@@ -50,6 +51,60 @@ const HOVER = 'textDocument/hover', SIG = 'textDocument/signatureHelp', COMPLETE
 const key = async (k: string) => { Ed.feedKey(k); await Ed.whenIdle(); };
 const pos = (line: number, character: number) => ({ line, character });
 const range = (line: number, a: number, z: number) => ({ start: pos(line, a), end: pos(line, z) });
+
+async function extensionCase(name: string, mode: string, info: string, code: string) {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({});
+  Ed.lsp.define('fake-fence-extension', [mode], [process.execPath, script, answers]);
+  const file = put(name + '.md', ['~~~' + info, code, '~~~', ''].join('\n'));
+  const b = L.call('find-file', [file]);
+  b.pt = b.text.indexOf(code);
+  return { b, file };
+}
+
+for (const [info, editingMode, languageId, suffix, code] of [
+  ['c#', 'csharp-mode', 'csharp', '.cs', 'class Example {}'],
+  ['bash', 'sh-mode', 'shellscript', '.sh', 'printf "%s\\n" "$HOME"'],
+  ['{.JSONC file=../../other.py}', 'json-mode', 'json', '.jsonc', '{"a": 1 /* comment */}'],
+  ['cljs', 'clojure-mode', 'clojure', '.cljs', '(js/alert "hello")'],
+  ['cljc', 'clojure-mode', 'clojure', '.cljc', '#?(:clj 1 :cljs 2)'],
+  ['edn', 'clojure-mode', 'clojure', '.edn', '{:key 7}'],
+  ['zsh', 'sh-mode', 'shellscript', '.zsh', 'print -l *.txt(N)'],
+  ['hcl', 'terraform-mode', 'terraform', '.hcl', 'a = 1'],
+]) {
+  test(`fence extension: ${info} uses ${suffix} independently of languageId`, async () => {
+    const { b, file } = await extensionCase(`extension-${suffix.slice(1)}`, editingMode, info, code);
+    await command('eglot');
+    const s = Ed.lsp.sessionOf(b);
+    assert.ok(s, E.echo);
+    await Ed.lsp.ready(s);
+    const doc = sent('textDocument/didOpen').find(m => m.textDocument?.text === code)?.textDocument;
+    assert.ok(doc, E.echo);
+    assert.equal(doc.languageId, languageId);
+    const path = fileURLToPath(doc.uri);
+    assert.equal(dirname(path), dirname(file));
+    assert.equal(extname(path), suffix);
+    assert.equal(existsSync(path), false);
+  });
+}
+
+for (const [label, mode, text] of [
+  ['meson', 'meson-mode', "project('example')"],
+  ['fencedemo', 'fencedemo-mode', 'extensionless-demo'],
+]) {
+  test(`fence extension: ${label} without a known sibling extension starts no server`, async () => {
+    if (label === 'fencedemo') L.evalText(String.raw`
+      (define-language fencedemo-mode "Fence demo" :files '("\\.demo$"))`);
+    const { b } = await extensionCase(`extension-unsupported-${label}`, mode, label, text);
+    const starts = sent('initialize').length, opens = sent('textDocument/didOpen').length;
+    await command('eglot');
+    assert.equal(sent('initialize').length, starts, 'refusal must precede server startup');
+    assert.equal(sent('textDocument/didOpen').length, opens);
+    assert.ok(!Ed.lsp.sessionOf(b));
+    assert.match(E.echo, /no safe file extension for this fence mode/i);
+  });
+}
 
 async function noteCase(name: string, focused: boolean, code: string[]) {
   await Ed.lsp.shutdownAll();

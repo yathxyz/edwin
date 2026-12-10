@@ -69,6 +69,9 @@ the note or its focused excerpt. `M-x eglot` attaches the block explicitly.
 Edwin uses the server declared for the fence's editing mode and the local
 note's project and trust settings. No process starts just because a fence is
 displayed. Fileless, remote, shared and binary sources cannot start a server.
+Edwin chooses the sibling's extension for the editing mode or a recognized
+dialect (for example, `.sh` for Bash and `.cs` for C#). It refuses attachment
+when no extension is known, even if a server is configured for the mode.
 
 The server sees one unsaved sibling document per occurrence, with the
 language's extension, no Markdown prefixes and no file on disk. Two views of

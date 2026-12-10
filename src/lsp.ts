@@ -217,7 +217,7 @@ function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle 
   }
   if (!(mode instanceof L.S.Sym) || !server) return signal('user-error', `No language server is declared for fence language ${bounds.lang}`);
   if (bodyHandles.size >= BODY_LIMIT) return signal('user-error', `The ${BODY_LIMIT} fence documents are in use; turn off eglot-mode in one to release it`);
-  const ext = L.call('fence-document-extension', [mode]) || languageId(mode.name);
+  const ext = L.call('fence-document-extension', [mode, bounds.lang]);
   if (typeof ext !== 'string' || !/^[a-z0-9]+$/i.test(ext)) return signal('user-error', 'No safe file extension for this fence mode');
   bodyNamespace ||= 'edwin-fence-' + crypto.randomUUID() + '-';
   const dir = parentOf(f.resolve(owner.file));

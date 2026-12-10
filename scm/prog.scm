@@ -131,14 +131,26 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   (let ((mode (%fence-language-mode-name label)))
     (and mode (or (eq? mode 'scheme-mode) (assq mode languages)) mode)))
 
-;; The extension is an editor choice, not a path supplied by a note. These
-;; differ from the mode stem but select the same language as an ordinary file.
-(define (fence-document-extension mode)
+;; Use extensions known to identify the language of a sibling file. A few
+;; recognized labels select a dialect within the same editing mode. No suffix
+;; is inferred from a label or a regexp; Meson uses special filenames instead.
+(define (fence-document-extension mode label)
   (case mode
-    ((python-mode) "py") ((typescript-mode) "ts") ((tsx-mode) "tsx")
-    ((js-mode) "js") ((rust-mode) "rs") ((c++-mode) "cpp")
-    ((terraform-mode) "tf") ((scheme-mode) "scm") ((racket-mode) "rkt")
-    ((clojure-mode) "clj") ((emacs-lisp-mode) "el") ((yaml-mode) "yaml")
+    ((rust-mode) "rs") ((nix-mode) "nix") ((go-mode) "go")
+    ((c-mode) "c") ((c++-mode) "cpp") ((java-mode) "java") ((csharp-mode) "cs")
+    ((python-mode) "py") ((js-mode) "js") ((typescript-mode) "ts") ((tsx-mode) "tsx")
+    ((json-mode) (if (string=? label "jsonc") "jsonc" "json"))
+    ((yaml-mode) "yaml") ((toml-mode) "toml")
+    ((sh-mode) (if (string=? label "zsh") "zsh" "sh"))
+    ((terraform-mode) (if (string=? label "hcl") "hcl" "tf"))
+    ((gdscript-mode) "gd") ((just-mode) "just") ((nasm-mode) "nasm")
+    ((nginx-mode) "conf") ((typst-mode) "typ")
+    ((scheme-mode) "scm") ((emacs-lisp-mode) "el") ((lisp-mode) "lisp") ((racket-mode) "rkt")
+    ((clojure-mode)
+     (cond ((string=? label "cljs") "cljs")
+           ((string=? label "cljc") "cljc")
+           ((string=? label "edn") "edn")
+           (else "clj")))
     (else #f)))
 
 (define (fence-language-setup mode)
