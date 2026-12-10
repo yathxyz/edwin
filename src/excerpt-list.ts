@@ -518,7 +518,14 @@ class ExcerptList extends ListReader implements EdExcerptList {
     // IDs and markers (and hence undo and caret affinity) only if the planner
     // still assigns that entire physical interval to the same block.
     const anchors = new Map<number, Piece>();
-    for (const p of this.#pieces) if (p.owner) anchors.set(p.start, p);
+    for (const p of this.#pieces) if (p.owner) {
+      if (own && p.start === p.end) {
+        // The checked batch removed this entire literal. Its old caret and ID
+        // must not acquire the generated newline (or a new literal after undo).
+        this.#unlink(p);
+        p.literal = '';
+      } else anchors.set(p.start, p);
+    }
     const keep = new Map<number, Piece>();
     let last = -1;
     for (let i = 0; i < next.pieces.length; i++) {

@@ -55,7 +55,10 @@ test('complete deletion of a closed block literal keeps the physical terminator 
   const { note, view } = make(literal), at = note.text.indexOf('abcd');
   Ed.applyOps(view, [[0, 'abcd', '']]);
   assert.equal(note.text, literal.slice(0, at) + literal.slice(at + 4));
-  assert.equal(Ed.tangleOrigin(view, 0), null, 'the vanished occurrence cannot absorb another key');
+  assert.equal(view.text, '\n', 'the export keeps its generated final newline');
+  origin(view, note, 0, at);
+  assert.equal(Ed.listOccurrence(view), null, 'the vanished occurrence cannot absorb another key');
+  await ed.type('Q'); assert.equal(note.text, literal.slice(0, at) + literal.slice(at + 4));
   Ed.setWindowBuffer(note); await command('undo');
   assert.equal(note.text, literal);
 });
