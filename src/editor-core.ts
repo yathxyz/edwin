@@ -4251,6 +4251,45 @@ function indentLine(b: EdBuffer) {
   } else if (offset < 0) b.pt = ie;
 }
 
+/* Collect changed Lisp margins in original coordinates. Later rules can refer
+   to an earlier margin, so run the lexer on a private evolving rope. */
+function lispIndentEdits(b: EdBuffer, from: number, to: number) {
+  const source = b.rope, last = bol(source, to), dialect = lispDialect(b) || 'scheme';
+  const rows: [number, number, string][] = [];
+  let scratch: Buffer | undefined, delta = 0, units = 0;
+  for (let s = bol(source, from); ;) {
+    const e = eol(source, s);
+    if (physicalContentEnd(source, e) > s) {
+      const t = scratch?.rope ?? source, ls = s + delta;
+      const want = lispIndentFor(t, lexOf(scratch ?? b)!, ls, dialect);
+      if (want !== null) {
+        let p = ls;
+        while (t.charCodeAt(p) === 32 || t.charCodeAt(p) === 9) p++;
+        if (column(t, p) !== want) {
+          units += p - ls + want + 32;
+          if (units > LOG_UNITS / 2 || rows.length >= LOG_EDITS / 2)
+            return signal('user-error', 'Lisp indentation exceeds its edit budget');
+          const text = ' '.repeat(want);
+          rows.push([s, p - delta, text]);
+          if (s < last && e < source.length) {
+            if (!scratch) {
+              scratch = new Buffer(' *indentation*', false);
+              scratch.mode = b.mode;
+              scratch.rope = b.excerpt || rawLanguageBuffers.has(b) ? new globalThis.Rope(source.slice()) : source.fork();
+            }
+            const del = scratch.rope.splice(ls, p - ls, text);
+            // Only lexOf consumes this log. It uses just the edit since the last calculation.
+            scratch.log[0] = { v: ++scratch.ver, pos: ls, del, ins: text, len: scratch.rope.length, o: 'local' };
+            delta += text.length - del.length;
+          }
+        }
+      }
+    }
+    if (s >= last || e >= source.length) return rows;
+    s = e + 1;
+  }
+}
+
 /* ---------- keymaps ---------- */
 interface Keymap extends EdKeymap {}
 class Keymap {
@@ -5160,7 +5199,8 @@ async function callInteractively(cmd: SchemeValue) {
   const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
   const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
   if (!input && !previous) return invokeInteractive(cmd, f);
-  commandInput = input ?? (inBufferEditPlan() ? previous : undefined);
+  const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
+  commandInput = input ?? (inBufferEditPlan() || motion ? previous : undefined);
   try { return await invokeInteractive(cmd, f, input); }
   finally { commandInput = previous; }
 }
@@ -7684,7 +7724,7 @@ globalThis.Ed = {
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,
-  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
+  nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,

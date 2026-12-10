@@ -160,6 +160,16 @@ for (const excerpt of [false, true]) {
     await checkHover(0, 12);
   });
 
+  test(`${surface}: indentation publishes one logical revision to the attached server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { checkText, checkChange } = await openFence(surface + '-indent', excerpt, ['(begin', 'sentinel)'], '(begin');
+    ev('(evil-normal-state)');
+    await key('='); await key('j');
+    const expected = ['(begin', '  sentinel)'];
+    checkText(expected);
+    await checkChange(expected);
+  });
+
   test(`${surface}: Vim search stays inside the attached logical document`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(list sentinel target)', '(target)'];

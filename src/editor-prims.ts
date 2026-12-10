@@ -644,7 +644,7 @@ for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode'
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current;
   try { return L.apply(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 });
 D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([bufArg, f]) => {
   const saved = E.current;
@@ -657,7 +657,7 @@ saveExcursion.slicesCalls = true;
 saveExcursion.gen = function* ([f]) {
   const b = cur(), p = b.pt, w = E.current;
   try { return yield* L.S.applyG(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 };
 const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
 withCurrentBuffer.slicesCalls = true;
@@ -1427,17 +1427,26 @@ CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else 
     return tab();
   });
 });
-CMD('indent-region', '*r', 'START END', 'Indent each line in the region: as Lisp in Scheme buffers, else by the buffer\'s tree where its grammar has indent rules.', ([s, e]) => {
-  const b = cur(), [a, z0] = region(b, s, e); let z = z0;
-  if (!Ed.isLisp(b) && (Ed.syntax?.indent(b, a, Math.max(a, z0 - 1), false) ?? null) !== null) { b.markActive = false; return false; }
-  const save = b.pt; b.pt = a;
-  for (;;) {
-    /* An empty line stays empty, as in Emacs. */
-    const ls = Ed.bol(b.rope, b.pt);
-    if (Ed.eol(b.rope, ls) > ls) { const len = b.rope.length; Ed.indentLine(b); z += b.rope.length - len; }
-    const nx = b.rope.indexOf('\n', b.pt); if (nx < 0 || nx + 1 >= z) break; b.pt = nx + 1;
+D('syntax-indentation', 'START END ENGINE', 'Leading-whitespace proposals #(START END TEXT) for lines in the accessible range. ENGINE is lisp or tree; #f when no tree rules are available. Does not move point or edit.', ([s, e, engine]) => {
+  const b = cur(), [a, z] = region(b, s, e, positionNumber), last = Math.max(a, z - 1);
+  if (engine === intern('lisp')) return Ed.lispIndentEdits(b, a, last).map(([p, q, text]) => [p + 1, q + 1, text]);
+  if (engine !== intern('tree')) return signal('wrong-type-argument', 'expected lisp or tree indentation', engine);
+  const rows = Ed.syntax?.indents(b, a, last, undefined, true);
+  if (!rows) return false;
+  const t = b.rope, proposals: SchemeValue[] = [];
+  for (let i = 0; i < rows.starts.length; i++) {
+    const text = rows.want[i], p = rows.starts[i];
+    if (text === null) continue;
+    let q = p;
+    while (t.charCodeAt(q) === 32 || t.charCodeAt(q) === 9) q++;
+    if (q < Ed.physicalContentEnd(t, Ed.eol(t, p))) proposals.push([p + 1, q + 1, text]);
   }
-  b.pt = Math.min(save, b.rope.length); b.markActive = false; return false;
+  return proposals;
+});
+D('check-edit-line-range!', 'START LAST', 'Require the full lines containing START through LAST to be visible in one excerpt-list occurrence. In other buffers only validate the bounds.', ([start, last]) => {
+  const b = cur(), [s, e] = region(b, start, last, positionNumber);
+  Ed.resolveListLineRange(b, (t, offset) => [Ed.bol(t, s + offset), Ed.physicalContentEnd(t, Ed.eol(t, e + offset))]);
+  return false;
 });
 
 /* ---------- procedure inspection ---------- */

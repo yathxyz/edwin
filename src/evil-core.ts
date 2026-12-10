@@ -1122,10 +1122,6 @@ D('syntax-indent-line', '[new]', 'Indent the current line by its buffer\'s tree 
   const b = cur();
   return (Ed.syntax?.indent(b, b.pt, b.pt, true, fresh !== undefined && truthy(fresh) ? 'new' : undefined) ?? 0) > 0;
 });
-D('syntax-indent-region', 'BEG END', 'Indent the lines from the one holding BEG to the one before END (the one holding END when it is not a line start) by the buffer\'s tree, the blank lines left as they are: #t when the buffer has indent rules, #f when not.', ([s, e]: SchemeValue[]) => {
-  const b = cur(), a = num(s) - 1, z = Math.max(a, num(e) - 2);
-  return (Ed.syntax?.indent(b, a, z, false) ?? null) !== null;
-});
 D('evil-select-region', 'BEG END', 'Select the text from BEG to END in characterwise Visual state.', ([s, e]: SchemeValue[]) => {
   const b = cur(); const beg = num(s) - 1, end = Math.max(beg, num(e) - 2);
   if (stateOf(b) !== 'visual') { b.mark = beg; b.pt = end; b.markActive = true; b.visual = 'char'; setState(b, 'visual'); }

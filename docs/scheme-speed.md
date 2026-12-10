@@ -919,3 +919,23 @@ timed; each sample checks the source text and single undo group.
 Private visits reuse a marker set and track explicit rebindings. The same
 workload traversed 399,000 view-marker entries on both older revisions and
 799 after the fix. Generator p95 remains above 16 ms; its median fell.
+
+## Region indentation
+
+`node --random-seed=1 --no-concurrent-recompilation test/indent-fill-bench.mts MODE indent`.
+Node 24, 200 changed rows, four warm-ups and 21 samples. p50 / p95 in
+milliseconds, `711db4a` → checked indentation. The benchmark checks the
+resulting text and excludes input before the final key.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Lisp `indent-region` | 7.562 / 14.584 → 7.014 / 10.400 | 7.873 / 12.290 → 6.998 / 10.072 |
+| Lisp `=G` | 6.541 / 10.981 → 5.666 / 7.747 | 6.886 / 11.501 → 5.624 / 7.581 |
+| Python `indent-region` (lexical rules) | 1.242 / 5.349 → 1.575 / 4.625 | 1.303 / 5.788 → 1.313 / 4.587 |
+| `200>>` | 0.477 / 2.334 → 0.409 / 0.807 | 0.485 / 1.860 → 0.385 / 1.312 |
+| `200<<` | 0.506 / 2.132 → 0.544 / 1.345 | 0.520 / 6.906 → 0.514 / 1.683 |
+
+Lisp's syntax pass reads a private evolving rope because one row's
+indentation may depend on the adjusted margin of an earlier row. Only the
+resulting whitespace changes reach the original buffer. Shifts need no
+parser. Refused plans leave prior rows and undo untouched.

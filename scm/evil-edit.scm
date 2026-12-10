@@ -239,20 +239,9 @@ On whole lines the first line and its indentation stay."
 
 (define (evil--shift beg end count right)
   "Shift the lines from BEG to END by COUNT steps of evil-shift-width."
-  (let* ((width (* (or count 1) evil-shift-width))
-         (l1 (line-number-at-pos beg))
-         (l2 (line-number-at-pos (max beg (- end 1)))))
-    (goto-char beg)
-    (dotimes (_ (+ 1 (- l2 l1)))
-      (beginning-of-line)
-      (if right
-          (unless (eolp) (insert (make-string width #\space)))
-          (let ((s (point)))
-            (skip-chars-forward " \t" (min (line-end-position) (+ s width)))
-            (delete-region s (point))))
-      (forward-line 1))
-    (goto-char beg)
-    (evil--first-non-blank)))
+  (indent--shift beg end (* (or count 1) evil-shift-width (if right 1 -1)) #f)
+  (goto-char beg)
+  (evil--first-non-blank))
 
 (evil-define-operator (evil-shift-right beg end type count)
   "Indent the lines from BEG to END by evil-shift-width columns (>)."
@@ -266,11 +255,14 @@ On whole lines the first line and its indentation stay."
 
 (evil-define-operator (evil-indent beg end type)
   "Reindent the lines from BEG to END (=): as Lisp in Scheme buffers, else by the buffer's tree."
-  (cond ((lisp-buffer?) (indent-region beg end))
-        ((syntax-indent-region beg end))
-        (else (message "No indentation rules for ~a" (major-mode))))
+  (if (indent--by-mode beg end #f)
+      (when (lisp-buffer?) (deactivate-mark!))
+      (message "No indentation rules for ~a" (major-mode)))
   (goto-char beg)
   (evil--first-non-blank))
+
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-shift-right evil-shift-left evil-indent))
 
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."

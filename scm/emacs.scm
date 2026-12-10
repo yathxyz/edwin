@@ -172,6 +172,88 @@ minibuffer aside."
   (interactive "*p")
   (capitalize-region (point) (begin (forward-word n) (point))))
 
+;;;; Indentation
+
+(define (indent--range beg end)
+  ;; Check marker ownership before converting either endpoint.
+  (line-number-at-pos beg)
+  (line-number-at-pos end)
+  (let* ((a (if (marker? beg) (marker-position beg) (truncate beg)))
+         (z (if (marker? end) (marker-position end) (truncate end)))
+         (lo (min a z)) (last (max lo (- (max a z) 1))))
+    (check-edit-line-range! lo last)
+    (save-excursion
+      (goto-char lo)
+      (let ((s (line-beginning-position)))
+        (cons (if (< s (point-min)) (+ (line-end-position) 1) s) last)))))
+
+(define (indent--by-mode beg end fallback?)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target)) (p (point))
+            (range (indent--range beg end)) (a (car range)) (z (cdr range))
+            (tree (and (not (lisp-buffer?))
+                       (if (> a z) '#() (syntax-indentation a (min (point-max) (+ z 1)) 'tree))))
+            (rows (or tree (and (or fallback? (lisp-buffer?))
+                                (if (> a z) '#() (syntax-indentation a (min (point-max) (+ z 1)) 'lisp))))))
+       (and rows
+            (let loop ((i 0) (delta 0) (point (and (not tree) p)) (edits '()))
+              (if (= i (vector-length rows))
+                  (begin
+                    (apply-buffer-edits! (list->vector (reverse edits)) target
+                                         (and point (lambda () (goto-char point))))
+                    #t)
+                  (let* ((row (vector-ref rows i)) (s (vector-ref row 0)) (e (vector-ref row 1))
+                         (text (vector-ref row 2)) (len (string-length text))
+                         (changed? (or (not tree) (not (string=? text (buffer-substring s e))))))
+                    (loop (+ i 1) (+ delta (- len (- e s)))
+                          (if (and tree (<= s p e)) (+ s delta len) point)
+                          (if changed? (cons row edits) edits))))))))))
+
+(define-command (indent-region beg end)
+  "Indent each line in the region using its mode's indentation rules."
+  (interactive "*r")
+  (indent--by-mode beg end #t)
+  (deactivate-mark!))
+
+(define (indent--shift beg end columns rigid?)
+  (call-with-checked-text-write
+   (lambda ()
+     (let ((target (capture-buffer-edit-target)) (range (indent--range beg end))
+           (spaces (make-string (max 0 columns) #\space)))
+       (apply-buffer-edits!
+        (save-excursion
+          (let loop ((p (car range)) (plan '()))
+            (if (> p (cdr range)) (list->vector (reverse plan))
+                (begin
+                  (goto-char p)
+                  (let* ((line-end (line-end-position))
+                         (e (min (point-max) (if (and (eqv? (char-after line-end) #\newline)
+                                                      (eqv? (char-before line-end) #\return))
+                                                 (- line-end 1) line-end)))
+                         (row
+                          (cond ((>= p e) #f)
+                                ((positive? columns) (vector p p spaces))
+                                ((zero? columns) #f)
+                                (else
+                                 (skip-chars-forward " \t" (if rigid? e (min e (- p columns))))
+                                 (let ((q (point)))
+                                   (and (> q p)
+                                        (vector p q (if rigid? (make-string (max 0 (+ columns (current-column))) #\space)
+                                                        ""))))))))
+                    (loop (+ line-end 1) (if row (cons row plan) plan)))))))
+        target)))))
+
+(define-command (indent-rigidly beg end columns)
+  "Shift the lines in the region by COLUMNS, negative to remove indentation."
+  (interactive "*rp")
+  (indent--shift beg end columns #t))
+
+(define-command (dedent-region beg end columns)
+  "Remove COLUMNS of leading indentation from the lines in the region."
+  (interactive "*rp")
+  (indent-rigidly beg end (- (abs columns))))
+
 ;;;; Paragraphs
 
 (define fill--indent (regexp "^[ \t]*"))

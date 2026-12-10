@@ -35,7 +35,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | Partial | Evil words, text objects, Visual-block edits, buffer cycling, Ex print, options and search policy are Scheme. No standalone rectangle commands were registered. Modal input, macro execution and `:normal` range replay stay native. | Block edits and shared put planner: −111 / +118 TS | Typed display-column projections, Insert exit callbacks, and checked edits are available. Standalone macro or `:normal` policy would need a public pinned key-replay interface | Clipboard grants, dot-repeat, operator-pending input and window-local cursor positions |
 | Host | Motion, comment and fill engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed: keep rope scans, layout-dependent movement, syntax caches and automatic text updates native | Per-keystroke cost, accessible bounds, cached syntax invalidation and window-local goals |
 | Host | Ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: define small facts and checked commits at the boundary, not a second editor engine | Preserve authority and atomicity; no full-rope copying, repaint or round-trip per character |
-| Next local | Explicit region indentation (`indent-region`, with `lisp-indent-line` and `syntax-indent-region` as existing primitives); keep TAB's snippet/completion arbitration separate | ~12 | None for the region policy; retain lexer, line indentation and syntax queries in the host | Single undo group, narrow boundaries and tree-backed fence indentation |
+| Moved | Explicit region indentation and rigid shifts, including Evil `>` `<` `=`, plan and publish in Scheme. | −26 / +73 TS | `syntax-indentation` supplies Lisp or tree-derived margins without editing; `check-edit-line-range!` checks natural rows in a list occurrence. TAB and native Lisp and tree rules stay. | One undo group, narrow boundaries, checked fence/excerpt writes |
 
 `apply-buffer-edits!` now owns local replacement, block and yank plans.
 `call-with-buffer-edit-plan!` stages nested Ex editing against one revision.
@@ -48,7 +48,6 @@ through the checked source writer. Interactive block insert/append/change and
 modifying Ex global commands ask to visit the source; global printing can span
 the list.
 
-Next: explicit region indentation is the remaining standalone local editing
-family that can reuse existing primitives. The larger typing, TAB, and modal
+Next: filling and other local editing policy. Larger typing, TAB, and modal
 replay paths still depend on native input or syntax state. Defer notes until
 its owner resolves the design.

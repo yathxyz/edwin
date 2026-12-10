@@ -1892,6 +1892,7 @@ interface EdApi {
   indentLine(b: EdBuffer): void;
   /* null inside a string: leave the line alone */
   lispIndentFor(t: EdText, cls: ArrayLike<number>, ls: number, dialect?: string): number | null;
+  lispIndentEdits(b: EdBuffer, from: number, to: number): [number, number, string][];
   isLisp(b: EdBuffer): boolean;
   /* the buffer's Lisp dialect by its major mode, or null in a buffer of no Lisp */
   lispDialect(b: EdBuffer): 'scheme' | 'elisp' | 'cl' | 'clojure' | null;
@@ -2366,7 +2367,7 @@ interface EdSyntaxApi {
   /* the leading blanks each line from the one holding FROM to the one holding TO should have by the grammar's
      indents query or the lexical Python rules (STARTS the lines' starts, null in WANT for a line the rules
      leave alone); null when B has no rules; HOW for Python's statement lines */
-  indents(b: EdBuffer, from: number, to: number, how?: IndentHow): { starts: number[]; want: (string | null)[] } | null;
+  indents(b: EdBuffer, from: number, to: number, how?: IndentHow, strict?: boolean): { starts: number[]; want: (string | null)[] } | null;
   /* re-indent those lines (the blank ones too when BLANKS): the number given blanks, null when B has no rules */
   indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null;
   /* Color the visible overlap of a fenced block. PROJECT, if provided, lazily returns the logical
