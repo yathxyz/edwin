@@ -19,11 +19,10 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-/* Install these after shipped Scheme. Finish loading the larger optional
-   version-control views at process startup; the snapshot need not carry a
-   second copy of their sources and command registrations. */
-const AFTER_SNAPSHOT = ['vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
-const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
+/* Install these after shipped Scheme. The renderer and optional comparison
+   views can initialize after restore: no frame is drawn in the snapshot. */
+const AFTER_SNAPSHOT = ['display', 'vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !LATE.includes(f) && !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }
