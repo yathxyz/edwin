@@ -4856,7 +4856,7 @@ function pushSentinel(keys: string[]) {
 function replayMacro(keys: string[], count: number) {
   if (!keys.length || count <= 0 || globalThis.EdCursors?.secondary()) return;
   const tangleInput = replayRecipe ?? captureRecipeInput();
-  queue.unshift({ k: '', real: false, tangleInput, macro: { keys, at: 0, left: count } });
+  queue.unshift({ k: '', real: false, frame: E.frame, generation: selectionGeneration, tangleInput, macro: { keys, at: 0, left: count } });
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
@@ -4888,6 +4888,12 @@ async function nextKey(opts?: KeyReadOpts) {
     // Already queued keys (in particular C-g) precede a ready picker action.
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
+      if (queued.frame !== undefined && queued.frame !== E.frame) {
+        queue.shift();
+        message('Typeahead cancelled: its frame changed');
+        if (macro && !opts?.sentinel) quietQuit();
+        continue;
+      }
       if (macro && queued.tangleInput && !queued.tangleInput()) {
         queue.shift();
         message('Tangle typeahead cancelled: its preview changed');
@@ -4900,10 +4906,8 @@ async function nextKey(opts?: KeyReadOpts) {
         else queue.shift();
         continue;
       }
-      const it: EdQueuedKey = macro ? { k: macro.keys[macro.at++], real: false, tangleInput: queued.tangleInput } : queue.shift()!;
-      if (it.frame !== undefined && it.frame !== E.frame) {
-        message('Typeahead cancelled: its frame changed'); continue;
-      }
+      const it: EdQueuedKey = macro ? { k: macro.keys[macro.at++], real: false, tangleInput: queued.tangleInput,
+        frame: queued.frame, generation: queued.generation } : queue.shift()!;
       if (opts?.confirmation && it.k !== 'ESC' && it.k !== 'C-g' && it.k !== SENTINEL && it.confirmation !== opts.confirmation)
         signal('user-error', 'Confirmation requires fresh input in this frame');
       const pin = queuedPins.get(it);
