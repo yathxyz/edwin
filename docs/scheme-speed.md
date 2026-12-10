@@ -550,3 +550,28 @@ atomic cursor-set update. In the `sets` run, applying 1,024 precomputed
 points one at a time took 59.680 / 34.718 ms (direct / generator), before
 search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
 the last match without losing its marker identity.
+
+## Lispy structural edits
+
+`test/lispy-bench.mts MODE`; median milliseconds:
+
+| Edit | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Wrap | 0.293 → 0.328 | 0.247 → 0.209 |
+| Clone | 0.168 → 0.124 | 0.181 → 0.205 |
+| Raise twice | 0.158 → 0.099 | 0.115 → 0.133 |
+| Raise-list | 0.088 → 0.057 | 0.082 → 0.094 |
+| Splice | 0.185 → 0.105 | 0.138 → 0.195 |
+| Convolute | 0.099 → 0.049 | 0.073 → 0.089 |
+| Split | 0.122 → 0.108 | 0.098 → 0.149 |
+| Join | 0.091 → 0.074 | 0.113 → 0.103 |
+| Slurp twice | 0.165 → 0.100 | 0.187 → 0.077 |
+| Barf twice | 0.125 → 0.062 | 0.155 → 0.078 |
+| Slurp, 24 lines | 1.400 → 1.686 | 1.187 → 1.848 |
+| Barf, 24 lines | 3.384 → 3.120 | 2.904 → 3.443 |
+
+`lisp-syntax-facts` exposes the accessible datum at a position, list and
+reader-prefix boundaries, string bounds and lexical trivia. `scan-syntax`
+does not distinguish those cases, in particular blanks that are escaped
+and comments that move with delimiters. Replacement and indentation use
+the existing Scheme operations; no command dispatcher remains in the host.
