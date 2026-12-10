@@ -167,7 +167,10 @@ async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSave
   if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
   approved?.check();
   Ed.checkRO(b);
-  const before = b !== E.current && !b.shared ? Ed.snap(b) : null;
+  // The save's undo snapshot starts after formatting, even in the current buffer.
+  const record = (onSave || b !== E.current) && !b.shared && !E.suppressUndo;
+  if (record) Ed.flushPendingUndo(b);
+  const before = record ? Ed.snap(b) : null;
   const keep = keepLines(b, text), applied = Ed.applyLineDiff(b, result);
   keep(applied, result);
   if (applied.length) b.modified = true;

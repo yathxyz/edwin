@@ -70,20 +70,25 @@ test('one confirmed save per dirty owner in displayed order, including hidden te
   try {
     await ed.keys('C-x C-s');
     const prompt = String(E.prompt);
-    assert.match(prompt, /whole source files.*outside the excerpts.*z-first\.txt.*a-second\.txt/);
+    assert.match(prompt, /whole source file.*z-first\.txt.*outside the excerpts/);
     assert.equal(prompt.match(/z-first\.txt/g)?.length, 1);
-    assert.doesNotMatch(prompt, /c-clean\.txt/);
+    assert.doesNotMatch(prompt, /a-second\.txt|c-clean\.txt/);
     assert.deepEqual(readFileSync(a.file), Buffer.from(codec.encode('café\nold hidden', format)));
     assert.equal(disk(b), 'beta\nold hidden\n');
     await ed.keys('y');
+    assert.match(E.prompt, /a-second\.txt/);
+    assert.doesNotMatch(E.prompt, /z-first\.txt|c-clean\.txt/);
+    assert.deepEqual(readFileSync(a.file), Buffer.from(codec.encode('café\nold hidden + new\n', format)));
+    assert.equal(disk(b), 'beta\nold hidden\n');
+    await ed.keys('y');
+    assert.ok(!E.prompt);
     assert.equal(E.current, list);
     assert.deepEqual(L.arr(ev('list-save-before')), [b.file, a.file]);
     assert.deepEqual(L.arr(ev('list-save-after')), [b.file, a.file]);
-    assert.deepEqual(readFileSync(a.file), Buffer.from(codec.encode('café\nold hidden + new\n', format)));
     assert.equal(disk(b), 'beta\nold hidden\nalso hidden\n');
     assert.equal(disk(c), 'clean\n');
     assert.equal(list.modified, false);
-    assert.match(E.echo, /Saved: .*z-first\.txt.*a-second\.txt; Failed: none; Not attempted: none/);
+    assert.match(E.echo, /Saved: .*z-first\.txt.*a-second\.txt; Failed: none; Skipped: none; Not attempted: none/);
   } finally {
     ev(`(remove-hook! 'before-save-hook track-list-save-before)
         (remove-hook! 'after-save-hook track-list-save-after)`);
@@ -105,11 +110,11 @@ test('a stale second write stops the plan and an observer cannot clear the first
   try {
     ev('(evil-normal-state)');
     await ed.keys(': w RET');
-    assert.match(E.prompt, /order-one\.txt.*order-two\.txt.*order-three\.txt/);
-    await ed.keys('y');
+    assert.match(E.prompt, /order-one\.txt/);
+    await ed.keys('!');
     assert.ok(!E.prompt, 'no question authorizes overwriting the second file');
     assert.equal(E.current, list);
-    assert.match(E.echo, /Saved: .*order-one\.txt \(newer changes unsaved\); Failed: .*order-two\.txt.*changed on disk.*Not attempted: .*order-three\.txt/);
+    assert.match(E.echo, /Saved: .*order-one\.txt \(newer changes unsaved\); Failed: .*order-two\.txt.*changed on disk.*Skipped: none; Not attempted: .*order-three\.txt/);
     assert.equal(disk(a), 'one!\nlocal one\n');
     assert.equal(disk(b), 'two!\nchanged by another program\n');
     assert.equal(disk(c), 'three!\n');
@@ -130,7 +135,7 @@ test('save source at point does not follow a separator, save other dirty files, 
   list.pt = list.text.indexOf('righ') + 1;
   await ed.keys('C-c C-s');
   assert.ok(!E.prompt);
-  assert.match(E.echo, /Saved: .*point-two\.txt; Failed: none; Not attempted: none/);
+  assert.match(E.echo, /Saved: .*point-two\.txt; Failed: none; Skipped: none; Not attempted: none/);
   assert.equal(disk(a), 'left\n'); assert.equal(disk(b), 'right\nright hidden\n');
   assert.ok(a.modified); assert.ok(!b.modified);
 
@@ -150,30 +155,29 @@ test('a changed source after confirmation was requested is not approved by an ol
   append(a, 'first dirty\n'); append(b, 'second dirty\n');
   const list = view(piece(a), ' | ', piece(b));
   ev('(evil-normal-state)');
-  for (const save of ['C-x C-s', ': w RET']) {
-    await ed.keys(save);
-    assert.match(E.prompt, /prompt-first\.txt.*prompt-stale\.txt/);
-    const record = Ed.hooks.recordKey;
-    if (save.startsWith(':')) {
-      // An input observer can change a later owner after the prompt's key was accepted.
-      Ed.hooks.recordKey = (key: { k: string }) => {
-        record?.(key);
-        if (key.k === 'y') append(b, 'newer after reading the answer\n');
-      };
-    } else append(b, 'newer while waiting for the answer\n');
-    try { await ed.keys('y'); } finally { Ed.hooks.recordKey = record; }
-    assert.ok(!E.prompt);
-    assert.match(E.echo, /Saved: none; Failed: .*prompt-stale\.txt.*changed while awaiting confirmation.*Not attempted: .*prompt-first\.txt/);
-    assert.equal(disk(a), 'left\n'); assert.equal(disk(b), 'right\n');
-  }
+  await ed.keys(': w RET');
+  assert.match(E.prompt, /prompt-first\.txt/);
+  await ed.keys('y');
+  assert.match(E.prompt, /prompt-stale\.txt/);
+  // An input observer can change the owner after the prompt's key was accepted.
+  const record = Ed.hooks.recordKey;
+  Ed.hooks.recordKey = (key: { k: string }) => {
+    record?.(key);
+    if (key.k === 'y') append(b, 'newer after reading the answer\n');
+  };
+  try { await ed.keys('y'); } finally { Ed.hooks.recordKey = record; }
+  assert.ok(!E.prompt);
+  assert.match(E.echo, /Saved: .*prompt-first\.txt; Failed: .*prompt-stale\.txt.*changed while awaiting confirmation.*Not attempted: none/);
+  assert.equal(disk(a), 'left\nfirst dirty\n'); assert.equal(disk(b), 'right\n');
+
   await ed.keys('C-x C-s');
-  assert.match(E.prompt, /prompt-first\.txt.*prompt-stale\.txt/);
+  assert.match(E.prompt, /prompt-stale\.txt/);
   Ed.setWindowBuffer(a);
   Ed.setWindowBuffer(list);
   await ed.keys('y');
   assert.match(E.echo, /The excerpt list window changed/);
-  assert.equal(disk(a), 'left\n'); assert.equal(disk(b), 'right\n');
-  assert.ok(a.modified && b.modified);
+  assert.equal(disk(a), 'left\nfirst dirty\n'); assert.equal(disk(b), 'right\n');
+  assert.ok(!a.modified && b.modified);
 });
 
 test('hard-link aliases, unwritable owners and file exports cannot turn a list into a writer', async () => {
@@ -232,8 +236,8 @@ test('auto-revert names merged, conflicted and missing sources without losing lo
   assert.ok(!existsSync(c.file));
 
   await command('save-buffer');
-  assert.match(E.prompt, /auto-conflict\.txt.*auto-gone\.txt/);
-  assert.doesNotMatch(E.prompt, /auto-merged\.txt/);
+  assert.match(E.prompt, /auto-conflict\.txt/);
+  assert.doesNotMatch(E.prompt, /auto-merged\.txt|auto-gone\.txt/);
   await ed.keys('y');
   assert.match(E.echo, /Saved: none; Failed: .*auto-conflict\.txt.*disk changes conflict.*Not attempted: .*auto-gone\.txt/);
   list.pt = list.text.indexOf('char') + 1;

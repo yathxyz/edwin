@@ -1945,9 +1945,29 @@ function checkListDisk(target: ListSaveTarget) {
       : `${file}: changed on disk since it was read; disk contents kept`);
   return files;
 }
+/* Make the written revision an undo boundary even when saving from another
+   buffer. The writer can checkpoint before notifying observers. */
+function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T {
+  if (b.shared || E.suppressUndo) return action();
+  Ed.flushPendingUndo(b);
+  let base = Ed.snap(b);
+  const checkpoint = () => {
+    if (b.ver === base.ver || !E.buffers.includes(b)) return;
+    Ed.recordUndo(b, base, false);
+    base = Ed.snap(b);
+  };
+  let result: T;
+  try { result = action(checkpoint); } finally { checkpoint(); }
+  return result instanceof Promise ? result.finally(checkpoint) as T : result;
+}
 function runAfterSave(b: EdBuffer) {
-  const previous = E.current; E.current = b;
-  try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = previous; }
+  if (!E.buffers.includes(b)) return;
+  try {
+    withSaveUndo(b, () => {
+      const previous = E.current; E.current = b;
+      try { L.runHook('after-save-hook'); } finally { E.current = previous; }
+    });
+  } catch (e) { Ed.reportError(e); }
 }
 async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null) {
   const b = target.source;
@@ -2004,12 +2024,10 @@ function saveExcerptList(view: EdBuffer, single: boolean) {
   return saveList(view, single);
 }
 async function saveList(view: EdBuffer, single: boolean) {
-  const list = view.excerptList!, active = Ed.captureListTarget(view), currentWindow = Ed.captureListWindow(view);
-  const initialPoint = view.pt, initialVersion = view.ver;
-  const selected = single && active && Ed.listOccurrence(view);
+  const list = view.excerptList!, active = single ? Ed.captureListTarget(view) : null, currentWindow = Ed.captureListWindow(view);
+  const selected = active && Ed.listOccurrence(view);
   if (single && !selected) return signal('user-error', 'No live source at point to save');
-  const dirty = () => list.sources().filter(source => source.modified);
-  const sources = selected ? (selected.source.modified ? [selected.source] : []) : dirty();
+  const sources = (selected ? [selected.source] : list.sources()).filter(source => source.modified);
   if (!sources.length) { Ed.message('(No source changes need to be saved)'); return false; }
   const targets: ListSaveTarget[] = sources.map(source => ({
     source, file: source.file, label: source.file ?? source.name, token: Ed.excerptSourceToken(source),
@@ -2021,46 +2039,44 @@ async function saveList(view: EdBuffer, single: boolean) {
     Ed.checkListSave(view);
   };
   const labels = (ts: ListSaveTarget[]) => ts.map(t => t.label).join(', ') || 'none';
-  const saved: ListSaveTarget[] = [];
-  let failed: ListSaveTarget | undefined;
-  const checkApproval = () => {
+  const saved: ListSaveTarget[] = [], skipped: ListSaveTarget[] = [];
+  let i = 0, all = single;
+  const checkPending = (target: ListSaveTarget, answering = false) => {
     checkOrigin();
-    for (const target of targets) {
-      if (Ed.excerptSourceToken(target.source) !== target.token || target.source.file !== target.file ||
-          target.source.disk !== target.disk || target.source.fileFormat !== target.format || target.source.fileCodingVersion !== target.coding) {
-        failed = target;
-        return signal('user-error', `${target.label}: changed while awaiting confirmation; save again`);
-      }
-    }
-    if (E.current !== view || view.pt !== initialPoint || view.ver !== initialVersion || active && !active())
-      return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
-    const now = dirty();
-    if (now.length !== sources.length || now.some((source, i) => sources[i] !== source))
-      return signal('user-error', 'The dirty sources changed while awaiting confirmation; save again');
+    const b = target.source;
+    if (E.current !== view) return signal('user-error', 'The excerpt list is no longer current; save again');
+    if (!b.modified || !list.sources().includes(b) || Ed.excerptSourceToken(b) !== target.token || b.file !== target.file ||
+        b.disk !== target.disk || b.fileFormat !== target.format || b.fileCodingVersion !== target.coding)
+      return signal('user-error', `${target.label}: changed ${answering ? 'while awaiting confirmation' : 'since the save began'}; save again`);
   };
   const outcome = (reason?: string) =>
     `Saved: ${saved.map(t => t.label + (t.source.modified ? ' (newer changes unsaved)' : '')).join(', ') || 'none'}; ` +
-    `Failed: ${reason ? `${failed?.label ?? 'save plan'} (${reason})` : 'none'}; ` +
-    `Not attempted: ${labels(targets.filter(t => !saved.includes(t) && (!reason || t !== failed)))}`;
+    `Failed: ${reason ? `${targets[i].label} (${reason})` : 'none'}; Skipped: ${labels(skipped)}; ` +
+    `Not attempted: ${labels(targets.slice(i + (reason ? 1 : 0)))}`;
   try {
-    checkOrigin();
-    // Validate writer identities for the whole plan before allowing any file to be written.
-    // Each disk revision is checked again right before its own write, not approved by the prompt.
-    for (const target of targets) {
-      failed = target;
-      checkListWriter(target, listSaveAuthority(target));
-    }
-    failed = undefined;
-    if (!single) {
-      if (!await yesOrNo(`Save whole source files (including changes outside the excerpts): ${labels(targets)}?`, checkOrigin)) {
-        Ed.message(`Save cancelled. ${outcome()}`);
-        return false;
+    for (; i < targets.length; i++) {
+      const target = targets[i];
+      checkPending(target);
+      if (!all) {
+        // An alias with another dirty writer must not get an approval prompt.
+        checkListWriter(target, listSaveAuthority(target));
+        const point = view.pt, version = view.ver, atPoint = Ed.captureListTarget(view);
+        let answer: string;
+        for (;;) {
+          const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? (y, n, ! or q) `;
+          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin)).toLowerCase();
+          if (answer === 'y' || answer === 'n' || answer === '!' || answer === 'q') break;
+          checkPending(target, true);
+          Ed.ding();
+        }
+        if (answer === 'q') { Ed.message(`Save stopped. ${outcome()}`); return false; }
+        checkPending(target, true);
+        if (view.pt !== point || view.ver !== version || atPoint && !atPoint())
+          return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
+        if (answer === 'n') { skipped.push(target); continue; }
+        all = answer === '!';
       }
-      checkApproval();
-    }
-    for (const target of targets) {
-      failed = target;
-      await saveListSource(view, target, checkOrigin, single ? active : null);
+      await saveListSource(view, target, checkOrigin, active);
       saved.push(target);
     }
   } catch (e) {
@@ -2082,48 +2098,10 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
-CMD('save-buffer', async () => {
-  const b = cur();
-  if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
-  if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
-  return [await (Ed.hooks.readFileName?.('File to save in: ') ||
-    Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
-},
-  '&optional FILENAME', 'Save the current buffer. In an excerpt list, confirm saving its dirty whole source files; a fileless ordinary buffer asks for a file name.', ([n]) => {
-    const b = cur();
-    if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
-    if (b.brainBody) {
-      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
-      return b.brainBody.save();
-    }
-    if (b.brainNote) {
-      if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
-      return Brain.saveNote(b);
-    }
-    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
-    if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
-    return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
-  });
-CMD('write-file', async () => cur().excerptList || cur().excerpt || Ed.listLanguageDisplay(cur())
-  ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
-  const b = cur();
-  if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
-  if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
-  const name = str(n);
-  const finish = () => {
-    const label = host.asyncFiles && b.file ? fileLabel(b.file) : name;
-    if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
-    const mode = Ed.modeFor(name);
-    if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
-    return false;
-  };
-  const r = writeTo(b, name);
-  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && (b.file === name || b.file === browserFilePath(name, b)) ? finish() : false) : finish();
-});
 // The save and write-file commands may finish in another buffer after a shared or remote save.
-for (const name of ['save-buffer', 'write-file']) {
-  const original = L.toFn(intern(name));
-  const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
+function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
+    save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void) => SchemeValue | void | Promise<unknown>) {
+  CMD(name, spec, params, doc, args => {
     const from = cur(), b = from.excerpt?.source ?? from;
     if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
     if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
@@ -2135,26 +2113,55 @@ for (const name of ['save-buffer', 'write-file']) {
       return signal('user-error', `Visit ${b.name} (M-x excerpt-visit-source) to choose its save target`);
     // Both hooks, require-final-newline and the backend see the owner, never the projection.
     // Do not retain a dynamic current-buffer binding while remote/browser I/O is pending.
-    let before: EdSnap | undefined;
-    if (from !== b && !b.shared) { Ed.flushPendingUndo(b); before = Ed.snap(b); }
-    let result: SchemeValue | SchemeTailCall | Promise<SchemeValue | void>;
-    E.current = b;
-    try {
-      if (name === 'save-buffer') L.runHook('before-save-hook');
-      if (from.excerpt) {
-        if (E.current !== b || !E.buffers.includes(b)) return signal('user-error', 'Excerpt source changed during save hook');
-        Ed.checkExcerptSave(from);
-      }
-      result = original(args);
-    } finally {
-      if (from !== b) E.current = from;
-      if (before) Ed.recordUndo(b, before, false);
-    }
+    const result = withSaveUndo(b, checkpoint => {
+      E.current = b;
+      try {
+        if (name === 'save-buffer') L.runHook('before-save-hook');
+        if (E.current !== b || !E.buffers.includes(b)) return signal('user-error', 'Source changed during save hook');
+        if (from.excerpt) Ed.checkExcerptSave(from);
+        return save(b, args, checkpoint);
+      } finally { if (from !== b) E.current = from; }
+    });
     if (result instanceof Promise) return result.then(value => { runAfterSave(b); return value; });
     runAfterSave(b); return result;
   });
-  if (original.props) command.props = new Map(original.props);
 }
+saveCommand('save-buffer', async () => {
+  const b = cur();
+  if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
+  if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
+  return [await (Ed.hooks.readFileName?.('File to save in: ') ||
+    Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
+},
+  '&optional FILENAME', 'Save the current buffer. In an excerpt list, ask for each dirty whole source in display order: y saves it, n skips it, ! saves it and the remaining sources, and q stops. A fileless ordinary buffer asks for a file name.', (b, [n], checkpoint) => {
+    if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
+    if (b.brainBody) {
+      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
+      return b.brainBody.save();
+    }
+    if (b.brainNote) {
+      if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
+      return Brain.saveNote(b);
+    }
+    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
+    if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
+    return writeTo(b, n === undefined ? b.file! : str(n), true, undefined, checkpoint) ?? false;
+  });
+saveCommand('write-file', async () => cur().excerptList || cur().excerpt || Ed.listLanguageDisplay(cur())
+  ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', (b, [n], checkpoint) => {
+  if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
+  if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
+  const name = str(n);
+  const finish = () => {
+    const label = host.asyncFiles && b.file ? fileLabel(b.file) : name;
+    if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
+    const mode = Ed.modeFor(name);
+    if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
+    return false;
+  };
+  const r = writeTo(b, name, true, undefined, checkpoint);
+  return r instanceof Promise ? r.then(() => E.buffers.includes(b) && (b.file === name || b.file === browserFilePath(name, b)) ? finish() : false) : finish();
+});
 
 /* The lines a save would change in the visited file (Rope.changedLines of the file's text and the buffer's),
    which ws-butler trims (scm/prog.scm). Read from the store, so the file as it is now, not as it was visited. */
@@ -2427,7 +2434,7 @@ for (const [name, doc] of [
   ['after-change-functions', 'Procedures called with (beg end old-len) after a change to the text of the current buffer.'],
   ['find-file-hook', 'Procedures called after a file is visited, with its buffer current.'],
   ['before-save-hook', 'Procedures called before a buffer is saved.'],
-  ['after-save-hook', 'Procedures called after a buffer is saved.'],
+  ['after-save-hook', 'Procedures called after a buffer is saved. Edits by the hook are unsaved and undo separately from the written state.'],
   ['kill-buffer-hook', 'Procedures called with the buffer current before it is killed.'],
   ['buffer-list-update-hook', 'Procedures called when a buffer is made or killed.'],
   ['window-configuration-change-hook', 'Procedures called after a command changes the windows or what they show.'],

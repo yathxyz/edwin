@@ -653,7 +653,9 @@ C-c C-k aborts the rebase."
 (define-key grep-edit-mode-map "C-c C-k" 'grep-edit-abort)
 
 (define-derived-mode excerpt-list-mode text-mode "Live Excerpts"
-  "Edit live source excerpts. RET visits the origin. C-x C-s confirms a save of dirty source files; C-c C-s saves just the source at point."
+  "Edit live source excerpts. RET visits the origin. C-c C-s saves just the whole source at point.
+C-x C-s asks about each dirty whole source in display order:
+y saves it, n skips it, ! saves it and the remaining sources, and q stops."
   #f)
 (defvar-local excerpt-list--grep-page #f)
 (defvar excerpt-list--draft '())

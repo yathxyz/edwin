@@ -42,9 +42,10 @@ between adjacent hits from the same file. At a shared endpoint, motion from insi
 that side. `M-x excerpt-list-focus-left` and `excerpt-list-focus-right` choose a side explicitly.
 Undo and redo act on the source under point. If its next group reaches hidden text, visit the
 source instead. `C-c C-s` saves only the source at point, **including** hidden edits; `C-x C-s`
-asks before saving the distinct dirty sources in display order. A conflict stops the remaining
-saves; earlier successful writes stand. Closing the list saves nothing. Shared sources are
-view-only. Killing or reloading a source never retargets an old hit; refresh to select it again.
+asks about each dirty source once in display order: `y` saves it, `n` skips it, `!` saves it
+and the rest without asking again, and `q` stops. A conflict stops the remaining saves; earlier
+successful writes stand. Closing the list saves nothing. Shared sources are view-only. Killing
+or reloading a source never retargets an old hit; refresh to select it again.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 
