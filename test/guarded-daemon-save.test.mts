@@ -75,6 +75,16 @@ for (const transition of ['content', 'identity', 'permission', 'link count', 'ne
   assert.deepEqual(fs.readFileSync(file), contents); assert.equal(fs.statSync(file).ino, st.ino);
 });
 
+test('pinned ordinary save refuses a wrong expected digest with matching entry and parent metadata', checked, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  const disk = sb.fileState!.disk, actual = readText(file).disk.revision!;
+  assert.deepEqual(disk.revision, actual);
+  disk.revision = { ...actual, content: '0'.repeat(64) };
+  await assert.rejects(B.save(sb), /changed on disk/);
+  assert.deepEqual(readText(file).disk.revision, actual);
+  assert.equal(sb.modified, true);
+});
+
 for (const request of ['ordinary', 'automatic', 'export', 'coding'] as const) test(`missing baseline cannot fall back to unchecked ${request} save`, checked, async t => {
   const { B, sb, file, edit } = fixture(t); await edit();
   if (request === 'coding') await B.setFileCoding(sb, 'utf-16le');
