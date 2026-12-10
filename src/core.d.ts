@@ -823,8 +823,6 @@ interface EdMarker extends SchemeForeign {
   pos: number | null;
   type: 'before' | 'after';
   dead?: boolean;
-  /* on the buffer's jump list */
-  jump?: boolean;
   set(buffer: EdBuffer | null, pos: number | null): EdMarker;
   release(): void;
 }
@@ -939,17 +937,15 @@ interface EdBuffer extends SchemeForeign {
   pt: number;
   mark: number | null;
   markActive: boolean;
-  /* Evil's marks (positions by name) and the jump list */
+  /* Evil's marks (positions by name) */
   marks: Record<string, number | undefined>;
-  /* the jump list; the setter also takes positions (it makes markers of them) */
-  jumps: EdMarker[];
-  jumpIdx: number;
   /* buffer-local variables */
   locals: Map<string, SchemeValue> | null;
   textProperties?: Map<string, EdTextSpan[]>;
   serverFaces?: EdTextSpan[];
   textFaceTick?: number;
   mode: string;
+  readonly keyModeVersion: number;
   file: string | null;
   modified: boolean;
   readOnly: boolean;
@@ -965,7 +961,6 @@ interface EdBuffer extends SchemeForeign {
   /* internals of editor-core: the mark's marker, the marks table, the lexer cache */
   _mark?: EdMarker;
   _marks?: Map<string, EdMarker>;
-  _jumps?: EdMarker[];
   _marksView?: Record<string, number | undefined>;
   _lv?: number;
   _lc?: Uint8Array | number[] | null;
@@ -1070,15 +1065,26 @@ interface EdMarkerConstructor {
 
 /* ---------- editor: windows and frames ---------- */
 
+/* Half-open source text occupying one visual row. eol: the end gap is visible too. */
+interface EdVisibleSpan { start: number; end: number; eol: boolean }
+interface EdJumpEntry {
+  display: EdBuffer;
+  marker: EdMarker; // physical source gap, or the display gap for literal text
+  occurrence?: number;
+  fence?: EdBuffer;
+}
 /* A leaf of the window tree: a buffer shown in a window. el, view and ml are a page frame's elements. */
 interface EdWindow extends SchemeForeign {
   id: number;
   buffer: EdBuffer;
+  jumps: (EdJumpEntry | null)[];
+  jumpIdx: number;
   /* point while not selected, the first shown position, the last line drawn, the rows it holds */
   pt: number;
   start: number;
   lastLine: number;
   rows: number;
+  onVisibleRows?: (rows: EdVisibleSpan[][]) => void;
   /* the buffers it showed, for previous-buffer */
   prev: EdBuffer[];
   /* made by popToBuffer */
@@ -1496,7 +1502,7 @@ interface EdState {
   /* set by editor-core as it runs */
   /* who makes the edit being applied: local, remote, server, agent, disk */
   editOrigin: string;
-  avy?: { win: EdWindow; labels: unknown } | null;
+  avy?: { win: EdWindow; labels: Map<number, string> } | null;
   /* the line pulse-momentary-highlight lights: buffer B, line start LS, since T */
   pulse?: { b: EdBuffer; ls: number; t: number } | null;
   metricsGen: number;
@@ -1526,7 +1532,6 @@ interface EdState {
   blockCols?: { buffer: EdBuffer; beg: number; end: number; c1: number; c2: number; l1: number; l2: number; rows?: [number, number][] } | null;
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
-  jumpFrom?: { b: EdBuffer; pt: number } | null;
   lastEx?: string | null;
   goalX?: number | null;
   /* complete.ts: the completion popup */
@@ -1829,6 +1834,8 @@ interface EdApi {
   afterTextPublication(b: EdBuffer, f: () => void): void;
   afterMappedEdit(b: EdBuffer, publish: () => void): void;
   invalidateInputTarget(): void;
+  visibleTextRows(w: EdWindow): EdVisibleSpan[][];
+  appendVisibleSpan(row: EdVisibleSpan[], start: number, end: number, eol?: boolean): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
   fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, sourcePos: number): boolean;
@@ -1935,8 +1942,12 @@ interface EdApi {
   feedKey(k: string): void;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
+  replayMacro(keys: string[], count: number): void;
+  captureKeyOrigin(): () => boolean;
+  withKeyOrigin<T>(read: () => Promise<T>): Promise<T>;
+  wakeInput(): void;
   flushReplay(): void;
-  nextKey(opts?: { sentinel?: boolean }): Promise<string>;
+  nextKey(opts?: { sentinel?: boolean; input?: () => boolean }): Promise<string>;
   /* the minibuffer */
   readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts): Promise<string>;
   exitMini(inputOnly?: boolean): void;
@@ -2030,6 +2041,7 @@ interface EdApi {
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
   deleteWindow(w: EdWindow): void;
+  discardWindowState(w: EdWindow): void;
   deleteOtherWindows(w: EdWindow): void;
   winConfig(): EdWinConfig;
   restoreWinConfig(cfg: EdWinConfig): void;
@@ -2846,8 +2858,9 @@ interface EvilCoreApi {
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
+  graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
   firstNonBlank(t: EdText, p: number): number;
-  pushJump(b: EdBuffer, pos?: number): void;
+  prepareJump(window: EdWindow, buffer: EdBuffer, position: number, fence?: EdBuffer): () => boolean;
   exitVisual(b: EdBuffer): void;
   enterInsert(b: EdBuffer, count?: number, open?: boolean): void;
   defvar: LispApi['defvar'];

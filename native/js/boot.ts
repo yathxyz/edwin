@@ -8,6 +8,7 @@
 interface EdNatives {
   shippedSource(name: string): string | null;
 }
+declare var EdFinishNativeBoot: (() => void) | undefined;
 
 (function () {
 'use strict';
@@ -18,11 +19,13 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-/* Install these after shipped Scheme, as before user init on a live host. Their declarations
-   belong in the snapshot; the buffers and parsers they create still start on demand. */
-const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'vc-jj', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+/* Install these after shipped Scheme. Finish loading the larger optional
+   version-control views at process startup; the snapshot need not carry a
+   second copy of their sources and command registrations. */
+const AFTER_SNAPSHOT = ['vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts', 'display'];
 for (const f of FILES) {
-  if (globalThis.EdBootAttach || !LATE.includes(f)) N.load(f);
+  if (globalThis.EdBootAttach || !LATE.includes(f) && !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }
 const Ed = globalThis.Ed, L = globalThis.L;
 
@@ -40,6 +43,10 @@ if (!globalThis.EdBootAttach) {
   installAiCommands();
   Ed.boot({ deferUserInit: true, deferScratchMode: true });
   for (const f of LATE) N.load(f);
+  globalThis.EdFinishNativeBoot = () => {
+    for (const f of AFTER_SNAPSHOT) N.load(f);
+    globalThis.EdFinishNativeBoot = undefined;
+  };
   /* Attached frames boot separately, and must not expose a local file write to edwind's Scheme. */
   const files = host.files!;
   let bundle: string | undefined, loadedStrudel = false;

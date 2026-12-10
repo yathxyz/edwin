@@ -1008,3 +1008,98 @@ and no supplementary character is treated as two independent UTF-16 units.
 | Transpose characters | 0.115 / 0.224 → 0.208 / 0.767 | 0.134 / 0.287 → 0.261 / 0.923 |
 | Transpose words (new) | 0.288 / 1.107 | 0.587 / 1.413 |
 | Transpose lines (new) | 0.203 / 1.028 | 0.236 / 1.100 |
+
+## Character, line-edge and line-local find motions
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-motion-bench.mts MODE`;
+set `EDWIN_ROOT` to a `main-19` checkout for the baseline. Node 24, 21 samples
+after four warm-ups, p50 / p95 milliseconds. Every sample checks the
+destination and unchanged text. Prefix keys are outside the timed step.
+
+| Key | Direct before → Scheme | Generator before → Scheme |
+|---|---:|---:|
+| `C-f` | 0.080 / 0.167 → 0.082 / 0.189 | 0.084 / 0.184 → 0.112 / 0.219 |
+| `C-b` | 0.022 / 0.039 → 0.027 / 0.042 | 0.028 / 0.106 → 0.042 / 0.062 |
+| `100000 C-f`, ASCII | 0.019 / 0.093 → 0.672 / 0.743 | 0.025 / 0.099 → 0.635 / 0.801 |
+| `1024 C-f`, CJK | 0.019 / 0.038 → 0.121 / 0.159 | 0.023 / 0.045 → 0.141 / 0.207 |
+| `C-a` | 0.037 / 0.122 → 0.039 / 0.138 | 0.043 / 0.133 → 0.048 / 0.143 |
+| `C-e` | 0.019 / 0.078 → 0.028 / 0.094 | 0.030 / 0.155 → 0.030 / 0.107 |
+| `f` | 0.041 / 0.077 → 0.033 / 0.121 | 0.032 / 0.126 → 0.042 / 0.130 |
+| `F` | 0.043 / 0.127 → 0.020 / 0.154 | 0.020 / 0.082 → 0.029 / 0.258 |
+| `t` | 0.013 / 0.092 → 0.020 / 0.130 | 0.016 / 0.068 → 0.035 / 0.144 |
+| `T` | 0.013 / 0.014 → 0.021 / 0.045 | 0.016 / 0.085 → 0.023 / 0.102 |
+| `1024f` | 0.035 / 0.145 → 0.686 / 4.707 | 0.044 / 0.170 → 0.459 / 5.762 |
+| `10000f` | 0.117 / 0.388 → 3.371 / 4.449 | 0.120 / 0.584 → 2.744 / 4.234 |
+| `;` | 0.022 / 0.173 → 0.030 / 0.196 | 0.028 / 0.184 → 0.035 / 0.197 |
+| `,` | 0.021 / 0.044 → 0.025 / 0.079 | 0.025 / 0.079 → 0.039 / 0.090 |
+
+Scheme owns boundary and count behavior. Grapheme walking, line lookup
+and bounded exact search reuse existing host primitives.
+
+The same harness checks both projected corners of a two-row block:
+
+| Key | Direct before → Scheme | Generator before → Scheme |
+|---|---:|---:|
+| Visual `o` | 0.021 / 0.034 → 0.024 / 0.037 | 0.021 / 0.029 → 0.026 / 0.043 |
+| Visual `O` | 0.022 / 0.078 → 0.027 / 0.262 | 0.022 / 0.073 → 0.031 / 0.258 |
+
+Review follow-up (`071b24a` → fixed, same harness and units). The mixed-row
+fixture changes a byte outside the timed span before each sample, so the
+grapheme cache cannot hide the first move's cost.
+
+| Key | Direct p50 / p95 | Generator p50 / p95 |
+|---|---:|---:|
+| `100000 C-f`, ASCII | 0.995 / 1.036 → 0.091 / 0.161 | 0.874 / 1.025 → 0.100 / 0.182 |
+| One `C-f`, edited mixed 100k row | 0.174 / 0.352 → 0.066 / 0.290 | 0.180 / 0.338 → 0.087 / 0.203 |
+| `10000f`, end of buffer | 2.731 / 4.389 → 0.129 / 1.360 | 2.444 / 3.965 → 0.129 / 0.300 |
+| `10000f`, interior line end | 2.919 / 3.035 → 0.111 / 0.297 | 2.491 / 2.612 → 0.113 / 0.289 |
+
+Literal count uses one bounded pass. Verified ASCII runs skip the per-unit
+walk; mixed text segments locally only at known grapheme boundaries.
+
+## Mark exchange and jump history
+
+`node --random-seed=1 --no-concurrent-recompilation test/mark-jump-bench.mts MODE`;
+100 jumps in a 10,000-line buffer. Results are p50 / p95 milliseconds,
+`main-19` → Scheme. Prefix keys are measured separately in the harness.
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| `C-@` | 0.059 / 0.092 → 0.125 / 0.161 | 0.077 / 0.111 → 0.165 / 0.239 |
+| `C-x C-x` second key | 0.028 / 0.047 → 0.064 / 0.092 | 0.031 / 0.063 → 0.102 / 0.126 |
+| `C-u C-@` second key | 0.026 / 0.038 → 0.044 / 0.074 | 0.024 / 0.037 → 0.086 / 0.113 |
+| `G`, recording origin | 0.131 / 0.223 → 0.431 / 0.479 | 0.229 / 0.325 → 0.473 / 0.544 |
+| `C-o` | 0.088 / 0.127 → 0.311 / 0.374 | 0.111 / 0.157 → 0.301 / 0.356 |
+| `C-i` | 0.032 / 0.053 → 0.101 / 0.143 | 0.039 / 0.063 → 0.130 / 0.156 |
+
+## Checked comment toggle
+
+`test/markdown-excerpt-cost-bench.mts MODE`, eight mapped rows. Times are
+milliseconds, `main-19` → the one-plan toggle. Edit count and projection
+work assertions were unchanged.
+
+| Mode | First | p50 | p95 |
+|---|---:|---:|---:|
+| Direct | 10.658 → 5.772 | 2.495 → 1.342 | 4.996 → 2.709 |
+| Generator | 5.960 → 5.986 | 1.484 → 1.167 | 3.322 → 3.290 |
+
+## Avy visible-position jumps
+
+`test/avy-bench.mts MODE`, p95 milliseconds, `main-19` → Scheme, Node 24.22.3.
+Both versions draw the same 100-column model frame with 20 visible text rows.
+Keys drive the command; expected positions come from the fixture, independently of
+label assignment. Each sequence is trigger, query key(s), then label key(s).
+
+| Command | Direct | Generator |
+|---|---|---|
+| Character | .580/.638/.593/.880 → 1.068/3.968/.862/.839 | .784/1.433/.974/1.052 → .565/2.314/.706/.625 |
+| Pair | .372/.440/.645/.559/.626 → .295/.251/1.475/.465/.416 | .266/.867/.457/.408/.505 → .315/.299/1.562/.368/.399 |
+| Line | .498/.361 → 1.051/.398 | .407/.359 → 1.243/.446 |
+| Symbol | .532/.494/.497/.554 → .313/3.536/.275/.365 | .448/.690/.527/.521 → .480/2.086/.309/.455 |
+| Word | .369/.853/.325/.495 → .252/2.789/.262/.324 | .482/.555/.526/.399 → .280/2.022/.471/.456 |
+| Character, 660 labels | .222/.457/.302/.256 → .304/3.556/.254/.289 | .238/.364/.279/.263 → .256/1.848/.369/.388 |
+
+The last query key includes finding and labeling matches. The literal search
+budget is 16,384 UTF-16 units of visible text, excluding clipped or hidden
+content. Earlier measurements with a manually assigned last line did not
+include redisplay and are not comparable to this fixture.

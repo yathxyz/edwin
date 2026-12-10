@@ -105,8 +105,8 @@ another's. All of ENTRIES is checked first."
                 (vector-length new)))))
 
 (define (next-error--go i)
-  "Visit error I (from 0) of the list and show its message, leaving point's place in the jump list (C-o comes back
-in that buffer). It becomes the current error even when its file is gone, so the next step goes past it."
+  "Visit error I (from 0) of the list and save point in the window's jump list.
+It becomes the current error even when its file is gone, so the next step goes past it."
   (let* ((e (vector-ref next-error--errors i))
          (file (car e)) (line (cadr e)) (col (caddr e)) (msg (cadddr e)) (unit (list-ref e 4)))
     (set! next-error--index i)

@@ -15,71 +15,132 @@ const { D, CMD }: {
   CMD: <F extends ExtrasPrim>(name: string, spec: ExtrasSpec, args: string, doc: string, fn: F) => F;
 } = L;
 const cur = () => E.current;
-const { bol, eol, lineNo } = Ed;
+const { bol, eol } = Ed;
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 
-L.defvar('avy-keys', 'asdfghjklqwertyuiopzxcvbnm', 'Letters used for avy labels, in order of preference.');
-
-/* ---------- avy: jump to a visible place by typing its label ---------- */
-function visibleRange(w: EdWindow) {
-  const b = w.buffer, t = b.rope;
-  const lastLs = Ed.lineStartB(b, Math.max(1, w.lastLine || Ed.lineNoB(b, w.start)));
-  return [w.start, eol(t, lastLs)];
+/* Join only touching source intervals. In particular a visible heading LF is
+   searchable, but cannot supply lookahead from the hidden line after it. */
+const LABEL_SEGMENT_LIMIT = 16384;
+function visibleRanges(w: EdWindow, lines: EdVisibleSpan[][], join: boolean) {
+  const b = w.buffer, limit = b.restriction?.e ?? b.rope.length;
+  const spans: EdVisibleSpan[] = [];
+  for (const row of lines) for (const s of row) {
+    const lf = join && s.eol && s.end < limit && b.rope.charCodeAt(s.end) === 10;
+    Ed.appendVisibleSpan(spans, s.start, s.end + Number(lf), s.eol);
+  }
+  for (const s of spans) {
+    // Drop partial clusters at clipped edges (including a restriction in the middle of one).
+    if (EC.graphemeEdge(b, s.start, false, LABEL_SEGMENT_LIMIT) !== s.start)
+      s.start = EC.graphemeEdge(b, s.start, true, LABEL_SEGMENT_LIMIT);
+    s.end = EC.graphemeEdge(b, s.end, false, LABEL_SEGMENT_LIMIT);
+  }
+  return spans;
 }
-function labelsFor(n: number) {
-  const keys = String(L.get('avy-keys') || 'asdfghjkl');
-  if (n <= keys.length) return [...keys].slice(0, n);
-  const out: string[] = [];
-  const single = Math.max(0, keys.length - Math.ceil((n - keys.length) / (keys.length - 1)));
-  for (let i = 0; i < single && out.length < n; i++) out.push(keys[i]);
-  for (let i = single; i < keys.length && out.length < n; i++) for (let j = 0; j < keys.length && out.length < n; j++) out.push(keys[i] + keys[j]);
-  return out;
-}
-async function avyPick(positions: number[], w: EdWindow) {
-  if (!positions.length) signal('user-error', 'No matches on screen');
-  if (positions.length === 1) return positions[0];
-  const labels = labelsFor(positions.length);
-  let live = positions.map((p, i) => ({ p, label: labels[i] }));
-  let typed = '';
-  try {
-    for (;;) {
-      E.avy = { win: w, labels: new Map(live.map(x => [x.p, x.label.slice(typed.length)])) };
-      const k = await Ed.nextKey();
-      if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
-      const ch = Ed.keyChar(k);
-      if (!ch) continue;
-      typed += ch;
-      live = live.filter(x => x.label.startsWith(typed));
-      if (!live.length) signal('user-error', 'No match for ' + typed);
-      if (live.length === 1 || live.every(x => x.label === typed)) return live[0].p;
+D('window-visible-line-ranges', '[JOIN?]', 'Inclusive labelable start/end positions on each displayed logical line. With JOIN?, return contiguous half-open search regions instead, including visible newline characters.', ([joined]) => {
+  const w = E.sel!;
+  if (w.buffer !== cur()) return signal('user-error', 'The current buffer is not displayed in the selected window');
+  const join = truthy(joined), out: SchemeValue[] = [];
+  let line = 0;
+  for (const s of visibleRanges(w, Ed.visibleTextRows(w), join)) {
+    if (s.start > s.end || s.start === s.end && (!s.eol || join)) continue;
+    if (!join) {
+      const n = Ed.lineNoB(w.buffer, s.start);
+      if (line === n) continue;
+      line = n;
     }
-  } finally { E.avy = null; }
+    const end = join || s.eol ? s.end : EC.graphemeEdge(w.buffer, s.end - 1, false, LABEL_SEGMENT_LIMIT);
+    out.push(L.cons(s.start + 1, end + 1));
+  }
+  return listOf(out);
+});
+
+// Keep the familiar mixed one-/two-key labels on ordinary screens. Larger sets
+// use the same prefix-free assignment a level deeper instead of losing targets.
+function positionLabels(w: EdWindow, positions: SchemeValue[], alphabet: string) {
+  const keys = [...new Set(alphabet)], k = keys.length, n = positions.length;
+  if (!k || k < 2 && n > 1) return signal('user-error', 'At least two distinct label keys are needed');
+  if (keys.some(key => Ed.display.charWidth(key.codePointAt(0)!) !== 1 || /[\p{C}\s]/u.test(key)))
+    return signal('user-error', 'Labels need printable single-cell keys');
+  let width = 1, capacity = k;
+  while (capacity * k < n) { capacity *= k; width++; }
+  const short = capacity - Math.ceil(Math.max(0, n - capacity) / Math.max(1, k - 1));
+  const labels = new Map<number, string>(), { rope, restriction } = w.buffer;
+  for (let i = 0; i < n; i++) {
+    const p = positions[i];
+    if (typeof p !== 'number' || !Number.isSafeInteger(p) || p <= (restriction?.s ?? 0) || p > (restriction?.e ?? rope.length) + 1)
+      return signal('args-out-of-range', 'Expected an accessible buffer position', p);
+    let value = i < short ? i : short * k + i - short, label = '';
+    for (let j = width + Number(i >= short); j > 0; j--) {
+      label = keys[value % k] + label; value = Math.floor(value / k);
+    }
+    labels.set(p - 1, label);
+  }
+  return labels;
 }
-function jumpTo(p: number) { const b = cur(); EC.pushJump(b, b.pt); b.pt = p; pulse(b); }
-function pulse(b: EdBuffer) { E.pulse = { b, ls: bol(b.rope, b.pt), t: Date.now() }; setTimeout(() => { if (E.pulse && Date.now() - E.pulse.t >= 350) { E.pulse = null; Ed.render(); } }, 400); }
-CMD('avy-goto-char', async () => [await Ed.readChar('char: ')], 'char', 'Jump to a visible occurrence of CHAR, chosen by its label (SPC a).', async ([c]) => {
-  const b = cur(), w = E.sel!, [s, e] = visibleRange(w), ch = L.chr(c)!.toLowerCase(), t = b.rope, out = [];
-  for (let k = s; k <= e && k < t.length; k++) if (t.at(k)!.toLowerCase() === ch) out.push(k);
-  jumpTo(await avyPick(out, w)); return false;
-});
-CMD('avy-goto-char-2', async () => { const a = await Ed.readChar('char 1: '); const b = await Ed.readChar('char 2: '); return [a, b]; }, 'c1 c2', 'Jump to a visible pair of characters.', async ([c1, c2]) => {
-  const b = cur(), w = E.sel!, [s, e] = visibleRange(w), pair = (L.chr(c1)! + L.chr(c2)!).toLowerCase(), t = b.rope.slice(s, e + 2).toLowerCase(), out = [];
-  for (let k = t.indexOf(pair); k >= 0 && s + k <= e; k = t.indexOf(pair, k + 1)) out.push(s + k);
-  jumpTo(await avyPick(out, w)); return false;
-});
-CMD('avy-goto-line', '', '', 'Jump to a visible line, chosen by its label (SPC l).', async () => {
-  const b = cur(), w = E.sel!, [s, e] = visibleRange(w), t = b.rope, out = [];
-  for (let ls = bol(t, s); ls <= e; ) { out.push(ls); const le = eol(t, ls); if (le >= t.length) break; ls = le + 1; }
-  const p = await avyPick(out, w); jumpTo(EC.firstNonBlank(b.rope, p)); return false;
-});
-CMD('avy-goto-symbol-1', async () => [await Ed.readChar('char: ')], 'char', 'Jump to a visible symbol that starts with CHAR (SPC s).', async ([c]) => {
-  const b = cur(), w = E.sel!, [s, e] = visibleRange(w), ch = L.chr(c)!.toLowerCase(), t = b.rope, out = [];
-  const sym = /[\p{L}\p{N}_\-!?*<>=+\/]/u;
-  for (let k = s; k <= e && k < t.length; k++) if (t.at(k)!.toLowerCase() === ch && (k === 0 || !sym.test(t.at(k - 1)!))) out.push(k);
-  jumpTo(await avyPick(out, w)); return false;
-});
-CMD('avy-goto-word-1', async () => [await Ed.readChar('char: ')], 'char', 'Jump to a visible word that starts with CHAR.', async ([c]) => L.call('avy-goto-symbol-1', [c]));
-for (const n of ['avy-goto-char', 'avy-goto-char-2', 'avy-goto-line', 'avy-goto-symbol-1', 'avy-goto-word-1']) { L.put(intern(n), 'evil-jump', true); L.put(intern(n), 'evil-repeat', intern('abort')); }
+Ed.blockingEditorPrimitive('read-position-label', 'POSITIONS ALPHABET',
+  'Display prefix-free labels at one-based POSITIONS in the selected window; return the chosen position. ESC or C-g quits.',
+  async ([positions, alphabet]) => {
+    const w = E.sel!;
+    if (cur() !== w.buffer) return signal('user-error', 'The current buffer is not displayed in the selected window');
+    const labels = positionLabels(w, arr(positions), str(alphabet));
+    if (!labels.size) return signal('user-error', 'No positions to label');
+    const origin = Ed.captureKeyOrigin(), rows = Ed.visibleTextRows(w);
+    const visible = visibleRanges(w, rows, true);
+    for (const pos of labels.keys()) {
+      let a = 0, z = visible.length;
+      while (a < z) { const i = (a + z) >>> 1; if (visible[i].start <= pos) a = i + 1; else z = i; }
+      const s = visible[a - 1];
+      if (!s || pos >= s.end && !(pos === s.end && s.eol && pos === (w.buffer.restriction?.e ?? w.buffer.rope.length)) ||
+          EC.graphemeEdge(w.buffer, pos, false, LABEL_SEGMENT_LIMIT) !== pos)
+        return signal('user-error', 'Position does not label a visible grapheme', pos + 1);
+    }
+    const fold = w.buffer._foldVer, start = w.start, hs = w._hs, left = w.view?.scrollLeft, top = w.view?.scrollTop;
+    const backend = E.frame?.backend, size = backend?.size(), cols = size?.cols, height = size?.rows;
+    const width = w.view?.clientWidth, viewHeight = w.view?.clientHeight, metrics = E.metricsGen;
+    let stale = false;
+    const input = () => {
+      if (stale || !origin() || w.buffer._foldVer !== fold || w.start !== start || w._hs !== hs ||
+          w.view?.scrollLeft !== left || w.view?.scrollTop !== top || w.view?.clientWidth !== width ||
+          w.view?.clientHeight !== viewHeight || E.metricsGen !== metrics) return false;
+      const now = backend?.size();
+      return now?.rows === height && now?.cols === cols;
+    };
+    // Redisplay can detect a change inside nextKey, just before it installs its waiter.
+    const invalidate = () => { if (!stale) { stale = true; queueMicrotask(Ed.wakeInput); } };
+    const watch = w.onVisibleRows;
+    w.onVisibleRows = drawn => {
+      watch?.(drawn);
+      if (!stale && (!input() || drawn.length !== rows.length || drawn.some((row, i) =>
+        row.length !== rows[i].length || row.some((s, j) => {
+          const r = rows[i][j]; return s.start !== r.start || s.end !== r.end || s.eol !== r.eol;
+        })))) invalidate();
+    };
+    w.view?.addEventListener('scroll', invalidate);
+    // The reader owns C-g even on a cooperative command thread.
+    const owner = E.frame || E.implicit, saved = owner.prompt;
+    owner.prompt = '';
+    E.avy = { win: w, labels };
+    let typed = '';
+    try {
+      while (labels.size > 1) {
+        const k = await Ed.nextKey({ input });
+        if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
+        const ch = Ed.keyChar(k);
+        if (!ch) continue;
+        typed += ch;
+        for (const [pos, label] of labels) {
+          if (label.startsWith(ch)) labels.set(pos, label.slice(ch.length));
+          else labels.delete(pos);
+        }
+        if (!labels.size) return signal('user-error', 'No match for ' + typed);
+      }
+      return labels.keys().next().value! + 1;
+    } finally {
+      w.view?.removeEventListener('scroll', invalidate);
+      w.onVisibleRows = watch; E.avy = null; owner.prompt = saved;
+    }
+  });
+function pulse(b: EdBuffer) { E.pulse = { b, ls: Ed.lineStartB(b, Ed.lineNoB(b, b.pt)), t: Date.now() }; setTimeout(() => { if (E.pulse && Date.now() - E.pulse.t >= 350) { E.pulse = null; Ed.render(); } }, 400); }
 D('pulse-line', '', 'Flash the line at point for a moment.', () => { pulse(cur()); return false; });
 for (const n of ['evil-goto-line', 'evil-goto-first-line', 'evil-jump-backward', 'evil-jump-forward', 'evil-search-next', 'evil-search-previous', 'evil-goto-mark', 'evil-goto-mark-line', 'consult-line', 'consult-imenu'])
   L.addHook('post-command-pulse', intern(n));

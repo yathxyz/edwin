@@ -443,34 +443,36 @@ async function readRange(): Promise<EdRange> {
   const count1 = E.prefixArg === null ? null : Ed.prefixNumeric(E.prefixArg);
   setState(b, 'operator');
   E.opShow = opKeys.join('');
-  let count2 = '', forced: string | null = null, seq = '';
-  try {
-    for (;;) {
-      const k = await Ed.nextKey();
-      if (!seq) {
-        if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
-        if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
-        if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
-            (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
-          L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
-          throw new OpDone();
-        }
-        if (k === 'v' || k === 'V' || k === 'C-v') { forced = ({ v: 'char', V: 'line', 'C-v': 'block' } as Record<string, string>)[k]; E.opShow += k; continue; }
-      }
-      seq = seq ? seq + ' ' + k : k;
-      E.opShow += k.length > 1 ? `<${k}>` : k;
-      const count = count1 === null && !count2 ? null : (count1 || 1) * (+count2 || 1);
-      if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
-      const def = Ed.lookupWith(opMaps(b), seq);
-      if (def === Ed.PREFIX) continue;
-      if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
-      Ed.requireLocalReplay(def as SchemeValue);
-      if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
-      return await motionRange(b, def as SchemeValue, count, forced, opSym);
-    }
-  } finally {
+  try { return await Ed.withKeyOrigin(() => readOperatorMotion(b, opSym, opKeys, count1, editing)); }
+  finally {
     if (stateOf(b) === 'operator') b.evilState = 'normal';
     E.opShow = ''; E.prefixArg = null;
+  }
+}
+async function readOperatorMotion(b: EdBuffer, opSym: SchemeValue, opKeys: string[], count1: number | null, editing: boolean): Promise<EdRange> {
+  let count2 = '', forced: string | null = null, seq = '';
+  for (;;) {
+    const k = await Ed.nextKey();
+    if (!seq) {
+      if (/^[1-9]$/.test(k) || (k === '0' && count2)) { count2 += k; E.opShow += k; continue; }
+      if (k === 'ESC' || k === 'C-g') Ed.quietQuit();
+      if (!Ed.inBufferEditPlan() && opSym === intern('evil-delete') && opKeys.join(' ') === 'd' &&
+          (k === 'o' || k === 'p') && E.sel && globalThis.EdSideDiff?.active(E.sel)) {
+        L.call(k === 'o' ? 'diff-take-change' : 'diff-push-change', []);
+        throw new OpDone();
+      }
+      if (k === 'v' || k === 'V' || k === 'C-v') { forced = ({ v: 'char', V: 'line', 'C-v': 'block' } as Record<string, string>)[k]; E.opShow += k; continue; }
+    }
+    seq = seq ? seq + ' ' + k : k;
+    E.opShow += k.length > 1 ? `<${k}>` : k;
+    const count = count1 === null && !count2 ? null : (count1 || 1) * (+count2 || 1);
+    if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
+    const def = Ed.lookupWith(opMaps(b), seq);
+    if (def === Ed.PREFIX) continue;
+    if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
+    Ed.requireLocalReplay(def as SchemeValue);
+    if (truthy(get(def as SchemeValue, 'evil-surround-edit'))) { await surroundEdit(b, opSym, count); throw new OpDone(); }
+    return await motionRange(b, def as SchemeValue, count, forced, opSym);
   }
 }
 /* ys{motion}{char}, ds{char} and cs{old}{new}: the s after an operator means surround. ys takes a count before
@@ -512,6 +514,7 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     return;
   }
 }
+let operatorMotionPublication: SchemeValue = false;
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
   const start = b.pt;
@@ -544,17 +547,27 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
     const [s, e] = [(r[0] as number) - 1, (r[1] as number) - 1];
     return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing) : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
   }
+  const savedType = L.get('evil-this-type'), savedPublication = L.get('evil--motion-publication');
+  let dyn: SchemeValue, publication: SchemeValue;
   L.set('evil-this-type', false);
-  await Ed.callInteractively(cmd);
+  L.set('evil--motion-publication', true);
+  try {
+    await Ed.callInteractively(cmd);
+    dyn = L.get('evil-this-type');
+    publication = L.get('evil--motion-publication');
+  } finally {
+    L.set('evil-this-type', savedType);
+    L.set('evil--motion-publication', savedPublication);
+  }
   const end = b.pt; b.pt = start;
-  const dyn = L.get('evil-this-type');
   let type = dyn instanceof Sym ? dyn.name : motionType(cmd);
-  L.set('evil-this-type', false);
   if (forced === 'line') type = 'line';
   else if (forced === 'block') type = 'block';
   else if (forced === 'char') type = type === 'line' ? 'exclusive' : type === 'exclusive' ? 'inclusive' : 'exclusive';
   if (type === 'block') E.blockCols = null;
-  return normalize(b, start, end, type, editing);
+  const range = normalize(b, start, end, type, editing);
+  if (publication !== true && !globalThis.EdCursors?.secondary()) operatorMotionPublication = publication;
+  return range;
 }
 
 /* ---------- visual selections ---------- */
@@ -562,33 +575,51 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
 // the middle of a grapheme. Ordinary ASCII needs neither a copy nor ICU.
 let graphemes: Intl.Segmenter | undefined;
 // Both sides of an ordinary ASCII gap are independent clusters (except CRLF).
-// Ask ICU about other gaps; reuse its row for counted walks in the same revision.
+// Ask ICU about other gaps, but cut at nearby independent gaps when possible.
+function asciiGraphemeGap(t: EdText, p: number) {
+  const l = t.charCodeAt(p - 1), r = t.charCodeAt(p);
+  return l < 128 && r < 128 && !(l === 13 && r === 10);
+}
 const graphemeRows = new WeakMap<EdBuffer, { text: EdText; version: number; start: number; end: number; segments: Intl.Segments }>();
-function graphemeEdge(b: EdBuffer, p: number, after: boolean): number {
+function graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow = Infinity): number {
   const t = b.rope;
   if (p === t.length || !after && !p) return p;
   const gap = after ? p + 1 : p;
   if (gap === t.length) return gap;
   const left = t.charCodeAt(gap - 1), right = t.charCodeAt(gap);
-  if (left < 128 && right < 128 && !(left === 13 && right === 10)) return gap;
+  if (left < 128 && right < 128) return left === 13 && right === 10 ? gap + (after ? 1 : -1) : gap;
   let row = graphemeRows.get(b);
-  if (!row || row.text !== t || row.version !== b.ver || p < row.start || p >= row.end) {
-    const start = bol(t, p), end = Math.min(t.length, eol(t, p) + 1);
+  if (!row || row.text !== t || row.version !== b.ver || p < row.start || p >= row.end || row.end - row.start > maxRow) {
+    const line = t.lineOf(p), bol = t.lineStart(line), eol = line <= t.newlines() ? t.lineStart(line + 1) : t.length;
+    let start = p, end = p + 1;
+    const left = Math.max(bol, p - 128), right = Math.min(eol, p + 128);
+    while (start > left && !asciiGraphemeGap(t, start)) start--;
+    while (end < right && !asciiGraphemeGap(t, end)) end++;
+    // Don't segment unbounded Unicode context in small pieces: RI parity, ZWJ
+    // sequences and combining runs may depend on arbitrarily distant text.
+    if (start === left && left !== bol) start = bol;
+    if (end === right && right !== eol) end = eol;
+    if (end - start > maxRow) return signal('user-error', 'Text too large to locate a grapheme safely');
     const segments = (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(start, end));
     graphemeRows.set(b, row = { text: t, version: b.ver, start, end, segments });
   }
   const part = row.segments.containing(p - row.start)!;
   return row.start + part.index + (after ? part.segment.length : 0);
 }
-D('grapheme-start-position', 'POSITION', 'Return the start of the grapheme at POSITION, without moving point. Existing gaps between graphemes are unchanged.', ([position]: SchemeValue[]) => {
-  const b = cur(), p = graphemeEdge(b, displayGap(b, position), false);
+D('grapheme-start-position', 'POSITION [MAX-ROW]', 'Return the start of the grapheme at POSITION, without moving point. Existing gaps between graphemes are unchanged. Refuse when Unicode segmentation needs a row larger than MAX-ROW UTF-16 units.', ([position, maxRow]: SchemeValue[]) => {
+  const b = cur(), p = graphemeEdge(b, displayGap(b, position), false, L.absent(maxRow) ? Infinity : displayGoal(maxRow));
   if (p < (b.restriction?.s ?? 0)) return signal('user-error', 'The accessible range splits a grapheme');
   return p + 1;
 });
+const complexGrapheme = /[^\x00-\x7f]|\r\n/;
 D('grapheme-offset-position', 'POSITION COUNT LIMIT [EXACT?]', 'Walk COUNT graphemes from POSITION toward LIMIT without moving point. Stop at the last complete unit; return #f on a short walk when EXACT? is true.', ([position, count, bound, exact]: SchemeValue[]) => {
   const b = cur(), n = num(count), limit = displayGap(b, bound);
   let p = displayGap(b, position);
   if (n > 0 && p > limit || n < 0 && p < limit) return signal('args-out-of-range', position, bound);
+  const end = p + n, text = b.rope.flat;
+  if (text != null && Math.abs(n) >= 64 && (n < 0 ? end >= limit : end <= limit) &&
+      !complexGrapheme.test(text.slice(Math.max(0, Math.min(p, end) - 1), Math.max(p, end) + 1)))
+    return end + 1;
   for (let left = Math.abs(n); left; left--) {
     const next = p === limit ? p : n < 0 ? graphemeEdge(b, p - 1, false) : graphemeEdge(b, p, true);
     if (p === next || (n < 0 ? next < limit : next > limit)) return truthy(exact) ? false : p + 1;
@@ -691,12 +722,9 @@ CMD('evil-visual-char', '', '', 'Start or end characterwise Visual state.', () =
 CMD('evil-visual-line', '', '', 'Start or end linewise Visual state.', () => { enterVisual(cur(), 'line'); return false; });
 CMD('evil-visual-block', '', '', 'Start or end blockwise Visual state.', () => { enterVisual(cur(), 'block'); return false; });
 CMD('evil-exit-visual-state', '', '', 'Leave Visual state.', () => { setState(cur(), 'normal'); return false; });
-CMD('evil-visual-exchange-corners', '', '', 'Move point to the other end of the selection.', () => { const b = cur(); if (b.mark !== null) [b.pt, b.mark] = [b.mark, b.pt]; return false; });
-CMD('evil-visual-rotate', '', '', 'In a block, move point to the other side of the same line.', () => {
-  const b = cur(), t = b.rope;
-  if (b.visual !== 'block') { [b.pt, b.mark] = [b.mark!, b.pt]; return false; }
-  const cp = column(t, b.pt), cm = column(t, b.mark!);
-  b.pt = posAtColumn(t, bol(t, b.pt), cm); b.mark = posAtColumn(t, bol(t, b.mark!), cp); return false;
+D('evil-visual-kind', '', 'Selection shape (char, line, block), or #f with no Visual selection.', () => {
+  const shape = cur().visual;
+  return shape ? intern(shape) : false;
 });
 CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.', () => {
   const b = cur(), v = b.lastVisual;
@@ -802,6 +830,7 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
 });
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
+  Ed.wakeInput();
   if (E.evil) for (const b of E.buffers) b.evilState = undefined; else for (const b of E.buffers) { b.visual = null; }
   cancelInsert(); fenceModal = null;
   Ed.message(E.evil ? 'Evil mode enabled' : 'Evil mode disabled: plain Emacs keys'); return false;
@@ -931,6 +960,7 @@ function guardVisual(b: EdBuffer) {
     pt.release(); mark.release(); for (const [, m] of saved) m?.release();
   };
 }
+let jumpFrom: { window: EdWindow; b: EdBuffer; pt: number; place: JumpPoint } | null = null;
 H.preCommand = (def, b) => {
   if (!E.depth && b.visual && !Ed.inlineSource(b) &&
       (truthy(get(def, 'evil-operator')) || truthy(get(def, 'evil-keep-visual-on-error'))))
@@ -947,8 +977,10 @@ H.preCommand = (def, b) => {
         width: b.visual === 'block' ? Math.abs(cellColumn(t, pt) - cellColumn(t, mark!)) + 1 : 0, toEol: blockToEol.has(owner) };
     }
   }
-  if (truthy(get(def, 'evil-jump')) && E.depth === 0) E.jumpFrom = { b, pt: b.pt };
-  else E.jumpFrom = null;
+  // An external point (e.g. a UTF-16 protocol offset) may split a glyph.
+  // A motion can still repair it; it must not make that invalid gap a jump.
+  if (!E.depth) jumpFrom = E.sel && truthy(get(def, 'evil-jump')) && graphemeEdge(b, b.pt, false) === b.pt
+    ? { window: E.sel, b, pt: b.pt, place: jumpOrigin(b, b.pt) } : null;
 };
 /* Keep the edit log back to the versions compared above. */
 H.logFloor = b => Math.min(b._lastVer ?? Infinity, E.dotCand && E.dotCand.buf === b ? E.dotCand.startVer : Infinity);
@@ -959,11 +991,14 @@ H.postCommand = (def, b, failed) => {
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
   }
   if (E.depth > 0) return;
+  const publication = operatorMotionPublication; operatorMotionPublication = false;
+  if (!failed && publication) L.apply(publication);
   finishVisual?.(failed); finishVisual = undefined;
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';
-  if (E.jumpFrom && E.jumpFrom.b === E.current && E.current.pt !== E.jumpFrom.pt && !failed) pushJump(E.jumpFrom.b, E.jumpFrom.pt);
-  E.jumpFrom = null;
+  const origin = jumpFrom; jumpFrom = null;
+  if (!failed && origin && origin.window === E.sel && (origin.b !== E.current || origin.pt !== E.current.pt))
+    commitJump(origin.window, origin.place, false, false);
   /* Versions, not text copies: comparing whole texts would flatten the rope after every edit. */
   if (b._lastVer !== undefined && Ed.changedSince(b, b._lastVer)) b.marks['.'] = b.pt;
   b._lastVer = b.ver;
@@ -1035,9 +1070,7 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
       keys = e.keys || textToKeys(e.text);
     }
     E.lastMacro = c;
-    const all: string[] = [];
-    for (let k = 0; k < (count as number); k++) all.push(...keys);
-    Ed.unreadKeys(all);
+    Ed.replayMacro(keys, count as number);
     return false;
   });
 
@@ -1054,23 +1087,102 @@ CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeVa
   if (!b.excerptList) clampNormal(b);
   return false;
 });
-function pushJump(b: EdBuffer, pos: number) {
-  const t = b.rope, ln = lineNo(t, pos);
-  const js: (EdMarker | number)[] = b.jumps.filter(j => lineNo(t, j.pos!) !== ln);
-  js.push(pos); b.jumps = (js.length > 100 ? js.slice(-100) : js) as EdMarker[];
-  b.jumpIdx = b.jumps.length; b.marks['`'] = pos;
+type JumpPoint = Omit<EdJumpEntry, 'marker'> & { marker: Pick<EdMarker, 'buffer' | 'pos'> };
+function inaccessibleJump(): never { return signal('user-error', 'Jump target is not accessible'); }
+function checkedJumpGap(b: EdBuffer, p: number) {
+  if (!Number.isSafeInteger(p) || p !== Ed.clampPoint(b, p)) return inaccessibleJump();
+  if (graphemeEdge(b, p, false) !== p) return signal('user-error', 'Jump position splits a grapheme');
 }
-D('evil-set-jump', '&optional POS', 'Record POS (default point) in the jump list.', ([p]: SchemeValue[]) => { const b = cur(); pushJump(b, L.absent(p) ? b.pt : num(p) - 1); return false; });
-CMD('evil-jump-backward', '<c>', '&optional COUNT', 'Go to an older position in the jump list (C-o).', ([n]: SchemeValue[]) => {
-  const b = cur(), c = optNum(n, 1);
-  if (b.jumpIdx >= b.jumps.length) { pushJump(b, b.pt); b.jumpIdx = b.jumps.length - 1; }
-  const k = b.jumpIdx - c; if (k < 0) signal('user-error', 'At the start of the jump list');
-  b.jumpIdx = k; b.pt = Math.min(b.jumps[k].pos!, b.rope.length); return false;
-});
-CMD('evil-jump-forward', '<c>', '&optional COUNT', 'Go to a newer position in the jump list (C-i or TAB).', ([n]: SchemeValue[]) => {
-  const b = cur(), k = b.jumpIdx + optNum(n, 1);
-  if (k >= b.jumps.length) signal('user-error', 'At the end of the jump list');
-  b.jumpIdx = k; b.pt = Math.min(b.jumps[k].pos!, b.rope.length); return false;
+function jumpOrigin(b: EdBuffer, p: number, fence?: EdBuffer): JumpPoint {
+  checkedJumpGap(b, p);
+  const list = Ed.listLanguageDisplay(b), inline = Ed.inlineSource(b);
+  const display = list ?? inline ?? b;
+  if (!E.buffers.includes(display)) return inaccessibleJump();
+  if (list) {
+    p = Ed.readListLanguage(list, (_, toDisplay) => toDisplay(p)) ?? inaccessibleJump();
+    if (b.excerpt) fence = b;
+  } else if (inline || b.excerpt) {
+    fence = b;
+    p = Ed.excerptSourcePoint(b, p) ?? inaccessibleJump();
+  }
+  const occ = display.excerptList && (p === display.pt ? Ed.listOccurrence(display) : display.excerptList.occurrenceAt(p));
+  if (occ) p += occ.start - occ.base;
+  const owner = occ?.source ?? display.excerpt?.source ?? display;
+  return { display, marker: { buffer: owner, pos: p }, occurrence: occ?.id, fence };
+}
+// Resolve by the original owner and occurrence, never by buffer name or by
+// the first occurrence of a source. An unavailable view is not a new place.
+function jumpPosition(entry: JumpPoint, check: boolean) {
+  const { display, marker, fence, occurrence } = entry, owner = marker.buffer!, p = marker.pos!;
+  if (check) checkedJumpGap(owner, p);
+  let at: number | null = p;
+  if (fence && (fence.excerpt?.source !== owner || Ed.excerptPoint(fence, p) === null)) at = null;
+  else if (occurrence !== undefined) {
+    const o = display.excerptList?.occurrence(occurrence);
+    at = o && o.source === owner && p >= (check ? o.lo : o.start) && p <= (check ? o.hi : o.end)
+      ? p + o.base - o.start : null;
+  } else if (display.excerpt) at = Ed.excerptPoint(display, p);
+  if (check) {
+    if (at === null || !E.buffers.includes(display)) return inaccessibleJump();
+    if (display !== owner) checkedJumpGap(display, at);
+  }
+  return at;
+}
+function commitJump(w: EdWindow, origin: JumpPoint | null, count: number | false, backward: boolean) {
+  if (w !== E.sel && !Ed.windowList().includes(w)) return inaccessibleJump();
+  const old = w.jumps, at = origin && jumpPosition(origin, true)!;
+  const line = origin && origin.display.rope.lineOf(at!);
+  const entries = old.map(entry => {
+    if (!entry) return false;
+    if (entry.display !== origin?.display) return true;
+    const p = jumpPosition(entry, false);
+    return p !== null && entry.display.rope.lineOf(p) === line ? intern('same-line') : true;
+  });
+  const [index, slots] = L.call('evil--jump-plan', [w.jumpIdx, entries, count, backward]) as [number, false | number[]];
+  const k = slots ? slots[index] : index;
+  const dest = count === false ? null : k === -1 ? origin : old[k];
+  let point = dest && jumpPosition(dest, true);
+  if (count !== false && (!dest || point === null)) return inaccessibleJump();
+  if (dest) {
+    const b = cur(), inline = Ed.inlineSource(b), list = Ed.listLanguageDisplay(b);
+    if (inline || list) {
+      if (dest.display !== (inline ?? list)) return inaccessibleJump();
+      if (inline) point = Ed.excerptPoint(b, point!) ?? inaccessibleJump();
+      else {
+        const o = Ed.listOccurrence(list!);
+        if (!o || o.id !== dest.occurrence) return inaccessibleJump();
+        point = b.excerpt ? Ed.excerptPoint(b, dest.marker.pos!) ?? inaccessibleJump() : dest.marker.pos! - o.lo;
+      }
+      checkedJumpGap(b, point);
+    } else if (dest.display !== w.buffer) {
+      if (w.dedicated) return inaccessibleJump();
+      Ed.setWindowBuffer(dest.display, w);
+    }
+    (inline || list ? b : dest.display).pt = point!;
+  }
+  if (slots) {
+    const retained = new Set(slots);
+    w.jumps = slots.map(i => i === -1
+      ? { ...origin!, marker: origin!.marker.buffer!.marker(origin!.marker.pos) } : old[i]);
+    for (let i = 0; i < old.length; i++) if (!retained.has(i)) old[i]?.marker.release();
+    origin!.display.marks['`'] = at!;
+  }
+  w.jumpIdx = index;
+  return false;
+}
+// Pickers can preview another buffer or change selection before acceptance.
+// Capture the occurrence now; cancellation creates no tracked marker.
+function prepareJump(w: EdWindow, b: EdBuffer, pos: number, fence?: EdBuffer) {
+  const place = jumpOrigin(b, pos, fence), owner = place.marker.buffer!, version = owner.ver;
+  return () => {
+    if (owner.ver !== version || !E.buffers.includes(owner)) return inaccessibleJump();
+    return commitJump(w, place, false, false);
+  };
+}
+D('%window-jump!', 'POSITION COUNT BACKWARD?', 'Record POSITION, or visit a counted jump in the selected window.', ([position, count, backward]: SchemeValue[]) => {
+  const w = E.sel!, append = count === false || truthy(backward) && w.jumpIdx === w.jumps.length;
+  const origin = append ? jumpOrigin(cur(), displayGap(cur(), position)) : null;
+  return commitJump(w, origin, count === false ? false : L.S.int(count), truthy(backward));
 });
 D('evil-set-marker', 'CHAR &optional POS', 'Set mark CHAR at POS (default point).', ([c, p]: SchemeValue[]) => {
   const ch = chr(c), b = cur();
@@ -1119,18 +1231,6 @@ D('evil--line-move', 'COUNT &optional NOERROR', 'Move COUNT lines down (up if ne
   return false;
 });
 D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
-D('evil--find-char', 'COUNT CHAR FORWARD TILL &optional REPEAT', 'Position of the COUNTth CHAR on this line for f, F, t and T, or nil.', ([n, c, fwd, till, rep]: SchemeValue[]) => {
-  const b = cur(), t = b.rope, ch = chr(c), ls = bol(t, b.pt), le = eol(t, b.pt);
-  let p = b.pt, cnt = optNum(n, 1);
-  const f = truthy(fwd), tl = truthy(till);
-  if (truthy(rep) && tl) p += f ? 1 : -1;
-  for (; cnt > 0; cnt--) {
-    p = f ? t.indexOf(ch!, p + 1) : t.lastIndexOf(ch!, p - 1);
-    if (p < 0 || (f ? p >= le : p < ls)) return false;
-  }
-  if (tl) p += f ? -1 : 1;
-  return p + 1;
-});
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
 /* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
    by its mode's quotes and comment-syntax, so that % passes over a bracket in a string or a comment (B11); null
@@ -1145,6 +1245,25 @@ D('syntax-text-class-at', 'POSITION', 'Class of the character at POSITION (code,
   if (p === (b.restriction?.e ?? b.rope.length)) return false;
   const cls = Ed.isLisp(b) ? Ed.lexOf(b) : codeClasses(b);
   return cls ? intern(cls[p] === Ed.C.CMT ? 'comment' : cls[p] === Ed.C.STR || cls[p] === Ed.C.DOC ? 'string' : 'code') : false;
+});
+D('block-comment-continuation?', 'BOL OPEN CLOSE', 'Could a non-nesting OPEN … CLOSE block begun on an earlier row enclose this line? Uses the owning text, including context outside a narrowed range or excerpt-list occurrence.', ([position, opening, closing]: SchemeValue[]) => {
+  const b = cur(), p = displayGap(b, position), open = str(opening), close = str(closing);
+  if (!open || !close) return signal('args-out-of-range', 'Expected nonempty block delimiters');
+  let inside = false;
+  const inspect: EdListLineRangeResolver = (text, offset, owner) => {
+    const bol = p + offset;
+    if (bol && text.charCodeAt(bol - 1) !== 10) return signal('user-error', 'Block comment needs a complete line');
+    const last = bol < open.length ? -1 : text.lastIndexOf(open, bol - open.length);
+    if (last >= 0 && (bol < close.length || text.lastIndexOf(close, bol - close.length) < last + open.length)) {
+      // Disambiguate an apparent opener inside a program string. In prose or
+      // an unpublished draft there is no trustworthy lexer: stay conservative.
+      inside = text !== owner.rope || !Ed.modeChain(owner.mode).includes('prog-mode') ||
+        Ed.codeLexOf(owner, null, open, close)[bol - 1] === Ed.C.CMT;
+    }
+    return [bol, bol];
+  };
+  if (!Ed.resolveListLineRange(b, inspect, [p, p])) inspect(b.rope, 0, b);
+  return inside;
 });
 /* The bracket matching the bracket at K, counting only the brackets CODE (codeClasses) classes as code. */
 function matchBracket(b: EdBuffer, k: number, code: Uint8Array | null): number | null {
@@ -1478,5 +1597,5 @@ CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, firstNonBlank, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, prepareJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

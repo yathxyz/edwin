@@ -131,17 +131,7 @@ function forwardLine(b: EdBuffer, n: number) {
   else { p = Ed.bol(t, p); for (let k = 0; k < -n; k++) { if (p === 0) { short = -n - k; break; } p = Ed.bol(t, p - 1); } }
   b.pt = clampPos(b, p); return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
 }
-CMD('forward-char', '^p', '&optional N', 'Move point N characters forward.', ([n]) => {
-  const b = cur(), p = b.pt + optNum(n, 1);
-  if (p > (b.restriction?.e ?? b.rope.length)) { b.pt = (b.restriction?.e ?? b.rope.length); signal('end-of-buffer'); }
-  if (p < (b.restriction?.s ?? 0)) { b.pt = (b.restriction?.s ?? 0); signal('beginning-of-buffer'); }
-  b.pt = p; return false;
-});
-CMD('backward-char', '^p', '&optional N', 'Move point N characters backward.', ([n]) => L.call('forward-char', [-optNum(n, 1)]));
 CMD('forward-line', '^p', '&optional N', 'Move to the start of the Nth next line. Return the count of lines not moved.', ([n]) => forwardLine(cur(), optNum(n, 1)));
-CMD('beginning-of-line', '^p', '&optional N', 'Move point to the beginning of the line.', ([n]) => { const b = cur(); if (optNum(n, 1) !== 1) forwardLine(b, optNum(n, 1) - 1); b.pt = Ed.bol(b.rope, b.pt); return false; });
-CMD('end-of-line', '^p', '&optional N', 'Move point to the end of the line.', ([n]) => { const b = cur(); if (optNum(n, 1) !== 1) forwardLine(b, optNum(n, 1) - 1); b.pt = Ed.eol(b.rope, b.pt); return false; });
-alias('move-beginning-of-line', 'beginning-of-line'); alias('move-end-of-line', 'end-of-line');
 function lineMove(n: number) {
   const b = cur();
   const vert = [intern('next-line'), intern('previous-line')];
@@ -329,22 +319,33 @@ D('match-end', 'SUBEXP', 'End of group SUBEXP in the last match.', ([n]) => matc
 let matchOneBased = false;
 
 /* ---------- searching ---------- */
-D('buffer-find-string', 'LITERAL FROM TO', 'Position of the first exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. Does not move point or change match data.', ([s, from, to]) => {
+D('buffer-find-string', 'LITERAL FROM TO [COUNT]', 'Position of the COUNTth (default first) nonoverlapping exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. An empty literal matches once at FROM. Does not move point or change match data.', ([s, from, to, count]) => {
   const b = cur(), r = b.rope, needle = str(s), a = pos(b, from, positionNumber), z = pos(b, to, positionNumber);
-  if (!needle.length) return a + 1;
-  const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - needle.length + 1;
-  if (slots <= 0) return false;
-  if (forward ? z === r.length : z === 0) {
+  let left = L.absent(count) ? 1 : L.S.int(count);
+  if (left < 1) return signal('args-out-of-range', count);
+  const size = needle.length;
+  if (!size) return left === 1 ? a + 1 : false;
+  const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - size + 1;
+  if (slots <= 0 || left * size > Math.abs(z - a)) return false;
+  if (left === 1 && (forward ? z === r.length : z === 0)) {
     const hit = forward ? r.indexOf(needle, a) : r.lastIndexOf(needle, a - needle.length);
     return hit < 0 ? false : hit + 1;
   }
   // Stop at an interior bound even on misses. Overlap the windows so a literal can cross their edges.
-  const text = r.flat ?? r, step = Math.max(4096, needle.length);
+  const text = r.flat ?? r, step = Math.max(4096, size);
+  let next = forward ? a : a - size;
   for (let i = 0; i < slots; i += step) {
     const n = Math.min(step, slots - i), start = forward ? lo + i : lo + slots - i - n;
-    const window = text.slice(start, start + n + needle.length - 1);
-    const hit = forward ? window.indexOf(needle) : window.lastIndexOf(needle);
-    if (hit >= 0) return start + hit + 1;
+    let at = forward ? Math.max(0, next - start) : Math.min(n - 1, next - start);
+    if (at < 0 || at >= n) continue;
+    const window = text.slice(start, start + n + size - 1);
+    while (at >= 0 && at < n) {
+      const hit = forward ? window.indexOf(needle, at) : window.lastIndexOf(needle, at);
+      if (hit < 0) break;
+      if (--left === 0) return start + hit + 1;
+      at = hit + (forward ? size : -size);
+      next = start + at;
+    }
   }
   return false;
 });
@@ -419,10 +420,12 @@ defEdit('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match w
 /* ---------- mark, region, kill ring ---------- */
 D('mark', '&optional FORCE', 'Position of the mark, or nil if it is not set.', () => cur().mark === null ? false : cur().mark! + 1);
 D('set-mark', 'POS', 'Set the mark to POS and activate it.', ([p]) => { const b = cur(); if (p === false) { b.mark = null; b.markActive = false; } else { b.mark = pos(b, p); b.markActive = true; E.keepMark = true; } return p; });
-D('push-mark', '&optional POS NOMSG ACTIVATE', 'Set the mark at POS (default point).', ([p, nomsg, act]) => {
-  const b = cur(); b.mark = L.absent(p) ? b.pt : pos(b, p); b.markActive = truthy(act);
+D('%push-mark!', '&optional POS NOMSG ACTIVATE', 'Install the new mark and return a tracked copy of the displaced mark, or #f.', ([p, nomsg, act]) => {
+  const b = cur(), at = L.absent(p) ? b.pt : pos(b, p);
+  const previous = b.mark !== null && b.mark !== at ? b.marker(b.mark) : false;
+  b.mark = at; b.markActive = truthy(act);
   if (b.markActive) E.keepMark = true;
-  if (!truthy(nomsg)) Ed.message('Mark set'); return false;
+  if (!truthy(nomsg)) Ed.message('Mark set'); return previous;
 });
 D('region-beginning', '', 'Start of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.min(b.pt, b.mark!) + 1; });
 D('region-end', '', 'End of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.max(b.pt, b.mark!) + 1; });
@@ -430,15 +433,6 @@ D('region-active-p', '', 'Non-nil if the region is active.', () => bool(cur().ma
 alias('use-region-p', 'region-active-p');
 D('deactivate-mark!', '', 'Deactivate the mark without changing its position.', () => { cur().markActive = false; return false; });
 D('activate-mark', '', 'Activate the mark.', () => { const b = cur(); if (b.mark !== null) { b.markActive = true; E.keepMark = true; } return false; });
-CMD('set-mark-command', 'P', 'ARG', 'Set the mark where point is and activate it. With C-u, jump to the mark.', ([a]) => {
-  const b = cur();
-  if (truthy(a)) { if (b.mark === null) signal('user-error', 'No mark set in this buffer'); b.pt = b.mark!; b.markActive = false; return false; }
-  b.mark = b.pt; b.markActive = true; E.keepMark = true; Ed.message('Mark set'); return false;
-});
-CMD('exchange-point-and-mark', '', '', 'Put the mark where point is and point where the mark was.', () => {
-  const b = cur(); if (b.mark === null) signal('user-error', 'No mark set in this buffer');
-  [b.pt, b.mark] = [b.mark!, b.pt]; b.markActive = true; E.keepMark = true; return false;
-});
 Ed.pushKill = (text: string) => {
   const ring = E.killRing, limit = 60;
   if (ring.length >= limit) ring.length = limit - 1;
@@ -1765,7 +1759,7 @@ function revertFile(b: EdBuffer, coding?: EdFileCoding) {
     return signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`);
   }
   noteDisk(b, stamp, diskRevision);
-  b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+  b.fileCodingVersion = undefined; b.marks = {};
   Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
 }
 async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCoding) {
@@ -1777,7 +1771,7 @@ async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCodin
     b.browserRevision = snapshot.revision;
     if (coding) localReadCoding.set(b, { coding, revision: snapshot.revision });
     else if (known?.revision !== snapshot.revision) localReadCoding.delete(b);
-    b.fileCodingVersion = undefined; b.marks = {}; b.jumps = [];
+    b.fileCodingVersion = undefined; b.marks = {};
     await globalThis.EdBrowserRecovery?.discard(b);
     Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`);
     return false;
@@ -2635,13 +2629,14 @@ D('point-marker', '', 'A new marker at point in the current buffer.', () => cur(
 D('mark-marker', '', 'The marker of the mark in the current buffer (it moves with the mark).', () => cur()._mark);
 D('copy-marker', 'position [type]', 'A new marker at POSITION (a number or marker); TYPE non-#f makes it advance past text inserted at it.', ([p, t]) => {
   const b = p instanceof Ed.Marker ? p.buffer || cur() : cur();
-  return b.marker(clampPos(b, num(p) - 1), markerType(t));
+  return b.marker(p instanceof Ed.Marker && p.buffer ? p.pos : clampPos(b, num(p) - 1), markerType(t));
 });
 D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER (default current); POSITION #f makes it point nowhere.', ([m, p, buf]) => {
   m = toMarker(m, 'set-marker');
   if (p === false || p === NIL) { (m as EdMarker).release(); return m; }
   const b = L.absent(buf) ? (p instanceof Ed.Marker && p.buffer ? p.buffer : cur()) : Ed.toBuffer(buf);
-  return (m as EdMarker).set(b, clampPos(b, num(p) - 1));
+  // Copying a marker in its own buffer preserves its binding even outside narrowing.
+  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? p.pos : clampPos(b, num(p) - 1));
 });
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });

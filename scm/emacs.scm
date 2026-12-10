@@ -88,6 +88,56 @@ minibuffer aside."
       (values (region-beginning) (region-end))
       (values (line-beginning-position) (min (point-max) (+ 1 (line-end-position))))))
 
+;;;; Mark and point
+
+(define (mark--checked-position pos)
+  (unless pos (user-error "No mark set in this buffer"))
+  (unless (= pos (grapheme-start-position pos))
+    (user-error "The marked position splits a grapheme"))
+  pos)
+
+;; Language settings can be shared by two focused views of the same fence;
+;; mark history, like the mark itself, belongs to the actual buffer object.
+(defvar mark--rings (make-weak-hash-table))
+(define (mark-ring) (hash-table-ref/default mark--rings (current-buffer) '()))
+
+(define (push-mark #!optional pos nomsg activate)
+  "Push the old mark and set the mark at POS (default point)."
+  (let ((old (%push-mark! pos nomsg activate)))
+    (when old
+      (let ((ring (cons old (mark-ring))))
+        (when (> (length ring) 16)
+          (let ((tail (list-tail ring 15)))
+            (set-marker (cadr tail) #f)
+            (set-cdr! tail '())))
+        (hash-table-set! mark--rings (current-buffer) ring)))
+    #f))
+
+(define (pop-mark)
+  "Rotate the mark ring, installing the next older mark without activating it."
+  (let ((ring (mark-ring)))
+    (when (pair? ring)
+      (let ((old (and (mark) (copy-marker (mark-marker)))) (next (car ring)))
+        (set-marker (mark-marker) next)
+        (set-marker next #f)
+        (hash-table-set! mark--rings (current-buffer) (if old (append (cdr ring) (list old)) (cdr ring))))))
+  (deactivate-mark!))
+
+(define-command (set-mark-command #!optional arg)
+  "Activate the mark at point; repeat to deactivate. With C-u visit the current mark and pop the ring."
+  (interactive "P")
+  (cond (arg (goto-char (mark--checked-position (mark))) (pop-mark))
+        ((and (eq? last-command 'set-mark-command) (mark-active?) (= (point) (mark)))
+         (deactivate-mark!))
+        (else (push-mark (mark--checked-position (point)) #f #t))))
+
+(define-command (exchange-point-and-mark)
+  "Put the mark where point is and point where the mark was."
+  (let ((dest (mark--checked-position (mark))))
+    (set-mark (mark--checked-position (point)))
+    (goto-char dest)
+    #f))
+
 ;;;; Words
 
 (define (text--high-surrogate? c) (and c (<= #xd800 (char->integer c) #xdbff)))
@@ -709,14 +759,6 @@ or a block comment's two delimiters in a mode with no line comment."
   (let ((s (comment-syntax)))
     (if (car s) (cons (car s) "") (cons (cadr s) (caddr s)))))
 
-(define (comment--strip-close close)
-  "Delete CLOSE, and one space before it, from the end of the current line when the line ends with it."
-  (let* ((eol (line-end-position))
-         (text (buffer-substring (line-beginning-position) eol))
-         (n (string-length close)))
-    (when (and (> n 0) (string-suffix? close text))
-      (delete-region (- eol n (if (string-suffix? (string-append " " close) text) 1 0)) eol))))
-
 (define (comment--opener-re open)
   "A regexp for OPEN: when OPEN is one character repeated, OPEN and any more of it (// ///, # ##), and for ;; any
 run of ; (a Lisp comment needs one, the second is the convention Emacs's comment-add writes); else OPEN itself."
@@ -726,42 +768,87 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
         (string-append (regexp-quote least) (regexp-quote (char->string c)) "*")
         (regexp-quote open))))
 
-(define (comment--line-commented? open-re close)
-  "Whether the current line, from its indentation, starts with OPEN-RE and ends with CLOSE; a blank line counts.
-Leaves point at the indentation."
-  (back-to-indentation)
-  (or (eolp)
-      (and (looking-at open-re)
-           (string-suffix? close (buffer-substring (point) (line-end-position))))))
+(define (comment--splices rows uncomment? prefix suffix)
+  ;; Rows are in reverse source order. Change just the delimiters, so the
+  ;; text, properties and markers between them do not need replacing.
+  (let loop ((rows rows) (plan '()))
+    (if (null? rows) (list->vector plan)
+        (let* ((row (car rows)) (beg (vector-ref row 0)) (end (vector-ref row 1))
+               (a (vector-ref row 2)) (z (vector-ref row 3))
+               (tail (if uncomment?
+                         (if (< z end) (cons (vector z end "") plan) plan)
+                         (if suffix (cons (vector end end suffix) plan) plan))))
+          (loop (cdr rows) (cons (if uncomment? (vector beg a "") (vector beg beg prefix)) tail))))))
+
+(define (comment--check-block-row text open close start end a)
+  ;; Only strip a single, non-overlapping pair. A stray token (even in a
+  ;; quoted string) could terminate a newly inserted comment or become code.
+  (when (if a
+            (let ((body (+ start (string-length open))) (tail (- end (string-length close))))
+              (or (> body tail)
+                  (not (equal? tail (buffer-find-string close body end)))
+                  (buffer-find-string open body tail)))
+            (or (string-contains text open) (string-contains text close)))
+    (user-error "Cannot toggle ambiguous block comment delimiters")))
+
+(define (comment--plan beg lines)
+  (let* ((delims (comment-delimiters)) (open (car delims)) (close (cdr delims))
+         (prefix (string-append open " ")) (suffix (and (not (string-null? close)) (string-append " " close)))
+         (leader (regexp (string-append "^([ \t]*)(" (if suffix (regexp-quote open) (comment--opener-re open)) " ?)?")))
+         (list? (excerpt-list-buffer?)) (hi (point-max)) (size (buffer-size #f #t)))
+    (save-excursion
+      (check-edit-line-range! beg beg #t)
+      (goto-char beg)
+      ;; A hit can look like EOF even when the counted line is hidden.
+      (when list? (evil--list-line-end lines))
+      (let ((first (line-beginning-position)))
+        (when (and suffix (block-comment-continuation? first open close))
+          (user-error "Cannot toggle lines inside a block comment"))
+        (let scan ((s first) (left lines) (rows '()) (uncomment? #t))
+          (let* ((eol (line-end-position))
+                 (end (if (and (<= eol size) (string=? (%line-terminator) "\r\n")) (- eol 1) eol))
+                 (text (buffer-substring s end))
+                 (m (regexp-match leader text))
+                 (start (+ s (string-length (cadr m))))
+                 (a (and (caddr m) (string-suffix? close text) (+ start (string-length (caddr m)))))
+                 ;; The opener and closer may share their one padding space.
+                 (z (if (and a suffix (<= a (- end (string-length close))))
+                        (max a (- end (string-length (if (string-suffix? suffix text) suffix close)))) end))
+                 (blank? (= start end))
+                 (next-rows (if blank? rows (cons (vector start end a z) rows)))
+                 (all-commented? (and uncomment? (or blank? a))))
+            (when (and suffix (not blank?))
+              (when (and (pair? rows) (if a (not uncomment?) uncomment?))
+                (user-error "Cannot mix block comments with uncommented lines"))
+              (comment--check-block-row text open close start end a))
+            (if (or (= left 1) (>= eol hi))
+                (begin
+                  (when list?
+                    (check-edit-line-range! first s)
+                    (check-edit-line-range! first end #t))
+                  (comment--splices next-rows all-commented? prefix suffix))
+                (begin
+                  (goto-char (+ eol 1))
+                  (scan (point) (- left 1) next-rows all-commented?)))))))))
 
 (define (comment-toggle-lines beg lines)
   "Comment out the LINES lines from the one BEG is on, in the mode's comment syntax, or back in when every
 non-blank one is commented. An opener of one character repeated counts and strips with any more of it, and ;;
-as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not; a block opener (<!--) counts only as
-itself. gc and M-; both use this."
-  (let* ((delims (comment-delimiters))
-         (open (car delims))
-         (close (cdr delims))
-         (open-re (comment--opener-re open))
-         (all-commented
-          (save-excursion
-            (goto-char beg)
-            (let loop ((i 0))
-              (cond ((>= i lines) #t)
-                    ((comment--line-commented? open-re close) (forward-line 1) (loop (+ i 1)))
-                    (else #f))))))
-    (save-excursion
-      (goto-char beg)
-      (dotimes (_ lines)
-        (back-to-indentation)
-        (cond (all-commented
-               (when (looking-at (string-append open-re " ?"))
-                 (replace-match "")
-                 (comment--strip-close close)))
-              ((not (eolp))
-               (insert open " ")
-               (unless (string=? close "") (end-of-line) (insert " " close))))
-        (forward-line 1)))))
+as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not. Block delimiters must be a single
+pair on every non-blank line or absent from every line; ambiguous or mixed blocks are refused. gc and M-; both use this."
+  (when (positive? lines)
+    (call-with-checked-text-write
+     (lambda ()
+       (let ((target (capture-buffer-edit-target)))
+         (apply-buffer-edits! (comment--plan beg lines) target))))))
+
+(define (comment--toggle-region beg end)
+  (unless (= beg end)
+    (call-with-checked-text-write
+     (lambda ()
+       ;; Check both original endpoints before rounding the selection to rows.
+       (check-edit-line-range! beg end #t)
+       (comment-toggle-lines beg (+ 1 (- (line-number-at-pos (- end 1)) (line-number-at-pos beg))))))))
 
 (set-comment-syntax! 'fundamental-mode "#")
 (set-comment-syntax! 'scheme-mode ";;")
@@ -773,13 +860,14 @@ the region: as gc, they are uncommented when every non-blank one is commented, e
 takes the -N lines above the current one, as Emacs's; 0 takes none."
   (interactive "*p")
   (cond ((region-active?)
-         (comment-toggle-lines (region-beginning) (count-lines (region-beginning) (region-end))))
+         (comment--toggle-region (region-beginning) (region-end)))
         ((< n 0)
-         ;; No further than the first line.
-         (let ((above (min (- n) (count-lines (point-min) (line-beginning-position)))))
-           (comment-toggle-lines (save-excursion (forward-line (- above)) (point)) above)))
-        ;; No further than the last line: a count past it would come back to that line again.
-        (else (comment-toggle-lines (point) (min n (max 1 (count-lines (line-beginning-position) (point-max))))))))
+         ;; A negative count reaches the natural rows above, not the current
+         ;; row. Only the true first row can truncate that request in a list.
+         (when (excerpt-list-buffer?) (evil--list-line-end (+ n 1)))
+         (let ((above (min (- n) (- (line-number-at-pos) (line-number-at-pos (point-min))))))
+           (comment-toggle-lines (line-beginning-position (- 1 above)) above)))
+        (else (comment-toggle-lines (point) n))))
 
 (define-command (delete-trailing-whitespace)
   "Delete spaces and tabs at the end of every line."
@@ -790,6 +878,47 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
       (replace-match ""))))
 
 ;;;; Moving around
+
+(define (motion--count n)
+  (cond ((marker? n) (or (marker-position n) (error "Marker does not point anywhere")))
+        ((not n) 1)
+        ((real? n) (truncate n))
+        (else (signal 'wrong-type-argument "expected an integer" n))))
+
+(define (motion--character count)
+  (unless (zero? count)
+    (let* ((start (point)) (forward? (positive? count))
+           (limit (if forward? (point-max) (point-min)))
+           (goal (and (<= (abs count) (abs (- limit start)))
+                      (grapheme-offset-position start count limit #t))))
+      (if goal (goto-char goal)
+          (signal (if forward? 'end-of-buffer 'beginning-of-buffer)))))
+  #f)
+
+(define-command (forward-char #!optional n)
+  "Move point N characters forward, counting a grapheme or CRLF as one."
+  (interactive "^p")
+  (motion--character (motion--count n)))
+
+(define-command (backward-char #!optional n)
+  "Move point N characters backward, counting a grapheme or CRLF as one."
+  (interactive "^p")
+  (motion--character (- (motion--count n))))
+
+(define-command (beginning-of-line #!optional n)
+  "Move point to the accessible beginning of the line N-1 lines away."
+  (interactive "^p")
+  (goto-char (grapheme-start-position (max (point-min) (line-beginning-position (motion--count n)))))
+  #f)
+
+(define-command (end-of-line #!optional n)
+  "Move point to the accessible end of the line N-1 lines away, before its line break."
+  (interactive "^p")
+  (goto-char (grapheme-start-position (min (point-max) (line-end-position (motion--count n)))))
+  #f)
+
+(alias! 'move-beginning-of-line 'beginning-of-line)
+(alias! 'move-end-of-line 'end-of-line)
 
 (define-command (other-window #!optional count)
   "Select the COUNTth next window (C-x o, M-o), wrapping around."

@@ -37,7 +37,7 @@ type DispRGBA = [number, number, number, number];
 /* A face spec in palette tokens (the comment above FACES). */
 type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
 /* A glyph with the cell classes drawWindow caches on it (with the row's base classes). */
-type DispGlyph = EdGlyph & { kd?: string; kc?: string; widget?: EdWidgetView; track?: number };
+type DispGlyph = EdGlyph & { end?: number; kd?: string; kc?: string; widget?: EdWidgetView; track?: number };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
 /* A text row: each cell's buffer position (-1: none, -p-2: preview at p) and the end of its text.
@@ -359,7 +359,7 @@ function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGl
   const text = line.text!;
   let out: DispGlyph[] = [];
   let col = 0, pos = 0;
-  const push = (t: string, w: number, p: number, k: string, cur: boolean) => { out.push({ t, w, p, k, cur }); col += w; };
+  const push = (t: string, w: number, p: number, k: string, cur: boolean, end?: number) => { out.push({ t, w, p, k, cur, end }); col += w; };
   let wi = 0, widget = controls?.[0];
   const widgetsThrough = controls?.length ? (p: number) => {
     while (widget && widget.end <= p) {
@@ -396,7 +396,12 @@ function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGl
       if (r.e === r.s) continue; // the preview already supplies the cursor's end-of-line glyph
     }
     if (isPoint && r.e === r.s) { push(' ', 1, r.s, k, isCur); continue; }
-    if (r.k === 'avy') { let p = r.s; for (const ch of r.t!) { push(ch, charWidth(ch.codePointAt(0)!), p, k, false); p += ch.length; } pos = Math.max(pos, r.e); continue; }
+    if (r.k === 'avy') {
+      const source = text.slice(r.s, r.e), cp = source.codePointAt(0);
+      const width = cp === 9 ? 8 - col % 8 : cp !== undefined && (cp < 32 || cp === 127) ? 2 : Math.max(1, strWidth(source));
+      push(r.t! + ' '.repeat(Math.max(0, width - strWidth(r.t!))), width, r.s, k, false, r.e);
+      pos = Math.max(pos, r.e); continue;
+    }
     const sp = special(k);
     for (let i = Math.max(r.s, pos); i < r.e;) {
       if (widget && widget.end <= line.o + i) widgetsThrough!(line.o + i);
@@ -407,9 +412,9 @@ function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGl
       else { t = String.fromCodePoint(cp); w = charWidth(cp); }
       if (sp && !isCur) { if (sp.hide && !isPoint) { t = ''; w = 0; } else if (sp.glyph) { t = sp.glyph; w = charWidth(sp.glyph.codePointAt(0)!); } }
       const previous = w === 0 && t ? out[out.length - 1] : undefined;
-      if (previous?.widget) push('◌' + t, 1, i, k, isCur && !preview);
-      else if (previous && !isCur) previous.t += t;
-      else push(t || '', w, i, k, isCur && !preview);
+      if (previous?.widget) push('◌' + t, 1, i, k, isCur && !preview, i + n);
+      else if (previous && !isCur) { previous.t += t; previous.end = i + n; }
+      else push(t || '', w, i, k, isCur && !preview, i + n);
       i += n; pos = i;
     }
   }
@@ -564,7 +569,12 @@ function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLo
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
                     drawings: EdDrawingPlacement[], jobs?: EdJobWindowActivity): { x: number; y: number } | null {
-  const w = r.win, { b, selected, numbers, nowrap, centered, pt, opts } = st;
+  const w = r.win, { b, selected, numbers, nowrap, centered, pt } = st;
+  // Lay out the underlying glyphs (including the cursor and its wrap/scroll anchor).
+  // Paint labels into their cells afterwards, without affecting word breaks or hit testing.
+  const labels = E.avy?.win === w ? E.avy.labels : null;
+  const opts = labels ? { ...st.opts, avy: null } : st.opts;
+  const visible: EdVisibleSpan[][] | undefined = w.onVisibleRows && [];
   const textRows = Math.max(0, r.h - 1);
   const gutter = numbers ? Math.max(2, String(Ed.lineCountB(b)).length) + 1 : 0;
   const gw = gutter < r.w ? gutter : 0;
@@ -663,9 +673,11 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     const preview = ghost && l.cl;
     const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
+    let coveredUntil = -1;
     for (let i = 0; i < x.rows.length && y < r.y + textRows; i++) {
       if (skip > 0) { skip--; continue; }
       const rw = x.rows[i];
+      const spans: EdVisibleSpan[] | undefined = visible && [];
       keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
@@ -674,13 +686,21 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
       const pos = new Int32Array(r.w).fill(-1);
       let hits: DispWidgetHit[] | undefined;
       let cx = -hs, lastP = preview ? pt : l.o;
+      let endCell: number | undefined;
       for (const gl of rw) {
         const sx = x0 + cx;
         const p = l.o + gl.p;
+        if ((spans || labels) && endCell === undefined && gl.p === l.text!.length && !gl.widget) endCell = cx;
         if (gl.w && cx >= 0 && cx + gl.w <= cols) {
           /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
           const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
-          g.put(sx, y, gl.t, gl.w, k, x0 + cols);
+          if (gl.end !== undefined && spans) Ed.appendVisibleSpan(spans, p, l.o + gl.end);
+          const label = labels && gl.end !== undefined && labels.get(p);
+          if (label || p < coveredUntil && gl.end !== undefined) {
+            const key = label ? String.fromCodePoint(label.codePointAt(0)!) : '';
+            if (label) coveredUntil = p === b.rope.length ? p : EvilCore.graphemeEdge(b, p, true);
+            g.put(sx, y, key + ' '.repeat(Math.max(0, gl.w - strWidth(key))), gl.w, 'avy', x0 + cols);
+          } else g.put(sx, y, gl.t, gl.w, k, x0 + cols);
           if (gl.widget) {
             hits ??= [];
             let hit = hits[hits.length - 1];
@@ -700,6 +720,18 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
         cx += gl.w;
       }
       const last = i === x.rows.length - 1;
+      if ((spans || labels) && last && !x.gap) {
+        const end = l.o + l.text!.length;
+        const atEol = end === (b.restriction?.e ?? b.rope.length) || b.rope.charCodeAt(end) === 10;
+        // The gap is before any synthetic cursor, virtual text or fold indicator at EOL.
+        const gapX = endCell ?? cx;
+        if (atEol && gapX >= 0 && gapX < cols) {
+          if (spans) Ed.appendVisibleSpan(spans, end, end, true);
+          const label = labels?.get(end);
+          if (label) g.put(x0 + gapX, y, String.fromCodePoint(label.codePointAt(0)!), 1, 'avy', x0 + cols);
+        }
+      }
+      if (spans?.length) visible!.push(spans);
       if (jobs?.placeholders.length) for (const mark of jobs.placeholders) {
         let i = pos.indexOf(mark.pos);
         if (i < 0 && last && mark.pos === l.o + l.text!.length && cx >= 0 && cx < cols) i = x0 - r.x + cx;
@@ -743,6 +775,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   }
   const shown = Math.min(shownLines, lines.length);
   w.lastLine = shown > 0 ? Ed.lineNoB(b, lines[shown - 1].o) : startLine - 1; w.rows = Math.max(1, textRows);
+  if (visible) w.onVisibleRows!(visible);
   for (; y < r.y + textRows; y++) g.fill(r.x, y, r.w, 'default');
   /* The modeline */
   if (r.h >= 1) drawModeline(g, r, Ed.modelineFields(w, st, ptLine), selected, jobs);

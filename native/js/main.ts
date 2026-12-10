@@ -178,6 +178,7 @@ function parseArgs(argv: string[]) {
 const argv = N.args();
 if (!client && argv[0]?.startsWith('--module-')) {
   if (!globalThis.EdBooted) N.load('native/boot');
+  globalThis.EdFinishNativeBoot?.();
   N.load('native/module-manager');
   globalThis.EdNativeModules.cli(argv);
   return;
@@ -282,6 +283,7 @@ let firstId: number | null = edwind ? edwind[1] : null;
 
 /* ---------- the core: in the startup snapshot already (boot.ts, edwin's), or loaded now (edwinclient's) ---------- */
 if (!globalThis.EdBooted) { globalThis.EdBootAttach = !!edwind; N.load('native/boot'); trace('core loaded'); }
+globalThis.EdFinishNativeBoot?.();
 N.load('brain-status');
 N.load('native/module-manager');
 /* A remote edwind supplies Scheme code: don't let it initiate SSH from this machine. */

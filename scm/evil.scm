@@ -141,6 +141,36 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
           ((and (>= n 65) (<= n 90)) (integer->char (+ 65 (modulo (+ (- n 65) 13) 26))))
           (else c))))
 
+;;;; Visual selection corners
+
+(define (evil--place-corners cursor anchor)
+  (unless (and (= cursor (grapheme-start-position cursor))
+               (= anchor (grapheme-start-position anchor)))
+    (user-error "A visual corner splits a grapheme"))
+  (set-marker (mark-marker) anchor)
+  (goto-char cursor)
+  #f)
+
+(define-command (evil-visual-exchange-corners)
+  "Move point to the other end of the selection."
+  (let ((anchor (mark)))
+    (when anchor
+      (evil--place-corners
+       (grapheme-start-position (max (point-min) (min (point-max) anchor)))
+       (grapheme-start-position (point)))))
+  #f)
+
+(define-command (evil-visual-rotate)
+  "In a block, move point to the other side of the same line."
+  (if (eq? (evil-visual-kind) 'block)
+      (let ((cursor (point)) (anchor (mark)))
+        (when anchor
+          (evil--place-corners
+           (vector-ref (display-row-at cursor (displayed-column-at anchor)) 2)
+           (vector-ref (display-row-at anchor (displayed-column-at cursor)) 2))))
+      (evil-visual-exchange-corners))
+  #f)
+
 ;;;; Motions: characters and lines
 
 (evil-define-motion (evil-backward-char count)
@@ -327,46 +357,54 @@ After an operator, a word at the end of a line stops at the line end, as in Vim.
 (define evil-last-find #f
   "The last f, F, t or T as (CHAR FORWARD TILL).")
 
+;; An operator reads its motion before applying the edit. Only publish its
+;; repeat state once the operator has actually succeeded.
+(define evil--motion-publication #f)
+(define (evil--publish-motion thunk)
+  (if evil--motion-publication (set! evil--motion-publication thunk) (thunk)))
+
 (define (evil--find count char forward till repeat)
-  (let ((pos (evil--find-char (or count 1) char forward till repeat)))
-    (unless pos (signal 'search-failed (char->string char)))
-    (set! evil-this-type (if forward 'inclusive 'exclusive))
-    (goto-char pos)))
+  (let ((n (motion--count count)))
+    (when (negative? n) (user-error "Find count must be nonnegative"))
+    (unless (zero? n)
+      (let* ((needle (string char)) (p (point))
+             (lo (max (point-min) (line-beginning-position)))
+             (hi (min (point-max) (line-end-position)))
+             (bound (if forward hi lo))
+             (entry (cond (forward (grapheme-offset-position p (if (and repeat till) 2 1) hi))
+                          ((and repeat till) (grapheme-offset-position p -1 lo))
+                          (else p)))
+             (hit (buffer-find-string needle entry bound n)))
+        (unless hit (signal 'search-failed needle))
+        (let ((at (grapheme-start-position hit)))
+          (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))
+        (set! evil-this-type (if forward 'inclusive 'exclusive))
+        (unless repeat
+          (evil--publish-motion (lambda () (set! evil-last-find (list char forward till)))))))))
 
 (evil-define-motion (evil-find-char count char)
   "Move to the COUNTth CHAR to the right on this line (f)."
   (interactive "<c><C>") #:type inclusive
-  (set! evil-last-find (list char #t #f))
   (evil--find count char #t #f #f))
 
 (evil-define-motion (evil-find-char-backward count char)
   "Move to the COUNTth CHAR to the left on this line (F)."
   (interactive "<c><C>")
-  (set! evil-last-find (list char #f #f))
   (evil--find count char #f #f #f))
 
 (evil-define-motion (evil-find-char-to count char)
   "Move to just before the COUNTth CHAR to the right (t)."
   (interactive "<c><C>") #:type inclusive
-  (set! evil-last-find (list char #t #t))
   (evil--find count char #t #t #f))
 
 (evil-define-motion (evil-find-char-to-backward count char)
   "Move to just after the COUNTth CHAR to the left (T)."
   (interactive "<c><C>")
-  (set! evil-last-find (list char #f #t))
   (evil--find count char #f #t #f))
 
-(evil-define-motion (evil-repeat-find-char count)
-  "Repeat the last f, F, t or T (;)."
-  #:type inclusive
-  (unless evil-last-find (user-error "No previous f, F, t or T"))
-  (apply (lambda (char forward till) (evil--find count char forward till #t)) evil-last-find))
+(for-each (lambda (cmd) (put cmd 'input-at-origin 'key-snapshot))
+          '(evil-find-char evil-find-char-backward evil-find-char-to evil-find-char-to-backward))
 
-(evil-define-motion (evil-repeat-find-char-reverse count)
-  "Repeat the last f, F, t or T the other way (,)."
-  (unless evil-last-find (user-error "No previous f, F, t or T"))
-  (apply (lambda (char forward till) (evil--find count char (not forward) till #t)) evil-last-find))
 
 (evil-define-motion (evil-jump-item count)
   "Move to the bracket matching the next bracket on this line (%).
@@ -413,6 +451,46 @@ With COUNT, move to COUNT percent of the way through the buffer."
   #:type line #:jump
   (goto-char (evil--window-line #\L count))
   (evil--first-non-blank))
+
+;;;; Marks and the jump list
+
+;; Preserve marker identity for the retained slots, even if an edit has
+;; temporarily collapsed several markers onto the same gap. The latest
+;; position replaces all entries on its line, not just its predecessor.
+(define (evil--jump-slots entries)
+  (let loop ((i (- (vector-length entries) 1)) (room 99) (slots '(-1)))
+    (cond ((or (negative? i) (zero? room)) (list->vector slots))
+          ((eq? (vector-ref entries i) #t) (loop (- i 1) (- room 1) (cons i slots)))
+          (else (loop (- i 1) room slots)))))
+
+;; Only a successful traversal publishes the return address. #f is a dead
+;; source; 'same-line is a duplicate in this display; -1 is the new origin.
+(define (evil--jump-plan idx entries count backward?)
+  (let* ((append? (or (not count) (and backward? (= idx (vector-length entries)))))
+         (slots (and append? (evil--jump-slots entries)))
+         (size (vector-length (or slots entries))))
+    (if (not count) (vector size slots)
+        (let* ((step (if backward? (- count) count)) (dir (if (negative? step) -1 1)))
+          (let walk ((at (if slots (- size 1) idx)) (n (abs step)))
+            (if (zero? n) (vector at slots)
+                (let ((next (+ at dir)))
+                  (when (< next 0) (user-error "At the start of the jump list"))
+                  (when (>= next size) (user-error "At the end of the jump list"))
+                  (walk next (if (or slots (vector-ref entries next)) (- n 1) n)))))))))
+
+(define (evil-set-jump #!optional position)
+  "Record POSITION (default point) in the selected window's jump list."
+  (%window-jump! (or position (point)) #f #f))
+
+(evil-define-command (evil-jump-backward #!optional count)
+  "Go to an older position in the jump list (C-o)."
+  (interactive "<c>")
+  (%window-jump! (point) (truncate (or count 1)) #t))
+
+(evil-define-command (evil-jump-forward #!optional count)
+  "Go to a newer position in the jump list (C-i or TAB)."
+  (interactive "<c>")
+  (%window-jump! (point) (truncate (or count 1)) #f))
 
 (evil-define-command (evil-set-mark char)
   "Set mark CHAR at point (m)."
@@ -853,10 +931,19 @@ go as ds OLD takes them, and the lines inside stay."
 (define evil-snipe-last #f "The last snipe as (STRING FORWARD TILL).")
 
 (define (evil--snipe count string forward repeat . till)
-  (let ((pos (evil--find-string (or count 1) string forward repeat (and (pair? till) (car till)))))
-    (unless pos (signal 'search-failed string))
-    (set! evil-this-type (if forward 'inclusive 'exclusive))
-    (goto-char pos)))
+  (let ((n (motion--count count))
+        (before (and (pair? till) (car till))))
+    (when (negative? n) (user-error "Find count must be nonnegative"))
+    (unless (zero? n)
+      (let ((pos (evil--find-string n string forward repeat before)))
+        (unless pos (signal 'search-failed string))
+        (goto-char (grapheme-start-position pos))
+        (set! evil-this-type (if forward 'inclusive 'exclusive))
+        (unless repeat
+          (evil--publish-motion
+           (lambda ()
+             (set! evil-snipe-last (list string forward before))
+             (set! evil-last-find #f))))))))
 
 (define (evil--snipe-till)
   (and (pair? (cddr evil-snipe-last)) (caddr evil-snipe-last)))
@@ -864,18 +951,12 @@ go as ds OLD takes them, and the lines inside stay."
 (evil-define-motion (evil-snipe-s count c1 c2)
   "Jump forward to the next C1 C2 on screen (s).  ; and , repeat it."
   (interactive "<c><C><C>") #:type inclusive
-  (let ((str (string c1 c2)))
-    (set! evil-snipe-last (list str #t))
-    (set! evil-last-find #f)
-    (evil--snipe count str #t #f)))
+  (evil--snipe count (string c1 c2) #t #f))
 
 (evil-define-motion (evil-snipe-S count c1 c2)
   "Jump backward to the previous C1 C2 on screen (S)."
   (interactive "<c><C><C>")
-  (let ((str (string c1 c2)))
-    (set! evil-snipe-last (list str #f))
-    (set! evil-last-find #f)
-    (evil--snipe count str #f #f)))
+  (evil--snipe count (string c1 c2) #f #f))
 
 ;; ; and , repeat whichever of f/t or s/S came last.
 (evil-define-motion (evil-repeat-find-char count)
@@ -898,10 +979,7 @@ go as ds OLD takes them, and the lines inside stay."
 ;; evil-snipe-override-mode: f, F, t and T become one-character snipes over the
 ;; visible part of the buffer, boxed and repeated with ; and , like s.
 (define (evil--snipe-1 count char forward till)
-  (let ((str (string char)))
-    (set! evil-snipe-last (list str forward till))
-    (set! evil-last-find #f)
-    (evil--snipe count str forward #f till)))
+  (evil--snipe count (string char) forward #f till))
 
 (evil-define-motion (evil-snipe-f count char)
   "Jump to the COUNTth CHAR ahead on screen (f under evil-snipe-override-mode)."
@@ -923,6 +1001,9 @@ go as ds OLD takes them, and the lines inside stay."
   (interactive "<c><C>")
   (evil--snipe-1 count char #f #t))
 
+(for-each (lambda (cmd) (put cmd 'input-at-origin 'key-snapshot))
+          '(evil-snipe-s evil-snipe-S evil-snipe-f evil-snipe-F evil-snipe-t evil-snipe-T))
+
 (define evil--snipe-override #f
   "Non-#f while evil-snipe-override-mode is on.")
 
@@ -943,9 +1024,11 @@ line-local finds.  With ARG, on when it is positive."
 (evil-define-operator (evil-comment-operator beg end type)
   "Comment the lines from BEG to END out, in the mode's comment syntax, or back in when they all are (gc).
 The rule is comment-toggle-lines's, which M-; uses too."
-  (comment-toggle-lines beg (count-lines beg end))
+  (comment--toggle-region beg end)
   (goto-char beg)
   (evil--first-non-blank))
+
+(put 'evil-comment-operator 'input-at-origin 'snapshot)
 
 
 ;;;; Expand region: SPC v grows the selection, SPC V shrinks it again
@@ -1785,5 +1868,89 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil-define-key 'motion 'flymake-diagnostics-buffer-mode
   "RET" 'flymake-goto-diagnostic
   "o" 'flymake-show-diagnostic)
+
+;;; Avy jumps search only the selected window, in screen order. The key reader
+;;; owns the temporary labels; it knows nothing about words, lines, or jumps.
+(defvar avy-keys "asdfghjklqwertyuiopzxcvbnm" "Letters used for Avy labels, in order of preference.")
+(define avy--symbol-punctuation (string->list "!?*<>=+/-"))
+(define (avy--symbol-char? ch)
+  (or (word-char? ch) (and (char? ch) (memv ch avy--symbol-punctuation))))
+(define avy--ink (regexp "[^ \\t]"))
+(define avy--search-limit 16384)
+
+(define (avy--prefix? constituent? p)
+  ;; At a left clip edge the preceding character may be outside the visible
+  ;; span. Classify it, but never let a literal match start there.
+  (or (not constituent?)
+      (and (constituent? (char-after p))
+           (or (= p (point-min))
+               (let ((wide (and (> p (+ 1 (point-min))) (char-after (- p 2)))))
+                 (not (constituent? (if (and wide (> (char->integer wide) #xffff))
+                                        wide (char-before p)))))))))
+
+(define (avy--matches rows constituent? query stride)
+  (let ((rx (regexp (regexp-quote query) "iu")))
+    (let scan ((rest rows) (out '()) (budget avy--search-limit))
+      (if (null? rest) (reverse out)
+          (let* ((row (car rest)) (beg (car row)) (end (cdr row)) (left (- budget (- end beg))))
+            (when (< left 0) (user-error "Too much visible text to label"))
+            (let ((text (buffer-substring beg end)))
+              (let hits ((at 0) (out out))
+                (let ((i (regexp-match-index rx text at)))
+                  (if i
+                      (let* ((p (+ beg i)) (landing (and (avy--prefix? constituent? p)
+                                                         (grapheme-start-position p avy--search-limit))))
+                        (hits (+ i stride) (if (and landing (or (null? out) (not (= landing (car out)))))
+                                               (cons landing out) out)))
+                      (scan (cdr rest) out left))))))))))
+
+(define (avy--choose choices)
+  (cond ((null? choices) (user-error "No matches on screen"))
+        ((null? (cdr choices)) (car choices))
+        (else (read-position-label choices avy-keys))))
+
+(define (avy--jump first second constituent?)
+  (let* ((target (capture-buffer-edit-target)) (rows (window-visible-line-ranges (and first #t)))
+         (p (avy--choose
+             (if first (avy--matches rows constituent? (if second (string first second) (string first))
+                                     (string-length (string first)))
+                 (map car rows)))))
+    (unless (buffer-edit-target-live? target) (user-error "The jump target changed"))
+    (let* ((dest (if first p
+                     (let* ((end (cdr (assv p rows))) (stop (min end (+ p avy--search-limit)))
+                            (ink (regexp-match-index avy--ink (buffer-substring p stop))))
+                       (cond (ink (+ p ink)) ((= stop end) end)
+                             (else (user-error "Too much indentation on the selected line"))))))
+           (landing (grapheme-start-position dest avy--search-limit)))
+      (unless (= landing (point))
+        (evil-set-jump)
+        (goto-char landing)
+        (pulse-line)))))
+
+(define-command (avy-goto-char char)
+  "Jump to a visible occurrence of CHAR, chosen by its label (SPC a)."
+  (interactive "cchar: ")
+  (avy--jump char #f #f))
+(define-command (avy-goto-char-2 c1 c2)
+  "Jump to a visible pair of characters."
+  (interactive "cchar 1: \ncchar 2: ")
+  (avy--jump c1 c2 #f))
+(define-command (avy-goto-line)
+  "Jump to a visible line, chosen by its label (SPC l)."
+  (avy--jump #f #f #f))
+(define-command (avy-goto-symbol-1 char)
+  "Jump to a visible symbol starting with CHAR (SPC s)."
+  (interactive "cchar: ")
+  (avy--jump char #f avy--symbol-char?))
+(define-command (avy-goto-word-1 char)
+  "Jump to a visible word starting with CHAR."
+  (interactive "cchar: ")
+  (avy--jump char #f word-char?))
+
+(for-each (lambda (cmd)
+            (put cmd 'evil-repeat 'abort)
+            (put cmd 'input-at-origin 'key-snapshot)
+            (set-command-cooperative! cmd))
+          '(avy-goto-char avy-goto-char-2 avy-goto-line avy-goto-symbol-1 avy-goto-word-1))
 
 ;;; evil.scm ends here

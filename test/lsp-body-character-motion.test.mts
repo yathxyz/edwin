@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { syncProject } from './lsp-sync-project.mts';
+
+const { Ed, E, L, put, command, sent, close, server } = await syncProject();
+after(close);
+Ed.lsp.define('motion-guard', ['python-mode'], [process.execPath, server]);
+for (const inline of [false, true]) test(`motions keep the LSP fence unchanged (${inline ? 'inline' : 'focused'})`, async () => {
+  Ed.deleteOtherWindows(E.sel);
+  const quoted = '> ```python\r\n> x = "😀 end"\r\n> y = 0\r\n> # 界abc\r\n> # pqrs\r\n> ```\r\n';
+  const source = L.call('find-file', [put(`motion-${inline}.md`, quoted)]);
+  source.pt = quoted.indexOf('😀');
+  if (!inline) await command('markdown-edit-code-body');
+  const b = E.current;
+  const window = E.sel;
+  L.evalText('(evil-emacs-state)'); b.pt = b.text.indexOf('😀');
+  const before = sent('textDocument/didOpen').length;
+  await command('eglot');
+  const session = Ed.lsp.sessionOf(b);
+  assert.ok(session, E.echo);
+  await Ed.lsp.ready(session);
+  const body = sent('textDocument/didOpen').slice(before).find(m => m.textDocument?.languageId === 'python')?.textDocument;
+  assert.ok(body, E.echo);
+  const p = b.text.indexOf('😀'); b.pt = p;
+  Ed.feedKey('C-f'); await Ed.whenIdle(); assert.equal(b.pt, p + 2, E.echo);
+  Ed.feedKey('C-e'); await Ed.whenIdle(); assert.equal(b.pt, b.text.indexOf('"', p + 2) + 1, E.echo);
+  L.evalText('(evil-normal-state)');
+  b.pt = b.text.indexOf('abc');
+  Ed.feedKey('C-v'); await Ed.whenIdle();
+  b.pt = b.text.indexOf('pqrs') + 3;
+  Ed.feedKey('O'); await Ed.whenIdle();
+  assert.deepEqual([b.mark, b.pt], [b.text.indexOf('abc') + 1, b.text.indexOf('pqrs') + 2], E.echo);
+  Ed.lsp.flush(source);
+  assert.equal(Ed.lsp.sessionOf(b), session);
+  assert.equal(E.sel, window);
+  assert.deepEqual(sent('textDocument/didChange', body.uri), []);
+  assert.equal(source.text, quoted);
+});
