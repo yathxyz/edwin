@@ -1035,3 +1035,54 @@ destination and unchanged text. Prefix keys are outside the timed step.
 
 Scheme owns boundary and count behavior. Grapheme walking, line lookup
 and bounded exact search reuse existing host primitives.
+
+The same harness checks both projected corners of a two-row block:
+
+| Key | Direct before → Scheme | Generator before → Scheme |
+|---|---:|---:|
+| Visual `o` | 0.021 / 0.034 → 0.024 / 0.037 | 0.021 / 0.029 → 0.026 / 0.043 |
+| Visual `O` | 0.022 / 0.078 → 0.027 / 0.262 | 0.022 / 0.073 → 0.031 / 0.258 |
+
+## Mark exchange and jump history
+
+`node --random-seed=1 --no-concurrent-recompilation test/mark-jump-bench.mts MODE`;
+100 jumps in a 10,000-line buffer. Results are p50 / p95 milliseconds,
+`main-19` → Scheme. Prefix keys are measured separately in the harness.
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| `C-@` | 0.059 / 0.092 → 0.125 / 0.161 | 0.077 / 0.111 → 0.165 / 0.239 |
+| `C-x C-x` second key | 0.028 / 0.047 → 0.064 / 0.092 | 0.031 / 0.063 → 0.102 / 0.126 |
+| `C-u C-@` second key | 0.026 / 0.038 → 0.044 / 0.074 | 0.024 / 0.037 → 0.086 / 0.113 |
+| `G`, recording origin | 0.131 / 0.223 → 0.431 / 0.479 | 0.229 / 0.325 → 0.473 / 0.544 |
+| `C-o` | 0.088 / 0.127 → 0.311 / 0.374 | 0.111 / 0.157 → 0.301 / 0.356 |
+| `C-i` | 0.032 / 0.053 → 0.101 / 0.143 | 0.039 / 0.063 → 0.130 / 0.156 |
+
+## Checked comment toggle
+
+`test/markdown-excerpt-cost-bench.mts MODE`, eight mapped rows. Times are
+milliseconds, `main-19` → the one-plan toggle. Edit count and projection
+work assertions were unchanged.
+
+| Mode | First | p50 | p95 |
+|---|---:|---:|---:|
+| Direct | 10.658 → 5.772 | 2.495 → 1.342 | 4.996 → 2.709 |
+| Generator | 5.960 → 5.986 | 1.484 → 1.167 | 3.322 → 3.290 |
+
+## Avy visible-position jumps
+
+`test/avy-bench.mts MODE`, p95 milliseconds, `main-19` → Scheme.
+Each sequence is trigger, query key(s), then label key(s).
+
+| Command | Direct | Generator |
+|---|---|---|
+| Character | .162/.187/.027/.123 → .220/1.566/.057/.298 | .164/.200/.029/.126 → .204/.777/.051/.293 |
+| Pair | .021/.012/.031/.008/.034 → .061/.014/1.127/.035/.179 | .016/.011/.038/.008/.026 → .050/.015/.262/.016/.102 |
+| Line | .074/.045 → .217/.222 | .066/.026 → .127/.105 |
+| Symbol | .048/.111/.007/.027 → .142/1.519/.041/.210 | .035/.116/.009/.027 → .087/.314/.029/.108 |
+| Word | .015/.062/.013/.021 → .058/.941/.034/.156 | .015/.042/.014/.020 → .038/.343/.027/.099 |
+| Character, 660 labels | .073/.195/.049/.059 → .144/4.416/.088/.220 | .042/.125/.017/.035 → .093/.830/.061/.109 |
+
+A character probe refuses rather than reading more than 16,384 UTF-16
+units of displayed logical text. The old implementation probed all
+100,001 units of the long-row fixture and could jump to its offscreen end.
