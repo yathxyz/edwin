@@ -1004,9 +1004,11 @@ line-local finds.  With ARG, on when it is positive."
 (evil-define-operator (evil-comment-operator beg end type)
   "Comment the lines from BEG to END out, in the mode's comment syntax, or back in when they all are (gc).
 The rule is comment-toggle-lines's, which M-; uses too."
-  (comment-toggle-lines beg (count-lines beg end))
+  (comment--toggle-region beg end)
   (goto-char beg)
   (evil--first-non-blank))
+
+(put 'evil-comment-operator 'input-at-origin 'snapshot)
 
 
 ;;;; Expand region: SPC v grows the selection, SPC V shrinks it again

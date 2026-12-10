@@ -731,14 +731,6 @@ or a block comment's two delimiters in a mode with no line comment."
   (let ((s (comment-syntax)))
     (if (car s) (cons (car s) "") (cons (cadr s) (caddr s)))))
 
-(define (comment--strip-close close)
-  "Delete CLOSE, and one space before it, from the end of the current line when the line ends with it."
-  (let* ((eol (line-end-position))
-         (text (buffer-substring (line-beginning-position) eol))
-         (n (string-length close)))
-    (when (and (> n 0) (string-suffix? close text))
-      (delete-region (- eol n (if (string-suffix? (string-append " " close) text) 1 0)) eol))))
-
 (define (comment--opener-re open)
   "A regexp for OPEN: when OPEN is one character repeated, OPEN and any more of it (// ///, # ##), and for ;; any
 run of ; (a Lisp comment needs one, the second is the convention Emacs's comment-add writes); else OPEN itself."
@@ -748,42 +740,69 @@ run of ; (a Lisp comment needs one, the second is the convention Emacs's comment
         (string-append (regexp-quote least) (regexp-quote (char->string c)) "*")
         (regexp-quote open))))
 
-(define (comment--line-commented? open-re close)
-  "Whether the current line, from its indentation, starts with OPEN-RE and ends with CLOSE; a blank line counts.
-Leaves point at the indentation."
-  (back-to-indentation)
-  (or (eolp)
-      (and (looking-at open-re)
-           (string-suffix? close (buffer-substring (point) (line-end-position))))))
+(define (comment--splices rows uncomment? prefix suffix)
+  ;; Rows are in reverse source order. Change just the delimiters, so the
+  ;; text, properties and markers between them do not need replacing.
+  (let loop ((rows rows) (plan '()))
+    (if (null? rows) (list->vector plan)
+        (let* ((row (car rows)) (beg (vector-ref row 0)) (end (vector-ref row 1))
+               (a (vector-ref row 2)) (z (vector-ref row 3))
+               (tail (if uncomment?
+                         (if (< z end) (cons (vector z end "") plan) plan)
+                         (if suffix (cons (vector end end suffix) plan) plan))))
+          (loop (cdr rows) (cons (if uncomment? (vector beg a "") (vector beg beg prefix)) tail))))))
+
+(define (comment--plan beg lines)
+  (let* ((delims (comment-delimiters)) (open (car delims)) (close (cdr delims))
+         (prefix (string-append open " ")) (suffix (and (not (string-null? close)) (string-append " " close)))
+         (leader (regexp (string-append "^([ \t]*)(" (comment--opener-re open) " ?)?")))
+         (list? (excerpt-list-buffer?)) (hi (point-max)) (size (buffer-size #f #t)))
+    (save-excursion
+      (goto-char beg)
+      ;; A hit can look like EOF even when the counted line is hidden.
+      (when list? (evil--list-line-end lines))
+      (let ((first (line-beginning-position)))
+        (let scan ((s first) (left lines) (rows '()) (uncomment? #t))
+          (let* ((eol (line-end-position))
+                 (end (if (and (<= eol size) (string=? (%line-terminator) "\r\n")) (- eol 1) eol))
+                 (text (buffer-substring s end))
+                 (m (regexp-match leader text))
+                 (start (+ s (string-length (cadr m))))
+                 (a (and (caddr m) (string-suffix? close text) (+ start (string-length (caddr m)))))
+                 ;; The opener and closer may share their one padding space.
+                 (z (if (and a suffix (<= a (- end (string-length close))))
+                        (max a (- end (string-length (if (string-suffix? suffix text) suffix close)))) end))
+                 (blank? (= start end))
+                 (rows (if blank? rows (cons (vector start end a z) rows)))
+                 (uncomment? (and uncomment? (or blank? a))))
+            (if (or (= left 1) (>= eol hi))
+                (begin
+                  (when list?
+                    (check-edit-line-range! first s)
+                    (check-edit-line-range! first end #t))
+                  (comment--splices rows uncomment? prefix suffix))
+                (begin
+                  (goto-char (+ eol 1))
+                  (scan (point) (- left 1) rows uncomment?)))))))))
 
 (define (comment-toggle-lines beg lines)
   "Comment out the LINES lines from the one BEG is on, in the mode's comment syntax, or back in when every
 non-blank one is commented. An opener of one character repeated counts and strips with any more of it, and ;;
 as any run of ;, so ;;; Header, ; x and /// x are comments and / x is not; a block opener (<!--) counts only as
 itself. gc and M-; both use this."
-  (let* ((delims (comment-delimiters))
-         (open (car delims))
-         (close (cdr delims))
-         (open-re (comment--opener-re open))
-         (all-commented
-          (save-excursion
-            (goto-char beg)
-            (let loop ((i 0))
-              (cond ((>= i lines) #t)
-                    ((comment--line-commented? open-re close) (forward-line 1) (loop (+ i 1)))
-                    (else #f))))))
-    (save-excursion
-      (goto-char beg)
-      (dotimes (_ lines)
-        (back-to-indentation)
-        (cond (all-commented
-               (when (looking-at (string-append open-re " ?"))
-                 (replace-match "")
-                 (comment--strip-close close)))
-              ((not (eolp))
-               (insert open " ")
-               (unless (string=? close "") (end-of-line) (insert " " close))))
-        (forward-line 1)))))
+  (when (positive? lines)
+    (call-with-checked-text-write
+     (lambda ()
+       (let ((target (capture-buffer-edit-target)))
+         (apply-buffer-edits! (comment--plan beg lines) target))))))
+
+(define (comment--toggle-region beg end)
+  (unless (= beg end)
+    (call-with-checked-text-write
+     (lambda ()
+       ;; Check both original endpoints before rounding the selection to rows.
+       (check-edit-line-range! beg end #t)
+       (comment-toggle-lines beg (+ 1 (- (line-number-at-pos (- end 1)) (line-number-at-pos beg))))))))
 
 (set-comment-syntax! 'fundamental-mode "#")
 (set-comment-syntax! 'scheme-mode ";;")
@@ -795,13 +814,14 @@ the region: as gc, they are uncommented when every non-blank one is commented, e
 takes the -N lines above the current one, as Emacs's; 0 takes none."
   (interactive "*p")
   (cond ((region-active?)
-         (comment-toggle-lines (region-beginning) (count-lines (region-beginning) (region-end))))
+         (comment--toggle-region (region-beginning) (region-end)))
         ((< n 0)
-         ;; No further than the first line.
-         (let ((above (min (- n) (count-lines (point-min) (line-beginning-position)))))
-           (comment-toggle-lines (save-excursion (forward-line (- above)) (point)) above)))
-        ;; No further than the last line: a count past it would come back to that line again.
-        (else (comment-toggle-lines (point) (min n (max 1 (count-lines (line-beginning-position) (point-max))))))))
+         ;; A negative count reaches the natural rows above, not the current
+         ;; row. Only the true first row can truncate that request in a list.
+         (when (excerpt-list-buffer?) (evil--list-line-end (+ n 1)))
+         (let ((above (min (- n) (- (line-number-at-pos) (line-number-at-pos (point-min))))))
+           (comment-toggle-lines (line-beginning-position (- 1 above)) above)))
+        (else (comment-toggle-lines (point) n))))
 
 (define-command (delete-trailing-whitespace)
   "Delete spaces and tabs at the end of every line."
