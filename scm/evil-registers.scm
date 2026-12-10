@@ -160,6 +160,18 @@
            (evil--put-char-point start body))))))
   #f)
 
+(define (evil-get-register register #!optional noerror)
+  "Text stored in REGISTER (a character), or #f if empty and NOERROR."
+  (let ((row (evil-read-register register 'stored)))
+    (cond (row (vector-ref row 0))
+          (noerror #f)
+          (else (user-error "Register ~a is empty" (or register #\"))))))
+
+(define (evil-register-type register)
+  "Type of the text in REGISTER: char, line or block."
+  (let ((row (evil-read-register register 'stored)))
+    (and row (vector-ref row 1))))
+
 (define (evil--read-put register default?)
   (or (evil-read-register register default?)
       (user-error "Register ~a is empty" (or register #\"))))
@@ -261,11 +273,11 @@
   (evil--register-report
    'registers "*Registers*" "Type Name Content"
    (filter-map (lambda (key)
-                 (let ((text (evil-get-register key #t)))
-                   (and text (not (string=? text ""))
+                 (let ((row (evil-read-register key 'stored)))
+                   (and row (not (string=? (vector-ref row 0) ""))
                         (format #f "~a  \"~a   %.70s"
-                                (case (evil-register-type key) ((line) "l") ((block) "b") (else "c")) key
-                                (string-replace (string-replace text "\n" "^J") (string (integer->char 27)) "^[")))))
+                                (case (vector-ref row 1) ((line) "l") ((block) "b") (else "c")) key
+                                (string-replace (string-replace (vector-ref row 0) "\n" "^J") (string (integer->char 27)) "^[")))))
                (string->list "\"0123456789abcdefghijklmnopqrstuvwxyz-.:/"))))
 
 (define-command (evil-ex-marks)

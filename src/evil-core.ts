@@ -245,12 +245,6 @@ function storeYank(text: string, type: EdRegister['type'], c: string, isDelete: 
   Ed.pushKill(entry.text);
   if (c === '"') publishRegister('clipboard', entry);
 }
-D('evil-get-register', 'REGISTER &optional NOERROR', 'Text stored in REGISTER (a character).', ([r, noerr]: SchemeValue[]) => {
-  const e = regGet(r);
-  if (!e) { if (truthy(noerr)) return false; signal('user-error', `Register ${regKey(r)} is empty`); }
-  return e!.text;
-});
-D('evil-register-type', 'REGISTER', 'Type of the text in REGISTER: char, line or block.', ([r]: SchemeValue[]) => { const e = regGet(r); return e ? intern(e.type) : false; });
 D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.', ([r, t, ty]: SchemeValue[]) => {
   const c = regKey(r); const e = { text: str(t), type: ty instanceof Sym ? ty.name : 'char' };
   E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
@@ -276,16 +270,16 @@ D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.'
 function putRegisterData(r: SchemeValue, readDefault: SchemeValue, suspend: boolean) {
   const c = regKey(r), local = regGet(r);
   const row = (entry: EdRegister | null): SchemeValue => entry ? [entry.text, intern(entry.type)] : false;
-  const implicit = truthy(readDefault) && L.absent(r);
+  const stored = readDefault === intern('stored'), implicit = !stored && truthy(readDefault) && L.absent(r);
   const clipboard = E.frame?.backend?.clipboard;
-  if ((implicit && globalThis.EdCursors?.replaying()) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
+  if (stored || (implicit && globalThis.EdCursors?.replaying()) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
   if (!suspend) return signal('cannot-block', 'Reading a desktop register requires a cooperative command');
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
     if (!text || (implicit && text === Ed.host.clipboard)) return row(implicit ? local : null);
     return row(local?.text === text ? local : { text, type: 'char' });
   });
 }
-const putRegister = D<SchemeProcedure>('evil-read-register', 'REGISTER [DESKTOP-DEFAULT]', 'Read #(TEXT TYPE) from REGISTER, or #f if empty. System registers require the desktop grant. DESKTOP-DEFAULT lets an unspecified register try the desktop before falling back to the unnamed register.', ([r, d]: SchemeValue[]) =>
+const putRegister = D<SchemeProcedure>('evil-read-register', 'REGISTER [DESKTOP-DEFAULT]', 'Read #(TEXT TYPE) from REGISTER, or #f if empty. System registers require the desktop grant unless DESKTOP-DEFAULT is stored. #t lets an unspecified register try the desktop before falling back to the unnamed register.', ([r, d]: SchemeValue[]) =>
   putRegisterData(r, d, false) as SchemeValue);
 putRegister.gen = function* ([r, d]) {
   const row = putRegisterData(r, d, L.S.canSuspendHere());

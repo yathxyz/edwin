@@ -457,79 +457,31 @@ D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #
   });
   return r ? r[1] + 1 : false;
 });
-cmdEdit('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e);
-  const text = b.rope.slice(a, z);
-  if (b.readOnly && !E.inhibitRO) {
-    if (!b.excerpt && !b.excerptList && !Ed.listLanguageDisplay(b)) L.call('kill-new', [text]);
-    signal('buffer-read-only', b);
-  }
-  const before = num(e) < num(s);
-  Ed.deleteText(b, a, z);
-  const append = E.lastCommand === intern('kill-region');
-  Ed.afterMappedEdit(b, () => {
-    if (append && E.killRing.length) L.call('kill-append', [text, bool(before)]);
-    else L.call('kill-new', [text]);
-  });
-  E.thisCommand = intern('kill-region'); b.markActive = false; return false;
-});
-CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without deleting it.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e); L.call('kill-new', [b.rope.slice(a, z)]); b.markActive = false; return false;
-});
-alias('copy-region-as-kill', 'kill-ring-save');
-/* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
-let lastYank: { buffer: EdBuffer; start: number; end: number; ver: number; valid: (() => boolean) | null } | null = null;
-function insertYank(text: string) {
-  const b = cur(), start = b.pt;
-  b.mark = start;
-  Ed.insertText(b, text);
-  lastYank = null;
-  if (b.excerpt || b.excerptList || E.frame?.backend?.clipboard) {
-    const end = b.pt;
-    const occ = Ed.listOccurrence(b);
-    Ed.afterTextPublication(b, () => {
-      const current = occ && b.excerptList?.occurrence(occ.id);
-      if (occ && !current) return;
-      const shift = occ && current ? current.base - occ.base : 0;
-      lastYank = { buffer: b, start: start + shift, end: end + shift, ver: b.ver, valid: Ed.captureFenceTarget() };
-    });
-  }
-  E.thisCommand = intern('yank');
+D('after-mapped-edit!', 'THUNK', 'Run THUNK after a successful mapped text command, or immediately outside one.', ([fn]) => {
+  const thunk = L.toFn(fn);
+  Ed.afterMappedEdit(cur(), () => { L.callProc(thunk, []); });
   return false;
-}
-function yankText(text: string) {
-  if (E.killRing[0] !== text) Ed.pushKill(text);
-  else E.killIdx = 0;
-  return insertYank(text);
-}
-Ed.yankText = yankText;
-const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection, text => text ? yankText(text) : false);
-CMD('system-clipboard-yank', '*', '', 'Insert text from the native system clipboard.', () => yankSelection('clipboard'));
-CMD('primary-yank', '*', '', 'Insert text from the native primary selection.', () => yankSelection('primary'));
+});
 
-CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most recent kill; leave the mark at the start.', ([a]) => {
-  const local = () => {
-    if (!E.killRing.length) signal('error', 'Kill ring is empty');
-    E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
-    return insertYank(E.killRing[E.killIdx % E.killRing.length]);
-  };
-  if (truthy(a) || !E.frame?.backend?.clipboard || globalThis.EdCursors?.replaying()) return local();
-  E.thisCommand = false; // A canceled read did not yank anything.
-  return Ed.display.readClipboard('clipboard', text => text ? yankText(text) : local());
-});
-CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
-  if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(), last = lastYank;
-  let s, e;
-  if ((last || b.excerpt || b.excerptList || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
-    if (!last || last.buffer !== b || last.ver !== b.ver || (last.valid && !last.valid()))
-      return signal('user-error', 'The last yank is no longer here');
-    s = last.start; e = last.end;
-  } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
-  Ed.deleteText(b, s, e); b.pt = s; b.mark = s;
-  E.killIdx = (E.killIdx + optNum(n, 1)) % E.killRing.length;
-  return insertYank(E.killRing[E.killIdx]);
-});
+D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring.', () => E.killRing.length);
+getter('kill-ring-index', () => E.killIdx, v => { E.killIdx = num(v); });
+D('%push-kill!', 'TEXT', 'Remember TEXT in the current kill ring without writing to the clipboard.', ([text]) => { Ed.pushKill(str(text)); return false; });
+
+const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable.', ([selection]) =>
+  clipboardText(selection, false) as SchemeValue);
+function clipboardText(selection: SchemeValue, suspend: boolean) {
+  const clipboard = E.frame?.backend?.clipboard;
+  const name = selection === intern('clipboard') ? 'clipboard' : selection === intern('primary') ? 'primary' :
+    signal('wrong-type-argument', 'Expected clipboard or primary', selection);
+  if (!clipboard || name === 'primary' && !clipboard.primary) return false;
+  if (!suspend) return signal('cannot-block', 'Reading the native clipboard requires a cooperative command');
+  return Ed.display.readClipboard(name, text => text || false);
+}
+readClipboard.gen = function* ([selection]) {
+  const text = clipboardText(selection, L.S.canSuspendHere());
+  return text instanceof Promise ? (yield new L.S.Block(text, 'read-clipboard')) as SchemeValue : text;
+};
+Ed.yankText = text => { L.call('emacs--yank-clipboard-text', [text]); };
 
 /* ---------- buffers ---------- */
 D('current-buffer', '', 'The current buffer.', () => cur());
@@ -3134,7 +3086,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');

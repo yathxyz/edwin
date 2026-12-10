@@ -858,3 +858,23 @@ The `c` and `A` measurements include typing and Escape, not just one key.
 Across these workloads the highest new p95 was 11.769 ms (generator,
 200-row put). Block change and insert keep ordinary first-row Insert keys;
 Escape checks and commits the replicated rows as a batch.
+
+## Kill and put
+
+Node 24 headless key dispatch on short text, `e49b347` → checked edits.
+Median milliseconds; range or register setup was outside the clock and
+the benchmark checked the resulting text after each sample.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Kill region | 0.027 → 0.048 | 0.026 → 0.072 |
+| Yank | 0.022 → 0.102 | 0.023 → 0.092 |
+| Yank-pop | 0.023 → 0.065 | 0.029 → 0.067 |
+| Put after | 0.104 → 0.133 | 0.096 → 0.087 |
+| Put before | 0.055 → 0.109 | 0.056 → 0.087 |
+| Visual put | 0.205 → 0.226 | 0.199 → 0.188 |
+| Final-line put | 0.095 → 0.108 | 0.063 → 0.078 |
+
+These are local register operations, not desktop clipboard grant latency.
+Yank-pop checks the exact published range, window and revision. A protected
+replacement does not delete the previous yank or rotate the ring.

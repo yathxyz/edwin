@@ -7,7 +7,7 @@ const json = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c'
 
 function makeBundle(js: (name: string) => string, scm: (name: string) => string) {
   const files = (names: string[]) => names.map(js).join('\n;\n');
-  const sources = Object.fromEntries(['emacs', 'search', 'evil', 'evil-edit', 'evil-registers', 'evil-ex-local', 'ex-editing', 'notes-syntax', 'address', 'markdown'].map(name => {
+  const sources = Object.fromEntries(['emacs', 'kill-ring', 'search', 'evil', 'evil-edit', 'evil-registers', 'evil-ex-local', 'ex-editing', 'notes-syntax', 'address', 'markdown'].map(name => {
     const file = name + '.scm';
     return [file, scm(file)];
   }));

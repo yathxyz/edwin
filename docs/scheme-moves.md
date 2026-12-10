@@ -15,7 +15,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | 6 ✓ | Quick calculator (`calc-eval`, `quick-calc`, `calc`) is in Scheme | 55 | General double-precision divide, exponentiation and logarithms; significant-digit formatting | Preserve the grammar, IEEE arithmetic, error messages and dedicated history; no `eval` |
 | 7 ✓ | Help and buffer/message lists (`scm/help.scm`) | — | Effective key bindings, lazy procedure metadata and small frame/buffer facts | Verified in both evaluators, including two views of a narrowed, read-only fence excerpt |
 | 8 ✓ | Themes, centered/visual-line modes, ligatures and frame zoom are in Scheme | 85 | `display-preference` and `frame-text-size`; renderer and native sizing stay in the host | Frame-local versus global settings; CSS/terminal parity |
-| 9 ✓ | Evil register puts, yank range extraction, and register/mark reports are in Scheme; mark set/go already were | 265 | `evil-read-register` and `evil-store-yank!`; existing marker access and `buffer-set-table!` cover reports | Clipboard grants and automatic registers, kill coalescing, cursor replay and position tracking stay in the host |
+| 9 ✓ | Emacs kill, copy, yank and yank-pop; Evil put plans and register/mark reports are in Scheme. | Kill/yank: −73 / +38 TS | Typed register and clipboard reads, ring access and publication callbacks. Clipboard grants, automatic register entries and ring coalescing stay native. | Cursor-local rings, exact yank ranges, target changes during clipboard reads and CRLF |
 | 10 ✓ | Lisp expression/list/defun motions and `transpose-sexps` are in Scheme | 85 | `scan-syntax` reads cached syntax without moving point or crossing the accessible bounds | Scan failures after partial motion, nested syntax/quotes, narrow bounds and repeated scans |
 | 11 ✓ | Explicit snippet expansion and the expansion body shared by TAB are in Scheme | 60 | `snippet-definition` returns the registered template or a bounded trigger; TAB detects the trigger in the host | Track the original buffer/window through prompts; commit once, and never resolve a fence excerpt by name |
 | 12 Partial | Directional selection, rotation, tab selection/move/rename/close, scrolling policy and recentering moved. Winner history, tab creation/restoration and saved layouts remain (`editor-prims.ts`, `window-tabs.ts`, `window-layouts.ts`) | 470 | Versioned frame-layout snapshot and atomic restore | Preserve points and MRU per window, nested previews and all tabs; defer file-opening authority |
@@ -35,14 +35,15 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | Partial | Evil words, text objects, Visual-block edits, buffer cycling, Ex print, options and search policy are Scheme. No standalone rectangle commands were registered. Modal input, macro execution and `:normal` range replay stay native. | Block edits and shared put planner: −111 / +118 TS | Typed display-column projections, Insert exit callbacks, and checked edits are available. Standalone macro or `:normal` policy would need a public pinned key-replay interface | Clipboard grants, dot-repeat, operator-pending input and window-local cursor positions |
 | Host | Motion, comment and fill engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed: keep rope scans, layout-dependent movement, syntax caches and automatic text updates native | Per-keystroke cost, accessible bounds, cached syntax invalidation and window-local goals |
 | Host | Ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: define small facts and checked commits at the boundary, not a second editor engine | Preserve authority and atomicity; no full-rope copying, repaint or round-trip per character |
+| Next local | Explicit region indentation (`indent-region`, with `lisp-indent-line` and `syntax-indent-region` as existing primitives); keep TAB's snippet/completion arbitration separate | ~12 | None for the region policy; retain lexer, line indentation and syntax queries in the host | Single undo group, narrow boundaries and tree-backed fence indentation |
 
-`apply-buffer-edits!` covers the local commit for row 16's whitespace cleanup,
-Visual-block deletion in `c`, and the ordinary single-buffer edit phase of
-row 15's substitute. It does not unblock all of rows 17–19: composing edits
-for several files still needs document revisions and authority-checked
-transactions; the primitive only edits one current, accessible buffer.
+`apply-buffer-edits!` now owns local replacement, block and yank plans.
+`call-with-buffer-edit-plan!` stages nested Ex editing against one revision.
+Neither interface grants file or process authority or edits several buffers;
+composing edits for rows 17–19 still needs document revisions and checked
+multi-buffer transactions.
 
-Next: resolve the notes design with its owner; otherwise prefer narrow read-only
-snapshots (layout or history) before adding write/replay transactions. Measure
-both evaluators and test narrowing, read-only, undo, two windows and both fence
-surfaces before moving interactive policy.
+Next: explicit region indentation is the remaining standalone local editing
+family that can reuse existing primitives. The larger typing, TAB, and modal
+replay paths still depend on native input or syntax state. Defer notes until
+its owner resolves the design.

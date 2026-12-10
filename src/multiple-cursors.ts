@@ -341,13 +341,17 @@ type MarkerLike = EdMarker | EdTempMarker;
 type OwnPatch = { pos: number; del: number; ins: string; group?: EdCursorPatch; offset?: number };
 type PositionAnchor = number | { edit: OwnPatch; offset: number };
 type MarkerAnchor = { marker: MarkerLike; pos: PositionAnchor | null };
-type Visit = { cursor: Cursor | null; p: EdCursorPosition; pt: PositionAnchor; mark: PositionAnchor | null; markers?: MarkerAnchor[]; data?: Local };
+type Visit = {
+  cursor: Cursor | null; p: EdCursorPosition; pt: PositionAnchor; mark: PositionAnchor | null;
+  markers?: MarkerAnchor[]; data?: Local; publications?: (() => void)[];
+};
 class CursorDraft {
   private readonly base: Rope;
   private readonly version: number;
   private readonly list?: EdListCursorDraft;
   private scratch?: Rope;
   private ops: EdAppliedOp[] = [];
+  private publications?: (() => void)[];
   private insertAnchors?: EdMarker[];
   private patches: OwnPatch[] = [];
   private markers?: Set<MarkerLike>;
@@ -401,6 +405,7 @@ class CursorDraft {
     }
     return out;
   }
+  afterPublication(f: () => void) { (this.publications ??= []).push(f); }
   save(cursor: Cursor | null, active: boolean, command: boolean, data?: Local): Visit {
     const b = this.b;
     if (command) {
@@ -438,12 +443,14 @@ class CursorDraft {
         (markers ??= []).push({ marker, pos: marker.pos === null ? null : anchor(marker.pos) });
       }
     }
-    const result = { cursor, p, pt: anchor(p.pt), mark: p.mark === null ? null : anchor(p.mark), markers, data };
+    const result = { cursor, p, pt: anchor(p.pt), mark: p.mark === null ? null : anchor(p.mark), markers, data,
+      publications: this.publications };
     for (const patch of patches) this.patches.push(patch);
     this.reset();
     return result;
   }
   reset() {
+    this.publications = undefined;
     const b = this.b, markers = this.markers;
     if (!markers) return;
     if (this.list) {
@@ -506,6 +513,7 @@ class CursorDraft {
         }
         finish(v, { ...v.p, pt: map(v.pt, true), mark: v.mark === null ? null : map(v.mark, false) });
       }
+      for (const v of visits) for (const publish of v.publications ?? []) publish();
     };
     if (this.list && edits.length) {
       const positions = visits.map(v => ({ ...v.p, pt: map(v.pt, true), mark: v.mark === null ? null : map(v.mark, false) }));
@@ -670,7 +678,7 @@ const once = new Set([
 ]);
 /* These commands act on a buffer, repository, or one location chosen by the primary cursor. */
 const onceFamilies = /^(?:ai-|cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|excerpt-list-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
-const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
+const replacesSelection = /^(?:self-insert-command|clipboard-yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);
   if (!w || s?.b !== b || !s.extras.length || pass) return invoke();
@@ -832,6 +840,10 @@ globalThis.EdCursors = { overlays: w => get(w)?.extras.map(position) ?? [], coun
   toggle, discard, park, activate, pointMoved, edited, preview, snapshot, restore, run, cancel, secondary, record, read,
   replaying: () => !!pass && !pass.publishing,
   editingCursorId: () => pass?.cursor?.id ?? 0,
+  afterPublication(b, f) {
+    if (!pass || pass.publishing || pass.w.buffer !== b) return false;
+    pass.text.afterPublication(f); return true;
+  },
   recordPrompt(value) { if (pass && !pass.single) pass.prompts.push(value); },
   readPrompt() { return pass?.prompts[pass.promptIndex++] ?? Ed.quietQuit(); },
   single: () => { if (pass) pass.single = true; } };
