@@ -26,8 +26,7 @@ interface Arm extends Selection {
 const sameRevision = (a?: SaveRevision, b?: SaveRevision) => !!a && !!b && a.parent === b.parent && a.entry === b.entry && a.content === b.content;
 // Interpret the header as a local filename, never as a host operand or a pattern.
 function spelling(file: string, name: string): string | undefined {
-  if (!name || /^(?:~|\/\/|\/?[a-z][\w+.-]*:)|[\\\0-\x1f$*?[\]{}%]/i.test(name) ||
-      /(?:^|\/)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\/|$)/i.test(name)) return;
+  if (!globalThis.EdBabelCore.literalTanglePath(name) || /^\/?[a-z][\w+.-]*:/i.test(name)) return;
   const resolved = path.resolve(path.dirname(file), name);
   if (/^\/(?:dev|proc|sys)(?:\/|$)/.test(resolved)) return;
   return resolved;
@@ -139,7 +138,8 @@ export function installMaterialization(srv: Server, serialize: (real: string, wr
     };
     for (const name of names) if (name !== a.name) {
       const other = spelling(a.file, name);
-      if (other && alias(other)) fail(`Multiple tangle names resolve to ${a.real}`);
+      if (!other) fail(`Tangle target must be a literal local file path: ${name}`);
+      if (alias(other!)) fail(`Multiple tangle names resolve to ${a.real}`);
     }
     const revision = a.target.fileState?.disk.revision, base = path.basename(a.real);
     for (const sb of B.byJid.values()) {
@@ -301,7 +301,6 @@ export function installMaterialization(srv: Server, serialize: (real: string, wr
     if (a) {
       const ops = batch?.ops ?? (entry ? [[entry.pos, entry.del, entry.ins] as Op] : []);
       const invalid = ops.some(([p, del, ins]) => a.headers.some(h => {
-        if (del === ins) return false;
         if (p < h.end && p + del.length > h.start || ins && p < h.end && (p > h.start || p === h.start && !ins.endsWith('\n'))) return true;
         if (p + del.length <= h.start) { h.start += ins.length - del.length; h.end += ins.length - del.length; }
         return false;
