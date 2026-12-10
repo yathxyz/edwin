@@ -1184,6 +1184,27 @@ D('evil--change-block', 'BEG END', 'Delete the block from BEG to END, then inser
   return false;
 });
 
+D('evil--put-column', 'VISUAL-BLOCK', 'Displayed column at point, or at the left edge of the current Visual block.', ([visual]: SchemeValue[]) => {
+  const b = cur(), block = E.blockCols;
+  return truthy(visual) && block?.buffer === b ? block.c1 : Ed.displayedColumn(b);
+});
+D('evil--move-to-put-column', 'COLUMN', 'Move to displayed COLUMN on this row and return the actual displayed column.', ([col]: SchemeValue[]) => {
+  const b = cur();
+  b.pt = Ed.pointAtDisplayedColumn(b, num(col));
+  return Ed.displayedColumn(b);
+});
+D('evil--publish-put-markers!', 'BEG END', 'Set the put range after its edit publishes, in the note as well as an inline command buffer.', ([s, e]: SchemeValue[]) => {
+  const b = cur(), beg = num(s) - 1, end = num(e) - 1, source = Ed.inlineSource(b);
+  Ed.afterTextPublication(b, () => {
+    b.marks['['] = beg; b.marks[']'] = end;
+    if (source) {
+      const a = Ed.excerptSourcePoint(b, beg), z = Ed.excerptSourcePoint(b, end);
+      if (a !== null && z !== null) { source.marks['['] = a; source.marks[']'] = z; }
+    }
+  });
+  return false;
+});
+
 /* evil-open-below (o) goes here before it opens its line: the new line goes below a closed fold. */
 D('evil--end-of-line-or-fold', '', 'Move point to the end of the line, or of the closed fold that starts there.', () => {
   const b = cur(); let e = eol(b.rope, b.pt);

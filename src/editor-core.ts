@@ -1015,6 +1015,25 @@ const FRAME_CSS = `
 type InlineTarget = { source: EdBuffer; view: EdBuffer; window: EdWindow; frame: EdFrame | null; generation: number; ver: number; point: number; failed?: boolean };
 let inlineRunning: InlineTarget | null = null;
 function inlineSource(b: EdBuffer) { return inlineRunning?.view === b ? inlineRunning.source : null; }
+/* Columns use displayed text (UTF-16 units with 8-column tab stops), but
+   points always use the command buffer. Read newly staged rows, too. */
+function displayedColumn(b: EdBuffer) {
+  const r = inlineSource(b) && (readableExcerptDraft(b)?.body ?? activeExcerpt(b)?.range);
+  return r ? column(r.rope, excerptPhysical(r, b.pt)) : column(b.rope, b.pt);
+}
+function pointAtDisplayedColumn(b: EdBuffer, col: number) {
+  const r = inlineSource(b) && (readableExcerptDraft(b)?.body ?? activeExcerpt(b)?.range);
+  if (!r) {
+    const t = b.rope, end = physicalContentEnd(t, eol(t, b.pt));
+    return clampPoint(b, Math.min(end, posAtColumn(t, bol(t, b.pt), col)));
+  }
+  const p = excerptPhysical(r, b.pt), t = r.rope;
+  const end = Math.min(r.end, physicalContentEnd(t, eol(t, p)));
+  const logical = excerptLogical(r, Math.min(end, posAtColumn(t, bol(t, p), col)));
+  if (logical === null || clampPoint(b, logical) !== logical)
+    return signal('user-error', 'The displayed column crosses the logical fence body');
+  return logical;
+}
 function inlineTarget(source: EdBuffer): InlineTarget | null {
   const window = selWin();
   if (!window || window.buffer !== source || source.excerpt || E.mini || source.fileFormat?.binary || source.minibuf) return null;
@@ -2127,9 +2146,9 @@ function ropeOf(t: EdText) {
   return null;
 }
 const lineNo = (t: EdText, p: number) => { const r = ropeOf(t); if (r) return r.lineOf(p); let n = 1; for (let k = t.indexOf('\n'); k >= 0 && k < p; k = t.indexOf('\n', k + 1)) n++; return n; };
-function column(t: EdText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
+function column(t: EdPhysicalText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
 /* Position of COL on the line starting at LS (clamped to the line end). */
-function posAtColumn(t: EdText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
+function posAtColumn(t: EdPhysicalText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
 /* Number of the last line that holds text: a final newline ends the last line rather than starting a new one. */
 function lastLineStart(t: EdText) { return t.length && t.charCodeAt(t.length - 1) === 10 ? bol(t, t.length - 1) : bol(t, t.length); }
 function lineStartOf(t: EdText, n: number) { const r = ropeOf(t); if (r) return r.lineStart(n); let p = 0; for (let k = 1; k < n; k++) { const q = t.indexOf('\n', p); if (q < 0) return p; p = q + 1; } return p; }
@@ -5782,7 +5801,7 @@ globalThis.Ed = {
   physicalContentEnd,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, syncExcerpt, checkExcerptSave,
   captureFenceTarget, afterTextPublication, invalidateInputTarget,
-  inlineSource,
+  inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,

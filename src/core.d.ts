@@ -1734,6 +1734,8 @@ interface EdApi {
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
   inlineSource(b: EdBuffer): EdBuffer | null;
+  displayedColumn(b: EdBuffer): number;
+  pointAtDisplayedColumn(b: EdBuffer, column: number): number;
   checkExcerptSave(b: EdBuffer): void;
   syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
@@ -1766,8 +1768,8 @@ interface EdApi {
   eol(t: EdPhysicalText, p: number): number;
   physicalContentEnd(t: EdPhysicalText, eol: number): number;
   lineNo(t: EdText, p: number): number;
-  column(t: EdText, p: number): number;
-  posAtColumn(t: EdText, ls: number, col: number): number;
+  column(t: EdPhysicalText, p: number): number;
+  posAtColumn(t: EdPhysicalText, ls: number, col: number): number;
   lastLineStart(t: EdText): number;
   lineStartOf(t: EdText, n: number): number;
   lex(t: string, info?: { dirty: boolean }, dialect?: string): Uint8Array;

@@ -655,19 +655,6 @@ On whole lines the first line and its indentation stay."
   (interactive "<c><x>")
   (apply (lambda (b e) (evil-yank b e 'line register)) (evil--lines count)))
 
-(define (evil--visual-paste text rtype count)
-  "Replace the Visual selection with TEXT of type RTYPE, COUNT times."
-  (let* ((range (evil-visual-range))
-         (beg (car range)) (end (cadr range)) (type (caddr range)))
-    (evil-delete beg end type #f)
-    (cond ((eq? type 'line)
-           (evil--paste (if (eq? rtype 'line) text (string-append text "\n")) 'line count (>= beg (point-max))))
-          ((eq? rtype 'line)
-           (evil--paste (string-append "\n" text) 'char count #f)
-           (forward-line 1)
-           (evil--first-non-blank))
-          (else (evil--paste text rtype count #f)))))
-
 (evil-define-command (evil-replace-char count char)
   "Replace COUNT characters with CHAR (r).  r RET splits the line."
   (interactive "<c><C>")
