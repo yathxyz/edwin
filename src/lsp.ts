@@ -49,8 +49,9 @@
    with no further key, one request at a time, cancelled by the next key; the keys never wait for it. Its answer
    is filtered again as the word grows, asked again only when the server says it is incomplete. TAB and C-SPC ask
    and wait (C-g quits). In ordinary files an item goes in with its textEdit and additionalTextEdits, all or none,
-   one undo step; a snippet as its plain text. In a fence, a selected completion applies to the logical body
-   in one checked edit, after reading any numbered snippet fields; server commands remain read-only.
+   one undo step; snippets use their defaults and mirrors, with point at the final tabstop. In a fence,
+   a selected completion applies to the logical body after reading reachable numbered fields; server commands
+   remain read-only.
 
    Code actions (docs/steps.md, "Code actions"): eglot-code-actions asks the buffer's server for the actions at point
    or of the region, with the diagnostics there, and carries out the one chosen; eglot-code-action-quickfix asks for
@@ -144,7 +145,10 @@ interface Doc {
 
 /* A reader pins the existing excerpt projection, not its own editable copy.
    The pin, not the note or any particular window, occupies one session slot. */
-interface BodyHandle { view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; s: Session }
+interface BodyHandle {
+  view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; s: Session;
+  snippetPrompt?: { ownerVer: number; cancel: () => void };
+}
 const BODY_LIMIT = 16;
 const BODY_SYNC_ERROR = 'The server cannot sync this unsaved fence document';
 const bodyHandles = new Map<string, BodyHandle>(), byReader = new WeakMap<EdBuffer, BodyHandle>();
@@ -216,6 +220,7 @@ function readerChanged(b: EdBuffer, available: boolean) {
   const h = byReader.get(b);
   if (!h) return;
   if (!available || !ownsBody(h.owner, h.file, h.ownerMode)) { releaseBody(h); return; }
+  if (h.snippetPrompt && h.snippetPrompt.ownerVer !== h.owner.ver) h.snippetPrompt.cancel();
   const d = docs.get(b);
   if (d && d.checked !== b.ver) scheduleChange(b, d);
   bodyDiagnosticsChanged(h);
@@ -672,7 +677,10 @@ function forgetDoc(b: EdBuffer) {
   if (d.timer) clearTimeout(d.timer);
   docs.delete(b);
   const h = byReader.get(b);
-  if (h) bodyDiagnosticsChanged(h);
+  if (h) {
+    h.snippetPrompt?.cancel();
+    bodyDiagnosticsChanged(h);
+  }
 }
 /* didClose for B's document, when its server holds it. */
 function closeDoc(b: EdBuffer) {
@@ -2890,16 +2898,19 @@ let asking: CompletionAsk | null = null;
 /* Snippets are data. Numeric tabstops carry a default (the first choice for a choice list); variables have
    only their literal fallback, never an editor/environment value. No transforms or evaluation. */
 type SnippetParts = (string | { id: string | null; fallback?: SnippetParts })[];
-function parseSnippet(s: string, fields?: Map<string, SnippetParts | undefined>): SnippetParts {
+type Snippet = { parts: SnippetParts; fields: Map<string, SnippetParts | undefined> };
+/* Parse only the chosen candidate. The whole template must be supported before opening a field prompt. */
+function parseSnippet(s: string): Snippet | null {
+  const fields: Snippet['fields'] = new Map();
   const root: SnippetParts = [], stack = [root];
-  let out = root, text = '', i = 0, noChoice = false;
+  let out = root, text = '', i = 0;
   const stop = /\$(\d+|[A-Za-z_][A-Za-z0-9_]*)/y, open = /\$\{(\d+|[A-Za-z_][A-Za-z0-9_]*)/y;
   const flush = () => { if (text) { out.push(text); text = ''; } };
   const add = (name: string, fallback?: SnippetParts) => {
     const id = /^\d/.test(name) ? name.replace(/^0+(?=\d)/, '') : null;
     flush();
     out.push({ id, fallback });
-    if (fields && id && id !== '0' && (!fields.has(id) || !fields.get(id) && fallback)) fields.set(id, fallback);
+    if (id && id !== '0' && (!fields.has(id) || !fields.get(id) && fallback)) fields.set(id, fallback);
   };
   while (i < s.length) {
     const c = s[i];
@@ -2917,47 +2928,49 @@ function parseSnippet(s: string, fields?: Map<string, SnippetParts | undefined>)
           const fallback: SnippetParts = [];
           add(braced[1], fallback); stack.push(fallback); out = fallback; i = j + 1; continue;
         }
-        if (s[j] === '|' && !noChoice) {
+        if (s[j] === '|' && /^\d/.test(braced[1])) {
           let k = j + 1, first = '', more = false;
           for (; k < s.length && !(s[k] === '|' && s[k + 1] === '}'); k++) {
             if (s[k] === '\\' && k + 1 < s.length) { if (!more) first += s[k + 1]; k++; }
             else if (s[k] === ',') more = true;
             else if (!more) first += s[k];
           }
-          if (k === s.length) noChoice = true;
-          else { add(braced[1], [first]); i = k + 2; continue; }
+          if (k === s.length) return null;
+          add(braced[1], [first]); i = k + 2; continue;
         }
+        return null; // Includes field and variable transforms.
       }
     }
     text += c; i++;
   }
+  if (stack.length > 1) return null;
   flush();
-  return root;
+  return { parts: root, fields };
 }
 
-/* With no fields (ordinary files), only the plain expansion. For a fence, repeated tabstops share the
-   first explicit default or the user's answer. Track $0 in that final text, not the wire template. */
-function renderSnippet(parts: SnippetParts, fields?: Map<string, SnippetParts | undefined>, answers?: Map<string, string>, outer?: string) {
+/* Repeated tabstops share the first explicit default or the user's answer. Track $0 in that final text,
+   not the wire template. Ordinary files use the same expansion without prompting. */
+function renderSnippet(parts: SnippetParts, fields: Snippet['fields'], answers?: Map<string, string>, outer?: string) {
   let text = '', caret = -1, work = 0;
-  const stack = [{ parts, at: 0, id: outer ?? null }], expanding = fields && new Set(outer ? [outer] : []);
+  const stack = [{ parts, at: 0, id: outer ?? null }], expanding = new Set(outer ? [outer] : []);
   while (stack.length) {
     const top = stack[stack.length - 1];
     if (top.at === top.parts.length) {
-      if (top.id) expanding?.delete(top.id);
+      if (top.id) expanding.delete(top.id);
       stack.pop(); continue;
     }
     const p = top.parts[top.at++];
     if (typeof p === 'string') text += p;
     else {
-      const id = fields && p.id;
+      const { id } = p;
       if (id === '0' && caret < 0) caret = text.length;
       const value = id ? answers?.get(id) : undefined;
       if (value !== undefined) text += value;
-      else if (!id || !expanding?.has(id)) {
-        const fallback = id && id !== '0' ? fields?.get(id) : p.fallback;
+      else if (!id || !expanding.has(id)) {
+        const fallback = id && id !== '0' ? fields.get(id) : p.fallback;
         if (fallback) {
-          if (id) expanding?.add(id);
-          stack.push({ parts: fallback, at: 0, id: id || null });
+          if (id) expanding.add(id);
+          stack.push({ parts: fallback, at: 0, id });
         }
       }
     }
@@ -2966,21 +2979,72 @@ function renderSnippet(parts: SnippetParts, fields?: Map<string, SnippetParts | 
   return { text, caret: caret < 0 ? text.length : caret };
 }
 
-async function readCompletionSnippet(t: BodyEdit, view: EdBuffer, template: string) {
-  const fields = new Map<string, SnippetParts | undefined>(), answers = new Map<string, string>();
-  const snippet = parseSnippet(template, fields);
-  // Decimal strings keep even very large field numbers ordered without rounding.
-  const ids = [...fields.keys()].sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
-  for (const id of ids) {
-    checkBodyEdit(t, view);
-    const fallback = fields.get(id);
-    const display = fallback ? oneLine(renderSnippet(fallback, fields, answers, id).text, ANN_MAX) : '';
-    const value = await Ed.readMini(`Snippet field ${cut(id, LABEL_MAX)}${display ? ` (${display})` : ''}: `, '');
-    if (value.length > COMPLETION_TEXT_MAX) refuseItem('its snippet field is too long');
-    if (value) answers.set(id, value);
+function completionSnippet(it: CompletionItem) {
+  return it.snippet ? parseSnippet(it.text) ?? refuseItem('read-only (unsupported snippet syntax)') : null;
+}
+
+/* A mirror can reach a default outside its original branch. Follow each shared default once, even
+   for cyclic references; replacing a field with literal input removes only its outgoing references. */
+function reachableSnippetFields({ parts, fields }: Snippet, answers: Map<string, string>) {
+  const stack = [parts], reachable = new Set<string>();
+  while (stack.length) for (const p of stack.pop()!) {
+    if (typeof p === 'string') continue;
+    const { id } = p;
+    if (id && id !== '0') {
+      if (reachable.has(id) || answers.has(id)) continue;
+      reachable.add(id);
+      const fallback = fields.get(id);
+      if (fallback) stack.push(fallback);
+    } else if (p.fallback) stack.push(p.fallback);
   }
-  checkBodyEdit(t, view);
-  return renderSnippet(snippet, fields, answers);
+  return reachable;
+}
+
+async function readCompletionSnippet(t: BodyEdit, view: EdBuffer, snippet: Snippet) {
+  const { parts, fields } = snippet;
+  if (!fields.size) return renderSnippet(parts, fields);
+  const answers = new Map<string, string>();
+  let reachable = reachableSnippetFields(snippet, answers);
+  // Decimal strings keep even very large field numbers ordered without rounding.
+  const ids = [...reachable].sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
+  const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+  const invalidate = () => { cancel.cancelled = true; cancel.onCancel?.(); };
+  const surface = Ed.inlineSource(view) ?? view, anchor = surface.pt, frame = E.frame;
+  const unlisten = Ed.onFrameEvent(({ type, frame: changedFrame, buffer }) => {
+    const access = view.restriction;
+    if (type === 'input-target-invalidated' ||
+        type === 'point' && changedFrame === frame && buffer === surface && surface.pt !== anchor ||
+        type === 'excerpt-retired' && buffer === view ||
+        type === 'restriction' && buffer === view && (access?.s !== t.access?.s || access?.e !== t.access?.e))
+      invalidate();
+  });
+  t.h.snippetPrompt = { ownerVer: t.ownerVer, cancel: invalidate };
+  try {
+    for (const id of ids) {
+      if (!reachable.has(id)) continue;
+      checkBodyEdit(t, view);
+      const fallback = fields.get(id), initial = fallback ? renderSnippet(fallback, fields, answers, id).text : '';
+      const display = oneLine(initial, ANN_MAX);
+      let edited = false;
+      const value = await Ed.readMini(`Snippet field ${cut(id, LABEL_MAX)}${display ? ` (${display})` : ''}: `, initial, null, {
+        cancel, onChange: text => { if (text !== initial) edited = true; },
+      });
+      if (value.length > COMPLETION_TEXT_MAX) refuseItem('its snippet field is too long');
+      // Leaving the prefilled value alone keeps its nested fields live. Clearing it is an override.
+      if (edited || value !== initial) {
+        answers.set(id, value);
+        if (fallback?.some(p => typeof p !== 'string')) reachable = reachableSnippetFields(snippet, answers);
+      }
+    }
+    checkBodyEdit(t, view);
+    return renderSnippet(parts, fields, answers);
+  } catch (e) {
+    if (cancel.cancelled) refuseItem('its fence or editing target changed');
+    throw e;
+  } finally {
+    delete t.h.snippetPrompt;
+    unlisten();
+  }
 }
 /* A Range of whole non-negative numbers, else null. */
 function rangeOf(r: unknown): LspRange | null {
@@ -3126,7 +3190,7 @@ function showFileAnswer(a: FileCompletionAnswer, auto: boolean) {
 const refuseItem = (why: string): never => signal('user-error', `The completion is not inserted: ${why}`) as never;
 /* Insert IT of A in B: its text over its range (the word before point when it has none), the range's end moved on
    by what was typed since the server answered, and its other edits; all or none, as one batch (the command's undo
-   step), point after its text. Refused when the text is no longer the server's with the word typed on, when its
+   step), point at its final tabstop or the end. Refused when the text is no longer the server's with the word typed on, when its
    range is not on point's line around where it was asked (LSP's rule: a server may not replace text elsewhere
    through it), and when an other edit runs past the end, ends before it starts, overlaps another or the item's. */
 function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
@@ -3146,9 +3210,12 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
     ms = at(r.start.line, r.start.character, true); me = at(r.end.line, r.end.character, true);
     if (ms < 0 || me < 0) refuseItem('its edit has an invalid UTF-16 position');
   }
+  const snippet = completionSnippet(it);
+  const { text, caret } = snippet ? renderSnippet(snippet.parts, snippet.fields) : { text: it.text, caret: it.text.length };
+  if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
   /* in the text as it is now: before the item's range as the server had it, after it moved on by what was typed */
   /* RANK: 0 an other edit before the item's text, 1 the item's, 2 one after it; I the server's order */
-  const main = { s: ms, e: me + typed, text: it.snippet ? renderSnippet(parseSnippet(it.text)).text : it.text, rank: 1, i: 0 };
+  const main = { s: ms, e: me + typed, text, rank: 1, i: 0 };
   const all = [main];
   for (const [i, { range: x, newText }] of it.extra.entries()) {
     if (x.start.line >= lines || x.end.line >= lines) refuseItem(`one of its other edits is past the last line, ${lines}`);
@@ -3169,7 +3236,7 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
   const ops = all.slice().reverse().map(x => [x.s, x.e - x.s, x.text] as EdEditOp);
   Ed.applyOps(b, ops);
   b.modified = true;
-  b.pt = main.s + main.text.length + all.reduce((n, x) => n + (x.rank === 0 ? x.text.length - (x.e - x.s) : 0), 0);
+  b.pt = main.s + caret + all.reduce((n, x) => n + (x.rank === 0 ? x.text.length - (x.e - x.s) : 0), 0);
 }
 
 async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, view: EdBuffer) {
@@ -3202,7 +3269,8 @@ async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, v
     }
     if (e <= start) point += newText.length + s - e;
   }
-  const { text, caret } = it.snippet ? await readCompletionSnippet(t, view, it.text) : { text: it.text, caret: it.text.length };
+  const snippet = completionSnippet(it);
+  const { text, caret } = snippet ? await readCompletionSnippet(t, view, snippet) : { text: it.text, caret: it.text.length };
   if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
   applyBodyEdits(t, [...it.extra, { range, newText: text }], view);
   view.pt = point + caret;

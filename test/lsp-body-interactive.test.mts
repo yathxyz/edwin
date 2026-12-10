@@ -293,6 +293,7 @@ for (const focused of [false, true]) {
     assert.equal(sent('textDocument/didOpen', uri).at(-1)?.textDocument?.text, code.join('\r\n'));
     Ed.feedKey('RET');
     await until(() => E.mini?.prompt === 'Snippet field 1 (left): ', 'first snippet field');
+    await key('C-u');
     await key('z');
     await key('RET');
     assert.equal(E.mini?.prompt, 'Snippet field 2 (right): ');
@@ -382,10 +383,11 @@ for (const focused of [false, true]) {
     if (focused) {
       other.pt = 3;
       Ed.setWindowBuffer(other, E.sel);
-    } else note.pt = second;
-    await key('x');
-    await key('RET');
-    assert.equal(E.mini, null);
+    } else {
+      note.pt = second;
+      Ed.frameEvent('point', E.frame, note);
+    }
+    await until(() => E.mini === null && E.running === 0, 'snippet prompt release');
     assert.match(E.echo, /changed|cancelled/i);
     assert.equal(note.text, exact, 'neither the original occurrence nor the second one may be edited');
   });
@@ -822,3 +824,107 @@ test('review 2: formatting extends a compact quote prefix without dropping its i
   await command('undo');
   assert.equal(note.text, raw);
 });
+
+test('snippet 12: real completion renders mirrors and places point at $0 after earlier edits', async () => {
+  const exact = 'Header\npri!\n';
+  const { b } = await realCase('real-snippet-mirrors', exact);
+  b.pt = exact.indexOf('!');
+  answer({ [COMPLETE]: [{
+    label: 'print', insertTextFormat: 2, insertText: '${1:x} = $1;$0tail',
+    additionalTextEdits: [{ range: range(0, 0, 0), newText: 'Import\n' }],
+  }] });
+  await command('completion-at-point');
+  assert.equal(b.text, 'Import\nHeader\nx = x;tail!\n');
+  assert.equal(b.pt, b.text.indexOf('tail'));
+  await command('undo');
+  assert.equal(b.text, exact);
+});
+
+test('snippet 12: real completion refuses a final tabstop inside CRLF', async () => {
+  const exact = 'pri!\n';
+  const { b } = await realCase('real-snippet-boundary', exact);
+  b.pt = exact.indexOf('!');
+  answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText: 'p\r$0\nr' }] });
+  await command('completion-at-point');
+  assert.equal(b.text, exact);
+  assert.match(E.echo, /tabstop splits/);
+});
+
+for (const surface of ['real', 'inline', 'focused'] as const) {
+  test(`snippet 13: ${surface} completion refuses a transform without prompts or edits`, async () => {
+    const { b, note } = surface === 'real'
+      ? { ...await realCase('real-snippet-transform', 'pri!\n'), note: undefined }
+      : await noteCase(`${surface}-snippet-transform`, surface === 'focused', ['pri!']);
+    const source = note ?? b, exact = source.text, version = source.ver;
+    b.pt = b.text.indexOf('pri!') + 3;
+    answer({ [COMPLETE]: [{
+      label: 'print', insertTextFormat: 2, insertText: '${1:foo}-${1/(.*)/X/}',
+      additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+    }, { label: 'printf' }] });
+    await command('completion-at-point');
+    assert.equal(E.corfu?.cands[0].text, 'print');
+    try {
+      await key('RET');
+      assert.equal(E.mini?.prompt ?? null, null, 'unsupported syntax must be refused before reading any field');
+      assert.equal(source.text, exact);
+      assert.equal(source.ver, version);
+      assert.match(E.echo, /read-only.*snippet/i);
+    } finally { if (E.mini) await key('ESC'); }
+  });
+}
+
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  for (const [part, insertText, want, firstKeys, second] of [
+    ['explicit empty', '${1:name} = $1', ' = ', ['C-u'], false],
+    ['discarded nested field', '${1:${2:x}}', 'z', ['C-u', 'z'], false],
+    ['kept nested default', '${1:${2:x}}', 'y', [], true],
+    ['surviving mirror', '${1:${2:x}}-$2', 'z-y', ['C-u', 'z'], true],
+  ] as const) {
+    test(`snippet 14: ${surface} completion handles ${part}`, async () => {
+      const { note, place } = await noteCase(`${surface}-snippet-${part.replaceAll(' ', '-')}`, focused, ['pri!']);
+      const exact = note.text;
+      place('pri!', 3);
+      answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText }] });
+      await command('completion-at-point');
+      try {
+        await key('RET');
+        assert.match(E.mini?.prompt ?? '', /^Snippet field 1 /);
+        for (const k of firstKeys) await key(k);
+        await key('RET');
+        if (second) {
+          assert.match(E.mini?.prompt ?? '', /^Snippet field 2 /);
+          await key('C-u');
+          await key('y');
+          await key('RET');
+        }
+        assert.equal(E.mini?.prompt ?? null, null, 'only reachable fields may be prompted');
+        assert.equal(note.text, exact.replace('pri!', want + '!'));
+      } finally { if (E.mini) await key('ESC'); }
+    });
+  }
+
+  for (const cause of ['window change', 'fence retirement'] as const) {
+    test(`snippet 15: ${surface} field closes without input on ${cause}`, async () => {
+      const { note, place } = await noteCase(`${surface}-snippet-${cause.replaceAll(' ', '-')}`, focused, ['pri!']);
+      const other = Ed.splitWindow(E.sel, 'above');
+      place('pri!', 3);
+      answer({ [COMPLETE]: [{
+        label: 'print', insertTextFormat: 2, insertText: '${1:field}$0',
+        additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+      }] });
+      await command('completion-at-point');
+      try {
+        await key('RET');
+        assert.match(E.mini?.prompt ?? '', /^Snippet field 1 /);
+        const exact = cause === 'window change' ? note.text : note.text.replace('```python', 'not a fence');
+        const ver = note.ver;
+        if (cause === 'window change') Ed.selectWindow(other);
+        else note.text = exact;
+        await until(() => E.mini === null && E.running === 0, `snippet release after ${cause}`, 500);
+        assert.equal(note.text, exact);
+        if (cause === 'window change') assert.equal(note.ver, ver);
+      } finally { if (E.mini) await key('ESC'); }
+    });
+  }
+}

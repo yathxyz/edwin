@@ -351,7 +351,7 @@ test('an error answer while typing: the words instead', async () => {
   assert.deepEqual(popup(), ['zebra', 'zebu']);
 });
 
-test('snippets go in as their plain text; labels are made fit for the popup', async () => {
+test('real files expand snippet defaults; labels are made fit for the popup', async () => {
   const f = fake();
   const a = await open(project('snip', { 'a.fake': '\n' })['a.fake']);
   const cases: [string, string][] = [
@@ -362,7 +362,7 @@ test('snippets go in as their plain text; labels are made fit for the popup', as
     ['cost $ 5 ${', 'cost $ 5 ${'],
     ['${1|a,${2|b|} c', 'a c'],
     ['${1|a ${2:b} ${3|c|}', 'a ${2:b} ${3|c'],
-    ['${1|a ${2:b} ${3|c', '${1|a b ${3|c'],
+    ['\\${1/(.*)/X/}', '${1/(.*)/X/}'],
   ];
   for (const [snippet, want] of cases) {
     f.answer(items([{ label: 'snip\x1b[2J\nlabel', insertText: snippet, insertTextFormat: 2, filterText: 'snipx' }]));
@@ -489,7 +489,7 @@ test('completion bounds server text before normalizing or keeping it', async t =
   assert.equal(a.text, 'hitEdge\n', 'a key and sort string at the limit still work');
 });
 
-test('an answer of malformed snippet choices only searches each snippet once for its missing terminator', { timeout: 30_000 }, async t => {
+test('malformed snippet choices are refused without repeated terminator searches', { timeout: 30_000 }, async t => {
   const f = fake();
   const a = await open(project('choices', { 'a.fake': '\n' })['a.fake']);
   const snippets = Array.from({ length: 300 }, (_, i) => ({ label: `pri${String(i).padStart(3, '0')}`, insertTextFormat: 2, insertText: i % 2 ? '${1|'.repeat(2500) : '${1|a,'.repeat(1666) }));
@@ -505,10 +505,11 @@ test('an answer of malformed snippet choices only searches each snippet once for
   await keys('i');
   await type('pri');
   await until(() => popup(), 'the popup', 30_000);
-  assert.ok(searched <= snippets.reduce((sum, s) => sum + s.insertText.length, 0), `${searched} code units searched for choice terminators`);
   assert.equal(popup()!.length, 200, 'every item kept, 200 shown');
   await keys('RET');
-  assert.equal(a.text, '${1|a,'.repeat(1666) + '\n', 'a choice that never closes is kept as written');
+  assert.ok(searched <= snippets.reduce((sum, s) => sum + s.insertText.length, 0), `${searched} code units searched for choice terminators`);
+  assert.equal(a.text, 'pri\n', 'a choice that never closes is read-only');
+  assert.match(E.echo, /read-only.*snippet/i);
   await keys('ESC');
 });
 

@@ -489,6 +489,7 @@ function retireExcerpt(b: EdBuffer) {
   }
   fenceReaders.get(b)?.(b, false);
   fenceReaders.delete(b);
+  frameEvent('excerpt-retired', E.frame, b);
 }
 function releaseExcerpt(b: EdBuffer) {
   if (b.excerpt) retireExcerpt(b);
@@ -597,7 +598,10 @@ class Split { constructor(dir: 'h' | 'v', children: EdWindowNode[]) { this.dir =
    parts. With no frame (headless: edwind, the tests, a served runtime before its first card) the
    implicit state E.implicit holds one window tree, so the core works unchanged. */
 let selectionGeneration = 0;
-function invalidateInputTarget() { selectionGeneration++; }
+function invalidateInputTarget() {
+  selectionGeneration++;
+  frameEvent('input-target-invalidated', E.frame);
+}
 interface FrameState extends EdFrameState {}
 class FrameState {
   constructor() {
@@ -986,8 +990,7 @@ function deleteFrame(f: EdFrame) {
   frameEvent('blur', f);
   return true;
 }
-/* Ed.onFrameEvent(fn): fn({type, frame, buffer}) for edited, point, focus, blur and status (the page's title,
-   snapshot and status refresh). */
+/* Editor lifecycle events for frame observers, including changes to the current input target. */
 const frameListeners: ((ev: EdFrameEvent) => void)[] = [];
 function onFrameEvent(fn: (ev: EdFrameEvent) => void) { frameListeners.push(fn); return () => { const i = frameListeners.indexOf(fn); if (i >= 0) frameListeners.splice(i, 1); }; }
 function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null) {
@@ -2150,6 +2153,7 @@ function restrictBuffer(b: EdBuffer, s?: number, e?: number) {
   b.pt = clampPoint(b, b.pt);
   for (const w of allWindows()) if (w.buffer === b) { w.pt = clampPoint(b, w.pt); w.start = clampPoint(b, w.start); }
   if (!b.excerpt) hooks.excerptChanged?.(b, null);
+  frameEvent('restriction', E.frame, b);
   scheduleRender();
 }
 function insertText(b: EdBuffer, s: string) {
