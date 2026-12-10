@@ -2819,6 +2819,15 @@ interface EdGlyph {
   k: string;
   cur: boolean;
 }
+interface EdTextRowLayout {
+  count: number;
+  rowAt(p: number): number;
+  startOf(row: number): number;
+  endOf(row: number): number;
+  column(row: number, position: number): number;
+  atColumn(row: number, column: number): number;
+  close(): void;
+}
 interface EdDisplayApi {
   /* the palette tokens of the light and dark themes, and each class's face spec in tokens */
   PALETTE: Record<'light' | 'dark', Record<string, string>>;
@@ -2830,6 +2839,7 @@ interface EdDisplayApi {
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
   textColumns(w: EdWindow): number;
+  pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;

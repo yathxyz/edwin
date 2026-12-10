@@ -57,11 +57,13 @@ traverses `physical`, `visible` (logical with folds applied), or `screen`
 (wrapped text) rows. It returns `#(BEG END NEXT COLUMN LANDING SHORT)`.
 `NEXT` is `#f` on the last row; `SHORT` is the signed count left over.
 `COLUMN` can be `#f` to use the origin's display column, a nonnegative cell
-column, or `edge` when only the row edges are needed. Positions are whole
-grapheme and CRLF gaps. The query checks the live target, bounds, marker
-ownership, point, folds and display geometry. A continuation belongs to
-one query; resumption may change the budget but not the other arguments.
-No query moves point or the viewport.
+column (fractional for page fonts), or `edge` when only the row edges are
+needed. Positions are whole grapheme and CRLF gaps. The query checks the live
+target, bounds, marker ownership, point, folds and display geometry. Language
+projections stay in their occurrence; a directly displayed list can be
+traversed for selection without granting any edit across its seams.
+A continuation belongs to one query; resumption may change the budget but
+not the other arguments. No query moves point or the viewport.
 
 Cached rows use indexed line, gap and column lookups. An uncached call takes
 at most 4,096 index steps, with a 2 ms deadline sampled at checkpoints.
@@ -69,9 +71,9 @@ Plain ASCII detection reads at most 128 Ki UTF-16 units per newly indexed
 line; an unbreakable single-cell run uses arithmetic instead of per-cell
 entries. Scheme commands try at most four slices per row query before
 refusing. Screen rows describe text, not image, widget or comparison
-spacer rows. Browser wrapping uses the page's measured text width and cell
-metrics; proportional fallback glyphs or width-changing decorations can
-paint different breaks from the cell model.
+spacer rows. For a page, the host measures the CSS layout of up to 8,192
+UTF-16 units per logical line using the rendered faces; longer rows use the
+bounded cell index instead.
 
 `window-goal-column KIND [COLUMN]` reads or remembers a column (`end` is also
 valid) at the current gap, isolated by window, buffer and editing cursor.

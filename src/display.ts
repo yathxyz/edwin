@@ -619,6 +619,66 @@ function textColumns(w: EdWindow) {
   return Math.max(1, textWidth(width, st));
 }
 
+/* CSS actually lays out a page, including its font fallback. Measure a
+   bounded, unpainted copy of one logical row using the same faces and CSS.
+   The same query works when the row isn't mounted in the viewport. */
+function pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined {
+  const view = w.view;
+  if (!view?.isConnected || start >= end ||
+      Math.min(b.restriction?.e ?? b.rope.length, Ed.eol(b.rope, start)) - start > 8192) return;
+  const line = Ed.renderBuffer(b, { from: start, count: 1, pt: -1, runs: true })[0];
+  if (!line || line.o !== start) return;
+  const doc = view.ownerDocument, probe = doc.createElement('div'), m = Ed.metrics(w);
+  const css = doc.defaultView!.getComputedStyle(view);
+  probe.className = 'ln';
+  probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;top:0;left:${css.paddingLeft};right:${css.paddingRight}`;
+  probe.innerHTML = line.html!;
+  view.appendChild(probe);
+  let retained = false;
+  try {
+    const scale = view.getBoundingClientRect().width / Math.max(view.offsetWidth, 1) || 1;
+    const lineHeight = m.lh * scale, cellWidth = m.ch * scale;
+    if (!(cellWidth > 0) || !(lineHeight > 0)) return;
+    const spans: { node: Text; start: number; end: number }[] = [];
+    for (const el of probe.children as HTMLCollectionOf<HTMLElement>) {
+      const node = el.firstChild;
+      if (el.dataset.o === undefined || node?.nodeType !== 3 || !el.getClientRects().length) continue;
+      const at = start + Number(el.dataset.o), len = (node as Text).length;
+      if (len && at < end && !el.classList.contains('eolsel')) spans.push({ node: node as Text, start: at, end: at + len });
+    }
+    if (!spans.length) return;
+    const range = doc.createRange();
+    const boxAt = (p: number) => {
+      let a = 0, z = spans.length - 1;
+      while (a < z) { const mid = (a + z) >>> 1; if (spans[mid].end <= p) a = mid + 1; else z = mid; }
+      const { node, start, end } = spans[a], i = Math.max(0, Math.min(end - start, p - start));
+      range.setStart(node, i);
+      range.setEnd(node, Math.min(i + 1, end - start));
+      return range.getClientRects()[0] ?? range.getBoundingClientRect();
+    };
+    const y = boxAt(start).top;
+    const rowAt = (p: number) => Math.max(0, Math.round((boxAt(Math.min(p, end - 1)).top - y) / lineHeight));
+    const count = rowAt(end - 1) + 1;
+    const find = (a: number, z: number, before: (p: number) => boolean) => {
+      while (a < z) { const mid = (a + z) >>> 1; if (before(mid)) a = mid + 1; else z = mid; }
+      return a;
+    };
+    const startOf = (row: number) => row === 0 ? start : find(start, end, p => rowAt(p) < row);
+    const endOf = (row: number) => row + 1 === count ? end : startOf(row + 1);
+    retained = true;
+    return {
+      count, rowAt, startOf, endOf,
+      column(row, p) { return Math.max(0, (boxAt(p).left - boxAt(startOf(row)).left) / cellWidth); },
+      atColumn(row, column) {
+        const s = startOf(row), e = endOf(row), x = boxAt(s).left + column * cellWidth + 0.02;
+        if (row + 1 === count && boxAt(e).left <= x) return e;
+        return Math.max(s, find(s, e, p => boxAt(p).left <= x) - 1);
+      },
+      close() { probe.remove(); },
+    };
+  } finally { if (!retained) probe.remove(); }
+}
+
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
@@ -1377,5 +1437,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, pageTextLayout, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

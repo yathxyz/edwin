@@ -221,7 +221,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   #f)
 
 (define (evil--line-kind)
-  (if (and evil-respect-visual-line-mode visual-line-enabled (not (memq (evil-visual-kind) '(line block))))
+  (if (and (bound? 'evil-respect-visual-line-mode) evil-respect-visual-line-mode
+           (motion--visual-lines?) (not (memq (evil-visual-kind) '(line block))))
       'screen 'visible))
 
 (evil-define-motion (evil-next-line count)

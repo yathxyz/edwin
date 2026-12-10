@@ -412,6 +412,7 @@ test('page visual-line keys use the displayed wrap edge and column', async t => 
     b.text = 'z'.repeat(1200);
     b.pt = 3;
     win.L.evalText('(text-mode) (evil-emacs-state) (set! display-line-numbers #f) (visual-line-mode 1)');
+    Ed.E.sel.view.style.fontFamily = 'sans-serif';
     Ed.render();
     const rows = Ed.visibleTextRows(Ed.E.sel);
     function caretTop() { return doc.querySelector('#windows .cur').getBoundingClientRect().top; }

@@ -924,12 +924,15 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
             ((> left 1) (resume row (- left 1)))
             (else (user-error "Too much text to locate the requested row in one command"))))))
 
+(define (motion--visual-lines?)
+  (and (bound? 'visual-line-enabled) visual-line-enabled))
+
 (define (motion--emacs-row-kind)
-  (if visual-line-enabled 'screen 'visible))
+  (if (motion--visual-lines?) 'screen 'visible))
 
 (define (motion--line-edge end? count)
   (let* ((p (point)) (target (capture-buffer-edit-target)) (offset (- (motion--count count) 1))
-         (row (motion--row target p offset (if visual-line-enabled 'screen 'physical) 'edge))
+         (row (motion--row target p offset (if (motion--visual-lines?) 'screen 'physical) 'edge))
          (beg (vector-ref row 0)) (end (vector-ref row 1))
          (edge (if end? end beg)))
     ;; Do not cross a field on this line. At a shared boundary pick the
@@ -962,8 +965,8 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
   (signal (if (positive? count) 'end-of-buffer 'beginning-of-buffer)))
 
 (define (motion--vertical? command)
-  (memq command '(next-line previous-line evil-next-line evil-previous-line
-                  evil-next-visual-line evil-previous-visual-line evil-scroll-down evil-scroll-up)))
+  (or (memq command '(next-line previous-line evil-next-line evil-previous-line))
+      (memq command '(evil-next-visual-line evil-previous-visual-line evil-scroll-down evil-scroll-up))))
 
 (define (motion--emacs-line count)
   (unless (zero? count)
