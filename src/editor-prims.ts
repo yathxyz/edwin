@@ -535,6 +535,29 @@ D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does no
 D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the logical fenced body at POSITION in SOURCE.', ([s, p, n]) => {
   const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
 });
+D('tangle-target-names', 'NOTE BASE', 'Target names in planner order, without executing or expanding a block.', ([note, base]) => {
+  const b = Ed.toBuffer(note);
+  if (!E.buffers.includes(b) || b.excerpt || b.excerptList || b.restriction || b.fileFormat?.binary)
+    return signal('user-error', 'Tangle preview needs a live, widened source note');
+  return listOf(EdBabelCore.tangleSourceIndex(b, str(base)).names);
+});
+D('make-tangle-preview', 'NOTE BASE TARGET', 'Open a live projection of one planner output, without writing the target.', ([note, base, target]) =>
+  Ed.makeTanglePreview(Ed.toBuffer(note), str(base), str(target)));
+D('tangle-preview-bytes', 'VIEW', 'Return the exact export bytes as a hexadecimal string; never open a file to obtain its format.', ([v]) => {
+  const view = Ed.toBuffer(v), tangle = view.excerptList?.tangle;
+  if (!tangle || !E.buffers.includes(view) || view.restriction)
+    return signal('user-error', 'Expected a live, widened, published tangle preview');
+  const format = tangle.byteFormat();
+  const bytes = EdFileCodec.encode(view.excerptList!.toString(), format);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 8192)
+    hex += Array.from(bytes.subarray(i, i + 8192), n => n.toString(16).padStart(2, '0')).join('');
+  return hex;
+});
+D('tangle-origin', 'VIEW POSITION', 'Return the live note and one-based source position for a literal or generated output run.', ([v, p]) => {
+  const view = Ed.toBuffer(v), o = Ed.tangleOrigin(view, pos(view, p, positionNumber));
+  return o ? L.cons(o.source, o.pos + 1) : false;
+});
 D('compose-excerpts', 'NAME PIECES', 'Create a fileless live excerpt list. Each piece is a literal or #(LIVE-BUFFER BEGIN END [SOURCE-TOKEN]), with one-based, end-exclusive positions. A stale token refuses the entire recipe.', ([n, rows]) => {
   if (!globalThis.EdExcerptLists) return signal('user-error', 'Excerpt lists are not available in this host');
   const pieces: EdExcerptPiece[] = [];

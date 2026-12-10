@@ -90,7 +90,8 @@ let
     export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} NODE_PATH=${devDeps}/node_modules
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
-    node --test ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts
+    node --test ${edwin}/edwin/test/excerpt-list*.test.mts ${edwin}/edwin/test/guarded-*.test.mts \
+      ${edwin}/edwin/test/tangle-selected-org.test.mts
     touch $out
   '';
   lspBodies =
@@ -720,7 +721,7 @@ in
 
   # Source blocks in notes (hypernotes H1: scm/babel.scm, server/babel.mts): the reader and writer, then the
   # engine against a real edwind and the fake hub, for Markdown.
-  edit-babel = suite "babel" [ "babel.test.mts" ];
+  edit-babel = suite "babel" [ "babel.test.mts" "babel-tangle-provenance.test.mts" ];
 
   # The Scheme boundary (R16.15, R4.52) and the credential rules (R16.19, in models.test.mts).
   edit-security = suite "security" [

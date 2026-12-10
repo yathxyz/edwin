@@ -98,32 +98,82 @@ blocking('%babel-note-buffer', 'file', 'Open a local note for babel-run, without
 });
 
 const sameFile = (a: string, b: string) => files.truename(a) === files.truename(b) || !!files.sameFile?.(a, b);
-function tangleTarget(source: string, named: string) {
+function tangleTarget(source: string, named: string, readFormat: boolean) {
   const target = localPath(named, H.dirname(source));
   if (sameFile(source, target)) signal('file-error', `${target}: a note cannot tangle onto itself`);
   const b = Ed.findLocalFile(target) ?? E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && sameFile(b.file, target));
   if (b?.modified) signal('file-error', `${target}: save or revert the modified buffer before tangling`);
   if (b) Ed.checkRO(b);
-  return { target, b };
+  if (b && b.file !== target) signal('file-error', `${target}: use the target's visited spelling`);
+  // truename falls back to the lexical spelling of a missing path. Resolve the
+  // nearest existing ancestor instead, including for a not-yet-created subdirectory.
+  let ancestor = target;
+  while (!files.exists(ancestor)) {
+    const parent = H.dirname(ancestor);
+    if (parent === ancestor) return signal('file-error', `Cannot resolve tangle target ${target}`);
+    ancestor = parent;
+  }
+  const canonical = files.truename(ancestor) + target.slice(ancestor.length);
+  let revision: EdWritableDiskRevision | null = null, format = b?.fileFormat;
+  if (files.exists(H.dirname(target))) {
+    if (readFormat && !b) {
+      const read = files.readWithRevision!(target);
+      revision = read.diskRevision;
+      if ('text' in read) format = { encoding: read.encoding, bom: read.bom, eol: read.eol, binary: read.binary };
+    } else {
+      const now = files.diskState!(target);
+      if (now.kind === 'other') return signal('file-error', `${target}: not a regular file`);
+      revision = now;
+    }
+  }
+  if (format?.binary || revision?.kind === 'file' && revision.readOnly)
+    return signal('file-error', `${target}: binary or read-only tangle target`);
+  if (b && !sameRevision(revision, b.disk?.revision ?? null))
+    return signal('file-error', `${target}: visited target changed on disk; revert it before tangling`);
+  return { target, canonical, b, format, revision };
+}
+function sameRevision(a: EdWritableDiskRevision | null, b: EdWritableDiskRevision | null) {
+  if (!a || !b) return a === b;
+  return a.kind === b.kind && a.parent === b.parent && (a.kind === 'missing' || b.kind === 'file' &&
+    a.location === b.location && a.identity === b.identity && a.content === b.content && a.permissions === b.permissions);
 }
 blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tangled files on the desktop. Return the written paths.', function* ([text, base, _dir, note]) {
   const b = localBuffer(), source = localPath(S.str(note));
   noReplay();
-  const plan = EdBabelCore.babelTanglePlan({ text: S.str(text), base: S.str(base) });
+  const plan = EdBabelCore.babelTanglePlan({ text: S.str(text), base: S.str(base), sourceName: source });
   if ('error' in plan) return signal('user-error', `babel-tangle: ${plan.error}`);
   if (!plan.files.length) return signal('user-error', 'No block of this note has tangle=');
-  const targets = plan.files.map(([name]) => files.truename(tangleTarget(source, name).target));
-  if (!(yield* confirm(`Tangle into ${targets.map(p => S.write(p)).join(', ')}? This may overwrite those files.`, b))) return false;
-  // Validate all paths again after the prompt, before writing any of them.
-  const ready = plan.files.map(([name, output], i) => {
-    const { target, b } = tangleTarget(source, name);
-    if (files.truename(target) !== targets[i]) signal('file-error', `${target}: tangle target changed during confirmation`);
-    return { target, b, output };
+  for (const [name] of plan.files) if (!EdBabelCore.literalTanglePath(name))
+    return signal('file-error', `${name}: tangle target must be a literal local file name`);
+  const seen = new Set<string>();
+  const targets = plan.files.map(([name, output]) => {
+    const item = tangleTarget(source, name, true), { revision, canonical } = item;
+    const error = EdFileCodec.encodingError(output, item.format?.encoding ?? 'utf-8');
+    if (error) return signal('file-error', `${name}: ${error}`);
+    const key = revision?.kind === 'file' ? 'file:' + revision.identity : EdBabelCore.missingTangleKey(canonical);
+    if (seen.has(key) || revision?.kind === 'missing' && seen.has(revision.parent)) return signal('file-error', `${name}: duplicate tangle destination`);
+    seen.add(key);
+    if (revision?.kind === 'missing') seen.add(revision.parent);
+    return { ...item, name, output };
   });
-  for (const { target, b, output } of ready) {
+  if (!(yield* confirm(`Tangle into ${targets.map(t => S.write(t.canonical)).join(', ')}? This may overwrite those files.`, b))) return false;
+  if (b.file !== source) return signal('file-error', 'The tangle source moved during confirmation');
+  for (const t of targets) {
+    const now = tangleTarget(source, t.name, false);
+    if (now.canonical !== t.canonical || now.b !== t.b || (t.b && now.format !== t.format) || !sameRevision(now.revision, t.revision))
+      return signal('file-error', `${t.target}: tangle target changed during confirmation`);
+  }
+  for (const t of targets) {
+    if (t.revision) continue;
+    files.tree!.mkdir(H.dirname(t.target));
+    const now = tangleTarget(source, t.name, false);
+    if (now.canonical !== t.canonical || now.revision?.kind !== 'missing') return signal('file-error', `${t.target}: tangle target changed`);
+    t.revision = now.revision;
+  }
+  for (const { target, b, format, output, revision } of targets) {
+    let receipt: EdDiskFileRevision;
     try {
-      files.tree?.mkdir(H.dirname(target));
-      Ed.Store.set(target, output, b?.fileFormat);
+      receipt = files.writeChecked!(target, output, format, revision!);
     } catch (e) { signal('file-error', `Cannot tangle ${target}: ${Ed.errorText(e)}`); }
     if (!b) continue;
     if (b.text !== output) {
@@ -134,8 +184,8 @@ blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tan
       finally { b.pin = pin; }
     }
     Ed.markSaved(b);
-    Ed.noteDisk(b);
+    Ed.noteDisk(b, undefined, receipt!);
   }
-  return S.listOf(ready.map(({ target }) => target));
+  return S.listOf(targets.map(({ target }) => target));
 });
 })();

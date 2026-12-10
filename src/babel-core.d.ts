@@ -74,6 +74,7 @@ interface BabelSourceBlock {
   attrs: Record<string, BabelAttr>;
   vars: [string, string][];
   begin: number;            // 0-based offset of the opening fence line
+  headerStart: number;      // Includes physically affiliated Org headers, otherwise begin
   end: number;              // offset after the closing line and its newline
   line: number;             // 1-based line of the opening fence
   bodyStart: number;        // Half-open span of raw body text, before de-indenting or newline normalization
@@ -84,8 +85,25 @@ interface BabelSourceBlock {
   result: BabelResult | null;
 }
 interface BabelParsed { blocks: BabelSourceBlock[]; results: BabelResult[]; environment: string | null }
-interface BabelTangleArgs { text: string; base: string }
+interface BabelTangleArgs { text: string; base: string; sourceName?: string }
 type BabelTanglePlan = { files: [string, string][] } | { error: string };
+interface BabelTangleRun {
+  from: number; to: number; // Half-open UTF-16 output span
+  origin: number; block: number; // Physical note gap and containing opener line start
+  kind: 'literal' | 'expansion' | 'generated'; // Only literal advances origin with the output
+}
+interface BabelTangleOutput { name: string; text: string; runs: BabelTangleRun[] }
+interface BabelTangleLimits {
+  work?: number; outputUnits?: number;
+  pieces?: number; occurrences?: number; literalUnits?: number;
+}
+interface BabelTangleIndex {
+  readonly names: readonly string[];
+  /** Selected physical headers in note order. [headerStart, bodyStart) is the verbatim header. */
+  blocks(name: string): readonly BabelSourceBlock[];
+  project(name: string, limits?: BabelTangleLimits): BabelTangleOutput | undefined;
+}
+interface BabelNoteSnapshot { readonly text: string; ver: number; rope: object; name: string; file?: string | null }
 
 type BabelValue<V> = V | string | number | boolean;
 interface BabelScheme<V> {
@@ -104,6 +122,8 @@ interface BabelLisp<V> {
   absent(value: V): boolean;
 }
 interface BabelCoreApi {
+  literalTanglePath(name: string): boolean;
+  missingTangleKey(canonical: string): string;
   fenceCandidate(line: string, pos: number, next: number): BabelFenceCandidate | null;
   fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
     initial?: BabelFenceDelimiter, resume?: BabelFenceResume): BabelFenceRange[];
@@ -119,6 +139,11 @@ interface BabelCoreApi {
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
   executionCode(parsed: BabelParsed, b: BabelSourceBlock): string;
   tangleFiles(parsed: BabelParsed, base: string): [string, string][];
+  tangleTargetNames(parsed: BabelParsed, base: string): string[];
+  tangleProjection(text: string, base: string, onParsed?: (parsed: BabelParsed) => void): BabelTangleOutput[];
+  tangleIndex(text: string, base: string, sourceName?: string): BabelTangleIndex;
+  /** A validated batch may reuse its private draft index on publication of those exact operations. */
+  tangleSourceIndex(note: BabelNoteSnapshot, base: string, ops?: readonly unknown[], draft?: string): BabelTangleIndex;
   delimited(text: string, sep: string): string[][];
   markdownAttrs(s?: string): BabelAttrs;
   babelTanglePlan(args: BabelTangleArgs): BabelTanglePlan;

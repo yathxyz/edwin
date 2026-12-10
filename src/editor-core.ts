@@ -454,10 +454,24 @@ function refuseListWrite(): never {
   return signal('user-error', 'Cannot replace an excerpt list: edit a single live occurrence or visit its source.');
 }
 function makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer {
+  return makeListBuffer(name, changed => globalThis.EdExcerptLists.create(pieces, changed));
+}
+function makeTanglePreview(note: EdBuffer, base: string, target: string): EdBuffer {
+  if (!E.buffers.includes(note) || note.excerpt || note.excerptList || note.minibuf || rawLanguageBuffers.has(note) ||
+      note.restriction || note.fileFormat?.binary)
+    return signal('user-error', 'Tangle preview requires a live, ordinary, unnarrowed text source');
+  return makeListBuffer(`*Tangle: ${target}*`, changed =>
+    globalThis.EdExcerptLists.createTangle(note, base, target, changed, mapFenceToken));
+}
+function tangleOrigin(view: EdBuffer, p: number) {
+  if (!E.buffers.includes(view) || clampPoint(view, p) !== p || readableListDraft(view) || !excerptGap(view.rope, p)) return null;
+  return view.excerptList?.tangle?.origin(p) ?? null;
+}
+function makeListBuffer(name: string, build: (changed: (edits: readonly EdExcerptListEdit[]) => void) => EdExcerptList): EdBuffer {
   let unique = name;
   for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
   const b = new Buffer(unique, false);
-  const list = globalThis.EdExcerptLists.create(pieces, edits => {
+  const list = build(edits => {
     const pending = listCommands.get(b);
     if (pending && !pending.committing) { pending.failed = true; discardListDraft(pending); }
     const projection = pending?.markerProjection;
@@ -468,10 +482,17 @@ function makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer {
     for (const [pos, del, ins, id, retired] of edits) {
       // Replacing a dead occurrence by its label must not advance an
       // interior caret into the next (possibly adjacent) live occurrence.
-      const onRetired = (pt: number, w: EdWindow | null) => pos <= pt && (pt < pos + del ||
-        pt === pos + del && !!w && listAffinity.get(w)?.id === id);
-      const here = retired && onRetired(b.pt, selWin());
-      const windows = retired ? allWindows().filter(w => w.buffer === b && onRetired(w.pt, w)) : null;
+      const keepPoint = retired ? (pt: number, w: EdWindow | null) => pos <= pt && (pt < pos + del ||
+        pt === pos + del && !!w && listAffinity.get(w)?.id === id) :
+        !id && list.tangle ? (pt: number, w: EdWindow | null) => {
+          // A generated insertion on the right of a deliberately left-affine
+          // gap must not drag the editing caret into the generated text.
+          const a = pt === pos && w?.buffer === b && listAffinity.get(w);
+          const o = a && a.gen === selectionGeneration && list.occurrence(a.id);
+          return !!o && o.base + o.end - o.start === pos;
+        } : null;
+      const here = keepPoint?.(b.pt, selWin());
+      const windows = keepPoint ? allWindows().filter(w => w.buffer === b && keepPoint(w.pt, w)) : null;
       shiftMarkers(b, pos, del, ins, undefined, undefined, false, projection?.bindings);
       moveRestriction(b, pos, del, ins);
       shiftExcerptStarts(b, pos, del, ins);
@@ -1949,11 +1970,7 @@ function restoreDraftMarkers(view: EdBuffer, bindings: DraftMarkerBindings) {
 }
 function projectListMarkers(c: EcListCommand, projection: EcListMarkerProjection, edits: readonly EdExcerptListEdit[]) {
   const { occ, view } = c;
-  let baseDelta = 0;
-  for (const [, del, ins, id] of edits) {
-    if (id === occ.id) break;
-    baseDelta += ins - del;
-  }
+  const next = view.excerptList!.occurrence(occ.id), baseDelta = next ? next.base - occ.base : 0;
   for (const m of projection.bindings.keys()) {
     let p = m.pos;
     if (m.buffer !== view || p === null || !view.markers.has(m)) continue;
@@ -2019,7 +2036,10 @@ function openListCommand(b: EdBuffer, name: SchemeValue = false) {
   return c;
 }
 function readableListDraft(b: EdBuffer) {
-  return !rendering && !timerActive && !excerptCallbackOutsideCommand && E.current === b ? listCommands.get(b)?.draft : undefined;
+  if (rendering || timerActive || excerptCallbackOutsideCommand || E.current !== b) return;
+  const c = listCommands.get(b);
+  if (c?.draft && b.excerptList?.tangle && (c.source.ver !== c.ver || c.source.rope !== c.rope || c.source.restriction)) return;
+  return c?.draft;
 }
 function denyList(b: EdBuffer, why: string): never {
   const c = listCommands.get(b);
@@ -3186,6 +3206,7 @@ function restrictBuffer(b: EdBuffer, s?: number, e?: number) {
     if (!excerptBounds(b)) hiddenExcerptRestriction.delete(b);
   }
   b.restriction = s === undefined || e === undefined ? undefined : { s, e };
+  if (b.excerptList?.tangle && selWin()?.buffer === b) invalidateInputTarget();
   b.pt = clampPoint(b, b.pt);
   for (const w of allWindows()) if (w.buffer === b) { w.pt = clampPoint(b, w.pt); w.start = clampPoint(b, w.start); }
   if (!b.excerpt) hooks.excerptChanged?.(b, null);
@@ -4681,7 +4702,18 @@ function sharedInputPin(source: EdBuffer, view: EdBuffer, window: EdWindow, occu
     return lastInputPin;
   return lastInputPin = { source, view, window, occurrence, generation: selectionGeneration, ver: source.ver };
 }
+// Typeahead on a generated separator has no occurrence. Pin the recipe
+// itself, even for local notes and replayed keys. A proved edit by this
+// view retains that lease; a peer edit or a reopened view never does.
+let replayRecipe: (() => boolean) | undefined;
+function captureRecipeInput() {
+  const w = selWin(), b = w?.buffer, recipe = b?.excerptList?.tangle;
+  if (!recipe || E.mini) return;
+  const gen = selectionGeneration, layout = recipe.generation;
+  return () => selectionGeneration === gen && w === selWin() && w!.buffer === b && recipe.generation === layout;
+}
 function enqueueKey(it: EdQueuedKey) {
+  it.tangleInput = captureRecipeInput();
   let pin = awaitingInput?.window === selWin() && awaitingInput?.generation === selectionGeneration ? awaitingInput : undefined;
   if (!pin && !E.mini) {
     const window = selWin(), b = window?.buffer;
@@ -4761,11 +4793,15 @@ function feedClipboardCommand(command: EdQueuedClipboardCommand) {
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
 function unreadKeys(keys: string[], real = false) {
   if (globalThis.EdCursors?.secondary()) return;
-  queue.unshift(...keys.map(k => ({ k, real, noRecord: real }))); wakeUp();
+  const tangleInput = replayRecipe ?? captureRecipeInput();
+  queue.unshift(...keys.map(k => ({ k, real, noRecord: real, tangleInput }))); wakeUp();
 }
-function pushSentinel(keys: string[]) { queue.unshift(...keys.map(k => ({ k, real: false })), { k: SENTINEL, real: false }); wakeUp(); }
+function pushSentinel(keys: string[]) {
+  const tangleInput = replayRecipe ?? captureRecipeInput();
+  queue.unshift(...keys.map(k => ({ k, real: false, tangleInput })), { k: SENTINEL, real: false }); wakeUp();
+}
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void };
+type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; recipe?: () => boolean };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
@@ -4795,12 +4831,16 @@ async function nextKey(opts?: KeyReadOpts) {
         message(`Shared typeahead cancelled: its source or window changed.${keepSharedInput(text)}`);
         continue;
       }
+      if (it.tangleInput && !it.tangleInput()) {
+        message('Tangle typeahead cancelled: its preview changed'); continue;
+      }
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
       // Only an opted-in reader preserves a key for the destination.
       // A stale language prefix/operator still discards its continuation key.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       check?.(it.k);
+      if (opts?.commands) opts.recipe = it.tangleInput;
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
@@ -4849,7 +4889,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (cancel) cancel.onCancel = () => {
     if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
   };
-  const keyOpts = { mini: m, input, commands: true } as const, dispatchOpts = { mini: m, cancel, input };
+  const keyOpts: KeyReadOpts & { commands: true } = { mini: m, input, commands: true }, dispatchOpts = { mini: m, cancel, input };
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
@@ -4861,7 +4901,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
-      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts);
+      } else if (typeof k !== 'string' || !opts.onKey?.(k)) await dispatch(k, dispatchOpts, keyOpts.recipe);
       requireInputTarget(input, m);
       if (owner.mini === m && mb.text !== before) {
         m.action = undefined; m.held = undefined; m.lostSelection = false;
@@ -5860,6 +5900,10 @@ function finishListCommand(c: EcListCommand, interactive = false) {
   for (const [p, del, ins] of d.ops) hooks.checkEdit?.(source, p, del.length, ins);
   d.validate?.();
   checkedList(c);
+  if (d.ops.length && b.excerptList!.tangle) {
+    try { b.excerptList!.tangle.validate(occ, d.rope, d.ops); }
+    catch (err) { return denyList(b, errorText(err)); }
+  }
   const changes = textChanges(d.ops);
   for (const { oldStart, oldEnd } of changes) checkWritableText(source, oldStart, oldEnd);
   const delta = d.rope.length - source.rope.length;
@@ -6159,6 +6203,8 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   if (E.depth === 0) L.S.resetStack();
   let layout = windowLayout(), failed = false;
   let editedExcerptRevision: number | undefined;
+  const outerRecipe = replayRecipe;
+  replayRecipe ??= captureRecipeInput();
   E.running++;
   try {
     if (hooks.preCommand) hooks.preCommand(def, b);
@@ -6182,6 +6228,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
             const it = queue[0], w = selWin(), reader = E.current;
             if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || typedHandler(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
                 (queuedPins.has(it) && !validSharedInput(queuedPins.get(it)!)) ||
+                it.tangleInput && !it.tangleInput() ||
                 lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
                 hooks.canSelfInsert && !hooks.canSelfInsert(E.current)) break;
             queue.shift();
@@ -6246,6 +6293,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
       hooks.finishFenceModal?.(b, b, true);
     if (excerpt && !outerExcerpt) excerptCommands.delete(b);
     if (list && !outerList) listCommands.delete(b);
+    replayRecipe = outerRecipe;
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
 }
@@ -6310,7 +6358,8 @@ function runTimer(fn: () => void) {
     render();
   }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>) {
+async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>, recipe?: () => boolean) {
+  if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
   const cancelledModal = !E.mini && hooks.cancelStaleFenceModal?.();
   // Named dispatch is a fresh command, not another keystroke for the cancelled session.
   if (cancelledModal && (typeof k !== 'string' || !k.startsWith('<cmd:'))) return;
@@ -6324,6 +6373,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     if (widgetKey && await widgetKey) return;
   }
   if (hooks.beforeKey && await hooks.beforeKey(k)) return;
+  if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
   if (E.uArg && /^(-|[0-9])$/.test(k)) {
     E.uDigits = (E.uDigits || '') + k;
     E.prefixArg = k === '-' && E.uDigits === '-' ? intern('-') : Number(E.uDigits);
@@ -6334,6 +6384,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
   let seq = k;
   try {
     for (;;) {
+      if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
       const ownerMaps = activeMaps(owner), ownerDef = lookupWith(ownerMaps, seq);
       const binding = target ? fenceBinding(target, seq, ownerMaps, ownerDef) : null;
       const def = binding ? binding.def : ownerDef;
@@ -6379,13 +6430,14 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
   }
 }
 async function commandLoop() {
+  const opts: KeyReadOpts & { commands: true } = { sentinel: true, topLevel: true, commands: true };
   for (;;) {
     try {
-      const k = await nextKey({ sentinel: true, topLevel: true, commands: true });
+      const k = await nextKey(opts);
       if (k === DEFERRED_COMMAND) {
         E.running++;
         try { await deferredCommands.shift()!(); } finally { E.running--; }
-      } else if (k !== SENTINEL) await dispatch(k);
+      } else if (k !== SENTINEL) await dispatch(k, undefined, opts.recipe);
     }
     catch (e) { reportError(e); flushReplay(); }
   }
@@ -6394,13 +6446,14 @@ async function commandLoop() {
 async function executeKeys(keys: string[]) {
   const replay = inBufferEditPlan() ? editReplay : undefined;
   pushSentinel(keys);
+  const opts: KeyReadOpts & { commands: true } = { sentinel: true, commands: true };
   E.depth++;
   try {
     for (;;) {
       replay?.pin.validate();
-      const k = await nextKey({ sentinel: true, commands: true });
+      const k = await nextKey(opts);
       if (k === SENTINEL) break;
-      try { await dispatch(k); }
+      try { await dispatch(k, undefined, opts.recipe); }
       catch (e) {
         if (replay) throw e;
         reportError(e);
@@ -7794,7 +7847,7 @@ globalThis.Ed = {
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
-  makeExcerptList, excerptSourceToken,
+  makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,
   listOccurrence, captureListTarget, captureListWindow, focusListSide, applyCheckedListOps, checkListSave,
   openListCursorDraft,
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,

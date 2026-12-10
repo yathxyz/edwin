@@ -157,6 +157,7 @@ export interface Meta {
   diskChanged: 'conflict' | 'deleted' | string | null;
   eol: 'lf' | 'crlf';
   fileFormat: EdFileFormat | null;
+  fileIdentity?: string | null;
   anchors: WireAnchor[];
   textFaces?: [start: number, end: number, face: string][];
   locals: Record<string, unknown>;

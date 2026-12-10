@@ -21,7 +21,7 @@ export class FileReadLimit extends FileError {}
 export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
 export interface SaveRevision { parent: string; entry: string | null; content?: string }
-export interface DiskFormat { format: EdFileFormat; coding?: EdFileCoding; trailing: boolean; identity: DiskState | null; revision?: SaveRevision }
+export interface DiskFormat { format: EdFileFormat; coding?: EdFileCoding; trailing: boolean; identity: DiskState | null; revision?: SaveRevision; fileIdentity?: string | null }
 export interface FileState { disk: DiskFormat; writeCoding?: EdFileCoding; explicitSaveThrough?: number }
 export const newFileState = (): FileState => ({ disk: { format: { encoding: 'utf-8', bom: false, eol: 'lf', binary: false }, trailing: true, identity: null } });
 export const sameFormat = (a: EdFileFormat, b: EdFileFormat): boolean => a.encoding === b.encoding && a.bom === b.bom && a.eol === b.eol && a.binary === b.binary;
@@ -78,6 +78,18 @@ export interface TextReadOptions { limit?: number; coding?: EdFileCoding; known?
 const checkedSaves = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
 const permissions = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}`;
 const entryRevision = (s: fs.BigIntStats) => `${permissions(s)}:${s.nlink}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+// A frame may compare these receipts without performing I/O. Old journals or
+// hosts returning no precise inode have no identity, rather than a guessed one.
+export function diskObjectKey(st: Pick<fs.BigIntStats | fs.Stats, 'dev' | 'ino'>): string | null {
+  if (!st.ino || typeof st.ino === 'number' && (!Number.isSafeInteger(st.ino) || !Number.isSafeInteger(st.dev))) return null;
+  return `file:${st.dev}:${st.ino}`;
+}
+export function tangleEntryKey(real: string, missingOnly = false): string | null {
+  const entry = fs.lstatSync(real, { bigint: true, throwIfNoEntry: false });
+  if (entry) return !missingOnly && entry.isFile() ? diskObjectKey(entry) : null;
+  const parent = diskObjectKey(fs.statSync(path.dirname(real), { bigint: true }));
+  return parent && globalThis.EdBabelCore.missingTangleKey(`${parent}/${path.basename(real)}`);
+}
 export function missingSaveRevision(real: string): SaveRevision | undefined {
   if (checkedSaves) return { parent: permissions(fs.statSync(path.dirname(real), { bigint: true })), entry: null };
 }
@@ -90,13 +102,14 @@ export function readText(real: string, { limit, coding, known, check, followSyml
       if (stat.size > cap) throw exceeded();
       const identity = diskState(stat);
       const parent = missingSaveRevision(real)?.parent;
-      const entry = parent && entryRevision(fs.fstatSync(fd, { bigint: true }));
+      const object = fs.fstatSync(fd, { bigint: true }), entry = entryRevision(object);
       const selected = coding ?? (known && sameDisk(identity, known.identity) ? known.coding : undefined);
       const bytes = readAtMost(fd, stat.size, cap, exceeded);
       const { text, ...format } = globalThis.EdFileCodec.decode(bytes, selected);
-      const revision = entry && entry === entryRevision(fs.fstatSync(fd, { bigint: true }))
-        ? { parent: parent!, entry, content: sha256(bytes) } : undefined;
-      return { text, disk: { format, coding: selected, trailing: !bytes.length || text.endsWith('\n'), identity, revision }, bytes: bytes.length };
+      const stable = entry === entryRevision(fs.fstatSync(fd, { bigint: true }));
+      const revision = parent && stable ? { parent, entry, content: sha256(bytes) } : undefined;
+      return { text, disk: { format, coding: selected, trailing: !bytes.length || text.endsWith('\n'),
+        identity, revision, fileIdentity: stable ? diskObjectKey(object) : null }, bytes: bytes.length };
     }, followSymlink);
   } catch (e) {
     if (e instanceof FileError || e instanceof PathError || !e.code) throw e;

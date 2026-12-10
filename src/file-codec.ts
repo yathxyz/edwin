@@ -90,22 +90,22 @@ function decode(bytes: Uint8Array, coding?: EdFileCoding): EdDecodedFile {
   const crlf = text.includes('\r\n') && !/(^|[^\r])\n/.test(text);
   return { text: crlf ? text.replace(/\r\n/g, '\n') : text, encoding, bom, eol: crlf ? 'crlf' : 'lf', binary: false };
 }
+function encodingError(text: string, encoding: EdFileEncoding): string | null {
+  if (encoding === 'latin-1') return /[^\x00-\xff]/.test(text) ? 'Text contains a character that cannot be saved as Latin-1' : null;
+  return text.isWellFormed() ? null : 'Text contains an unpaired surrogate';
+}
 function encode(text: string, { encoding, bom, eol }: EdFileFormat) {
+  const error = encodingError(text, encoding);
+  if (error) throw new Error(error);
   if (eol === 'crlf') text = text.replace(/\n/g, '\r\n');
   if (encoding === 'utf-8') {
-    if (!text.isWellFormed()) throw new Error('Text contains an unpaired surrogate');
     return new TextEncoder().encode(bom ? '\ufeff' + text : text);
   }
   if (encoding === 'latin-1') {
     const bytes = new Uint8Array(text.length);
-    for (let i = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      if (code > 255) throw new Error('Text contains a character that cannot be saved as Latin-1');
-      bytes[i] = code;
-    }
+    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
     return bytes;
   }
-  if (!text.isWellFormed()) throw new Error('Text contains an unpaired surrogate');
   const bytes = new Uint8Array((text.length + Number(bom)) * 2), le = encoding === 'utf-16le';
   if (bom) bytes.set(le ? LE : BE);
   const view = new DataView(bytes.buffer);
@@ -135,6 +135,6 @@ function withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdF
     eol: format?.eol ?? 'lf', binary: false,
   };
 }
-globalThis.EdFileCodec = { decode, encode, preview, withCoding, install: installFileCodec };
+globalThis.EdFileCodec = { decode, encode, encodingError, preview, withCoding, install: installFileCodec };
 }
 installFileCodec();

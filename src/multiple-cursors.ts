@@ -673,6 +673,7 @@ const once = new Set([
   'find-file', 'dired-jump', 'list-buffers', 'view-messages', 'evil-help',
   'list-jobs', 'jobs-cancel-at-point', 'jobs-show-output', 'jobs-quit',
   'project-find-file', 'project-find-regexp', 'project-switch-project', 'consult-grep', 'babel-tangle',
+  'babel-tangle-preview', 'tangle-preview-go-to-origin',
   'other-window', 'other-frame', 'split-window-below', 'split-window-right',
   'delete-window', 'delete-other-windows', 'quit-window', 'winner-undo', 'winner-redo',
   'windmove-left', 'windmove-right', 'windmove-up', 'windmove-down',

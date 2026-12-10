@@ -21,6 +21,7 @@ to rerun after a widget edits a literal; normal execution approval still applies
 | --- | --- |
 | `C-c C-c` / `C-c C-v e` | Run block; the first key also toggles an existing checkbox |
 | `C-c C-v b` / `k` / `r` / `t` | Run all / remove result / reset session / tangle |
+| `C-c C-v p` | Preview a tangle target without writing it or running the note |
 | `Tab` / `S-Tab` | Cycle local heading or fence / outline visibility; Tab aligns a table first |
 | `zc`, `zo`, `zO`, `za`; `zM`, `zR` | Close, open, open recursively, toggle; close or open all |
 | `M-RET` / `C-RET` | Insert a sibling heading or list item; in Emacs or Insert state, split the line at point |
@@ -29,6 +30,29 @@ to rerun after a widget edits a literal; normal execution approval still applies
 | `C-x n s` / `C-x n w` | Narrow to the subtree / widen |
 | `C-c C-x C-b` | Toggle or add a checkbox; nested task lists get a ` (done/total)` suffix on the parent |
 | `C-c C-l` / `C-c C-o` (Evil `RET`) | Insert / follow a link |
+
+**Tangle preview.** `M-x babel-tangle-preview` asks for a target if the note names
+more than one. Editing a unique literal changes the note, not the output file.
+Separators, generated indentation, repeated noweb expansions and the normalized
+final newline are read-only. `RET` visits their origin. Save the note to keep
+your source edits; use `babel-tangle` when you want to write the outputs.
+Reopen the preview after a source reload or an ambiguous change to its fences.
+The editable text uses logical character positions. For a file-backed note,
+visit **all named targets** in this frame first (a visit to a missing file is
+enough on hosts that can verify its absence). Preview uses only the identities
+and encodings already supplied by those visits; it never opens or stats a
+target, expands a path, contacts the daemon, or runs a block. Use literal
+spellings as visited, absolute or relative to the note directory. Duplicate
+destinations and unverifiable aliases are refused. The Scheme procedure
+`(tangle-preview-bytes (current-buffer))` returns the bytes for the current
+target format in hex, including any BOM and CRLF, without changing cursor or
+origin offsets. A fileless note can preview logical text but has no export
+destination or byte guarantee. Unknown identity or format is not treated as
+UTF-8. Explicit export also refuses home, variable, glob and remote target
+spellings, and checks for duplicate destinations before writing any output.
+Each preview uses the same page limits as excerpt lists: 256 writable occurrences,
+1,024 pieces and 65,536 UTF-16 units of generated text. An over-limit plan is
+refused, not truncated.
 
 At the start of a heading, `M-RET` inserts a sibling before it; at its physical
 line end it inserts after the entry. In between, it splits the title. Narrowing
