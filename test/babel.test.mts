@@ -317,18 +317,50 @@ test('tangle protects the target across journal and file waits; linked operands 
       fs.writeFileSync(path.join(d.dirs.notes, id), `${fence}scheme {tangle=${JSON.stringify(dest)}}\n${body}\n${fence}\n`);
       return ctrlC(c, id, body, 'babel-tangle');
     };
-    const denied = path.join(d.root, 'outside.txt'); fs.writeFileSync(denied, 'not a writable target');
-    let opens = 0;
-    const open = fs.openSync;
-    const countOpens = t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
-      if (args[0] === denied) ++opens;
-      return open(...args);
+    for (const inside of [false, true]) await t.test(`denied target ${inside ? 'inside' : 'outside'} a write root`, async t => {
+      const denied = path.join(inside ? d.dirs.config : d.root, 'denied.txt');
+      fs.writeFileSync(denied, 'not a writable target', { mode: inside ? 0o444 : 0o644 });
+      const target = fs.statSync(denied, { bigint: true });
+      const matches = (file: fs.PathOrFileDescriptor) => {
+        const s = typeof file === 'number' ? fs.fstatSync(file, { bigint: true }) : fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        return s?.dev === target.dev && s.ino === target.ino;
+      };
+      let opens = 0, bytes = 0, wholeReads = 0;
+      const open = fs.openSync;
+      t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+        const fd = open(...args), flags = args[1];
+        // A Linux O_PATH or a write-only handle isn't a content-readable open.
+        const readable = typeof flags === 'number' ? !(flags & (0o10000000 | fs.constants.O_WRONLY)) : /r|\+/.test(flags);
+        if (readable && matches(fd)) ++opens;
+        return fd;
+      });
+      t.mock.method(fs, 'readSync', new Proxy(fs.readSync, { apply(read, self, args) {
+        const n = Reflect.apply(read, self, args);
+        if (matches(args[0])) bytes += n;
+        return n;
+      } }));
+      t.mock.method(fs, 'readFileSync', new Proxy(fs.readFileSync, { apply(read, self, args) {
+        if (matches(args[0])) ++wholeReads;
+        return Reflect.apply(read, self, args);
+      } }));
+      const r = await run(tangler, inside ? 'inside' : 'outside', denied);
+      assert.match(r.error?.report ?? 'export succeeded', inside ? /read-only/i : /writable|refused/i);
+      if (!inside) assert.equal(opens, 0, 'outside write authority: not even a content open');
+      // A denied mode inside the root can currently be discovered on the opened
+      // descriptor. Neither a chunked nor a whole-content read is authorized.
+      assert.deepEqual({ bytes, wholeReads }, { bytes: 0, wholeReads: 0 }, `denied target had ${opens} content opens`);
+      assert.equal(B.byFile(denied), null, 'an unauthorized operand never becomes a daemon visit');
+      if (!inside && process.platform === 'linux') {
+        // Exercise the observer with an actual descriptor-relative spelling;
+        // a counter matching only the original pathname would report zero.
+        const parent = fs.openSync(path.dirname(denied), fs.constants.O_DIRECTORY);
+        try {
+          const fd = fs.openSync(`/proc/self/fd/${parent}/${path.basename(denied)}`, 'r');
+          try { fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+          assert.equal(opens, 1); assert.equal(wholeReads, 1);
+        } finally { fs.closeSync(parent); }
+      }
     });
-    const outside = await run(tangler, 'outside', denied);
-    countOpens.mock.restore();
-    assert.match(outside.error?.report ?? 'export succeeded', /writable|refused/i);
-    assert.equal(opens, 0, 'write authority must be checked before opening target content');
-    assert.equal(B.byFile(denied), null, 'an unauthorized operand never becomes a daemon visit');
     const edit = async () => assert.equal((await editor.edit(target.id, target.ver, [[0, '', 'ordinary ']])).t, 'ack');
     const refused = async (r: Promise<Msg>, text: string, disk = 'original\n') => {
       const { error } = await r;
