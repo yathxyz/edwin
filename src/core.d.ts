@@ -663,6 +663,7 @@ interface Rope {
   ci: number;
   reset(s: string): void;
   fork(): Rope;
+  stage(start: number, end: number): EdRopeWindow;
   readonly length: number;
   fix(): void;
   /* the chunk holding P */
@@ -689,12 +690,32 @@ interface Rope {
 type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' | 'charAt' | 'at' |
   'codePointAt' | 'slice' | 'substring' | 'indexOf' | 'lastIndexOf' | 'newlines' | 'lineOf' | 'lineStart'> &
   { readonly flat: null };
+interface EdRopeWindow extends EdPhysicalText {
+  readonly local: Rope;
+  readonly offset: number;
+  at(p: number): string | undefined;
+  codePointAt(p: number): number | undefined;
+  lineOf(p: number): number;
+  lineStart(n: number): number;
+  splice(pos: number, del: number, ins: string): string;
+}
 interface EdTextViewRange {
-  rope: Rope;
+  rope: Rope | EdRopeWindow;
   start: number;
   end: number;
+  projection?: EdTextViewMap;
   firstLine?: number;
   lastLine?: number;
+}
+interface EdTextViewLine {
+  start: number; // physical line start relative to the body start
+  source: number; // first represented physical unit, relative to the body start
+  logical: number; // corresponding position in the view
+}
+interface EdTextViewMap {
+  length: number;
+  lines: readonly EdTextViewLine[];
+  lineAt(p: number): number;
 }
 interface RopeConstructor {
   new(s?: string): Rope;
@@ -714,6 +735,7 @@ interface RopeConstructor {
 
 /* A string or the rope: the text helpers (bol, eol, lineNo...) take either. */
 type EdText = string | Rope;
+type EdPhysicalText = Pick<Rope, 'length' | 'charCodeAt' | 'slice' | 'indexOf' | 'lastIndexOf'>;
 
 /* One change in the edit log: version V, at POS, DEL removed, INS inserted, the length after, the origin. */
 interface EdLogEntry {
@@ -905,7 +927,7 @@ interface EdBuffer extends SchemeForeign {
   /* the window start it was last shown at (setWindowBuffer) */
   lastStart?: number;
   /* evil-core.ts */
-  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number | null; pt: number };
+  lastVisual?: { type: 'char' | 'line' | 'block'; mark: number; pt: number; valid?: () => boolean };
   _lastVer?: number;
   /* sync.ts: a buffer edwind shares */
   shared?: boolean;
@@ -1430,7 +1452,7 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -1438,7 +1460,7 @@ interface EdState {
   lastSub?: unknown;
   oneShot?: unknown;
   aux: Map<string, EdKeymap>;
-  blockCols?: { beg: number; end: number; c1: number; c2: number; l1: number; l2: number } | null;
+  blockCols?: { buffer: EdBuffer; beg: number; end: number; c1: number; c2: number; l1: number; l2: number; rows?: [number, number][] } | null;
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   jumpFrom?: { b: EdBuffer; pt: number } | null;
@@ -1481,7 +1503,9 @@ interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
-  fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
+  fenceBody?: (b: EdBuffer, pos: number, text?: EdText, knownCrSafe?: { start: number; close: number }) => EdFenceBody | null;
+  /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
+  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
@@ -1493,8 +1517,9 @@ interface EdHooks {
   keepWindowStart?: (w: EdWindow, selected: boolean) => boolean;
   /* after edits were applied to B (sync.ts sends them) */
   applied?: ((b: EdBuffer, ops: EdAppliedOp[], origin: unknown) => void) | null;
-  /* A buffer's text changed; null means a replacement snapshot with no incremental delta. */
-  edited?: ((b: EdBuffer, entry: EdLogEntry | null) => void) | null;
+  /* The third argument supplies the actual operations for an atomic edit published at its final revision.
+     With neither an entry nor a batch, there is no incremental delta. */
+  edited?: ((b: EdBuffer, entry: EdLogEntry | null, batch?: { ops: readonly EdAppliedOp[]; ver: number }) => void) | null;
   /* Excerpts refresh after the source's text and fence index have been updated. */
   excerptChanged?: (source: EdBuffer, ops: EdAppliedOp[] | null) => void;
   /* The owner of a locally retained file journal (native standalone only). */
@@ -1539,6 +1564,8 @@ interface EdHooks {
   clampPoint?: ((b: EdBuffer) => void) | null;
   /* inside an insert session: undo groups it as one step */
   inSession?: ((b: EdBuffer) => boolean) | null;
+  cancelStaleFenceModal?: () => boolean;
+  finishFenceModal?: (view: EdBuffer, owner: EdBuffer, accepted: boolean, selection?: EdBuffer['lastVisual']) => void;
   sexpEnd?: ((b: EdBuffer) => number) | null;
   nativePaste?: (() => boolean) | null;
   /* the oldest log version a cache still needs */
@@ -1701,8 +1728,16 @@ interface EdApi {
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
+  captureFenceTarget(): (() => boolean) | null;
+  afterTextPublication(b: EdBuffer, f: () => void): void;
+  invalidateInputTarget(): void;
+  excerptPoint(b: EdBuffer, sourcePos: number): number | null;
+  excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
+  inlineSource(b: EdBuffer): EdBuffer | null;
+  displayedColumn(b: EdBuffer): number;
+  pointAtDisplayedColumn(b: EdBuffer, column: number): number;
   checkExcerptSave(b: EdBuffer): void;
-  syncExcerpt(b: EdBuffer, oldBounds: EdFenceBody | null, bounds: EdFenceBody | null, ops: EdAppliedOp[] | null): void;
+  syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
@@ -1729,12 +1764,12 @@ interface EdApi {
   metrics(w: EdWindow): EdMetrics;
   lastMatch(str: string, re: RegExp, from: number, len: number, win?: number): number;
   /* text helpers: T is a string or a rope */
-  bol(t: EdText, p: number): number;
-  eol(t: EdText, p: number): number;
-  physicalContentEnd(t: EdText, eol: number): number;
+  bol(t: EdPhysicalText, p: number): number;
+  eol(t: EdPhysicalText, p: number): number;
+  physicalContentEnd(t: EdPhysicalText, eol: number): number;
   lineNo(t: EdText, p: number): number;
-  column(t: EdText, p: number): number;
-  posAtColumn(t: EdText, ls: number, col: number): number;
+  column(t: EdPhysicalText, p: number): number;
+  posAtColumn(t: EdPhysicalText, ls: number, col: number): number;
   lastLineStart(t: EdText): number;
   lineStartOf(t: EdText, n: number): number;
   lex(t: string, info?: { dirty: boolean }, dialect?: string): Uint8Array;
@@ -1848,6 +1883,7 @@ interface EdApi {
   redoStep(b: EdBuffer, branch?: number): unknown;
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
+  runSelectedCommand(def: SchemeValue): Promise<unknown>;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
@@ -2221,25 +2257,29 @@ interface EdSyntaxApi {
   /* B's syntax tree with GRAMMAR, kept in step with its text by its edit log: the tree's number, null when the
      host has no tree-sitter (a web frame, edwind) */
   tree(b: EdBuffer, grammar: string): number | null;
+  /* Discard facts about B's current text when its reader changed without its version or edit log. */
+  invalidate(b: EdBuffer): void;
   retire(b: EdBuffer): void;
   /* the grammar of the bundle that highlights MODE, null for none */
   grammarOf(mode: string): string | null;
   /* B's definitions from its grammar's tags query, in the order of the text (pos 0-based), for consult-imenu;
      null when there is no tree or no tags query, and the caller lists its own */
   imenu(b: EdBuffer): { name: string; kind: string; pos: number }[] | null;
+  /* Complete tagged definition extents, start ascending and outer definitions first at the same start. */
+  definitions(b: EdBuffer): [number, number][] | null;
   /* the extents of the named nodes of B's tree holding FROM..TO, innermost first, out to the root, as [start, end]
      pairs (0-based, end exclusive), for expreg; null when there is no tree */
   nodes(b: EdBuffer, from: number, to: number): [number, number][] | null;
   /* the leading blanks each line from the one holding FROM to the one holding TO should have by the grammar's
-     indents query (STARTS the lines' starts, null in WANT for a line the rules leave alone); null when B has no
-     rules (no tree, no grammar, no indents query); HOW for Python's statement lines */
+     indents query or the lexical Python rules (STARTS the lines' starts, null in WANT for a line the rules
+     leave alone); null when B has no rules; HOW for Python's statement lines */
   indents(b: EdBuffer, from: number, to: number, how?: IndentHow): { starts: number[]; want: (string | null)[] } | null;
   /* re-indent those lines (the blank ones too when BLANKS): the number given blanks, null when B has no rules */
   indent(b: EdBuffer, from: number, to: number, blanks: boolean, how?: IndentHow): number | null;
-  /* the classes of FROM..TO inside B's source block in language LANG (its body BODY..END), from the block's own
-     tree: CLS from max(FROM, BODY), named by NAMES; null when it is drawn plain (no tree, no grammar for LANG, a
-     body too long, a failure) */
-  blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number): { cls: Uint8Array; names: string[] } | null;
+  /* Color the visible overlap of a fenced block. PROJECT, if provided, lazily returns the logical
+     code and its viewport bounds; otherwise color physical BODY..END as-is. */
+  blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number,
+    project?: () => { text: string; from: number; to: number }): { cls: Uint8Array; names: string[] } | null;
 }
 /* How Python's statement lines (an @offside grammar's) are indented: by default a line keeps its blanks where
    they are a level Python takes there; 'new', a line just opened, the likeliest level; 'cycle', TAB after TAB, the
@@ -2419,7 +2459,7 @@ interface EdOTApi {
   shiftMarker(p: number, type: 'before' | 'after', pos: number, delLen: number, insLen: number): number;
   killsMarker(p: number, pos: number, delLen: number): boolean;
   hash(text: EdText): number;
-  splitsPair(text: EdText, pos: number): boolean;
+  splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number): boolean;
   undoOps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText): { op: EdTextOperation; partial: boolean };
   undoSteps(group: { cid: unknown; g: unknown }, history: EdOTBatch[], text: EdText, first: number, sliced?: boolean,
     rebased?: (batches: EdOTBatch[]) => void): Generator<void, { op: EdTextOperation; partial: boolean }>;

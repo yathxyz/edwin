@@ -14,12 +14,10 @@
   #f)
 
 (define languages '()
-  "Each declared language, newest first: (MODE FILES INDENT), INDENT #f where the language sets none.")
+  "Each declared language, newest first: (MODE FILES INDENT TABS), INDENT #f and TABS 'inherit when not set.")
 
-(define (language--check mode name files comment indent)
-  "Refuse a declaration whose MODE is not a symbol, whose NAME is not a non-empty string, whose FILES are not a
-non-empty list of non-empty strings each a JavaScript regexp (compiled with no flags, as auto-mode-alist's lookup
-compiles it), or whose INDENT is neither #f nor a positive integer. set-comment-syntax! checks COMMENT."
+(define (language--check mode name files comment indent tabs)
+  "Check the declaration's mode, name, file patterns, indent width and tab style. set-comment-syntax! checks COMMENT."
   (unless (symbol? mode)
     (error "define-language: the mode is not a symbol:" mode))
   (unless (and (string? name) (> (string-length name) 0))
@@ -33,45 +31,49 @@ compiles it), or whose INDENT is neither #f nor a positive integer. set-comment-
             files)
   (unless (or (not indent) (and (exact-integer? indent) (> indent 0)))
     (error "define-language: :indent is neither #f nor a positive integer for" mode indent))
+  (unless (or (eq? tabs 'inherit) (boolean? tabs))
+    (error "define-language: :indent-tabs must be a boolean or 'inherit for" mode tabs))
   (unless (or (not comment) (pair? comment))
     (error "define-language: :comment needs a list (LINE [BLOCK-START BLOCK-END]) for" mode comment)))
 
 (define (language--declare! mode name options)
-  "Record MODE's language, shown as NAME, from OPTIONS, a list of :files, :comment and :indent each followed by its value:
-its entry in languages and its comment syntax replace any earlier ones, and its file patterns replace its
-earlier entries on auto-mode-alist, after the other entries."
-  (let loop ((o options) (files #f) (comment #f) (indent #f))
+  "Record MODE's language, shown as NAME. Its language and comment syntax replace earlier declarations, and
+its file patterns replace earlier ones on auto-mode-alist, after the other entries."
+  (let loop ((o options) (files #f) (comment #f) (indent #f) (tabs 'inherit))
     (cond ((null? o)
-           (language--check mode name files comment indent)
+           (language--check mode name files comment indent tabs)
            ;; With no :comment the mode takes prog-mode's lookup, not an earlier declaration's.
            (if comment
                (apply set-comment-syntax! mode comment)
                (set! comment-syntaxes (filter (lambda (e) (not (eq? (car e) mode))) comment-syntaxes)))
-           (set! languages (cons (list mode files indent)
+           (set! languages (cons (list mode files indent tabs)
                                  (filter (lambda (l) (not (eq? (car l) mode))) languages)))
            (set! auto-mode-alist
                  (append (filter (lambda (e) (not (eq? (cdr e) mode))) auto-mode-alist)
                          (map (lambda (re) (cons re mode)) files))))
           ((not (pair? (cdr o))) (error "define-language: a keyword without a value for" mode (car o)))
-          ((eq? (car o) :files) (loop (cddr o) (cadr o) comment indent))
-          ((eq? (car o) :comment) (loop (cddr o) files (cadr o) indent))
-          ((eq? (car o) :indent) (loop (cddr o) files comment (cadr o)))
+          ((eq? (car o) :files) (loop (cddr o) (cadr o) comment indent tabs))
+          ((eq? (car o) :comment) (loop (cddr o) files (cadr o) indent tabs))
+          ((eq? (car o) :indent) (loop (cddr o) files comment (cadr o) tabs))
+          ((eq? (car o) :indent-tabs) (loop (cddr o) files comment indent (cadr o)))
           (else (error "define-language: unknown option for" mode (car o))))))
 
 (define (language--set-up mode)
-  "Give the current buffer MODE's indent width: TAB's tab stops (tab-width) and > and < (evil-shift-width)."
-  (let* ((l (assq mode languages))
-         (w (and l (caddr l))))
-    (when w
-      (setq-local tab-width w)
-      (setq-local evil-shift-width w))))
+  "Apply MODE's declared indentation settings to the current buffer."
+  (let ((l (assq mode languages)))
+    (when l
+      (let ((w (caddr l)) (tabs (cadddr l)))
+        (when w
+          (setq-local tab-width w)
+          (setq-local evil-shift-width w))
+        (unless (eq? tabs 'inherit) (setq-local indent-tabs-mode tabs))))))
 
 (define-macro (define-language mode name . rest)
-  "(define-language MODE NAME :files REGEXPS [:comment (LINE [BLOCK-START BLOCK-END])] [:indent N] BODY...)
+  "(define-language MODE NAME :files REGEXPS [:comment (LINE [BLOCK-START BLOCK-END])] [:indent N] [:indent-tabs TABS] BODY...)
 declares a language: MODE, shown as NAME, derives from prog-mode; a file whose name matches one of REGEXPS
 (JavaScript regexps, tried on the name as given) opens in it; :comment is its set-comment-syntax!; :indent N
-sets TAB's stops and > and < to N columns in its buffers. BODY runs each time the mode is turned on, after
-prog-mode's. The option values are evaluated. Declaring MODE again replaces all of it."
+sets TAB's stops and > and < to N columns, and :indent-tabs sets indent-tabs-mode (#t, #f, or 'inherit). BODY runs
+each time the mode is turned on, after prog-mode's. The option values are evaluated. Declaring MODE again replaces all of it."
   (let loop ((r rest) (kw '()))
     (if (and (pair? r) (keyword? (car r)))
         (if (pair? (cdr r))
@@ -90,8 +92,7 @@ prog-mode's. The option values are evaluated. Declaring MODE again replaces all 
 ;; its indent rules (src/syntax.ts) is a tab. GDScript's formatter uses tabs too; here it takes spaces.
 (define-language rust-mode "Rust" :files '("\\.rs$") :comment '("//" "/*" "*/") :indent 4)
 (define-language nix-mode "Nix" :files '("\\.nix$") :comment '("#" "/*" "*/") :indent 2)
-(define-language go-mode "Go" :files '("\\.go$") :comment '("//" "/*" "*/") :indent 4
-  (setq-local indent-tabs-mode #t))
+(define-language go-mode "Go" :files '("\\.go$") :comment '("//" "/*" "*/") :indent 4 :indent-tabs #t)
 (define-language c-mode "C" :files '("\\.[ch]$") :comment '("//" "/*" "*/") :indent 4)
 (define-language c++-mode "C++" :files '("\\.(cc|cpp|cxx|hh|hpp|hxx)$") :comment '("//" "/*" "*/") :indent 4)
 (define-language java-mode "Java" :files '("\\.java$") :comment '("//" "/*" "*/") :indent 2)
@@ -122,6 +123,60 @@ prog-mode's. The option values are evaluated. Declaring MODE again replaces all 
 (define-language lisp-mode "Lisp" :files '("\\.(lisp|lsp|cl|asd)$") :comment '(";;" "#|" "|#"))
 (define-language clojure-mode "Clojure" :files '("\\.(clj|cljs|cljc|edn)$") :comment '(";;"))
 (define-language racket-mode "Racket" :files '("\\.rkt$") :comment '(";;" "#|" "|#"))
+
+;;;; Language editing in logical fence bodies
+
+(define (fence-language-mode label)
+  "Return the editing mode for the info-string language LABEL, or #f for a language without an editing mode."
+  (let ((mode (%fence-language-mode-name label)))
+    (and mode (or (eq? mode 'scheme-mode) (assq mode languages)) mode)))
+
+(define (fence-language-setup mode)
+  "Set up the current fileless fence buffer as MODE, without running mode bodies, hooks or file-visit logic."
+  (set-major-mode! mode)
+  (language--set-up mode)
+  (when (lisp-buffer?) (setq-local lispy-enabled #t))
+  mode)
+
+(define (fence-editing-key key state)
+  "Fallback binding for KEY in an editing STATE (#f for Emacs keys without Evil); otherwise #f."
+  (let ((insert? (memq state '(insert replace))))
+    (and (or insert? (not state) (eq? state 'emacs))
+         (cond ((string=? key "TAB") 'indent-for-tab-command)
+               ((string=? key "RET") (if insert? 'evil-newline-and-indent 'newline))
+               (else #f)))))
+
+(define (fence-container-commands)
+  "Commands whose container binding takes priority over a fence language binding."
+  '(save-buffer write-file save-buffers-kill-terminal revert-buffer
+                evil-write evil-write-all evil-save-and-quit evil-save-modified-and-close evil-save-and-quit-all
+                undo undo-redo evil-undo evil-redo
+                babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle
+                markdown-select-code-body markdown-edit-code-body excerpt-visit-source))
+
+(define (fence-editing-commands)
+  "Editing commands inherited from global and Evil maps that operate on one logical fence body."
+  '(self-insert-command clipboard-yank system-clipboard-yank primary-yank yank yank-pop
+                        newline open-line indent-for-tab-command lisp-indent-line indent-region
+                        delete-char delete-backward-char delete-forward-char kill-line kill-word backward-kill-word kill-region
+                        transpose-chars delete-horizontal-space just-one-space delete-trailing-whitespace
+                        upcase-region downcase-region capitalize-region upcase-word downcase-word capitalize-word comment-line
+                        forward-sexp backward-sexp backward-up-list up-list down-list forward-list backward-list
+                        beginning-of-defun end-of-defun transpose-sexps kill-sexp
+                        lispy-slurp lispy-barf lispy-raise-sexp lispy-raise-list lispy-splice lispy-split lispy-join
+                        lispy-convolute-sexp lispy-clone lispy-wrap-round
+                        evil-newline-and-indent evil-open-below evil-open-above evil-jump-item
+                        evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state
+                        evil-normal-state evil-emacs-state evil-visual-insert evil-visual-append
+                        evil-delete evil-change evil-yank evil-delete-char evil-delete-backward-char evil-substitute
+                        evil-delete-line evil-change-line evil-change-whole-line evil-yank-line
+                        evil-delete-whole-lines evil-change-whole-lines evil-yank-whole-lines
+                        evil-shift-right evil-shift-left evil-shift-right-line evil-shift-left-line evil-indent evil-comment-operator
+                        evil-replace-char evil-replace-region evil-replace-backspace evil-delete-backward-word evil-delete-back-to-indentation
+                        evil-upcase evil-downcase evil-invert-char evil-invert-case evil-rot13 evil-increment evil-decrement
+                        evil-join evil-join-whitespace evil-join-lines evil-paste-before evil-paste-after evil-visual-paste
+                        evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
+                        completion-at-point corfu-next corfu-previous corfu-insert corfu-quit yas-expand yas-insert-snippet))
 
 ;;;; Formatters: format-buffer (SPC b f, src/format.ts) runs the buffer's mode's formatter
 

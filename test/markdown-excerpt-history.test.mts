@@ -145,3 +145,49 @@ for (const where of ['source', 'excerpt']) {
     assert.equal(source.text, note, 'the prior source edit is still present in history');
   });
 }
+
+test('whole-row paste keeps before markers at logical BOL in both views of the same fence', async () => {
+  const opener = '> ~~~python\n', closer = '\n> ~~~\n';
+  const note = opener + ' >abc' + closer;
+  const { source, view } = await openNote(note, opener.length);
+  const sibling = Ed.makeFenceExcerpt(source, opener.length, 'Sibling of quoted body');
+  const before = [view.marker(0, 'before'), sibling.marker(0, 'before')];
+  const after = [view.marker(0, 'after'), sibling.marker(0, 'after')];
+  await paste('X\n');
+  assert.equal(source.text, opener + '> X\n >abc' + closer);
+  assert.equal(view.text, 'X\nabc');
+  assert.equal(sibling.text, view.text);
+  assert.deepEqual(before.map(m => m.pos), [0, 0]);
+  assert.deepEqual(after.map(m => m.pos), [2, 2]);
+});
+
+for (const surface of ['source', 'excerpt']) {
+  test(`undo via the ${surface} restores displaced view markers without reattaching a released marker`, async () => {
+    const note = prefix + 'abcdef' + suffix, changed = prefix + 'af' + suffix;
+    const { source, view, main } = await openNote(note, prefix.length);
+    const sibling = Ed.makeFenceExcerpt(source, prefix.length, 'Sibling for marker history');
+    const markers = [view.marker(3, 'before'), sibling.marker(3, 'before')];
+    const detached = sibling.marker(3, 'before'), moved = sibling.marker(3, 'before');
+    const reattached = sibling.marker(3, 'before');
+    ev('(delete-region 2 6)');
+    assert.equal(source.text, changed);
+    assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), [[1, true], [1, true]]);
+    detached.release();
+    moved.set(sibling, 0);
+    reattached.release();
+    reattached.set(sibling, 1);
+    if (surface === 'source') Ed.selectWindow(main);
+    await command('undo');
+    assert.equal(source.text, note, E.echo);
+    assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), [[3, false], [3, false]]);
+    assert.equal(detached.pos, null);
+    assert.equal(moved.pos, 0);
+    assert.equal(reattached.pos, 1);
+    await command('undo-redo');
+    assert.equal(source.text, changed, E.echo);
+    assert.deepEqual(markers.map(m => [m.pos, !!m.dead]), [[1, true], [1, true]]);
+    assert.equal(detached.pos, null);
+    assert.equal(moved.pos, 0);
+    assert.equal(reattached.pos, 1);
+  });
+}

@@ -177,7 +177,21 @@ class SrcLoc {
   }
   plain() { return { file: this.file, line: this.line, col: this.col }; }
 }
-const locs = new WeakMap<object, SrcLoc>();          // pair -> SrcLoc
+/* Most retained source cells are arguments, not call sites. Store their two
+   coordinates in the cell itself; materialize a shareable location only for
+   the compiler or debugger that asks. Ordinary cons cells stay two-field pairs. */
+class ReadPair extends Pair {
+  #source: SrcInfo | SrcLoc;
+  #off: number;
+  constructor(car: SchemeValue, cdr: SchemeValue, info: SrcInfo, off: number) {
+    super(car, cdr); this.#source = info; this.#off = off;
+  }
+  location() {
+    return this.#source instanceof SrcLoc ? this.#source : this.#source = new SrcLoc(this.#source, this.#off);
+  }
+}
+const expandedLocations = new WeakMap<Pair, SrcLoc>();
+const pairLocation = (p: object) => p instanceof ReadPair ? p.location() : p instanceof Pair ? expandedLocations.get(p) : undefined;
 /* A hash table whose object keys are held weakly (a WeakMap); other keys (numbers, strings,
    booleans) are held strongly in the Map itself. Iteration (keys, ->alist, walk, count) yields the
    strong entries, then the weak entries whose keys are still alive, so an entry can vanish between
@@ -445,7 +459,6 @@ const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
   let i = 0;
   const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col);
-  const mark = <P extends object>(p: P, off: number) => { locs.set(p, new SrcLoc(info, off)); return p; };
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
@@ -510,10 +523,9 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     const cp = src.codePointAt(i)!; i += cp > 0xffff ? 2 : 1; return mkchar(cp);
   }
   function located(items: SchemeValue[], offs: number[], start: number, tail: SchemeValue) {
-    const l = listOf(items, tail);
-    let p = l;
-    for (let k = 0; p instanceof Pair && k < items.length; k++, p = p.cdr) mark(p, k === 0 ? start : offs[k]);
-    return l;
+    let p = tail;
+    for (let k = items.length - 1; k >= 0; k--) p = new ReadPair(items[k], p, info, k === 0 ? start : offs[k]);
+    return p;
   }
   function readList(close: string): SchemeValue {
     const start = i;
@@ -533,7 +545,10 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
       items.push(form());
     }
   }
-  function quoted(head: Sym, at: number) { skip(); const off = i, x = form(); const p = new Pair(head, new Pair(x, NIL)); mark(p.cdr as Pair, off); return mark(p, at); }
+  function quoted(head: Sym, at: number) {
+    skip(); const off = i, x = form();
+    return new ReadPair(head, new ReadPair(x, NIL, info, off), info, at);
+  }
   function form(): SchemeValue {
     skip();
     if (i >= src.length) eof();
@@ -590,7 +605,7 @@ function readInput(src: string): SchemeInputStatus {
 }
 /* The source location of a pair read or a procedure's lambda form: { file, line, col } or null. */
 function sourceLocation(x: SchemeValue | SrcLoc) {
-  const l = typeof x === 'function' ? (x as SchemeProcedure).loc as SrcLoc | null | undefined : x instanceof SrcLoc ? x : x && typeof x === 'object' ? locs.get(x) : null;
+  const l = typeof x === 'function' ? (x as SchemeProcedure).loc as SrcLoc | null | undefined : x instanceof SrcLoc ? x : x && typeof x === 'object' ? pairLocation(x) : null;
   return l ? l.plain() : null;
 }
 
@@ -1264,7 +1279,9 @@ function compiledExpansion(x: Pair, scope: Scope | null): SchExpansion | undefin
     if (!m) return undefined;
     if (scan) scan.macros.push([x.car, lookup(scope, x.car)]);
     const exp = expandMacro(m, x, scope);
-    if (exp instanceof Pair && !locs.has(exp)) { const l = locs.get(x); if (l) locs.set(exp, l); }
+    if (exp instanceof Pair && !(exp instanceof ReadPair) && !expandedLocations.has(exp)) {
+      const l = pairLocation(x); if (l) expandedLocations.set(exp, l);
+    }
     entry = { form: exp, definition: definitionKind(exp, scope) };
     if (livePass) (livePass.recipe.expanded ??= new WeakMap()).set(x, entry);
   }
@@ -1390,7 +1407,7 @@ function compileBody<N>(forms: SchemeValue, scope: Scope | null, tail: boolean,
   if (forms instanceof Pair && forms.cdr === NIL) {
     reserve(forms.car);
     const node = compile(forms.car, scope, tail);
-    const loc = step && !(forms.car instanceof Pair) && locs.get(forms);
+    const loc = step && !(forms.car instanceof Pair) && pairLocation(forms);
     return loc ? step!(node, loc, scope) : node;
   }
   function head(form: SchemeValue): SchemeValue {
@@ -1423,7 +1440,7 @@ function compileBody<N>(forms: SchemeValue, scope: Scope | null, tail: boolean,
         let node = nodes[i] ?? (begin ? begin(last) : compile(form, scope, last));
         if (step) {
           const cell = c as Pair;
-          const loc = begin ? locs.get(form as Pair) : !(form instanceof Pair) ? locs.get(cell.car instanceof Pair ? cell.car : cell) : undefined;
+          const loc = begin ? pairLocation(form as Pair) : !(form instanceof Pair) ? pairLocation(cell.car instanceof Pair ? cell.car : cell) : undefined;
           if (loc) node = step(node, loc, scope);
           c = cell.cdr;
         }
@@ -1553,7 +1570,7 @@ function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
   const fc = comp(form.car, scope, false);
   const argcs = arr(form.cdr).map(a => comp(a, scope, false));
   const n = argcs.length;
-  const loc = locs.get(form) || null;
+  const loc = pairLocation(form) || null;
   if (tail) {
     if (n === 0) return env => new TailCall(fc(env), [], loc);
     if (n === 1) return env => new TailCall(fc(env), [argcs[0](env)], loc);
@@ -1625,7 +1642,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         // (define (name . params) body...) and curried (define ((name a) b) ...)
         let nameSpec = target.car, params = target.cdr, bodyForms = (x.cdr as Pair).cdr;
         while (nameSpec instanceof Pair) { bodyForms = list(new Pair(S.lambda, new Pair(params, bodyForms))); params = nameSpec.cdr; nameSpec = nameSpec.car; }
-        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, locs.get(x));
+        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, pairLocation(x));
         return compSet(nameSpec, lam, scope, true);
       }
       if (!isId(target)) throw new SchemeError('syntax-error', 'define: bad target ' + write(strip(target)));
@@ -1635,8 +1652,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       return compSet(target, comp(valForm, scope, false), scope, true, doc);
     }
     case 'set!': need(2); return compSet(a[0], comp(a[1], scope, false), scope, false);
-    case 'lambda': need(1); return makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, locs.get(x));
-    case 'named-lambda': { need(1); const spec = a[0] as Pair; return makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, locs.get(x)); }
+    case 'lambda': need(1); return makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, pairLocation(x));
+    case 'named-lambda': { need(1); const spec = a[0] as Pair; return makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, pairLocation(x)); }
     case 'begin': return body(x.cdr, scope, tail);
     case 'let': {
       need(1);
@@ -1644,7 +1661,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
         // named let
         const nm = a[0], bindings = arr(a[1]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? UNSPEC : (b.cdr as Pair).car] : [b, UNSPEC]);
         const loopScope = new Scope(scope, [nm]);
-        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, locs.get(x));
+        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, pairLocation(x));
         const inits = bindings.map(b => comp(b[1] === UNSPEC ? false : b[1], scope, false));
         return env => { const frame: SchFrame = [env, null]; const f = lam(frame); frame[1] = f; const args = inits.map(i => i(env)); return tail ? new TailCall(f, args) : callProc(f, args); };
       }
@@ -1759,7 +1776,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       need(2);
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
-      const lam = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x)) : comp(a[1], scope, false);
+      const lam = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, pairLocation(x)) : comp(a[1], scope, false);
       const proc = lam(null);
       const m: SchProcMacro = { kind: 'proc', proc };
       installMacro(x, scope, nameId, m);
@@ -1894,7 +1911,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       };
     }
     case 'case-lambda': {
-      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x)));
+      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, pairLocation(cl as Pair) || pairLocation(x)));
       return env => {
         const fs = clauses.map(c => c(env));
         const pick = (args: SchemeValue[]) => {
@@ -2331,7 +2348,7 @@ function* unboundRefG(box: Box, name: string): SchemeGen {
 function compG(x: SchemeValue, scope: Scope | null, tail: boolean): SchGNode {
   if (isId(x)) { if (isKeyword(baseName(x))) return D1(K(baseName(x))); return compRefG(x, scope); }
   if (!(x instanceof Pair)) return D1(K(constantValue(x)));
-  const loc = livePass?.instrument ? locs.get(x) : undefined;
+  const loc = livePass?.instrument ? pairLocation(x) : undefined;
   const exp = compiledExpansion(x, scope);
   const sf = exp ? null : special(scope, x.car);
   const c = exp ? compG(exp.form, scope, tail) : sf ? compSpecialG(sf, x, scope, tail) : compCallG(x, scope, tail);
@@ -2370,7 +2387,7 @@ function sequenceG(compiled: SchGNode[]): SchGNode {
 function compCallG(form: Pair, scope: Scope | null, tail: boolean): SchGNode {
   const fc = compG(form.car, scope, false);
   const argcs = arr(form.cdr).map(a => compG(a, scope, false));
-  const n = argcs.length, loc = locs.get(form) || null;
+  const n = argcs.length, loc = pairLocation(form) || null;
   const argsD = argcs.every(c => c.d);
   const cooperative = livePass?.cooperative, instrumented = livePass?.instrument;
   const lexical = cooperative ? stepScope(scope) : undefined;
@@ -2503,7 +2520,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
     case 'quote': need(1); return D1(K(compiledQuote(x, a[0])));
     case 'break': {
       noteBreak(a);
-      const loc = locs.get(x) ?? null, lexical = stepScope(scope);
+      const loc = pairLocation(x) ?? null, lexical = stepScope(scope);
       return function* (env) {
         const stepper = breakpointStepper();
         if (stepper) yield* pauseLive(stepper, 'break', loc, lexical, env);
@@ -2523,7 +2540,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (target instanceof Pair) {
         let nameSpec = target.car, params = target.cdr, bodyForms = (x.cdr as Pair).cdr;
         while (nameSpec instanceof Pair) { bodyForms = list(new Pair(S.lambda, new Pair(params, bodyForms))); params = nameSpec.cdr; nameSpec = nameSpec.car; }
-        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, locs.get(x), true);
+        const lam = makeLambda(params, bodyForms, scope, baseName(nameSpec as SchId).name, pairLocation(x), true);
         return D1(compSet(nameSpec, lam, scope, true));
       }
       if (!isId(target)) throw new SchemeError('syntax-error', 'define: bad target ' + write(strip(target)));
@@ -2533,15 +2550,15 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       return compSetG(target, compG(valForm, scope, false), scope, true, doc);
     }
     case 'set!': need(2); return compSetG(a[0], compG(a[1], scope, false), scope, false);
-    case 'lambda': need(1); return D1(makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, locs.get(x), true));
-    case 'named-lambda': { need(1); const spec = a[0] as Pair; return D1(makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, locs.get(x), true)); }
+    case 'lambda': need(1); return D1(makeLambda(a[0], (x.cdr as Pair).cdr, scope, null, pairLocation(x), true));
+    case 'named-lambda': { need(1); const spec = a[0] as Pair; return D1(makeLambda(spec.cdr, (x.cdr as Pair).cdr, scope, baseName(spec.car as SchId).name, pairLocation(x), true)); }
     case 'begin': return bodyG(x.cdr, scope, tail);
     case 'let': {
       need(1);
       if (isId(a[0])) {
         const nm = a[0], bindings = arr(a[1]).map(b => b instanceof Pair ? [b.car, b.cdr === NIL ? UNSPEC : (b.cdr as Pair).car] : [b, UNSPEC]);
         const loopScope = new Scope(scope, [nm]);
-        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, locs.get(x), true);
+        const lam = makeLambda(listOf(bindings.map(b => b[0])), ((x.cdr as Pair).cdr as Pair).cdr, loopScope, baseName(nm).name, pairLocation(x), true);
         const inits = bindings.map(b => compG(b[1] === UNSPEC ? false : b[1], scope, false));
         const n = inits.length;
         const lexical = livePass?.cooperative ? stepScope(scope) : undefined;
@@ -2736,7 +2753,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const target = a[0];
       const nameId = target instanceof Pair ? target.car : target;
       if (replayMacro(x, scope, nameId)) return D1(K(baseName(nameId)));
-      const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, locs.get(x), true)(null) : syncNode(compG(a[1], scope, false), null);
+      const proc = target instanceof Pair ? makeLambda(target.cdr, (x.cdr as Pair).cdr, scope, baseName(nameId as SchId).name, pairLocation(x), true)(null) : syncNode(compG(a[1], scope, false), null);
       const m: SchProcMacro = { kind: 'proc', proc };
       installMacro(x, scope, nameId, m);
       return D1(K(baseName(nameId)));
@@ -2895,7 +2912,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       });
     }
     case 'case-lambda': {
-      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, locs.get(cl as Pair) || locs.get(x), true));
+      const clauses = a.map(cl => makeLambda((cl as Pair).car, (cl as Pair).cdr, scope, null, pairLocation(cl as Pair) || pairLocation(x), true));
       return D1(env => {
         const fs = clauses.map(c => c(env));
         const pick = (args: SchemeValue[]) => { for (const g of fs) if (args.length === g.arity || (g.rest && args.length >= g.arity) || (args.length >= g.arity && args.length <= g.arity + (g.optional || 0))) return g; throw new SchemeError('wrong-number-of-arguments', 'case-lambda: no clause for ' + args.length + ' arguments'); };

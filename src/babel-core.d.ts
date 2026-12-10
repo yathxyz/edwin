@@ -8,11 +8,36 @@ interface BabelAttrs {
 }
 interface BabelFenceCandidate {
   pos: number;
+  next: number; // Next row in the same position space (offsets for Markdown, line indices for Babel)
+  line: string;
+  continuation: boolean;
+}
+type BabelFenceContainer = number | '>'; // List continuation width, or a quote marker
+interface BabelFenceDelimiter extends BabelFenceCandidate {
+  prefix: string;
+  quotePadding?: readonly number[];
+  containers: BabelFenceContainer[];
   indent: number;
   ch: string;
   len: number;
   open: boolean;
   close: boolean;
+}
+interface BabelFenceRange {
+  opener: BabelFenceDelimiter;
+  closer: BabelFenceDelimiter | null;
+  limit: number; // Closer, lost container line, or sentinel past the last line
+}
+interface BabelFenceRows {
+  end: number;
+  read(pos: number): { text: string; next: number };
+  previous(pos: number): number;
+}
+interface BabelFenceResume {
+  floor: number; // Start of prose after the last completed range
+  seed: BabelFenceContainer[];
+  afterRange?(floor: number, seed: BabelFenceContainer[]): boolean;
+  beforeOpener?(opener: BabelFenceDelimiter): boolean;
 }
 interface EdFenceBody {
   open: number;              // 0-based UTF-16 line starts in the source
@@ -21,6 +46,9 @@ interface EdFenceBody {
   end: number;
   lang: string;
   terminator: string;        // Original separator, or '' if opener and closer are adjacent
+  prefix: string;            // Canonical continuation before a logical body line
+  minIndent: number;         // Required list spaces after the last quote; blank rows may omit them
+  quotePadding?: readonly number[]; // Optional spaces before each quote marker in the canonical prefix
   openToken: number;         // Half-open spans of the original delimiter runs
   openTokenEnd: number;
   closeToken: number;
@@ -74,11 +102,13 @@ interface BabelLisp<V> {
   absent(value: V): boolean;
 }
 interface BabelCoreApi {
-  fenceCandidate(line: string, pos: number, markdown?: RegExp): BabelFenceCandidate | null;
-  fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number): BabelFenceCandidate[];
-  fenceInfo(line: string, fence: BabelFenceCandidate): BabelAttrs & { lang: string };
+  fenceCandidate(line: string, pos: number, next: number): BabelFenceCandidate | null;
+  fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
+    initial?: BabelFenceDelimiter, resume?: BabelFenceResume): BabelFenceRange[];
+  fenceInfo(line: string, fence: BabelFenceDelimiter): BabelAttrs & { lang: string };
+  fenceLinePrefix(line: string, prefix: string, minIndent?: number, quotePadding?: readonly number[]): number | null;
   fenceContentEnd(text: BabelFenceText, start: number, close: number): number;
-  fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody;
+  fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceDelimiter, closer: BabelFenceDelimiter): EdFenceBody;
   frontMatterFrom(text: BabelFenceText): number;
   parse(text: string): BabelParsed;
   resultText(id: string | null, payload: string, error: boolean, image?: boolean): string;

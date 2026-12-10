@@ -253,7 +253,7 @@ in
   edwin-markdown = suite "markdown" [ "markdown*.test.mts" ];
   edwin-markdown-gen = pkgs.runCommand "edwin-markdown-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/markdown-fence-body.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts
+    node --test ${edwin}/edwin/test/markdown-fence*.test.mts ${edwin}/edwin/test/markdown-excerpt*.test.mts
     touch $out
   '';
 

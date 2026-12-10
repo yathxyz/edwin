@@ -1,5 +1,8 @@
 /* Lmacs primitives: the editor as seen from Lisp, plus the built-in commands and startup. */
-interface EdApi { pushKill(text: string): void }
+interface EdApi {
+  pushKill(text: string): void;
+  splitsEditingUnit(t: EdText, pos: number): boolean;
+}
 
 (function () {
 'use strict';
@@ -140,6 +143,26 @@ alias('recenter-top-bottom', 'recenter');
 
 /* ---------- insertion and deletion ---------- */
 const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signal('wrong-type-argument', 'insert: expected a string or character, got', x);
+const splitsCRLF = (t: EdText, p: number) => t.charCodeAt(p) === 10 && t.charCodeAt(p - 1) === 13;
+function lineTerminator(b: EdBuffer) {
+  const t = b.rope, e = Ed.eol(t, b.pt);
+  if (e < t.length) return splitsCRLF(t, e) ? '\r\n' : '\n';
+  // The last logical row excludes the separator that keeps the closer on its own row.
+  const fence = b.excerpt && Ed.excerptBounds(b), source = b.excerpt?.source;
+  if (fence && source) return fence.terminator || (splitsCRLF(source.rope, fence.start - 1) ? '\r\n' : '\n');
+  return b.pt > 0 && splitsCRLF(t, t.lastIndexOf('\n', b.pt - 1)) ? '\r\n' : '\n';
+}
+D('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using the current line ending; non-#f STAY leaves point before them.', ([n, stay]) => {
+  const count = optNum(n, 1);
+  if (count <= 0) return false;
+  const b = cur(), text = lineTerminator(b).repeat(count), p = b.pt;
+  // Some motions (including the end of a folded row) still land on the LF.
+  const at = splitsCRLF(b.rope, p) ? p - 1 : p;
+  if (at === p) Ed.insertText(b, text);
+  else Ed.replaceText(b, at, at, text);
+  b.pt = truthy(stay ?? false) ? at : at + text.length;
+  return false;
+});
 D('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
 D('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
 D('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
@@ -147,12 +170,25 @@ D('replace-region', 'START END TEXT', 'Replace the accessible region between STA
   const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
 });
 D('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
-CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative).', ([n]) => {
-  const b = cur(); n = num(n);
-  const e = b.pt + (n as number);
-  if (e > b.rope.length) signal('end-of-buffer');
-  if (e < 0) signal('beginning-of-buffer');
-  Ed.deleteText(b, b.pt, e); return false;
+function splitsEditingUnit(t: EdText, p: number) {
+  return splitsCRLF(t, p) || globalThis.EdOT.splitsPair(t, p);
+}
+Ed.splitsEditingUnit = splitsEditingUnit;
+CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative). Count CRLF as one character.', ([n]) => {
+  const b = cur(), t = b.rope, count = num(n);
+  if (!count) return false;
+  const step = Math.sign(count), lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const start = splitsEditingUnit(t, b.pt) ? b.pt - step : b.pt;
+  if (start + Math.max(0, count) > hi) signal('end-of-buffer');
+  if (start + Math.min(0, count) < lo) signal('beginning-of-buffer');
+  let end = start;
+  for (let k = Math.abs(count); k > 0; k--) {
+    end += step;
+    if (splitsEditingUnit(t, end)) end += step;
+    if (end > hi) signal('end-of-buffer');
+    if (end < lo) signal('beginning-of-buffer');
+  }
+  Ed.deleteText(b, start, end); return false;
 });
 D('buffer-substring', 'START END', 'Text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return b.rope.slice(a, z); });
 alias('buffer-substring-no-properties', 'buffer-substring');
@@ -388,12 +424,16 @@ CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without 
 });
 alias('copy-region-as-kill', 'kill-ring-save');
 /* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
-let nativeYank: { buffer: EdBuffer; start: number; end: number; ver: number } | null = null;
+let lastYank: { buffer: EdBuffer; start: number; end: number; ver: number; valid: (() => boolean) | null } | null = null;
 function insertYank(text: string) {
   const b = cur(), start = b.pt;
   b.mark = start;
   Ed.insertText(b, text);
-  if (E.frame?.backend?.clipboard) nativeYank = { buffer: b, start, end: b.pt, ver: b.ver };
+  lastYank = null;
+  if (b.excerpt || E.frame?.backend?.clipboard) {
+    const end = b.pt;
+    Ed.afterTextPublication(b, () => { lastYank = { buffer: b, start, end, ver: b.ver, valid: Ed.captureFenceTarget() }; });
+  }
   E.thisCommand = intern('yank');
   return false;
 }
@@ -419,10 +459,11 @@ CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most rece
 });
 CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(), last = nativeYank;
+  const b = cur(), last = lastYank;
   let s, e;
-  if (E.frame?.backend?.clipboard && !globalThis.EdCursors?.replaying()) {
-    if (!last || last.buffer !== b || last.ver !== b.ver) return signal('user-error', 'The last yank is no longer here');
+  if ((last || b.excerpt || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
+    if (!last || last.buffer !== b || last.ver !== b.ver || (last.valid && !last.valid()))
+      return signal('user-error', 'The last yank is no longer here');
     s = last.start; e = last.end;
   } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
   Ed.deleteText(b, s, e); b.pt = s; b.mark = s;
@@ -451,7 +492,7 @@ D('saved-file-names', '[UNVISITED]', 'Names in the saved-file store. With UNVISI
   return files.filter(file => !visited.has(file));
 });
 D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does not change).', ([b]) => { E.current = Ed.toBuffer(b); return E.current; });
-D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the raw fenced body at POSITION in SOURCE.', ([s, p, n]) => {
+D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the logical fenced body at POSITION in SOURCE.', ([s, p, n]) => {
   const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
 });
 D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt, even if its owner is gone?', ([b]) => !!Ed.toBuffer(b).excerpt);
@@ -459,7 +500,7 @@ D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is
   const source = Ed.toBuffer(b).excerpt?.source; return source && E.buffers.includes(source) ? source : false;
 });
 D('excerpt-source-position', '', 'Source position corresponding to point in this excerpt, or #f when no longer available.', () => {
-  const b = cur(), body = b.excerpt && Ed.excerptBounds(b); return body ? body.start + clampPos(b, b.pt) + 1 : false;
+  const b = cur(), p = Ed.excerptSourcePoint(b, b.pt); return p === null ? false : p + 1;
 });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => { cur().modified = truthy(f); return f; });
@@ -513,7 +554,7 @@ for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode'
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current;
   try { return L.apply(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 });
 D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([bufArg, f]) => {
   const saved = E.current;
@@ -526,7 +567,7 @@ saveExcursion.slicesCalls = true;
 saveExcursion.gen = function* ([f]) {
   const b = cur(), p = b.pt, w = E.current;
   try { return yield* L.S.applyG(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 };
 const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
 withCurrentBuffer.slicesCalls = true;
@@ -675,9 +716,8 @@ D('%dispatch-selected-command', 'COMMAND AFTER', 'Run COMMAND in the current com
   E.keepPrefix = true;
   E.thisCommand = s; E.thisKeys = '';
   E.echo = '';
-  const invoke = () => Ed.callInteractively(s);
   try {
-    await (globalThis.EdCursors?.run(s, cur(), invoke) ?? invoke());
+    await Ed.runSelectedCommand(s);
     return L.apply(L.toFn(after), []);
   } finally { E.keepPrefix = false; }
 });
@@ -944,30 +984,185 @@ D('scan-syntax', 'KIND POSITION DIRECTION', 'Scan from POSITION within the acces
   if (k !== 'sexp' && k !== 'enclosing-list' && k !== 'list-entry' && k !== 'list' && k !== 'defun-start')
     return signal('wrong-type-argument', 'Unknown syntax scan kind', kind);
   if (typeof d !== 'number' || (d !== 1 && d !== -1)) return signal('wrong-type-argument', 'Scan direction must be 1 or -1', d);
-  const found = Ed.scanSyntax(b, k, pos(b, p), d);
+  const at = pos(b, p);
+  if (k === 'defun-start') {
+    const defs = definitionRanges(b);
+    if (defs) {
+      const def = d > 0 ? defs.find(([s]) => s > at) : defs.findLast(([s]) => s <= at);
+      return def ? def[0] + 1 : false;
+    }
+  }
+  const found = k !== 'defun-start' && !Ed.isLisp(b) && Ed.modeChain(b.mode).includes('prog-mode')
+    ? scanCodeSyntax(b, k, at, d) : Ed.scanSyntax(b, k, at, d);
   return found === null ? false : found + 1;
+});
+/* The non-tree expression fallback in a programming language: a bracketed group, a string, a word, or one
+   punctuator. The Lisp scanner instead uses its dialect's quote prefixes and atom rules. */
+const CODE_OPEN = '([{', CODE_CLOSE = ')]}', CODE_WORD = /[\p{ID_Continue}_]/u;
+function insideScalar(t: EdText, at: number) {
+  return (t.charCodeAt(at) & 0xfc00) === 0xdc00 && (t.charCodeAt(at - 1) & 0xfc00) === 0xd800;
+}
+function splitsCodeToken(t: EdText, cls: Uint8Array, at: number) {
+  if (insideScalar(t, at) || cls[at - 1] === Ed.C.STR && cls[at] === Ed.C.STR) return true;
+  const word = (p: number) => cls[p] === Ed.C.PLAIN && CODE_WORD.test(String.fromCodePoint(t.codePointAt(p)!));
+  return word(at - (insideScalar(t, at - 1) ? 2 : 1)) && word(at);
+}
+function codeSexp(t: EdText, cls: Uint8Array, k: number, dir: 1 | -1, lo: number, hi: number) {
+  const c = Ed.C, from = dir > 0 ? CODE_OPEN : CODE_CLOSE, to = dir > 0 ? CODE_CLOSE : CODE_OPEN;
+  const inside = (p: number) => lo <= p && p < hi;
+  const ch = t.charAt(k), bracket = from.indexOf(ch);
+  if (cls[k] === c.STR) {
+    do { k += dir; } while (inside(k) && cls[k] === c.STR);
+  } else if (bracket >= 0) {
+    const stack = [bracket];
+    for (k += dir; inside(k); k += dir) {
+      if (cls[k] !== c.PLAIN) continue;
+      const x = t.charAt(k), a = from.indexOf(x), z = to.indexOf(x);
+      if (a >= 0) stack.push(a);
+      else if (z >= 0) {
+        if (stack.pop() !== z) return null;
+        if (!stack.length) return dir > 0 ? k + 1 : k;
+      }
+    }
+    return null;
+  } else if (to.includes(ch)) return null;
+  else {
+    /* A non-word is one scalar; a Python identifier can itself contain supplementary letters. */
+    for (let first = true; inside(k); first = false) {
+      const start = dir < 0 && k > lo && insideScalar(t, k) ? k - 1 : k;
+      const cp = t.codePointAt(start)!;
+      const word = cls[start] === c.PLAIN && CODE_WORD.test(String.fromCodePoint(cp));
+      if (!first && !word) break;
+      k = dir > 0 ? start + (cp > 0xffff ? 2 : 1) : start - 1;
+      if (!word) break;
+    }
+  }
+  return dir > 0 ? k : k + 1;
+}
+function scanCodeSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-entry' | 'list', p: number, dir: 1 | -1) {
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const [line, open, close] = arr(L.call('comment-syntax', [])).map(c => typeof c === 'string' ? c : null);
+  const cls = Ed.codeLexOf(b, line ?? null, open ?? null, close ?? null), C = Ed.C;
+  let k = dir > 0 ? p : p - 1;
+  if (kind !== 'sexp') {
+    const entered = dir > 0 ? CODE_OPEN : CODE_CLOSE, exited = dir > 0 ? CODE_CLOSE : CODE_OPEN;
+    const stack: number[] = [];
+    for (; lo <= k && k < hi; k += dir) {
+      if (cls[k] !== C.PLAIN) continue;
+      const ch = t.charAt(k), a = entered.indexOf(ch), z = exited.indexOf(ch);
+      if (a >= 0) {
+        if (kind === 'list') return codeSexp(t, cls, k, dir, lo, hi);
+        if (kind === 'list-entry') return dir > 0 ? k + 1 : k;
+        stack.push(a);
+      } else if (z >= 0) {
+        if (!stack.length) return kind !== 'enclosing-list' ? null : dir > 0 ? k + 1 : k;
+        if (stack.pop() !== z) return null;
+      }
+    }
+    return null;
+  }
+  while (lo <= k && k < hi && (cls[k] === C.CMT || (cls[k] === C.PLAIN && /\s/u.test(t.charAt(k))))) k += dir;
+  if (k < lo || k >= hi) return null;
+  // An unanchored parent isn't the next expression, and a lone root is ambiguous.
+  // Leave strings to the lexer: a grammar may offer just a quote as a named node.
+  const ranges = Ed.host.syntax && cls[k] !== C.STR ? Ed.syntax?.nodes(b, k, k + 1) : null;
+  if (ranges && !(ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === t.length)) {
+    for (const [s, e] of ranges) {
+      if (s < lo || e > hi) continue;
+      if (dir > 0 && s === k && e > k) return e;
+      if (dir < 0 && e === k + 1 && s <= k) return s;
+    }
+  }
+  const q = codeSexp(t, cls, k, dir, lo, hi);
+  if (q === null || q < lo || q > hi) return null;
+  // A restriction is not a token boundary: don't transpose half a word or string.
+  const start = dir > 0 ? k : q, end = dir > 0 ? q : k + 1;
+  return start === lo && lo > 0 && splitsCodeToken(t, cls, lo) ||
+    end === hi && hi < t.length && splitsCodeToken(t, cls, hi) ? null : q;
+}
+/* Without useful tags, a Python defun is a def (including async def) or class suite. Find its end at the last
+   code line before the next statement at its indentation or less. A comment, triple-quoted string or
+   continuation cannot introduce a new definition or dedent an enclosing suite. */
+function pythonDefuns(b: EdBuffer) {
+  const t = b.rope, hi = t.length, cls = Ed.codeLexOf(b, '#', null, null);
+  const defs: { s: number; e: number; indent: number }[] = [], stack: typeof defs = [];
+  let depth = 0, continued = false, prevEnd = 0;
+  for (let ls = 0; ls < hi;) {
+    const le = Math.min(hi, Ed.eol(t, ls)), end = le < hi ? le + 1 : le;
+    let p = ls;
+    while (p < le && /[ \t\r]/.test(t.charAt(p))) p++;
+    const string = ls > 0 && cls[ls - 1] === Ed.C.STR;
+    if (p < le && cls[p] !== Ed.C.CMT && !string && depth === 0 && !continued) {
+      const indent = Ed.column(t, p);
+      while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop()!.e = prevEnd;
+      if (cls[p] === Ed.C.PLAIN && /^(?:(?:async[ \t]+)?def|class)[ \t]+\S/.test(t.slice(p, Math.min(le, p + 64)))) {
+        const def = { s: ls, e: end, indent };
+        defs.push(def); stack.push(def);
+      }
+    }
+    let last = '';
+    for (let i = p; i < le; i++) {
+      if (cls[i] === Ed.C.CMT) break;
+      if (cls[i] === Ed.C.STR) { last = '"'; continue; }
+      const c = t.charAt(i);
+      if (CODE_OPEN.includes(c)) depth++;
+      else if (depth && CODE_CLOSE.includes(c)) depth--;
+      if (!/[ \t\r]/.test(c)) last = c;
+    }
+    continued = last === '\\';
+    if (last || string) prevEnd = end;
+    ls = end;
+  }
+  for (const def of stack) def.e = prevEnd;
+  return defs;
+}
+/* Grammar ranges are authoritative where present; Python can also find real headers/suites from its lexer. */
+function definitionRanges(b: EdBuffer): [number, number][] | null {
+  if (Ed.isLisp(b)) return null;
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const tagged = Ed.syntax?.definitions(b);
+  const ranges: [number, number][] = [];
+  if (tagged?.length) {
+    for (const [s, e] of tagged) {
+      if (s < lo || e > hi) continue;
+      const ls = Ed.bol(t, s), le = Ed.eol(t, e);
+      ranges.push([ls >= lo && /^[ \t]*$/.test(t.slice(ls, s)) ? ls : s,
+        le < hi && /^[ \t\r]*$/.test(t.slice(e, le)) ? le + 1 : e]);
+    }
+  } else if (b.mode === 'python-mode') {
+    for (const { s, e } of pythonDefuns(b)) if (s >= lo && e <= hi) ranges.push([s, e]);
+  } else if (!tagged) return null;
+  return ranges;
+}
+D('syntax-definition-ranges', '', 'Vector of accessible language definition extents in source order, or #f to use structural Lisp forms.', () => {
+  const spans = definitionRanges(cur());
+  if (!spans) return false;
+  for (const span of spans) { span[0]++; span[1]++; }
+  return spans;
 });
 CMD('lisp-indent-line', '*', '', 'Indent the current line as Lisp code.', () => { Ed.indentLine(cur()); return false; });
 L.defvar('tab-always-indent', intern('complete'), "TAB indents; 'complete also completes the word at point once the line is indented, as corfu does on the desktop.");
 L.defvar('indent-tabs-mode', true, 'Non-#f: TAB in a text buffer inserts a tab character; #f: spaces up to the next tab-width stop.');
 L.defvar('tab-width', 8, 'Columns between tab stops for the spaces TAB inserts when indent-tabs-mode is #f.');
-CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else indent the line in Scheme buffers and in buffers whose grammar has indent rules; when it is already indented, or elsewhere after a word, complete the word (TAB).', () => {
+CMD('indent-for-tab-command', '*', '', 'Expand a snippet key before point; else indent the line by its language rules. When it is already indented, or elsewhere after a word, complete the word (TAB).', () => {
   const b = cur();
   if (b.minibuf) return L.call('minibuffer-complete', []);
   const complete = L.get('tab-always-indent') === intern('complete');
   /* yasnippet binds TAB itself, whatever tab-always-indent says. */
   const snippet = globalThis.Yas?.keyAt(b);
   if (snippet) return Ed.callWithEditorIO(intern('snippet--expand-key'), snippet);
-  const ver = b.ver, pt = b.pt;
+  const ver = b.ver, pt = b.pt, t = b.rope, ls = Ed.bol(t, pt);
+  const blanks = b.excerpt ? t.slice(ls, EvilCore.firstNonBlank(t, ls)) : null;
   /* A TAB right after a TAB that indented this line and opened no completion, with no edit between: a Python
      statement's line goes a level down (Ed.syntax.indent's 'cycle'). */
-  const again = E.lastCommand === intern('indent-for-tab-command') && b._tab?.ver === ver && b._tab.ls === Ed.bol(b.rope, pt);
+  const again = E.lastCommand === intern('indent-for-tab-command') && b._tab?.ver === ver && b._tab.ls === ls;
   b._tab = undefined;
   /* A line the tree's rules indent is like a Lisp one: TAB indents it, then completes, and inserts no tab. */
   const rules = Ed.isLisp(b) || (Ed.syntax?.indent(b, b.pt, b.pt, true, again ? 'cycle' : undefined) ?? 0) > 0;
   if (Ed.isLisp(b)) Ed.indentLine(b);
   else if (rules) b._tab = { ver: b.ver, ls: Ed.bol(b.rope, b.pt) };
-  if (Ed.changedSince(b, ver) || b.pt !== pt) return false;
+  if (Ed.changedSince(b, ver) || b.pt !== pt ||
+      (blanks !== null && blanks !== t.slice(ls, EvilCore.firstNonBlank(t, ls)))) return false;
   /* tab-to-tab-stop: a tab, or with indent-tabs-mode #f spaces to the next tab-width column. */
   const tab = () => {
     if (rules) return false;

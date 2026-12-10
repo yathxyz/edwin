@@ -74,35 +74,156 @@ function markdownAttrs(s: string | undefined): { id: string | null; classes: str
 }
 
 /* ---------- reading ---------- */
-const FENCE_RUN = /(`{3,}|~{3,})/;
-const FENCE_PREFIX = /^ {0,3}(`{3,}|~{3,})/;
-function fenceCandidate(line: string, pos: number, markdown?: RegExp): BabelFenceCandidate | null {
-  const m = (markdown ?? FENCE_PREFIX).exec(line), run = m && FENCE_RUN.exec(m[0]);
+const FENCE_RUN = /`{3,}|~{3,}/;
+const FENCE_ROW = /^([ \t]*(?:(?:>|(?:[-*+]|\d{1,9}[.)])(?= ))[ \t]*)*)(?:`{3,}|~{3,})/;
+const FENCE_PREFIX = /^ {0,3}(?:`{3,}|~{3,})/;
+const MD_FENCE_PREFIX = /^[ \t]*(`{3,}|~{3,})/;
+const CONTAINER_START = / {0,3}(?:(>) ?|(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )| (?= {4})|(?=\r?$)))/y;
+const THEMATIC_BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t\r]*$/;
+const BLANK = /^[ \t\r]*$/;
+
+function fenceCandidate(line: string, pos: number, next: number): BabelFenceCandidate | null {
+  const m = FENCE_ROW.exec(line);
+  return m ? { pos, next, line, continuation: /(?:^ {2}|> {3})/.test(m[1]) } : null;
+}
+function spaces(line: string, at: number, width: number) {
+  const end = at + width;
+  while (at < end && line[at] === ' ') at++;
+  return at;
+}
+function afterQuote(line: string, marker: number) { return marker + (line[marker + 1] === ' ' ? 2 : 1); }
+function fenceLinePrefix(line: string, prefix: string, minIndent = 0, quotePadding?: readonly number[]): number | null {
+  let at = 0, p = 0, quote = 0;
+  for (let mark; (mark = prefix.indexOf('>', p)) >= 0; p = mark + 2, quote++) {
+    const required = mark - p - (quotePadding?.[quote] ?? 0), marker = spaces(line, at, required + 3);
+    if (marker - at < required || line[marker] !== '>') return null;
+    at = afterQuote(line, marker);
+  }
+  const end = spaces(line, at, prefix.length - p);
+  return end - at >= minIndent || BLANK.test(line.slice(end)) ? end : null;
+}
+/* A quote must be explicit on every line of a fence. List continuations may be blank, but otherwise
+   must still have their full item indent. Residual opener indentation is not a container. */
+function continuation(line: string, containers: BabelFenceContainer[]) {
+  let at = 0, depth = 0;
+  for (const c of containers) {
+    if (c === '>') {
+      const mark = spaces(line, at, 3);
+      if (line[mark] !== '>') break;
+      at = afterQuote(line, mark);
+    } else {
+      const next = spaces(line, at, c);
+      if (next - at < c && !BLANK.test(line.slice(next))) break;
+      at = next;
+    }
+    depth++;
+  }
+  return { at, depth };
+}
+function containerOpen(line: string, inherited: BabelFenceContainer[]) {
+  const { at, depth } = continuation(line, inherited);
+  let end = at, containers = depth === inherited.length ? inherited : inherited.slice(0, depth);
+  for (;;) {
+    CONTAINER_START.lastIndex = end;
+    const m = CONTAINER_START.exec(line);
+    if (!m || (!m[1] && THEMATIC_BREAK.test(line.slice(end)))) break;
+    if (containers === inherited) containers = inherited.slice();
+    containers.push(m[1] ? '>' : m[0].length + (m[0].endsWith(' ') ? 0 : 1));
+    end = CONTAINER_START.lastIndex;
+  }
+  return { at: end, containers };
+}
+/* Find the list context only for a potential continuation opener. A plain row resets it, and
+   already parsed fences are passed as one unit so literal code cannot become a parent list. */
+function inheritedContainers(rows: BabelFenceRows, pos: number, floor: number, seed: BabelFenceContainer[]) {
+  const pending: string[] = [];
+  for (; pos > floor;) {
+    pos = rows.previous(pos);
+    if (pos < floor) break;
+    const { text } = rows.read(pos);
+    if (!/^(?:[ \t\r]|>|$|(?:[-*+]|\d{1,9}[.)])(?= |\r?$))/.test(text)) { seed = []; break; }
+    pending.push(text);
+  }
+  let stack = seed;
+  for (let i = pending.length - 1; i >= 0; i--) stack = containerOpen(pending[i], stack).containers;
+  return stack;
+}
+function delimiter(f: BabelFenceCandidate, containers: BabelFenceContainer[], at: number, markdown?: RegExp): BabelFenceDelimiter | null {
+  const { line } = f, custom = markdown && markdown.source !== MD_FENCE_PREFIX.source;
+  const rest = at ? line.slice(at) : line;
+  // A custom regexp still matches the physical row, including any terminal CR. Do not shift its anchors.
+  const m = custom ? MD_FENCE_PREFIX.test(rest) && markdown.exec(line) : (markdown ?? FENCE_PREFIX).exec(rest);
+  const run = m && FENCE_RUN.exec(m[0]);
   if (!m || !run) return null;
-  const indent = m.index + run.index, ch = run[0][0];
+  const indent = (custom ? 0 : at) + m.index + run.index, ch = run[0][0];
+  if (indent < at) return null;
   let end = indent + run[0].length;
   while (line[end] === ch) end++;
   const tail = line.slice(end);
-  return { pos, indent, ch, len: end - indent, open: ch === '~' || !tail.includes('`'),
+  // Keep the opener's optional pre-quote padding as well as mandatory list width. Spell
+  // each quote's optional separator so an inserted logical space cannot become structural.
+  let prefix = '', physical = 0, quotePadding: number[] | undefined;
+  for (const c of containers) {
+    if (c === '>') {
+      const marker = spaces(line, physical, 3);
+      (quotePadding ??= []).push(marker - physical);
+      prefix += line.slice(physical, marker) + '> ';
+      physical = afterQuote(line, marker);
+    } else {
+      prefix += ' '.repeat(c);
+      physical += c;
+    }
+  }
+  prefix += ' '.repeat(spaces(line, at, indent - at) - at);
+  return { pos: f.pos, next: f.next, line, continuation: f.continuation, containers, prefix, quotePadding,
+    indent, ch, len: end - indent, open: ch === '~' || !tail.includes('`'),
     close: markdown ? !/\S/.test(tail) : /^[ \t]*$/.test(tail) };
 }
-function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number) {
-  const list: BabelFenceCandidate[] = [];
-  let open: BabelFenceCandidate | null = null;
-  for (const f of candidates) {
-    if (f.pos < from) continue;
-    if (open) {
-      if (!f.close || f.ch !== open.ch || f.len < open.len) continue;
-      open = null;
-    } else {
-      if (!f.open) continue;
-      open = f;
+function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
+    initial?: BabelFenceDelimiter, resume?: BabelFenceResume) {
+  const list: BabelFenceRange[] = [];
+  let open = initial ?? null, check = Math.max(initial?.next ?? from, from), floor = resume?.floor ?? from;
+  let seed = resume?.seed ?? [];
+  const finish = (closer: BabelFenceDelimiter | null, limit: number) => {
+    list.push({ opener: open!, closer, limit });
+    floor = closer?.next ?? limit;
+    seed = open!.containers;
+    open = null;
+    return resume?.afterRange?.(floor, seed);
+  };
+  const validate = (limit: number) => {
+    if (!open?.containers.length) return;
+    while (check < limit) {
+      const { text, next } = rows.read(check);
+      if (continuation(text, open.containers).depth !== open.containers.length) return finish(null, check);
+      check = next;
     }
-    list.push(f);
+  };
+  for (const f of candidates) {
+    if (f.pos < check || f.pos < from) continue;
+    if (validate(f.pos)) return list;
+    if (open) {
+      const c = continuation(f.line, open.containers);
+      if (c.depth === open.containers.length) {
+        const close = delimiter(f, open.containers, c.at, markdown);
+        if (close?.close && close.ch === open.ch && close.len >= open.len && finish(close, f.pos)) return list;
+        if (open?.containers.length) check = f.next;
+        continue;
+      }
+      if (finish(null, f.pos)) return list;
+    }
+    const parent = f.continuation ? inheritedContainers(rows, f.pos, floor, seed) : [];
+    const c = containerOpen(f.line, parent), possible = delimiter(f, c.containers, c.at, markdown);
+    if (possible?.open) {
+      if (resume?.beforeOpener?.(possible)) return list;
+      open = possible;
+      if (open.containers.length) check = f.next;
+    }
   }
+  if (!validate(rows.end) && open) finish(null, rows.end);
   return list;
 }
-function fenceInfo(line: string, { indent, len }: BabelFenceCandidate) {
+function fenceInfo(line: string, { indent, len }: BabelFenceDelimiter) {
   const tail = line.slice(indent + len), m = /^[ \t]*([^\s{`~]*)/.exec(tail)!;
   const info = tail.slice(m[0].length).trim();
   const a = markdownAttrs(info.startsWith('{') && info.endsWith('}') ? info.slice(1, -1) : info);
@@ -114,9 +235,12 @@ function fenceContentEnd(text: BabelFenceText, start: number, close: number) {
   if (end > start && text.charCodeAt(end - 1) === 13) end--;
   return end;
 }
-function fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceCandidate, closer: BabelFenceCandidate): EdFenceBody {
+function fenceBodySpan(text: BabelFenceText, open: number, close: number, start: number, lang: string, opener: BabelFenceDelimiter, closer: BabelFenceDelimiter): EdFenceBody {
   const end = fenceContentEnd(text, start, close), openToken = open + opener.indent, closeToken = close + closer.indent;
-  return { open, close, start, end, lang, terminator: text.slice(end, close),
+  let minIndent = 0;
+  for (const c of opener.containers) minIndent = c === '>' ? 0 : minIndent + c;
+  return { open, close, start, end, lang, prefix: opener.prefix, minIndent, quotePadding: opener.quotePadding,
+    terminator: text.slice(end, close),
     openToken, openTokenEnd: openToken + opener.len, closeToken, closeTokenEnd: closeToken + closer.len };
 }
 /* Babel's YAML envelope, allowing either --- or ... and only when closed. */
@@ -137,7 +261,7 @@ function frontMatterFrom(text: BabelFenceText) {
 }
 function* lineCandidates(lines: Line[], from: number) {
   for (let i = from; i < lines.length; i++) {
-    const f = fenceCandidate(lines[i].text, i);
+    const f = fenceCandidate(lines[i].text, i, i + 1);
     if (f) yield f;
   }
 }
@@ -152,14 +276,15 @@ function parse(text: string): Parsed {
       if (m && m[1]) environment = unquote(m[1]);
     }
   }
-  const fences = fenceDelimiters(lineCandidates(ls, first), first);
-  for (let k = 0; k < fences.length; k += 2) {
-    const opener = fences[k], closer = fences[k + 1], { pos: i, indent } = opener, j = closer?.pos ?? ls.length;
+  const fences = fenceDelimiters(lineCandidates(ls, first), first, {
+    end: ls.length, read: pos => ({ text: ls[pos].text, next: pos + 1 }), previous: pos => pos - 1,
+  });
+  for (const { opener, closer, limit: j } of fences) {
+    const i = opener.pos;
     const a = fenceInfo(ls[i].text, opener), { lang } = a;
     if (!lang) continue;
-    const closed = j < ls.length, end = closed ? ls[j].next : text.length;
-    const deindent = indent ? new RegExp(`^ {0,${indent}}`) : null;
-    const body = ls.slice(i + 1, j).map(l => deindent ? l.text.replace(deindent, '') : l.text).join('\n');
+    const closed = closer !== null, end = closed ? ls[j].next : ls[j]?.start ?? text.length;
+    const body = ls.slice(i + 1, j).map(({ text }) => text.slice(fenceLinePrefix(text, opener.prefix, 0, opener.quotePadding)!)).join('\n');
     const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = closed ? ls[j].start : end;
     if (lang === 'result') {
       const error = a.attrs.error !== undefined;
@@ -321,5 +446,5 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
 }
 
 return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install,
-  fenceCandidate, fenceDelimiters, fenceInfo, fenceBodySpan, fenceContentEnd, frontMatterFrom };
+  fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd, frontMatterFrom };
 })();

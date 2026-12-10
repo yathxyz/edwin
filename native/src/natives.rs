@@ -3457,8 +3457,8 @@ mod syntax_tests {
 
     /// Markdown's fenced code highlighted with the real grammars (Ed.syntax.blockClasses, markdown.ts's
     /// lexer): Python, Nix, Rust, shell and JavaScript, including fences under list items and an unclosed
-    /// fence. Keywords, strings and comments keep the code-block background; the surrounding text and a
-    /// Scheme fence keep their Markdown faces. Each line drawn alone has the same classes as in the whole,
+    /// fence. Keywords, strings and comments keep the code-block background, including the Scheme
+    /// lexer's faces. Prose keeps its Markdown faces. Each line drawn alone agrees with the whole,
     /// and after a line is typed into a block and taken back, the runs are a fresh buffer's.
     #[test]
     fn the_core_highlights_markdown_fences_with_their_grammars() {
@@ -3499,8 +3499,8 @@ mod syntax_tests {
         ['kw', 'if'], ['kw', 'fi'], ['kw', 'const'], ['st', '"z"'], ['cm', '# Not a heading'], ['st', '"tail"']])
         if (!has(face(name), text)) errors.push(`no ${face(name)} ${text}`);
       if (!got.some(([c, t]) => c.startsWith(code + ' ') && t.includes('Doc'))) errors.push('the docstring has no face');
-      if (got.some(([c, t]) => c.startsWith(code + ' ') && /Plain|define|item/.test(t))) errors.push('a face outside a grammar\'s block');
-      if (!has(code, '(define (g) 1)')) errors.push('the scheme block is not plain');
+      if (got.some(([c, t]) => c.startsWith(code + ' ') && /Plain|item/.test(t))) errors.push('a code face in prose');
+      if (!has(face('kw'), 'define') || !has(face('fn'), 'g')) errors.push('the scheme block lost its Lisp faces');
       /* The indented Python fence (under a list item): its lines' faces as they come. */
       const ind = NOTE.indexOf('  def h');
       const indented = runs(b, ind, 2).filter(([c]) => c.startsWith(code + ' '));

@@ -745,12 +745,12 @@ test('R10.5 font-lock reuses the fence index and lexes only the shown lines afte
   // The first fences close before Section 3. Farther down, headings sometimes replace an opener or closer.
   const r0 = b.rope, mid = r0.indexOf('item 5001'); assert.ok(mid > 0);
   const from = Ed_bol(b, mid - 2000), to = Ed_eol(b, mid + 2000) + 1;
+  ev('(markdown-reset-stats)');
   ev(`(goto-char ${mid + 1})`);
   await ed.type('A');   // Insert state at the end of the line of point
-  // Warm up: the first lex of the segment builds the fence index once.
-  ev('(markdown-reset-stats)');
+  // Key dispatch and rendering share one index; either can be its first reader.
   (globalThis as Globals).Ed.hooks.lexSeg(b, from, to, b.rope.slice(from, to));
-  let st = stats(); assert.equal(st['fence-scans'], 1); assert.ok(st.lexed <= to - from);
+  let st = stats(); assert.ok(st['fence-scans'] <= 1, 'warmup builds at most one index'); assert.ok(st.lexed <= to - from);
   ev('(markdown-reset-stats)');
   for (let i = 0; i < 50; i++) {
     await ed.type(i % 10 === 9 ? '`' : 'x');          // backticks too: the fence index must not be rebuilt

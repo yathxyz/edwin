@@ -19,8 +19,10 @@ const { bol, eol, column, lineNo, posAtColumn, lastLineStart, lineStartOf } = Ed
 const KM = (name: string) => { const v = L.get(name); return v instanceof Ed.Keymap ? v : null; };
 const defvar = L.defvar;
 type EvilVisualType = 'char' | 'line' | 'block';
-/* Visual block I, A and c: the lines the typed text is copied to, at column COL, and where typing started. */
-interface EvilBlockInsert { lines: EdTempMarker[]; col: number; append: boolean; start: EdTempMarker }
+/* Visual block I, A and c: row-local insertion anchors, including the first row where typing happens. */
+interface EvilBlockInsert { buffer: EdBuffer; rows: { marker: EdTempMarker; pad: number }[]; start: EdTempMarker }
+interface EvilFenceModal { buffer: EdBuffer; owner: EdBuffer; valid: () => boolean }
+let fenceModal: EvilFenceModal | null = null;
 /* The size of the Visual selection a change was made on, to select it again on repeat. */
 interface EvilVisShape { type: EvilVisualType; lines: number; chars: number; endCol: number; width: number }
 /* The last change, for dot repeat (E.dotLast). */
@@ -67,6 +69,10 @@ function setState(b: EdBuffer, s: EdEvilState) {
   if (old === s) return;
   if (old === 'visual') exitVisual(b);
   b.evilState = s;
+  if ((s === 'visual' || s === 'insert' || s === 'replace') && E.current === b && !Ed.inlineSource(b) && fenceModal?.owner !== b) {
+    const valid = Ed.captureFenceTarget();
+    if (valid?.()) fenceModal = { buffer: b, owner: b, valid };
+  }
   if (s === 'operator' || old === 'operator') return;
   if (old) runStateHook(old, 'exit');
   if (ECHO[s]) E.echo = ECHO[s];
@@ -79,6 +85,50 @@ function clampNormal(b: EdBuffer) {
   if (b.pt === t.length && t.length && t.at(t.length - 1) === '\n') b.pt = bol(t, t.length - 1);
   if (b.pt > 0 && (b.pt === t.length || t.at(b.pt) === '\n') && b.pt > bol(t, b.pt)) b.pt--;
 }
+function isFenceModal(b: EdBuffer) {
+  const s = stateOf(b);
+  const inserting = E.ins?.buffer;
+  return s === 'visual' || s === 'insert' || s === 'replace' ||
+    !!(E.oneShot && inserting && (inserting === b || fenceModal?.owner === b && inserting === fenceModal.buffer));
+}
+function discardFenceModal(owner: EdBuffer, buffer: EdBuffer) {
+  if (fenceModal?.owner === owner) fenceModal = null;
+  if (E.ins && (E.ins.buffer === buffer || E.ins.buffer === owner)) {
+    if (E.ins.block) releaseBlockInsert(E.ins.block as EvilBlockInsert);
+    E.ins = null; E.oneShot = 0;
+  }
+  for (const b of [owner, buffer]) {
+    if (isFenceModal(b)) b.evilState = 'normal';
+    if (b.visual) { b.visual = null; b.markActive = false; }
+  }
+  if (E.blockCols?.buffer === buffer || E.blockCols?.buffer === owner) E.blockCols = null;
+  E.dotCand = null; E.countStr = ''; E.register = null; E.prefixArg = null;
+}
+H.cancelStaleFenceModal = () => {
+  const modal = fenceModal;
+  if (!modal) return false;
+  if (!isFenceModal(modal.owner)) { fenceModal = null; return false; }
+  if (modal.valid()) return false;
+  discardFenceModal(modal.owner, modal.buffer);
+  Ed.message('Fence session cancelled: its source, point or window changed');
+  return true;
+};
+H.finishFenceModal = (view, owner, accepted, selection) => {
+  if (!accepted) {
+    if (fenceModal?.owner === owner || isFenceModal(view)) discardFenceModal(owner, view);
+    return;
+  }
+  const modal = isFenceModal(owner), remember = selection && !view.visual;
+  const valid = modal || remember ? Ed.captureFenceTarget() : null;
+  if (remember && valid?.()) {
+    selection.valid = () => valid() && Ed.excerptPoint(view, selection.mark) !== null && Ed.excerptPoint(view, selection.pt) !== null;
+    rememberVisual(owner, selection);
+  }
+  if (!modal) {
+    if (fenceModal?.owner === owner) fenceModal = null;
+  } else if (valid?.()) fenceModal = { buffer: view, owner, valid };
+  else discardFenceModal(owner, view);
+};
 
 /* ---------- keymaps for each state, plus per-mode auxiliary maps ---------- */
 function aux(mode: string, st: string, create?: boolean) {
@@ -414,26 +464,52 @@ function visualBounds(b: EdBuffer): EdRange {
   const t = b.rope, a = b.mark ?? b.pt, p = b.pt, s = Math.min(a, p), e = Math.max(a, p);
   if (b.visual === 'line') return [bol(t, s), Math.min(t.length, lineEndWithFold(b, eol(t, e)) + 1), 'line'];
   if (b.visual === 'block') {
+    const source = Ed.inlineSource(b);
+    if (source) return inlineBlockBounds(b, source, a, p);
     const c1 = Math.min(column(t, a), column(t, p)), c2 = Math.max(column(t, a), column(t, p));
     const l1 = bol(t, s), l2 = bol(t, e);
     const beg = posAtColumn(t, l1, c1), end = Math.min(eol(t, l2), posAtColumn(t, l2, c2) + 1);
-    E.blockCols = { beg, end, c1, c2, l1, l2 };
+    E.blockCols = { buffer: b, beg, end, c1, c2, l1, l2 };
     return [beg, Math.max(beg, end), 'block'];
   }
   return [s, Math.min(t.length, e + 1), 'inclusive'];
+}
+function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number): EdRange {
+  E.blockCols = null;
+  const outside = () => signal('user-error', 'The displayed block crosses the logical fence body');
+  const x = Ed.excerptSourcePoint(b, a), y = Ed.excerptSourcePoint(b, p), t = source.rope;
+  if (x === null || y === null) return outside();
+  const cx = column(t, x), cy = column(t, y), c1 = Math.min(cx, cy), c2 = Math.max(cx, cy);
+  const l1 = bol(t, Math.min(x, y)), l2 = bol(t, Math.max(x, y)), rows: [number, number][] = [];
+  for (let ls = l1; ls <= l2; ls = eol(t, ls) + 1) {
+    const le = Ed.physicalContentEnd(t, eol(t, ls));
+    const from = Math.min(le, posAtColumn(t, ls, c1)), to = Math.min(le, posAtColumn(t, ls, c2 + 1));
+    const s = Ed.excerptPoint(b, from), e = Ed.excerptPoint(b, to);
+    if (s === null || e === null || e - s !== to - from || Ed.clampPoint(b, s) !== s || Ed.clampPoint(b, e) !== e)
+      return outside();
+    rows.push([s, e]);
+  }
+  const beg = rows[0][0], end = rows[rows.length - 1][1];
+  E.blockCols = { buffer: b, beg, end, c1, c2, l1, l2, rows };
+  return [beg, end, 'block'];
 }
 function visualRange(b: EdBuffer, exit?: boolean) {
   const r = visualBounds(b);
   if (exit) setState(b, 'normal');
   return r;
 }
+function rememberVisual(b: EdBuffer, selection: NonNullable<EdBuffer['lastVisual']>) {
+  b.marks['<'] = Math.min(selection.mark, selection.pt);
+  b.marks['>'] = Math.max(selection.mark, selection.pt);
+  b.lastVisual = selection;
+}
 function exitVisual(b: EdBuffer) {
   if (!b.visual) return;
-  const t = b.text, a = b.mark ?? b.pt, p = b.pt;
-  b.marks['<'] = Math.min(a, p); b.marks['>'] = Math.max(a, p);
-  b.lastVisual = { type: b.visual, mark: a, pt: p };
+  if (!Ed.inlineSource(b)) {
+    const valid = fenceModal?.owner === b ? fenceModal.valid : undefined;
+    rememberVisual(b, { type: b.visual, mark: b.mark ?? b.pt, pt: b.pt, valid });
+  }
   b.visual = null; b.markActive = false;
-  void t;
 }
 function enterVisual(b: EdBuffer, type: EvilVisualType) {
   const st = stateOf(b);
@@ -458,9 +534,13 @@ CMD('evil-visual-rotate', '', '', 'In a block, move point to the other side of t
 });
 CMD('evil-visual-restore', '', '', 'Select the previous Visual selection again.', () => {
   const b = cur(), v = b.lastVisual;
-  if (!v) signal('user-error', 'No previous selection');
+  if (!v) return signal('user-error', 'No previous selection');
+  if (v.valid && !v.valid()) {
+    b.lastVisual = undefined;
+    return signal('user-error', 'The previous fence selection is no longer here');
+  }
   if (stateOf(b) === 'visual') exitVisual(b);
-  b.mark = Math.min(v!.mark!, b.rope.length); b.pt = Math.min(v!.pt, b.rope.length); b.markActive = true; b.visual = v!.type; b.evilState = 'normal'; setState(b, 'visual');
+  b.mark = Math.min(v.mark, b.rope.length); b.pt = Math.min(v.pt, b.rope.length); b.markActive = true; b.visual = v.type; b.evilState = 'normal'; setState(b, 'visual');
   return false;
 });
 D('evil-visual-range', '', 'Selection as (BEG END TYPE), and leave Visual state.', () => { const [s, e, t] = visualRange(cur(), true); return L.list(s + 1, e + 1, intern(t)); });
@@ -483,7 +563,7 @@ D('evil--apply-text-object', 'RANGE', 'In Visual state, extend the selection to 
 function enterInsert(b: EdBuffer, count?: number, open?: boolean, block?: EvilBlockInsert) {
   if (stateOf(b) === 'visual') setState(b, 'normal');
   setState(b, 'insert');
-  E.ins = { count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, block: block || null, replaced: [] };
+  E.ins = { buffer: b, count: typeof count === 'number' && count > 1 ? count : 1, prefix: open ? ['RET'] : [], keys: [], replaying: false, block: block || null, replaced: [] };
 }
 D('evil-insert-state', '&optional COUNT OPEN', 'Enter Insert state. COUNT repeats the inserted text on exit; OPEN repeats it on new lines.',
   ([c, o]: SchemeValue[]) => { enterInsert(cur(), L.absent(c) ? 1 : num(c), truthy(o)); return false; });
@@ -493,7 +573,11 @@ D('evil-replace-state', '&optional COUNT', 'Enter Replace state: typed character
 function leaveInsert(b: EdBuffer) {
   const ins = E.ins; E.ins = null;
   let blockPt: number | null = null;
-  if (ins && ins.block) { applyBlockInsert(b, ins.block as EvilBlockInsert); blockPt = b.pt; }
+  if (ins?.block) {
+    const block = ins.block as EvilBlockInsert;
+    if (block.buffer === b) { applyBlockInsert(b, block); blockPt = b.pt; }
+    else releaseBlockInsert(block);
+  }
   b.marks['^'] = b.pt;
   if (ins) E.registers['.'] = { text: keysToText(ins.keys.filter(k => [...k].length === 1 || k === 'SPC' || k === 'RET')), type: 'char' };
   setState(b, 'normal');
@@ -521,7 +605,11 @@ CMD('evil-force-normal-state', '', '', 'Leave Visual state and cancel any count 
   if (stateOf(b) === 'visual') setState(b, 'normal');
   return false;
 });
-CMD('evil-emacs-state', '', '', 'Switch this buffer to Emacs state: plain Emacs keys.', () => { const b = cur(); if (stateOf(b) === 'insert') leaveInsert(b); setState(b, 'emacs'); return false; });
+CMD('evil-emacs-state', '', '', 'Switch this buffer to Emacs state: plain Emacs keys.', () => {
+  const b = cur(), st = stateOf(b);
+  if (st === 'insert' || st === 'replace') leaveInsert(b);
+  setState(b, 'emacs'); return false;
+});
 CMD('evil-exit-emacs-state', '', '', 'Leave Emacs state for Normal state.', () => { const b = cur(); setState(b, initialState(b) === 'emacs' ? 'normal' : initialState(b)); E.echo = ''; return false; });
 CMD('evil-toggle-emacs-state', '', '', 'Switch between Emacs state and Normal state.', () => L.apply(intern(stateOf(cur()) === 'emacs' ? 'evil-exit-emacs-state' : 'evil-emacs-state'), []));
 CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then return to Insert state.', () => {
@@ -530,7 +618,9 @@ CMD('evil-execute-in-normal-state', '', '', 'Run one Normal-state command, then 
 CMD('evil-mode', '', '&optional ARG', 'Toggle Evil: Vim states and keys in every buffer.', () => {
   E.evil = !E.evil;
   if (E.evil) for (const b of E.buffers) b.evilState = undefined; else for (const b of E.buffers) { b.visual = null; }
-  E.ins = null; Ed.message(E.evil ? 'Evil mode enabled' : 'Evil mode disabled: plain Emacs keys'); return false;
+  if (E.ins?.block) releaseBlockInsert(E.ins.block as EvilBlockInsert);
+  E.ins = null; fenceModal = null;
+  Ed.message(E.evil ? 'Evil mode enabled' : 'Evil mode disabled: plain Emacs keys'); return false;
 });
 for (const s of STATES) { D(`evil-${s}-state?`, '[buffer]', `#t if BUFFER is in ${s[0].toUpperCase() + s.slice(1)} state.`, ([b]: SchemeValue[]) => stateOf(b instanceof Ed.Buffer ? b : cur()) === s); alias(`evil-${s}-state-p`, `evil-${s}-state?`); }
 L.magic('evil-state', () => { const st = stateOf(cur()); return st ? intern(st) : false; }, null, 'The current Evil state as a symbol.');
@@ -571,38 +661,49 @@ function blockInsert(append: boolean) {
     if (append && b.visual === null && t.at(b.pt - 1) === '\n') b.pt--;
     enterInsert(b, 1, false); return false;
   }
-  const { c1, c2, l1, l2 } = (visualBounds(b), E.blockCols!);
+  visualBounds(b);
+  const { c1, c2, l1, l2 } = E.blockCols!, source = Ed.inlineSource(b), displayed = source?.rope ?? t;
+  const col = append ? c2 + 1 : c1, rows: [number, number][] = [];
+  for (let ls = l1; ls <= l2; ls = eol(displayed, ls) + 1) {
+    const end = eol(displayed, ls), le = source ? Ed.physicalContentEnd(displayed, end) : end;
+    const p = Math.min(le, posAtColumn(displayed, ls, col)), pad = col - column(displayed, p);
+    if (!append && pad && ls !== l1) continue;
+    const at = source ? Ed.excerptPoint(b, p) : p;
+    if (at === null || (source && Ed.clampPoint(b, at) !== at))
+      return signal('user-error', 'The displayed block crosses the logical fence body');
+    rows.push([at, append ? pad : 0]);
+  }
   setState(b, 'normal');
-  const col = append ? c2 + 1 : c1;
-  const lines: EdTempMarker[] = [];
-  for (let ls = eol(t, l1) + 1; ls <= l2 && ls <= t.length; ls = eol(t, ls) + 1) { const m = { pos: ls }; b.temps.add(m); lines.push(m); if (eol(t, ls) >= t.length) break; }
-  b.pt = posAtColumn(b.rope, l1, col);
-  if (append && column(b.rope, b.pt) < col) Ed.insertText(b, ' '.repeat(col - column(b.rope, b.pt)));
-  const start = { pos: b.pt }; b.temps.add(start);
-  enterInsert(b, 1, false, { lines, col, append, start });
+  beginBlockInsert(b, rows);
   return false;
 }
-function applyBlockInsert(b: EdBuffer, blk: EvilBlockInsert) {
-  const { lines, col, append, start } = blk;
-  const text = start.dead || b.pt < start.pos ? '' : b.rope.slice(start.pos, b.pt);
-  b.temps.delete(start);
-  const savePt = b.pt;
-  if (text && !text.includes('\n')) {
-    for (const m of lines) {
-      if (m.dead) continue;
-      const t = b.rope, ls = m.pos, le = eol(t, ls);
-      let p = posAtColumn(t, ls, col);
-      if (column(t, p) < col || p > le) {
-        if (!append) continue;
-        b.pt = le; Ed.insertText(b, ' '.repeat(col - column(b.rope, le))); p = b.pt;
-      }
-      b.pt = p; Ed.insertText(b, text);
-    }
+function beginBlockInsert(b: EdBuffer, rows: [number, number][]) {
+  const [first, pad] = rows[0], targets: EvilBlockInsert['rows'] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const [pos, pad] = rows[i], marker = { pos };
+    b.temps.add(marker); targets.push({ marker, pad });
   }
-  for (const m of lines) b.temps.delete(m);
-  b.pt = Math.min(savePt, b.rope.length);
-  b.pt = Math.max(0, start.pos);
-  void savePt;
+  b.pt = first;
+  try { if (pad) Ed.insertText(b, ' '.repeat(pad)); }
+  catch (e) { for (const { marker } of targets) b.temps.delete(marker); throw e; }
+  const start = { pos: b.pt }; b.temps.add(start);
+  enterInsert(b, 1, false, { buffer: b, rows: targets, start });
+}
+function releaseBlockInsert({ buffer, rows, start }: EvilBlockInsert) {
+  buffer.temps.delete(start);
+  for (const { marker } of rows) buffer.temps.delete(marker);
+}
+function applyBlockInsert(b: EdBuffer, block: EvilBlockInsert) {
+  const { start, rows } = block;
+  const text = start.dead || b.pt < start.pos ? '' : b.rope.slice(start.pos, b.pt);
+  try {
+    if (text && !text.includes('\n')) for (const { marker, pad } of rows) {
+      if (marker.dead) continue;
+      b.pt = marker.pos;
+      Ed.insertText(b, pad ? ' '.repeat(pad) + text : text);
+    }
+    b.pt = start.pos;
+  } finally { releaseBlockInsert(block); }
 }
 CMD('evil-visual-insert', '', '', 'Insert at the left edge of the selection (on every line of a block).', () => blockInsert(false));
 CMD('evil-visual-append', '', '', 'Append at the right edge of the selection (on every line of a block).', () => blockInsert(true));
@@ -676,8 +777,9 @@ H.preCommand = (def, b) => {
   if (E.dotCand && !E.dotCand.cmd) {
     E.dotCand.cmd = def;
     if (E.dotCand.startState === 'visual' && b.visual) {
-      const t = b.rope, s = Math.min(b.pt, b.mark!), e = Math.max(b.pt, b.mark!);
-      E.dotCand.vis = { type: b.visual, lines: lineNo(t, e) - lineNo(t, s) + 1, chars: e - s + 1, endCol: column(t, e), width: Math.abs(column(t, b.pt) - column(t, b.mark!)) + 1 };
+      const { rope: t, pt, mark } = Ed.inlineSource(b) ?? b;
+      const s = Math.min(pt, mark!), e = Math.max(pt, mark!);
+      E.dotCand.vis = { type: b.visual, lines: lineNo(t, e) - lineNo(t, s) + 1, chars: e - s + 1, endCol: column(t, e), width: Math.abs(column(t, pt) - column(t, mark!)) + 1 };
     }
   }
   if (truthy(get(def, 'evil-jump')) && E.depth === 0) E.jumpFrom = { b, pt: b.pt };
@@ -697,7 +799,7 @@ H.postCommand = (def, b, failed) => {
   if (E.oneShot === 1) E.oneShot = 2;
   else if (E.oneShot === 2) {
     const cb = E.current;
-    if (H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
+    if (cb === b && H.cursorPostPoint!(def, cb)) { cb.evilState = 'insert'; E.echo = ECHO.insert; }
     E.oneShot = 0;
   }
   const cs = stateOf(E.current);
@@ -708,6 +810,8 @@ H.postCommand = (def, b, failed) => {
   }
   if (cs === 'normal' || cs === 'motion') clampNormal(E.current);
   if (cs === 'visual' && E.current.mark === null) setState(E.current, 'normal');
+  if (fenceModal?.owner === b && E.current === b && !isFenceModal(b)) fenceModal = null;
+  E.blockCols = null;
   E.countStr = ''; E.register = null;
 };
 CMD('evil-repeat', '<c>', '&optional COUNT', 'Repeat the last change. A COUNT replaces the count of that change.', ([count]: SchemeValue[]) => {
@@ -923,7 +1027,7 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
   let o: number | null = null;
   for (let c = 0; c < count; c++) {
     o = null;
-    if (c === 0 && t.at(p) === open && real(p)) o = p;
+    if (c === 0 && p < hi && t.at(p) === open && real(p)) o = p;
     else {
       let d = 0;
       for (let k = p - 1; k >= lo; k--) {
@@ -942,22 +1046,23 @@ function scanPair(t: EdText, open: string, close: string, count: number, p: numb
   }
   return null;
 }
-/* In a Lisp buffer the delimiters are those the lexer sees: ( ) [ ] of class PAR, and a { } < > outside strings,
-   comments and character literals. With point in a string or a comment, the pairs inside that string or comment
-   count first, so di( still works in a commented-out form; a count beyond them goes on among the pairs around it. */
+/* In programming buffers only code delimiters count (in Lisp, ( ) [ ] must be of class PAR). With point in a
+   string or comment, pairs inside it count first, so di( still works in a commented-out form; a count beyond
+   them goes on among the pairs around it. */
 function pairObject(b: EdBuffer, open: string | null, close: string | null, count: number, outer: boolean): EdRange | null {
   if (open === null || close === null) return null;
-  const t = b.rope, p = b.pt;
+  const t = b.rope, p = b.pt, min = b.restriction?.s ?? 0, max = b.restriction?.e ?? t.length;
+  const lisp = Ed.isLisp(b), cls = lisp ? Ed.lexOf(b)! : codeClasses(b);
   let pair: [number, number] | null;
-  if (Ed.isLisp(b)) {
-    const cls = Ed.lexOf(b)!, C = Ed.C;
+  if (cls) {
+    const C = Ed.C;
     const kind = (k: number) => (cls[k] === C.DOC ? C.STR : cls[k]), pk = kind(p);
     let owed = count, from = p;
     pair = null;
     if (pk === C.STR || pk === C.CMT) {
-      let lo = p, hi = p + 1;
-      while (lo > 0 && kind(lo - 1) === pk) lo--;
-      while (hi < t.length && kind(hi) === pk) hi++;
+      let lo = p, hi = Math.min(max, p + 1);
+      while (lo > min && kind(lo - 1) === pk) lo--;
+      while (hi < max && kind(hi) === pk) hi++;
       /* One pair out at a time: the 2nd pair from an open delimiter is the one around its own. */
       for (; owed > 0; owed--) {
         const q = scanPair(t, open, close, pair ? 2 : 1, pair ? pair[0] : p, lo, hi, () => true);
@@ -966,10 +1071,10 @@ function pairObject(b: EdBuffer, open: string | null, close: string | null, coun
       }
       if (pair) from = lo;
     }
-    const brackets = '()[]'.includes(open) && '()[]'.includes(close);
-    if (owed > 0) pair = scanPair(t, open, close, owed, from, 0, t.length,
+    const brackets = lisp && '()[]'.includes(open) && '()[]'.includes(close);
+    if (owed > 0) pair = scanPair(t, open, close, owed, from, min, max,
       brackets ? k => cls[k] === C.PAR : k => { const c = kind(k); return c !== C.STR && c !== C.CMT && c !== C.NUM; });
-  } else pair = scanPair(t, open, close, count, p, 0, t.length, () => true);
+  } else pair = scanPair(t, open, close, count, p, min, max, () => true);
   if (pair === null) return null;
   const [o, cl] = pair;
   if (outer) return [o, cl + 1, 'exclusive'];
@@ -1043,8 +1148,11 @@ D('evil--block-ranges', 'BEG END', 'List of (LINE-BEG . LINE-END) pieces of the 
 function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] {
   const t = b.rope;
   let c1: number, c2: number;
-  if (E.blockCols && E.blockCols.beg === beg && E.blockCols.end === end) ({ c1, c2 } = E.blockCols);
-  else { const ce = column(t, Math.max(beg, end - 1)); c1 = Math.min(column(t, beg), ce); c2 = Math.max(column(t, beg), ce); }
+  const block = E.blockCols;
+  if (block?.buffer === b && block.beg === beg && block.end === end) {
+    if (block.rows) return block.rows;
+    ({ c1, c2 } = block);
+  } else { const ce = column(t, Math.max(beg, end - 1)); c1 = Math.min(column(t, beg), ce); c2 = Math.max(column(t, beg), ce); }
   const out: [number, number][] = [];
   for (let ls = bol(t, beg); ; ) {
     const le = eol(t, ls);
@@ -1061,14 +1169,39 @@ D('evil--delete-block', 'BEG END', 'Delete the block from BEG to END and leave p
   b.pt = rs[0][0]; return false;
 });
 D('evil--change-block', 'BEG END', 'Delete the block from BEG to END, then insert on each of its lines.', ([s, e]: SchemeValue[]) => {
-  const b = cur(), beg = num(s) - 1, rs = blockRanges(b, beg, num(e) - 1);
-  const col = column(b.rope, rs[0][0]);
+  const b = cur(), beg = num(s) - 1, end = num(e) - 1, rs = blockRanges(b, beg, end);
+  const block = E.blockCols, source = Ed.inlineSource(b), t = source?.rope ?? b.rope;
+  const col = block?.buffer === b && block.beg === beg && block.end === end ? block.c1 : column(t, rs[0][0]);
+  const rows: [number, number][] = [];
+  let deleted = 0;
+  for (const [a, z] of rs) {
+    if (!rows.length || a < z || column(t, source ? Ed.excerptSourcePoint(b, a)! : a) >= col)
+      rows.push([a - deleted, 0]);
+    deleted += z - a;
+  }
   for (let i = rs.length - 1; i >= 0; i--) Ed.deleteText(b, rs[i][0], rs[i][1]);
-  const t = b.rope, lines: EdTempMarker[] = [];
-  for (let i = 1; i < rs.length; i++) { const m = { pos: bol(t, rs[i][0]) }; b.temps.add(m); lines.push(m); }
-  b.pt = rs[0][0];
-  const start = { pos: b.pt }; b.temps.add(start);
-  enterInsert(b, 1, false, { lines, col, append: false, start });
+  beginBlockInsert(b, rows);
+  return false;
+});
+
+D('evil--put-column', 'VISUAL-BLOCK', 'Displayed column at point, or at the left edge of the current Visual block.', ([visual]: SchemeValue[]) => {
+  const b = cur(), block = E.blockCols;
+  return truthy(visual) && block?.buffer === b ? block.c1 : Ed.displayedColumn(b);
+});
+D('evil--move-to-put-column', 'COLUMN', 'Move to displayed COLUMN on this row and return the actual displayed column.', ([col]: SchemeValue[]) => {
+  const b = cur();
+  b.pt = Ed.pointAtDisplayedColumn(b, num(col));
+  return Ed.displayedColumn(b);
+});
+D('evil--publish-put-markers!', 'BEG END', 'Set the put range after its edit publishes, in the note as well as an inline command buffer.', ([s, e]: SchemeValue[]) => {
+  const b = cur(), beg = num(s) - 1, end = num(e) - 1, source = Ed.inlineSource(b);
+  Ed.afterTextPublication(b, () => {
+    b.marks['['] = beg; b.marks[']'] = end;
+    if (source) {
+      const a = Ed.excerptSourcePoint(b, beg), z = Ed.excerptSourcePoint(b, end);
+      if (a !== null && z !== null) { source.marks['['] = a; source.marks[']'] = z; }
+    }
+  });
   return false;
 });
 

@@ -109,14 +109,16 @@ class Buffer {
    (set-marker m #f) points nowhere and is no longer moved. */
 interface Marker extends EdMarker {}
 class Marker {
+  binding = 0;
   constructor(buffer: EdBuffer | null, pos: number | null, type?: 'before' | 'after') { this.buffer = buffer; this.pos = pos; this.type = type === 'after' ? 'after' : 'before'; }
   set(buffer: EdBuffer | null, pos: number | null) {
+    this.binding++;
     if (this.buffer && this.buffer !== buffer) this.buffer.markers.delete(this);
     this.buffer = pos === null ? null : buffer; this.pos = pos;
     if (this.buffer) this.buffer.markers.add(this);
     return this;
   }
-  release() { if (this.buffer) this.buffer.markers.delete(this); this.buffer = null; this.pos = null; }
+  release() { this.binding++; if (this.buffer) this.buffer.markers.delete(this); this.buffer = null; this.pos = null; }
   __print() { return this.buffer && this.pos !== null ? `#<marker at ${this.pos + 1} in ${this.buffer.name}>` : '#<marker in no buffer>'; }
   get __type() { return 'marker'; }
 }
@@ -178,7 +180,7 @@ function getBufferCreate(name: string) {
 }
 
 /* Delimiter content excludes the CR in CRLF; e is the end returned by eol. */
-const physicalContentEnd = (r: EdText, e: number) => e < r.length && r.charCodeAt(e - 1) === 13 ? e - 1 : e;
+const physicalContentEnd = (r: EdPhysicalText, e: number) => e < r.length && r.charCodeAt(e - 1) === 13 ? e - 1 : e;
 
 interface EcExcerptState {
   version: number;
@@ -189,6 +191,15 @@ interface EcExcerptState {
 }
 const excerptStates = new WeakMap<EdBuffer, EcExcerptState>();
 const sourceExcerpts = new WeakMap<EdBuffer, Set<EdBuffer>>();
+// Private inline facades have the same lifetime and write gate as visible ones,
+// but are not buffers one can switch to by name.
+const inlineFacades = new WeakSet<EdBuffer>();
+function languageMode(label: string) {
+  const fn = L.get('fence-language-mode');
+  if (typeof fn !== 'function') return null;
+  const mode = L.apply(fn, [label]);
+  return mode instanceof Sym ? mode : null;
+}
 // Window history and retired views can refer to a live buffer, but neither
 // owns its lifetime. Detach all such references at once on an explicit kill.
 const bufferHandles = new WeakMap<EdBuffer, { source: EdBuffer | null }>();
@@ -197,6 +208,74 @@ function bufferHandle(b: EdBuffer): EdBufferHandle {
   if (!handle) bufferHandles.set(b, handle = { source: b });
   return handle;
 }
+
+function excerptLineAt(lines: readonly EdTextViewLine[], p: number, key: 'logical' | 'start') {
+  let lo = 0, hi = lines.length;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lines[mid][key] <= p) lo = mid; else hi = mid;
+  }
+  return lo;
+}
+function excerptPrefixLimit(prefix: string) {
+  // The matcher permits up to three additional spaces before each quote marker.
+  let length = prefix.length;
+  for (let i = prefix.indexOf('>'); i >= 0; i = prefix.indexOf('>', i + 1)) length += 3;
+  return length;
+}
+function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number, { prefix, quotePadding }: EdFenceBody, adjacent: boolean,
+    old?: EdTextViewRange, from = 0, to = 0): EdTextViewRange | null {
+  if (!prefix) return { rope, start, end };
+  const m = old?.projection, first = m?.lineAt(from) ?? 0, after = m ? m.lineAt(to) + 1 : 0;
+  const lines: EdTextViewLine[] = m ? m.lines.slice(0, first) : [];
+  const tail = m?.lines[after], delta = old ? (end - start) - (old.end - old.start) : 0;
+  const { fenceLinePrefix } = globalThis.EdBabelCore, limit = excerptPrefixLimit(prefix);
+  const finish = (length: number) => ({ rope, start, end, projection: { length, lines,
+    lineAt: (p: number) => excerptLineAt(lines, p, 'logical') } });
+  for (let at = start + (m?.lines[first].start ?? 0), logical = m?.lines[first].logical ?? 0;;) {
+    if (m && tail && at === start + tail.start + delta) {
+      // No splice crossed into the next row. Its original prefix and all
+      // subsequent rows are unchanged. Rebase offsets without reading text.
+      const shift = logical - tail.logical;
+      for (let i = after; i < m.lines.length; i++) {
+        const l = m.lines[i];
+        lines.push(delta || shift ? { start: l.start + delta, source: l.source + delta, logical: l.logical + shift } : l);
+      }
+      return finish(m.length + shift);
+    }
+    const stop = Math.min(eol(rope, at), end);
+    const textEnd = stop < end ? physicalContentEnd(rope, stop) : end;
+    const width = adjacent ? 0 : fenceLinePrefix(rope.slice(at, Math.min(textEnd, at + limit)), prefix, 0, quotePadding);
+    if (width === null) return null;
+    const source = at + width;
+    lines.push({ start: at - start, source: source - start, logical });
+    if (stop === end) return finish(logical + end - source);
+    logical += stop + 1 - source;
+    at = stop + 1;
+  }
+}
+const excerptLength = (r: EdTextViewRange) => r.projection?.length ?? r.end - r.start;
+function excerptPhysical(r: EdTextViewRange, p: number) {
+  if (!r.projection) return r.start + p;
+  const l = r.projection.lines[r.projection.lineAt(p)];
+  return r.start + l.source + p - l.logical;
+}
+function excerptLogical(r: EdTextViewRange, p: number, clip = false) {
+  if (p < r.start) return clip ? 0 : null;
+  if (p > r.end) return clip ? excerptLength(r) : null;
+  if (!r.projection) return p - r.start;
+  p -= r.start;
+  const { lines } = r.projection, l = lines[excerptLineAt(lines, p, 'start')];
+  return p < l.source ? (clip ? l.logical : null) : l.logical + p - l.source;
+}
+function excerptRowLogical(r: EdTextViewRange, p: number) {
+  const lines = r.projection?.lines;
+  if (!lines) return null;
+  p -= r.start;
+  const l = lines[excerptLineAt(lines, p, 'start')];
+  return p === l.start ? l.logical : null;
+}
+
 function accessibleFence(source: EdBuffer, bounds: EdFenceBody, closeEnd: number) {
   const q = source.restriction;
   return !q || bounds.open >= q.s && closeEnd <= q.e;
@@ -209,13 +288,54 @@ function activeExcerpt(b: EdBuffer) {
   return s.version === source.ver && s.range.rope === source.rope && accessibleFence(source, s.bounds, s.closeEnd) ? s : null;
 }
 function excerptBounds(b: EdBuffer) { return activeExcerpt(b)?.bounds ?? null; }
+/* Published source offsets remain valid in an in-flight draft only when
+   they still address the same represented unit (or the same endpoint). */
+function mapExcerptDraftPoint(ops: EdAppliedOp[], p: number, reverse: boolean) {
+  const step = reverse ? -1 : 1;
+  for (let i = reverse ? ops.length - 1 : 0; i >= 0 && i < ops.length; i += step) {
+    const [pos, del, ins] = ops[i];
+    if (p < pos) continue;
+    const gone = (reverse ? ins : del).length;
+    if (p < pos + gone) return null;
+    p += (reverse ? del : ins).length - gone;
+  }
+  return p;
+}
+function excerptPoint(b: EdBuffer, sourcePos: number) {
+  const r = activeExcerpt(b)?.range;
+  if (!r || !Number.isSafeInteger(sourcePos)) return null;
+  const p = excerptLogical(r, sourcePos), draft = readableExcerptDraft(b);
+  if (p === null || !draft) return p;
+  const physical = mapExcerptDraftPoint(draft.ops, sourcePos, false);
+  return physical === null ? null : excerptLogical(draft.body, physical);
+}
+function excerptSourcePoint(b: EdBuffer, logicalPos: number) {
+  const live = activeExcerpt(b)?.range;
+  if (!live || !Number.isSafeInteger(logicalPos)) return null;
+  const draft = readableExcerptDraft(b), r = draft?.body ?? live;
+  if (logicalPos < 0 || logicalPos > excerptLength(r)) return null;
+  const p = excerptPhysical(r, logicalPos);
+  if (!draft) return p;
+  const physical = mapExcerptDraftPoint(draft.ops, p, true);
+  return physical === null || excerptLogical(live, physical) === null ? null : physical;
+}
+function readableExcerptDraft(b: EdBuffer) {
+  return !rendering && !timerActive && !excerptCallbackOutsideCommand && E.current === b
+    ? excerptCommands.get(b)?.draft : undefined;
+}
+
 function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer {
   const bounds = !source.excerpt && E.buffers.includes(source) ? hooks.fenceBody?.(source, pos) : null;
   if (!bounds) return signal('user-error', 'No closed code fence here');
+  return createFenceFacade(source, bounds, name, false, languageMode(bounds.lang));
+}
+function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, privateView: boolean, mode: ReturnType<typeof languageMode>): EdBuffer {
   const rope = source.rope, closeEnd = physicalContentEnd(rope, eol(rope, bounds.close));
   if (!accessibleFence(source, bounds, closeEnd)) signal('user-error', 'Code fence is outside the narrowed source');
+  const range = excerptRange(rope, bounds.start, bounds.end, bounds, !bounds.terminator);
+  if (!range) return signal('user-error', 'The code fence body cannot be projected');
   let unique = name;
-  for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
+  if (!privateView) for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
   const b = new Buffer(unique, false);
   const owner = b.excerpt = bufferHandle(source);
   b.mode = 'fundamental-mode';
@@ -228,19 +348,29 @@ function makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer
   const reader = globalThis.Rope.view(() => {
     const active = activeExcerpt(b);
     if (!active) return null;
-    return (!rendering && !timerActive && !excerptCallbackOutsideCommand && E.current === b
-      ? excerptCommands.get(b)?.draft?.body : undefined) ?? active.range;
+    return readableExcerptDraft(b)?.body ?? active.range;
   });
   Object.defineProperty(b, 'rope', {
     get: () => reader,
     set: () => denyExcerpt(b, 'Cannot replace the rope of a fence view'),
   });
-  excerptStates.set(b, { version: source.ver, bounds, closeEnd, range: { rope, start: bounds.start, end: bounds.end }, visible: bounds });
+  excerptStates.set(b, { version: source.ver, bounds, closeEnd, range, visible: bounds });
   let views = sourceExcerpts.get(source);
   if (!views) sourceExcerpts.set(source, views = new Set());
+  if (mode) {
+    const same = [...views].find(v => excerptBounds(v)?.open === bounds.open && v.mode === mode.name);
+    if (same) { b.mode = same.mode; b.locals = same.locals ??= new Map(); }
+    else {
+      const saved = E.current; E.current = b;
+      try { L.call('fence-language-setup', [mode]); } finally { E.current = saved; }
+    }
+  }
   views.add(b);
-  E.buffers.push(b);
-  if (E.booted) runHookSafely('buffer-list-update-hook', []);
+  if (privateView) inlineFacades.add(b);
+  else {
+    E.buffers.push(b);
+    if (E.booted) runHookSafely('buffer-list-update-hook', []);
+  }
   return b;
 }
 function retireExcerpt(b: EdBuffer) {
@@ -249,9 +379,10 @@ function retireExcerpt(b: EdBuffer) {
   const source = b.excerpt!.source!, views = sourceExcerpts.get(source)!;
   excerptStates.delete(b);
   views.delete(b);
+  Ed.syntax?.retire(b);
   if (!views.size) sourceExcerpts.delete(source);
   if (s.visible) {
-    globalThis.Ed.syncExcerpt(b, s.visible, null, null);
+    globalThis.Ed.syncExcerpt(b, s.range, null, null);
     scheduleRender();
   }
 }
@@ -274,27 +405,46 @@ function mapFenceToken(start: number, width: number, ops: EdAppliedOp[]) {
   }
   return start;
 }
+// The old body through its structural terminator is byte-identical at +delta
+// iff every sequential splice lies outside it. Delimiters must still be parsed.
+function unchangedBodyShift(b: EdFenceBody, ops: EdAppliedOp[]) {
+  let delta = 0;
+  for (const [pos, del, ins] of ops) {
+    if (pos >= b.close + delta) continue;
+    if (pos >= b.start + delta || pos + del.length > b.start + delta) return null;
+    delta += ins.length - del.length;
+  }
+  return delta;
+}
 hooks.excerptChanged = (source, ops) => {
   const views = sourceExcerpts.get(source);
   if (!views) return;
   const rope = source.rope;
   for (const b of views) {
     const s = excerptStates.get(b)!;
-    const { bounds: prev, visible: old, version } = s;
+    const { bounds: prev, visible: old, version, range: oldRange } = s;
     // Neither a snapshot nor an incomplete batch can prove delimiter identity.
     if (s.range.rope !== rope) { retireExcerpt(b); continue; }
     if (version !== source.ver) {
       if (!ops || version + ops.length !== source.ver) { retireExcerpt(b); continue; }
       const openWidth = prev.openTokenEnd - prev.openToken, closeWidth = prev.closeTokenEnd - prev.closeToken;
       const open = mapFenceToken(prev.openToken, openWidth, ops), close = mapFenceToken(prev.closeToken, closeWidth, ops);
-      const bounds = open !== null && close !== null ? hooks.fenceBody?.(source, open) : null;
+      const delta = unchangedBodyShift(prev, ops);
+      const known = delta !== null && prev.prefix ? { start: prev.start + delta, close: prev.close + delta } : undefined;
+      const bounds = open !== null && close !== null ? hooks.fenceBody?.(source, open, undefined, known) : null;
       if (!bounds || open === null || close === null || bounds.lang !== prev.lang ||
           bounds.openToken !== open || bounds.openTokenEnd !== open + openWidth ||
           bounds.closeToken !== close || bounds.closeTokenEnd !== close + closeWidth) {
         retireExcerpt(b); continue;
       }
+      const reusable = delta !== null && bounds.start === prev.start + delta && bounds.end === prev.end + delta &&
+        bounds.close === prev.close + delta && bounds.prefix === prev.prefix && bounds.minIndent === prev.minIndent &&
+        bounds.quotePadding?.length === prev.quotePadding?.length && !bounds.quotePadding?.some((q, i) => q !== prev.quotePadding![i]);
+      const range = reusable ? { rope, start: bounds.start, end: bounds.end, projection: oldRange.projection }
+        : excerptRange(rope, bounds.start, bounds.end, bounds, !bounds.terminator);
+      if (!range) { retireExcerpt(b); continue; }
       s.version = source.ver; s.bounds = bounds; s.closeEnd = physicalContentEnd(rope, eol(rope, bounds.close));
-      s.range = { rope, start: bounds.start, end: bounds.end };
+      s.range = range;
     }
     s.visible = accessibleFence(source, s.bounds, s.closeEnd) ? s.bounds : null;
     if (ops && version !== s.version && !(old && s.visible)) {
@@ -302,11 +452,12 @@ hooks.excerptChanged = (source, ops) => {
       // restriction still belongs to the same source characters.
       const q = old ? b.restriction : hiddenExcerptRestriction.get(b);
       if (q) {
-        q.s = projectExcerptPosition(prev, s.bounds, ops, q.s, 'before');
-        q.e = projectExcerptPosition(prev, s.bounds, ops, q.e, 'after');
+        q.s = projectExcerptPosition(oldRange, s.range, ops, q.s, 'before');
+        q.e = projectExcerptPosition(oldRange, s.range, ops, q.e, 'after');
       }
     }
-    if (old || s.visible) globalThis.Ed.syncExcerpt(b, old, s.visible, ops && version + ops.length === source.ver ? ops : null);
+    if (old || s.visible) syncExcerpt(b, old ? oldRange : null, s.visible ? s.range : null,
+      ops && version + ops.length === source.ver ? ops : null, prev.openToken);
   }
 };
 /* signal does not return */
@@ -335,6 +486,8 @@ class Split { constructor(dir: 'h' | 'v', children: EdWindowNode[]) { this.dir =
    minibuffer with its echo area, prompt and flash, and whether it has the keyboard. A Frame adds the page
    parts. With no frame (headless: edwind, the tests, a served runtime before its first card) the
    implicit state E.implicit holds one window tree, so the core works unchanged. */
+let selectionGeneration = 0;
+function invalidateInputTarget() { selectionGeneration++; }
 interface FrameState extends EdFrameState {}
 class FrameState {
   constructor() {
@@ -428,6 +581,7 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   if (!w || w.previewOnly) return;
   requireWindow(w);
   if (w === E.sel) { E.current = E.mini ? E.minibuf : w.buffer; return; }
+  invalidateInputTarget();
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; globalThis.EdCursors?.park(E.sel); }
   E.sel = w;
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
@@ -435,8 +589,10 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
 }
 function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
+  if (inlineFacades.has(b)) signal('user-error', 'Use markdown-edit-code-body to display a fence');
   w = w || E.sel!;
   if (w.buffer && w.buffer !== b) {
+    if (w === selWin()) invalidateInputTarget();
     globalThis.EdCursors?.discard(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
@@ -679,6 +835,7 @@ function frameScale(f: EdFrame) { const r = f.root; if (!r || !r.offsetWidth) re
 function selectFrame(f: EdFrame) {
   if (!(f instanceof Frame) || !E.frames.includes(f)) signal('wrong-type-argument', 'not a live frame', f);
   if (E.frame === f) return f;
+  invalidateInputTarget();
   const old = E.frame || E.implicit;
   if (old.sel && old.sel.buffer) { old.sel.pt = old.sel.buffer.pt; globalThis.EdCursors?.park(old.sel); }
   E.frame = f;
@@ -700,6 +857,7 @@ function deleteFrame(f: EdFrame) {
   f.listeners = [];
   if (!f.legacy && f.root) { for (const p of Object.values(f.parts)) if (p !== f.root && p.parentNode) p.parentNode.removeChild(p); f.root.classList.remove('edwin-frame', 'unfocused'); delete f.root.dataset.kind; }
   if (E.frame === f) {
+    invalidateInputTarget();
     E.frame = null;
     const next = E.frames[0] || null;
     if (next) selectFrame(next);
@@ -723,6 +881,7 @@ function deleteFrame(f: EdFrame) {
 const frameListeners: ((ev: EdFrameEvent) => void)[] = [];
 function onFrameEvent(fn: (ev: EdFrameEvent) => void) { frameListeners.push(fn); return () => { const i = frameListeners.indexOf(fn); if (i >= 0) frameListeners.splice(i, 1); }; }
 function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null) {
+  if (type === 'blur' && frame === E.frame) invalidateInputTarget();
   if (type === 'point' && frame === E.frame && frame?.sel)
     globalThis.EdCursors?.pointMoved(frame.sel, frame.sel.buffer.pt);
   if (!frameListeners.length) return;
@@ -853,26 +1012,121 @@ const FRAME_CSS = `
 `;
 
 /* ---------- text primitives (0-based internally; Lisp sees 1-based) ---------- */
-/* A command owns a draft of one raw occurrence, never a second history or a
-   writable view rope. Only a source commit publishes deltas. */
+type InlineTarget = { source: EdBuffer; view: EdBuffer; window: EdWindow; frame: EdFrame | null; generation: number; ver: number; point: number; failed?: boolean };
+let inlineRunning: InlineTarget | null = null;
+function inlineSource(b: EdBuffer) { return inlineRunning?.view === b ? inlineRunning.source : null; }
+/* Columns use displayed text (UTF-16 units with 8-column tab stops), but
+   points always use the command buffer. Read newly staged rows, too. */
+function displayedColumn(b: EdBuffer) {
+  const r = inlineSource(b) && (readableExcerptDraft(b)?.body ?? activeExcerpt(b)?.range);
+  return r ? column(r.rope, excerptPhysical(r, b.pt)) : column(b.rope, b.pt);
+}
+function pointAtDisplayedColumn(b: EdBuffer, col: number) {
+  const r = inlineSource(b) && (readableExcerptDraft(b)?.body ?? activeExcerpt(b)?.range);
+  if (!r) {
+    const t = b.rope, end = physicalContentEnd(t, eol(t, b.pt));
+    return clampPoint(b, Math.min(end, posAtColumn(t, bol(t, b.pt), col)));
+  }
+  const p = excerptPhysical(r, b.pt), t = r.rope;
+  const end = Math.min(r.end, physicalContentEnd(t, eol(t, p)));
+  const logical = excerptLogical(r, Math.min(end, posAtColumn(t, bol(t, p), col)));
+  if (logical === null || clampPoint(b, logical) !== logical)
+    return signal('user-error', 'The displayed column crosses the logical fence body');
+  return logical;
+}
+function inlineTarget(source: EdBuffer): InlineTarget | null {
+  const window = selWin();
+  if (!window || window.buffer !== source || source.excerpt || E.mini || source.fileFormat?.binary || source.minibuf) return null;
+  const pt = source.pt;
+  if (!pt) return null; // No fence body can include the first character of its note.
+  const bounds = hooks.fenceBody?.(source, pt);
+  if (!bounds || pt < bounds.start || pt > bounds.end || pt >= bounds.close ||
+      !accessibleFence(source, bounds, physicalContentEnd(source.rope, eol(source.rope, bounds.close)))) return null;
+  let oldest: EdBuffer | undefined, count = 0, view: EdBuffer | undefined;
+  for (const v of sourceExcerpts.get(source) ?? []) if (inlineFacades.has(v)) {
+    if (excerptBounds(v)?.open === bounds.open) { view = v; break; }
+    oldest ??= v; count++;
+  }
+  if (!view) {
+    const mode = languageMode(bounds.lang);
+    if (!mode) return null;
+    if (count >= 8 && oldest) retireExcerpt(oldest);
+    view = createFenceFacade(source, bounds, ' *fence context*', true, mode);
+  }
+  view.evilState = source.evilState;
+  return { source, view, window, frame: E.frame, generation: selectionGeneration, ver: source.ver, point: pt };
+}
+function inlineStillHere(t: InlineTarget) {
+  return t.generation === selectionGeneration && t.window === selWin() && t.window.buffer === t.source && t.frame === E.frame &&
+    t.source.ver === t.ver && t.source.pt === t.point && !!excerptBounds(t.view);
+}
+function checkInlineTarget(t: InlineTarget) {
+  if (!inlineStillHere(t)) denyExcerpt(t.view, 'Fence command cancelled: its source, point or window changed');
+}
+// Cross-key sessions may move point inside the occurrence. They must renew this
+// lease after their own edit; focus leaving and returning is still a cancellation.
+function captureFenceTarget(): (() => boolean) | null {
+  const b = E.current, view = b.excerpt ? b : inlineTarget(b)?.view;
+  const source = view?.excerpt?.source, window = selWin();
+  if (!view || !source || !window) return null;
+  const gen = selectionGeneration, ver = source.ver, inline = inlineFacades.has(view);
+  return () => {
+    const owner = view.excerpt?.source, state = activeExcerpt(view);
+    if (gen !== selectionGeneration || !owner || owner.ver !== ver || !state || window !== selWin()) return false;
+    return inline ? window.buffer === owner && (E.current === owner || E.current === view) &&
+      owner.pt < state.bounds.close && excerptLogical(state.range, owner.pt) !== null :
+      window.buffer === view && E.current === view;
+  };
+}
+function pendingFenceInput() {
+  // Place pickers that snapshot an independent target perform their own identity
+  // checks; e.g. bookmark-set may still record its original, unavailable place.
+  if (!E.current.excerpt || L.prop(E.thisCommand, 'captures-picker-target')) return null;
+  const valid = captureFenceTarget(), b = E.current;
+  return valid && (() => { if (!valid()) denyExcerpt(b, 'Fence command cancelled: its source or window changed'); });
+}
+// The command owns a draft of one occurrence, never an independent history.
 type EcExcerptCommand = {
   view: EdBuffer; source: EdBuffer; ver: number; viewVer: number; rope: Rope;
-  window: EdWindow | null; frame: EdFrame | null;
+  window: EdWindow | null; frame: EdFrame | null; generation: number;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
 };
 type EcMaterialization = { op: number; open: number; terminator: string };
+// Replay permits these precise hidden units, never an arbitrary edit in a gap.
+type EcSpliceBoundary = [before: number, after: number] | 'row-starts';
+type EcSpliceSpan = [start: number, end: number];
+// Each end is the source image of a logical gap, not the edge of a
+// physical edit (which may include prefixes or the structural terminator).
+type EcSpliceProjection = { token: number; before: EcSpliceSpan; after: EcSpliceSpan };
+type EcExcerptMarkers = WeakMap<EdMarker | EdTempMarker, [pos: number, dead: boolean, to: number, binding: number | undefined]>;
+type EcExcerptReplay = LocalMove & { from?: EcSpliceSpan; to?: EcSpliceSpan; back?: EcExcerptMarkers; lost?: EcExcerptMarkers };
+const excerptProjections = new WeakMap<EdLogEntry, EcSpliceProjection>();
+// The source edge owns the history without keeping detached views or markers alive.
+const excerptMarkerMoves = new WeakMap<EdLogEntry, WeakMap<EdBuffer, [forward?: EcExcerptMarkers, reverse?: EcExcerptMarkers]>>();
+const excerptReplayBatches = new WeakMap<EdAppliedOp[], LocalMove[]>();
 type EcExcerptDraft = {
   bounds: EdFenceBody; body: EdTextViewRange;
   close: number; terminator: string; ops: EdAppliedOp[]; units: number;
   rollback: () => void;
+  published?: () => void;
   materialization?: EcMaterialization;
+  boundaries?: Map<number, EcSpliceBoundary>;
+  projections?: EcSpliceProjection[];
+  markerMoves?: Map<number, EcExcerptMarkers>;
+  replay?: EcExcerptReplay[];
   move?: { tree: UndoTree<LocalEdge>; from: UndoNode<LocalEdge>; to: UndoNode<LocalEdge>; undo: boolean };
 };
 function denyExcerpt(b: EdBuffer, why: string): never {
   const command = excerptCommands.get(b);
   if (command) command.failed = true;
   return signal('user-error', why);
+}
+// Keep state derived from these exact bytes only if this splice is the last
+// change and publication succeeds. Outside a draft the bytes are already live.
+function afterTextPublication(b: EdBuffer, f: () => void) {
+  const d = excerptCommands.get(b)?.draft;
+  if (d) d.published = f; else f();
 }
 function checkExcerptSave(b: EdBuffer) {
   const command = excerptCommands.get(b);
@@ -887,7 +1141,8 @@ function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCo
   if (!source) return undefined;
   const window = selWin();
   const c: EcExcerptCommand = { view: b, source, ver: source.ver, viewVer: b.ver, rope: source.rope,
-    window: window?.buffer === b ? window : null, frame: E.frame,
+    window: window?.buffer === b || inlineFacades.has(b) && window?.buffer === source ? window : null, frame: E.frame,
+    generation: selectionGeneration,
     pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, name };
   excerptCommands.set(b, c);
   return c;
@@ -895,13 +1150,17 @@ function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCo
 let excerptCallbackOutsideCommand = false;
 const EXCERPT_OWNER_GONE = 'This excerpt is unavailable: its source was killed.';
 const visitSource = (b: EdBuffer) => b.excerpt?.source ? `Visit ${b.excerpt.source.name} with excerpt-visit-source.` : EXCERPT_OWNER_GONE;
-function checkedExcerpt(c: EcExcerptCommand): EdFenceBody {
+function checkExcerptLocation(c: EcExcerptCommand) {
   const b = c.view, source = c.source;
   if (c.failed || b.excerpt?.source !== source || b.ver !== c.viewVer ||
       source.ver !== c.ver || source.rope !== c.rope ||
-      c.window && (c.window !== selWin() || c.window.buffer !== b || c.frame !== E.frame) ||
-      !E.buffers.includes(b) || !E.buffers.includes(source))
+      c.window && (c.generation !== selectionGeneration || c.window !== selWin() || c.window.buffer !== (inlineFacades.has(b) ? source : b) || c.frame !== E.frame) ||
+      (!inlineFacades.has(b) && !E.buffers.includes(b)) || !E.buffers.includes(source))
     return denyExcerpt(b, `The fence or its source changed during this command. ${visitSource(b)}`);
+}
+function checkedExcerpt(c: EcExcerptCommand): EdFenceBody {
+  const b = c.view, source = c.source;
+  checkExcerptLocation(c);
   if (source.shared) return denyExcerpt(b, `Cannot edit a shared source from a fence view. ${visitSource(b)}`);
   if (source.fileFormat?.binary || b.readOnly)
     return denyExcerpt(b, `The fence view or ${source.name} is read-only. ${visitSource(b)}`);
@@ -920,18 +1179,22 @@ function excerptCoordinateBackup(c: EcExcerptCommand) {
     for (const [w, pt, start] of windows) if (w.buffer === b) { w.pt = pt; w.start = start; }
     for (const [m, pos, dead] of markers) if (b.markers.has(m)) { m.pos = pos; m.dead = dead; }
     b.mark = c.mark;
+    b._tab = undefined;
     invalidateExcerptSyntax(b);
   };
 }
 function invalidateExcerptSyntax(b: EdBuffer) {
   b._lv = -1; b._codeLex = undefined;
+  Ed.syntax?.invalidate(b);
 }
 function beginExcerptDraft(c: EcExcerptCommand): EcExcerptDraft {
   const bounds = checkedExcerpt(c), selected = selWin(), cursors = globalThis.EdCursors;
   if (cursors && selected?.buffer === c.view && cursors.count(selected) > 1)
     return denyExcerpt(c.view, 'Multiple-cursor editing is not available in a fence view');
-  // Sharing immutable chunks keeps both projected reads and structural validation off the live owner.
-  const body = { rope: c.rope.fork(), start: bounds.start, end: bounds.end };
+  // Capture the complete delimiters and their line endings. All edits, including
+  // materializing an adjacent body, stay between them in source coordinates.
+  const rope = c.rope.stage(Math.max(0, bounds.open - 2), Math.min(c.rope.length, eol(c.rope, bounds.close) + 1));
+  const body = { ...activeExcerpt(c.view)!.range, rope };
   return c.draft = { bounds, body, close: bounds.close, terminator: bounds.terminator, ops: [], units: 0,
     rollback: excerptCoordinateBackup(c) };
 }
@@ -939,7 +1202,7 @@ function discardExcerptDraft(c: EcExcerptCommand) {
   const draft = c.draft;
   if (draft) { c.draft = undefined; draft.rollback(); scheduleRender(); }
 }
-function excerptGap(r: EdText, pos: number) {
+function excerptGap(r: EdPhysicalText, pos: number) {
   return !globalThis.EdOT.splitsPair(r, pos) && !(r.charCodeAt(pos - 1) === 13 && r.charCodeAt(pos) === 10);
 }
 function stageSourceSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: number, del: number | string, ins: string) {
@@ -961,27 +1224,127 @@ function stageSourceSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: number, 
   d.ops.push([pos, removed, ins]);
   return removed;
 }
+function refreshExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft, from: number, to: number) {
+  const { rope, start } = d.body;
+  const body = excerptRange(rope, start, d.close - d.terminator.length, d.bounds, !d.terminator, d.body, from, to);
+  if (!body) return denyExcerpt(c.view, `Edit would leave the fence's Markdown container. ${visitSource(c.view)}`);
+  d.body = body;
+}
+
+function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: number, del: number | string, ins: string, term: string) {
+  const r = d.body, m = r.projection!, n = typeof del === 'string' ? del.length : del;
+  const last = pos + n, i = m.lineAt(pos), j = m.lineAt(last), a = m.lines[i], z = m.lines[j];
+  const aSource = r.start + a.source, from = aSource + pos - a.logical, to = r.start + z.source + last - z.logical;
+  const { rope } = r, prefix = d.bounds.prefix, { fenceLinePrefix } = globalThis.EdBabelCore;
+  if (!excerptGap(rope, from) || !excerptGap(rope, to))
+    return denyExcerpt(c.view, 'Edit crosses a fence, CRLF or Unicode scalar boundary.');
+  let removed = '';
+  for (let k = i, p = pos; p < last; k++) {
+    const l = m.lines[k], e = Math.min(last, m.lines[k + 1]?.logical ?? m.length);
+    removed += rope.slice(r.start + l.source + p - l.logical, r.start + l.source + e - l.logical);
+    p = e;
+  }
+  if (typeof del === 'string' && removed !== del)
+    return denyExcerpt(c.view, 'The text to replace in the fence view no longer matches.');
+
+  const parts = ins.split('\n'), final = parts.length - 1;
+  if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
+    // Both sides of the splice are complete rows. Keep the surviving right
+    // row outside the edit, including its original prefix if it has one.
+    let rows = '';
+    for (let k = 0; k < final; k++) rows += prefix + parts[k] + '\n';
+    stageSourceSplice(c, d, r.start + a.start, z.start - a.start, rows);
+    (d.boundaries ??= new Map()).set(d.ops.length - 1, 'row-starts');
+    return removed;
+  }
+  const oldPrefix = rope.slice(r.start + a.start, aSource);
+  // Splitting at a nonempty line's start leaves the existing text and its
+  // original spelling of the prefix together on the right.
+  const rightEdge = final > 0 && i === j && pos === a.logical && last === pos &&
+    to < Math.min(r.end, physicalContentEnd(rope, eol(rope, to)));
+  const { minIndent, quotePadding } = d.bounds, limit = excerptPrefixLimit(prefix);
+  const spellPrefix = (original: string, leading: string, code: string, tail: boolean) => {
+    if (original === prefix) return original;
+    // A short list prefix is allowed on a blank row only. Test the whole
+    // edited row in that container; elsewhere the bounded head suffices.
+    const rest = tail && (minIndent || code.length < limit)
+      ? rope.slice(to, Math.min(eol(rope, to), r.end, minIndent ? r.end : to + limit)) : '';
+    const row = original + leading + (minIndent ? code : code.slice(0, limit)) + rest;
+    return fenceLinePrefix(row, prefix, minIndent, quotePadding) === original.length ? original : prefix;
+  };
+  const firstPrefix = term || rightEdge ? prefix : pos === a.logical
+    ? spellPrefix(oldPrefix, '', parts[0], !final)
+    : minIndent && oldPrefix !== prefix ? spellPrefix(oldPrefix, rope.slice(aSource, from), parts[0], !final) : oldPrefix;
+  let shared = 0;
+  while (shared < oldPrefix.length && shared < firstPrefix.length && oldPrefix[shared] === firstPrefix[shared]) shared++;
+  // Keep the shared prefix bytes and any code preceding point outside the splice.
+  const before = oldPrefix.length - shared, after = firstPrefix.length - shared;
+  const separate = pos !== a.logical && (before !== 0 || after !== 0);
+  let encoded = (separate ? '' : firstPrefix.slice(shared)) + parts[0];
+  for (let k = 1; k <= final; k++) {
+    const l = k === final && (j > i || rightEdge) ? z : i + k < j ? m.lines[i + k] : undefined;
+    const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], k === final) : prefix;
+    encoded += '\n' + head + parts[k];
+  }
+  if (separate) {
+    // Leave unchanged code (e.g. a literal tab) in place when a formerly
+    // blank list row needs a full continuation now.
+    stageSourceSplice(c, d, r.start + a.start + shared, before, firstPrefix.slice(shared));
+    (d.boundaries ??= new Map()).set(d.ops.length - 1, [before, after]);
+    stageSourceSplice(c, d, from + after - before, to - from, encoded + term);
+  } else {
+    const at = from - before;
+    stageSourceSplice(c, d, at, to - at, encoded + term);
+    if (before || after) (d.boundaries ??= new Map()).set(d.ops.length - 1, [before, after]);
+  }
+  return removed;
+}
+
 function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
   if (c.draft) checkedExcerpt(c);
   const d = c.draft ?? beginExcerptDraft(c), b = c.view;
+  d.published = undefined;
   if (d.move) return denyExcerpt(b, 'Cannot mix undo or redo with edits to a fence view');
   const out: EdAppliedOp[] = [];
   for (const [pos, del, ins] of ops) {
-    const n = typeof del === 'string' ? del.length : del, { start, end, rope } = d.body;
-    if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(n) || n < 0 || pos < 0 || start + pos + n > end)
+    const old = d.body, first = d.ops.length;
+    const n = typeof del === 'string' ? del.length : del, { start, rope, projection } = old;
+    const length = excerptLength(old);
+    if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(n) || n < 0 || pos < 0 || pos + n > length)
       return denyExcerpt(b, 'Edit would leave the fence body');
     checkRestriction(b, pos, pos + n);
     if (!n && !ins) continue;
     const term = !d.terminator && ins ? (rope.charCodeAt(start - 2) === 13 ? '\r\n' : '\n') : '';
-    const removed = stageSourceSplice(c, d, start + pos, del, term ? ins + term : ins);
+    const removed = projection ? stageProjectedSplice(c, d, pos, del, ins, term)
+      : stageSourceSplice(c, d, start + pos, del, ins + term);
     if (term) {
       d.terminator = term;
       d.materialization = { op: d.ops.length - 1, open: d.bounds.open, terminator: term };
     }
-    d.body.end += ins.length - n;
-    d.body.lastLine = undefined;
+    refreshExcerptDraft(c, d, pos, pos + n);
+    if (excerptLength(d.body) !== length + ins.length - n)
+      return denyExcerpt(b, `Edit cannot be represented in the fence's Markdown container. ${visitSource(b)}`);
     moveRestriction(b, pos, n, ins.length);
-    shiftMarkers(b, pos, n, ins.length);
+    const moved = shiftMarkers(b, pos, n, ins.length, undefined, undefined, true);
+    const index = d.ops.length - 1, token = d.bounds.openToken, projections = d.projections ??= [];
+    let delta = 0;
+    if (index !== first) {
+      // The first splice only adjusts hidden indentation; the code stays
+      // put logically even for a before marker at its physical start.
+      const [, del, ins] = d.ops[first], row = start + projection!.lines[projection!.lineAt(pos)].source;
+      delta = ins.length - del.length;
+      projections[first] = { token, before: [row, row], after: [row + delta, row + delta] };
+    }
+    projections[index] = {
+      token, before: [excerptPhysical(old, pos) + delta, excerptPhysical(old, pos + n) + delta],
+      after: [excerptPhysical(d.body, pos), excerptPhysical(d.body, pos + ins.length)],
+    };
+    if (moved) {
+      const lost: EcExcerptMarkers = new WeakMap();
+      for (const [m, p, dead, q] of moved)
+        lost.set(m, [excerptPhysical(old, p) + delta, dead, excerptPhysical(d.body, q), m instanceof Marker ? m.binding : undefined]);
+      (d.markerMoves ??= new Map()).set(index, lost);
+    }
     shiftExcerptStarts(b, pos, n, ins.length);
     invalidateExcerptSyntax(b);
     out.push([pos, removed, ins]);
@@ -989,13 +1352,16 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
   return out;
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
-  const next = hooks.fenceBody?.(c.source, d.bounds.open, d.body.rope);
-  if (!next || next.lang !== d.bounds.lang || next.open !== d.bounds.open ||
-      next.close !== d.close || next.start !== d.bounds.start)
+  checkExcerptLocation(c);
+  const next = hooks.fenceDraftBody?.(c.source, d.bounds, d.body.rope, d.close);
+  if (!next || next.lang !== d.bounds.lang || next.prefix !== d.bounds.prefix ||
+      next.open !== d.bounds.open || next.close !== d.close || next.start !== d.bounds.start)
     return denyExcerpt(c.view, `Edit would change the fence delimiters. ${visitSource(c.view)}`);
   return next;
 }
 function withExcerptCommand<T>(b: EdBuffer, f: (c: EcExcerptCommand) => T): T {
+  if (inlineFacades.has(b) && inlineRunning?.view !== b)
+    return denyExcerpt(b, 'This private fence context has no active command');
   const active = excerptCommands.get(b);
   if (timerActive || excerptCallbackOutsideCommand || active?.committing || active?.sealed)
     return signal('user-error', 'Fence edits require their own local command');
@@ -1105,8 +1471,11 @@ function spanAt(spans: EdTextSpan[] | undefined, p: number) {
 function getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue {
   const run = spanAt(b.textProperties?.get(name), p) ?? (name === 'face' ? spanAt(b.serverFaces, p) : undefined);
   if (!run && b.excerpt) {
-    const body = Ed.excerptBounds(b);
-    if (body && p >= 0 && p < body.end - body.start) return getTextProperty(b.excerpt.source!, body.start + p, name);
+    const body = readableExcerptDraft(b)?.body ?? activeExcerpt(b)?.range;
+    if (body && p >= 0 && p < excerptLength(body)) {
+      const at = excerptSourcePoint(b, p);
+      if (at !== null) return getTextProperty(b.excerpt.source!, at, name);
+    }
   }
   return run ? run.value : false;
 }
@@ -1183,7 +1552,7 @@ function shiftTextProperties(b: EdBuffer, pos: number, del: number, ins: number)
    - point and the points of the other windows on the buffer are after markers.
    A marker whose character was deleted is flagged dead (the :g and :normal line markers skip it).
    Markers a deletion moved are remembered by ENTRY, the log entry, so undo puts them back. */
-function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved) {
+function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry | null, movedMap = markersMoved, excerpt = false) {
   if (b.textProperties) shiftTextProperties(b, pos, del, ins);
   const e = pos + del, d = ins - del;
   const after = (p: number) => (p < pos ? p : p > e || (del && p === e) ? p + d : pos + ins);
@@ -1200,10 +1569,11 @@ function shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?
       m.pos = p + d; continue;
     }
     const q = (m as EdMarker).type === 'after' ? pos + ins : pos;
-    if (del) { if (p > pos) (moved || (moved = [])).push([m, p, !!m.dead, q]); m.dead = true; }
+    if (del) { if (p > pos || excerpt) (moved || (moved = [])).push([m, p, !!m.dead, q]); m.dead = true; }
     m.pos = q;
   }
   if (entry) { if (moved) movedMap.set(entry, moved); else movedMap.delete(entry); }
+  return moved;
 }
 /* Markers a deletion moved, by log entry: [marker, old position, old dead flag, new position]. */
 const markersMoved = new WeakMap<EdLogEntry, EcMoved>();
@@ -1384,7 +1754,7 @@ function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdB
       if (units > LOG_UNITS / 2 || count > LOG_EDITS / 2) signal('user-error', 'Workspace edit exceeds the undo budget');
     }
   }
-  const applied: { b: EdBuffer; out: EdAppliedOp[]; pre: number; oldEnd: number; newEnd: number }[] = [];
+  const applied: { b: EdBuffer; out: EdAppliedOp[]; ver: number; pre: number; oldEnd: number; newEnd: number }[] = [];
   for (const { b, ops } of batches) {
     if (b !== own) flushPendingUndo(b);
     const before = b === own ? null : snap(b), oldLen = b.rope.length, out: EdAppliedOp[] = [];
@@ -1402,13 +1772,13 @@ function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdB
     b.modified = true;
     if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
     if (before) recordUndo(b, before, false);
-    applied.push({ b, out, pre, oldEnd: oldLen - suf, newEnd: b.rope.length - suf });
+    applied.push({ b, out, ver: b.ver, pre, oldEnd: oldLen - suf, newEnd: b.rope.length - suf });
   }
   // Reconcile every window's cursors against the complete edit before notifying observers.
   for (const { b } of applied) globalThis.EdCursors?.edited(b);
   const origin = E.editOrigin;
-  for (const { b, out, pre, oldEnd, newEnd } of applied) {
-    try { hooks.edited?.(b, null); hooks.excerptChanged?.(b, out); hooks.applied?.(b, out, origin); }
+  for (const { b, out, ver, pre, oldEnd, newEnd } of applied) {
+    try { hooks.edited?.(b, null, { ops: out, ver }); hooks.excerptChanged?.(b, out); hooks.applied?.(b, out, origin); }
     catch (e) { reportError(e); }
     for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
     if (changeHooks()) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
@@ -1644,25 +2014,68 @@ function shiftExcerptStarts(b: EdBuffer, pos: number, del: number, ins: number) 
   if (b.lastStart !== undefined) b.lastStart = shift(b.lastStart, 'before', pos, del, ins);
   for (const w of allWindows()) if (w.buffer === b) w.start = shift(w.start, 'before', pos, del, ins);
 }
-/* Move projected state in source coordinates, clipping out the structural newline.
-   The command's own pane already followed its logical splices during planning. */
-function projectExcerptPosition(old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null,
-    p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker) {
+function excerptReplayStep(b: EdBuffer, entry: EdLogEntry, undo: boolean, token: number): EcExcerptReplay {
+  const projection = excerptProjections.get(entry);
+  const back = excerptMarkerMoves.get(entry)?.get(b)?.[undo ? 0 : 1];
+  if (projection?.token !== token) return { entry, undo, back };
+  const { before, after } = projection;
+  return { entry, undo, back, from: undo ? after : before, to: undo ? before : after };
+}
+function rememberExcerptMarkers(b: EdBuffer, { entry, undo, lost }: EcExcerptReplay) {
+  let views = excerptMarkerMoves.get(entry), directions = views?.get(b);
+  if (!directions) {
+    if (!lost) return;
+    if (!views) excerptMarkerMoves.set(entry, views = new WeakMap());
+    views.set(b, directions = []);
+  }
+  directions[undo ? 1 : 0] = lost;
+}
+function excerptReplaySteps(b: EdBuffer, source: EdBuffer, token: number, ops: EdAppliedOp[]) {
+  const replay = excerptReplayBatches.get(ops), log = source.log, first = log.length - ops.length;
+  if (!replay && (first < 0 || log[first]?.v !== source.ver - ops.length + 1)) return;
+  return ops.map(([pos, del, ins], i) => {
+    const step = excerptReplayStep(b, replay?.[i].entry ?? log[first + i], replay?.[i].undo ?? false, token);
+    if (pos + del.length <= token) token += ins.length - del.length;
+    return step;
+  });
+}
+/* Carry view-local anchors through physical edits, then clip away structural
+   gaps. The command's own pane has already followed the logical splices. */
+function projectExcerptPosition(old: EdTextViewRange | null, next: EdTextViewRange | null, ops: EdAppliedOp[] | null,
+    p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker, replay?: EcExcerptReplay[]) {
   if (!next) return 0;
   if (old && ops) {
-    p += old.start;
-    for (const [pos, del, ins] of ops) {
-      if (marker && p >= pos && p < pos + del.length) marker.dead = true;
-      p = globalThis.EdOT.shiftMarker(p, bias, pos, del.length, ins.length);
+    p = excerptPhysical(old, Math.max(0, Math.min(p, excerptLength(old))));
+    const binding = marker instanceof Marker ? marker.binding : undefined;
+    for (let i = 0; i < ops.length; i++) {
+      const [pos, del, ins] = ops[i], step = replay?.[i];
+      const from = step?.from?.[0] ?? pos, to = step?.from?.[1] ?? pos + del.length;
+      const dead = !!marker?.dead, back = marker && step?.back?.get(marker);
+      const restore = back && p === back[2] && binding === back[3] ? back : undefined;
+      let q: number;
+      if (restore) {
+        q = restore[0];
+        marker!.dead = restore[1];
+      } else {
+        if (marker && p >= from && p < to) marker.dead = true;
+        const logical = step?.to;
+        q = logical && p >= from && p <= to
+          ? bias === 'after' || p === to && to > from ? logical[1] : logical[0]
+          : globalThis.EdOT.shiftMarker(p, bias, pos, del.length, ins.length);
+      }
+      if (marker && step && (restore || to > from && p >= from && p <= to))
+        (step.lost ??= new WeakMap()).set(marker, [p, dead, q, binding]);
+      p = q;
     }
-    p -= next.start;
+    return excerptLogical(next, p, true)!;
   }
-  return Math.max(0, Math.min(p, next.end - next.start));
+  return Math.max(0, Math.min(p, excerptLength(next)));
 }
-function rebaseExcerptCoordinates(b: EdBuffer, old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null) {
-  const length = next ? next.end - next.start : 0;
+function rebaseExcerptCoordinates(b: EdBuffer, old: EdTextViewRange | null, next: EdTextViewRange | null,
+    ops: EdAppliedOp[] | null, replay?: EcExcerptReplay[]) {
+  const length = next ? excerptLength(next) : 0;
   const map = (p: number, bias: 'before' | 'after', marker?: EdMarker | EdTempMarker) =>
-    projectExcerptPosition(old, next, ops, p, bias, marker);
+    projectExcerptPosition(old, next, ops, p, bias, marker, replay);
   const q = b.restriction;
   // Keep view-local narrowing dormant while a source restriction masks the whole view.
   if (q && next) { q.s = map(q.s, 'before'); q.e = map(q.e, 'after'); }
@@ -1685,7 +2098,8 @@ function rebaseExcerptCoordinates(b: EdBuffer, old: EdFenceBody | null, next: Ed
   }
 }
 const hiddenExcerptRestriction = new WeakMap<EdBuffer, { s: number; e: number }>();
-function syncExcerpt(b: EdBuffer, old: EdFenceBody | null, next: EdFenceBody | null, ops: EdAppliedOp[] | null) {
+function syncExcerpt(b: EdBuffer, old: EdTextViewRange | null, next: EdTextViewRange | null, ops: EdAppliedOp[] | null,
+    token?: number) {
   const c = excerptCommands.get(b);
   const committedHere = c?.committing;
   if (committedHere) c!.committing = false;
@@ -1697,25 +2111,31 @@ function syncExcerpt(b: EdBuffer, old: EdFenceBody | null, next: EdFenceBody | n
     b.restriction = hiddenExcerptRestriction.get(b);
     hiddenExcerptRestriction.delete(b);
   }
+  let touched = false;
   if (old && next && ops) {
-    let { start, end } = old, touched = false;
+    let { start, end } = old;
     for (const [pos, del, ins] of ops) {
       if (del !== ins && pos <= end && pos + del.length >= start) touched = true;
       if (touched) break;
       start = globalThis.EdOT.shiftMarker(start, 'before', pos, del.length, ins.length);
       end = globalThis.EdOT.shiftMarker(end, 'after', pos, del.length, ins.length);
     }
-    if (!touched && end - start === next.end - next.start) return;
+    if (!touched && old.projection === next.projection && end - start === next.end - next.start) return;
   }
-  if (!committedHere) rebaseExcerptCoordinates(b, old, next, ops);
+  if (!committedHere) {
+    const replay = touched && ops && token !== undefined ? excerptReplaySteps(b, b.excerpt!.source!, token, ops) : undefined;
+    rebaseExcerptCoordinates(b, old, next, ops, replay);
+    if (replay) for (const step of replay) rememberExcerptMarkers(b, step);
+  }
   b.ver++;
+  if (committedHere && c?.name === intern('indent-for-tab-command') && b._tab?.ver === b.ver - 1) b._tab.ver = b.ver;
   clearEditLog(b);
   invalidateExcerptSyntax(b);
   globalThis.EdCursors?.edited(b);
 }
 /* Line and column helpers take a string or a rope (the rope has the String read methods). */
-const bol = (t: EdText, p: number) => p <= 0 ? 0 : t.lastIndexOf('\n', p - 1) + 1;
-const eol = (t: EdText, p: number) => { const k = t.indexOf('\n', p); return k < 0 ? t.length : k; };
+const bol = (t: EdPhysicalText, p: number) => p <= 0 ? 0 : t.lastIndexOf('\n', p - 1) + 1;
+const eol = (t: EdPhysicalText, p: number) => { const k = t.indexOf('\n', p); return k < 0 ? t.length : k; };
 /* The rope behind T: T itself, or the buffer whose cached whole text is T. */
 function ropeOf(t: EdText) {
   if (typeof t !== 'string') return t;
@@ -1726,9 +2146,9 @@ function ropeOf(t: EdText) {
   return null;
 }
 const lineNo = (t: EdText, p: number) => { const r = ropeOf(t); if (r) return r.lineOf(p); let n = 1; for (let k = t.indexOf('\n'); k >= 0 && k < p; k = t.indexOf('\n', k + 1)) n++; return n; };
-function column(t: EdText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
+function column(t: EdPhysicalText, p: number) { let c = 0; for (let k = bol(t, p); k < p; k++) c = t.charCodeAt(k) === 9 ? (c + 8) & ~7 : c + 1; return c; }
 /* Position of COL on the line starting at LS (clamped to the line end). */
-function posAtColumn(t: EdText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
+function posAtColumn(t: EdPhysicalText, ls: number, col: number) { const le = eol(t, ls); let c = 0, k = ls; while (k < le) { const w = t.charCodeAt(k) === 9 ? ((c + 8) & ~7) - c : 1; if (c + w > col) break; c += w; k++; } return k; }
 /* Number of the last line that holds text: a final newline ends the last line rather than starting a new one. */
 function lastLineStart(t: EdText) { return t.length && t.charCodeAt(t.length - 1) === 10 ? bol(t, t.length - 1) : bol(t, t.length); }
 function lineStartOf(t: EdText, n: number) { const r = ropeOf(t); if (r) return r.lineStart(n); let p = 0; for (let k = 1; k < n; k++) { const q = t.indexOf('\n', p); if (q < 0) return p; p = q + 1; } return p; }
@@ -2729,7 +3149,36 @@ function lookupWith(maps: EdKeymap[], seq: string) {
   }
   return prefix ? PREFIX : undefined;
 }
-const lookupKey = (seq: string, b?: EdBuffer | null) => lookupWith(activeMaps(b), seq);
+const fencePolicies = new Map<string, { fn: ReturnType<typeof L.get>; commands: Set<SchemeValue> }>();
+function fencePolicy(name: string, cmd: SchemeValue) {
+  const fn = L.get(name);
+  if (typeof fn !== 'function') return false;
+  let policy = fencePolicies.get(name);
+  if (policy?.fn !== fn) {
+    policy = { fn, commands: new Set(arr(L.apply(fn, []))) };
+    fencePolicies.set(name, policy);
+  }
+  return policy.commands.has(cmd);
+}
+function fenceBinding(t: InlineTarget, seq: string, ownerMaps: EdKeymap[], owner: ReturnType<typeof lookupWith>):
+    { def: ReturnType<typeof lookupWith>; projected: boolean } {
+  if (owner && owner !== PREFIX && fencePolicy('fence-container-commands', owner)) return { def: owner, projected: false };
+  const maps = activeMaps(t.view), def = lookupWith(maps, seq);
+  if (def === PREFIX) return { def, projected: false };
+  const key = seq.split(' ');
+  const local = def && maps.some(m => !ownerMaps.includes(m) && lookupIn(m, key) === def);
+  if (local) return { def, projected: true };
+  if (seq === 'TAB' || seq === 'RET') {
+    const fallback = L.call('fence-editing-key', [seq, E.evil && t.view.evilState ? intern(t.view.evilState) : false]);
+    if (fallback instanceof Sym && (!def || !owner || owner !== def)) return { def: fallback, projected: true };
+  }
+  if (def && fencePolicy('fence-editing-commands', def)) return { def, projected: true };
+  return { def: owner, projected: !!owner && owner !== PREFIX && fencePolicy('fence-editing-commands', owner) };
+}
+function lookupKey(seq: string, b?: EdBuffer | null) {
+  const maps = activeMaps(b), owner = lookupWith(maps, seq), target = inlineTarget(b || E.current);
+  return target ? fenceBinding(target, seq, maps, owner).def : owner;
+}
 function whereIs(cmd: SchemeValue, maps?: EdKeymap[]) {
   const out: string[] = [];
   const walk = (m: EdKeymap, pre: string, seen: Set<EdKeymap>) => {
@@ -2875,9 +3324,11 @@ function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[
 function nextKey(opts: { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; cancel?: EdPromptCancel }): Promise<string>;
 async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean }) {
+  const target = inlineRunning?.view === E.current ? inlineRunning : null;
+  const check = !opts?.topLevel && !opts?.mini && E.current.excerpt ? pendingFenceInput() : null;
   if (opts?.cancel?.cancelled) quietQuit();
   const replay = globalThis.EdCursors?.read();
-  if (replay !== undefined) return replay;
+  if (replay !== undefined) { check?.(); return replay; }
   const m = opts?.mini;
   const resume = opts?.commands ? m : undefined;
   for (;;) {
@@ -2891,6 +3342,8 @@ async function nextKey(opts?: { sentinel?: boolean; mini?: EdMini; topLevel?: bo
       const it = queue.shift()!;
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
+      if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+      check?.();
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
@@ -2919,6 +3372,7 @@ const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0,
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
 async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
+  const check = pendingFenceInput();
   if (cursors?.secondary()) return operator ? cursors.readPrompt() : quietQuit();
   if (!operator) cursors?.single();
   opts = opts || {};
@@ -2960,13 +3414,15 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (owner.mini === m) owner.mini = null;
     m.action = undefined;
     if (owner === FS()) {
-      E.current = owner.sel === win && saved.cur === win?.buffer && E.buffers.includes(saved.cur) ? saved.cur : E.win!;
+      E.current = inlineRunning && saved.cur === inlineRunning.view ? saved.cur :
+        owner.sel === win && saved.cur === win?.buffer && E.buffers.includes(saved.cur) ? saved.cur : E.win!;
     }
     E.prefixArg = saved.prefix; E.thisCommand = saved.cmd; E.thisKeys = saved.keys; E.lastCommand = saved.last; owner.miniFlash = '';
     if (m.rankList) globalThis.EdPool?.unlist(m.rankList);
     try { opts.onExit?.(); } finally { hooks.miniExit?.(m); }
   }
   if (m.done.quit) L.quit(false);
+  check?.();
   if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
@@ -3292,7 +3748,13 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   // Avoid a timer turn in ordinary commands. Once a command is long enough to
   // notice, check for keyboard input frequently until it returns.
   if (S.mode === 'gen') state.sliceEnd = performance.now() + 64;
+  const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
+  const check = pendingFenceInput();
+  let resumed = false;
   for (;;) {
+    if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+    if (resumed) check?.();
+    resumed = true;
     const previous = S.switchTo(state);
     let step: IteratorResult<unknown, SchemeValue>;
     try { step = rejected ? gen.throw(value) : gen.next(value); }
@@ -3321,6 +3783,9 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
 }
 
 async function callInteractively(cmd: SchemeValue) {
+  const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
+  const occurrence = !target && E.current.excerpt && excerptCommands.get(E.current);
+  const choosing = !target && cmd === intern('execute-extended-command') ? inlineTarget(E.current) : null;
   const f = L.toFn(cmd);
   let spec = f.interactive as SchemeValue;
   if (spec === undefined) signal('wrong-type-argument', `${L.cmdName(cmd)} is not a command`);
@@ -3342,12 +3807,22 @@ async function callInteractively(cmd: SchemeValue) {
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
+  // Only language commands inherit a body target. Container pickers hold their
+  // own origin, and a whole-file save may intentionally change the source.
+  if (occurrence && (E.current !== occurrence.view || occurrence.generation !== selectionGeneration || occurrence.source.ver !== occurrence.ver ||
+      selWin() !== occurrence.window || E.frame !== occurrence.frame || !E.buffers.includes(occurrence.view)) &&
+      namedFenceCommand(occurrence, cmd)) {
+    checkExcerptLocation(occurrence);
+    if (E.current !== occurrence.view) denyExcerpt(occurrence.view, 'Fence command cancelled: its window changed');
+  }
   /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
      came to is said after it. Null, at once, for every other command. */
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
   const said = fos ? await fos : null;
   if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
     signal('quit', 'The calling editor frame closed or changed');
+  if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+  if (choosing) checkInlineTarget(choosing);
   L.resetOps();
   const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
@@ -3362,7 +3837,7 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
-  excerpt?: { view: EdBuffer['id']; command: SchemeValue; materialization?: EcMaterialization };
+  excerpt?: { view: EdBuffer['id']; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
 };
 type LocalHistory = {
@@ -3509,6 +3984,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft) {
     }
     replayMarkers(b, e, undo);
   }
+  if (out) excerptReplayBatches.set(out, ops);
   let point = pre;
   if (text !== oldMid) {
     if (!out) ropeEdit(b, pre, oldMid.length, text);
@@ -3538,13 +4014,14 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft) {
     else {
       globalThis.EdCursors?.edited(b);
       if (out?.length) {
-        hooks.edited?.(b, out.length === 1 ? b.log.at(-1) ?? null : null);
+        hooks.edited?.(b, out.length === 1 ? b.log.at(-1) ?? null : null, { ops: out, ver: before.ver });
         hooks.excerptChanged?.(b, out);
       }
       if (text !== oldMid && changeHooks()) runChangeHook(b, 'after-change-functions', [pre + 1, pre + text.length + 1, oldMid.length]);
       if (out || hadOwnerFolds) scheduleRender();
     }
   } finally {
+    if (out) excerptReplayBatches.delete(out);
     if (changedSince(b, before.ver)) recordUndo(b, before, false);
     else advanceNeutralHistory(b, before);
     b.pin = pin;
@@ -3559,39 +4036,54 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
   const current = previous?.to ?? tree.current;
   const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
   if (!node) return denyExcerpt(b, `${undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
-  const edge = (undo ? current : node).data, entries = edge.ops!, materialization = edge.excerpt?.materialization;
-  const { start, end } = d.body, q = b.restriction, shift = globalThis.EdOT.shiftMarker;
-  const old = { ...d.bounds, end, close: d.close, terminator: d.terminator }, first = d.ops.length;
-  let lo = start + (q?.s ?? 0), hi = q ? Math.min(start + q.e, end) : end;
+  const edge = (undo ? current : node).data, entries = edge.ops!;
+  const { materialization, boundaries } = edge.excerpt ?? {};
+  const old = d.body, first = d.ops.length, replay: EcExcerptReplay[] = [];
+  let lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? excerptLength(old);
   d.move = { tree, from: previous?.from ?? current, to: node, undo };
   for (let i = 0; i < entries.length; i++) {
     const index = undo ? entries.length - i - 1 : i;
     const e = entries[index], del = undo ? e.ins : e.del, ins = undo ? e.del : e.ins;
     // Only the splice which materialized this fence can replay its separator.
-    // All bounds and marker shifts below are in the visible body.
     const term = materialization?.op === index && materialization.open === d.bounds.open ? materialization.terminator : '';
-    const bodyDel = del.length - (undo ? term.length : 0), bodyIns = ins.length - (undo ? 0 : term.length);
-    if (e.pos < lo || e.pos + bodyDel > hi ||
-        (term ? e.pos !== start || (undo ? d.terminator !== term || e.pos + del.length !== d.close
-                                        : !!d.terminator || e.pos !== d.close) : !d.terminator && !!ins))
-      return denyExcerpt(b, `The source undo group extends outside the accessible fence body. ${visitSource(b)}`);
+    const body = d.body, bodyDel = del.length - (undo ? term.length : 0), bodyIns = ins.length - (undo ? 0 : term.length);
+    const boundary = boundaries?.get(index), rowStarts = boundary === 'row-starts';
+    const prefix = rowStarts ? undefined : boundary, before = prefix?.[undo ? 1 : 0] ?? 0, after = prefix?.[undo ? 0 : 1] ?? 0;
+    const locate = rowStarts ? excerptRowLogical : excerptLogical;
+    const onlyPrefix = prefix && bodyDel === before && bodyIns === after;
+    const from = locate(body, e.pos + before);
+    const to = locate(body, e.pos + bodyDel);
+    const outside = `The source undo group extends outside the accessible fence body. ${visitSource(b)}`;
+    if (e.pos < body.start || from === null || to === null || from > to || (!onlyPrefix && (from < lo || to > hi)) ||
+        (term ? e.pos !== body.start || (undo ? d.terminator !== term || e.pos + del.length !== d.close
+                                            : !!d.terminator || e.pos !== d.close) : !d.terminator && !!ins))
+      return denyExcerpt(b, outside);
+    const indexBefore = d.ops.length;
     stageSourceSplice(c, d, e.pos, del, ins);
     if (term) d.terminator = undo ? '' : term;
-    lo = shift(lo, 'before', e.pos, bodyDel, bodyIns);
-    hi = shift(hi, 'after', e.pos, bodyDel, bodyIns);
+    refreshExcerptDraft(c, d, from, to);
+    const newFrom = locate(d.body, e.pos + after);
+    const newTo = locate(d.body, e.pos + bodyIns);
+    if (newFrom !== from || newTo === null || newTo < newFrom) return denyExcerpt(b, outside);
+    if (d.ops.length !== indexBefore) {
+      replay.push(excerptReplayStep(b, e, undo, d.bounds.openToken));
+      const shift = globalThis.EdOT.shiftMarker;
+      lo = shift(lo, 'before', from, to - from, newTo - from);
+      hi = shift(hi, 'after', from, to - from, newTo - from);
+    }
   }
   const next = parseExcerptDraft(c, d);
-  if (next.terminator !== d.terminator)
+  if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
-  d.body.end = next.end; d.body.lastLine = undefined;
-  rebaseExcerptCoordinates(b, old, next, d.ops.slice(first));
+  rebaseExcerptCoordinates(b, old, d.body, d.ops.slice(first), replay);
+  (d.replay ??= []).push(...replay);
   invalidateExcerptSyntax(b);
 }
 function finishExcerptCommand(c: EcExcerptCommand) {
   const d = c.draft, b = c.view, source = c.source;
   if (c.failed && c.attempted) return denyExcerpt(b, `The fence command was not applied. ${visitSource(b)}`);
   if (!d || (!d.ops.length && !d.move)) return;
-  if (!d.move && !d.bounds.terminator && d.body.end === d.body.start) { c.draft = undefined; return; }
+  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) { c.draft = undefined; return; }
   const next = parseExcerptDraft(c, d);
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
@@ -3608,29 +4100,38 @@ function finishExcerptCommand(c: EcExcerptCommand) {
     suf = Math.min(suf, len - pos - ins.length);
   }
   c.draft = undefined;
-  if (!move && len === oldLen && source.rope.slice(pre, oldLen - suf) === d.body.rope.slice(pre, len - suf)) return;
+  if (!move && len === oldLen && source.rope.slice(pre, oldLen - suf) === d.body.rope.slice(pre, len - suf)) { d.published?.(); return; }
   const pin = source.pin;
   c.committing = true;
   try {
-    if (move) { checkoutLocal(source, move.to.id, d); return; }
+    if (move) {
+      if (d.replay) for (const step of d.replay) rememberExcerptMarkers(b, step);
+      checkoutLocal(source, move.to.id, d);
+      return;
+    }
     flushPendingUndo(source);
     const before = snap(source);
     source.pin = Math.min(pin, before.ver);
-    for (const [pos, del, ins] of d.ops) {
+    for (let i = 0; i < d.ops.length; i++) {
+      const [pos, del, ins] = d.ops[i];
       source.rope.splice(pos, del.length, ins);
       const entry = logEdit(source as Buffer, pos, del, ins, true);
+      excerptProjections.set(entry, d.projections![i]);
+      const lost = d.markerMoves?.get(i);
+      if (lost) rememberExcerptMarkers(b, { entry, undo: false, lost });
       shiftMarkers(source, pos, del.length, ins.length, entry);
     }
     source.modified = true;
     if (source.folds?.length) { source.folds = []; source._foldVer = (source._foldVer || 0) + 1; }
     publishCheckedSource(source, d.ops, pre, oldLen - suf, len - suf);
+    if (source.ver === before.ver + d.ops.length) d.published?.();
     // The source's after-change hooks can edit it as part of this same command.
-    recordUndo(source, before, false, { view: b.id, command: c.name, materialization: d.materialization });
+    recordUndo(source, before, false, { view: b.id, command: c.name, materialization: d.materialization, boundaries: d.boundaries });
   } finally { c.committing = false; source.pin = pin; }
 }
 function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldEnd: number, newEnd: number) {
   try {
-    hooks.edited?.(b, ops.length === 1 ? b.log.at(-1) ?? null : null);
+    hooks.edited?.(b, ops.length === 1 ? b.log.at(-1) ?? null : null, { ops, ver: b.ver });
     publishEdits(b, ops, E.editOrigin);
   }
   catch (e) { reportError(e); }
@@ -3696,7 +4197,63 @@ globalThis.EdHistory = {
 };
 
 /* ---------- the command loop ---------- */
-async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
+// Named invocation (M-x, menus) has no key sequence. A binding introduced by
+// this language is still its command, even when supplied by user init.
+function namedFenceCommand(t: Pick<InlineTarget, 'source' | 'view'>, def: SchemeValue) {
+  const cmd = L.cmdSym(def);
+  if (fencePolicy('fence-container-commands', cmd)) return false;
+  if (fencePolicy('fence-editing-commands', cmd)) return true;
+  const container = activeMaps(t.source);
+  return whereIs(def, activeMaps(t.view).filter(map => !container.includes(map))).length > 0;
+}
+function runSelectedCommand(def: SchemeValue) {
+  const target = inlineTarget(E.current);
+  if (target && namedFenceCommand(target, def)) return runInline(target, def);
+  const invoke = () => callInteractively(def);
+  return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
+}
+function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean): Promise<void> {
+  if (target && (projected ?? namedFenceCommand(target, def)))
+    return runInline(target, def, keys, clipboard);
+  return executeCommand(def, keys, clipboard);
+}
+async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
+  const { source, view, window } = t;
+  checkInlineTarget(t);
+  if (inlineRunning || (globalThis.EdCursors?.count(window) ?? 1) > 1)
+    return signal('user-error', 'Fence editing requires one active caret');
+  const at = Ed.excerptPoint(view, source.pt), mark = source.mark === null ? null : Ed.excerptPoint(view, source.mark);
+  if (at === null || (source.markActive || source.visual) && mark === null)
+    return signal('user-error', 'Point or selection crosses the logical fence body');
+  // Keep the displayed corners, not their unequal logical columns or post-edit positions.
+  const selection = source.visual ? { type: source.visual, mark: source.mark ?? source.pt, pt: source.pt } : undefined;
+  const wasInserting = source.evilState === 'insert' || source.evilState === 'replace';
+  view.pt = at; view.mark = mark; view.markActive = source.markActive; view.visual = source.visual;
+  view.evilState = source.evilState;
+  inlineRunning = t; E.current = view;
+  let projected = false;
+  try {
+    await executeCommand(def, keys, clipboard);
+    if (t.failed || E.current !== view || !inlineStillHere(t)) return;
+    const p = Ed.excerptSourcePoint(view, view.pt);
+    if (p === null) return;
+    window.pt = source.pt = p;
+    if (view.mark !== null) source.mark = Ed.excerptSourcePoint(view, view.mark);
+    else if (mark !== null) source.mark = null;
+    source.markActive = view.markActive; source.visual = view.visual;
+    if (wasInserting && view.evilState !== 'insert' && view.evilState !== 'replace' && view.marks['^'] !== undefined) {
+      const exit = excerptSourcePoint(view, view.marks['^']);
+      if (exit !== null) source.marks['^'] = exit;
+    }
+    source.evilState = view.evilState;
+    projected = true;
+  } finally {
+    inlineRunning = null;
+    if (E.current === view) E.current = E.mini ? E.minibuf : E.win!;
+    hooks.finishFenceModal?.(view, source, projected, selection);
+  }
+}
+async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -3718,6 +4275,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
   let layout = windowLayout(), failed = false;
+  let editedExcerptRevision: number | undefined;
   E.running++;
   try {
     if (hooks.preCommand) hooks.preCommand(def, b);
@@ -3732,11 +4290,17 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
       return false;
     };
     if (cursors) await cursors.run(def, b, invoke); else await invoke();
+    if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
     if (excerpt && !outerExcerpt) {
       // Auto-fill belongs to self-insert, not to the observers of the finished command.
       if (!excerpt.failed && excerpt.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command'))
         hooks.autoFill?.(b);
+      const revision = excerpt.source.ver;
       finishExcerptCommand(excerpt);
+      if (inlineRunning?.view === b) {
+        inlineRunning.ver = excerpt.source.ver; inlineRunning.point = excerpt.source.pt;
+      }
+      else if (!excerpt.failed && excerpt.source.ver !== revision) editedExcerptRevision = excerpt.source.ver;
     }
   }
   catch (e) { if (excerpt) excerpt.failed = true; failed = true; reportError(e); flushReplay(); }
@@ -3745,6 +4309,7 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
       excerpt.sealed = true;
       discardExcerptDraft(excerpt);
     }
+    if (inlineRunning?.view === b && !outerExcerpt) inlineRunning.failed = failed || excerpt?.failed;
     E.running--;
     if (before.cursorEdits) {
       if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
@@ -3759,6 +4324,8 @@ async function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedC
     if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
     if (windowLayout() !== layout) try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
+    if (excerpt && excerpt.source.ver === editedExcerptRevision && excerpt.generation === selectionGeneration && E.current === b)
+      hooks.finishFenceModal?.(b, b, true);
     if (excerpt && !outerExcerpt) excerptCommands.delete(b);
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
@@ -3819,6 +4386,9 @@ function runTimer(fn: () => void) {
   }
 }
 async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: { mini: EdMini; cancel?: EdPromptCancel }) {
+  const cancelledModal = !E.mini && hooks.cancelStaleFenceModal?.();
+  // Named dispatch is a fresh command, not another keystroke for the cancelled session.
+  if (cancelledModal && (typeof k !== 'string' || !k.startsWith('<cmd:'))) return;
   if (typeof k !== 'string') {
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
@@ -3834,10 +4404,14 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: { mini: E
     E.prefixArg = k === '-' && E.uDigits === '-' ? intern('-') : Number(E.uDigits);
     E.echo = 'C-u ' + E.uDigits + '-'; return;
   }
+  const owner = E.current, target = inlineTarget(owner);
   let seq = k;
   try {
     for (;;) {
-      const def = lookupKey(seq);
+      if (target && seq !== k) checkInlineTarget(target);
+      const ownerMaps = activeMaps(owner), ownerDef = lookupWith(ownerMaps, seq);
+      const binding = target ? fenceBinding(target, seq, ownerMaps, ownerDef) : null;
+      const def = binding ? binding.def : ownerDef;
       if (def === undefined && seq === 'ESC') {
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
         const k2 = await nextKey(prompt);
@@ -3859,12 +4433,12 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: { mini: E
       }
       E.pendingKeys = '';
       if (def === undefined) {
-        if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) { await runCommand(intern('self-insert-command'), k); return; }
+        if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) { await runCommand(intern('self-insert-command'), k, undefined, target); return; }
         message(seq + ' is undefined'); ding();
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;
       }
-      await runCommand(def, seq);
+      await runCommand(def, seq, undefined, target, binding?.projected);
       return;
     }
   } finally { E.pendingKeys = ''; }
@@ -4195,9 +4769,9 @@ function sameClassNames(a: string[], b: string[]) {
    outside the styled text. A frame's own face takes precedence over edwind's. */
 function textFaceSegment(b: EdBuffer, from: number, to: number, lisp: ArrayLike<number> | null, base: EcLexSeg | null) {
   let result: { cls: Uint8Array | Uint32Array; names: string[] } | undefined;
-  const paint = (spans: EdTextSpan[] | undefined, offset = 0) => {
+  const paint = (spans: EdTextSpan[] | undefined, offset = 0, a = from, z = to) => {
     if (!spans?.length) return;
-    const lo = from + offset, hi = to + offset, first = firstSpan(spans, lo);
+    const lo = a + offset, hi = z + offset, first = firstSpan(spans, lo);
     if (first === spans.length || spans[first].s >= hi) return;
     const names = base?.names ?? CLS_NAMES;
     const index = (name: string) => {
@@ -4221,12 +4795,33 @@ function textFaceSegment(b: EdBuffer, from: number, to: number, lisp: ArrayLike<
     }
     for (let i = first; i < spans.length && spans[i].s < hi; i++) {
       const r = spans[i], id = index(String(r.value));
-      result.cls.fill(id, Math.max(0, r.s - lo), Math.min(hi, r.e) - lo);
+      result.cls.fill(id, Math.max(a, r.s - offset) - from, Math.min(z, r.e - offset) - from);
     }
   };
   if (b.excerpt) {
-    const body = Ed.excerptBounds(b), source = b.excerpt.source;
-    if (body && source) { paint(source.serverFaces, body.start); paint(source.textProperties?.get('face'), body.start); }
+    const body = activeExcerpt(b)?.range, source = b.excerpt.source;
+    if (body && source) {
+      const m = body.projection, faces = source.textProperties?.get('face');
+      if (readableExcerptDraft(b) && (source.serverFaces?.length || faces?.length)) {
+        for (let p = from, end = p; p < to; p = end) {
+          const at = excerptSourcePoint(b, p);
+          end = p + 1;
+          if (at === null) continue;
+          while (end < to && excerptSourcePoint(b, end) === at + end - p) end++;
+          paint(source.serverFaces, at - p, p, end);
+          paint(faces, at - p, p, end);
+        }
+      } else if (!m) { paint(source.serverFaces, body.start); paint(faces, body.start); }
+      else if (source.serverFaces?.length || faces?.length) {
+        for (let p = from, i = m.lineAt(from); p < to; i++) {
+          const l = m.lines[i], end = Math.min(to, m.lines[i + 1]?.logical ?? m.length);
+          if (end <= p) break;
+          paint(source.serverFaces, body.start + l.source - l.logical, p, end);
+          paint(faces, body.start + l.source - l.logical, p, end);
+          p = end;
+        }
+      }
+    }
   }
   paint(b.serverFaces); paint(b.textProperties?.get('face'));
   return result ?? base;
@@ -4702,11 +5297,13 @@ function modelineFields(w: EdWindow, st: EdWindowState, ptLine: number): EdModel
     ? ` ${format.encoding}${format.encoding === 'utf-8' && format.bom ? '-bom' : ''}` : '';
   const store = Ed.fileStoreLabel?.(b), status = hooks.modeStatus ? hooks.modeStatus(b, FS()) : '';
   const unavailable = b.excerpt && !Ed.excerptBounds(b);
+  const fence = !b.excerpt && hooks.fenceBody?.(b, pt);
+  const embedded = fence && pt >= fence.start && pt < fence.close && accessibleFence(b, fence, physicalContentEnd(b.rope, eol(b.rope, fence.close))) && languageMode(fence.lang);
   return {
     tag: look.tag || '', state: look.state || '', mark: b.readOnly || unavailable ? '%%' : b.modified ? '**' : '--',
     name: unavailable ? `${b.name} [unavailable]` : b.name,
     pos: `L${foldsOf(b) ? lineNoB(b, pt) : ptLine} C${format?.binary ? pt - b.rope.lineStart(ptLine) : column(b.rope, pt)}  ${percent(w)}`,
-    mode: `(${MODE_NAMES[b.mode] || b.mode}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})${cursorCount > 1 ? `  ${cursorCount} cursors` : ''}`,
+    mode: `(${MODE_NAMES[b.mode] || b.mode}${embedded ? ' / ' + (MODE_NAMES[embedded.name] || embedded.name) : ''}${coding}${lighters(b)}${selected && E.isearch ? ' Isearch' : ''})${cursorCount > 1 ? `  ${cursorCount} cursors` : ''}`,
     extra: look.extra || '', sync: store ? `${store}${status ? ' · ' + status : ''}` : status, cmd: selected ? look.showcmd || '' : '',
   };
 }
@@ -5202,7 +5799,9 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd,
-  makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, syncExcerpt, checkExcerptSave,
+  makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, syncExcerpt, checkExcerptSave,
+  captureFenceTarget, afterTextPublication, invalidateInputTarget,
+  inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, lastMatch, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,
   forwardSexp, backwardSexp, upList, matchParen, stringAt, inStringAt, inCommentAt, escapingAt, upListForward, downList, backwardDownList,
   scanSyntax,
@@ -5211,6 +5810,7 @@ globalThis.Ed = {
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, isearch, render, renderBuffer,
+  runSelectedCommand,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,

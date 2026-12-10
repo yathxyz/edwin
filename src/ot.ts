@@ -26,7 +26,7 @@ class OTError extends Error {
 const isHigh = (c: number) => c >= 0xD800 && c <= 0xDBFF;
 const isLow = (c: number) => c >= 0xDC00 && c <= 0xDFFF;
 /* True when POS lies between the halves of a surrogate pair (R7.8). TEXT is a string or a rope. */
-function splitsPair(text: EdText, pos: number) { return pos > 0 && pos < text.length && isLow(text.charCodeAt(pos)) && isHigh(text.charCodeAt(pos - 1)); }
+function splitsPair(text: Pick<EdPhysicalText, 'length' | 'charCodeAt'>, pos: number) { return pos > 0 && pos < text.length && isLow(text.charCodeAt(pos)) && isHigh(text.charCodeAt(pos - 1)); }
 
 /* ---------- sequential ops ---------- */
 

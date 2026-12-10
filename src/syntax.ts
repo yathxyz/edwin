@@ -168,19 +168,25 @@ function paint(syn: EdHostSyntax, id: number, grammar: string, from: number, to:
 }
 
 /* ---------- fenced code: a Markdown block's body highlighted with its language's grammar ---------- */
-/* A fence's language (the first word after the opening delimiter) names LANG-mode or the mode of one of
-   these aliases; the mode's grammar (GRAMMARS) is the block's. A language with no such mode, or a mode with
-   no grammar (Lisp's, highlighted by Edwin's own lexer), leaves the block plain. The note's word only ever
-   looks up these tables: it never reaches the host as a grammar's name. */
+/* Resolve fence aliases for both coloring and editing. Only modes in GRAMMARS can reach the grammar host;
+   the editing policy in prog.scm further requires a declared language (or Scheme). */
 const LANG_MODES: Record<string, string> = {
   sh: 'sh-mode', bash: 'sh-mode', shell: 'sh-mode', zsh: 'sh-mode', js: 'js-mode', javascript: 'js-mode',
   ts: 'typescript-mode', cpp: 'c++-mode', 'c++': 'c++-mode', csharp: 'csharp-mode', 'c#': 'csharp-mode',
   hcl: 'terraform-mode', tf: 'terraform-mode', yml: 'yaml-mode', jsonc: 'json-mode', py: 'python-mode',
+  scm: 'scheme-mode', elisp: 'emacs-lisp-mode', 'common-lisp': 'lisp-mode', clj: 'clojure-mode',
+  cljs: 'clojure-mode', cljc: 'clojure-mode', edn: 'clojure-mode',
 };
-function langGrammar(lang: string) {
+function fenceModeName(lang: string) {
   const l = lang.toLowerCase();
-  return grammarOf(Object.prototype.hasOwnProperty.call(LANG_MODES, l) ? LANG_MODES[l] : l + '-mode');
+  return Object.prototype.hasOwnProperty.call(LANG_MODES, l) ? LANG_MODES[l] : l + '-mode';
 }
+L.D('%fence-language-mode-name', 'label', 'Canonical mode name for a fence language, before checking that it is declared.',
+  ([label]: SchemeValue[]) => typeof label === 'string' && label !== '' ? L.intern(fenceModeName(label)) : false);
+const LISP_NAMES = ['', 'cm', 'st', 'pa', 'nu', 'kw', 'fn', 'co', 'co', 'dc'];
+const LISP_DIALECTS: Partial<Record<string, string>> = {
+  'scheme-mode': 'scheme', 'racket-mode': 'scheme', 'lisp-mode': 'cl', 'emacs-lisp-mode': 'elisp', 'clojure-mode': 'clojure',
+};
 /* Blocks' trees, the most recently drawn last: at most BLOCK_TREES of them (the native side keeps 256 trees in
    all, the buffers' own among them), the least recently drawn freed first. A tree is found by its grammar and
    text, so a block that moved (an edit above it) or that another buffer also has is not parsed again; a block
@@ -227,31 +233,41 @@ function blockTree(syn: EdHostSyntax, b: EdBuffer, body: number, grammar: string
   }
   return k.tree;
 }
-/* The classes of the text FROM..TO of B's fenced code in language LANG whose body is BODY..END (between
-   its opening and closing delimiters, or up to EOF if unclosed), from the block's own tree: the classes
-   and their names (as lexSeg gives them), the first class that of max(FROM, BODY). null when the host
-   parses nothing, LANG has no grammar, the body is past BLOCK_MAX, or its parse or query failed: the
-   block is drawn plain then. Only the body is parsed, never the rest of the buffer, and the whole body,
-   so a string begun above the window is still a string. */
-function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number) {
-  const syn = Ed.host.syntax, grammar = syn ? langGrammar(lang) : null;
+/* Color the visible overlap, but lex the whole logical body for multiline constructs.
+   Only make the projection after confirming that the block can be colored. */
+function blockClasses(b: EdBuffer, lang: string, body: number, end: number, from: number, to: number,
+                      project?: () => { text: string; from: number; to: number }) {
+  const mode = fenceModeName(lang), syn = Ed.host.syntax, grammar = syn && grammarOf(mode), dialect = LISP_DIALECTS[mode];
   const s = Math.max(from, body), e = Math.min(to, end);
-  if (!syn || !grammar || retired.has(b) || end - body > BLOCK_MAX || e <= s) return null;
+  if ((!grammar && !dialect) || retired.has(b) || end - body > BLOCK_MAX || e <= s) return null;
+  const code = project ? project() : { text: b.rope.slice(body, end), from: s - body, to: e - body };
+  if (code.to <= code.from) return null;
+  if (dialect) {
+    const cls = Ed.markDocstrings(code.text, Ed.lex(code.text, undefined, dialect), undefined, undefined, 0, dialect);
+    return { cls: cls.subarray(code.from, code.to), names: LISP_NAMES };
+  }
   try {
-    const id = blockTree(syn, b, body, grammar, b.rope.slice(body, end));
-    return id === null ? null : { cls: paint(syn, id, grammar, s - body, e - body), names: NAMES };
+    const id = blockTree(syn!, b, body, grammar!, code.text);
+    return id === null ? null : { cls: paint(syn!, id, grammar!, code.from, code.to), names: NAMES };
   } catch (e) {
     return null;
   }
 }
 
-function retire(b: EdBuffer) {
+/* An excerpt draft may change its reader without advancing the source-backed version or edit log. */
+function invalidate(b: EdBuffer) {
   const k = kept.get(b);
-  retired.add(b);
-  if (k) forget(b, k);
-  for (const [key, block] of blocks) if (block.b === b) forgetBlock(key, block);
   timedOut.delete(b);
-  b._sxl = b._mlx = undefined;
+  failed.delete(b);
+  if (k) forget(b, k);
+  b._sxl = undefined;
+}
+
+function retire(b: EdBuffer) {
+  invalidate(b);
+  retired.add(b);
+  for (const [key, block] of blocks) if (block.b === b) forgetBlock(key, block);
+  b._mlx = undefined;
 }
 
 /* ---------- imenu: the definitions the grammar's tags query names ---------- */
@@ -263,7 +279,8 @@ function retire(b: EdBuffer) {
    has no grammar, the buffer is past the bound highlighting keeps to, or the grammar has no tags query or it
    fails: the caller lists its own then. A failure here leaves the buffer's highlighting alone. */
 type ImenuItem = { name: string; kind: string; pos: number };
-function imenu(b: EdBuffer): ImenuItem[] | null {
+type DefinitionTag = { pattern: number; kind?: string; def?: number; end?: number; ns?: number; ne?: number };
+function definitionTags(b: EdBuffer) {
   const syn = Ed.host.syntax, grammar = syn && !b.minibuf ? grammarOf(b.mode) : null;
   if (!syn || !grammar || b.rope.length > MAX_CHARS) return null;
   let r: { names: string[]; captures: number[]; matches?: number[] };
@@ -276,24 +293,38 @@ function imenu(b: EdBuffer): ImenuItem[] | null {
   }
   const { names, captures: caps, matches } = r;
   if (!matches) return null;
-  type Match = { pattern: number; kind?: string; def?: number; ns?: number; ne?: number };
-  const byMatch = new Map<number, Match>();
+  const byMatch = new Map<number, DefinitionTag>();
   for (let i = 0, j = 0; i < caps.length; i += 4, j++) {
     let m = byMatch.get(matches[j]);
     if (!m) byMatch.set(matches[j], m = { pattern: caps[i + 3] });
     const n = names[caps[i]];
     if (n === 'name') { m.ns = caps[i + 1]; m.ne = caps[i + 2]; }
-    else if (n.startsWith('definition.')) { m.kind = n.slice(11); m.def = caps[i + 1]; }
+    else if (n.startsWith('definition.')) { m.kind = n.slice(11); m.def = caps[i + 1]; m.end = caps[i + 2]; }
   }
-  const byName = new Map<number, Match>();
+  const byName = new Map<number, DefinitionTag>();
   for (const m of byMatch.values()) {
     if (m.kind === undefined || m.ns === undefined || m.ne! <= m.ns) continue;
     const o = byName.get(m.ns);
     if (!o || m.pattern < o.pattern) byName.set(m.ns, m);
   }
-  return [...byName.values()]
+  return byName.values();
+}
+function imenu(b: EdBuffer): ImenuItem[] | null {
+  const tags = definitionTags(b);
+  return tags && [...tags]
     .map(m => ({ name: b.rope.slice(m.ns!, m.ne!).replace(/\s+/g, ' '), kind: m.kind!, pos: Math.min(m.def!, m.ns!) }))
     .sort((x, y) => x.pos - y.pos);
+}
+const DEFUN_TAG = /^(function|method|constructor|class|interface|trait|struct|enum|module|macro)$/;
+function definitions(b: EdBuffer): [number, number][] | null {
+  const tags = definitionTags(b);
+  if (!tags) return null;
+  const out: [number, number][] = [];
+  for (const m of tags) {
+    if (DEFUN_TAG.test(m.kind!) && m.end! > m.def!)
+      out.push([Math.min(m.def!, m.ns!), Math.max(m.end!, m.ne!)]);
+  }
+  return out.sort(([a, z], [s, e]) => a - s || e - z);
 }
 
 /* ---------- expreg: the nodes a selection grows by ---------- */
@@ -383,6 +414,10 @@ function nodes(b: EdBuffer, from: number, to: number): [number, number][] | null
    before it, read from the text, not the tree (often wrong while typing): see offside in indents. */
 type INode = { s: number; e: number; indent: boolean; keep: boolean; align: boolean; none: boolean; chain: boolean; brace: boolean; flat: boolean; unflat: boolean; start: boolean; stem: boolean; inner: boolean; twice: boolean; shift: boolean; keepAll: boolean };
 type INodes = { nodes: INode[]; outdent: Map<number, number>; dedent: Set<number>; flush: Set<number>; either: Set<number>; cont: Set<number>; roots: Map<number, number[]>; hangs: Map<string, Hang>; offside: boolean };
+const indentNode = (s: number, e: number): INode => ({
+  s, e, indent: false, keep: false, align: false, none: false, chain: false, brace: false, flat: false,
+  unflat: false, start: false, stem: false, inner: false, twice: false, shift: false, keepAll: false,
+});
 /* A @hang node's level: for what it holds and itself, for itself alone (@hang.self), or none (@unhang). */
 type Hang = 'held' | 'self' | 'off';
 const blank = (c: string) => c === ' ' || c === '\t';
@@ -446,7 +481,7 @@ function indentNodes(syn: EdHostSyntax, id: number, t: EdText, from: number, to:
   const node = (s: number, e: number) => {
     const k = s + ',' + e;
     let n = byExtent.get(k);
-    if (!n) byExtent.set(k, n = { s, e, indent: false, keep: false, align: false, none: false, chain: false, brace: false, flat: false, unflat: false, start: false, stem: false, inner: false, twice: false, shift: false, keepAll: false });
+    if (!n) byExtent.set(k, n = indentNode(s, e));
     return n;
   };
   for (let i = 0; i < caps.length; i += 4) {
@@ -522,10 +557,45 @@ const PY_PAIRS = new Map([
   ['finally', ['try', 'except', 'else']], ['case', ['case']],
 ]);
 const PY_ENDERS = new Set(['return', 'pass', 'raise', 'break', 'continue']);
+
+/* The no-tree Python rules use the same offside planner, with brackets and multiline strings from the
+   programming lexer in place of grammar captures. No whole-file grammar or process is needed. */
+function pythonIndentNodes(b: EdBuffer, hi: number) {
+  const t = b.rope, cls = Ed.codeLexOf(b, '#', null, null), C = Ed.C;
+  const nodes: INode[] = [], stack: INode[] = [], outdent = new Map<number, number>();
+  const onLine = new Map<number, INode>();
+  const opens = '([{', closes = ')]}';
+  let ls = 0, quote: INode | null = null;
+  for (let p = 0; p < hi; p++) {
+    const c = t.charAt(p), kind = cls[p];
+    if (kind === C.STR && !quote) {
+      quote = indentNode(p, t.length); quote.keep = true; nodes.push(quote);
+    } else if (kind !== C.STR && quote) {
+      quote.e = p; quote = null;
+    }
+    if (p === ls) {
+      const n = quote && quote.s < ls ? quote : stack.at(-1);
+      if (n) onLine.set(ls, n);
+    }
+    if (c === '\n') ls = p + 1;
+    if (kind !== C.PLAIN) continue;
+    if (opens.includes(c)) {
+      const n = indentNode(p, t.length); n.indent = true; nodes.push(n); stack.push(n);
+    } else if (closes.includes(c)) {
+      const n = stack.at(-1);
+      if (n && opens[closes.indexOf(c)] === t.charAt(n.s)) {
+        n.e = p + 1; outdent.set(p, n.e); stack.pop();
+      }
+    }
+  }
+  const rules: INodes = { nodes, outdent, dedent: new Set(), flush: new Set(), either: new Set(),
+    cont: new Set(), roots: new Map(), hangs: new Map(), offside: true };
+  return { rules, onLine };
+}
 /* The leading blanks each line from the one holding FROM to the one holding TO should have by B's grammar's
-   indents query: STARTS the lines' starts, WANT a string each, null for a line the rules leave alone (@keep). null
-   for all when B has no rules: no host.syntax (a web frame, edwind), a mode with no grammar, a minibuffer, a
-   buffer past MAX_CHARS, a grammar with no indents query, or a failed parse or query. TOO_MUCH_INDENT if
+   indents query or the lexical Python rules without a syntax host: STARTS the lines' starts, WANT a string
+   each, null for a line the rules leave alone (@keep). Null for all when B has neither set of rules, is a
+   minibuffer, is past MAX_CHARS, or its grammar parse or query failed. TOO_MUCH_INDENT if
    planning the blanks exceeds its limit. One query over the lines and
    the one before the first that is not blank (where an ERROR's last tokens are while typing); one more a line
    above them that a base is looked up on, and one each ERROR, once a re-indent (errorOpens). A failure here leaves
@@ -534,8 +604,8 @@ const PY_ENDERS = new Set(['return', 'pass', 'raise', 'break', 'continue']);
 function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shifts: Shifts = {
   known: new Map(), margin: true, errors: new Map(), budget: { remaining: MAX_INDENT },
 }): Indents | typeof TOO_MUCH_INDENT | null {
-  const syn = Ed.host.syntax, grammar = syn && !b.minibuf ? grammarOf(b.mode) : null;
-  if (!syn || !grammar || b.rope.length > MAX_CHARS) return null;
+  const syn = Ed.host.syntax, grammar = !b.minibuf ? grammarOf(b.mode) : null;
+  if (!grammar || (!syn && grammar !== 'python') || b.rope.length > MAX_CHARS) return null;
   const t = b.rope, len = t.length, clamp = (p: number) => Math.max(0, Math.min(len, p));
   const first = Ed.bol(t, clamp(from)), last = Ed.bol(t, clamp(Math.max(from, to)));
   let lo = first;
@@ -553,9 +623,11 @@ function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shif
     return levels === 1 ? s + unit : s + unit + unit;
   };
   try {
-    const id = tree(b, grammar);
-    if (id === null) return null;
-    const hi = Math.min(len, Ed.eol(t, last) + 1), all = indentNodes(syn, id, t, lo, hi, errors);
+    const id = syn ? tree(b, grammar) : null;
+    if (syn && id === null) return null;
+    const hi = Math.min(len, Ed.eol(t, last) + 1);
+    const fallback = syn ? null : pythonIndentNodes(b, hi);
+    const all = fallback ? fallback.rules : indentNodes(syn!, id!, t, lo, hi, errors);
     const { nodes, outdent, dedent, flush, either, cont } = all;
     /* What each line asked for is given, or keeps, and the innermost holder of each one's first character. */
     const made = new Map<number, string>(), inner = new Map<number, INode | null>(), onLine = new Map<number, INodes>();
@@ -566,7 +638,7 @@ function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shif
     const inRange = (p: number) => p >= lo && p < hi;
     const lineNodes = (ls: number) => {
       let r = onLine.get(ls);
-      if (!r) onLine.set(ls, r = inRange(ls) ? all : indentNodes(syn, id, t, ls, Math.min(len, Ed.eol(t, ls) + 1), errors));
+      if (!r) onLine.set(ls, r = !syn || inRange(ls) ? all : indentNodes(syn, id!, t, ls, Math.min(len, Ed.eol(t, ls) + 1), errors));
       return r;
     };
     /* The @hang nodes beginning on the line at LS, from the query covering it: indexed once for the lines asked
@@ -587,6 +659,10 @@ function indentPlan(b: EdBuffer, from: number, to: number, how?: IndentHow, shif
     const holderOf = (ls: number) => {
       if (inner.has(ls)) return inner.get(ls)!;
       const q = nonBlank(t, ls);
+      if (fallback) {
+        const n = fallback.onLine.get(ls);
+        return n && holds(n, q, false) ? n : null;
+      }
       let h: INode | null = null;
       for (const n of lineNodes(ls).nodes) {
         if (n.s >= q) break;
@@ -856,5 +932,5 @@ H.lexSeg = (b, from, to, seg) => {
   return prevLexSeg ? prevLexSeg(b, from, to, seg) : null;
 };
 
-Ed.syntax = { tree, grammarOf, imenu, nodes, indents, indent, blockClasses, retire };
+Ed.syntax = { tree, grammarOf, imenu, definitions, nodes, indents, indent, blockClasses, invalidate, retire };
 })();

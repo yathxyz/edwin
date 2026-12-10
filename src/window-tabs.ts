@@ -102,6 +102,7 @@ function activate(f: EdFrameState, index: number) {
   f.restoreScroll = true;
   f.recenter = null;
   if (f === frame() && f.sel) {
+    Ed.invalidateInputTarget();
     const w = f.sel, b = w.buffer;
     b.pt = Math.min(w.pt, b.rope.length);
     E.current = f.mini ? f.minibuf : b;
