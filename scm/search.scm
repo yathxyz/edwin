@@ -284,7 +284,8 @@
 
 (define-command (query-replace from to)
   "Ask which occurrences of the literal FROM to replace with TO, from point onward. C-g discards the plan."
-  (interactive "*sQuery replace: \nsReplace with: ")
+  (interactive (begin (check-buffer-writable! #t) "*sQuery replace: \nsReplace with: "))
+  (check-buffer-writable! #t)
   (check-buffer-writable!)
   (when (string-null? from) (user-error "Search string is empty"))
   (let* ((beg (if (region-active?) (region-beginning) (point)))
@@ -318,7 +319,8 @@
 
 (define-command (replace-string from to)
   "Replace every literal FROM in the active region or after point. \\& and \\0 insert the matched text."
-  (interactive "*sReplace string: \nsReplace with: ")
+  (interactive (begin (check-buffer-writable! #t) "*sReplace string: \nsReplace with: "))
+  (check-buffer-writable! #t)
   (check-buffer-writable!)
   (when (string-null? from) (user-error "Search string is empty"))
   (let ((template (search--replacement-template to))
@@ -618,5 +620,11 @@
 
 (set-command-cooperative! 'occur)
 (set-command-cooperative! 'highlight-all)
+
+;; These read the whole displayed composition, not the language of the hit at
+;; point. A wait still belongs to the original window and display revision.
+(for-each (lambda (cmd) (put cmd 'list-search-display #t))
+          '(isearch-forward isearch-backward occur highlight-all evil-search-forward evil-search-backward
+                            evil-search-next evil-search-previous evil-search-word-forward evil-search-word-backward))
 
 (provide 'search)

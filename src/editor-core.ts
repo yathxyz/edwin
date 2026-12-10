@@ -1472,6 +1472,9 @@ function pendingFenceInput() {
   const target = inlineRunning?.view === E.current && inlineRunning.list ? inlineRunning : null;
   if (target) return () => checkInlineTarget(target);
   if (E.current.excerptList) {
+    // Display searches can move point across hits. Their input target pins the
+    // list revision and window instead; an editing command still pins one hit.
+    if (commandInput?.listSearch === E.current) return null;
     const b = E.current, check = listLease(b, true);
     return () => { if (!check()) denyList(b, 'Excerpt command cancelled: its occurrence, source or window changed'); };
   }
@@ -4059,6 +4062,7 @@ function fencePolicy(name: string, cmd: SchemeValue) {
   return policy.commands.has(cmd);
 }
 const listDisplayCommands = new Set(`excerpt-list-go-to-origin excerpt-list-load-more excerpt-list-refresh save-source-at-point
+  query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
   eglot-mode eglot-stderr-buffer eglot-shutdown-all eglot-rename eglot-code-actions eglot-code-action-quickfix
   eglot-code-action-organize-imports eglot-format-buffer eglot-format-region flymake-show-buffer-diagnostics
   flymake-show-project-diagnostics consult-eglot-symbols consult-imenu format-buffer
@@ -4068,7 +4072,7 @@ const listDisplayCommands = new Set(`excerpt-list-go-to-origin excerpt-list-load
   completion-at-point corfu-next corfu-previous corfu-insert corfu-quit
   clipboard-yank system-clipboard-yank primary-yank yank yank-pop`.split(/\s+/));
 function listDisplayCommand(cmd: SchemeValue) {
-  return cmd instanceof Sym && listDisplayCommands.has(cmd.name);
+  return cmd instanceof Sym && (listDisplayCommands.has(cmd.name) || !!L.prop(cmd, 'list-search-display'));
 }
 function listLanguageMaps(t: InlineTarget, ownerMaps: EdKeymap[]) {
   const raw = t.list?.raw, saved = t.view.locals;
@@ -4208,17 +4212,19 @@ function reportError(e: unknown) {
 /* ---------- the input queue ---------- */
 // A command can opt in to keeping one input target through its spec and body.
 // The minibuffer temporarily becomes current without changing that target.
-type InputTarget = ((mini?: EdMini) => boolean) & { fence?: true };
+type InputTarget = ((mini?: EdMini) => boolean) & { fence?: true; listSearch?: EdBuffer };
 let commandInput: InputTarget | undefined;
-function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineRunning : null, projectionDispatch = false): InputTarget {
+function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineRunning : null, projectionDispatch = false, listSearch = false): InputTarget {
   const frame = E.frame || E.implicit, window = frame.sel, shown = window?.buffer;
   const b = E.current, generation = selectionGeneration, point = b.pt, ver = b.ver;
-  const fence = inline ? null : captureFenceTarget();
+  const restriction = b.restriction;
+  const fence = inline || listSearch ? null : captureFenceTarget();
   const live: InputTarget = mini => {
     if (generation !== selectionGeneration || frame !== (E.frame || E.implicit) ||
         frame.sel !== window || window?.buffer !== shown ||
         (mini ? frame.mini !== mini || E.current !== frame.minibuf : E.current !== b)) return false;
     if (inline) return inlineStillHere(inline);
+    if (listSearch) return b === shown && b.ver === ver && b.restriction === restriction;
     if (fence) return fence(b);
     // A dispatcher must not reinterpret a prose command as a fence command.
     // An already bound reader may move point to a match inside the same buffer.
@@ -4226,6 +4232,7 @@ function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineR
     return !body || !languageMode(body.lang);
   };
   if (inline || fence) live.fence = true;
+  if (listSearch) live.listSearch = b;
   return live;
 }
 function requireInputTarget(input: InputTarget | undefined, mini?: EdMini) {
@@ -4793,7 +4800,8 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
 async function callInteractively(cmd: SchemeValue) {
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
-  const input = policy ? captureInputTarget(undefined, policy === intern('projection-dispatch')) : undefined;
+  const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
+  const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
   if (!input && !previous) return invokeInteractive(cmd, f);
   commandInput = input;
   try { return await invokeInteractive(cmd, f, input); }
@@ -5389,8 +5397,8 @@ function namedFenceCommand(t: Pick<InlineTarget, 'source' | 'view' | 'list'>, de
 }
 function runInlineCommand(def: SchemeValue) {
   const target = inlineTarget(E.current);
-  if (target?.list && namedFenceCommand(target, def)) return runListLanguage(target, () => callInteractivelySafe(def));
-  return target && namedFenceCommand(target, def) ? runInline(target, def) : null;
+  if (!target || !namedFenceCommand(target, def)) return null;
+  return target.list ? runListLanguage(target, () => callInteractivelySafe(def)) : runInline(target, def);
 }
 function runSelectedCommand(def: SchemeValue) {
   const projected = runInlineCommand(def);

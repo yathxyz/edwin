@@ -388,6 +388,9 @@ D('match-string', 'NUM &optional STRING', 'Text matched by group NUM of the last
 });
 defEdit('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match with NEWTEXT (\\& and \\N refer to the match).', ([nt]) => {
   const b = cur();
+  // Legacy match-data has no occurrence or revision. Never interpret it as
+  // an offset in a composition; bounded mode commands have their own reader.
+  if (b.excerptList) requireReplacementSource(b);
   Ed.checkRO(b);
   const md = matchData, d = md[0]; if (!d) signal('error', 'No previous search');
   const groups = md.map(g => g ? b.rope.slice(g[0], g[1]) : '');
@@ -604,9 +607,11 @@ D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is
 D('excerpt-source-position', '', 'Source position corresponding to point in this excerpt, or #f when no longer available.', () => {
   const b = cur(), p = Ed.excerptSourcePoint(b, b.pt); return p === null ? false : p + 1;
 });
-D('check-buffer-writable!', '[LISTS-ONLY?]', 'Signal if the current buffer cannot be edited; otherwise return #f. LISTS-ONLY? checks only immutable ordered excerpt lists, for commands with a non-editing mode.', ([only]) => {
-  const b = cur();
-  if (!truthy(only) || b.excerptList) Ed.checkRO(b);
+function requireReplacementSource(b: EdBuffer) {
+  if (b.excerptList || Ed.listLanguageDisplay(b)) signal('user-error', 'Visit the source to run replacements; an excerpt list can contain repeated or unrelated hits');
+}
+defEdit('check-buffer-writable!', '[SINGLE-SOURCE-ONLY?]', 'Check writability at point. With a true argument, only check that this is not an ordered excerpt list or its private language context.', ([only]) => {
+  if (truthy(only)) requireReplacementSource(cur()); else Ed.checkRO(cur());
   return false;
 });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
@@ -967,7 +972,7 @@ class SearchDisplay implements SchemeForeign {
   readonly ver = this.b.ver;
   readonly restriction = this.b.restriction;
   readonly generation = Ed.inputGeneration();
-  readonly fence = Ed.captureFenceTarget();
+  readonly fence = this.b.excerptList ? null : Ed.captureFenceTarget();
   state: EdIsearch | null = null;
   live() {
     return this.w === E.sel && this.b === cur() && this.ver === this.b.ver &&
@@ -2285,6 +2290,7 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
 defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
+  if (!L.absent(iterator)) requireReplacementSource(cur());
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
   const pin = L.absent(iterator) ? undefined : Ed.searchEditPin(iterator);
   const b = pin?.buffer ?? cur(), patches: EdCursorPatch[] = [];

@@ -40,6 +40,8 @@ If a queued source changes before opening, use `M-x excerpt-list-clear` and sele
 Edit within one hit; repeats update together. Copy can cross separators, but edits cannot, even
 between adjacent hits from the same file. At a shared endpoint, motion from inside the hit keeps
 that side. `M-x excerpt-list-focus-left` and `excerpt-list-focus-right` choose a side explicitly.
+Incremental search, `occur`, and `highlight-all` search the displayed list. Visit a source
+before running query-replace, `replace-string`, or Ex substitution: repeated hits are not separate edits.
 Undo and redo act on the source under point. If its next group reaches hidden text, visit the
 source instead. `C-c C-s` saves only the source at point, **including** hidden edits; `C-x C-s`
 asks about each dirty source once in display order: `y` saves it, `n` skips it, `!` saves it

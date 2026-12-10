@@ -1947,7 +1947,7 @@ interface EdApi {
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;
-  runInlineCommand(def: SchemeValue): Promise<void> | null;
+  runInlineCommand(def: SchemeValue): Promise<unknown> | null;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;

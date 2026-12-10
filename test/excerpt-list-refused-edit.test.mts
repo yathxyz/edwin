@@ -9,6 +9,7 @@ for (const [label, attempt] of [
   ['replacement', `(replace-region (point) ${invalid} "")`],
   ['extraction', `(delete-and-extract-region (point) ${invalid})`],
   ['bulk edit', `(apply-buffer-edits! (vector (vector (point) ${invalid} "z")))`],
+  ['list-wide replacement', '(replace-string "absent" "z")'],
   ['character delete', '(delete-char 20)'],
 ]) test(`caught ${label} outside narrowing aborts the entire list command`, async () => {
   const a = Ed.getBufferCreate(`caught ${label}`); a.text = '[abcdef]';

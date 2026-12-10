@@ -73,35 +73,42 @@ test('a queued or prepared recipe cannot authorize a different occurrence after 
 test('search reports use a live excerpt list but replacing commands refuse even on a miss', async () => {
   const a = Ed.getBufferCreate('search list source');
   a.text = 'hit here\nhidden hit\n';
-  const v = L.call('compose-excerpts', ['Search List', L.list([a, 1, 10], '---\n', [a, 1, 10])]);
+  const peer = Ed.getBufferCreate('other search list source');
+  peer.text = 'hit elsewhere\n';
+  const v = L.call('compose-excerpts', ['Search List', L.list([a, 1, 10], '---\n', [a, 1, 10], [peer, 1, 5])]);
   Ed.setWindowBuffer(v);
   ev('(evil-emacs-state)');
-  const before = a.text, history = groups(a);
-  await ed.keys('C-s h i t RET');
-  assert.equal(v.pt, 3);
+  const before = a.text, history = groups(a), peerHistory = groups(peer);
+  const refusal = /visit the source to run replacements/i;
+  await ed.keys('C-s h i t C-s RET');
+  assert.equal(v.pt, 16, 'isearch can move across a separator to the repeated occurrence');
   await ed.keys('<cmd:highlight-all> h i t RET');
-  assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 2);
+  assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 3);
   await ed.keys('<cmd:occur> h i t RET');
-  assert.deepEqual(Ed.miniCandidates(), ['1: hit here', '3: hit here']);
+  assert.deepEqual(Ed.miniCandidates(), ['1: hit here', '3: hit here', '4: hit ']);
   await ed.keys('C-n RET');
   assert.equal(v.pt, 13);
   for (const name of ['query-replace', 'replace-string']) {
     await command(name);
-    assert.match(E.echo, /excerpt list is read-only/i, name);
+    assert.match(E.echo, refusal, name);
     assert.equal(E.mini, null);
   }
   for (const name of ['query-replace', 'replace-string'])
-    assert.throws(() => L.call(name, ['absent', 'new']), /excerpt list is read-only/i);
-  assert.throws(() => L.call('replace-match', ['new']), /excerpt list is read-only/i);
+    for (const needle of ['absent', 'hit']) assert.throws(() => L.call(name, [needle, 'new']), refusal);
+  assert.throws(() => L.call('replace-match', ['new']), refusal);
+  assert.throws(() => ev(`(let ((it (search-open (search-compile "hit" 'literal 'sensitive) 1 (point-max) 1 1)))
+                           (unwind-protect (apply-buffer-edits! #(#(1 4 "no")) it) (search-close! it)))`), refusal);
   ev('(evil-normal-state)');
   for (const input of [':%s/hit/new/gc\n', ':%s/absent/new/e\n', ':%s/hit/new/n\n', ':&\n']) {
     await ed.type(input);
     const observed = [E.echo, E.prompt];
     if (E.prompt !== null) await ed.keys('C-g');
-    assert.match(observed[0], /excerpt list is read-only/i, input);
+    assert.match(observed[0], refusal, input);
     assert.equal(observed[1], null, 'must not offer confirmation');
   }
-  assert.equal(v.text, 'hit here\n---\nhit here\n');
+  assert.equal(v.text, 'hit here\n---\nhit here\nhit ');
+  assert.equal(peer.text, 'hit elsewhere\n');
+  assert.equal(groups(peer), peerHistory);
   assert.equal(a.text, before);
   assert.equal(groups(a), history);
 });
