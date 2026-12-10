@@ -905,3 +905,17 @@ the benchmark checked the resulting text after each sample.
 These are local register operations, not desktop clipboard grant latency.
 Yank-pop checks the exact published range, window and revision. A protected
 replacement does not delete the previous yank or rotate the ring.
+
+The review benchmark `node --random-seed=1 --no-concurrent-recompilation
+test/excerpt-list-cursor-bench.mts MODE` timed `C-w` on 200 disjoint selected
+ranges in one editable occurrence (four warm-ups, 21 samples). Setup is not
+timed; each sample checks the source text and single undo group.
+
+| 200 cursors | `f0ff86c` p50 / p95 | Review patch p50 / p95 |
+|---|---:|---:|
+| Direct | 11.899 / 20.358 ms | 6.826 / 13.340 ms |
+| Generator | 12.928 / 19.640 ms | 7.712 / 22.180 ms |
+
+Private visits reuse a marker set and track explicit rebindings. The same
+workload traversed 399,000 view-marker entries on both older revisions and
+799 after the fix. Generator p95 remains above 16 ms; its median fell.

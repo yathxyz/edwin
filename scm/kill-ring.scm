@@ -3,11 +3,15 @@
 ;;;; Kill and yank
 
 (define (emacs--kill-position where)
-  (if (marker? where) (or (marker-position where) (error "Marker does not point anywhere")) (truncate where)))
+  (if (marker? where)
+      (if (eq? (marker-buffer where) (current-buffer))
+          (marker-position where)
+          (user-error "Marker does not point into this buffer"))
+      (truncate where)))
 
 (define-command (kill-region beg end)
   "Kill the text between BEG and END. Consecutive kills append; a backward kill prepends."
-  (interactive "r")
+  (interactive "d\nm")
   (call-with-checked-text-write
    (lambda ()
      (let* ((a (emacs--kill-position beg))
@@ -15,16 +19,10 @@
             (lo (min a z)) (hi (max a z))
             (text (buffer-substring lo hi))
             (append? (eq? last-command 'kill-region)))
-       (when (and (buffer-read-only?) (not (inhibit-read-only))
-                  (not (or (excerpt-buffer?) (excerpt-list-buffer?))))
-         (kill-new text)
-         (signal 'buffer-read-only (current-buffer)))
        (apply-buffer-edits! (vector (vector lo hi "")) (capture-buffer-edit-target))
-       (let ((remember (lambda ()
-                         (if (and append? (> (kill-ring-length) 0))
-                             (kill-append text (> a z))
-                             (kill-new text)))))
-         (if (replaying-cursors?) (remember) (after-mapped-edit! remember)))
+       (if (and append? (> (kill-ring-length) 0))
+           (kill-append text (> a z))
+           (kill-new text))
        (set! this-command 'kill-region)
        (deactivate-mark!))))
   #f)
@@ -33,7 +31,7 @@
   "Save the region in the kill ring without deleting it."
   (interactive "r")
   (kill-new (buffer-substring beg end))
-  (deactivate-mark!)
+  (if (replaying-cursors?) (deactivate-mark!) (after-mapped-edit! deactivate-mark!))
   #f)
 (alias! 'copy-region-as-kill 'kill-ring-save)
 
@@ -45,22 +43,24 @@
   (let ((finish (+ start (string-length text)))
         (id (editing-cursor-id))
         (replay? (replaying-cursors?)))
-    (apply-buffer-edits! (vector (vector start end text)) target)
-    (goto-char finish)
-    (push-mark start #t)
-    (when replay? (remember))
-    (let ((first (copy-marker start))
-          (last (copy-marker finish #t)))
-      (after-buffer-edit!
-       (lambda ()
-         (unless replay? (remember))
-         (when (= id 0)
-           (hash-table-walk emacs--yank-ranges
-                            (lambda (_ row)
-                              (set-marker (vector-ref row 1) #f)
-                              (set-marker (vector-ref row 2) #f)))
-           (hash-table-clear! emacs--yank-ranges))
-         (hash-table-set! emacs--yank-ranges id (vector (capture-buffer-edit-target) first last))))))
+    (apply-buffer-edits!
+     (vector (vector start end text)) target
+     (lambda ()
+       (goto-char finish)
+       (push-mark start #t)
+       (when replay? (remember))
+       (let ((first (copy-marker start))
+             (last (copy-marker finish #t)))
+         (after-buffer-edit!
+          (lambda ()
+            (unless replay? (remember))
+            (when (= id 0)
+              (hash-table-walk emacs--yank-ranges
+                               (lambda (_ row)
+                                 (set-marker (vector-ref row 1) #f)
+                                 (set-marker (vector-ref row 2) #f)))
+              (hash-table-clear! emacs--yank-ranges))
+            (hash-table-set! emacs--yank-ranges id (vector (capture-buffer-edit-target) first last))))))))
   (set! this-command 'yank)
   #f)
 
@@ -106,19 +106,21 @@
 
 (define-command (yank-pop #!optional n)
   "Replace the text just yanked with an earlier kill."
-  (interactive "*p")
-  (unless (eq? last-command 'yank)
-    (user-error "Previous command was not a yank"))
-  (let* ((row (hash-ref emacs--yank-ranges (editing-cursor-id)))
-         (target (and row (vector-ref row 0)))
-         (start (and row (marker-position (vector-ref row 1))))
-         (end (and row (marker-position (vector-ref row 2)))))
-    (unless (and target (buffer-edit-target-live? target)
-                 start end (<= (point-min) start end (point-max)))
-      (user-error "The last yank is no longer here"))
-    (let ((index (+ kill-ring-index (if n (truncate n) 1))))
-      (emacs--commit-yank start end (current-kill index) target
-                          (lambda () (set! kill-ring-index index))))))
+  (interactive "p")
+  (call-with-checked-text-write
+   (lambda ()
+     (unless (eq? last-command 'yank)
+       (user-error "Previous command was not a yank"))
+     (let* ((row (hash-ref emacs--yank-ranges (editing-cursor-id)))
+            (target (and row (vector-ref row 0)))
+            (start (and row (marker-position (vector-ref row 1))))
+            (end (and row (marker-position (vector-ref row 2)))))
+       (unless (and target (buffer-edit-target-live? target)
+                    start end (<= (point-min) start end (point-max)))
+         (user-error "The last yank is no longer here"))
+       (let ((index (+ kill-ring-index (if n (truncate n) 1))))
+         (emacs--commit-yank start end (current-kill index) target
+                             (lambda () (set! kill-ring-index index))))))))
 
 (for-each set-command-cooperative! '(yank system-clipboard-yank primary-yank))
 
@@ -128,7 +130,7 @@ With a numeric prefix ARG, kill that many whole lines."
   (interactive "*P")
   (kill-region (point)
                (or (%list-kill-line-end (and arg (prefix-numeric-value arg)))
-                   (begin
+                   (save-excursion
                      (cond (arg (forward-line (prefix-numeric-value arg)))
                            ((eobp) (signal 'end-of-buffer))
                            ((looking-at "[ \t]*$") (forward-line 1))
@@ -139,6 +141,7 @@ With a numeric prefix ARG, kill that many whole lines."
   "Kill up to and including the Nth next occurrence of CHAR."
   (interactive "*p\ncZap to char: ")
   (kill-region (point)
-               (begin (search-forward (char->string char) #f #f n)
-                      (point))))
+               (save-excursion
+                 (search-forward (char->string char) #f #f n)
+                 (point))))
 

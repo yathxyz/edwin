@@ -21,7 +21,12 @@ const positionNumber = (x: SchemeValue) => x instanceof Ed.Marker ? num(x) : L.S
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
 const clampPos = Ed.clampPoint;
-function pos(b: EdBuffer, x: SchemeValue, number = num) { const p = number(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
+function pos(b: EdBuffer, x: SchemeValue, number = num) {
+  if (x instanceof Ed.Marker && x.buffer !== b) signal('args-out-of-range', 'Marker belongs to another buffer', x);
+  const p = number(x) - 1;
+  if (p !== clampPos(b, p)) signal('args-out-of-range', x);
+  return p;
+}
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue, number = num) { const a = pos(b, s, number), z = pos(b, e, number); return a <= z ? [a, z] : [z, a]; }
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
@@ -432,15 +437,26 @@ Ed.pushKill = (text: string) => {
   if (ring.length >= limit) ring.length = limit - 1;
   ring.unshift(text); E.killIdx = 0;
 };
-function toClipboard(s: string) {
-  if (!globalThis.EdCursors?.secondary()) Ed.afterTextPublication(cur(), () => host.setClipboard(s));
+function toClipboard(b: EdBuffer, s: string) {
+  if (!globalThis.EdCursors?.secondary()) Ed.afterTextPublication(b, () => host.setClipboard(s));
 }
-D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { const text = str(s); Ed.pushKill(text); toClipboard(text); return false; });
+function setKill(f: (b: EdBuffer) => void) {
+  const b = cur();
+  if (globalThis.EdCursors?.replaying()) f(b);
+  else Ed.afterMappedEdit(b, () => f(b));
+  return false;
+}
+D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => {
+  const text = str(s);
+  return setKill(b => { Ed.pushKill(text); toClipboard(b, text); });
+});
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
   const text = str(s);
-  if (!E.killRing.length) Ed.pushKill(text);
-  else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
-  toClipboard(E.killRing[0]); return false;
+  return setKill(b => {
+    if (!E.killRing.length) Ed.pushKill(text);
+    else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
+    toClipboard(b, E.killRing[0]);
+  });
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
 D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #f outside a list.', ([count]) => {
@@ -2267,7 +2283,7 @@ checkedReplay.gen = function* ([fn]) {
   try { const result = yield* L.S.applyG(thunk, []); plan.commit(); return result; }
   finally { plan.close(); }
 };
-defEdit('apply-buffer-edits!', 'EDITS [TARGET]', 'Apply ascending disjoint #(BEG END TEXT) splices as one change. TARGET is a captured edit target or a search iterator. An empty insertion validates its site without editing. Pinned fence edits use the checked mapped writer.', ([edits, target]) => {
+defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoint #(BEG END TEXT) splices as one change. TARGET is a captured edit target or a search iterator. An empty insertion validates its site without editing. Pinned fence edits use the checked mapped writer. PLACE is a synchronous thunk run after staging or splicing, before ordinary change observers.', ([edits, target, place]) => {
   if (!L.absent(target) && !Ed.isBufferEditTarget(target)) requireReplacementSource(cur());
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
   const pin = L.absent(target) ? undefined : Ed.isBufferEditTarget(target) ? target : Ed.searchEditPin(target);
@@ -2281,7 +2297,8 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET]', 'Apply ascending disjoint #(BEG
     patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
     delta += text.length - (z - a);
   }
-  Ed.applyBufferEdits(b, patches, pin);
+  const finish = L.absent(place) ? undefined : L.toFn(place);
+  Ed.applyBufferEdits(b, patches, pin, finish && (() => { L.callProc(finish, []); }));
   return false;
 });
 

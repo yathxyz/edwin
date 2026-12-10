@@ -106,25 +106,26 @@ test('local yank edits the active minibuffer and leaves its invoking buffer alon
   } finally { Ed.feedKey('C-g'); await pending; }
 });
 
-test('a clipboard read cannot put from another buffer or a stale accessible range', async () => {
-  const b = open('left\nright', 'txt', native), original = E.sel;
-  const other = Ed.splitWindow(original, 'right');
-  b.pt = 0;
-  ev('(evil-normal-state)');
-  let release!: (text: string) => void;
-  readClipboard = () => new Promise(resolve => { release = resolve; });
-  try {
-    const pending = keys('"', '+', 'p');
-    await until(() => release, 'native register read');
-    Ed.selectWindow(other);
-    Ed.selectWindow(original);
-    ev('(narrow-to-region 1 4)');
-    release('desktop');
-    await pending;
-    assert.equal(b.text, 'left\nright');
-    assert.equal(b.pt, 0);
-  } finally { readClipboard = async () => 'new'; }
-});
+for (const change of ['window generation', 'restriction'] as const) {
+  test(`a clipboard read cannot put after the ${change} changes`, async () => {
+    const b = open('left\nright', 'txt', native), original = E.sel;
+    const other = Ed.splitWindow(original, 'right');
+    b.pt = 0;
+    ev('(evil-normal-state)');
+    let release!: (text: string) => void;
+    readClipboard = () => new Promise(resolve => { release = resolve; });
+    try {
+      const pending = keys('"', '+', 'p');
+      await until(() => release, 'native register read');
+      if (change === 'restriction') ev('(narrow-to-region 1 4)');
+      else { Ed.selectWindow(other); Ed.selectWindow(original); }
+      release('desktop');
+      await pending;
+      assert.equal(b.text, 'left\nright');
+      assert.equal(b.pt, 0);
+    } finally { readClipboard = async () => 'new'; }
+  });
+}
 
 test('a narrowed yank can be rotated but cannot delete protected text or widen its old range', async () => {
   const b = open('OhlH', 'txt');
@@ -238,7 +239,9 @@ test('a backward Emacs kill prepends to the previous kill', async () => {
   plain.pt = 2;
   ev('(set-mark 4)');
   await keys('C-w');
-  ev('(kill-region 3 1)');
+  plain.pt = 2;
+  ev('(set-mark 1)');
+  await keys('C-w');
   assert.equal(plain.text, 'YZ');
   assert.equal(ev('(current-kill 0)'), 'abX');
 });
