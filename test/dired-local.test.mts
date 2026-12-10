@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import { coreSource } from './headless.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 
@@ -314,6 +315,47 @@ test('rename takes the open buffer along and never overwrites; copy, mkdir', asy
   assert.equal(fs.statSync(at('other/made/deeper')).isDirectory(), true);
   await keys('+'); await type('made'); await keys('RET');
   assert.match(messages(), /exists/);
+});
+
+test('a Dired rename carries the visited revision but does not accept disk changes at the destination', async () => {
+  const checked = checkedLocalFiles(CWD, globalThis.EdFileCodec), oldHostFiles = Ed.host.files;
+  const guarded = { ...files, ...checked, resolve, truename, label: files.label, tree: {
+    ...files.tree,
+    rename(src: string, dst: string) {
+      fs.renameSync(src, dst);
+      if (path.basename(src) === 'racing.txt') fs.writeFileSync(dst, 'external\n');
+    },
+  } };
+  const opened = new Set<EdwinCore>();
+  Ed.host.files = guarded;
+  try {
+    for (const [name, moved, changed] of [['clean.txt', 'moved-clean.txt', false], ['racing.txt', 'moved-racing.txt', true]] as const) {
+      put(`proj/guarded/${name}`, 'before\n');
+      const b = L.call('find-file', [at(`proj/guarded/${name}`)]);
+      opened.add(b);
+      b.pt = 0; Ed.insertText(b, 'local ');
+      await dired('proj/guarded');
+      opened.add(cur());
+      goTo(name); await keys('R'); await type(moved); await keys('RET');
+      assert.equal(b.file, at(`proj/guarded/${moved}`));
+      Ed.setWindowBuffer(b);
+      ev('(evil-emacs-state)');
+      await keys('C-x C-s');
+      if (changed) {
+        assert.match(E.prompt, /changed on disk/);
+        await keys('n');
+        assert.equal(fs.readFileSync(b.file, 'utf8'), 'external\n');
+        assert.ok(b.modified);
+      } else {
+        assert.equal(fs.readFileSync(b.file, 'utf8'), 'local before\n', E.echo);
+        assert.equal(b.modified, false);
+      }
+    }
+  } finally {
+    for (const b of opened) { b.modified = false; L.call('kill-buffer', [b]); }
+    Ed.host.files = oldHostFiles;
+    fs.rmSync(at('proj/guarded'), { recursive: true, force: true });
+  }
 });
 
 test('a host whose files are not a tree has no directories', async () => {

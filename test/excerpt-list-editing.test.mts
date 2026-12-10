@@ -1,24 +1,21 @@
 // Run with EDWIN_TEST_MODE=direct and EDWIN_TEST_MODE=gen against the same commands and bytes.
 import assert from 'node:assert/strict';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import type { Edwin } from './headless.mts';
 
-const { ed, Ed, E, L, ev, command, groups } = await excerptFixture();
+const { ed, Ed, E, L, ev, command, groups } = await excerptFixture({ checkedFiles: true });
 assert.equal(L.S.mode, process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct');
 // Exercise the real source save gate with a disk baseline, without background polling.
 ev('(global-auto-revert-mode 0)');
-Ed.host.files.stamp = (file: string) => {
-  const s = statSync(file, { bigint: true, throwIfNoEntry: false });
-  return s?.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null;
-};
 
 let serial = 0;
 function visit(text: string) {
   const file = join(Ed.host.files.cwd, `owner-${++serial}.txt`);
   writeFileSync(file, text);
+  if (text.includes('\r\n')) return Ed.openLocalFile(file, true, () => text); // Exercise gaps in a literal CRLF.
   const owner = L.call('find-file', [file]);
   assert.equal(owner.file, file);
   return owner;

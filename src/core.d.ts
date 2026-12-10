@@ -2024,6 +2024,8 @@ interface EdApi {
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
   /* Install an accepted baseline. A stamp alone can report changes but cannot authorize a checked write. */
   noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision): void;
+  /* Follow an intentional local rename without accepting any new bytes. */
+  retargetLocalFile(b: EdBuffer, file: string): void;
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;

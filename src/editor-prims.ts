@@ -1884,10 +1884,12 @@ const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit o
 const refusePrivateListSave = () => signal('user-error', 'Finish the excerpt edit command before saving or writing files');
 type LocalSavePermit = { files: EdHostFiles; revision: EdWritableDiskRevision };
 type ProjectedSave = { permit: LocalSavePermit; validate: () => void };
+const fileHostError = (e: unknown) =>
+  e !== null && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
 function checkedDiskState(files: EdHostFiles, name: string) {
   let now: EdDiskRevision;
   try { now = files.diskState!(name); }
-  catch (e) { return signal('file-error', `Cannot verify ${name}: ${Ed.errorText(e)}`); }
+  catch (e) { return signal('file-error', `Cannot verify ${name}: ${fileHostError(e)}`); }
   if (now.kind === 'other') return signal('file-error', `${name}: directory entry is not a regular file; not saved`);
   return now;
 }
@@ -1941,7 +1943,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
     }
     let ok: boolean;
     try { ok = Ed.Store.set(name, b.text, b.fileFormat); }
-    catch (e) { return signal('file-error', `Cannot write ${name}: ${Ed.errorText(e)}`); }
+    catch (e) { return signal('file-error', `Cannot write ${name}: ${fileHostError(e)}`); }
     if (!ok) return signal('file-error', `Cannot write ${name}: storage refused the save`);
     b.file = name; Ed.markSaved(b); noteDisk(b);
     b.fileCodingVersion = undefined;
@@ -1993,7 +1995,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const { file: original, ver, disk, fileFormat: format, text } = b;
   let revision: EdDiskFileRevision;
   try { revision = files.writeChecked!(file, text, format, expected, allowReadOnly); }
-  catch (e) { return signal('file-error', `Cannot write ${file}: ${Ed.errorText(e)}`); }
+  catch (e) { return signal('file-error', `Cannot write ${file}: ${fileHostError(e)}`); }
 
   if (E.buffers.includes(b) && b.file === original && b.disk === disk && !b.shared) {
     b.file = file;
@@ -2325,7 +2327,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
       const readOnly = revision.kind === 'file' && revision.readOnly === true;
       const commit = () => {
         try { files.writeChecked!(path, b.rope.slice(from, to), format, revision, readOnly); }
-        catch (e) { return signal('file-error', `Cannot write ${path}: ${Ed.errorText(e)}`); }
+        catch (e) { return signal('file-error', `Cannot write ${path}: ${fileHostError(e)}`); }
         try { Ed.hooks.filesChanged?.([{ path, type: revision.kind === 'missing' ? 1 : 2 }]); }
         catch (e) { Ed.reportError(e); }
         Ed.message(`Wrote ${fileLabel(path)}`);
@@ -2334,7 +2336,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
       return readOnly ? confirmLocalWrite(b, path, 'is read-only on disk', commit) : commit();
     }
     try { if (!Ed.Store.set(name, b.rope.slice(from, to), format)) throw new Error('Storage refused the save'); }
-    catch (e) { return signal('file-error', `Cannot write ${name}: ${Ed.errorText(e)}`); }
+    catch (e) { return signal('file-error', `Cannot write ${name}: ${fileHostError(e)}`); }
     Ed.message(`Wrote ${name}`); return false;
   };
   if (!file) return write(false);
@@ -2790,6 +2792,31 @@ function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskR
   if (watchStamp !== undefined) armPoll();
 }
 Ed.noteDisk = noteDisk;
+Ed.retargetLocalFile = (b, file) => {
+  const state = b.disk, files = host.files;
+  b.file = file;
+  if (!state) return;
+  const watch = looksAt(file);
+  let revision = state.revision;
+  if (revision?.kind === 'file' && files?.diskState) {
+    try {
+      const now = files.diskState(file);
+      // Rebind only the name and parent. Keep the last accepted bytes and polling stamp, even if an
+      // external writer edited the inode while Dired was moving it.
+      if (now.kind === 'file' && now.identity === revision.identity &&
+          (now.parent !== revision.parent || now.location !== revision.location))
+        revision = { ...revision, parent: now.parent, location: now.location };
+    } catch { /* No proof of the relocated target; keep the old revision. */ }
+  }
+  if (revision === state.revision && watch === (state.watch !== false)) return;
+  const next = b.disk = { ...state, revision };
+  if (watch) {
+    delete next.watch;
+    const base = diskBases.get(state);
+    if (base) diskBases.set(next, base);
+    armPoll();
+  } else next.watch = false;
+};
 L.defvar('auto-revert-interval', 5, 'Seconds between global-auto-revert-mode\'s looks at the visited files; read when the look is armed (the mode turned on, or the first file visited).');
 let poll: ReturnType<typeof setInterval> | null = null;
 function armPoll() {

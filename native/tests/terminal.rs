@@ -3061,7 +3061,7 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);
 
-    // The same file with $TMPDIR its directory: the write is not looked at, and the save does not ask.
+    // $TMPDIR exempts files from passive polling, but not from an explicit save's conflict check.
     std::fs::rename(&a, d.join("tmp/a.txt")).unwrap();
     std::fs::write(d.join("control.txt"), "before\n").unwrap();
     let mut t = Pty::spawn(&d, &["tmp/a.txt", "control.txt"], &[("TMPDIR", &tmp)]);
@@ -3071,7 +3071,9 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     std::fs::write(d.join("control.txt"), "after the poll\n").unwrap();
     t.wait_for(0, b"Reverted control.txt");
     assert!(!contains(&t.out, b"Reverted tmp/a.txt"));
-    t.keys("ggx:wq\r");
+    t.keys_until("ggx:wq\r", b"tmp/a.txt changed on disk; save anyway?");
+    assert_eq!(read(d.join("tmp/a.txt")), "sops\n", "a pending save cannot overwrite the change");
+    t.keys("y");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("tmp/a.txt")), "ero\none\nfxture row\n");
 }
