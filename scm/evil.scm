@@ -1409,12 +1409,14 @@ Nothing is saved: git and other callers read the status as \"abort\"."
   (evil--paste (evil-get-register register) 'line 1 #t))
 
 (evil-define-command (evil-lookup)
-  "Describe the procedure or variable named at point (K)."
+  "Describe the symbol at point (K). In a code fence with a language server, ask for hover documentation."
   #:no-repeat
-  (let ((name (thing-at-point 'symbol)))
-    (cond ((not name) (user-error "No name at point"))
-          ((or (bound? (string->symbol name)) (macro? (string->symbol name))) (describe-function (string->symbol name)))
-          (else (user-error "Nothing named ~a" name)))))
+  (if (%lsp-body-server?)
+      (eldoc)
+      (let ((name (thing-at-point 'symbol)))
+        (cond ((not name) (user-error "No name at point"))
+              ((or (bound? (string->symbol name)) (macro? (string->symbol name))) (describe-function (string->symbol name)))
+              (else (user-error "Nothing named ~a" name))))))
 
 (evil-define-command (evil-buffer-menu-visit)
   "In the buffer list, show the buffer on this line; elsewhere move down a line."

@@ -38,6 +38,8 @@ interface BabelFenceResume {
   seed: BabelFenceContainer[];
   afterRange?(floor: number, seed: BabelFenceContainer[]): boolean;
   beforeOpener?(opener: BabelFenceDelimiter): boolean;
+  /* Skip rows already known to continue this exact open container. */
+  validatedThrough?(open: BabelFenceDelimiter, check: number): number;
 }
 interface EdFenceBody {
   open: number;              // 0-based UTF-16 line starts in the source

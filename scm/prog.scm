@@ -131,6 +131,28 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   (let ((mode (%fence-language-mode-name label)))
     (and mode (or (eq? mode 'scheme-mode) (assq mode languages)) mode)))
 
+;; Use extensions known to identify the language of a sibling file. A few
+;; recognized labels select a dialect within the same editing mode. No suffix
+;; is inferred from a label or a regexp; Meson uses special filenames instead.
+(define (fence-document-extension mode label)
+  (case mode
+    ((rust-mode) "rs") ((nix-mode) "nix") ((go-mode) "go")
+    ((c-mode) "c") ((c++-mode) "cpp") ((java-mode) "java") ((csharp-mode) "cs")
+    ((python-mode) "py") ((js-mode) "js") ((typescript-mode) "ts") ((tsx-mode) "tsx")
+    ((json-mode) (if (string=? label "jsonc") "jsonc" "json"))
+    ((yaml-mode) "yaml") ((toml-mode) "toml")
+    ((sh-mode) (if (string=? label "zsh") "zsh" "sh"))
+    ((terraform-mode) (if (string=? label "hcl") "hcl" "tf"))
+    ((gdscript-mode) "gd") ((just-mode) "just") ((nasm-mode) "nasm")
+    ((nginx-mode) "conf") ((typst-mode) "typ")
+    ((scheme-mode) "scm") ((emacs-lisp-mode) "el") ((lisp-mode) "lisp") ((racket-mode) "rkt")
+    ((clojure-mode)
+     (cond ((string=? label "cljs") "cljs")
+           ((string=? label "cljc") "cljc")
+           ((string=? label "edn") "edn")
+           (else "clj")))
+    (else #f)))
+
 (define (fence-language-setup mode)
   "Set up the current fileless fence buffer as MODE, without running mode bodies, hooks or file-visit logic."
   (set-major-mode! mode)
@@ -151,13 +173,14 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   '(save-buffer write-file save-buffers-kill-terminal revert-buffer
                 evil-write evil-write-all evil-save-and-quit evil-save-modified-and-close evil-save-and-quit-all
                 undo undo-redo evil-undo evil-redo
+                eldoc xref-find-definitions xref-find-references eglot eglot-reconnect eglot-shutdown
                 babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle
                 markdown-select-code-body markdown-edit-code-body excerpt-visit-source))
 
 (define (fence-editing-commands)
   "Editing commands inherited from global and Evil maps that operate on one logical fence body."
   '(self-insert-command clipboard-yank system-clipboard-yank primary-yank yank yank-pop
-                        newline open-line indent-for-tab-command lisp-indent-line indent-region
+                        newline open-line indent-for-tab-command lisp-indent-line indent-region format-buffer
                         delete-char delete-backward-char delete-forward-char kill-line kill-word backward-kill-word kill-region
                         transpose-chars delete-horizontal-space just-one-space delete-trailing-whitespace
                         upcase-region downcase-region capitalize-region upcase-word downcase-word capitalize-word comment-line

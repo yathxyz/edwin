@@ -412,7 +412,7 @@ test('malformed items and items past the bounds are left out', async t => {
   assert.deepEqual(popup(), ['kept1', 'kept2', 'kept3'], 'a snippet over 10,000 characters left out before it is read, the rest of the answer kept');
   assert.deepEqual(anns(), ['', '', ''], 'an unknown kind is no annotation');
   await keys('ESC o');
-  /* the bounds: 5000 items kept, the 5001st left out; 200 shown; a label cut at 200, an annotation at 80 */
+  /* the bounds: 5,000 entries inspected, the 5,001st left out; 200 shown; a label cut at 200, an annotation at 80 */
   f.answer(items([
     { label: 'bulk' + 'L'.repeat(300), detail: 'D'.repeat(100), sortText: '!' },
     ...Array.from({ length: 4999 }, (_, i) => ({ label: (i % 2 ? 'x' : '') + 'bulk' + String(i).padStart(4, '0'), sortText: String(i).padStart(4, '0') })),
@@ -429,6 +429,64 @@ test('malformed items and items past the bounds are left out', async t => {
   await f.barrier();
   assert.equal(f.asked(), 2, 'filtered again, not asked');
   assert.equal(popup(), null, 'the 5001st item was left out');
+});
+
+test('completion inspects only the first 5,000 server entries, even if they are rejected', async () => {
+  const f = fake();
+  const a = await open(project('inspection-budget', { 'a.fake': 'scan\n' })['a.fake']);
+  L.evalText('(set! corfu-auto #f)');
+  const rejected = Array.from({ length: 5_000 }, () => ({ insertText: 'missing label' }));
+  const valid = { label: 'scanwinner' };
+  const texts = [];
+  for (const list of [[valid, ...rejected], [...rejected.slice(1), valid], [...rejected, valid]]) {
+    f.answer(items({ items: list }));
+    a.text = 'scan\n'; a.pt = 0;
+    await keys('A C-SPC');
+    texts.push(a.text);
+    await keys('ESC');
+  }
+  assert.equal(f.asked(), 3);
+  assert.deepEqual(texts, ['scanwinner\n', 'scanwinner\n', 'scan\n'], 'only entries at indices 0 and 4,999 can win');
+});
+
+test('completion bounds server text before normalizing or keeping it', async t => {
+  const f = fake();
+  const a = await open(project('text-budget', { 'a.fake': 'hit\n' })['a.fake']);
+  L.evalText('(set! corfu-auto #f)');
+  const filter = 'hit' + 'F'.repeat(100_000), sort = '0'.repeat(100_000);
+  const label = 'hitLabel' + 'L'.repeat(100_000), detail = 'D'.repeat(100_000);
+  const snippet = '${1|'.repeat(25_000);
+  const units = { lower: 0, display: 0, snippet: 0 };
+  const lower = String.prototype.toLowerCase, replace = String.prototype.replace, indexOf = String.prototype.indexOf;
+  t.mock.method(String.prototype, 'toLowerCase', function (this: string) {
+    if (this === filter || this === label) units.lower += this.length;
+    return lower.call(this);
+  });
+  t.mock.method(String.prototype, 'replace', function (this: string, search: string | RegExp, value: string) {
+    if (this === label || this === detail) units.display += this.length;
+    return Reflect.apply(replace, this, [search, value]);
+  });
+  t.mock.method(String.prototype, 'indexOf', function (this: string, needle: string, start?: number) {
+    if (this === snippet && needle === '|}') units.snippet += this.length - (start ?? 0);
+    return indexOf.call(this, needle, start);
+  });
+  f.answer(items([
+    { label: 'hitFilter', filterText: filter },
+    { label: 'hitSort', sortText: sort },
+    { label, insertText: 'short' },
+    { label: 'hitSnippet', insertText: snippet, insertTextFormat: 2 },
+    { label: 'hitEdit', textEdit: { range: range(0, 0, 0, 3), newText: snippet }, insertTextFormat: 2 },
+    { label: 'hitExtra', additionalTextEdits: [{ range: range(0, 0, 0, 0), newText: snippet }] },
+    { label: 'hitDetail', detail, kind: 3 },
+    { label: 'hitEdge', filterText: 'HIT' + 'F'.repeat(9_997), sortText: '1'.repeat(10_000) },
+  ]));
+  a.pt = 0;
+  await keys('A C-SPC');
+  assert.deepEqual({ units, offered: popup()?.map((s: string) => s.slice(0, 12)), annotations: anns()?.map((s: string) => s.slice(0, 12)) }, {
+    units: { lower: 0, display: 0, snippet: 0 }, offered: ['hitEdge', 'hitDetail'], annotations: ['', 'function'],
+  });
+  await keys('RET');
+  assert.equal(a.text, 'hitEdge\n', 'a key and sort string at the limit still work');
 });
 
 test('an answer of malformed snippet choices only searches each snippet once for its missing terminator', { timeout: 30_000 }, async t => {

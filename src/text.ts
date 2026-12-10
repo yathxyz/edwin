@@ -327,7 +327,7 @@ class RopeWindow implements EdRopeWindow {
 const viewLength = (r: EdTextViewRange) => r.projection?.length ?? r.end - r.start;
 function viewSourcePoint(r: EdTextViewRange, p: number) {
   if (!r.projection) return r.start + p;
-  const l = r.projection.lines[r.projection.lineAt(p)];
+  const l = r.projection.at(r.projection.lineAt(p));
   return r.start + l.source + p - l.logical;
 }
 function viewSlice(r: EdTextViewRange, a: number, b: number) {
@@ -335,16 +335,16 @@ function viewSlice(r: EdTextViewRange, a: number, b: number) {
   if (!m) return r.rope.slice(r.start + a, r.start + b);
   let i = m.lineAt(a), out = '';
   while (a < b) {
-    const l = m.lines[i++], e = Math.min(b, m.lines[i]?.logical ?? m.length);
+    const l = m.at(i++), e = Math.min(b, i < m.count ? m.at(i).logical : m.length);
     out += r.rope.slice(r.start + l.source + a - l.logical, r.start + l.source + e - l.logical);
     a = e;
   }
   return out;
 }
 function viewSearch(r: EdTextViewRange, needle: string, from: number, back: boolean) {
-  const m = r.projection!, { lines } = m, len = needle.length, nl = needle.indexOf('\n');
-  for (let i = m.lineAt(from); i >= 0 && i < lines.length; i += back ? -1 : 1) {
-    const l = lines[i], next = lines[i + 1], end = next?.logical ?? m.length;
+  const m = r.projection!, len = needle.length, nl = needle.indexOf('\n');
+  for (let i = m.lineAt(from); i >= 0 && i < m.count; i += back ? -1 : 1) {
+    const l = m.at(i), next = i + 1 < m.count ? m.at(i + 1) : null, end = next?.logical ?? m.length;
     if (nl >= 0) {
       // The first LF fixes the match's only possible alignment on this line.
       if (!next) continue;
@@ -368,7 +368,22 @@ class RopeView {
   constructor(read: () => EdTextViewRange | null) { this.#read = read; }
   get flat() { return null; }
   get length() { const r = this.#read(); return r ? viewLength(r) : 0; }
-  toString() { return this.slice(); }
+  toString() {
+    const r = this.#read();
+    if (!r) return '';
+    if (!r.projection) return r.rope.slice(r.start, r.end);
+    const cached = r.materialized ??= { text: viewSlice(r, 0, viewLength(r)), changes: [] };
+    if (cached.changes.length) {
+      let out = '', p = 0;
+      for (const { start, end, oldStart, oldEnd } of cached.changes) {
+        out += cached.text.slice(p, oldStart) + viewSlice(r, start, end);
+        p = oldEnd;
+      }
+      cached.text = out + cached.text.slice(p);
+      cached.changes.length = 0;
+    }
+    return cached.text;
+  }
   valueOf() { return this.toString(); }
   at(p: number) {
     const r = this.#read();
@@ -460,7 +475,7 @@ class RopeView {
   lineStart(n: number) {
     const r = this.#read();
     if (!r || n <= 1) return 0;
-    if (r.projection) return r.projection.lines[Math.min(n, r.projection.lines.length) - 1]?.logical ?? 0;
+    if (r.projection) return r.projection.at(Math.min(n, r.projection.count) - 1).logical;
     const first = r.firstLine ??= r.rope.lineOf(r.start), last = r.lastLine ??= r.rope.lineOf(r.end);
     return Math.max(0, r.rope.lineStart(Math.min(first + n - 1, last)) - r.start);
   }

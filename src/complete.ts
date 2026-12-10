@@ -34,9 +34,14 @@ function pathPrefixAt(b: EdBuffer): CompletePrefix | null {
   return text && /\/|^[~.]/.test(text) && !/^\.{1,2}$/.test(text) ? { start: s, text, file: true } : null;
 }
 function wordPrefixAt(b: EdBuffer): CompletePrefix | null {
-  const t = b.rope, re = symbolChar(b);
+  const t = b.rope, re = symbolChar(b), floor = b.restriction?.s ?? 0;
   let s = b.pt;
-  while (s > 0 && re.test(t.at(s - 1)!)) s--;
+  if (EdOT.splitsPair(t, s)) return null;
+  while (s > floor) {
+    const p = s - (s > floor + 1 && EdOT.splitsPair(t, s - 1) ? 2 : 1);
+    if (!re.test(t.slice(p, s))) break;
+    s = p;
+  }
   return s < b.pt ? { start: s, text: t.slice(s, b.pt) } : null;
 }
 function prefixAt(b: EdBuffer) { return pathPrefixAt(b) || wordPrefixAt(b); }
@@ -119,7 +124,7 @@ function candidates(b: EdBuffer, prefix: string) {
 function open(b: EdBuffer, auto: boolean, min?: number) {
   const r = completionAt(b, min || 1);
   if (!r) { close(); return false; }
-  const popup = show(r.p.start, r.p.text, r.cs, auto);
+  const popup = show(r.p.start, r.p.text, r.cs, auto, b);
   if (H.loadPrimitiveDocs && !r.p.file && Ed.isLisp(b)) {
     for (const c of r.cs) {
       if (!c.ann.startsWith('proc ')) continue;
@@ -145,8 +150,7 @@ function open(b: EdBuffer, auto: boolean, min?: number) {
 }
 /* The popup over CANDS, completing the text from START (PREFIX) to point. */
 const bodyCompletions = new WeakMap<object, { b: EdBuffer; ver: number; sourceVer: number; pt: number; window: EdWindow | null }>();
-function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean) {
-  const b = cur();
+function show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b = cur()) {
   const popup = E.corfu = { start, prefix, cands, index: 0, scroll: 0, auto };
   if (b.excerpt?.source) bodyCompletions.set(popup, { b, ver: b.ver, sourceVer: b.excerpt.source.ver, pt: b.pt, window: E.sel });
   return popup;
@@ -200,7 +204,7 @@ function atPoint(b: EdBuffer): boolean | Promise<boolean> {
     return true;
   }) : local();
 }
-CMD('completion-at-point', '*', '', "Complete the word before point from this buffer's language server, else from the open buffers and the global names, or a path from the saved file names (TAB, C-SPC).", async () => {
+CMD('completion-at-point', '', '', "Complete the word before point from this buffer's language server, else from the open buffers and the global names, or a path from the saved file names (TAB, C-SPC).", async () => {
   if (E.corfu) { accept(); return false; }
   if (!await atPoint(cur())) signal('user-error', 'No completions');
   return false;

@@ -704,6 +704,7 @@ interface EdTextViewRange {
   start: number;
   end: number;
   projection?: EdTextViewMap;
+  materialized?: { text: string; changes: EdChangedSpan[] };
   firstLine?: number;
   lastLine?: number;
 }
@@ -714,8 +715,9 @@ interface EdTextViewLine {
 }
 interface EdTextViewMap {
   length: number;
-  lines: readonly EdTextViewLine[];
-  lineAt(p: number): number;
+  count: number;
+  at(i: number): EdTextViewLine;
+  lineAt(p: number, key?: 'logical' | 'start'): number;
 }
 interface RopeConstructor {
   new(s?: string): Rope;
@@ -736,6 +738,8 @@ interface RopeConstructor {
 /* A string or the rope: the text helpers (bol, eol, lineNo...) take either. */
 type EdText = string | Rope;
 type EdPhysicalText = Pick<Rope, 'length' | 'charCodeAt' | 'slice' | 'indexOf' | 'lastIndexOf'>;
+/* Dirty interval in the final text and its extent before the sequential splices. */
+interface EdChangedSpan { start: number; end: number; oldStart: number; oldEnd: number }
 
 /* One change in the edit log: version V, at POS, DEL removed, INS inserted, the length after, the origin. */
 interface EdLogEntry {
@@ -1503,9 +1507,9 @@ interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
-  fenceBody?: (b: EdBuffer, pos: number, text?: EdText, knownCrSafe?: { start: number; close: number }) => EdFenceBody | null;
+  fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
   /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
-  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number) => EdFenceBody | null;
+  fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number, rows: EdChangedSpan[]) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
   prepareBuffer?: (b: EdBuffer) => void;
   /* Versioned non-text special-buffer structure, installed after shared metadata. */
@@ -1725,6 +1729,8 @@ interface EdApi {
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
+  observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
+  inputGeneration(): number;
   releaseExcerpt(b: EdBuffer): void;
   releaseBufferReferences(b: EdBuffer): void;
   excerptBounds(b: EdBuffer): EdFenceBody | null;
@@ -1733,6 +1739,7 @@ interface EdApi {
   invalidateInputTarget(): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
+  fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, sourcePos: number): boolean;
   inlineSource(b: EdBuffer): EdBuffer | null;
   displayedColumn(b: EdBuffer): number;
   pointAtDisplayedColumn(b: EdBuffer, column: number): number;
@@ -1766,6 +1773,8 @@ interface EdApi {
   /* text helpers: T is a string or a rope */
   bol(t: EdPhysicalText, p: number): number;
   eol(t: EdPhysicalText, p: number): number;
+  textChanges(edits: readonly (EdLogEntry | EdAppliedOp)[], first?: number): EdChangedSpan[];
+  changedRows(r: EdPhysicalText, spans: EdChangedSpan[]): EdChangedSpan[];
   physicalContentEnd(t: EdPhysicalText, eol: number): number;
   lineNo(t: EdText, p: number): number;
   column(t: EdPhysicalText, p: number): number;
@@ -2754,7 +2763,7 @@ interface EvilExApi {
 interface CompleteApi {
   open(b: EdBuffer, auto?: boolean, min?: number): boolean;
   /* the popup over CANDS, completing the text from START (PREFIX) to point */
-  show(start: number, prefix: string, cands: EdCompletion[], auto: boolean): void;
+  show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b?: EdBuffer): void;
   close(): void;
   accept(): boolean | void;
   /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */

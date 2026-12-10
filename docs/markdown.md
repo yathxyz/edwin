@@ -62,6 +62,43 @@ as a vector of `#(start level line-end)` rows; line ends are clipped to `point-m
 The snapshot contains no visibility decisions or fold ranges. Use the scalar
 queries for local motion; the whole-outline commands request a snapshot once.
 
+## Language servers in code fences
+
+Use `M-x eldoc`, `M-.` (definition), or `M-?` (references) in a body, in
+the note or its focused excerpt. `M-x eglot` attaches the block explicitly.
+Edwin uses the server declared for the fence's editing mode and the local
+note's project and trust settings. No process starts just because a fence is
+displayed. Fileless, remote, shared and binary sources cannot start a server.
+Edwin chooses the sibling's extension for the editing mode or a recognized
+dialect (for example, `.sh` for Bash and `.cs` for C#). It refuses attachment
+when no extension is known, even if a server is configured for the mode.
+
+The server sees one unsaved sibling document per occurrence, with no
+Markdown prefixes and no file created by Edwin. Two views of
+the same block share diagnostics and a document. Relative imports resolve
+from the note's directory. Distinct documents do not imply distinct language
+scopes: for example, TypeScript treats top-level declarations in script-mode
+fences as globals in the same project. An explicit `export {}` makes a
+TypeScript fence a module when its declarations should stay private.
+Changing the language or retiring the occurrence closes the document.
+A maximum of 16 body documents can be open at once. The next attachment is
+refused rather than evicting an active block. Use `C-u 0 M-x eglot-mode` in a
+block, or close its note, to free a slot.
+
+Edwin watches for a real file appearing at an active sibling name. When it
+detects one, it closes the body document and never reuses that name for a
+body. This is observation, not a file lock: another process can create the
+file, and a server reading directly from disk could see it before Edwin
+detects the collision.
+
+Late answers are discarded when the initiating window, occurrence, or text
+changes. Definitions in real files retain the usual file-visit protections;
+a virtual name never opens a file. Server workspace edits, rename and code
+actions are not available in a fence. Signature help follows the typing
+caret. With `completion-at-point`, selecting a plain candidate replaces
+only the local prefix through the fence's normal editor. Candidates that
+require server edits, commands or snippets are read-only.
+
 ## Links, notes and tasks
 
 Use `[label](file.md#heading-slug)`, `[label](#heading-slug)` or a URL. Use `[label](brain:UUID)` for a brain record and `[label](brain:markdown-id:ID)` for a stable note ID from front matter or an explicit `{#ID}` heading anchor.

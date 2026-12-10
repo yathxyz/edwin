@@ -34,11 +34,10 @@
    server's hover at point in the echo area; while typing, the active signature of the call at point is asked for
    once no command came for timing.eldoc and shown there, one request at a time, cancelled when point moves.
 
-   Diagnostics (docs/steps.md, "Diagnostics"): what a server publishes is kept per session and file; in a buffer
-   attached to it they are placed as positions that follow its edits until the next publish. The mode line counts
-   them, the echo area shows the ones at point, and flymake-show-buffer-diagnostics and
-   flymake-show-project-diagnostics list them (RET visits one), the list becoming the error list (M-g n), kept up
-   to date as the server publishes again.
+   Diagnostics (docs/steps.md, "Diagnostics"): a real file's positions follow edits until the next publish.
+   A fence's diagnostics belong to one sent body snapshot, shown in its note and in any view of that occurrence.
+   The mode line counts them, the echo area shows the ones at point, and flymake-show-buffer-diagnostics and
+   flymake-show-project-diagnostics list them (RET visits one), the list becoming the error list (M-g n).
 
    Workspace edits and rename (docs/steps.md, "Workspace edits and rename"): every target must already be
    synced to this server, writable and unchanged since the request, with the same local file identity.
@@ -49,8 +48,9 @@
    names. While typing, once a word has corfu-auto-prefix characters, the server is asked after timing.completion
    with no further key, one request at a time, cancelled by the next key; the keys never wait for it. Its answer
    is filtered again as the word grows, asked again only when the server says it is incomplete. TAB and C-SPC ask
-   and wait (C-g quits). An item goes in with its textEdit and additionalTextEdits, all or none, one undo step;
-   a snippet as its plain text.
+   and wait (C-g quits). In ordinary files an item goes in with its textEdit and additionalTextEdits, all or none,
+   one undo step; a snippet as its plain text. In a fence only an explicitly selected plain item may replace the
+   local prefix; server edits, snippets and commands are read-only.
 
    Code actions (docs/steps.md, "Code actions"): eglot-code-actions asks the buffer's server for the actions at point
    or of the region, with the diagnostics there, and carries out the one chosen; eglot-code-action-quickfix asks for
@@ -117,11 +117,11 @@ interface Session extends LspSession {
   gen: number;
   timer: ReturnType<typeof setTimeout> | null;
   idle: ReturnType<typeof setTimeout> | null;
-  waiters: { resolve: () => void; reject: (e: unknown) => void }[];
+  waiters: Set<{ resolve: () => void; reject: (e: unknown) => void }>;
   err: string;
   done: Promise<void> | null;
   /* what the server last published, by absolute path */
-  diags: Map<string, { items: Diag[]; units: number }>;
+  diags: Map<string, DiagBatch>;
   diagUnits: number;
   /* the files its server watches (workspace/didChangeWatchedFiles), by registration id */
   watched: Map<string, Watcher[]>;
@@ -137,8 +137,163 @@ interface Sync { openClose: boolean; change: number; save: { includeText: boolea
    flush, which can advance without SENT when nothing went on the wire. */
 interface Doc {
   s: Session; gen: number; file: string; mode: string; uri: string; path: string; canonical: string | null;
-  checked: number; sent: number; text: string; sync: Sync;
+  opened: number; checked: number; sent: number; text: string; sync: Sync;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+/* A reader pins the existing excerpt projection, not its own editable copy.
+   The pin, not the note or any particular window, occupies one session slot. */
+interface BodyHandle { view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; s: Session }
+const BODY_LIMIT = 16;
+const BODY_SYNC_ERROR = 'The server cannot sync this unsaved fence document';
+const bodyHandles = new Map<string, BodyHandle>(), byReader = new WeakMap<EdBuffer, BodyHandle>();
+/* Reservations are visible to nested starts, but not usable as attached documents. */
+const pendingBodies = new Set<{ owner: EdBuffer; open: number; view: EdBuffer | null }>();
+/* Keep allocated names after close: a late URI must never become an ordinary file target. */
+const allocatedBodyPaths = new Set<string>();
+let bodyNamespace = '', bodySequence = 0;
+const reservedBodyPath = (p: string) => allocatedBodyPaths.has(p);
+let bodyWatch: ReturnType<typeof setInterval> | null = null;
+// lstat when available: a dangling symlink also occupies the sibling name.
+const occupied = (f: EdHostFiles, p: string) => f.tree ? !!f.tree.entry(p) : f.exists(p);
+function allocateBodyPath(f: EdHostFiles, file: string, ext: string) {
+  bodyNamespace ||= 'edwin-fence-' + crypto.randomUUID() + '-';
+  const dir = parentOf(f.resolve(file));
+  let path: string;
+  do { path = join(dir, bodyNamespace + (++bodySequence) + '.' + ext); }
+  while (occupied(f, path) || E.buffers.some(b => b.file && f.resolve(b.file) === path));
+  return path;
+}
+function trackBody(h: BodyHandle) {
+  allocatedBodyPaths.add(h.path);
+  bodyHandles.set(h.path, h); byReader.set(h.view, h);
+  if (bodyWatch !== null) return;
+  // The host can stat exact names even when nothing visits the directory or watches it for the server.
+  bodyWatch = setInterval(() => {
+    const f = Ed.host.files!;
+    for (const body of bodyHandles.values()) if (occupied(f, body.path)) releaseBody(body);
+  }, 250);
+  rewatch();
+}
+function ownsBody(owner: EdBuffer, file: string, mode: string) {
+  return owner.file === file && owner.mode === mode && !owner.shared && !owner.fileFormat?.binary;
+}
+function eligibleBody(h: BodyHandle) {
+  return ownsBody(h.owner, h.file, h.ownerMode) && !!Ed.excerptBounds(h.view) &&
+    h.s.root === rootOf(h.owner) && !occupied(Ed.host.files!, h.path);
+}
+function bodyBounds(b: EdBuffer) {
+  if (b.excerpt) return Ed.excerptBounds(b);
+  const f = b.pt && H.fenceBody?.(b, b.pt);
+  return f && b.pt >= f.start && b.pt <= f.end && b.pt < f.close ? f : null;
+}
+const inFenceBody = (b: EdBuffer) => !!b.excerpt || !!bodyBounds(b);
+function existingBody(b: EdBuffer) {
+  if (!bodyHandles.size) return null;
+  const owner = b.excerpt ? b.excerpt.source : b, bounds = b.excerpt ? Ed.excerptBounds(b) : null;
+  for (const h of bodyHandles.values()) if (h.owner === owner) {
+    const f = Ed.excerptBounds(h.view);
+    if (f && (b.excerpt ? bounds?.open === f.open : b.pt < f.close && Ed.excerptPoint(h.view, b.pt) !== null)) return h;
+  }
+  return null;
+}
+function releaseBody(h: BodyHandle) {
+  if (bodyHandles.get(h.path) !== h) return;
+  bodyHandles.delete(h.path);
+  if (!bodyHandles.size) {
+    clearInterval(bodyWatch!);
+    bodyWatch = null;
+    rewatch();
+  }
+  try { detach(h.view); }
+  finally {
+    byReader.delete(h.view);
+    Ed.releaseExcerpt(h.view);
+  }
+}
+function readerChanged(b: EdBuffer, available: boolean) {
+  const h = byReader.get(b);
+  if (!h) return;
+  if (!available || !ownsBody(h.owner, h.file, h.ownerMode)) { releaseBody(h); return; }
+  const d = docs.get(b);
+  if (d && d.checked !== b.ver) scheduleChange(b, d);
+  bodyDiagnosticsChanged(h);
+}
+function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle | null {
+  const had = existingBody(b);
+  if (!create) return had;
+  const saved = had && !b.excerpt ? Ed.excerptBounds(had.view) : bodyBounds(b);
+  if (!b.excerpt) {
+    if (!saved) return null;
+    if (!had && !Ed.fenceBodyContainsPoint(b, saved, b.pt))
+      return signal('user-error', 'Point is outside the logical fence body');
+  }
+  if (navigating) return signal('user-error', 'Language servers are not started by a location visit hook');
+  const why = Ed.proc.refusal();
+  if (why) return signal('process-error', why);
+  const owner = b.excerpt ? b.excerpt.source : b;
+  const root = owner && rootOf(owner), f = Ed.host.files;
+  if (!owner || !root || !f || !owner.file || navigationOnly.has(owner)) {
+    if (had) releaseBody(had);
+    return signal('user-error', 'A fence needs a local, non-shared source file to use a language server');
+  }
+  const bounds = saved && (b.excerpt ? H.fenceBody?.(owner, saved.open) : saved);
+  if (!bounds) return signal('user-error', 'This fence is unavailable');
+  for (const p of pendingBodies) if (p.owner === owner && (p.view ? Ed.excerptBounds(p.view)?.open : p.open) === bounds.open)
+    return signal('user-error', 'This fence attachment is already in progress');
+  const file = owner.file, ownerMode = owner.mode, version = owner.ver;
+  let mode: SchemeValue = false;
+  if (had) {
+    mode = L.call('fence-language-mode', [bounds.lang]);
+    const server = mode instanceof L.S.Sym && serverForMode(mode.name);
+    if (server && had.s.name === server.name && eligibleBody(had)) {
+      if (had.s.state === 'failed') sessionAt(server, root, interactive);
+      return had;
+    }
+    releaseBody(had);
+  }
+  if (bodyHandles.size + pendingBodies.size >= BODY_LIMIT)
+    return signal('user-error', `The ${BODY_LIMIT} fence documents are in use; turn off eglot-mode in one to release it`);
+  const pending = { owner, open: bounds.open, view: null as EdBuffer | null };
+  pendingBodies.add(pending);
+  let s: Session | undefined, h: BodyHandle;
+  try {
+    if (!had) mode = L.call('fence-language-mode', [bounds.lang]);
+    const server = mode instanceof L.S.Sym && serverForMode(mode.name);
+    if (!(mode instanceof L.S.Sym) || !server)
+      return signal('user-error', `No language server is declared for fence language ${bounds.lang}`);
+    const ext = L.call('fence-document-extension', [mode, bounds.lang]);
+    if (typeof ext !== 'string' || !/^[a-z0-9]+$/i.test(ext)) return signal('user-error', 'No safe file extension for this fence mode');
+    if (owner.ver !== version) return signal('user-error', 'This fence is unavailable');
+    const view = pending.view = Ed.observeFence(owner, bounds, readerChanged);
+    s = sessionAt(server, root, interactive);
+    if (!ownsBody(owner, file, ownerMode) || !Ed.excerptBounds(view) || s.root !== rootOf(owner))
+      return signal('user-error', 'This fence is unavailable');
+    h = { view, owner, file, ownerMode, path: allocateBodyPath(f, file, ext), s };
+  } catch (e) {
+    if (pending.view) Ed.releaseExcerpt(pending.view);
+    if (s) idleWhenUnused(s);
+    throw e;
+  } finally { pendingBodies.delete(pending); }
+  let refused: boolean;
+  try {
+    trackBody(h);
+    refused = attach(h.s, h.view) === false;
+  } catch (e) {
+    releaseBody(h);
+    idleWhenUnused(h.s);
+    throw e;
+  }
+  if (refused) return signal('user-error', BODY_SYNC_ERROR);
+  if (bodyHandles.get(h.path) !== h) return signal('user-error', 'This fence document is no longer available');
+  return h;
+}
+function bodyCurrent(h: BodyHandle, d: Doc) {
+  if (docs.get(h.view) !== d || bodyHandles.get(h.path) !== h || ofBuffer.get(h.view) !== h.s ||
+      !live(d) || d.checked !== h.view.ver) return false;
+  if (eligibleBody(h)) return true;
+  releaseBody(h);
+  return false;
 }
 
 const lspError = (msg: string) => new L.S.SchemeError('lsp-error', msg, []);
@@ -176,8 +331,11 @@ function define(name: string, modes: string[], argv: string[], settings: LspServ
 }
 /* The server for buffer B's major mode: the one declared last among those that serve it. */
 function serverFor(b: EdBuffer): LspServer | null {
+  return serverForMode(b.mode);
+}
+function serverForMode(mode: string): LspServer | null {
   let found: LspServer | null = null;
-  for (const s of servers.values()) if (s.modes.includes(b.mode)) found = s;
+  for (const s of servers.values()) if (s.modes.includes(mode)) found = s;
   return found;
 }
 /* Where B's server runs: the nearest directory up from its file's with a .git or a .jj, else the file's own.
@@ -186,7 +344,8 @@ function rootOf(b: EdBuffer): string | null {
   const f = Ed.host.files;
   if (!f || !b.file || b.shared || b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) return null;
   if (Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(b.file)) return null;
-  return projectOf(f, f.resolve(b.file));
+  const path = f.resolve(b.file);
+  return reservedBodyPath(path) ? null : projectOf(f, path);
 }
 function projectOf(f: EdHostFiles, file: string) {
   const d = parentOf(file);
@@ -199,8 +358,8 @@ function projectOf(f: EdHostFiles, file: string) {
 /* ---- a session's server ---- */
 
 function settleWaiters(s: Session, err?: unknown) {
-  const ws = s.waiters; s.waiters = [];
-  for (const w of ws) { if (err === undefined) w.resolve(); else w.reject(err); }
+  for (const w of s.waiters) { if (err === undefined) w.resolve(); else w.reject(err); }
+  s.waiters.clear();
 }
 function clearTimers(s: Session) {
   if (s.timer) { clearTimeout(s.timer); s.timer = null; }
@@ -324,9 +483,10 @@ function spawnServer(s: Session, gen: number, argv: string[], env: Record<string
     } catch (e) { lost(s, gen, Ed.errorText(e)); return; }
     if (!starting()) return;
     s.state = 'running'; s.why = null;
-    for (const b of s.buffers) openDoc(s, b);
+    let refused = false;
+    for (const b of s.buffers) if (openDoc(s, b) === false) refused = true;
     if (s.gen !== gen || s.conn !== conn || conn.closed() !== null) return;
-    Ed.message(`${label(s)}: ready`);
+    Ed.message(`${label(s)}: ${refused ? BODY_SYNC_ERROR : 'ready'}`);
     settleWaiters(s);
   }, e => { if (s.gen === gen) lost(s, gen, Ed.errorText(e)); });
 }
@@ -365,10 +525,16 @@ function lost(s: Session, gen: number, why: string) {
 
 /* Shut S's server down: shutdown, exit and its input closed, then KILL when it has not ended within the bounds.
    The session is forgotten at once, so a start after this makes a new one. */
-function shutdown(s: Session): Promise<void> {
+function shutdown(s: Session, reconnecting = false): Promise<void> {
   if (s.done) return s.done;
   clearTimers(s);
   if (sessions.get(s.key) === s) sessions.delete(s.key);
+  for (const b of s.buffers) {
+    const h = byReader.get(b);
+    if (h && !reconnecting) releaseBody(h);
+    else if (h) closeDoc(b);
+  }
+  clearTimers(s); // releasing the last reader can schedule the idle timer
   for (const b of s.buffers) if (ofBuffer.get(b) === s) { ofBuffer.delete(b); forgetDoc(b); forgetEldoc(b); forgetCompletion(b); unplace(b); setFlag(b, false); }
   dropDiags(s); unwatch(s);
   s.buffers.clear();
@@ -412,7 +578,10 @@ function attach(s: Session, b: EdBuffer) {
   if (was === s) return;
   s.buffers.add(b); ofBuffer.set(b, s);
   if (s.idle) { clearTimeout(s.idle); s.idle = null; }
-  if (s.state === 'running') openDoc(s, b);
+  if (s.state === 'running' && openDoc(s, b) === false) {
+    Ed.message(`${label(s)}: ${BODY_SYNC_ERROR}`);
+    return false;
+  }
 }
 /* B no longer uses its session: its document closed, eglot-mode off. A session no buffer uses is shut down after
    timing.idle. */
@@ -477,14 +646,19 @@ const live = (d: Doc) => d.s.state === 'running' && d.s.gen === d.gen && !!d.s.c
 /* Tell S's server of B as it is now (didOpen), when the server wants it. Never throws: a connection that broke
    has made the session lost, which opens it again on the next start. */
 function openDoc(s: Session, b: EdBuffer) {
+  const h = byReader.get(b);
+  if (h && !eligibleBody(h)) { releaseBody(h); return; }
   if (b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) { detach(b); return; }
+  const sync = syncOf(s.capabilities);
+  if (h && (!sync.openClose || !sync.change)) { releaseBody(h); return false; }
   forgetDoc(b);
   place(s, b);
-  const sync = syncOf(s.capabilities);
-  if (!sync.openClose || !s.conn || !b.file) return;
-  const text = b.text, f = Ed.host.files!, path = f.resolve(b.file);
-  const d: Doc = { s, gen: s.gen, file: b.file, mode: b.mode, uri: uri(path), path, canonical: f.truename?.(path) ?? null,
-    checked: b.ver, sent: b.ver, text, sync, timer: null };
+  const file = h?.path ?? b.file;
+  if (!sync.openClose || !s.conn || !file) return;
+  const text = b.text, f = Ed.host.files!, path = f.resolve(file);
+  const version = h ? 1 : b.ver;
+  const d: Doc = { s, gen: s.gen, file, mode: b.mode, uri: uri(path), path, canonical: h ? null : f.truename?.(path) ?? null,
+    opened: version, checked: b.ver, sent: version, text, sync, timer: null };
   docs.set(b, d);
   try { s.conn.notify('textDocument/didOpen', { textDocument: { uri: d.uri, languageId: languageId(b.mode), version: d.sent, text } }); }
   catch (e) { docs.delete(b); }
@@ -494,6 +668,8 @@ function forgetDoc(b: EdBuffer) {
   if (!d) return;
   if (d.timer) clearTimeout(d.timer);
   docs.delete(b);
+  const h = byReader.get(b);
+  if (h) bodyDiagnosticsChanged(h);
 }
 /* didClose for B's document, when its server holds it. */
 function closeDoc(b: EdBuffer) {
@@ -511,26 +687,38 @@ function flush(b: EdBuffer) {
   if (!d) return;
   if (d.timer) { clearTimeout(d.timer); d.timer = null; }
   if (!live(d)) return;
-  if (d.file !== b.file || d.mode !== b.mode) { ensure(b, false); return; }
+  const h = byReader.get(b);
+  if (h) {
+    if (!eligibleBody(h)) { releaseBody(h); return; }
+  } else if (d.file !== b.file || d.mode !== b.mode) { ensure(b, false); return; }
   if (d.checked === b.ver) return;
   const text = b.text, ver = b.ver;
   d.checked = ver;
   if (text === d.text || !d.sync.change) return;
   const changes = d.sync.change === 2 ? [change(d.text, text)] : [{ text }];
-  try { d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version: ver }, contentChanges: changes }); d.text = text; d.sent = ver; }
+  const version = h ? d.sent + 1 : ver;
+  try { d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version }, contentChanges: changes }); d.text = text; d.sent = version; }
   catch (e) { /* lost: it is opened again on the next start */ }
+}
+function scheduleChange(b: EdBuffer, d: Doc) {
+  if (!d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
 }
 const prevEdited = H.edited;
 H.edited = (b, entry) => {
   prevEdited?.(b, entry);
   const d = docs.get(b);
-  if (d && !d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
+  if (d) scheduleChange(b, d);
 };
 /* didSave once B was written; written to another file, it is attached afresh instead (the old file's document
    closed, the new one's opened, in its own project's session when that is another). */
 const prevWrote = H.wrote;
 H.wrote = (b, name) => {
   if (prevWrote) prevWrote(b, name);
+  if (bodyNamespace && b.file) {
+    const collision = bodyHandles.get(Ed.host.files!.resolve(b.file));
+    if (collision) releaseBody(collision);
+  }
+  for (const h of bodyHandles.values()) if (h.owner === b && h.file !== b.file) releaseBody(h);
   if (b.fileFormat?.binary || H.remoteFiles?.isPath(b.file)) { detach(b); return; }
   const d = docs.get(b);
   if (!d) return;
@@ -669,21 +857,18 @@ function watcherOf(w: unknown): Watcher | null {
   return { base, alts: alts.map(a => ({ abs: base === null && a.startsWith('/'), parts: globParts(a) })), kind: kind === undefined ? 7 : kind as number };
 }
 const WATCH_METHOD = 'workspace/didChangeWatchedFiles';
-/* client/registerCapability: S's server's watchers kept by registration id, past WATCHED_MAX alternatives in
-   all the rest dropped; a malformed watcher is dropped, the others kept. Other methods are not taken up. */
+/* Validate the capability batch before replacing even an existing watcher.
+   Individual glob patterns retain the usual per-session resource limits. */
 function register(s: Session, params: unknown) {
   const regs = params && typeof params === 'object' ? (params as { registrations?: unknown }).registrations : undefined;
-  if (!Array.isArray(regs)) return;
-  for (const r of regs) {
-    if (!r || typeof r !== 'object') continue;
-    const { id, method, registerOptions: o } = r as { id?: unknown; method?: unknown; registerOptions?: unknown };
-    if (method !== WATCH_METHOD || typeof id !== 'string' || id.length > WATCH_ID_MAX) continue;
+  if (!Array.isArray(regs) || !regs.every(r => r?.method === WATCH_METHOD &&
+      typeof r.id === 'string' && r.id.length <= WATCH_ID_MAX && Array.isArray(r.registerOptions?.watchers)))
+    throw new L.S.SchemeError('lsp-error', 'Only watched-file registrations with a string id and watchers are supported', [-32602]);
+  for (const { id, registerOptions: { watchers } } of regs) {
     removeWatch(s, id);
     if (s.watchCount === WATCHED_MAX || s.watched.size === WATCHED_MAX) continue;
-    const ws = o && typeof o === 'object' ? (o as { watchers?: unknown }).watchers : undefined;
-    if (!Array.isArray(ws)) continue;
     const kept: Watcher[] = [];
-    for (const x of ws) {
+    for (const x of watchers) {
       if (s.watchCount === WATCHED_MAX) break;
       const w = watcherOf(x);
       if (!w || s.watchCount + w.alts.length > WATCHED_MAX) continue;
@@ -727,21 +912,28 @@ function watches(s: Session, p: string, type: number) {
   }
   return false;
 }
-/* The changes CHANGES (absolute paths) told to each running server that watches them, one notification a server. */
+/* Retire any colliding body before telling the running servers that watch the changed paths. */
 function filesChanged(changes: { path: string; type: 1 | 2 | 3 }[]) {
   try {
-    const looked = changes.filter(c => !H.remoteFiles?.isPath(c.path) && Ed.looksAt(c.path));
+    if (bodyHandles.size) for (const { path, type } of changes) if (type !== 3) {
+      const body = bodyHandles.get(path);
+      if (body) releaseBody(body);
+    }
+    let looked: typeof changes | undefined;
     for (const s of sessions.values()) {
       if (s.state !== 'running' || !s.conn || !s.watched.size) continue;
+      looked ??= changes.filter(c => !H.remoteFiles?.isPath(c.path) && Ed.looksAt(c.path));
       const out = looked.filter(c => watches(s, c.path, c.type)).map(c => ({ uri: uri(c.path), type: c.type }));
       if (out.length) try { s.conn.notify(WATCH_METHOD, { changes: out }); } catch (e) { /* lost */ }
     }
   } catch (e) { Ed.message(`eglot: ${Ed.errorText(e)}`); }
 }
-/* The hook is set only while some server watches files, so with none a write, a look and a listing do no more
-   than before. */
+/* Observe editor file events only while a server watches them or a body name might collide. */
 function rewatch() {
-  H.filesChanged = [...sessions.values()].some(s => s.watched.size) ? filesChanged : null;
+  if (!bodyHandles.size) {
+    for (const s of sessions.values()) if (s.watched.size) { H.filesChanged = filesChanged; return; }
+    H.filesChanged = null;
+  } else H.filesChanged = filesChanged;
 }
 
 /* B on the session its server and root give now: it stays where it is when that is its session (its document
@@ -751,7 +943,12 @@ function rewatch() {
    with MAYSTART false only a session already kept there is used, none started. Visiting a file and changing a
    major mode call this: eglot-mode turns on per language, once a server is declared for its mode. */
 function ensure(b: EdBuffer, mayStart = true) {
+  if (b.file && allocatedBodyPaths.size && Ed.host.files) {
+    const path = Ed.host.files.resolve(b.file);
+    if (reservedBodyPath(path)) { const h = bodyHandles.get(path); if (h) releaseBody(h); detach(b); return; }
+  }
   if (navigating || navigationOnly.has(b) || Ed.proc.refusal()) return;
+  for (const h of bodyHandles.values()) if (h.owner === b && !eligibleBody(h)) releaseBody(h);
   const s = ofBuffer.get(b), server = serverFor(b), root = server ? rootOf(b) : null;
   if (s && server && root && s.name === server.name && s.root === root) {
     const d = docs.get(b);
@@ -805,18 +1002,25 @@ function open(server: LspServer, root: string, interactive: boolean): Session {
   const s: Session = {
     key: `${server.name}\0${root}`, name: server.name, root, argv: server.argv.slice(), settings, state: 'starting', proc: null,
     conn: null, capabilities: null, buffers: new Set(), restarts: 0, started: 0, why: null, gen: 0, timer: null,
-    idle: null, waiters: [], err: '', done: null, diags: new Map(), diagUnits: 0, watched: new Map(), watchCount: 0, launching: null,
+    idle: null, waiters: new Set(), err: '', done: null, diags: new Map(), diagUnits: 0, watched: new Map(), watchCount: 0, launching: null,
   };
   sessions.set(s.key, s);
   void launch(s, abandon(s), interactive);
   Ed.message(`${label(s)}: starting`);
   return s;
 }
-/* A promise that settles when S's server has been initialized, or rejects when it is shut down or gives up. */
-function ready(s: Session): Promise<void> {
-  if (s.state === 'running') return Promise.resolve();
-  if (s.state === 'failed' || s.state === 'stopping' || s.state === 'stopped') return Promise.reject(lspError(`${label(s)}: ${s.state}`));
-  return new Promise((resolve, reject) => { s.waiters.push({ resolve, reject }); });
+/* Wait for initialization, shutdown or failure. A command or background read supplies WAIT for a bounded,
+   cancellable subscription; timing out or quitting it must not cancel initialization or anyone else's wait. */
+async function ready(s: Session, wait?: typeof quittable): Promise<void> {
+  if (s.state === 'running') return;
+  if (s.state === 'failed' || s.state === 'stopping' || s.state === 'stopped') throw lspError(`${label(s)}: ${s.state}`);
+  const w = Promise.withResolvers<void>();
+  s.waiters.add(w);
+  if (!wait) return w.promise;
+  const ms = timing.request;
+  const timer = setTimeout(() => w.reject(lspError(`${label(s)}: not ready after ${ms / 1000} s`)), ms);
+  try { await wait(Object.assign(w.promise, { cancel: () => w.reject(lspError(`${label(s)}: cancelled`)) })); }
+  finally { clearTimeout(timer); s.waiters.delete(w); }
 }
 /* S shut down and started afresh (with its server's argv as declared now), its buffers attached to the new
    session. A session of the root and server made while S shut down (eglot in another buffer, a second reconnect)
@@ -827,10 +1031,24 @@ async function reconnect(s: Session, interactive = false): Promise<Session | nul
   const why = Ed.proc.refusal();
   if (why) signal('process-error', why);
   const bs = [...s.buffers], down = allDown;
-  await shutdown(s);
-  if (allDown !== down) { Ed.message(`${label(s)}: not started again: every language server was shut down`); return null; }
-  const fresh = sessionAt(servers.get(s.name)!, s.root, interactive);   // a declared name is only ever replaced, never removed
-  for (const b of bs) if (E.buffers.includes(b)) attach(fresh, b);
+  let fresh: Session | null = null;
+  try {
+    await shutdown(s, true);
+    if (allDown !== down) {
+      Ed.message(`${label(s)}: not started again: every language server was shut down`); return null;
+    }
+    fresh = sessionAt(servers.get(s.name)!, s.root, interactive);   // a declared name is only ever replaced, never removed
+  } finally {
+    if (!fresh) for (const b of bs) {
+      const h = byReader.get(b);
+      if (h?.s === s) releaseBody(h);
+    }
+  }
+  for (const b of bs) {
+    const h = byReader.get(b);
+    if (h?.s === s) { h.s = fresh; attach(fresh, b); }
+    else if (!h && E.buffers.includes(b)) attach(fresh, b);
+  }
   idleWhenUnused(fresh);
   return fresh;
 }
@@ -839,8 +1057,9 @@ async function reconnect(s: Session, interactive = false): Promise<Session | nul
 
 /* Listings preview only already open in-project buffers; selected local files are opened with a read bound. */
 const XREF_MAX = 5000, NAV_FILE_MAX = 16 * 1024 * 1024, PREVIEW_TOTAL = 16 * 1024 * 1024, ROW_MAX = 200, BACK_MAX = 50;
-/* A place an answer names: an absolute path, and the LSP position there (from 0, UTF-16 units). */
-interface Xref { path: string; line: number; character: number }
+/* A real file position, or a virtual place that can only resolve to a live buffer and exact point. */
+interface XrefDestination { b: EdBuffer; pt: number }
+interface Xref { path: string; line: number; character: number; virtual?: () => XrefDestination | null }
 /* Each request: its method, the capability its server must give, the word for its places, and whether they are
    listed even when there is one (references). */
 interface XrefKind { method: string; cap: string; what: string; list: boolean }
@@ -854,7 +1073,7 @@ const XREF_KINDS: Record<string, XrefKind> = {
 /* The places of *xref*'s rows, by line (from 1). */
 const xrefRows = new WeakMap<EdBuffer, { root: string; rows: Map<number, Xref> }>();
 /* Where point was before each visit, the newest last (xref-go-back). */
-const back: EdMarker[] = [];
+const back: (EdMarker | (() => XrefDestination | null))[] = [];
 
 /* The local absolute path a file: URI names (with no host, or localhost); null for another scheme, an SSH
    path or a malformed URI. */
@@ -905,48 +1124,140 @@ function linesOf(t: string, lines: number[]) {
   return out;
 }
 const isCount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
-/* The places of an answer: null, a Location, or a list of Locations or LocationLinks (a link's targetSelectionRange,
-   else its targetRange). Each once, in the answer's order, at most XREF_MAX; FOREIGN counts those in no file (another
-   URI scheme). An item of another shape is left out. */
-function places(res: unknown): { xs: Xref[]; foreign: number } {
+const xrefKey = (path: string, line: number, character: number) => `${path}\0${line}\0${character}`;
+
+interface XrefAnchor {
+  path: string;
+  doc: WeakRef<Doc>;
+  bufferId: EdBuffer['id'];
+  sent: number;
+  version: number;
+}
+interface XrefBody { h: BodyHandle; b: EdBuffer; text: string; anchor: XrefAnchor }
+
+function xrefBody(h: BodyHandle, b: EdBuffer): XrefBody | null {
+  const d = docs.get(h.view);
+  if (!d || !bodyCurrent(h, d)) return null;
+  return { h, b, text: d.text, anchor: { path: h.path, doc: new WeakRef(d), bufferId: b.id, sent: d.sent, version: h.view.ver } };
+}
+function xrefBodyPoint(h: BodyHandle, b: EdBuffer, p: number) {
+  const source = Ed.excerptSourcePoint(h.view, p);
+  if (source === null) return null;
+  const pt = b === h.owner ? source : Ed.excerptPoint(b, source), q = b.restriction;
+  return pt !== null && (!q || q.s <= pt && pt <= q.e) ? pt : null;
+}
+function xrefBodyRange(h: BodyHandle, b: EdBuffer, start: number, end = start, enclosing?: [number, number]) {
+  const pt = xrefBodyPoint(h, b, start);
+  if (pt === null || (end !== start && xrefBodyPoint(h, b, end) === null) ||
+      (enclosing && (xrefBodyPoint(h, b, enclosing[0]) === null || xrefBodyPoint(h, b, enclosing[1]) === null))) return null;
+  return pt;
+}
+/* Resolve against the live registry at selection. A row or history entry must not keep the
+   retired document, its source text/undo history, or its original display buffer alive. */
+function bindXref(a: XrefAnchor, start: number, end = start, enclosing?: [number, number]) {
+  return (): XrefDestination | null => {
+    const h = bodyHandles.get(a.path), d = a.doc.deref();
+    if (!h || !d || h.view.ver !== a.version || d.sent !== a.sent || !bodyCurrent(h, d)) return null;
+    const b = E.buffers.find(b => b.id === a.bufferId);
+    if (!b) return null;
+    const pt = xrefBodyRange(h, b, start, end, enclosing);
+    return pt === null ? null : { b, pt };
+  };
+}
+
+/* Deduplicate by position, preserving response order. Real targets keep their usual navigation rules;
+   both endpoints of every virtual range (including a link's enclosing range) must map exactly. */
+function places(res: unknown, body: XrefBody | null) {
   const xs: Xref[] = [], seen = new Set<string>();
-  let foreign = 0;
-  type Range = { start?: { line?: unknown; character?: unknown } } | undefined;
+  let foreign = 0, rejected = 0, at: ((line: number, character: number, strict: boolean) => number) | undefined;
+  const range = (r: unknown): [number, number] | null => {
+    const start = startOf(r), end = r && typeof r === 'object' && 'end' in r ? r.end : undefined;
+    if (!start || !end || typeof end !== 'object' || !('line' in end) || !('character' in end) ||
+        !isCount(end.line) || !isCount(end.character)) return null;
+    const offset = at ??= offsetsIn(body!.text).at;
+    const a = offset(start.line, start.character, true), z = offset(end.line, end.character, true);
+    return a < 0 || z < a ? null : [a, z];
+  };
   for (const it of res === null || res === undefined ? [] : Array.isArray(res) ? res : [res]) {
-    if (!it || typeof it !== 'object' || xs.length >= XREF_MAX) continue;
-    const o = it as { uri?: unknown; range?: Range; targetUri?: unknown; targetSelectionRange?: Range; targetRange?: Range };
+    if (!it || typeof it !== 'object') continue;
+    if (xs.length >= XREF_MAX) break;
+    const o = it as { uri?: unknown; range?: unknown; targetUri?: unknown; targetSelectionRange?: unknown; targetRange?: unknown };
     const link = o.targetUri !== undefined, u = link ? o.targetUri : o.uri;
-    const r = link ? o.targetSelectionRange || o.targetRange : o.range, start = r && typeof r === 'object' ? r.start : undefined;
-    if (typeof u !== 'string' || !start || !isCount(start.line) || !isCount(start.character)) continue;
+    const r = link ? o.targetSelectionRange || o.targetRange : o.range, start = startOf(r);
+    if (typeof u !== 'string' || !start) continue;
     const path = pathOf(u);
     if (!path) { foreign++; continue; }
-    const key = `${path}\0${start.line}\0${start.character}`;
+    const key = xrefKey(path, start.line, start.character);
     if (seen.has(key)) continue;
+    const x: Xref = { path, ...start };
+    if (reservedBodyPath(path)) {
+      if (!body || bodyHandles.get(path) !== body.h ||
+          (link && o.targetSelectionRange !== undefined && r !== o.targetSelectionRange)) { rejected++; continue; }
+      const bounds = range(r), enclosing = link && r !== o.targetRange && o.targetRange !== undefined ? range(o.targetRange) : undefined;
+      if (!bounds || enclosing === null || (enclosing && (bounds[0] < enclosing[0] || bounds[1] > enclosing[1])) ||
+          xrefBodyRange(body.h, body.b, bounds[0], bounds[1], enclosing) === null) { rejected++; continue; }
+      x.virtual = bindXref(body.anchor, bounds[0], bounds[1], enclosing);
+    }
     seen.add(key);
-    xs.push({ path, line: start.line, character: start.character });
+    xs.push(x);
   }
-  return { xs, foreign };
+  return { xs, foreign, rejected };
 }
 
 /* P, which C-g quits (cancelling it when it can be), as the command loop holds every key while a command waits. */
 const quittable = <T>(p: Promise<T> & { cancel?: () => void }) => Ed.jobs.waitFor(p, p.cancel ? () => { p.cancel!(); } : undefined);
+// With openClose but no changes, the server can still be holding didOpen.
+// Undoing back to exactly those bytes makes its positions usable again.
+function checkSentText(b: EdBuffer, d: Doc | undefined) {
+  if (d && !d.sync.change && d.sent !== b.ver && d.text !== b.text)
+    signal('user-error', 'The buffer is not synchronized with its language server');
+}
 /* B's document and point as its server holds them (once flush has sent the pending change). */
 function docParams(b: EdBuffer) {
   const d = docs.get(b);
+  checkSentText(b, d);
   return { textDocument: { uri: d ? d.uri : fileUri(b) }, position: position(b.text, b.pt) };
 }
 /* B's session once its server is ready (waiting at most timing.request; C-g quits the wait), when its
    capabilities give CAP; else a user-error that it gives no WHAT. */
-async function readyFor(b: EdBuffer, cap: string, what: string): Promise<Session> {
+async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable): Promise<Session> {
   const s = ofBuffer.get(b);
   if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
-  if (s.state !== 'running') {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const bound = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(lspError(`${label(s)}: not ready after ${timing.request / 1000} s`)), timing.request); });
-    try { await quittable(Promise.race([ready(s), bound])); } finally { if (timer) clearTimeout(timer); }
-  }
+  if (s.state !== 'running') await ready(s, wait);
   if (!(s.capabilities || {})[cap]) return signal('user-error', `${s.name} gives no ${what}`);
   return s;
+}
+interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: () => boolean }
+function readTarget(b: EdBuffer, create = true): ReadTarget {
+  const body = bodyFor(b, create), surface = Ed.inlineSource(b) ?? b;
+  const point = () => body && !surface.excerpt ? Ed.excerptPoint(body.view, surface.pt) : surface.pt;
+  const pt = body && b.excerpt ? b.pt : point();
+  if (pt === null || create && b.excerpt && !body) return signal('user-error', 'Point is outside the logical fence body');
+  const ver = (body?.view ?? b).ver, frame = E.frame, window = E.sel, generation = Ed.inputGeneration();
+  const s = body?.s ?? ofBuffer.get(b), gen = s?.gen;
+  return { b, body, pt, valid: () => window === E.sel && frame === E.frame && window?.buffer === surface &&
+    generation === Ed.inputGeneration() && (cur() === surface || Ed.inlineSource(cur()) === surface) &&
+    (body?.view ?? b).ver === ver && s?.gen === gen && !!s && ofBuffer.get(body?.view ?? b) === s && point() === pt &&
+    (!body || !!Ed.excerptBounds(body.view) && (!surface.excerpt || !!Ed.excerptBounds(surface)) && bodyHandles.get(body.path) === body) };
+}
+async function askRead(t: ReadTarget, method: string, cap: string, what: string, params: Record<string, unknown> = {}, wait = quittable) {
+  const b = t.body?.view ?? t.b;
+  let s: Session;
+  try { s = await readyFor(b, cap, what, wait); }
+  catch (e) { if (t.body && !t.valid()) return undefined; throw e; }
+  if (!t.valid()) return undefined;
+  flush(b);
+  const d = docs.get(b);
+  if (t.body && (!d || !bodyCurrent(t.body, d))) return signal('user-error', 'The server cannot sync this unsaved fence document');
+  if (!t.body) checkSentText(b, d);
+  const text = d ? d.text : b.text, p = t.pt;
+  if (t.body && (p < 0 || p > text.length || (isHigh(text.charCodeAt(p - 1)) && isLow(text.charCodeAt(p))) ||
+      (text.charCodeAt(p - 1) === 13 && text.charCodeAt(p) === 10))) return signal('user-error', 'Point is not an LSP text boundary');
+  const sent = d?.sent;
+  try {
+    const res = await wait(s.conn!.request(method, { textDocument: { uri: d?.uri ?? fileUri(b) }, position: position(text, p), ...params }, { timeout: timing.request }));
+    return t.valid() && docs.get(b) === d && d?.sent === sent && (!t.body || bodyCurrent(t.body, d!)) ? res : undefined;
+  } catch (e) { if (!t.valid()) return undefined; throw e; }
 }
 /* Ask B's server METHOD about point, PARAMS beside the document and position, when its capabilities give CAP
    (else a user-error that it gives no WHAT): its answer. Waits for the server to be ready (readyFor) and then for
@@ -960,41 +1271,54 @@ async function askAt(b: EdBuffer, method: string, cap: string, what: string, par
   if (sending) sending(s);
   return quittable(conn.request(method, { ...docParams(b), ...params }, { timeout: timing.request }));
 }
-/* Ask B's server KIND about point: the places it answers, at least one. */
-async function ask(b: EdBuffer, kind: XrefKind): Promise<Xref[]> {
-  const { xs, foreign } = places(await askAt(b, kind.method, kind.cap, kind.what, kind === XREF_KINDS.references ? { context: { includeDeclaration: true } } : {}));
-  if (!xs.length) return signal('user-error', foreign ? `No ${kind.what} in a file: the server names ${foreign} elsewhere` : `No ${kind.what} found`);
-  return xs;
+function recordBack(place: EdMarker | (() => XrefDestination | null)) {
+  back.push(place);
+  if (back.length > BACK_MAX) {
+    const oldest = back.shift()!;
+    if (typeof oldest !== 'function') oldest.release();
+  }
 }
-
-/* Record where point is in B, for xref-go-back. */
-function pushBack(b: EdBuffer, pt: number) {
-  back.push(b.marker(pt));
-  while (back.length > BACK_MAX) back.shift()!.release();
-}
+/* Record an ordinary buffer place for xref-go-back. */
+function pushBack(b: EdBuffer, pt: number) { recordBack(b.marker(pt)); }
 /* Both paths must stay in the originating project (not a nested project). */
 function inProject(f: EdHostFiles, path: string, root: string): boolean {
-  if (!f.truename || under(path, root) === null || (Ed.sync?.started && H.servedPath?.(path))) return false;
+  if (!f.truename || reservedBodyPath(path) || under(path, root) === null || (Ed.sync?.started && H.servedPath?.(path))) return false;
   const t = f.truename(path), rt = f.truename(root);
-  return under(t, rt) !== null && projectOf(f, path) === root && projectOf(f, t) === rt;
+  return !reservedBodyPath(t) && under(t, rt) !== null && projectOf(f, path) === root && projectOf(f, t) === rt;
+}
+
+function exactDestination(resolve: NonNullable<Xref['virtual']>): XrefDestination {
+  return resolve() ?? signal('user-error', 'The code body location is no longer available');
+}
+function visitDestination({ b, pt }: XrefDestination) {
+  Ed.setWindowBuffer(b);
+  b.pt = pt;
+  return b;
 }
 
 function visitXref(x: Xref, root: string, chosen: boolean) {
+  if (x.virtual) return visitDestination(exactDestination(x.virtual));
   const f = Ed.host.files!, where = oneLine(abbr(x.path), 200);
   if (!f.truename || (!f.readRegularDisk && !f.readRegular) || (Ed.sync?.started && H.servedPath?.(x.path)))
     return signal('user-error', `${where}: no verified local file to visit`);
+  const canonical = f.truename(x.path);
+  if (reservedBodyPath(x.path) || reservedBodyPath(canonical))
+    return signal('user-error', 'A virtual code body URI is not a file to visit');
   const inside = inProject(f, x.path, root);
   if (!inside && !chosen) return signal('user-error', `${where}: choose this external target from the list to visit it`);
-  const canonical = f.truename(x.path), saved = navigating;
+  const saved = navigating;
   let b: EdBuffer | null;
   navigating = true;
   try {
     b = Ed.openLocalFile(x.path, true, file => {
-      if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
-        return signal('user-error', `${where}: the target changed, choose it again`);
+      const check = () => {
+        if (f.truename!(file) !== canonical || reservedBodyPath(file) || reservedBodyPath(canonical) ||
+            (!chosen && !inProject(f, file, root)))
+          return signal('user-error', `${where}: the target changed, choose it again`);
+      };
+      check();
       const text = f.readRegularDisk ? f.readRegularDisk(canonical, NAV_FILE_MAX) : f.readRegular!(canonical, NAV_FILE_MAX);
-      if (f.truename(file) !== canonical || (!chosen && !inProject(f, file, root)))
-        return signal('user-error', `${where}: the target changed, choose it again`);
+      check();
       return text;
     });
   } finally { navigating = saved; }
@@ -1007,8 +1331,11 @@ function visitXref(x: Xref, root: string, chosen: boolean) {
   return b;
 }
 /* M-g n must never silently open a retargeted or external path. */
-function nextVisitor(root: string): SchemeProcedure {
-  return ([file, line, column]) => visitXref({ path: file as string, line: Number(line) - 1, character: Number(column) - 1 }, root, false);
+function nextVisitor(root: string, resolve?: (path: string, line: number, character: number) => Xref | undefined): SchemeProcedure {
+  return ([file, line, column]) => {
+    const path = file as string, l = Number(line) - 1, c = Number(column) - 1;
+    return visitXref(resolve?.(path, l, c) ?? { path, line: l, character: c }, root, false);
+  };
 }
 function errorList(items: SchemeValue[]) {
   let r: SchemeValue = L.S.NIL;
@@ -1019,64 +1346,75 @@ function errorList(items: SchemeValue[]) {
 /* *xref*, listing XS, shown and selected in another window: for each file (in the answer's order, its name
    relative to ROOT when under it) a heading, then a row for each place, `LINE: TEXT`, by line. The rows are also the
    error list (M-g n). Point is on the first row. */
-function list(xs: Xref[], root: string, what: string) {
+function list(xs: Xref[], root: string, what: string, body: XrefBody | null, skipped: string) {
   const f = Ed.host.files!, files = new Map<string, Xref[]>();
   for (const x of xs) { const g = files.get(x.path); if (g) g.push(x); else files.set(x.path, [x]); }
   const rows = new Map<number, Xref>(), out: string[] = [], errors: SchemeValue[] = [];
+  const virtual = body ? new Map<string, Xref>() : null;
   let budget = PREVIEW_TOTAL;
   const open = new Map<string, EdBuffer>();
   for (const b of E.buffers) if (b.file && !b.shared && !H.remoteFiles?.isPath(b.file)) open.set(f.resolve(b.file), b);
   for (const [path, g] of files) {
     g.sort((a, c) => a.line - c.line || a.character - c.character);
-    const inside = inProject(f, path, root), b = inside ? open.get(path) : undefined;
-    const text = b && b.rope.length <= budget ? b.text : null;
+    const isBody = !!g[0].virtual, inside = !isBody && inProject(f, path, root), b = inside ? open.get(path) : undefined;
+    const text = isBody ? (body!.text.length <= budget ? body!.text : null) : b && b.rope.length <= budget ? b.text : null;
     if (text !== null) budget -= text.length;
     const texts = text === null ? null : linesOf(text, g.map(x => x.line));
-    out.push(oneLine((inside ? under(path, root)! : abbr(path) + ' [outside project]'), 300));
+    const title = isBody ? body!.b.name + ' [code body]' : inside ? under(path, root)! : abbr(path) + ' [outside project]';
+    out.push(oneLine(title, 300));
     const w = String(g[g.length - 1].line + 1).length;
     for (const [k, x] of g.entries()) {
       let line = texts === null ? '' : texts[k].trim();
       if (line.length > ROW_MAX) line = line.slice(0, ROW_MAX) + '…';
       out.push(`${String(x.line + 1).padStart(w + 2)}: ${line}`);
       rows.set(out.length, x);
-      if (inside) errors.push(L.list(path, x.line + 1, x.character + 1, line || `${oneLine(abbr(path), 200)}:${x.line + 1}`, intern('utf-16')));
+      if (x.virtual) virtual!.set(xrefKey(path, x.line, x.character), x);
+      if (inside || x.virtual) errors.push(L.list(path, x.line + 1, x.character + 1, line || `${oneLine(title, 200)}:${x.line + 1}`, intern('utf-16')));
     }
   }
   const b = Ed.getBufferCreate('*xref*');
   b.readOnly = false; b.text = out.join('\n') + '\n'; b.readOnly = true; b.modified = false;
   b.mode = 'xref-mode'; b.evilState = 'motion'; Ed.clearUndo(b); Ed.clearEditLog(b);
   xrefRows.set(b, { root, rows });
-  try { L.call('next-error-set-list!', [errorList(errors), 'xref', nextVisitor(root)]); } catch (e) { Ed.reportError(e); }
+  const visitor = nextVisitor(root, virtual ? (path, line, character) => virtual.get(xrefKey(path, line, character)) : undefined);
+  try { L.call('next-error-set-list!', [errorList(errors), 'xref', visitor]); } catch (e) { Ed.reportError(e); }
   const w = Ed.popToBuffer(b, true);
   b.pt = Ed.lineStartB(b, 2); w.start = 0;
-  Ed.message(`${xs.length} ${what}`);
+  Ed.message(`${xs.length} ${what}${skipped}`);
   return b;
 }
 
 /* KIND about point in the current buffer: a single place of a definition's kind visited, else the places listed;
    point's place recorded first either way (xref-go-back, and C-o in the buffer). */
 async function find(name: string) {
-  const kind = XREF_KINDS[name], b = cur(), s = ofBuffer.get(b);
-  const xs = await ask(b, kind);
-  if (!s || ofBuffer.get(b) !== s || !E.buffers.includes(b) || cur() !== b) return false;
-  const f = Ed.host.files!, one = xs.length === 1 && !kind.list && inProject(f, xs[0].path, s.root);
-  if (one && !f.exists(xs[0].path)) return signal('user-error', `${oneLine(abbr(xs[0].path), 200)}: no such file`);
-  const pt = b.pt;
-  if (one) visitXref(xs[0], s.root, false);
-  pushBack(b, pt);
-  EvilCore.pushJump(b, pt);
-  if (!one) list(xs, s.root, kind.what);
+  const kind = XREF_KINDS[name], display = E.sel!.buffer, target = readTarget(cur());
+  const s = target.body?.s ?? ofBuffer.get(target.b), pt = target.pt;
+  const answer = await askRead(target, kind.method, kind.cap, kind.what,
+    kind === XREF_KINDS.references ? { context: { includeDeclaration: true } } : {});
+  if (!s || answer === undefined) return false;
+  const body = target.body ? xrefBody(target.body, display) : null;
+  const origin = body ? xrefBodyPoint(body.h, display, pt) : pt;
+  if ((target.body && !body) || origin === null) return false;
+  const { xs, foreign, rejected } = places(answer, body);
+  if (!xs.length) return signal('user-error', rejected ? `No verified ${kind.what} in a live code body` :
+    foreign ? `No ${kind.what} in a file: the server names ${foreign} elsewhere` : `No ${kind.what} found`);
+  const skipped = rejected ? ` (skipped ${rejected} unverified code body location${rejected === 1 ? '' : 's'})` : '';
+  const f = Ed.host.files!, x = xs[0], one = xs.length === 1 && !kind.list && (x.virtual || inProject(f, x.path, s.root));
+  if (one && !x.virtual && !f.exists(x.path)) return signal('user-error', `${oneLine(abbr(x.path), 200)}: no such file`);
+  if (one) visitXref(x, s.root, false);
+  if (body) recordBack(bindXref(body.anchor, pt));
+  else pushBack(display, pt);
+  EvilCore.pushJump(display, origin);
+  if (!one) list(xs, s.root, kind.what, body, skipped);
+  else if (skipped) Ed.message(skipped.trim());
   return false;
 }
-/* The row at point of *xref* or a diagnostics list, the window to visit it in (another, not showing the list,
-   split from it when there is none) and the list's own. */
+/* The row at point of *xref* or a diagnostics list. */
 function rowHere() {
   const b = cur(), xr = xrefRows.get(b), rows = xr?.rows || diagRows.get(b), x = rows?.get(Ed.lineNoB(b, b.pt));
   const root = xr?.root ?? diagLists.get(b)?.s.root;
   if (!x || !root) return signal('user-error', xr ? 'No reference here' : 'No diagnostic here');
-  const here = E.sel!, others = Ed.windowList().filter(w => w !== here && w.buffer !== b);
-  const there = others.find(w => !w.popup) || others[0] || Ed.splitWindow(here, 'above');
-  return { x, root, here, there };
+  return { x, root, here: E.sel! };
 }
 const XREF_DOC = "Asks this buffer's language server; point's place is recorded first, for xref-go-back (M-,). Several places are listed in *xref*.";
 CMD('xref-find-definitions', '', '', `Go to the definition of the identifier at point (g d, M-.). ${XREF_DOC}`, () => find('definition'));
@@ -1086,15 +1424,25 @@ CMD('eglot-find-typeDefinition', '', '', `Go to the definition of the type of th
 CMD('eglot-find-declaration', '', '', `Go to the declaration of the identifier at point. ${XREF_DOC}`, () => find('declaration'));
 /* Visit the place of the row at point in another window, selecting it; with STAY the list's window stays selected. */
 function visitRow(stay: boolean) {
-  const { x, root, here, there } = rowHere();
+  const { x, root, here } = rowHere();
+  const place = x.virtual ? exactDestination(x.virtual) : null;
+  const others = Ed.windowList().filter(w => w !== here && w.buffer !== here.buffer);
+  const there = others.find(w => !w.popup) || others[0] || Ed.splitWindow(here, 'above');
   Ed.selectWindow(there);
-  try { visitXref(x, root, true); } finally { if (stay && Ed.windowList().includes(here)) Ed.selectWindow(here); }
+  try { if (place) visitDestination(place); else visitXref(x, root, true); }
+  finally { if (stay && Ed.windowList().includes(here)) Ed.selectWindow(here); }
   return false;
 }
 CMD('xref-goto-xref', '', '', 'Visit the place of the *xref* row at point in another window and select it (RET); xref-go-back (M-,) returns to where the list was asked for.', () => visitRow(false));
 CMD('xref-show-location-at-point', '', '', 'Show the place of the *xref* row at point in another window, staying in *xref* (o).', () => visitRow(true));
 CMD('xref-go-back', '', '', 'Go back to where point was before the last visit of a definition or reference (M-, and C-t), in its buffer; a killed buffer\'s place is skipped.', () => {
   for (let m = back.pop(); m; m = back.pop()) {
+    if (typeof m === 'function') {
+      const place = m();
+      if (!place) continue;
+      visitDestination(place);
+      return false;
+    }
     const b = m.buffer, p = m.pos;
     m.release();
     if (!b || p === null || !E.buffers.includes(b)) continue;
@@ -1158,23 +1506,25 @@ function signatureText(res: unknown): string {
   return cut(clean(text).replace(/\s+/g, ' ').trim(), SIGNATURE_MAX);
 }
 
-/* The signature in the echo area (and the buffer it is of), shown again after each command that leaves the echo
-   area empty until the next answer replaces it. */
-let shown: { b: EdBuffer; text: string } | null = null;
-/* The one signature request: where point was (buffer, offset, version) when it was scheduled, its timer while the
-   debounce runs, then its request. */
-interface SigAsk { b: EdBuffer; pt: number; ver: number; timer: ReturnType<typeof setTimeout> | null; req: LspRpcRequest | null }
+interface InteractiveRead {
+  timer: ReturnType<typeof setTimeout> | null;
+  cancel?: () => void;
+}
+/* Background reads do not own C-g. Their command hooks cancel the RPC when
+   the caret, document, or selected surface changes. */
+const trackRead = (a: InteractiveRead): typeof quittable => p => {
+  if (p.cancel) a.cancel = () => p.cancel!();
+  return p;
+};
+/* Keep the last ordinary-file signature between keystrokes, but never replay
+   a body's signature at a different occurrence, caret or logical revision. */
+let shown: { b: EdBuffer; body: BodyHandle | null; valid: () => boolean; text: string } | null = null;
+interface SigAsk extends InteractiveRead { target: ReadTarget }
 let sig: SigAsk | null = null;
-/* Where the last signature was asked, so a command that moves nothing asks nothing more. */
-let asked: { b: EdBuffer; pt: number; ver: number } | null = null;
+let asked: ReadTarget | null = null;
 
 /* Whether B is being typed in: Insert, Replace or Emacs state (any, without Evil). */
 const typing = (b: EdBuffer) => !E.evil || b.evilState === 'insert' || b.evilState === 'replace' || b.evilState === 'emacs';
-/* Whether B gets signatures while typing: its server runs and gives signature help, and it is being typed in. */
-function signatures(b: EdBuffer) {
-  const s = ofBuffer.get(b);
-  return !!s && s.state === 'running' && !!(s.capabilities || {}).signatureHelpProvider && !b.minibuf && typing(b);
-}
 /* The echo area shows nothing of anyone else's: no minibuffer, prompt or search, and no message but an Evil
    state's (-- INSERT --). */
 const STATE_ECHO = /^-- [A-Za-z() ]+ --$/;
@@ -1185,31 +1535,32 @@ function cancelSig() {
   sig = null;
   if (!a) return;
   if (a.timer) clearTimeout(a.timer);
-  if (a.req) a.req.cancel();
+  a.cancel?.();
 }
 /* B no longer uses its server: nothing more asked or shown of it. */
 function forgetEldoc(b: EdBuffer) {
-  if (sig && sig.b === b) cancelSig();
-  if (asked && asked.b === b) asked = null;
-  if (shown && shown.b === b) shown = null;
+  if (sig && (sig.target.b === b || sig.target.body?.view === b)) cancelSig();
+  if (asked && (asked.b === b || asked.body?.view === b)) asked = null;
+  if (shown && (shown.b === b || shown.body?.view === b)) {
+    if (shown.body && E.echo === shown.text) { E.echo = ''; Ed.scheduleRender(); }
+    shown = null;
+  }
 }
 /* The debounce of A ran out: ask for the signature at point, when point is still where A was scheduled. */
 function askSignature(a: SigAsk) {
   a.timer = null;
-  const b = a.b;
+  const { target } = a;
   if (sig !== a) return;
-  if (cur() !== b || b.pt !== a.pt || b.ver !== a.ver || !signatures(b)) { sig = null; return; }
-  flush(b);
-  const s = ofBuffer.get(b), conn = s && s.conn;
-  if (!s || !conn || conn.closed() !== null || !signatures(b)) { sig = null; return; }
-  asked = { b, pt: a.pt, ver: a.ver };
-  try { a.req = conn.request('textDocument/signatureHelp', docParams(b), { timeout: timing.request }); } catch (e) { sig = null; return; }
-  a.req.then(res => {
+  const valid = () => target.valid() && typing(cur()) && !E.mini;
+  if (!valid()) { sig = null; return; }
+  asked = target;
+  const method = 'textDocument/signatureHelp';
+  askRead({ ...target, valid: () => sig === a && valid() }, method, 'signatureHelpProvider', 'signature help', {}, trackRead(a)).then(res => {
     if (sig !== a) return;
     sig = null;
-    if (cur() !== b || b.pt !== a.pt || b.ver !== a.ver || !echoFree()) return;
+    if (res === undefined || !valid() || !echoFree()) return;
     const text = signatureText(res);
-    if (text) { E.echo = text; shown = { b, text }; }
+    if (text) { E.echo = text; shown = { b: target.b, body: target.body, valid: target.valid, text }; }
     else if (shown) { E.echo = ''; shown = null; }
     else return;
     Ed.scheduleRender();
@@ -1222,20 +1573,32 @@ const prevPostEldoc = H.postCommand;
 H.postCommand = (def, b0, failed) => {
   if (prevPostEldoc) prevPostEldoc(def, b0, failed);
   if (E.depth > 0) return;
-  const b = cur(), want = !E.mini && signatures(b);
-  if (shown && (!want || shown.b !== b)) shown = null;
+  const b = cur(), active = !E.mini && !b.minibuf && typing(b);
+  const h = active ? existingBody(b) : null, real = active ? ofBuffer.get(b) : null;
+  const s = h?.s ?? (real && !inFenceBody(b) ? real : null);
+  const want = s?.state === 'running' && !!s.capabilities?.signatureHelpProvider;
+  if (shown && (!want || (shown.body ? shown.body !== h || !shown.valid() : shown.b !== b))) shown = null;
   else if (shown && E.echo === '') E.echo = shown.text;
-  if (sig && (!want || sig.b !== b || sig.pt !== b.pt || sig.ver !== b.ver)) cancelSig();
+  if (sig && (!want || !sig.target.valid())) cancelSig();
   if (!want) { asked = null; return; }
-  if (sig || (asked && asked.b === b && asked.pt === b.pt && asked.ver === b.ver)) return;
-  const a: SigAsk = { b, pt: b.pt, ver: b.ver, timer: null, req: null };
+  if (sig || asked?.valid()) return;
+  const a: SigAsk = { target: readTarget(b, false), timer: null };
   a.timer = setTimeout(() => askSignature(a), timing.eldoc);
   sig = a;
 };
 CMD('eldoc', '', '', "Show the documentation of the identifier at point in the echo area (K where eglot-mode is on), from this buffer's language server (its hover).", async () => {
-  const b = cur(), pt = b.pt, ver = b.ver;
-  const text = hoverText(await askAt(b, 'textDocument/hover', 'hoverProvider', 'hover documentation'));
-  if (!E.buffers.includes(b) || cur() !== b || b.pt !== pt || b.ver !== ver) return false;
+  const target = readTarget(cur());
+  const res = await askRead(target, 'textDocument/hover', 'hoverProvider', 'hover documentation');
+  if (res === undefined || !target.valid()) return false;
+  const h = target.body, r = res && typeof res === 'object' && 'range' in res ? res.range : undefined;
+  if (h && r !== undefined) {
+    const d = docs.get(h.view), range = rangeOf(r);
+    if (!d || !bodyCurrent(h, d) || !range) return false;
+    const { at } = offsetsIn(d.text);
+    const a = at(range.start.line, range.start.character, true), z = at(range.end.line, range.end.character, true);
+    if (a < 0 || z < a || Ed.excerptSourcePoint(h.view, a) === null || Ed.excerptSourcePoint(h.view, z) === null) return false;
+  }
+  const text = hoverText(res);
   if (!text) return signal('user-error', 'No documentation here');
   E.echo = text;
   return false;
@@ -1254,12 +1617,22 @@ interface Diag { line: number; character: number; endLine: number; endCharacter:
    publish, and the counts of errors, warnings and notes. */
 interface Placed { s: Session; path: string; items: { d: Diag; start: EdTempMarker; end: EdTempMarker }[]; counts: [number, number, number] }
 const placed = new WeakMap<EdBuffer, Placed>();
-/* A diagnostics list: the session it is of, the file it lists (null: every file the server published for), its
-   owner name for the error list. */
-interface DiagList { s: Session; path: string | null; owner: string }
+type DiagCounts = [number, number, number];
+interface BodyDiag extends Diag { readonly start: number; readonly end: number }
+/* Logical endpoints belong to the sent snapshot. Project them through the current map only
+   when producing source coordinates, so moving a fence needs neither new markers nor a rescan. */
+interface BodyDiags {
+  h: BodyHandle; doc: Doc; sent: number; revision: number;
+  items: readonly BodyDiag[]; counts: DiagCounts; maxEnds: number[];
+}
+interface DiagBatch { items: readonly Diag[]; units: number; body?: BodyDiags }
+const bodyDiagsByOwner = new WeakMap<EdBuffer, { sets: Set<BodyDiags>; counts: DiagCounts }>();
+/* B is the buffer listed, or null for a project. S supplies the project's scope and navigation policy. */
+interface DiagList { s: Session; b: WeakRef<EdBuffer> | null; owner: string }
 const diagLists = new Map<EdBuffer, DiagList>();
 /* The places of a list's rows, by line (from 1). */
 const diagRows = new WeakMap<EdBuffer, Map<number, Xref>>();
+const diagNextRows = new WeakMap<EdBuffer, Map<string, Xref>>();
 /* The diagnostics at point in the echo area (and the buffer they are of). */
 let diagShown: { b: EdBuffer; text: string } | null = null;
 
@@ -1293,11 +1666,13 @@ function diagnosticData(value: unknown) {
   return used <= DIAG_DATA_UNITS ? { data, units: used } : null;
 }
 /* One published diagnostic, or null when it is not one (no range, no message). */
-function diagOf(it: unknown): Diag | null {
+function diagOf(it: unknown, strict = false): Diag | null {
   if (!it || typeof it !== 'object') return null;
   const o = it as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } }; severity?: unknown; message?: unknown; source?: unknown; code?: unknown; data?: unknown; tags?: unknown };
   const r = o.range, st = r && typeof r === 'object' ? r.start : undefined, en = r && typeof r === 'object' ? r.end : undefined;
   if (!st || !en || !isCount(st.line) || !isCount(st.character) || !isCount(en.line) || !isCount(en.character) || typeof o.message !== 'string') return null;
+  const backwards = en.line < st.line || (en.line === st.line && en.character < st.character);
+  if (strict && backwards) return null;
   const severity = o.severity === 1 || o.severity === 2 || o.severity === 3 || o.severity === 4 ? o.severity : 1;
   const message = ownText(cut(o.message, DIAG_MESSAGE_MAX));
   const code = typeof o.code === 'string' ? ownText(cut(o.code, DIAG_SOURCE_MAX)) : typeof o.code === 'number' && Number.isFinite(o.code) ? o.code : undefined;
@@ -1310,7 +1685,6 @@ function diagOf(it: unknown): Diag | null {
   if (Array.isArray(o.tags) && o.tags.length <= 2 && o.tags.every(k => k === 1 || k === 2)) raw.tags = o.tags.slice();
   const data = o.data === undefined ? null : diagnosticData(o.data);
   if (data) raw.data = data.data;
-  const backwards = en.line < st.line || (en.line === st.line && en.character < st.character);
   return {
     line: st.line, character: st.character, endLine: backwards ? st.line : en.line, endCharacter: backwards ? st.character : en.character,
     severity, message: clean(message).trim(), source, raw,
@@ -1326,32 +1700,89 @@ function bufferAt(s: Session, path: string): EdBuffer | null {
   for (const b of s.buffers) if (b.file && !b.shared && !H.remoteFiles?.isPath(b.file) && f.resolve(b.file) === path) return b;
   return null;
 }
-/* textDocument/publishDiagnostics: PARAMS' file's diagnostics replaced (none: forgotten), placed in the buffer
-   visiting it. A publish naming a version older than the one its server was last told of the buffer is about text
-   gone and is dropped (the server publishes again for the newer one); a URI of another scheme is left out. */
+/* Charge real and virtual publishes against the same retention budget. */
+function collectDiags<T extends Diag>(path: string, base: number, incoming: unknown[], read: (it: unknown) => T | null) {
+  const items: T[] = [];
+  let units = path.length + 64;
+  for (let i = 0; i < DIAG_FILE_MAX && i < incoming.length; i++) {
+    const x = read(incoming[i]);
+    if (!x) continue;
+    if (base + units + x.units > DIAG_SESSION_UNITS) break;
+    units += x.units;
+    items.push(x);
+  }
+  if (!items.length) return null;
+  items.sort((a, c) => byPlace(a, c) || a.severity - c.severity);
+  return { items, units };
+}
+function indexBodyDiags(body: BodyDiags, add: boolean) {
+  const owner = body.h.owner;
+  let all = bodyDiagsByOwner.get(owner);
+  if (add) {
+    if (!all) bodyDiagsByOwner.set(owner, all = { sets: new Set(), counts: [0, 0, 0] });
+    all.sets.add(body);
+    for (let i = 0; i < 3; i++) all.counts[i] += body.counts[i];
+  } else if (all) {
+    all.sets.delete(body);
+    if (!all.sets.size) bodyDiagsByOwner.delete(owner);
+    else for (let i = 0; i < 3; i++) all.counts[i] -= body.counts[i];
+  }
+}
+function keepDiags(s: Session, path: string, next: DiagBatch | null) {
+  const prev = s.diags.get(path);
+  if (prev?.body) indexBodyDiags(prev.body, false);
+  if (next) {
+    s.diags.set(path, next);
+    if (next.body) indexBodyDiags(next.body, true);
+  } else s.diags.delete(path);
+  s.diagUnits += (next?.units ?? 0) - (prev?.units ?? 0);
+}
+/* Keep the maximum end of each subtree in the sorted array's implicit median tree.
+   The echo query can skip all the rows before or after point, even with overlapping ranges. */
+function bodyBatch(h: BodyHandle, doc: Doc, batch: { items: BodyDiag[]; units: number }): DiagBatch {
+  const counts: DiagCounts = [0, 0, 0], { items } = batch, maxEnds = new Array<number>(items.length);
+  const index = (lo: number, hi: number): number => {
+    if (lo === hi) return -1;
+    const mid = (lo + hi) >>> 1, item = items[mid];
+    counts[Math.min(item.severity, 3) - 1]++;
+    return maxEnds[mid] = Math.max(item.end, index(lo, mid), index(mid + 1, hi));
+  };
+  index(0, items.length);
+  return { ...batch, body: { h, doc, items, sent: doc.sent, revision: h.view.ver, counts, maxEnds } };
+}
+/* Exact version for a body; an unversioned publish cannot identify a snapshot once didChange was sent.
+   An unsent logical edit makes even a publish naming the last-sent version stale. Real files keep
+   their existing marker-following behavior and can receive diagnostics while not visited. */
 function published(s: Session, params: unknown) {
   if (!params || typeof params !== 'object') return;
   const { uri: u, diagnostics, version } = params as { uri?: unknown; diagnostics?: unknown; version?: unknown };
   const path = typeof u === 'string' ? pathOf(u) : null;
   if (!path || !Array.isArray(diagnostics)) return;
-  const b = bufferAt(s, path), d = b ? docs.get(b) : undefined;
-  if (d && isCount(version) && version < d.sent) return;
+  const h = bodyHandles.get(path);
+  if (!h && reservedBodyPath(path)) return;
   const previous = s.diags.get(path);
   if (!previous && s.diags.size >= DIAG_FILES_MAX) return;
-  const base = s.diagUnits - (previous?.units ?? 0), list: Diag[] = [];
-  let units = path.length + 64;
-  for (let i = 0; i < DIAG_FILE_MAX && i < diagnostics.length; i++) {
-    const x = diagOf(diagnostics[i]);
-    if (!x) continue;
-    if (base + units + x.units > DIAG_SESSION_UNITS) break;
-    units += x.units;
-    list.push(x);
+  const base = s.diagUnits - (previous?.units ?? 0);
+  if (h) {
+    const d = docs.get(h.view);
+    if (h.s !== s || !d || (version === undefined ? d.sent !== d.opened : version !== d.sent) || !bodyCurrent(h, d)) return;
+    let at: ((line: number, character: number, strict: boolean) => number) | undefined;
+    const batch = collectDiags(h.path, base, diagnostics, it => {
+      const x = diagOf(it, true);
+      if (!x) return null;
+      at ??= offsetsIn(d.text).at;
+      const start = at(x.line, x.character, true), end = at(x.endLine, x.endCharacter, true);
+      if (start < 0 || end < start || Ed.excerptSourcePoint(h.view, start) === null || Ed.excerptSourcePoint(h.view, end) === null) return null;
+      return Object.assign(x, { start, end });
+    });
+    keepDiags(s, h.path, batch && bodyBatch(h, d, batch));
+    if (previous || batch) diagsChanged(s, h.owner);
+    return;
   }
-  if (list.length) {
-    list.sort((a, c) => byPlace(a, c) || a.severity - c.severity);
-    s.diags.set(ownText(path), { items: list, units });
-  } else s.diags.delete(path);
-  s.diagUnits = base + (list.length ? units : 0);
+  const b = bufferAt(s, path), d = b ? docs.get(b) : undefined;
+  if (d && isCount(version) && version < d.sent) return;
+  const next = collectDiags(path, base, diagnostics, diagOf);
+  keepDiags(s, next ? ownText(path) : path, next);
   if (b) place(s, b);
   diagsChanged(s);
 }
@@ -1379,8 +1810,9 @@ function place(s: Session, b: EdBuffer) {
   unplace(b);
   const f = Ed.host.files;
   if (!f || !b.file || H.remoteFiles?.isPath(b.file)) return;
-  const path = f.resolve(b.file), list = s.diags.get(path)?.items;
-  if (!list) return;
+  const path = f.resolve(b.file), batch = s.diags.get(path);
+  if (!batch || batch.body || reservedBodyPath(path)) return;
+  const { items: list } = batch;
   const d = docs.get(b), base = d && d.s === s && live(d) ? d.text : b.text, now = b.text;
   const { at } = offsetsIn(base);
   let pre = 0, suf = 0;
@@ -1412,10 +1844,37 @@ function unplace(b: EdBuffer) {
   if (!p) return;
   for (const it of p.items) { b.temps.delete(it.start); b.temps.delete(it.end); }
   placed.delete(b);
-  if (diagShown && diagShown.b === b) diagShown = null;
+}
+function liveBodyDiags(body: BodyDiags) {
+  const { h, doc } = body;
+  return bodyHandles.get(h.path) === h && docs.get(h.view) === doc && doc.sent === body.sent &&
+    h.view.ver === body.revision && live(doc) && !!Ed.excerptBounds(h.view);
+}
+function diagnosticsAtBody(b: EdBuffer) {
+  const owner = b.excerpt ? b.excerpt.source : b;
+  if (!owner || !bodyDiagsByOwner.has(owner)) return null;
+  const h = bodyFor(b, false), body = h?.s.diags.get(h.path)?.body;
+  return body && liveBodyDiags(body) ? body : null;
+}
+/* Called after the canonical projection updates, or after forgetting its Doc on close.
+   Relocation keeps the logical data; lists redraw with the live coordinates. */
+function bodyDiagnosticsChanged(h: BodyHandle) {
+  const body = h.s.diags.get(h.path)?.body;
+  if (!body || body.h !== h) return;
+  const { doc } = body, { view } = h;
+  // Physical prefix changes can advance the projection revision without changing what the server sees.
+  if (docs.get(view) === doc && doc.sent === body.sent && body.revision !== view.ver &&
+      view.rope.length === doc.text.length && view.text === doc.text)
+    body.revision = doc.checked = view.ver;
+  if (!liveBodyDiags(body)) keepDiags(h.s, h.path, null);
+  diagsChanged(h.s, h.owner);
 }
 /* S's server ended or was shut down: what it published is forgotten (a server started again publishes afresh). */
 function dropDiags(s: Session) {
+  for (const { body } of s.diags.values()) if (body) {
+    indexBodyDiags(body, false);
+    diagDirtyOwners.add(body.h.owner);
+  }
   s.diags.clear();
   s.diagUnits = 0;
   for (const b of s.buffers) if (placed.get(b)?.s === s) unplace(b);
@@ -1424,9 +1883,15 @@ function dropDiags(s: Session) {
 
 /* The mode line's counts of B's diagnostics: E errors, W warnings, N notes, those with none left out. */
 function countText(b: EdBuffer) {
-  const p = placed.get(b);
-  if (!p) return '';
-  return p.counts.map((n, i) => (n ? `${'EWN'[i]}${n}` : '')).filter(Boolean).join(' ');
+  const real = placed.get(b)?.counts;
+  const body = b.excerpt ? diagnosticsAtBody(b)?.counts : bodyDiagsByOwner.get(b)?.counts;
+  if (!real && !body) return '';
+  let text = '';
+  for (let i = 0; i < 3; i++) {
+    const n = (real?.[i] ?? 0) + (body?.[i] ?? 0);
+    if (n) text += `${text ? ' ' : ''}${'EWN'[i]}${n}`;
+  }
+  return text;
 }
 const prevLookDiag = H.look;
 H.look = (b, w) => {
@@ -1438,18 +1903,37 @@ H.look = (b, w) => {
 
 /* What the echo area shows of B's diagnostics at point: each whose range holds point (an empty range the
    characters beside it), errors first, `SEVERITY: MESSAGE (SOURCE)` on lines of their own; '' for none. */
+const diagContains = (start: number, end: number, pt: number) => start === end ? start - 1 <= pt && pt <= start : start <= pt && pt < end;
+function bodyDiagHits(body: BodyDiags, pt: number, add: (d: Diag) => void, lo = 0, hi = body.items.length) {
+  if (lo === hi) return;
+  const mid = (lo + hi) >>> 1, item = body.items[mid];
+  if (body.maxEnds[mid] < pt) return;
+  bodyDiagHits(body, pt, add, lo, mid);
+  if (item.start > pt + 1) return;
+  if (diagContains(item.start, item.end, pt)) add(item);
+  bodyDiagHits(body, pt, add, mid + 1, hi);
+}
 function diagText(b: EdBuffer) {
-  const p = placed.get(b);
-  if (!p) return '';
-  const pt = b.pt, hits = p.items.filter(it => (it.start.pos === it.end.pos ? it.start.pos - 1 <= pt && pt <= it.start.pos : it.start.pos <= pt && pt < it.end.pos));
-  hits.sort((a, c) => a.d.severity - c.d.severity);
-  return cut(hits.map(it => `${SEVERITY[it.d.severity]}: ${it.d.message}${it.d.source ? ` (${it.d.source})` : ''}`).join('\n'), HOVER_MAX);
+  const p = placed.get(b), body = diagnosticsAtBody(b);
+  if (!p && !body) return '';
+  let hits: Diag[] | undefined;
+  for (const it of p?.items ?? []) if (diagContains(it.start.pos, it.end.pos, b.pt)) (hits ??= []).push(it.d);
+  if (body) {
+    const point = b.excerpt ? b.pt : Ed.excerptPoint(body.h.view, b.pt);
+    if (point !== null) bodyDiagHits(body, point, it => (hits ??= []).push(it));
+  }
+  if (!hits) return '';
+  hits.sort((a, c) => a.severity - c.severity);
+  return cut(hits.map(d => `${SEVERITY[d.severity]}: ${d.message}${d.source ? ` (${d.source})` : ''}`).join('\n'), HOVER_MAX);
 }
 /* Show B's diagnostics at point in the echo area when it holds nothing of anyone else's and no signature of B's
    is shown (a signature while typing comes first); a message of them shown before is cleared when point left
    them. Never in *Messages*. */
 function showDiagAt(b: EdBuffer) {
-  if (diagShown && diagShown.b !== b) diagShown = null;
+  if (diagShown && diagShown.b !== b) {
+    if (E.echo === diagShown.text) E.echo = '';
+    diagShown = null;
+  }
   if (shown && shown.b === b) return;
   const text = diagText(b);
   if (!text) {
@@ -1468,38 +1952,128 @@ H.postCommand = (def, b0, failed) => {
   showDiagAt(cur());
 };
 
-/* The rows of PATH's diagnostics from S, by place: where they are now in the attached buffer that visits it,
-   else where the server put them. */
-function rowsOf(s: Session, path: string) {
+/* The public diagnostics view uses coordinates of B, not the analysis document's URI. */
+function diagnosticsOf(b: EdBuffer) {
+  const out: { start: number; end: number; severity: number; message: string; source: string }[] = [];
+  const add = ({ severity, message, source }: Diag, start: number, end: number) => out.push({ start, end, severity, message, source });
+  for (const it of placed.get(b)?.items ?? []) add(it.d, it.start.pos, it.end.pos);
+  if (b.excerpt) {
+    for (const d of diagnosticsAtBody(b)?.items ?? []) add(d, d.start, d.end);
+  } else {
+    const bodies = bodyDiagsByOwner.get(b)?.sets;
+    if (!bodies) return out;
+    for (const body of bodies) {
+      if (!liveBodyDiags(body)) continue;
+      const { view } = body.h, bounds = Ed.excerptBounds(view)!;
+      if (bounds.start === bounds.close) continue;
+      for (const d of body.items) {
+        const start = Ed.excerptSourcePoint(view, d.start), end = Ed.excerptSourcePoint(view, d.end);
+        if (start !== null && end !== null) add(d, start, end);
+      }
+    }
+    out.sort((a, c) => a.start - c.start || a.severity - c.severity);
+  }
+  return out;
+}
+
+interface DiagRow { x: Xref; d: Diag }
+/* The rows of PATH's real-file diagnostics, following markers in an attached visitor. */
+function realDiagRows(s: Session, path: string, batch: DiagBatch, out: DiagRow[]) {
   const b = bufferAt(s, path), p = b && placed.get(b);
-  const out: { x: Xref; d: Diag }[] = [];
   if (b && p && p.s === s && p.path === path) {
     for (const it of p.items) {
       const pos = Math.min(it.start.pos, b.rope.length), n = Ed.lineNoB(b, pos);
       out.push({ x: { path, line: n - 1, character: pos - Ed.lineStartB(b, n) }, d: it.d });
     }
-  } else for (const d of s.diags.get(path)?.items ?? []) out.push({ x: { path, line: d.line, character: d.character }, d });
-  return out.sort((a, c) => byPlace(a.x, c.x) || a.d.severity - c.d.severity);
+  } else for (const d of batch.items) out.push({ x: { path, line: d.line, character: d.character }, d });
 }
-/* Draw the list LB of DL: for each file (by name, relative to the session's root when under it) a heading, then
-   a row for each diagnostic, `LINE:COL  SEVERITY  MESSAGE  (SOURCE)`, the message on one line; point stays on its
-   line. The error list's entries for them, and how many. */
-function drawDiags(lb: EdBuffer, dl: DiagList) {
-  const s = dl.s, f = Ed.host.files!;
-  const paths = dl.path ? [dl.path] : [...s.diags.keys()].sort();
-  const out: string[] = [], rows = new Map<number, Xref>(), errors: SchemeValue[] = [];
-  all: for (const path of paths) {
-    const rs = rowsOf(s, path);
+function bodyDiagRows(body: BodyDiags, b: EdBuffer, out: DiagRow[]) {
+  const { h } = body;
+  const bounds = Ed.excerptBounds(h.view);
+  if (!bounds || !liveBodyDiags(body) || b.excerpt && bodyFor(b, false) !== h) return;
+  const snapshot = new WeakRef(body), target = new WeakRef(b), { path } = h;
+  for (const d of body.items) {
+    // Identify an adjacent empty occurrence by its opener in the source list,
+    // but never use that label (or its closer) as the destination.
+    const { start } = d, pos = b.excerpt ? start : bounds.start === bounds.close
+      ? bounds.openToken : Ed.excerptSourcePoint(h.view, start);
+    if (pos === null) continue;
+    const line = Ed.lineNoB(b, pos);
+    const virtual = () => {
+      const snap = snapshot.deref();
+      let b = target.deref();
+      if (!snap || !b) return null;
+      const { h, doc } = snap;
+      if (h.s.diags.get(path)?.body !== snap || !bodyCurrent(h, doc) || !E.buffers.includes(b) ||
+          b.excerpt && bodyFor(b, false) !== h) return null;
+      const f = Ed.excerptBounds(h.view)!;
+      if (!b.excerpt && f.start === f.close) {
+        b = E.buffers.find(view => view.excerpt?.source === h.owner && Ed.excerptBounds(view)?.open === f.open);
+        if (!b) return null;
+      }
+      const pt = b.excerpt ? start : Ed.excerptSourcePoint(h.view, start), q = b.restriction;
+      return pt !== null && (!q || pt >= q.s && pt <= q.e) ? { b, pt } : null;
+    };
+    out.push({ x: { path, line: line - 1, character: pos - Ed.lineStartB(b, line), virtual }, d });
+  }
+}
+/* Group by displayed file, not analysis URI. Multiple occurrences in a note share the same heading. */
+function diagGroups(dl: DiagList, b: EdBuffer | null) {
+  const f = Ed.host.files!, { s } = dl;
+  const groups = new Map<string, { real?: DiagBatch; bodies?: BodyDiags[] }>();
+  const groupOf = (path: string) => {
+    let g = groups.get(path);
+    if (!g) groups.set(path, g = {});
+    return g;
+  };
+  const addBody = (body: BodyDiags) => {
+    if (!liveBodyDiags(body)) return;
+    const g = groupOf(f.resolve(body.h.owner.file!));
+    (g.bodies ??= []).push(body);
+  };
+  const addReal = (path: string, batch: DiagBatch) => {
+    if (!reservedBodyPath(path)) groupOf(path).real = batch;
+  };
+  if (!dl.b) {
+    for (const [path, batch] of s.diags) {
+      if (batch.body) addBody(batch.body);
+      else addReal(path, batch);
+    }
+  } else if (b?.excerpt) {
+    const body = diagnosticsAtBody(b);
+    if (body) addBody(body);
+  } else if (b) {
+    if (b.file && ofBuffer.get(b) === s) {
+      const path = f.resolve(b.file), batch = s.diags.get(path);
+      if (batch && !batch.body) addReal(path, batch);
+    }
+    for (const body of bodyDiagsByOwner.get(b)?.sets ?? []) addBody(body);
+  }
+  return groups;
+}
+/* Draw LB one line per diagnostic; also prepare its safe next-error visits. */
+function drawDiags(lb: EdBuffer, dl: DiagList, b: EdBuffer | null) {
+  const { s } = dl, f = Ed.host.files!, groups = diagGroups(dl, b);
+  const out: string[] = [], rows = new Map<number, Xref>(), nextRows = new Map<string, Xref>(), errors: SchemeValue[] = [];
+  all: for (const path of [...groups.keys()].sort()) {
+    const g = groups.get(path)!, rs: DiagRow[] = [];
+    if (g.real) realDiagRows(s, path, g.real, rs);
+    for (const body of g.bodies ?? []) bodyDiagRows(body, b ?? body.h.owner, rs);
     if (!rs.length) continue;
+    rs.sort((a, c) => byPlace(a.x, c.x) || a.d.severity - c.d.severity);
     const inside = inProject(f, path, s.root);
-    out.push(oneLine(inside ? under(path, s.root)! : abbr(path) + ' [outside project]', 300));
+    out.push(oneLine(b?.excerpt ? b.name : inside ? under(path, s.root)! : abbr(path) + ' [outside project]', 300));
     const w = Math.max(...rs.map(r => `${r.x.line + 1}:${r.x.character + 1}`.length));
     for (const { x, d } of rs) {
       if (rows.size >= DIAG_ROWS_MAX) { out.push(`Additional diagnostics not shown (limit ${DIAG_ROWS_MAX})`); break all; }
       const msg = cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), sev = SEVERITY[d.severity];
       out.push(`  ${`${x.line + 1}:${x.character + 1}`.padEnd(w)}  ${sev.padEnd(7)}  ${msg}${d.source ? `  (${d.source})` : ''}`);
       rows.set(out.length, x);
-      if (inside) errors.push(L.list(path, x.line + 1, x.character + 1, `${sev}: ${msg}`, intern('utf-16')));
+      if (x.virtual) {
+        /* These positions are stable under relocation; the visitor uses the live map, never the URI as a file. */
+        nextRows.set(xrefKey(x.path, d.line, d.character), x);
+        errors.push(L.list(x.path, d.line + 1, d.character + 1, `${sev}: ${msg}`, intern('utf-16')));
+      } else if (inside) errors.push(L.list(x.path, x.line + 1, x.character + 1, `${sev}: ${msg}`, intern('utf-16')));
     }
   }
   if (!rows.size) out.push(s.state === 'stopping' || s.state === 'stopped' ? `No diagnostics: ${label(s)} was shut down` : 'No diagnostics');
@@ -1509,26 +2083,31 @@ function drawDiags(lb: EdBuffer, dl: DiagList) {
   lb.pt = Ed.lineStartB(lb, Math.min(line, Ed.lineCountB(lb)));
   for (const w of Ed.windowList()) if (w.buffer === lb && w !== E.sel) w.pt = lb.pt;
   diagRows.set(lb, rows);
+  diagNextRows.set(lb, nextRows);
   return { errors: errorList(errors), count: rows.size };
 }
 /* The sessions whose diagnostics changed since the lists were last drawn, and the timer that draws them. */
 const diagDirty = new Set<Session>();
+const diagDirtyOwners = new Set<EdBuffer>();
 let diagTimer: ReturnType<typeof setTimeout> | null = null;
 /* S's diagnostics changed: the mode line drawn again, the echo area's diagnostics at point, and S's lists after
    timing.diagnostics, each list's error list replaced when it is still the list's (the place kept). */
-function diagsChanged(s: Session) {
+function diagsChanged(s: Session, owner?: EdBuffer) {
   Ed.scheduleRender();
-  if (E.depth === 0 && !E.mini && ofBuffer.get(cur()) === s) showDiagAt(cur());
+  if (owner) diagDirtyOwners.add(owner);
+  const b = cur();
+  if (E.depth === 0 && !E.mini && (ofBuffer.get(b) === s || diagShown?.b === b || diagDirtyOwners.has(b.excerpt?.source ?? b))) showDiagAt(b);
   diagDirty.add(s);
   if (diagTimer) return;
   diagTimer = setTimeout(() => {
     diagTimer = null;
-    const dirty = new Set(diagDirty);
-    diagDirty.clear();
+    const dirty = new Set(diagDirty), owners = new Set(diagDirtyOwners);
+    diagDirty.clear(); diagDirtyOwners.clear();
     for (const [lb, dl] of diagLists) {
       if (!E.buffers.includes(lb) || lb.mode !== 'flymake-diagnostics-buffer-mode') { diagLists.delete(lb); continue; }
-      if (!dirty.has(dl.s)) continue;
-      const errors = drawDiags(lb, dl);
+      const b = dl.b?.deref();
+      if (!dirty.has(dl.s) && (!b || !owners.has(b.excerpt?.source ?? b))) continue;
+      const errors = drawDiags(lb, dl, b && E.buffers.includes(b) ? b : null);
       try { L.call('next-error-replace-list!', [dl.owner, errors.errors]); } catch (e) { Ed.reportError(e); }
     }
     Ed.scheduleRender();
@@ -1538,14 +2117,20 @@ function diagsChanged(s: Session) {
    in a buffer of their own, shown and selected in another window, point on the first row; the rows become the
    error list. */
 function showDiags(project: boolean) {
-  const b = cur(), s = sessionHere() as Session;
-  const path = project ? null : Ed.host.files!.resolve(b.file!);
+  const b = E.sel?.buffer ?? cur(), real = ofBuffer.get(b), here = bodyFor(b, false)?.s;
+  let s = project ? here ?? real : real ?? here;
+  if (!s && !b.excerpt) for (const h of bodyHandles.values()) if (h.owner === b) {
+    if (project && s && h.s !== s) return signal('user-error', 'Move point into a fence to choose its language server');
+    s = h.s;
+    if (!project) break;
+  }
+  if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
   const name = project ? `*Flymake diagnostics for project ${abbr(s.root)}*` : `*Flymake diagnostics for ${b.name}*`;
-  const lb = Ed.getBufferCreate(name), dl: DiagList = { s, path, owner: name };
+  const lb = Ed.getBufferCreate(name), dl: DiagList = { s, b: project ? null : new WeakRef(b), owner: name };
   diagLists.set(lb, dl);
   lb.pt = 0;
-  const { errors, count } = drawDiags(lb, dl);
-  L.call('next-error-set-list!', [errors, dl.owner, nextVisitor(s.root)]);
+  const { errors, count } = drawDiags(lb, dl, project ? null : b);
+  L.call('next-error-set-list!', [errors, dl.owner, nextVisitor(s.root, (path, line, col) => diagNextRows.get(lb)?.get(xrefKey(path, line, col)))]);
   const w = Ed.popToBuffer(lb, true);
   lb.pt = count ? Ed.lineStartB(lb, 2) : 0; w.start = 0;
   Ed.message(`${count} diagnostic${count === 1 ? '' : 's'}`);
@@ -1595,6 +2180,7 @@ function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
   for (const p of parts) {
     const path = typeof p.uri === 'string' ? pathOf(p.uri) : null;
     if (!path) return refuse(`${typeof p.uri === 'string' ? cut(clean(p.uri), 200) : 'a document'} is not a file`);
+    if (reservedBodyPath(path)) return refuse('fence documents are read-only to language servers');
     if (seen.has(path)) return refuse(`it names ${nm(path)} twice`);
     seen.add(path);
     if (p.version !== null && p.version !== undefined && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
@@ -1650,7 +2236,7 @@ function heldBy(s: Session): Held {
   const f = Ed.host.files!, paths = new Map<string, HeldDoc>();
   for (const b of s.buffers) {
     const d = docs.get(b);
-    if (!d || d.s !== s || !live(d)) continue;
+    if (!d || byReader.has(b) || d.s !== s || !live(d)) continue;
     paths.set(d.path, { b, d, sent: d.sent, text: d.text, stamp: b.disk?.stamp ?? null });
   }
   return { s, root: f.truename?.(s.root) ?? null, gen: s.gen, paths };
@@ -1715,10 +2301,12 @@ function identifierAt(b: EdBuffer) {
   return t.slice(s, e);
 }
 CMD('eglot-rename', async () => {
+  refuseBodyWrite(cur());
   const b = cur(), old = identifierAt(b);
   return [await Ed.readMini(old ? `Rename ${old} to: ` : 'Rename to: ', old)];
 }, 'NEWNAME', "Rename the identifier at point to NEWNAME. All files in the server's edit must already be synced and unchanged, or none is edited. Each buffer's part is one undo step; nothing is saved.", async ([n]: SchemeValue[]) => {
   const b = cur(), name = (typeof n === 'string' ? n : '').trim();
+  refuseBodyWrite(b);
   if (!name) return signal('user-error', 'No new name given');
   let held: Held | null = null;
   const res = await askAt(b, 'textDocument/rename', 'renameProvider', 'renames', { newName: name }, s => { held = heldBy(s); });
@@ -1791,7 +2379,11 @@ function diagnosticsIn(b: EdBuffer, lo: number, hi: number): Record<string, unkn
    diagnostics there. Gives the session, the actions (malformed and disabled ones left out, at most ACTION_MAX) and
    the text the server held of each document when it was asked (heldBy); null when the answer is dropped (the buffer
    killed, no longer current, or out of its server, said). */
+function refuseBodyWrite(b: EdBuffer) {
+  if (inFenceBody(b)) return signal('user-error', 'Language-server writes are disabled in code fences');
+}
 async function askActions(b: EdBuffer, only: string[] | null) {
+  refuseBodyWrite(b);
   const [lo0, hi0] = actionRange(b);
   /* kept as positions that follow edits while the server is waited for */
   const lo = { pos: lo0 }, hi = { pos: hi0 };
@@ -1924,7 +2516,7 @@ function symbolsOf(res: unknown, inPath: string | null): LspSymbol[] {
         const loc = o.location && typeof o.location === 'object' ? o.location as { uri?: unknown; range?: unknown } : {};
         const path = typeof loc.uri === 'string' ? pathOf(loc.uri) : null, at = startOf(loc.range);
         const container = typeof o.containerName === 'string' ? oneLine(o.containerName, ANN_MAX) : '';
-        if (path && at) out.push({ name, kind, container, x: { path, ...at } });
+        if (path && at && !reservedBodyPath(path)) out.push({ name, kind, container, x: { path, ...at } });
         continue;
       }
       const at = startOf(o.selectionRange) || startOf(o.range);
@@ -2036,10 +2628,10 @@ CMD('consult-eglot-symbols', '', '', "Visit a symbol of the workspace, chosen fr
 
 /* ---- completion ---- */
 
-/* An answer keeps at most COMPLETION_MAX items and the popup shows at most COMPLETION_SHOWN; an item whose text (or
-   an other edit's) is past COMPLETION_TEXT_MAX characters, or with more than COMPLETION_EDITS_MAX other edits, is
-   left out; a label is cut at LABEL_MAX characters and its annotation at ANN_MAX. A word is looked for at most
-   WORD_MAX characters back from point. */
+/* Inspect the first COMPLETION_MAX entries and show at most COMPLETION_SHOWN. Bound label, filter, sort,
+   detail and edit text to COMPLETION_TEXT_MAX UTF-16 units before processing: drop an oversized item,
+   or just omit its detail. The display label is cut at LABEL_MAX and its annotation at ANN_MAX.
+   A word is looked for at most WORD_MAX characters back from point. */
 const COMPLETION_MAX = 5000, COMPLETION_SHOWN = 200, COMPLETION_TEXT_MAX = 10_000, COMPLETION_EDITS_MAX = 100, LABEL_MAX = 200, ANN_MAX = 80, WORD_MAX = 256;
 /* LSP's CompletionItemKind, the annotation of an item with no detail. */
 const KINDS = ['', 'text', 'method', 'function', 'constructor', 'field', 'variable', 'class', 'interface', 'module', 'property', 'unit', 'value', 'enum', 'keyword', 'snippet', 'color', 'file', 'reference', 'folder', 'enum member', 'constant', 'struct', 'event', 'operator', 'type parameter'];
@@ -2048,15 +2640,19 @@ type LspRange = { start: LspPos; end: LspPos };
 /* An item as kept: its label (made fit for the popup), what it is matched by (its filterText, else label, in lower
    case) and sorted by (its sortText, else label), the text it inserts (a snippet's plain text), the range that
    text replaces (null: the word before point), its other edits (an import) and its annotation. */
-interface CompletionItem { label: string; key: string; sort: string; text: string; range: LspRange | null; extra: (LspRange & { text: string })[]; ann: string }
+interface CompletionItem { label: string; key: string; sort: string; text: string; range: LspRange | null; extra: (LspRange & { text: string })[]; ann: string; plain?: boolean }
 /* A server's answer: the buffer, point when it was asked (REQ), the word's start there (START) and the word up to
    point then (HEAD); the text the server held (TEXT), its items in order and whether the server says typing more
    gives other items (INCOMPLETE). */
 interface CompletionAnswer { b: EdBuffer; req: number; start: number; head: string; text: string; items: CompletionItem[]; incomplete: boolean }
-let answer: CompletionAnswer | null = null;
+interface FileCompletionAnswer extends CompletionAnswer { origin: () => boolean }
+let answer: FileCompletionAnswer | null = null;
 /* The one request while typing: where point was when it was scheduled, the shortest word that opens the popup,
    its debounce timer, then its request. */
-interface CompletionAsk { b: EdBuffer; pt: number; ver: number; min: number; timer: ReturnType<typeof setTimeout> | null; req: LspRpcRequest | null }
+interface BodyCompletion { target: ReadTarget; h: BodyHandle; start: number; ownerVer: number }
+interface CompletionAsk extends InteractiveRead {
+  b: EdBuffer; pt: number; ver: number; start: number; min: number; origin: () => boolean; body?: BodyCompletion;
+}
 let asking: CompletionAsk | null = null;
 
 /* A snippet's plain text: a tab stop ($1, ${1}) and a variable ($NAME) left out, a placeholder (${1:text}, ${NAME:text})
@@ -2102,13 +2698,31 @@ function rangeOf(r: unknown): LspRange | null {
 }
 const oneLine = (t: string, n: number) => cut(clean(t).replace(/\s+/g, ' ').trim(), n);
 /* One CompletionItem of an answer, or null when it is malformed or past the bounds. */
-function itemOf(it: unknown): CompletionItem | null {
+function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): CompletionItem | null {
   if (!it || typeof it !== 'object') return null;
-  const o = it as { label?: unknown; filterText?: unknown; sortText?: unknown; insertText?: unknown; insertTextFormat?: unknown; textEdit?: unknown; additionalTextEdits?: unknown; detail?: unknown; kind?: unknown };
-  if (typeof o.label !== 'string') return null;
-  const label = oneLine(o.label, LABEL_MAX);
+  const o = it as { label?: unknown; filterText?: unknown; sortText?: unknown; insertText?: unknown; insertTextFormat?: unknown; insertTextMode?: unknown;
+    textEdit?: unknown; textEditText?: unknown; additionalTextEdits?: unknown; command?: unknown; detail?: unknown; kind?: unknown };
+  const raw = o.label;
+  if (typeof raw !== 'string' || raw.length > COMPLETION_TEXT_MAX) return null;
+  const filter = typeof o.filterText === 'string' ? o.filterText : raw, sort = typeof o.sortText === 'string' ? o.sortText : raw;
+  if (filter.length > COMPLETION_TEXT_MAX || sort.length > COMPLETION_TEXT_MAX) return null;
+  const label = oneLine(raw, LABEL_MAX);
   if (!label) return null;
-  let text = typeof o.insertText === 'string' ? o.insertText : o.label, range: LspRange | null = null;
+  const key = filter.toLowerCase();
+  if (key.length > COMPLETION_TEXT_MAX) return null;
+  const detail = typeof o.detail === 'string' && o.detail.length <= COMPLETION_TEXT_MAX ? oneLine(o.detail, ANN_MAX) : '';
+  const kind = typeof o.kind === 'number' && Number.isInteger(o.kind) && o.kind > 0 && o.kind < KINDS.length ? KINDS[o.kind] : '';
+  const ann = detail || kind;
+  let text = typeof o.insertText === 'string' ? o.insertText : raw, range: LspRange | null = null;
+  if (mode !== 'file') {
+    /* For bodies, never even parse server edit coordinates or commands. */
+    const plain = mode === 'body' && (o.insertText == null || typeof o.insertText === 'string') &&
+      (o.insertTextFormat == null || o.insertTextFormat === 1) && (o.insertTextMode == null || o.insertTextMode === 1) &&
+      o.textEdit == null && o.textEditText == null && o.command == null &&
+      (o.additionalTextEdits == null || Array.isArray(o.additionalTextEdits) && o.additionalTextEdits.length === 0) &&
+      text.length <= COMPLETION_TEXT_MAX;
+    return { label, key, sort, text: plain ? text : '', range: null, extra: [], ann: plain ? ann : 'read-only (server edit)', plain };
+  }
   if (o.textEdit !== undefined && o.textEdit !== null) {
     const te = o.textEdit as { newText?: unknown; range?: unknown; insert?: unknown };
     if (typeof te !== 'object' || typeof te.newText !== 'string') return null;
@@ -2129,62 +2743,85 @@ function itemOf(it: unknown): CompletionItem | null {
       extra.push({ ...r, text: t });
     }
   }
-  const detail = typeof o.detail === 'string' ? oneLine(o.detail, ANN_MAX) : '';
-  const kind = typeof o.kind === 'number' && Number.isInteger(o.kind) && o.kind > 0 && o.kind < KINDS.length ? KINDS[o.kind] : '';
-  return {
-    label, key: (typeof o.filterText === 'string' ? o.filterText : o.label).toLowerCase(), sort: typeof o.sortText === 'string' ? o.sortText : o.label,
-    text, range, extra, ann: detail || kind,
-  };
+  return { label, key, sort, text, range, extra, ann };
 }
 /* The answer RES (a list of items, or a CompletionList) to a request about B at REQ, the word from START, the
    server holding TEXT: its items by sortText, then label. */
-function answerOf(b: EdBuffer, req: number, start: number, text: string, res: unknown): CompletionAnswer {
-  const list = Array.isArray(res) ? res : res && typeof res === 'object' && Array.isArray((res as { items?: unknown }).items) ? (res as { items: unknown[] }).items : [];
+function answerOf(b: EdBuffer, req: number, start: number, text: string, res: unknown, body = false): CompletionAnswer {
+  const obj = !Array.isArray(res) && res && typeof res === 'object' ? res as { items?: unknown; isIncomplete?: unknown; itemDefaults?: unknown } : null;
+  const list = Array.isArray(res) ? res : Array.isArray(obj?.items) ? obj.items : [];
+  const defaults = obj?.itemDefaults;
+  const defaultEdit = body && defaults != null && (typeof defaults !== 'object' || 'editRange' in defaults ||
+    'insertTextFormat' in defaults && defaults.insertTextFormat !== 1 || 'insertTextMode' in defaults && defaults.insertTextMode !== 1);
+  const mode = !body ? 'file' : defaultEdit ? 'body-read-only' : 'body';
   const items: CompletionItem[] = [];
-  for (const it of list) { if (items.length >= COMPLETION_MAX) break; const x = itemOf(it); if (x) items.push(x); }
+  for (let i = 0, n = Math.min(list.length, COMPLETION_MAX); i < n; i++) {
+    const x = itemOf(list[i], mode);
+    if (x) items.push(x);
+  }
   const by = (a: string, c: string) => (a < c ? -1 : a > c ? 1 : 0);
   items.sort((x, y) => by(x.sort, y.sort) || by(x.label, y.label));
-  const incomplete = !Array.isArray(res) && !!res && typeof res === 'object' && (res as { isIncomplete?: unknown }).isIncomplete === true;
-  return { b, req, start, head: text.slice(start, req), text, items, incomplete };
+  return { b, req, start, head: text.slice(start, req), text, items, incomplete: obj?.isIncomplete === true };
 }
 
-/* The start of the word before point in B: letters, digits, _ and $ (a Lisp's symbol characters in a Lisp). */
+/* The start of the word before point, or null if a complete prefix cannot be read within the bound. */
 const WORD_CHAR = /[\p{L}\p{N}_$]/u, LISP_CHAR = /[\p{L}\p{N}_\-!?*<>=+\/.:$]/u;
 function wordStart(b: EdBuffer) {
-  const t = b.rope, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
-  let s = b.pt;
-  while (s > 0 && b.pt - s < WORD_MAX && re.test(t.slice(s - 1, s))) s--;
+  const t = b.rope, pt = b.pt, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
+  const floor = b.excerpt ? b.restriction?.s ?? 0 : 0;
+  if (EdOT.splitsPair(t, pt)) return null;
+  const limit = pt - WORD_MAX;
+  let s = pt;
+  while (s > floor) {
+    const p = s - (s > floor + 1 && EdOT.splitsPair(t, s - 1) ? 2 : 1);
+    if (!re.test(t.slice(p, s))) break;
+    if (p < limit) return null;
+    s = p;
+  }
   return s;
 }
+const badCompletionPrefix = 'its prefix is too long or not on a character boundary';
 /* Whether B's server completes in it now: it runs and gives completions. */
 function completes(b: EdBuffer) {
   const s = ofBuffer.get(b);
   return !!s && s.state === 'running' && !!(s.capabilities || {}).completionProvider;
 }
+/* Bind to a selection and document incarnation, not a document revision: an answer
+   can still be filtered as more of its word is typed in the originating window. */
+function fileCompletionOrigin(b: EdBuffer, s = ofBuffer.get(b)!) {
+  const window = E.sel, frame = E.frame, generation = Ed.inputGeneration();
+  const d = docs.get(b), file = b.file, mode = b.mode, conn = s.conn;
+  return () => cur() === b && E.sel === window && window?.buffer === b && E.frame === frame &&
+    Ed.inputGeneration() === generation && b.file === file && b.mode === mode && docs.get(b) === d &&
+    ofBuffer.get(b) === s && s.state === 'running' && s.conn === conn && conn?.closed() === null;
+}
 /* Whether A still answers about B's word: point at or after where it was asked, the word starting where it did and
    as it was up to there (word characters typed on since). Cheap, for each key: a list shown that no longer fits
    the text is refused when an item is inserted, which checks the whole text. */
-function fits(a: CompletionAnswer, b: EdBuffer) {
-  return a.b === b && b.pt >= a.req && wordStart(b) === a.start && b.rope.slice(a.start, a.req) === a.head;
+function fits(a: FileCompletionAnswer, b: EdBuffer, start: number) {
+  return a.b === b && a.origin() && b.pt >= a.req && start === a.start && b.rope.slice(a.start, a.req) === a.head;
 }
 /* The candidates of A for B's word as typed now: the items it matches the start of (ignoring case), then those
    holding it, each in A's order. */
-function candidatesOf(a: CompletionAnswer, b: EdBuffer): EdCompletion[] {
+function candidatesOf(a: CompletionAnswer, b: EdBuffer, apply: (it: CompletionItem, b: EdBuffer) => void): EdCompletion[] {
   const typed = b.rope.slice(a.start, b.pt).toLowerCase(), first: CompletionItem[] = [], then: CompletionItem[] = [];
   for (const it of a.items) {
     const k = it.key.indexOf(typed);
     if (k === 0) first.push(it); else if (k > 0 && then.length < COMPLETION_SHOWN) then.push(it);
     if (first.length >= COMPLETION_SHOWN) break;
   }
-  return first.concat(then).slice(0, COMPLETION_SHOWN).map(it => ({ text: it.label, score: 0, ann: it.ann, apply: (buf: EdBuffer) => insertItem(a, it, buf) }));
+  return first.concat(then).slice(0, COMPLETION_SHOWN).map(it => ({ text: it.label, score: 0, ann: it.ann, apply: buf => apply(it, buf) }));
 }
 /* The popup over A's candidates in B (AUTO: opened by typing), when it has any. */
-function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean) {
-  const cs = candidatesOf(a, b);
+function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean, apply: (it: CompletionItem, view: EdBuffer) => void) {
+  const cs = candidatesOf(a, b, apply);
   if (!cs.length) return false;
-  Complete.show(a.start, b.rope.slice(a.start, b.pt), cs, auto);
+  Complete.show(a.start, b.rope.slice(a.start, b.pt), cs, auto, b);
   Ed.scheduleRender();
   return true;
+}
+function showFileAnswer(a: FileCompletionAnswer, auto: boolean) {
+  return showAnswer(a, a.b, auto, (it, view) => insertItem(a, it, view));
 }
 
 /* Why an item is not inserted: nothing has changed. */
@@ -2194,12 +2831,14 @@ const refuseItem = (why: string): never => signal('user-error', `The completion 
    step), point after its text. Refused when the text is no longer the server's with the word typed on, when its
    range is not on point's line around where it was asked (LSP's rule: a server may not replace text elsewhere
    through it), and when an other edit runs past the end, ends before it starts, overlaps another or the item's. */
-function insertItem(a: CompletionAnswer, it: CompletionItem, b: EdBuffer) {
+function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
+  if (a.b !== b || !a.origin()) refuseItem('its window or document changed');
   if (globalThis.EdCursors?.replaying()) refuseItem('its edit cannot run during multiple-cursor replay');
   Ed.checkRO(b);
   const typed = b.pt - a.req;
   if (b.pt < a.req || b.rope.slice(0, a.req) !== a.text.slice(0, a.req) || b.rope.slice(b.pt) !== a.text.slice(a.req))
     refuseItem('the buffer has changed since its server answered');
+  if (wordStart(b) === null) refuseItem(badCompletionPrefix);
   const { at, lines } = offsetsIn(a.text), here = position(a.text, a.req);
   let ms = a.start, me = a.req;
   if (it.range) {
@@ -2235,27 +2874,68 @@ function insertItem(a: CompletionAnswer, it: CompletionItem, b: EdBuffer) {
   b.pt = main.s + main.text.length + all.reduce((n, x) => n + (x.rank === 0 ? x.text.length - (x.e - x.s) : 0), 0);
 }
 
+/* Use the surface's logical prefix for display and the existing checked
+   excerpt writer on selection. A read may survive relocation; a write may
+   not, even if the body and its server's version did not change. */
+async function askBodyCandidates(c: BodyCompletion, context: Record<string, unknown>, auto: boolean, pending?: CompletionAsk) {
+  const { h, target, start, ownerVer } = c, { b, pt } = target;
+  const valid = () => target.valid() && b.pt === pt && (!pending || asking === pending && !E.mini && typing(cur()));
+  let res: unknown;
+  try {
+    res = await askRead({ ...target, valid }, 'textDocument/completion', 'completionProvider', 'completions', { context },
+      pending ? trackRead(pending) : quittable);
+  } catch (e) {
+    if (!L.isQuit(e) && (!valid() || h.owner.ver !== ownerVer)) return true;
+    throw e;
+  }
+  if (!valid() || res === undefined) return true;
+  const d = docs.get(h.view);
+  if (!d || !bodyCurrent(h, d)) return true;
+  const sent = d.sent, a = answerOf(b, pt, start, d.text, res, true);
+  const prefix = a.head;
+  return showAnswer(a, b, auto, (it, view) => {
+    if (!it.plain) refuseItem('this language-server candidate is read-only in a code fence');
+    if (view !== b || view.excerpt?.source !== h.owner || view.pt !== pt || h.owner.ver !== ownerVer ||
+        !target.valid() || docs.get(h.view) !== d || d.sent !== sent || !bodyCurrent(h, d) ||
+        view.rope.slice(start, pt) !== prefix || Ed.excerptSourcePoint(view, start) === null || Ed.excerptSourcePoint(view, pt) === null)
+      refuseItem('its fence, source, point or window changed');
+    /* A single local prefix replacement, with no server edits or commands. */
+    if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
+    Ed.replaceText(view, start, pt, it.text);
+  }) || h.owner.ver !== ownerVer;
+}
+
+function completionContext(b: EdBuffer, start: number, s: Session) {
+  if (start !== b.pt) return { triggerKind: 1 };
+  const cp = s.capabilities?.completionProvider;
+  const triggers = cp && typeof cp === 'object' && 'triggerCharacters' in cp ? cp.triggerCharacters : undefined;
+  const prev = b.pt > (b.restriction?.s ?? 0) ? b.rope.slice(b.pt - 1, b.pt) : '';
+  return prev && Array.isArray(triggers) && triggers.includes(prev) ? { triggerKind: 2, triggerCharacter: prev } : null;
+}
+
 function cancelCompletion() {
   const c = asking;
   asking = null;
   if (!c) return;
   if (c.timer) clearTimeout(c.timer);
-  if (c.req) c.req.cancel();
+  c.cancel?.();
 }
 /* B no longer uses its server: nothing more asked of it, its answer forgotten. */
 function forgetCompletion(b: EdBuffer) {
-  if (asking && asking.b === b) cancelCompletion();
+  if (asking && (asking.b === b || asking.body?.h.view === b)) cancelCompletion();
   if (answer && answer.b === b) answer = null;
 }
 /* Ask about point in B after timing.completion, the request scheduled before cancelled. */
-function scheduleCompletion(b: EdBuffer, min: number) {
+function scheduleCompletion(b: EdBuffer, min: number, start: number, body?: BodyCompletion) {
   cancelCompletion();
-  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, min, timer: null, req: null };
+  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, start, min, timer: null, body, origin: body?.target.valid ?? fileCompletionOrigin(b) };
   c.timer = setTimeout(() => askCompletion(c), timing.completion);
   asking = c;
 }
 /* Whether the popup may open in B now: it is current and typed in, no minibuffer. */
 const mayShow = (b: EdBuffer) => cur() === b && !E.mini && typing(b);
+const currentCompletionAsk = (c: CompletionAsk) => c.origin() && !E.mini && typing(cur()) &&
+  (!!c.body || c.b.pt === c.pt && c.b.ver === c.ver);
 /* The debounce of C ran out: the pending change sent, then the request, when point is still where C was
    scheduled. Its answer opens the popup when point is still there; with no candidate, or an error, the words and file names
    are tried. */
@@ -2263,57 +2943,101 @@ function askCompletion(c: CompletionAsk) {
   c.timer = null;
   if (asking !== c) return;
   const b = c.b;
-  if (b.pt !== c.pt || b.ver !== c.ver || !mayShow(b) || !completes(b)) { asking = null; return; }
+  if (c.body) {
+    const { h, target, ownerVer } = c.body;
+    const finish = (shown: boolean) => {
+      if (asking !== c) return;
+      asking = null;
+      if (!shown && target.valid() && !E.mini && typing(cur()) && h.owner.ver === ownerVer) {
+        Complete.open(b, true, c.min);
+        Ed.scheduleRender();
+      }
+    };
+    void askBodyCandidates(c.body, { triggerKind: 1 }, true, c).then(finish, () => finish(false));
+    return;
+  }
+  if (!currentCompletionAsk(c)) { asking = null; return; }
   flush(b);
-  const s = ofBuffer.get(b), conn = s && s.conn;
-  if (!conn || conn.closed() !== null) { asking = null; return; }
-  const req = b.pt, start = wordStart(b), text = b.text, again = !!answer && answer.b === b && answer.incomplete && fits(answer, b);
-  try { c.req = conn.request('textDocument/completion', { ...docParams(b), context: { triggerKind: again ? 3 : 1 } }, { timeout: timing.request }); }
+  if (!currentCompletionAsk(c)) { asking = null; return; }
+  const conn = ofBuffer.get(b)!.conn!;
+  const { pt: req, start } = c, text = b.text, again = !!answer && answer.incomplete && fits(answer, b, start);
+  let request: LspRpcRequest;
+  try { request = conn.request('textDocument/completion', { ...docParams(b), context: { triggerKind: again ? 3 : 1 } }, { timeout: timing.request }); }
   catch (e) { asking = null; return; }
-  c.req.then(res => {
+  c.cancel = () => request.cancel();
+  request.then(res => {
     if (asking !== c) return;
     asking = null;
-    if (b.pt !== c.pt || b.ver !== c.ver || !mayShow(b)) return;
-    answer = answerOf(b, req, start, text, res);
-    if (!showAnswer(answer, b, true)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
+    if (!currentCompletionAsk(c)) return;
+    answer = { ...answerOf(b, req, start, text, res), origin: c.origin };
+    if (!showFileAnswer(answer, true)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
   }, () => {
     if (asking !== c) return;   // cancelled: nothing shown
     asking = null;
-    /* timed out, an error answer, the session lost: the words and file names, as for an empty answer */
-    if (b.pt === c.pt && b.ver === c.ver && mayShow(b)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
+    /* A timeout or an error answer: try the words and file names, as for an empty answer. */
+    if (currentCompletionAsk(c)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
   });
 }
 Complete.setSource({
   /* after a key typed: the answer kept, filtered again, while it fits (asked again when incomplete); else a
      request once the keys stop. A word shorter than MIN is the words' and file names' (a path). */
   typed(b, min) {
-    if (!completes(b)) return false;
+    const fence = inFenceBody(b), h = fence && b.excerpt ? bodyFor(b, false) : null;
+    if (fence ? !h || h.s.state !== 'running' || !h.s.capabilities?.completionProvider : !completes(b)) return false;
     const start = wordStart(b);
-    if (b.pt - start < min) { cancelCompletion(); return false; }
-    const a = answer && fits(answer, b) ? answer : null;
-    if (!a) { answer = null; scheduleCompletion(b, min); return true; }
-    if (a.incomplete) scheduleCompletion(b, min);
-    return showAnswer(a, b, true) || a.incomplete;
+    if (start === null || b.pt - start < min) {
+      cancelCompletion();
+      return start === null; // A truncated prefix must not reach the local sources either.
+    }
+    if (h) {
+      scheduleCompletion(b, min, start, { h, target: readTarget(b, false), start, ownerVer: h.owner.ver });
+      return true;
+    }
+    const a = answer && fits(answer, b, start) ? answer : null;
+    if (!a) { answer = null; scheduleCompletion(b, min, start); return true; }
+    if (a.incomplete) scheduleCompletion(b, min, start);
+    return showFileAnswer(a, true) || a.incomplete;
   },
   /* TAB and C-SPC: ask about the word before point, or after a character the server names as a trigger */
   ask(b) {
-    if (!completes(b)) return null;
-    const start = wordStart(b), s = ofBuffer.get(b)!, cp = (s.capabilities || {}).completionProvider as { triggerCharacters?: unknown } | true;
-    const triggers = cp && typeof cp === 'object' && Array.isArray(cp.triggerCharacters) ? cp.triggerCharacters : [];
-    const prev = b.pt > 0 ? b.rope.slice(b.pt - 1, b.pt) : '', trigger = start === b.pt && triggers.includes(prev) ? prev : null;
-    if (start === b.pt && !trigger) return null;
+    const fence = inFenceBody(b);
+    if (fence && !b.excerpt) return signal('user-error', 'Complete from inside the code fence');
+    if (!fence && !completes(b)) return null;
+    const start = wordStart(b);
+    if (start === null) {
+      cancelCompletion();
+      return refuseItem(badCompletionPrefix);
+    }
+    if (fence) {
+      const active = existingBody(b);
+      // TAB also calls us at indentation. With neither a word nor a
+      // known trigger, leave it synchronous and let the language cycle indent.
+      if (!active && start === b.pt && (start === (b.restriction?.s ?? 0) || /\s/.test(b.rope.charAt(start - 1)))) return null;
+      if (!active && !hasBodyServer(b)) return null;
+      const h = bodyFor(b, true);
+      if (!h || h.s.state === 'running' && !h.s.capabilities?.completionProvider) return null;
+      const context = h.s.state === 'running' ? completionContext(b, start, h.s) : { triggerKind: 1 };
+      if (!context) return null;
+      cancelCompletion();
+      return askBodyCandidates({ h, target: readTarget(b, false), start, ownerVer: h.owner.ver }, context, false);
+    }
+    const s = ofBuffer.get(b)!, context = completionContext(b, start, s);
+    if (!context) return null;
     cancelCompletion();
     return (async () => {
-      const pt = b.pt, ver = b.ver;
-      let req = pt, text = '';
-      const moved = () => !E.buffers.includes(b) || cur() !== b || b.pt !== pt || b.ver !== ver;
+      const pt = b.pt, ver = b.ver, origin = fileCompletionOrigin(b, s);
+      const moved = () => !origin() || b.pt !== pt || b.ver !== ver;
+      if (moved()) return true;
+      flush(b);
+      if (moved()) return true;
+      const text = b.text;
       let res: unknown;
-      /* an error (C-g's quit aside) after moving on is dropped as an answer is; else complete.ts tries the words */
-      try { res = await askAt(b, 'textDocument/completion', 'completionProvider', 'completions', { context: trigger ? { triggerKind: 2, triggerCharacter: trigger } : { triggerKind: 1 } }, () => { req = b.pt; text = b.text; }); }
+      /* An error after moving on is dropped as an answer is; else complete.ts tries the words. */
+      try { res = await quittable(s.conn!.request('textDocument/completion', { ...docParams(b), context }, { timeout: timing.request })); }
       catch (e) { if (!L.isQuit(e) && moved()) return true; throw e; }
-      if (moved()) return true;   // moved on while it waited: dropped
-      answer = answerOf(b, req, start, text, res);
-      if (!showAnswer(answer, b, false)) return false;
+      if (moved()) return true;
+      answer = { ...answerOf(b, pt, start, text, res), origin };
+      if (!showFileAnswer(answer, false)) return false;
       if (E.corfu!.cands.length === 1) Complete.accept();
       return true;
     })();
@@ -2324,12 +3048,12 @@ Complete.setSource({
    or typed in (Normal state: the next insertion asks afresh). */
 const prevPostCompletion = H.postCommand;
 H.postCommand = (def, b0, failed) => {
+  const prior = asking;
   if (prevPostCompletion) prevPostCompletion(def, b0, failed);
   if (E.depth > 0) return;
-  if (answer && !mayShow(answer.b)) answer = null;
-  if (!asking) return;
-  const b = asking.b;
-  if (b.pt !== asking.pt || b.ver !== asking.ver || !mayShow(b)) cancelCompletion();
+  if (answer && (!mayShow(answer.b) || !answer.origin())) answer = null;
+  if (!asking || asking !== prior) return;
+  if (!currentCompletionAsk(asking)) cancelCompletion();
 };
 
 /* ---- Scheme and commands ---- */
@@ -2393,6 +3117,13 @@ function settingsJson(name: string, v: SchemeValue, depth = 0): unknown {
   if (items === 'improper') bad(`hold ${flat(v as SchemePair) ? L.S.write(v).slice(0, 80) + ', ' : ''}an improper list, which is no JSON (an object's keys are symbols)`);
   return bad(`hold ${L.S.write(v).slice(0, 80)}, which is no JSON`);
 }
+function hasBodyServer(b: EdBuffer) {
+  const owner = b.excerpt ? b.excerpt.source : b, bounds = owner && bodyBounds(b);
+  if (!owner || !bounds || Ed.proc.refusal() || !rootOf(owner)) return false;
+  const mode = L.call('fence-language-mode', [bounds.lang]);
+  return mode instanceof L.S.Sym && !!serverForMode(mode.name);
+}
+D('%lsp-body-server?', '', 'Is point in a local fence whose editing mode has a declared language server? Does not attach or start a process.', () => hasBodyServer(cur()));
 D('%lsp-declare', 'NAME MODES COMMAND [SETTINGS]', 'Declare the language server NAME for the major modes MODES, run as the argv COMMAND, with SETTINGS (a value, or a procedure of the root) when given (define-language-server, scm/lsp.scm).',
   ([n, m, c, st]: SchemeValue[]) => {
     const name = n instanceof L.S.Sym ? n.name : n;
@@ -2411,21 +3142,30 @@ L.addHook('find-file-hook', intern('lsp--ensure'));
 L.addHook('after-change-major-mode-hook', intern('lsp--ensure'));
 
 Ed.defineMinorMode({ name: 'eglot-mode', variable: MODE_VAR, pretty: 'Eglot',
-  doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. Visiting a file turns it on when a server is declared for the file's mode. The state is eglot-enabled.",
+  doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. In a code fence or its excerpt, toggle that occurrence instead of the note. Visiting a file turns it on when a server is declared for the file's mode. The buffer state is eglot-enabled.",
+  redirect: (b: EdBuffer, decide: (was: boolean) => boolean) => {
+    if (!inFenceBody(b)) return undefined;
+    const had = existingBody(b), on = decide(!!had);
+    try {
+      if (on) bodyFor(b, true, true);
+      else if (had) releaseBody(had);
+    } finally { if (b.excerpt) setFlag(b, !!existingBody(b)); }
+    return on;
+  },
   body: (on: boolean, b: EdBuffer) => {
     if (!on) { detach(b); return; }
     try { start(b, true); } catch (e) { setFlag(b, false); throw e; }
   } });
 
 const sessionHere = () => {
-  const s = ofBuffer.get(cur());
+  const b = cur(), s = inFenceBody(b) ? existingBody(b)?.s : ofBuffer.get(b);
   if (!s) signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
   return s!;
 };
 CMD('eglot', '', '', "Start the language server for this buffer's mode in its project, or use the one already running there. A project tool may require trust; C-g quits the wait for startup.", () => {
   const had = new Map([...sessions.values()].map(s => [s, s.state]));
   /* what is refused at once (no server, the image's replay) throws here, before any wait */
-  const s = start(cur(), true);
+  const s = bodyFor(cur(), true, true)?.s ?? start(cur(), true);
   const was = had.get(s);
   if (!was || was === 'failed') return quittable(s.launching!).then(() => false);
   Ed.message(`${label(s)}: ${s.state === 'running' ? 'already running' : s.state}`);
@@ -2448,16 +3188,19 @@ CMD('eglot-stderr-buffer', '', '', "Show the last of what this buffer's language
 });
 
 Ed.lsp = {
-  timing, uri, define, serverFor, rootOf, start, ready, shutdown, shutdownAll, reconnect, flush, languageId,
+  timing, uri, define, serverFor, rootOf, ready, shutdown, shutdownAll, reconnect, languageId,
+  start: b => bodyFor(b, true)?.s ?? start(b),
+  flush: b => {
+    flush(b);
+    if (b.excerpt) { const h = existingBody(b); if (h) flush(h.view); }
+    else for (const h of bodyHandles.values()) if (h.owner === b) flush(h.view);
+  },
   servers: () => [...servers.values()],
   sessions: () => [...sessions.values()],
   /* the suites: whether PATTERN (a server's glob, braces expanded) matches the path P; null for a pattern refused */
   globMatches: (pattern, p) => { const w = watcherOf({ globPattern: pattern }); return w ? w.alts.some(a => globMatch(a.parts, p)) : null; },
-  sessionOf: b => ofBuffer.get(b) || null,
+  sessionOf: b => bodyFor(b, false)?.s ?? ofBuffer.get(b) ?? null,
   stderr: s => (s as Session).err.slice(-STDERR_MAX),
-  diagnostics: b => {
-    const p = placed.get(b);
-    return p ? p.items.map(it => ({ start: it.start.pos, end: it.end.pos, severity: it.d.severity, message: it.d.message, source: it.d.source })) : [];
-  },
+  diagnostics: diagnosticsOf,
 };
 })();

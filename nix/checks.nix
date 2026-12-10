@@ -84,6 +84,27 @@ let
       node --test ${lib.concatMapStringsSep " " (f: "${edwin}/edwin/test/${f}") files}
       touch $out
     '';
+  lspBodies =
+    mode:
+    pkgs.runCommand "edwin-lsp-bodies-${mode}"
+      {
+        nativeBuildInputs = [
+          pkgs.nodejs
+          pkgs.pyright
+          pkgs.typescript-language-server
+        ];
+      }
+      ''
+        export HOME=$TMPDIR EDWIN_TEST_MODE=${mode} EDWIN_LSP_REAL=${lib.getExe pkgs.nil}
+        export NODE_PATH=${devDeps}/node_modules
+        export EDWIN_LSP_BODY_PYRIGHT=${lib.getExe' pkgs.pyright "pyright-langserver"}
+        export EDWIN_LSP_BODY_TYPESCRIPT=${lib.getExe pkgs.typescript-language-server}
+        node --test ${edwin}/edwin/test/lsp-body*.test.mts ${edwin}/edwin/test/lsp-xref.test.mts
+        node --test --test-name-pattern='fenced' ${edwin}/edwin/test/lsp-docs.test.mts
+        node --test --test-name-pattern='dynamic registration refuses' ${edwin}/edwin/test/lsp-watched-files.test.mts
+        node --test --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts
+        touch $out
+      '';
 in
 {
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
@@ -471,9 +492,13 @@ in
       }
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules EDWIN_LSP_REAL=${lib.getExe pkgs.nil} EDWIN_LSP_SERVERS=1
-        node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-xref.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
+        node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
         touch $out
       '';
+
+  # Markdown body documents in both evaluators, including pyright and TypeScript resolving real sibling imports.
+  edwin-lsp-bodies-direct = lspBodies "direct";
+  edwin-lsp-bodies-gen = lspBodies "gen";
 
   # Syntax trees per buffer (src/syntax.ts, Ed.syntax), with the desktop program's host.syntax stood in: fast-check
   # over edits, undo, whole-text replacement and forgotten or trimmed logs, the stand-in's text always the
