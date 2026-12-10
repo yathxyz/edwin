@@ -82,6 +82,7 @@ const [log, answers, capsArg] = process.argv.slice(2);
 const note = s => fs.appendFileSync(log, s + '\\n');
 const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n'); process.stdout.write(b); };
 const docs = new Map();
+let initialize = null;
 const readAnswer = method => JSON.parse(fs.readFileSync(answers, 'utf8'))[method];
 function rest(t, pos) {
   const lines = t.split(/\\r\\n|\\r|\\n/);
@@ -100,7 +101,11 @@ process.stdin.on('data', d => {
     buf = buf.subarray(end + 4 + n);
     note((m.method || 'answer') + ' ' + JSON.stringify(m.params === undefined ? null : m.params));
     const p = m.params || {};
-    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { capabilities: Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)) } });
+    if (m.method === 'initialize') {
+      const respond = () => send({ jsonrpc: '2.0', id: m.id, result: { capabilities: Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)) } });
+      if (readAnswer('initialize') === 'hold') initialize = respond; else respond();
+    }
+    else if (m.method === 'test/releaseInitialize') { initialize(); initialize = null; }
     else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'textDocument/didOpen') docs.set(p.textDocument.uri, p.textDocument.text);
@@ -467,10 +472,52 @@ test('a server that does not answer: C-g quits and cancels the request; past tim
   const slow = Ed.lsp.sessionOf(b);
   assert.equal(slow.state, 'starting');
   Ed.feedKey('g'); Ed.feedKey('d');
-  await until(() => slow.waiters.length > 0, 'the definition waiting for initialize');
+  await until(() => slow.waiters.size > 0, 'the definition waiting for initialize');
   await expire();
   assert.match(E.echo, /^slow in .*hang2: not ready after 0\.2 s$/);
   assert.equal(E.current, b);
+});
+
+test('startup releases each command waiter after C-g or timeout without affecting independent readiness', async t => {
+  const f = fake();
+  const pr = project('bounded-startup', { 'a.fake': 'origin\nnext\n' });
+  f.answer({ initialize: 'hold', 'textDocument/definition': { result: loc(pr['a.fake'], 1, 0) } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const b = L.call('find-file', [pr['a.fake']]);
+  const s = Ed.lsp.sessionOf(b);
+  await until(() => f.of('initialize').length === 1, 'initialize reached the server');
+  assert.equal(s.state, 'starting');
+  Ed.lsp.timing.request = 200;
+  const consumers = Promise.all([Ed.lsp.ready(s), Ed.lsp.ready(s)]);
+  const pending = () => s.waiters.size;
+  const start = async () => {
+    const before = pending();
+    feed('g d');
+    await until(() => pending() > before, 'definition waiting for initialize');
+  };
+  const afterQuit: number[] = [], afterTimeout: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    await start();
+    await keys('C-g');
+    assert.equal(E.echo, 'Quit');
+    afterQuit.push(pending());
+    await start();
+    t.mock.timers.tick(Ed.lsp.timing.request);
+    await done();
+    assert.match(E.echo, /not ready after 0\.2 s$/);
+    afterTimeout.push(pending());
+  }
+  assert.equal(f.of('textDocument/definition').length, 0, 'only initialization was sent');
+  await start();
+  s.conn.notify('test/releaseInitialize');
+  await consumers;
+  await done();
+  t.mock.timers.reset();
+  assert.equal(pending(), 0, 'both independent consumers and the waiting command settled on initialize');
+  assert.equal(f.of('textDocument/definition').length, 1, 'only the surviving command was sent');
+  assert.deepEqual(lineCol(b), [1, 0]);
+  assert.deepEqual({ afterQuit, afterTimeout }, { afterQuit: Array(12).fill(2), afterTimeout: Array(12).fill(2) },
+    'only the two independent waiters survive throughout startup');
 });
 
 test('xref-go-back skips the place of a killed buffer', async () => {

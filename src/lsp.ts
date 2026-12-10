@@ -117,7 +117,7 @@ interface Session extends LspSession {
   gen: number;
   timer: ReturnType<typeof setTimeout> | null;
   idle: ReturnType<typeof setTimeout> | null;
-  waiters: { resolve: () => void; reject: (e: unknown) => void }[];
+  waiters: Set<{ resolve: () => void; reject: (e: unknown) => void }>;
   err: string;
   done: Promise<void> | null;
   /* what the server last published, by absolute path */
@@ -358,8 +358,8 @@ function projectOf(f: EdHostFiles, file: string) {
 /* ---- a session's server ---- */
 
 function settleWaiters(s: Session, err?: unknown) {
-  const ws = s.waiters; s.waiters = [];
-  for (const w of ws) { if (err === undefined) w.resolve(); else w.reject(err); }
+  for (const w of s.waiters) { if (err === undefined) w.resolve(); else w.reject(err); }
+  s.waiters.clear();
 }
 function clearTimers(s: Session) {
   if (s.timer) { clearTimeout(s.timer); s.timer = null; }
@@ -1002,18 +1002,25 @@ function open(server: LspServer, root: string, interactive: boolean): Session {
   const s: Session = {
     key: `${server.name}\0${root}`, name: server.name, root, argv: server.argv.slice(), settings, state: 'starting', proc: null,
     conn: null, capabilities: null, buffers: new Set(), restarts: 0, started: 0, why: null, gen: 0, timer: null,
-    idle: null, waiters: [], err: '', done: null, diags: new Map(), diagUnits: 0, watched: new Map(), watchCount: 0, launching: null,
+    idle: null, waiters: new Set(), err: '', done: null, diags: new Map(), diagUnits: 0, watched: new Map(), watchCount: 0, launching: null,
   };
   sessions.set(s.key, s);
   void launch(s, abandon(s), interactive);
   Ed.message(`${label(s)}: starting`);
   return s;
 }
-/* A promise that settles when S's server has been initialized, or rejects when it is shut down or gives up. */
-function ready(s: Session): Promise<void> {
-  if (s.state === 'running') return Promise.resolve();
-  if (s.state === 'failed' || s.state === 'stopping' || s.state === 'stopped') return Promise.reject(lspError(`${label(s)}: ${s.state}`));
-  return new Promise((resolve, reject) => { s.waiters.push({ resolve, reject }); });
+/* Wait for initialization, shutdown or failure. A command or background read supplies WAIT for a bounded,
+   cancellable subscription; timing out or quitting it must not cancel initialization or anyone else's wait. */
+async function ready(s: Session, wait?: typeof quittable): Promise<void> {
+  if (s.state === 'running') return;
+  if (s.state === 'failed' || s.state === 'stopping' || s.state === 'stopped') throw lspError(`${label(s)}: ${s.state}`);
+  const w = Promise.withResolvers<void>();
+  s.waiters.add(w);
+  if (!wait) return w.promise;
+  const ms = timing.request;
+  const timer = setTimeout(() => w.reject(lspError(`${label(s)}: not ready after ${ms / 1000} s`)), ms);
+  try { await wait(Object.assign(w.promise, { cancel: () => w.reject(lspError(`${label(s)}: cancelled`)) })); }
+  finally { clearTimeout(timer); s.waiters.delete(w); }
 }
 /* S shut down and started afresh (with its server's argv as declared now), its buffers attached to the new
    session. A session of the root and server made while S shut down (eglot in another buffer, a second reconnect)
@@ -1216,11 +1223,7 @@ function docParams(b: EdBuffer) {
 async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable): Promise<Session> {
   const s = ofBuffer.get(b);
   if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
-  if (s.state !== 'running') {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const bound = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(lspError(`${label(s)}: not ready after ${timing.request / 1000} s`)), timing.request); });
-    try { await wait(Promise.race([ready(s), bound])); } finally { clearTimeout(timer!); }
-  }
+  if (s.state !== 'running') await ready(s, wait);
   if (!(s.capabilities || {})[cap]) return signal('user-error', `${s.name} gives no ${what}`);
   return s;
 }
@@ -2625,10 +2628,10 @@ CMD('consult-eglot-symbols', '', '', "Visit a symbol of the workspace, chosen fr
 
 /* ---- completion ---- */
 
-/* An answer keeps at most COMPLETION_MAX items and the popup shows at most COMPLETION_SHOWN; an item whose text (or
-   an other edit's) is past COMPLETION_TEXT_MAX characters, or with more than COMPLETION_EDITS_MAX other edits, is
-   left out; a label is cut at LABEL_MAX characters and its annotation at ANN_MAX. A word is looked for at most
-   WORD_MAX characters back from point. */
+/* Inspect the first COMPLETION_MAX entries and show at most COMPLETION_SHOWN. Bound label, filter, sort,
+   detail and edit text to COMPLETION_TEXT_MAX UTF-16 units before processing: drop an oversized item,
+   or just omit its detail. The display label is cut at LABEL_MAX and its annotation at ANN_MAX.
+   A word is looked for at most WORD_MAX characters back from point. */
 const COMPLETION_MAX = 5000, COMPLETION_SHOWN = 200, COMPLETION_TEXT_MAX = 10_000, COMPLETION_EDITS_MAX = 100, LABEL_MAX = 200, ANN_MAX = 80, WORD_MAX = 256;
 /* LSP's CompletionItemKind, the annotation of an item with no detail. */
 const KINDS = ['', 'text', 'method', 'function', 'constructor', 'field', 'variable', 'class', 'interface', 'module', 'property', 'unit', 'value', 'enum', 'keyword', 'snippet', 'color', 'file', 'reference', 'folder', 'enum member', 'constant', 'struct', 'event', 'operator', 'type parameter'];
@@ -2699,14 +2702,18 @@ function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): Completi
   if (!it || typeof it !== 'object') return null;
   const o = it as { label?: unknown; filterText?: unknown; sortText?: unknown; insertText?: unknown; insertTextFormat?: unknown; insertTextMode?: unknown;
     textEdit?: unknown; textEditText?: unknown; additionalTextEdits?: unknown; command?: unknown; detail?: unknown; kind?: unknown };
-  if (typeof o.label !== 'string') return null;
-  const label = oneLine(o.label, LABEL_MAX);
+  const raw = o.label;
+  if (typeof raw !== 'string' || raw.length > COMPLETION_TEXT_MAX) return null;
+  const filter = typeof o.filterText === 'string' ? o.filterText : raw, sort = typeof o.sortText === 'string' ? o.sortText : raw;
+  if (filter.length > COMPLETION_TEXT_MAX || sort.length > COMPLETION_TEXT_MAX) return null;
+  const label = oneLine(raw, LABEL_MAX);
   if (!label) return null;
-  const key = (typeof o.filterText === 'string' ? o.filterText : o.label).toLowerCase(), sort = typeof o.sortText === 'string' ? o.sortText : o.label;
-  const detail = typeof o.detail === 'string' ? oneLine(o.detail, ANN_MAX) : '';
+  const key = filter.toLowerCase();
+  if (key.length > COMPLETION_TEXT_MAX) return null;
+  const detail = typeof o.detail === 'string' && o.detail.length <= COMPLETION_TEXT_MAX ? oneLine(o.detail, ANN_MAX) : '';
   const kind = typeof o.kind === 'number' && Number.isInteger(o.kind) && o.kind > 0 && o.kind < KINDS.length ? KINDS[o.kind] : '';
   const ann = detail || kind;
-  let text = typeof o.insertText === 'string' ? o.insertText : o.label, range: LspRange | null = null;
+  let text = typeof o.insertText === 'string' ? o.insertText : raw, range: LspRange | null = null;
   if (mode !== 'file') {
     /* For bodies, never even parse server edit coordinates or commands. */
     const plain = mode === 'body' && (o.insertText == null || typeof o.insertText === 'string') &&
@@ -2748,7 +2755,10 @@ function answerOf(b: EdBuffer, req: number, start: number, text: string, res: un
     'insertTextFormat' in defaults && defaults.insertTextFormat !== 1 || 'insertTextMode' in defaults && defaults.insertTextMode !== 1);
   const mode = !body ? 'file' : defaultEdit ? 'body-read-only' : 'body';
   const items: CompletionItem[] = [];
-  for (const it of list) { if (items.length >= COMPLETION_MAX) break; const x = itemOf(it, mode); if (x) items.push(x); }
+  for (let i = 0, n = Math.min(list.length, COMPLETION_MAX); i < n; i++) {
+    const x = itemOf(list[i], mode);
+    if (x) items.push(x);
+  }
   const by = (a: string, c: string) => (a < c ? -1 : a > c ? 1 : 0);
   items.sort((x, y) => by(x.sort, y.sort) || by(x.label, y.label));
   return { b, req, start, head: text.slice(start, req), text, items, incomplete: obj?.isIncomplete === true };
