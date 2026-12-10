@@ -39,6 +39,7 @@ export interface ClientOptions { kind?: string; cid?: string; device?: string; r
 export interface Waiter { pred: (m: Msg) => boolean; resolve: (m: Msg) => void; reject: (e: Error) => void }
 /* What open collects. */
 export interface OpenResult {
+  buf?: string; // canonical shared ID from opened, not necessarily the requested filename
   text: string | null; ver: number | null; meta: Msg | null;
   edits: Msg[]; acks: Msg[]; error: Msg | null; moved: string | null;
 }
@@ -212,7 +213,7 @@ export class EditClient {
       else if (m.t === 'ack') out.acks.push(m);
       else if (m.t === 'moved') { out.moved = m.to; return out; }
       else if (m.t === 'meta') out.meta = m;
-      else if (m.t === 'opened') { out.ver = m.ver; return out; }
+      else if (m.t === 'opened') { out.buf = m.buf; out.ver = m.ver; return out; }
     }
   }
   seqs = new Map<string, number>();

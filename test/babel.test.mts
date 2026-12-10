@@ -369,8 +369,10 @@ test('tangle protects the target across journal and file waits; linked operands 
       const source = path.join(d.root, 'outside.md'), dest = path.join(d.dirs.config, 'authorized');
       const text = `~~~text {tangle=${dest}}\nfrom the read-only note\n~~~\n`;
       fs.writeFileSync(source, text);
-      assert.match((await tangler.open(source)).meta!.readOnly, /outside the writable paths/);
-      const reply = await tangler.reviewedTangle({ buf: source, cmd: 'babel-tangle' }, [dest]);
+      const opened = await tangler.open(source);
+      assert.match(opened.meta!.readOnly, /outside the writable paths/);
+      assert.ok(opened.buf);
+      const reply = await tangler.reviewedTangle({ buf: opened.buf, cmd: 'babel-tangle' }, [dest]);
       assert.equal(reply.error, undefined, JSON.stringify(reply.error));
       assert.equal(fs.readFileSync(dest, 'utf8'), 'from the read-only note\n');
       assert.equal(fs.readFileSync(source, 'utf8'), text);
