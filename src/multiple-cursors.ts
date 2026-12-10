@@ -21,7 +21,12 @@ interface EdHooks {
 }
 interface EdApi {
   applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void): void;
-  applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[]): void;
+  applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEditPin): void;
+}
+interface EdBufferEditPin {
+  readonly buffer: EdBuffer;
+  readonly version: number;
+  validate(staged?: boolean): void;
 }
 interface EdCursorPatch { pos: number; del: number; ins: string; target: number }
 type CursorKillState = Pick<EdState, 'killRing' | 'killIdx' | 'registers'>;
@@ -570,6 +575,10 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
 const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
+  'query-replace', 'replace-string', 'evil-ex-substitute', 'evil-ex-repeat-substitute',
+  'evil-search-forward', 'evil-search-backward', 'evil-search-next', 'evil-search-previous',
+  'evil-search-word-forward', 'evil-search-word-backward', 'evil-ex-nohighlight',
+  'occur', 'highlight-all',
   'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
   'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
   'revert-buffer-with-coding-system', 'set-buffer-file-coding-system',

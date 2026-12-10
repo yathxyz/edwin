@@ -43,6 +43,7 @@ if (withScheme) { load('scheme'); load('runtime'); }
    not evaluated as a string by the engine. */
 if (lexSource) vm.runInThisContext(lexSource, { filename: path.join(SRC, 'editor-core.ts') + ':lex' });
 load('pool');
+load('search-matches');
 const { codecModule, workerPrims, workerMain } = (globalThis as CoreGlobal).EdPoolWorker;
 
 /* What workerMain expects of its realm: the browser worker's self, as a plain object. */

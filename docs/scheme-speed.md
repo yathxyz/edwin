@@ -523,6 +523,16 @@ Scheme bulk combinators handle column maxima and row traversal. Scheme
 still decides which rows form a table, padding, alignment and point
 placement, and uses one existing `replace-region` to commit.
 
+The `scheme-search` cold-profile trial found about 26 ms of V8 tier-up
+compilation in an instrumented first key, concentrated in width reduction
+and formatting. A prototype changed neither boot nor buffer open and timed
+at 10.73–12.02 ms direct / 12.32–12.75 ms generator on the existing
+2,000-row distinct fixture. On a four-column mix with Unicode, escaped
+pipes and ragged rows, it reached 15.89–16.97 / 16.30–17.19 ms in fresh
+processes, with identical output and caret placement. Not shipped: it did
+not reliably clear 16 ms. A warm-up risks moving the stall to opening a
+buffer; asynchronous work would need to revalidate the table before commit.
+
 ## Local Ex options and buffer cycling
 
 `test/scheme-medium-bench.mts MODE ex-local`; values are median milliseconds.
@@ -724,3 +734,93 @@ top/bottom recentering. `window-row-count`, `scroll-window-by-lines` and
 `recenter-point` expose those operations, keeping comparison panes and display
 updates native. Read-only uses the existing predicate and setter. Evil `C-y`
 keeps its native clipboard gesture path.
+
+## Incremental search
+
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE isearch`.
+Headless key to idle, 21 samples after four warm-ups; median (p95), ms:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Start | 0.020 (0.046) → 0.102 (0.205) | 0.024 (0.053) → 0.154 (0.323) |
+| Near hit | 0.008 (0.084) → 0.111 (1.013) | 0.011 (0.092) → 0.101 (0.480) |
+| Repeat | 0.007 (0.012) → 0.074 (0.561) | 0.009 (0.015) → 0.065 (0.410) |
+| Miss on 4 MiB | 0.167 (0.171) → 1.756 (6.462) | 0.169 (0.175) → 1.376 (3.229) |
+| Accept | 0.010 (0.016) → 0.059 (0.094) | 0.013 (0.021) → 0.104 (0.129) |
+
+The first port's direct-mode 4 MiB miss reached 16.347 ms p95. The final
+iterator retains the 2 KiB near probe but scans further forward in 64 KiB
+rope slices, reporting progress in bounded batches. It does not flatten a
+recently edited buffer. Scheme owns the key stack, wrap, repeat and exit;
+the host supplies raw input events, revision-bound matches and display.
+
+## Replace commands
+
+`test/search-bench.mts MODE replace`, 200 lines and 400 matches. Headless
+median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Ex substitute, RET | 0.416 (1.490) → 5.531 (10.728) | 0.288 (0.833) → 2.661 (7.853) |
+| Ex confirm next | — → 0.046 (0.073) | — → 0.035 (0.040) |
+| Ex confirm all | — → 6.368 (8.286) | — → 2.867 (5.857) |
+| Query replace all | — → 5.155 (11.349) | — → 3.125 (8.148) |
+
+Query replace and the Ex `c` confirmation did not exist before. Both
+accumulate a checked plan in original coordinates; C-g discards it, and
+the other exits publish with `apply-buffer-edits!` once. The existing Ex
+parser and Vim replacement-template grammar supply typed fields and expanded
+capture strings; they do not choose matches or edit buffers.
+
+## Vim search motions
+
+`test/search-bench.mts MODE evil` on a short buffer; median (p95) ms:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `*` | 0.066 (0.143) → 0.312 (1.484) | 0.073 (0.159) → 0.263 (0.637) |
+| `#` | 0.037 (0.121) → 0.209 (0.688) | 0.031 (0.095) → 0.200 (0.833) |
+| `n` | 0.026 (0.322) → 0.120 (0.425) | 0.025 (0.318) → 0.136 (0.500) |
+| `N` | 0.021 (0.152) → 0.149 (0.585) | 0.022 (0.156) → 0.153 (0.430) |
+| `/` preview key | 0.020 (0.047) → 0.069 (0.246) | 0.019 (0.039) → 0.063 (0.366) |
+| `/` RET | 0.025 (0.034) → 0.154 (0.850) | 0.025 (0.139) → 0.102 (0.497) |
+| `?` RET | 0.024 (0.128) → 0.139 (0.667) | 0.025 (0.135) → 0.089 (0.613) |
+
+Fixed word patterns keep the rope path, including case folding at chunk
+boundaries. On each typed key the preview samples only patterns safe on the
+editor thread; other patterns use a deadline-limited worker on RET.
+Accepted highlights are a bounded sample in the originating window.
+Redisplay never executes a user-supplied regexp.
+
+## Occur and highlight-all
+
+`test/search-bench.mts MODE reports`, 200 lines with two matches each.
+These commands have no native baseline. Median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Occur, open matching-line picker | 3.818 (7.304) | 1.757 (6.670) |
+| Highlight-all, install 400 spans | 0.905 (12.517) | 0.371 (0.739) |
+
+Occur shows up to 1,000 distinct matching lines in source order. The
+selected row is checked against the original revision before moving point.
+Highlight-all installs up to 3,000 spans in one window and uses no
+additional host primitive.
+
+## Search review follow-up
+
+The benchmark now checks the failing state on a 4 MiB miss, the next match
+after a confirmation, and the actual `/` preview span. Same Node invocation
+and sample counts as above; median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Isearch miss, 4 MiB (including input turns) | 5.666 (7.263) | 6.215 (7.665) |
+| Ex confirm next | 0.062 (0.077) | 0.048 (0.164) |
+| `/` preview key | 0.073 (0.181) | 0.068 (0.170) |
+| Ex substitute, 400 changes | 8.658 (15.503) | 5.089 (13.301) |
+| Ex confirm all, 400 changes | 6.538 (11.714) | 2.236 (12.403) |
+| Query replace all, 400 changes | 4.837 (12.004) | 1.906 (5.202) |
+
+The 400-change Ex cases reached 20–28 ms p95 in an earlier run of the
+review changes; the byte-preserving commit still runs as one atomic batch.

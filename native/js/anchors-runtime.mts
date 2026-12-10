@@ -109,8 +109,8 @@ export function installStandaloneAnchors(protectedPath: (file: string) => boolea
     s.dirty = true;
     if (origin === 'disk' && !b.modified) flush(b, s);
   };
-  hooks.edited = (b, entry) => {
-    edited?.(b, entry);
+  hooks.edited = (b, entry, batch) => {
+    edited?.(b, entry, batch);
     // Workspace edits announce their ops after this hook. A wholesale disk reload has no log entry.
     if (entry || b.log.at(-1)?.v === b.ver) return;
     const s = existing(b);

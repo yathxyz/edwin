@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
-const { Ed, E, L, ev, command, paste, groups } = await excerptFixture();
+const { ed, Ed, E, L, ev, command, paste, groups } = await excerptFixture();
 const file = (name: string) => join(Ed.host.files.cwd, name);
 
 test('neither commands, bulk edits, writable overrides nor save hooks get authority over an excerpt list', async () => {
@@ -65,4 +65,40 @@ test('a queued or prepared recipe cannot authorize a different occurrence after 
   Ed.applyOps(b, [[0, 5, '']], 'remote');
   assert.throws(() => L.call('compose-excerpts', ['Stale', pieces]), /source changed/i);
   assert.equal(Ed.getBuffer('Stale'), null);
+});
+
+test('search reports use a live excerpt list but replacing commands refuse even on a miss', async () => {
+  const a = Ed.getBufferCreate('search list source');
+  a.text = 'hit here\nhidden hit\n';
+  const v = L.call('compose-excerpts', ['Search List', L.list([a, 1, 10], '---\n', [a, 1, 10])]);
+  Ed.setWindowBuffer(v);
+  ev('(evil-emacs-state)');
+  const before = a.text, history = groups(a);
+  await ed.keys('C-s h i t RET');
+  assert.equal(v.pt, 3);
+  await ed.keys('<cmd:highlight-all> h i t RET');
+  assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 2);
+  await ed.keys('<cmd:occur> h i t RET');
+  assert.deepEqual(Ed.miniCandidates(), ['1: hit here', '3: hit here']);
+  await ed.keys('C-n RET');
+  assert.equal(v.pt, 13);
+  for (const name of ['query-replace', 'replace-string']) {
+    await command(name);
+    assert.match(E.echo, /excerpt list is read-only/i, name);
+    assert.equal(E.mini, null);
+  }
+  for (const name of ['query-replace', 'replace-string'])
+    assert.throws(() => L.call(name, ['absent', 'new']), /excerpt list is read-only/i);
+  assert.throws(() => L.call('replace-match', ['new']), /excerpt list is read-only/i);
+  ev('(evil-normal-state)');
+  for (const input of [':%s/hit/new/gc\n', ':%s/absent/new/e\n', ':%s/hit/new/n\n', ':&\n']) {
+    await ed.type(input);
+    const observed = [E.echo, E.prompt];
+    if (E.prompt !== null) await ed.keys('C-g');
+    assert.match(observed[0], /excerpt list is read-only/i, input);
+    assert.equal(observed[1], null, 'must not offer confirmation');
+  }
+  assert.equal(v.text, 'hit here\n---\nhit here\n');
+  assert.equal(a.text, before);
+  assert.equal(groups(a), history);
 });

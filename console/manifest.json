@@ -23,6 +23,7 @@
   "src/stack.js",
   "src/ai.js",
   "src/evil-ex.js",
+  "src/search-matches.js",
   "src/markdown.js",
   "src/markdown-outline.js",
   "src/notes.js",
@@ -69,6 +70,7 @@
  ],
  "scm": [
   "scm/emacs.scm",
+  "scm/search.scm",
   "scm/appearance.scm",
   "scm/pickers.scm",
   "scm/picker-project.scm",

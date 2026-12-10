@@ -343,7 +343,7 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     if (enabled() && eligible(b) && b.rope.length <= MAX_TEXT) open(b, b.file!);
     saveAll();
   };
-  hooks.edited = (b, entry) => { edited?.(b, entry); observed(b, entry); };
+  hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); observed(b, entry); };
   hooks.applied = (b, ops, origin) => {
     applied?.(b, ops, origin);
     const s = tracked.get(b);

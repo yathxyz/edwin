@@ -15,8 +15,8 @@ let lastError: (() => void) | undefined;
 H.lineAdornments = b => overlays.get(b);
 H.schemeHighlight = b => highlighted?.buf === b && highlighted.ver === b.ver ? highlighted.range : null;
 const previousEdit = H.edited;
-H.edited = (b, edit) => {
-  previousEdit?.(b, edit);
+H.edited = (b, edit, batch) => {
+  previousEdit?.(b, edit, batch);
   const rows = overlays.get(b);
   if (!rows) return;
   if (!edit) { overlays.delete(b); return; }

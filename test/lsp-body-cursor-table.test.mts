@@ -121,6 +121,80 @@ async function openFence(name: string, excerpt: boolean, lines: string[], at: st
 
 for (const excerpt of [false, true]) {
   const surface = excerpt ? 'excerpt' : 'inline';
+  test(`${surface}: incremental search remains in the LSP document and publishes no change`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(display "😀 sentinel")', '(target first)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-search', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    b.pt = point(b, 'sentinel');
+    await key('<cmd:isearch-forward>');
+    for (const k of 'target') await key(k);
+    await key('RET');
+    checkText(start);
+    assert.equal(b.pt, point(b, 'target first') + 'target'.length);
+    assert.deepEqual(changes(), []);
+    await checkHover(1, 7);
+  });
+
+  test(`${surface}: query-replace and Ex publish only committed logical edits to the server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel sentinel sentinel)'];
+    const { b, checkText, changes, checkChange, checkHover } = await openFence(surface + '-replace', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    await key('<cmd:query-replace>');
+    for (const k of [...'sentinel', 'RET', ...'first', 'RET', 'y', 'q']) await key(k);
+    const queried = ['(list first sentinel sentinel)'];
+    checkText(queried);
+    await checkChange(queried);
+    ev('(evil-normal-state)');
+    for (const k of [...':%s/sentinel/final/gc', 'RET', 'y', 'C-g']) await key(k);
+    checkText(queried);
+    assert.equal(changes().length, 1);
+    for (const k of [...':%s/sentinel/final/gc', 'RET', 'a']) await key(k);
+    const replaced = ['(list first final final)'];
+    checkText(replaced);
+    const sentChanges = changes();
+    assert.equal(sentChanges.length, 2);
+    assert.deepEqual(sentChanges[1].contentChanges, [{ text: replaced[0] }]);
+    b.pt = point(b, 'final');
+    await checkHover(0, 12);
+  });
+
+  test(`${surface}: Vim search stays inside the attached logical document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel target)', '(target)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-vim-search', excerpt, start, 'sentinel');
+    ev('(evil-normal-state)');
+    for (const k of [...'/target', 'RET']) await key(k);
+    assert.equal(b.pt, point(b, 'target)'), E.echo);
+    await key('n');
+    assert.equal(b.pt, point(b, '(target)') + 1);
+    await key('n');
+    assert.equal(b.pt, point(b, 'target)'), E.echo);
+    checkText(start);
+    assert.deepEqual(changes(), []);
+    await checkHover(0, 15);
+  });
+
+  test(`${surface}: occur and highlight-all enumerate only the attached logical document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel target)', '(target)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-search-reports', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    await key('<cmd:highlight-all>');
+    for (const k of [...'target', 'RET']) await key(k);
+    assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 2, E.echo);
+    await key('<cmd:occur>');
+    for (const k of [...'target', 'RET']) await key(k);
+    assert.deepEqual(Ed.miniCandidates(), ['1: (list sentinel target)', '2: (target)'], E.echo);
+    await key('C-n');
+    await key('RET');
+    assert.equal(b.pt, point(b, '(target)') + 1);
+    checkText(start);
+    assert.deepEqual(changes(), []);
+    await checkHover(1, 1);
+  });
+
   test(`${surface}: cursor sets use visible coordinates without granting a fence edit`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(display "😀 sentinel")', '  target first', '  target second', '  target third'];

@@ -40,6 +40,13 @@ import '../src/side-diff-algorithm.ts';
 const { job: sideDiffJob } = globalThis.EdSideDiffAlgorithm;
 export { sideDiffJob as 'side-diff' };
 
+/* Loaded as a classic script in worker.mts, like the lexer below. */
+interface SearchJobRealm { EdSearchMatchJob(job: unknown): unknown }
+function searchMatchJob(job: unknown) {
+  return (globalThis as typeof globalThis & SearchJobRealm).EdSearchMatchJob(job);
+}
+export { searchMatchJob as 'search-matches' };
+
 /* What a job gets besides its arguments (see above); A is the type of the shared args of a map. */
 export interface JobCtx<A = unknown> {
   buffer(id: string): string;
@@ -111,10 +118,8 @@ export function grep(it: { text?: string; id?: string; from?: number; to?: numbe
   return { hits: Int32Array.from(hits), truncated: n >= ctx.args.max };
 }
 
-/* Jobs the core's browser files define by source (evil-ex.ts subst, ai.ts gptel-grep)
-   and no file here provides: in edwind they run on the main thread, as when the pool is off. To move
-   one to the threads, export a worker implementation and take its name off this list. */
-export const LOCAL_ONLY = ['subst', 'gptel-grep'];
+/* Jobs defined only by the core run on the editor thread in edwind. */
+export const LOCAL_ONLY = ['gptel-grep'];
 
 /* Jobs of other server modules, one line each, added by their owners:
    export * from './notes-job.mts'; */

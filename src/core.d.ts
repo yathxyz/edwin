@@ -1295,16 +1295,25 @@ interface EdMini {
   pending?: Promise<void> | null;
 }
 interface EdPrescientState { tick: number; kinds: Record<string, Record<string, [number, number]>> }
-/* E.isearch: an incremental search in progress. */
+/* Display of a recursive search; command state (keys, retries, history) is Scheme-owned. */
 interface EdIsearch {
   dir: number;
   str: string;
-  origin: number;
-  stack: unknown[];
+  literalCase: 'sensitive' | 'insensitive' | 'smart' | null;
   failing: boolean;
   wrapped: boolean;
   match: [number, number] | null;
-  [field: string]: unknown;
+  b: EdBuffer;
+  w: EdWindow | null;
+  ver: number;
+}
+interface EdSearchPaint {
+  b: EdBuffer;
+  ver: number;
+  spans: [number, number][];
+  current: [number, number] | null;
+  option: string | null;
+  restriction: EdBuffer['restriction'];
 }
 
 /* ---------- editor: redisplay ---------- */
@@ -1349,12 +1358,10 @@ interface EdRenderOpts {
   primaryRegion?: EdRenderCursor | null;
   [opt: string]: unknown;
 }
-/* What hooks.look gives a window: the cursor, highlights and the echo/modeline parts the modes add. */
+/* What hooks.look gives a window: cursor and echo/modeline parts the modes add. */
 interface EdLook {
   cursor?: string;
   onChar?: boolean;
-  hl?: unknown;
-  current?: unknown;
   tag?: string;
   state?: string;
   extra?: string;
@@ -1435,7 +1442,6 @@ interface EdState {
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
-  lastSearch: string;
   goalCol: number | null;
   inhibitRO: boolean;
   pasteText: string;
@@ -1476,9 +1482,6 @@ interface EdState {
   evil?: boolean;
   registers: Record<string, EdRegister | undefined>;
   search: { pattern: string | null; dir: number } & Record<string, unknown>;
-  hlOff?: boolean;
-  preview?: unknown;
-  searchHistory?: string[];
   exHistory?: string[];
   dotLast?: unknown;
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
@@ -1488,8 +1491,7 @@ interface EdState {
   countStr?: string;
   register?: string | null;
   opShow?: string;
-  ex?: { lines: [number, number] | null; arg: string | null; bang: boolean; name: string; line: string } & Record<string, unknown> | null;
-  lastSub?: unknown;
+  ex?: { owner: EdBuffer; lines: [number, number] | null; arg: string | null; bang: boolean; name: string; line: string } & Record<string, unknown> | null;
   oneShot?: unknown;
   aux: Map<string, EdKeymap>;
   blockCols?: { buffer: EdBuffer; beg: number; end: number; c1: number; c2: number; l1: number; l2: number; rows?: [number, number][] } | null;
@@ -1799,7 +1801,6 @@ interface EdApi {
   changedSince(b: EdBuffer, ver: number): boolean;
   installLex(b: EdBuffer, ver: number, cls: Uint8Array | number[], d: unknown, dialect: string): void;
   metrics(w: EdWindow): EdMetrics;
-  lastMatch(str: string, re: RegExp, from: number, len: number, win?: number): number;
   /* text helpers: T is a string or a rope */
   bol(t: EdPhysicalText, p: number): number;
   eol(t: EdPhysicalText, p: number): number;
@@ -1923,10 +1924,12 @@ interface EdApi {
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;
+  runInlineCommand(def: SchemeValue): Promise<void> | null;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
-  isearch(dir: number): Promise<void>;
+  searchPaint: WeakMap<EdWindow, EdSearchPaint>;
+  searchPreviewPaint: WeakMap<EdWindow, EdSearchPaint>;
   /* redisplay */
   render(): void;
   /* the lines, or their HTML joined when neither lines nor runs are wanted */
@@ -2783,11 +2786,9 @@ interface EvilCoreApi {
 }
 interface EvilExApi {
   vimRegex(pat: string): RegExp;
-  findMatch(t: EdText, re: RegExp, from: number, dir: number, wrap?: boolean): { s: number; e: number; [k: string]: unknown } | null;
   exExecute(line: string): Promise<unknown>;
   parseRange(b: EdBuffer, s: string): unknown;
   resolveEx(name: string): unknown;
-  substituteText(seg: string, reSource: string, reFlags: string, rep: string, g: boolean, inner?: unknown): unknown;
 }
 /* complete.ts: the in-buffer completion popup (corfu). */
 interface CompleteApi {

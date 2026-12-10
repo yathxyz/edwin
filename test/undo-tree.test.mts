@@ -72,8 +72,8 @@ test('a same-text replacement preserves the undo parent and both redo branches',
   await ed.keys('u');
   const fork = tree.current(b), ver = b.ver;
   await ed.type('0');
-  // M-% calls replace-match through the user command loop, not a direct Scheme evaluation.
-  await ed.keys('M-%'); await ed.type('x\nx\n');
+  // Accept a same-text replacement through the interactive command loop.
+  await ed.keys('M-%'); await ed.type('x\nx\n'); await ed.keys('!');
   assert.equal(b.text, 'x'); assert.ok(b.ver > ver);
   assert.equal(tree.current(b), fork);
   await ed.keys('u'); assert.equal(b.text, '');
