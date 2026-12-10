@@ -85,3 +85,15 @@ test('guarded receipt eviction cannot reopen an accepted command ID at a newer b
   assert.equal(await buffers.seq.guardedEdit(r.c, change(2, 1)), 2);
   assert.equal(sb.ver, 1026); assert.equal(sb.text, 'a');
 });
+
+test('a refused command consumes its number without creating a receipt or an undo group', async t => {
+  const { buf, buffers, session } = await fixture(t, 'refused-number.md'), a = session();
+  await a.c.onOpen({ t: 'open', buf });
+  const sb = buffers.get(buf);
+  const command = (n: number, base: number): GuardedEditMsg => ({ t: 'guarded-edit', buf, incarnation: sb.incarnation,
+    rid: String(n), base, ops: [[0, 'a', 'b']], undo: { g: 'guarded-' + n } });
+  await assert.rejects(buffers.seq.guardedEdit(a.c, command(3, 10)), { code: 'stale_base' });
+  for (const n of [2, 3]) await assert.rejects(buffers.seq.guardedEdit(a.c, command(n, 0)), { code: 'stale_base' });
+  assert.equal(sb.ver, 0); assert.equal(sb.text, 'a');
+  assert.equal(await buffers.seq.guardedEdit(a.c, command(4, 0)), 1);
+});

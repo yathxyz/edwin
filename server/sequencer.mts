@@ -41,7 +41,8 @@ export interface UndoGroup { cid: string | null; g: string | number }
 const originOf = (by: By) => (by.kind === 'disk' ? 'disk' : by.kind === 'server' ? 'server' : by.kind === 'agent' ? 'agent' : 'remote');
 
 interface GuardedResult { rid: number; fingerprint: string; ver: number }
-interface GuardedReceipts { recent: Map<string, GuardedResult>; latest: Map<string, GuardedResult> }
+interface GuardedWriter { seen: number; last?: GuardedResult }
+interface GuardedReceipts { recent: Map<string, GuardedResult>; writers: Map<string, GuardedWriter> }
 const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringify([msg.base, msg.ops, msg.undo.g, msg.undo.of]));
 const batchLine = ({ ver, cid, seq, by, ops, undo, at, guarded }: HistEntry): BatchLine =>
   ({ t: 'b', ver, cid, seq, by, ops, undo, at, guarded });
@@ -243,7 +244,6 @@ export class Sequencer {
     if (!client.guardedEdits)
       throw new ProtoError('bad_request', 'guarded-edit requires an editor frame that negotiated it');
     const { buf, incarnation, base, rid, ops, undo } = msg;
-    if (wireBytes > CLIENT_QUEUE_CAP) throw new ProtoError('too_large', 'guarded edit exceeds the encoded byte budget');
     const { server } = client, buffers = server.buffers;
     const sb = buffers.byId.get(buf);
     if (!sb) throw unsubscribed(buf);
@@ -252,20 +252,28 @@ export class Sequencer {
     if (!Number.isSafeInteger(n) || n < 1 || String(n) !== rid)
       throw new ProtoError('bad_request', 'guarded-edit rid must be a positive decimal safe integer');
     const writer = client.cid!, key = `${writer}:${rid}`;
+    let admitted = false;
     for (;;) {
       if (server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
       buffers.checkGrant(sb, grant);
       if (sb.id !== buf) throw unsubscribed(buf);
       if (sb.incarnation !== incarnation) throw new ProtoError('stale_base', 'source incarnation changed');
-      const results = this.guardedResults.get(sb);
-      const high = results?.latest.get(writer);
-      const known = high?.rid === n ? high : results?.recent.get(key);
+      let cache = this.guardedResults.get(sb);
+      if (!cache) this.guardedResults.set(sb, cache = { recent: new Map(), writers: new Map() });
+      let clock = cache.writers.get(writer);
+      if (!clock) cache.writers.set(writer, clock = { seen: 0 });
+      const known = clock.last?.rid === n ? clock.last : cache.recent.get(key);
+      if (!known && (n < clock.seen || n === clock.seen && !admitted)) {
+        buffers.checkSourceWrite(sb, grant, undefined, 'guarded'); // report quarantine or lost permission first
+        throw new ProtoError('stale_base', 'guarded-edit rid was already seen and has no retained receipt');
+      }
+      if (!known) { clock.seen = n; admitted = true; } // consume the ID even on refusal or cancellation
+      if (wireBytes > CLIENT_QUEUE_CAP) throw new ProtoError('too_large', 'guarded edit exceeds the encoded byte budget');
       if (known) {
         if (known.fingerprint !== guardedFingerprint(msg))
           throw new ProtoError('bad_request', 'guarded-edit rid was already used for a different edit');
         return known.ver;
       }
-      if (high && n <= high.rid) throw new ProtoError('stale_base', 'guarded-edit rid is older than the retained receipts');
       if (sb.hold) { await this.waitHeld(sb, client, wireBytes); continue; }
       // Exact-base work cannot use a tentative head. Do not retain another
       // unaccounted queue of command payloads behind the journal promise.
@@ -287,10 +295,8 @@ export class Sequencer {
       try { sb.journal.appendSynced(batchLine(entry)); }
       catch (e) { throw this.journalFailure(sb, entry, e); }
       this.applyPreparedBatch(sb, entry, false);
-      const cache = results ?? { recent: new Map<string, GuardedResult>(), latest: new Map<string, GuardedResult>() };
-      if (!results) this.guardedResults.set(sb, cache);
       const receipt = { rid: n, fingerprint, ver: entry.ver };
-      cache.latest.set(writer, receipt); // Never forget the high-water or the last retry for this writer.
+      clock.last = receipt; // Keep the latest accepted receipt through eviction and later refusals.
       cache.recent.set(key, receipt);
       if (cache.recent.size > GUARDED_RESULTS) cache.recent.delete(cache.recent.keys().next().value!);
       this.finishCommit(sb, entry, null, sb.clients, this.hashIf(sb));

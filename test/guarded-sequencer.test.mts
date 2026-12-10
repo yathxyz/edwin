@@ -144,9 +144,10 @@ test('guarded write needs negotiation, the source subscription and write authori
     fs.renameSync(backup, f.file);
   }
   assert.equal((await stranger.request(request)).code, 'no_buffer');
-  send(a, { t: 'call', rid: 'make-read-only', buf, form: '(set-buffer-read-only! #t)' }, request);
+  const second = guard('2', incarnation, 0, request.ops);
+  send(a, { t: 'call', rid: 'make-read-only', buf, form: '(set-buffer-read-only! #t)' }, second);
   assert.equal((await reply(a, 'make-read-only')).t, 'result');
-  assert.equal((await reply(a, request.rid)).code, 'read_only');
+  assert.equal((await reply(a, second.rid)).code, 'read_only');
   const immut = await snapshot(a);
   assert.equal(immut.text, text);
   assert.equal(immut.ver, 0);
