@@ -114,6 +114,10 @@ for (const surface of ['excerpt', 'inline'] as const) {
     }
 
     ev('(evil-normal-state)');
+    await ed.keys(': h RET');
+    assert.match(report.buffer.text, /^Edwin key reference\b/);
+    assert.match(report.buffer.text, /LEADER +SPC f f find file/);
+    Ed.selectWindow(origin);
     await ed.keys(':');
     await ed.type('h forward-char');
     await ed.keys('RET');
