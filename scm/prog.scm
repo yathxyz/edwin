@@ -175,7 +175,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                 undo undo-redo evil-undo evil-redo
                 eldoc xref-find-definitions xref-find-references eglot eglot-reconnect eglot-shutdown
                 babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle
-                babel-tangle-preview
+                babel-tangle-preview babel-tangle-arm-on-save babel-tangle-disarm-on-save
                 markdown-select-code-body markdown-edit-code-body excerpt-visit-source))
 
 (define (fence-editing-commands)

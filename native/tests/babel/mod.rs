@@ -159,3 +159,28 @@ fn standalone_babel_tangle_refuses_an_alias_of_its_input() {
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&note), text);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn standalone_review_arms_one_target_but_only_saving_the_note_writes_it() {
+    let d = workdir("standalone-tangle-on-save");
+    let note = d.join("fixture.md");
+    let target = d.join("script.sh");
+    let text = "# title\n~~~sh {tangle=script.sh}\nprintf ran > executed\n~~~\n";
+    std::fs::write(&note, text).unwrap();
+    std::fs::write(&target, "old\n").unwrap();
+    let mut t = Pty::spawn(&d, &["fixture.md"], &[]);
+    t.ready().resize(128, 28);
+    t.keys_until("\x1bxbabel-tangle-arm-on-save\r", b"Arm tangle on successful saves");
+    t.keys_until("yes\r", b"Tangle on save armed");
+    assert_eq!(read(&target), "old\n");
+    t.keys("ggiX\x1b");
+    t.keys_until(":w\r", b"Wrote");
+    t.wait_until("approved script published", |_| {
+        std::fs::read_to_string(&target).ok().filter(|s| s == "printf ran > executed\n")
+    });
+    t.keys(":q\r");
+    assert_eq!(t.exit(), 0);
+    assert_eq!(read(note), format!("X{text}"));
+    assert!(!d.join("executed").exists());
+}

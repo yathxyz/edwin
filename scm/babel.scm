@@ -469,9 +469,41 @@ block, or only the block named ID. The results land in the note as C-c C-c leave
           (babel-execute-block b))
         (babel-execute-buffer))))
 
+(define (babel--with-save-target target choose action)
+  (unless (and (derived-mode-p 'markdown-mode) (buffer-file-name) (not (buffer-narrowed?)))
+    (user-error "Visit and widen the source Markdown file to manage its outputs"))
+  (unless (bound? '%babel-arm-target)
+    (user-error "This host cannot provide checked tangle-on-save writes"))
+  (let* ((note (current-buffer)) (token (excerpt-source-token note))
+         (window (and (bound? '%babel-localize) (selected-window)))
+         (base (babel--base-name (buffer-file-name)))
+         (name (or target (choose note base))))
+    (unless (and (eq? note (current-buffer)) (eq? token (excerpt-source-token note))
+                 (or (not window) (and (eq? window (selected-window)) (eq? note (window-buffer window)))))
+      (user-error "The tangle source or window changed; start again"))
+    (action base name)))
+
+(define-command (babel-tangle-arm-on-save #!optional target)
+  "Review and arm one target of this note. Only explicit source saves can write it."
+  (interactive) (:where 'server)
+  (let ((path (babel--with-save-target target babel--choose-tangle-target
+                (lambda (base name) (%babel-arm-target base name)))))
+    (if path (message "Tangle on save armed: ~a" path) (message "Tangle on save cancelled"))
+    path))
+
+(define-command (babel-tangle-disarm-on-save #!optional target)
+  "Stop updating TARGET on save. Disarming never writes a file."
+  (interactive) (:where 'server)
+  (let ((path (babel--with-save-target target
+                (lambda (_note _base) (read-string "Disarm tangle target (as named in the note): "))
+                (lambda (base name) (%babel-disarm-target base name)))))
+    (message "Tangle on save disarmed: ~a" path)
+    path))
+
 (when (bound? '%babel-localize)
   (require 'process)
-  (for-each %babel-localize '(babel-execute-src-block %babel-execute-widget-block babel-execute-buffer babel-tangle babel-run))
+  (for-each %babel-localize '(babel-execute-src-block %babel-execute-widget-block babel-execute-buffer babel-tangle
+                              babel-tangle-arm-on-save babel-tangle-disarm-on-save babel-run))
   (for-each (lambda (c) (set-command-where! c 'frame)) '(babel-remove-result babel-reset-environment)))
 
 ;;;; Keys
@@ -502,7 +534,8 @@ Point may be on its opener, including for an empty body. Delimiters and the fina
 (define-key markdown-mode-map "C-c C-v r" 'babel-reset-environment)
 (define-key markdown-mode-map "C-c C-v s" 'markdown-select-code-body)
 (for-each (lambda (c) (put c 'evil-repeat 'abort))
-          '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment babel-tangle markdown-select-code-body))
+          '(markdown-ctrl-c-ctrl-c babel-execute-src-block babel-execute-buffer babel-remove-result babel-reset-environment
+            babel-tangle babel-tangle-preview babel-tangle-arm-on-save babel-tangle-disarm-on-save markdown-select-code-body))
 
 (provide 'babel)
 ;;; babel.scm ends here

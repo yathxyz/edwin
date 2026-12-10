@@ -34,7 +34,7 @@ type SyncKilledMsg = { t: 'killed'; buf: string };
 type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: number };
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
-type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number };
+type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number; tangleDiff?: string };
 type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
@@ -58,7 +58,7 @@ type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
 type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
-type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number };
+type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number; reviewStillHere?: () => boolean };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
@@ -375,8 +375,18 @@ function dispatch(msg: SyncServerMsg) {
       if (msg.frame === undefined) Ed.message(String(msg.text));
       else {
         for (const [frame, id] of editorFrames) if (id === msg.frame) {
-          if (frame) Ed.withFrame(frame, () => Ed.message(String(msg.text)));
-          else if (!E.frame) Ed.message(String(msg.text));
+          const show = () => {
+            if (typeof msg.tangleDiff === 'string') {
+              const label = L.call('generate-new-buffer-name', ['*Tangle Conflict*']) as string;
+              const report = Ed.getBufferCreate(label);
+              report.text = `${msg.text}\n\n${msg.tangleDiff}`;
+              report.readOnly = true; report.mode = 'diff-mode'; Ed.markSaved(report);
+              Ed.popToBuffer(report, false);
+            }
+            Ed.message(String(msg.text));
+          };
+          if (frame) Ed.withFrame(frame, show);
+          else if (!E.frame) show();
           break;
         }
       }
@@ -1514,6 +1524,8 @@ function retireEditorFrame(frame: EdFrame | null) {
   editorFrames.delete(frame);
   send({ t: 'editor-frame-close', frame: id });
 }
+const materializationCommand = (cmd: unknown) =>
+  cmd === 'babel-tangle-arm-on-save' || cmd === 'babel-tangle-disarm-on-save';
 function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
   if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
     const local = H.localBoard?.(cmd, args ?? []);
@@ -1530,9 +1542,13 @@ function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId }: Sy
   if (args !== undefined) m.args = args;
   const bid = typeof buf === 'string' ? buf : buf?.shared ? buf.id : buf !== null && !live && E.current?.shared ? E.current.id : undefined;
   if (bid) m.buf = bid;
+  const win = E.sel, origin = materializationCommand(cmd) && buf instanceof Ed.Buffer ? buf : null;
+  const token = origin && Ed.excerptSourceToken(origin);
+  const reviewStillHere = origin ? () => E.frame === frame && E.sel === win && win?.buffer === origin &&
+    E.buffers.includes(origin) && Ed.excerptSourceToken(origin) === token : undefined;
   return new Promise(resolve => {
     if (live) sync.liveRid = rid;
-    sync.calls.set(rid, { resolve, frame, frameId, at: Date.now(), rid, live, inlineEpoch });
+    sync.calls.set(rid, { resolve, frame, frameId, at: Date.now(), rid, live, inlineEpoch, reviewStillHere });
     if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }
@@ -1886,7 +1902,8 @@ function pumpAsks() {
 }
 H.aiReview = async (kind, prompt, text, cancel) => {
   if (!text) return { review: true, approved: false };
-  const title = kind === 'ai-disclosure' ? '*AI Disclosure Review*' : kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
+  const title = kind === 'babel-tangle' ? '*Tangle on Save Review*' :
+    kind === 'ai-disclosure' ? '*AI Disclosure Review*' : kind === 'ai-tool' ? '*AI Tool Review*' : undefined;
   const preview = Ed.aiRewritePreview(text, title, kind !== 'ai-rewrite');
   try {
     const answer = await Ed.readMini(prompt, '', null, { cancel, onKey: preview.key });
@@ -1899,7 +1916,12 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   if (!a || sync.activeAsk) return false;
   if (askBlocked(a)) { pumpAsks(); return false; }
   sync.asks.shift();
-  if (!sync.calls.has(a.rid)) { pumpAsks(); return false; }
+  const owner = sync.calls.get(a.rid);
+  if (!owner) { pumpAsks(); return false; }
+  if (owner.reviewStillHere && !owner.reviewStillHere()) {
+    answerAsk(a.rid, { quit: true }); Ed.message('Tangle review cancelled: the source or window changed');
+    pumpAsks(); return false;
+  }
   if (!aiFramePresent(a.frame)) {
     if (a.launch) stopAiProcess(a.launch, 'frame-closed', false);
     answerAsk(a.rid, { quit: true });
@@ -1913,6 +1935,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
   try {
     switch (a.kind) {
       case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
+      case 'babel-tangle':
       case 'ai-tool':
       case 'ai-disclosure':
       case 'ai-rewrite': value = await H.aiReview!(a.kind, a.prompt, a.preview ?? '', cancel); break;
@@ -1933,6 +1956,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
     pumpAsks();
   }
   if (!cancel.cancelled) {
+    if (owner.reviewStillHere && !owner.reviewStillHere()) quit = true;
     if (quit) { answerAsk(a.rid, { quit: true }); E.echo = 'Quit'; }
     else if (!answerAsk(a.rid, { value }) && a.launch) stopAiProcess(a.launch, 'disconnected', false);
   }
@@ -1973,6 +1997,7 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 async function serverCommand(name: string, f?: SchemeProcedure) {
   const b = E.current;
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
+  if (materializationCommand(name) && !b.shared) return signal('user-error', 'Visit the shared source note to change its tangle targets');
   const frame = E.frame, ctx = ctxNow(b);
   if (b.shared && b.queue?.length && await waitForQueuedEdits(b) !== true)
     return signal('user-error', `${name}: queued edits could not be sent to edwind`);

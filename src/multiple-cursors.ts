@@ -674,6 +674,7 @@ const once = new Set([
   'list-jobs', 'jobs-cancel-at-point', 'jobs-show-output', 'jobs-quit',
   'project-find-file', 'project-find-regexp', 'project-switch-project', 'consult-grep', 'babel-tangle',
   'babel-tangle-preview', 'tangle-preview-go-to-origin',
+  'babel-tangle-arm-on-save', 'babel-tangle-disarm-on-save',
   'other-window', 'other-frame', 'split-window-below', 'split-window-right',
   'delete-window', 'delete-other-windows', 'quit-window', 'winner-undo', 'winner-redo',
   'windmove-left', 'windmove-right', 'windmove-up', 'windmove-down',

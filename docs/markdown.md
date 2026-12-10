@@ -54,6 +54,19 @@ Each preview uses the same page limits as excerpt lists: 256 writable occurrence
 1,024 pieces and 65,536 UTF-16 units of generated text. An over-limit plan is
 refused, not truncated.
 
+**Writing a target on save is a separate opt-in.** In the source note, run
+`M-x babel-tangle-arm-on-save`, review the resolved paths and output diff, and
+confirm. Arming and typing write nothing. An explicit save of the source,
+including `save-source-at-point` in a list, updates that one target from the
+saved text. Saving an output never edits the note or triggers another export.
+`M-x babel-tangle-disarm-on-save` stops future writes. Approval is session-only.
+
+The target needs an existing, writable parent. On the standalone desktop it
+must resolve inside the note's directory; served frames use the daemon's write
+roots. A changed target, ambiguous alias, second owner or dirty target visitor
+stops automatic output; inspect the conflict, reconcile it and arm again. Use
+explicit `babel-tangle` for a one-off export instead.
+
 At the start of a heading, `M-RET` inserts a sibling before it; at its physical
 line end it inserts after the entry. In between, it splits the title. Narrowing
 cannot turn a partial title into a complete one: a split is refused if its

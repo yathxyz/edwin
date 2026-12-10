@@ -4,6 +4,8 @@
 
 - `C-c C-v p` previews a Markdown tangle target without writing it. Edit a literal in the
   preview to change its source; `RET` visits the note behind a generated span.
+- `M-x babel-tangle-arm-on-save` reviews and arms one output. Only a successful explicit
+  source save writes it; a conflicting target is left alone and reported.
 - Grep and reading lists support live edits within a single local excerpt. Undo names the
   source at point. `C-c C-s` saves that entire file; `C-x C-s` asks about each dirty source
   separately in display order (`y` save, `n` skip, `!` save the rest, `q` stop).
