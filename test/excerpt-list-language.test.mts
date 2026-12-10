@@ -91,7 +91,7 @@ for (const nested of [false, true]) test(`local completion keeps the third ${nes
   list.pt = list.text.lastIndexOf(word) + word.length;
   await command('completion-at-point');
   if (E.corfu) {
-    const index = E.corfu.cands.findIndex(c => c.text === completed);
+    const index = E.corfu.cands.findIndex((c: { text: string }) => c.text === completed);
     assert.ok(index >= 0, 'local candidate is offered');
     E.corfu.index = index;
     await command('corfu-insert');

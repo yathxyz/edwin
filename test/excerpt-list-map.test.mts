@@ -331,7 +331,7 @@ test('only an exact authorized publication retains a deliberately deleted slot a
   assert.equal(list.occurrenceAt(0, 'right', first.id).end, 1);
   assert.equal(list.occurrenceAt(1, 'right', last.id).end, 1);
   assert.equal(sibling.occurrence(other.id).end, 1);
-  assert.deepEqual(notices, [[[0, 5, 0]]]);
+  assert.deepEqual(notices, [[[0, 5, 0, other.id]]]);
 
   Ed.applyOps(a, [[1, 0, 'new']], 'remote');
   assert.equal(view.text, 'new/new|[unavailable]|other');

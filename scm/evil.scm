@@ -512,11 +512,11 @@ With COUNT, move to COUNT percent of the way through the buffer."
   "Delete the text from BEG to END, saving it in REGISTER (d)."
   (interactive "<R><x>")
   (evil--yank beg end type register
-    (lambda ()
-      (case type
-        ((block) (evil--delete-block beg end))
-        ((line) (evil--delete-lines beg end))
-        (else (delete-region beg end) (goto-char beg))))))
+              (lambda ()
+                (case type
+                  ((block) (evil--delete-block beg end))
+                  ((line) (evil--delete-lines beg end))
+                  (else (delete-region beg end) (goto-char beg))))))
 
 (evil-define-operator (evil-change beg end type register)
   "Delete the text from BEG to END into REGISTER, then enter Insert state (c).
@@ -525,12 +525,12 @@ On whole lines the first line and its indentation stay."
   (case type
     ((line)
      (evil--yank beg end type register
-       (lambda ()
-         (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
-           (goto-char beg)
-           (skip-chars-forward " \t")
-           (delete-region (point) (max (point) stop)))
-         (when (and (lisp-buffer?) (bolp)) (lisp-indent-line))))
+                 (lambda ()
+                   (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
+                     (goto-char beg)
+                     (skip-chars-forward " \t")
+                     (delete-region (point) (max (point) stop)))
+                   (when (and (lisp-buffer?) (bolp)) (lisp-indent-line))))
      (evil-insert-state))
     ((block)
      (evil--yank beg end type register (lambda () (evil--change-block beg end))))
