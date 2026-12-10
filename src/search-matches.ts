@@ -17,7 +17,8 @@ interface EdSearchRegexScan {
   vim: boolean;
   limit: number;
 }
-declare var EdSearchMatchJob: (job: EdSearchRegexScan) => EdSearchScanResult;
+interface EdSearchLineJob { lines: string[]; source: string; flags: string; vim: boolean }
+declare var EdSearchMatchJob: (job: EdSearchRegexScan | EdSearchLineJob) => EdSearchScanResult | boolean[];
 
 (function () {
 'use strict';
@@ -97,8 +98,12 @@ function scanRegex(job: RegexScan, deadline: number, sticky: boolean, compiled?:
   return { at: reverse ? count > limit ? rows[rows.length - 1][0] - 1 : -1 : at, rows };
 }
 
-function searchMatchJob(job: RegexScan): ScanResult {
+function searchMatchJob(job: RegexScan | EdSearchLineJob): ScanResult | boolean[] {
   if (globalThis.Ed) throw new Error('Search regexp jobs require a worker');
+  if ('lines' in job) {
+    const re = scanRegexp(job.source, job.flags, job.vim, false);
+    return job.lines.map(line => { re.lastIndex = 0; return re.test(line); });
+  }
   return scanRegex(job, Infinity, false);
 }
 if (!globalThis.Ed) { globalThis.EdSearchMatchJob = searchMatchJob; return; }
@@ -229,6 +234,7 @@ class Search {
   readonly restriction: EdBuffer['restriction'];
   readonly low: number;
   readonly high: number;
+  readonly rangeEnd: number;
   readonly sourceToken: number | null;
   readonly sourceRope: WeakRef<EdPhysicalText> | null;
   readonly projection: EdFenceBody | null;
@@ -240,10 +246,11 @@ class Search {
   readonly legacyShift: number;
   readonly legacyAfter: number;
   snapshot: string | null = null;
-  pending: EdPoolPromise<ScanResult> | null = null;
+  pending: EdPoolPromise<unknown> | null = null;
   closed = false;
   constructor(pattern: Pattern, b: EdBuffer, beg: number, end: number, start: number, dir: Direction, legacy: boolean, sourceOnly: boolean) {
     this.pattern = pattern;
+    this.rangeEnd = end;
     const window = sourceOnly ? null : E.sel, source = b.excerpt?.source;
     this.buffer = new WeakRef(b);
     this.window = window && new WeakRef(window);
@@ -553,18 +560,23 @@ function* nextBatch(iterator: Search, limit: number, expires: number): Generator
   if (iterator.pattern.literal || localRegex(iterator) || !S.canSuspendHere()) return syncNext(iterator, limit, expires);
   const b = checkOwner(iterator);
   if (iterator.scan.exhausted) return [done, []];
-  if (iterator.pending) return L.signal('user-error', 'Search iterator is already waiting for matches');
-  if (!workers?.ok) return L.signal('no-worker', 'This regexp search requires a worker');
   const job = regexpJob(iterator, b, limit, expires);
   if (!job) return [done, []];
-  const pending = workers.run<ScanResult>(JOB, job, { priority: 'ui' });
+  return acceptRegex(iterator, yield* workerSearch<ScanResult>(iterator, job, expires), expires);
+}
+function* workerSearch<T>(iterator: Search, job: RegexScan | EdSearchLineJob, expires: number): Generator<InstanceType<typeof S.Block>, T, unknown> {
+  if (iterator.pending) return L.signal('user-error', 'Search iterator is already waiting for matches');
+  if (!workers?.ok) return L.signal('no-worker', 'This regexp search requires a worker');
+  const pending = workers.run<T>(JOB, job, { priority: 'ui' });
   iterator.pending = pending;
   let expired = false;
   // Includes queue and startup time, unlike the usual pool execution timeout.
   const timer = setTimeout(() => { expired = true; pending.cancel?.({ hard: true }); }, Math.ceil(expires - performance.now()));
   try {
-    const result = (yield new S.Block(pending, 'search matches')) as ScanResult;
-    return acceptRegex(iterator, result, expires);
+    const result = (yield new S.Block(pending, 'search matches')) as T;
+    checkOwner(iterator);
+    if (performance.now() >= expires) return L.signal('search-timeout', 'Search timed out');
+    return result;
   } catch (error) {
     checkOwner(iterator);
     if (expired || performance.now() >= expires) {
@@ -582,7 +594,7 @@ function* nextBatch(iterator: Search, limit: number, expires: number): Generator
 // Each line is a separate input to the same matcher: anchors and lookaround
 // cannot see neighboring lines. Retain one bit per row, not captures.
 const scanLines = L.D('search-line-batch', 'ITER START LIMIT MS',
-  'Return #(NEXT ROWS), each row #(POSITION MATCHED?). Test each accessible line separately. NEXT is #f at the end. LIMIT caps rows; a partial batch yields to the caller.',
+  'Return #(NEXT ROWS), each row #(POSITION MATCHED? END PRINT-END). END includes the line terminator; PRINT-END excludes LF. Test each accessible line separately. NEXT is #f at the end. LIMIT caps rows; a partial batch yields to the caller.',
   () => L.signal('cannot-block', 'Line searches need a cooperative caller')) as SchemeProcedure;
 scanLines.gen = function* ([value, start, max, ms]) {
   const owner = iteratorOf(value), b = checkOwner(owner), stop = owner.scan.end;
@@ -591,22 +603,49 @@ scanLines.gen = function* ([value, start, max, ms]) {
   if (at < owner.low || at > owner.high) return L.signal('args-out-of-range', start);
   at = Math.max(at, owner.scan.beg);
   if (at > stop) return [false, []];
-  const rows: [number, boolean][] = [];
+  const rows: [number, boolean, number, number][] = [], { pattern } = owner;
+  const lines = !pattern.literal && !pattern.simple ? [] as string[] : null;
+  let units = 0;
   do {
     const lf = Math.min(stop, Ed.eol(b.rope, at));
     const next = lf < stop && b.rope.charCodeAt(lf) === 10 ? lf + 1 : stop;
     const end = lf < next && lf > at && b.rope.charCodeAt(lf - 1) === 13 ? lf - 1 : lf;
-    const line = new Search(owner.pattern, b, at, end, at, 1, false, owner.sourceToken !== null);
-    try {
-      for (;;) {
-        const [state, found] = yield* nextBatch(line, 1, expires);
-        if (found.length || state === done) { rows.push([at + 1, found.length !== 0]); break; }
-        yield new S.Block(Ed.yieldCommand(), 'search line');
+    // Clip only the regexp input at a split CRLF. Reporting the original
+    // range matters to callers that display or validate those exact bytes.
+    const row: [number, boolean, number, number] = [at + 1, false,
+      (next === stop ? owner.rangeEnd : next) + 1, (lf === stop ? owner.rangeEnd : lf) + 1];
+    if (lines) {
+      if (end - at > MAX_SNAPSHOT) return L.signal('search-budget', 'Regexp search range is too large');
+      units += end - at;
+      if (units > MAX_SNAPSHOT) break;
+      lines.push(b.rope.slice(at, end));
+    } else if (pattern.probe && end - at <= LOCAL_SNAPSHOT) {
+      const text = b.rope.slice(at, end), re = pattern.probe;
+      // Only proven simple patterns run on the editor thread. Sticky probes
+      // bound unanchored misses; no capture rows or secondary search owners.
+      for (let i = 0; i <= text.length; i = advance(text, i)) {
+        if (performance.now() >= expires) return L.signal('search-timeout', 'Search timed out');
+        re.lastIndex = i;
+        if (re.test(text)) { row[1] = true; break; }
       }
-    } finally { line.close(); }
-    checkOwner(owner);
+    } else {
+      const line = new Search(pattern, b, at, end, at, 1, false, owner.sourceToken !== null);
+      try {
+        for (;;) {
+          const [state, found] = yield* nextBatch(line, 1, expires);
+          if (found.length || state === done) { row[1] = found.length !== 0; break; }
+          yield new S.Block(Ed.yieldCommand(), 'search line');
+        }
+      } finally { line.close(); }
+      checkOwner(owner);
+    }
+    rows.push(row);
     at = next;
   } while (at < stop && rows.length < limit && performance.now() < slice);
+  if (lines) {
+    const hits = yield* workerSearch<boolean[]>(owner, { lines, source: pattern.source, flags: pattern.flags, vim: pattern.vim }, expires);
+    for (let i = 0; i < hits.length; i++) rows[i][1] = hits[i];
+  }
   return [at < stop ? at + 1 : false, rows];
 };
 L.D('search-valid?', 'ITER', 'Whether the search still owns the same buffer revision and accessible range, and for window scans the same window and projection.',

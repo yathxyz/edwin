@@ -112,6 +112,19 @@ test('Ex regexp addresses wrap in both directions, handle escapes and reuse the 
   assert.equal(b.text, 'alpha/two\nliteral?thing\ntwo\nliteral?thing\nlast\n');
 });
 
+test('a pair of backslashes before the address delimiter matches a literal backslash', async () => {
+  show('start\nfoo\\\nlast');
+  await ex(String.raw`/foo\\/p`);
+  assert.equal(E.echo, 'foo\\');
+});
+
+test('global print preserves an accessible CR even when the matcher clips a split CRLF', async () => {
+  show('first\r\nnext');
+  ev('(narrow-to-region 1 7)');
+  await ex('g/^first$/p');
+  assert.equal(E.echo, 'first\r');
+});
+
 test('global matches each real line separately and preserves CRLF echo and inversion', async () => {
   const text = 'hit\r\nfood\r\nhit\n', b = show(text), before = groups(b);
   await ex('g/^hit$/p');
@@ -255,6 +268,31 @@ test('global can run line sort, move, and repeat substitute against the evolving
   assert.equal(b.text, 'bbb\naaa\nhit Z\nkeeper Z\nhit z\n', E.echo);
 });
 
+test('global normal invert toggles each original target', async () => {
+  const b = show('x one\nkeep\nx two');
+  await ex('g/^x/normal ~');
+  assert.equal(b.text, 'X one\nkeep\nX two', E.echo);
+});
+
+test('plain global deletion rotates registers in order and leaves unterminated EOF to the last delete', async () => {
+  const text = 'drop A\nkeep\ndrop B\ndrop C', b = show(text), before = groups(b);
+  const regs = () => ['1', '2', '3'].map(n => ev(`(evil-get-register #\\${n} #t)`));
+  const saved = regs(), blocked = text.indexOf('drop C') + 1;
+  ev(`(put-text-property ${blocked} ${blocked + 1} 'read-only #t)`);
+  await ex('g/^drop/d');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(b.text, text);
+  assert.deepEqual(regs(), saved);
+  assert.equal(groups(b), before);
+  ev(`(put-text-property ${blocked} ${blocked + 1} 'read-only #f)`);
+  await ex('g/^drop/d');
+  assert.equal(b.text, 'keep');
+  assert.deepEqual(regs(), ['drop C\n', 'drop B\n', 'drop A\n']);
+  assert.equal(groups(b), before + 1);
+  await command('undo');
+  assert.equal(b.text, text);
+});
+
 test('ordinary global edits the range once and keeps the secondary caret attached to its text', async () => {
   const text = 'hit A\nkeep B\nhit C\nkeep D\n', b = show(text), history = groups(b);
   const secondary = text.indexOf('keep D') + 3;
@@ -275,7 +313,8 @@ test('global print can read a composed excerpt list without acquiring edit autho
   await ex('g/hit/p');
   assert.equal(E.echo, 'hit shown\nhit second');
   assert.equal(list.readOnly, false);
-  for (const [command, echo] of [['v/missing/p', 'hit shown\nhit second'], ['g/hit/d', /Visit the source/],
+  for (const [command, echo] of [['g/hit/.p', 'hit shown\nhit second'], ['g/hit/1p', 'hit shown\nhit shown'],
+    ['g/hit/.d', /Visit the source/], ['v/missing/p', 'hit shown\nhit second'], ['g/hit/d', /Visit the source/],
     ['v/missing/d', /Visit the source/]] as const) {
     await ex(command);
     if (typeof echo === 'string') assert.equal(E.echo, echo);

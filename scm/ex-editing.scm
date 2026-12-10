@@ -17,7 +17,7 @@
     (if (memv c '(#\+ #\-))
         (let* ((first (+ i 1)) (end (ex--digits-end text first))
                (count (if (= first end) 1 (string->number (substring text first end)))))
-          (ex--offsets text end ((if (eqv? c #\+) + -) line count)))
+          (ex--offsets text end (and line ((if (eqv? c #\+) + -) line count))))
         (vector line i))))
 
 (define (ex--address-regexp text i delimiter)
@@ -29,9 +29,11 @@
              (let ((tail (substring text start i)))
                (values (if (null? pieces) tail (string-join (reverse (cons tail pieces)) ""))
                        (if c (+ i 1) i))))
-            ((and (eqv? c #\\) (eqv? (ex--char text (+ i 1)) delimiter))
-             (scan (+ i 2) (+ i 2) (cons (substring text (+ i 1) (+ i 2))
-                                         (cons (substring text start i) pieces))))
+            ((and (eqv? c #\\) (ex--char text (+ i 1)))
+             (if (eqv? (string-ref text (+ i 1)) delimiter)
+                 (scan (+ i 2) (+ i 2) (cons (substring text (+ i 1) (+ i 2))
+                                             (cons (substring text start i) pieces)))
+                 (scan (+ i 2) start pieces)))
             (else (scan (+ i 1) start pieces))))))
 
 (define (ex--search-time-left expires)
@@ -81,19 +83,21 @@
      ((eqv? c #\.) (ex--offsets text (+ i 1) current))
      ((eqv? c #\$) (ex--offsets text (+ i 1) (ex--last-line (point-min) (point-max))))
      ((eqv? c #\')
-      (let* ((mark (ex--char text (+ i 1))) (pos (and mark (evil-get-marker mark))))
-        (unless pos (user-error "E20: Mark not set"))
-        (ex--offsets text (+ i 2) (line-number-at-pos pos #t))))
+      (let* ((mark (ex--char text (+ i 1))) (pos (and current mark (evil-get-marker mark))))
+        (when (and current (not pos)) (user-error "E20: Mark not set"))
+        (ex--offsets text (+ i 2) (and pos (line-number-at-pos pos #t)))))
      ((memv c '(#\/ #\?))
       (let-values (((regexp end) (ex--address-regexp text (+ i 1) c)))
         (ex--offsets text end
-                     (ex--regexp-line (if (string-null? regexp) (or (vector-ref (evil-search-state) 0) "") regexp)
-                                      current (if (eqv? c #\/) 1 -1)))))
+                     (and current
+                          (ex--regexp-line (if (string-null? regexp) (or (vector-ref (evil-search-state) 0) "") regexp)
+                                           current (if (eqv? c #\/) 1 -1))))))
      ((memv c '(#\+ #\-)) (ex--offsets text i current))
      (else #f))))
 
-(define (ex-parse-range text)
-  "Return #(LINES INDEX) for the Ex address prefix, without moving point."
+(define (ex--parse-range text current)
+  ;; A false base locates the command without resolving marks or searching
+  ;; from the wrong row. Global resolves relative addresses at each target.
   (let skip ((i 0))
     (let ((c (ex--char text i)))
       (cond
@@ -101,15 +105,19 @@
        ((eqv? c #\%)
         (vector (vector (line-number-at-pos (point-min)) (ex--last-line (point-min) (point-max))) (+ i 1)))
        (else
-        (let* ((current (line-number-at-pos)) (first (ex--address text i current)))
+        (let ((first (ex--address text i current)))
           (if (not first) (vector #f i)
               (let* ((line (vector-ref first 0)) (end (vector-ref first 1)) (sep (ex--char text end)))
                 (if (memv sep '(#\, #\;))
-                    (let* ((base (if (eqv? sep #\;) line current))
+                    (let* ((base (and current (if (eqv? sep #\;) line current)))
                            (second (ex--address text (+ end 1) base)))
                       (if second (vector (vector line (vector-ref second 0)) (vector-ref second 1))
                           (vector (vector line base) (+ end 1))))
                     (vector (vector line line) end))))))))))
+
+(define (ex-parse-range text)
+  "Return #(LINES INDEX) for the Ex address prefix, without moving point."
+  (ex--parse-range text (line-number-at-pos)))
 
 (define (ex-check-lines lines)
   "Sort the Ex line endpoints and reject an inaccessible range."
@@ -141,7 +149,7 @@
                          (if (= i (vector-length rows)) acc
                              (let ((row (vector-ref rows i)))
                                (add (+ i 1) (if (eq? (not (vector-ref row 1)) invert?)
-                                                (cons (vector-ref row 0) acc) acc)))))))
+                                                (cons row acc) acc)))))))
          (check-owner!)
          (if next (begin (yield-editor-input) (scan next targets)) targets)))
      (search-close! pin))))
@@ -169,22 +177,38 @@
     (if output (vector-set! output 0 (append lines (vector-ref output 0)))
         (after-buffer-edit! (lambda () (message "~a" (string-join (reverse lines) "\n")))))))
 
-(define (ex--run-global targets command binding)
-  (let ((markers '())
-        (run (if (eq? binding 'evil-delete)
-                 (lambda (start) (evil-delete start (ex--line-end-after start) 'line #f))
-                 (lambda (start) (evil-ex-execute command)))))
+(define (ex--delete-global targets)
+  ;; Plain :d cannot move another target onto a different row. Submit all
+  ;; complete rows except the last together in original coordinates. Let the
+  ;; real operator handle EOF, the final caret and change marks on the last.
+  (let* ((last (car targets)) (earlier (reverse (cdr targets)))
+         (plan (make-vector (length earlier))))
+    (let scan ((left earlier) (i 0) (removed 0) (slice (+ (performance-now) 4)))
+      (if (null? left)
+          (let ((beg (- (vector-ref last 0) removed)) (end (- (vector-ref last 2) removed)))
+            (unless (zero? i) (apply-buffer-edits! plan))
+            (goto-char beg)
+            (evil-delete beg end 'line #f))
+          (let* ((row (car left)) (beg (vector-ref row 0)) (end (vector-ref row 2)))
+            (vector-set! plan i (vector beg end ""))
+            ;; Registers rotate in forward execution order, on the private draft.
+            (evil-store-yank! (buffer-substring beg end) 'line #f #t)
+            (scan (cdr left) (+ i 1) (+ removed (- end beg))
+                  (if (< (performance-now) slice) slice
+                      (begin (yield-editor-input) (+ (performance-now) 4)))))))))
+
+(define (ex--run-global targets command)
+  (let ((markers '()))
     (unwind-protect
      (begin
        ;; Target the original first character, not a copy inserted at its gap.
-       (for-each (lambda (start) (set! markers (cons (copy-marker start #t) markers))) targets)
+       (for-each (lambda (row) (set! markers (cons (copy-marker (vector-ref row 0) #t) markers))) targets)
        (let replay ((left markers) (slice (+ (performance-now) 4)))
          (unless (null? left)
            (let ((mark (car left)))
              (unless (marker-deleted? mark)
-               (let ((start (marker-position mark)))
-                 (goto-char start)
-                 (run start))))
+               (goto-char (marker-position mark))
+               (evil-ex-execute command)))
            (cond ((null? (cdr left)) #f)
                  ((>= (performance-now) slice)
                   (yield-editor-input)
@@ -195,17 +219,52 @@
 (define (ex--physical-end-line)
   (line-number-at-pos (+ (buffer-size #f #t) 1) #t))
 
-(define (ex--replay-global targets command binding)
+(define (ex--replay-global targets command plain-delete?)
   (let* ((outer (ex--output)) (output (or outer (vector '())))
          (before (and (not outer) (ex--physical-end-line))))
     (ex--output output
-                (lambda () (call-with-buffer-edit-plan! (lambda () (ex--run-global targets command binding)))))
+                (lambda () (call-with-buffer-edit-plan!
+                            (lambda () (if plain-delete? (ex--delete-global targets)
+                                           (ex--run-global targets command))))))
     (unless outer
       (let ((printed (vector-ref output 0)))
         (if (pair? printed) (ex--publish-lines printed)
             (let ((removed (- before (ex--physical-end-line))))
               (when (> removed 2)
                 (after-buffer-edit! (lambda () (message "~a fewer lines" removed))))))))))
+
+(define (ex--read-global targets command addressed? motion?)
+  (let ((last (vector-ref (car targets) 0)))
+    (if (not addressed?)
+        (let ((lines (map (lambda (row) (buffer-substring (vector-ref row 0) (vector-ref row 3))) targets)))
+          (goto-char last)
+          (ex--publish-lines lines))
+        ;; Resolve the whole read-only replay before publishing its output or
+        ;; moving point. In particular, never dispatch nested code on a list.
+        (let ((pin (capture-buffer-edit-target)) (origin (point)) (ordered (reverse targets)))
+          (define (check-owner!)
+            (unless (and (= origin (point)) (buffer-edit-target-live? pin))
+              (signal 'search-stale "Ex global target changed")))
+          (let loop ((left ordered) (lines '()) (dest last) (slice (+ (performance-now) 4)))
+            (cond ((null? left)
+                   (check-owner!)
+                   (if motion?
+                       (for-each (lambda (row) (evil-set-jump (vector-ref row 0))) ordered)
+                       (ex--publish-lines lines))
+                   (goto-char dest))
+                  ((>= (performance-now) slice)
+                   (yield-editor-input)
+                   (check-owner!)
+                   (loop left lines dest (+ (performance-now) 4)))
+                  (else
+                   (let* ((at (vector-ref (car left) 0))
+                          (range (ex-check-lines (vector-ref (ex--parse-range command (line-number-at-pos at)) 0)))
+                          (end-line (%absolute-line-position (vector-ref range 1))))
+                     (if motion?
+                         (loop (cdr left) lines (evil-first-non-blank-position end-line) slice)
+                         (let ((beg (max (point-min) (%absolute-line-position (vector-ref range 0))))
+                               (end (ex--line-end-after end-line)))
+                           (loop (cdr left) (cons (ex--printed-line beg end) lines) last slice)))))))))))
 
 (define (ex--global beg end invert?)
   (let* ((parsed (evil-ex-delimited-arguments (or (evil-ex-argument) "") 1))
@@ -214,19 +273,22 @@
          (suffix (string-trim (vector-ref parsed 1)))
          (command (if (string-null? suffix) "p" suffix))
          (low (max beg (point-min))) (high (min end (point-max)))
-         (binding (evil-ex-command command)))
+         (address (ex--parse-range command #f))
+         (addressed? (vector-ref address 0))
+         (tail (string-trim (substring command (vector-ref address 1))))
+         (motion? (and addressed? (or (string-null? tail) (string=? tail "|"))))
+         (binding (evil-ex-command tail #t))
+         (plain-delete? (and (not addressed?) (eq? binding 'evil-delete) (eq? binding (evil-ex-command tail))))
+         (read? (or motion? (eq? binding 'evil-ex-print))))
     (unless text (user-error "E35: No previous regular expression"))
-    (unless (eq? binding 'evil-ex-print) (check-buffer-writable! #t))
+    (unless read? (check-buffer-writable! #t))
     (let ((pattern (search-compile text 'vim evil-ex-search-case)))
       (evil-search-state text 1)
       (let ((targets (if (or (< low high) (zero? (buffer-size #f #t)))
                          (ex--global-targets pattern low high (or invert? (evil-ex-bang?))) '())))
         (when (null? targets) (user-error "E486: Pattern not found: ~a" text))
-        (if (eq? binding 'evil-ex-print)
-            (begin
-              (goto-char (car targets))
-              (ex--publish-lines (map (lambda (start) (ex--printed-line start (ex--line-end-after start))) targets)))
-            (ex--replay-global targets command binding)))))
+        (if read? (ex--read-global targets command addressed? motion?)
+            (ex--replay-global targets command plain-delete?)))))
   #f)
 
 (define-command (evil-ex-global beg end)
@@ -263,7 +325,7 @@
                 'evil-ex-move 'evil-ex-copy 'evil-ex-join 'evil-ex-put 'evil-delete 'evil-delete-line 'evil-yank
                 'evil-delete-char 'evil-delete-backward-char 'self-insert-command 'evil-normal-state
                 'evil-force-normal-state 'evil-insert 'evil-append 'evil-insert-line 'evil-append-line
-                'evil-open-below 'evil-open-above 'evil-replace-char 'evil-change 'evil-change-line
+                'evil-open-below 'evil-open-above 'evil-replace-char 'evil-invert-char 'evil-change 'evil-change-line
                 'forward-char 'backward-char 'forward-line 'beginning-of-line 'end-of-line
                 'evil-forward-char 'evil-backward-char 'evil-next-line 'evil-previous-line
                 'evil-next-visual-line 'evil-previous-visual-line 'evil-first-non-blank

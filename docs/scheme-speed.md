@@ -850,6 +850,26 @@ mode. Returning line ends in the scan batch gave 2.962 / 19.180 and
 and 1.061 / 4.097 ms. Neither brought direct p95 below 16 ms; the print
 path was left unchanged.
 
+The later review used 2,000 alternating hit/miss lines (1,000 matches):
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE ex-2k`
+and `ex-worker-2k`. Node 24, four warm-ups and 21 samples. Times below are
+p50 / p95 milliseconds, `f0ff86c` → review patch:
+
+| Ex operation | Direct | Generator |
+|---|---:|---:|
+| Regexp address | 0.301 / 1.937 → 0.327 / 1.548 | 0.272 / 0.820 → 0.287 / 0.679 |
+| Global print | 26.205 / 43.261 → 19.851 / 26.245 | 13.954 / 33.309 → 9.638 / 19.581 |
+| Global delete | 58.989 / 131.368 → 23.167 / 36.770 | 34.864 / 61.223 → 14.472 / 31.774 |
+| Global print, worker-only regexp | 128.216 / 157.762 → 16.032 / 20.725 | 102.461 / 156.822 → 11.661 / 21.526 |
+
+Plain delete batches original row ranges; the last row still uses the line
+operator. Print reuses the scanned line ends. Worker-only patterns now test
+bounded batches of independent lines. The 500 ms timeout did not occur on
+these inputs. Span composition can still be quadratic and print still reads
+one substring per hit. Before the Scheme move, `main-15` plain print/delete
+medians were 7.823 / 23.982 ms direct and 7.275 / 26.213 ms generator; that
+implementation did not bound regexp execution on the editor thread.
+
 ## Visual blocks
 
 `node --random-seed=1 --no-concurrent-recompilation test/rectangle-bench.mts MODE`.

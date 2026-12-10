@@ -191,6 +191,8 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
+// :!COMMAND takes its entire tail as the shell line.
+const commandName = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
@@ -218,8 +220,7 @@ async function exExecute(line: string) {
     b.pt = Ed.clampPoint(b, firstNonBlank(b.rope, lineStartOf(b.rope, end)));
     return;
   }
-  /* :!COMMAND: all that follows the ! is the shell line, whatever its first character. */
-  const m = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/.exec(command);
+  const m = commandName.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
   let name = m![1], rest = command.slice(name.length);
   let bang = false;
@@ -254,8 +255,10 @@ runEx.gen = function* ([s]) {
   yield new L.S.Block(exExecute(s as string), 'Ex replay');
   return false;
 };
-D('evil-ex-command', 'NAME', 'Return the command bound to Ex NAME, or #f.', ([name]: SchemeValue[]) =>
-  typeof name === 'string' ? resolveEx(name)?.cmd ?? false : false);
+D('evil-ex-command', 'NAME [INVOCATION?]', 'Look up Ex NAME. With INVOCATION?, read the name from a command tail following its address.', ([command, invocation]: SchemeValue[]) => {
+  const name = typeof command === 'string' && (L.absent(invocation) ? command : commandName.exec(command)?.[1]);
+  return name ? resolveEx(name)?.cmd ?? false : false;
+});
 D('evil-ex-name', '', 'The active Ex invocation name or #f.', () => E.ex?.name ?? false);
 D('evil-ex-argument', '', 'Argument of the active Ex invocation or #f.', () => E.ex?.arg ?? false);
 D('evil-ex-bang?', '', 'Does the active Ex invocation have a bang?', () => !!E.ex?.bang);
