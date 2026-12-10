@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 
@@ -16,19 +16,43 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
   const revision = (s: BigIntStats, bytes: Uint8Array, parent: string, location: string, ro: boolean): EdDiskFileRevision => ({
     kind: 'file', parent, location, identity: id(s), stamp: stamp(s), content: createHash('sha256').update(bytes).digest('hex'),
     permissions: `${s.mode}:${s.uid}:${s.gid}:${s.ctimeNs}:${ro}`, readOnly: ro || undefined,
+    mode: Number(s.mode & 0o7777n), links: Number(s.nlink),
   });
-  function snapshot(name: string) {
-    const dir = dirname(name), parent = `${realpathSync(dir)}:${id(statSync(dir, { bigint: true }))}:${basename(name)}`;
-    const entry = lstatSync(name, { throwIfNoEntry: false });
+  function canonicalParent(name: string) {
+    if (realpathSync(dirname(name)) !== dirname(name)) throw new Error('target directory spelling changed');
+  }
+  function parentIdentity(name: string) {
+    const dir = dirname(name), parentIdentity = id(statSync(dir, { bigint: true }));
+    return { parent: `${parentIdentity}:${basename(name)}`, parentIdentity };
+  }
+  function snapshot(name: string, materialize = false) {
+    const dir = dirname(name);
+    if (materialize) canonicalParent(name);
+    const { parent } = parentIdentity(name);
+    const entry = lstatSync(name, { bigint: true, throwIfNoEntry: false });
     if (!entry) return { diskRevision: { kind: 'missing', parent } as const };
-    const s = statSync(name, { bigint: true, throwIfNoEntry: false });
+    if (materialize && !readdirSync(dir).includes(basename(name))) throw new Error('target spelling changed');
+    if (materialize && !entry.isFile()) throw new Error('not a regular file (link or other entry)');
+    const s = materialize ? entry : statSync(name, { bigint: true, throwIfNoEntry: false });
     if (!s?.isFile()) return { diskRevision: { kind: 'other' } as const };
     const location = entry.isSymbolicLink() ? `${parent}:${realpathSync(name)}` : parent;
-    const fd = openSync(name, 'r');
+    const fd = openSync(name, constants.O_RDONLY | constants.O_NONBLOCK | (materialize ? constants.O_NOFOLLOW : 0));
     try {
-      const st = fstatSync(fd, { bigint: true }), bytes = readFileSync(fd);
-      return { bytes, diskRevision: revision(st, bytes, parent, location, readOnly(name, st)), mode: st.mode, links: st.nlink };
+      const st = fstatSync(fd, { bigint: true }), ro = readOnly(name, st);
+      if (materialize) {
+        if (st.nlink !== 1n) throw new Error('hard-linked target');
+        if (st.mode & 0o6002n) throw new Error('unsafe target mode');
+        if (ro) throw new Error('target is read-only');
+      }
+      const bytes = readFileSync(fd);
+      return { bytes, diskRevision: revision(st, bytes, parent, location, ro), mode: st.mode, links: st.nlink };
     } finally { closeSync(fd); }
+  }
+  function readSnapshot(name: string, coding?: EdFileCoding, materialize = false) {
+    const s = snapshot(path(name), materialize);
+    if (s.diskRevision.kind === 'other') throw new Error('Not a regular file');
+    if (s.diskRevision.kind === 'missing') return { diskRevision: s.diskRevision };
+    return { ...codec.decode(s.bytes!, coding), revision: s.diskRevision.content, diskRevision: s.diskRevision };
   }
   const files = {
     cwd, resolve: path, label: basename, exists: (name: string) => existsSync(path(name)), list: () => [] as string[],
@@ -56,23 +80,29 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       files.afterWrite?.(name);
     },
     diskState: (name: string) => snapshot(path(name)).diskRevision,
-    readWithRevision(name: string, coding?: EdFileCoding) {
-      const s = snapshot(path(name));
-      if (s.diskRevision.kind === 'other') throw new Error('Not a regular file');
-      if (s.diskRevision.kind === 'missing') return { diskRevision: s.diskRevision };
-      return { ...codec.decode(s.bytes!, coding), revision: s.diskRevision.content, diskRevision: s.diskRevision };
+    materializationEntry(name: string): EdMaterializationEntry {
+      name = path(name); canonicalParent(name);
+      const entry = lstatSync(name, { throwIfNoEntry: false });
+      if (entry && !readdirSync(dirname(name)).includes(basename(name))) throw new Error('target spelling changed');
+      return { kind: !entry ? 'missing' : entry.isFile() ? 'file' : 'other', ...parentIdentity(name) };
     },
-    writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false) {
+    readMaterialization: (name: string, coding?: EdFileCoding) => readSnapshot(name, coding, true),
+    readWithRevision: (name: string, coding?: EdFileCoding) => readSnapshot(name, coding),
+    replaceCheckedEntry(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision {
+      return files.writeChecked(name, text, format, expected, false, true);
+    },
+    writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false, materialize = false) {
       name = path(name);
-      const s = snapshot(name), now = s.diskRevision;
+      const s = snapshot(name, materialize), now = s.diskRevision;
       if (now.kind === 'other' || now.parent !== expected.parent || now.kind !== expected.kind || (now.kind === 'file' &&
           (expected.kind !== 'file' || now.location !== expected.location || now.identity !== expected.identity || now.content !== expected.content ||
-            (allowReadOnly && now.permissions !== expected.permissions)))) throw new Error('changed on disk before writing');
+            ((materialize || allowReadOnly) && now.permissions !== expected.permissions)))) throw new Error('changed on disk before writing');
       if (now.kind === 'file' && now.readOnly && !allowReadOnly) throw new Error('Permission denied: target is read-only');
       const bytes = codec.encode(text, format ?? { encoding: 'utf-8', bom: false, eol: 'lf', binary: false });
       const inPlace = now.kind === 'file' && (now.parent !== now.location || s.links! > 1n);
       const temp = now.kind === 'file' && !inPlace ? name + '.replacement' : name;
-      const fd = openSync(temp, inPlace ? 'r+' : 'wx', s.mode === undefined ? undefined : Number(s.mode & 0o7777n));
+      const fd = openSync(temp, inPlace ? 'r+' : 'wx', materialize ? (now.kind === 'missing' ? 0o644 : 0o600) :
+        s.mode === undefined ? undefined : Number(s.mode & 0o7777n));
       let installed = false;
       try {
         writeFileSync(fd, bytes);

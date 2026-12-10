@@ -16,7 +16,8 @@ pub use windows::*;
 
 #[path = "checked.rs"]
 mod checked;
-pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, digest_file, disk_digest, read_checked_disk, write_checked_disk};
+pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, PublishedError, digest_file, disk_digest, materialization_entry,
+    read_checked_disk, read_materialization, write_checked_disk};
 
 /// A remote edwind: `ssh://DEST/SOCKET`, where DEST is an ssh destination.
 pub const SSH_PREFIX: &str = "ssh://";

@@ -25,18 +25,63 @@ fn from_fd(fd: libc::c_int) -> io::Result<File> {
 }
 
 impl Dir {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let name = c_name(path.as_os_str())?;
+    fn search_flags() -> libc::c_int {
         #[cfg(target_os = "linux")]
         let search = libc::O_PATH;
         #[cfg(target_os = "macos")]
         let search = libc::O_SEARCH;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let search = libc::O_RDONLY;
+        search | libc::O_DIRECTORY | libc::O_CLOEXEC
+    }
+
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let name = c_name(path.as_os_str())?;
         // SAFETY: name is NUL terminated, and no create flag is set.
-        let file = from_fd(unsafe { libc::open(name.as_ptr(), search | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
+        let file = from_fd(unsafe { libc::open(name.as_ptr(), Self::search_flags()) })?;
         let m = file.metadata()?;
         Ok(Self { file, identity: format!("{}:{}", m.dev(), m.ino()) })
+    }
+
+    pub(super) fn open_canonical(path: &Path) -> io::Result<Self> {
+        use std::path::Component;
+        if !path.is_absolute() { return Err(Error::other("expected an absolute target directory")); }
+        let flags = Self::search_flags() | libc::O_NOFOLLOW;
+        // SAFETY: all names are NUL-terminated, no create flags; file pins each parent for openat.
+        let mut file = from_fd(unsafe { libc::open(c"/".as_ptr(), flags) })?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => continue,
+                Component::Normal(name) => {
+                    let name = c_name(name)?;
+                    file = from_fd(unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) })?;
+                }
+                _ => return Err(Error::other("target directory spelling changed")),
+            }
+        }
+        let m = file.metadata()?;
+        Ok(Self { file, identity: format!("{}:{}", m.dev(), m.ino()) })
+    }
+
+    pub(super) fn require_exact_leaf(&self, name: &OsStr) -> io::Result<()> {
+        use std::ffi::CStr;
+        // fdopendir takes ownership on success. A fresh open (not dup) has its own offset.
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(Error::last_os_error()); }
+        let dir = unsafe { libc::fdopendir(fd) };
+        if dir.is_null() {
+            let err = Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        let found = loop {
+            // SAFETY: this live DIR has one reader; d_name is NUL terminated until the next call.
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() { break false; }
+            if unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes() == name.as_bytes() { break true; }
+        };
+        unsafe { libc::closedir(dir) };
+        if found { Ok(()) } else { Err(Error::other("could not verify exact target spelling in the directory")) }
     }
 
     fn stat(&self, name: &CString, follow: bool) -> io::Result<libc::stat> {
@@ -67,7 +112,10 @@ impl Dir {
         let (access, mode): (_, libc::c_uint) = match access {
             Access::Read => (libc::O_RDONLY, 0),
             Access::Write => (libc::O_RDWR, 0),
-            Access::Stage { replacing } => (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, if replacing { 0o600 } else { 0o666 }),
+            Access::Stage { replacing, materialize } => (
+                (if materialize { libc::O_RDWR } else { libc::O_WRONLY }) | libc::O_CREAT | libc::O_EXCL,
+                if replacing { 0o600 } else if materialize { 0o644 } else { 0o666 },
+            ),
         };
         let flags = access | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
         // SAFETY: the descriptor stays live and name is NUL terminated. The mode is promoted for varargs.
@@ -153,6 +201,7 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
         revision: revision(&m),
         links: m.nlink(),
         mode: m.mode() & 0o7777,
+        owner: (m.uid(), m.gid()),
         read_only: m.mode() & 0o222 == 0,
     })
 }
@@ -160,6 +209,17 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
 pub(super) fn prepare_stage(file: &File, original: &Meta) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(Permissions::from_mode(original.mode))
+}
+
+pub(super) fn prepare_materialization(file: &File, original: &Meta) -> io::Result<()> {
+    let owner = file.metadata()?;
+    if (owner.uid(), owner.gid()) != original.owner {
+        // SAFETY: chown the stage by its live descriptor, never by its pathname.
+        if unsafe { libc::fchown(file.as_raw_fd(), original.owner.0, original.owner.1) } != 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    prepare_stage(file, original)
 }
 
 pub(super) fn finish_write(file: File) -> io::Result<File> {

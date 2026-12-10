@@ -1535,6 +1535,12 @@ fn disk_file_revision<'s>(scope: &mut v8::HandleScope<'s>, disk: &sys::DiskFileR
         ("parent", &disk.parent), ("location", &disk.location), ("identity", &disk.identity),
         ("content", &disk.content), ("stamp", &disk.stamp), ("permissions", &disk.permissions),
     ]);
+    let links = v8::Number::new(scope, disk.links as f64).into();
+    set(scope, value, "links", links);
+    #[cfg(unix)] {
+        let mode = v8::Integer::new_from_unsigned(scope, disk.mode).into();
+        set(scope, value, "mode", mode);
+    }
     if disk.read_only {
         let key = v8::String::new(scope, "readOnly").unwrap();
         let yes = v8::Boolean::new(scope, true);
@@ -1555,13 +1561,30 @@ fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
     rv.set(value.into());
 }
 
+fn materialization_entry(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match sys::materialization_entry(Path::new(&path)) {
+        Ok((kind, parent, identity)) => {
+            rv.set(disk_state_object(scope, kind, &[("parent", &parent), ("parentIdentity", &identity)]).into());
+        }
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
 fn read_checked_disk(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let (max_bytes, follow_links) = if args.get(1).is_undefined() { (MAX_FILE_BYTES, true) } else {
         let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
         (max, args.get(2).is_true())
     };
-    let result = read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links);
+    let result = if args.get(3).is_true() {
+        let private = args.get(4).is_string().then(|| arg_str(scope, &args, 4));
+        sys::read_materialization(Path::new(&path), private.as_deref(), |file| {
+            let bytes = read_regular_bytes(file, max_bytes)?;
+            let digest = sys::disk_digest(&bytes);
+            Ok((bytes, digest))
+        })
+    } else { read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links) };
     match result {
         Ok(sys::DiskRead::Missing(parent)) => {
             let value = disk_state_object(scope, "missing", &[("parent", &parent)]);
@@ -1582,8 +1605,8 @@ fn write_checked_disk<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCal
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let parent = arg_str(scope, &args, 2);
     let (location, identity, content, permissions);
-    let expected = if args.get(3).is_undefined() {
-        sys::ExpectedDisk::Missing { parent: &parent }
+    let expected = if args.get(3).is_undefined() || args.get(3).is_boolean() {
+        sys::ExpectedDisk::Missing { parent: &parent, replace_entry: args.get(3).is_true() }
     } else {
         location = arg_str(scope, &args, 3);
         identity = arg_str(scope, &args, 4);
@@ -1602,6 +1625,13 @@ fn write_checked_disk<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCal
     }) else { return };
     match result {
         Ok(disk) => rv.set(disk_file_revision(scope, &disk).into()),
+        Err(e) if e.get_ref().is_some_and(|e| e.is::<sys::PublishedError>()) => {
+            let message = v8::String::new(scope, &sys_msg(&e)).unwrap();
+            let error = v8::Exception::error(scope, message);
+            let yes = v8::Boolean::new(scope, true).into();
+            set(scope, error.try_cast::<v8::Object>().unwrap(), "published", yes);
+            scope.throw_exception(error);
+        }
         Err(e) => throw(scope, &sys_msg(&e)),
     }
 }
@@ -3061,6 +3091,7 @@ macro_rules! natives {
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,
+            "materializationEntry" materialization_entry,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,

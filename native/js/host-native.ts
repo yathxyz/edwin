@@ -7,14 +7,6 @@
    Storage (recentf, savehist, save-place, the core's persistent tables) is one JSON file in the state
    directory, written atomically when a table changes (after a pause), when the program suspends and when it
    ends. Shipped Scheme comes from the binary on demand; the user's own from ~/.config/edwin/. */
-interface EdHostFiles {
-  /** Replace the approved regular entry, never modifying a linked inode in place. */
-  replaceCheckedEntry?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision;
-}
-interface EdNatives {
-  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, location: string, identity: string, content: string,
-    permissions: string, allowReadOnly: boolean, replaceEntry: boolean): EdDiskFileRevision;
-}
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -82,6 +74,16 @@ function checkedPath(path: string) {
   return path;
 }
 
+// Never sameFile/stat the candidate leaf to check privacy: even a diagnostic must not
+// follow it. Rust compares the protected credential identity on the descriptor before reading.
+function materializationPath(name: string) {
+  if (windows || !name.startsWith('/') || name.startsWith('//') || normalize(name) !== name)
+    throw new Error('Expected a canonical local Unix target directory and literal leaf');
+  if (agentCredential && name.toLowerCase() === truename(agentCredential).toLowerCase())
+    throw new Error('Private file: access refused');
+  return name;
+}
+
 /* Buffer-local file format is set by the editor; other callers read and write plain text. */
 function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
   const path = checkedPath(resolve(name));
@@ -94,8 +96,10 @@ function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
   const [bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
-function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot {
-  const snapshot = N.readCheckedDisk(checkedPath(resolve(name)));
+function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCoding, materialize = false): EdLocalDiskRead | EdLocalMissingFileSnapshot {
+  const snapshot = materialize
+    ? N.readCheckedDisk(materializationPath(name), 32 * 1024 * 1024, false, true, agentCredential && N.aiFileIdentity(agentCredential, false))
+    : N.readCheckedDisk(checkedPath(resolve(name)));
   if (snapshot.length === 1) return { diskRevision: snapshot[0] };
   const [diskRevision, bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision, diskRevision };
@@ -163,9 +167,12 @@ function write(name: string, text: string, format?: EdFileFormat) {
 }
 const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
 function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false, replaceEntry = false) {
-  const path = checkedPath(resolve(name)), bytes = EdFileCodec.encode(text, format ?? utf8File);
+  const path = replaceEntry ? materializationPath(name) : checkedPath(resolve(name));
+  if (replaceEntry && agentCredential && expected.kind === 'file' && N.aiFileIdentity(agentCredential, false) === expected.identity)
+    throw new Error('Private file: access refused');
+  const bytes = EdFileCodec.encode(text, format ?? utf8File);
   const receipt = expected.kind === 'missing'
-    ? N.writeCheckedDisk(path, bytes, expected.parent)
+    ? N.writeCheckedDisk(path, bytes, expected.parent, replaceEntry)
     : N.writeCheckedDisk(path, bytes, expected.parent, expected.location, expected.identity, expected.content, expected.permissions, allowReadOnly, replaceEntry);
   listCache = null;
   return receipt;
@@ -211,6 +218,8 @@ const files: EdHostFiles = {
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  materializationEntry: name => N.materializationEntry(materializationPath(name)),
+  readMaterialization: (name, coding) => readWithRevision(name, coding, undefined, true),
   replaceCheckedEntry: (name, text, format, expected) => writeChecked(name, text, format, expected, false, true),
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),

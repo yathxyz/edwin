@@ -151,7 +151,53 @@ function withSaveDirectory<T>(real: string, use: (anchor: string, parent: string
   } finally { fs.closeSync(fd); }
 }
 
-function checkedEntry(real: string, target: string, parent: string, expected: SaveRevision | undefined, content: boolean) {
+function materializable(real: string, st: fs.BigIntStats) {
+  if (!st.isFile() || st.nlink !== 1n)
+    throw new FileError('refused_path', `${real}: target must be a single-link regular file`);
+  if (st.mode & 0o6002n)
+    throw new FileError('refused_path', `${real}: unsafe target mode (set-ID or world-writable)`);
+  if (!(st.mode & 0o222n)) throw new FileError('refused_path', `${real}: target is read-only`);
+}
+
+// Lookup may fold case (or normalize Unicode); the reviewed name must be an actual
+// directory entry, not merely a spelling that the filesystem resolves to one.
+function requireExactLeaf(anchor: string, real: string) {
+  const expected = Buffer.from(path.basename(real)).toString('latin1');
+  const dir = fs.opendirSync(anchor, { encoding: 'latin1' }); // byte-preserving, even with non-UTF-8 neighbours
+  try {
+    for (let item; (item = dir.readSync());) if (item.name === expected) return;
+  } finally { dir.closeSync(); }
+  throw new FileError('refused_path', `${real}: target spelling does not match the stored directory entry`);
+}
+
+/* The caller binds an authorized canonical parent and a literal leaf (not its realpath).
+   Inspect and decode only a no-follow descriptor for that entry under the pinned parent. */
+export function readMaterialization(real: string, options: Omit<TextReadOptions, 'followSymlink'> = {}): TextFile & { mode: number | null } {
+  return withSaveDirectory(real, (anchor, parent, checkDir) => {
+    const target = path.join(anchor, path.basename(real));
+    const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!st) {
+      checkDir();
+      const { disk } = newFileState(); disk.revision = { parent, entry: null };
+      return { disk, text: '', bytes: 0, mode: null };
+    }
+    requireExactLeaf(anchor, real);
+    materializable(real, st);
+    const entry = entryRevision(st);
+    const result = readText(target, { ...options, followSymlink: false, check(fd) {
+      if (entryRevision(fs.fstatSync(fd, { bigint: true })) !== entry)
+        throw new FileError('refused_path', `${real}: changed before review`);
+      options.check?.(fd);
+    } });
+    requireExactLeaf(anchor, real);
+    checkDir();
+    checkedEntry(real, target, parent, result.disk.revision, false, true);
+    if (result.disk.revision?.entry !== entry) throw new FileError('refused_path', `${real}: changed during review`);
+    return { ...result, mode: Number(st.mode & 0o7777n) };
+  });
+}
+
+function checkedEntry(real: string, target: string, parent: string, expected: SaveRevision | undefined, content: boolean, materialize = false) {
   const fail = (reason: string): never => { throw new FileError('refused_path', `${real}: ${reason}; disk contents kept`); };
   if (!expected || expected.parent !== parent) return fail('save directory or accepted disk baseline could not be verified');
   let st: fs.BigIntStats | undefined;
@@ -163,7 +209,14 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   if (!st.isFile()) return fail('a link or non-regular file occupies the save target');
   if (st.nlink !== 1n) return fail('ambiguous writers for the same file (hard-linked target)');
   if (!(st.mode & 0o222n)) return fail('file is read-only on disk');
-  fs.accessSync(target, fs.constants.W_OK);
+  if (materialize) {
+    materializable(real, st);
+    // Permission to rename the directory entry is not permission to write its old inode.
+    // access(2) would follow a substituted final symlink; open without truncating instead.
+    const fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW | fs.constants.O_NOCTTY);
+    try { if (entryRevision(fs.fstatSync(fd, { bigint: true })) !== expected.entry) return fail('changed on disk since it was read'); }
+    finally { fs.closeSync(fd); }
+  } else fs.accessSync(target, fs.constants.W_OK);
   if (entryRevision(st) !== expected.entry) return fail('changed on disk since it was read');
   if (content) withRegularRead(target, (fd, stat) => {
     const current = () => entryRevision(fs.fstatSync(fd, { bigint: true }));
@@ -183,9 +236,13 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   return st;
 }
 
-export function checkSaveRevision(real: string, revision: SaveRevision | undefined): void {
-  withSaveDirectory(real, (anchor, parent) => {
-    checkedEntry(real, path.join(anchor, path.basename(real)), parent, revision, true);
+export function checkSaveRevision(real: string, revision: SaveRevision | undefined, materialize = false): void {
+  withSaveDirectory(real, (anchor, parent, checkDir) => {
+    const existing = checkedEntry(real, path.join(anchor, path.basename(real)), parent, revision, true, materialize);
+    if (materialize) {
+      if (existing) requireExactLeaf(anchor, real);
+      checkDir();
+    }
   });
 }
 
@@ -194,39 +251,74 @@ export function checkSaveRevision(real: string, revision: SaveRevision | undefin
    temp file inherits the directory's ACL. Returns bytes written and a hash of the buffer text.
    Throws the fs error (ENOSPC among them) with nothing half-written. */
 export interface Saved { bytes: number; stat: fs.Stats; hash: string; trailing: boolean; revision?: SaveRevision }
-export function saveAtomic(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority?: () => void): Saved {
-  if (checkAuthority) return withSaveDirectory(real, (anchor, parent, checkDir) => {
+export class MaterializationCommittedError extends Error {}
+
+export function saveMaterialization(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority: () => void): Saved {
+  return checkedSave(real, text, format, before, checkAuthority, true);
+}
+function checkedSave(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority: () => void, materialize: boolean): Saved {
+  let published = false;
+  try { return withSaveDirectory(real, (anchor, parent, checkDir) => {
     const target = path.join(anchor, path.basename(real));
     const expected = before.revision;
-    const existing = checkedEntry(real, target, parent, expected, false);
+    const existing = checkedEntry(real, target, parent, expected, false, materialize);
+    if (materialize && existing) requireExactLeaf(anchor, real);
     const stage = path.join(anchor, `.edwind-save-${randomBytes(16).toString('hex')}`);
-    const append = (existing?.size ? before.trailing : true) && text.length > 0 && !text.endsWith('\n');
+    const append = !materialize && (existing?.size ? before.trailing : true) && text.length > 0 && !text.endsWith('\n');
     const bytes = globalThis.EdFileCodec.encode(append ? text + '\n' : text, format);
-    const fd = fs.openSync(stage, 'wx', 0o600);
+    const fd = fs.openSync(stage, materialize ? 'wx+' : 'wx', !existing && materialize ? 0o644 : 0o600);
     const inStage = (current: fs.BigIntStats) => {
       const st = fs.lstatSync(stage, { bigint: true, throwIfNoEntry: false });
       return st !== undefined && st.dev === current.dev && st.ino === current.ino;
     };
     try {
       writeSaveBytes(fd, bytes);
-      if (existing) {
+      const restoreMetadata = () => {
+        if (!existing) return;
         const owner = fs.fstatSync(fd);
         const uid = Number(existing.uid), gid = Number(existing.gid);
         if (owner.uid !== uid || owner.gid !== gid) fs.fchownSync(fd, uid, gid);
         fs.fchmodSync(fd, Number(existing.mode & 0o7777n));
-      }
-      fs.fsyncSync(fd);
-      const staged = fs.fstatSync(fd, { bigint: true });
-      checkedEntry(real, target, parent, expected, true);
+      };
+      if (!materialize) restoreMetadata();
+      if (!materialize || !existing) fs.fsyncSync(fd);
+      const beforeAuthority = materialize ? undefined : fs.fstatSync(fd, { bigint: true });
+      checkedEntry(real, target, parent, expected, true, materialize);
       checkAuthority();
+      if (materialize && existing) {
+        // Keep the stage private throughout the possibly blocking verification above.
+        restoreMetadata();
+        fs.fsyncSync(fd);
+      }
+      const staged = beforeAuthority ?? fs.fstatSync(fd, { bigint: true });
+      if (materialize && existing && ((staged.mode & 0o7777n) !== (existing.mode & 0o7777n) ||
+          staged.uid !== existing.uid || staged.gid !== existing.gid)) {
+        throw new FileError('refused_path', `${real}: could not preserve reviewed permissions`);
+      }
+      if (materialize) {
+        // Verify the actual inode, not just the intended bytes. Someone with the
+        // reviewed owner/group rights can now write it; its stamp must also remain unchanged.
+        if (staged.size !== BigInt(bytes.length)) throw new FileError('refused_path', `${real}: staging file changed`);
+        const chunk = Buffer.allocUnsafe(Math.min(bytes.length, 64 * 1024));
+        for (let pos = 0; pos < bytes.length;) {
+          const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, bytes.length - pos), pos);
+          if (!n || chunk.compare(bytes, pos, pos + n, 0, n) !== 0) throw new FileError('refused_path', `${real}: staging file changed`);
+          pos += n;
+        }
+        if (existing) requireExactLeaf(anchor, real);
+      }
       checkDir();
       // Check other pathnames (e.g. a source and target's spelling) after the potentially
       // long content hash, then cheaply test the same entry again before publication.
-      checkedEntry(real, target, parent, expected, false);
-      if (entryRevision(fs.lstatSync(stage, { bigint: true })) !== entryRevision(staged))
+      checkedEntry(real, target, parent, expected, false, materialize);
+      if ((materialize && staged.nlink !== 1n) || entryRevision(fs.lstatSync(stage, { bigint: true })) !== entryRevision(staged))
         throw new FileError('refused_path', `${real}: staging file changed`);
+      // POSIX rename has no expected-entry predicate. A mutation after these last metadata
+      // comparisons (including moving the pinned directory) is not excluded by the kernel.
       if (existing) fs.renameSync(stage, target);
-      else { fs.linkSync(stage, target); fs.unlinkSync(stage); } // no replace, including dangling links
+      else fs.linkSync(stage, target); // no replace, including dangling links
+      published = true;
+      if (!existing && inStage(staged)) fs.unlinkSync(stage);
       fsyncDir(anchor);
       const stat = fs.fstatSync(fd);
       const revision = { parent, entry: entryRevision(fs.fstatSync(fd, { bigint: true })), content: sha256(bytes) };
@@ -235,7 +327,14 @@ export function saveAtomic(real: string, text: string, format: EdFileFormat, bef
       try { if (inStage(fs.fstatSync(fd, { bigint: true }))) fs.unlinkSync(stage); }
       finally { fs.closeSync(fd); }
     }
-  });
+  }); } catch (e) {
+    if (materialize && published) throw new MaterializationCommittedError(`${real}: output published; could not finish recording it: ${e.message}`, { cause: e });
+    throw e;
+  }
+}
+
+export function saveAtomic(real: string, text: string, format: EdFileFormat, before: DiskFormat, checkAuthority?: () => void): Saved {
+  if (checkAuthority) return checkedSave(real, text, format, before, checkAuthority, false);
   const dir = path.dirname(real);
   const parent = missingSaveRevision(real)?.parent;
   let existing: fs.Stats | null = null;

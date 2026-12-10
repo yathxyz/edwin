@@ -2407,6 +2407,10 @@ interface EdHostFiles {
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  /* Literal canonical parent + leaf. No-follow review, or just classify without reading contents. */
+  readMaterialization?(name: string, coding?: EdFileCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  materializationEntry?(name: string): EdMaterializationEntry;
+  replaceCheckedEntry?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
   diskState?(name: string): EdDiskRevision;
@@ -3244,10 +3248,11 @@ interface EdNatives extends EdNativeFileDecoder {
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
   diskState(path: string): EdDiskRevision;
-  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean]):
+  materializationEntry(path: string): EdMaterializationEntry;
+  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean, materialize?: boolean, privateIdentity?: string | null]):
     [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
   writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
-    ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
+    ...proof: [replaceMissing?: boolean] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean, replaceEntry?: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;
