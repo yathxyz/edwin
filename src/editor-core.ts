@@ -1471,6 +1471,12 @@ type EcExcerptDraft = {
   replay?: EcExcerptReplay[];
   move?: { tree: UndoTree<LocalEdge>; from: UndoNode<LocalEdge>; to: UndoNode<LocalEdge>; undo: boolean };
 };
+// Scheme may catch a primitive's argument error before the writer sees a
+// splice. Refusing that write still aborts the command's entire mapped draft.
+function failedTextWrite(b: EdBuffer) {
+  const c = excerptCommands.get(b) ?? listCommands.get(listLanguageDisplay(b) ?? b);
+  if (c) c.failed = c.attempted = true;
+}
 function denyExcerpt(b: EdBuffer, why: string): never {
   const command = excerptCommands.get(b);
   if (command) command.failed = true;
@@ -5100,6 +5106,27 @@ function commitMappedSource(source: EdBuffer, ops: EdAppliedOp[], edge: NonNulla
     source.pin = pin;
   }
 }
+// Hook splices follow the mapped batch in the owner's log, in sequential
+// source coordinates. Tell the user when that ordinary source hook reached
+// beyond what they were editing; the extra edits are part of the undo group.
+function reportListHook(c: EcListCommand, version: number, delta: number, available: boolean) {
+  const { source, occ, viewRestriction: q } = c;
+  if (!available) { message(`${source.name}: a source hook changed the text; this excerpt is unavailable`); return; }
+  const i0 = source.log.length - (source.ver - version);
+  if (source.log[i0]?.v !== version + 1) {
+    message(`${source.name}: a source hook changed the text; visit the source to inspect it`); return;
+  }
+  const offset = occ.start - occ.base;
+  const lo = Math.max(occ.lo, q ? q.s + offset : occ.lo);
+  let hi = Math.min(occ.hi + delta, q ? q.e + offset : Infinity);
+  for (let i = i0; i < source.log.length; i++) {
+    const { pos, del, ins } = source.log[i];
+    if (pos < lo || pos + del.length > hi) {
+      message(`${source.name}: a source hook edited text outside this list excerpt`); return;
+    }
+    hi += ins.length - del.length;
+  }
+}
 function finishListCommand(c: EcListCommand) {
   const { view: b, source, occ, draft: d } = c;
   if (c.failed && c.attempted) return denyList(b, 'Excerpt command was not applied');
@@ -5123,6 +5150,7 @@ function finishListCommand(c: EcListCommand) {
       commitMappedSource(source, d.ops, { view: b.id, occurrence: occ.id, command: c.name });
     }
     const next = b.excerptList!.occurrence(occ.id);
+    if (!d.move && source.ver !== c.ver + d.ops.length) reportListHook(c, c.ver + d.ops.length, delta, !!next);
     if (next && source.ver === c.ver + d.ops.length && c.window === selWin() && E.current === b) {
       c.window!.pt = b.pt = next.base + pt - occ.base;
       if (mark === null || mark >= occ.base && mark <= occ.base + occ.end - occ.start + delta)

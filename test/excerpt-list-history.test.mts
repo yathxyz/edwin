@@ -139,7 +139,7 @@ test('undo and redo keep the chosen duplicate editable after a whole deletion, i
   assert.equal(view.excerptList.occurrence(chosen)?.start, 1);
 });
 
-test('the entire source group is checked, including after-change hook edits', async t => {
+test('a source hook that edits outside the list is reported and shares the source undo group', async t => {
   const source = open('hook-history.txt', '[inside]outside');
   const view = Ed.makeExcerptList('Hook history', [piece(source, 1, 7)]);
   const inSource = (body: string) => L.call('%with-current-buffer', [source, ev(`(lambda () ${body})`)]);
@@ -151,10 +151,13 @@ test('the entire source group is checked, including after-change hook edits', as
   inSource("(make-local-variable 'after-change-functions) (add-hook! 'after-change-functions history-edit-outside-then-inside)");
   t.after(() => inSource("(remove-hook! 'after-change-functions history-edit-outside-then-inside)"));
   show(view); view.pt = 2;
+  const before = groups(source);
   await paste('X');
   const changed = '[inX*side]outside!';
   assert.equal(source.text, changed);
   const history = groups(source);
+  assert.equal(history, before + 1);
+  assert.match(E.echo, /hook-history\.txt.*outside.*excerpt/i);
   await command('undo'); // "*" is in bounds; a later splice in the inverse is not.
   assert.match(E.echo, /hook-history\.txt/i);
   assert.equal(source.text, changed);
@@ -167,6 +170,24 @@ test('the entire source group is checked, including after-change hook edits', as
   assert.equal(source.text, '[inside]outside');
   show(source); await command('undo-redo');
   assert.equal(source.text, changed);
+});
+
+test('a source hook replacing the active hit retires it instead of authorizing its replacement', async () => {
+  const source = open('replace-hook.txt', '[hit]'), other = open('other-hook.txt', 'other');
+  const view = Ed.makeExcerptList('Hook replaces occurrence', [piece(source, 1, 4), piece(other, 0, 5)]);
+  show(source);
+  ev(`(setq-local after-change-functions
+        (list (lambda (beg end n) (replace-region 2 6 "different"))))`);
+  show(view); view.pt = 1;
+  await paste('X');
+  assert.equal(source.text, '[different]');
+  assert.equal(view.text, '[unavailable]other');
+  assert.match(E.echo, /replace-hook\.txt.*unavailable/i);
+  await paste('Y');
+  assert.equal(other.text, 'other');
+  assert.equal(source.text, '[different]');
+  show(source); ev("(setq-local after-change-functions '())"); await command('undo');
+  assert.equal(source.text, '[hit]');
 });
 
 test('counted undo/redo is all or nothing and a refused write or save does not add a history step', async () => {

@@ -33,6 +33,15 @@ const { D, CMD, alias }: {
   CMD: <F extends PrimsFn>(name: string, spec: PrimsSpec, args: string, doc: string, fn: F) => F;
   alias: LispApi['alias'];
 } = L;
+// Cover argument and range validation, not just the splice itself. Read-only
+// queries that signal an error don't invalidate an otherwise valid draft.
+type SyncEdit = (args: SchemeValue[]) => SchemeValue | void;
+const checkedEdit = (f: SyncEdit): SyncEdit => args => {
+  try { return f(args); }
+  catch (e) { Ed.failedTextWrite(cur()); throw e; }
+};
+const defEdit = (name: string, args: string, doc: string, f: SyncEdit) => D(name, args, doc, checkedEdit(f));
+const cmdEdit = (name: string, spec: string, args: string, doc: string, f: SyncEdit) => CMD(name, spec, args, doc, checkedEdit(f));
 const getter = L.magic;
 
 /* ---------- variables that reflect editor state ---------- */
@@ -161,7 +170,7 @@ D('%line-terminator', '&optional POS', 'Line ending to insert at POS, defaulting
   const b = cur();
   return lineTerminator(b, L.absent(p) ? b.pt : pos(b, p, positionNumber));
 });
-D('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using the current line ending; non-#f STAY leaves point before them.', ([n, stay]) => {
+defEdit('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using the current line ending; non-#f STAY leaves point before them.', ([n, stay]) => {
   const count = optNum(n, 1);
   if (count <= 0) return false;
   const b = cur(), text = lineTerminator(b).repeat(count), p = b.pt;
@@ -172,18 +181,18 @@ D('%insert-line-break', '&optional COUNT STAY', 'Insert COUNT line breaks using 
   b.pt = truthy(stay ?? false) ? at : at + text.length;
   return false;
 });
-D('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
-D('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
-D('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
-D('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
+defEdit('insert', '&rest ARGS', 'Insert strings or characters at point.', a => { const b = cur(); Ed.insertText(b, a.map(asText).join('')); return false; });
+defEdit('insert-char', 'CHAR &optional COUNT', 'Insert COUNT copies of CHAR.', ([c, n]) => { Ed.insertText(cur(), L.chr(c)!.repeat(optNum(n, 1))); return false; });
+defEdit('delete-region', 'START END', 'Delete the text between START and END.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); Ed.deleteText(b, a, z); return false; });
+defEdit('replace-region', 'START END TEXT', 'Replace the accessible region between START and END with TEXT. Point after the region follows the text.', ([s, e, text]) => {
   const b = cur(), [a, z] = region(b, s, e, positionNumber); Ed.replaceText(b, a, z, str(text)); return false;
 });
-D('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
+defEdit('delete-and-extract-region', 'START END', 'Delete the text and return it.', ([s, e]) => { const b = cur(), [a, z] = region(b, s, e); return Ed.deleteText(b, a, z); });
 function splitsEditingUnit(t: EdText, p: number) {
   return splitsCRLF(t, p) || globalThis.EdOT.splitsPair(t, p);
 }
 Ed.splitsEditingUnit = splitsEditingUnit;
-CMD('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative). Count CRLF as one character.', ([n]) => {
+cmdEdit('delete-char', '*p', 'N', 'Delete the N characters after point (before point if N is negative). Count CRLF as one character.', ([n]) => {
   const b = cur(), t = b.rope, count = num(n);
   if (!count) return false;
   const step = Math.sign(count), lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
@@ -218,8 +227,8 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
   return Ed.setTextProperty(b, a, z, propertyName(key), false, true);
 });
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
-D('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
-CMD('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
+defEdit('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
+cmdEdit('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
   Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1)))); return false;
@@ -377,7 +386,7 @@ D('match-string', 'NUM &optional STRING', 'Text matched by group NUM of the last
   const d = matchData[num(n)]; if (!d) return false;
   return typeof s === 'string' ? s.slice(d[0], d[1]) : cur().rope.slice(d[0], d[1]);
 });
-D('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match with NEWTEXT (\\& and \\N refer to the match).', ([nt]) => {
+defEdit('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match with NEWTEXT (\\& and \\N refer to the match).', ([nt]) => {
   const b = cur();
   Ed.checkRO(b);
   const md = matchData, d = md[0]; if (!d) signal('error', 'No previous search');
@@ -423,7 +432,7 @@ D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend i
   toClipboard(E.killRing[0]); return false;
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
-CMD('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
+cmdEdit('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
   const b = cur(), [a, z] = region(b, s, e);
   const text = b.rope.slice(a, z);
   if (b.readOnly && !E.inhibitRO) { L.call('kill-new', [text]); signal('buffer-read-only', b); }
@@ -2164,7 +2173,7 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-D('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
+defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
   const pin = L.absent(iterator) ? undefined : Ed.searchEditPin(iterator);
   const b = pin?.buffer ?? cur(), patches: EdCursorPatch[] = [];

@@ -1776,6 +1776,7 @@ interface EdApi {
   applyCheckedListOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   openListCursorDraft(b: EdBuffer, initial: EdCursorPosition[]): EdListCursorDraft;
   listLanguageDisplay(b: EdBuffer): EdBuffer | null;
+  failedTextWrite(b: EdBuffer): void;
   readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
   planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
   checkListSave(b: EdBuffer): void;
