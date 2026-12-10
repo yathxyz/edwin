@@ -102,7 +102,9 @@ const parentKey = (parent: string) => parent.slice(0, parent.indexOf(':', parent
 // An empty file may later become write-only in a write/search-only directory.
 // Keep a bounded set of read-directory descriptors solely for fsync, not path access.
 export class SaveDirectoryHandles {
-  private readonly dirs = new Map<string, { fd: number; users: number }>();
+  // The cache itself holds one reference. A killed buffer's in-flight operation
+  // may still be unwinding when shutdown releases the registry.
+  private readonly dirs = new Map<string, { fd: number; refs: number }>();
   remember(real: string, revision: SaveRevision | undefined): void {
     if (windows || revision?.content !== emptyDigest) return;
     const key = parentKey(revision.parent);
@@ -113,20 +115,21 @@ export class SaveDirectoryHandles {
     try {
       if (permissions(fs.fstatSync(fd, { bigint: true })) !== revision.parent) return;
       if (this.dirs.size === 8) {
-        const oldest = [...this.dirs].find(([, dir]) => !dir.users);
+        const oldest = [...this.dirs].find(([, dir]) => dir.refs === 1);
         if (!oldest) return; // all eight are pinned by in-flight saves
         fs.closeSync(oldest[1].fd); this.dirs.delete(oldest[0]);
       }
-      this.dirs.set(key, { fd, users: 0 });
+      this.dirs.set(key, { fd, refs: 1 });
     } finally { if (!this.dirs.has(key)) fs.closeSync(fd); }
   }
   acquire(parent: string) {
     const dir = this.dirs.get(parentKey(parent));
-    if (dir) dir.users++;
+    if (dir) dir.refs++;
     return dir;
   }
-  close(): void { for (const { fd } of this.dirs.values()) fs.closeSync(fd); this.dirs.clear(); }
+  close(): void { for (const dir of this.dirs.values()) releaseDirectory(dir); this.dirs.clear(); }
 }
+function releaseDirectory(dir: { fd: number; refs: number }): void { if (!--dir.refs) fs.closeSync(dir.fd); }
 // A frame may compare these receipts without performing I/O. Old journals or
 // hosts returning no precise inode have no identity, rather than a guessed one.
 export function diskObjectKey(st: Pick<fs.BigIntStats | fs.Stats, 'dev' | 'ino'>): string | null {
@@ -210,7 +213,7 @@ function* saveDirectory<T>(real: string, use: DirectoryUse<SaveSteps<T>>, writab
       yield { op: 'sync', fd }; // Refuse an unsupported directory sync before publishing.
       check();
       return yield* use(anchor, parent, check, fd);
-    } finally { if (cached) cached.users--; else fs.closeSync(fd); }
+    } finally { if (cached) releaseDirectory(cached); else fs.closeSync(fd); }
   };
   // Without descriptor paths ordinary saves compare the canonical named parent
   // at each boundary; guarded saves still require pinned operations.
@@ -463,10 +466,13 @@ function* withSaveStage<T>(real: string, anchor: string, checkParent: DirectoryC
 
 type SaveText = string | readonly string[];
 function* stageText(fd: number, text: SaveText, format: EdFileFormat, append: boolean): SaveSteps<{ bytes: number; hash: string; content: string }> {
-  const hash = createHash('sha256'), content = createHash('sha256');
+  const content = createHash('sha256');
+  // With unadorned UTF-8 the disk bytes already are the text hash input.
+  const hash = format.encoding === 'utf-8' && !format.bom && format.eol === 'lf' ? null : createHash('sha256');
+  const bodyFormat = format.bom ? { ...format, bom: false } : format;
   let bytes = 0, first = true;
   function* write(block: string): SaveSteps<void> {
-    const buf = globalThis.EdFileCodec.encode(block, first || !format.bom ? format : { ...format, bom: false });
+    const buf = globalThis.EdFileCodec.encode(block, first ? format : bodyFormat);
     first = false;
     if (process.env.EDWIND_FAULT === 'enospc-save') {
       yield { op: 'write', fd, buf, off: 0, len: buf.length >> 1, pos: bytes };
@@ -480,9 +486,11 @@ function* stageText(fd: number, text: SaveText, format: EdFileFormat, append: bo
     bytes += buf.length;
     content.update(buf);
   }
-  for (const block of textBlocks(typeof text === 'string' ? [text] : text)) { hash.update(block); yield* write(block); }
+  for (const block of textBlocks(typeof text === 'string' ? [text] : text)) { hash?.update(block); yield* write(block); }
+  const textHash = hash?.digest('hex') ?? (append ? content.copy().digest('hex') : undefined);
   if (append || first) yield* write(append ? '\n' : ''); // even an empty file may carry a BOM
-  return { bytes, hash: hash.digest('hex'), content: content.digest('hex') };
+  const digest = content.digest('hex');
+  return { bytes, hash: textHash ?? digest, content: digest };
 }
 
 function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before: DiskFormat, checkAuthority?: () => void, kind: SaveKind = checkAuthority ? 'guarded' : 'ordinary', sync?: SaveDirectoryHandles, published?: (stat: fs.Stats) => void): SaveSteps<Saved> {
