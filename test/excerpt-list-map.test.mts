@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { excerptFixture } from './excerpt-fixture.mts';
 import type { Edwin } from './headless.mts';
 
-const { Ed, E, L, ev, command } = await excerptFixture();
+const { ed, Ed, E, L, ev, command } = await excerptFixture();
 const { EdExcerptLists: maps, Rope } = globalThis as unknown as { EdExcerptLists: Edwin; Rope: Edwin };
 let serial = 0;
 function owner(text: string) {
@@ -118,6 +118,21 @@ test('restriction masks only inaccessible units and clipping never exposes half 
   assert.equal(r.location(5).id, id);
 });
 
+test('remembered affinity does not make the last gap of a fully masked occurrence editable', async () => {
+  const a = owner('body tail'), view = viewOf(piece(a, 0, 4));
+  Ed.setWindowBuffer(view);
+  ev('(evil-emacs-state)');
+  view.pt = 4;
+  const occ = view.excerptList.occurrenceAt(4, 'left');
+  Ed.focusListSide(view, 'left');
+  Ed.restrictBuffer(a, 4, a.rope.length); // the remembered gap now touches only inaccessible units
+  assert.equal(view.excerptList.occurrence(occ.id), null);
+  assert.equal(Ed.listOccurrence(view), null);
+  await ed.type('X');
+  assert.equal(a.text, 'body tail');
+  assert.equal(view.text, '    ');
+});
+
 test('early source hooks see a coherent synthetic mask instead of unpublished coordinates', t => {
   const a = owner('one\ntwo'), b = owner('keep\n'), view = viewOf(piece(a, 0, 7), piece(b, 0, 5));
   Ed.setWindowBuffer(a);
@@ -199,4 +214,162 @@ test('invalid recipes install no anchors, do not split lexical units and cannot 
   assert.throws(() => viewOf(...Array.from({ length: maps.limits.occurrences + 1 }, () => piece(a, 0, 1))), /Too many excerpt list occurrences/);
   assert.throws(() => viewOf('x'.repeat(maps.limits.literalUnits), '!'), /Too much excerpt list literal text/);
   assert.throws(() => viewOf(...Array(maps.limits.pieces + 1).fill('')), /Too many excerpt list pieces/);
+});
+
+test('accessibility and seam affinity resolve occurrence identity, including coincident empty slots', () => {
+  const a = owner('abc'), b = owner('xyz'), c = owner('789');
+  const list = viewOf(piece(a, 0, 3), piece(a, 3, 3), piece(c, 1, 1), piece(b, 0, 3), '|', piece(a, 0, 1)).excerptList;
+  const left = list.occurrenceAt(3, 'left'), right = list.occurrenceAt(3);
+  assert.equal(left.source, a);
+  assert.equal(right.source, b);
+  assert.deepEqual(list.occurrence(left.id), { source: a, id: left.id, start: 0, end: 3, base: 0, lo: 0, hi: 3 });
+  const e1 = list.emptyOccurrenceAt(3), e2 = list.emptyOccurrenceAt(3, 'left');
+  assert.deepEqual(e1, { source: a, id: e1.id, start: 3, end: 3, base: 3, lo: 3, hi: 3 });
+  assert.equal(e2.source, c);
+  assert.equal(list.emptyOccurrenceAt(2), null);
+  assert.deepEqual(list.occurrenceAt(3, 'left', e2.id), e2);
+  assert.deepEqual(list.occurrenceAt(2, 'left', e2.id), left);
+  assert.equal(list.occurrenceAt(6), null);
+  assert.deepEqual(list.sources(), [a, c, b]);
+  Ed.restrictBuffer(c, 2, 3);
+  assert.equal(list.occurrence(e2.id), null);
+  assert.deepEqual(list.occurrenceAt(3, 'right', e2.id), right);
+  assert.deepEqual(list.emptyOccurrenceAt(3, 'left'), e1);
+
+  const ordered = viewOf(piece(a, 0, 1), piece(b, 0, 1), piece(a, 2, 3)).excerptList;
+  assert.deepEqual(ordered.sources(), [a, b]);
+  Ed.applyOps(a, [[0, 1, '']], 'remote');
+  assert.deepEqual(ordered.sources(), [b, a]); // discard A's old first hit, keep its last
+});
+
+function assertReader(reader: Edwin, text: string) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  assert.equal(reader.length, text.length);
+  assert.equal(reader.valueOf(), text);
+  assert.equal(reader.slice(1, -1), text.slice(1, -1));
+  assert.equal(reader.substring(5, 1), text.substring(5, 1));
+  assert.equal(reader.newlines(), starts.length - 1);
+  for (let p = -1; p <= text.length + 1; p++) {
+    assert.equal(reader.charAt(p), text.charAt(p));
+    assert.equal(reader.at(p), text[p]);
+    assert.equal(reader.charCodeAt(p), text.charCodeAt(p));
+    assert.equal(reader.codePointAt(p), text.codePointAt(p));
+    assert.equal(reader.lineOf(p), starts.filter(at => at <= Math.max(0, p)).length);
+    assert.equal(reader.indexOf('\n', p), text.indexOf('\n', p));
+    assert.equal(reader.lastIndexOf('\n', p), text.lastIndexOf('\n', p));
+  }
+  for (let n = 0; n <= starts.length + 1; n++) {
+    assert.equal(reader.lineStart(n), starts[Math.min(starts.length, Math.max(1, n)) - 1]);
+  }
+}
+
+test('a live draft reader replaces only one occurrence and searches through its moving seams', () => {
+  const a = owner('P\nb😀\rQ');
+  const list = viewOf('H\r', piece(a, 1, 6), '\n/', piece(a, 1, 6), '!').excerptList;
+  const body = a.rope.stage(1, 6).local, draft = list.draftReader(list.occurrenceAt(3), body);
+  assertReader(draft, 'H\r\nb😀\r\n/\nb😀\r!');
+  assert.equal(draft.indexOf('\r\nb'), 1);
+  assert.equal(draft.lastIndexOf('😀\r\n/'), 4);
+  body.splice(0, body.length, 'X\r\n');
+  assertReader(draft, 'H\rX\r\n\n/\nb😀\r!');
+  assert.equal(draft.indexOf('\rX'), 1);
+  assert.equal(draft.lastIndexOf('\n\n/'), 4);
+  body.splice(0, body.length, '');
+  assertReader(draft, 'H\r\n/\nb😀\r!');
+  assert.equal(draft.lastIndexOf('\r\n/'), 1);
+  assert.equal(list.toString(), 'H\r\nb😀\r\n/\nb😀\r!');
+
+  const empty = viewOf('L', piece(a, 0, 0), 'R').excerptList;
+  const slot = new Rope(), filling = empty.draftReader(empty.emptyOccurrenceAt(1), slot);
+  assertReader(filling, 'LR');
+  slot.splice(0, 0, '😀\r\n');
+  assertReader(filling, 'L😀\r\nR');
+  assert.equal(filling.indexOf('\nR'), 4);
+});
+
+test('drafts keep the original mask widths and index a long unflattened body', () => {
+  const row = '0123456789\r\n', count = 8192, head = 'hidden\r\n', tail = '\r\nsecret';
+  const a = owner(head + row.repeat(count) + tail);
+  Ed.restrictBuffer(a, head.length, a.rope.length - tail.length);
+  const list = viewOf('before\n', piece(a, 0, a.rope.length), '\nafter').excerptList;
+  const base = 'before\n'.length, first = base + head.length;
+  const occ = list.occurrenceAt(first), body = a.rope.stage(occ.start, occ.end).local;
+  assert.equal(list.occurrenceAt(first, 'left'), null);
+  assert.equal(occ.lo, head.length);
+  assert.equal(occ.hi, head.length + count * row.length);
+  const vis = list.draftReader(occ, body), flattens = Rope.flattens;
+  body.splice(head.length, row.length, 'NEW\n\n');
+  assert.equal(vis.slice(base - 2, first + 7), 'e\n' + ' '.repeat(head.length) + 'NEW\n\n01');
+  assert.equal(vis.charAt(first - 1), ' ');
+  assert.equal(vis.lineStart(4), first + 5);
+  assert.equal(vis.newlines(), count + 3);
+  assert.equal(vis.lineOf(vis.length), count + 4);
+  assert.equal(vis.lastIndexOf('9\r\n '), vis.length - '\nafter'.length - tail.length - 3);
+  assert.equal(vis.slice(-tail.length - 6), ' '.repeat(tail.length) + '\nafter');
+  assert.equal(vis.indexOf('hidden'), -1);
+  assert.equal(vis.indexOf('secret'), -1);
+  assert.equal(Rope.flattens, flattens);
+});
+
+test('only an exact authorized publication retains a deliberately deleted slot and its duplicates', t => {
+  const a = owner('!whole?'), b = owner('other');
+  const view = viewOf(piece(a, 1, 6), '/', piece(a, 1, 6), '|', piece(a, 2, 5), '|', piece(b, 0, 5));
+  const list = view.excerptList, first = list.occurrenceAt(0), last = list.occurrenceAt(6);
+  const notices: unknown[] = [];
+  const sibling = maps.create([piece(a, 1, 6)], (edits: unknown) => notices.push(edits));
+  t.after(() => sibling.dispose());
+  const other = sibling.occurrenceAt(0);
+  const previous = Ed.hooks.edited;
+  Ed.hooks.edited = (buffer: unknown, edit: unknown, batch?: { ops: unknown }) => {
+    previous?.(buffer, edit, batch);
+    if (buffer === a && batch) maps.authorize(batch.ops, first.id);
+  };
+  try { Ed.applyWorkspaceOps([{ b: a, ops: [[1, 5, '']] }], null); }
+  finally { Ed.hooks.edited = previous; }
+  assert.equal(view.text, '/|[unavailable]|other');
+  assert.equal(list.occurrenceAt(0, 'right', first.id).end, 1);
+  assert.equal(list.occurrenceAt(1, 'right', last.id).end, 1);
+  assert.equal(sibling.occurrence(other.id).end, 1);
+  assert.deepEqual(notices, [[[0, 5, 0, other.id]]]);
+
+  Ed.applyOps(a, [[1, 0, 'new']], 'remote');
+  assert.equal(view.text, 'new/new|[unavailable]|other');
+  maps.authorize([[1, 'new', 'replacement']], first.id); // same values, not the array being published
+  Ed.applyOps(a, [[1, 3, 'replacement']], 'remote');
+  assert.equal(view.text, '[unavailable]/[unavailable]|[unavailable]|other');
+  assert.equal(list.occurrence(first.id), null);
+  assert.equal(sibling.occurrence(other.id), null);
+});
+
+test('a different whole replacement reentered from publication gets no grant', t => {
+  const a = owner('<body>'), seen: string[] = [];
+  const list = maps.create([piece(a, 1, 5)], () => {
+    if (seen.length) return;
+    seen.push(list.toString());
+    Ed.applyOps(a, [[1, 3, 'external']], 'remote');
+  });
+  t.after(() => list.dispose());
+  const original = list.occurrenceAt(0), previous = Ed.hooks.edited;
+  Ed.hooks.edited = (buffer: unknown, edit: unknown, batch?: { ops: unknown }) => {
+    previous?.(buffer, edit, batch);
+    if (buffer === a && batch) maps.authorize(batch.ops, original.id);
+  };
+  try { Ed.applyWorkspaceOps([{ b: a, ops: [[1, 4, 'new']] }], null); }
+  finally { Ed.hooks.edited = previous; }
+  assert.deepEqual(seen, ['new']);
+  assert.equal(a.text, '<external>');
+  assert.equal(list.toString(), '[unavailable]');
+  assert.equal(list.occurrence(original.id), null);
+});
+
+test('retirement after a disk merge keeps a single-line reason, without retaining live membership', () => {
+  const a = Ed.getBufferCreate(`merged\nowner-${++serial}`);
+  a.text = 'a\nb';
+  const list = viewOf(piece(a, 0, 3), '\nkeep').excerptList;
+  maps.release(a, true);
+  assert.equal(list.toString(), `[unavailable: ${a.name.replace('\n', ' ')} merged on disk; refresh]\nkeep`);
+  assert.equal(list.lineStart(2), list.length - 'keep'.length);
+  assert.equal(list.newlines(), 1);
+  assert.deepEqual(list.sources(), []);
 });

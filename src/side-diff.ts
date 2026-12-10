@@ -177,16 +177,23 @@ function validateText(text: string, name: string) {
   if (text.includes('\0')) fail(`Binary file or buffer cannot be compared: ${name}`);
   return text;
 }
-function readLocal(path: string, maxBytes: number, followLinks = true) {
+function readLocal(path: string, maxBytes: number, mode: SideDiffDiskRead = 'visit') {
   if (path.startsWith('/ssh:')) return fail('Side-by-side diff does not read /ssh: files');
   const files = Ed.host.files;
   if (!files) {
     const text = Ed.Store.get(path);
     return text === null ? null : validateText(text, path);
   }
-  const resolved = files.resolve(path), name = followLinks ? files.truename(resolved) : resolved;
+  const resolved = files.resolve(path), followLinks = mode !== 'visit-no-follow';
   let disk: EdDecodedFile | string | null;
-  try { disk = files.readRegularDisk ? files.readRegularDisk(name, maxBytes) : files.readRegular(name, maxBytes); }
+  try {
+    if (mode !== 'snapshot' && files.readForBoundedVisit) {
+      disk = files.readForBoundedVisit(resolved, maxBytes, followLinks);
+    } else {
+      const name = followLinks ? files.truename(resolved) : resolved;
+      disk = files.readRegularDisk ? files.readRegularDisk(name, maxBytes) : files.readRegular(name, maxBytes);
+    }
+  }
   catch (e) { return fail(`Cannot compare ${path}: ${Ed.errorText(e)}`); }
   if (typeof disk === 'string') validateText(disk, path);
   else if (disk?.binary) fail(`Binary file cannot be compared: ${path}`);
@@ -573,7 +580,7 @@ CMD('diff-buffer-with-file', '', '&optional BUFFER', 'Compare the buffer with a 
     if (typeof reply.value !== 'string') return fail('Daemon did not return a disk snapshot');
     text = reply.value;
   } else {
-    const disk = readLocal(b.file, MAX_BYTES);
+    const disk = readLocal(b.file, MAX_BYTES, 'snapshot');
     text = typeof disk === 'string' ? disk : disk?.text ?? null;
   }
   assertUnchanged(f, tab);

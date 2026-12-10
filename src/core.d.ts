@@ -693,10 +693,17 @@ type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' 
 
 /* Ordered, read-only UTF-16 slices of ordinary live buffers and synthetic text. */
 type EdExcerptPiece = string | { source: EdBuffer; start: number; end: number };
-type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, retired?: true];
+type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, occurrence: number, retired?: true];
+type EdListOccurrence = { source: EdBuffer; id: number; start: number; end: number; base: number; lo: number; hi: number };
 interface EdExcerptList extends EdTextReader {
   readonly modified: boolean;
   location(p: number, side?: 'left' | 'right'): { source: EdBuffer; pos: number; id: number } | null;
+  occurrence(id: number): EdListOccurrence | null;
+  anchors(id: number): readonly [EdMarker, EdMarker];
+  occurrenceAt(p: number, side?: 'left' | 'right', emptyId?: number): EdListOccurrence | null;
+  emptyOccurrenceAt(p: number, side?: 'left' | 'right'): EdListOccurrence | null;
+  sources(): readonly EdBuffer[];
+  draftReader(occ: EdListOccurrence, body: Rope): EdTextReader;
   positions(source: EdBuffer, p: number): number[];
   spans(from: number, to: number, visit: (source: EdBuffer | null, sourceStart: number, viewStart: number, length: number) => void): void;
   dispose(): void;
@@ -708,8 +715,9 @@ declare var EdExcerptLists: {
   create(pieces: readonly EdExcerptPiece[], changed: (edits: readonly EdExcerptListEdit[]) => void): EdExcerptList;
   has(source: EdBuffer): boolean;
   pending(source: EdBuffer): void;
+  authorize(ops: EdAppliedOp[], id: number): void;
   changed(source: EdBuffer, ops: EdAppliedOp[] | null): void;
-  release(source: EdBuffer): void;
+  release(source: EdBuffer, merged?: boolean): void;
 };
 interface EdRopeWindow extends EdPhysicalText {
   readonly local: Rope;
@@ -983,10 +991,8 @@ interface EdBuffer extends SchemeForeign {
   restriction?: { s: number; e: number };
   _foldVer?: number;
   _foldPre?: { ver: number | undefined; n: number; pre: Int32Array };
-  /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
-     was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
-     since; absent when the file is not looked at (editor-prims.ts) */
-  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
+  /* The accepted disk snapshot, independent of versions auto-revert has merely noticed. */
+  disk?: { stamp: string | null; revision?: EdWritableDiskRevision; watch?: false; seen?: string; conflict?: string; gone?: boolean; merged?: boolean };
   /* The filesystem authority and directory associated with a directory view. */
   directory?: EdDirectoryContext;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
@@ -1532,6 +1538,8 @@ interface EdHistoryOwner {
 
 /* ---------- editor: hooks (Ed.hooks) ----------
    The seams other files plug into; editor-core calls each when set. Several files chain the previous one. */
+interface EdFormatSaveApproval { source: EdBuffer; check: () => void; changed: () => void }
+
 interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
@@ -1590,7 +1598,7 @@ interface EdHooks {
   aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
      their formatting, giving what to say once the command is done (format.ts); else null */
-  formatOnSave?: ((name: string, args: SchemeValue[]) => Promise<() => void> | null) | null;
+  formatOnSave?: ((name: string, args: SchemeValue[], approved?: EdFormatSaveApproval) => Promise<() => void> | null) | null;
   /* the keymaps of B's Evil state, ahead of the mode's */
   stateMaps?: ((b: EdBuffer) => EdKeymap[]) | null;
   canSelfInsert?: ((b: EdBuffer) => boolean) | null;
@@ -1668,6 +1676,8 @@ interface EdHooks {
   killEmacs?: ((code: number) => void) | null;
   suspendFrame?: (() => void) | null;
 }
+
+type EdListLineRangeResolver = (text: Rope, sourceOffset: number, owner: EdBuffer) => [number, number];
 
 /* ---------- editor: Ed, the editor's API (editor-core.ts) ----------
    editor-core.ts makes the object; the members marked "set by" are added by the file named, when it loads. */
@@ -1760,6 +1770,18 @@ interface EdApi {
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer;
+  listOccurrence(b: EdBuffer): EdListOccurrence | null;
+  captureListTarget(b: EdBuffer, exactPoint?: boolean): (() => boolean) | null;
+  captureListWindow(b: EdBuffer): () => boolean;
+  focusListSide(b: EdBuffer, side: 'left' | 'right'): void;
+  applyCheckedListOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
+  openListCursorDraft(b: EdBuffer, initial: EdCursorPosition[]): EdListCursorDraft;
+  listLanguageDisplay(b: EdBuffer): EdBuffer | null;
+  failedTextWrite(b: EdBuffer): void;
+  readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
+  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null;
+  planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
+  checkListSave(b: EdBuffer): void;
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
@@ -1768,6 +1790,7 @@ interface EdApi {
   excerptBounds(b: EdBuffer): EdFenceBody | null;
   captureFenceTarget(): (() => boolean) | null;
   afterTextPublication(b: EdBuffer, f: () => void): void;
+  afterMappedEdit(b: EdBuffer, publish: () => void): void;
   invalidateInputTarget(): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
@@ -1896,7 +1919,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[]): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -1924,7 +1947,7 @@ interface EdApi {
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;
-  runInlineCommand(def: SchemeValue): Promise<void> | null;
+  runInlineCommand(def: SchemeValue): Promise<unknown> | null;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
@@ -1999,12 +2022,14 @@ interface EdApi {
   /* Open without holding the interactive command loop. */
   visitInBackground(name: string): EdBuffer | null | Promise<EdBuffer | null | false>;
   beginFileVisit(display: boolean, background: boolean): { origin: EdBuffer | undefined; current(): boolean };
-  /* B now holds its file as it is on disk: its stamp is taken again, or is STAMP taken before the read. */
-  noteDisk(b: EdBuffer, stamp?: string | null): void;
+  /* Install an accepted baseline. A stamp alone can report changes but cannot authorize a checked write. */
+  noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision): void;
+  /* Follow an intentional local rename without accepting any new bytes. */
+  retargetLocalFile(b: EdBuffer, file: string): void;
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
-  yesOrNo(prompt: string): Promise<boolean>;
+  yesOrNo(prompt: string, validate?: () => void): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -2328,17 +2353,25 @@ interface EdSyntaxApi {
    next level down. */
 type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
-type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string };
+type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
+type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
+type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string; diskRevision?: EdDiskFileRevision };
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
-  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null>;
+  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
+  readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
+  diskState?(name: string): EdDiskRevision;
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
   write(name: string, text: string, format?: EdFileFormat): void;
+  /* Verify expected at the write and return the revision of the object written, not a later pathname lookup. */
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean): EdDiskFileRevision;
   /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
@@ -3149,7 +3182,11 @@ interface EdNatives extends EdNativeFileDecoder {
   /* With SINGLELINK, also refuse any hard link on the opened file. */
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
-  visitFile(path: string, receive: (bytes: Uint8Array | null, revision: string | null, error: string | null, stamp?: string) => void): number;
+  visitFile(path: string, receive: (...args:
+    [bytes: null, revision: null, error: string] |
+    [bytes: null, revision: null, error: null, diskRevision: EdDiskMissingRevision] |
+    [bytes: Uint8Array, revision: string, error: null, diskRevision: EdDiskFileRevision]
+  ) => void): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
@@ -3157,6 +3194,11 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
+  diskState(path: string): EdDiskRevision;
+  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean]):
+    [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
+  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
+    ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;

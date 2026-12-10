@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
 import { after } from 'node:test';
-import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { startEdwin, type Edwin } from './headless.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 // A fresh editor image per test file and a real file per note. The generator check uses the same keys and bytes.
-export async function excerptFixture() {
+export async function excerptFixture({ checkedFiles = false } = {}) {
   const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
   const { Ed, E, L } = ed, ev = ed.eval;
-  const dir = mkdtempSync(join(tmpdir(), 'edwin-excerpt-')), path = (n: string) => resolve(dir, n);
-  Ed.host.files = { cwd: dir, resolve: path, truename: path, label: basename, list: () => [], exists: (n: string) => existsSync(path(n)),
-    read: (n: string) => existsSync(path(n)) ? readFileSync(path(n), 'utf8') : null,
-    write: (n: string, text: string) => writeFileSync(path(n), text) };
-  after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), 'edwin-excerpt-'));
+  const files = checkedLocalFiles(dir, globalThis.EdFileCodec), path = files.resolve;
+  Ed.host.files = checkedFiles ? files : { cwd: dir, resolve: path, truename: path, label: basename, list: () => [],
+    exists: (name: string) => existsSync(path(name)), read: (name: string) => existsSync(path(name)) ? readFileSync(path(name), 'utf8') : null,
+    write: (name: string, text: string) => writeFileSync(path(name), text) };
+  after(() => { ev('(global-auto-revert-mode 0)'); rmSync(dir, { recursive: true, force: true }); });
   ev('(set! corfu-auto #f) (set! require-final-newline #f)');
   const command = (name: string) => ed.keys(`<cmd:${name}>`);
   const paste = (s: string) => { E.pasteText = s; return command('clipboard-yank'); };
@@ -31,5 +33,5 @@ export async function excerptFixture() {
     ev('(evil-emacs-state)');
     return { file, source, main, view, pane };
   }
-  return { ed, Ed, E, L, ev, command, paste, openNote, groups };
+  return { ed, Ed, E, L, ev, command, paste, openNote, groups, files };
 }

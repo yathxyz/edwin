@@ -1,18 +1,22 @@
 ;;; evil-registers.scm --- typed yanks and puts, register and mark reports
 
-(define (evil--yank beg end type register #!optional deleted?)
+(define (evil--yank beg end type register #!optional delete)
   (let* ((kind (if (memq type '(line block)) type 'char))
          (text (if (eq? kind 'block)
                    (string-join (map (lambda (span) (buffer-substring (car span) (cdr span)))
                                      (evil--block-ranges beg end)) "\n")
                    (buffer-substring beg end)))
          (lines (+ (- (length (string-split text #\newline)) 1) (if (eq? kind 'block) 1 0))))
-    (evil-store-yank! text kind register deleted?)
+    (if delete
+        (let ((publish (evil--prepare-delete-yank text kind register)))
+          (delete)
+          (publish))
+        (evil-store-yank! text kind register))
     (evil-set-marker #\[ beg)
     (evil-set-marker #\] (max beg (- end 1)))
     (when (> lines 2)
-      (cond ((eq? kind 'block) (message "block of ~a lines ~a" lines (if deleted? "deleted" "yanked")))
-            (deleted? (message "~a fewer lines" lines))
+      (cond ((eq? kind 'block) (message "block of ~a lines ~a" lines (if delete "deleted" "yanked")))
+            (delete (message "~a fewer lines" lines))
             (else (message "~a lines yanked" lines))))
     text))
 

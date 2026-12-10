@@ -557,6 +557,63 @@ fn a_new_file_ends_in_a_newline() {
     assert_eq!(read(d.join("sub-new.txt")), "hi\n");
 }
 
+fn dirty_excerpt_list(t: &mut Pty) {
+    t.resize(180, 24);
+    t.ready().keys("Ax").esc();
+    t.keys_until(":(switch-to-buffer (compose-excerpts \"*Native Authority*\" (list (vector (current-buffer) 1 2))))\r",
+        b"*Native Authority*");
+}
+
+#[test]
+fn list_save_never_creates_a_dangling_link_referent() {
+    let d = workdir("list-save-dangling");
+    let mut t = Pty::spawn(&d, &["note.txt"], &[("TMPDIR", "/nonexistent")]);
+    dirty_excerpt_list(&mut t);
+    let path = d.join("note.txt");
+    std::os::unix::fs::symlink("unvisited.txt", &path).unwrap();
+    t.keys_until("\x1bxsave-source-at-point\r", b"Saved:");
+    assert!(!d.join("unvisited.txt").exists());
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(t.keys(":qa!\r").exit(), 0);
+}
+
+#[test]
+fn list_save_refuses_same_size_changed_bytes_with_restored_mtime() {
+    use std::fs::{File, FileTimes};
+    let d = workdir("list-save-stamp");
+    let path = d.join("note.txt");
+    std::fs::write(&path, "before\n").unwrap();
+    let mut t = Pty::spawn(&d, &["note.txt"], &[("TMPDIR", "/nonexistent")]);
+    dirty_excerpt_list(&mut t);
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, "theirs\n").unwrap();
+    File::open(&path).unwrap().set_times(FileTimes::new().set_modified(mtime)).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    t.keys_until("\x1bxsave-source-at-point\r", b"Saved:");
+    assert_eq!(read(&path), "theirs\n");
+    assert_eq!(t.keys(":qa!\r").exit(), 0);
+}
+
+#[test]
+fn list_save_asks_before_replacing_a_read_only_file_and_preserves_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workdir("list-save-permission");
+    let path = d.join("note.txt");
+    std::fs::write(&path, "before\n").unwrap();
+    let mut t = Pty::spawn(&d, &["note.txt"], &[("TMPDIR", "/nonexistent")]);
+    dirty_excerpt_list(&mut t);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t.keys_until("\x1bxsave-source-at-point\r", b"read-only");
+    assert_eq!(read(&path), "before\n");
+    t.keys_until("n", b"Saved: none");
+    assert_eq!(read(&path), "before\n");
+    t.keys_until("\x1bxsave-source-at-point\r", b"read-only");
+    t.keys_until("y", b"Failed: none");
+    assert_eq!(read(&path), "beforex\n");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(t.keys(":qa!\r").exit(), 0);
+}
+
 #[test]
 fn files_keep_their_line_ends_mode_and_links() {
     use std::os::unix::fs::PermissionsExt;
@@ -3004,7 +3061,7 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);
 
-    // The same file with $TMPDIR its directory: the write is not looked at, and the save does not ask.
+    // $TMPDIR exempts files from passive polling, but not from an explicit save's conflict check.
     std::fs::rename(&a, d.join("tmp/a.txt")).unwrap();
     std::fs::write(d.join("control.txt"), "before\n").unwrap();
     let mut t = Pty::spawn(&d, &["tmp/a.txt", "control.txt"], &[("TMPDIR", &tmp)]);
@@ -3014,7 +3071,9 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     std::fs::write(d.join("control.txt"), "after the poll\n").unwrap();
     t.wait_for(0, b"Reverted control.txt");
     assert!(!contains(&t.out, b"Reverted tmp/a.txt"));
-    t.keys("ggx:wq\r");
+    t.keys_until("ggx:wq\r", b"tmp/a.txt changed on disk; save anyway?");
+    assert_eq!(read(d.join("tmp/a.txt")), "sops\n", "a pending save cannot overwrite the change");
+    t.keys("y");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(d.join("tmp/a.txt")), "ero\none\nfxture row\n");
 }

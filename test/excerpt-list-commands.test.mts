@@ -7,7 +7,7 @@ import { excerptFixture } from './excerpt-fixture.mts';
 const { ed, Ed, E, L, ev, command, paste, groups } = await excerptFixture();
 const file = (name: string) => join(Ed.host.files.cwd, name);
 
-test('neither commands, bulk edits, writable overrides nor save hooks get authority over an excerpt list', async () => {
+test('no file identity, dirty flag override or writable override can cross from one occurrence into another', async () => {
   const aFile = file('a.txt'), bFile = file('b.txt'), output = file('out.txt');
   writeFileSync(aFile, 'shown-hidden'); writeFileSync(bFile, 'context');
   const a = L.call('find-file', [aFile]), b = L.call('find-file', [bFile]);
@@ -25,15 +25,18 @@ test('neither commands, bulk edits, writable overrides nor save hooks get author
       (define (count-list-save) (set! saves-from-list (+ saves-from-list 1)))
       (add-hook! 'before-save-hook count-list-save)`);
   try {
-    for (const expression of ['(parameterize ((inhibit-read-only #t)) (insert "NO"))', '(delete-region 3 10)',
-      '(apply-buffer-edits! #(#(3 4 "x") #(9 10 "y")))', '(set-buffer-modified-p #f)', '(set-buffer-read-only! #f)',
+    // Narrowed point is in A. Disabling read-only never authorizes a
+    // cross-piece edit, including across two ordinary source buffers.
+    ev('(set-buffer-read-only! #f)');
+    for (const expression of ['(parameterize ((inhibit-read-only #t)) (delete-region 3 10))',
+      '(apply-buffer-edits! #(#(3 4 "x") #(9 10 "y")))', '(set-buffer-modified-p #f)',
       `(write-region #f #f ${JSON.stringify(output)})`, `(write-file ${JSON.stringify(output)})`,
-      `(evil-write ${JSON.stringify(output)} #t)`, '(evil-write #f #t)']) {
-      assert.throws(() => ev(expression), /read.only|not editable/i, expression);
+      `(evil-write ${JSON.stringify(output)} #t)`]) {
+      assert.throws(() => ev(expression), /excerpt|source|occurrence|write/i, expression);
     }
-    for (const name of ['undo', 'undo-redo', 'save-buffer', 'write-file']) {
+    for (const name of ['undo', 'undo-redo', 'write-file']) {
       await command(name);
-      assert.match(E.echo, /read.only/i, name); assert.ok(!E.mini, name);
+      assert.match(E.echo, /source|excerpt|newest|a\.txt/i, name); assert.ok(!E.mini, name);
     }
     assert.equal(ev('saves-from-list'), 0);
     assert.equal(v.text, 'shown + ont');
@@ -70,35 +73,57 @@ test('a queued or prepared recipe cannot authorize a different occurrence after 
 test('search reports use a live excerpt list but replacing commands refuse even on a miss', async () => {
   const a = Ed.getBufferCreate('search list source');
   a.text = 'hit here\nhidden hit\n';
-  const v = L.call('compose-excerpts', ['Search List', L.list([a, 1, 10], '---\n', [a, 1, 10])]);
+  const peer = Ed.getBufferCreate('other search list source');
+  peer.text = 'hit elsewhere\n';
+  const v = L.call('compose-excerpts', ['Search List', L.list([a, 1, 10], '---\n', [a, 1, 10], [peer, 1, 5])]);
   Ed.setWindowBuffer(v);
   ev('(evil-emacs-state)');
-  const before = a.text, history = groups(a);
-  await ed.keys('C-s h i t RET');
-  assert.equal(v.pt, 3);
+  const before = a.text, history = groups(a), peerHistory = groups(peer);
+  const refusal = /visit the source to run replacements/i;
+  await ed.keys('C-s h i t C-s RET');
+  assert.equal(v.pt, 16, 'isearch can move across a separator to the repeated occurrence');
   await ed.keys('<cmd:highlight-all> h i t RET');
-  assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 2);
+  assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 3);
   await ed.keys('<cmd:occur> h i t RET');
-  assert.deepEqual(Ed.miniCandidates(), ['1: hit here', '3: hit here']);
+  assert.deepEqual(Ed.miniCandidates(), ['1: hit here', '3: hit here', '4: hit ']);
   await ed.keys('C-n RET');
   assert.equal(v.pt, 13);
   for (const name of ['query-replace', 'replace-string']) {
     await command(name);
-    assert.match(E.echo, /excerpt list is read-only/i, name);
+    assert.match(E.echo, refusal, name);
     assert.equal(E.mini, null);
   }
   for (const name of ['query-replace', 'replace-string'])
-    assert.throws(() => L.call(name, ['absent', 'new']), /excerpt list is read-only/i);
-  assert.throws(() => L.call('replace-match', ['new']), /excerpt list is read-only/i);
+    for (const needle of ['absent', 'hit']) assert.throws(() => L.call(name, [needle, 'new']), refusal);
+  assert.throws(() => L.call('replace-match', ['new']), refusal);
+  assert.throws(() => ev(`(let ((it (search-open (search-compile "hit" 'literal 'sensitive) 1 (point-max) 1 1)))
+                           (unwind-protect (apply-buffer-edits! #(#(1 4 "no")) it) (search-close! it)))`), refusal);
   ev('(evil-normal-state)');
   for (const input of [':%s/hit/new/gc\n', ':%s/absent/new/e\n', ':%s/hit/new/n\n', ':&\n']) {
     await ed.type(input);
     const observed = [E.echo, E.prompt];
     if (E.prompt !== null) await ed.keys('C-g');
-    assert.match(observed[0], /excerpt list is read-only/i, input);
+    assert.match(observed[0], refusal, input);
     assert.equal(observed[1], null, 'must not offer confirmation');
   }
-  assert.equal(v.text, 'hit here\n---\nhit here\n');
+  assert.equal(v.text, 'hit here\n---\nhit here\nhit ');
+  assert.equal(peer.text, 'hit elsewhere\n');
+  assert.equal(groups(peer), peerHistory);
   assert.equal(a.text, before);
   assert.equal(groups(a), history);
+});
+
+test('retiring an empty or left-focused endpoint does not move typing into its neighbour', async () => {
+  for (const width of [0, 3]) {
+    const a = Ed.getBufferCreate(`retired-${width}`), b = Ed.getBufferCreate(`neighbour-${width}`);
+    a.text = 'abc'; b.text = 'NEXT';
+    const v = Ed.makeExcerptList('joined', [{ source: a, start: 0, end: width }, { source: b, start: 0, end: 4 }]);
+    Ed.setWindowBuffer(v); ev('(evil-emacs-state)'); v.pt = width;
+    await command('excerpt-list-focus-left');
+    Ed.releaseExcerpt(a);
+    await paste('!');
+    assert.equal(b.text, 'NEXT');
+    assert.equal(v.text, '[unavailable]NEXT');
+    assert.match(E.echo, /excerpt|live source/i);
+  }
 });

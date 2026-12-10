@@ -86,6 +86,18 @@ function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
   const [bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
+function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot {
+  const snapshot = N.readCheckedDisk(checkedPath(resolve(name)));
+  if (snapshot.length === 1) return { diskRevision: snapshot[0] };
+  const [diskRevision, bytes, revision] = snapshot;
+  return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision, diskRevision };
+}
+function readForBoundedVisit(name: string, maxBytes: number, followLinks: boolean) {
+  const snapshot = N.readCheckedDisk(checkedPath(resolve(name)), maxBytes, followLinks);
+  if (snapshot.length === 1) return null;
+  const [diskRevision, bytes, revision] = snapshot;
+  return { ...EdFileCodec.decode(bytes), bytes: bytes.byteLength, revision, diskRevision };
+}
 const readRegularBytes = (name: string, maxBytes: number) => N.readRegularFileBytes(checkedPath(resolve(name)), maxBytes);
 function readRegularDisk(name: string, maxBytes: number) {
   const bytes = readRegularBytes(name, maxBytes);
@@ -112,18 +124,20 @@ function installFileVisitWorker() {
   }, [installFileCodec]);
   visitWorkerInstalled = true;
 }
-async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | null> {
+async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
   const path = checkedPath(resolve(name));
-  const snapshot = await fileIo<{ bytes: Uint8Array; revision: string; diskStamp?: string } | null>((done, fail) => N.visitFile(path, (bytes, revision, error, diskStamp) => {
-    if (error !== null) return fail(new Error(error));
-    done(bytes === null ? null : { bytes, revision: revision!, diskStamp });
-  }), register);
-  if (!snapshot) return null;
-  const { bytes, revision, diskStamp } = snapshot;
+  const snapshot = await fileIo<EdLocalMissingFileSnapshot | { bytes: Uint8Array; revision: string; diskRevision: EdDiskFileRevision }>((done, fail) =>
+    N.visitFile(path, (...[bytes, revision, error, diskRevision]) => {
+      if (error !== null) return fail(new Error(error));
+      done(bytes === null ? { diskRevision } : { bytes, revision, diskRevision });
+    }), register);
+  if (!('bytes' in snapshot)) return snapshot;
+  const { bytes, revision, diskRevision } = snapshot;
+  const diskStamp = diskRevision.stamp;
   const selected = coding ?? (known?.revision === revision ? known?.coding : undefined);
   if (bytes.length < 256 * 1024 || !EdPool.ok) {
     const { text, ...format } = EdFileCodec.decode(bytes, selected);
-    return { rope: new globalThis.Rope(text), format, revision, diskStamp };
+    return { rope: new globalThis.Rope(text), format, revision, diskStamp, diskRevision };
   }
   installFileVisitWorker();
   const work = EdPool.run<DecodedVisit>('decode-native-file', { bytes, coding: selected }, {
@@ -133,11 +147,20 @@ async function readForVisit(name: string, register: EdRegisterCancel, coding?: E
   const { chunks, newlines, length, format } = await work;
   const rope = new globalThis.Rope();
   rope.ch = chunks; rope.nl = newlines; rope.len = length; rope.flat = null;
-  return { rope, format, revision, diskStamp };
+  return { rope, format, revision, diskStamp, diskRevision };
 }
 function write(name: string, text: string, format?: EdFileFormat) {
   N.writeFile(checkedPath(resolve(name)), format ? EdFileCodec.encode(text, format) : text);
   listCache = null;
+}
+const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
+function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false) {
+  const path = checkedPath(resolve(name)), bytes = EdFileCodec.encode(text, format ?? utf8File);
+  const receipt = expected.kind === 'missing'
+    ? N.writeCheckedDisk(path, bytes, expected.parent)
+    : N.writeCheckedDisk(path, bytes, expected.parent, expected.location, expected.identity, expected.content, expected.permissions, allowReadOnly);
+  listCache = null;
+  return receipt;
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
@@ -176,11 +199,13 @@ function rename(src: string, dst: string) {
 const files: EdHostFiles = {
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
+  diskState: name => N.diskState(checkedPath(resolve(name))),
   get temp() { return TEMP; },
-  read, readDisk, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
-  write, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
+  write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
+  readForBoundedVisit,
   readForVisit,
   async preview(name, register) {
     const path = checkedPath(resolve(name));

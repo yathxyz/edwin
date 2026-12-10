@@ -82,6 +82,12 @@ function setState(b: EdBuffer, s: EdEvilState) {
 }
 function clampNormal(b: EdBuffer) {
   const t = b.rope;
+  // Empty slots and endpoint affinity in a composition are real insertion
+  // points. Normal-state clamping must not put them on another occurrence.
+  if (b.excerptList) {
+    const o = Ed.listOccurrence(b);
+    if (o && b.pt === o.base + o.lo - o.start) return;
+  }
   if (b.pt === t.length && t.length && t.at(t.length - 1) === '\n') b.pt = bol(t, t.length - 1);
   if (b.pt > 0 && (b.pt === t.length || t.at(b.pt) === '\n') && b.pt > bol(t, b.pt)) b.pt--;
 }
@@ -207,9 +213,18 @@ function regGet(r?: SchemeValue): EdRegister | null {
     default: return E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] || null;
   }
 }
-function storeYank(text: string, type: EdRegister['type'], r?: SchemeValue, isDelete?: boolean) {
-  const c = regKey(r);
-  if (c === '_') return;
+function checkYankRegister(c: string) {
+  if (!/^["_\-+*a-zA-Z0-9]$/.test(c)) signal('error', `Invalid register: ${c}`);
+}
+D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Call the returned procedure after the deletion succeeds.', ([text, type, r]: SchemeValue[]) => {
+  const b = cur(), value = str(text), kind = yankKind(type), key = regKey(r);
+  checkYankRegister(key);
+  return () => {
+    if (key !== '_') Ed.afterMappedEdit(b, () => storeYank(value, kind, key, true));
+    return false;
+  };
+});
+function storeYank(text: string, type: EdRegister['type'], c: string, isDelete: boolean) {
   if (type === 'line' && !text.endsWith('\n')) text += '\n';
   const entry: EdRegister = { text, type };
   if (c !== '"') {
@@ -221,8 +236,7 @@ function storeYank(text: string, type: EdRegister['type'], r?: SchemeValue, isDe
         entry.type = lineish ? 'line' : old.type;
       }
       E.registers[lc] = entry;
-    } else if (/[a-z0-9\-+*]/.test(c)) E.registers[clipboardRegister(c)] = entry;
-    else signal('error', `Invalid register: ${c}`);
+    } else E.registers[clipboardRegister(c)] = entry;
     if (c === '+' || c === '*') publishRegister(c === '+' ? 'clipboard' : 'primary', entry);
   } else if (isDelete) {
     if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (E.registers[String(k - 1)]) E.registers[String(k)] = E.registers[String(k - 1)]; E.registers['1'] = entry; }
@@ -278,10 +292,17 @@ putRegister.gen = function* ([r, d]) {
   const row = putRegisterData(r, d, L.S.canSuspendHere());
   return row instanceof Promise ? (yield new L.S.Block(row, 'evil-read-register')) as SchemeValue : row;
 };
-D('evil-store-yank!', 'TEXT TYPE REGISTER [DELETE]', 'Store typed TEXT in REGISTER using automatic yank or DELETE registers, updating the kill ring and permitted clipboard selections.', ([text, type, r, del]: SchemeValue[]) => {
+function yankKind(type: SchemeValue) {
   if (type !== intern('char') && type !== intern('line') && type !== intern('block'))
     return signal('wrong-type-argument', 'Expected char, line or block register text', type);
-  storeYank(str(text), (type as SchemeSym).name, r, truthy(del));
+  return (type as SchemeSym).name;
+}
+D('evil-store-yank!', 'TEXT TYPE REGISTER [DELETE]', 'Store typed TEXT in REGISTER using automatic yank or DELETE registers, updating the kill ring and permitted clipboard selections.', ([text, type, r, del]: SchemeValue[]) => {
+  const value = str(text), kind = yankKind(type), key = regKey(r), deleted = truthy(del);
+  checkYankRegister(key);
+  if (key === '_') return false;
+  if (deleted) Ed.afterMappedEdit(cur(), () => storeYank(value, kind, key, true));
+  else storeYank(value, kind, key, false);
   return false;
 });
 
@@ -333,13 +354,50 @@ function firstNonBlank(t: EdText, p: number) { let k = bol(t, p); for (let c = t
 /* A folded line (markdown-outline.ts keeps b.folds) counts with its hidden part: in Vim an operator takes a closed
    fold as a whole, whether it comes from dd, a motion (dj) or Visual-line (Vd). */
 const lineEndWithFold = (b: EdBuffer, e: number) => H.foldEnd && b.folds && b.folds.length ? H.foldEnd(b, e) : e;
-function lineRange(b: EdBuffer, count: number | null): EdRange {
+const editLineRanges = (cmd: SchemeValue) => cmd !== intern('evil-yank') && cmd !== intern('evil-yank-whole-lines');
+function listWholeLines(b: EdBuffer, first: number, last: number, count = 1) {
+  return Ed.resolveListLineRange(b, (t, offset, owner) => {
+    let end = last + offset;
+    if (owner.rope !== t || !owner.folds?.length || !H.foldEnd) {
+      end = Math.min(t.length, eol(t, t.lineStart(t.lineOf(end) + count - 1)) + 1);
+    } else {
+      for (let i = 0; i < count && end < t.length; i++)
+        end = Math.min(t.length, lineEndWithFold(owner, eol(t, end)) + 1);
+    }
+    return [bol(t, first + offset), end];
+  });
+}
+function listLineEnd(b: EdBuffer, count: number) {
+  return Ed.resolveListLineRange(b, (t, offset) => {
+    const p = b.pt + offset, e = eol(t, t.lineStart(t.lineOf(p) + count - 1));
+    return [p, Ed.physicalContentEnd(t, e)];
+  });
+}
+D('evil--list-whole-lines', 'BEG COUNT [LAST]', 'Range of complete lines in the active list hit, or #f outside a list.', ([beg, count, last]: SchemeValue[]) => {
+  const first = num(beg) - 1, r = listWholeLines(cur(), first, L.absent(last) ? first : num(last) - 1, num(count));
+  return r ? listOf([r[0] + 1, r[1] + 1]) : false;
+});
+D('evil--list-line-end', 'COUNT', 'Natural line end for an edit in a list, or #f outside a list.', ([count]: SchemeValue[]) => {
+  const r = listLineEnd(cur(), num(count)); return r ? r[1] + 1 : false;
+});
+D('evil--list-line-delete-start', 'BEG END', 'Include the preceding line break only for a real unterminated EOF in a list.', ([s, e]: SchemeValue[]) => {
+  const b = cur(), beg = num(s) - 1, end = num(e) - 1;
+  const r = Ed.resolveListLineRange(b, (t, offset) => {
+    const a = bol(t, beg + offset), z = Math.min(t.length, eol(t, Math.max(a, end + offset - 1)) + 1);
+    const start = a > 0 && z === t.length && t.charCodeAt(z - 1) !== 10 ? Ed.physicalContentEnd(t, a - 1) : a;
+    return [start, z];
+  });
+  return r ? r[0] + 1 : false;
+});
+function lineRange(b: EdBuffer, count: number | null, editing: boolean): EdRange {
+  const range = editing && listWholeLines(b, b.pt, b.pt, count || 1);
+  if (range) return [...range, 'line'];
   const t = b.rope, beg = bol(t, b.pt);
   let end = beg;
   for (let i = 0; i < (count || 1); i++) { const e = lineEndWithFold(b, eol(t, end)); end = Ed.clampPoint(b, e < t.length ? e + 1 : e); if (e >= (b.restriction?.e ?? t.length)) break; }
   return [beg, end, 'line'];
 }
-function normalize(b: EdBuffer, s: number, e: number, type: string): EdRange {
+function normalize(b: EdBuffer, s: number, e: number, type: string, editing: boolean): EdRange {
   const t = b.rope;
   let beg = Math.min(s, e), end = Math.max(s, e);
   if (type === 'inclusive') { if (end < t.length && t.at(end) !== '\n') end++; }
@@ -347,20 +405,25 @@ function normalize(b: EdBuffer, s: number, e: number, type: string): EdRange {
     if (beg <= firstNonBlank(t, beg)) { type = 'line'; end = end - 1; }
     else end = end - 1;
   }
-  if (type === 'line') { beg = bol(t, beg); const le = lineEndWithFold(b, eol(t, end)); end = le < t.length ? le + 1 : le; }
+  if (type === 'line') {
+    const r = editing && listWholeLines(b, beg, end);
+    if (r) return [...r, 'line'];
+    beg = bol(t, beg);
+    const le = lineEndWithFold(b, eol(t, end)); end = le < t.length ? le + 1 : le;
+  }
   if (type === 'block') end = Math.min(t.length, end + 1);
   return [Ed.clampPoint(b, beg), Ed.clampPoint(b, end), type];
 }
 async function readRange(): Promise<EdRange> {
   const b = cur(), st = stateOf(b);
+  const opSym = E.thisCommand, editing = editLineRanges(opSym);
   if (E.ex) { const [s, e] = exRange(false); return [s, e, 'line']; }
-  if (st === 'visual') return visualRange(b, true);
+  if (st === 'visual') return visualRange(b, true, editing);
   if (st === null || st === 'emacs' || st === 'insert') {
     if (b.mark === null) signal('user-error', 'The mark is not set now, so there is no region');
     return [Math.min(b.pt, b.mark!), Math.max(b.pt, b.mark!), 'exclusive'];
   }
   const opKeys = E.thisKeys ? E.thisKeys.split(' ') : [];
-  const opSym = E.thisCommand;
   const count1 = E.prefixArg === null ? null : Ed.prefixNumeric(E.prefixArg);
   setState(b, 'operator');
   E.opShow = opKeys.join('');
@@ -380,7 +443,7 @@ async function readRange(): Promise<EdRange> {
       seq = seq ? seq + ' ' + k : k;
       E.opShow += k.length > 1 ? `<${k}>` : k;
       const count = count1 === null && !count2 ? null : (count1 || 1) * (+count2 || 1);
-      if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count);
+      if (seq === opKeys.join(' ') || (opKeys.length > 1 && seq === opKeys[opKeys.length - 1])) return lineRange(b, count, editing);
       const def = Ed.lookupWith(opMaps(b), seq);
       if (def === Ed.PREFIX) continue;
       if (def === undefined) { Ed.ding(); Ed.quietQuit(); }
@@ -416,7 +479,7 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     E.opShow += k;
     const n = count === null && !count2 ? null : (count || 1) * (+count2 || 1);
     let range: EdRange;
-    if (seq === 's') range = lineRange(b, n);
+    if (seq === 's') range = lineRange(b, n, editLineRanges(opSym));
     else {
       const def = Ed.lookupWith(opMaps(b), seq);
       if (def === Ed.PREFIX) continue;
@@ -434,6 +497,11 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
   const start = b.pt;
+  const editing = editLineRanges(opSym);
+  if (editing && cmd === intern('evil-end-of-line') && forced === null) {
+    const r = listLineEnd(b, count || 1);
+    if (r) return [...r, 'exclusive'];
+  }
   if (opSym === intern('evil-change') && cmd instanceof Sym) {
     const ch = b.rope.at(b.pt);
     const big = cmd === intern('evil-forward-WORD-begin');
@@ -455,7 +523,7 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
     let type = r[2] instanceof Sym ? r[2].name : 'exclusive';
     if (forced === 'line') type = 'line'; else if (forced === 'char' && type === 'line') type = 'exclusive';
     const [s, e] = [(r[0] as number) - 1, (r[1] as number) - 1];
-    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line') : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
+    return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing) : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
   }
   L.set('evil-this-type', false);
   await Ed.callInteractively(cmd);
@@ -466,8 +534,8 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
   if (forced === 'line') type = 'line';
   else if (forced === 'block') type = 'block';
   else if (forced === 'char') type = type === 'line' ? 'exclusive' : type === 'exclusive' ? 'inclusive' : 'exclusive';
-  if (type === 'block') { E.blockCols = null; return normalize(b, start, end, 'block'); }
-  return normalize(b, start, end, type);
+  if (type === 'block') E.blockCols = null;
+  return normalize(b, start, end, type, editing);
 }
 
 /* ---------- visual selections ---------- */
@@ -504,8 +572,10 @@ function inlineBlockBounds(b: EdBuffer, source: EdBuffer, a: number, p: number):
   E.blockCols = { buffer: b, beg, end, c1, c2, l1, l2, rows };
   return [beg, end, 'block'];
 }
-function visualRange(b: EdBuffer, exit?: boolean) {
-  const r = visualBounds(b);
+function visualRange(b: EdBuffer, exit?: boolean, editing?: boolean): EdRange {
+  const first = Math.min(b.pt, b.mark ?? b.pt), last = Math.max(b.pt, b.mark ?? b.pt);
+  const whole = editing && b.visual === 'line' && listWholeLines(b, first, last);
+  const r: EdRange = whole ? [...whole, 'line'] : visualBounds(b);
   if (exit) setState(b, 'normal');
   return r;
 }
@@ -850,23 +920,47 @@ CMD('evil-record-macro', async () => E.macro ? [false] : [await Ed.readChar('')]
   E.macro = { reg: c === '"' ? '"' : c!, keys: [] };
   return false;
 });
+CMD('evil--replay-last-ex', '', '', 'Run one queued invocation of the last Ex command.', async () => {
+  const line = E.lastEx;
+  if (!line) return signal('user-error', 'No previous command line');
+  await globalThis.EvilCore.exExecute!(line);
+  return false;
+});
+put('evil--replay-last-ex', 'multiple-cursors', intern('once'));
+put('evil--replay-last-ex', 'evil-repeat', intern('abort'));
 CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumeric(E.prefixArg), await Ed.readChar('')], 'COUNT REGISTER',
-  'Run the keys in REGISTER COUNT times. @@ repeats the last one, @: the last ex command.', async ([count, r]: SchemeValue[]) => {
+  'Run the keys in REGISTER COUNT times. @@ repeats the last one, @: the last ex command.', ([count, r]: SchemeValue[]) => {
     let c: string | null | undefined = chr(r);
     if (c === '@') { if (!E.lastMacro) signal('user-error', 'No previously used register'); c = E.lastMacro; }
-    if (c === ':') { E.lastMacro = ':'; if (!E.lastEx) signal('user-error', 'No previous command line'); for (let k = 0; k < (count as number); k++) await globalThis.EvilCore.exExecute!(E.lastEx!); return false; }
-    const e = regGet(c);
-    if (!e) signal('user-error', `Register ${c} is empty`);
+    let keys: string[];
+    if (c === ':') {
+      if (!E.lastEx) return signal('user-error', 'No previous command line');
+      keys = ['<cmd:evil--replay-last-ex>'];
+    } else {
+      const e = regGet(c);
+      if (!e) return signal('user-error', `Register ${c} is empty`);
+      keys = e.keys || textToKeys(e.text);
+    }
     E.lastMacro = c;
-    const keys = e!.keys || textToKeys(e!.text), all: string[] = [];
+    const all: string[] = [];
     for (let k = 0; k < (count as number); k++) all.push(...keys);
     Ed.unreadKeys(all);
     return false;
   });
 
 /* ---------- undo, marks and jumps ---------- */
-CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b); clampNormal(b); return false; });
-CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.redoStep(b); clampNormal(b); return false; });
+CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
+  const b = cur();
+  for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b);
+  if (!b.excerptList) clampNormal(b);
+  return false;
+});
+CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => {
+  const b = cur();
+  for (let k = 0; k < optNum(n, 1); k++) Ed.redoStep(b);
+  if (!b.excerptList) clampNormal(b);
+  return false;
+});
 function pushJump(b: EdBuffer, pos: number) {
   const t = b.rope, ln = lineNo(t, pos);
   const js: (EdMarker | number)[] = b.jumps.filter(j => lineNo(t, j.pos!) !== ln);

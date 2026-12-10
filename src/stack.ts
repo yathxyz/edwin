@@ -554,7 +554,7 @@ D('%switch-project-tab', 'ROOT', 'Switch to an existing project tab, or set up R
 const { grepLines, projectGrepJob } = globalThis.EdProjectGrep;
 EdPool.define('project-grep', projectGrepJob, [grepLines]);
 const MAX_PROJECT_HITS = 5000, GREP_IN_FLIGHT = 4;
-type GrepFile = string | EdLocalFileSnapshot | (EdDecodedFile & { revision?: string });
+type GrepFile = string | EdLocalFileSnapshot | (EdDecodedFile & { revision?: string; diskRevision?: EdDiskFileRevision });
 type GrepSource = { buffer: EdBuffer; version: number } | { revision: number | string };
 type GrepMatch = EdProjectGrepHit & { source: GrepSource };
 
@@ -581,8 +581,12 @@ async function readGrepFile(files: EdHostFiles | undefined, name: string, regist
     return file.binary ? null : { ...file, revision: saved.revision };
   }
   const file = files?.readForVisit ? await files.readForVisit(name, register)
+    : files?.readWithRevision ? files.readWithRevision(name)
     : files?.readDisk ? files.readDisk(name) : Ed.Store.get(name);
-  if (file !== null && typeof file !== 'string' && ('rope' in file ? file.format.binary : file.binary)) return null;
+  if (file !== null && typeof file !== 'string') {
+    if ('rope' in file) return file.format.binary ? null : file;
+    return 'text' in file && !file.binary ? file : null;
+  }
   return file;
 }
 const grepText = (file: GrepFile) => typeof file === 'string' ? file : 'rope' in file ? file.rope.toString() : file.text;
@@ -788,7 +792,8 @@ CMD('project-find-regexp', async () => {
     if (grepOpenFile(x.name)) return grepStale();
     b = makeGrepBuffer(x.name, file);
     version = b.ver; // A visit hook may edit the buffer after the checked snapshot was installed.
-    if (stamp !== undefined) Ed.noteDisk(b, stamp);
+    if (typeof file !== 'string' && file.diskRevision) Ed.noteDisk(b, undefined, file.diskRevision);
+    else if (stamp !== undefined) Ed.noteDisk(b, stamp);
     else if (typeof file !== 'string' && 'rope' in file && file.diskStamp !== undefined && Ed.looksAt(x.name))
       Ed.noteDisk(b, file.diskStamp);
     H.visited?.(b, b.name, false);

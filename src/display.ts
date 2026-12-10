@@ -1259,6 +1259,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   if (at.window !== f.sel) Ed.selectWindow(at.window);
   if (at.area !== 'text') { Ed.render(); return; }
   const b = at.window.buffer;
+  if (b.excerptList) Ed.invalidateInputTarget();
   if (button === 1) {
     b.pt = at.pos;
     const destination = clipboardDestination(f, clipboard!);

@@ -14,6 +14,7 @@ const NATIVE_JS = new URL('../native/js', import.meta.url).pathname;
 interface HostFiles {
   cwd: string;
   resolve(n: string): string; label(p: string): string; read(n: string): string | null; write(n: string, t: string, format?: EdFileFormat): void; remove(n: string): void;
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision;
   preview(n: string): Promise<string | null>;
   list(): string[]; exists(n: string): boolean; truename(n: string): string;
   pathFromBytes?(bytes: Uint8Array): string | null;
@@ -149,6 +150,23 @@ test('host-native.ts: Windows verbatim drives reach the module loader, but UNC a
     assert.throws(() => modules.load(path), /Not a local module path/);
   }
   assert.deepEqual(resolved, [local]);
+});
+
+test('host-native.ts refuses an unpaired surrogate before saving a new file without a format', () => {
+  let written: Buffer | undefined;
+  const ctx = vm.createContext({ TextEncoder, TextDecoder, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
+    moduleSuffix: () => null,
+    writeCheckedDisk: (_path: string, bytes: Uint8Array) => { written = Buffer.from(bytes); },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files: HostFiles = ctx.EdNativeHost.createHost().files;
+  const missing: EdDiskMissingRevision = { kind: 'missing', parent: 'work' };
+  assert.throws(() => files.writeChecked!('new.txt', '\ud800', undefined, missing), /unpaired surrogate/);
+  assert.equal(written, undefined);
+  files.writeChecked!('new.txt', 'café\n', undefined, missing);
+  assert.deepEqual(written, Buffer.from('café\n'));
 });
 
 test('host-native.ts routes previews through the native response callback without visiting the file', async () => {

@@ -116,7 +116,7 @@ pub fn open_for_read(p: &Path, follow_links: bool) -> io::Result<File> {
     )
 }
 
-fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
+pub(super) fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
     use std::path::{Component, Prefix};
 
     // Windows' absolute() normalizes DOS device aliases (such as NUL) via GetFullPathNameW.
@@ -153,7 +153,7 @@ fn open_disk_file(p: &Path, opts: &OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
-fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub(super) fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = std::mem::MaybeUninit::uninit();
     // SAFETY: the file keeps the handle alive; the API initializes info on success.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
@@ -193,7 +193,7 @@ pub fn file_stamp_if_revision(file: &File, expected: &str) -> io::Result<Option<
     Ok((stamp == expected).then_some(stamp))
 }
 
-fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
+pub(super) fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
     let wide = |hi, lo| (u64::from(hi) << 32) | u64::from(lo);
     format!(
         "{}:{}:{}:{}:{}",

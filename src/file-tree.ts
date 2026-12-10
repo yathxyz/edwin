@@ -118,13 +118,21 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
     async rename(from, dst) {
       const src = f.resolve(from); need(src);
       const to = landing(src, f.resolve(dst)), at = real(src);
-      /* The buffers that visit SRC or a file under it follow it: found by true name before the move. */
-      const open = E.buffers.filter(b => b.file && !b.shared && !H.remoteFiles?.isPath(b.file))
-        .map(b => [b, f.truename(b.file!)] as const).filter(([, n]) => n === at || n.startsWith(at + '/'));
+      /* Retain the visited spelling when it moves, otherwise follow its referent. */
+      const open: [EdBuffer, string][] = [];
+      for (const b of E.buffers) {
+        const file = b.file;
+        if (!file || b.shared || H.remoteFiles?.isPath(file)) continue;
+        if (beneath(file, src)) open.push([b, to + file.slice(src.length)]);
+        else {
+          const n = f.truename(file);
+          if (beneath(n, at)) open.push([b, to + n.slice(at.length)]);
+        }
+      }
       io(() => t.rename(src, to));
-      for (const [b, n] of open) {
-        const old = b.file!, file = to + n.slice(at.length);
-        b.file = file;
+      for (const [b, file] of open) {
+        const old = b.file!;
+        Ed.retargetLocalFile(b, file);
         if ((b.name === old || b.name === Ed.fileLabel(old)) && !Ed.getBuffer(Ed.fileLabel(file))) b.name = Ed.fileLabel(file);
       }
     },

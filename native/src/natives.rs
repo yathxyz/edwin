@@ -428,18 +428,17 @@ fn read_regular_with(file: &std::fs::File, max_bytes: u64, reader: impl Read) ->
     Ok(bytes)
 }
 
+fn file_byte_limit(value: v8::Local<v8::Value>) -> Option<u64> {
+    let max = v8::Local::<v8::Number>::try_from(value).ok()?.value();
+    ((0.0..=9_007_199_254_740_991.0).contains(&max) && max.fract() == 0.0).then_some(max as u64)
+}
+
 fn read_regular_file_bytes(
     scope: &mut v8::HandleScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let Ok(max) = v8::Local::<v8::Number>::try_from(args.get(1)) else {
-        return throw(scope, "invalid file byte limit");
-    };
-    let max = max.value();
-    if !(0.0..=9_007_199_254_740_991.0).contains(&max) || max.fract() != 0.0 {
-        return throw(scope, "invalid file byte limit");
-    }
+    let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let path = Path::new(&path);
     #[cfg(unix)]
@@ -465,7 +464,7 @@ fn read_regular_file_bytes(
     let expected = args.get(3);
     let result = (|| {
         if expected.is_undefined() {
-            return read_regular_bytes(&file, max as u64);
+            return read_regular_bytes(&file, max);
         }
         let expected = expected.try_cast::<v8::String>()
             .map_err(|_| std::io::Error::other("invalid expected file stamp"))?
@@ -475,7 +474,7 @@ fn read_regular_file_bytes(
         if sys::file_stamp_if_revision(&file, &revision)?.as_deref() != Some(&expected) {
             return Err(changed());
         }
-        let bytes = read_regular_bytes(&file, max as u64)?;
+        let bytes = read_regular_bytes(&file, max)?;
         if sys::file_revision(&file)? != revision {
             return Err(changed());
         }
@@ -505,11 +504,7 @@ fn read_preview_handle(file: std::fs::File) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-struct VisitSnapshot {
-    bytes: Vec<u8>,
-    revision: String,
-    stamp: String,
-}
+type VisitSnapshot = sys::DiskRead<Vec<u8>>;
 
 struct VisitReader<'a, R> {
     reader: R,
@@ -524,21 +519,14 @@ impl<R: Read> Read for VisitReader<'_, R> {
     }
 }
 
-fn read_visit(path: &Path, cancelled: &AtomicBool) -> std::io::Result<Option<VisitSnapshot>> {
-    let file = match open_file_for_read_checked(path, Some(cancelled)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+fn read_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool) -> std::io::Result<VisitSnapshot> {
     check_read_cancelled(cancelled)?;
-    let revision = sys::file_revision(&file)?;
-    check_read_cancelled(cancelled)?;
-    let bytes = read_regular_with(&file, MAX_FILE_BYTES, VisitReader { reader: &file, cancelled })?;
-    check_read_cancelled(cancelled)?;
-    let Some(stamp) = sys::file_stamp_if_revision(&file, &revision)? else {
-        return Err(std::io::Error::other("file changed while reading"));
-    };
-    Ok(Some(VisitSnapshot { bytes, revision, stamp }))
+    sys::read_checked_disk(path, follow_links, |file| {
+        let bytes = read_regular_with(file, max_bytes, VisitReader { reader: file, cancelled })?;
+        check_read_cancelled(cancelled)?;
+        let digest = sys::disk_digest(&bytes);
+        Ok((bytes, digest))
+    })
 }
 
 const PROJECT_LIMIT: usize = 5_000;
@@ -971,11 +959,11 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
                 FileWork::Visit(path) => {
-                    let result = read_visit(&path, &cancelled);
+                    let result = read_visit(&path, &cancelled, MAX_FILE_BYTES, true);
                     let result = if cancelled.load(Ordering::Relaxed) {
                         Ok(None)
                     } else {
-                        result.map_err(|e| sys_msg(&e))
+                        result.map(Some).map_err(|e| sys_msg(&e))
                     };
                     let _ = reply.send((id, FileReply::Visit(result)));
                 }
@@ -1250,16 +1238,21 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
             FileReply::Visit(result) => {
                 let mut argc = 3;
                 match result {
-                    Ok(Some(VisitSnapshot { bytes, revision, stamp })) => {
+                    Ok(Some(sys::DiskRead::File { data: bytes, revision, disk })) => {
                         if let Some(bytes) = byte_array(tc, bytes) {
                             args[0] = bytes.into();
                             args[1] = v8::String::new(tc, &revision).unwrap().into();
-                            args[3] = v8::String::new(tc, &stamp).unwrap().into();
+                            args[3] = disk_file_revision(tc, &disk).into();
                             argc = 4;
                         } else {
                             args[2] = v8::String::new(tc, "byte array too long for V8").unwrap().into();
                         }
                     }
+                    Ok(Some(sys::DiskRead::Missing(parent))) => {
+                        args[3] = disk_state_object(tc, "missing", &[("parent", &parent)]).into();
+                        argc = 4;
+                    }
+                    Ok(Some(sys::DiskRead::Other(message))) => args[2] = v8::String::new(tc, message).unwrap().into(),
                     Ok(None) => {}
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
@@ -1333,7 +1326,8 @@ mod file_io_tests {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_preview(&path), None);
-        assert_eq!(read_visit(&path, &AtomicBool::new(false)).err().as_ref().map(sys_msg).as_deref(), Some("not a regular file"));
+        assert!(matches!(read_visit(&path, &AtomicBool::new(false), MAX_FILE_BYTES, true),
+            Ok(sys::DiskRead::Other("not a regular file"))));
         let opened = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -1369,12 +1363,13 @@ mod file_io_tests {
         };
         let check = |bytes: &[u8]| {
             std::fs::write(&path, bytes).unwrap();
-            let visit = read().unwrap().unwrap();
-            assert_eq!(visit.bytes, bytes);
+            let sys::DiskRead::File { data, revision, disk } = read().unwrap().unwrap() else { panic!("expected a file") };
+            assert_eq!(data, bytes);
             let file = std::fs::File::open(&path).unwrap();
-            assert_eq!(visit.revision, sys::file_revision(&file).unwrap());
-            assert_eq!(Some(visit.stamp), sys::file_stamp(&path));
-            visit.revision
+            assert_eq!(revision, sys::file_revision(&file).unwrap());
+            assert_eq!(Some(disk.stamp), sys::file_stamp(&path));
+            assert_eq!(disk.content, sys::disk_digest(bytes));
+            revision
         };
         let text = format!("\u{feff}{}", "text 😸\r\n".repeat(256 * 1024));
         let revision = check(text.as_bytes());
@@ -1384,9 +1379,9 @@ mod file_io_tests {
         std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
         assert_eq!(read().err(), Some(format!("file exceeds {MAX_FILE_BYTES} bytes")));
         std::fs::remove_file(&path).unwrap();
-        assert!(read().unwrap().is_none());
+        assert!(matches!(read().unwrap(), Some(sys::DiskRead::Missing(_))));
         std::fs::create_dir(&path).unwrap();
-        assert_eq!(read().err().as_deref(), Some("is a directory"));
+        assert!(matches!(read().unwrap(), Some(sys::DiskRead::Other("is a directory"))));
         std::fs::remove_dir(path).unwrap();
     }
 
@@ -1522,6 +1517,89 @@ mod file_io_tests {
         assert!(matches!(event, FileReply::InventoryDone(Ok(_))));
         lane.completed(id);
         assert!(!lane.active(2));
+    }
+}
+
+fn disk_state_object<'s>(scope: &mut v8::HandleScope<'s>, kind: &str, fields: &[(&str, &str)]) -> v8::Local<'s, v8::Object> {
+    let value = v8::Object::new(scope);
+    for (key, text) in std::iter::once(("kind", kind)).chain(fields.iter().copied()) {
+        let key = v8::String::new(scope, key).unwrap().into();
+        let text = v8::String::new(scope, text).unwrap().into();
+        value.set(scope, key, text);
+    }
+    value
+}
+
+fn disk_file_revision<'s>(scope: &mut v8::HandleScope<'s>, disk: &sys::DiskFileRevision) -> v8::Local<'s, v8::Object> {
+    let value = disk_state_object(scope, "file", &[
+        ("parent", &disk.parent), ("location", &disk.location), ("identity", &disk.identity),
+        ("content", &disk.content), ("stamp", &disk.stamp), ("permissions", &disk.permissions),
+    ]);
+    if disk.read_only {
+        let key = v8::String::new(scope, "readOnly").unwrap();
+        let yes = v8::Boolean::new(scope, true);
+        value.set(scope, key.into(), yes.into());
+    }
+    value
+}
+
+fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let result = sys::read_checked_disk(Path::new(&path), true, |file| Ok(((), sys::digest_file(file, MAX_FILE_BYTES)?)));
+    let value = match result {
+        Ok(sys::DiskRead::Missing(parent)) => disk_state_object(scope, "missing", &[("parent", &parent)]),
+        Ok(sys::DiskRead::Other(_)) => disk_state_object(scope, "other", &[]),
+        Ok(sys::DiskRead::File { disk, .. }) => disk_file_revision(scope, &disk),
+        Err(e) => return throw(scope, &sys_msg(&e)),
+    };
+    rv.set(value.into());
+}
+
+fn read_checked_disk(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let (max_bytes, follow_links) = if args.get(1).is_undefined() { (MAX_FILE_BYTES, true) } else {
+        let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
+        (max, args.get(2).is_true())
+    };
+    let result = read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links);
+    match result {
+        Ok(sys::DiskRead::Missing(parent)) => {
+            let value = disk_state_object(scope, "missing", &[("parent", &parent)]);
+            rv.set(v8::Array::new_with_elements(scope, &[value.into()]).into());
+        }
+        Ok(sys::DiskRead::File { data, revision, disk }) => {
+            let Some(bytes) = byte_array(scope, data) else { return throw(scope, "byte array too long for V8") };
+            let disk = disk_file_revision(scope, &disk);
+            let version = v8::String::new(scope, &revision).unwrap();
+            rv.set(v8::Array::new_with_elements(scope, &[disk.into(), bytes.into(), version.into()]).into());
+        }
+        Ok(sys::DiskRead::Other(reason)) => throw(scope, reason),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
+fn write_checked_disk<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCallbackArguments<'s>, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let parent = arg_str(scope, &args, 2);
+    let (location, identity, content, permissions);
+    let expected = if args.get(3).is_undefined() {
+        sys::ExpectedDisk::Missing { parent: &parent }
+    } else {
+        location = arg_str(scope, &args, 3);
+        identity = arg_str(scope, &args, 4);
+        content = arg_str(scope, &args, 5);
+        permissions = arg_str(scope, &args, 6);
+        sys::ExpectedDisk::File { parent: &parent, location: &location, identity: &identity, content: &content, permissions: &permissions }
+    };
+    let Ok(bytes) = args.get(1).try_cast::<v8::Uint8Array>() else {
+        return throw(scope, "writeCheckedDisk requires encoded file bytes");
+    };
+    let Some(result) = with_array_bytes(scope, bytes, |_, bytes| {
+        sys::write_checked_disk(Path::new(&path), bytes, expected, MAX_FILE_BYTES, args.get(7).is_true())
+    }) else { return };
+    match result {
+        Ok(disk) => rv.set(disk_file_revision(scope, &disk).into()),
+        Err(e) => throw(scope, &sys_msg(&e)),
     }
 }
 
@@ -2979,6 +3057,7 @@ macro_rules! natives {
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
+            "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,

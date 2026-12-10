@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Grep and reading lists support live edits within a single local excerpt. Undo names the
+  source at point. `C-c C-s` saves that entire file; `C-x C-s` asks about each dirty source
+  separately in display order (`y` save, `n` skip, `!` save the rest, `q` stop).
+- Edits from `after-save-hook` remain unsaved. Undo returns to the written version without
+  discarding earlier undo history, even if the hook failed.
+
 ## 0.8.0
 
 - A Markdown code block is edited in its own language, inline or in a focused excerpt
