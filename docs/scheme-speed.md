@@ -476,3 +476,23 @@ crossed 16 ms.
 The native startup heap does not retain the parsed help library. Native
 Edwin loads it after restoring the snapshot, before user init and image
 replay, so commands are registered before the first input.
+
+## Markdown list and task edits
+
+`test/scheme-medium-bench.mts MODE markdown-edit`, with `EDWIN_BENCH_ROWS=2000`
+for the parent checkbox count and table alignment. Medians in milliseconds:
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Continue a numbered list | 0.086 → 0.126 | 0.087 → 0.304 |
+| Toggle a checkbox and recount its siblings | 0.752 → 5.690 | 0.645 → 5.772 |
+| Indent a list item | 0.031 → 0.035 | 0.028 → 0.055 |
+| Dedent a list item | 0.038 → 0.035 | 0.025 → 0.060 |
+| Next task keyword | 0.043 → 0.060 | 0.044 → 0.080 |
+| Previous task keyword | 0.040 → 0.061 | 0.033 → 0.098 |
+| Align a table (discarded port) | 2.823 → 11.810 | 3.136 → 27.477 |
+
+Table alignment stays in TypeScript: the trial crossed 16 ms in generator
+mode. `markdown-line-context` and `markdown-list-match` let the accepted
+edits share the cached lexer and configured grammar instead of rescanning
+fences or maintaining a second parser. They return facts, not edits.

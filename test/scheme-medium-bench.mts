@@ -184,3 +184,25 @@ else if (group === 'help') {
     return [t];
   });
 }
+else if (group === 'markdown-edit') {
+  ev('(markdown-mode) (evil-emacs-state)');
+  const rows = Number(process.env.EDWIN_BENCH_ROWS || 250);
+  const task = '- group\n' + '  - [ ] child\n'.repeat(rows);
+  const table = '| a | b |\n| --- | :---: |\n' + '| long cell | x |\n'.repeat(rows);
+  for (const [name, text, point, result] of [
+    ['markdown-outline-enter', '19. Entry', 9, /19\. Entry\n20\. /],
+    ['markdown-toggle-checkbox', task, 12, new RegExp(`group \\(1/${rows}\\)\\n  - \\[x\\]`)],
+    ['markdown-tab', table, 0, /\| a {8} \|/],
+    ['markdown-insert-tab', '- entry', 0, /^  - /],
+    ['markdown-outdent-list', '  - entry', 0, /^- /],
+    ['markdown-todo-cycle', '- TODO entry', 0, /^- NEXT /],
+    ['markdown-todo-cycle-backward', '- NEXT entry', 0, /^- TODO /],
+  ] as const) {
+    await measure(name, async delta => {
+      b.text = text; b.pt = point;
+      const t = await delta(() => command(name));
+      assert.match(b.text, result, name);
+      return [t];
+    });
+  }
+}

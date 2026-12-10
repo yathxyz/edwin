@@ -82,6 +82,7 @@
   "scm/notes-syntax.scm",
   "scm/address.scm",
   "scm/markdown.scm",
+  "scm/markdown-edit.scm",
   "scm/outline-headings.scm",
   "scm/outline-folds.scm",
   "scm/outline-edit.scm",

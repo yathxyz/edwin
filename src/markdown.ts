@@ -122,7 +122,7 @@ const CLOSE_HEADING = /[ \t]+(#+)[ \t\r]*$/;
 const HEADING_ID = /[ \t]+\{#([\w-]+)\}(?:[ \t]+\^[\w-]+)?(?:[ \t]+#+)?[ \t]*\r?$/;
 const headingIdentifier = (line: string) => HEADING_ID.exec(line)?.[1] ?? null;
 const BOX = /^\[([ xX-])\]/;
-const CHECKBOX = new RegExp(BOX.source + '(?:[ \\t]+|$)'), LITERAL_CHECKBOX = new RegExp(BOX.source + '\\s+');
+const CHECKBOX = new RegExp(BOX.source + '(?:[ \\t]+|$)');
 function escaped(s: string, i: number) {
   let n = i; while (n > 0 && s[n - 1] === '\\') n--;
   return !!((i - n) & 1);
@@ -1108,62 +1108,14 @@ function refsIn(b: EdBuffer, from: number, to: number) {
   return lx && lx.refs ? lx.refs : [];
 }
 
-/* ---------- the editing primitives behind markdown.scm ---------- */
-D('markdown-list-continuation', '&optional LITERAL', 'Return #(sibling-prefix indent-length empty?) for the list item at point, or #f. LITERAL matches a Markdown prefix even inside a fence, rather than a configured whole item.', ([literal]: SchemeValue[]) => {
-  const b = cur(), r = b.rope, ls = bol(r, b.pt), line = r.slice(ls, eol(r, b.pt)), prefixOnly = truthy(literal);
-  const m = (prefixOnly ? LIST_PREFIX : rx('notes-list-item-regexp')).exec(line);
-  if (!m || (!prefixOnly && inFence(b, ls))) return false;
-  const text = prefixOnly ? line.slice(m[0].length) : m[3];
-  const box = (prefixOnly ? LITERAL_CHECKBOX : CHECKBOX).exec(text);
-  const marker = m[2], next = /^\d/.test(marker) ? (parseInt(marker, 10) + 1) + marker.slice(-1) : marker;
-  return [m[1] + next + (box ? ' [ ] ' : ' '), m[1].length, !/\S/.test(box ? text.slice(box[0].length) : text)];
+/* Read-only facts for edits; keep the cached lexer and grammar in one place. */
+D('markdown-line-context', 'POSITION', 'Markdown context of the line at POSITION: front-matter, code, or text.', ([p]: SchemeValue[]) => {
+  const b = cur(), ls = bol(b.rope, num(p) - 1);
+  return intern(ls <= frontMatterEnd(b) ? 'front-matter' : inFence(b, ls) ? 'code' : 'text');
 });
-/* Count direct Markdown task-list children, not descendants of those children. */
-const LIST_BOX = /^([ \t]*)(?:[-+*]|\d+[.)])[ \t]+(?:(\[[ xX]\])(?:[ \t]+|$))?/;
-const CHECK_COUNT = / \(\d+\/\d+\)(?=[ \t]*$)/;
-function toggleCheckbox(b: EdBuffer, ls: number, add: boolean) {
-  const r = b.rope, line = (p: number) => r.slice(p, eol(r, p));
-  if (ls <= frontMatterEnd(b) || inFence(b, ls)) return false;
-  const item = LIST_BOX.exec(line(ls));
-  if (!item || (!item[2] && !add)) return false;
-  let parent = ls, parentIndent = -1;
-  const indent = item[1].length;
-  while (parent > (b.restriction?.s ?? 0)) {
-    parent = bol(r, parent - 1);
-    const text = line(parent), candidate = LIST_BOX.exec(text);
-    if (!text.trim() || !candidate && !/^[ \t]/.test(text) || inFence(b, parent)) break;
-    if (candidate && candidate[1].length < indent) { parentIndent = candidate[1].length; break; }
-  }
-  const at = ls + (item[2] ? item[0].indexOf('[') : item[0].length);
-  Ed.replaceText(b, at, at + (item[2] ? 3 : 0), item[2] === '[ ]' ? '[x]' : item[2] ? '[ ]' : '[ ] ');
-  if (parentIndent < 0) return true;
-  let depth = Infinity, done = 0, total = 0;
-  const end = b.restriction?.e ?? r.length;
-  for (let p = eol(r, parent) + 1; p < end; p = eol(r, p) + 1) {
-    const text = line(p), child = LIST_BOX.exec(text);
-    if (!child) { if (!text.trim() || !/^[ \t]/.test(text)) break; continue; }
-    const n = child[1].length;
-    if (n <= parentIndent) break;
-    if (inFence(b, p)) continue;
-    if (n < depth) { depth = n; done = total = 0; }
-    if (n === depth && child[2]) { total++; if (child[2] !== '[ ]') done++; }
-  }
-  const text = line(parent), existing = CHECK_COUNT.exec(text), start = parent + (existing?.index ?? text.trimEnd().length);
-  Ed.replaceText(b, start, start + (existing?.[0].length ?? 0), ' (' + done + '/' + total + ')');
-  return true;
-}
-D('%markdown-toggle-checkbox', '[add]', 'Toggle the Markdown checkbox at point; with ADD, create one if missing.', ([add]: SchemeValue[]) => {
-  const b = cur(); return toggleCheckbox(b, bol(b.rope, b.pt), truthy(add));
-});
-CMD('markdown-toggle-checkbox', '', '', 'Toggle the task-list checkbox at point or on the selected list items.', () => {
-  const b = cur(), r = b.rope;
-  if (EC.stateOf(b) === 'visual' && b.mark !== null) {
-    const [s, e] = EC.visualRange(b, true), targets: EdMarker[] = [];
-    for (let ls = bol(r, s); ls < e; ls = eol(r, ls) + 1) targets.push(b.marker(ls));
-    try { for (const target of targets) toggleCheckbox(b, target.pos!, true); }
-    finally { for (const target of targets) b.markers.delete(target); }
-  } else if (!toggleCheckbox(b, bol(r, b.pt), true)) signal('user-error', 'Not on a Markdown list item');
-  return false;
+D('markdown-list-match', 'LINE', 'Match LINE with the configured notes-list grammar, returning the matched text and capture groups, or #f.', ([s]: SchemeValue[]) => {
+  const match = rx('notes-list-item-regexp').exec(str(s));
+  return match ? listOf(Array.from(match, value => value ?? false)) : false;
 });
 function tableCells(line: string) {
   const text = line.trim(), cells: string[] = [];
@@ -1210,52 +1162,6 @@ D('%markdown-table-align', '', 'Align the Markdown table at point; #f when point
   const pos = lineStartB(b, ln); b.pt = Math.min(eol(b.rope, pos), pos + col);
   return true;
 });
-/* The lines a shift applies to: the region's lines in Visual state or with an active mark, else the line of point. */
-function shiftTarget(b: EdBuffer) {
-  const r = b.rope;
-  let s = b.pt, e = b.pt, region = false;
-  if (EC.stateOf(b) === 'visual' && b.mark !== null) { [s, e] = EC.visualRange(b, true); region = true; }
-  else if (b.markActive && b.mark !== null && b.mark !== b.pt) { s = Math.min(b.pt, b.mark); e = Math.max(b.pt, b.mark); region = true; }
-  const last = region && e > s ? e - 1 : s, lines: number[] = [];
-  for (let ls = bol(r, s); ; ls = eol(r, ls) + 1) { lines.push(ls); if (ls > last || eol(r, ls) >= r.length || eol(r, ls) + 1 > last) break; }
-  return { lines, region };
-}
-D('%markdown-shift-lines', 'DIR', 'Indent (DIR 1) or dedent (DIR -1) by two spaces the list item at point, or every line of the region, as shiftLines of the page cards. #f when there is no region and point is not in a list item.', ([dir]: SchemeValue[]) => {
-  const b = cur(), d = num(dir) > 0 ? 1 : -1, ITEM = rx('notes-list-item-regexp');
-  const { lines, region } = shiftTarget(b);
-  if (!region && (inFence(b, lines[0]) || !ITEM.test(b.rope.slice(lines[0], eol(b.rope, lines[0]))))) return false;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ls = lines[i], r = b.rope;
-    if (d > 0) Ed.replaceText(b, ls, ls, '  ');
-    else { const m = /^ {1,2}/.exec(r.slice(ls, ls + 2)); if (m) Ed.deleteText(b, ls, ls + m[0].length); }
-  }
-  if (region) { if (EC.stateOf(b) === 'visual') EC.exitVisual(b); b.pt = EC.firstNonBlank(b.rope, lines[0]); b.markActive = false; }
-  return true;
-});
-/* The task line at LS: the start of its keyword slot K, the keyword there (or null) and where the text after it begins. */
-function taskSlot(b: EdBuffer, ls: number) {
-  const r = b.rope, le = eol(r, ls), line = r.slice(ls, le), kw = taskKeywords();
-  const pm = /^(\s*)((?:[-*+]|\d+[.)])\s+(?:\[[ xX-]\]\s+)?|#{1,6}\s+)?/.exec(line)!;
-  const k = pm[2] ? pm[0].length : pm[1].length;
-  const w = keywordAt(line, k, kw);
-  let z = k; if (w) { z = k + w.length; while (line[z] === ' ') z++; }
-  return { line, k, kw: w, z, le };
-}
-D('%markdown-todo-cycle', 'BACK', 'Set the task at point to the next (or with BACK the previous) state of markdown-todo-cycle-order; a keyword outside the cycle goes to its column of markdown-todo-columns first. The new keyword.', ([back]: SchemeValue[]) => {
-  const b = cur(), r = b.rope, ls = bol(r, b.pt);
-  if (!/\S/.test(r.slice(ls, eol(r, ls)))) signal('user-error', 'Not on a task line');
-  const { k, kw, z } = taskSlot(b, ls);
-  const order = arr(L.get('markdown-todo-cycle-order') ?? NIL).map(String);
-  if (!order.length) signal('user-error', 'markdown-todo-cycle-order is empty');
-  const cols = new Map(arr(L.get('markdown-todo-columns') ?? NIL).filter((p): p is SchemePair => p instanceof L.Pair).map(p => [String(p.car), String(p.cdr)] as [string, string]));
-  const col = kw ? (cols.get(kw) || L.call('notes-task-keyword-base', [kw]) || kw) : null, j = col ? order.indexOf(col as string) : -1;
-  const next = truthy(back) ? (j < 0 ? order[order.length - 1] : order[(j + order.length - 1) % order.length]) : (j < 0 ? order[0] : order[(j + 1) % order.length]);
-  Ed.replaceText(b, ls + k, ls + z, next + ' ');
-  if (b.pt < ls + k) b.pt = ls + k;
-  try { L.runHook('markdown-after-todo-state-change-hook'); } catch (e) { Ed.reportError(e); }
-  return next;
-});
-L.defvar('markdown-after-todo-state-change-hook', NIL, 'Procedures called after markdown-todo-cycle changed a task keyword.');
 D('markdown-link-at', '[pos]', 'The link at POS (default point): #(kind target start end) with kind wiki, ref, inline or url and 1-based positions, or #f.', ([p]: SchemeValue[]) => {
   const b = cur(), lk = linkAt(b, L.absent(p) ? b.pt : num(p) - 1);
   return lk ? [intern(lk.kind), lk.target, lk.s + 1, lk.e + 1] : false;
