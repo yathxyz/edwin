@@ -2273,11 +2273,29 @@ function spanAt(spans: EdTextSpan[] | undefined, p: number) {
 function checkWritableText(b: EdBuffer, s: number, e: number) {
   const runs = b.textProperties?.get('read-only');
   if (!runs || E.editOrigin !== 'local' || E.inhibitRO || (L.get('inhibit-read-only') as SchemeParam | undefined)?.value) return;
-  for (let i = firstSpan(runs, s); i < runs.length; i++) {
-    const r = runs[i];
-    if (r.s >= e) break; // an insertion at the boundary, rather than inside the run, is allowed
-    if (truthy(r.value)) signal('text-read-only', 'Text is read-only');
+  if (readOnlyRange(runs, s, e)) signal('text-read-only', 'Text is read-only');
+}
+function readOnlyRange(runs: EdTextSpan[], s: number, e: number) {
+  for (let i = firstSpan(runs, s); i < runs.length && runs[i].s < e; i++)
+    if (truthy(runs[i].value)) return true;
+  return false;
+}
+/* A remote source plan uses sequential coordinates. Check the real properties, not the
+   current origin's inhibit flags. An allowed insertion at either edge stays outside. */
+function planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]) {
+  const original = b.textProperties?.get('read-only');
+  if (!original?.length) return false;
+  let runs = original;
+  for (let i = 0; i < ops.length; i++) {
+    const [pos, del, ins] = ops[i];
+    if (!del && !ins) continue;
+    if (readOnlyRange(runs, pos, pos + del.length)) return true;
+    if (i + 1 < ops.length && del.length !== ins.length) {
+      if (runs === original) runs = original.map(r => ({ ...r }));
+      shiftTextSpans(runs, pos, del.length, ins.length);
+    }
   }
+  return false;
 }
 function getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue {
   const run = spanAt(b.textProperties?.get(name), p) ?? (name === 'face' ? spanAt(b.serverFaces, p) : undefined);
@@ -7576,6 +7594,7 @@ globalThis.Ed = {
   applyCursorEdits,
   applyBufferEdits,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
+  planHitsReadOnlyText,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,

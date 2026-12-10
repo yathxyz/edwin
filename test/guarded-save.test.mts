@@ -28,6 +28,7 @@ for (const ssh of [false, true]) {
     await author.key('Y');
     assert.equal(a.sver, 1);
     assert.equal(b.sver, 1);
+    await oracle.open(alpha); await oracle.open(bravo);
     assert.equal((await oracle.edit(alpha, 1, [[a.text.indexOf('Epilogue'), 'Epilogue', 'Hidden local A']])).t, 'ack');
     assert.equal((await oracle.edit(bravo, 1, [[b.text.lastIndexOf('after'), 'after', 'local']])).t, 'ack');
     await until(() => a.sver === 2 && b.sver === 2 && a.modified && b.modified, 'hidden changes in both source replicas');
@@ -179,6 +180,7 @@ test('refuse pending edits, aliased files, new dangling symlinks, and read-only 
   };
   const approved = author.command('save-source-at-point');
   const write = await commit.promise;
+  await oracle.open(stale.b.id);
   assert.equal((await oracle.edit(stale.b.id, 1, [[5, '', 'newer']])).t, 'ack');
   write();
   await approved;

@@ -89,6 +89,15 @@ export class Sequencer {
     return entry;
   }
 
+  /* The caller targets a writable source, not a daemon display, replay or disk reload.
+     No callback runs between the last authority check and installing the checked plan. */
+  applySourceBatch(sb: SBuf, ops: Op[], by: By, opts: Pick<BatchOpts, 'cid' | 'seq' | 'undo'> = {}, grant?: SourceGrant): HistEntry {
+    if (sb.hold) this.flushHold?.(sb);
+    this.checkEditPolicy(sb, ops, by);
+    sb.owner.checkSourceWrite(sb, grant, ops);
+    return this.applyBatch(sb, ops, by, { ...opts, policyChecked: true });
+  }
+
   private prepareBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null, replayAt, guarded }: BatchOpts): HistEntry {
     /* OT.check reads one op off the rope itself; joining the rope into a string first cost a 10 MB buffer 5 ms
        an edit. */
@@ -180,10 +189,8 @@ export class Sequencer {
     const { base, seq, ops, undo } = msg;
     const knownVer = sb.seqIndex.get(client.cid!)?.get(seq);
     if (knownVer !== undefined) return this.ackResend(client, sb, msg, knownVer, grant);
-    if (sb.readOnly) throw new ProtoError('read_only', typeof sb.readOnly === 'string' ? sb.readOnly : 'the buffer is read-only', { buf: sb.id, seq });
-    if (sb.hold) await this.waitHeld(sb);
     const applied = this.rebase(sb, ops, base);
-    const entry = this.applyBatch(sb, applied, client.by(), { cid: client.cid, seq, undo });
+    const entry = this.applySourceBatch(sb, applied, client.by(), { cid: client.cid, seq, undo }, grant);
     await this.commit(sb, entry, client);
   }
 
@@ -195,13 +202,13 @@ export class Sequencer {
     const { buf, incarnation, base, rid, ops, undo } = msg;
     const { server } = client, buffers = server.buffers;
     const sb = buffers.byId.get(buf);
-    const subscription = sb && client.guardedSource(sb);
-    if (!sb || !subscription) throw unsubscribed(buf);
+    if (!sb) throw unsubscribed(buf);
+    const grant = buffers.sourceGrant(client, sb);
     const key = `${client.cid}:${rid}`;
     for (;;) {
       if (server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
-      server.debugger?.checkViewAccess(client, buf);
-      if (buffers.byId.get(buf) !== sb || client.guardedSource(sb) !== subscription) throw unsubscribed(buf);
+      buffers.checkGrant(sb, grant);
+      if (sb.id !== buf) throw unsubscribed(buf);
       if (sb.incarnation !== incarnation) throw new ProtoError('stale_base', 'source incarnation changed');
       const results = this.guardedResults.get(sb);
       const known = results?.get(key);
@@ -217,8 +224,8 @@ export class Sequencer {
         continue;
       }
       if (base !== sb.ver) throw new ProtoError('stale_base', `expected source version ${base}, found ${sb.ver}`);
-      buffers.checkHistoryWrite(sb);
-      if (sb.ed.readOnly || !sb.journal) throw new ProtoError('read_only', 'the source is not writable and journaled');
+      buffers.checkSourceWrite(sb, grant, ops, 'guarded');
+      if (!sb.journal) throw new ProtoError('read_only', 'the source is not journaled');
       if (!ops.some(([, del, ins]) => del || ins)) throw new ProtoError('bad_edit', 'guarded-edit needs a text change');
       const entry = this.prepareBatch(sb, ops, client.by(), { cid: client.cid, undo, guarded: true });
       const fingerprint = guardedFingerprint(msg);

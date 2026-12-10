@@ -40,6 +40,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   }
   if (!sb.journal || !sb.history.available) throw new ProtoError('bad_request', 'This buffer has no retained journal history');
   const { owner, history } = sb;
+  const grant = restore ? owner.sourceGrant(client, sb) : undefined;
   owner.checkHistoryWrite(sb);
   const { seq } = owner;
   const ensureLive = () => {
@@ -81,7 +82,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   if (JSON.stringify({ t: 'edits', buf: sb.id, ver: latest + 1, by, ops, undo }).length > CLIENT_QUEUE_CAP - 32) {
     throw new ProtoError('too_large', 'The restore diff is too large for a single edits batch');
   }
-  const entry = seq.applyBatch(sb, ops, by, { cid: client.cid, undo });
+  const entry = seq.applySourceBatch(sb, ops, by, { cid: client.cid, undo }, grant);
   await seq.commit(sb, entry, null);
   return { version: entry.ver };
 }

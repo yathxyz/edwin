@@ -125,8 +125,9 @@ export interface ServerEdit { waiters: ((exit: number) => void)[]; saved: boolea
 /* The result of resolve() for an id whose file was renamed. */
 export interface Moved { moved: string }
 export interface SBufInit { id: string; jid: string; name: string; file: string | null; ed: EdBuffer }
+export type SourceGrant = { readonly client: Client; readonly generation: string };
 type ProjectedSave = { client: Client; buf: string; incarnation: string; base: number; file: string };
-type SaveOptions = { automatic?: true; projection?: ProjectedSave & { permit: string } };
+type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string } };
 
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
@@ -583,17 +584,34 @@ export class Buffers {
     } catch (e) { throw new ProtoError('refused_path', e.message); }
   }
 
-  checkHistoryWrite(sb: SBuf): void {
-    if (sb.readOnly) throw new ProtoError('read_only', sb.readOnly);
-    if (sb.file) try {
-      // An originally writable path can now resolve outside the roots, or alias a guarded file.
-      this.auth.checkWrite(sb.file);
-      const p = this.auth.parseId(sb.file);
-      if (p.kind !== 'file') throw new Error('not a file');
-      this.auth.checkWrite(p.real);
-      this.auth.agent?.checkNamed(sb.file);
-      this.auth.agent?.checkNamed(p.real);
-    } catch (e) { throw new ProtoError('refused_path', e.message); }
+  checkHistoryWrite(sb: SBuf): void { this.checkSourceWrite(sb, undefined, undefined, 'guarded'); }
+
+  sourceGrant(client: Client, sb: SBuf): SourceGrant {
+    const grant = sb.grants.get(client);
+    if (!grant) throw new ProtoError('no_buffer', `no subscribed source ${JSON.stringify(sb.id)}`);
+    this.checkGrant(sb, grant);
+    return grant;
+  }
+  checkGrant(sb: SBuf, grant: SourceGrant): void {
+    const { client } = grant;
+    if (client.closed || sb.grants.get(client) !== grant || !client.buffers.has(sb) ||
+        !sb.clients.has(client) || this.byId.get(sb.id) !== sb)
+      throw new ProtoError('no_buffer', `no subscribed source ${JSON.stringify(sb.id)}`);
+    client.server.debugger?.checkViewAccess(client, sb.id);
+  }
+  /* Daemon-owned operations already resolved a physical target; wire operations must also
+     present the subscription that admitted them, including after any wait. Only an explicit
+     ordinary save may recover a journal whose rollback succeeded. */
+  checkSourceWrite(sb: SBuf, grant?: SourceGrant, ops?: Op[], mode: 'edit' | 'guarded' | 'save' | 'file' = 'edit'): void {
+    if (this.byId.get(sb.id) !== sb) throw new ProtoError('no_buffer', `no live source ${JSON.stringify(sb.id)}`);
+    if (grant) this.checkGrant(sb, grant);
+    sb.checkJournal();
+    const recovering = mode === 'save' && sb.journal?.failed && sb.readOnly && sb.readOnly.startsWith('journal write failed:');
+    const owned = sb.scopedWriter && sb.scopedWriter.file === sb.file && (mode === 'edit' || mode === 'save');
+    if (!owned && (mode === 'save' || mode === 'file')) this.checkSavePath(sb);
+    if (!recovering && (sb.readOnly || sb.ed.readOnly)) throw new ProtoError('read_only', sb.readOnly || 'The source is read-only');
+    if (!owned && sb.file && (mode === 'edit' || mode === 'guarded')) this.checkSavePath(sb);
+    if (ops && this.Ed.planHitsReadOnlyText(sb.ed, ops)) throw new ProtoError('read_only', 'Text is read-only');
   }
 
   private mayReplay(sb: SBuf, since: number): boolean {
@@ -610,6 +628,8 @@ export class Buffers {
     const r = this.resolve(msg.buf, create, boundedBytes);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
+    let grant = sb.grants.get(client);
+    if (!grant) sb.grants.set(client, grant = { client, generation: randomId() });
     /* A dirty hold already changed the rope but has no version yet. Its eventual journal
        commit (or rollback) must settle before we subscribe or choose a snapshot/replay head. */
     for (;;) {
@@ -622,6 +642,9 @@ export class Buffers {
       if (client.closed) return;
       if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
     }
+    if (client.closed || sb.grants.get(client) !== grant || this.byId.get(sb.id) !== sb)
+      throw new ProtoError('no_buffer', `open canceled for ${JSON.stringify(msg.buf)}`);
+    client.server.debugger?.checkViewAccess(client, sb.id);
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
@@ -667,23 +690,22 @@ export class Buffers {
   }
 
   /* ---------- save / revert (§8.3) ---------- */
-  private projectionSavePermit(sb: SBuf, request: ProjectedSave): string {
-    if (this.byId.get(request.buf) !== sb || !sb.clients.has(request.client) ||
-        sb.incarnation !== request.incarnation || sb.file !== request.file)
+  private projectionSavePermit(sb: SBuf, request: ProjectedSave, grant: SourceGrant | undefined): string {
+    if (!grant || this.byId.get(request.buf) !== sb || sb.incarnation !== request.incarnation || sb.file !== request.file)
       throw new ProtoError('no_buffer', `${request.file}: save target moved, closed, or reopened; save again`);
+    this.checkSourceWrite(sb, grant, undefined, 'file');
     if (sb.hold || sb.history.entries.get(sb.ver)?.pending)
       throw new ProtoError('stale_base', `${request.file}: source has pending edits; save again after they settle`);
     if (sb.ver !== request.base || !sb.modified)
       throw new ProtoError('stale_base', `${request.file}: source changed before saving; save again`);
-    if (sb.readOnly) throw new ProtoError('read_only', sb.readOnly);
     this.checkSaveConflict(sb);
-    return sha256(JSON.stringify([sb.incarnation, sb.ver, sb.file, request.client.cid, sb.fileState]));
+    return sha256(JSON.stringify([sb.incarnation, sb.ver, sb.file, grant.generation, sb.fileState]));
   }
   prepareProjectionSave(sb: SBuf, request: ProjectedSave): Promise<{ permit: string }> {
+    const grant = sb.grants.get(request.client);
     return sb.runFileOp(async () => {
-      const permit = this.projectionSavePermit(sb, request);
-      const file = this.checkSavePath(sb);
-      try { checkSaveRevision(file, sb.fileState?.disk.revision); }
+      const permit = this.projectionSavePermit(sb, request, grant);
+      try { checkSaveRevision(request.file, sb.fileState?.disk.revision); }
       catch (e) { throw new ProtoError('refused_path', osMessage(e)); }
       return { permit };
     });
@@ -707,10 +729,9 @@ export class Buffers {
     this.index.set(sb.indexEntry());
     this.sendMeta(sb);
   }
-  setFileCoding(sb: SBuf, coding: EdFileCoding): Promise<{ buf: string; fileFormat: EdFileFormat }> {
+  setFileCoding(sb: SBuf, coding: EdFileCoding, grant?: SourceGrant): Promise<{ buf: string; fileFormat: EdFileFormat }> {
     return sb.runFileOp(async () => {
-      this.checkSavePath(sb);
-      if (sb.readOnly) throw new ProtoError('read_only', sb.readOnly);
+      this.checkSourceWrite(sb, grant, undefined, 'file');
       const disk = sb.fileState!.disk;
       const format = globalThis.EdFileCodec.withCoding(disk.format, coding);
       const state = { ...sb.fileState!, writeCoding: sameFormat(disk.format, format) ? undefined : coding };
@@ -721,11 +742,13 @@ export class Buffers {
   }
   /* A tangle admits only the version it produced, not a later edit made while it waited for the file queue. */
   save(sb: SBuf, expected?: { file: string; ver: number }, options: SaveOptions = {}): Promise<{ buf: string; ver: number; saved: true }> {
+    const { automatic, projection } = options;
+    const grant = projection ? sb.grants.get(projection.client) : options.grant;
     return sb.runFileOp(async () => {
-      const { automatic, projection } = options;
-      if (projection && this.projectionSavePermit(sb, projection) !== projection.permit)
-        throw new ProtoError('stale_base', `${projection.file}: the approved save target changed; save again`);
       for (;;) {
+        if (projection && this.projectionSavePermit(sb, projection, grant) !== projection.permit)
+          throw new ProtoError('stale_base', `${projection.file}: the approved save target changed; save again`);
+        if (sb.scopedWriter && sb.hold) this.seq.flushHold?.(sb);
         if (expected) {
           if (sb.file !== expected.file || this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: tangle target moved or closed`);
           if (sb.hold) this.seq.flushHold?.(sb);
@@ -737,8 +760,12 @@ export class Buffers {
       }
       if (automatic && (sb.requiresExplicitSave || !sb.modified || this.byJid.get(sb.jid) !== sb))
         throw new ProtoError('stale_base', 'The source no longer allows autosave');
-      const file = this.checkSavePath(sb);
-      if (sb.readOnly && !sb.readOnly.startsWith('journal write failed:')) throw new ProtoError('read_only', sb.readOnly);
+      if (!projection) this.checkSourceWrite(sb, grant, undefined, automatic || expected ? 'file' : 'save');
+      const file = sb.file!;
+      if (sb.scopedWriter?.file === file && !projection && !expected && !automatic) {
+        sb.scopedWriter.write(sb.text); this.sendMeta(sb); this.emit('saved', sb);
+        return { buf: sb.id, ver: sb.ver, saved: true };
+      }
       if (automatic || sb.requiresExplicitSave) this.checkSaveConflict(sb);
       const text = sb.text, ver = sb.ver, format = sb.ed.fileFormat!;
       if (expected && !sb.isModified(text)) return { buf: sb.id, ver, saved: true };
@@ -773,8 +800,10 @@ export class Buffers {
   }
   /* Reload the file as one batch by disk (R6.23). A coding override decodes the bytes again, never
      transcodes the text in the buffer or writes the original. */
-  revert(sb: SBuf, coding?: EdFileCoding): Promise<{ buf: string; ver: number; saved: true }> {
+  revert(sb: SBuf, coding?: EdFileCoding, grant?: SourceGrant): Promise<{ buf: string; ver: number; saved: true }> {
     return sb.runFileOp(async () => {
+      // Reload publishes the disk's own bytes (also for read-only file visits), not caller-supplied text.
+      if (grant) this.checkGrant(sb, grant);
       if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
       if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith(MIXED_MIGRATION)) throw new ProtoError('read_only', sb.readOnly);
       let r: TextFile;
@@ -785,11 +814,11 @@ export class Buffers {
     });
   }
   /* Make text NEW as one sequenced batch by BY (a line-then-character diff, R8.12). */
-  async replaceText(sb: SBuf, newText: string, by: By, plain = false): Promise<HistEntry | null> {
+  async replaceText(sb: SBuf, newText: string, by: By, opts?: { plain?: boolean; sourceWrite?: true }): Promise<HistEntry | null> {
     const old = sb.text;
     if (old === newText) return null;
-    const ops: Op[] = plain ? [[0, old, newText]] : diffOps(old, newText);
-    const entry = this.seq.applyBatch(sb, ops, by);
+    const ops: Op[] = opts?.plain ? [[0, old, newText]] : diffOps(old, newText);
+    const entry = opts?.sourceWrite ? this.seq.applySourceBatch(sb, ops, by) : this.seq.applyBatch(sb, ops, by);
     await this.seq.commit(sb, entry, null);
     return entry;
   }
@@ -803,7 +832,7 @@ export class Buffers {
     if (binary && !previous?.binary) { sb.ed.fileFormat = r.disk.format; this.setDiskReadOnly(sb, r); }
     let loadedVer = sb.ver;
     try {
-      const replace = this.replaceText(sb, text, DISK_BY, binary || previous?.binary);
+      const replace = this.replaceText(sb, text, DISK_BY, { plain: binary || previous?.binary });
       loadedVer = sb.ver;
       if (explicitRevert && sb.requiresExplicitSave) state.explicitSaveThrough = loadedVer;
       await Promise.all([replace, this.recordFileState(sb, state)]);
@@ -1088,7 +1117,8 @@ export class Buffers {
 
   /* ---------- undo (R6.19–R6.21) ---------- */
   /* Undo the newest group of SB matching PICK(batch); returns {ver, partial} or null. */
-  async undoWhere(sb: SBuf, pick: (b: HistEntry) => unknown, by: By, { cid = null, seq = null }: { cid?: string | null; seq?: number | null } = {}): Promise<UndoResult | null> {
+  async undoWhere(sb: SBuf, pick: (b: HistEntry) => unknown, by: By, cid: string | null, grant: SourceGrant): Promise<UndoResult | null> {
+    if (sb.hold) this.seq.flushHold?.(sb);
     const entries = sb.history.entries;
     const undone = new Set<string>();
     for (const b of entries.values()) if (b.undo?.of !== undefined) {
@@ -1105,7 +1135,7 @@ export class Buffers {
     if (!r) return null;
     /* The undo batch names the group and its writer (undo.ofCid), so the pair cancels in later undo
        computations whoever asked for it. */
-    const entry = this.seq.applyBatch(sb, r.ops, by, { cid, seq, undo: { g: 'undo-' + sb.ver + '-' + randomId(4), of: g.undo!.g, ofCid: g.cid } });
+    const entry = this.seq.applySourceBatch(sb, r.ops, by, { cid, undo: { g: 'undo-' + sb.ver + '-' + randomId(4), of: g.undo!.g, ofCid: g.cid } }, grant);
     await this.seq.commit(sb, entry, null);
     return { ver: entry.ver, partial: r.partial, of: g.undo!.g, by: g.by };
   }

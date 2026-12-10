@@ -61,6 +61,7 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
       const sb = live ?? buffers.create({ id, jid: randomId(), name, file: path.join(store.dir, `${name.slice('*Agent Prompt: '.length, -1)}.md`), text: text! });
       server.Ed.switchMajorMode(sb.ed, 'markdown-mode');
       owned.set(sb, save);
+      sb.scopedWriter = { file: sb.file!, write: save };
       sb.replayMeta = true;
       const original = sb.meta.bind(sb);
       sb.meta = () => { const m = original(); m.locals = { ...m.locals, agentPrompt: metadata() }; return m; };
@@ -117,20 +118,11 @@ export async function installPrompts(server: Server, backend: AgentBackend): Pro
   const previousBeforeKill = buffers.hooks.beforeKill;
   const beforeKill = (sb: SBuf) => { previousBeforeKill?.(sb); persist(sb, true); };
   buffers.hooks.beforeKill = beforeKill;
-  const offKill = buffers.on('killed', sb => { owned.delete(sb); });
-  // Only owned drafts bypass general write authority; stateDir is never a writable root.
-  const save = buffers.save;
-  const saveOwned: typeof save = async function (sb) {
-    const write = owned.get(sb);
-    if (!write) return save.call(buffers, sb);
-    await snapshot(sb, write); buffers.sendMeta(sb); buffers.emit('saved', sb);
-    return { buf: sb.id, ver: sb.ver, saved: true };
-  };
-  buffers.save = saveOwned;
+  const offKill = buffers.on('killed', sb => { owned.delete(sb); delete sb.scopedWriter; });
   return { async stop() {
     try { await engine.stop(); }
     finally {
-      offBatch(); offKill(); if (buffers.save === saveOwned) buffers.save = save;
+      offBatch(); offKill(); for (const sb of owned.keys()) delete sb.scopedWriter;
       if (buffers.hooks.beforeKill === beforeKill) buffers.hooks.beforeKill = previousBeforeKill;
     }
   } };

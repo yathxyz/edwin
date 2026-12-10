@@ -307,7 +307,7 @@ export class Debugger {
     const B = this.server.buffers;
     const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode');
     const text = s.render();
-    await B.replaceText(sb, text, SERVER_BY, true);
+    await B.replaceText(sb, text, SERVER_BY, { plain: true });
     sb.savedText = text; sb.savedHash = null;
     return { sb, point: text.indexOf('\n  0:  (') + 1 };
   }
@@ -540,7 +540,7 @@ export class Debugger {
     const id = viewId(view.name), B = this.server.buffers;
     this.viewOwners.set(id, client!);
     const sb = B.byId.get(id) ?? createView(this.server, view.name, 'inspector-mode');
-    await B.replaceText(sb, text, SERVER_BY, true);
+    await B.replaceText(sb, text, SERVER_BY, { plain: true });
     sb.savedText = text; sb.savedHash = null;
     if (B.byId.get(id) === sb) displayView(sb, client, point);
     return sb;

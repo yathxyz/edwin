@@ -448,7 +448,7 @@ export class Notes extends NotesIndex {
   }
   async editBuffer(sb: SBuf, ops: [number, string, string][], by: By) {
     const seq = this.server.buffers.seq;
-    const entry = seq.applyBatch(sb, ops, by);
+    const entry = seq.applySourceBatch(sb, ops, by);
     await seq.commit(sb, entry, null);
     this.indexBufferNow(sb);
     return entry;

@@ -1726,6 +1726,7 @@ interface EdApi {
   Marker: EdMarkerConstructor;
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
+  planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]): boolean;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   captureBufferEditTarget(): EdBufferEditTarget;

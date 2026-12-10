@@ -445,7 +445,10 @@ export class Server {
         const se = sb.serverEdit;
         if (!se) return { value: { buf: sb.id, waiting: false } };
         let exit;
-        if (cmd === 'server-edit-done') { if (sb.file && sb.modified) await B.save(sb); exit = 0; } else exit = 1;
+        if (cmd === 'server-edit-done') {
+          if (sb.file && sb.modified) await B.save(sb, undefined, { grant: B.sourceGrant(client, sb) });
+          exit = 0;
+        } else exit = 1;
         sb.serverEdit = null;
         for (const w of se.waiters) w(exit);
         return { value: { buf: sb.id, exit } };
@@ -456,14 +459,15 @@ export class Server {
       }
       case 'undo': case 'undo-global': case 'undo-writer': {
         const sb = B.get((buf || args[0]) as string);
-        B.checkHistoryWrite(sb);
+        const grant = B.sourceGrant(client, sb);
+        B.checkSourceWrite(sb, grant);
         const me = client.by();
         const same = (a: By, b: By) => a.kind === b.kind && (a.device || null) === (b.device || null) && (a.cid || null) === (b.cid || null);
         let pick: (b: HistEntry) => unknown;
         if (cmd === 'undo') pick = b => b.by && (b.by.device ? b.by.device === me.device : same(b.by, me));
         else if (cmd === 'undo-global') pick = b => b.by && b.by.kind !== 'disk';
         else { const w = args[0] && typeof args[0] === 'object' ? args[0] : null; if (!w) throw new ProtoError('bad_request', 'undo-writer needs a writer (a by value)'); pick = b => b.by && JSON.stringify(b.by) === JSON.stringify(w); }
-        const r = await B.undoWhere(sb, pick, me, { cid: client.cid, seq: null });
+        const r = await B.undoWhere(sb, pick, me, client.cid, grant);
         if (!r) return { value: false, msg: 'No further undo information' };
         const msg = r.partial ? `Undo (partial: changed by ${r.by && r.by.kind})` : 'Undo';
         for (const c of sb.clients) if (c !== client) c.sendBulkish({ t: 'msg', text: msg, level: 'info' });

@@ -63,7 +63,6 @@ export class Client {
   declare selTimes: number[];
   private readonly calls = new Set<string>();
   private readonly frames = new Map<number, EditorFrame>();
-  private guardedSources?: WeakMap<SBuf, object>;
   private frameHigh = 0;
   private liveRid: string | null = null;
   declare reader: LineReader;
@@ -95,16 +94,6 @@ export class Client {
   }
   deadlineMs(): number { return this.kind === 'cli' ? DEADLINE_CLI_MS : DEADLINE_FRAME_MS; }
   get guardedEdits(): boolean { return this.kind === 'frame' && this.caps.guardedEdit === true; }
-
-  /* A queued command cannot inherit a later subscription after close/open on the same connection. */
-  guardedSource(sb: SBuf): object | undefined {
-    if (this.closed || !this.buffers.has(sb)) return undefined;
-    const sources = this.guardedSources ??= new WeakMap();
-    let token = sources.get(sb);
-    if (!token) sources.set(sb, token = {});
-    return token;
-  }
-  detachGuardedSource(sb: SBuf): void { this.guardedSources?.delete(sb); }
 
   /* ---------- sending ---------- */
   /* Small frames: queued and written as the socket allows. */
@@ -172,7 +161,12 @@ export class Client {
         case 'ping': this.send({ t: 'pong', rid: msg.rid as string | undefined }); return;
         case 'pong': return;
         case 'open': return this.onOpen(msg);
-        case 'close': { const sb = this.server.buffers.live(str(msg, 'buf')); if (sb) this.server.buffers.close(this, sb); return; }
+        case 'close': {
+          const buffers = this.server.buffers, id = str(msg, 'buf');
+          try { buffers.close(this, buffers.get(id)); }
+          catch (e) { if (!(e instanceof ProtoError) || e.code !== 'no_buffer') throw e; }
+          return;
+        }
         case 'edit': return this.onEdit(msg);
         case 'guarded-edit': return this.onGuardedEdit(msg);
         case 'sel': return this.onSel(msg);
@@ -284,10 +278,10 @@ export class Client {
     try { coding = fileCoding(msg.coding); } catch (e) { throw new ProtoError('bad_request', e.message); }
     if (msg.t === 'set-file-coding' && coding === undefined) throw new ProtoError('bad_request', 'A file coding system is required');
     if (msg.t === 'save' && coding !== undefined) throw new ProtoError('bad_request', 'Set the file coding system before saving');
-    const sb = this.server.buffers.get(buf);
-    const value = msg.t === 'save' ? await this.server.buffers.save(sb)
-      : msg.t === 'revert' ? await this.server.buffers.revert(sb, coding)
-      : await this.server.buffers.setFileCoding(sb, coding!);
+    const buffers = this.server.buffers, sb = buffers.get(buf), grant = buffers.sourceGrant(this, sb);
+    const value = msg.t === 'save' ? await buffers.save(sb, undefined, { grant })
+      : msg.t === 'revert' ? await buffers.revert(sb, coding, grant)
+      : await buffers.setFileCoding(sb, coding!, grant);
     if (msg.t === 'save' && sb.serverEdit) sb.serverEdit.saved = true;
     this.send({ t: 'result', rid, value });
   }
