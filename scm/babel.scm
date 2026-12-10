@@ -33,9 +33,12 @@
   (unless (or (bound? '%babel-localize) (and (bound? '%image-server?) (%image-server?)))
     (user-error "This frame cannot run Babel blocks. Open the note in standalone desktop Edwin to run them.")))
 
+(define (babel--org-source?)
+  (string-suffix? ".org" (string-downcase (or (buffer-file-name) (buffer-name)))))
+
 (define (babel--check-document)
   (babel--check)
-  (unless (derived-mode-p 'markdown-mode)
+  (unless (and (not (babel--org-source?)) (derived-mode-p 'markdown-mode))
     (user-error "Babel runs in Markdown buffers")))
 
 (define (babel--document)
@@ -444,9 +447,11 @@ the first that fails (C-c C-v b)."
 (set-command-cooperative! 'babel-tangle-preview)
 
 (define-command (babel-tangle)
-  "Write the blocks that have tangle= to files relative to the Markdown note (C-c C-v t). Return their paths."
+  "Write tangled blocks to files relative to the Markdown or Org note (C-c C-v t). Return their paths."
   (interactive) (:where 'server)
-  (babel--check-document)
+  (babel--check)
+  (unless (or (babel--org-source?) (derived-mode-p 'markdown-mode))
+    (user-error "Babel tangles Markdown or Org notes"))
   (let* ((file (or (buffer-file-name) (user-error "This buffer visits no file to tangle relative to")))
          (dir (babel--directory-of file))
          (ids (%babel-tangle (buffer-string) (babel--base-name file) dir file)))

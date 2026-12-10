@@ -299,12 +299,12 @@ class TangleRecipe implements EdTangleList {
   constructor(note: EdBuffer, base: string, target: string, mapToken: TangleRecipe['mapToken']) {
     this.base = base; this.target = target; this.mapToken = mapToken;
     this.source = note; this.#version = note.ver; this.#rope = note.rope;
-    this.plan = this.parse(note.text);
+    this.plan = this.parse();
   }
-  parse(text: string, emptiedBlock?: number): TanglePlan {
-    let blocks!: BabelSourceBlock[];
-    const output = EdBabelCore.tangleProjection(text, this.base, parsed => { blocks = parsed.blocks; })
-      .find(file => file.name === this.target);
+  parse(text?: string, emptiedBlock?: number, ops?: EdAppliedOp[]): TanglePlan {
+    const index = EdBabelCore.tangleSourceIndex(this.source!, this.base, ops, text);
+    this.targets(index.names);
+    const blocks = index.blocks(this.target), output = index.project(this.target, limits);
     if (!output) return L.signal('user-error', `No tangle output for ${this.target}`);
     const pieces: EdExcerptPiece[] = [], fences = new Map<number, TangleFence>();
     let i = 0;
@@ -366,7 +366,7 @@ class TangleRecipe implements EdTangleList {
       return L.signal('user-error', 'Tangle preview changed; reopen the preview');
     const rope = occ.source.rope, width = draft.local.length, delta = width - (occ.end - occ.start);
     const emptied = !width ? old.runs.find(r => r.kind === 'literal' && r.from === occ.base) : undefined;
-    const next = this.parse(rope.slice(0, occ.start) + draft.local.toString() + rope.slice(occ.end), emptied?.block);
+    const next = this.parse(rope.slice(0, occ.start) + draft.local.toString() + rope.slice(occ.end), emptied?.block, ops);
     const blocks = this.blockMap(next, ops);
     // The projected edit must still be exactly this invertible run. In
     // particular, reparsing a fence, a Markdown prefix or a noweb reference
@@ -396,7 +396,8 @@ class TangleRecipe implements EdTangleList {
     // An external source undo may carry an occurrence ID for anchor recovery.
     // That grant does not renew typeahead: only this exact validated batch can.
     const own = !!prepared && prepared.before === this.plan;
-    return { plan: own ? prepared.after : this.parse(this.source!.text), own };
+    if (own) EdBabelCore.tangleSourceIndex(this.source!, this.base, ops);
+    return { plan: own ? prepared.after : this.parse(undefined, undefined, ops), own };
   }
   install(plan: TanglePlan, own: boolean) {
     this.plan = plan; this.#version = this.source!.ver;

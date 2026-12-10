@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { excerptFixture } from './excerpt-fixture.mts';
+import { sharedFrames } from './excerpt-list-shared-fixture.mts';
+
+const { Ed, L } = await excerptFixture();
+const md = (header: string, body: string) => `~~~text ${header}\n${body}\n~~~\n`;
+const org = ['#+name: fragment', '#+begin_src text', 'blue', 'green', '#+end_src',
+  '#+BEGIN_SRC text :tangle words.txt :noweb yes', 'prefix', '  <<fragment>>', 'tail', '#+END_SRC',
+  '#+begin_src text :tangle words.txt', 'last', '#+end_src', ''].join('\r\n');
+const expected = 'prefix\n  blue\n  green\ntail\n\nlast\n';
+
+test('an unrelated broken target does not retire or prevent editing a selected preview', () => {
+  const b = Ed.getBufferCreate('isolation.md'); b.text = md('tangle=a', 'abc') + md('noweb tangle=b', 'other');
+  const v = Ed.makeTanglePreview(b, 'isolation', 'a');
+  Ed.applyOps(b, [[b.text.indexOf('other'), 'other', '<<missing>>']]);
+  assert.equal(v.text, 'abc\n');
+  const again = Ed.makeTanglePreview(b, 'isolation', 'a');
+  Ed.setWindowBuffer(v); v.pt = 1;
+  Ed.applyOps(v, [[1, 0, 'X']]); assert.equal(again.text, 'aXbc\n');
+  assert.throws(() => Ed.makeTanglePreview(b, 'isolation', 'b'), /no block named missing/);
+});
+
+test('discovery and multiple target previews share one source snapshot per prose revision', () => {
+  const b = Ed.getBufferCreate('shared-index.md'); b.text = md('tangle=a', 'one') + md('tangle=b', 'two');
+  let reads = 0;
+  Object.defineProperty(b, 'text', { configurable: true, get() { ++reads; return b.rope.toString(); } });
+  try {
+    L.call('tangle-target-names', [b, 'book']);
+    const a = Ed.makeTanglePreview(b, 'book', 'a'), other = Ed.makeTanglePreview(b, 'book', 'b');
+    assert.equal(reads, 1, 'one source read for initial discovery and both previews');
+    Ed.applyOps(b, [[0, 0, 'prose\n']]);
+    assert.equal(reads, 2, 'one more source read for both live previews');
+    assert.deepEqual([a.text, other.text], ['one\n', 'two\n']);
+  } finally { delete b.text; }
+});
+
+test('aggregate generated output is cut off before a later malformed contributor is rendered', () => {
+  const b = Ed.getBufferCreate('bounded.md');
+  b.text = md('#row', 'x'.repeat(1024)) + md('tangle=b noweb', '<<row>>'.repeat(34)).repeat(2) + md('tangle=b noweb', '<<late>>');
+  assert.throws(() => Ed.makeTanglePreview(b, 'bounded', 'b'), /limit|too much|exceeds/i);
+});
+
+test('a trailing expansion newline replaced by the final separator is counted only once', () => {
+  const b = Ed.getBufferCreate('suffix-budget.md'), size = EdExcerptLists.limits.literalUnits;
+  const content = 'x'.repeat(size - 1) + '\n';
+  b.text = md('#row', content) + md('noweb tangle=b', '<<row>>');
+  const v = Ed.makeTanglePreview(b, 'suffix-budget', 'b');
+  assert.equal(v.text, content);
+  assert.equal(Ed.tangleOrigin(v, size - 1)?.pos, b.text.indexOf('<<row>>'));
+});
+
+test('bounded selected planning also charges references that expand to nothing', () => {
+  const b = md('#empty', '') + md('noweb tangle=b', '<<empty>>'.repeat(40));
+  const index = EdBabelCore.tangleIndex(b, 'book');
+  const [block] = index.blocks('b');
+  assert.throws(() => index.project('b', { work: block.bodyEnd - block.bodyStart + 10 }), /work/i);
+  assert.equal(index.project('b')?.text, '\n', 'a later selection gets its own budget');
+});
+
+test('Org :tangle preview discovers named text; CRLF, repeated prefixes and separators have exact origins', () => {
+  const b = Ed.getBufferCreate('literal.org'); b.text = org;
+  assert.equal(L.S.write(L.call('tangle-target-names', [b, 'literal'])), '("words.txt")');
+  const v = Ed.makeTanglePreview(b, 'literal', 'words.txt');
+  assert.deepEqual(Buffer.from(v.text, 'utf8'), Buffer.from(expected, 'utf8'));
+  const at = (out: number, src: number) => assert.equal(Ed.tangleOrigin(v, out)?.pos, src);
+  at(0, org.indexOf('prefix')); at(6, org.indexOf('prefix') + 6);
+  at(expected.indexOf('blue'), org.indexOf('<<fragment>>'));
+  at(expected.indexOf('  green'), org.indexOf('  <<fragment>>'));
+  at(expected.indexOf('green'), org.indexOf('<<fragment>>'));
+  at(expected.indexOf('\n\n'), org.lastIndexOf('#+begin_src'));
+  at(expected.lastIndexOf('\n'), org.indexOf('last') + 4);
+  Ed.setWindowBuffer(v); v.pt = expected.indexOf('blue') + 1;
+  assert.throws(() => Ed.applyOps(v, [[expected.indexOf('blue') + 1, 0, 'Q']]), /writable|live excerpt/i);
+  v.pt = 1;
+  Ed.applyOps(v, [[1, 0, 'Z']]); assert.equal(b.text, org.replace('prefix', 'pZrefix'));
+  assert.equal(v.text, expected.replace('prefix', 'pZrefix'));
+});
+
+test('Org opener and closer keyword spans cannot be retyped to inherit a writable preview', () => {
+  for (const token of ['#+BEGIN_SRC', '#+END_SRC']) {
+    const b = Ed.getBufferCreate(`identity-${token}.org`); b.text = org;
+    const v = Ed.makeTanglePreview(b, 'identity', 'words.txt'), at = org.indexOf(token) + token.length - 1;
+    Ed.applyOps(b, [[at, org[at], ''], [at, 0, org[at]]]);
+    assert.match(v.text, /unavailable.*reopen/i); assert.equal(Ed.tangleOrigin(v, 1), null);
+  }
+});
+
+test('Org refuses evaluation-bearing headers and noweb calls, including those on named dependencies', () => {
+  for (const [header, body] of [[':var x=other()', 'word'], [':noweb yes', '<<other()>>']]) {
+    const text = `#+name: part\n#+begin_src text ${header}\n${body}\n#+end_src\n#+begin_src text :tangle x :noweb yes\n<<part>>\n#+end_src`;
+    const plan = EdBabelCore.babelTanglePlan({ text, base: 'safe', sourceName: 'safe.org' });
+    assert.ok('error' in plan); assert.match(plan.error, /unsupported|cannot evaluate/i);
+  }
+});
+
+test('reviewing an Org target includes all physically affiliated header text', () => {
+  const header = '#+name: main\n#+header: :tangle words.txt\n#+begin_src text\n';
+  const text = 'prose\n' + header + 'words\n#+end_src\n';
+  const [block] = EdBabelCore.tangleIndex(text, 'paper', 'paper.org').blocks('words.txt');
+  assert.equal(text.slice(block.headerStart, block.bodyStart), header);
+});
+
+test('Org inherited evaluation headers cannot silently produce a literal export', () => {
+  for (const prefix of ['#+property: header-args :var n=other()\n', '* Section\n:PROPERTIES:\n:header-args: :var n=other()\n:END:\n']) {
+    const text = prefix + '#+begin_src text :tangle words.txt\nword\n#+end_src\n';
+    const plan = EdBabelCore.babelTanglePlan({ text, base: 'book', sourceName: 'book.org' });
+    assert.ok('error' in plan); assert.match(plan.error, /unsupported.*header/i);
+  }
+});
+
+test('explicit Org tangle writes exact UTF-8 bytes but Org is not admitted to block execution', async t => {
+  const { dir, note, oracle, stop } = await sharedFrames({}); t.after(stop);
+  const id = 'paper.org'; note(id, org); await oracle.open(id);
+  const reply = await oracle.request({ t: 'call', buf: id, cmd: 'babel-tangle', args: [] });
+  assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+  assert.deepEqual(readFileSync(join(dir.dirs.notes, 'words.txt')), Buffer.from(expected));
+  const denied = await oracle.request({ t: 'call', buf: id, cmd: 'babel-execute-src-block', args: [] });
+  assert.match(denied.error?.report ?? '', /Markdown|No source block/);
+});

@@ -16,16 +16,20 @@ const TANGLE_EXT: Record<string, string> = { scheme: 'scm', sh: 'sh', bash: 'sh'
 const NOWEB_EVAL = new Set(['yes', 'eval', 'no-export', 'strip-export', 'strip-tangle']);
 const NOWEB_TANGLE = new Set(['yes', 'tangle', 'no-export', 'strip-export']);
 const NOWEB_DEPTH = 64, NOWEB_MAX = 4 * 1024 * 1024;
+const INDEX_UNITS = 16 * 1024 * 1024, INDEX_ROWS = 256 * 1024;
+const OUTPUT_UNITS = 16 * 1024 * 1024, WORK_UNITS = 64 * 1024 * 1024;
 
 class BabelError extends Error {}
 
 /* ---------- lines ---------- */
 interface Line { text: string; start: number; next: number }
-function linesOf(text: string): Line[] {
+function linesOf(text: string, bounded = false): Line[] {
+  if (bounded && text.length > INDEX_UNITS) throw new BabelError('Tangle note exceeds index size limit');
   const out: Line[] = [];
   let pos = 0;
   const newline = /\r\n?|\n/g;
   for (let m; (m = newline.exec(text));) {
+    if (bounded && out.length >= INDEX_ROWS) throw new BabelError('Tangle note exceeds index row limit');
     out.push({ text: text.slice(pos, m.index), start: pos, next: newline.lastIndex });
     pos = newline.lastIndex;
   }
@@ -292,8 +296,43 @@ function addRun(runs: BabelTangleRun[], from: number, to: number, origin: number
       origin === prev.origin + (kind === 'literal' ? prev.to - prev.from : 0)) prev.to = to;
   else runs.push({ from, to, origin, block, kind });
 }
-function parse(text: string, bodyMaps?: BodyMaps): Parsed {
-  const ls = linesOf(text);
+// Planning needs delimiter and header identities for every block, but only
+// selected bodies (and their named dependencies) need decoding or source maps.
+function bodyReader(text: string, ls: Line[], i: number, j: number, closed: boolean, maps: BodyMaps | undefined,
+    prefix: string, quotePadding?: readonly number[], org = false) {
+  let saved: string | undefined;
+  return () => {
+    if (saved !== undefined) return saved;
+    const bodyRows: string[] = [], runs: BabelTangleRun[] | undefined = maps && [];
+    let offset = 0, indent = Infinity;
+    if (org) for (let k = i + 1; k < j; k++) {
+      const first = ls[k].text.search(/[^ \t]/);
+      if (first >= 0) indent = Math.min(indent, first);
+      if (!indent) break;
+    }
+    for (let k = i + 1; k < j; k++) {
+      const row = ls[k];
+      let skip = org ? Math.min(indent, row.text.length) : fenceLinePrefix(row.text, prefix, 0, quotePadding) ?? 0;
+      // Org quotes a leading outline/directive marker with a comma.
+      if (org && /^,+(?:\*|#\+)/.test(row.text.slice(skip))) skip++;
+      const content = row.text.slice(skip);
+      bodyRows.push(content);
+      if (!runs) continue;
+      addRun(runs, offset, offset + content.length, row.start + skip, ls[i].start, 'literal');
+      offset += content.length;
+      if (k + 1 < j) {
+        const eol = row.start + row.text.length;
+        addRun(runs, offset, offset + 1, eol, ls[i].start,
+          closed && !prefix && !(org && indent) && text.charCodeAt(eol) === 10 ? 'literal' : 'generated');
+        offset++;
+      }
+    }
+    if (runs) maps!.set(ls[i].start, runs);
+    return saved = bodyRows.join('\n');
+  };
+}
+function parse(text: string, bodyMaps?: BodyMaps, planOnly = false): Parsed {
+  const ls = linesOf(text, planOnly || !!bodyMaps);
   const blocks: Block[] = [], results: Result[] = [];
   let environment: string | null = null, first = 0;
   const from = frontMatterFrom(text);
@@ -309,33 +348,14 @@ function parse(text: string, bodyMaps?: BodyMaps): Parsed {
   for (const { opener, closer, limit: j } of fences) {
     const i = opener.pos;
     const a = fenceInfo(ls[i].text, opener), { lang } = a;
-    if (!lang) continue;
+    if (!lang || planOnly && lang === 'result') continue;
     const closed = closer !== null, end = closed ? ls[j].next : ls[j]?.start ?? text.length;
-    const runs: BabelTangleRun[] | undefined = bodyMaps && lang !== 'result' && a.attrs.tangle !== undefined ? [] : undefined;
-    if (runs) bodyMaps!.set(ls[i].start, runs);
-    const bodyRows: string[] = [];
-    let offset = 0;
-    for (let k = i + 1; k < j; k++) {
-      const row = ls[k], prefix = fenceLinePrefix(row.text, opener.prefix, 0, opener.quotePadding) ?? 0;
-      const content = row.text.slice(prefix);
-      bodyRows.push(content);
-      if (runs) {
-        addRun(runs, offset, offset + content.length, row.start + prefix, ls[i].start, 'literal');
-        offset += content.length;
-        if (k + 1 < j) {
-          const eol = row.start + row.text.length;
-          // Joining lines across a hidden quote/list/indent is not a literal edit, even for an LF.
-          addRun(runs, offset, offset + 1, eol, ls[i].start,
-            closed && !opener.prefix && text.charCodeAt(eol) === 10 ? 'literal' : 'generated');
-          offset++;
-        }
-      }
-    }
-    const body = bodyRows.join('\n');
+    const read = bodyReader(text, ls, i, j, closed, a.attrs.tangle !== undefined ? bodyMaps : undefined,
+      opener.prefix, opener.quotePadding);
     const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = closed ? ls[j].start : end;
     if (lang === 'result') {
       const error = a.attrs.error !== undefined;
-      const result: Result = { begin, end, text: body, error, of: typeof a.attrs.of === 'string' ? a.attrs.of : null };
+      const result: Result = { begin, end, text: read(), error, of: typeof a.attrs.of === 'string' ? a.attrs.of : null };
       if (!error && a.attrs.image === true) {
         result.image = true;
         if (closed && j === i + 2) result.bodyStart = bodyStart;
@@ -344,12 +364,86 @@ function parse(text: string, bodyMaps?: BodyMaps): Parsed {
     } else {
       const attrs = environment === null ? a.attrs : { env: environment, ...a.attrs };
       blocks.push({ kind: DATA_LANGS.has(lang) ? 'data' : 'src', lang, id: a.id, attrs, vars: a.vars,
-        begin, end, line: i + 1, bodyStart, bodyEnd, closed, body, result: null,
+        begin, headerStart: begin, end, line: i + 1, bodyStart, bodyEnd, closed, get body() { return read(); }, result: null,
         fence: closer ? fenceBodySpan(text, begin, bodyEnd, bodyStart, lang, opener, closer) : null });
     }
   }
   attach(text, blocks, results);
   return { blocks, results, environment };
+}
+
+// Org is a tangle-only format. Never pass these blocks to the Markdown
+// execution reader. The supported header subset describes literal output;
+// reject other semantics on use, not while discovering unrelated targets.
+function parseOrg(text: string, maps?: BodyMaps): Parsed {
+  const ls = linesOf(text, true), blocks: Block[] = [];
+  const globalHeaders = new Set<string>(), subtreeHeaders = new Set<string>(), scopes: [number, string][] = [];
+  let id: string | null = null, header = '', headerStart: number | undefined, level = 0, drawer = false;
+  for (let i = 0; i < ls.length; i++) {
+    const row = ls[i].text, name = /^[ \t]*#\+name:[ \t]*(\S+)[ \t]*$/i.exec(row);
+    if (name) { headerStart ??= ls[i].start; id = name[1]; continue; }
+    const affiliated = /^[ \t]*#\+headers?:[ \t]*(.*)$/i.exec(row);
+    if (affiliated) { headerStart ??= ls[i].start; header += ' ' + affiliated[1]; continue; }
+    const open = /^([ \t]*)#\+begin_([a-z0-9_-]+)(?:[ \t]+(.*))?[ \t]*$/i.exec(row);
+    if (!open) {
+      id = null; header = ''; headerStart = undefined;
+      const heading = /^(\*+)[ \t]/.exec(row);
+      if (heading) {
+        level = heading[1].length; drawer = false;
+        while (scopes.length && scopes[scopes.length - 1][0] >= level) subtreeHeaders.delete(scopes.pop()![1]);
+      } else if (/^[ \t]*:properties:[ \t]*$/i.test(row)) drawer = true;
+      else if (/^[ \t]*:end:[ \t]*$/i.test(row)) drawer = false;
+      else {
+        const fileProp = /^[ \t]*#\+property:\s+header-args(?::([^:\s+]+))?\+?(?:\s|$)/i.exec(row);
+        const prop = fileProp ?? (drawer ? /^[ \t]*:header-args(?::([^:\s+]+))?\+?:(?:\s|$)/i.exec(row) : null);
+        if (prop) {
+          const lang = (prop[1] ?? '').toLowerCase();
+          if (fileProp || !level) globalHeaders.add(lang);
+          else if (!subtreeHeaders.has(lang)) { subtreeHeaders.add(lang); scopes.push([level, lang]); }
+        }
+      }
+      continue;
+    }
+    const type = open[2].toLowerCase();
+    let j = i + 1, closer: RegExpExecArray | null = null;
+    for (; j < ls.length; j++) {
+      const end = /^([ \t]*)#\+end_([a-z0-9_-]+)[ \t]*$/i.exec(ls[j].text);
+      if (end?.[2].toLowerCase() === type) { closer = end; break; }
+    }
+    const info = type === 'src' && /^([^ \t]+)(.*)$/.exec(open[3] ?? '');
+    if (info) {
+      const lang = info[1].toLowerCase(), attrs: Record<string, AttrValue> = Object.create(null);
+      let error = closer ? '' : 'Unclosed Org source block';
+      if (subtreeHeaders.has('') || subtreeHeaders.has(lang)) error = 'Unsupported inherited Org header arguments';
+      const words = tokens(header + ' ' + info[2]);
+      for (let n = 0; n < words.length;) {
+        const key = words[n++].toLowerCase(), raw = words[n];
+        if (!key.startsWith(':') || !raw || raw.startsWith(':')) { error = `Unsupported Org header ${key}`; continue; }
+        n++;
+        const val = unquote(raw);
+        if (key === ':tangle' || key === ':noweb-ref') {
+          if (!val || /^[('`]/.test(val)) error = `Unsupported Org expression in ${key}`;
+        } else if (key === ':eval' ? !/^(?:no|never|never-export)$/i.test(val) :
+            key !== ':noweb' || !/^(?:yes|no|tangle|no-export|strip-export|eval|strip-tangle)$/i.test(val))
+          error = `Unsupported Org header ${key} ${raw}`;
+        attrs[key.slice(1)] = val;
+      }
+      const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = ls[j]?.start ?? text.length;
+      const end = ls[j]?.next ?? text.length, contentEnd = fenceContentEnd(text, bodyStart, bodyEnd);
+      const openToken = begin + open[1].length, closeToken = bodyEnd + (closer?.[1].length ?? 0);
+      const read = bodyReader(text, ls, i, j, !!closer, attrs.tangle === undefined ? undefined : maps, '', undefined, true);
+      blocks.push({ lang, id, attrs, vars: [], kind: 'src', line: i + 1, begin, headerStart: headerStart ?? begin, end, bodyStart, bodyEnd, closed: !!closer, result: null,
+        fence: closer ? { open: begin, close: bodyEnd, start: bodyStart, end: contentEnd, lang, prefix: '', minIndent: 0,
+          terminator: text.slice(contentEnd, bodyEnd), openToken, openTokenEnd: openToken + '#+begin_src'.length,
+          closeToken, closeTokenEnd: closeToken + '#+end_src'.length } : null,
+        get body() {
+          if (error || globalHeaders.has('') || globalHeaders.has(lang)) throw new BabelError(error || 'Unsupported inherited Org header arguments');
+          return read();
+        } });
+    }
+    id = null; header = ''; headerStart = undefined; i = j;
+  }
+  return { blocks, results: [], environment: null };
 }
 
 /* A result names its block (of=id); a nameless one belongs to the block right above it, with
@@ -368,6 +462,17 @@ function attach(text: string, blocks: Block[], results: Result[]) {
 // outermost reference site is authoritative: a nested expansion is text, never an editor.
 type Emit = (text: string, offset: number, kind: BabelTangleRun['kind']) => void;
 interface Expansion { text: string; height: number }
+interface Budget { work: number; output: number; memo: Map<Block, Expansion>; org: boolean }
+const budgetFor = (org: boolean, limits?: BabelTangleLimits): Budget => ({
+  work: Math.min(limits?.work ?? WORK_UNITS, WORK_UNITS), output: Math.min(limits?.outputUnits ?? OUTPUT_UNITS, OUTPUT_UNITS),
+  memo: new Map(), org,
+});
+function charge(budget: Budget, n: number) {
+  if ((budget.work -= n) < 0) throw new BabelError('Tangle expansion exceeds aggregate work limit');
+}
+function reserve(budget: Budget, n: number) {
+  if ((budget.output -= n) < 0) throw new BabelError('Tangle exceeds aggregate output limit');
+}
 const expanded = new WeakMap<Parsed, Map<Block, Expansion>>();
 const references = new WeakMap<Parsed, Map<string, Block[]>>();
 function named(parsed: Parsed, ref: string) {
@@ -388,8 +493,9 @@ function named(parsed: Parsed, ref: string) {
   if (!parts) throw new BabelError(`noweb: no block named ${ref}`);
   return parts;
 }
-function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>, emit: Emit): number {
+function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>, emit: Emit, budget?: Budget): number {
   if (depth > NOWEB_DEPTH) throw new BabelError('noweb references nest too deep');
+  if (budget) charge(budget, 1 + b.bodyEnd - b.bodyStart);
   if (seen.has(b)) throw new BabelError(`noweb reference cycle through ${b.id || 'the block at line ' + b.line}`);
   seen.add(b);
   try {
@@ -398,17 +504,23 @@ function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>,
       if (!s.length) return;
       length += s.length;
       if (length > NOWEB_MAX) throw new BabelError(`noweb: ${b.id || 'the block at line ' + b.line} expands past ${NOWEB_MAX} characters`);
+      if (budget) charge(budget, s.length);
       emit(s, at, kind);
     };
-    const body = b.body, re = /<<([^<>\s()]+)>>/g;
+    const body = b.body, re = budget?.org ? /<<([^<>\r\n]+)>>/g : /<<([^<>\s()]+)>>/g;
     let start = 0, line = 0, lf = body.indexOf('\n');
     for (let m; (m = re.exec(body));) {
+      if (budget?.org) {
+        if (/[()]/.test(m[1])) throw new BabelError('Unsupported evaluating Org noweb call');
+        if (/\s/.test(m[1])) continue;
+      }
       while (lf >= 0 && lf < m.index) { line = lf + 1; lf = body.indexOf('\n', line); }
       put(body.slice(start, m.index), start, 'literal');
       const parts = named(parsed, m[1]);
       let prefix: string | undefined;
       for (let i = 0; i < parts.length; i++) {
-        const part = expandedBlock(parsed, parts[i], depth + 1, seen);
+        if (budget) charge(budget, 1); // Empty repeated references still cost work.
+        const part = expandedBlock(parsed, parts[i], depth + 1, seen, budget);
         height = Math.max(height, 1 + part.height);
         if (i) {
           put('\n', m.index, 'generated');
@@ -427,8 +539,8 @@ function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>,
     return height;
   } finally { seen.delete(b); }
 }
-function expandedBlock(parsed: Parsed, b: Block, depth: number, seen: Set<Block>): Expansion {
-  let memo = expanded.get(parsed);
+function expandedBlock(parsed: Parsed, b: Block, depth: number, seen: Set<Block>, budget?: Budget): Expansion {
+  let memo = budget?.memo ?? expanded.get(parsed);
   if (!memo) expanded.set(parsed, memo = new Map());
   const done = memo.get(b);
   if (done) {
@@ -436,7 +548,7 @@ function expandedBlock(parsed: Parsed, b: Block, depth: number, seen: Set<Block>
     return done;
   }
   let text = '';
-  const height = emitExpanded(parsed, b, depth, seen, s => { text += s; });
+  const height = emitExpanded(parsed, b, depth, seen, s => { text += s; }, budget);
   const result = { text, height };
   memo.set(b, result);
   return result;
@@ -519,65 +631,139 @@ function runAt(runs: BabelTangleRun[], pos: number) {
 const sourceGap = (run: BabelTangleRun, offset: number) => run.origin + (run.kind === 'literal' ? offset - run.from : 0);
 
 // The same stream writes explicit exports and previews; source maps never decide output bytes.
-function renderTargets(parsed: Parsed, base: string, maps?: BodyMaps): BabelTangleOutput[] {
-  const files = new Map<string, { text: string; runs: BabelTangleRun[]; last: Block }>();
+function renderTarget(parsed: Parsed, name: string, blocks: Block[], budget: Budget, maps?: BodyMaps, limits?: BabelTangleLimits): BabelTangleOutput {
+  let text = '', occurrences = 0, generated = 0;
+  const runs: BabelTangleRun[] = [];
+  function run(from: number, to: number, origin: number, block: number, kind: BabelTangleRun['kind']) {
+    const count = runs.length;
+    if (kind !== 'literal' && (generated += to - from) > (limits?.literalUnits ?? Infinity))
+      throw new BabelError('Too much excerpt list literal text');
+    addRun(runs, from, to, origin, block, kind);
+    if (runs.length !== count && (runs.length > (limits?.pieces ?? Infinity) ||
+        kind === 'literal' && ++occurrences > (limits?.occurrences ?? Infinity)))
+      throw new BabelError('Tangle exceeds excerpt piece or occurrence limit');
+  }
+  for (let k = 0; k < blocks.length; k++) {
+    const b = blocks[k];
+    if (k) {
+      reserve(budget, 2);
+      if (maps) run(text.length, text.length + 2, b.begin, b.begin, 'generated');
+      text += '\n\n';
+    }
+    const emit: Emit = (s, offset, kind) => {
+      if (!s.length) return;
+      reserve(budget, s.length);
+      const at = text.length;
+      const bodyRuns = maps?.get(b.begin);
+      if (bodyRuns) {
+        let i = runAt(bodyRuns, offset);
+        if (kind !== 'literal') run(at, at + s.length, sourceGap(bodyRuns[i], offset), b.begin, kind);
+        else {
+          const limit = offset + s.length;
+          for (let p = offset; p < limit; i++) {
+            const r = bodyRuns[i], end = Math.min(r.to, limit);
+            run(at + (p - offset), at + (end - offset), sourceGap(r, p), b.begin, b.closed ? r.kind : 'generated');
+            p = end;
+          }
+        }
+      }
+      text += s;
+    };
+    if (nowebOn(b, NOWEB_TANGLE)) emitExpanded(parsed, b, 0, new Set(), emit, budget);
+    else {
+      charge(budget, 1 + b.bodyEnd - b.bodyStart);
+      emit(b.body, 0, 'literal');
+    }
+  }
+  let end = text.length;
+  while (end && text.charCodeAt(end - 1) === 10) end--;
+  if (end === text.length) reserve(budget, 1);
+  if (maps) {
+    const last = blocks[blocks.length - 1];
+    let origin = last.fence?.end ?? last.bodyEnd, block = last.begin;
+    if (end < text.length) {
+      const i = runAt(runs, end), r = runs[i];
+      origin = sourceGap(r, end); block = r.block;
+      for (let k = i; k < runs.length; k++)
+        if (runs[k].kind !== 'literal') generated -= runs[k].to - Math.max(end, runs[k].from);
+      runs.length = i + (end !== r.from ? 1 : 0);
+      r.to = end;
+    }
+    run(end, end + 1, origin, block, 'generated');
+  }
+  return { name, text: text.slice(0, end) + '\n', runs };
+}
+function targetIndex(parsed: Parsed, base: string, org: boolean, maps?: BodyMaps) {
+  const groups = new Map<string, Block[]>();
   for (const b of parsed.blocks) {
     const name = tangleName(b, base);
     if (name === null) continue;
-    const existing = files.get(name), file = existing ?? { text: '', runs: [], last: b };
-    if (existing) {
-      if (maps) addRun(file.runs, file.text.length, file.text.length + 2, b.begin, b.begin, 'generated');
-      file.text += '\n\n';
-      file.last = b;
-    } else files.set(name, file);
-    const bodyRuns = maps?.get(b.begin);
-    const emit: Emit = (s, offset, kind) => {
-      const at = file.text.length;
-      file.text += s;
-      if (!bodyRuns || !s.length) return;
-      let i = runAt(bodyRuns, offset);
-      if (kind !== 'literal') {
-        addRun(file.runs, at, at + s.length, sourceGap(bodyRuns[i], offset), b.begin, kind);
-        return;
-      }
-      const limit = offset + s.length;
-      for (let p = offset; p < limit; i++) {
-        const r = bodyRuns[i], end = Math.min(r.to, limit);
-        addRun(file.runs, at + (p - offset), at + (end - offset), sourceGap(r, p), b.begin, b.closed ? r.kind : 'generated');
-        p = end;
-      }
-    };
-    if (nowebOn(b, NOWEB_TANGLE)) emitExpanded(parsed, b, 0, new Set(), emit);
-    else emit(b.body, 0, 'literal');
+    const group = groups.get(name);
+    if (group) group.push(b); else groups.set(name, [b]);
   }
-  return Array.from(files, ([name, { text, runs, last }]) => {
-    let end = text.length;
-    while (end && text.charCodeAt(end - 1) === 10) end--;
-    if (maps) {
-      let origin = last.fence?.end ?? last.bodyEnd, block = last.begin;
-      if (end < text.length) {
-        const i = runAt(runs, end), r = runs[i];
-        origin = sourceGap(r, end); block = r.block;
-        runs.length = i + (end !== r.from ? 1 : 0);
-        r.to = end;
-      }
-      addRun(runs, end, end + 1, origin, block, 'generated');
+  return {
+    names: [...groups.keys()],
+    blocks: (name: string) => groups.get(name) ?? [],
+    project(name: string, limits?: BabelTangleLimits) {
+      const group = groups.get(name);
+      return group && renderTarget(parsed, name, group, budgetFor(org, limits), maps, limits);
+    },
+    all() {
+      const budget = budgetFor(org);
+      return Array.from(groups, ([name, group]) => renderTarget(parsed, name, group, budget, maps));
+    },
+  };
+}
+interface TangleDocument { parsed: Parsed; org: boolean; maps?: BodyMaps }
+function tangleDocument(text: string, org: boolean, maps?: BodyMaps): TangleDocument {
+  return { parsed: org ? parseOrg(text, maps) : parse(text, maps, true), org, maps };
+}
+const isOrg = (name?: string) => /\.org$/i.test(name ?? '');
+function tangleIndex(text: string, base: string, sourceName?: string): BabelTangleIndex {
+  const { parsed, org, maps } = tangleDocument(text, isOrg(sourceName), new Map());
+  return targetIndex(parsed, base, org, maps);
+}
+interface IndexedRevision { ver: number; rope: object; doc: TangleDocument; base: string; index: BabelTangleIndex }
+const indexed = new WeakMap<BabelNoteSnapshot, IndexedRevision>();
+// Bound private state per source, even if undo history retains old operation arrays.
+const drafts = new WeakMap<BabelNoteSnapshot, { ops: readonly unknown[]; text: string; snapshot: IndexedRevision }>();
+function tangleSourceIndex(note: BabelNoteSnapshot, base: string, ops?: readonly unknown[], draft?: string): BabelTangleIndex {
+  const org = isOrg(note.file ?? note.name);
+  let cached = indexed.get(note);
+  if (draft !== undefined || !cached || cached.ver !== note.ver || cached.rope !== note.rope || cached.doc.org !== org) {
+    const text = draft ?? note.text, prepared = ops && drafts.get(note);
+    // Never adopt a private guess on an equal version or batch identity alone.
+    // The verified note is read only once, regardless of the number of views.
+    if (draft === undefined && prepared && prepared.ops === ops && prepared.text === text && prepared.snapshot.doc.org === org) {
+      cached = { ...prepared.snapshot, ver: note.ver, rope: note.rope };
+    } else {
+      const doc = tangleDocument(text, org, new Map());
+      cached = { doc, ver: note.ver, rope: note.rope, base, index: targetIndex(doc.parsed, base, org, doc.maps) };
     }
-    return { name, text: text.slice(0, end) + '\n', runs };
-  });
+    if (draft === undefined) { indexed.set(note, cached); drafts.delete(note); }
+    else if (ops) drafts.set(note, { ops, text, snapshot: cached });
+  }
+  if (cached.base !== base) {
+    cached.base = base;
+    cached.index = targetIndex(cached.doc.parsed, base, org, cached.doc.maps);
+  }
+  return cached.index;
 }
 function tangleProjection(text: string, base: string, onParsed?: (parsed: Parsed) => void): BabelTangleOutput[] {
   const maps: BodyMaps = new Map(), parsed = parse(text, maps);
-  const outputs = renderTargets(parsed, base, maps);
+  const outputs = targetIndex(parsed, base, false, maps).all();
   onParsed?.(parsed);
   return outputs;
 }
 function tangleFiles(parsed: Parsed, base: string): [string, string][] {
-  return renderTargets(parsed, base).map(({ name, text }) => [name, text]);
+  return targetIndex(parsed, base, false).all().map(({ name, text }) => [name, text]);
 }
 
-function babelTanglePlan({ text, base }: BabelTangleArgs): BabelTanglePlan {
-  try { return { files: tangleFiles(parse(text), base) }; }
+function babelTanglePlan({ text, base, sourceName }: BabelTangleArgs): BabelTanglePlan {
+  try {
+    const { parsed, org } = tangleDocument(text, isOrg(sourceName));
+    return { files: targetIndex(parsed, base, org).all().map(({ name, text }) => [name, text]) };
+  }
   catch (e) { if (e instanceof BabelError) return { error: e.message }; throw e; }
 }
 
@@ -615,6 +801,7 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
 }
 
 return { parse, resultText, expand, executionCode, tangleFiles, tangleTargetNames, tangleProjection, delimited, markdownAttrs, babelTanglePlan, install,
+  tangleIndex, tangleSourceIndex,
   fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd,
   frontMatterFrom, hasFrontMatterOpener, hasFrontMatterCloser };
 })();

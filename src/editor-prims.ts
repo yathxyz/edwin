@@ -539,7 +539,7 @@ D('tangle-target-names', 'NOTE BASE', 'Target names in planner order, without ex
   const b = Ed.toBuffer(note);
   if (!E.buffers.includes(b) || b.excerpt || b.excerptList || b.restriction || b.fileFormat?.binary)
     return signal('user-error', 'Tangle preview needs a live, widened source note');
-  return listOf(EdBabelCore.tangleTargetNames(EdBabelCore.parse(b.text), str(base)));
+  return listOf(EdBabelCore.tangleSourceIndex(b, str(base)).names);
 });
 D('make-tangle-preview', 'NOTE BASE TARGET', 'Open a live projection of one planner output, without writing the target.', ([note, base, target]) =>
   Ed.makeTanglePreview(Ed.toBuffer(note), str(base), str(target)));
