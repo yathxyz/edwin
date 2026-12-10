@@ -1224,8 +1224,10 @@ function boundedListOccurrence(display: EdBuffer) {
 // Edit ranges, unlike motion keys, use natural line endpoints and must fit
 // in the active hit. A slice boundary is neither a line break nor EOF.
 function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, requested?: readonly [number, number]): [number, number] | null {
-  const t = inlineRunning?.view === b && inlineRunning.list ? inlineRunning : null;
-  const display = t?.source ?? b;
+  const typed = inBufferEditPlan(b) && editReplay!.handler ? editReplay : undefined;
+  const context = typed?.pin.buffer ?? b;
+  const t = inlineRunning?.view === context && inlineRunning.list ? inlineRunning : null;
+  const display = t?.source ?? context;
   if (!display.excerptList) return null;
   const command = listCommands.get(display), language = t?.list;
   const item = language?.item ?? command?.occ ?? listOccurrence(display);
@@ -1236,11 +1238,12 @@ function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver, req
     owner = item.source;
     rope = owner.rope;
     const draft = language ? language.draft : command?.draft;
-    if (draft?.ops.length) {
-      rope = rope.fork();
-      for (const [pos, del, ins] of draft.ops) rope.splice(pos, del.length, ins);
-    }
     offset = language ? item.lo : item.start - item.base;
+    if (draft?.ops.length || typed?.ops.length) {
+      rope = rope.fork();
+      if (draft) for (const [pos, del, ins] of draft.ops) rope.splice(pos, del.length, ins);
+      if (typed) for (const [pos, del, ins] of typed.ops) rope.splice(pos + offset, del.length, ins);
+    }
     lo = Math.max(lo, item.lo - offset);
     hi = Math.min(hi, item.hi - offset + rope.length - owner.rope.length);
   }
@@ -1517,7 +1520,7 @@ class BufferEditTarget implements EdBufferEditTarget {
       (b.rope === this.rope || staged && !!this.list && b.excerptList === this.list && !!readableListDraft(b)) &&
       (staged || b.restriction === this.restriction && b.restriction?.s === this.low && b.restriction?.e === this.high) &&
       (this.mini ? E.mini === this.mini && b === E.minibuf :
-        this.fence ? this.fence(b) : inBufferEditPlan(b) || E.buffers.includes(b));
+        this.fence ? this.fence(b) : inBufferEditPlan(b) || editReplay?.outer?.draft === b || E.buffers.includes(b));
   }
   validate(staged = false) {
     if (!this.live(staged)) signal('user-error', this.fence ?
@@ -2602,6 +2605,8 @@ type EditReplay = {
   pin: BufferEditTarget; draft: EdBuffer; ops: EdAppliedOp[]; units: number;
   threads: WeakSet<SchemeThreadState>; marks: Set<string>;
   messages: string[]; messageUnits: number; effects: (() => void)[]; failed: boolean;
+  outer?: EditReplay;
+  handler?: { writer?: Rope; offset: number; occurrence?: EdListOccurrence };
 };
 let editReplay: EditReplay | undefined;
 // Scheme always has a thread state here, including its synchronous main thread.
@@ -2614,6 +2619,9 @@ function checkReplayWrite(b: EdBuffer) {
 }
 const inBufferEditPlan = (b = E.current) => editReplay?.draft === b;
 const inputBuffer = () => inBufferEditPlan() ? editReplay!.pin.buffer : E.current;
+function typedEditSource(b: EdBuffer) {
+  return editReplay?.handler && editReplay.draft === b ? editReplay.pin.buffer : b;
+}
 function requireLocalReplay(cmd: SchemeValue) {
   if ((inBufferEditPlan() || ownsEditReplay()) && (!L.prop(cmd, 'checked-edit-replay') || E.register === '+' || E.register === '*'))
     signal('user-error', `${L.cmdName(cmd)} is not available in a checked buffer replay`);
@@ -2632,7 +2640,24 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
     if (!n && !ins) continue;
     d.units += n + ins.length + 32;
     if (d.units > LOG_UNITS) signal('user-error', 'Checked replay exceeds the undo budget');
-    const removed = b.rope.splice(pos, n, ins);
+    const h = d.handler;
+    if (h && !h.writer) {
+      const owner = d.pin.buffer, o = h.occurrence;
+      if (owner.excerptList) {
+        if (!o) return denyList(owner, 'No writable live excerpt at point');
+        h.writer = o.source.rope.stage(o.start, o.end).local;
+        b.rope = owner.excerptList.draftReader(o, h.writer) as Rope;
+      } else if (owner.excerpt || rawLanguageBuffers.has(owner)) {
+        const range = rawLanguageBuffers.has(owner) ? inlineRunning?.list?.raw?.range : activeExcerpt(owner)?.range;
+        h.writer = b.rope = range && !range.projection && range.rope instanceof globalThis.Rope
+          ? range.rope.stage(range.start, range.end).local : new globalThis.Rope(b.rope.slice());
+      } else h.writer = b.rope = b.rope.fork();
+    }
+    const writer = h?.writer ?? b.rope, at = pos - (h?.offset ?? 0);
+    if (h?.occurrence && (at < h.occurrence.lo - h.occurrence.start ||
+        at + n > writer.length - (h.occurrence.end - h.occurrence.hi)))
+      return denyList(d.pin.buffer, 'Edit crosses the accessible excerpt occurrence');
+    const removed = writer.splice(at, n, ins);
     const op: EdAppliedOp = [pos, removed, ins];
     d.ops.push(op); out.push(op);
     b.ver++;
@@ -2643,22 +2668,25 @@ function stageReplayOps(d: EditReplay, ops: EdEditOp[]) {
   return out;
 }
 
-function beginBufferEditPlan() {
-  if (editReplay) {
-    if (!inBufferEditPlan()) return signal('user-error', 'Another checked replay owns this command');
-    const d = editReplay;
+function beginBufferEditPlan() { return openEditPlan(); }
+function openEditPlan(handler = false) {
+  const outer = editReplay;
+  if (outer && !inBufferEditPlan()) return signal('user-error', 'Another checked replay owns this command');
+  if (outer && !handler) {
+    const d = outer;
     let completed = false;
     return { commit() { completed = true; }, close() { if (!completed) d.failed = true; } };
   }
   const list = listLanguageDisplay(E.current) ?? (E.current.excerptList ? E.current : null);
-  if (list) return denyList(list, 'Visit the source to run a nested edit plan');
+  if (list && !handler) return denyList(list, 'Visit the source to run a nested edit plan');
   const pin = captureBufferEditTarget(), b = pin.buffer;
   pin.validate();
   const draft = new Buffer(' *edit plan*', false);
   const projection = b.excerpt;
-  if (projection && b.rope.length > LOG_UNITS)
+  if (!handler && projection && b.rope.length > LOG_UNITS)
     return signal('user-error', 'Projected text exceeds the checked replay budget');
-  draft.rope = projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
+  // A declining handler (usually a space below fill-column) need not copy any text.
+  draft.rope = handler ? b.rope : projection ? new globalThis.Rope(b.rope.slice(0, b.rope.length)) : b.rope.fork();
   draft.pt = b.pt; draft.mark = b.mark; draft.markActive = b.markActive;
   draft.visual = b.visual; draft.mode = b.mode; draft.evilState = b.evilState;
   draft.readOnly = b.readOnly;
@@ -2668,6 +2696,11 @@ function beginBufferEditPlan() {
   if (b.textProperties) draft.textProperties = new Map([...b.textProperties].map(([key, runs]) => [key, runs.map(r => ({ ...r }))]));
   const d: EditReplay = { pin, draft, ops: [], units: 0, messages: [], messageUnits: 0, effects: [], failed: false,
     threads: new WeakSet([L.S.threadState!]), marks: new Set() };
+  if (handler) {
+    const occurrence = b.excerptList ? listCommands.get(b)?.occ ?? listOccurrence(b) ?? undefined : undefined;
+    d.handler = { occurrence, offset: occurrence?.base ?? 0 };
+    d.outer = outer;
+  }
   const saved = [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
     E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] as const;
   const event = L.get('last-command-event');
@@ -2677,7 +2710,7 @@ function beginBufferEditPlan() {
   editReplay = d; E.current = draft;
   const close = () => {
     if (editReplay !== d) return;
-    editReplay = undefined;
+    editReplay = outer;
     if (E.current === draft) E.current = b;
     [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
       E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] = saved;
@@ -2685,7 +2718,7 @@ function beginBufferEditPlan() {
   };
   return {
     close,
-    commit() {
+    commit(check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
       pin.validate();
       if (d.failed) return signal('user-error', 'A nested edit was refused; nothing was applied');
       const registers = E.registers, kills = E.killRing, killIdx = E.killIdx;
@@ -2695,6 +2728,7 @@ function beginBufferEditPlan() {
         if (ins !== b.rope.slice(oldStart, oldEnd)) edits.push({ pos: oldStart, del: oldEnd - oldStart, ins, target: start });
       }
       close();
+      if (edits.length) check?.(b, draft, edits);
       const placed = () => {
         b.pt = clampPoint(b, draft.pt); b.mark = draft.mark; b.markActive = draft.markActive;
         afterTextPublication(b, () => {
@@ -2711,6 +2745,30 @@ function beginBufferEditPlan() {
       if (edits.length) applyBufferEdits(b, edits, pin, placed); else placed();
     },
   };
+}
+
+function typedHandler(ch: string) {
+  const table = L.get('self-insert-handlers');
+  return table instanceof Map && table.get(ch);
+}
+let invokingTypedHandler = false;
+function dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
+  if (E.depth || invokingTypedHandler || count <= 0) return false;
+  const hook = typedHandler(ch);
+  if (!hook) return false;
+  const plan = openEditPlan(true), keepMark = E.keepMark;
+  invokingTypedHandler = true;
+  let committed = false;
+  try {
+    const handled = L.callProc(L.toFn(hook), [ch.repeat(count)]);
+    if (handled instanceof Promise) return signal('user-error', 'A self-insert handler must be synchronous');
+    if (handled === false) return false;
+    plan.commit(check);
+    return committed = true;
+  } finally {
+    plan.close(); invokingTypedHandler = false;
+    if (!committed) E.keepMark = keepMark;
+  }
 }
 
 function checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
@@ -6111,16 +6169,18 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (clipboard && !clipboard.valid()) quietQuit();
     const invoke = async () => {
       if (!clipboard) {
-        const result = await callInteractivelySafe(def);
         const c = list ?? excerpt;
+        const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
+          !typedHandler(keys);
+        const result = await callInteractivelySafe(def);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
-        if (c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
+        if (plainBurst && c?.guard &&
             E.lastKeyReal && !E.depth && !E.prefixArg && (cursors?.count(c.window!) ?? 1) === 1) {
           for (let i = 1; i < SELF_INSERT_LIMIT && c.guard() && !c.failed; i++) {
             const it = queue[0], w = selWin(), reader = E.current;
-            if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
+            if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || typedHandler(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
                 (queuedPins.has(it) && !validSharedInput(queuedPins.get(it)!)) ||
                 lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
                 hooks.canSelfInsert && !hooks.canSelfInsert(E.current)) break;
@@ -7740,7 +7800,7 @@ globalThis.Ed = {
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
-  captureBufferEditTarget, beginBufferEditPlan, inBufferEditPlan, requireLocalReplay,
+  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

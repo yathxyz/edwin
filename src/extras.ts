@@ -157,17 +157,20 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
   const spec = async () => {
     const args = await Ed.specArgs(sic.interactive as string);
     const b = cur(), ch = L.chr(L.get('last-command-event'));
-    if (ch === '\\' && lispBrackets(b) && EC.stateOf(b) !== 'replace' && !Ed.inCommentAt(b.rope, Ed.lexOf(b)!, b.pt)) {
-      const k = await Ed.nextKey(), c = Ed.keyChar(k);
-      if (c === null) { Ed.unreadKeys([k], E.lastKeyReal); args.push(false); } else args.push(L.mkchar(c));
-    }
+    if (ch === '\\' && lispBrackets(b) && EC.stateOf(b) !== 'replace' && !Ed.inCommentAt(b.rope, Ed.lexOf(b)!, b.pt))
+      args.push(true); // Read the escape only if the typed handler declines.
     return args;
   };
-  CMD('self-insert-command', spec, sic.params!, sic.doc!, ([n, esc]) => {
+  function checkTypedBalance(b: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) {
+    const first = edits[0], last = edits[edits.length - 1], end = last.pos + last.del;
+    const cls = Ed.lexOf(b)!, dialect = dia(b), span = Ed.balanceSpan(b.rope, cls, first.pos, end, dialect);
+    if (span && !Ed.keepsBalance(b.rope, cls, span, first.pos, end,
+        draft.rope.slice(first.target, last.target + last.ins.length), dialect)) unbalanced();
+  }
+  function insertNormally(n: SchemeValue, esc?: SchemeValue) {
     const b = cur(), ch = L.chr(L.get('last-command-event'));
     const st = EC.stateOf(b);
     const count = Math.max(1, L.absent(n) ? 1 : n as number);
-    if (esc === false) return false;
     if (ch && st === 'replace' && lispBrackets(b)) {
       /* Replace state overwrites the character at point, as evil-core's command does, or inserts at a line's end:
          each such edit is judged by the guard first and refused when it would unbalance the brackets. */
@@ -199,6 +202,17 @@ function lispSelfInsert(b: EdBuffer, ch: string, esc: string | null) {
       }
     }
     return sic([n]);
+  }
+  CMD('self-insert-command', spec, sic.params!, sic.doc!, ([n, esc]) => {
+    const b = cur(), ch = L.chr(L.get('last-command-event'));
+    if (ch && EC.stateOf(b) !== 'replace' && Ed.dispatchTypedHandler(ch, L.absent(n) ? 1 : Math.max(0, L.S.int(n)),
+        lispBrackets(b) ? checkTypedBalance : undefined)) return false;
+    if (esc !== true) return esc === false ? false : insertNormally(n, esc);
+    return Ed.nextKey().then(k => {
+      const c = Ed.keyChar(k);
+      if (c === null) { Ed.unreadKeys([k], E.lastKeyReal); return false; }
+      return insertNormally(n, L.mkchar(c));
+    });
   });
 }
 /* DEL in Replace state puts back the character the last replacement took, before point wherever point now is: in a

@@ -178,7 +178,7 @@ function lineTerminator(b: EdBuffer, p = b.pt) {
   const t = b.rope, e = Ed.eol(t, p);
   if (e < t.length) return splitsCRLF(t, e) ? '\r\n' : '\n';
   // The last logical row excludes the separator that keeps the closer on its own row.
-  const fence = b.excerpt && Ed.excerptBounds(b), source = b.excerpt?.source;
+  const owner = Ed.typedEditSource(b), fence = owner.excerpt && Ed.excerptBounds(owner), source = owner.excerpt?.source;
   if (fence && source) return fence.terminator || (splitsCRLF(source.rope, fence.start - 1) ? '\r\n' : '\n');
   return p > 0 && splitsCRLF(t, t.lastIndexOf('\n', p - 1)) ? '\r\n' : '\n';
 }
@@ -244,14 +244,11 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
 });
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
 defEdit('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
-L.defvar('self-insert-handlers', false, 'Table of typed characters (strings) to synchronous procedures. A handler receives the repeated text and returns non-#f to handle the top-level insertion itself.');
+L.defvar('self-insert-handlers', false, 'Table of typed characters (strings) to synchronous procedures. A handler receives the repeated text; its staged edits are applied only on a non-#f return, before ordinary self insertion, and it is not redispatched recursively.');
 cmdEdit('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
-  const b = cur(), text = c.repeat(Math.max(0, optNum(n, 1)));
-  const handlers = text && !E.depth && L.get('self-insert-handlers');
-  const hook = handlers instanceof Map && handlers.get(c);
-  if (!hook || L.callProc(L.toFn(hook), [text]) === false) Ed.insertText(b, text);
+  Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1))));
   return false;
 });
 CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); Ed.pushKill(s); } return false; });
@@ -654,7 +651,7 @@ for (const mode of ['fundamental-mode', 'scheme-mode', 'scheme-interaction-mode'
 D('%save-excursion', 'thunk', 'Call THUNK, then restore the current buffer and point.', ([f]) => {
   const b = cur(), p = b.pt, w = E.current;
   try { return L.apply(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 });
 D('%with-current-buffer', 'buffer thunk', 'Call THUNK with BUFFER current.', ([bufArg, f]) => {
   const saved = E.current;
@@ -667,7 +664,7 @@ saveExcursion.slicesCalls = true;
 saveExcursion.gen = function* ([f]) {
   const b = cur(), p = b.pt, w = E.current;
   try { return yield* L.S.applyG(f, []); }
-  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
+  finally { E.current = w; if (E.buffers.includes(b) || b.minibuf || Ed.inBufferEditPlan(b) || Ed.listLanguageDisplay(b) || Ed.excerptBounds(b)) b.pt = Math.min(p, b.rope.length); }
 };
 const withCurrentBuffer = L.S.gref('%with-current-buffer') as SchemeProcedure;
 withCurrentBuffer.slicesCalls = true;

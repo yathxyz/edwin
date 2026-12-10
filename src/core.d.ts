@@ -1734,6 +1734,8 @@ interface EdApi {
   captureBufferEditTarget(): EdBufferEditTarget;
   isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;
   beginBufferEditPlan(): { commit(): void; close(): void };
+  dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void): boolean;
+  typedEditSource(b: EdBuffer): EdBuffer;
   inBufferEditPlan(b?: EdBuffer): boolean;
   requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;

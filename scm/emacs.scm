@@ -340,7 +340,12 @@ minibuffer aside."
                               #t)))))))))
 
 (unless self-insert-handlers (set! self-insert-handlers (make-string-hash-table)))
-(hash-table-set! self-insert-handlers " " fill--typed-space)
+(defvar fill--installed-space-handler #f)
+(let ((previous (hash-table-ref/default self-insert-handlers " " #f)))
+  (unless (and previous (eq? previous fill--installed-space-handler))
+    (set! fill--installed-space-handler
+          (lambda (spaces) (or (fill--typed-space spaces) (and previous (previous spaces)))))
+    (hash-table-set! self-insert-handlers " " fill--installed-space-handler)))
 
 (define fill--prose-leader (regexp "^([ \t]*)(;+|#+|//+|>+)?[ \t]*"))
 (define fill--item (regexp "^(?:[-+*]|[0-9]+[.)])(?:[ \t]+|$)"))
