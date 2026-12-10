@@ -138,8 +138,12 @@ CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a
   if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, -n, true)) return false;
   const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -n); E.recenter = 'center'; return false;
 });
-CMD('recenter', 'P', '&optional ARG', 'Scroll so that the line with point is in the middle of the window.', () => { E.recenter = 'center'; return false; });
-alias('recenter-top-bottom', 'recenter');
+D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center or bottom of the window.', ([alignment]) => {
+  const where = alignment instanceof Sym ? alignment.name : '';
+  if (where !== 'top' && where !== 'center' && where !== 'bottom') return signal('wrong-type-argument', 'expected top, center or bottom', alignment);
+  E.recenter = where;
+  return false;
+});
 
 /* ---------- insertion and deletion ---------- */
 const asText = (x: SchemeValue) => typeof x === 'string' ? x : L.chr(x) ?? signal('wrong-type-argument', 'insert: expected a string or character, got', x);
@@ -543,7 +547,6 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
 CMD('rename-buffer', 'sRename buffer (to new name): ', 'NEWNAME', 'Change the current buffer’s name.', ([n]) => {
   if (Ed.getBuffer(str(n))) signal('error', `Buffer name ‘${n}’ is in use`); cur().name = n as string; return n;
 });
-CMD('read-only-mode', '', '', 'Toggle whether the current buffer is read-only.', () => { const b = cur(); b.readOnly = !b.readOnly; Ed.message(b.readOnly ? 'Read-Only mode enabled in current buffer' : 'Read-Only mode disabled in current buffer'); return false; });
 CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was opened for it, else show the previous buffer.', () => {
   const w = E.sel!;
   if (w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
@@ -582,6 +585,10 @@ withCurrentBuffer.gen = function* ([bufArg, f]) {
 D('selected-window', '', 'The selected window.', () => E.sel);
 D('window-list', '', 'Every window, top to bottom, left to right.', () => listOf(Ed.windowList()));
 D('window-buffer', '[window]', 'The buffer WINDOW shows.', ([w]) => (w instanceof Ed.Window ? w : E.sel!).buffer);
+D('window-row-count', '[WINDOW]', 'Number of displayed text rows in WINDOW.', ([w]) => {
+  const win = w instanceof Ed.Window ? w : E.sel!;
+  return win.rows || Ed.windowRows(win);
+});
 D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });

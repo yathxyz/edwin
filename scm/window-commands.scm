@@ -115,4 +115,53 @@
   (let ((label (string-trim (display->string name))))
     (%set-selected-tab-name! (and (not (string-null? label)) label))))
 
+(define (window--scroll-half count)
+  (or count (max 1 (quotient (window-row-count) 2))))
+
+(define (window--scroll-page count)
+  (* (- (window-row-count) 2) (or count 1)))
+
+(define-command (evil-scroll-down #!optional count)
+  "Scroll the window and point down half a screen (C-d)."
+  (interactive "<c>")
+  (scroll-window-by-lines (window--scroll-half count) #t))
+(define-command (evil-scroll-up #!optional count)
+  "Scroll the window and point up half a screen (C-u)."
+  (interactive "<c>")
+  (scroll-window-by-lines (- (window--scroll-half count)) #t))
+(define-command (evil-scroll-page-down #!optional count)
+  "Scroll down a screen (C-f)."
+  (interactive "<c>")
+  (scroll-window-by-lines (window--scroll-page count) #t))
+(define-command (evil-scroll-page-up #!optional count)
+  "Scroll up a screen (C-b)."
+  (interactive "<c>")
+  (scroll-window-by-lines (- (window--scroll-page count)) #t))
+(define-command (evil-scroll-line-down #!optional count)
+  "Scroll the text up COUNT lines, keeping point on screen (C-e)."
+  (interactive "<c>")
+  (scroll-window-by-lines (or count 1)))
+
+(define-command (evil-scroll-line-to-top)
+  "Scroll so the line with point is at the top (zt)."
+  (recenter-point 'top))
+(define-command (evil-scroll-line-to-center)
+  "Scroll so the line with point is in the middle (zz)."
+  (recenter-point 'center))
+(define-command (evil-scroll-line-to-bottom)
+  "Scroll so the line with point is at the bottom (zb)."
+  (recenter-point 'bottom))
+(define-command (recenter #!optional arg)
+  "Scroll so that the line with point is in the middle of the window."
+  (interactive "P")
+  (recenter-point 'center))
+(alias! 'recenter-top-bottom 'recenter)
+
+(define-command (read-only-mode)
+  "Toggle whether the current buffer is read-only."
+  (let ((enable? (not (buffer-read-only?))))
+    (set-buffer-read-only! enable?)
+    (message "Read-Only mode ~a in current buffer" (if enable? "enabled" "disabled")))
+  #f)
+
 (provide 'window-commands)

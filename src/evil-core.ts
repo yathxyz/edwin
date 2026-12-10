@@ -1200,12 +1200,12 @@ function scrollBy(lines: number, movePoint: boolean) {
     if (l < l1) b.pt = firstNonBlank(b.rope, w.start); else if (l > l2) b.pt = firstNonBlank(b.rope, Ed.lineStartB(b, l2));
   }
 }
-const half = () => Math.max(1, Math.floor(visibleLines().n / 2));
-CMD('evil-scroll-down', '<c>', '&optional COUNT', 'Scroll the window and point down half a screen (C-d).', ([n]: SchemeValue[]) => { scrollBy(n === false ? half() : num(n), true); return false; });
-CMD('evil-scroll-up', '<c>', '&optional COUNT', 'Scroll the window and point up half a screen (C-u).', ([n]: SchemeValue[]) => { scrollBy(-(n === false ? half() : num(n)), true); return false; });
-CMD('evil-scroll-page-down', '<c>', '&optional COUNT', 'Scroll down a screen (C-f).', ([n]: SchemeValue[]) => { scrollBy((visibleLines().n - 2) * optNum(n, 1), true); return false; });
-CMD('evil-scroll-page-up', '<c>', '&optional COUNT', 'Scroll up a screen (C-b).', ([n]: SchemeValue[]) => { scrollBy(-(visibleLines().n - 2) * optNum(n, 1), true); return false; });
-CMD('evil-scroll-line-down', '<c>', '&optional COUNT', 'Scroll the text up COUNT lines, keeping point on screen (C-e).', ([n]: SchemeValue[]) => { scrollBy(optNum(n, 1), false); return false; });
+D('scroll-window-by-lines', 'LINES [MOVE-POINT]', 'Scroll the selected window, advancing point by LINES when MOVE-POINT is true, otherwise keeping it on screen.', ([n, move]: SchemeValue[]) => {
+  scrollBy(num(n), truthy(move));
+  const b = cur();
+  b.pt = Ed.clampPoint(b, b.pt);
+  return false;
+});
 CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y). In a native window, unprefixed C-y yanks newer system clipboard text.', ([n]: SchemeValue[]) => {
   if (E.thisKeys === 'C-y' && L.absent(n) && !cur().readOnly && E.frame?.backend?.clipboard) {
     return Ed.display.readClipboard('clipboard', text => {
@@ -1216,9 +1216,6 @@ CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT
   }
   scrollBy(-optNum(n, 1), false); return false;
 });
-CMD('evil-scroll-line-to-center', '', '', 'Scroll so the line with point is in the middle (zz).', () => { E.recenter = 'center'; return false; });
-CMD('evil-scroll-line-to-top', '', '', 'Scroll so the line with point is at the top (zt).', () => { E.recenter = 'top'; return false; });
-CMD('evil-scroll-line-to-bottom', '', '', 'Scroll so the line with point is at the bottom (zb).', () => { E.recenter = 'bottom'; return false; });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
 globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, firstNonBlank, blockRanges, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };

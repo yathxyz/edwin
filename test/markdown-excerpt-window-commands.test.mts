@@ -28,7 +28,7 @@ for (const inline of [false, true]) {
     await command('windmove-left');
     assert.equal(E.sel, origin);
     assert.equal(buffer.pt, point);
-    const windows = Ed.windowList();
+    const windows: (typeof origin)[] = Ed.windowList();
     const before = windows.map(w => [w.buffer, w === E.sel ? w.buffer.pt : w.pt]);
     await command('evil-window-rotate-downwards');
     for (let i = 0; i < windows.length; i++) {
@@ -46,6 +46,32 @@ for (const inline of [false, true]) {
     assert.equal(E.sel, origin);
     assert.equal(source.text, note);
     assert.equal(view.text, body);
+    assert.equal(groups(source), history);
+  });
+
+  test(`${inline ? 'inline' : 'excerpt'}: scroll and read-only toggles do not edit the fence or move another view`, async () => {
+    const body = 'list\n'.repeat(30) + 'last', note = prefix + body + '\n```\nafter\n';
+    const { source, main, pane } = await openNote(note, prefix.length);
+    const origin = inline ? main : pane, b = origin.buffer, offset = inline ? prefix.length : 0;
+    Ed.selectWindow(origin);
+    const other = Ed.splitWindow(origin, 'right');
+    const lo = offset + 5, hi = offset + 6 * 5;
+    origin.rows = 20;
+    other.pt = lo + 10;
+    b.pt = lo;
+    if (!inline) ev(`(narrow-to-region ${lo + 1} ${hi + 1})`);
+    const history = groups(source);
+    await command('read-only-mode');
+    assert.match(E.echo, /Read-Only mode enabled/);
+    if (!inline) assert.ok(b.readOnly);
+    await command('evil-scroll-page-down');
+    assert.ok(b.pt > lo && b.pt <= (inline ? offset + body.length : hi));
+    assert.equal(other.pt, lo + 10);
+    await command('evil-scroll-line-to-top');
+    if (!inline) assert.equal(E.recenter, 'top');
+    await command('read-only-mode');
+    if (!inline) assert.equal(b.readOnly, false);
+    assert.equal(source.text, note);
     assert.equal(groups(source), history);
   });
 }

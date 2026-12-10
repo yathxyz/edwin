@@ -308,3 +308,35 @@ else if (group === 'delimiters') {
     });
   }
 }
+else if (group === 'view-controls') {
+  const w = E.sel, source = 'abc\n'.repeat(200);
+  w.rows = 20;
+  for (const [name, position] of [
+    ['evil-scroll-down', 280], ['evil-scroll-up', 200], ['evil-scroll-page-down', 312], ['evil-scroll-page-up', 168],
+    ['evil-scroll-line-down', 240],
+  ] as const) {
+    await measure(name, async delta => {
+      b.text = source; b.pt = 240; w.start = 236;
+      const step = await delta(() => command(name));
+      assert.equal(b.pt, position);
+      return [step];
+    });
+  }
+  for (const [name, where] of [
+    ['evil-scroll-line-to-top', 'top'], ['evil-scroll-line-to-center', 'center'], ['evil-scroll-line-to-bottom', 'bottom'],
+    ['recenter', 'center'],
+  ] as const) {
+    await measure(name, async delta => {
+      E.recenter = null;
+      const step = await delta(() => command(name));
+      assert.equal(E.recenter, where);
+      return [step];
+    });
+  }
+  await measure('read-only-mode', async delta => {
+    b.readOnly = false;
+    const step = await delta(() => command('read-only-mode'));
+    assert.ok(b.readOnly);
+    return [step];
+  });
+}

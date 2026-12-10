@@ -636,3 +636,22 @@ First-run and p95 measurements after the move were all below 8 ms.
 history was recall-only unless the caller could read native history state.
 `deactivate-mark!` gives mark deactivation a name distinct from the variable
 of the same purpose. URL and file opening are unchanged.
+
+## Scrolling, recentering and read-only toggle
+
+`test/scheme-medium-bench.mts MODE view-controls`, median milliseconds:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Half-screen down / up | 0.045 / 0.016 → 0.059 / 0.019 | 0.054 / 0.017 → 0.063 / 0.021 |
+| Page down / up | 0.015 / 0.015 → 0.014 / 0.015 | 0.015 / 0.015 → 0.018 / 0.020 |
+| Line down | 0.012 → 0.012 | 0.012 → 0.015 |
+| Recenter top / center / bottom | 0.008 / 0.008 / 0.008 → 0.009 / 0.009 / 0.008 | 0.009 / 0.009 / 0.008 → 0.010 / 0.013 / 0.012 |
+| `recenter` | 0.008 → 0.008 | 0.008 → 0.014 |
+| `read-only-mode` | 0.019 → 0.029 | 0.020 → 0.030 |
+
+Scheme had no displayed row count, scrolling operation or way to request
+top/bottom recentering. `window-row-count`, `scroll-window-by-lines` and
+`recenter-point` expose those operations, keeping comparison panes and display
+updates native. Read-only uses the existing predicate and setter. Evil `C-y`
+keeps its native clipboard gesture path.
