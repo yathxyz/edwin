@@ -754,6 +754,46 @@ for (const focused of [false, true]) {
   });
 }
 
+test('a neutral completion restores markers but honors its explicit final tabstop', async () => {
+  const { b, note, place } = await noteCase('neutral-completion', true, ['a']);
+  place('a', 1);
+  const bytes = note.text, ver = note.ver, mark = b.marker(0, 'before');
+  answer({ [COMPLETE]: [{ label: 'apple', insertTextFormat: 2, textEdit: { range: range(0, 1, 1), newText: '$0a' },
+    additionalTextEdits: [{ range: range(0, 0, 1), newText: '' }] }] });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'apple');
+  await key('RET');
+  assert.equal(note.text, bytes);
+  assert.equal(note.ver, ver);
+  assert.equal(b.pt, 0, E.echo);
+  assert.deepEqual([mark.pos, !!mark.dead], [0, false]);
+});
+
+for (const focused of [false, true]) {
+  test(`format publication checks the ${focused ? 'focused restriction' : 'inline source caret'} after edit hooks`, async () => {
+    const { note, b } = await noteCase('format-publish-' + focused, focused, ['abc', 'second']);
+    if (!focused) {
+      note.text += note.text;
+      note.pt = note.text.indexOf('abc');
+    }
+    const original = note.text, ver = note.ver, prev = Ed.hooks.checkEdit;
+    answer({ [FORMAT]: [{ range: range(0, 0, 3), newText: 'ABC' }] });
+    let hooks = 0;
+    Ed.hooks.checkEdit = (owner: unknown, _pos: number, _del: number, ins: string) => {
+      if (owner !== note || ins !== 'ABC') return;
+      hooks++;
+      if (focused) Ed.restrictBuffer(b, b.text.indexOf('second'), b.text.length);
+      else note.pt = note.text.lastIndexOf('abc');
+    };
+    try { await command('eglot-format-buffer'); }
+    finally { Ed.hooks.checkEdit = prev; }
+    assert.equal(hooks, 1, E.echo);
+    assert.equal(note.text, original, E.echo);
+    assert.equal(note.ver, ver);
+    assert.match(E.echo, /changed|cancelled/i);
+  });
+}
+
 test('checked publication revalidates the allocated URI after source edit hooks', async () => {
   const { note } = await noteCase('format-commit-collision', true, ['code']);
   await command('eglot');

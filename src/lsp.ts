@@ -2378,7 +2378,7 @@ async function formatBody(region: boolean) {
   const b = cur();
   if (!b.excerpt) return signal('user-error', 'LSP fence formatting requires an editable code body; use format-buffer for a file');
   Ed.checkRO(b);
-  const span = region ? actionRange(b) : undefined;
+  const span = region ? bodyActionRange(b) : undefined;
   if (span && (span[0] === span[1] || b.visual === 'block')) return refuse('select one continuous range of code to format');
   const t = await captureFenceWrite(b, region ? 'documentRangeFormattingProvider' : 'documentFormattingProvider', 'formatting');
   if (span && !span.every(p => textGap(t.text, p))) return refuse('the formatting range is not on LSP text boundaries');
@@ -2387,7 +2387,7 @@ async function formatBody(region: boolean) {
     options: { tabSize: Number.isSafeInteger(width) && width > 0 ? width : 8, insertSpaces: !Ed.localValue(b, 'indent-tabs-mode') },
     ...(span && { range: { start: position(t.text, span[0]), end: position(t.text, span[1]) } }),
   });
-  if (span && actionRange(b).some((p, i) => p !== span[i])) return refuse('the selected range changed');
+  if (span) checkBodySelection(b, span);
   const f = Ed.excerptBounds(b)!;
   const eol = f.terminator || (t.h.owner.rope.charCodeAt(f.start - 2) === 13 ? '\r\n' : '\n');
   const n = applyBodyEdits(t, edits ?? [], b, { span, eol });
@@ -2661,9 +2661,25 @@ async function runAction(s: Session, b: EdBuffer, a: CodeAction, held: Held | nu
   return false;
 }
 
+// An inline command's facade has a snapshot of the owner's mark. The selection
+// displayed while a request or menu is pending belongs to the owner, not that copy.
+function bodyActionRange(view: EdBuffer): [number, number] {
+  const source = Ed.inlineSource(view);
+  if (!source) return actionRange(view);
+  const [a, z] = actionRange(source);
+  const lo = Ed.excerptPoint(view, a), hi = Ed.excerptPoint(view, z);
+  if (lo === null || hi === null) return refuse('the selection extends outside this fence');
+  return [lo, hi];
+}
+function checkBodySelection(view: EdBuffer, span: [number, number]) {
+  const [lo, hi] = bodyActionRange(view);
+  if (lo !== span[0] || hi !== span[1]) refuse('the selection changed');
+}
+
 async function bodyActions(b: EdBuffer, only: string[] | null, sole: boolean) {
-  const [lo, hi] = actionRange(b);
+  const span = bodyActionRange(b), [lo, hi] = span;
   const t = await captureFenceWrite(b, 'codeActionProvider', 'code actions');
+  checkBodySelection(b, span);
   const { h, text } = t;
   if (!textGap(text, lo) || !textGap(text, hi)) return signal('user-error', 'The selection must start and end at LSP text boundaries in this fence');
   const diagnostics: Record<string, unknown>[] = [];
@@ -2680,9 +2696,11 @@ async function bodyActions(b: EdBuffer, only: string[] | null, sole: boolean) {
     // servers may omit when no kind filter was requested.
     context: { diagnostics, only: only ?? [''], triggerKind: 1 },
   });
+  checkBodySelection(b, span);
   const a = await chooseAction(actionsOf(res, only, true), only, sole);
+  checkBodyEdit(t);
+  checkBodySelection(b, span);
   if (a.blockedCommand) {
-    checkBodyEdit(t);
     return signal('user-error', `${a.title}: code actions with commands are not run in code fences; no edit applied`);
   }
   const edits = applyBodyWorkspaceEdit(t, a.edit);
@@ -3273,7 +3291,7 @@ async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, v
   const { text, caret } = snippet ? await readCompletionSnippet(t, view, snippet) : { text: it.text, caret: it.text.length };
   if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
   applyBodyEdits(t, [...it.extra, { range, newText: text }], view);
-  view.pt = point + caret;
+  Ed.afterTextPublication(view, () => { view.pt = point + caret; });
 }
 
 /* Display candidates even for a read-only fence. Application must still be bound to the exact source

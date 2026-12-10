@@ -64,7 +64,10 @@ const range = (l0: number, c0: number, l1: number, c1: number) => ({
 const edit = (l0: number, c0: number, l1: number, c1: number, newText: string) => ({ range: range(l0, c0, l1, c1), newText });
 const start = (name: string) => Ed.feedKey(`<cmd:${name}>`);
 const done = async () => { await until(() => E.running === 0, 'command to finish'); await Ed.whenIdle(); };
-afterEach(async () => { if (E.mini) { Ed.feedKey('C-g'); await done(); } });
+afterEach(async () => {
+  if (E.mini) { Ed.feedKey('C-g'); await done(); }
+  await Ed.lsp.shutdownAll();
+});
 const nextRequest = (method: string, uri: string, n: number) =>
   until(() => sent(method, uri).length === n + 1, `${method} for ${uri}`);
 const renamePrompt = async (viaMx = false) => {
@@ -190,6 +193,38 @@ for (const focused of [false, true]) {
   });
 }
 
+test('a byte-neutral code action preserves both views’ markers without an undo group', async () => {
+  const { note, b, doc, reply } = await openNote('neutral-action', true);
+  Ed.replaceText(b, 0, b.text.length, 'a');
+  b.pt = 0;
+  const sibling = Ed.makeFenceExcerpt(note, Ed.excerptSourcePoint(b, 0), 'Neutral sibling');
+  const marks = [b.marker(0, 'before'), sibling.marker(0, 'before')];
+  const bytes = note.text, ver = note.ver;
+  start('eglot-code-action-quickfix');
+  await nextRequest(ACTION, doc.uri, 0);
+  await reply(ACTION, [quickfix({ changes: { [doc.uri]: [edit(0, 0, 0, 0, 'a'), edit(0, 0, 0, 1, '')] } })]);
+  await done();
+  assert.equal(note.text, bytes);
+  assert.equal(note.ver, ver);
+  assert.deepEqual(marks.map(m => [m.pos, !!m.dead]), [[0, false], [0, false]]);
+});
+
+for (const focused of [false, true]) {
+  test(`code action menu is bound to the displayed ${focused ? 'excerpt' : 'inline'} selection`, async () => {
+    const { note, b, doc, reply } = await openNote(`moved-mark-${focused}`, focused);
+    b.markActive = true; b.mark = b.pt + 2;
+    start('eglot-code-actions');
+    await nextRequest(ACTION, doc.uri, 0);
+    await reply(ACTION, [quickfix(single(doc.uri))]);
+    await menu();
+    b.mark = b.pt + 3;
+    Ed.feedKey('RET');
+    await done();
+    assert.equal(note.text, exact, E.echo);
+    assert.match(E.echo, /selection.*changed/i);
+  });
+}
+
 test('inline rename cannot resume after a round trip between windows showing the same source and point', async () => {
   const { note, doc } = await openNote('rename-window', false);
   const here = E.sel, there = Ed.splitWindow(here, 'below');
@@ -280,8 +315,7 @@ test('a quickfix computed for another virtual version is refused, even on an unc
 });
 
 for (const version of ['missing', 'null'] as const) {
-  test(`fence TextDocumentEdit distinguishes a ${version} version`, async t => {
-    t.after(() => Ed.lsp.shutdownAll());
+  test(`fence TextDocumentEdit distinguishes a ${version} version`, async () => {
     const { note, doc, reply } = await openNote(`document-version-${version}`, true);
     const before = note.ver;
     start('eglot-code-action-quickfix');
@@ -303,8 +337,7 @@ for (const [id, name, alias] of [
   ['absolute', 'local file:/ spelling', (uri: string) => uri.replace('file://', 'file:')],
   ['localhost', 'localhost authority', (uri: string) => uri.replace('file://', 'file://localhost')],
 ] as const) {
-  test(`fence WorkspaceEdit accepts the equivalent ${name}`, async t => {
-    t.after(() => Ed.lsp.shutdownAll());
+  test(`fence WorkspaceEdit accepts the equivalent ${name}`, async () => {
     const { note, doc, reply } = await openNote(`uri-equivalent-${id}`, true);
     start('eglot-code-action-quickfix');
     await nextRequest(ACTION, doc.uri, 0);
@@ -323,8 +356,7 @@ for (const [name, alias] of [
   ['duplicate separator', (uri: string) => uri.replace(/\/([^/]+)$/, '//$1')],
   ['duplicate target', (uri: string) => uri.replace('file://', 'file://localhost')],
 ] as const) {
-  test(`fence WorkspaceEdit refuses ${name === 'encoded separator' ? 'an' : 'a'} ${name}`, async t => {
-    t.after(() => Ed.lsp.shutdownAll());
+  test(`fence WorkspaceEdit refuses ${name === 'encoded separator' ? 'an' : 'a'} ${name}`, async () => {
     const { note, doc, reply } = await openNote(`uri-rejected-${name}`, true);
     const before = note.ver, aliased = single(alias(doc.uri));
     const change = name === 'duplicate target' ? { changes: { ...single(doc.uri).changes, ...aliased.changes } } : aliased;

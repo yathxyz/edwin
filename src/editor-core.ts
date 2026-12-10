@@ -4297,12 +4297,20 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   const d = c.draft, b = c.view, source = c.source;
   if (c.failed && c.attempted) return denyExcerpt(b, `The fence command was not applied. ${visitSource(b)}`);
   if (!d || (!d.ops.length && !d.move)) return;
-  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) { c.draft = undefined; return; }
+  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) {
+    discardExcerptDraft(c); d.published?.(); return;
+  }
   const next = parseExcerptDraft(c, d);
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
+  const pt = b.pt, lo = b.restriction?.s, hi = b.restriction?.e;
   for (const [pos, del, ins] of d.ops) hooks.checkEdit?.(source, pos, del.length, ins);
-  d.validate?.();
+  if (d.validate) {
+    if (b.pt !== pt || b.restriction?.s !== lo || b.restriction?.e !== hi)
+      return denyExcerpt(b, 'Fence edit cancelled: the caret or restriction changed during validation');
+    if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
+    d.validate();
+  }
   checkedExcerpt(c);
   const move = d.move;
   if (move && (localTree(source).tree !== move.tree || move.tree.current !== move.from))
@@ -4317,7 +4325,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   c.draft = undefined;
   if (!move && len === oldLen && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.body.rope.slice(start, end))) {
-    d.published?.(); return;
+    d.rollback(); d.published?.(); return;
   }
   const pin = source.pin;
   c.committing = true;
