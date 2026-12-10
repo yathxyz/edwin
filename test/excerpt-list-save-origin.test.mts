@@ -18,6 +18,8 @@ test('only the directly dispatched source save has a publication receipt; its Sc
     Ed.insertText(source, 'again ');
     ev('(define-command (test-programmatic-save) (interactive) (save-buffer))');
     await command('test-programmatic-save'); assert.deepEqual(receipts, [], 'a key that runs Scheme is not a direct save');
+    Ed.insertText(source, 'replay ');
+    await Ed.executeKeys(['C-x', 'C-s']); assert.deepEqual(receipts, [], 'replayed keys do not publish');
     Ed.insertText(source, 'direct ');
     ev(`(setq-local before-save-hook (list (lambda () (with-current-buffer (get-buffer ${JSON.stringify(other.name)}) (save-buffer)))))`);
     await ed.keys('C-x C-s'); assert.deepEqual(receipts, [source.file], E.echo);

@@ -6064,7 +6064,7 @@ function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboa
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
   // Capture before pre-command hooks; no ambient flag for a nested Scheme call,
   // timer or save hook to inherit. Synthetic replay keys cannot mint a receipt.
-  const save = userInput && !E.depth && E.lastKeyReal && L.toFn(def).inputSave
+  const save = userInput && L.toFn(def).inputSave
     ? { frame: E.frame, current: captureListWindow(E.current) } : undefined;
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
@@ -6368,7 +6368,8 @@ function runTimer(fn: () => void) {
     render();
   }
 }
-async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>, recipe?: () => boolean) {
+async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyReadOpts, 'mini' | 'cancel' | 'input'>, recipe?: () => boolean, userInput = false) {
+  const initialSelection = selectionGeneration;
   if (recipe && !recipe()) return message('Tangle key cancelled: its preview changed');
   const cancelledModal = !E.mini && hooks.cancelStaleFenceModal?.();
   // Named dispatch is a fresh command, not another keystroke for the cancelled session.
@@ -6377,7 +6378,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     if (k.valid()) await runCommand(intern(k.name), '', k);
     return;
   }
-  if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), '', undefined, undefined, undefined, true); return; }
+  if (k.startsWith('<cmd:')) { await runCommand(intern(k.slice(5, -1)), '', undefined, undefined, undefined, userInput); return; }
   if (!inBufferEditPlan() && E.frame && globalThis.EdWidgets) {
     const widgetKey = EdWidgets.key(E.frame, k);
     if (widgetKey && await widgetKey) return;
@@ -6402,6 +6403,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.pendingKeys = 'ESC'; if (!E.mini) E.echo = 'ESC-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
         const k2 = await nextKey(continuation);
+        userInput &&= E.lastKeyReal === true;
         requireInputTarget(continuation?.input, continuation?.mini);
         seq = normKey(k2.startsWith('M-') ? k2 : 'M-' + k2);
         continue;
@@ -6411,6 +6413,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
         const k2 = await nextKey(continuation);
+        userInput &&= E.lastKeyReal === true;
         requireInputTarget(continuation?.input, continuation?.mini);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
@@ -6429,7 +6432,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
         return;
       }
-      await runCommand(def, seq, undefined, target, binding?.projected, true);
+      await runCommand(def, seq, undefined, target, binding?.projected, userInput && initialSelection === selectionGeneration);
       return;
     }
   } finally {
@@ -6447,7 +6450,7 @@ async function commandLoop() {
       if (k === DEFERRED_COMMAND) {
         E.running++;
         try { await deferredCommands.shift()!(); } finally { E.running--; }
-      } else if (k !== SENTINEL) await dispatch(k, undefined, opts.recipe);
+      } else if (k !== SENTINEL) await dispatch(k, undefined, opts.recipe, E.lastKeyReal);
     }
     catch (e) { reportError(e); flushReplay(); }
   }
