@@ -36,6 +36,12 @@ A replacement core must also support the editor's extension groups: feature load
 
 `(error "message" irritant ...)` keeps the message and the original irritants. The existing Edwin extensions also accept a condition to re-raise, or a non-string to print as the message. There is no separate “who” argument to remove.
 
+Editor positions are one-based UTF-16 gaps within the accessible buffer.
+In `apply-buffer-edits!` and the checked position and range helpers, markers
+must point into the target buffer; a foreign marker is not an integer offset.
+Batch edit and display-scan ranges must be ordered and accessible.
+`apply-buffer-edits!` also refuses splices that split a surrogate pair.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.

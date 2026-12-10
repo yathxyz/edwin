@@ -21,7 +21,12 @@ const positionNumber = (x: SchemeValue) => x instanceof Ed.Marker ? num(x) : L.S
 const str = (x: SchemeValue): string => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const optNum = (x: SchemeValue, d: number) => L.absent(x) ? d : num(x);
 const clampPos = Ed.clampPoint;
-function pos(b: EdBuffer, x: SchemeValue, number = num) { const p = number(x) - 1; if (p !== clampPos(b, p)) signal('args-out-of-range', x); return p; }
+function pos(b: EdBuffer, x: SchemeValue, number = num) {
+  if (x instanceof Ed.Marker && x.buffer !== b) signal('args-out-of-range', 'Marker belongs to another buffer', x);
+  const p = number(x) - 1;
+  if (p !== clampPos(b, p)) signal('args-out-of-range', x);
+  return p;
+}
 function region(b: EdBuffer, s: SchemeValue, e: SchemeValue, number = num) { const a = pos(b, s, number), z = pos(b, e, number); return a <= z ? [a, z] : [z, a]; }
 
 /* D: plain function.  CMD: interactive command (spec is a string, a JS async function, or '' for none). */
@@ -42,6 +47,8 @@ const checkedEdit = (f: SyncEdit): SyncEdit => args => {
 };
 const defEdit = (name: string, args: string, doc: string, f: SyncEdit) => D(name, args, doc, checkedEdit(f));
 const cmdEdit = (name: string, spec: string, args: string, doc: string, f: SyncEdit) => CMD(name, spec, args, doc, checkedEdit(f));
+defEdit('call-with-checked-text-write', 'THUNK', 'Abort an enclosing mapped edit if synchronous THUNK signals an error.', ([fn]) =>
+  L.callProc(L.toFn(fn), []));
 const getter = L.magic;
 
 /* ---------- variables that reflect editor state ---------- */
@@ -96,7 +103,11 @@ D('eolp', '', 'Non-nil at the end of a line.', () => { const b = cur(); return b
 D('line-beginning-position', '&optional N', 'Position of the start of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.bol(b.rope, b.pt) + 1; b.pt = save; return r; });
 D('line-end-position', '&optional N', 'Position of the end of the line (N-1 lines away).', ([n]) => { const b = cur(), save = b.pt; forwardLine(b, optNum(n, 1) - 1); const r = Ed.eol(b.rope, b.pt) + 1; b.pt = save; return r; });
 alias('pos-bol', 'line-beginning-position'); alias('pos-eol', 'line-end-position');
-D('line-number-at-pos', '&optional POS', 'Line number of POS.', ([p]) => { const b = cur(); return Ed.lineNo(b.rope, L.absent(p) ? b.pt : pos(b, p)); });
+D('line-number-at-pos', '&optional POS ABSOLUTE?', 'Line number of POS. ABSOLUTE? permits positions outside the restriction.', ([p, absolute]) => {
+  const b = cur(), at = L.absent(p) ? b.pt : truthy(absolute) ? num(p) - 1 : pos(b, p);
+  if (at < 0 || at > b.rope.length) return signal('args-out-of-range', p);
+  return Ed.lineNo(b.rope, at);
+});
 D('count-lines', 'START END', 'Number of lines between START and END.', ([s, e]) => {
   const b = cur(), [a, z] = region(b, s, e); if (a === z) return 0;
   let n = 0; for (let k = a; k < z; k++) if (b.rope.at(k) === '\n') n++;
@@ -426,13 +437,26 @@ Ed.pushKill = (text: string) => {
   if (ring.length >= limit) ring.length = limit - 1;
   ring.unshift(text); E.killIdx = 0;
 };
-function toClipboard(s: string) { if (!globalThis.EdCursors?.secondary()) host.setClipboard(s); }
-D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => { const text = str(s); Ed.pushKill(text); toClipboard(text); return false; });
+function toClipboard(b: EdBuffer, s: string) {
+  if (!globalThis.EdCursors?.secondary()) Ed.afterTextPublication(b, () => host.setClipboard(s));
+}
+function setKill(f: (b: EdBuffer) => void) {
+  const b = cur();
+  if (globalThis.EdCursors?.replaying()) f(b);
+  else Ed.afterMappedEdit(b, () => f(b));
+  return false;
+}
+D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => {
+  const text = str(s);
+  return setKill(b => { Ed.pushKill(text); toClipboard(b, text); });
+});
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
   const text = str(s);
-  if (!E.killRing.length) Ed.pushKill(text);
-  else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
-  toClipboard(E.killRing[0]); return false;
+  return setKill(b => {
+    if (!E.killRing.length) Ed.pushKill(text);
+    else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
+    toClipboard(b, E.killRing[0]);
+  });
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
 D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #f outside a list.', ([count]) => {
@@ -453,79 +477,31 @@ D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #
   });
   return r ? r[1] + 1 : false;
 });
-cmdEdit('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e);
-  const text = b.rope.slice(a, z);
-  if (b.readOnly && !E.inhibitRO) {
-    if (!b.excerpt && !b.excerptList && !Ed.listLanguageDisplay(b)) L.call('kill-new', [text]);
-    signal('buffer-read-only', b);
-  }
-  const before = num(e) < num(s);
-  Ed.deleteText(b, a, z);
-  const append = E.lastCommand === intern('kill-region');
-  Ed.afterMappedEdit(b, () => {
-    if (append && E.killRing.length) L.call('kill-append', [text, bool(before)]);
-    else L.call('kill-new', [text]);
-  });
-  E.thisCommand = intern('kill-region'); b.markActive = false; return false;
-});
-CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without deleting it.', ([s, e]) => {
-  const b = cur(), [a, z] = region(b, s, e); L.call('kill-new', [b.rope.slice(a, z)]); b.markActive = false; return false;
-});
-alias('copy-region-as-kill', 'kill-ring-save');
-/* Evil may clamp point after a Normal-state yank; keep the actual inserted range for yank-pop. */
-let lastYank: { buffer: EdBuffer; start: number; end: number; ver: number; valid: (() => boolean) | null } | null = null;
-function insertYank(text: string) {
-  const b = cur(), start = b.pt;
-  b.mark = start;
-  Ed.insertText(b, text);
-  lastYank = null;
-  if (b.excerpt || b.excerptList || E.frame?.backend?.clipboard) {
-    const end = b.pt;
-    const occ = Ed.listOccurrence(b);
-    Ed.afterTextPublication(b, () => {
-      const current = occ && b.excerptList?.occurrence(occ.id);
-      if (occ && !current) return;
-      const shift = occ && current ? current.base - occ.base : 0;
-      lastYank = { buffer: b, start: start + shift, end: end + shift, ver: b.ver, valid: Ed.captureFenceTarget() };
-    });
-  }
-  E.thisCommand = intern('yank');
+D('after-mapped-edit!', 'THUNK', 'Run THUNK after a successful mapped text command, or immediately outside one.', ([fn]) => {
+  const thunk = L.toFn(fn);
+  Ed.afterMappedEdit(cur(), () => { L.callProc(thunk, []); });
   return false;
-}
-function yankText(text: string) {
-  if (E.killRing[0] !== text) Ed.pushKill(text);
-  else E.killIdx = 0;
-  return insertYank(text);
-}
-Ed.yankText = yankText;
-const yankSelection = (selection: EdClipboardSelection) => Ed.display.readClipboard(selection, text => text ? yankText(text) : false);
-CMD('system-clipboard-yank', '*', '', 'Insert text from the native system clipboard.', () => yankSelection('clipboard'));
-CMD('primary-yank', '*', '', 'Insert text from the native primary selection.', () => yankSelection('primary'));
+});
 
-CMD('yank', '*P', '&optional ARG', 'Insert the system clipboard or the most recent kill; leave the mark at the start.', ([a]) => {
-  const local = () => {
-    if (!E.killRing.length) signal('error', 'Kill ring is empty');
-    E.killIdx = truthy(a) && typeof a === 'number' ? a - 1 : 0;
-    return insertYank(E.killRing[E.killIdx % E.killRing.length]);
-  };
-  if (truthy(a) || !E.frame?.backend?.clipboard || globalThis.EdCursors?.replaying()) return local();
-  E.thisCommand = false; // A canceled read did not yank anything.
-  return Ed.display.readClipboard('clipboard', text => text ? yankText(text) : local());
-});
-CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earlier kill.', ([n]) => {
-  if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
-  const b = cur(), last = lastYank;
-  let s, e;
-  if ((last || b.excerpt || b.excerptList || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
-    if (!last || last.buffer !== b || last.ver !== b.ver || (last.valid && !last.valid()))
-      return signal('user-error', 'The last yank is no longer here');
-    s = last.start; e = last.end;
-  } else { s = Math.min(b.pt, b.mark!); e = Math.max(b.pt, b.mark!); }
-  Ed.deleteText(b, s, e); b.pt = s; b.mark = s;
-  E.killIdx = (E.killIdx + optNum(n, 1)) % E.killRing.length;
-  return insertYank(E.killRing[E.killIdx]);
-});
+D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring.', () => E.killRing.length);
+getter('kill-ring-index', () => E.killIdx, v => { E.killIdx = num(v); });
+D('%push-kill!', 'TEXT', 'Remember TEXT in the current kill ring without writing to the clipboard.', ([text]) => { Ed.pushKill(str(text)); return false; });
+
+const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable.', ([selection]) =>
+  clipboardText(selection, false) as SchemeValue);
+function clipboardText(selection: SchemeValue, suspend: boolean) {
+  const clipboard = E.frame?.backend?.clipboard;
+  const name = selection === intern('clipboard') ? 'clipboard' : selection === intern('primary') ? 'primary' :
+    signal('wrong-type-argument', 'Expected clipboard or primary', selection);
+  if (!clipboard || name === 'primary' && !clipboard.primary) return false;
+  if (!suspend) return signal('cannot-block', 'Reading the native clipboard requires a cooperative command');
+  return Ed.display.readClipboard(name, text => text || false);
+}
+readClipboard.gen = function* ([selection]) {
+  const text = clipboardText(selection, L.S.canSuspendHere());
+  return text instanceof Promise ? (yield new L.S.Block(text, 'read-clipboard')) as SchemeValue : text;
+};
+Ed.yankText = text => { L.call('emacs--yank-clipboard-text', [text]); };
 
 /* ---------- buffers ---------- */
 D('current-buffer', '', 'The current buffer.', () => cur());
@@ -2289,10 +2265,28 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
-  if (!L.absent(iterator)) requireReplacementSource(cur());
+D('capture-buffer-edit-target', '', 'Capture the current window, buffer, revision and accessible bounds for a later checked edit.', () => Ed.captureBufferEditTarget());
+D('buffer-edit-target-live?', 'TARGET', 'Whether the same buffer, accessible revision and window still own TARGET.', ([target]) =>
+  Ed.isBufferEditTarget(target) && target.live());
+D('replaying-cursors?', '', 'Non-#f while a command is visiting the editing cursors.', () => !!globalThis.EdCursors?.replaying());
+D('editing-cursor-id', '', 'Stable ID of the cursor currently executing code, or 0 for the primary cursor.', () =>
+  globalThis.EdCursors?.editingCursorId() ?? 0);
+D('after-buffer-edit!', 'THUNK', 'Run THUNK synchronously after publication of the current text edit. Does not run for a discarded draft.', ([fn]) => {
+  const thunk = L.toFn(fn);
+  Ed.afterTextPublication(cur(), () => { L.callProc(thunk, []); });
+  return false;
+});
+const checkedReplay = D('call-with-buffer-edit-plan!', 'THUNK', 'Run THUNK in a private editing draft and publish its text as one checked edit if it succeeds.', () => cannotBlock('call-with-buffer-edit-plan!')) as SchemeProcedure;
+checkedReplay.gen = function* ([fn]) {
+  if (!L.S.canSuspendHere()) return cannotBlock('call-with-buffer-edit-plan!');
+  const thunk = L.toFn(fn), plan = Ed.beginBufferEditPlan();
+  try { const result = yield* L.S.applyG(thunk, []); plan.commit(); return result; }
+  finally { plan.close(); }
+};
+defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoint #(BEG END TEXT) splices as one change. TARGET is a captured edit target or a search iterator. An empty insertion validates its site without editing. Pinned fence edits use the checked mapped writer. PLACE is a synchronous thunk run after staging or splicing, before ordinary change observers.', ([edits, target, place]) => {
+  if (!L.absent(target) && !Ed.isBufferEditTarget(target)) requireReplacementSource(cur());
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
-  const pin = L.absent(iterator) ? undefined : Ed.searchEditPin(iterator);
+  const pin = L.absent(target) ? undefined : Ed.isBufferEditTarget(target) ? target : Ed.searchEditPin(target);
   const b = pin?.buffer ?? cur(), patches: EdCursorPatch[] = [];
   let start = -1, end = 0, delta = 0;
   for (const row of edits) {
@@ -2300,11 +2294,11 @@ defEdit('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(B
     const a = pos(b, row[0], positionNumber), z = pos(b, row[1], positionNumber), text = str(row[2]);
     if (z < a || a < end || a <= start) return signal('user-error', 'Edit ranges are reversed, overlapping or unordered');
     start = a; end = z;
-    if (z === a && !text) continue;
     patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
     delta += text.length - (z - a);
   }
-  Ed.applyBufferEdits(b, patches, pin);
+  const finish = L.absent(place) ? undefined : L.toFn(place);
+  Ed.applyBufferEdits(b, patches, pin, finish && (() => { L.callProc(finish, []); }));
   return false;
 });
 
@@ -2521,6 +2515,7 @@ for (const [a, b] of [['bob?', 'bobp'], ['eob?', 'eobp'], ['bol?', 'bolp'], ['eo
 D('buffer-file-name', '[buffer]', 'Name of the file BUFFER visits, or #f.', ([b]) => Ed.toBuffer(b === undefined ? false : b).file ?? false);
 D('brain-note-buffer?', '', 'Non-nil if the current buffer saves to brain rather than to a file.', () => !!cur().brainNote);
 D('buffer-read-only?', '[buffer]', '#t if BUFFER is read-only.', ([b]) => Ed.toBuffer(b === undefined ? false : b).readOnly);
+D('buffer-narrowed?', '', 'Is the current buffer restricted, even if the restriction spans its entire text?', () => !!cur().restriction);
 D('set-buffer-read-only!', 'flag [buffer]', 'Make the buffer read-only or not.', ([f, b]) => { Ed.toBuffer(b === undefined ? false : b).readOnly = truthy(f); return false; });
 D('major-mode', '[buffer]', 'The major mode of BUFFER as a symbol.', ([b]) => intern(Ed.toBuffer(b === undefined ? false : b).mode));
 D('buffer-mode-name', '[BUFFER]', 'Human-readable name of BUFFER’s major mode.', ([b]) => { const mode = Ed.toBuffer(b).mode; return Ed.MODE_NAMES[mode] || mode; });
@@ -2548,6 +2543,7 @@ D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER 
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });
 D('marker-buffer', 'marker', 'The buffer MARKER points into, or #f.', ([m]) => toMarker(m, 'marker-buffer').buffer || false);
+D('marker-deleted?', 'MARKER', 'Whether an edit deleted the position tracked by MARKER.', ([m]) => !!toMarker(m, 'marker-deleted?').dead);
 D('marker-insertion-type', 'marker', '#t if MARKER advances past text inserted at it.', ([m]) => toMarker(m, 'marker-insertion-type').type === 'after');
 D('set-marker-insertion-type', 'marker type', 'TYPE non-#f makes MARKER advance past text inserted at it; #f keeps it before.', ([m, t]) => { toMarker(m, 'set-marker-insertion-type').type = markerType(t); return t; });
 
@@ -3111,7 +3107,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
@@ -3155,9 +3151,10 @@ Ed.prepareBrowserConfig = async () => {
 };
 const savedConfig = (name: string) => host.asyncFiles ? browserConfig.get(name)?.text ?? null
   : host.files ? null : Ed.Store.get(name);
+const missingConfig = (name: string) => `Missing shipped Scheme file: ${name}`;
 function loadConfig(name: string, lazy?: string | boolean) {
   const saved = savedConfig(name), orig = shipped(name);
-  if (orig === null) return null;
+  if (orig === null) return missingConfig(name);
   const text = saved ?? orig;
   if (!lazy) {
     const b = Ed.getBufferCreate(name);
@@ -3294,6 +3291,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   const errors = [];
   if (browserConfigError) errors.push(browserConfigError);
   for (const [name, lazy] of CONFIG) {
+    if (host.bootIncludes && !host.bootIncludes(name)) continue;
     if (lazy === 'after-snapshot' && opts.deferUserInit) {
       (deferredConfig ??= []).push(name);
       continue;
@@ -3306,7 +3304,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
         CMD(markdownMode, '', '', 'Switch the current buffer to Markdown mode.', () => switchMajorMode(cur(), markdownMode));
         try { for (const lib of markdownLibraries) L.call('require', [intern(lib)]); }
         catch (e) { errors.push(`Error loading Markdown libraries: ${Ed.errorText(e)}`); }
-      }
+      } else errors.push(missingConfig(name));
       continue;
     }
     const err = loadConfig(name, lazy || servedBoot);

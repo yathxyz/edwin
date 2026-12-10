@@ -122,6 +122,7 @@ in
   # Edwin's editing core in Node with no browser and no page stand-ins (step E0 of the edwind plan).
   edwin-headless = suite "headless" [
     "headless.test.mts"
+    "shipped-scheme.test.mts"
     "search-matches.test.mts"
     "fuzzy.test.mts"
     "minibuffer-review.test.mts"

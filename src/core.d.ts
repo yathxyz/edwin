@@ -795,6 +795,16 @@ type EdEditOp = [pos: number, del: number | string, ins: string];
 /* An edit applied: the removed text itself. */
 type EdAppliedOp = [pos: number, del: string, ins: string];
 
+interface EdBufferEditTarget extends EdBufferEditPin, SchemeForeign {
+  live(): boolean;
+}
+interface EdBufferEditPin {
+  readonly buffer: EdBuffer;
+  readonly version: number;
+  readonly normalizeNewlines?: boolean;
+  validate(staged?: boolean): void;
+}
+
 interface EdMarker extends SchemeForeign {
   buffer: EdBuffer | null;
   pos: number | null;
@@ -1493,7 +1503,7 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null; replaced: (string | null)[] } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -1512,7 +1522,6 @@ interface EdState {
   leaderKey?: string;
   /* stack.ts and others */
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
-  printed?: unknown;
   bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }
@@ -1714,6 +1723,11 @@ interface EdApi {
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
+  captureBufferEditTarget(): EdBufferEditTarget;
+  isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;
+  beginBufferEditPlan(): { commit(): void; close(): void };
+  inBufferEditPlan(b?: EdBuffer): boolean;
+  requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
@@ -2447,6 +2461,8 @@ interface EdHost {
   pageStorage?: EdHostStorage;
   /* the shipped Scheme file NAME, the user's own, and a file by path (null: none) */
   config(name: string): string | null;
+  /* A self-contained embed uses only the boot files bundled by its exporter. Full hosts omit this filter. */
+  bootIncludes?(name: string): boolean;
   userConfig(name: string): string | null;
   readFile(p: string): string | null;
   loadLocalImage?(path: string): Promise<EdInlineImageLoadResult>;
@@ -2791,6 +2807,8 @@ interface EdDisplayApi {
 /* An Evil range: [beg, end, type]. */
 type EdRange = [beg: number, end: number, type: 'char' | 'inclusive' | 'exclusive' | 'line' | 'block' | string];
 
+interface EdInsertFinish { callback: SchemeProcedure; anchors: EdMarker[]; origin: number }
+
 /* evil-core.ts; evil-ex.ts adds exExecute. */
 interface EvilCoreApi {
   stateOf(b?: EdBuffer | null): EdEvilState | null;
@@ -2802,10 +2820,9 @@ interface EvilCoreApi {
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
   firstNonBlank(t: EdText, p: number): number;
-  blockRanges(b: EdBuffer, beg: number, end: number): [number, number][];
   pushJump(b: EdBuffer, pos?: number): void;
   exitVisual(b: EdBuffer): void;
-  enterInsert(b: EdBuffer, count?: number, open?: unknown, block?: unknown): void;
+  enterInsert(b: EdBuffer, count?: number, open?: boolean): void;
   defvar: LispApi['defvar'];
   D: LispApi['D'];
   CMD: LispApi['CMD'];
@@ -2820,7 +2837,6 @@ interface EvilCoreApi {
 interface EvilExApi {
   vimRegex(pat: string): RegExp;
   exExecute(line: string): Promise<unknown>;
-  parseRange(b: EdBuffer, s: string): unknown;
   resolveEx(name: string): unknown;
 }
 /* complete.ts: the in-buffer completion popup (corfu). */

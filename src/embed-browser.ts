@@ -51,6 +51,7 @@ function embedHost(box: HTMLElement): EdHost {
       iterKeys: () => storage.keys(),
     },
     config: name => Object.hasOwn(embedSources, name) ? embedSources[name] : null,
+    bootIncludes: name => Object.hasOwn(embedSources, name),
     userConfig: () => null, readFile: () => null,
     page: {
       getAttr: name => attrs.get(name), setAttr(name, value) { attrs.set(name, value); },

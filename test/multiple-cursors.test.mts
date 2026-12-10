@@ -314,7 +314,7 @@ test('cursor queries in a thunk do not merge it with itself and a buffer switch 
   ed.eval(`(get-buffer-create "${other}")
     (for-each-cursor (lambda () (if (= (point) 5) (set-buffer "${other}") (insert "!"))))`);
   assert.equal(ed.text(), '', 'the remaining thunk must not run in the new current buffer');
-  assert.equal(start.text, 'abcdef!');
+  assert.equal(start.text, 'abcdef', 'losing the target discards every visit, including the primary');
 });
 
 test('Vim C-o $ returns every cursor to the end before Insert resumes', async () => {

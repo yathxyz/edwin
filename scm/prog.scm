@@ -205,10 +205,16 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
                         query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
+                        evil-ex-global evil-ex-vglobal evil-ex-print
                         evil-search-forward evil-search-backward evil-search-next evil-search-previous
                         evil-search-word-forward evil-search-word-backward
                         occur highlight-all
                         completion-at-point corfu-next corfu-previous corfu-insert corfu-quit yas-expand yas-insert-snippet))
+
+(define (excerpt-list-block-commands)
+  "Visual block plans that need both displayed corners in a raw excerpt list."
+  '(evil-delete evil-change evil-upcase evil-downcase evil-invert-case evil-rot13
+                evil-replace-region evil-visual-paste))
 
 ;;;; Formatters: format-buffer (SPC b f, src/format.ts) runs the buffer's mode's formatter
 

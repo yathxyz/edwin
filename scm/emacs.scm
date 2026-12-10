@@ -222,19 +222,6 @@ minibuffer aside."
 
 ;;;; Lines and editing
 
-(define-command (kill-line #!optional arg)
-  "Kill the rest of the line.  If only blanks remain, kill the newline too.
-With a numeric prefix ARG, kill that many whole lines."
-  (interactive "*P")
-  (kill-region (point)
-               (or (%list-kill-line-end (and arg (prefix-numeric-value arg)))
-                   (begin
-                     (cond (arg (forward-line (prefix-numeric-value arg)))
-                           ((eobp) (signal 'end-of-buffer))
-                           ((looking-at "[ \t]*$") (forward-line 1))
-                           (else (end-of-line)))
-                     (point)))))
-
 (define-command (newline #!optional n)
   "Insert N newlines.  In Scheme buffers, indent the new line, and inside a ; comment go on with it; where the
 buffer's grammar has indent rules, indent it by the tree."
@@ -296,13 +283,6 @@ of a line, swap the two characters before point."
   (interactive "*")
   (delete-horizontal-space)
   (insert " "))
-
-(define-command (zap-to-char n char)
-  "Kill up to and including the Nth next occurrence of CHAR."
-  (interactive "*p\ncZap to char: ")
-  (kill-region (point)
-               (begin (search-forward (char->string char) #f #f n)
-                      (point))))
 
 ;;;; Comment syntax per mode
 

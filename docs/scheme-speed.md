@@ -824,3 +824,98 @@ and sample counts as above; median (p95) milliseconds:
 
 The 400-change Ex cases reached 20–28 ms p95 in an earlier run of the
 review changes; the byte-preserving commit still runs as one atomic batch.
+
+## Ex addresses and global replay
+
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE ex`.
+Node 24, 200 lines, 100 matches, 21 samples after four warm-ups. Median
+(p95) milliseconds from RET to completion, `e49b347` → checked replay:
+
+| Ex operation | Direct | Generator |
+|---|---:|---:|
+| `/keep/` address | 0.119 (0.444) → 0.311 (2.187) | 0.117 (0.344) → 0.311 (0.657) |
+| `g/^drop/p` | 1.640 (3.064) → 3.041 (16.109) | 1.200 (3.120) → 2.592 (7.930) |
+| `g/^drop/d` | 3.325 (7.105) → 6.429 (12.519) | 3.137 (6.847) → 4.334 (11.864) |
+
+Direct global print crossed 16 ms at p95, not at the median. Line batches
+reuse the deadline-aware iterator's safe local or worker matcher and share
+a 500 ms search budget. Matching and nested replay give the input loop turns;
+the clock above includes those turns. Print needs no edit draft; modifying
+commands publish one checked change or discard the draft on failure.
+
+Step 7 rebase, same benchmark and sample counts: 200-row global print was
+3.066 / 19.615 ms p50 / p95 in direct mode and 2.545 / 6.173 ms in generator
+mode. Returning line ends in the scan batch gave 2.962 / 19.180 and
+1.684 / 3.982 ms. Also skipping per-line capture assembly gave 1.912 / 19.450
+and 1.061 / 4.097 ms. Neither brought direct p95 below 16 ms; the print
+path was left unchanged.
+
+The later review used 2,000 alternating hit/miss lines (1,000 matches):
+`node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts MODE ex-2k`
+and `ex-worker-2k`. Node 24, four warm-ups and 21 samples. Times below are
+p50 / p95 milliseconds, `f0ff86c` → review patch:
+
+| Ex operation | Direct | Generator |
+|---|---:|---:|
+| Regexp address | 0.301 / 1.937 → 0.327 / 1.548 | 0.272 / 0.820 → 0.287 / 0.679 |
+| Global print | 26.205 / 43.261 → 19.851 / 26.245 | 13.954 / 33.309 → 9.638 / 19.581 |
+| Global delete | 58.989 / 131.368 → 23.167 / 36.770 | 34.864 / 61.223 → 14.472 / 31.774 |
+| Global print, worker-only regexp | 128.216 / 157.762 → 16.032 / 20.725 | 102.461 / 156.822 → 11.661 / 21.526 |
+
+Plain delete batches original row ranges; the last row still uses the line
+operator. Print reuses the scanned line ends. Worker-only patterns now test
+bounded batches of independent lines. The 500 ms timeout did not occur on
+these inputs. Span composition can still be quadratic and print still reads
+one substring per hit. Before the Scheme move, `main-15` plain print/delete
+medians were 7.823 / 23.982 ms direct and 7.275 / 26.213 ms generator; that
+implementation did not bound regexp execution on the editor thread.
+
+## Visual blocks
+
+`node --random-seed=1 --no-concurrent-recompilation test/rectangle-bench.mts MODE`.
+Median milliseconds, `e49b347` → checked edits; selection setup is outside the clock.
+The `c` and `A` measurements include typing and Escape, not just one key.
+
+| Operation | Direct, 12 rows | Direct, 200 rows | Generator, 12 rows | Generator, 200 rows |
+|---|---:|---:|---:|---:|
+| Change, type, Escape | 0.513 → 0.795 | 2.451 → 1.655 | 0.754 → 0.578 | 2.744 → 1.572 |
+| Append, type, Escape | 0.199 → 0.389 | 0.479 → 0.623 | 0.233 → 0.447 | 0.416 → 0.900 |
+| Block put | 0.807 → 0.633 | 2.963 → 2.604 | 0.385 → 0.313 | 1.941 → 1.371 |
+
+Across these workloads the highest new p95 was 11.769 ms (generator,
+200-row put). Block change and insert keep ordinary first-row Insert keys;
+Escape checks and commits the replicated rows as a batch.
+
+## Kill and put
+
+Node 24 headless key dispatch on short text, `e49b347` → checked edits.
+Median milliseconds; range or register setup was outside the clock and
+the benchmark checked the resulting text after each sample.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| Kill region | 0.027 → 0.048 | 0.026 → 0.072 |
+| Yank | 0.022 → 0.102 | 0.023 → 0.092 |
+| Yank-pop | 0.023 → 0.065 | 0.029 → 0.067 |
+| Put after | 0.104 → 0.133 | 0.096 → 0.087 |
+| Put before | 0.055 → 0.109 | 0.056 → 0.087 |
+| Visual put | 0.205 → 0.226 | 0.199 → 0.188 |
+| Final-line put | 0.095 → 0.108 | 0.063 → 0.078 |
+
+These are local register operations, not desktop clipboard grant latency.
+Yank-pop checks the exact published range, window and revision. A protected
+replacement does not delete the previous yank or rotate the ring.
+
+The review benchmark `node --random-seed=1 --no-concurrent-recompilation
+test/excerpt-list-cursor-bench.mts MODE` timed `C-w` on 200 disjoint selected
+ranges in one editable occurrence (four warm-ups, 21 samples). Setup is not
+timed; each sample checks the source text and single undo group.
+
+| 200 cursors | `f0ff86c` p50 / p95 | Review patch p50 / p95 |
+|---|---:|---:|
+| Direct | 11.899 / 20.358 ms | 6.826 / 13.340 ms |
+| Generator | 12.928 / 19.640 ms | 7.712 / 22.180 ms |
+
+Private visits reuse a marker set and track explicit rebindings. The same
+workload traversed 399,000 view-marker entries on both older revisions and
+799 after the fix. Generator p95 remains above 16 ms; its median fell.

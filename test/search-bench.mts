@@ -1,4 +1,4 @@
-// Node 24: node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts direct|gen [isearch|replace|evil]
+// Node 24: node --random-seed=1 --no-concurrent-recompilation test/search-bench.mts direct|gen [isearch|replace|evil|reports|ex|ex-2k|ex-worker-2k]
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
@@ -6,7 +6,7 @@ const [mode, group = 'isearch'] = process.argv.slice(2);
 assert.ok(mode === 'direct' || mode === 'gen');
 const root = process.env.EDWIN_ROOT;
 const { startEdwin }: typeof import('./headless.mts') = await import(root ? pathToFileURL(`${root}/test/headless.mts`).href : './headless.mts');
-const { Ed, E, keys, eval: ev } = await startEdwin({ mode, workers: false });
+const { Ed, E, keys, eval: ev } = await startEdwin({ mode, workers: group === 'ex-worker-2k' });
 const b = E.current;
 
 async function measure(name: string, prepare: () => void | Promise<void>, step: () => Promise<void>, check: () => void, finish?: () => Promise<void>) {
@@ -79,4 +79,20 @@ if (group === 'isearch') {
     () => assert.equal(Ed.miniCandidates().length, rows), () => keys('C-g'));
   await measure('highlight-all (400 spans)', () => ready('highlight-all'), () => keys('RET'),
     () => assert.equal(Ed.searchPaint.get(E.sel)?.spans.length, 2 * rows));
+} else if (group === 'ex' || group === 'ex-2k' || group === 'ex-worker-2k') {
+  const rows = group === 'ex' ? 200 : 2000, hits = rows / 2, text = 'drop this\nkeep this\n'.repeat(hits);
+  const prepare = async (command: string) => {
+    b.text = text; b.pt = 0; ev('(evil-normal-state)');
+    await keys(`: ${[...command].join(' ')}`);
+  };
+  const checkPrint = () => assert.equal(E.echo, Array(hits).fill('drop this').join('\n'));
+  if (group === 'ex-worker-2k') {
+    await measure(`Ex global print (worker, ${rows} lines, ${hits} matches)`, () => prepare(String.raw`g/dr\zsop/p`), () => keys('RET'), checkPrint);
+  } else {
+    await measure(`Ex regexp address (${rows} lines)`, () => prepare('/keep/'), () => keys('RET'),
+      () => assert.equal(b.pt, text.indexOf('keep')));
+    await measure(`Ex global print (${rows} lines, ${hits} matches)`, () => prepare('g/^drop/p'), () => keys('RET'), checkPrint);
+    await measure(`Ex global delete (${rows} lines, ${hits} matches)`, () => prepare('g/^drop/d'), () => keys('RET'),
+      () => assert.equal(b.text, 'keep this\n'.repeat(hits)));
+  }
 } else assert.fail(`unknown group ${group}`);

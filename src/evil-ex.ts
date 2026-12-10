@@ -33,7 +33,7 @@ const L: LispApi = globalThis.L, Ed: EdApi = globalThis.Ed, E = Ed.E, H = Ed.hoo
 const { intern, NIL, signal, pr, arr, listOf, truthy, Sym } = L;
 const bool = (b: unknown) => !!b, T = true;
 const { D, CMD, put, stateOf, setState, textToKeys, firstNonBlank } = EC;
-const { bol, eol, lineNo, lastLineStart, lineStartOf } = Ed;
+const { bol, eol, lineNo, lineStartOf } = Ed;
 const cur = () => E.current;
 /* The flags \v and \c set as a pattern is converted. */
 interface EvilReState { very: boolean; icase: boolean | null }
@@ -191,121 +191,36 @@ function resolveEx(name: string) {
   const tab = exTable();
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
-function lastLine(t: EdText) { return lineNo(t, lastLineStart(t)); }
-async function regexpAddress(b: EdBuffer, pat: string, from: number, dir: 1 | -1) {
-  const validate = addressTarget(b);
-  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
-  const last = lineStartOf(t, lastAccessibleLine(b));
-  const lastGap = Math.min(eol(t, last), hi);
-  const pattern = L.call('search-compile', [pat, intern('vim'), L.get('evil-ex-search-case')]);
-  const expires = performance.now() + 500;
-  for (const start of [dir > 0 ? Math.max(lo, from) : Math.min(lastGap, from - 1), dir > 0 ? lo : lastGap]) {
-    validate();
-    if (start < lo || start > lastGap) continue;
-    const iterator = L.call('search-open', [pattern, lo + 1, hi + 1, start + 1, dir]);
-    try {
-      for (;;) {
-        const ms = expires - performance.now();
-        if (ms <= 0) return signal('search-timeout', 'Search timed out');
-        const [status, rows] = await Ed.callWithEditorIO(intern('search-next'), [iterator, 1, ms]) as [SchemeValue, EdSearchRow[]];
-        if (rows.length) {
-          const at = rows[0][0] - 1;
-          if (at <= lastGap) return lineNo(t, at);
-          break; // A forward hit at the phantom line after the final LF.
-        }
-        if (status === intern('done')) break;
-        await Ed.yieldCommand();
-      }
-    } finally { L.call('search-close!', [iterator]); }
-  }
-  return signal('user-error', `E486: Pattern not found: ${pat}`);
-}
-type Address = { line: number; i: number } | null;
-function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): Address | Promise<Address> {
-  const t = b.rope;
-  let line: number | null = null;
-  const c = s[i];
-  if (/[0-9]/.test(c)) { let j = i; while (/[0-9]/.test(s[j])) j++; line = +s.slice(i, j); i = j; }
-  else if (c === '.') { line = curLine; i++; }
-  else if (c === '$') { line = lastAccessibleLine(b); i++; }
-  else if (c === "'") {
-    const mk = s[i + 1]; i += 2;
-    const pos = b.marks[mk === "'" ? '`' : mk];
-    if (pos === undefined) signal('user-error', 'E20: Mark not set');
-    line = lineNo(t, Math.min(pos!, t.length));
-  } else if (c === '/' || c === '?') {
-    let j = i + 1, pat = '';
-    while (j < s.length && s[j] !== c) { if (s[j] === '\\' && s[j + 1] === c) { pat += c; j += 2; continue; } pat += s[j++]; }
-    i = j < s.length ? j + 1 : j;
-    if (!pat) pat = E.search.pattern || '';
-    const start = lineStartOf(t, curLine);
-    return regexpAddress(b, pat, c === '/' ? eol(t, start) + 1 : start, c === '/' ? 1 : -1)
-      .then(result => addressOffsets(s, i, result));
-  } else if (c === '+' || c === '-') line = curLine;
-  if (line === null) return null;
-  return addressOffsets(s, i, line);
-}
-function addressOffsets(s: string, i: number, line: number): NonNullable<Address> {
-  while (s[i] === '+' || s[i] === '-') {
-    const sign = s[i] === '+' ? 1 : -1; i++;
-    let j = i; while (/[0-9]/.test(s[j])) j++;
-    line += sign * (j > i ? +s.slice(i, j) : 1); i = j;
-  }
-  return { line, i };
-}
-async function parseRange(b: EdBuffer, s: string): Promise<{ lines: [number, number] | null; i: number }> {
-  const t = b.rope;
-  let i = 0, curLine = lineNo(t, b.pt);
-  while (s[i] === ' ' || s[i] === ':') i++;
-  if (s[i] === '%') return { lines: [b.restriction ? lineNo(t, b.restriction.s) : 1, lastAccessibleLine(b)], i: i + 1 };
-  const a = await parseAddress(b, s, i, curLine);
-  if (!a) return { lines: null, i };
-  i = a.i;
-  if (s[i] === ',' || s[i] === ';') {
-    if (s[i] === ';') curLine = a.line;
-    const z = await parseAddress(b, s, i + 1, curLine);
-    if (z) return { lines: [a.line, z.line], i: z.i };
-    return { lines: [a.line, curLine], i: i + 1 };
-  }
-  return { lines: [a.line, a.line], i };
-}
-function lastAccessibleLine(b: EdBuffer) {
-  const q = b.restriction;
-  return q ? lineNo(b.rope, Math.max(q.s, q.e - 1)) : lastLine(b.rope);
-}
-function checkLines(b: EdBuffer, lines: [number, number]): [number, number] {
-  let [l1, l2] = lines;
-  if (l1 > l2) [l1, l2] = [l2, l1];
-  const last = lastAccessibleLine(b);
-  if (l1 < (b.restriction ? lineNo(b.rope, b.restriction.s) : 0) || l2 > last) signal('user-error', 'E16: Invalid range');
-  return [Math.max(1, l1), Math.max(1, l2)];
-}
-function addressTarget(b: EdBuffer) {
-  const generation = Ed.inputGeneration(), fence = Ed.captureFenceTarget(), version = b.ver, restriction = b.restriction, point = b.pt;
-  return () => {
-    if (cur() !== b || Ed.inputGeneration() !== generation || (fence ? !fence() : Ed.captureFenceTarget())) Ed.quietQuit();
-    if (b.ver !== version || b.restriction !== restriction || b.pt !== point)
-      signal('search-stale', 'Ex address target changed');
-  };
-}
+// :!COMMAND takes its entire tail as the shell line.
+const commandName = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
-  if (s[0] === '(') { await L.call('%eval-scheme-in-frame', [s]); return; }
+  if (s[0] === '(') {
+    if (Ed.inBufferEditPlan()) signal('user-error', 'Evaluation is not available in a checked buffer replay');
+    await L.call('%eval-scheme-in-frame', [s]); return;
+  }
   const b = cur();
-  const validate = addressTarget(b);
-  const r = await parseRange(b, s);
-  validate();
-  const command = s.slice(r.i).replace(/^\s+/, '');
+  // Named commands cannot start with a line address. In particular, replaying
+  // the same named command over many lines does not enter the address reader.
+  const c = s.charCodeAt(0), named = c >= 65 && c <= 90 || c >= 97 && c <= 122;
+  let range: [number, number] | false = false, i = 0;
+  if (!named) {
+    const pin = Ed.captureBufferEditTarget(), point = b.pt;
+    [range, i] = await Ed.callWithEditorIO(intern('ex-parse-range'), [s]) as [false | [number, number], number];
+    pin.validate();
+    if (b.pt !== point) signal('search-stale', 'Ex address target changed');
+  }
+  const checked = (rows: [number, number]) => L.call('ex-check-lines', [rows]) as [number, number];
+  const command = s.slice(i).replace(/^\s+/, '');
   if (!command || command === '|') {
-    const lines = r.lines && checkLines(b, r.lines);
-    if (!lines) return;
+    if (!range) return;
+    const [, end] = checked(range);
     EC.pushJump(b, b.pt);
-    b.pt = firstNonBlank(b.rope, lineStartOf(b.rope, lines[1] === 0 ? 1 : lines[1]));
+    b.pt = Ed.clampPoint(b, firstNonBlank(b.rope, lineStartOf(b.rope, end)));
     return;
   }
-  /* :!COMMAND: all that follows the ! is the shell line, whatever its first character. */
-  const m = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/.exec(command);
+  const m = commandName.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
   let name = m![1], rest = command.slice(name.length);
   let bang = false;
@@ -313,27 +228,40 @@ async function exExecute(line: string) {
   if (rest[0] === '!' && name !== '!') { bang = true; rest = rest.slice(1); }
   let arg = rest.replace(/^\s+/, '');
   const e = resolveEx(name);
-  let lines = r.lines;
+  let lines = range || null;
   if (lines) {
     const address = e && L.prop(e.cmd, 'evil-ex-address');
     // Tab commands read a leading decimal address as their argument, not as a buffer line.
     if (address === intern('tab')) {
-      const number = s.slice(0, r.i);
+      const number = s.slice(0, i);
       if (!/^\d+$/.test(number) || arg) signal('user-error', 'Expected a single tab number');
       arg = number;
       lines = null;
     } else if (address === intern('none')) signal('user-error', 'E481: No range allowed');
-    else lines = checkLines(b, lines);
+    else lines = checked(lines);
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
+  Ed.requireLocalReplay(e!.cmd);
   const saved = E.ex;
   E.ex = { owner: b, lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
   try { await ((truthy(L.prop(e!.cmd, 'ex-project')) && Ed.runInlineCommand(e!.cmd)) || Ed.callInteractively(e!.cmd)); }
   finally { E.ex = saved; }
 }
 EC.exExecute = exExecute;
-D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) => exExecute(s as string).catch(err => { Ed.reportError(err); }));
+const runEx = D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) =>
+  exExecute(s as string).catch(err => { Ed.reportError(err); })) as SchemeProcedure;
+runEx.gen = function* ([s]) {
+  if (!L.S.canSuspendHere()) return signal('cannot-block', 'Ex replay needs a suspending caller');
+  yield new L.S.Block(exExecute(s as string), 'Ex replay');
+  return false;
+};
+D('evil-ex-command', 'NAME [INVOCATION?]', 'Look up Ex NAME. With INVOCATION?, read the name from a command tail following its address.', ([command, invocation]: SchemeValue[]) => {
+  const name = typeof command === 'string' && (L.absent(invocation) ? command : commandName.exec(command)?.[1]);
+  return name ? resolveEx(name)?.cmd ?? false : false;
+});
 D('evil-ex-name', '', 'The active Ex invocation name or #f.', () => E.ex?.name ?? false);
+D('evil-ex-argument', '', 'Argument of the active Ex invocation or #f.', () => E.ex?.arg ?? false);
+D('evil-ex-bang?', '', 'Does the active Ex invocation have a bang?', () => !!E.ex?.bang);
 function exCompleter(text: string) {
   const m = /^(\s*(?:%|'<,'>|[.$\d,;+\-]*)\s*)([a-zA-Z]*)(!?)(\s+(.*))?$/.exec(text);
   if (!m) return [];
@@ -513,48 +441,6 @@ D('vim-expand-replacements', 'TEMPLATE CAPTURES', 'Expand a Vim replacement temp
     return text;
   });
 });
-async function globalCmd(invert: boolean) {
-  const b = cur(), t = b.rope, arg = E.ex && E.ex.arg ? E.ex.arg : '';
-  const inv = invert || (E.ex && E.ex.bang);
-  const { parts, rest } = splitDelimited(arg, 1);
-  const pattern = parts[0] || E.search.pattern;
-  if (!pattern) signal('user-error', 'E35: No previous regular expression');
-  const re = vimRegex(pattern!), test = new RegExp(re.source, re.flags.replace('g', ''));
-  rememberSearch(pattern!, 1);
-  const [l1, l2] = E.ex && E.ex.lines ? E.ex.lines : [1, lastLine(t)];
-  const marks: EdTempMarker[] = [];
-  let ls = lineStartOf(t, l1);
-  for (let l = l1; l <= l2; l++) {
-    const le = eol(t, ls);
-    const end = le < t.length && t.charCodeAt(le - 1) === 13 ? le - 1 : le;
-    if (test.test(t.slice(ls, end)) !== inv) { const m = { pos: ls }; b.temps.add(m); marks.push(m); }
-    if (le >= t.length) break;
-    ls = le + 1;
-  }
-  if (!marks.length) { signal('user-error', `E486: Pattern not found: ${pattern}`); }
-  const cmd = rest.trim() || 'p';
-  const before = lineNo(b.rope, b.rope.length);
-  E.printed = [];
-  try {
-    for (const m of marks) {
-      if (m.dead) continue;
-      b.pt = m.pos;
-      await exExecute(cmd);
-    }
-  } finally { for (const m of marks) b.temps.delete(m); }
-  const after = lineNo(b.rope, b.rope.length);
-  if ((E.printed as string[]).length) { Ed.message((E.printed as string[]).join('\n')); }
-  else if (before - after > 2) Ed.message(`${before - after} fewer lines`);
-  E.printed = null;
-  return false;
-}
-CMD('evil-ex-global', '', '', 'Run an ex command on every line that matches: :g/PATTERN/COMMAND. :g! runs it on lines that do not match.', () => globalCmd(false));
-CMD('evil-ex-vglobal', '', '', 'Run an ex command on every line that does not match: :v/PATTERN/COMMAND.', () => globalCmd(true));
-CMD('evil-ex-print', '<L>', 'BEG END', 'Show the lines in the echo area (:p).', ([s, e]: [number, number]) => {
-  const b = cur(), text = b.rope.slice(s - 1, e - 1).replace(/\n$/, '');
-  if (E.printed) (E.printed as string[]).push(text); else Ed.message(text);
-  return false;
-});
 CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, once on each line of the range (:normal).', async () => {
   const b = cur(), arg = E.ex && E.ex.arg ? E.ex.arg : '';
   if (!arg) signal('user-error', 'E471: Argument required');
@@ -578,21 +464,7 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; }
   return false;
 });
-const destination = D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the current point, or return #f if there is no address.', ([arg]: SchemeValue[]) => {
-  if (typeof arg !== 'string') return false;
-  const b = cur(), text = arg.trim();
-  if (/^[/?]/.test(text)) return signal('cannot-block', 'Regexp addresses need a suspending caller');
-  return (parseAddress(b, text, 0, lineNo(b.rope, b.pt)) as Address)?.line ?? false;
-}) as SchemeProcedure;
-destination.gen = function* ([arg]) {
-  if (typeof arg !== 'string' || !/^[/?]/.test(arg.trim())) return destination([arg]) as SchemeValue;
-  if (!L.S.canSuspendHere()) return signal('cannot-block', 'Regexp addresses need a suspending caller');
-  const b = cur(), validate = addressTarget(b);
-  const address = (yield new L.S.Block(parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt)) as Promise<Address>, 'Ex destination')) as Address;
-  validate();
-  return address?.line ?? false;
-};
-for (const n of ['evil-ex', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal'])
+for (const n of ['evil-ex', 'evil-ex-normal'])
   put(n, 'evil-repeat', intern('abort'));
 
 /* ---------- files and buffers for the ex commands ---------- */
@@ -664,5 +536,5 @@ H.mouseDrag = (b, from, p) => {
     b.pt = Math.min(p, Math.max(0, b.rope.length - 1));
   } else { b.mark = from; b.pt = p; b.markActive = p !== from; }
 };
-globalThis.EvilEx = { vimRegex, exExecute, parseRange, resolveEx };
+globalThis.EvilEx = { vimRegex, exExecute, resolveEx };
 })();
