@@ -249,6 +249,74 @@ test('a Scheme save does not publish; nor can it cancel a queued interactive sav
   });
 });
 
+test('a suspended shift cannot take the next window’s key, and a nested interactive save cannot publish', async () => {
+  const name = 'shift-output.scm', body = (s: string) => note(name, s);
+  const b = open('shift-source.md', body('old'));
+  await arm(b); change(b, body('nested'));
+  const sourceWindow = E.sel;
+  ev('(split-window-right)');
+  const sibling = Ed.windowList().find((w: Edwin) => w !== sourceWindow);
+  const other = Ed.getBufferCreate('shift-origin');
+  other.text = 'first\nsecond\n'; Ed.setWindowBuffer(other, sibling); Ed.selectWindow(sibling);
+  try {
+    ev('(evil-normal-state)');
+    await ed.keys('> f');
+    Ed.selectWindow(sourceWindow);
+    ev(`(define-command (tangle-test-nested-save) (interactive) (call-interactively 'save-buffer))
+        (put 'tangle-test-nested-save 'input-at-origin #t)`);
+    await controlled(async (_step, drain) => {
+      await command('tangle-test-nested-save'); drain();
+      assert.equal(other.text, 'first\nsecond\n');
+      assert.equal(contents(b.file), body('nested'), E.echo);
+      assert.equal(existsSync(files.resolve(name)), false);
+      await save(b, body('explicit')); drain(); assert.equal(contents(name), 'explicit\n');
+    });
+  } finally { Ed.deleteOtherWindows(sourceWindow); }
+});
+
+test('a typing handler cannot flush the real note from inside its draft, even if it catches the refusal', async () => {
+  const name = 'handler-output.scm', body = (s: string) => note(name, s);
+  const b = open('handler-source.md', body('old')); await arm(b); change(b, body('nested'));
+  // The pending handler edits only its draft. Changing current-buffer must not let it save the real source.
+  b.pt = b.text.length; ev('(evil-emacs-state)');
+  const table = L.get('self-insert-handlers'), key = 'λ', previous = table.get(key);
+  try {
+    ev(`(define handler-save-error #f)
+        (define handler-save-hooks 0)
+        (setq-local before-save-hook (list (lambda () (set! handler-save-hooks (+ handler-save-hooks 1)))))
+        (hash-table-set! self-insert-handlers "${key}" (lambda (s)
+           (insert "!")
+           (with-current-buffer (get-buffer ${JSON.stringify(b.name)})
+             (guard (e (else (set! handler-save-error (error-message e)))) (save-buffer)))
+           #t))`);
+    await controlled(async (_step, drain) => {
+      await ed.type(key); drain();
+      assert.equal(contents(b.file), body('old'), 'refusing the handler must leave the note on disk unchanged');
+      assert.equal(b.text, body('nested'), 'the speculative insertion did not commit');
+      assert.match(ev('handler-save-error'), /save.*draft/i);
+      assert.equal(ev('handler-save-hooks'), 0);
+      assert.equal(existsSync(files.resolve(name)), false);
+      await ed.keys('C-x C-s'); drain(); assert.equal(contents(name), 'nested\n');
+    });
+  } finally { if (previous === undefined) table.delete(key); else table.set(key, previous); }
+});
+
+test('a save from the Scheme auto-fill edit does not supersede a queued keyboard publication', async () => {
+  const name = 'fill-output.scm', body = (s: string) => note(name, s) + 'alpha beta';
+  const b = open('fill-source.md', body('old')); await arm(b);
+  await controlled(async (_step, drain) => {
+    await save(b, body('approved'));
+    change(b, body('later')); b.pt = b.text.length;
+    ev(`(evil-emacs-state) (auto-fill-mode 1) (setq-local fill-column 8)
+        (setq-local after-change-functions (list (lambda args (save-buffer))))`);
+    try { await ed.type(' '); } finally { ev("(setq-local after-change-functions '())"); }
+    drain();
+    assert.equal(b.text, note(name, 'later') + 'alpha\nbeta ', E.echo);
+    assert.equal(contents(b.file), b.text, 'the auto-fill hook saved the wrapped note');
+    assert.equal(contents(name), 'approved\n', 'only the direct save published');
+  });
+});
+
 test('a later noninteractive disk checkpoint cannot consume a prepared publication', async () => {
   const name = 'pending-explicit.scm', b = open('pending-explicit.md', note(name, 'initial'));
   await arm(b);

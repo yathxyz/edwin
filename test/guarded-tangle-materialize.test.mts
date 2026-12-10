@@ -98,6 +98,24 @@ test('only the arming frame’s keyboard save publishes; a peer keyboard save an
   assert.equal(f.read(out), 'approved\n');
 });
 
+test('a handler that unregisters itself stays a separate guarded edit before an explicit list save', checked, async t => {
+  const f = await fixture(t), { author, peer } = f, id = 'handled.md', out = 'output';
+  const script = block(out, 'script');
+  f.note(id, '[ab]\n' + script); f.note(out, 'not published\n');
+  const source = await f.open(author, id), replica = await f.open(peer, id), target = await author.sync.open(out);
+  await arm(author, source, out);
+  const view = author.list('Handled hit', [source, 1, 3]); view.pt = 1;
+  author.L.evalText(`(hash-table-set! self-insert-handlers "x"
+    (lambda (s) (hash-table-delete! self-insert-handlers "x") (insert "!") #t))`);
+  author.Ed.feedKey('x'); author.Ed.feedKey('x'); await author.Ed.whenIdle();
+  await until(() => replica.text === '[a!xb]\n' + script, 'peer received both insertions');
+  assert.equal(replica.sver, 2, 'the handled key must not absorb the following unhandled key');
+  assert.equal(f.read(id), '[ab]\n' + script); assert.equal(f.read(out), 'not published\n');
+  await author.command('save-source-at-point');
+  await until(() => target.text === 'script\n' && !target.modified, 'explicit save published');
+  assert.equal(f.read(id), replica.text); assert.equal(f.read(out), 'script\n');
+});
+
 test('review requires own visited destination, and closing and reopening either grant retires the arm', checked, async t => {
   const f = await fixture(t), { author, peer, conflicts } = f, id = 'grants.md', out = 'private.txt';
   f.note(id, block(out, 'material')); f.note(out, 'private\n');

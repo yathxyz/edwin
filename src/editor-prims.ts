@@ -2271,6 +2271,7 @@ async function saveList(view: EdBuffer, single: boolean, input?: EdSaveInput) {
   return false;
 }
 function saveAtPoint(_args: SchemeValue[], input?: EdSaveInput) {
+  Ed.checkSaveContext();
   const view = cur();
   if (Ed.listLanguageDisplay(view)) return refusePrivateListSave();
   if (!view.excerptList) return signal('user-error', 'This command needs an excerpt list');
@@ -2280,6 +2281,7 @@ const saveAtPointCommand = CMD('save-source-at-point', '', '', 'Save only the wh
 (saveAtPointCommand as SchemeProcedure).inputSave = saveAtPoint;
 
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
+  Ed.checkSaveContext();
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
@@ -2287,6 +2289,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
 function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
     save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void, fromExcerpt?: boolean, input?: EdSaveInput) => SchemeValue | void | Promise<unknown>) {
   const perform = (args: SchemeValue[], input?: EdSaveInput) => {
+    Ed.checkSaveContext();
     const from = cur(), b = from.excerpt?.source ?? from;
     if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
     if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();

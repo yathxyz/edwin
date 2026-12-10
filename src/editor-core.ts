@@ -2639,6 +2639,14 @@ function checkReplayWrite(b: EdBuffer) {
   }
 }
 const inBufferEditPlan = (b = E.current) => editReplay?.draft === b;
+// A handler may temporarily select the real buffer. Disk writes cannot be rolled
+// back with its draft, even if Scheme catches the refusal and returns success.
+function checkSaveContext() {
+  if (inBufferEditPlan() || ownsEditReplay()) {
+    editReplay!.failed = true;
+    signal('user-error', 'Cannot save during a checked edit draft');
+  }
+}
 const inputBuffer = () => inBufferEditPlan() ? editReplay!.pin.buffer : E.current;
 function typedEditSource(b: EdBuffer) {
   return editReplay?.handler && editReplay.draft === b ? editReplay.pin.buffer : b;
@@ -7866,7 +7874,7 @@ globalThis.Ed = {
   listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
   captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   isBufferEditTarget: (v): v is EdBufferEditTarget => v instanceof BufferEditTarget,
-  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay,
+  captureBufferEditTarget, beginBufferEditPlan, dispatchTypedHandler, typedEditSource, inBufferEditPlan, requireLocalReplay, checkSaveContext,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

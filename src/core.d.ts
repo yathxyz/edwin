@@ -1755,6 +1755,7 @@ interface EdApi {
   typedEditSource(b: EdBuffer): EdBuffer;
   inBufferEditPlan(b?: EdBuffer): boolean;
   requireLocalReplay(cmd: SchemeValue): void;
+  checkSaveContext(): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
