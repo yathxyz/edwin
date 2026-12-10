@@ -1,4 +1,4 @@
-;;; Synchronous Markdown edits over accessible lines; the host supplies lexer facts.
+;;; Markdown edits over accessible lines; the host supplies lexer facts and editor I/O.
 
 (define md-edit--literal-item (regexp "^(\\s*)([-*+]|\\d+[.)])\\s+"))
 (define md-edit--numbered (regexp "^([0-9]+)"))
@@ -97,7 +97,7 @@
              (when (> p first) (shift (md-bol (- p 1)))))
            (when range
              (goto-char (evil-first-non-blank-position first))
-             (deactivate-mark))
+             (deactivate-mark!))
            #t))))
 
 (defvar markdown-after-todo-state-change-hook '()
@@ -129,5 +129,42 @@
       (guard (e (else (message "~a" (error-message e))))
         (run-hooks 'markdown-after-todo-state-change-hook))
       next)))
+
+(define md-edit--link-label-chars (regexp "[\\[\\]\\\\]"))
+(define md-edit--link-target-chars (regexp "[\\s()]"))
+
+(define (md-edit--escape-link-target match)
+  (let* ((code (char->integer (string-ref match 0))) (hex (number->string code 16)))
+    (string-append (if (< code 16) "%0" "%") hex)))
+
+(define (md-edit--link-arguments)
+  (let* ((buffer (current-buffer))
+         (range (cond ((and (evil-visual-state?) (mark)) (evil-visual-range))
+                      ((region-active?) (list (region-beginning) (region-end)))
+                      (else (list (point) (point)))))
+         (beg (car range)) (end (cadr range))
+         (target (completing-read "Link: " (saved-file-names) #f #f #f
+                                  '((kind . "markdown-link") (order . ranked) (include-history . #t))))
+         (initial (with-current-buffer buffer (buffer-substring beg end)))
+         (label (read-minibuffer-string "Description: " initial #f "markdown-link-label")))
+    (list target label beg end)))
+
+(define-command (markdown-insert-link target label #!optional beg end)
+  "Insert a Markdown link, replacing the selected text when given."
+  (interactive (md-edit--link-arguments))
+  (let* ((beg (if (or (not beg) (null? beg)) (point) beg))
+         (end (if (or (not end) (null? end)) beg end))
+         (text (cond ((or (not label) (equal? label "") (equal? label 0)) target)
+                     ((string? label) label)
+                     (else (format #f "~a" label))))
+         (link (string-append "[" (regexp-replace md-edit--link-label-chars text "\\$&")
+                              "](" (regexp-replace md-edit--link-target-chars target md-edit--escape-link-target) ")")))
+    (when (evil-visual-state?) (evil-exit-visual-state))
+    (replace-region beg end link)
+    (goto-char (+ (min beg end) (string-length link)))
+    (deactivate-mark!)
+    #f))
+
+(set-command-cooperative! 'markdown-insert-link)
 
 (provide 'markdown-edit)

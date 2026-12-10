@@ -1209,20 +1209,6 @@ async function openLink(target: string) {
   }
   if (anchor && visited instanceof Ed.Buffer) gotoHeading(visited, anchor);
 }
-const linkHistory: string[] = [];
-CMD('markdown-insert-link', async () => {
-  const b = cur(), visual = EC.stateOf(b) === 'visual' && b.mark !== null;
-  const [s, e] = visual ? EC.visualRange(b, true) : b.markActive && b.mark !== null ? [Math.min(b.pt, b.mark), Math.max(b.pt, b.mark)] : [b.pt, b.pt];
-  const target = await Ed.readMini('Link: ', '', () => [...linkHistory, ...Ed.Store.list()], { kind: 'markdown-link', history: linkHistory });
-  const label = await Ed.readMini('Description: ', b.rope.slice(s, e), null, { kind: 'markdown-link-label' });
-  return [target, label, s + 1, e + 1];
-}, 'TARGET LABEL [BEG END]', 'Insert a Markdown link, replacing the selected text when given.', ([target, label, beg, end]: SchemeValue[]) => {
-  const b = cur(), t = str(target), s = L.absent(beg) ? b.pt : num(beg) - 1, e = L.absent(end) ? s : num(end) - 1;
-  const out = '[' + String(label || t).replace(/[\[\]\\]/g, '\\$&') + '](' + t.replace(/[\s()]/g, c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')) + ')';
-  if (EC.stateOf(b) === 'visual') EC.exitVisual(b);
-  Ed.replaceText(b, s, e, out); b.pt = s + out.length; b.markActive = false;
-  return false;
-});
 D('%markdown-open-note-title', 'title', 'Open the note with TITLE or alias from the local corpus, then Brain.', async ([title]: SchemeValue[]) => {
   const [name, anchor] = str(title).split('#', 2);
   if (L.fnOrNull(intern('%local-notes-path'))) {

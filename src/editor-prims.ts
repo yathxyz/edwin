@@ -385,7 +385,7 @@ D('region-beginning', '', 'Start of the region.', () => { const b = cur(); if (b
 D('region-end', '', 'End of the region.', () => { const b = cur(); if (b.mark === null) signal('error', 'The mark is not set now, so there is no region'); return Math.max(b.pt, b.mark!) + 1; });
 D('region-active-p', '', 'Non-nil if the region is active.', () => bool(cur().markActive && cur().mark !== null));
 alias('use-region-p', 'region-active-p');
-D('deactivate-mark', '', 'Deactivate the mark.', () => { cur().markActive = false; return false; });
+D('deactivate-mark!', '', 'Deactivate the mark without changing its position.', () => { cur().markActive = false; return false; });
 D('activate-mark', '', 'Activate the mark.', () => { const b = cur(); if (b.mark !== null) { b.markActive = true; E.keepMark = true; } return false; });
 CMD('set-mark-command', 'P', 'ARG', 'Set the mark where point is and activate it. With C-u, jump to the mark.', ([a]) => {
   const b = cur();
@@ -831,7 +831,7 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
       onChange: callback ? text => { L.apply(callback, [text]); } : undefined });
   });
 blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
-  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
+  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), include-history (prepend accepted inputs for that kind), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
   ([prompt, table, predicate, require, initial, options]) => {
     const pred = L.absent(predicate) ? null : L.toFn(predicate);
     const snapshot = typeof table === 'function' ? L.apply(table, []) : table;
@@ -842,12 +842,14 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         return key instanceof Sym ? key.name : str(key);
       });
     const opts: EdMiniOpts = { require: !L.absent(require), keepOrder: true, history: [] };
+    let includeHistory = false;
     let onExit: SchemeProcedure | undefined;
     if (!L.absent(options)) for (const entry of arr(options)) {
       if (!(entry instanceof L.Pair) || !(entry.car instanceof Sym)) return signal('wrong-type-argument', 'Expected a completion option pair', entry);
       const value = entry.cdr;
       switch (entry.car.name) {
         case 'kind': opts.kind = str(value); opts.history = undefined; break;
+        case 'include-history': includeHistory = truthy(value); break;
         case 'default': opts.def = str(value); break;
         case 'label': { const fn = L.toFn(value); opts.label = key => str(L.apply(fn, [key])); break; }
         case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [key])); break; }
@@ -862,7 +864,9 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
         default: return signal('user-error', 'Unknown completion option', entry.car);
       }
     }
-    const reading = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => choices, opts), exited = onExit;
+    const history = includeHistory && opts.kind ? Ed.historyFor(opts.kind) : undefined;
+    const candidates = history?.length ? history.concat(choices) : choices;
+    const reading = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), () => candidates, opts), exited = onExit;
     return exited ? reading.then(
       value => { L.apply(exited, [value]); return value; },
       error => { L.apply(exited, [false]); throw error; },

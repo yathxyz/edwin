@@ -618,3 +618,21 @@ Tab indices, title, move and close are now Scheme-accessible; the existing
 count/selection operations could neither reorder nor title a tab. Host
 operations still commit these changes to the live layout. Scheme owns the
 prompts, number bounds and Emacs/Vim index conventions.
+
+## Markdown link insertion
+
+`test/markdown-excerpt-link-bench.mts MODE SURFACE`, 10,000 saved-file
+candidates, median milliseconds:
+
+| Evaluator / surface | Open | Filter | Accept target | Edit description | Commit |
+|---|---:|---:|---:|---:|---:|
+| Direct / excerpt | 2.511 → 3.341 | 2.389 → 1.688 | 0.097 → 0.184 | 0.049 → 0.073 | 0.266 → 0.490 |
+| Direct / inline | 2.372 → 2.852 | 2.341 → 1.586 | 0.064 → 0.143 | 0.039 → 0.055 | 0.184 → 0.292 |
+| Generator / excerpt | 2.569 → 3.882 | 2.318 → 2.111 | 0.075 → 0.334 | 0.046 → 0.106 | 0.249 → 0.476 |
+| Generator / inline | 2.494 → 3.817 | 2.332 → 1.767 | 0.080 → 0.215 | 0.043 → 0.072 | 0.199 → 0.466 |
+
+First-run and p95 measurements after the move were all below 8 ms.
+`completing-read` can include the named history in its candidates; previously
+history was recall-only unless the caller could read native history state.
+`deactivate-mark!` gives mark deactivation a name distinct from the variable
+of the same purpose. URL and file opening are unchanged.
