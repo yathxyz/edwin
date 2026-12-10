@@ -150,6 +150,13 @@ for (const focused of [false, true]) {
     assert.equal(sent('workspace/executeCommand').length, 0);
 
     answer({ [COMPLETE]: [{ label: 'print' }] });
+    note.readOnly = true;
+    await command('completion-at-point');
+    assert.equal(E.corfu?.cands[0].text, 'print', 'showing a candidate does not require writability');
+    await key('RET');
+    assert.match(E.echo, /read.only/i);
+    assert.equal(note.text, exact);
+    note.readOnly = false;
     await command('completion-at-point');
     assert.ok(E.corfu);
     Ed.applyOps(note, [[0, 0, 'Changed prose\n']]);

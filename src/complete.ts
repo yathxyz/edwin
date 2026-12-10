@@ -199,7 +199,7 @@ function atPoint(b: EdBuffer): boolean | Promise<boolean> {
     return true;
   }) : local();
 }
-CMD('completion-at-point', '*', '', "Complete the word before point from this buffer's language server, else from the open buffers and the global names, or a path from the saved file names (TAB, C-SPC).", async () => {
+CMD('completion-at-point', '', '', "Complete the word before point from this buffer's language server, else from the open buffers and the global names, or a path from the saved file names (TAB, C-SPC).", async () => {
   if (E.corfu) { accept(); return false; }
   if (!await atPoint(cur())) signal('user-error', 'No completions');
   return false;

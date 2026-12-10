@@ -2864,10 +2864,14 @@ Complete.setSource({
     if (inFenceBody(b)) {
       if (!b.excerpt) return signal('user-error', 'Complete from inside the code fence');
       const start = wordStart(b);
-      let h: BodyHandle | null;
-      try { h = bodyFor(b, true); } catch (e) { return Promise.reject(e); }
+      const active = existingBody(b);
+      // TAB also calls us at indentation. With neither a word nor a
+      // known trigger, leave it synchronous and let the language cycle indent.
+      if (!active && start === b.pt && (start === (b.restriction?.s ?? 0) || /\s/.test(b.rope.charAt(start - 1)))) return null;
+      if (!active && !hasBodyServer(b)) return null;
+      const h = bodyFor(b, true);
       if (!h || h.s.state === 'running' && !h.s.capabilities?.completionProvider) return null;
-      const context = completionContext(b, start, h.s);
+      const context = h.s.state === 'running' ? completionContext(b, start, h.s) : { triggerKind: 1 };
       if (!context) return null;
       cancelCompletion();
       return askBodyCandidates({ h, target: readTarget(b, false), start, ownerVer: h.owner.ver }, context, false);
@@ -2967,12 +2971,13 @@ function settingsJson(name: string, v: SchemeValue, depth = 0): unknown {
   if (items === 'improper') bad(`hold ${flat(v as SchemePair) ? L.S.write(v).slice(0, 80) + ', ' : ''}an improper list, which is no JSON (an object's keys are symbols)`);
   return bad(`hold ${L.S.write(v).slice(0, 80)}, which is no JSON`);
 }
-D('%lsp-body-server?', '', 'Is point in a local fence whose editing mode has a declared language server? Does not attach or start a process.', () => {
-  const b = cur(), owner = b.excerpt ? b.excerpt.source : b, bounds = owner && bodyBounds(b);
+function hasBodyServer(b: EdBuffer) {
+  const owner = b.excerpt ? b.excerpt.source : b, bounds = owner && bodyBounds(b);
   if (!owner || !bounds || Ed.proc.refusal() || !rootOf(owner)) return false;
   const mode = L.call('fence-language-mode', [bounds.lang]);
   return mode instanceof L.S.Sym && !!serverForMode(mode.name);
-});
+}
+D('%lsp-body-server?', '', 'Is point in a local fence whose editing mode has a declared language server? Does not attach or start a process.', () => hasBodyServer(cur()));
 D('%lsp-declare', 'NAME MODES COMMAND [SETTINGS]', 'Declare the language server NAME for the major modes MODES, run as the argv COMMAND, with SETTINGS (a value, or a procedure of the root) when given (define-language-server, scm/lsp.scm).',
   ([n, m, c, st]: SchemeValue[]) => {
     const name = n instanceof L.S.Sym ? n.name : n;
