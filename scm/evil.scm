@@ -786,6 +786,7 @@ On whole lines the first line and its indentation stay."
   (evil-ex--transfer-lines beg end address #t))
 
 (for-each (lambda (cmd) (put cmd 'evil-repeat 'abort)) '(evil-ex-sort evil-ex-move evil-ex-copy))
+(for-each (lambda (cmd) (set-command-cooperative! cmd) (put cmd 'input-at-origin #t)) '(evil-ex-move evil-ex-copy))
 
 (evil-define-command (evil-join count)
   "Join COUNT lines, at least two, with single spaces (J)."
@@ -1551,6 +1552,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
    ("b[uffer]" . evil-buffer) ("bn[ext]" . evil-next-buffer) ("bp[revious]" . evil-prev-buffer) ("bN[ext]" . evil-prev-buffer)
    ("bd[elete]" . evil-delete-buffer) ("ls" . list-buffers) ("buffers" . list-buffers) ("files" . list-buffers)
    ("s[ubstitute]" . evil-ex-substitute) ("&" . evil-ex-repeat-substitute) ("&&" . evil-ex-repeat-substitute)
+   ("~" . evil-ex-repeat-substitute)
    ("g[lobal]" . evil-ex-global) ("v[global]" . evil-ex-vglobal) ("norm[al]" . evil-ex-normal)
    ("d[elete]" . evil-delete) ("y[ank]" . evil-yank) ("pu[t]" . evil-ex-put) ("j[oin]" . evil-ex-join)
    (">" . evil-shift-right) ("<" . evil-shift-left) ("m[ove]" . evil-ex-move) ("t" . evil-ex-copy) ("co[py]" . evil-ex-copy)

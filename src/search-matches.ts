@@ -3,6 +3,7 @@ interface EdApi {
   searchLiteralSpans(text: EdPhysicalText, source: string, beg: number, end: number, limit: number,
     casing?: 'sensitive' | 'insensitive' | 'smart'): [number, number][];
   vimSearchRegex(source: string, casing: 'sensitive' | 'insensitive' | 'smart'): RegExp;
+  searchEditPin(iterator: SchemeValue): EdBufferEditPin;
 }
 
 type EdSearchRow = [number, number, (string | false)[]];
@@ -13,6 +14,7 @@ interface EdSearchRegexScan {
   flags: string;
   from: number;
   direction: 1 | -1;
+  vim: boolean;
   limit: number;
 }
 declare var EdSearchMatchJob: (job: EdSearchRegexScan) => EdSearchScanResult;
@@ -33,16 +35,24 @@ type RegexScan = EdSearchRegexScan;
 function splitsPair(text: Pick<EdPhysicalText, 'charCodeAt'>, at: number) {
   return (text.charCodeAt(at - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(at) & 0xfc00) === 0xdc00;
 }
+function splitsCRLF(text: Pick<EdPhysicalText, 'charCodeAt'>, at: number) {
+  return text.charCodeAt(at) === 10 && text.charCodeAt(at - 1) === 13;
+}
 function advance(text: Pick<EdPhysicalText, 'charCodeAt'>, at: number) {
   return at + (splitsPair(text, at + 1) ? 2 : 1);
+}
+function retreat(text: Pick<EdPhysicalText, 'charCodeAt'>, at: number) {
+  return at - (splitsPair(text, at - 1) ? 2 : 1);
 }
 
 /* Regexps are global in the worker. On the editor thread this same loop is
    only called with a proven simple regexp, and uses sticky probes so even a
    polynomial miss in the unanchored engine cannot monopolize the thread. */
 function scanRegex(job: RegexScan, deadline: number, sticky: boolean): ScanResult {
-  const { text, source, flags, from, direction, limit } = job, reverse = direction < 0;
-  const re = new RegExp(source, flags + (sticky ? 'y' : 'g'));
+  const { text, source, flags, from, direction, limit, vim } = job, reverse = direction < 0;
+  // Keep even empty hits and backreferences at real Vim text gaps.
+  const gap = '(?!(?<=\\r)\\n)';
+  const re = new RegExp(vim ? `${gap}(?:${source})${gap}` : source, flags + (sticky ? 'y' : 'g'));
   const retained: RegExpExecArray[] = [];
   let at = reverse ? 0 : from, count = 0, units = 0;
   const stop = reverse ? from : text.length;
@@ -57,7 +67,9 @@ function scanRegex(job: RegexScan, deadline: number, sticky: boolean): ScanResul
       continue;
     }
     if (match.index > stop) break;
-    at = match[0].length ? re.lastIndex : advance(text, match.index);
+    // Vim's backward motions choose the closest start, even if the previous
+    // forward match overlaps it. Forward substitution remains nonoverlapping.
+    at = !(vim && reverse) && match[0].length ? re.lastIndex : advance(text, match.index);
     let cost = match.length;
     for (const capture of match) cost += capture?.length ?? 0;
     const old = reverse && count >= limit ? retained[count % limit] : undefined;
@@ -100,11 +112,11 @@ S.defineConditionType('search-timeout', 'timeout');
 S.defineConditionType('search-stale', 'error');
 S.defineConditionType('search-budget', 'error');
 
-/* Safe local subset: a sequence of single-code-point atoms, assertions and
-   non-repeated groups, with at most one repeated atom and a fixed bound on
-   branching. No lookaround, backreferences or quantified subexpressions.
-   Compile first, so this only classifies syntactically valid JS source. */
-function simpleRegex(source: string) {
+/* Safe local subset: a sequence of code-point (or Vim separator) atoms, bounded
+   assertions and non-repeated groups, with at most one repeated atom and a
+   fixed bound on branching. No general lookaround, backreferences or
+   quantified subexpressions. Only classify already compiled JS source. */
+function simpleRegex(source: string, vim: boolean) {
   if (source.length > 256) return false;
   let branches = 0, repeat = false, charClass = false, atom = false;
   for (let i = 0; i < source.length; i++) {
@@ -120,6 +132,10 @@ function simpleRegex(source: string) {
       continue;
     }
     if (charClass) { if (ch === ']') { charClass = false; atom = true; } continue; }
+    if (vim && ch === '(') {
+      const length = EdVimRegexAtoms.simpleLength(source, i);
+      if (length) { i += Math.abs(length) - 1; atom = length > 0; continue; }
+    }
     if (ch === '[') { charClass = true; continue; }
     if (ch === '(') {
       if (source[i + 1] === '?') {
@@ -176,8 +192,9 @@ class Pattern {
   readonly fold: boolean;
   readonly simple: boolean;
   readonly boundary: boolean;
-  constructor(source: string, literal: boolean, flags: string, fold: boolean, simple: boolean, boundary = false) {
-    this.source = source; this.literal = literal; this.flags = flags; this.fold = fold; this.simple = simple; this.boundary = boundary;
+  readonly vim: boolean;
+  constructor(source: string, literal: boolean, flags: string, fold: boolean, simple: boolean, boundary = false, vim = false) {
+    this.source = source; this.literal = literal; this.flags = flags; this.fold = fold; this.simple = simple; this.boundary = boundary; this.vim = vim;
   }
   __print() { return '#<search-pattern>'; }
   get __type() { return 'search-pattern'; }
@@ -186,11 +203,13 @@ class Scan {
   readonly beg: number;
   readonly end: number;
   readonly dir: Direction;
+  readonly vim: boolean;
   at: number;
   started = false;
-  exhausted = false;
-  constructor(beg: number, end: number, start: number, dir: Direction) {
-    this.beg = beg; this.end = end; this.at = start; this.dir = dir;
+  exhausted: boolean;
+  constructor(beg: number, end: number, start: number, dir: Direction, vim = false) {
+    this.beg = beg; this.end = end; this.at = start; this.dir = dir; this.vim = vim;
+    this.exhausted = beg > end;
   }
 }
 class Search {
@@ -234,7 +253,10 @@ class Search {
     this.sourceVersion = source?.ver;
     this.sourceRestriction = source?.restriction;
     const indexed = Math.trunc(start);
-    this.scan = new Scan(beg, end, dir > 0 ? Math.max(beg, indexed) : indexed, dir);
+    // A clipped snapshot must not turn either half of CRLF into an atom.
+    if (pattern.vim && splitsCRLF(b.rope, beg)) ++beg;
+    if (pattern.vim && splitsCRLF(b.rope, end)) --end;
+    this.scan = new Scan(beg, end, dir > 0 ? Math.max(beg, indexed) : indexed, dir, pattern.vim);
     this.re = pattern.literal ? literalRegex(pattern.source, pattern.fold, !!pattern.flags) : null;
     // Old case-folded reverse isearch coerced the window slice start to an
     // integer, then added the uncoerced 64 Ki window origin to the match.
@@ -243,12 +265,14 @@ class Search {
   }
   __print() { return '#<search-iterator>'; }
   get __type() { return 'search-iterator'; }
-  valid() {
+  valid(staged = false) {
     const b = this.buffer.deref();
-    if (this.closed || !b || b.ver !== this.version || b.restriction !== this.restriction ||
-        (b.restriction?.s ?? 0) !== this.low || (b.restriction?.e ?? b.rope.length) !== this.high)
+    if ((!staged && this.closed) || !b || b.ver !== this.version ||
+        (!staged && (b.restriction !== this.restriction ||
+          (b.restriction?.s ?? 0) !== this.low || (b.restriction?.e ?? b.rope.length) !== this.high)))
       return false;
-    if (this.sourceToken !== null) return b.rope === this.sourceRope?.deref() && E.buffers.includes(b);
+    if (this.sourceToken !== null) return b.rope === this.sourceRope?.deref() && E.buffers.includes(b) &&
+      Ed.excerptSourceToken(b) === this.sourceToken;
     const window = this.window?.deref() ?? null, frame = this.frame?.deref() ?? null;
     if (b !== E.current || Ed.inputGeneration() !== this.generation ||
         E.sel !== window || E.frame !== frame || window && window.buffer !== this.display?.deref()) return false;
@@ -274,14 +298,15 @@ function literalBatch<T>(text: EdPhysicalText, scan: Scan, needle: string, re: R
   const { beg, end, dir } = scan, len = needle.length;
   const last = end - len;
   if (dir < 0) scan.at = Math.min(scan.at, last);
+  if (!len && (splitsPair(text, scan.at) || scan.vim && splitsCRLF(text, scan.at))) scan.at += dir;
   let remaining = budget;
   while (scan.at >= beg && scan.at <= last && out.length < limit && remaining >= len) {
     if (performance.now() >= deadline) L.signal('search-timeout', 'Search timed out');
     if (!len) {
       const at = scan.at;
       out.push(row(at, at, '', at));
-      scan.at = dir > 0 ? (at + 1 < end ? advance(text, at) : at + 1)
-        : at - (at - 1 > beg && splitsPair(text, at - 1) ? 2 : 1);
+      scan.at = dir > 0 ? advance(text, at) : retreat(text, at);
+      if (scan.vim && splitsCRLF(text, scan.at)) scan.at += dir;
       continue;
     }
     const width = Math.min(remaining - len + 1, dir > 0 && scan.started ? FORWARD_PROBE : NEAR_PROBE);
@@ -360,13 +385,15 @@ function compile(source: SchemeValue, syntax: SchemeValue, mode: SchemeValue) {
   const fold = foldCase(source, casing);
   if (syntax === L.intern('literal')) return new Pattern(source, true, '', fold, true);
   let re: RegExp;
-  if (syntax === L.intern('vim')) re = Ed.vimSearchRegex(source, casing);
+  const vim = syntax === L.intern('vim');
+  if (vim) re = Ed.vimSearchRegex(source, casing);
   else if (syntax === L.intern('emacs')) re = new RegExp(Ed.emacsSearchSource(source), 'mu' + (fold ? 'i' : ''));
   else return L.signal('wrong-type-argument', 'expected a search syntax: literal, emacs or vim', syntax);
-  const raw = re.source, boundary = raw.startsWith('\\b') && raw.endsWith('\\b') && raw.length > 4;
-  const fixed = fixedSource(boundary ? raw.slice(2, -2) : raw), flags = re.flags.replace('g', '');
-  return fixed === null || (boundary && !fixed) ? new Pattern(raw, false, flags, re.ignoreCase, simpleRegex(raw))
-    : new Pattern(fixed, true, flags, re.ignoreCase, true, boundary);
+  const raw = re.source, before = vim ? EdVimRegexAtoms.wordStart : '\\b', after = vim ? EdVimRegexAtoms.wordEnd : '\\b';
+  const boundary = raw.length > before.length + after.length && raw.startsWith(before) && raw.endsWith(after);
+  const fixed = fixedSource(boundary ? raw.slice(before.length, -after.length) : raw), flags = re.flags.replace('g', '');
+  return fixed === null || (boundary && !fixed) ? new Pattern(raw, false, flags, re.ignoreCase, simpleRegex(raw, vim), false, vim)
+    : new Pattern(fixed, true, flags, re.ignoreCase, true, boundary, vim);
 }
 function patternOf(value: SchemeValue): Pattern {
   return value instanceof Pattern ? value : L.signal('wrong-type-argument', 'expected a search pattern', value);
@@ -412,15 +439,45 @@ function checkOwner(iterator: Search) {
   }
   return iterator.buffer.deref()!;
 }
+const vimKeyword = new RegExp(EdVimRegexAtoms.keyword, 'u');
+const asciiWord = (c: number) => c === 95 || c >= 48 && c <= 57 || (c | 32) >= 97 && (c | 32) <= 122;
+function keywordAt(text: EdPhysicalText, at: number, lo: number, hi: number) {
+  if (at < lo || at >= hi) return false;
+  const c = text.charCodeAt(at);
+  if (c < 128) return asciiWord(c);
+  const end = advance(text, at);
+  return end <= hi && vimKeyword.test(text.slice(at, end));
+}
+L.D('vim-keyword-bounds', 'POINT BEG END', 'Return the bounds of the Vim keyword at POINT or next to its right within BEG..END, or #f.',
+  ([point, beg, end]: SchemeValue[]) => {
+    const b = E.current, text = b.rope, [lo, hi] = range(b, beg, end);
+    let at = Math.max(lo, S.int(point) - 1);
+    if (splitsPair(text, at)) at += at > lo ? -1 : 1;
+    while (at < hi && !keywordAt(text, at, lo, hi)) at = advance(text, at);
+    if (at >= hi) return false;
+    let start = at, stop = advance(text, at), prev: number;
+    while (keywordAt(text, prev = retreat(text, start), lo, hi)) start = prev;
+    while (keywordAt(text, stop, lo, hi)) stop = advance(text, stop);
+    return [start + 1, stop + 1];
+  });
+
+function literalBoundary(text: EdPhysicalText, pattern: Pattern, lo: number, hi: number) {
+  if (!pattern.boundary) return;
+  if (pattern.vim) {
+    const keyword = (i: number) => keywordAt(text, i, lo, hi);
+    return (s: number, e: number) => !keyword(retreat(text, s)) && keyword(s) &&
+      keyword(retreat(text, e)) && !keyword(e);
+  }
+  const word = (i: number) => {
+    if (i < lo || i >= hi) return false;
+    const c = text.charCodeAt(i);
+    return asciiWord(c) || pattern.fold && (c === 0x17f || c === 0x212a);
+  };
+  return (s: number, e: number) => word(s - 1) !== word(s) && word(e - 1) !== word(e);
+}
 function literalNext(iterator: Search, b: EdBuffer, limit: number, expires: number): Batch {
   const { scan, re, pattern } = iterator;
-  const word = (i: number) => {
-    if (i < scan.beg || i >= scan.end) return false;
-    const c = b.rope.charCodeAt(i);
-    return c === 95 || c >= 48 && c <= 57 || (c | 32) >= 97 && (c | 32) <= 122 ||
-      pattern.fold && (c === 0x17f || c === 0x212a);
-  };
-  const accept = pattern.boundary ? (s: number, e: number) => word(s - 1) !== word(s) && word(e - 1) !== word(e) : undefined;
+  const accept = literalBoundary(b.rope, pattern, scan.beg, scan.end);
   const rows = literalBatch<Row>(b.rope, scan, pattern.source, re, limit, expires, (beg, end, part, origin) => {
     const shift = beg >= iterator.legacyAfter ? iterator.legacyShift : 0;
     return [beg + shift + 1, end + shift + 1, [re ? part.slice(beg - origin, end - origin) : pattern.source]];
@@ -439,7 +496,7 @@ function regexpJob(iterator: Search, b: EdBuffer, limit: number, expires: number
   // source buffer. In a projected fence the rope reader strips each prefix.
   iterator.snapshot ??= b.rope.slice(scan.beg, scan.end);
   return { text: iterator.snapshot, source: pattern.source, flags: pattern.flags, from: Math.min(scan.at, scan.end) - scan.beg,
-    direction: scan.dir, limit };
+    direction: scan.dir, vim: pattern.vim, limit };
 }
 function acceptRegex(iterator: Search, result: ScanResult, expires: number): Batch {
   checkOwner(iterator);
@@ -517,6 +574,20 @@ function* nextBatch(iterator: Search, limit: number, expires: number): Generator
 }
 L.D('search-valid?', 'ITER', 'Whether the search still owns the same buffer revision and accessible range, and for window scans the same window and projection.',
   ([value]: SchemeValue[]) => iteratorOf(value).valid());
+Ed.searchEditPin = value => {
+  const iterator = iteratorOf(value), buffer = checkOwner(iterator);
+  if (iterator.sourceToken !== null) return L.signal('wrong-type-argument', 'expected a window search iterator', value);
+  return {
+    buffer, version: iterator.version,
+    validate(staged) {
+      // The command closes its iterator before a fence draft is published.
+      // The draft can move its own restriction; the physical source still
+      // has to be the original revision, accessible occurrence and window.
+      if (!iterator.valid(staged))
+        L.signal('search-stale', iterator.source ? 'Fence command cancelled: its source or window changed' : 'Search target changed before replacement');
+    },
+  };
+};
 L.D('search-close!', 'ITER', 'Cancel the iterator and release its snapshot. Safe to call twice.',
   ([value]: SchemeValue[]) => { iteratorOf(value).close(); return L.UNSPEC; });
 

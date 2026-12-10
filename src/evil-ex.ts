@@ -1,5 +1,32 @@
 /* Lmacs Evil, part two: Vim regular expressions, / and ? search, and the : command line.
    Ex commands are looked up in the Lisp alist evil-ex-commands, so evil.el and init.el can add more. */
+// Vim's line separator is LF or CRLF, not each UTF-16 unit of CRLF or
+// JavaScript's other line terminators. These atoms also describe the small
+// deterministic fragments that the search engine can run on the editor thread.
+const EdVimRegexAtoms = (() => {
+  const keyword = '[\\p{L}\\p{N}_]';
+  const wordStart = `(?<!${keyword})(?=${keyword})`, wordEnd = `(?<=${keyword})(?!${keyword})`;
+  const lineStart = '(?:^|(?<=\\n))', lineEnd = '(?:$|(?=\\r\\n)|(?<!\\r)(?=\\n))';
+  const newline = '(?:\\r\\n|(?<!\\r)\\n)', guard = '(?!\\r?\\n)';
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const guarded = new RegExp(escape('(?:') + '(?:' + escape(newline + '|') + ')?' + escape(guard) +
+    String.raw`\[(?:\\[\s\S]|[^\]\\])*\]\)`, 'y');
+  const assertions = [lineStart, lineEnd, wordStart, wordEnd];
+  return {
+    keyword, wordStart, wordEnd, lineStart, lineEnd, newline,
+    lineAtom: (atom: string, multiline: boolean) => `(?:${multiline ? newline + '|' : ''}${guard}${atom})`,
+    // Positive lengths consume one character or one logical separator.
+    // Their alternatives are disjoint, so repeating one cannot backtrack
+    // across different decompositions of the text.
+    simpleLength(source: string, at: number) {
+      for (const assertion of assertions) if (source.startsWith(assertion, at)) return -assertion.length;
+      if (source.startsWith(newline, at)) return newline.length;
+      guarded.lastIndex = at;
+      return guarded.test(source) ? guarded.lastIndex - at : 0;
+    },
+  };
+})();
+
 (function () {
 'use strict';
 const L: LispApi = globalThis.L, Ed: EdApi = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
@@ -10,28 +37,41 @@ const { bol, eol, lineNo, lastLineStart, lineStartOf } = Ed;
 const cur = () => E.current;
 /* The flags \v and \c set as a pattern is converted. */
 interface EvilReState { very: boolean; icase: boolean | null }
-type EvilSpan = { s: number; e: number };
-type EvilMatch = { s: number; e: number; wrapped: boolean };
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
 
 /* ---------- Vim regular expressions ---------- */
 const POSIX: Record<string, string | undefined> = { alpha: '\\p{L}', digit: '0-9', alnum: '\\p{L}\\p{N}', space: '\\s', upper: '\\p{Lu}', lower: '\\p{Ll}', blank: ' \\t', punct: '\\p{P}', xdigit: '0-9A-Fa-f', word: '\\w' };
-const CLASSES: Record<string, string | undefined> = { s: '[ \\t]', S: '[^ \\t\\n]', d: '\\d', D: '\\D', w: '[0-9A-Za-z_]', W: '[^0-9A-Za-z_]', a: '[A-Za-z]', A: '[^A-Za-z]',
+const { keyword, wordStart, wordEnd, lineStart, lineEnd, newline, lineAtom } = EdVimRegexAtoms;
+const CLASSES: Record<string, string | undefined> = { s: '[ \\t]', S: '[^ \\t]', d: '[0-9]', D: '[^0-9]', w: '[0-9A-Za-z_]', W: '[^0-9A-Za-z_]', a: '[A-Za-z]', A: '[^A-Za-z]',
   l: '[a-z]', L: '[^a-z]', u: '[A-Z]', U: '[^A-Z]', x: '[0-9A-Fa-f]', X: '[^0-9A-Fa-f]', h: '[A-Za-z_]', H: '[^A-Za-z_]',
-  k: '[\\p{L}\\p{N}_]', i: '[\\p{L}\\p{N}_]', o: '[0-7]', O: '[^0-7]', n: '\\n', t: '\\t', e: '\\x1b', r: '\\r' };
+  k: keyword, i: keyword, o: '[0-7]', O: '[^0-7]', t: '[\\t]', e: '[\\x1b]', r: '[\\r]' };
 const SYNTAX = /[\^$\\.*+?()[\]{}|\/]/;
-function bracket(p: string, i: number): [string, number] | null {
+function bracket(p: string, i: number, multiline = false): [string, number] | null {
   let out = '[', j = i + 1;
-  if (p[j] === '^') { out += '^'; j++; }
+  const negated = p[j] === '^';
+  if (negated) { out += '^'; j++; }
   if (p[j] === ']') { out += '\\]'; j++; }
   for (; j < p.length && p[j] !== ']'; j++) {
     if (p.startsWith('[:', j)) { const e = p.indexOf(':]', j); if (e > 0) { out += POSIX[p.slice(j + 2, e)] || ''; j = e + 1; continue; } }
-    if (p[j] === '\\' && j + 1 < p.length) { const d = p[++j]; out += 'ntr'.includes(d) ? '\\' + d : 'dsw'.includes(d) ? '\\' + d : SYNTAX.test(d) || d === '-' ? '\\' + d : d; continue; }
+    if (p[j] === '\\' && j + 1 < p.length) {
+      const d = p[++j];
+      if (d === 'n' && !negated) multiline = true;
+      out += 'ntrdsw'.includes(d) || SYNTAX.test(d) || d === '-' ? '\\' + d : d;
+      continue;
+    }
     out += p[j] === '[' ? '\\[' : p[j];
   }
   if (j >= p.length) return null;
-  return [out + ']', j + 1];
+  return [lineAtom(out + ']', multiline), j + 1];
+}
+function specialAtom(code: string, multiline: boolean): string | undefined {
+  if (code === '^') return lineStart;
+  if (code === '$') return lineEnd;
+  if (code === 'n') return newline;
+  if (code === '.') return lineAtom('[\\s\\S]', multiline);
+  const atom = CLASSES[code];
+  if (atom) return multiline || code === 'r' || atom.startsWith('[^') ? lineAtom(atom, multiline) : atom;
 }
 function convert(p: string, st: EvilReState) {
   let out = '', i = 0;
@@ -44,13 +84,31 @@ function convert(p: string, st: EvilReState) {
       if (d === 'm' || d === 'M' || d === 'V') { st.very = false; continue; }
       if (d === 'c') { st.icase = true; continue; }
       if (d === 'C') { st.icase = false; continue; }
-      if (st.very) { out += CLASSES[d] || (/[0-9]/.test(d) ? '\\' + d : SYNTAX.test(d) || '<>=@'.includes(d) ? (SYNTAX.test(d) ? '\\' + d : d) : d); continue; }
+      if (d === '_') {
+        const code = p[i++];
+        const r = code === '[' ? bracket(p, i - 1, true) : null;
+        if (r) { out += r[0]; i = r[1]; }
+        else {
+          const atom = specialAtom(code, true);
+          if (!atom) return signal('invalid-regexp', 'Invalid Vim multiline atom');
+          out += atom;
+        }
+        continue;
+      }
+      if (d !== '^' && d !== '$' && d !== '.') {
+        const atom = specialAtom(d, false);
+        if (atom) { out += atom; continue; }
+      }
+      if (st.very) {
+        out += /[0-9]/.test(d) || SYNTAX.test(d) ? '\\' + d : d;
+        continue;
+      }
       if (d === '(') { out += '('; continue; }
       if (d === ')') { out += ')'; continue; }
       if (d === '|') { out += '|'; continue; }
       if (d === '+') { out += '+'; continue; }
       if (d === '?' || d === '=') { out += '?'; continue; }
-      if (d === '<' || d === '>') { out += '\\b'; continue; }
+      if (d === '<' || d === '>') { out += d === '<' ? wordStart : wordEnd; continue; }
       if (d === '{') {
         let j = p.indexOf('}', i); if (j < 0) j = p.length;
         let body = p.slice(i, j).replace(/\\$/, ''); i = j + 1;
@@ -58,15 +116,16 @@ function convert(p: string, st: EvilReState) {
         const q = body === '' ? '*' : `{${body.startsWith(',') ? '0' + body : body}}`;
         out += q + (lazy ? '?' : ''); continue;
       }
-      if (d === '_') { const e = p[i++]; out += e === '.' ? '[\\s\\S]' : e === 's' ? '\\s' : e === '^' ? '^' : e === '$' ? '$' : CLASSES[e] ? CLASSES[e].replace(/^\[\^?/, m => m === '[^' ? '[^\\n' : '[\\n') : e; continue; }
-      if (CLASSES[d]) { out += CLASSES[d]; continue; }
       if (/[0-9]/.test(d)) { out += '\\' + d; continue; }
       out += SYNTAX.test(d) ? '\\' + d : d;
       continue;
     }
     if (c === '[') { const r = bracket(p, i); if (r) { out += r[0]; i = r[1]; continue; } out += '\\['; i++; continue; }
+    if (c === '\n' || c === '\r' && p[i + 1] === '\n') { out += newline; i += c === '\r' ? 2 : 1; continue; }
+    if (c === '\r') { out += specialAtom('r', false); i++; continue; }
+    if (c === '^' || c === '$' || c === '.') { out += specialAtom(c, false); i++; continue; }
     if (st.very) {
-      if (c === '<' || c === '>') { out += '\\b'; i++; continue; }
+      if (c === '<' || c === '>') { out += c === '<' ? wordStart : wordEnd; i++; continue; }
       if (c === '=') { out += '?'; i++; continue; }
       if (c === '/') { out += '\\/'; i++; continue; }
       out += c; i++; continue;
@@ -93,94 +152,13 @@ function vimRegex(pat: string, mode = L.get('evil-ex-search-case'), condition = 
     icase = mode === intern('insensitive') ? true : mode === intern('sensitive') ? false : !/[A-Z]/.test(pat.replace(/\\./g, ''));
   }
   let re!: RegExp;
-  try { re = new RegExp(source, 'gmu' + (icase ? 'i' : '')); }
+  try { re = new RegExp(source, 'gu' + (icase ? 'i' : '')); }
   catch (e) { signal(condition, `E383: Invalid search string: ${pat}`); }
   if (reCache.size > 200) reCache.clear();
   reCache.set(key, re);
   return re;
 }
 Ed.vimSearchRegex = (source, casing) => vimRegex(source, intern(casing), 'invalid-regexp');
-/* Search T (a string or the buffer's rope) for RE from FROM. A pattern that cannot match across a
-   line end (no newline classes, no lookaround, no s flag) is run on pieces of whole lines, about 64K
-   at a time, outward from FROM: the matches are the same as in a scan of the whole text, but the
-   cost follows the distance to the match, and the rope is never joined. Other patterns scan the
-   whole text, as before. */
-const lineLocal = (r: RegExp) => !r.flags.includes('s') && !/\\[nsSWDrpP]|\[\^|\(\?[<=!]/.test(r.source);
-const WIN = 65536;
-function findMatch(t: EdText, re: RegExp, from: number, dir: number, wrap?: boolean): EvilMatch | null {
-  const r = new RegExp(re.source, re.flags), n = t.length;
-  if (typeof t !== 'string' && t.flat !== null) t = t.flat;
-  if (lineLocal(r)) {
-    const hit = (m: EvilSpan | null) => m && { s: m.s, e: m.e, wrapped: false };
-    if (dir > 0) {
-      let m: EvilSpan | null = from <= n ? hit(scanForward(t, r, from, n)) : null;
-      if (m) return m as EvilMatch;
-      if (!wrap) return null;
-      m = scanForward(t, r, 0, n);
-      return m ? { s: m.s, e: m.e, wrapped: true } : null;
-    }
-    const m = scanBackward(t, r, from);
-    if (m) return { s: m.s, e: m.e, wrapped: false };
-    if (!wrap) return null;
-    const z = scanBackward(t, r, n + 1);
-    return z ? { s: z.s, e: z.e, wrapped: true } : null;
-  }
-  if (typeof t !== 'string') t = t.toString();
-  if (dir > 0) {
-    r.lastIndex = Math.min(from, t.length);
-    let m = from <= t.length ? r.exec(t) : null;
-    if (m) return { s: m.index, e: m.index + m[0].length, wrapped: false };
-    if (!wrap) return null;
-    r.lastIndex = 0; m = r.exec(t);
-    return m ? { s: m.index, e: m.index + m[0].length, wrapped: true } : null;
-  }
-  let best: RegExpExecArray | null = null, lastAll: RegExpExecArray | null = null, m: RegExpExecArray | null;
-  r.lastIndex = 0;
-  while ((m = r.exec(t))) {
-    if (m.index < from) best = m;
-    lastAll = m;
-    if (m[0] === '') r.lastIndex++;
-  }
-  if (best) return { s: best.index, e: best.index + best[0].length, wrapped: false };
-  if (wrap && lastAll) return { s: lastAll.index, e: lastAll.index + lastAll[0].length, wrapped: true };
-  return null;
-}
-function findBufferMatch(b: EdBuffer, re: RegExp, from: number, dir: number, wrap: boolean) {
-  const q = b.restriction;
-  if (!q) return findMatch(b.rope, re, from, dir, wrap);
-  const m = findMatch(b.rope.slice(q.s, q.e), re, Math.max(0, from - q.s), dir, wrap);
-  return m && { s: m.s + q.s, e: m.e + q.s, wrapped: m.wrapped };
-}
-/* First match at or after FROM, in windows of whole lines. */
-/* After a few windows without a match the rope is joined (once, cached): a long scan is then faster
-   on one string than on copied pieces. */
-const flatAfter = (t: EdText, k: number) => (k === 4 && typeof t !== 'string' ? t.toString() : t);
-function scanForward(t: EdText, r: RegExp, from: number, n: number): EvilSpan | null {
-  for (let S = bol(t, from), at = from, k = 0; S < n || (S === n && at === n); t = flatAfter(t, ++k)) {
-    let E = Math.min(n, S + WIN); if (E < n) E = eol(t, E);
-    const sub = t.slice(S, E);
-    r.lastIndex = at - S;
-    const m = r.exec(sub);
-    if (m) return { s: S + m.index, e: S + m.index + m[0].length };
-    if (E >= n) return null;
-    S = at = E + 1;
-  }
-  return null;
-}
-/* Last match that starts before FROM, as a scan from the start of the text would find it. */
-function scanBackward(t: EdText, r: RegExp, from: number): EvilSpan | null {
-  const n = t.length;
-  let E = from >= n ? n : eol(t, Math.max(0, from));
-  for (let k = 0; ; t = flatAfter(t, ++k)) {
-    const S = bol(t, Math.max(0, E - WIN)), sub = t.slice(S, E);
-    let best: RegExpExecArray | null = null, m: RegExpExecArray | null;
-    r.lastIndex = 0;
-    while ((m = r.exec(sub)) && S + m.index < from) { best = m; if (m[0] === '') r.lastIndex++; }
-    if (best) return { s: S + best.index, e: S + best.index + best[0].length };
-    if (S === 0) return null;
-    E = S - 1;
-  }
-}
 D('evil-regexp-to-js', 'PATTERN', 'The JavaScript source of the Vim regular expression PATTERN.', ([p]: SchemeValue[]) => vimRegex(p as string).source);
 
 /* Shared with Ex addresses, global, and the search register. */
@@ -214,7 +192,36 @@ function resolveEx(name: string) {
   return (tab.find(e => e.full === name) || tab.find(e => name.length >= e.req.length && e.full.startsWith(name)) || null);
 }
 function lastLine(t: EdText) { return lineNo(t, lastLineStart(t)); }
-function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): { line: number; i: number } | null {
+async function regexpAddress(b: EdBuffer, pat: string, from: number, dir: 1 | -1) {
+  const validate = addressTarget(b);
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
+  const last = lineStartOf(t, lastAccessibleLine(b));
+  const lastGap = Math.min(eol(t, last), hi);
+  const pattern = L.call('search-compile', [pat, intern('vim'), L.get('evil-ex-search-case')]);
+  const expires = performance.now() + 500;
+  for (const start of [dir > 0 ? Math.max(lo, from) : Math.min(lastGap, from - 1), dir > 0 ? lo : lastGap]) {
+    validate();
+    if (start < lo || start > lastGap) continue;
+    const iterator = L.call('search-open', [pattern, lo + 1, hi + 1, start + 1, dir]);
+    try {
+      for (;;) {
+        const ms = expires - performance.now();
+        if (ms <= 0) return signal('search-timeout', 'Search timed out');
+        const [status, rows] = await Ed.callWithEditorIO(intern('search-next'), [iterator, 1, ms]) as [SchemeValue, EdSearchRow[]];
+        if (rows.length) {
+          const at = rows[0][0] - 1;
+          if (at <= lastGap) return lineNo(t, at);
+          break; // A forward hit at the phantom line after the final LF.
+        }
+        if (status === intern('done')) break;
+        await Ed.yieldCommand();
+      }
+    } finally { L.call('search-close!', [iterator]); }
+  }
+  return signal('user-error', `E486: Pattern not found: ${pat}`);
+}
+type Address = { line: number; i: number } | null;
+function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): Address | Promise<Address> {
   const t = b.rope;
   let line: number | null = null;
   const c = s[i];
@@ -231,13 +238,14 @@ function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): { lin
     while (j < s.length && s[j] !== c) { if (s[j] === '\\' && s[j + 1] === c) { pat += c; j += 2; continue; } pat += s[j++]; }
     i = j < s.length ? j + 1 : j;
     if (!pat) pat = E.search.pattern || '';
-    const re = vimRegex(pat);
-    const from = c === '/' ? Math.min(t.length, eol(t, lineStartOf(t, curLine)) + 1) : lineStartOf(t, curLine);
-    const m = findBufferMatch(b, re, from, c === '/' ? 1 : -1, true);
-    if (!m) signal('user-error', `E486: Pattern not found: ${pat}`);
-    line = lineNo(t, m!.s);
+    const start = lineStartOf(t, curLine);
+    return regexpAddress(b, pat, c === '/' ? eol(t, start) + 1 : start, c === '/' ? 1 : -1)
+      .then(result => addressOffsets(s, i, result));
   } else if (c === '+' || c === '-') line = curLine;
   if (line === null) return null;
+  return addressOffsets(s, i, line);
+}
+function addressOffsets(s: string, i: number, line: number): NonNullable<Address> {
   while (s[i] === '+' || s[i] === '-') {
     const sign = s[i] === '+' ? 1 : -1; i++;
     let j = i; while (/[0-9]/.test(s[j])) j++;
@@ -245,17 +253,17 @@ function parseAddress(b: EdBuffer, s: string, i: number, curLine: number): { lin
   }
   return { line, i };
 }
-function parseRange(b: EdBuffer, s: string): { lines: [number, number] | null; i: number } {
+async function parseRange(b: EdBuffer, s: string): Promise<{ lines: [number, number] | null; i: number }> {
   const t = b.rope;
   let i = 0, curLine = lineNo(t, b.pt);
   while (s[i] === ' ' || s[i] === ':') i++;
   if (s[i] === '%') return { lines: [b.restriction ? lineNo(t, b.restriction.s) : 1, lastAccessibleLine(b)], i: i + 1 };
-  const a = parseAddress(b, s, i, curLine);
+  const a = await parseAddress(b, s, i, curLine);
   if (!a) return { lines: null, i };
   i = a.i;
   if (s[i] === ',' || s[i] === ';') {
     if (s[i] === ';') curLine = a.line;
-    const z = parseAddress(b, s, i + 1, curLine);
+    const z = await parseAddress(b, s, i + 1, curLine);
     if (z) return { lines: [a.line, z.line], i: z.i };
     return { lines: [a.line, curLine], i: i + 1 };
   }
@@ -272,12 +280,22 @@ function checkLines(b: EdBuffer, lines: [number, number]): [number, number] {
   if (l1 < (b.restriction ? lineNo(b.rope, b.restriction.s) : 0) || l2 > last) signal('user-error', 'E16: Invalid range');
   return [Math.max(1, l1), Math.max(1, l2)];
 }
+function addressTarget(b: EdBuffer) {
+  const generation = Ed.inputGeneration(), fence = Ed.captureFenceTarget(), version = b.ver, restriction = b.restriction, point = b.pt;
+  return () => {
+    if (cur() !== b || Ed.inputGeneration() !== generation || (fence ? !fence() : Ed.captureFenceTarget())) Ed.quietQuit();
+    if (b.ver !== version || b.restriction !== restriction || b.pt !== point)
+      signal('search-stale', 'Ex address target changed');
+  };
+}
 async function exExecute(line: string) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
   if (s[0] === '(') { await L.call('%eval-scheme-in-frame', [s]); return; }
   const b = cur();
-  const r = parseRange(b, s);
+  const validate = addressTarget(b);
+  const r = await parseRange(b, s);
+  validate();
   const command = s.slice(r.i).replace(/^\s+/, '');
   if (!command || command === '|') {
     const lines = r.lines && checkLines(b, r.lines);
@@ -287,7 +305,7 @@ async function exExecute(line: string) {
     return;
   }
   /* :!COMMAND: all that follows the ! is the shell line, whatever its first character. */
-  const m = /^(!|[a-zA-Z]+|&&|[&<>=~@*#]+)/.exec(command);
+  const m = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/.exec(command);
   if (!m) signal('user-error', `E492: Not an editor command: ${line}`);
   let name = m![1], rest = command.slice(name.length);
   let bang = false;
@@ -347,6 +365,7 @@ CMD('evil-ex', async () => {
   await exExecute(s);
   return false;
 });
+put('evil-ex', 'input-at-origin', intern('projection-dispatch'));
 /* The ! operator, as in Vim and evil: the lines of the motion (or of the selection) give the ex line its range,
    .,.+N! (or '<,'>!), and the shell line typed after it filters them (:{range}!, src/compile.ts). */
 CMD('evil-shell-command', async () => {
@@ -419,6 +438,42 @@ function expandReplacement(rep: string, m: (string | false)[], max: number) {
 /* REP compiled to a function of the match: a constant when it has no escapes or &, a join of
    pieces when it has no case changes, else expandReplacement. */
 const replacementTooLarge = () => signal('user-error', 'Replacement plan is too large; use a smaller range') as never;
+/* Resolve ~ before saving the previous template: later repeats must keep the
+   original meaning, including capture references and escaped literal tildes. */
+D('vim-prepare-replacement', 'TEMPLATE [PREVIOUS]', 'Resolve previous-replacement references and identify the captures used by TEMPLATE.', ([value, previous]: SchemeValue[]) => {
+  if (typeof value !== 'string') return signal('wrong-type-argument', 'expected a Vim replacement template', value);
+  const template = value;
+  if (template.length > 16384) return signal('user-error', 'Replacement template is too large');
+  if (!/[\\~]/.test(template)) return [template, 1];
+  const old = Array.isArray(previous) ? previous as [string, number] : null;
+  let out = '', captures = 1; // capture 0 is also needed to detect a no-op
+  for (let i = 0; i < template.length; i++) {
+    const c = template[i];
+    if (c === '\\') {
+      const next = template[++i] ?? '\\'; // a trailing literal slash stays literal when embedded
+      if (next >= '0' && next <= '9') captures |= 1 << +next;
+      out += c + next;
+    } else if (c === '~') {
+      if (old) { out += old[0]; captures |= old[1]; }
+    } else out += c;
+    if (out.length > 16384) return signal('user-error', 'Replacement template is too large');
+  }
+  return [out, captures];
+});
+
+D('vim-retain-replacement-captures', 'MATCH MASK', 'Keep only the MATCH captures needed to render a Vim replacement.', ([match, mask]: SchemeValue[]) => {
+  const [beg, end, captures] = match as EdSearchRow;
+  const indices = mask as number;
+  if (captures.length < 11 && (indices & ((1 << captures.length) - 1)) === (1 << captures.length) - 1) return match;
+  const retained = [captures[0]];
+  for (let i = 1; i < 10 && i < captures.length; i++) {
+    if (indices & (1 << i)) {
+      while (retained.length < i) retained.push(false);
+      retained.push(captures[i]);
+    }
+  }
+  return [beg, end, retained];
+});
 function compileRep(rep: string): (m: (string | false)[], max: number) => string {
   if (!/[\\&]/.test(rep)) return () => rep;
   if (/\\[uUlLeE]/.test(rep)) return (m, max) => expandReplacement(rep, m, max);
@@ -471,7 +526,8 @@ async function globalCmd(invert: boolean) {
   let ls = lineStartOf(t, l1);
   for (let l = l1; l <= l2; l++) {
     const le = eol(t, ls);
-    if (test.test(t.slice(ls, le)) !== inv) { const m = { pos: ls }; b.temps.add(m); marks.push(m); }
+    const end = le < t.length && t.charCodeAt(le - 1) === 13 ? le - 1 : le;
+    if (test.test(t.slice(ls, end)) !== inv) { const m = { pos: ls }; b.temps.add(m); marks.push(m); }
     if (le >= t.length) break;
     ls = le + 1;
   }
@@ -522,11 +578,20 @@ CMD('evil-ex-normal', '', '', 'Type the keys of the argument in Normal state, on
   } finally { E.suppressUndo = wasSup; E.ex = savedEx; }
   return false;
 });
-D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the current point, or return #f if there is no address.', ([arg]: SchemeValue[]) => {
+const destination = D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the current point, or return #f if there is no address.', ([arg]: SchemeValue[]) => {
   if (typeof arg !== 'string') return false;
-  const b = cur();
-  return parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt))?.line ?? false;
-});
+  const b = cur(), text = arg.trim();
+  if (/^[/?]/.test(text)) return signal('cannot-block', 'Regexp addresses need a suspending caller');
+  return (parseAddress(b, text, 0, lineNo(b.rope, b.pt)) as Address)?.line ?? false;
+}) as SchemeProcedure;
+destination.gen = function* ([arg]) {
+  if (typeof arg !== 'string' || !/^[/?]/.test(arg.trim())) return destination([arg]) as SchemeValue;
+  if (!L.S.canSuspendHere()) return signal('cannot-block', 'Regexp addresses need a suspending caller');
+  const b = cur(), validate = addressTarget(b);
+  const address = (yield new L.S.Block(parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt)) as Promise<Address>, 'Ex destination')) as Address;
+  validate();
+  return address?.line ?? false;
+};
 for (const n of ['evil-ex', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal'])
   put(n, 'evil-repeat', intern('abort'));
 
@@ -599,5 +664,5 @@ H.mouseDrag = (b, from, p) => {
     b.pt = Math.min(p, Math.max(0, b.rope.length - 1));
   } else { b.mark = from; b.pt = p; b.markActive = p !== from; }
 };
-globalThis.EvilEx = { vimRegex, findMatch, exExecute, parseRange, resolveEx };
+globalThis.EvilEx = { vimRegex, exExecute, parseRange, resolveEx };
 })();

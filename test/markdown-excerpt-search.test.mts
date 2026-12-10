@@ -136,7 +136,7 @@ for (const excerpt of [false, true]) test(`Ex confirm uses only the ${excerpt ? 
   ev('(evil-normal-state)');
   await keys(': % s / h i t / n e w / g c RET');
   assert.match(E.prompt, /Replace/);
-  await keys('n y !');
+  await keys('n y a');
   assert.equal(b.text, old.replace('(hit hit hit)', '(hit new new)'), E.echo);
   await keys('u');
   assert.equal(b.text, old, 'one undo on either fence surface');
@@ -172,13 +172,13 @@ test('Vim motions wrap, retain preview history and paint only the owning read-on
   const flags = (window: unknown) => Ed.renderBuffer(b, Ed.windowState(window).opts).map((row: { html: string }) => row.html).join('');
   await keys('*');
   assert.equal(b.pt, last, E.echo);
-  assert.match(flags(w), /class="[^"]*\blz\b/);
-  assert.doesNotMatch(flags(sibling), /class="[^"]*\blz\b/);
+  assert.match(flags(w), /class="[^"]*\bim\b/);
+  assert.doesNotMatch(flags(sibling), /class="[^"]*\b(?:lz|im)\b/);
   await keys('/ t a r g e t');
   assert.match(flags(w), /class="[^"]*\bim\b/);
   await keys('C-g');
   assert.equal(b.pt, last);
-  assert.match(flags(w), /class="[^"]*\blz\b/, 'cancelling the preview preserves the accepted highlights');
+  assert.match(flags(w), /class="[^"]*\bim\b/, 'cancelling the preview preserves the accepted match');
   await keys('n');
   assert.equal(b.pt, lo);
   await keys('N');
@@ -186,7 +186,7 @@ test('Vim motions wrap, retain preview history and paint only the owning read-on
   await keys('#');
   assert.equal(b.pt, lo);
   await type(':noh\n');
-  assert.doesNotMatch(flags(w), /class="[^"]*\blz\b/);
+  assert.doesNotMatch(flags(w), /class="[^"]*\b(?:lz|im)\b/);
   assert.equal(sibling.pt, lo);
   assert.equal(b.ver, ver);
   b.readOnly = false;

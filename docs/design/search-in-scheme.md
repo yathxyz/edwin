@@ -18,14 +18,16 @@ strings. Tagged results distinguish exhaustion from cancellation and timeout.
 | `search-next ITERATOR LIMIT MILLISECONDS` | Yield if a worker is needed. Window scans return `#(STATUS ROWS)` in view coordinates. Explicit source scans return `#(STATUS ROWS SOURCE REVISION CONTINUATION)` with exact source UTF-16 gaps, a token accepted by `compose-excerpts`, and an iterator to resume (`#f` on `done`). `STATUS` is `more` or `done`; each row is `#(BEG END CAPTURES)`, with `#f` for unmatched captures. Empty matches advance by one Unicode code point. A hard deadline signals, rather than yielding a false miss. |
 | `search-close! ITERATOR` | Idempotent cancellation. Holding a handle does not keep a killed buffer, frame or occurrence alive. |
 | `search-highlights! SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]` | Install or clear a bounded set in that window. Base and preview sets are separate. Check the revision and restriction before painting; rebinding the window clears both. |
-| Replacement plan | Scheme accumulates ascending disjoint `#(BEG END TEXT)` rows in original coordinates. Revalidate the iterator just before `apply-buffer-edits!`. Fence batches also use the checked mapped writer, which revalidates after edit hooks and preserves quote prefixes and the local newline style. Publish once, with one undo group, or do not write. |
+| Replacement plan | Scheme accumulates ascending disjoint `#(BEG END TEXT)` rows in original coordinates and passes the iterator to `apply-buffer-edits!`. The host validates the pinned target and revision after hooks and before the first splice. Fence batches use the checked mapped writer and preserve quote prefixes and local newline spelling. Refuse read-only text and over-budget plans before publication; capture undo as one group independent of the rolling edit log. |
 
 Use the existing cooperative editor thread and input queue: a key is a key
 value, not Scheme to evaluate. Preserve lookup of rebound search repeat keys
 and return an unhandled key to the normal dispatcher. Scheme owns the state
 stack used by incremental search's DEL and C-g, and the saved origin and
-history. Window start and point restoration must not select a different
-window or write a stale point into a reused one.
+option-aware history. Reads stay bound to the starting buffer, window and
+fence occurrence; cancel before taking the next key if the target changes.
+Clear the prompt on its owning frame. Restore point and window start only
+when the originating display is still live.
 
 ## Work and ownership
 
@@ -34,6 +36,9 @@ window or write a stale point into a reused one.
   enough overlap for a complete match), giving C-g a turn between quanta.
   Other incremental-search keys stay queued in order. Only report failure
   after exhaustion; never reuse results across revisions or restrictions.
+- A source iterator also pins the source incarnation. An identical-byte
+  disk refresh retires the continuation and its token just like a text edit.
+  Count-only substitution streams totals without retaining a replacement plan.
 - Arbitrary regexps use an interruptible worker with a hard deadline; a
   JavaScript `RegExp.exec` is not interruptible on the editor thread. Never
   retry a timed-out or worker-unavailable regexp synchronously. Reject work

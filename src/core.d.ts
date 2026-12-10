@@ -1299,6 +1299,7 @@ interface EdPrescientState { tick: number; kinds: Record<string, Record<string, 
 interface EdIsearch {
   dir: number;
   str: string;
+  literalCase: 'sensitive' | 'insensitive' | 'smart' | null;
   failing: boolean;
   wrapped: boolean;
   match: [number, number] | null;
@@ -1441,7 +1442,6 @@ interface EdState {
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
-  lastSearch: string;
   goalCol: number | null;
   inhibitRO: boolean;
   pasteText: string;
@@ -2786,7 +2786,6 @@ interface EvilCoreApi {
 }
 interface EvilExApi {
   vimRegex(pat: string): RegExp;
-  findMatch(t: EdText, re: RegExp, from: number, dir: number, wrap?: boolean): { s: number; e: number; [k: string]: unknown } | null;
   exExecute(line: string): Promise<unknown>;
   parseRange(b: EdBuffer, s: string): unknown;
   resolveEx(name: string): unknown;

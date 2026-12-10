@@ -599,7 +599,7 @@ for (const focused of [false, true]) {
     const keys = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k); await Ed.whenIdle(); };
     await keys('ESC', ...':%s/bad/good\\rtidy/gc', 'RET');
     assert.match(E.prompt, /Replace/);
-    await keys('!');
+    await keys('a');
     const expected = raw.replace('😀bad', '😀good\r\n>   tidy').replace('(bad)', '(good\r\n>   tidy)');
     assert.equal(note.text, expected, E.echo);
     Ed.lsp.flush(note);

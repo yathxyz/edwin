@@ -545,7 +545,7 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
    ("C-x U" . undo-tree-visualize)   ("C-x H" . buffer-history)
    ("C-g" . keyboard-quit)           ("C-u" . universal-argument)
    ("C-s" . isearch-forward)         ("C-r" . isearch-backward)
-   ("M-%" . replace-string)
+   ("M-%" . query-replace)
    ("M-!" . shell-command)           ("M-&" . async-shell-command)
    ("M-|" . shell-command-on-region)
    ("M-x" . execute-extended-command)

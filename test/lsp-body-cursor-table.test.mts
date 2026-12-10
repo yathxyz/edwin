@@ -150,7 +150,7 @@ for (const excerpt of [false, true]) {
     for (const k of [...':%s/sentinel/final/gc', 'RET', 'y', 'C-g']) await key(k);
     checkText(queried);
     assert.equal(changes().length, 1);
-    for (const k of [...':%s/sentinel/final/gc', 'RET', '!']) await key(k);
+    for (const k of [...':%s/sentinel/final/gc', 'RET', 'a']) await key(k);
     const replaced = ['(list first final final)'];
     checkText(replaced);
     const sentChanges = changes();

@@ -104,7 +104,7 @@ test('isearch finds full literals on either side of the near-search boundary', a
         ed.Ed.editText(b, b.rope.length, 0, 'x');
         b.pt = 4096 - dir * distance;
         // Repeat a complete previous search: earlier prefixes must not move the start of this probe.
-        ed.E.lastSearch = needle;
+        ed.eval(`(search-history ${JSON.stringify(needle)})`);
         await ed.keys(`${key} ${key}`);
         try {
           assert.deepEqual(ed.E.isearch.match, [4096, 4100]);

@@ -882,12 +882,12 @@ function blockingEditorPrimitive(name: string, args: string, doc: string, run: (
 Ed.blockingEditorPrimitive = blockingEditorPrimitive;
 
 blockingEditorPrimitive('read-editor-key', '[PROMPT]', 'Read one raw keyboard event: #(KEY CHARACTER COMMAND REAL?). C-g is returned to the caller.', async ([prompt]) => {
-  const saved = E.prompt;
-  E.prompt = L.absent(prompt) ? '' : str(prompt);
+  const owner = E.frame || E.implicit, saved = owner.prompt;
+  owner.prompt = L.absent(prompt) ? '' : str(prompt);
   try {
     const key = await Ed.nextKey(), ch = Ed.keyChar(key), command = Ed.lookupKey(key);
     return [key, ch === null ? false : ch, command instanceof Sym ? command : false, !!E.lastKeyReal];
-  } finally { E.prompt = saved; }
+  } finally { owner.prompt = saved; }
 });
 D('unread-editor-key!', 'KEY REAL?', 'Return a raw KEY to the command loop without recording it twice.', ([key, real]) => {
   Ed.unreadKeys([str(key)], truthy(real));
@@ -901,6 +901,8 @@ blockingEditorPrimitive('yield-editor-input', '', 'Give the input backend a turn
 class SearchDisplay implements SchemeForeign {
   readonly b = cur();
   readonly w = E.sel;
+  readonly point = this.b.pt;
+  readonly windowStart = this.w?.start;
   readonly ver = this.b.ver;
   readonly restriction = this.b.restriction;
   readonly generation = Ed.inputGeneration();
@@ -921,12 +923,13 @@ D('search-display-live?', 'DISPLAY', 'Whether DISPLAY still owns the current win
   const d = searchDisplay(display);
   return d.state === E.isearch && d.live();
 });
-D('search-display!', 'DISPLAY TEXT DIRECTION FAILED? WRAPPED? MATCH POSITION', 'Update the incremental search display and optional point in its owning view.', ([display, text, dir, failed, wrapped, match, pt]) => {
+D('search-display!', 'DISPLAY TEXT DIRECTION FAILED? WRAPPED? MATCH POSITION LAZY-CASE', 'Update an incremental search display. LAZY-CASE is the literal case mode, or #f to disable lazy matching.', ([display, text, dir, failed, wrapped, match, pt, literalCase]) => {
   const d = searchDisplay(display);
   if (!d.live()) return signal('search-stale', 'Search window or buffer changed');
   if (E.isearch !== d.state) return false;
   if (typeof pt === 'number') d.b.pt = pt - 1;
   E.isearch = d.state = { b: d.b, w: d.w, ver: d.ver, str: str(text), dir: num(dir),
+    literalCase: literalCase instanceof Sym ? literalCase.name as EdIsearch['literalCase'] : null,
     failing: truthy(failed), wrapped: truthy(wrapped),
     match: match === false ? null : [(match as number[])[0] - 1, (match as number[])[1] - 1] };
   return true;
@@ -936,9 +939,13 @@ D('search-display-close!', 'DISPLAY', 'Remove only the incremental search displa
   if (E.isearch === d.state) E.isearch = null;
   return false;
 });
-D('search-history', '[TEXT]', 'Most recent accepted incremental search text; with TEXT set it.', ([text]) => {
-  if (text !== undefined) E.lastSearch = str(text);
-  return E.lastSearch;
+D('search-display-restore!', 'DISPLAY', 'Restore the starting point and viewport of a live incremental search.', ([display]) => {
+  const d = searchDisplay(display);
+  if (d.state === E.isearch && d.live()) {
+    d.b.pt = d.point;
+    if (d.w && d.windowStart !== undefined) d.w.start = d.windowStart;
+  }
+  return false;
 });
 D('search-highlights!', 'SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]', 'Set search highlight spans in the selected window, or clear WINDOW with #f. OPTION is a symbol enabling the set. PREVIEW? selects a temporary layer.', ([rows, current, window, option, preview]) => {
   const b = cur(), w = L.absent(window) ? E.sel : window;
@@ -1927,9 +1934,10 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-D('apply-buffer-edits!', 'EDITS [CHECKED?]', 'Apply a vector of #(BEG END TEXT) splices to the current buffer as one change. Ranges refer to the current revision, are accessible and disjoint, and must have strictly ascending starts. CHECKED? pins a fence batch to its published body and uses its line endings for inserted bare newlines.', ([edits, checked]) => {
+D('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END TEXT) splices as one change. With a window search ITERATOR, revalidate its buffer, revision and accessible range immediately before publication. A pinned fence batch uses the checked mapped writer and local newline spelling.', ([edits, iterator]) => {
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
-  const b = cur(), patches: EdCursorPatch[] = [];
+  const pin = L.absent(iterator) ? undefined : Ed.searchEditPin(iterator);
+  const b = pin?.buffer ?? cur(), patches: EdCursorPatch[] = [];
   let start = -1, end = 0, delta = 0;
   for (const row of edits) {
     if (!Array.isArray(row) || row.length !== 3) return signal('wrong-type-argument', 'expected #(BEG END TEXT)', row);
@@ -1940,7 +1948,7 @@ D('apply-buffer-edits!', 'EDITS [CHECKED?]', 'Apply a vector of #(BEG END TEXT) 
     patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
     delta += text.length - (z - a);
   }
-  Ed.applyBufferEdits(b, patches, truthy(checked));
+  Ed.applyBufferEdits(b, patches, pin);
   return false;
 });
 

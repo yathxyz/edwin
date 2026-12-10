@@ -33,7 +33,8 @@ if (group === 'isearch') {
   await measure('start', () => prepare(small, false), () => keys('C-s'), () => assert.ok(E.isearch), accept);
   await measure('near hit', () => prepare(small), () => keys('o'), () => assert.deepEqual(E.isearch.match, [0, 1]), accept);
   await measure('repeat', async () => { await prepare(small); await keys('o n e'); }, () => keys('C-s'), () => assert.equal(b.pt, 13), accept);
-  await measure('miss (4 MiB)', () => prepare(huge), () => keys('z'), () => assert.equal(b.pt, 0), accept);
+  await measure('miss (4 MiB)', () => prepare(huge), () => keys('z'),
+    () => assert.deepEqual([E.isearch.str, E.isearch.failing, b.pt], ['z', true, 0]), accept);
   await measure('accept', async () => { await prepare(small); await keys('o'); }, accept, () => assert.equal(b.pt, 1));
 } else if (group === 'replace') {
   const rows = 200, text = 'before one one after\n'.repeat(rows);
@@ -49,8 +50,11 @@ if (group === 'isearch') {
     b.text = text; b.pt = 0; ev('(evil-normal-state)');
     await keys(': % s / o n e / t w o / g c RET');
   };
-  await measure('Ex confirm-next', prompt, () => keys('y'), () => assert.equal(b.text, text), () => keys('C-g'));
-  await measure('Ex confirm-all (400 changes)', prompt, () => keys('!'), () => assert.equal(b.text, text.replaceAll('one', 'two')));
+  await measure('Ex confirm-next', prompt, () => keys('y'), () => {
+    assert.equal(b.text, text);
+    assert.deepEqual(Ed.searchPreviewPaint.get(E.sel)?.current, [11, 14]);
+  }, () => keys('C-g'));
+  await measure('Ex confirm-all (400 changes)', prompt, () => keys('a'), () => assert.equal(b.text, text.replaceAll('one', 'two')));
 } else if (group === 'evil') {
   for (const [command, pos] of [['*', 12], ['#', 12]] as const) {
     await measure(command, () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); }, () => keys(command), () => assert.equal(b.pt, pos));
@@ -59,7 +63,10 @@ if (group === 'isearch') {
     await measure(command, async () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); await keys('*'); b.pt = command === 'n' ? 0 : 12; }, () => keys(command), () => assert.equal(b.pt, pos));
   }
   const ready = () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); };
-  await measure('/ preview key', async () => { ready(); await keys('/ o n'); }, () => keys('e'), () => assert.equal(b.pt, 0), () => keys('C-g'));
+  await measure('/ preview key', async () => { ready(); await keys('/ o n'); }, () => keys('e'), () => {
+    assert.equal(b.pt, 0);
+    assert.deepEqual(Ed.searchPreviewPaint.get(E.sel)?.current, [12, 15]);
+  }, () => keys('C-g'));
   await measure('/ accept', async () => { ready(); await keys('/ o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 12));
   await measure('? accept', async () => { ready(); b.pt = 12; await keys('? o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 0));
 } else if (group === 'reports') {

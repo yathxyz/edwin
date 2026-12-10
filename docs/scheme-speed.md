@@ -806,3 +806,21 @@ Occur shows up to 1,000 distinct matching lines in source order. The
 selected row is checked against the original revision before moving point.
 Highlight-all installs up to 3,000 spans in one window and uses no
 additional host primitive.
+
+## Search review follow-up
+
+The benchmark now checks the failing state on a 4 MiB miss, the next match
+after a confirmation, and the actual `/` preview span. Same Node invocation
+and sample counts as above; median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Isearch miss, 4 MiB (including input turns) | 5.666 (7.263) | 6.215 (7.665) |
+| Ex confirm next | 0.062 (0.077) | 0.048 (0.164) |
+| `/` preview key | 0.073 (0.181) | 0.068 (0.170) |
+| Ex substitute, 400 changes | 8.658 (15.503) | 5.089 (13.301) |
+| Ex confirm all, 400 changes | 6.538 (11.714) | 2.236 (12.403) |
+| Query replace all, 400 changes | 4.837 (12.004) | 1.906 (5.202) |
+
+The 400-change Ex cases reached 20–28 ms p95 in an earlier run of the
+review changes; the byte-preserving commit still runs as one atomic batch.
