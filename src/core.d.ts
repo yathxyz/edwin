@@ -2418,10 +2418,11 @@ interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
-  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
-  diskState?(name: string): EdDiskRevision;
+  diskState?(name: string, forExport?: boolean): EdDiskRevision;
+  entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
@@ -2429,7 +2430,7 @@ interface EdHostFiles {
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
   write(name: string, text: string, format?: EdFileFormat): void;
   /* Verify expected at the write and return the revision of the object written, not a later pathname lookup. */
-  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean): EdDiskFileRevision;
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean, forExport?: boolean): EdDiskFileRevision;
   /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
@@ -3268,11 +3269,12 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
-  diskState(path: string): EdDiskRevision;
-  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean]):
+  diskState(path: string, forExport?: boolean): EdDiskRevision;
+  entryIdentity(path: string): string | null;
+  readCheckedDisk(path: string, maxBytes?: number, followLinks?: boolean, forExport?: boolean):
     [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
-  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
-    ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
+  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, forExport: boolean,
+    ...proof: [] | [location: string, identity: string, content: string, permissions: string, links: number, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;

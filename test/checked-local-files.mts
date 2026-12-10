@@ -15,6 +15,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
   };
   const revision = (s: BigIntStats, bytes: Uint8Array, parent: string, location: string, ro: boolean): EdDiskFileRevision => ({
     kind: 'file', parent, location, identity: id(s), stamp: stamp(s), content: createHash('sha256').update(bytes).digest('hex'),
+    links: Number(s.nlink),
     permissions: `${s.mode}:${s.uid}:${s.gid}:${s.ctimeNs}:${ro}`, readOnly: ro || undefined,
   });
   function snapshot(name: string) {
@@ -66,7 +67,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       name = path(name);
       const s = snapshot(name), now = s.diskRevision;
       if (now.kind === 'other' || now.parent !== expected.parent || now.kind !== expected.kind || (now.kind === 'file' &&
-          (expected.kind !== 'file' || now.location !== expected.location || now.identity !== expected.identity || now.content !== expected.content ||
+          (expected.kind !== 'file' || now.location !== expected.location || now.identity !== expected.identity || now.content !== expected.content || now.links !== expected.links ||
             (allowReadOnly && now.permissions !== expected.permissions)))) throw new Error('changed on disk before writing');
       if (now.kind === 'file' && now.readOnly && !allowReadOnly) throw new Error('Permission denied: target is read-only');
       const bytes = codec.encode(text, format ?? { encoding: 'utf-8', bom: false, eol: 'lf', binary: false });

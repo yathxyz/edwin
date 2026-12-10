@@ -7,6 +7,24 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+pub(crate) fn entry_identity(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some(format!("{}:{}", m.dev(), m.ino()))),
+        Ok(_) => Err(Error::other("entry is a symbolic link or not a regular file")),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn stage_name(random: u64) -> String { format!(".edwin-{random:016x}~") }
+
+pub(super) struct Stage {
+    dir: Dir,
+    name: CString,
+}
+
+const DATA: &std::ffi::CStr = c"data";
+
 pub(super) struct Dir {
     file: File,
     pub(super) identity: String,
@@ -39,7 +57,7 @@ impl Dir {
         Ok(Self { file, identity: format!("{}:{}", m.dev(), m.ino()) })
     }
 
-    fn stat(&self, name: &CString, follow: bool) -> io::Result<libc::stat> {
+    fn stat(&self, name: &std::ffi::CStr, follow: bool) -> io::Result<libc::stat> {
         let mut st = std::mem::MaybeUninit::uninit();
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         // SAFETY: the descriptor stays live, name is NUL terminated and fstatat initializes st on success.
@@ -62,40 +80,81 @@ impl Dir {
         }
     }
 
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+        // Opening "." grants read access separately from the ordinary search-only parent pin.
+        let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
+            rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
+        for entry in rustix::fs::Dir::new(fd)? {
+            visit(OsStr::from_bytes(entry?.file_name().to_bytes()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn open_file(&self, name: &OsStr, access: Access, follow: bool) -> io::Result<File> {
         let name = c_name(name)?;
         let (access, mode): (_, libc::c_uint) = match access {
             Access::Read => (libc::O_RDONLY, 0),
             Access::Write => (libc::O_RDWR, 0),
-            Access::Stage { replacing } => (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, if replacing { 0o600 } else { 0o666 }),
+            Access::Stage { mode } => (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode),
         };
         let flags = access | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
         // SAFETY: the descriptor stays live and name is NUL terminated. The mode is promoted for varargs.
         from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags, mode) })
     }
 
-    fn is_stage(&self, name: &CString, stage: &File) -> io::Result<bool> {
+    fn is_stage(&self, name: &std::ffi::CStr, stage: &File) -> io::Result<bool> {
         let entry = self.stat(name, false)?;
         let fd = stage.metadata()?;
         Ok(entry.st_dev as u64 == fd.dev() && entry.st_ino as u64 == fd.ino())
     }
 
-    pub(super) fn publish(&self, name: &OsStr, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+    pub(super) fn create_stage(&self, name: &OsStr, mode: u32) -> io::Result<(Stage, File)> {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags};
         let name = c_name(name)?;
+        mkdirat(&self.file, &*name, Mode::RWXU)?;
+        let file = File::from(openat(&self.file, &*name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW |
+            OFlags::CLOEXEC, Mode::empty())?);
+        let m = file.metadata()?;
+        if m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::other("could not secure staging directory"));
+        }
+        let dir = Dir { file, identity: format!("{}:{}", m.dev(), m.ino()) };
+        let stage = Stage { dir, name };
+        match stage.dir.open_file(OsStr::from_bytes(DATA.to_bytes()), Access::Stage { mode }, false) {
+            Ok(data) => Ok((stage, data)),
+            Err(e) => { stage.remove_directory(self)?; Err(e) }
+        }
+    }
+
+    pub(super) fn sync(&self) -> io::Result<()> {
+        let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
+            rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
+        File::from(fd).sync_all()
+    }
+}
+
+impl Stage {
+    fn remove_directory(&self, parent: &Dir) -> io::Result<()> {
+        if !parent.is_stage(&self.name, &self.dir.file)? { return Err(Error::other("staging directory changed")) }
+        Ok(rustix::fs::unlinkat(&parent.file, &*self.name, rustix::fs::AtFlags::REMOVEDIR)?)
+    }
+
+    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         let dest = c_name(dest)?;
-        if !self.is_stage(&name, stage)? {
+        if !self.dir.is_stage(DATA, stage)? {
             return Err(super::changed());
         }
-        let dir = self.file.as_raw_fd();
+        let src = self.dir.file.as_raw_fd();
+        let dir = parent.file.as_raw_fd();
         if !replacing {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
+            if use_exclusive_rename() {
                 // Try a native no-replace rename first (works on filesystems without hard links).
                 // SAFETY: relative NUL-terminated names and a live directory descriptor.
                 #[cfg(target_os = "linux")]
-                let result = unsafe { libc::syscall(libc::SYS_renameat2, dir, name.as_ptr(), dir, dest.as_ptr(), libc::RENAME_NOREPLACE) };
+                let result = unsafe { libc::syscall(libc::SYS_renameat2, src, DATA.as_ptr(), dir, dest.as_ptr(), libc::RENAME_NOREPLACE) };
                 #[cfg(target_os = "macos")]
-                let result = unsafe { libc::renameatx_np(dir, name.as_ptr(), dir, dest.as_ptr(), libc::RENAME_EXCL) };
+                let result = unsafe { libc::renameatx_np(src, DATA.as_ptr(), dir, dest.as_ptr(), libc::RENAME_EXCL) };
                 if result == 0 {
                     return Ok(());
                 }
@@ -107,38 +166,35 @@ impl Dir {
             // linkat never replaces or follows the destination entry. Publish the completed inode
             // first, then retire only our own staging entry.
             // SAFETY: relative NUL-terminated names and a live directory descriptor.
-            if unsafe { libc::linkat(dir, name.as_ptr(), dir, dest.as_ptr(), 0) } != 0 {
+            if unsafe { libc::linkat(src, DATA.as_ptr(), dir, dest.as_ptr(), 0) } != 0 {
                 return Err(Error::last_os_error());
-            }
-            if matches!(self.is_stage(&name, stage), Ok(true)) {
-                unsafe { libc::unlinkat(dir, name.as_ptr(), 0) };
             }
             return Ok(());
         }
         // SAFETY: both names are NUL terminated, relative to the live directory descriptor.
-        if unsafe { libc::renameat(dir, name.as_ptr(), dir, dest.as_ptr()) } != 0 {
+        if unsafe { libc::renameat(src, DATA.as_ptr(), dir, dest.as_ptr()) } != 0 {
             return Err(Error::last_os_error());
         }
         Ok(())
     }
 
-    pub(super) fn discard(&self, name: &OsStr, stage: &File) {
-        if let Ok(name) = c_name(name) {
-            if matches!(self.is_stage(&name, stage), Ok(true)) {
-                // SAFETY: name is NUL terminated, relative to the live directory descriptor.
-                unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) };
-            }
+    pub(super) fn cleanup(&self, parent: &Dir, file: &File, _committed: bool) -> io::Result<()> {
+        match self.dir.is_stage(DATA, file) {
+            Ok(true) => rustix::fs::unlinkat(&self.dir.file, DATA, rustix::fs::AtFlags::empty())?,
+            Ok(false) => return Err(Error::other("staging entry changed; not removed")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {} // rename consumed it
+            Err(e) => return Err(e),
         }
+        self.remove_directory(parent)
     }
+}
 
-    pub(super) fn sync(&self) {
-        // This is best effort, as for the ordinary writer. A search-only fd cannot itself sync.
-        // SAFETY: '.' is NUL terminated; the live descriptor selects the original directory.
-        let dir = from_fd(unsafe { libc::openat(self.file.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) });
-        if let Ok(dir) = dir {
-            let _ = dir.sync_all();
-        }
-    }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn use_exclusive_rename() -> bool {
+    #[cfg(test)]
+    return !super::tests::LINK_FALLBACK.replace(false);
+    #[cfg(not(test))]
+    true
 }
 
 pub(super) fn metadata(file: &File) -> io::Result<Meta> {
@@ -153,12 +209,16 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
         revision: revision(&m),
         links: m.nlink(),
         mode: m.mode() & 0o7777,
+        owner: (m.uid(), m.gid()),
         read_only: m.mode() & 0o222 == 0,
     })
 }
 
-pub(super) fn prepare_stage(file: &File, original: &Meta) -> io::Result<()> {
+pub(super) fn prepare_stage(file: &File, original: &Meta, for_export: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    if for_export && metadata(file)?.owner != original.owner {
+        return Err(Error::other("cannot preserve export target ownership"));
+    }
     file.set_permissions(Permissions::from_mode(original.mode))
 }
 

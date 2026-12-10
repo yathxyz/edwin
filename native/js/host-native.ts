@@ -63,14 +63,23 @@ function readDirs() {
 }
 readDirs();
 let agentCredential: string | undefined;
-function isAgentCredential(path: string) {
+function isAgentCredential(path: string, directId?: string | null) {
   if (!agentCredential) return false;
   const file = resolve(path);
-  return (windows ? file.toLowerCase() === agentCredential.toLowerCase() : file === agentCredential)
-    || N.sameFile(file, agentCredential);
+  if (windows ? file.toLowerCase() === agentCredential.toLowerCase() : file === agentCredential) return true;
+  if (directId === undefined) return N.sameFile(file, agentCredential);
+  // Resolve only the protected credential, never a visited or selected leaf.
+  const secret = directId !== null && N.realpath(agentCredential);
+  return !!secret && N.entryIdentity(secret) === directId;
 }
-function checkedPath(path: string) {
-  if (isAgentCredential(path)) throw new Error('Private file: access refused');
+function directIdentity(path: string) {
+  const identity = N.entryIdentity(path);
+  if (isAgentCredential(path, identity)) throw new Error('Private file: access refused');
+  return identity;
+}
+function checkedPath(path: string, noFollow = false) {
+  if (agentCredential && noFollow) directIdentity(path);
+  else if (isAgentCredential(path)) throw new Error('Private file: access refused');
   return path;
 }
 
@@ -86,8 +95,8 @@ function readDisk(name: string, coding?: EdFileCoding, known?: EdReadCoding) {
   const [bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
 }
-function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot {
-  const snapshot = N.readCheckedDisk(checkedPath(resolve(name)));
+function readWithRevision(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport = false): EdLocalDiskRead | EdLocalMissingFileSnapshot {
+  const snapshot = N.readCheckedDisk(checkedPath(resolve(name), forExport), undefined, undefined, forExport);
   if (snapshot.length === 1) return { diskRevision: snapshot[0] };
   const [diskRevision, bytes, revision] = snapshot;
   return { ...EdFileCodec.decode(bytes, coding ?? (known?.revision === revision ? known.coding : undefined)), revision, diskRevision };
@@ -154,11 +163,17 @@ function write(name: string, text: string, format?: EdFileFormat) {
   listCache = null;
 }
 const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
-function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false) {
-  const path = checkedPath(resolve(name)), bytes = EdFileCodec.encode(text, format ?? utf8File);
-  const receipt = expected.kind === 'missing'
-    ? N.writeCheckedDisk(path, bytes, expected.parent)
-    : N.writeCheckedDisk(path, bytes, expected.parent, expected.location, expected.identity, expected.content, expected.permissions, allowReadOnly);
+function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false, forExport = false) {
+  const path = checkedPath(resolve(name), forExport), bytes = EdFileCodec.encode(text, format ?? utf8File);
+  let receipt: EdDiskFileRevision;
+  try {
+    receipt = expected.kind === 'missing'
+      ? N.writeCheckedDisk(path, bytes, expected.parent, forExport)
+      : N.writeCheckedDisk(path, bytes, expected.parent, forExport, expected.location, expected.identity, expected.content, expected.permissions, expected.links, allowReadOnly);
+  } catch (e) {
+    if (e && typeof e === 'object' && 'published' in e && e.published === true) listCache = null;
+    throw e;
+  }
   listCache = null;
   return receipt;
 }
@@ -199,7 +214,8 @@ function rename(src: string, dst: string) {
 const files: EdHostFiles = {
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
-  diskState: name => N.diskState(checkedPath(resolve(name))),
+  diskState: (name, forExport) => N.diskState(checkedPath(resolve(name), forExport), forExport),
+  entryIdentity: name => directIdentity(resolve(name)),
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
@@ -573,7 +589,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
 }
 
 globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
-  protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential,
+  protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential: path => isAgentCredential(path),
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],
       input, 120_000, output, register, undefined, generation, rawStdout, stagedWrite, streamStdout),

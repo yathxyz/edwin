@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
 use std::mem::{offset_of, size_of, size_of_val};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
@@ -26,8 +26,76 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::Security::{
+    ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, EqualSid, GetKernelObjectSecurity, GROUP_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_RELATIVE, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+// Use an actual 8.3 name, not a long filename which could acquire an additional short alias.
+pub(super) fn stage_name(random: u64) -> String { format!("{:08x}.{:03x}", random as u32, random >> 52) }
+pub(super) struct Stage { final_dacl: Security }
+
+// GetKernelObjectSecurity returns an aligned, self-relative descriptor. Keep the final DACL
+// separately: a stage is created with the parent's normal permissions but is still empty and
+// exclusively open until its deny-all DACL has been installed and verified.
+struct Security(Vec<usize>);
+
+impl Security {
+    fn read(file: &File) -> io::Result<Self> {
+        let flags = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+        let mut size = 0;
+        unsafe { GetKernelObjectSecurity(file.as_raw_handle(), flags, null_mut(), 0, &mut size) };
+        if size == 0 { return Err(Error::last_os_error()) }
+        let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        if unsafe { GetKernelObjectSecurity(file.as_raw_handle(), flags, data.as_mut_ptr().cast(), size, &mut size) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(Self(data))
+    }
+
+    fn header(&self) -> &SECURITY_DESCRIPTOR_RELATIVE {
+        unsafe { &*self.0.as_ptr().cast() }
+    }
+
+    fn private(&self) -> bool {
+        let sd = self.header();
+        sd.Control & (SE_DACL_PRESENT | SE_DACL_PROTECTED) == (SE_DACL_PRESENT | SE_DACL_PROTECTED) &&
+            sd.Dacl != 0 && unsafe { (*self.0.as_ptr().byte_add(sd.Dacl as usize).cast::<ACL>()).AceCount == 0 }
+    }
+
+    fn same_principals(&self, other: &Self) -> bool {
+        [(self.header().Owner, other.header().Owner), (self.header().Group, other.header().Group)].into_iter().all(|(a, b)| {
+            if a == 0 || b == 0 { return a == b }
+            unsafe { EqualSid(self.0.as_ptr().byte_add(a as usize).cast_mut().cast(),
+                              other.0.as_ptr().byte_add(b as usize).cast_mut().cast()) != 0 }
+        })
+    }
+}
+
+fn set_dacl(file: &File, descriptor: *const std::ffi::c_void, control: u16) -> io::Result<()> {
+    let inheritance = if control & SE_DACL_PROTECTED != 0 { PROTECTED_DACL_SECURITY_INFORMATION }
+        else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION | inheritance,
+        descriptor.cast_mut()) } == 0 { return Err(Error::last_os_error()) }
+    Ok(())
+}
+
+fn make_private(file: &File) -> io::Result<()> {
+    #[repr(C)]
+    struct Private { sd: SECURITY_DESCRIPTOR_RELATIVE, acl: ACL }
+    let private = Private {
+        sd: SECURITY_DESCRIPTOR_RELATIVE { Revision: 1, Control: SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT,
+            Dacl: offset_of!(Private, acl) as u32, ..Default::default() },
+        acl: ACL { AclRevision: ACL_REVISION as u8, AclSize: size_of::<ACL>() as u16, ..Default::default() },
+    };
+    set_dacl(file, std::ptr::from_ref(&private).cast(), private.sd.Control)?;
+    if !Security::read(file)?.private() { return Err(Error::other("filesystem cannot secure a private staging file")) }
+    Ok(())
+}
 
 pub(super) struct Dir {
     file: File,
@@ -36,6 +104,22 @@ pub(super) struct Dir {
 
 fn file_id(info: &BY_HANDLE_FILE_INFORMATION) -> String {
     format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
+}
+
+pub(crate) fn entry_identity(path: &Path) -> io::Result<Option<String>> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    match open_disk_file(path, OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)) {
+        Ok(file) => {
+            let info = file_info(&file)?;
+            if info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return Err(Error::other("entry is a symbolic link or not a regular file"));
+            }
+            Ok(Some(file_id(&info)))
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn nt_result(status: NTSTATUS) -> io::Result<()> {
@@ -83,7 +167,7 @@ impl Dir {
         // SAFETY: counted relative name, live root handle and valid output pointers. FILE_CREATE
         // is exclusive: an existing final entry cannot be removed, truncated or followed.
         nt_result(unsafe {
-            NtCreateFile(&mut handle, access | SYNCHRONIZE, &attrs, &mut status, null(), 0, SHARE,
+            NtCreateFile(&mut handle, access | SYNCHRONIZE, &attrs, &mut status, null(), 0, if create { 0 } else { SHARE },
                 if create { FILE_CREATE } else { FILE_OPEN }, options | FILE_SYNCHRONOUS_IO_NONALERT, null(), 0)
         })?;
         Ok(unsafe { File::from_raw_handle(handle) })
@@ -103,16 +187,67 @@ impl Dir {
         }
     }
 
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo};
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), FILE_LIST_DIRECTORY, SHARE, FILE_FLAG_BACKUP_SEMANTICS) };
+        if handle == INVALID_HANDLE_VALUE { return Err(Error::last_os_error()) }
+        let file = unsafe { File::from_raw_handle(handle) };
+        // Aligned storage for a page of variable-length directory entries.
+        let mut page = [0u64; 2048];
+        let mut class = FileIdBothDirectoryRestartInfo;
+        loop {
+            let base = page.as_mut_ptr().cast::<u8>();
+            if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), class, base.cast(), size_of_val(&page) as u32) } == 0 {
+                let e = Error::last_os_error();
+                if e.raw_os_error() == Some(18) { return Ok(()) } // ERROR_NO_MORE_FILES
+                return Err(e);
+            }
+            class = FileIdBothDirectoryInfo;
+            let mut offset = 0;
+            loop {
+                // The OS filled a chain of aligned records with counted UTF-16 names.
+                let record = unsafe { base.add(offset) };
+                let entry = unsafe { &*record.cast::<FILE_ID_BOTH_DIR_INFO>() };
+                let wide = unsafe { std::slice::from_raw_parts(
+                    record.add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)).cast(), entry.FileNameLength as usize / 2) };
+                visit(&std::ffi::OsString::from_wide(wide))?;
+                if entry.NextEntryOffset == 0 { break }
+                offset += entry.NextEntryOffset as usize;
+            }
+        }
+    }
+
     pub(super) fn open_file(&self, name: &OsStr, access: Access, follow: bool) -> io::Result<File> {
         let (access, create) = match access {
             Access::Read => (GENERIC_READ, false),
             Access::Write => (GENERIC_READ | GENERIC_WRITE, false),
-            Access::Stage { .. } => (GENERIC_WRITE | DELETE, true),
+            Access::Stage { .. } => (GENERIC_WRITE | DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, true),
         };
         self.open_at(name, access, create, FILE_NON_DIRECTORY_FILE | if follow { 0 } else { FILE_OPEN_REPARSE_POINT })
     }
 
-    pub(super) fn publish(&self, _name: &OsStr, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+    pub(super) fn create_stage(&self, name: &OsStr, mode: u32) -> io::Result<(Stage, File)> {
+        // No sharing while the named stage is being built: nobody can obtain a data handle.
+        let file = self.open_file(name, Access::Stage { mode }, false)?;
+        let private = Security::read(&file).and_then(|final_dacl| { make_private(&file)?; Ok(Stage { final_dacl }) });
+        match private {
+            Ok(stage) => Ok((stage, file)),
+            Err(e) => { delete_on_close(&file)?; Err(e) }
+        }
+    }
+
+    pub(super) fn sync(&self) -> io::Result<()> { Ok(()) } // No Windows directory fsync; the file itself was flushed.
+}
+
+impl Stage {
+    pub(super) fn preserve_dacl(&mut self, original: &File) -> io::Result<()> {
+        let security = Security::read(original)?;
+        if !self.final_dacl.same_principals(&security) { return Err(Error::other("cannot preserve export target ownership")) }
+        self.final_dacl = security;
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         let dest = filename(dest)?;
         // FILE_RENAME_INFORMATION's trailing flexible array must fit the UTF-16 name, and the
         // header still needs its normal alignment. NtSetInformationFile honors the root handle.
@@ -125,24 +260,50 @@ impl Dir {
         // and the kernel borrows the buffers until this synchronous call returns.
         nt_result(unsafe {
             (*info).Anonymous.ReplaceIfExists = replacing;
-            (*info).RootDirectory = self.file.as_raw_handle();
+            (*info).RootDirectory = parent.file.as_raw_handle();
             (*info).FileNameLength = size_of_val(dest.as_slice()) as u32;
             std::ptr::copy_nonoverlapping(dest.as_ptr(), info.cast::<u8>().add(offset).cast(), dest.len());
             NtSetInformationFile(stage.as_raw_handle(), &mut status, info.cast(), length as u32, FileRenameInformation)
         })
     }
 
-    pub(super) fn discard(&self, _name: &OsStr, stage: &File) {
-        let mut status = IO_STATUS_BLOCK::default();
-        let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
-        // SAFETY: the stage handle is live and refers to the actual stage, not a path lookup.
-        unsafe {
-            NtSetInformationFile(stage.as_raw_handle(), &mut status, (&info as *const FILE_DISPOSITION_INFORMATION).cast(),
-                size_of_val(&info) as u32, FileDispositionInformation);
-        }
+    pub(super) fn cleanup(&self, _parent: &Dir, stage: &File, committed: bool) -> io::Result<()> {
+        // Even interruption or failed disposal before rename leaves only a deny-all stage.
+        // Restore permissions by handle only once the completed file is at its final name.
+        if !committed { return delete_on_close(stage) }
+        set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
+        stage.sync_all()
     }
+}
 
-    pub(super) fn sync(&self) {} // The file itself was flushed; Windows does not flush directory handles.
+fn delete_on_close(file: &File) -> io::Result<()> {
+    let mut status = IO_STATUS_BLOCK::default();
+    let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    // SAFETY: disposition applies to the actual handle; no fresh lookup by pathname.
+    nt_result(unsafe {
+        NtSetInformationFile(file.as_raw_handle(), &mut status, (&info as *const FILE_DISPOSITION_INFORMATION).cast(),
+            size_of_val(&info) as u32, FileDispositionInformation)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn checked_interrupted_windows_stage_remains_private_after_handle_close() {
+    use std::io::Write;
+    let root = std::env::temp_dir().join(format!("edwin-private-stage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("stage.tmp");
+    let dir = Dir::open(&root).unwrap();
+    let (stage, mut file) = dir.create_stage(OsStr::new("stage.tmp"), 0o666).unwrap();
+    file.write_all(b"uncommitted").unwrap();
+    assert!(File::open(&path).is_err());
+    drop(file); // Interrupted before disposal: the sharing lock alone no longer protects it.
+    assert_eq!(File::open(&path).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let restore = OpenOptions::new().access_mode(WRITE_DAC).open(&path).unwrap();
+    set_dacl(&restore, stage.final_dacl.0.as_ptr().cast(), stage.final_dacl.header().Control).unwrap();
+    drop(restore);
+    drop(dir);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 pub(super) fn metadata(file: &File) -> io::Result<Meta> {
@@ -165,7 +326,7 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
     })
 }
 
-pub(super) fn prepare_stage(_file: &File, _original: &Meta) -> io::Result<()> { Ok(()) }
+pub(super) fn prepare_stage(_file: &File, _original: &Meta, _for_export: bool) -> io::Result<()> { Ok(()) }
 
 pub(super) fn finish_write(file: File) -> io::Result<File> {
     // A write handle can defer publication of mtime until close. Reopen *by handle* to keep the

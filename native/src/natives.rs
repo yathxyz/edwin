@@ -519,9 +519,9 @@ impl<R: Read> Read for VisitReader<'_, R> {
     }
 }
 
-fn read_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool) -> std::io::Result<VisitSnapshot> {
+fn read_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool, for_export: bool) -> std::io::Result<VisitSnapshot> {
     check_read_cancelled(cancelled)?;
-    sys::read_checked_disk(path, follow_links, |file| {
+    sys::read_checked_disk(path, follow_links, for_export, |file| {
         let bytes = read_regular_with(file, max_bytes, VisitReader { reader: file, cancelled })?;
         check_read_cancelled(cancelled)?;
         let digest = sys::disk_digest(&bytes);
@@ -959,7 +959,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
                 FileWork::Visit(path) => {
-                    let result = read_visit(&path, &cancelled, MAX_FILE_BYTES, true);
+                    let result = read_visit(&path, &cancelled, MAX_FILE_BYTES, true, false);
                     let result = if cancelled.load(Ordering::Relaxed) {
                         Ok(None)
                     } else {
@@ -1326,7 +1326,7 @@ mod file_io_tests {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_preview(&path), None);
-        assert!(matches!(read_visit(&path, &AtomicBool::new(false), MAX_FILE_BYTES, true),
+        assert!(matches!(read_visit(&path, &AtomicBool::new(false), MAX_FILE_BYTES, true, false),
             Ok(sys::DiskRead::Other("not a regular file"))));
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -1535,6 +1535,8 @@ fn disk_file_revision<'s>(scope: &mut v8::HandleScope<'s>, disk: &sys::DiskFileR
         ("parent", &disk.parent), ("location", &disk.location), ("identity", &disk.identity),
         ("content", &disk.content), ("stamp", &disk.stamp), ("permissions", &disk.permissions),
     ]);
+    let links = v8::Number::new(scope, disk.links as f64);
+    set(scope, value, "links", links.into());
     if disk.read_only {
         let key = v8::String::new(scope, "readOnly").unwrap();
         let yes = v8::Boolean::new(scope, true);
@@ -1543,9 +1545,18 @@ fn disk_file_revision<'s>(scope: &mut v8::HandleScope<'s>, disk: &sys::DiskFileR
     value
 }
 
+fn entry_identity(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    match sys::entry_identity(Path::new(&path)) {
+        Ok(Some(id)) => ret_str(scope, &mut rv, &id),
+        Ok(None) => rv.set(v8::null(scope).into()),
+        Err(e) => throw(scope, &sys_msg(&e)),
+    }
+}
+
 fn disk_state(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    let result = sys::read_checked_disk(Path::new(&path), true, |file| Ok(((), sys::digest_file(file, MAX_FILE_BYTES)?)));
+    let result = sys::read_checked_disk(Path::new(&path), true, args.get(1).is_true(), |file| Ok(((), sys::digest_file(file, MAX_FILE_BYTES)?)));
     let value = match result {
         Ok(sys::DiskRead::Missing(parent)) => disk_state_object(scope, "missing", &[("parent", &parent)]),
         Ok(sys::DiskRead::Other(_)) => disk_state_object(scope, "other", &[]),
@@ -1561,7 +1572,7 @@ fn read_checked_disk(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgu
         let Some(max) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
         (max, args.get(2).is_true())
     };
-    let result = read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links);
+    let result = read_visit(Path::new(&path), &AtomicBool::new(false), max_bytes, follow_links, args.get(3).is_true());
     match result {
         Ok(sys::DiskRead::Missing(parent)) => {
             let value = disk_state_object(scope, "missing", &[("parent", &parent)]);
@@ -1582,23 +1593,36 @@ fn write_checked_disk<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCal
     let Some(path) = arg_os(scope, &args, 0) else { return };
     let parent = arg_str(scope, &args, 2);
     let (location, identity, content, permissions);
-    let expected = if args.get(3).is_undefined() {
+    let for_export = args.get(3).is_true();
+    let expected = if args.get(4).is_undefined() {
         sys::ExpectedDisk::Missing { parent: &parent }
     } else {
-        location = arg_str(scope, &args, 3);
-        identity = arg_str(scope, &args, 4);
-        content = arg_str(scope, &args, 5);
-        permissions = arg_str(scope, &args, 6);
-        sys::ExpectedDisk::File { parent: &parent, location: &location, identity: &identity, content: &content, permissions: &permissions }
+        location = arg_str(scope, &args, 4);
+        identity = arg_str(scope, &args, 5);
+        content = arg_str(scope, &args, 6);
+        permissions = arg_str(scope, &args, 7);
+        let Some(links) = args.get(8).integer_value(scope).and_then(|n| u64::try_from(n).ok()) else {
+            return throw(scope, "missing or invalid link count");
+        };
+        sys::ExpectedDisk::File { parent: &parent, location: &location, identity: &identity, content: &content, permissions: &permissions, links }
     };
     let Ok(bytes) = args.get(1).try_cast::<v8::Uint8Array>() else {
         return throw(scope, "writeCheckedDisk requires encoded file bytes");
     };
     let Some(result) = with_array_bytes(scope, bytes, |_, bytes| {
-        sys::write_checked_disk(Path::new(&path), bytes, expected, MAX_FILE_BYTES, args.get(7).is_true())
+        sys::write_checked_disk(Path::new(&path), bytes, expected, MAX_FILE_BYTES, for_export, args.get(9).is_true())
     }) else { return };
     match result {
         Ok(disk) => rv.set(disk_file_revision(scope, &disk).into()),
+        Err(e) if e.get_ref().is_some_and(|err| err.is::<sys::PublishedError>()) => {
+            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let exception = v8::Exception::error(scope, msg);
+            let obj = exception.cast::<v8::Object>();
+            let yes = v8::Boolean::new(scope, true);
+            let key = v8::String::new(scope, "published").unwrap();
+            obj.create_data_property(scope, key.into(), yes.into());
+            scope.throw_exception(exception);
+        }
         Err(e) => throw(scope, &sys_msg(&e)),
     }
 }
@@ -3058,6 +3082,7 @@ macro_rules! natives {
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,
+            "entryIdentity" entry_identity,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
@@ -3129,6 +3154,54 @@ pub fn install(scope: &mut v8::HandleScope, context: v8::Local<v8::Context>) {
 #[cfg(test)]
 mod tests {
     use crate::snapshot::on_v8;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_native_post_commit_failures_reach_javascript() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if unsafe { libc::geteuid() } == 0 { return }
+        for fail_unlink in [false, true] {
+            let dir = std::env::temp_dir().join(format!("edwin-commit-error-{}-{fail_unlink}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("saved");
+            let target = path.clone();
+            if !fail_unlink { fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap(); }
+            let message = on_v8(move || {
+                if fail_unlink {
+                    let parent = target.parent().unwrap().to_owned();
+                    super::sys::at_next_commit(true, move || {
+                        let stage = fs::read_dir(parent).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+                        // The completed inode is now at BOTH names. Deny the subsequent unlinkat.
+                        fs::set_permissions(stage, fs::Permissions::from_mode(0o500)).unwrap();
+                    });
+                }
+                let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+                let scope = &mut v8::HandleScope::new(isolate);
+                let context = v8::Context::new(scope, Default::default());
+                let scope = &mut v8::ContextScope::new(scope, context);
+                super::install(scope, context);
+                let path = super::os_string::to_js(scope, target.as_os_str()).unwrap();
+                let global = context.global(scope);
+                super::set(scope, global, "path", path.into());
+                let code = v8::String::new(scope, r#"
+                    try { __n.writeCheckedDisk(path, Uint8Array.of(42), __n.diskState(path).parent, false); 'clean success' }
+                    catch (err) { err.published === true ? err.message : 'unmarked failure' }
+                "#).unwrap();
+                v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap().to_rust_string_lossy(scope)
+            });
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), [42]);
+            if fail_unlink {
+                assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+                let stage = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+                fs::set_permissions(stage, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::remove_dir_all(&dir).unwrap();
+            assert!(message.starts_with("File was written; "), "{message}");
+            assert!(message.contains(if fail_unlink { "staging cleanup failed" } else { "directory durability unconfirmed" }), "{message}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

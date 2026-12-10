@@ -2281,6 +2281,10 @@ type LocalSavePermit = { files: EdHostFiles; revision: EdWritableDiskRevision };
 type ProjectedSave = { permit?: LocalSavePermit; validate: () => void };
 const fileHostError = (e: unknown) =>
   e !== null && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
+function checkedWriteError(file: string, error: unknown): never {
+  const committed = error && typeof error === 'object' && 'published' in error && error.published === true;
+  return signal('file-error', `${committed ? file : 'Cannot write ' + file}: ${fileHostError(error)}`);
+}
 function checkedDiskState(files: EdHostFiles, name: string) {
   let now: EdDiskRevision;
   try { now = files.diskState!(name); }
@@ -2293,7 +2297,7 @@ function sameDiskLocation(a: EdWritableDiskRevision, b: EdWritableDiskRevision) 
 }
 function sameDiskRevision(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
   return sameDiskLocation(a, b) && (a.kind === 'missing' ? b.kind === 'missing'
-    : b.kind === 'file' && a.identity === b.identity && a.content === b.content);
+    : b.kind === 'file' && a.identity === b.identity && a.links === b.links && a.content === b.content);
 }
 async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, write: () => void) {
   const { file, ver, fileFormat, fileCodingVersion, disk, shared } = b, files = host.files;
@@ -2353,6 +2357,8 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
     const { revision } = permit, baseline = visited ? b.disk?.revision : undefined;
     if (baseline && !sameDiskLocation(baseline, revision))
       return signal('file-error', `${name}: file identity changed; revisit its source`);
+    if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
+      return signal('file-error', `${name}: link count changed; revisit its source`);
     const readOnly = revision.kind === 'file' && revision.readOnly === true;
     const commit = () => {
       const previous = E.current;
@@ -2390,7 +2396,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const { file: original, ver, disk, fileFormat: format, text } = b;
   let revision: EdDiskFileRevision;
   try { revision = files.writeChecked!(file, text, format, expected, allowReadOnly); }
-  catch (e) { return signal('file-error', `Cannot write ${file}: ${fileHostError(e)}`); }
+  catch (e) { return checkedWriteError(file, e); }
 
   if (E.buffers.includes(b) && b.file === original && b.disk === disk && !b.shared) {
     b.file = file;
@@ -2800,7 +2806,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
       const readOnly = revision.kind === 'file' && revision.readOnly === true;
       const commit = () => {
         try { files.writeChecked!(path, b.rope.slice(from, to), format, revision, readOnly); }
-        catch (e) { return signal('file-error', `Cannot write ${path}: ${fileHostError(e)}`); }
+        catch (e) { return checkedWriteError(path, e); }
         try { Ed.hooks.filesChanged?.([{ path, type: revision.kind === 'missing' ? 1 : 2 }]); }
         catch (e) { Ed.reportError(e); }
         Ed.message(`Wrote ${fileLabel(path)}`);
