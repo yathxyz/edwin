@@ -177,9 +177,8 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   await key('g');
   await until('!Ed.E.pendingKeys');
 
-  // Return to the top with hardware keys, then scroll and distinguish a long-press from a drag.
-  await keyboard('g', 0); await keyboard('g', 0);
-  await until(`${w}.start === 0`);
+  // Start at the top, then scroll and distinguish a long-press from a drag.
+  assert.equal(await evaluate(`${w}.start`), 0);
   const start = await at('.text', 0.65);
   await touch('touchStart', start);
   await touch('touchMove', { x: start.x, y: start.y - 150 });
@@ -197,8 +196,10 @@ test('packaged web console works without edwind, with desktop keys and 360×740 
   await key('Escape');
   await until(`!${b}.markActive`);
 
-  // Complete a real Scheme word, then choose a row other than the keyboard-highlighted suggestion.
-  await keyboard('g', 0); await keyboard('g', 0); await keyboard('i', 0);
+  // Hardware gg must return from the scrolled selection before completion.
+  await keyboard('g', 0); await keyboard('g', 0);
+  await until(`${b}.pt === 0 && ${w}.start === 0`);
+  await keyboard('i', 0);
   await text('evil-');
   await until('document.querySelectorAll(".corfu button.cand").length > 1');
   const second = '.corfu button.cand:nth-child(2)';

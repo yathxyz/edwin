@@ -152,7 +152,7 @@ fn standalone_legacy_pi_note_steers_reviewed_custom_tool_and_imports_only_text()
     assert_eq!(messages[messages.len()-2]["content"], "earlier pi reply");
     assert_eq!(messages.last().unwrap()["content"], "\nRun the legacy Pi fixture");
     t.keys_until("\x1bxpi-steer\r", b"Steer pi:");
-    t.keys_until("Steered Pi text\r", b"Steered Pi text");
+    t.keys_until("Steered Pi text\r", b"steer: Steered Pi text");
     let from = t.out.len();
     t.keys_until("\x03\r", b"Approve this exact AI operation?");
     t.wait_for(from, b"reviewed Pi argument");

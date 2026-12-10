@@ -2434,12 +2434,12 @@ fn edwin_theme_wins_over_the_terminals_scheme_reports() {
         &[("COLORTERM", "truecolor"), ("EDWIN_THEME", "dark")],
     );
     t.ready();
-    let from = t.out.len();
-    t.keys_until("\x1b[?997;2nx", DARK_BG);
+    t.keys("\x1b[?997;2nlx");
+    let edited = draw_containing(&mut t, b"sheme");
     assert!(
-        !contains(&t.out[from..], LIGHT_BG),
-        "EDWIN_THEME=dark stays dark: {:?}",
-        tail(&t.out[from..])
+        contains(edited.as_bytes(), DARK_BG) && !contains(edited.as_bytes(), LIGHT_BG),
+        "EDWIN_THEME=dark stays dark on the edited row: {:?}",
+        tail(edited.as_bytes())
     );
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
@@ -2624,8 +2624,9 @@ fn project_file_finder_limits_a_flat_200k_entry_directory_and_keeps_keys_respons
     project_picker_key(&mut t, "%", b"%");
     project_picker_key(&mut t, "\x07", b"Quit");
 
+    let reopened = t.out.len();
     t.keys_until(" pf", b"Find file:");
-    t.wait_for(0, b"Showing first 5000 files");
+    t.wait_for(reopened, b"Showing first 5000 files");
     t.keys_until("\x07", b"Quit");
     t.keys(":q!\r");
     assert_eq!(t.exit(), 0);
@@ -2706,7 +2707,7 @@ fn terminal_paste_replaces_malformed_bytes_and_notices_only_once() {
     t.wait_for(from, warning);
     let from = t.out.len();
     t.send_raw(b"\x1b[200~\xfe\n\x1b[201~");
-    t.wait_for(from, "\u{fffd}".as_bytes());
+    t.wait_for(from, "\u{fffd}x\u{fffd}\u{fffd}".as_bytes());
     // Exercise the legacy lone ESC too: wait for the normal-mode block cursor before typing ':'.
     t.keys_until("\x1b", b"\x1b[2 q");
     t.keys(":wq\r");
@@ -2969,21 +2970,22 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     .unwrap();
     std::fs::create_dir_all(d.join("tmp")).unwrap();
     let (a, tmp) = (d.join("a.txt"), d.join("tmp").display().to_string());
-    std::fs::write(&a, "one\ntwo\n").unwrap();
+    std::fs::write(&a, "one\nfixture row\n").unwrap();
     let mut t = Pty::spawn(&d, &["+2", "a.txt"], &[("TMPDIR", &tmp)]);
     t.ready();
-    std::fs::write(d.join("a.new"), "zero\none\ntwo\n").unwrap();
+    std::fs::write(d.join("a.new"), "zero\none\nfixture row\n").unwrap();
     std::fs::rename(d.join("a.new"), &a).unwrap();
     t.wait_for(0, b"Reverted a.txt");
-    // Point stayed on "two", now line 3: x takes its t.
-    t.keys_until("x", b"wo");
+    // Point stayed on the fixture row, now line 3: delete inside a word so
+    // the whole expected row cannot match a queued pre-edit redraw.
+    t.keys_until("lx", b"fxture row");
     std::fs::write(&a, "outside\n").unwrap();
     t.keys_until(":w\r", b"changed on disk; save anyway?");
     t.keys_until("n", b"a.txt not saved");
     assert_eq!(read(&a), "outside\n", "n keeps the other program's file");
     t.keys_until(":w\r", b"changed on disk; save anyway?");
     t.keys_until("y", b"Wrote a.txt");
-    assert_eq!(read(&a), "zero\none\nwo\n");
+    assert_eq!(read(&a), "zero\none\nfxture row\n");
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);
 
@@ -2999,7 +3001,7 @@ fn a_buffer_follows_its_file_and_a_save_over_a_change_asks() {
     assert!(!contains(&t.out, b"Reverted tmp/a.txt"));
     t.keys("ggx:wq\r");
     assert_eq!(t.exit(), 0);
-    assert_eq!(read(d.join("tmp/a.txt")), "ero\none\nwo\n");
+    assert_eq!(read(d.join("tmp/a.txt")), "ero\none\nfxture row\n");
 }
 
 #[test]
@@ -3021,12 +3023,13 @@ fn scheme_evaluation_displays_inline_results_and_discards_them_on_edit() {
     t.wait_for(error, b"*Backtrace*");
     t.keys("q");
 
-    t.keys("ggA ").esc();
-    let redraw = t.out.len();
+    t.keys("ggA annotation-invalidated").esc();
+    draw_containing(&mut t, b"annotation-invalidated");
     t.resize(84, 24);
-    t.wait_for(redraw, b"417900");
+    let redraw = draw_containing(&mut t, b"\x1b[2J");
+    assert!(redraw.contains("annotation-invalidated"));
     assert!(
-        !contains(&t.out[redraw..], "⇒ 417932".as_bytes()),
+        !redraw.contains("⇒ 417932"),
         "editing the annotated line must clear its overlay"
     );
     t.keys(":q!\r");
@@ -4014,7 +4017,7 @@ fn edwinclient_dired_asks_edwind_about_the_notes_only() {
     t.keys_until("moved.txt\r", b"Renamed local.txt");
     // The notes directory, typed after the offered one (a path starts again at //): edwind's commands.
     t.keys_until(" fd", b"Dired (directory):");
-    t.keys_until(&format!("{notes}/\r"), b"-rw-");
+    t.keys_until(&format!("{notes}/\r"), b"a.md");
     t.keys_until("+", b"Create directory:");
     t.keys("made\r");
     t.wait_until("created notes/made", |_| Path::new(&notes).join("made").is_dir().then_some(()));

@@ -104,7 +104,11 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   await prompt('Find file');
   await text('moved.txt');
   await until(() => evaluate('document.querySelector(".cand.sel .cl")?.textContent.endsWith("/moved.txt")'), 'browser project candidate');
-  await until(() => evaluate('[...document.querySelectorAll(".text")].some(view => view.textContent.includes("Reliable"))'), 'browser project file preview');
+  await until(() => evaluate(`(() => {
+    const preview = window.__edwin.frame.preview;
+    return (preview?.buffer.file ?? preview?.buffer.name) === "/browser/moved.txt"
+      && [...document.querySelectorAll(".text")].some(view => view._win === preview && view.textContent.includes("Reliable"));
+  })()`), 'rendered preview of moved.txt');
   await tap(ok); await buffer('moved.txt');
   assert.equal(await evaluate('Ed.E.current.text'), contents);
   await tap(button('dired-jump'));

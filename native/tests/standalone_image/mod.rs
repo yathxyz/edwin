@@ -17,9 +17,11 @@ fn standalone_image_checkpoints_rolls_back_and_restarts() {
     let env = [("EDWIND_CONFIG", config.to_str().unwrap())];
     let mut t = Pty::spawn(&home, &["-nw"], &env);
     t.ready().resize(118, 38);
-    form(&mut t, "(define image-test-value 41)", "image-test-value");
+    // Spell the name differently in the input; only the evaluated result
+    // prints the plain symbol.
+    form(&mut t, r"(define |\x69;mage-test-value| 41)", "image-test-value");
     form(&mut t, "(image-checkpoint \"first\")", "Image generation 1: 1 entries");
-    form(&mut t, "(define image-test-value 42)", "image-test-value");
+    form(&mut t, r"(define |\x69;mage-test-value| 42)", "image-test-value");
     form(&mut t, "(image-compact)", "Image compacted: 1 dropped, 1 kept");
     form(&mut t, r#"(if (= image-test-value 42) (string-append "Live " "forty-two") (error "unexpected value"))"#, "Live forty-two");
     form(&mut t, "(image-revert-entry 2)", "Image entry 2 reverted");
