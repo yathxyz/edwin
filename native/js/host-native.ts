@@ -7,6 +7,14 @@
    Storage (recentf, savehist, save-place, the core's persistent tables) is one JSON file in the state
    directory, written atomically when a table changes (after a pause), when the program suspends and when it
    ends. Shipped Scheme comes from the binary on demand; the user's own from ~/.config/edwin/. */
+interface EdHostFiles {
+  /** Replace the approved regular entry, never modifying a linked inode in place. */
+  replaceCheckedEntry?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision): EdDiskFileRevision;
+}
+interface EdNatives {
+  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, location: string, identity: string, content: string,
+    permissions: string, allowReadOnly: boolean, replaceEntry: boolean): EdDiskFileRevision;
+}
 (function () {
 'use strict';
 const N = globalThis.__n;
@@ -154,11 +162,11 @@ function write(name: string, text: string, format?: EdFileFormat) {
   listCache = null;
 }
 const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
-function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false) {
+function writeChecked(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly = false, replaceEntry = false) {
   const path = checkedPath(resolve(name)), bytes = EdFileCodec.encode(text, format ?? utf8File);
   const receipt = expected.kind === 'missing'
     ? N.writeCheckedDisk(path, bytes, expected.parent)
-    : N.writeCheckedDisk(path, bytes, expected.parent, expected.location, expected.identity, expected.content, expected.permissions, allowReadOnly);
+    : N.writeCheckedDisk(path, bytes, expected.parent, expected.location, expected.identity, expected.content, expected.permissions, allowReadOnly, replaceEntry);
   listCache = null;
   return receipt;
 }
@@ -203,6 +211,7 @@ const files: EdHostFiles = {
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
+  replaceCheckedEntry: (name, text, format, expected) => writeChecked(name, text, format, expected, false, true),
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   readForBoundedVisit,

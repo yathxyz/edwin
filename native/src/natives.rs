@@ -1589,7 +1589,10 @@ fn write_checked_disk<'s>(scope: &mut v8::HandleScope<'s>, args: v8::FunctionCal
         identity = arg_str(scope, &args, 4);
         content = arg_str(scope, &args, 5);
         permissions = arg_str(scope, &args, 6);
-        sys::ExpectedDisk::File { parent: &parent, location: &location, identity: &identity, content: &content, permissions: &permissions }
+        sys::ExpectedDisk::File {
+            parent: &parent, location: &location, identity: &identity, content: &content, permissions: &permissions,
+            replace_entry: args.get(8).is_true(),
+        }
     };
     let Ok(bytes) = args.get(1).try_cast::<v8::Uint8Array>() else {
         return throw(scope, "writeCheckedDisk requires encoded file bytes");

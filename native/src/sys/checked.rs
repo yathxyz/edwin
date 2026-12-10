@@ -30,7 +30,7 @@ pub(crate) enum DiskRead<T> {
 
 pub(crate) enum ExpectedDisk<'a> {
     Missing { parent: &'a str },
-    File { parent: &'a str, location: &'a str, identity: &'a str, content: &'a str, permissions: &'a str },
+    File { parent: &'a str, location: &'a str, identity: &'a str, content: &'a str, permissions: &'a str, replace_entry: bool },
 }
 
 #[derive(PartialEq, Eq)]
@@ -266,7 +266,7 @@ pub(crate) fn write_checked_disk(
             let writable = !meta.read_only;
             Ok(target.revision(target.parent.clone(), meta, content, writable))
         }
-        ExpectedDisk::File { parent, location, identity, content, permissions } => {
+        ExpectedDisk::File { parent, location, identity, content, permissions, replace_entry } => {
             if parent != target.parent {
                 return Err(changed());
             }
@@ -275,6 +275,11 @@ pub(crate) fn write_checked_disk(
                 Entry::Link if target.dir.entry(target.name, true)? == Entry::File => true,
                 _ => return Err(changed()),
             };
+            // A scoped exporter may replace only the reviewed regular directory entry. Never
+            // follow a link at commit, or edit other (possibly out-of-root) hard links in place.
+            if replace_entry && link {
+                return Err(changed());
+            }
             let open_read = || target.dir.open_file(target.name, Access::Read, link).map_err(missing_or_switched);
             let read = open_read()?;
             let accepted = metadata(&read)?;
@@ -318,7 +323,7 @@ pub(crate) fn write_checked_disk(
                 Ok(())
             };
             let written_content = disk_digest(bytes);
-            let written = if link || accepted.links > 1 {
+            let written = if !replace_entry && (link || accepted.links > 1) {
                 let mut file = writable.ok_or_else(denied)?;
                 recheck()?;
                 file.seek(SeekFrom::Start(0))?;
@@ -364,7 +369,7 @@ mod tests {
     fn expected(disk: &DiskFileRevision) -> ExpectedDisk<'_> {
         ExpectedDisk::File {
             parent: &disk.parent, location: &disk.location, identity: &disk.identity,
-            content: &disk.content, permissions: &disk.permissions,
+            content: &disk.content, permissions: &disk.permissions, replace_entry: false,
         }
     }
 
@@ -433,6 +438,15 @@ mod tests {
         let wrote = write_checked_disk(&hard, b"hard link write", expected(&visit), 1024, false).unwrap();
         assert_eq!(wrote.identity, visit.identity);
         assert_eq!(fs::read(&path).unwrap(), b"hard link write");
+        let visit = revision(&hard);
+        let entry = ExpectedDisk::File {
+            parent: &visit.parent, location: &visit.location, identity: &visit.identity,
+            content: &visit.content, permissions: &visit.permissions, replace_entry: true,
+        };
+        let receipt = write_checked_disk(&hard, b"derived output", entry, 1024, false).unwrap();
+        assert_ne!(receipt.identity, visit.identity);
+        assert_eq!(fs::read(&path).unwrap(), b"hard link write");
+        assert_eq!(fs::read(&hard).unwrap(), b"derived output");
         fs::remove_dir_all(dir).unwrap();
     }
 
