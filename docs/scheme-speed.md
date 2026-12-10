@@ -523,6 +523,16 @@ Scheme bulk combinators handle column maxima and row traversal. Scheme
 still decides which rows form a table, padding, alignment and point
 placement, and uses one existing `replace-region` to commit.
 
+The `scheme-search` cold-profile trial found about 26 ms of V8 tier-up
+compilation in an instrumented first key, concentrated in width reduction
+and formatting. A prototype changed neither boot nor buffer open and timed
+at 10.73–12.02 ms direct / 12.32–12.75 ms generator on the existing
+2,000-row distinct fixture. On a four-column mix with Unicode, escaped
+pipes and ragged rows, it reached 15.89–16.97 / 16.30–17.19 ms in fresh
+processes, with identical output and caret placement. Not shipped: it did
+not reliably clear 16 ms. A warm-up risks moving the stall to opening a
+buffer; asynchronous work would need to revalidate the table before commit.
+
 ## Local Ex options and buffer cycling
 
 `test/scheme-medium-bench.mts MODE ex-local`; values are median milliseconds.
