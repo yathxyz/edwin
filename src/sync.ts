@@ -58,7 +58,8 @@ type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
 type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
-type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number };
+type TangleLease = (plan?: { source?: unknown; incarnation?: unknown; ver?: unknown }) => boolean;
+type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number; tangle?: TangleLease };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
@@ -70,7 +71,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
-type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string };
+type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number };
 type SyncListener = (...args: unknown[]) => unknown;
@@ -281,6 +282,7 @@ function connect() {
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true,
+      tangleReview: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -1520,12 +1522,24 @@ function editorFrameId(frame: EdFrame | null) {
   if (id === undefined) { id = ++frameSequence; editorFrames.set(frame, id); }
   return id;
 }
-function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+function pinTangle(frame: EdFrame | null): TangleLease | undefined {
+  const b = E.current as SyncBuffer;
+  if (!b?.shared || !b.file || b.restriction || E.frame !== frame || Ed.proc.replaying() || globalThis.EdCursors?.replaying()) return;
+  const { ver, id, file } = b, { incarnation } = b.sync, socket = sync.sock, window = E.win;
+  return plan => E.frame === frame && E.win === window && E.current === b && b.id === id && b.ver === ver && b.file === file &&
+    !b.restriction && !!incarnation && b.sync.incarnation === incarnation && sync.buffers.get(id) === b &&
+    !!socket && sync.sock === socket && b.sync.openedOn === socket && !b.sync.opening && !b.sync.snap &&
+    (!plan || plan.source === id && plan.incarnation === incarnation && plan.ver === b.sver &&
+      !b.inflight && !b.queue.length && b.sync.replicaVer === ver);
+}
+function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tangle }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
   if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
     const local = H.localBoard?.(cmd, args ?? []);
     if (local) return local;
   }
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
+  if (cmd === 'babel-tangle' && sync.welcome?.caps.tangleReview !== true)
+    return Promise.resolve({ error: { condition: 'user-error', report: 'This edwind cannot review export targets; update it before tangling' } });
   const rid = requestId ?? live?.rid ?? newRid();
   const frameId = editorFrameId(frame);
   const m: SyncOut = { t: 'call', rid, frame: frameId, ctx: ctx || ctxNow() };
@@ -1534,9 +1548,10 @@ function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId }: Sy
   if (args !== undefined) m.args = args;
   const bid = typeof buf === 'string' ? buf : buf?.shared ? buf.id : buf !== null && !live && E.current?.shared ? E.current.id : undefined;
   if (bid) m.buf = bid;
+  if (!tangle && (cmd === 'babel-tangle' || form !== undefined)) tangle = pinTangle(frame);
   return new Promise(resolve => {
     if (live) sync.liveRid = rid;
-    sync.calls.set(rid, { resolve, frame, frameId, at: Date.now(), rid, live, inlineEpoch });
+    sync.calls.set(rid, { resolve, frame, frameId, at: Date.now(), rid, live, inlineEpoch, tangle });
     if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }
@@ -1910,12 +1925,37 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
     pumpAsks();
     return false;
   }
-  if (a.frame && E.frame !== a.frame) Ed.selectFrame(a.frame);
+  // An export is a review of the note/window the user actually invoked, not permission
+  // to switch back to another frame later and solicit a key there.
+  if (a.kind !== 'tangle-review' && a.frame && E.frame !== a.frame) Ed.selectFrame(a.frame);
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
   sync.activeAsk = { rid: a.rid, cancel };
   let value: unknown, quit = false;
   try {
     switch (a.kind) {
+      case 'tangle-review': {
+        const plan = a.init as { ticket?: string; source?: string; incarnation?: string; ver?: number } | null;
+        const lease = sync.calls.get(a.rid)?.tangle;
+        const check = () => {
+          if (!plan?.ticket || !lease?.(plan) || !a.table?.length)
+            signal('user-error', 'The tangle source, frame or connection changed; export again');
+        };
+        check();
+        const targets = a.table!;
+        // Render the same ordered list we will return. Escape controls and direction overrides
+        // rather than allowing a file name to hide or impersonate another destination.
+        const quote = (p: string) => JSON.stringify(p).replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/gu,
+          c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+        const prompt = `Tangle into ${targets.map(quote).join(', ')}? This may overwrite those files. (y or n) `;
+        for (;;) {
+          const ch = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true));
+          check();
+          if (ch === 'y' || ch === 'Y') { value = { ticket: plan!.ticket, targets }; break; }
+          if (ch === 'n' || ch === 'N') { value = false; break; }
+          Ed.ding();
+        }
+        break;
+      }
       case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
       case 'ai-tool':
       case 'ai-disclosure':
@@ -1930,7 +1970,10 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
       case 'yes-or-no': default: value = await Ed.readMini(a.prompt, a.init as string || '', null, { cancel }); break;
     }
   } catch (e) {
-    if (!L.isQuit(e)) throw e;
+    if (!L.isQuit(e)) {
+      if (a.kind === 'tangle-review' && !cancel.cancelled) answerAsk(a.rid, { quit: true });
+      throw e;
+    }
     quit = true;
   } finally {
     sync.activeAsk = null;
@@ -1977,13 +2020,15 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 async function serverCommand(name: string, f?: SchemeProcedure) {
   const b = E.current;
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
-  const narrowedExport = name === 'babel-tangle' && !!b.restriction;
   const frame = E.frame, ctx = ctxNow(b);
+  const exporting = name === 'babel-tangle';
+  if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
+  if (exporting) Ed.checkSaveContext();
+  const tangle = exporting ? pinTangle(frame) : undefined;
   if (b.shared && b.queue?.length && await waitForQueuedEdits(b) !== true)
     return signal('user-error', `${name}: queued edits could not be sent to edwind`);
-  if (narrowedExport || name === 'babel-tangle' && b.restriction)
-    return signal('user-error', 'Widen the note before tangling all outputs');
-  const p = call({ cmd: name, args: [], buf: b, ctx, frame }).then(r => {
+  if (exporting && !tangle?.()) return signal('user-error', 'The tangle source or frame is not available; export again');
+  const p = call({ cmd: name, args: [], buf: b, ctx, frame, tangle }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;
     if (text) Ed.withFrame(frame, () => Ed.message(text));

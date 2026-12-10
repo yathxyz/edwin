@@ -544,7 +544,8 @@ export class Scheduler {
     const S = this.S;
     if (!t) throw new S.SchemeError('user-error', `Cannot read input here: ${prompt}`, []);
     if (t.ts.unwinding && t.client?.closed) return false;
-    if (!t.client || t.client.closed || t.client.kind !== 'frame' || t.frame?.closed) throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
+    const headlessReview = kind === 'tangle-review' && t.client?.kind === 'cli' && t.client.caps.tangleReview === true;
+    if (!t.client || t.client.closed || (t.client.kind !== 'frame' && !headlessReview) || t.frame?.closed) throw new S.SchemeError('user-error', `No frame to ask: ${prompt}`, []);
     if (t.rid === null) throw new S.SchemeError('user-error', `No call to ask through: ${prompt}`, []);
     if (t.ask) throw new S.SchemeError('error', 'Command attempted to use minibuffer while in minibuffer', []);
     const msg: AskMsg = { t: 'ask', rid: t.rid, kind, prompt };

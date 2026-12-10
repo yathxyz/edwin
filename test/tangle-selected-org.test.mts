@@ -114,7 +114,7 @@ test('Org inherited evaluation headers cannot silently produce a literal export'
 test('explicit Org tangle writes exact UTF-8 bytes but Org is not admitted to block execution', async t => {
   const { dir, note, oracle, stop } = await sharedFrames({}); t.after(stop);
   const id = 'paper.org'; note(id, org); await oracle.open(id);
-  const reply = await oracle.request({ t: 'call', buf: id, cmd: 'babel-tangle', args: [] });
+  const reply = await oracle.reviewedTangle({ buf: id, cmd: 'babel-tangle' }, [join(dir.dirs.notes, 'words.txt')]);
   assert.equal(reply.error, undefined, JSON.stringify(reply.error));
   assert.deepEqual(readFileSync(join(dir.dirs.notes, 'words.txt')), Buffer.from(expected));
   const denied = await oracle.request({ t: 'call', buf: id, cmd: 'babel-execute-src-block', args: [] });

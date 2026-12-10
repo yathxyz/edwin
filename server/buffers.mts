@@ -36,7 +36,7 @@ export const MOVED_TTL_MS = 24 * 3600 * 1000;
 export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
 const BINARY_READ_ONLY = 'Binary file (read-only)';
-const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
+export const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
 const REVIEW_SAVE = 'Revert with revert-buffer, compare with diff-buffer-with-file, or invoke Save in the source to review and confirm an overwrite';
 const MIXED_MIGRATION = 'legacy mixed line endings: ';
 const MIXED_SAVED = '.saved.mixed';
@@ -625,8 +625,8 @@ export class Buffers {
   }
   writeSaved(sb: SBuf): void { writeAtomic(jidPath(this.stateDir, sb.jid, '.saved'), sb.savedText); }
 
-  /* Find or load the buffer for ID; CREATE makes a missing file buffer. Throws ProtoError. */
-  resolve(id: string, create?: boolean, boundedBytes?: number, forExport = false): SBuf | Moved {
+  /* CREATE admits a missing file buffer; an export review never creates parent directories. */
+  resolve(id: string, create?: boolean, boundedBytes?: number, forExport: boolean | 'review' = false): SBuf | Moved {
     if (forExport && !checkedSaves) throw new ProtoError('refused_path', 'Cannot verify export authority on this host');
     try { return this.resolveBuffer(id, create, boundedBytes, forExport); }
     catch (e) {
@@ -635,7 +635,7 @@ export class Buffers {
       throw e;
     }
   }
-  private resolveBuffer(id: string, create: boolean | undefined, boundedBytes: number | undefined, forExport: boolean): SBuf | Moved {
+  private resolveBuffer(id: string, create: boolean | undefined, boundedBytes: number | undefined, forExport: boolean | 'review'): SBuf | Moved {
     if (typeof id === 'string' && !id.startsWith('name:')) try { checkPathName(id); } catch (e) { throw new ProtoError(e.code, e.message); }
     const existing = this.byId.get(id);
     if (existing && !forExport) return existing;
@@ -649,11 +649,12 @@ export class Buffers {
     }
     /* A new note under a directory that does not exist yet (R6.1 relative ids only): the directories are made
        inside notesDir with the walk notes-append uses; elsewhere a missing directory stays no_buffer. */
-    if (create && windows && typeof id === 'string' && !id.startsWith('name:')) {
+    const makeParents = create && forExport !== 'review';
+    if (makeParents && windows && typeof id === 'string' && !id.startsWith('name:')) {
       let fileId: ReturnType<typeof windowsPathId>;
       try { fileId = windowsPathId(id); } catch (e) { throw new ProtoError('bad_id', e.message); }
       if (fileId.kind === 'relative' && fileId.id.includes('/')) ensureNoteDir(fileId.id, this.auth.realNotesDir(), this.auth);
-    } else if (create && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
+    } else if (makeParents && typeof id === 'string' && id.includes('/') && !/^(\/|~|name:)/.test(id) && !id.includes('\0') && !id.split('/').some(s => s === '' || s === '.' || s === '..'))
       ensureNoteDir(id, this.auth.realNotesDir(), this.auth);
     let p: ParsedId;
     try {

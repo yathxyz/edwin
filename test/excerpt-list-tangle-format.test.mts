@@ -5,10 +5,53 @@ import { afterEach, test } from 'node:test';
 import vm from 'node:vm';
 import { coreSource } from './headless.mts';
 import { excerptFixture } from './excerpt-fixture.mts';
-import { sharedFrames } from './excerpt-list-shared-fixture.mts';
+import { sharedFrames, until } from './excerpt-list-shared-fixture.mts';
 
 const block = (name: string, body: string) => `~~~text {tangle=${name}}\n${body}\n~~~\n`;
 const utf16 = (text: string) => Buffer.from('\ufeff' + text.replaceAll('\n', '\r\n'), 'utf16le');
+
+test('served export reviews canonical outputs; queued answers cannot authorize them', async t => {
+  const { author, dir, note, stop } = await sharedFrames(); t.after(stop);
+  const out = join(dir.dirs.notes, 'actual', 'out'), second = join(dir.dirs.notes, 'second');
+  note('actual/out', 'keep'); note('second', 'keep');
+  symlinkSync('actual', join(dir.dirs.notes, 'alias'), 'dir');
+  note('review.md', block('alias/out', 'new') + block('second', 'also new'));
+  author.show(await author.sync.open('review.md'));
+  let result = false, rid: string | undefined;
+  author.wire.outgoing = (m, send) => { if (m.t === 'call' && m.cmd === 'babel-tangle') rid = m.rid; send(); };
+  author.wire.incoming = (msg, deliver) => { if (msg.t === 'result' && msg.rid === rid) result = true; deliver(); };
+  const review = async () => {
+    result = false;
+    author.Ed.feedKey('<cmd:babel-tangle>', true);
+    await until(() => author.Ed.E.prompt || result, 'tangle review or completion');
+    assert.equal(readFileSync(out, 'utf8'), 'keep', 'no output may change before approval');
+    assert.equal(readFileSync(second, 'utf8'), 'keep');
+    assert.ok(author.Ed.E.prompt.includes(JSON.stringify(out)), 'show the resolved target, not its alias');
+    assert.ok(author.Ed.E.prompt.includes(JSON.stringify(second)), 'show every target');
+  };
+  await review();
+  author.Ed.feedKey('y', false);
+  await until(() => result, 'untrusted answer refused');
+  await review();
+  author.Ed.feedKey('n', true);
+  await until(() => result, 'review rejected');
+  await review();
+  author.Ed.feedKey('y', true);
+  await until(() => result, 'review committed');
+  assert.equal(readFileSync(out, 'utf8'), 'new\n');
+  assert.equal(readFileSync(second, 'utf8'), 'also new\n');
+
+  rid = undefined;
+  // An old welcome has no review capability: sending the old command even once is a silent export.
+  const caps = author.sync.welcome.caps;
+  assert.equal(caps.tangleReview, true);
+  delete caps.tangleReview;
+  try {
+    await author.command('babel-tangle');
+    assert.equal(rid, undefined);
+    assert.match(author.Ed.E.echo, /cannot review export targets/i);
+  } finally { caps.tangleReview = true; }
+});
 
 // The previews use loaded replica metadata only. Only the explicit export below goes to edwind.
 test('a served preview exposes the actual UTF-16 BOM and CRLF bytes without shifting origin gaps', async t => {
@@ -23,7 +66,7 @@ test('a served preview exposes the actual UTF-16 BOM and CRLF bytes without shif
     assert.equal(v.text, 'x\n'); assert.equal(author.Ed.tangleOrigin(v, 0).pos, source.indexOf('\nx') + 1);
     hex = author.L.call('tangle-preview-bytes', [v]); assert.equal(hex, 'fffe78000d000a00');
   } finally { author.wire.outgoing = undefined; }
-  const r = await oracle.request({ t: 'call', buf: 'n.md', cmd: 'babel-tangle', args: [] });
+  const r = await oracle.reviewedTangle({ buf: 'n.md', cmd: 'babel-tangle' }, [target]);
   assert.equal(r.error, undefined, JSON.stringify(r.error)); assert.equal(readFileSync(target).toString('hex'), hex);
 });
 
@@ -261,7 +304,7 @@ test('both the frame and edwind refuse export of a narrowed source', async t => 
   const r = await oracle.form(`(with-current-buffer (%babel-note-buffer "narrow.md") ${narrow} (babel-tangle))`);
   assert.match(r.error?.report ?? 'export succeeded', /widen.*tangl/i);
   assert.equal(readFileSync(join(dir.dirs.notes, 'narrow.txt'), 'utf8'), 'original');
-  const full = await oracle.form('(with-current-buffer (%babel-note-buffer "narrow.md") (widen) (babel-tangle))');
+  const full = await oracle.reviewedTangle({ form: '(with-current-buffer (%babel-note-buffer "narrow.md") (widen) (babel-tangle))' }, [join(dir.dirs.notes, 'narrow.txt')]);
   assert.equal(full.error, undefined, JSON.stringify(full.error));
   assert.equal(readFileSync(join(dir.dirs.notes, 'narrow.txt'), 'utf8'), 'first\n\nsecond\n');
 });

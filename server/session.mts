@@ -238,6 +238,7 @@ export class Client {
     const imageEpoch = this.server.image.servedEpoch();
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.reviewedSave === true) caps.reviewedSave = true;
+    if ((kind === 'frame' || kind === 'cli') && this.caps.tangleReview === true) caps.tangleReview = true;
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
     if (this.guardedEdits) caps.guardedEdit = true;
