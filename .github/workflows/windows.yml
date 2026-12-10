@@ -62,6 +62,7 @@ jobs:
           test/ot.test.mts
           test/conformance.test.mts
           test/disk.test.mts
+          test/guarded-portable-save.test.mts
 
       - name: Install stable Rust (MSVC)
         if: matrix.suite == 'native'

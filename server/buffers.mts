@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomic, checkSaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, diskObjectKey, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveCommittedError, BIG } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomic, checkedSaves, checkSaveRevision, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveCommittedError, BIG } from './files.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
@@ -507,7 +507,7 @@ export class Buffers {
     }
     if (file) { if (disk) this.setDiskReadOnly(sb, disk); this.markOutsideWriteRoots(sb); }
     const expected = state?.disk.revision;
-    if (file && state && sb.modified && process.platform === 'linux') {
+    if (file && state && sb.modified) {
       // Replaying local edits must not accept whatever inode happened to be
       // present at startup. The saved receipt, not the recovery read, owns them.
       sb.setFileState(state);
@@ -515,12 +515,12 @@ export class Buffers {
         // Verify the accepted parent/absent entry or stream-check the previous output without decoding it.
         // Never reinterpret another read refusal as absence or as permission to inspect the file.
         try {
-          checkSaveRevision(this.checkSavePath(sb), expected);
+          (sb.requiresExplicitSave ? checkSaveRevision : checkOrdinarySaveRevision)(this.checkSavePath(sb), expected);
           sb.disk = state.disk.identity;
         } catch { sb.setDiskChanged('conflict'); }
       } else if (!expected || JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision))
         sb.setDiskChanged(unread === 'missing' && expected?.entry ? 'deleted' : 'conflict');
-    } else if (file && !state && normalized === undefined && sb.modified && process.platform === 'linux') {
+    } else if (file && !state && normalized === undefined && sb.modified) {
       // Older dirty journals may have no receipt at all. Only the explicit
       // mixed-ending migration above establishes a new, journaled disk base.
       sb.setFileState({ ...sb.fileState!, disk: { ...sb.fileState!.disk, revision: undefined } });
@@ -569,6 +569,7 @@ export class Buffers {
 
   /* Find or load the buffer for ID; CREATE makes a missing file buffer. Throws ProtoError. */
   resolve(id: string, create?: boolean, boundedBytes?: number, forExport = false): SBuf | Moved {
+    if (forExport && !checkedSaves) throw new ProtoError('refused_path', 'Cannot verify export authority on this host');
     try { return this.resolveBuffer(id, create, boundedBytes, forExport); }
     catch (e) {
       if (forExport && !(e instanceof ProtoError) && e.code)
@@ -899,7 +900,6 @@ export class Buffers {
       else if (ordinary && notice === 'deleted' && sb.diskChanged === notice && before.revision)
         before = { ...before, revision: { parent: before.revision.parent, entry: null } };
       let r: ReturnType<typeof saveAtomic>;
-      const checked = process.platform === 'linux' || !!projection || sb.requiresExplicitSave || !!expected;
       const checkAuthority = () => { this.checkSavePath(sb); expected?.checkTarget?.(); };
       try {
         if (expected && before.revision?.entry && !sb.isModified(text)) {
@@ -907,8 +907,8 @@ export class Buffers {
           checkAuthority();
           return { buf: sb.id, ver, saved: true };
         }
-        const kind = expected ? 'export' : ordinary || !checked ? 'ordinary' : 'guarded';
-        r = saveAtomic(file, text, format, before, checked ? checkAuthority : undefined, kind);
+        const kind = expected ? 'export' : projection || sb.requiresExplicitSave ? 'guarded' : automatic ? 'automatic' : 'ordinary';
+        r = saveAtomic(file, text, format, before, checkAuthority, kind);
       } catch (e) {
         if (e instanceof SaveCommittedError) {
           sb.saveNeedsRevert = true;
@@ -916,14 +916,14 @@ export class Buffers {
           sb.setDiskChanged('conflict');
         }
         this.log.error('save', { buf: sb.id, error: e.code || e.message });
-        const reason = checked || e instanceof SaveCommittedError ? osMessage(e) : e.code || e.message;
+        const reason = windows && e.code && !(e instanceof FileError || e instanceof ProtoError) ? e.code : osMessage(e);
         throw new ProtoError('refused_path', `save failed: ${e.code && e.code !== 'refused_path' && !reason.includes(e.code) ? `${e.code}: ` : ''}${reason}`,
           e instanceof SaveCommittedError ? { written: true } : undefined);
       }
       const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
       const state = {
         disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
-          fileIdentity: r.revision?.entry ? 'file:' + r.revision.entry.split(':', 2).join(':') : diskObjectKey(r.stat) },
+          fileIdentity: 'file:' + r.revision.entry.split(':', 2).join(':') },
         explicitSaveThrough: sb.requiresExplicitSave ? ver : sb.fileState!.explicitSaveThrough,
       };
       sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;
@@ -1005,8 +1005,7 @@ export class Buffers {
       if (dirty) {
         const previous = sb.fileState!.disk;
         const differentFileOrCoding = previous.fileIdentity !== r.disk.fileIdentity || previous.revision?.content !== r.disk.revision?.content;
-        if (previous.revision?.entry === null || (process.platform === 'linux' &&
-            (!compatibleSaveAccess(previous.revision, r.disk.revision) || (hash === sb.savedHash && differentFileOrCoding)))) {
+        if (!compatibleSaveAccess(previous.revision, r.disk.revision) || (hash === sb.savedHash && differentFileOrCoding)) {
           sb.conflictDisk = undefined;
           sb.setDiskChanged('conflict');
           return;

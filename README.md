@@ -327,6 +327,20 @@ Local saves stage regular single-link files beside the original before replacing
 or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
 refuse non-regular files and files larger than 32 MiB.
 
+When edwind saves an ordinary visited file, it checks the last accepted bytes, file identity,
+permissions visible to Node, and link count; if the file or its parent changed unexpectedly,
+it refuses the save. Linux also pins the parent directory. On other hosts edwind rechecks
+the canonical parent by name; this is **not** a pinned rename. No host locks out external
+writers between the last check and replacement.
+
+On Unix, edwind keeps staged bytes owner-only and syncs the containing directory. If
+the file was written but its final state or durability cannot be confirmed, inspect the
+file and revert before saving again. On Windows, ordinary edwind saves inherit the target
+directory's ACL: use a private directory for sensitive files. Node cannot promise a private
+stage in a shared Windows directory, verify ACL changes, or sync directory entries there.
+These limits concern the Node daemon, not the native Windows editor's checked writer.
+Guarded excerpt saves and checked Babel exports through edwind still require Linux directory handles.
+
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
 Malformed subprocess output and clipboard text are decoded with replacement and a notice.
