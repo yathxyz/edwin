@@ -4505,12 +4505,44 @@ const SENTINEL = '\u0000end-of-keys';
 const queue: EdQueuedKey[] = [];
 // Typeahead received during a bounded round trip belongs to the displayed
 // occurrence, not to whatever replaces it if a snapshot/peer edit wins.
-type SharedInputPin = { window: EdWindow; generation: number; valid: () => boolean };
-let awaitingInput: SharedInputPin | undefined;
+type SharedInputPin = { source: EdBuffer; view: EdBuffer; window: EdWindow; generation: number; occurrence?: number; ver: number };
+let awaitingInput: SharedInputPin | undefined, lastInputPin: SharedInputPin | undefined, queuedSharedQuit = false;
 const queuedPins = new WeakMap<EdQueuedKey, SharedInputPin>();
-function pinQueuedKey(it: EdQueuedKey, pin: SharedInputPin) {
-  if (it.real && keyChar(it.k) !== null && pin.window === selWin() && pin.generation === selectionGeneration)
+function validSharedInput(pin: SharedInputPin) {
+  const { source, view, window } = pin;
+  return source.ver === pin.ver && pin.generation === selectionGeneration && window === selWin() &&
+    (pin.occurrence !== undefined ? window.buffer === view && listOccurrence(view)?.id === pin.occurrence :
+      window.buffer === view ? !!excerptBounds(view) : window.buffer === source && fenceContext(source, source.pt) === view);
+}
+// Capture at enqueue, not at dispatch: a deletion, paste or bound function key
+// is just as capable of changing the next window as a printing key. Keys typed
+// during one run share a lease; only its own sequenced delivery advances it.
+function sharedInputPin(source: EdBuffer, view: EdBuffer, window: EdWindow, occurrence?: number) {
+  if (lastInputPin?.source === source && lastInputPin.view === view && lastInputPin.window === window &&
+      lastInputPin.ver === source.ver && lastInputPin.generation === selectionGeneration && lastInputPin.occurrence === occurrence)
+    return lastInputPin;
+  return lastInputPin = { source, view, window, occurrence, generation: selectionGeneration, ver: source.ver };
+}
+function enqueueKey(it: EdQueuedKey) {
+  let pin = awaitingInput?.window === selWin() && awaitingInput?.generation === selectionGeneration ? awaitingInput : undefined;
+  if (!pin && !E.mini) {
+    const window = selWin(), b = window?.buffer;
+    if (window && b) {
+      if (b.excerptList) {
+        const occ = listOccurrence(b);
+        if (occ?.source.shared) pin = sharedInputPin(occ.source, b, window, occ.id);
+      } else if (b.excerpt?.source?.shared) pin = sharedInputPin(b.excerpt.source, b, window);
+      else if (b.shared) {
+        const view = fenceContext(b, b.pt);
+        if (view) pin = sharedInputPin(b, view, window);
+      }
+    }
+  }
+  if (pin) {
     queuedPins.set(it, pin);
+    if (it.k === 'C-g') queuedSharedQuit = true;
+  }
+  queue.push(it); wakeUp();
 }
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
@@ -4521,10 +4553,8 @@ function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
 let interruptWait: (() => boolean) | undefined;
 function feedKey(k: string) {
-  if (k === 'C-g' && interruptWait?.()) return;
-  const it = { k, real: true };
-  if (awaitingInput) pinQueuedKey(it, awaitingInput);
-  queue.push(it); wakeUp();
+  if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.())) return;
+  enqueueKey({ k, real: true });
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit() {
@@ -4568,7 +4598,7 @@ async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadStat
   } finally { if (interruptWait === quit) interruptWait = previous; }
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
-  queue.push({ k: `<cmd:${command.name}>`, real: true, clipboard: command }); wakeUp();
+  enqueueKey({ k: `<cmd:${command.name}>`, real: true, clipboard: command });
 }
 /* Push keys in front of the queue. Replayed keys are not recorded into keyboard macros. */
 function unreadKeys(keys: string[], real = false) {
@@ -4600,9 +4630,10 @@ async function nextKey(opts?: KeyReadOpts) {
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       const it = queue.shift()!;
       const pin = queuedPins.get(it);
-      if (pin && !pin.valid()) {
-        let text = keyChar(it.k) ?? '';
-        while (queue.length && queuedPins.get(queue[0]) === pin) text += keyChar(queue.shift()!.k) ?? '';
+      if (pin && !validSharedInput(pin)) {
+        let text = keyChar(it.k) ?? '', n = 0;
+        while (n < queue.length && queuedPins.get(queue[n]) === pin) text += keyChar(queue[n++].k) ?? '';
+        if (n) queue.splice(0, n);
         message(`Shared typeahead cancelled: its source or window changed.${keepSharedInput(text)}`);
         continue;
       }
@@ -4618,6 +4649,7 @@ async function nextKey(opts?: KeyReadOpts) {
       return opts?.commands && it.clipboard ? it.clipboard : it.k;
     }
     render();
+    if (!awaitingInput) lastInputPin = undefined;
     E.idle = true;
     for (const r of idleWaiters.splice(0)) r();
     await new Promise<void>(r => { wake = r; });
@@ -5513,16 +5545,8 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
   c.sealed = true;
   const pending = `${source.name}: shared edit pending`;
   E.echo = pending; scheduleRender();
-  const pin = awaitingInput = { window, generation: c.generation, valid: () =>
-    !c.failed && c.delivered === source.ver && c.generation === selectionGeneration && c.frame === E.frame &&
-    window === selWin() && window.buffer === (inline ? source : b) &&
-    ('occ' in c ? listOccurrence(b)?.id === c.occ.id : !!excerptBounds(b) && (!inline || fenceContext(source, source.pt) === b)) };
-  for (const it of queue) {
-    if (!it.real || !keyChar(it.k)) break;
-    const old = queuedPins.get(it);
-    if (!old || old.valid()) pinQueuedKey(it, pin);
-  }
-  return hooks.commitGuarded(source, guard, d.ops, c.sharedHistory, group => {
+  const pin = awaitingInput = sharedInputPin(source, b, window, 'occ' in c ? c.occ.id : undefined);
+  const pendingEdit = hooks.commitGuarded(source, guard, d.ops, c.sharedHistory, group => {
     if (c.failed || c.ver !== source.ver || c.viewVer !== b.ver || c.rope !== source.rope ||
         c.generation !== selectionGeneration || c.frame !== E.frame || window !== selWin() ||
         window.buffer !== (inline ? source : b) || E.current !== b || b.pt !== point || inline && source.pt !== sourcePoint ||
@@ -5534,16 +5558,23 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
     if (origin) rememberGuardedEdge(source, group, origin);
     install();
     c.delivered = source.ver;
+    pin.ver = source.ver;
     return true;
   }).then(() => {
-    if (c.delivered !== source.ver) c.failed = true; // snapshot/ordinary delivery; do not project the caret
+    if (c.delivered !== source.ver) { c.failed = true; pin.ver = -1; } // snapshot/ordinary delivery
     if (E.echo === pending) E.echo = '';
     if (c.sharedHistory) message(`${c.historyUndo ? 'Undo' : 'Redo'} in ${source.name}`);
   }, (err: unknown) => {
+    pin.ver = -1;
     // Keep the proposed insertion(s) for inspection/copy, never retry at a new base.
     const recover = keepSharedInput(d.ops.map(op => op[2]).join(''));
     return signal('user-error', `${err instanceof Error ? err.message : String(err)}.${recover}`);
   }).finally(() => { if (awaitingInput === pin) awaitingInput = undefined; });
+  if (queuedSharedQuit) {
+    queuedSharedQuit = false;
+    if (takeQueuedQuit()) hooks.cancelGuarded?.(source);
+  }
+  return pendingEdit;
 }
 function finishExcerptCommand(c: EcExcerptCommand, interactive = false) {
   const d = c.draft, b = c.view, source = c.source;
@@ -5985,7 +6016,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
           for (let i = 1; i < SELF_INSERT_LIMIT && c.guard() && !c.failed; i++) {
             const it = queue[0], w = selWin(), reader = E.current;
             if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
-                (queuedPins.has(it) && !queuedPins.get(it)!.valid()) ||
+                (queuedPins.has(it) && !validSharedInput(queuedPins.get(it)!)) ||
                 lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
                 hooks.canSelfInsert && !hooks.canSelfInsert(E.current)) break;
             queue.shift();

@@ -57,10 +57,12 @@ retargets an old hit; refresh to select it again.
 On an attached frame, a list edit or bounded fence edit waits for edwind to commit one
 change to the source. It needs a connected, caught-up replica and a daemon supporting
 guarded edits. If another writer got there first, the command refuses; it never retries
-at a new location. Look for `*Refused shared input*` in the refusal message to copy an
-unsent insertion. Undo in an excerpt refuses intervening shared history; visit the
-source for ordinary collaborative undo. Save explicitly; the daemon, not the frame,
-writes its source file.
+at a new location. `C-g` stops waiting. If delivery was uncertain, the daemon may
+already have committed the edit: check the source before inserting it again.
+`*Refused shared input*` keeps the proposed insertion for copying. Queued editing
+keys never fall through to prose when their excerpt disappears. Undo in an excerpt
+refuses intervening shared history; visit the source for ordinary collaborative
+undo. Save explicitly; the daemon, not the frame, writes its source file.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 
