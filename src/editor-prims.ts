@@ -984,13 +984,29 @@ D('scan-syntax', 'KIND POSITION DIRECTION', 'Scan from POSITION within the acces
   if (k !== 'sexp' && k !== 'enclosing-list' && k !== 'list-entry' && k !== 'list' && k !== 'defun-start')
     return signal('wrong-type-argument', 'Unknown syntax scan kind', kind);
   if (typeof d !== 'number' || (d !== 1 && d !== -1)) return signal('wrong-type-argument', 'Scan direction must be 1 or -1', d);
-  const at = pos(b, p), found = k !== 'defun-start' && !Ed.isLisp(b) && Ed.modeChain(b.mode).includes('prog-mode')
+  const at = pos(b, p);
+  if (k === 'defun-start') {
+    const defs = definitionRanges(b);
+    if (defs) {
+      const def = d > 0 ? defs.find(([s]) => s > at) : defs.findLast(([s]) => s <= at);
+      return def ? def[0] + 1 : false;
+    }
+  }
+  const found = k !== 'defun-start' && !Ed.isLisp(b) && Ed.modeChain(b.mode).includes('prog-mode')
     ? scanCodeSyntax(b, k, at, d) : Ed.scanSyntax(b, k, at, d);
   return found === null ? false : found + 1;
 });
 /* The non-tree expression fallback in a programming language: a bracketed group, a string, a word, or one
    punctuator. The Lisp scanner instead uses its dialect's quote prefixes and atom rules. */
 const CODE_OPEN = '([{', CODE_CLOSE = ')]}', CODE_WORD = /[\p{ID_Continue}_]/u;
+function insideScalar(t: EdText, at: number) {
+  return (t.charCodeAt(at) & 0xfc00) === 0xdc00 && (t.charCodeAt(at - 1) & 0xfc00) === 0xd800;
+}
+function splitsCodeToken(t: EdText, cls: Uint8Array, at: number) {
+  if (insideScalar(t, at) || cls[at - 1] === Ed.C.STR && cls[at] === Ed.C.STR) return true;
+  const word = (p: number) => cls[p] === Ed.C.PLAIN && CODE_WORD.test(String.fromCodePoint(t.codePointAt(p)!));
+  return word(at - (insideScalar(t, at - 1) ? 2 : 1)) && word(at);
+}
 function codeSexp(t: EdText, cls: Uint8Array, k: number, dir: 1 | -1, lo: number, hi: number) {
   const c = Ed.C, from = dir > 0 ? CODE_OPEN : CODE_CLOSE, to = dir > 0 ? CODE_CLOSE : CODE_OPEN;
   const inside = (p: number) => lo <= p && p < hi;
@@ -1013,8 +1029,7 @@ function codeSexp(t: EdText, cls: Uint8Array, k: number, dir: 1 | -1, lo: number
   else {
     /* A non-word is one scalar; a Python identifier can itself contain supplementary letters. */
     for (let first = true; inside(k); first = false) {
-      const start = dir < 0 && k > lo && (t.charCodeAt(k) & 0xfc00) === 0xdc00
-        && (t.charCodeAt(k - 1) & 0xfc00) === 0xd800 ? k - 1 : k;
+      const start = dir < 0 && k > lo && insideScalar(t, k) ? k - 1 : k;
       const cp = t.codePointAt(start)!;
       const word = cls[start] === c.PLAIN && CODE_WORD.test(String.fromCodePoint(cp));
       if (!first && !word) break;
@@ -1029,21 +1044,7 @@ function scanCodeSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-ent
   const [line, open, close] = arr(L.call('comment-syntax', [])).map(c => typeof c === 'string' ? c : null);
   const cls = Ed.codeLexOf(b, line ?? null, open ?? null, close ?? null), C = Ed.C;
   let k = dir > 0 ? p : p - 1;
-  if (kind === 'sexp') {
-      while (lo <= k && k < hi && (cls[k] === C.CMT || (cls[k] === C.PLAIN && /\s/u.test(t.charAt(k))))) k += dir;
-      if (k < lo || k >= hi) return null;
-      /* Take the smallest named node anchored on this side. An unanchored parent is not the next expression,
-         and a root with no distinct child extent is too ambiguous. The lexer already knows whole strings;
-         a grammar may otherwise offer a named subnode for just the opening or closing quote. */
-      const ranges = Ed.host.syntax && cls[k] !== C.STR ? Ed.syntax?.nodes(b, k, k + 1) : null;
-      if (ranges && !(ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === t.length)) {
-        for (const [s, e] of ranges) {
-          if (s < lo || e > hi) continue;
-          if (dir > 0 && s === k && e > k) return e;
-          if (dir < 0 && e === k + 1 && s <= k) return s;
-        }
-      }
-  } else {
+  if (kind !== 'sexp') {
     const entered = dir > 0 ? CODE_OPEN : CODE_CLOSE, exited = dir > 0 ? CODE_CLOSE : CODE_OPEN;
     const stack: number[] = [];
     for (; lo <= k && k < hi; k += dir) {
@@ -1060,15 +1061,24 @@ function scanCodeSyntax(b: EdBuffer, kind: 'sexp' | 'enclosing-list' | 'list-ent
     }
     return null;
   }
+  while (lo <= k && k < hi && (cls[k] === C.CMT || (cls[k] === C.PLAIN && /\s/u.test(t.charAt(k))))) k += dir;
+  if (k < lo || k >= hi) return null;
+  // An unanchored parent isn't the next expression, and a lone root is ambiguous.
+  // Leave strings to the lexer: a grammar may offer just a quote as a named node.
+  const ranges = Ed.host.syntax && cls[k] !== C.STR ? Ed.syntax?.nodes(b, k, k + 1) : null;
+  if (ranges && !(ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] === t.length)) {
+    for (const [s, e] of ranges) {
+      if (s < lo || e > hi) continue;
+      if (dir > 0 && s === k && e > k) return e;
+      if (dir < 0 && e === k + 1 && s <= k) return s;
+    }
+  }
   const q = codeSexp(t, cls, k, dir, lo, hi);
   if (q === null || q < lo || q > hi) return null;
   // A restriction is not a token boundary: don't transpose half a word or string.
   const start = dir > 0 ? k : q, end = dir > 0 ? q : k + 1;
-  const split = (at: number) => cls[at - 1] === C.STR && cls[at] === C.STR ||
-    cls[at - 1] === C.PLAIN && cls[at] === C.PLAIN &&
-    CODE_WORD.test(String.fromCodePoint(t.codePointAt((t.charCodeAt(at - 1) & 0xfc00) === 0xdc00 && at > 1 ? at - 2 : at - 1)!)) &&
-    CODE_WORD.test(String.fromCodePoint(t.codePointAt(at)!));
-  return start === lo && lo > 0 && split(lo) || end === hi && hi < t.length && split(hi) ? null : q;
+  return start === lo && lo > 0 && splitsCodeToken(t, cls, lo) ||
+    end === hi && hi < t.length && splitsCodeToken(t, cls, hi) ? null : q;
 }
 /* Without useful tags, a Python defun is a def (including async def) or class suite. Find its end at the last
    code line before the next statement at its indentation or less. A comment, triple-quoted string or
@@ -1107,23 +1117,28 @@ function pythonDefuns(b: EdBuffer) {
   return defs;
 }
 /* Grammar ranges are authoritative where present; Python can also find real headers/suites from its lexer. */
-D('syntax-definition-ranges', '', 'Vector of accessible language definition extents in source order, or #f to use structural Lisp forms.', () => {
-  const b = cur(), t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
-  if (Ed.isLisp(b)) return false;
+function definitionRanges(b: EdBuffer): [number, number][] | null {
+  if (Ed.isLisp(b)) return null;
+  const t = b.rope, lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? t.length;
   const tagged = Ed.syntax?.definitions(b);
-  let defs: { s: number; e: number }[];
+  const ranges: [number, number][] = [];
   if (tagged?.length) {
-    defs = [];
     for (const [s, e] of tagged) {
       if (s < lo || e > hi) continue;
       const ls = Ed.bol(t, s), le = Ed.eol(t, e);
-      defs.push({ s: /^[ \t]*$/.test(t.slice(ls, s)) ? ls : s,
-        e: le < hi && /^[ \t\r]*$/.test(t.slice(e, le)) ? le + 1 : e });
+      ranges.push([ls >= lo && /^[ \t]*$/.test(t.slice(ls, s)) ? ls : s,
+        le < hi && /^[ \t\r]*$/.test(t.slice(e, le)) ? le + 1 : e]);
     }
-  } else if (b.mode === 'python-mode') defs = pythonDefuns(b);
-  else if (tagged) return [];
-  else return false;
-  return defs.filter(d => d.s >= lo && d.e <= hi).map(d => [d.s + 1, d.e + 1]);
+  } else if (b.mode === 'python-mode') {
+    for (const { s, e } of pythonDefuns(b)) if (s >= lo && e <= hi) ranges.push([s, e]);
+  } else if (!tagged) return null;
+  return ranges;
+}
+D('syntax-definition-ranges', '', 'Vector of accessible language definition extents in source order, or #f to use structural Lisp forms.', () => {
+  const spans = definitionRanges(cur());
+  if (!spans) return false;
+  for (const span of spans) { span[0]++; span[1]++; }
+  return spans;
 });
 CMD('lisp-indent-line', '*', '', 'Indent the current line as Lisp code.', () => { Ed.indentLine(cur()); return false; });
 L.defvar('tab-always-indent', intern('complete'), "TAB indents; 'complete also completes the word at point once the line is indented, as corfu does on the desktop.");

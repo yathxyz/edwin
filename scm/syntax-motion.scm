@@ -70,27 +70,21 @@
 
 ;; Language definitions may nest and need not be sexps. Use their actual ends:
 ;; leaving a method can leave point inside its enclosing class.
-(define (syntax--definition-edge ranges p end? backward?)
+(define (syntax--definition-end ranges p backward?)
   (let loop ((i 0) (best #f))
     (if (= i (vector-length ranges)) best
         (let* ((span (vector-ref ranges i)) (s (vector-ref span 0)) (e (vector-ref span 1)))
-          (cond ((not end?)
-                 (if backward?
-                     (if (< s p) (loop (+ i 1) s) best)
-                     (if (> s p) s (loop (+ i 1) best))))
-                (backward? (loop (+ i 1) (if (and (< e p) (or (not best) (> e best))) e best)))
+          (cond (backward? (loop (+ i 1) (if (and (< e p) (or (not best) (> e best))) e best)))
                 ((> s p) (or best e))
                 (else (loop (+ i 1) (if (> e p) e best))))))))
 
 (define-command (beginning-of-defun #!optional n)
   "Move back to the start of the top-level form around point, N times (C-M-a). A negative N goes to the next start."
   (interactive "^p")
-  (let* ((n (syntax--count n)) (forward? (< n 0)) (ranges (syntax-definition-ranges)))
+  (let* ((n (syntax--count n)) (forward? (< n 0)))
     (let loop ((left (abs n)))
       (when (> left 0)
-        (let ((next (cond (ranges (syntax--definition-edge ranges (point) #f (not forward?)))
-                          (forward? (scan-syntax 'defun-start (point) 1))
-                          (else (syntax--previous-start (point))))))
+        (let ((next (if forward? (scan-syntax 'defun-start (point) 1) (syntax--previous-start (point)))))
           (goto-char (or next (if forward? (point-max) (point-min))))
           (when next (loop (- left 1)))))))
   #f)
@@ -102,7 +96,7 @@
          (scan (if backward? syntax--previous-end syntax--next-end)) (ranges (syntax-definition-ranges)))
     (let loop ((left (abs n)))
       (when (> left 0)
-        (let ((next (if ranges (syntax--definition-edge ranges (point) #t backward?) (scan (point)))))
+        (let ((next (if ranges (syntax--definition-end ranges (point) backward?) (scan (point)))))
           (goto-char (or next (if backward? (point-min) (point-max))))
           (when next (loop (- left 1)))))))
   #f)
