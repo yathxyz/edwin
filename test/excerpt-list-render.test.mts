@@ -136,7 +136,7 @@ test('a cold multi-MiB owner and an exceptional projected line have bounded redi
   const rope = (globalThis as typeof globalThis & { Rope: Edwin }).Rope;
   const flat = rope.flattens, oldSlice = b.rope.slice;
   let total = 0;
-  b.rope.slice = function (from = 0, to = this.length) { total += to - from; return oldSlice.call(this, from, to); };
+  b.rope.slice = (from = 0, to = b.rope.length) => { total += to - from; return oldSlice.call(b.rope, from, to); };
   try {
     frame.showBuffer(view); L.call('evil-emacs-state', []);
     for (const p of [0, middle, middle + 3]) { frame.setPoint(p); Ed.render(); }
