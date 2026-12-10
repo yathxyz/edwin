@@ -1132,8 +1132,8 @@ logical rows, excluding folded-away text. Rendering remains native.
 
 ## Fields, vertical motion and scrolling
 
-`node --random-seed=1 --no-concurrent-recompilation test/scheme-line-motion-bench.mts MODE`.
-For the baseline set `BASELINE=1 EDWIN_ROOT=/path/to/main-22`. Node 24.22.3,
+Original comparison at `2a1eae2`: `node --random-seed=1 --no-concurrent-recompilation test/scheme-line-motion-bench.mts MODE`.
+For that script's baseline, set `BASELINE=1 EDWIN_ROOT=/path/to/main-22`. Node 24.22.3,
 a model frame with 120 columns and 20 text rows, four warm-ups and 21 samples
 per key. The long fixture has a 100,000-character wrapped row and a short
 neighbor. Each sample checks the landing position and unchanged text.
@@ -1163,4 +1163,33 @@ The old long-fixture commands often took a different path (logical rather
 than screen rows). In particular, forward page keys could leave the long row
 and no longer draw it. The grid now generates glyphs only for painted rows
 of a long uniform wrap, instead of allocating one object per character on
-every key. Complex rows still use bounded geometry queries and can refuse.
+every key.
+
+### After the line-motion review
+
+Same model fixtures and sample count, using the current script. Scroll tests
+now assert both the caret and the new viewport start; backward scrolls start
+away from the beginning. `gj`/`gk` still time the final key of the sequence.
+
+| Key p95 (ms) | 10,000 lines direct | Generator | Long wrap direct | Generator |
+|---|---:|---:|---:|---:|
+| `C-a` | 1.987 | 4.998 | 5.074 | 3.125 |
+| `C-e` | 1.992 | 1.596 | 3.166 | 1.974 |
+| `C-n` | 1.674 | 1.672 | 2.701 | 2.943 |
+| `C-p` | 1.346 | 1.321 | 3.885 | 3.184 |
+| `j` | 1.912 | 1.742 | 3.706 | 2.063 |
+| `k` | 2.410 | 1.407 | 3.271 | 2.481 |
+| `gj` | 1.523 | .946 | 3.614 | 3.009 |
+| `gk` | .991 | 1.270 | 3.089 | 1.882 |
+| `C-v` | 1.265 | .918 | 2.997 | 1.915 |
+| `M-v` | 2.986 | 1.719 | 3.076 | 2.375 |
+| `C-d` (Evil) | 3.071 | 2.026 | 2.848 | 2.998 |
+| `C-u` (Evil) | 3.713 | 2.232 | 3.246 | 2.323 |
+| `C-f` (Evil) | 1.352 | 1.307 | 3.216 | 2.043 |
+| `C-b` (Evil) | 1.506 | 2.394 | 3.274 | 3.302 |
+| `C-e` (Evil) | .777 | .848 | 3.182 | 3.408 |
+| `C-y` (Evil) | 3.320 | .414 | 4.199 | 3.749 |
+| 128 consecutive `j` keys | 1.135 | 1.072 | 2.991 | 3.035 |
+
+Consecutive traversal does not reset point or viewport between keys. It
+asserts the final caret offset and unchanged text.

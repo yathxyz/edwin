@@ -157,7 +157,7 @@ function rowBounds(b: EdBuffer, occurrence = true) {
 }
 function rowGap(b: EdBuffer, value: SchemeValue, lo: number, hi: number) {
   const p = value instanceof Ed.Marker ? value.buffer === b ? value.pos : null : integer(value) - 1;
-  if (p === null || p < lo || p > hi) return signal('args-out-of-range', value);
+  if (p === null || !Number.isSafeInteger(p) || p < lo || p > hi) return signal('args-out-of-range', value);
   return p;
 }
 function wholeGap(b: EdBuffer, p: number) {
@@ -211,89 +211,90 @@ function spend(work: RowWork) {
   return work.remaining-- > 0 && ((work.remaining & 63) !== 63 || performance.now() < work.until);
 }
 class CellRows {
-  private readonly ascii: string | null;
   private readonly dense: boolean;
-  private complete = false;
-  // Dense single-cell, unbreakable text needs neither per-grapheme nor per-row entries.
   private readonly points: number[];
   private readonly columns = [0];
   private readonly spaces: number[] = [];
   private readonly rows = [0];
+  private complete = false;
   private readonly b: EdBuffer;
   readonly start: number;
   readonly end: number;
   private readonly width: number;
-  constructor(b: EdBuffer, start: number, end: number, width: number) {
-    this.b = b; this.start = start; this.end = end; this.width = width;
+  private readonly endCaret: boolean;
+  constructor(b: EdBuffer, start: number, end: number, width: number, endCaret: boolean) {
+    this.b = b; this.start = start; this.end = end; this.width = width; this.endCaret = endCaret;
     this.points = [start];
-    const text = end - start <= DENSE_ROW_LIMIT ? b.rope.slice(start, end) : null;
-    this.ascii = text !== null && !/[^ -~]/.test(text) ? text : null;
-    this.dense = this.ascii !== null && (!width || !this.ascii.includes(' '));
+    this.dense = end - start <= DENSE_ROW_LIMIT &&
+      !(width ? /[^!-~]/ : /[^ -~]/).test(b.rope.slice(start, end));
   }
-  finish(work: RowWork) {
+  /* Only index enough of the line to answer this query. Screen queries need
+     its prefix through the requested row and one successor, not its tail. */
+  cover(work: RowWork, p: number, ahead: number, column = 0) {
     if (this.dense || this.complete) return true;
-    if (this.ascii !== null) {
-      for (let a = this.rows.at(-1)!; a + this.width < this.ascii.length;) {
-        if (!spend(work)) return false;
-        const space = this.ascii.slice(a, a + this.width).lastIndexOf(' ');
-        this.rows.push(a += space > 0 ? space + 1 : this.width);
-      }
-      return this.complete = true;
-    }
     const t = this.b.rope, points = this.points, cols = this.columns;
-    for (let p = points.at(-1)!; p < this.end;) {
-      if (!spend(work)) return false;
-      const cp = t.charCodeAt(p), next = globalThis.EvilCore.graphemeEdge(this.b, p, true, ROW_SEGMENT), col = cols.at(-1)!;
-      if (cp === 32 && next === p + 1) this.spaces.push(points.length - 1);
-      const width = cp === 9 ? 8 - col % 8 : cp < 32 || cp === 127 ? 2 :
-        cp < 127 && next === p + 1 ? 1 : Math.max(1, Ed.display?.strWidth(t.slice(p, next)) ?? 1);
-      points.push(p = next); cols.push(col + width);
-    }
-    if (this.width) {
-      let a = this.rows.at(-1)!, end = points.length - 1;
-      while (a < end) {
-        if (!spend(work)) return false;
-        let z = lowerIndex(cols, cols[a] + this.width);
-        if (z >= end) break;
-        const space = this.spaces[lowerIndex(this.spaces, z - 1)];
-        // Same word break as the cell renderer: after the last fitting
-        // space, or break an unspaced run at the width limit.
-        if (space > a) z = space + 1;
-        this.rows.push(a = Math.max(a + 1, z));
+    let at = points.at(-1)!;
+    while (true) {
+      const index = points.length - 1;
+      if (!this.width) {
+        if (at >= this.end || at >= p && cols[index] >= column) return true;
+      } else {
+        const row = this.rows.at(-1)!;
+        const edge = cols[index] - cols[row];
+        if (edge > this.width && index - row > 1 || at === this.end && this.endCaret && index > row && edge >= this.width) {
+          const overflow = edge > this.width && index - row > 1 ? index - 1 : index;
+          const space = this.spaces[lowerIndex(this.spaces, overflow - 1)] ?? -1;
+          this.rows.push(Ed.display.wrapBreak(row, overflow, space));
+          continue;
+        }
+        if (at >= this.end) { this.complete = true; return true; }
+        if (at >= p && this.count > this.rowAt(p) + ahead + 1) return true;
       }
+      if (!spend(work)) return false;
+      const cp = t.charCodeAt(at), col = cols[index];
+      // Printable ASCII is a single grapheme unless the next code unit
+      // could extend it. Do not segment the rest of a long physical line.
+      const following = t.charCodeAt(at + 1);
+      const next = cp >= 32 && cp <= 126 && (at + 1 === this.end || following < 128) ?
+        at + 1 : globalThis.EvilCore.graphemeEdge(this.b, at, true, ROW_SEGMENT);
+      const width = cp === 9 ? 8 - col % 8 : cp < 32 || cp === 127 ? 2 :
+        cp < 127 && next === at + 1 ? 1 : Math.max(1, Ed.display?.strWidth(t.slice(at, next)) ?? 1);
+      if ((cp === 32 || cp === 9) && width === 1 && next === at + 1) this.spaces.push(index);
+      points.push(at = next); cols.push(col + width);
     }
-    return this.complete = true;
   }
   get count() {
-    return this.dense && this.width ? Math.max(1, Math.ceil((this.end - this.start) / this.width)) : this.rows.length;
+    return this.dense && this.width ? Math.max(1, Math.ceil((this.end - this.start + Number(this.endCaret)) / this.width)) :
+      this.rows.length;
   }
   rowAt(p: number) {
     return this.dense ? this.width ? Math.min(this.count - 1, Math.floor((p - this.start) / this.width)) : 0 :
-      lowerIndex(this.rows, this.ascii !== null ? p - this.start : lowerIndex(this.points, p));
+      lowerIndex(this.rows, lowerIndex(this.points, p));
   }
   startOf(row: number) {
-    return this.dense ? this.start + row * this.width :
-      this.ascii !== null ? this.start + this.rows[row] : this.points[this.rows[row]];
+    return this.dense ? this.start + row * this.width : this.points[this.rows[row]];
   }
   endOf(row: number) { return row + 1 < this.count ? this.startOf(row + 1) : this.end; }
   column(row: number, p: number) {
-    return this.ascii !== null ? p - this.startOf(row) : this.columns[lowerIndex(this.points, p)] - this.columns[this.rows[row]];
+    return this.dense ? p - this.startOf(row) : this.columns[lowerIndex(this.points, p)] - this.columns[this.rows[row]];
   }
   atColumn(row: number, col: number) {
-    if (this.ascii !== null) return Math.min(this.endOf(row), this.startOf(row) + Math.floor(col));
-    const at = lowerIndex(this.columns, this.columns[this.rows[row]] + col);
-    return Math.min(this.endOf(row), this.points[at]);
+    const begin = this.startOf(row), end = this.endOf(row);
+    const exclusive = row + 1 < this.count;
+    const at = this.dense ? begin + Math.floor(col) : this.points[lowerIndex(this.columns, this.columns[this.rows[row]] + col)];
+    if (at < end || !exclusive) return Math.min(end, at);
+    return this.dense ? Math.max(begin, end - 1) : this.points[Math.max(this.rows[row], this.rows[row + 1] - 1)];
   }
 }
 const rowIndexes = new WeakMap<EdBuffer, { ver: number; rope: EdBuffer['rope']; rows: Map<string, CellRows> }>();
-function cellRows(b: EdBuffer, start: number, end: number, width: number) {
+function cellRows(b: EdBuffer, start: number, end: number, width: number, endCaret = false) {
   let cached = rowIndexes.get(b);
   if (!cached || cached.ver !== b.ver || cached.rope !== b.rope)
     rowIndexes.set(b, cached = { ver: b.ver, rope: b.rope, rows: new Map() });
-  const key = `${start}:${end}:${width}`, hit = cached.rows.get(key);
+  const key = `${start}:${end}:${width}:${+endCaret}`, hit = cached.rows.get(key);
   if (hit) return hit;
   if (cached.rows.size === 24) cached.rows.delete(cached.rows.keys().next().value!);
-  const rows = new CellRows(b, start, end, width);
+  const rows = new CellRows(b, start, end, width, endCaret);
   cached.rows.set(key, rows);
   return rows;
 }
@@ -323,6 +324,7 @@ class TextRowCursor {
   private index: number | null = null;
   private column: number | null = null;
   private left: number;
+  private result: SchemeValue[] | undefined;
   constructor(target: EdBufferEditTarget, origin: number, offset: number, kind: SchemeSym, goal: number | false | SchemeSym) {
     this.target = target; this.origin = origin; this.offset = offset; this.kind = kind; this.goal = goal;
     const b = target.buffer;
@@ -340,7 +342,9 @@ class TextRowCursor {
     this.displayOrigin = map ? map(origin) : origin;
     this.fold = this.display._foldVer;
     this.point = b.pt;
-    this.line = this.lineAt(this.displayOrigin); this.first = this.lineAt(this.lo); this.last = this.lineAt(this.hi);
+    this.line = this.lineAt(this.displayOrigin); this.last = this.lineAt(this.hi);
+    const first = this.lineAt(this.lo);
+    this.first = this.lineStart(first) < Ed.bol(this.display.rope, this.lo) ? first + 1 : first;
     this.left = offset;
   }
   __print() { return '#<text-row-cursor>'; }
@@ -369,6 +373,14 @@ class TextRowCursor {
     if (this.point !== this.target.buffer.pt || this.fold !== b._foldVer || this.metrics !== E.metricsGen ||
         this.size !== E.sizeGen || this.width !== this.columns())
       return signal('user-error', 'The text row layout or point changed');
+    if (this.result) return this.result.slice();
+    if (this.first > this.last) return signal('user-error', 'No visible text row in the accessible range');
+    if (this.line < this.first) {
+      // The origin is hidden by a headline outside the accessible range.
+      // Up cannot reach it. Down reaches the first displayed row in one step.
+      if (this.left <= 0) return [this.lo + 1, this.lo + 1, false, 0, this.origin + 1, this.left];
+      this.left--; this.line = this.first; this.index = 0;
+    }
     for (;;) {
       const naturalStart = this.lineStart(this.line), start = wholeGap(b,
         Math.max(this.project ? (b.restriction?.s ?? 0) : this.lo, naturalStart));
@@ -383,8 +395,12 @@ class TextRowCursor {
       try {
         // A logical goal is relative to the natural line, even when point-min
         // clips its prefix. Only the returned positions are clipped.
-        const rows = page ?? (this.width || this.goal !== edgeOnly ? cellRows(b, this.width ? start : naturalStart, end, this.width) : null);
-        if (rows instanceof CellRows && !rows.finish(work)) return this;
+        const rows = page ?? (this.width || this.goal !== edgeOnly ?
+          cellRows(b, this.width ? start : naturalStart, end, this.width, b.evilState === 'emacs' || b.evilState === 'insert') : null);
+        const requestedColumn = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
+        if (rows instanceof CellRows && !rows.cover(work,
+          this.index === null ? Math.min(end, this.displayOrigin) : this.index === -1 ? end : rows.startOf(this.index),
+          Math.max(0, this.left), requestedColumn)) return this;
         const count = rows?.count ?? 1;
         const index: number = this.index === -1 ? count - 1 : this.index ?? rows?.rowAt(Math.min(end, this.displayOrigin)) ?? 0;
         if (this.column === null && rows && this.goal === false) {
@@ -394,7 +410,7 @@ class TextRowCursor {
             // navigation starts from the enclosing displayed headline.
             const ownEnd = Math.min(this.hi, Ed.physicalContentEnd(t, Ed.eol(t, ownStart)));
             const origin = cellRows(b, ownStart, ownEnd, 0);
-            if (!origin.finish(work)) return this;
+            if (!origin.cover(work, Math.min(ownEnd, this.displayOrigin), 0)) return this;
             this.column = origin.column(0, Math.min(ownEnd, this.displayOrigin));
           } else this.column = rows.column(index, Math.min(end, this.displayOrigin));
         }
@@ -416,7 +432,8 @@ class TextRowCursor {
         const beg = Math.max(start, rows?.startOf(at) ?? start), last = rows?.endOf(at) ?? end;
         const next = at + 1 < count ? last : this.line < this.last ? Math.max(this.lo, this.lineStart(this.line + 1)) : null;
         const goal = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
-        return [gap(beg), gap(last), next === null ? false : gap(next), goal, gap(Math.max(beg, rows?.atColumn(at, goal) ?? beg)), this.left];
+        this.result = [gap(beg), gap(last), next === null ? false : gap(next), goal, gap(Math.max(beg, rows?.atColumn(at, goal) ?? beg)), this.left];
+        return this.result.slice();
       } finally { page?.close(); }
     }
   }
@@ -436,16 +453,37 @@ D('window-text-row', 'TARGET POSITION OFFSET KIND BUDGET [CURSOR [COLUMN]]',
     return scan.resume({ remaining: steps, until: performance.now() + 2 });
   });
 
-const windowGoals = new WeakMap<EdWindow, NonNullable<EdState['cursorGoal']>>();
-D('window-goal-column', 'KIND [COLUMN]', 'Read the goal for the current window/buffer/caret and KIND at point; with COLUMN, remember it at the current point. Constant-time lookup.', ([kind, col]) => {
-  const b = cur(), w = E.sel;
+type Goal = NonNullable<EdState['cursorGoal']>;
+type GoalScope = { value?: Goal };
+const windowGoals = new WeakMap<EdWindow, WeakMap<EdBuffer, GoalScope>>();
+const bareGoals = new WeakMap<EdBuffer, GoalScope>();
+function goalMap(w: EdWindow | null) {
+  if (!w) return bareGoals;
+  let map = windowGoals.get(w);
+  if (!map) windowGoals.set(w, map = new WeakMap());
+  return map;
+}
+const beforeRowMotion = Ed.hooks.preCommand;
+Ed.hooks.preCommand = (def, b) => {
+  beforeRowMotion?.(def, b);
+  if (!L.prop(def, 'keeps-row-goal')) goalMap(E.sel).delete(b);
+};
+D('window-goal-column', 'KIND [COLUMN]', 'Read or remember a goal owned by the current window, buffer and caret. A nonvertical command breaks the chain. Constant-time lookup; multi-cursor writes publish only on success.', ([kind, col]) => {
+  const b = cur(), map = goalMap(E.sel);
   if (kind !== physical && kind !== visible && kind !== screen) return signal('wrong-type-argument', 'Expected a row kind', kind);
-  const secondary = globalThis.EdCursors?.secondary();
-  const saved = secondary || !w ? E.cursorGoal : windowGoals.get(w);
-  if (col === undefined) return saved && saved[0] === b && saved[1] === kind && saved[2] === b.pt ? saved[3] : false;
+  const cursors = globalThis.EdCursors, secondary = cursors?.secondary();
+  let scope = map.get(b);
+  const saved = secondary ? E.cursorGoal : scope?.value;
+  if (col === undefined) return saved && scope && saved[0] === scope && saved[2] === b.pt &&
+    (saved[1] === kind || saved[3] === intern('end')) ? saved[3] : false;
   if (col !== intern('end')) rowColumn(col);
-  const state = [b, kind, b.pt, col] as const;
-  if (secondary || !w) E.cursorGoal = state; else windowGoals.set(w, state);
+  if (!scope) map.set(b, scope = {});
+  const value = [scope, kind, b.pt, col] as const;
+  if (secondary) E.cursorGoal = value;
+  else {
+    const owner = scope, publish = () => { if (map.get(b) === owner) owner.value = value; };
+    if (!cursors?.afterPublication?.(b, publish)) publish();
+  }
   return false;
 });
 
@@ -455,24 +493,27 @@ D('scroll-linked-windows!', 'COUNT MOVE-POINT?', 'Scroll the selected linked com
   return !!w && !!globalThis.EdSideDiff?.scroll(w, count, move === true);
 });
 
-D('window-text-start', 'TARGET [POSITION]', 'Read or set the selected text viewport’s logical start, clipped to TARGET. A supplied position must be the accessible beginning of a row. O(log text), plus log projection lookups for a fence.', ([pin, position]) => {
+D('window-text-start', 'TARGET [POSITION]', 'Read or set the selected text viewport’s accessible text anchor, including wrapped starts. A position must be an accessible grapheme gap. O(log text), plus log projection lookups for a fence.', ([pin, position]) => {
   const b = rowTarget(pin).buffer, w = E.sel, [lo, hi] = rowBounds(b);
   if (!w || b.minibuf) return signal('user-error', 'The target has no text viewport');
+  const wrap = w._wrapStart;
+  const shown = wrap?.line === w.start && wrap.version === w.buffer.ver ? wrap.gap : w.start;
   const access = (toDisplay: (p: number) => number | null) => {
     if (position === undefined) {
       let a = lo, z = hi;
-      while (a < z) { const mid = a + Math.floor((z - a) / 2); if (toDisplay(mid)! < w.start) a = mid + 1; else z = mid; }
-      return wholeGap(b, Math.max(lo, Ed.bol(b.rope, a))) + 1;
+      while (a < z) { const mid = a + Math.floor((z - a) / 2); if (toDisplay(mid)! < shown) a = mid + 1; else z = mid; }
+      return wholeGap(b, a) + 1;
     }
     const gap = wholeGap(b, rowGap(b, position, lo, hi));
-    if (gap !== Math.max(lo, Ed.bol(b.rope, gap))) return signal('args-out-of-range', 'Expected the beginning of a row', position);
     const at = toDisplay(gap);
     if (at === null) return signal('user-error', 'No displayed position for the text viewport');
     w.start = Math.max(w.buffer.restriction?.s ?? 0, Ed.bol(w.buffer.rope, at));
+    w._wrapStart = at > w.start ? { line: w.start, gap: at, version: w.buffer.ver } : undefined;
+    E.recenter = null;
     return false;
   };
   if (w.buffer === b) {
-    if (position === undefined) return wholeGap(b, Math.max(lo, Ed.bol(b.rope, Math.min(hi, w.start)))) + 1;
+    if (position === undefined) return wholeGap(b, Math.max(lo, Math.min(hi, shown))) + 1;
     return access(p => p);
   }
   if (w.buffer === Ed.inlineSource(b)) return access(p => Ed.excerptSourcePoint(b, p));
@@ -953,6 +994,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
     E.buffers = E.buffers.filter(x => x !== b);
+    bareGoals.delete(b);
     Ed.releaseBufferReferences(b);
     Ed.jobs.cancelOwner(b);
     Ed.syntax?.retire(b);
@@ -962,6 +1004,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();
   for (const w of Ed.allWindows()) {
+    windowGoals.get(w)?.delete(b);
     if (w.buffer !== b) continue;
     const prev = w.prev.find(x => E.buffers.includes(x));
     if (w.popup && here.includes(w) && Ed.windowList().length > 1) { Ed.deleteWindow(w); continue; }
@@ -2951,14 +2994,15 @@ D('point-marker', '', 'A new marker at point in the current buffer.', () => cur(
 D('mark-marker', '', 'The marker of the mark in the current buffer (it moves with the mark).', () => cur()._mark);
 D('copy-marker', 'position [type]', 'A new marker at POSITION (a number or marker); TYPE non-#f makes it advance past text inserted at it.', ([p, t]) => {
   const b = p instanceof Ed.Marker ? p.buffer || cur() : cur();
-  return b.marker(p instanceof Ed.Marker && p.buffer ? p.pos : clampPos(b, num(p) - 1), markerType(t));
+  return b.marker(p instanceof Ed.Marker && p.buffer ? integer(p.pos) : clampPos(b, integer(p) - 1), markerType(t));
 });
 D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER (default current); POSITION #f makes it point nowhere.', ([m, p, buf]) => {
   m = toMarker(m, 'set-marker');
   if (p === false || p === NIL) { (m as EdMarker).release(); return m; }
   const b = L.absent(buf) ? (p instanceof Ed.Marker && p.buffer ? p.buffer : cur()) : Ed.toBuffer(buf);
   // Copying a marker in its own buffer preserves its binding even outside narrowing.
-  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? p.pos : clampPos(b, num(p) - 1));
+  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? integer(p.pos) :
+    clampPos(b, (p instanceof Ed.Marker ? integer(num(p)) : integer(p)) - 1));
 });
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });

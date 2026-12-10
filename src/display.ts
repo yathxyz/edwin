@@ -420,7 +420,28 @@ function glyphsOf1(line: EdRenderedLine, preview?: { text: string; lines: DispGl
     }
   }
   if (widget) widgetsThrough!(line.o + text.length);
+  if (!preview && /[^\x00-\x7f]/.test(text)) joinGraphemeCells(out, text);
   return out;
+}
+
+let cellSegmenter: Intl.Segmenter | undefined;
+function joinGraphemeCells(cells: DispGlyph[], text: string) {
+  const segments = (cellSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(text)[Symbol.iterator]();
+  let segment = segments.next().value, write = 0;
+  for (const cell of cells) {
+    if (cell.end !== undefined && !cell.widget) {
+      while (segment && cell.p >= segment.index + segment.segment.length) segment = segments.next().value;
+      const previous = cells[write - 1];
+      if (segment && previous?.p === segment.index && cell.p > segment.index && previous.end === cell.p) {
+        previous.t += cell.t;
+        previous.w += cell.w;
+        previous.end = cell.end;
+        continue;
+      }
+    }
+    cells[write++] = cell;
+  }
+  cells.length = write;
 }
 const SLIDER_CELLS = 10;
 function appendWidget(out: DispGlyph[], widget: EdWidgetView, p: number, f?: EdFrame, drag?: DispGesture) {
@@ -444,23 +465,26 @@ function appendWidget(out: DispGlyph[], widget: EdWidgetView, p: number, f?: EdF
   return width;
 }
 const CURSOR_CLS = new Set(['cur', 'bar', 'hbar', 'half', 'ghost']);
-/* Break glyphs G into rows of COLS cells, as the page wraps a line (white-space: pre-wrap with overflow-wrap:
-   anywhere): after the last space that fits, else anywhere. With NOWRAP the line is one row. */
+/* The next row starts after the last fitting single space, except when
+   that would only preserve the leading space. Used by the motion index too. */
+function wrapBreak(first: number, overflow: number, lastSpace: number) {
+  return lastSpace > first ? lastSpace + 1 : Math.max(first + 1, overflow);
+}
 function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
-  if (nowrap) return [g];
+  if (nowrap || !g.length) return [g];
   const rows: G[][] = [];
-  let row: G[] = [], w = 0;
-  for (const x of g) {
-    if (w + x.w > cols && row.length) {
-      let j = row.length - 1;
-      while (j > 0 && row[j].t !== ' ') j--;
-      if (j > 0 && row[j].t === ' ') { const rest = row.splice(j + 1); rows.push(row); row = rest; w = row.reduce((a, y) => a + y.w, 0); }
-      else { rows.push(row); row = []; w = 0; }
-      if (w + x.w > cols && row.length) { rows.push(row); row = []; w = 0; }
+  for (let first = 0; first < g.length;) {
+    let end = first, w = 0, space = -1;
+    for (; end < g.length; end++) {
+      const x = g[end];
+      if (end > first && w + x.w > cols) break;
+      if (x.t === ' ') space = end;
+      w += x.w;
     }
-    row.push(x); w += x.w;
+    if (end < g.length) end = wrapBreak(first, end, space);
+    rows.push(g.slice(first, end));
+    first = end;
   }
-  rows.push(row);
   return rows;
 }
 
@@ -664,13 +688,29 @@ function pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): E
       return a;
     };
     const startOf = (row: number) => row === 0 ? start : find(start, end, p => rowAt(p) < row);
+    const left = probe.getBoundingClientRect().left;
+    const bidi = /[\u0590-\u08ff\u200e\u200f\u202a-\u202e\u2066-\u2069\ufb1d-\ufeff]/u.test(line.text!);
     const endOf = (row: number) => row + 1 === count ? end : startOf(row + 1);
     retained = true;
     return {
       count, rowAt, startOf, endOf,
-      column(row, p) { return Math.max(0, (boxAt(p).left - boxAt(startOf(row)).left) / cellWidth); },
+      column(_row, p) { return Math.max(0, (boxAt(p).left - left) / cellWidth); },
       atColumn(row, column) {
-        const s = startOf(row), e = endOf(row), x = boxAt(s).left + column * cellWidth + 0.02;
+        const s = startOf(row), e = endOf(row), x = left + column * cellWidth + 0.02;
+        if (bidi) {
+          // Logical offsets aren't monotone in X in mixed-direction text.
+          // Scan only this bounded row, preferring the cell that owns X.
+          let best = s, distance = Infinity;
+          for (let p = s; p < e || p === e && row + 1 === count;) {
+            const r = boxAt(p);
+            if (r.left <= x && x < r.right) return p;
+            const d = Math.abs(r.left - x);
+            if (d < distance) { best = p; distance = d; }
+            if (p === e) break;
+            p = EvilCore.graphemeEdge(b, p, true, 8192);
+          }
+          return best;
+        }
         if (row + 1 === count && boxAt(e).left <= x) return e;
         return Math.max(s, find(s, e, p => boxAt(p).left <= x) - 1);
       },
@@ -706,6 +746,7 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     gesture.rect.b === b && gesture.rect.version === b.ver && gesture.rect.folds === b._foldVer ? gesture : undefined;
   const controlFrame = selected ? f : undefined;
   const ptStart = hasImages ? Ed.bol(b.rope, pt) : -1;
+  if (selected && E.recenter) w._wrapStart = undefined;
   // Reserve against the default grid ratio; the GPU fits the bitmap to the actual pixel bounds.
   const cellAspect = 2.5;
   const linePx = hasImages || (drawing && gui) ? (f.backend!.fontScale?.current ?? 14) * 1.5 : 1;
@@ -780,6 +821,18 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   /* A wrapped line taller than the window (or one the scroll loop could not bring up) keeps the cursor's row in
      view: the rows above it are skipped. */
   let skip = textRows > 0 && curRow >= textRows ? curRow - textRows + 1 : 0;
+  const anchor = w._wrapStart, first = laid[0];
+  if (!diff && !nowrap && !ghost && first && anchor?.line === w.start && anchor.version === b.ver) {
+    let a = 0, z = (first.uniform?.count ?? first.rows.length) - 1;
+    const gap = anchor.gap - first.line.o;
+    if (first.uniform) a = Math.min(z, Math.floor(gap / cols));
+    else while (a < z) {
+      const m = (a + z + 1) >>> 1;
+      if ((first.rows[m][0]?.p ?? 0) <= gap) a = m; else z = m - 1;
+    }
+    skip = Math.max(skip, curRow < 0 ? a : Math.min(a, curRow));
+  }
+  w._wrapStart = undefined;
   r.start = w.start; r.horizontal = w._hs;
   // Preview rows do not have stable scroll keys across updates.
   const keys: EdDisplayScroll['keys'] | null = gui && !ghost ? [] : null;
@@ -797,6 +850,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     for (let i = 0; i < rowCount && y < r.y + textRows; i++) {
       if (skip > 0) { const n = Math.min(rowCount - i, skip); skip -= n; i += n - 1; continue; }
       const rw = x.uniform?.row(i) ?? x.rows[i];
+      if (!diff && !nowrap && !ghost && y === r.y && l.o === w.start && i && rw[0])
+        w._wrapStart = { line: l.o, gap: l.o + rw[0].p, version: b.ver };
       const spans: EdVisibleSpan[] | undefined = visible && [];
       keys?.push([l.o, i]);
       g.fill(r.x, y, r.w, 'default');
@@ -1437,5 +1492,5 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
   st.from = at.pos; st.win = at.window; st.dragged = false; Ed.frameEvent('point', f, b); Ed.render();
 }
 
-Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, pageTextLayout, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
+Ed.display = { PALETTE, FACES, resolveFace, parseColor, charWidth, strWidth, glyphsOf, wrap, textColumns, wrapBreak, pageTextLayout, frameModel, posAt, redraw, setTheme, themeOf, input, readClipboard, cancelClipboard };
 })();

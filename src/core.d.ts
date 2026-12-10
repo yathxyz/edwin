@@ -1082,6 +1082,7 @@ interface EdWindow extends SchemeForeign {
   /* point while not selected, the first shown position, the last line drawn, the rows it holds */
   pt: number;
   start: number;
+  _wrapStart?: { line: number; gap: number; version: number };
   lastLine: number;
   rows: number;
   onVisibleRows?: (rows: EdVisibleSpan[][]) => void;
@@ -1479,7 +1480,7 @@ interface EdState {
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
-  cursorGoal: readonly [EdBuffer, SchemeValue, number, SchemeValue] | null;
+  cursorGoal: readonly [object, SchemeValue, number, SchemeValue] | null;
   inhibitRO: boolean;
   pasteText: string;
   /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
@@ -2030,6 +2031,7 @@ interface EdApi {
   vLineNo(b: EdBuffer, p: number): number;
   vLineStart(b: EdBuffer, n: number): number;
   vLineCount(b: EdBuffer): number;
+  publishClosedFolds(b: EdBuffer, closed: EdFold[]): void;
   windowRows(w: EdWindow): number;
   ensureWindowDom(): void;
   /* windows */
@@ -2838,6 +2840,7 @@ interface EdDisplayApi {
   strWidth(s: string): number;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
+  wrapBreak(first: number, overflow: number, lastSpace: number): number;
   textColumns(w: EdWindow): number;
   pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   frameModel(f: EdFrame): EdDisplayModel;

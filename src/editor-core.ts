@@ -816,6 +816,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
     searchPaint.delete(w); searchPreviewPaint.delete(w);
     w.prev = [w.buffer, ...w.prev.filter(x => x !== w.buffer)].slice(0, 20);
     w.buffer.lastStart = w.start; w.start = b.lastStart || 0;
+    w._wrapStart = undefined;
     globalThis.EdSideDiff?.windowRebound(w);
   }
   const i = E.buffers.indexOf(b);
@@ -2272,9 +2273,8 @@ function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = fals
   // Owner offsets describe exactly one version of the text. Mode folds still follow the edit.
   moveRestriction(b, pos, del.length, ins.length);
   if (b._ownerFolds) {
-    b.folds = b.folds === b._ownerFolds ? [] : b.folds?.filter(f => !f.owner);
+    publishClosedFolds(b, b.folds === b._ownerFolds ? [] : b.folds?.filter(f => !f.owner) ?? []);
     b._ownerFolds = undefined;
-    b._foldVer = (b._foldVer || 0) + 1;
   }
   if (!silent) hooks.edited?.(b, entry);
   return entry;
@@ -6662,7 +6662,7 @@ const foldsOf = (b: EdBuffer) => b.folds && b.folds.length ? b.folds : null;
 function revealFold(b: EdBuffer, p: number) {
   const folds = foldsOf(b), f = folds && foldAt(folds, bol(b.rope, p));
   if (!f) return false;
-  b.folds = folds!.filter(x => x !== f); b._foldVer = (b._foldVer || 0) + 1;
+  publishClosedFolds(b, folds!.filter(x => x !== f));
   scheduleRender(); return true;
 }
 function clearFoldWindowCaches(b: EdBuffer, f: EdFrame | null) {
@@ -6691,9 +6691,8 @@ function setBufferFolds(b: EdBuffer, ranges: readonly EdFoldRange[]) {
       throw new RangeError(`Invalid fold at index ${i}: expected ordered, disjoint newline offsets`);
     prev = e;
   }
-  b.folds = folds;
   b._ownerFolds = folds.length ? folds : undefined;
-  b._foldVer = (b._foldVer || 0) + 1;
+  publishClosedFolds(b, folds);
   b._foldCatalogueGeneration = (b._foldCatalogueGeneration || 0) + 1;
   clearFoldWindowCaches(b, null);
   for (const f of E.frames) clearFoldWindowCaches(b, f);
@@ -6714,6 +6713,12 @@ function foldPrefix(b: EdBuffer, F: EdFold[]) {
     c = b._foldPre = { ver: b._foldVer, n: F.length, pre };
   }
   return c.pre;
+}
+function publishClosedFolds(b: EdBuffer, closed: EdFold[]) {
+  b.folds = closed;
+  b._foldVer = (b._foldVer || 0) + 1;
+  if (closed.length) foldPrefix(b, closed);
+  else b._foldPre = undefined;
 }
 /* Line numbers that count shown lines only: the line of P, or of the headline that hides it. */
 function visibleLineNo(b: EdBuffer, p: number) {
@@ -7207,6 +7212,7 @@ function scrollWindow(w: EdWindow, lines: number) {
   const b = w.buffer, cur = vLineNo(b, w.start), total = vLineCount(b);
   const target = Math.max(1, Math.min(total, cur + lines));
   w.start = vLineStart(b, target);
+  w._wrapStart = undefined;
 }
 function onScroll(w: EdWindow) { void w; }
 function percent(w: EdWindow) {
@@ -7548,6 +7554,7 @@ function renderWindow(f: EdFrame, w: EdWindow) {
   let lines!: EcRendered;
   if (diff) {
     w.start = diff.from;
+    w._wrapStart = undefined;
     const real = diff.count ? renderBuffer(b, { ...opts, unfolded: true, phantom: true, diffWords: diff.words, from: diff.from,
       count: diff.count, cache: w._lcache as Map<string, EcLineVal> | undefined }) as EcRendered : [];
     w._lcache = (real as EcRendered).cache;
@@ -7560,10 +7567,12 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     view._hasInlineAssets = false;
     view._hasWidgets = false;
     syncLines(view, lines);
+    if (view.firstElementChild) (view.firstElementChild as HTMLElement).style.marginTop = '';
     w.lastLine = lineNoB(b, last);
     w.rows = rows;
   } else {
   const pictures = globalThis.EdDrawing?.active(b);
+  if (selected && E.recenter) w._wrapStart = undefined;
   const inline = pictures || Ed.inlineImages?.active(f, b), recenter = inline && selected ? E.recenter : null;
   let startLine = scrollStart(w, b, ptLine, rows, selected), fits = false;
   const center = recenter && !E.recenter && recenter !== 'top' && recenter !== 'bottom';
@@ -7582,6 +7591,16 @@ function renderWindow(f: EdFrame, w: EdWindow) {
     view._hasWidgets = lines.hasWidgets;
     view._hasInlineAssets = !!inline && addInlineAssets(f, b, lines, imageWidth, rows, m.lh, opts.cursors);
     syncLines(view, lines, preview);
+    const anchor = w._wrapStart, first = view.firstElementChild as HTMLElement | null;
+    if (first) {
+      let skip = 0;
+      if (!nowrap && anchor?.line === w.start && anchor.version === b.ver) {
+        const row = Ed.display?.pageTextLayout(w, b, w.start, physicalContentEnd(b.rope, eol(b.rope, w.start)));
+        try { skip = row?.rowAt(ptLine === startLine ? Math.min(pt, anchor.gap) : anchor.gap) ?? 0; }
+        finally { row?.close(); }
+      } else w._wrapStart = undefined;
+      first.style.marginTop = skip ? `${-skip * m.lh}px` : '';
+    }
     fits = !preview && !view._hasInlineAssets && !view._hasWidgets && fitsRows(lines.seg!, m, cols, nowrap);
     if (fits) {
       if (ptLine <= startLine || ptLine >= startLine + lines.length) break;
@@ -7998,7 +8017,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

@@ -192,10 +192,7 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   (let ((n (motion--count count)) (kind (or kind 'visible)))
     (unless (zero? n)
       (let* ((origin (point)) (target (capture-buffer-edit-target))
-             (to-end? (or (eq? this-command 'evil-end-of-line)
-                          (eq? last-command 'evil-end-of-line)))
-             (goal (or (and to-end? 'end)
-                       (and (motion--vertical? last-command) (window-goal-column kind))))
+             (goal (if (eq? this-command 'evil-end-of-line) 'end (window-goal-column kind)))
              (requested (motion--row target origin n kind (if (eq? goal 'end) 'edge goal)))
              ;; The virtual insertion row after a final LF is not a Vim text row.
              (phantom? (and (positive? n) (< origin (point-max))
@@ -212,7 +209,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
             (let* ((p (if (eq? goal 'end) end (vector-ref row 4)))
                    (beg (vector-ref row 0))
                    (last-char (and (= p end) (> end beg)
-                                   (or (evil-normal-state?) (evil-motion-state?)
+                                   (or (equal? end (vector-ref row 2))
+                                       (evil-normal-state?) (evil-motion-state?)
                                        (and (evil-visual-state?) (not (eq? goal 'end)))))))
               (goto-char (if last-char (grapheme-offset-position end -1 beg) p))
               (unless (evil-operator-state?)
@@ -222,7 +220,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 
 (define (evil--line-kind)
   (if (and (bound? 'evil-respect-visual-line-mode) evil-respect-visual-line-mode
-           (motion--visual-lines?) (not (memq (evil-visual-kind) '(line block))))
+           (motion--visual-lines?) (not (evil-operator-state?))
+           (not (memq (evil-visual-kind) '(line block))))
       'screen 'visible))
 
 (evil-define-motion (evil-next-line count)
@@ -242,6 +241,9 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 (evil-define-motion (evil-previous-visual-line count)
   "Move up COUNT displayed rows, keeping the display column (gk)."
   (evil--line-move (- (motion--count count)) #f 'screen))
+
+(for-each (lambda (motion) (set-procedure-property! motion 'keeps-row-goal #t))
+          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line))
 
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
@@ -274,7 +276,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   #:type inclusive
   (when (and count (> count 1)) (evil--line-move (- count 1) #t))
   (end-of-line)
-  (unless (or (bolp) (evil-visual-state?)) (backward-char 1)))
+  (unless (or (bolp) (evil-visual-state?)) (backward-char 1))
+  (unless (evil-operator-state?) (window-goal-column (evil--line-kind) 'end)))
 
 (evil-define-motion (evil-last-non-blank count)
   "Move to the last non-blank character of the line (g_)."

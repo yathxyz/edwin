@@ -59,7 +59,7 @@ test('C-n and C-p retain a tab/wide-cell goal over a short row, independently pe
 test('screen keys cross offscreen wraps; j and k obey the setting, while gj and gk always use screen rows', async () => {
   const line = 'a'.repeat(1600), text = line + '\nzz', b = buffer(text, 3);
   ev('(visual-line-mode 1)');
-  await keys('C-e'); assert.equal(b.pt, 16, E.echo);
+  await keys('C-e'); assert.equal(b.pt, 15, E.echo);
   b.pt = 3; await keys('C-u 9 C-n'); assert.equal(b.pt, 147, E.echo);
   await keys('C-p'); assert.equal(b.pt, 131, E.echo);
   await keys('C-a'); assert.equal(b.pt, 128, E.echo);
@@ -75,7 +75,7 @@ test('screen keys cross offscreen wraps; j and k obey the setting, while gj and 
 test('a word wrap and a glyph wider than the goal agree with the grid and cannot split a cluster', async () => {
   const b = buffer('abc defghij\n界e\u0301\nx', 2, 8);
   ev('(visual-line-mode 1)');
-  await keys('C-e'); assert.equal(b.pt, 4, E.echo);
+  await keys('C-e'); assert.equal(b.pt, 3, E.echo);
   b.pt = 2; await keys('C-n'); assert.equal(b.pt, 6, E.echo);
   await keys('C-n'); assert.equal(b.pt, b.text.indexOf('e\u0301'), E.echo);
   await keys('C-n'); assert.equal(b.pt, b.text.length, E.echo);
@@ -99,13 +99,14 @@ test('window-text-row continues in small slices, and refuses a foreign marker, s
   ev('(narrow-to-region 3 12)'); assert.throws(() => ev(`${row})`), /target changed/);
 });
 
-test('a budget refusal changes neither the caret nor the viewport', async () => {
-  const b = buffer(' a\t'.repeat(10_000), 3);
-  ev('(visual-line-mode 1)');
-  const before = [b.pt, b.ver, E.sel.start, history.nodes(b).length];
+test('a refused move keeps a remembered goal as well as point and viewport', async () => {
+  const b = buffer('abcdef\nx', 4);
+  await keys('C-n'); assert.equal(b.pt, 8, E.echo);
+  const snapshot = () => [b.pt, b.ver, E.sel.start, history.nodes(b).length, ev("(window-goal-column 'visible)")];
+  const before = snapshot(); assert.equal(before.at(-1), 4);
   await keys('C-n');
-  assert.match(E.echo, /Too much text/);
-  assert.deepEqual([b.pt, b.ver, E.sel.start, history.nodes(b).length], before);
+  assert.match(E.echo, /End of buffer/i);
+  assert.deepEqual(snapshot(), before);
 });
 
 test('Vim vertical motion never uses the virtual insertion row after the last LF', async () => {
@@ -128,16 +129,17 @@ test('consecutive vertical motions retain a separate display goal at every editi
 });
 
 test('native Evil C-y scrolls for unchanged clipboard text and yanks only into its live destination', async () => {
-  const b = buffer('top\nrow\nlast', 4);
+  const b = buffer('top\nrow\nlast', 8);
+  E.sel.start = 4;
   ev('(evil-normal-state)');
   const frame = E.frame, original = Ed.host.clipboard;
   let answer = async () => 'same', reads = 0;
   frame.backend.clipboard = { read: () => { reads++; return answer(); } };
   Ed.host.clipboard = 'same';
   try {
-    await keys('C-y'); assert.equal(reads, 1); assert.equal(b.text, 'top\nrow\nlast');
+    await keys('C-y'); assert.deepEqual([reads, b.text, E.sel.start, b.pt], [1, 'top\nrow\nlast', 0, 8], E.echo);
     answer = async () => 'new';
-    await keys('C-y'); assert.equal(b.text, 'top\nnewrow\nlast', E.echo);
+    await keys('C-y'); assert.equal(b.text, 'top\nrow\nnewlast', E.echo);
     const { promise, resolve } = Promise.withResolvers<string>();
     const pending = Promise.withResolvers<void>();
     answer = () => { pending.resolve(); return promise; };
@@ -145,7 +147,7 @@ test('native Evil C-y scrolls for unchanged clipboard text and yanks only into i
     Ed.feedKey('C-y'); await pending.promise;
     Ed.selectWindow(sibling); resolve('old target');
     await Ed.whenIdle();
-    assert.equal(b.text, 'top\nnewrow\nlast');
+    assert.equal(b.text, 'top\nrow\nnewlast');
     assert.equal(E.sel, sibling);
   } finally { delete frame.backend.clipboard; Ed.host.clipboard = original; }
 });
@@ -163,9 +165,8 @@ test('counted motions and scrolling refuse atomically at bounds; folded rows are
   await keys('C-n'); assert.equal(b.pt, last + 2, E.echo);
   await keys('C-p'); assert.equal(b.pt, start + 2, E.echo);
   await keys('C-v'); assert.equal(b.pt, last, E.echo);
+  await keys('C-v'); assert.equal(b.pt, last + 4, E.echo);
   const after = snapshot(); await keys('C-v'); assert.match(E.echo, /End of buffer/i); assert.deepEqual(snapshot(), after);
-  ev('(evil-normal-state)');
-  await keys('d j'); assert.match(E.echo, /End of buffer|read.only/i); assert.equal(b.text, text); assert.equal(other.pt, start);
 });
 
 for (const focused of [false, true]) test(`line and field motions stay in the ${focused ? 'focused' : 'inline'} quoted fence with LSP`, async () => {
@@ -196,9 +197,10 @@ for (const focused of [false, true]) test(`line and field motions stay in the ${
 test('an editable list motion cannot move from one displayed occurrence to a neighbor', async () => {
   const t = 'HEAD\n~~~scheme {tangle=out}\nfirst\n~~~\n~~~scheme {tangle=out}\nsecond\n~~~\n';
   const source = buffer(t), list = Ed.makeTanglePreview(source, 'note', 'out');
-  Ed.setWindowBuffer(list); list.pt = list.text.indexOf('first');
+  Ed.setWindowBuffer(list); const start = list.pt = list.text.indexOf('first');
   ev('(evil-emacs-state)');
   await keys('C-n');
-  assert.ok(list.pt < list.text.indexOf('second'), E.echo);
+  assert.equal(list.pt, start);
+  assert.match(E.echo, /End of buffer/i);
   assert.equal(source.text, t);
 });

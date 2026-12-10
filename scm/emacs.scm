@@ -918,11 +918,9 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
   #f)
 
 (define (motion--row target pos offset kind column)
-  (let resume ((cursor #f) (left 4))
+  (let resume ((cursor #f))
     (let ((row (window-text-row target pos offset kind 4096 cursor column)))
-      (cond ((vector? row) row)
-            ((> left 1) (resume row (- left 1)))
-            (else (user-error "Too much text to locate the requested row in one command"))))))
+      (if (vector? row) row (resume row)))))
 
 (define (motion--visual-lines?)
   (and (bound? 'visual-line-enabled) visual-line-enabled))
@@ -934,7 +932,10 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
   (let* ((p (point)) (target (capture-buffer-edit-target)) (offset (- (motion--count count) 1))
          (row (motion--row target p offset (if (motion--visual-lines?) 'screen 'physical) 'edge))
          (beg (vector-ref row 0)) (end (vector-ref row 1))
-         (edge (if end? end beg)))
+         (edge (cond ((not end?) beg)
+                     ((and (> end beg) (equal? end (vector-ref row 2)))
+                      (grapheme-offset-position end -1 beg))
+                     (else end))))
     ;; Do not cross a field on this line. At a shared boundary pick the
     ;; unpropertized side, or prefer the side faced by this edge.
     (when (<= beg p end)
@@ -946,6 +947,9 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
                           (end? left)
                           (else right))))
         (set! edge (if end? (min edge (vector-ref field 1)) (max edge (vector-ref field 0))))))
+    (when (and (not end?) (= edge p) (eq? this-command last-command)
+               (eq? this-command 'move-beginning-of-line))
+      (set! edge beg))
     (unless (= edge (grapheme-start-position edge 8192))
       (user-error "The field boundary splits a grapheme"))
     (goto-char edge))
@@ -964,14 +968,10 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
 (define (motion--boundary count)
   (signal (if (positive? count) 'end-of-buffer 'beginning-of-buffer)))
 
-(define (motion--vertical? command)
-  (or (memq command '(next-line previous-line evil-next-line evil-previous-line))
-      (memq command '(evil-next-visual-line evil-previous-visual-line evil-scroll-down evil-scroll-up))))
-
 (define (motion--emacs-line count)
   (unless (zero? count)
     (let* ((kind (motion--emacs-row-kind))
-           (goal (and (motion--vertical? last-command) (window-goal-column kind)))
+           (goal (window-goal-column kind))
            (row (motion--row (capture-buffer-edit-target) (point) count kind (if (eq? goal 'end) #f goal))))
       (unless (zero? (vector-ref row 5)) (motion--boundary count))
       (goto-char (vector-ref row 4))
@@ -987,6 +987,9 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
   "Move up N rows, keeping the display column."
   (interactive "^p")
   (motion--emacs-line (- (motion--count n))))
+
+(set-procedure-property! next-line 'keeps-row-goal #t)
+(set-procedure-property! previous-line 'keeps-row-goal #t)
 
 (define-command (other-window #!optional count)
   "Select the COUNTth next window (C-x o, M-o), wrapping around."

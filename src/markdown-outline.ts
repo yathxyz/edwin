@@ -12,8 +12,7 @@ H.ellipsis = () => String(L.get('fold-ellipsis') ?? '...');
 /* Folds in both arrays are sorted and disjoint. Never mutate the array of closed ranges:
    it can be the catalogue itself, and readers use its identity and version for invalidation. */
 function publish(b: EdBuffer, closed: EdFold[]) {
-  b.folds = closed;
-  b._foldVer = (b._foldVer || 0) + 1;
+  Ed.publishClosedFolds(b, closed);
   Ed.scheduleRender();
 }
 /* The first fold whose end is at or after P. Ends, like starts, are sorted since folds are disjoint. */
@@ -112,7 +111,7 @@ H.postCommand = (def, b, failed) => {
   if (prevPost) prevPost(def, b, failed);
   if (E.depth > 0 || E.mini) return;
   const w = E.win, pre = preMotion; preMotion = null;
-  if (!w || !w.folds?.length || inComparison(w)) return;
+  if (failed || !w || !w.folds?.length || inComparison(w)) return;
   let f = foldHiding(w, w.pt);
   if (!f && w._ownerFolds && w.pt === w.rope.length && pre?.b === w && pre.pt < w.pt) {
     // EOF itself isn't hidden. Check whether the motion started inside the fold on the final newline.
@@ -128,7 +127,11 @@ H.postCommand = (def, b, failed) => {
   }
   // Native outlines can step to EOF. For owner folds the following row must hold a real line.
   const r = w.rope, limit = f.owner ? r.length - 1 : r.length;
-  w.pt = w.pt > pre.pt && f.e < limit ? f.e + 1 : Math.max(bol(r, f.s), f.s - 1);
+  const q = w.restriction, head = bol(r, f.s), after = f.e + 1;
+  if (w.pt > pre.pt && f.e < limit && after <= (q?.e ?? r.length) || head < (q?.s ?? 0) && after <= (q?.e ?? r.length))
+    w.pt = after;
+  else if (head >= (q?.s ?? 0)) w.pt = Math.max(head, f.s - 1);
+  else reveal(w, w.pt);
 };
 D('fold-hidden-p', '&optional POS', '#t when POS (default point) is inside a fold.', ([p]: SchemeValue[]) => {
   const b = cur(); return !!foldHiding(b, L.absent(p) ? b.pt : queryOffset(b, p));
