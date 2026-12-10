@@ -1973,9 +1973,12 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 async function serverCommand(name: string, f?: SchemeProcedure) {
   const b = E.current;
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
+  const narrowedExport = name === 'babel-tangle' && !!b.restriction;
   const frame = E.frame, ctx = ctxNow(b);
   if (b.shared && b.queue?.length && await waitForQueuedEdits(b) !== true)
     return signal('user-error', `${name}: queued edits could not be sent to edwind`);
+  if (narrowedExport || name === 'babel-tangle' && b.restriction)
+    return signal('user-error', 'Widen the note before tangling all outputs');
   const p = call({ cmd: name, args: [], buf: b, ctx, frame }).then(r => {
     if (frame ? !E.frames.includes(frame) : E.frame !== null) return;
     const text = r.error ? r.error.condition === 'quit' ? 'Quit' : `${name}: ${r.error.report || r.error.condition}` : r.msg;

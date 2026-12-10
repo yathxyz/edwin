@@ -330,14 +330,18 @@ class TangleRecipe implements EdTangleList {
     const self = visitedIdentity(note);
     if (!self) return L.signal('user-error', 'Revisit the source note to establish its file identity');
     const visitors = new Map<string, EdBuffer>();
+    const spellings = new Map<string, string | null>();
     for (const b of Ed.E.buffers) {
       if (!!b.shared !== !!note.shared) continue;
       const path = tangleFile(b);
       if (!path) continue;
       visitors.set(path, b);
       if (prefix && path.startsWith(prefix)) visitors.set(path.slice(prefix.length), b);
+      const key = EdBabelCore.missingTangleKey(path);
+      if (!spellings.has(key)) spellings.set(key, path);
+      else if (spellings.get(key) !== path) spellings.set(key, null);
     }
-    const seen = new Set<string>(), missing = new Set<string>();
+    const seen = new Set<string>();
     for (const name of names) {
       const b = visitors.get(name), id = b && visitedIdentity(b);
       if (!b || !id || b.fileFormat?.binary || (!b.fileFormat && b.disk?.revision?.kind !== 'missing'))
@@ -346,11 +350,8 @@ class TangleRecipe implements EdTangleList {
       if (seen.has(id)) return L.signal('user-error', `${name}: duplicate tangle destination`);
       seen.add(id);
       destinations?.push(b);
-      if (b.disk?.revision?.kind === 'missing') {
-        const key = EdBabelCore.missingTangleKey(tangleFile(b)!);
-        if (missing.has(key)) return L.signal('user-error', `${name}: duplicate tangle destination`);
-        missing.add(key);
-      }
+      if (spellings.get(EdBabelCore.missingTangleKey(tangleFile(b)!)) === null)
+        return L.signal('user-error', `${name}: ambiguous tangle destination spelling`);
       if (name === this.target) {
         if (this.#destination && b !== this.#destination) return L.signal('user-error', 'Tangle target was revisited; reopen preview');
         this.#destination = b;

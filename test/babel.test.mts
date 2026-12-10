@@ -293,8 +293,8 @@ test('babel-tangle writes the tangled files relative to the note through the buf
   c.close();
 });
 
-test('tangle guards the exact replacement version and serializes writes through canonical aliases', { skip: process.platform === 'win32' }, async t => {
-  const d = makeDir(), output = path.join(d.root, 'target.scm'), alias = path.join(d.root, 'alias.scm');
+test('tangle protects the target across journal and file waits; linked operands do not confer write authority', { skip: process.platform === 'win32' }, async t => {
+  const d = makeDir({ writablePaths: [] }), output = path.join(d.dirs.config, 'target.scm'), alias = path.join(d.dirs.config, 'alias.scm');
   t.after(() => fs.rmSync(d.root, { recursive: true, force: true }));
   fs.writeFileSync(output, 'original\n');
   fs.symlinkSync('target.scm', alias);
@@ -312,12 +312,23 @@ test('tangle guards the exact replacement version and serializes writes through 
     for (const c of [tangler, editor]) { await c.connect(); await c.hello(); }
     assert.equal((await editor.open(output)).text, 'original\n');
     const B = server.buffers, target = B.get(output), saved: string[] = [];
-    B.on('saved', sb => { if (sb === target) saved.push(fs.readFileSync(output, 'utf8')); });
     const run = async (c: EditClient, body: string, dest = output) => {
       const id = `${body}.md`;
       fs.writeFileSync(path.join(d.dirs.notes, id), `${fence}scheme {tangle=${JSON.stringify(dest)}}\n${body}\n${fence}\n`);
       return ctrlC(c, id, body, 'babel-tangle');
     };
+    const denied = path.join(d.root, 'outside.txt'); fs.writeFileSync(denied, 'not a writable target');
+    let opens = 0;
+    const open = fs.openSync;
+    const countOpens = t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+      if (args[0] === denied) ++opens;
+      return open(...args);
+    });
+    const outside = await run(tangler, 'outside', denied);
+    countOpens.mock.restore();
+    assert.match(outside.error?.report ?? 'export succeeded', /writable|refused/i);
+    assert.equal(opens, 0, 'write authority must be checked before opening target content');
+    assert.equal(B.byFile(denied), null, 'an unauthorized operand never becomes a daemon visit');
     const edit = async () => assert.equal((await editor.edit(target.id, target.ver, [[0, '', 'ordinary ']])).t, 'ack');
     const refused = async (r: Promise<Msg>, text: string, disk = 'original\n') => {
       const { error } = await r;
@@ -341,6 +352,8 @@ test('tangle guards the exact replacement version and serializes writes through 
     await edit();
     resumeCommit.resolve();
     await refused(duringCommit, 'ordinary during-commit\n');
+    await assert.rejects(B.save(target, undefined, { automatic: true }), /autosave/i);
+    await B.revert(target);
 
     let onSaveQueued: (() => void) | undefined;
     const save = B.save.bind(B);
@@ -374,31 +387,46 @@ test('tangle guards the exact replacement version and serializes writes through 
     // A tangle has no reason to wait on a journal entry it cannot publish.
     resumeEdit.resolve();
     await laterEdit;
+    await B.revert(target);
 
+    B.on('saved', sb => { if (sb === target) saved.push(fs.readFileSync(output, 'utf8')); });
     const serial = waitForSave();
     const first = run(tangler, 'first');
     await reached(serial.waiting, first);
-    const aliasOpened = Promise.withResolvers<void>();
     const resolve = B.resolve.bind(B);
+    const attempted = Promise.withResolvers<void>();
     t.mock.method(B, 'resolve', (...args: Parameters<typeof resolve>) => {
-      const sb = resolve(...args);
-      if (args[0] === alias) aliasOpened.resolve();
-      return sb;
+      try { return resolve(...args); } finally { if (args[0] === alias) attempted.resolve(); }
     });
     const second = run(editor, 'second', alias);
-    await reached(aliasOpened.promise, second);
+    await Promise.race([attempted.promise, second]);
     serial.release();
-    for (const r of await Promise.all([first, second])) assert.equal(r.error, undefined, JSON.stringify(r.error));
-    assert.deepEqual(saved, ['first\n', 'second\n']);
+    assert.equal((await first).error, undefined);
+    assert.match((await second).error?.report ?? 'export succeeded', /link/i);
+    assert.deepEqual(saved, ['first\n']);
     assert.ok(fs.lstatSync(alias).isSymbolicLink());
+
+    // Admission saw a distinct regular draft. Change only that visited leaf
+    // after replacement but before the versioned file operation can commit.
+    const draft = path.join(d.dirs.config, 'draft');
+    fs.writeFileSync(draft, 'draft'); await editor.open(draft);
+    assert.equal((await editor.edit(draft, 0, [[0, '', 'unsaved ']])).t, 'ack');
+    const held = waitForSave(), competing = run(tangler, 'competing');
+    await reached(held.waiting, competing);
+    fs.unlinkSync(draft); fs.symlinkSync(output, draft); held.release();
+    assert.match((await competing).error?.report ?? 'export succeeded', /modified.*alias/i);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'first\n');
+    assert.equal(B.get(draft).text, 'unsaved draft');
+    fs.unlinkSync(draft); fs.writeFileSync(draft, 'draft');
+    await B.revert(target);
 
     // No replacement batch is needed, but save admission must still check the observed version.
     const same = waitForSave();
-    const noReplacement = ctrlC(tangler, 'second.md', 'second', 'babel-tangle');
+    const noReplacement = ctrlC(tangler, 'first.md', 'first', 'babel-tangle');
     await reached(same.waiting, noReplacement);
     await edit();
     same.release();
-    await refused(noReplacement, 'ordinary second\n', 'second\n');
+    await refused(noReplacement, 'ordinary first\n', 'first\n');
   } finally {
     for (const release of releases) release();
     for (const c of [tangler, editor]) if (c.sock) c.close();

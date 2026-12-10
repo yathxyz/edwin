@@ -6,9 +6,9 @@
 import path from 'node:path';
 import { ProtoError } from './proto.mts';
 import { expandHome } from './paths.mts';
-import { checkSaveRevision, FileError, sameFormat, tangleEntryKey } from './files.mts';
+import { checkSaveRevision, FileError, sameFormat, visitedEntryKey } from './files.mts';
 import type { Server, SchemeValue } from './main.mts';
-import type { SBuf, Moved } from './buffers.mts';
+import { realEntry, type SBuf, type Moved } from './buffers.mts';
 import type { SchemeGen } from './threads.mts';
 import type { By } from './proto.mts';
 
@@ -42,7 +42,15 @@ export async function install(srv: Server): Promise<void> {
     const directory = dir === false ? null : S.str(dir, '%babel-tangle');
     const cur = srv.threads?.current, by: By = cur ? cur.by : { kind: 'server', thread: 'babel-tangle' };
     const owner = srv.Ed.E.current;
-    const job = jobs.start({ name: 'Babel tangle', owner, revision: owner?.ver, kind: 'tangle', foreground: true }, async ctx => {
+    const self = srv.buffers.ofEd(owner), version = owner.ver;
+    if (!self || !self.file || self.file !== source) throw new S.SchemeError('file-error', 'Tangle the note from its own file buffer', []);
+    if (owner.restriction) throw new S.SchemeError('user-error', 'Widen the note before tangling all outputs', []);
+    const checkNote = () => {
+      if (self.readOnly) throw new S.SchemeError('file-error', `${source}: ${self.readOnly}`, []);
+      if (self.file !== source || owner.ver !== version || srv.buffers.byJid.get(self.jid) !== self)
+        throw new S.SchemeError('file-error', 'The tangle source changed; run export again', []);
+    };
+    const job = jobs.start({ name: 'Babel tangle', owner, revision: version, kind: 'tangle', foreground: true }, async ctx => {
       ctx.progress({ message: 'Reading source blocks' });
       const { EdPool } = globalThis as typeof globalThis & {
         EdPool: { run<T>(name: string, args: unknown, opts: { fallback: 'local' }): Promise<T> & { cancel(o: { hard: boolean }): void } };
@@ -57,7 +65,7 @@ export async function install(srv: Server): Promise<void> {
       if (!files.length) throw new S.SchemeError('user-error', 'No block of this note has tangle=', []);
       for (const [name] of files) if (!globalThis.EdBabelCore.literalTanglePath(name))
         throw new S.SchemeError('file-error', `${name}: tangle target must be a literal local file name`, []);
-      const self = sbufOf(source, false), selfKey = self.file && tangleEntryKey(self.file);
+      checkNote();
       const seen = new Set<string>();
       const targets = files.map(([p, t]) => {
         ctx.throwIfCancelled();
@@ -70,37 +78,77 @@ export async function install(srv: Server): Promise<void> {
         if (sb === self) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
         const file = sb.file;
         if (!file) throw new S.SchemeError('file-error', `${f}: not a file buffer`, []);
-        const key = tangleEntryKey(file);
+        const key = sb.fileState?.disk.fileIdentity;
         if (!key) throw new S.SchemeError('file-error', `${f}: cannot prove tangle target identity`, []);
-        if (key === selfKey) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
-        if (seen.has(key)) throw new S.SchemeError('file-error', `${f}: duplicate tangle destination`, []);
-        seen.add(key);
+        if (key === self.fileState?.disk.fileIdentity) throw new S.SchemeError('file-error', `${f}: a note cannot tangle onto itself`, []);
+        const spelling = globalThis.EdBabelCore.missingTangleKey(file);
+        if (seen.has(key) || seen.has(spelling)) throw new S.SchemeError('file-error', `${f}: duplicate tangle destination`, []);
+        seen.add(key); seen.add(spelling);
         const format = sb.ed.fileFormat!;
         const error = globalThis.EdFileCodec.encodingError(t, format.encoding);
         if (error) throw new S.SchemeError('file-error', `${f}: ${error}`, []);
-        return { sb, f, file, t, format };
+        return { sb, f: path.normalize(f), file, t, format, key, spelling, revision: sb.fileState!.disk.revision, ver: sb.ver };
       });
+      const checkClean = ({ sb, f, file, revision, ver, format, t }: typeof targets[number]) => {
+        if (sb.modified || sb.hold?.ops.length || sb.diskChanged)
+          throw new S.SchemeError('file-error', `${f}: save or revert the modified target before tangling`, []);
+        if (sb.ver !== ver || sb.fileState?.disk.revision !== revision || sb.file !== file ||
+            srv.buffers.byJid.get(sb.jid) !== sb || !sameFormat(sb.ed.fileFormat!, format))
+          throw new S.SchemeError('file-error', `${f}: tangle target changed before replacement`, []);
+        if (f !== file && realEntry(f) !== file) throw new S.SchemeError('file-error', `${f}: tangle target directory changed`, []);
+        srv.buffers.checkSourceWrite(sb, undefined, sb.ed.textProperties?.has('read-only') && sb.text !== t ? [[0, sb.text, t]] : undefined);
+      };
+      // Check every destination before the first replacement, then recheck on
+      // each target's queue. Refuse an uncertain dirty spelling without opening
+      // its leaf or disclosing the path or contents of another client's buffer.
+      const checkOtherWriters = (chosen: Map<string, SBuf>) => {
+        checkNote();
+        const input = visitedEntryKey(source);
+        if (!input || chosen.has(input)) throw new S.SchemeError('file-error', 'The source is linked or aliases a tangle target', []);
+        for (const b of srv.buffers.byJid.values()) {
+          if (!b.file) continue;
+          const known = chosen.get(globalThis.EdBabelCore.missingTangleKey(b.file));
+          if (known && known !== b) throw new S.SchemeError('file-error', 'Ambiguous visited spelling of a tangle target', []);
+          if ((b.ver === b.savedVer && !b.hold?.ops.length && !b.fileState?.writeCoding) || !b.modified) continue;
+          let current: string | null;
+          try { srv.auth.checkRead(b.file); current = visitedEntryKey(b.file); } catch { current = null; }
+          if (!current || chosen.has(current) && chosen.get(current) !== b)
+            throw new S.SchemeError('file-error', 'A modified file visitor may alias a tangle target; save or revert it first', []);
+        }
+      };
+      try {
+        for (const t of targets) checkClean(t);
+        const all = new Map<string, SBuf>();
+        for (const t of targets) { all.set(t.key, t.sb); all.set(t.spelling, t.sb); }
+        checkOtherWriters(all);
+      } catch (e) {
+        if (e instanceof ProtoError || e instanceof FileError) throw new S.SchemeError('file-error', e.message, []);
+        throw e;
+      }
       const ids: string[] = [];
-      for (const { sb, f, file, t, format } of targets) {
+      for (const target of targets) {
+        const { sb, f, file, t, format, key, spelling, revision, ver } = target;
+        const chosen = new Map([[key, sb], [spelling, sb]]);
+        const checkTarget = () => {
+          checkOtherWriters(chosen);
+          if (sb.fileState?.disk.revision !== revision || f !== file && realEntry(f) !== file)
+            throw new S.SchemeError('file-error', `${file}: accepted target revision changed before saving`, []);
+        };
         // Resolve aliases before queuing, and serialize only this target. Ordinary edits can still run.
         writing = (targetWrites.get(file) ?? Promise.resolve()).then(async () => {
           ctx.throwIfCancelled();
-          if (sb.file !== file || srv.buffers.byJid.get(sb.jid) !== sb)
-            throw new S.SchemeError('file-error', `${f}: tangle target moved or closed`, []);
-          if (!sameFormat(format, sb.ed.fileFormat!)) throw new S.SchemeError('file-error', `${f}: tangle target coding changed`, []);
           ctx.setPlaceholder({ buffer: sb.ed, position: () => 0 });
           ctx.progress({ count: ids.length, total: files.length, message: `Writing ${sb.id}` });
           try {
-            srv.buffers.checkSourceWrite(sb);
-            if (sb.fileState?.disk.revision) checkSaveRevision(file, sb.fileState.disk.revision);
-            if (sb.hold) srv.buffers.seq.flushHold?.(sb);
-            const before = sb.ver;
-            const pending = sb.history.entries.get(before)?.pending;
+            checkClean(target);
+            checkSaveRevision(file, revision, true);
+            checkTarget();
+            const pending = sb.history.entries.get(ver)?.pending;
             // Once replaced, finish saving this version even if cancelled.
             const entry = await srv.buffers.replaceText(sb, t, by, { sourceWrite: true });
             // A no-op only owns the version it observed if that version survives its journal commit.
             if (!entry && pending) await pending;
-            await srv.buffers.save(sb, { file, ver: entry?.ver ?? before, format });
+            await srv.buffers.save(sb, { file, ver: entry?.ver ?? ver, format, checkTarget });
           } catch (e) {
             if (e instanceof ProtoError || e instanceof FileError) throw new S.SchemeError('file-error', e.message, []);
             throw e;
@@ -137,13 +185,13 @@ export async function install(srv: Server): Promise<void> {
     }
     let r: SBuf | Moved;
     try {
-      r = srv.buffers.resolve(id, create);
+      r = srv.buffers.resolve(id, create, undefined, create);
       if ((r as Moved).moved) {
         if (create) throw new ProtoError('no_buffer', 'tangle target moved; choose its current name');
         r = srv.buffers.resolve((r as Moved).moved, false);
       }
     }
-    catch (e) { if (e instanceof ProtoError) throw new S.SchemeError('file-error', `${file}: ${e.message}`, []); throw e; }
+    catch (e) { if (e instanceof ProtoError || e instanceof FileError) throw new S.SchemeError('file-error', `${file}: ${e.message}`, []); throw e; }
     const sb = r as SBuf;
     if (sb.readOnly) throw new S.SchemeError('file-error', `${file}: ${sb.readOnly}`, []);
     return sb;
