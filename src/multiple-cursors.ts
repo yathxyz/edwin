@@ -66,6 +66,7 @@ interface EdCursorApi {
   read(): string | undefined;
   secondary(): boolean;
   replaying(): boolean;
+  editingCursorId(): number;
 }
 declare var EdCursors: EdCursorApi | undefined;
 (function () {
@@ -331,7 +332,7 @@ function use(b: EdBuffer, d: Local) {
 }
 function copyLocal(d: Local): Local {
   return { ...d, killRing: d.killRing.slice(), registers: { ...d.registers }, goalCol: null, goalX: null,
-    ins: d.ins && { ...d.ins, block: null, replaced: d.ins.replaced.slice() } };
+    ins: d.ins && { ...d.ins, finish: null, replaced: d.ins.replaced.slice() } };
 }
 /* All visits start at the same text revision. Each command can read back its
    own edits, but those edits are private until the command has visited every
@@ -347,7 +348,7 @@ class CursorDraft {
   private readonly list?: EdListCursorDraft;
   private scratch?: Rope;
   private ops: EdAppliedOp[] = [];
-  private block?: { lines: EdTempMarker[]; start: EdTempMarker };
+  private insertAnchors?: EdMarker[];
   private patches: OwnPatch[] = [];
   private markers?: Set<MarkerLike>;
   private listMarkers?: Set<MarkerLike>;
@@ -361,8 +362,8 @@ class CursorDraft {
     if (positions) this.list = Ed.openListCursorDraft(b, positions);
   }
   start() {
-    // Leaving Insert clears E.ins before the first write of a block insert.
-    this.block = E.ins?.block as typeof this.block;
+    // Leaving Insert clears E.ins before running its exit callback.
+    this.insertAnchors = E.ins?.finish?.anchors;
   }
   edit(ops: EdEditOp[]) {
     const b = this.b;
@@ -374,9 +375,9 @@ class CursorDraft {
         b.rope = this.scratch ??= this.base.fork();
         b.markers = b.temps = new Set([b._mark!]);
       }
-      const block = this.block;
-      if (block) {
-        this.existing = [...block.lines, block.start].filter(marker => this.markers!.has(marker))
+      const anchors = this.insertAnchors;
+      if (anchors) {
+        this.existing = anchors.filter(marker => this.markers!.has(marker))
           .map(marker => ({ marker, pos: marker.pos, dead: marker.dead }));
         for (const { marker } of this.existing) b.markers.add(marker);
       }
@@ -830,6 +831,7 @@ globalThis.EdCursors = { overlays: w => get(w)?.extras.map(position) ?? [], coun
   },
   toggle, discard, park, activate, pointMoved, edited, preview, snapshot, restore, run, cancel, secondary, record, read,
   replaying: () => !!pass && !pass.publishing,
+  editingCursorId: () => pass?.cursor?.id ?? 0,
   recordPrompt(value) { if (pass && !pass.single) pass.prompts.push(value); },
   readPrompt() { return pass?.prompts[pass.promptIndex++] ?? Ed.quietQuit(); },
   single: () => { if (pass) pass.single = true; } };

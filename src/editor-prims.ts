@@ -2296,6 +2296,9 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
 D('capture-buffer-edit-target', '', 'Capture the current window, buffer, revision and accessible bounds for a later checked edit.', () => Ed.captureBufferEditTarget());
 D('buffer-edit-target-live?', 'TARGET', 'Whether the same buffer, accessible revision and window still own TARGET.', ([target]) =>
   Ed.isBufferEditTarget(target) && target.live());
+D('replaying-cursors?', '', 'Non-#f while a command is visiting the editing cursors.', () => !!globalThis.EdCursors?.replaying());
+D('editing-cursor-id', '', 'Stable ID of the cursor currently executing code, or 0 for the primary cursor.', () =>
+  globalThis.EdCursors?.editingCursorId() ?? 0);
 D('after-buffer-edit!', 'THUNK', 'Run THUNK synchronously after publication of the current text edit. Does not run for a discarded draft.', ([fn]) => {
   const thunk = L.toFn(fn);
   Ed.afterTextPublication(cur(), () => { L.callProc(thunk, []); });

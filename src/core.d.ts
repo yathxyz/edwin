@@ -1503,7 +1503,7 @@ interface EdState {
   dotCand?: { keys: string[]; startVer: number; buf: EdBuffer; startState: EdEvilState | null; cmd: SchemeValue; vis: unknown } | null;
   macro?: { reg: string; keys: string[] } | null;
   lastMacro?: string | null;
-  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; block: unknown; replaced: (string | null)[] } | null;
+  ins?: { buffer: EdBuffer; count: number; prefix: string[]; keys: string[]; replaying: boolean; finish: EdInsertFinish | null; replaced: (string | null)[] } | null;
   countStr?: string;
   register?: string | null;
   opShow?: string;
@@ -2805,6 +2805,8 @@ interface EdDisplayApi {
 /* An Evil range: [beg, end, type]. */
 type EdRange = [beg: number, end: number, type: 'char' | 'inclusive' | 'exclusive' | 'line' | 'block' | string];
 
+interface EdInsertFinish { callback: SchemeProcedure; anchors: EdMarker[]; origin: number }
+
 /* evil-core.ts; evil-ex.ts adds exExecute. */
 interface EvilCoreApi {
   stateOf(b?: EdBuffer | null): EdEvilState | null;
@@ -2816,10 +2818,9 @@ interface EvilCoreApi {
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
   firstNonBlank(t: EdText, p: number): number;
-  blockRanges(b: EdBuffer, beg: number, end: number): [number, number][];
   pushJump(b: EdBuffer, pos?: number): void;
   exitVisual(b: EdBuffer): void;
-  enterInsert(b: EdBuffer, count?: number, open?: unknown, block?: unknown): void;
+  enterInsert(b: EdBuffer, count?: number, open?: boolean): void;
   defvar: LispApi['defvar'];
   D: LispApi['D'];
   CMD: LispApi['CMD'];

@@ -842,3 +842,19 @@ reuse the deadline-aware iterator's safe local or worker matcher and share
 a 500 ms search budget. Matching and nested replay give the input loop turns;
 the clock above includes those turns. Print needs no edit draft; modifying
 commands publish one checked change or discard the draft on failure.
+
+## Visual blocks
+
+`node --random-seed=1 --no-concurrent-recompilation test/rectangle-bench.mts MODE`.
+Median milliseconds, `e49b347` → checked edits; selection setup is outside the clock.
+The `c` and `A` measurements include typing and Escape, not just one key.
+
+| Operation | Direct, 12 rows | Direct, 200 rows | Generator, 12 rows | Generator, 200 rows |
+|---|---:|---:|---:|---:|
+| Change, type, Escape | 0.513 → 0.795 | 2.451 → 1.655 | 0.754 → 0.578 | 2.744 → 1.572 |
+| Append, type, Escape | 0.199 → 0.389 | 0.479 → 0.623 | 0.233 → 0.447 | 0.416 → 0.900 |
+| Block put | 0.807 → 0.633 | 2.963 → 2.604 | 0.385 → 0.313 | 1.941 → 1.371 |
+
+Across these workloads the highest new p95 was 11.769 ms (generator,
+200-row put). Block change and insert keep ordinary first-row Insert keys;
+Escape checks and commits the replicated rows as a batch.
