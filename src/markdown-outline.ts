@@ -47,9 +47,27 @@ const reveal = Ed.revealFold;
    after a fold stay outside it, since folds do not grow at their ends (o below a folded headline,
    a heading added under one). A fold whose headline the edit destroyed (x on its star) is removed. */
 const prevEdited = H.edited;
-H.edited = (b, ed) => {
-  if (prevEdited) prevEdited(b, ed);
-  const F = foldsOf(b); if (!ed || !F) return;
+H.edited = (b, ed, batch) => {
+  if (prevEdited) prevEdited(b, ed, batch);
+  const F = foldsOf(b);
+  if (!F) return;
+  if (!ed) {
+    if (!batch?.ops.length) return;
+    const changes = Ed.textChanges(batch.ops), kept: EdFold[] = [];
+    let i = 0, shift = 0;
+    for (const f of F) {
+      while (i < changes.length && changes[i].oldEnd <= f.s) {
+        const change = changes[i++];
+        shift = change.end - change.oldEnd;
+      }
+      if (i < changes.length && changes[i].oldStart <= f.e) continue;
+      const s = f.s + shift, e = f.e + shift, header = bol(b.rope, s);
+      if (eol(b.rope, header) !== s || (i > 0 && changes[i - 1].end >= header && f.validHeader && !validHeader(b, f.validHeader, header))) continue;
+      kept.push(s === f.s ? f : { ...f, s, e });
+    }
+    if (kept.length !== F.length || kept.some((f, j) => f !== F[j])) publish(b, kept);
+    return;
+  }
   const pos = ed.pos, end = pos + ed.del.length, d = ed.ins.length - ed.del.length;
   const r = b.rope, iend = pos + ed.ins.length;
   let near = true, out: EdFold[] | undefined;

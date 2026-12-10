@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { startEdwin } from './headless.mts';
 
 const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
-const { Ed, E, L, keys, eval: ev } = await startEdwin({ mode, workers: false });
+const { Ed, E, L, keys, type, eval: ev } = await startEdwin({ mode, workers: false });
 
 const invoke = async (command: string) => {
   Ed.feedKey(`<cmd:${command}>`);
@@ -91,4 +91,70 @@ test('a replaced inline window cancels and clears the suspended search display',
   assert.equal(E.current, replacement);
   assert.equal(replacement.pt, 4);
   assert.equal(E.isearch, null);
+});
+
+test('query-replace plans before writing, honors narrowing/read-only and undoes in one step', async () => {
+  const b = Ed.getBufferCreate('query-plan');
+  Ed.setWindowBuffer(b, E.sel);
+  Ed.deleteOtherWindows(E.sel);
+  b.text = 'hit before\nhit hit hit\nhit after\n';
+  const old = b.text, lo = old.indexOf('\nhit') + 1, high = old.indexOf('\nhit after');
+  const sibling = Ed.splitWindow(E.sel, 'below');
+  b.pt = lo; sibling.pt = high;
+  Ed.clearUndo(b);
+  ev(`(evil-emacs-state) (narrow-to-region ${lo + 1} ${high + 1})`);
+  b.readOnly = true;
+  await invoke('query-replace');
+  assert.match(E.echo, /read.only/i);
+  assert.equal(E.mini, null);
+  assert.equal(b.text, old);
+  b.readOnly = false;
+  const start = () => keys('<cmd:query-replace> h i t RET n e w RET');
+  await start();
+  await keys('y C-g');
+  assert.equal(b.text, old, 'cancellation discarded the accepted but unapplied match');
+  assert.equal(b.pt, lo);
+  assert.equal(sibling.pt, high);
+  await start();
+  await keys('y n .');
+  assert.equal(b.text, 'hit before\nnew hit new\nhit after\n', E.echo);
+  assert.equal(sibling.pt, high);
+  await invoke('undo');
+  assert.equal(b.text, old, 'one undo restores both accepted replacements');
+  ev('(widen)');
+});
+
+for (const excerpt of [false, true]) test(`Ex confirm uses only the ${excerpt ? 'excerpt' : 'inline'} fence range`, async () => {
+  Ed.deleteOtherWindows(E.sel);
+  const b = Ed.getBufferCreate(`ex-${excerpt}.md`);
+  Ed.setWindowBuffer(b, E.sel);
+  b.text = 'hit before\n\n  ~~~scheme\n  (hit hit hit)\n  ~~~\n\nhit after\n';
+  const old = b.text;
+  b.pt = b.text.indexOf('(hit') + 1;
+  L.call('markdown-mode', []);
+  if (excerpt) await invoke('markdown-edit-code-body');
+  ev('(evil-normal-state)');
+  await keys(': % s / h i t / n e w / g c RET');
+  assert.match(E.prompt, /Replace/);
+  await keys('n y !');
+  assert.equal(b.text, old.replace('(hit hit hit)', '(hit new new)'), E.echo);
+  await keys('u');
+  assert.equal(b.text, old, 'one undo on either fence surface');
+});
+
+test('Ex count-only and backreferences preserve the flag and capture semantics', async () => {
+  const b = Ed.getBufferCreate('ex-flags');
+  Ed.setWindowBuffer(b, E.sel);
+  b.text = 'one one\ntwo one\n';
+  b.pt = 0;
+  ev('(evil-normal-state)');
+  b.readOnly = true;
+  await type(':%s/one/new/gn\n');
+  assert.match(E.echo, /3 matches on 2 lines/);
+  assert.equal(b.text, 'one one\ntwo one\n');
+  await type(':%s/one/new/g\n');
+  assert.match(E.echo, /read.only/i);
+  b.readOnly = false;
+  await type(':%s/\\(o\\)ne/\\u\\1K/\n');
+  assert.equal(b.text, 'OK one\ntwo OK\n', E.echo);
 });

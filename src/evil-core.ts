@@ -31,7 +31,7 @@ interface EvilDot { pre: string[]; keys: string[]; count: number | null; reg: st
 E.evil = true;
 E.registers = {}; E.search = { pattern: null, dir: 1 }; E.hlOff = false; E.preview = null;
 E.searchHistory = []; E.exHistory = []; E.dotLast = null; E.dotCand = null; E.macro = null; E.lastMacro = null;
-E.ins = null; E.countStr = ''; E.register = null; E.opShow = ''; E.ex = null; E.lastSub = null; E.oneShot = 0;
+E.ins = null; E.countStr = ''; E.register = null; E.opShow = ''; E.ex = null; E.oneShot = 0;
 E.aux = new Map(); E.blockCols = null;
 
 defvar('evil-default-state', intern('normal'), 'State a new buffer starts in.');
@@ -308,7 +308,18 @@ sc.L = async () => { const r = exRange(false); return [r[0] + 1, r[1] + 1]; };
 sc['%'] = async () => { const r = exRange(true); return [r[0] + 1, r[1] + 1]; };
 function exRange(whole: boolean): [number, number] {
   const b = cur(), t = b.rope;
-  if (E.ex && E.ex.lines) { const [l1, l2] = E.ex.lines; const s = lineStartOf(t, l1), e = eol(t, lineStartOf(t, l2)); return [s, Math.min(t.length, e + 1)]; }
+  if (E.ex?.lines) {
+    let [l1, l2] = E.ex.lines;
+    if (E.ex.owner !== b && b.excerpt?.source === E.ex.owner) {
+      const bounds = Ed.excerptBounds(b);
+      if (!bounds) return signal('user-error', 'Fence command cancelled: its source or window changed') as never;
+      const first = lineNo(E.ex.owner.rope, bounds.start);
+      l1 = Math.max(1, l1 - first + 1);
+      l2 = Math.min(lineNo(t, t.length), l2 - first + 1);
+      if (l1 > l2) return signal('user-error', 'E16: Ex range is outside the fence body') as never;
+    }
+    return [lineStartOf(t, l1), Math.min(t.length, eol(t, lineStartOf(t, l2)) + 1)];
+  }
   if (whole) return [0, t.length];
   const s = bol(t, b.pt), e = eol(t, b.pt); return [s, Math.min(t.length, e + 1)];
 }

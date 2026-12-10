@@ -248,7 +248,7 @@ test('ex commands: substitute, global and sort', async () => {
   await ed.type(':g/fig/d\n'); assert.ok(!ed.text().includes('fig'));
 });
 
-test('threaded ranged substitute commits only on its original revision', async t => {
+test('ranged substitute commits only on its original revision after a worker wait', async t => {
   const { EdPool: pool, EvilCore: evil } = globalThis as Globals;
   assert.equal(pool.ok, true);
   const original = 'hit header\nhit ' + 'x'.repeat(1 << 20) + '\nhit last\nhit after\n', prefix = 'hit inserted\n';
@@ -260,28 +260,31 @@ test('threaded ranged substitute commits only on its original revision', async t
     await fresh();
     const b = ed.E.current, entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     b.text = original;
-    const map = pool.map;
-    st.mock.method(pool, 'map', (name: string, items: unknown[], opts: { buffers: Edwin[]; args: unknown }) => {
-      if (name !== 'subst') return map(name, items, opts);
-      const results = outcome === 'success' ? items.map(item => pool.local(name, item, opts.buffers, opts.args)) : undefined;
+    const run = pool.run;
+    st.mock.method(pool, 'run', (name: string, args: { text: string }, opts: unknown) => {
+      if (name !== 'search-matches') return run(name, args, opts);
       entered.resolve();
       return release.promise.then(() => {
         if (outcome !== 'success') throw new ed.L.SchemeError(outcome, outcome, []);
-        return results;
+        const rows = [...args.text.matchAll(/hit/g)].map(m => [m.index, m.index + 3, ['hit']]);
+        return { at: args.text.length + 1, rows };
       });
     });
-    const command: Promise<void> = evil.exExecute('2,3s/hit/new/');
+    const command: Promise<void> = evil.exExecute('2,3s/h.t/new/');
     try {
       await entered.promise;
       if (change !== 'unchanged') ed.Ed.editText(b, 0, 0, prefix);
       if (change === 'restored') ed.Ed.editText(b, 0, prefix.length, '');
       release.resolve();
-      if (change === 'unchanged') {
+      if (change !== 'unchanged') {
+        await assert.rejects(command, /Search target changed/);
+        assert.equal(b.text, change === 'shifted' ? prefix + original : original);
+      } else if (outcome === 'success') {
         await command;
         assert.equal(b.text, original.replace('hit x', 'new x').replace('hit last', 'new last'));
       } else {
-        await assert.rejects(command, /buffer changed/);
-        assert.equal(b.text, change === 'shifted' ? prefix + original : original);
+        await assert.rejects(command, { kind: 'no-worker' });
+        assert.equal(b.text, original, 'an unavailable worker does not retry an arbitrary regexp on the UI thread');
       }
     } finally {
       release.resolve();

@@ -1494,8 +1494,7 @@ interface EdState {
   countStr?: string;
   register?: string | null;
   opShow?: string;
-  ex?: { lines: [number, number] | null; arg: string | null; bang: boolean; name: string; line: string } & Record<string, unknown> | null;
-  lastSub?: unknown;
+  ex?: { owner: EdBuffer; lines: [number, number] | null; arg: string | null; bang: boolean; name: string; line: string } & Record<string, unknown> | null;
   oneShot?: unknown;
   aux: Map<string, EdKeymap>;
   blockCols?: { buffer: EdBuffer; beg: number; end: number; c1: number; c2: number; l1: number; l2: number; rows?: [number, number][] } | null;
@@ -1928,6 +1927,7 @@ interface EdApi {
   snap(b: EdBuffer): EdSnap;
   runCommand(def: SchemeValue, keys?: string): Promise<void>;
   runSelectedCommand(def: SchemeValue): Promise<unknown>;
+  runInlineCommand(def: SchemeValue): Promise<void> | null;
   dispatch(k: string): Promise<void>;
   commandLoop(): Promise<void>;
   executeKeys(keys: string | string[]): Promise<void>;
@@ -2792,7 +2792,6 @@ interface EvilExApi {
   exExecute(line: string): Promise<unknown>;
   parseRange(b: EdBuffer, s: string): unknown;
   resolveEx(name: string): unknown;
-  substituteText(seg: string, reSource: string, reFlags: string, rep: string, g: boolean, inner?: unknown): unknown;
 }
 /* complete.ts: the in-buffer completion popup (corfu). */
 interface CompleteApi {

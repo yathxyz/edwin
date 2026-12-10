@@ -4524,9 +4524,13 @@ function namedFenceCommand(t: Pick<InlineTarget, 'source' | 'view'>, def: Scheme
   const container = activeMaps(t.source);
   return whereIs(def, activeMaps(t.view).filter(map => !container.includes(map))).length > 0;
 }
-function runSelectedCommand(def: SchemeValue) {
+function runInlineCommand(def: SchemeValue) {
   const target = inlineTarget(E.current);
-  if (target && namedFenceCommand(target, def)) return runInline(target, def);
+  return target && namedFenceCommand(target, def) ? runInline(target, def) : null;
+}
+function runSelectedCommand(def: SchemeValue) {
+  const projected = runInlineCommand(def);
+  if (projected) return projected;
   const invoke = () => callInteractively(def);
   return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
 }
@@ -6161,7 +6165,7 @@ globalThis.Ed = {
   reportError, errorText, quietQuit, QUIET, feedKey, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, render, renderBuffer,
-  runSelectedCommand,
+  runSelectedCommand, runInlineCommand,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,

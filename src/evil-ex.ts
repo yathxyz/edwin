@@ -16,12 +16,7 @@ type EvilSpan = { s: number; e: number };
 type EvilMatch = { s: number; e: number; wrapped: boolean };
 /* An entry of evil-ex-commands: the required part of the name ("w" of "w[rite]"), the whole name, the command. */
 interface EvilExEntry { req: string; full: string; cmd: SchemeValue }
-/* The last :s (E.lastSub), the / preview (E.preview). */
-interface EvilLastSub { pattern: string; rep: string; flags: string }
 interface EvilPreview { re: RegExp; match: [number, number] | null; b: EdBuffer }
-/* A piece of the :s range for a thread, and what the thread gives back. */
-type EvilShard = { id: string | number; from: number; to: number; inner?: boolean };
-type EvilSubstResult = { out: string | null; count: number; nl: number; lastEnd: number };
 
 /* ---------- Vim regular expressions ---------- */
 const POSIX: Record<string, string | undefined> = { alpha: '\\p{L}', digit: '0-9', alnum: '\\p{L}\\p{N}', space: '\\s', upper: '\\p{Lu}', lower: '\\p{Ll}', blank: ' \\t', punct: '\\p{P}', xdigit: '0-9A-Fa-f', word: '\\w' };
@@ -197,6 +192,13 @@ function rememberSearch(pattern: string, dir: number) {
   E.search = { pattern, dir }; E.hlOff = false;
   if (E.searchHistory![0] !== pattern) E.searchHistory!.unshift(pattern);
 }
+D('evil-search-state', '[PATTERN DIRECTION]', 'Read the last Vim search as #(PATTERN DIRECTION), or record the supplied search.', ([pat, dir]: SchemeValue[]) => {
+  if (!L.absent(pat)) {
+    if (typeof pat !== 'string' || (dir !== 1 && dir !== -1)) return signal('wrong-type-argument', 'expected a Vim pattern and direction');
+    rememberSearch(pat, Number(dir));
+  }
+  return [E.search.pattern ?? false, E.search.dir];
+});
 function searchMotion(b: EdBuffer, pattern: string, dir: number, count: number) {
   const re = vimRegex(pattern);
   let pos = b.pt, wrapped = false;
@@ -379,12 +381,13 @@ async function exExecute(line: string) {
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   const saved = E.ex;
-  E.ex = { lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
-  try { await Ed.callInteractively(e!.cmd); }
+  E.ex = { owner: b, lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
+  try { await ((truthy(L.prop(e!.cmd, 'ex-project')) && Ed.runInlineCommand(e!.cmd)) || Ed.callInteractively(e!.cmd)); }
   finally { E.ex = saved; }
 }
 EC.exExecute = exExecute;
 D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) => exExecute(s as string).catch(err => { Ed.reportError(err); }));
+D('evil-ex-name', '', 'The active Ex invocation name or #f.', () => E.ex?.name ?? false);
 function exCompleter(text: string) {
   const m = /^(\s*(?:%|'<,'>|[.$\d,;+\-]*)\s*)([a-zA-Z]*)(!?)(\s+(.*))?$/.exec(text);
   if (!m) return [];
@@ -439,12 +442,6 @@ L.put(intern('evil-shell-command'), 'evil-operator', true);
 L.put(intern('evil-shell-command'), 'evil-repeat', intern('abort'));
 
 /* ---------- ex commands written in JavaScript ---------- */
-function exLines(): [number, number] {
-  const b = cur(), t = b.rope;
-  const [l1, l2] = E.ex && E.ex.lines ? E.ex.lines : [lineNo(t, b.pt), lineNo(t, b.pt)];
-  return [l1, l2];
-}
-function linesSpan(t: EdText, l1: number, l2: number): [number, number] { const s = lineStartOf(t, l1), e = eol(t, lineStartOf(t, l2)); return [s, Math.min(t.length, e + 1)]; }
 function splitDelimited(arg: string, count: number) {
   const d = arg[0];
   if (!d || /[a-zA-Z0-9\\"| ]/.test(d)) signal('user-error', 'E146: Regular expressions can’t be delimited by letters');
@@ -457,37 +454,46 @@ function splitDelimited(arg: string, count: number) {
   while (parts.length < count) parts.push(null);
   return { parts, rest: arg.slice(Math.min(i, arg.length)) };
 }
-function expandReplacement(rep: string, m: string[]) {
+D('evil-ex-delimited-arguments', 'INPUT COUNT', 'Parse COUNT delimited Ex fields, then return them and the remaining suffix in a vector.', ([arg, count]: SchemeValue[]) => {
+  if (typeof arg !== 'string' || typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 16)
+    return signal('wrong-type-argument', 'expected Ex input and a field count from 1 to 16');
+  const { parts, rest } = splitDelimited(arg, count);
+  return [...parts.map(part => part ?? false), rest];
+});
+function expandReplacement(rep: string, m: (string | false)[], max: number) {
   let out = '', mode: string | null = null, once: string | null = null;
   const add = (s: string) => {
+    if (out.length + s.length > max) return replacementTooLarge();
     for (const ch of s) {
       let c = ch;
       if (once) { c = once === 'u' ? c.toUpperCase() : c.toLowerCase(); once = null; }
       else if (mode) c = mode === 'U' ? c.toUpperCase() : c.toLowerCase();
       out += c;
     }
+    if (out.length > max) return replacementTooLarge();
   };
   for (let i = 0; i < rep.length; i++) {
     const c = rep[i];
     if (c === '\\' && i + 1 < rep.length) {
       const d = rep[++i];
-      if (/[0-9]/.test(d)) add(m[+d] ?? '');
+      if (/[0-9]/.test(d)) add(m[+d] || '');
       else if (d === 'n' || d === 'r') add('\n');
       else if (d === 't') add('\t');
       else if (d === 'u' || d === 'l') once = d;
       else if (d === 'U' || d === 'L') mode = d;
       else if (d === 'e' || d === 'E') mode = null;
       else add(d);
-    } else if (c === '&') add(m[0]);
+    } else if (c === '&') add(m[0] || '');
     else add(c);
   }
   return out;
 }
 /* REP compiled to a function of the match: a constant when it has no escapes or &, a join of
    pieces when it has no case changes, else expandReplacement. */
-function compileRep(rep: string): (m: string[]) => string {
+const replacementTooLarge = () => signal('user-error', 'Replacement plan is too large; use a smaller range') as never;
+function compileRep(rep: string): (m: (string | false)[], max: number) => string {
   if (!/[\\&]/.test(rep)) return () => rep;
-  if (/\\[uUlLeE]/.test(rep)) return m => expandReplacement(rep, m);
+  if (/\\[uUlLeE]/.test(rep)) return (m, max) => expandReplacement(rep, m, max);
   const parts: (string | number)[] = [];
   let lit = '';
   for (let i = 0; i < rep.length; i++) {
@@ -500,195 +506,29 @@ function compileRep(rep: string): (m: string[]) => string {
     else lit += c;
   }
   parts.push(lit);
-  return m => { let o = ''; for (let i = 0; i < parts.length; i++) o += typeof parts[i] === 'number' ? m[parts[i] as number] ?? '' : parts[i]; return o; };
-}
-/* The :s replacement for one line-aligned segment SEG; pure (no editor state), so the same code
-   runs in a thread (the subst job below). The regexp comes as source and flags. Returns
-   { out, count, nl, lastEnd }: the new text (SEG itself when nothing matched), the match count,
-   the number of changed lines and the end of the last replacement relative to OUT. With INNER (a
-   shard that another shard follows), the empty text after SEG's final newline is not a line: it is
-   the start of the next shard's first line, which that shard matches. */
-function substituteText(seg: string, reSource: string, reFlags: string, rep: string, g: boolean, inner?: boolean) {
-  const re = new RegExp(reSource, reFlags), one = new RegExp(reSource, reFlags.replace('g', ''));
-  let count = 0, lastEnd = -1;
-  const changed = new Set<number>();
-  const lineNoStr = (s: string, at: number) => { let n = 1; for (let k = s.indexOf('\n'); k >= 0 && k < at; k = s.indexOf('\n', k + 1)) n++; return n; };
-  /* Replace in TEXT; BASE is the offset of TEXT in the new segment, used to find where the last replacement ends. */
-  const run = (text: string, lineIdx: number | null, base: number) => {
-    let delta = 0;
-    return text.replace(g ? re : one, (...a) => {
-      const m = a.slice(0, a.length - 2), at = a[a.length - 2];
-      count++; changed.add(lineIdx === null ? lineNoStr(seg, at) : lineIdx);
-      const r = expand(m);
-      lastEnd = base + at + delta + r.length; delta += r.length - m[0].length;
-      return r;
-    });
+  return (m, max) => {
+    let out = '';
+    for (const part of parts) {
+      const piece = typeof part === 'number' ? m[part] || '' : part;
+      if (out.length + piece.length > max) replacementTooLarge();
+      out += piece;
+    }
+    return out;
   };
-  const expand = compileRep(rep);
-  const seam = inner && seg.endsWith('\n') ? seg.length : -1;
-  let out;
-  if (lineLocal(re)) {
-    /* One pass over the segment instead of a replace per line: the pattern cannot see past a line
-       end, so the matches are those of the per-line replace. Without g, the scan skips to the next
-       line after a match. */
-    const r = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'), uni = r.flags.includes('u');
-    const pieces: string[] = [];
-    let last = 0, line = 0, nlPos = 0, delta = 0, m: RegExpExecArray | null;
-    r.lastIndex = 0;
-    while ((m = r.exec(seg))) {
-      const at = m.index;
-      if (at === seam) break;
-      for (let k = seg.indexOf('\n', nlPos); k >= 0 && k < at; k = seg.indexOf('\n', nlPos)) { line++; nlPos = k + 1; }
-      count++; changed.add(line);
-      const x = expand(m);
-      pieces.push(seg.slice(last, at), x);
-      lastEnd = at + delta + x.length; delta += x.length - m[0].length;
-      last = at + m[0].length;
-      if (!g) { const k = seg.indexOf('\n', at); if (k < 0) break; r.lastIndex = k + 1; }
-      else if (m[0] === '') r.lastIndex = at + (uni && at + 1 < seg.length && seg.charCodeAt(at) >= 0xD800 && seg.charCodeAt(at) <= 0xDBFF ? 2 : 1);
-    }
-    pieces.push(seg.slice(last));
-    out = count ? pieces.join('') : seg;
-  } else if (/\\n|\[\\s\\S\]/.test(re.source)) out = run(seg, null, 0);
-  else {
-    const parts = seg.split('\n'), done: string[] = [];
-    if (seam >= 0) parts.pop();
-    let off = 0;
-    for (let i = 0; i < parts.length; i++) { const x = run(parts[i], i, off); done.push(x); off += x.length + 1; }
-    out = done.join('\n') + (seam >= 0 ? '\n' : '');
-  }
-  return { out, count, nl: changed.size, lastEnd };
 }
-/* The thread job: the replacement of one shard [from, to) of buffer ID, with OUT null when nothing changed. */
-if (globalThis.EdPool && EdPool.define) EdPool.define('subst', (it, ctx) => {
-  const seg = ctx.rope(it.id)!.slice(it.from, it.to);
-  const r = substituteText(seg, ctx.args.source, ctx.args.flags, ctx.args.rep, ctx.args.g, !!it.inner);
-  return { out: r.out === seg ? null : r.out, count: r.count, nl: r.nl, lastEnd: r.lastEnd };
-}, [substituteText, compileRep, expandReplacement, lineLocal]);
-function substitute(b: EdBuffer, lines: [number, number], pattern: string | null, rep: string | null | undefined, flags: string): Promise<void> | undefined {
-  if (!pattern) { pattern = E.search.pattern; if (!pattern) signal('user-error', 'E35: No previous regular expression'); }
-  rep = rep ?? '';
-  const re = vimRegex((flags.includes('i') ? '\\c' : flags.includes('I') ? '\\C' : '') + pattern);
-  rememberSearch(pattern!, E.search.dir || 1);
-  E.lastSub = { pattern, rep, flags };
-  const t = b.rope, [l1, l2] = lines, [s, e] = linesSpan(t, l1, l2);
-  /* A big range goes to the thread pool in line-aligned shards; the command then returns a promise
-     that the command loop awaits, so keys wait while the page stays live. */
-  if (e - s > (1 << 20) && globalThis.EdPool && EdPool.ok) return substituteAsync(b, s, e, re, pattern!, rep, flags);
-  return substituteSync(b, s, e, re, pattern!, rep, flags);
-}
-function substituteSync(b: EdBuffer, s: number, e: number, re: RegExp, pattern: string, rep: string, flags: string): undefined {
-  const seg = b.rope.slice(s, e);
-  const { out, count, nl, lastEnd } = substituteText(seg, re.source, re.flags, rep, flags.includes('g'));
-  if (!substituteReport(count, nl, pattern, flags)) return;
-  if (out !== seg) replaceSubstituted(b, s, e, out, seg);
-  substituteFinish(b, s, lastEnd, count, nl, flags);
-}
-/* Only mode folds survive an edit. Usually a host buffer still has exactly the installed list. */
-function substitutionFolds(b: EdBuffer, owners: EdFold[]) {
-  if (!b.folds || b.folds === owners) return null;
-  const native = b.folds.filter(f => !f.owner);
-  return native.length ? native : null;
-}
-/* Put OUT, the :s result for SEG (the text from S to E), in the buffer: one replacement of the range,
-   one log entry, one undo step. Outline folding unfolds what an edit overlaps, so with folds the lines are
-   compared first: a fold the replacement overlaps though no changed line does (a folded subtree with
-   no match) is put back after it, moved by the changes before it. Its hidden text is the same. */
-function replaceSubstituted(b: EdBuffer, s: number, e: number, out: string, seg?: string) {
-  const owners = b._ownerFolds;
-  const F = owners ? substitutionFolds(b, owners) : (b.folds && b.folds.length ? b.folds : null);
-  if (!F) { Ed.replaceText(b, s, e, out); return; }
-  seg = seg ?? b.rope.slice(s, e);
-  const a = seg.split('\n'), z = out.split('\n'), keep: EdFold[] = [];
-  if (a.length === z.length) {
-    /* The runs of changed lines, [p, q) in the old text, and how much each changes the length. */
-    const runs: { p: number; q: number; d: number }[] = [];
-    let off = s, run: { p: number; q: number; d: number } | null = null;
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== z[i]) {
-        const d = z[i].length - a[i].length;
-        if (run && run.q === off - 1) { run.q = off + a[i].length; run.d += d; }
-        else runs.push(run = { p: off, q: off + a[i].length, d });
-      }
-      off += a[i].length + 1;
-    }
-    let r = 0, shift = 0;
-    for (const f of F) {
-      if (e <= f.s || s > f.e) continue;
-      while (r < runs.length && runs[r].q <= f.s) shift += runs[r++].d;
-      if (r < runs.length && runs[r].p <= f.e) continue;
-      keep.push({ ...f, s: f.s + shift, e: f.e + shift });
-    }
-  }
-  Ed.replaceText(b, s, e, out);
-  if (keep.length) {
-    const have = new Set((b.folds || []).map(f => f.s));
-    b.folds = (b.folds || []).concat(keep.filter(f => !have.has(f.s))).sort((x, y) => x.s - y.s);
-    b._foldVer = (b._foldVer || 0) + 1;
-  }
-}
-/* The messages of :s; #f when nothing is to be replaced (no match, or the n flag). */
-function substituteReport(count: number, nl: number, pattern: string, flags: string) {
-  if (!count) { if (flags.includes('e')) return false; signal('user-error', `E486: Pattern not found: ${pattern}`); }
-  if (flags.includes('n')) { Ed.message(`${count} match${count === 1 ? '' : 'es'} on ${nl} line${nl === 1 ? '' : 's'}`); return false; }
-  return true;
-}
-function substituteFinish(b: EdBuffer, s: number, lastEnd: number, count: number, nl: number, flags: string) {
-  b.pt = firstNonBlank(b.rope, Math.min(b.rope.length, s + Math.max(0, lastEnd)));
-  if (count > 1 || nl > 1) Ed.message(`${count} substitution${count === 1 ? '' : 's'} on ${nl} line${nl === 1 ? '' : 's'}`);
-  if (flags.includes('c')) Ed.message(`${E.echo}  (the c flag is not supported; every match was replaced)`);
-}
-async function substituteAsync(b: EdBuffer, s: number, e: number, re: RegExp, pattern: string, rep: string, flags: string) {
-  const t = b.rope, ver = b.ver, g = flags.includes('g');
-  /* A pattern that can see past a line end runs on the whole segment in one job. */
-  const shardable = lineLocal(re) || !/\\n|\[\\s\\S\]/.test(re.source);
-  /* Three shards per thread: the work still balances when a thread is busy with another job, and
-     the first shard on each thread runs with a cold JIT (measured: 9 shards beat 3 and 6). */
-  const shards: EvilShard[] = shardable ? EdPool.shards(b, s, e, 3 * EdPool.size) : [{ id: b.id, from: s, to: e }];
-  /* Every shard but the last ends at a line start that the next shard matches from. */
-  for (let k = 0; k < shards.length - 1; k++) shards[k].inner = true;
-  let res: EvilSubstResult[] | undefined;
-  const job = Ed.jobs.start({ name: `Substitute in ${b.name}`, owner: b, foreground: true, quiet: true }, ctx => {
-    const task = EdPool.map<EvilSubstResult>('subst', shards, { buffers: [b], args: { source: re.source, flags: re.flags, rep, g }, priority: 'ui', chunk: 1, timeout: EdPool.JOB_LIMIT });
-    ctx.onCancel(() => task.cancel?.({ hard: true }));
-    return task;
+D('vim-expand-replacements', 'TEMPLATE CAPTURES', 'Expand a Vim replacement template against each vector of captures.', ([template, captures]: SchemeValue[]) => {
+  if (typeof template !== 'string' || !Array.isArray(captures)) return signal('wrong-type-argument', 'expected a replacement template and capture vectors');
+  if (template.length > 16384) return signal('user-error', 'Replacement template is too large');
+  const expand = compileRep(template);
+  let units = 0;
+  return captures.map(row => {
+    if (!Array.isArray(row) || !row.every(c => c === false || typeof c === 'string'))
+      return signal('wrong-type-argument', 'expected capture strings or #f');
+    const text = expand(row as (string | false)[], (2 << 20) - units);
+    units += text.length;
+    if (units > 2 << 20) replacementTooLarge();
+    return text;
   });
-  try { res = await Ed.jobs.wait(job); }
-  catch (err) { if (err?.kind !== 'no-worker' && err?.kind !== 'thread-died') throw err; }
-  /* After a wait, neither the worker result nor a fallback can use a range from another revision. */
-  if (!E.buffers.includes(b) || b.ver !== ver) signal('user-error', 'Substitute discarded because the buffer changed or was closed');
-  if (!res) return substituteSync(b, s, e, re, pattern, rep, flags);
-  let count = 0, nl = 0;
-  for (const r of res) { count += r.count; nl += r.nl; }
-  if (!substituteReport(count, nl, pattern, flags)) return;
-  /* One replacement of the whole range, as the sync path does: one log entry, one undo step. */
-  const parts = res.map((r, k) => r.out !== null ? r.out : t.slice(shards[k].from, shards[k].to));
-  /* The end of the last replacement in the new text, relative to S. */
-  let lastEnd = -1, j = -1;
-  for (let k = res.length - 1; k >= 0; k--) if (res[k].count > 0) { j = k; break; }
-  if (j >= 0) { let off = 0; for (let i = 0; i < j; i++) off += parts[i].length; lastEnd = off + res[j].lastEnd; }
-  replaceSubstituted(b, s, e, parts.join(''));
-  substituteFinish(b, s, lastEnd, count, nl, flags);
-}
-/* The command's value: the promise of a :s that went to the threads, else #f. */
-const subResult = (r: Promise<void> | undefined) => r && typeof r.then === 'function' ? r.then(() => false) : false;
-CMD('evil-ex-substitute', '<L><a>', 'BEG END ARGS', 'Replace matches of a Vim regexp in the lines: :s/PATTERN/REPLACEMENT/FLAGS. Flags: g all, i ignore case, I match case, n count only, e no error.',
-  () => {
-    const b = cur(), arg = E.ex && E.ex.arg ? E.ex.arg : '';
-    if (!arg || /^[&cegiInp#lr]*$/.test(arg)) {
-      if (!E.lastSub) signal('user-error', 'E35: No previous regular expression');
-      const keep = arg.startsWith('&') ? (E.lastSub as EvilLastSub).flags : '';
-      return subResult(substitute(b, exLines(), (E.lastSub as EvilLastSub).pattern, (E.lastSub as EvilLastSub).rep, keep + arg.replace('&', '')));
-    }
-    const { parts, rest } = splitDelimited(arg, 2);
-    return subResult(substitute(b, exLines(), parts[0], parts[1] ?? '', rest.trim()));
-  });
-put('evil-ex-substitute', 'evil-ex-complete', false);
-CMD('evil-ex-repeat-substitute', '<L><a>', 'BEG END FLAGS', 'Repeat the last :s on the lines (& or :&). && keeps the flags.', () => {
-  if (!E.lastSub) signal('user-error', 'E35: No previous regular expression');
-  const arg = E.ex && E.ex.arg ? E.ex.arg : '';
-  const keep = arg.startsWith('&') || (E.ex && E.ex.name === '&&') ? (E.lastSub as EvilLastSub).flags : '';
-  return subResult(substitute(cur(), exLines(), (E.lastSub as EvilLastSub).pattern, (E.lastSub as EvilLastSub).rep, keep + arg.replace(/&/g, '')));
 });
 async function globalCmd(invert: boolean) {
   const b = cur(), t = b.rope, arg = E.ex && E.ex.arg ? E.ex.arg : '';
@@ -759,7 +599,7 @@ D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the curren
   const b = cur();
   return parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt))?.line ?? false;
 });
-for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-repeat-substitute'])
+for (const n of ['evil-ex', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal'])
   put(n, 'evil-repeat', intern('abort'));
 
 /* ---------- files and buffers for the ex commands ---------- */
@@ -833,5 +673,5 @@ H.mouseDrag = (b, from, p) => {
     b.pt = Math.min(p, Math.max(0, b.rope.length - 1));
   } else { b.mark = from; b.pt = p; b.markActive = p !== from; }
 };
-globalThis.EvilEx = { vimRegex, findMatch, exExecute, parseRange, resolveEx, substituteText };
+globalThis.EvilEx = { vimRegex, findMatch, exExecute, parseRange, resolveEx };
 })();

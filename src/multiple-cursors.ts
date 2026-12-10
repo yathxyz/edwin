@@ -570,6 +570,7 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
 const once = new Set([
   'undo', 'undo-only', 'undo-redo', 'redo', 'evil-undo', 'evil-redo', 'undo-tree-visualize', 'buffer-history',
   'execute-extended-command', 'command-palette', 'evil-ex', 'isearch-forward', 'isearch-backward',
+  'query-replace', 'evil-ex-substitute', 'evil-ex-repeat-substitute',
   'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
   'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
   'revert-buffer-with-coding-system', 'set-buffer-file-coding-system',

@@ -753,3 +753,21 @@ iterator retains the 2 KiB near probe but scans further forward in 64 KiB
 rope slices, reporting progress in bounded batches. It does not flatten a
 recently edited buffer. Scheme owns the key stack, wrap, repeat and exit;
 the host supplies raw input events, revision-bound matches and display.
+
+## Replace commands
+
+`test/search-bench.mts MODE replace`, 200 lines and 400 matches. Headless
+median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Ex substitute, RET | 0.416 (1.490) → 5.531 (10.728) | 0.288 (0.833) → 2.661 (7.853) |
+| Ex confirm next | — → 0.046 (0.073) | — → 0.035 (0.040) |
+| Ex confirm all | — → 6.368 (8.286) | — → 2.867 (5.857) |
+| Query replace all | — → 5.155 (11.349) | — → 3.125 (8.148) |
+
+Query replace and the Ex `c` confirmation did not exist before. Both
+accumulate a checked plan in original coordinates; C-g discards it, and
+the other exits publish with `apply-buffer-edits!` once. The existing Ex
+parser and Vim replacement-template grammar supply typed fields and expanded
+capture strings; they do not choose matches or edit buffers.

@@ -41,6 +41,16 @@ if (group === 'isearch') {
     b.text = text; b.pt = 0; ev('(evil-normal-state)');
     await keys(': % s / o n e / t w o / g');
   }, () => keys('RET'), () => assert.equal(b.text, text.replaceAll('one', 'two')));
+  await measure('query-replace (400 accepted changes)', async () => {
+    b.text = text; b.pt = 0; ev('(evil-emacs-state)');
+    await keys('<cmd:query-replace> o n e RET t w o RET');
+  }, () => keys('!'), () => assert.equal(b.text, text.replaceAll('one', 'two')));
+  const prompt = async () => {
+    b.text = text; b.pt = 0; ev('(evil-normal-state)');
+    await keys(': % s / o n e / t w o / g c RET');
+  };
+  await measure('Ex confirm-next', prompt, () => keys('y'), () => assert.equal(b.text, text), () => keys('C-g'));
+  await measure('Ex confirm-all (400 changes)', prompt, () => keys('!'), () => assert.equal(b.text, text.replaceAll('one', 'two')));
 } else if (group === 'evil') {
   for (const [command, pos] of [['*', 12], ['#', 12]] as const) {
     await measure(command, () => { b.text = 'one two two one\n'; b.pt = 0; ev('(evil-normal-state)'); }, () => keys(command), () => assert.equal(b.pt, pos));

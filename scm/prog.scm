@@ -204,6 +204,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
                         evil-join evil-join-whitespace evil-join-lines evil-paste-before evil-paste-after evil-visual-paste
                         evil-paste-from-register evil-surround-region evil-surround-delete evil-surround-change
                         isearch-forward isearch-backward
+                        query-replace evil-ex-substitute evil-ex-repeat-substitute
                         completion-at-point corfu-next corfu-previous corfu-insert corfu-quit yas-expand yas-insert-snippet))
 
 ;;;; Formatters: format-buffer (SPC b f, src/format.ts) runs the buffer's mode's formatter

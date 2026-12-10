@@ -136,6 +136,30 @@ for (const excerpt of [false, true]) {
     await checkHover(1, 7);
   });
 
+  test(`${surface}: query-replace and Ex publish only committed logical edits to the server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel sentinel sentinel)'];
+    const { b, checkText, changes, checkChange, checkHover } = await openFence(surface + '-replace', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    await key('<cmd:query-replace>');
+    for (const k of [...'sentinel', 'RET', ...'first', 'RET', 'y', 'q']) await key(k);
+    const queried = ['(list first sentinel sentinel)'];
+    checkText(queried);
+    await checkChange(queried);
+    ev('(evil-normal-state)');
+    for (const k of [...':%s/sentinel/final/gc', 'RET', 'y', 'C-g']) await key(k);
+    checkText(queried);
+    assert.equal(changes().length, 1);
+    for (const k of [...':%s/sentinel/final/gc', 'RET', '!']) await key(k);
+    const replaced = ['(list first final final)'];
+    checkText(replaced);
+    const sentChanges = changes();
+    assert.equal(sentChanges.length, 2);
+    assert.deepEqual(sentChanges[1].contentChanges, [{ text: replaced[0] }]);
+    b.pt = point(b, 'final');
+    await checkHover(0, 12);
+  });
+
   test(`${surface}: cursor sets use visible coordinates without granting a fence edit`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(display "😀 sentinel")', '  target first', '  target second', '  target third'];

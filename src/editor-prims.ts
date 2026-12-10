@@ -932,10 +932,11 @@ D('search-history', '[TEXT]', 'Most recent accepted incremental search text; wit
   if (text !== undefined) E.lastSearch = str(text);
   return E.lastSearch;
 });
-D('search-highlights!', 'SPANS [CURRENT]', 'Set the selected window’s search highlights to a vector of #(BEG END), or clear with #f.', ([rows, current]) => {
-  const b = cur(), w = E.sel;
-  if (!w) return signal('user-error', 'There is no window for search highlights');
+D('search-highlights!', 'SPANS [CURRENT [WINDOW]]', 'Set search highlight spans in the selected window, or clear WINDOW with #f.', ([rows, current, window]) => {
+  const b = cur(), w = L.absent(window) ? E.sel : window;
+  if (!(w instanceof Ed.Window)) return signal('wrong-type-argument', 'expected a window');
   if (rows === false) { Ed.searchPaint.delete(w); return false; }
+  if (w !== E.sel) return signal('user-error', 'Highlights can only be installed in the selected window');
   if (!Array.isArray(rows) || rows.length > 3000) return signal('args-out-of-range', 'Expected at most 3000 search spans');
   const span = (r: SchemeValue): [number, number] => {
     if (!Array.isArray(r) || r.length < 2) return signal('wrong-type-argument', 'expected #(BEG END)', r) as never;
