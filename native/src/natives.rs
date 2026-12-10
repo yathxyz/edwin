@@ -3166,7 +3166,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn checked_native_post_commit_failures_reach_javascript() {
+    fn checked_native_distinguishes_refusal_from_published_failure_in_javascript() {
         use std::fs;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if unsafe { libc::geteuid() } == 0 { return }
@@ -3195,20 +3195,25 @@ mod tests {
                 super::set(scope, global, "path", path.into());
                 let code = v8::String::new(scope, r#"
                     try { __n.writeCheckedDisk(path, Uint8Array.of(42), __n.diskState(path).parent, false); 'clean success' }
-                    catch (err) { err.published === true ? err.message : 'unmarked failure' }
+                    catch (err) { (err.published === true ? 'published: ' : 'refused: ') + err.message }
                 "#).unwrap();
                 v8::Script::compile(scope, code, None).unwrap().run(scope).unwrap().to_rust_string_lossy(scope)
             });
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(fs::read(&path).unwrap(), [42]);
+            // Directory sync is preflighted. An unreadable parent never reaches rename;
+            // failure to unlink the stage, on the other hand, happens after publication.
             if fail_unlink {
+                assert_eq!(fs::read(&path).unwrap(), [42]);
+                assert!(message.starts_with("published: File was written; "), "{message}");
+                assert!(message.contains("staging cleanup failed"), "{message}");
                 assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
                 let stage = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
                 fs::set_permissions(stage, fs::Permissions::from_mode(0o700)).unwrap();
+            } else {
+                assert!(!path.exists());
+                assert!(message.starts_with("refused: ") && message.contains("Permission denied"), "{message}");
             }
             fs::remove_dir_all(&dir).unwrap();
-            assert!(message.starts_with("File was written; "), "{message}");
-            assert!(message.contains(if fail_unlink { "staging cleanup failed" } else { "directory durability unconfirmed" }), "{message}");
         }
     }
 
