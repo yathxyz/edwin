@@ -174,8 +174,7 @@ fn standalone_review_arms_one_target_but_only_saving_the_note_writes_it() {
     t.keys_until("\x1bxbabel-tangle-arm-on-save\r", b"Arm tangle on successful saves");
     t.keys_until("yes\r", b"Tangle on save armed");
     assert_eq!(read(&target), "old\n");
-    t.keys("ggiX\x1b");
-    t.keys_until(":w\r", b"Wrote");
+    t.keys("ggiX").esc().keys_until(":w\r", b"Wrote");
     t.wait_until("approved script published", |_| {
         std::fs::read_to_string(&target).ok().filter(|s| s == "printf ran > executed\n")
     });
