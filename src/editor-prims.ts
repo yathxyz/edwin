@@ -2684,9 +2684,20 @@ function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
     runAfterSave(b); return result;
   });
 }
+// Only the interactive spec can offer review, and only in the window where the
+// conflict was visible when Save began. A script's (save-buffer) is a plain save.
+class SharedConflictOrigin {
+  readonly current: () => boolean;
+  constructor(b: EdBuffer) {
+    const window = Ed.captureListWindow(b), file = b.file, incarnation = b.sync?.incarnation;
+    this.current = () => window() && b.file === file && b.sync?.incarnation === incarnation;
+  }
+  __print() { return '#<shared save origin>'; }
+}
 saveCommand('save-buffer', async () => {
   const b = cur();
   if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
+  if (b.shared && b.file && b.meta?.diskChanged) return [new SharedConflictOrigin(b)];
   if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
   return [await (Ed.hooks.readFileName?.('File to save in: ') ||
     Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
@@ -2701,7 +2712,7 @@ saveCommand('save-buffer', async () => {
       if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
       return Brain.saveNote(b);
     }
-    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
+    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b, n instanceof SharedConflictOrigin ? n.current : undefined);
     if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     const file = n === undefined ? b.file! : str(n), files = host.files;
     const projected = fromExcerpt && files?.writeChecked && !host.asyncFiles && !Ed.hooks.remoteFiles?.isPath(file)

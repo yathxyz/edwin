@@ -63,6 +63,11 @@ already have committed the edit: check the source before inserting it again.
 keys never fall through to prose when their excerpt disappears. Undo in an excerpt
 refuses intervening shared history; visit the source for ordinary collaborative
 undo. Save explicitly; the daemon, not the frame, writes its source file.
+If another program changed the file, the watcher’s notice is not permission to
+overwrite it. Save from the source window to compare, revert, or confirm replacement
+of the reviewed disk version. If edwind reports **written; reconciliation required**,
+the owner file was written. Retry Save from the source to record the missing
+checkpoint, or revert to take the disk version; newer edits are not part of that write.
 A local frame refuses an excerpt save if another dirty buffer in that frame visits
 the same file. A matching path on an SSH host is not a local alias. For an existing
 file, another program can still change its directory entry between the daemon's

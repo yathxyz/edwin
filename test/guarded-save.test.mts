@@ -10,6 +10,104 @@ const original = prefix + body + suffix;
 const encode = (text: string) => Buffer.from('\ufeff' + text.replaceAll('\n', '\r\n'), 'utf16le');
 const supported = process.platform === 'linux';
 
+test('a shared Save waiting for queued edits does not approve an unseen conflict', async t => {
+  const { author, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'queued-conflict', file = join(dir.dirs.notes, id);
+  note(id, 'line\n');
+  const b = await author.sync.open(id); author.show(b);
+  const first = Promise.withResolvers<() => void>();
+  author.wire.incoming = (msg, deliver) => {
+    if (msg.t === 'ack' && msg.buf === id) { author.wire.incoming = undefined; first.resolve(deliver); }
+    else deliver();
+  };
+  await author.key('X'); const ack = await first.promise;
+  await author.key('Y'); assert.ok(b.queue.length);
+  const saving = author.command('save-buffer');
+  await until(() => b.sync.queuedEditsSent, 'save waiting for queued edits');
+  writeFileSync(file, 'formatter\n');
+  await until(() => b.meta.diskChanged === 'conflict', 'watcher notice in the saving frame');
+  ack(); await saving;
+  await until(() => !b.saving, 'ordinary save reply');
+  assert.equal(readFileSync(file, 'utf8'), 'formatter\n');
+  assert.match(author.Ed.E.echo, /revert.*diff.*overwrite/i);
+  assert.ok(b.modified);
+});
+
+test('a shared save receipt does not mark newer unsent frame edits clean', async t => {
+  const { author, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'receipt-conflict', file = join(dir.dirs.notes, id);
+  note(id, 'line\n');
+  const b = await author.sync.open(id); author.show(b);
+  await author.key('X'); await until(() => !b.inflight, 'edit acknowledged');
+  // A local edit after publication but before the clean metadata is delivered.
+  const blocked = Promise.withResolvers<() => void>();
+  author.wire.incoming = (msg, deliver) => {
+    if (msg.t === 'meta' && msg.buf === id && !msg.modified && !b.inflight) {
+      author.wire.outgoing = (m, send) => { if (m.t === 'edit' && m.buf === id) blocked.resolve(send); else send(); };
+      author.Ed.insertText(b, 'Y');
+    }
+    deliver();
+  };
+  await author.L.call('save-buffer', []); const send = await blocked.promise;
+  assert.equal(readFileSync(file, 'utf8'), 'Xline\n'); assert.equal(b.text, 'XYline\n');
+  assert.equal(b.modified, true, 'the save receipt covers only X');
+  author.wire.incoming = undefined; send(); await until(() => !b.inflight, 'newer edit acknowledged');
+});
+
+test('interactive shared Save reviews the exact disk version, not a later replacement or another client’s approval', async t => {
+  const { author, oracle, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'review-conflict', file = join(dir.dirs.notes, id);
+  note(id, 'original\n');
+  const b = await author.sync.open(id); author.show(b);
+  await author.key('X'); await until(() => !b.inflight, 'local edit acknowledged');
+  writeFileSync(file, 'first conflict\n');
+  await until(() => b.meta.diskChanged === 'conflict', 'first conflict');
+  assert.ok((await author.sync.save(b)).error, 'ordinary API must not authorize the overwrite');
+  await assert.rejects(author.L.call('save-buffer', []), /conflict/i);
+  const prompt = () => until(() => /diff.*revert.*overwrite/i.test(author.Ed.E.prompt ?? ''), 'conflict actions prompt');
+  const replay = author.command('save-buffer');
+  await prompt(); author.Ed.feedKey('o', false); await author.Ed.whenIdle(); await replay;
+  assert.equal(readFileSync(file, 'utf8'), 'first conflict\n');
+  assert.match(author.Ed.E.echo, /fresh input/i);
+  const inspect = author.command('save-buffer');
+  await prompt(); await author.key('d'); await inspect;
+  const frame = author.Ed.E.frame || author.Ed.E.implicit;
+  assert.deepEqual(Array.from(author.Ed.leaves(frame.wroot), (w: { buffer: { text: string } }) => w.buffer.text),
+    ['first conflict\n', 'Xoriginal\n']);
+  await author.command('diff-close');
+  const commit = Promise.withResolvers<{ msg: Msg; send: () => void }>();
+  author.wire.outgoing = (msg, send) => {
+    if (msg.t === 'review-save' && msg.action === 'overwrite') commit.resolve({ msg, send });
+    else send();
+  };
+  const review = author.command('save-buffer');
+  await prompt();
+  void author.key('o'); const { msg, send } = await commit.promise;
+  await oracle.open(id);
+  assert.equal((await oracle.request(msg)).t, 'error', 'a non-interactive client cannot use a frame approval');
+  const peer = new EditClient(dir.cfg.socket, { kind: 'frame' }); t.after(() => peer.close());
+  await peer.connect(); await peer.hello({ caps: { reviewedSave: true } }); await peer.open(id);
+  assert.equal((await peer.request(msg)).t, 'error', 'a second frame client cannot reuse this permission');
+  writeFileSync(file, 'new external version\n');
+  send(); await review;
+  assert.equal(readFileSync(file, 'utf8'), 'new external version\n');
+  assert.ok(b.modified);
+  author.wire.outgoing = undefined;
+  const retry = author.command('save-buffer');
+  await prompt();
+  await author.key('o'); await retry;
+  assert.equal(readFileSync(file, 'utf8'), 'Xoriginal\n'); assert.equal(b.modified, false);
+  await author.key('Y'); await until(() => !b.inflight, 'another local edit acknowledged');
+  writeFileSync(file, 'latest\n'); await until(() => b.meta.diskChanged === 'conflict', 'later conflict');
+  const revert = author.command('save-buffer');
+  await prompt(); await author.key('r'); await revert;
+  assert.equal(b.text, 'latest\n'); assert.equal(b.modified, false);
+  assert.equal(readFileSync(file, 'utf8'), 'latest\n');
+});
+
 for (const ssh of [false, true]) {
   test(`projection save waits for each owner (${ssh ? 'configured SSH route' : 'local socket'})`, { skip: !supported, timeout: 15000 }, async t => {
     const { author, oracle, dir, note, stop } = await sharedFrames({ ssh });
