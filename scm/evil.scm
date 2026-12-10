@@ -1849,4 +1849,77 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "RET" 'flymake-goto-diagnostic
   "o" 'flymake-show-diagnostic)
 
+;;; Avy jumps search only the selected window, in screen order. The key reader
+;;; owns the temporary labels; it knows nothing about words, lines, or jumps.
+(defvar avy-keys "asdfghjklqwertyuiopzxcvbnm" "Letters used for Avy labels, in order of preference.")
+(define avy--symbol-prefix "(?<![\\p{L}\\p{N}_!?*<>=+/\\-])")
+(define avy--ink (regexp "[^ \\t]"))
+(define avy--search-limit 16384)
+
+(define (avy--matches rows prefix query stride)
+  (let ((rx (regexp (string-append prefix (regexp-quote query)) "iu"))
+        (limit (point-max)) (extra (string-length query)))
+    (let scan ((rest rows) (out '()) (budget avy--search-limit))
+      (if (null? rest) (reverse out)
+          (let* ((row (car rest)) (beg (car row)) (end (cdr row))
+                 (stop (min limit (+ end extra))) (left (- budget (- stop beg))))
+            ;; Redisplay reports logical lines; an enormous wrapped line is
+            ;; not a license to copy its (mostly offscreen) text or label it.
+            (when (< left 0) (user-error "Too much text on the visible lines to label; narrow the buffer"))
+            (let ((text (buffer-substring beg stop)))
+              (let hits ((at 0) (out out))
+                (let ((i (regexp-match-index rx text at)))
+                  (if (and i (<= (+ beg i) end))
+                      (hits (+ i stride) (cons (+ beg i) out))
+                      (scan (cdr rest) out left))))))))))
+
+(define (avy--choose choices)
+  (cond ((null? choices) (user-error "No matches on screen"))
+        ((null? (cdr choices)) (car choices))
+        (else (read-position-label choices avy-keys))))
+
+(define (avy--jump first second symbol?)
+  (let* ((target (capture-buffer-edit-target)) (rows (window-visible-line-ranges))
+         (p (avy--choose
+             (if first (avy--matches rows (if symbol? avy--symbol-prefix "") (string first (or second ""))
+                                     (string-length (string first)))
+                 (map car rows)))))
+    (unless (buffer-edit-target-live? target) (user-error "The jump target changed"))
+    (let* ((dest (if first p
+                     (let* ((end (cdr (assv p rows))) (stop (min end (+ p avy--search-limit)))
+                            (ink (regexp-match-index avy--ink (buffer-substring p stop))))
+                       (cond (ink (+ p ink)) ((= stop end) end)
+                             (else (user-error "Too much indentation on the selected line"))))))
+           (landing (grapheme-start-position dest avy--search-limit)))
+      (evil-set-jump)
+      (goto-char landing)
+      (pulse-line))))
+
+(define-command (avy-goto-char char)
+  "Jump to a visible occurrence of CHAR, chosen by its label (SPC a)."
+  (interactive "cchar: ")
+  (avy--jump char #f #f))
+(define-command (avy-goto-char-2 c1 c2)
+  "Jump to a visible pair of characters."
+  (interactive "cchar 1: \ncchar 2: ")
+  (avy--jump c1 c2 #f))
+(define-command (avy-goto-line)
+  "Jump to a visible line, chosen by its label (SPC l)."
+  (avy--jump #f #f #f))
+(define-command (avy-goto-symbol-1 char)
+  "Jump to a visible symbol starting with CHAR (SPC s)."
+  (interactive "cchar: ")
+  (avy--jump char #f #t))
+(define-command (avy-goto-word-1 char)
+  "Jump to a visible word starting with CHAR."
+  (interactive "cchar: ")
+  (avy--jump char #f #t))
+
+(for-each (lambda (cmd)
+            (put cmd 'evil-jump #t)
+            (put cmd 'evil-repeat 'abort)
+            (put cmd 'input-at-origin 'snapshot)
+            (set-command-cooperative! cmd))
+          '(avy-goto-char avy-goto-char-2 avy-goto-line avy-goto-symbol-1 avy-goto-word-1))
+
 ;;; evil.scm ends here

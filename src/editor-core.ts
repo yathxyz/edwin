@@ -4655,15 +4655,18 @@ function reportError(e: unknown) {
 // The minibuffer temporarily becomes current without changing that target.
 type InputTarget = ((mini?: EdMini) => boolean) & { fence?: true; listSearch?: EdBuffer };
 let commandInput: InputTarget | undefined;
-function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineRunning : null, projectionDispatch = false, listSearch = false): InputTarget {
+function captureInputTarget(inline = inlineRunning?.view === E.current ? inlineRunning : null, projectionDispatch = false, listSearch = false, snapshot = false): InputTarget {
   const frame = E.frame || E.implicit, window = frame.sel, shown = window?.buffer;
   const b = E.current, generation = selectionGeneration, point = b.pt, ver = b.ver;
   const restriction = b.restriction;
+  const low = restriction?.s, high = restriction?.e;
   const fence = inline || listSearch ? null : captureFenceTarget();
   const live: InputTarget = mini => {
     if (generation !== selectionGeneration || frame !== (E.frame || E.implicit) ||
         frame.sel !== window || window?.buffer !== shown ||
         (mini ? frame.mini !== mini || E.current !== frame.minibuf : (inBufferEditPlan(b) ? E.current : inputBuffer()) !== b)) return false;
+    // Snapshot readers interpret the next key against candidates from the original point and accessible text.
+    if (snapshot && (b.pt !== point || b.ver !== ver || b.restriction !== restriction || restriction?.s !== low || restriction?.e !== high)) return false;
     if (inline) return inlineStillHere(inline);
     if (listSearch) return b === shown && b.ver === ver && b.restriction === restriction;
     if (fence) return fence(b);
@@ -5320,7 +5323,7 @@ async function callInteractively(cmd: SchemeValue) {
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
   const listSearch = !!E.current.excerptList && !!L.prop(f, 'list-search-display');
-  const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch) : undefined;
+  const input = policy || listSearch ? captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
   if (!input && !previous) return invokeInteractive(cmd, f);
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   commandInput = input ?? (inBufferEditPlan() || motion ? previous : undefined);

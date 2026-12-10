@@ -564,24 +564,25 @@ let graphemes: Intl.Segmenter | undefined;
 // Both sides of an ordinary ASCII gap are independent clusters (except CRLF).
 // Ask ICU about other gaps; reuse its row for counted walks in the same revision.
 const graphemeRows = new WeakMap<EdBuffer, { text: EdText; version: number; start: number; end: number; segments: Intl.Segments }>();
-function graphemeEdge(b: EdBuffer, p: number, after: boolean): number {
+function graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow = Infinity): number {
   const t = b.rope;
   if (p === t.length || !after && !p) return p;
   const gap = after ? p + 1 : p;
   if (gap === t.length) return gap;
   const left = t.charCodeAt(gap - 1), right = t.charCodeAt(gap);
-  if (left < 128 && right < 128 && !(left === 13 && right === 10)) return gap;
+  if (left < 128 && right < 128) return left === 13 && right === 10 ? gap + (after ? 1 : -1) : gap;
   let row = graphemeRows.get(b);
-  if (!row || row.text !== t || row.version !== b.ver || p < row.start || p >= row.end) {
-    const start = bol(t, p), end = Math.min(t.length, eol(t, p) + 1);
+  if (!row || row.text !== t || row.version !== b.ver || p < row.start || p >= row.end || row.end - row.start > maxRow) {
+    const line = t.lineOf(p), start = t.lineStart(line), end = line <= t.newlines() ? t.lineStart(line + 1) : t.length;
+    if (end - start > maxRow) return signal('user-error', 'Line too large to locate a grapheme safely');
     const segments = (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(start, end));
     graphemeRows.set(b, row = { text: t, version: b.ver, start, end, segments });
   }
   const part = row.segments.containing(p - row.start)!;
   return row.start + part.index + (after ? part.segment.length : 0);
 }
-D('grapheme-start-position', 'POSITION', 'Return the start of the grapheme at POSITION, without moving point. Existing gaps between graphemes are unchanged.', ([position]: SchemeValue[]) => {
-  const b = cur(), p = graphemeEdge(b, displayGap(b, position), false);
+D('grapheme-start-position', 'POSITION [MAX-ROW]', 'Return the start of the grapheme at POSITION, without moving point. Existing gaps between graphemes are unchanged. Refuse when Unicode segmentation needs a row larger than MAX-ROW UTF-16 units.', ([position, maxRow]: SchemeValue[]) => {
+  const b = cur(), p = graphemeEdge(b, displayGap(b, position), false, L.absent(maxRow) ? Infinity : displayGoal(maxRow));
   if (p < (b.restriction?.s ?? 0)) return signal('user-error', 'The accessible range splits a grapheme');
   return p + 1;
 });
