@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Grep and reading lists support live edits within a single local excerpt. Undo names the
+  source at point. `C-c C-s` saves that entire file; `C-x C-s` confirms all dirty sources.
+
 ## 0.8.0
 
 - A Markdown code block is edited in its own language, inline or in a focused excerpt

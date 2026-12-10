@@ -29,6 +29,12 @@ interface EdBufferEditPin {
   validate(staged?: boolean): void;
 }
 interface EdCursorPatch { pos: number; del: number; ins: string; target: number }
+interface EdListCursorDraft {
+  edit(ops: EdEditOp[]): EdAppliedOp[];
+  reset(): void;
+  commit(edits: EdCursorPatch[], positions: EdCursorPosition[], finish: (rebase: (p: number) => number | null) => void): void;
+  close(): void;
+}
 type CursorKillState = Pick<EdState, 'killRing' | 'killIdx' | 'registers'>;
 /* Map an original boundary through sorted disjoint patches. TARGET includes
    the length changes of all earlier patches. */
@@ -342,18 +348,21 @@ type Visit = { cursor: Cursor | null; p: EdCursorPosition; pt: PositionAnchor; m
 class CursorDraft {
   private readonly base: Rope;
   private readonly version: number;
+  private readonly list?: EdListCursorDraft;
   private scratch?: Rope;
   private ops: EdAppliedOp[] = [];
   private block?: { lines: EdTempMarker[]; start: EdTempMarker };
   private patches: OwnPatch[] = [];
   private markers?: Set<MarkerLike>;
+  private listMarkers?: Set<MarkerLike>;
   private existing?: { marker: MarkerLike; pos: number | null; dead: boolean | undefined }[];
   private modified: boolean;
   private lexVersion: number;
   private b: EdBuffer;
-  constructor(b: EdBuffer) {
+  constructor(b: EdBuffer, positions?: EdCursorPosition[]) {
     this.b = b; this.base = b.rope; this.version = b.ver;
     this.modified = b.modified; this.lexVersion = b._lv!;
+    if (positions) this.list = Ed.openListCursorDraft(b, positions);
   }
   start() {
     // Leaving Insert clears E.ins before the first write of a block insert.
@@ -363,15 +372,23 @@ class CursorDraft {
     const b = this.b;
     if (!this.markers) {
       if (b.ver !== this.version || b.rope !== this.base) return signal('user-error', 'Buffer changed during multiple-cursor command') as never;
-      b.rope = this.scratch ??= this.base.fork();
       this.markers = b.markers;
-      b.markers = b.temps = new Set([b._mark!]);
+      if (this.list) this.listMarkers = new Set(b.markers);
+      else {
+        b.rope = this.scratch ??= this.base.fork();
+        b.markers = b.temps = new Set([b._mark!]);
+      }
       const block = this.block;
       if (block) {
         this.existing = [...block.lines, block.start].filter(marker => this.markers!.has(marker))
           .map(marker => ({ marker, pos: marker.pos, dead: marker.dead }));
         for (const { marker } of this.existing) b.markers.add(marker);
       }
+    }
+    if (this.list) {
+      const out = this.list.edit(ops);
+      for (const op of out) this.ops.push(op);
+      return out;
     }
     const out: EdAppliedOp[] = [];
     for (const [pos, del, ins] of ops) {
@@ -419,7 +436,8 @@ class CursorDraft {
     };
     let markers: MarkerAnchor[] | undefined;
     if (this.markers) {
-      for (const marker of b.markers) if (marker !== b._mark) {
+      for (const marker of b.markers) if (marker !== b._mark &&
+          (!this.listMarkers?.has(marker) || this.existing?.some(m => m.marker === marker))) {
         (markers ??= []).push({ marker, pos: marker.pos === null ? null : anchor(marker.pos) });
       }
     }
@@ -431,18 +449,26 @@ class CursorDraft {
   reset() {
     const b = this.b, markers = this.markers;
     if (!markers) return;
-    for (let i = this.ops.length - 1; i >= 0; i--) {
+    if (this.list) {
+      this.list.reset();
+      for (const m of b.markers) if (!this.listMarkers!.has(m)) b.markers.delete(m);
+      this.listMarkers = undefined;
+    } else for (let i = this.ops.length - 1; i >= 0; i--) {
       const [pos, del, ins] = this.ops[i];
       this.scratch!.splice(pos, ins.length, del);
     }
-    for (const { marker, pos, dead } of this.existing ?? []) {
+    if (!this.list) for (const { marker, pos, dead } of this.existing ?? []) {
       if (!b.markers.has(marker)) markers.delete(marker);
       marker.pos = pos; marker.dead = dead;
     }
     this.ops.length = 0; this.markers = this.existing = undefined;
-    b.markers = b.temps = markers; b.rope = this.base; b.modified = this.modified;
+    if (!this.list) { b.markers = b.temps = markers; b.rope = this.base; b.modified = this.modified; }
     // A command may have asked for syntax while the draft rope was installed.
     if (b._lv !== this.lexVersion) b._lv = -1;
+  }
+  close() {
+    this.reset();
+    this.list?.close();
   }
   commit(visits: Visit[], finish: (visit: Visit, p: EdCursorPosition) => void) {
     const b = this.b, patches = this.patches;
@@ -484,6 +510,26 @@ class CursorDraft {
         finish(v, { ...v.p, pt: map(v.pt, true), mark: v.mark === null ? null : map(v.mark, false) });
       }
     };
+    if (this.list && edits.length) {
+      const positions = visits.map(v => ({ ...v.p, pt: map(v.pt, true), mark: v.mark === null ? null : map(v.mark, false) }));
+      this.list.commit(edits, positions, rebase => {
+        for (let i = 0; i < visits.length; i++) {
+          const v = visits[i], p = positions[i];
+          for (const { marker, pos } of v.markers ?? []) {
+            if (pos === null) marker.pos = null;
+            else {
+              const next = rebase(map(pos, (marker as EdMarker).type === 'after'));
+              if (next === null) continue;
+              marker.pos = next;
+            }
+            b.markers.add(marker);
+          }
+          const mark = p.mark === null ? null : rebase(p.mark) ?? (v.cursor ? v.cursor.mark?.pos ?? null : b.mark);
+          finish(v, { ...p, pt: rebase(p.pt)!, mark });
+        }
+      });
+      return;
+    }
     if (edits.length) Ed.applyCursorEdits(b, edits, save); else save();
   }
 }
@@ -494,7 +540,8 @@ function preview(b: EdBuffer, ops: EdEditOp[], origin?: string) {
 function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: boolean): SchemeValue {
   normalize(w, s);
   if (!s.extras.length) return invoke();
-  const b = s.b, text = new CursorDraft(b), original = readPosition(b);
+  const b = s.b, original = readPosition(b), version = b.ver, generation = Ed.inputGeneration();
+  const text = new CursorDraft(b, b.excerptList ? [original, ...s.extras.map(position)] : undefined);
   const batch: Pass = { w, text, cursor: null, keys: [], index: 0, secondary: false, single: false,
     publishing: false, prompts: [], promptIndex: 0 };
   const startState = b.evilState, startPrefix = E.prefixArg, startCommand = E.thisCommand;
@@ -502,9 +549,10 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
   const old = local(b), seed = copyLocal(old);
   let failure: { error: unknown } | undefined;
   let committed = false;
-  const valid = () => selected() === w && E.current === b && get(w) === s;
+  const valid = () => selected() === w && E.current === b && get(w) === s &&
+    (!b.excerptList || b.ver === version && Ed.inputGeneration() === generation);
   const clean = () => {
-    text.reset(); pass = null;
+    text.close(); pass = null;
     if (!committed && valid()) { place(b, original); use(b, old); b.evilState = startState; }
     if (get(w) === s && w.buffer === b) normalize(w, s);
   };
@@ -548,7 +596,12 @@ function each(w: EdWindow, s: SetOfCursors, invoke: () => SchemeValue, command: 
       }
       return result;
     };
-    const finish = () => { restoreMain(); if (failure) throw failure.error; return result; };
+    const finish = () => {
+      if (b.excerptList && failure) throw failure.error;
+      if (!b.excerptList || valid()) restoreMain();
+      if (failure) throw failure.error;
+      return result;
+    };
     const value = visit();
     return value instanceof Promise ? value.then(finish) : finish();
   };
@@ -580,7 +633,7 @@ const once = new Set([
   'evil-search-word-forward', 'evil-search-word-backward', 'evil-ex-nohighlight',
   'occur', 'highlight-all',
   'evil-repeat', 'evil-record-macro', 'evil-execute-macro', 'universal-argument', 'keyboard-escape-quit',
-  'save-buffer', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
+  'save-buffer', 'save-source-at-point', 'save-some-buffers', 'save-buffers-kill-terminal', 'write-file', 'revert-buffer',
   'revert-buffer-with-coding-system', 'set-buffer-file-coding-system',
   'evil-write', 'evil-write-all', 'evil-save-as', 'evil-edit', 'evil-save-and-quit',
   'evil-save-modified-and-close', 'evil-save-and-quit-all', 'evil-quit', 'evil-quit-without-saving',
@@ -618,7 +671,7 @@ const once = new Set([
   'vc-status', 'project-trust', 'project-untrust',
 ]);
 /* These commands act on a buffer, repository, or one location chosen by the primary cursor. */
-const onceFamilies = /^(?:ai-|cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
+const onceFamilies = /^(?:ai-|cursor-|tab-|layout-|evil-tab-|describe-|help-|corfu-|git-|jj-|vc-|grep-edit-|grep-change-|excerpt-list-|eglot-|xref-|flymake-|module-|scheme-repl-|debugger-)/;
 const replacesSelection = /^(?:self-insert-command|clipboard-yank|system-clipboard-yank|yank)$/;
 async function run(def: SchemeValue, b: EdBuffer, invoke: () => Promise<SchemeValue>) {
   const w = selected(), s = w && get(w);

@@ -443,9 +443,15 @@ function insertYank(text: string) {
   b.mark = start;
   Ed.insertText(b, text);
   lastYank = null;
-  if (b.excerpt || E.frame?.backend?.clipboard) {
+  if (b.excerpt || b.excerptList || E.frame?.backend?.clipboard) {
     const end = b.pt;
-    Ed.afterTextPublication(b, () => { lastYank = { buffer: b, start, end, ver: b.ver, valid: Ed.captureFenceTarget() }; });
+    const occ = Ed.listOccurrence(b);
+    Ed.afterTextPublication(b, () => {
+      const current = occ && b.excerptList?.occurrence(occ.id);
+      if (occ && !current) return;
+      const shift = occ && current ? current.base - occ.base : 0;
+      lastYank = { buffer: b, start: start + shift, end: end + shift, ver: b.ver, valid: Ed.captureFenceTarget() };
+    });
   }
   E.thisCommand = intern('yank');
   return false;
@@ -474,7 +480,7 @@ CMD('yank-pop', '*p', '&optional N', 'Replace the text just yanked with an earli
   if (E.lastCommand !== intern('yank')) signal('user-error', 'Previous command was not a yank');
   const b = cur(), last = lastYank;
   let s, e;
-  if ((last || b.excerpt || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
+  if ((last || b.excerpt || b.excerptList || E.frame?.backend?.clipboard) && !globalThis.EdCursors?.replaying()) {
     if (!last || last.buffer !== b || last.ver !== b.ver || (last.valid && !last.valid()))
       return signal('user-error', 'The last yank is no longer here');
     s = last.start; e = last.end;
@@ -509,7 +515,7 @@ D('set-buffer', 'BUFFER', 'Make BUFFER current for Lisp code (the window does no
 D('make-fence-excerpt', 'SOURCE POSITION NAME', 'Create a fileless buffer showing the logical fenced body at POSITION in SOURCE.', ([s, p, n]) => {
   const b = Ed.toBuffer(s); return Ed.makeFenceExcerpt(b, pos(b, p, positionNumber), str(n));
 });
-D('compose-excerpts', 'NAME PIECES', 'Create a fileless read-only excerpt list. Each piece is a literal or #(LIVE-BUFFER BEGIN END [SOURCE-TOKEN]), with one-based, end-exclusive positions. A stale token refuses the entire recipe.', ([n, rows]) => {
+D('compose-excerpts', 'NAME PIECES', 'Create a fileless live excerpt list. Each piece is a literal or #(LIVE-BUFFER BEGIN END [SOURCE-TOKEN]), with one-based, end-exclusive positions. A stale token refuses the entire recipe.', ([n, rows]) => {
   if (!globalThis.EdExcerptLists) return signal('user-error', 'Excerpt lists are not available in this host');
   const pieces: EdExcerptPiece[] = [];
   while (rows instanceof L.Pair) {
@@ -533,17 +539,30 @@ D('projection-location', 'VIEW POSITION [SIDE]', 'Return (SOURCE . POSITION) in 
   if (q && (at < q.s || at > q.e)) return false;
   if (!L.absent(side) && side !== intern('left') && side !== intern('right'))
     return signal('wrong-type-argument', 'Expected left or right');
+  if (L.absent(side) && at === v.pt && E.current === v) {
+    const o = Ed.listOccurrence(v);
+    return o ? L.cons(o.source, o.start + at - o.base + 1) : false;
+  }
   const affinity = L.absent(side) ? (q && at === q.e ? 'left' : undefined) : side === intern('left') ? 'left' : 'right';
   if (q && (at === q.s && affinity === 'left' || at === q.e && affinity === 'right')) return false;
   const target = v.excerptList.location(at, affinity);
   return target ? L.cons(target.source, target.pos + 1) : false;
 });
+for (const side of ['left', 'right'] as const) {
+  CMD('excerpt-list-focus-' + side, '', '', 'Choose the ' + side + ' occurrence at a seam for editing.', () => {
+    Ed.focusListSide(cur(), side); return false;
+  });
+}
 D('excerpt-source-token', 'BUFFER', 'An identity token for a queued source range; compare again after any wait, even if a reload left the same bytes.', ([b]) => {
   if (!(b instanceof Ed.Buffer) || b.excerpt || b.excerptList || !E.buffers.includes(b)) return false;
   return Ed.excerptSourceToken(b);
 });
 D('excerpt-buffer?', '[BUFFER]', 'Is BUFFER a fence excerpt or an ordered excerpt list, including an unavailable one?', ([b]) => {
   const view = Ed.toBuffer(b); return !!(view.excerpt || view.excerptList);
+});
+D('excerpt-list-buffer?', '', 'Is the current buffer an ordered excerpt list or its language context?', () => {
+  const b = cur();
+  return !!(b.excerptList || Ed.listLanguageDisplay(b));
 });
 D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is not an excerpt with a live source.', ([b]) => {
   const source = Ed.toBuffer(b).excerpt?.source; return source && E.buffers.includes(source) ? source : false;
@@ -558,7 +577,7 @@ D('check-buffer-writable!', '[LISTS-ONLY?]', 'Signal if the current buffer canno
 });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => {
-  const b = cur(); if (b.excerptList) Ed.checkRO(b);
+  const b = cur(); if (b.excerptList) return signal('user-error', 'An excerpt list has no saved revision; visit the source');
   b.modified = truthy(f); return f;
 });
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
@@ -835,9 +854,17 @@ CMD('universal-argument', '', '', 'Begin a numeric argument for the next command
   return false;
 });
 CMD('keyboard-quit', '', '', 'Cancel the current operation and deactivate the mark.', () => { cur().markActive = false; E.pendingKeys = ''; signal('quit'); });
-CMD('undo', '', '', 'Undo the last change.', () => { Ed.undoStep(cur()); Ed.message('Undo'); return false; });
+CMD('undo', '', '', 'Undo the last change.', () => {
+  const b = cur();
+  Ed.undoStep(b);
+  if (!b.excerptList) Ed.message('Undo');
+  return false;
+});
 CMD('undo-redo', 'P', '&optional BRANCH', 'Redo along the preferred branch. With a numeric argument, choose that child (1 = oldest).', ([branch]) => {
-  Ed.redoStep(cur(), branch === undefined || branch === false ? undefined : Ed.prefixNumeric(branch)); Ed.message('Redo'); return false;
+  const b = cur();
+  Ed.redoStep(b, branch === undefined || branch === false ? undefined : Ed.prefixNumeric(branch));
+  if (!b.excerptList) Ed.message('Redo');
+  return false;
 });
 CMD('ding', '', '', 'Flash the mode line.', () => { Ed.ding(); return false; });
 D('message', 'FORMAT . ARGS', 'Show a formatted message in the echo area and log it in *Messages* (~a ~s or %s %d).', ([f, ...a]) => { if (f === false) { E.echo = ''; return false; } const s = L.S.fmt(str(f), a); Ed.message(s); return s; });
@@ -1643,6 +1670,7 @@ function fileCoding(value: SchemeValue): EdFileCoding {
 // An explicit read override describes an observed disk revision, not the next save.
 const localReadCoding = new WeakMap<EdBuffer, EdReadCoding>();
 function revertFile(b: EdBuffer, coding?: EdFileCoding) {
+  if (b.excerptList || Ed.listLanguageDisplay(b)) return signal('user-error', 'Visit the source to revert its file');
   if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b, coding) as SchemeValue | Promise<unknown>;
   const name = b.file;
   if (!name) return signal('user-error', 'E32: No file name');
@@ -1812,16 +1840,20 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
   Ed.message(`Wrote ${fileLabel(name)} [${name.startsWith('/device/') ? 'Device' : 'Browser files'}]`);
   return false;
 }
-function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
-  if (b.excerptList) Ed.checkRO(b);
+const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
+const refusePrivateListSave = () => signal('user-error', 'Finish the excerpt edit command before saving or writing files');
+function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, checked?: () => EdHostFiles) {
+  if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
   const name = ssh ? given : fileOf(given);
-  if (!ssh && name === b.file && superseded(b)) askSupersession(b);
+  if (!checked && !ssh && name === b.file && superseded(b)) askSupersession(b);
   if (ensureFinalNewline && b.modified && b.fileCodingVersion !== b.ver && truthy(L.get('require-final-newline')) && b.rope.length && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+    checked?.();
     Ed.checkRO(b);
     Ed.editText(b, b.rope.length, 0, '\n');
   }
+  if (checked) return writeCheckedFile(b, name, checked());
   if (ssh) return ssh.save(b, name).then(saved => {
     if (b.file === name) b.disk = undefined;
     return saved;
@@ -1841,13 +1873,214 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true) {
   Ed.message(`Wrote ${fileLabel(name)}`);
   localReadCoding.delete(b);
 }
+
+/* The native writer returns after writing, unlike the enqueue-only save authorities.
+   Record that result before notifying observers, which can edit the source again. */
+function writeCheckedFile(b: EdBuffer, file: string, files: EdHostFiles) {
+  const ver = b.ver, format = b.fileFormat, text = b.text, disk = b.disk!;
+  const notify = Ed.hooks.filesChanged;
+  try { files.write(file, text, format); }
+  catch (e) { return signal('file-error', `Cannot write ${file}: ${e instanceof Error ? e.message : e}`); }
+
+  if (E.buffers.includes(b) && b.file === file && b.disk === disk && !b.shared) {
+    if (b.ver === ver && b.fileFormat === format) {
+      Ed.markSaved(b);
+      b.fileCodingVersion = undefined;
+    }
+    b.disk = undefined;
+    try { recordDisk(b, files.stamp!(file), text, format); armPoll(); }
+    catch (e) { Ed.reportError(e); }
+    localReadCoding.delete(b);
+  }
+  try { notify?.([{ path: file, type: disk.stamp === null ? 1 : 2 }]); } catch (e) { Ed.reportError(e); }
+  try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
+}
+
+type ListSaveTarget = {
+  source: EdBuffer; file: string | null; label: string; token: number; disk: EdBuffer['disk'];
+  format: EdBuffer['fileFormat']; coding: EdBuffer['fileCodingVersion']; canonical?: string;
+};
+type ListSaveAuthority = { files: EdHostFiles; file: string; canonical: string; disk: NonNullable<EdBuffer['disk']> };
+function listSaveAuthority(target: ListSaveTarget): ListSaveAuthority {
+  const { source: b, file, label, disk } = target, files = host.files;
+  if (!file) return signal('user-error', `${label} has no visited file; visit its source to choose a save target`);
+  if (b.file !== file || !E.buffers.includes(b) || b.disk !== disk)
+    return signal('user-error', `${label}: source or accepted disk revision changed; save again`);
+  if (!files || host.asyncFiles || b.shared || b.brainNote || b.brainBody || b.saveLocalBuffer ||
+      fileOf(file) !== file || !disk || !looksAt(file))
+    return signal('user-error', `${label}: cannot verify its save authority from a list; visit its source`);
+  if (b.readOnly || b.fileFormat?.binary) return signal('user-error', `${label}: source is read-only`);
+  const canonical = files.truename(file);
+  if (target.canonical !== undefined && target.canonical !== canonical)
+    return signal('user-error', `${label}: file identity changed; visit its source`);
+  target.canonical = canonical;
+  return { files, file, canonical, disk };
+}
+function checkListWriter(target: ListSaveTarget, { files, file, canonical, disk }: ListSaveAuthority) {
+  for (const other of E.buffers) {
+    if (other === target.source || !other.modified || !other.file || other.shared || Ed.hooks.remoteFiles?.isPath(other.file)) continue;
+    if (files.truename(other.file) === canonical || (files.sameFile
+      ? files.sameFile(file, other.file)
+      : disk.stamp !== null && other.disk?.stamp === disk.stamp))
+      return signal('user-error', `Ambiguous writers for the same file: ${target.label} and ${other.file} (${other.name})`);
+  }
+}
+function checkListDisk(target: ListSaveTarget) {
+  const authority = listSaveAuthority(target), { files, file, disk } = authority;
+  checkListWriter(target, authority);
+  const now = files.stamp!(file);
+  if (now === null && disk.stamp !== null) return signal('file-error', `${file}: deleted on disk; not saved`);
+  if (now === null && files.exists(file)) return signal('file-error', `${file}: cannot verify the entry on disk; not saved`);
+  if (now !== disk.stamp) return signal('file-error',
+    now === disk.conflict ? `${file}: disk changes conflict with local edits; disk contents kept`
+      : `${file}: changed on disk since it was read; disk contents kept`);
+  return files;
+}
+function runAfterSave(b: EdBuffer) {
+  const previous = E.current; E.current = b;
+  try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = previous; }
+}
+async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null) {
+  const b = target.source;
+  const unchanged = () => Ed.excerptSourceToken(b) === target.token && b.fileFormat === target.format &&
+    b.fileCodingVersion === target.coding && b.modified;
+  const checkSelected = () => {
+    checkOrigin();
+    if (E.current !== view || !view.excerptList!.sources().includes(b) || (atPoint && !atPoint()) || !unchanged())
+      return signal('user-error', `${target.label}: the selected source or its changes are stale; save again`);
+    checkListDisk(target);
+  };
+  checkSelected();
+
+  // Format the approved owner, not the view. Formatting may retire raw
+  // occurrences, but cannot select a different owner for the save.
+  let formatted = false;
+  const formatting = Ed.hooks.formatOnSave?.('save-buffer', [], {
+    source: b, check: checkSelected, changed: () => {
+      formatted = true;
+      target.token = Ed.excerptSourceToken(b);
+      target.format = b.fileFormat; target.coding = b.fileCodingVersion;
+    },
+  });
+  const reportFormat = formatting ? await formatting : null;
+  if (formatting) {
+    if (!formatted) checkSelected();
+    else {
+      checkOrigin();
+      if (E.current !== view || !unchanged()) return signal('user-error', `${target.label}: the source changed after formatting; save again`);
+      checkListDisk(target);
+    }
+  }
+
+  Ed.flushPendingUndo(b);
+  const before = Ed.snap(b);
+  E.current = b;
+  try {
+    L.runHook('before-save-hook');
+    writeTo(b, target.file!, true, () => {
+      checkOrigin();
+      if (E.current !== b) return signal('user-error', `${target.label}: save hook changed the current buffer`);
+      return checkListDisk(target);
+    });
+  } finally {
+    if (E.sel?.buffer === view) E.current = view;
+    if (E.buffers.includes(b)) Ed.recordUndo(b, before, false);
+  }
+  if (E.buffers.includes(b)) runAfterSave(b);
+  reportFormat?.();
+}
+
+function saveExcerptList(view: EdBuffer, single: boolean) {
+  Ed.checkListSave(view); // Also refuse nested saves synchronously inside a pending write plan.
+  return saveList(view, single);
+}
+async function saveList(view: EdBuffer, single: boolean) {
+  const list = view.excerptList!, active = Ed.captureListTarget(view), currentWindow = Ed.captureListWindow(view);
+  const initialPoint = view.pt, initialVersion = view.ver;
+  const selected = single && active && Ed.listOccurrence(view);
+  if (single && !selected) return signal('user-error', 'No live source at point to save');
+  const dirty = () => list.sources().filter(source => source.modified);
+  const sources = selected ? (selected.source.modified ? [selected.source] : []) : dirty();
+  if (!sources.length) { Ed.message('(No source changes need to be saved)'); return false; }
+  const targets: ListSaveTarget[] = sources.map(source => ({
+    source, file: source.file, label: source.file ?? source.name, token: Ed.excerptSourceToken(source),
+    disk: source.disk, format: source.fileFormat, coding: source.fileCodingVersion,
+  }));
+  const checkOrigin = () => {
+    if (!currentWindow() || !E.buffers.includes(view))
+      return signal('user-error', 'The excerpt list window changed; save again');
+    Ed.checkListSave(view);
+  };
+  const labels = (ts: ListSaveTarget[]) => ts.map(t => t.label).join(', ') || 'none';
+  const saved: ListSaveTarget[] = [];
+  let failed: ListSaveTarget | undefined;
+  const checkApproval = () => {
+    checkOrigin();
+    for (const target of targets) {
+      if (Ed.excerptSourceToken(target.source) !== target.token || target.source.file !== target.file ||
+          target.source.disk !== target.disk || target.source.fileFormat !== target.format || target.source.fileCodingVersion !== target.coding) {
+        failed = target;
+        return signal('user-error', `${target.label}: changed while awaiting confirmation; save again`);
+      }
+    }
+    if (E.current !== view || view.pt !== initialPoint || view.ver !== initialVersion || active && !active())
+      return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
+    const now = dirty();
+    if (now.length !== sources.length || now.some((source, i) => sources[i] !== source))
+      return signal('user-error', 'The dirty sources changed while awaiting confirmation; save again');
+  };
+  const outcome = (reason?: string) =>
+    `Saved: ${saved.map(t => t.label + (t.source.modified ? ' (newer changes unsaved)' : '')).join(', ') || 'none'}; ` +
+    `Failed: ${reason ? `${failed?.label ?? 'save plan'} (${reason})` : 'none'}; ` +
+    `Not attempted: ${labels(targets.filter(t => !saved.includes(t) && (!reason || t !== failed)))}`;
+  try {
+    checkOrigin();
+    // Validate writer identities for the whole plan before allowing any file to be written.
+    // Each disk revision is checked again right before its own write, not approved by the prompt.
+    for (const target of targets) {
+      failed = target;
+      checkListWriter(target, listSaveAuthority(target));
+    }
+    failed = undefined;
+    if (!single) {
+      if (!await yesOrNo(`Save whole source files (including changes outside the excerpts): ${labels(targets)}?`, checkOrigin)) {
+        Ed.message(`Save cancelled. ${outcome()}`);
+        return false;
+      }
+      checkApproval();
+    }
+    for (const target of targets) {
+      failed = target;
+      await saveListSource(view, target, checkOrigin, single ? active : null);
+      saved.push(target);
+    }
+  } catch (e) {
+    if (L.isQuit(e)) { Ed.message(`Save cancelled. ${outcome()}`); throw e; }
+    const reason = e instanceof Error && !(e instanceof L.SchemeError) ? e.message : Ed.errorText(e);
+    return signal('user-error', outcome(reason));
+  }
+  Ed.message(outcome());
+  return false;
+}
+CMD('save-source-at-point', '', '', 'Save only the whole source at point in an excerpt list, including its changes outside the excerpts.', () => {
+  const view = cur();
+  if (Ed.listLanguageDisplay(view)) return refusePrivateListSave();
+  if (!view.excerptList) return signal('user-error', 'This command needs an excerpt list');
+  return saveExcerptList(view, true);
+});
+
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
-CMD('save-buffer', async () => (cur().excerptList || cur().excerpt || cur().file || cur().brainNote || cur().brainBody || cur().saveLocalBuffer ? [] : [await (Ed.hooks.readFileName?.('File to save in: ') ||
-  Ed.readMini('File to save in: ', cur().name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))]),
-  '&optional FILENAME', 'Save the current buffer. A buffer without a save target asks for a file name.', ([n]) => {
+CMD('save-buffer', async () => {
+  const b = cur();
+  if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
+  if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
+  return [await (Ed.hooks.readFileName?.('File to save in: ') ||
+    Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
+},
+  '&optional FILENAME', 'Save the current buffer. In an excerpt list, confirm saving its dirty whole source files; a fileless ordinary buffer asks for a file name.', ([n]) => {
     const b = cur();
     if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
     if (b.brainBody) {
@@ -1862,8 +2095,8 @@ CMD('save-buffer', async () => (cur().excerptList || cur().excerpt || cur().file
     if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     return writeTo(b, n === undefined ? b.file! : str(n)) ?? false;
   });
-const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
-CMD('write-file', async () => cur().excerptList ? [] : cur().excerpt ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
+CMD('write-file', async () => cur().excerptList || cur().excerpt || Ed.listLanguageDisplay(cur())
+  ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', ([n]) => {
   const b = cur();
   if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
   if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
@@ -1883,8 +2116,9 @@ for (const name of ['save-buffer', 'write-file']) {
   const original = L.toFn(intern(name));
   const command: SchemeProcedure = L.CMD(name, original.interactive as string, original.params as string, original.doc as string, (args: SchemeValue[]) => {
     const from = cur(), b = from.excerpt?.source ?? from;
-    if (from.excerptList) Ed.checkRO(from);
-    if (from.excerpt && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
+    if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
+    if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
+    if (from.excerptList) return saveExcerptList(from, false);
     if (from.excerpt) Ed.checkExcerptSave(from);
     if (from.excerpt && (!E.buffers.includes(b) || !Ed.excerptBounds(from)))
       return signal('user-error', 'This excerpt is unavailable; visit its source to save');
@@ -1907,12 +2141,8 @@ for (const name of ['save-buffer', 'write-file']) {
       if (from !== b) E.current = from;
       if (before) Ed.recordUndo(b, before, false);
     }
-    const after = () => {
-      const previous = E.current; E.current = b;
-      try { L.runHook('after-save-hook'); } catch (e) { Ed.reportError(e); } finally { E.current = previous; }
-    };
-    if (result instanceof Promise) return result.then(value => { after(); return value; });
-    after(); return result;
+    if (result instanceof Promise) return result.then(value => { runAfterSave(b); return value; });
+    runAfterSave(b); return result;
   });
   if (original.props) command.props = new Map(original.props);
 }
@@ -1953,9 +2183,9 @@ D('apply-buffer-edits!', 'EDITS [ITERATOR]', 'Apply disjoint ascending #(BEG END
 });
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
-  const b = cur(), name = str(f), remote = Ed.hooks.remoteFiles;
-  if (b.excerptList) Ed.checkRO(b);
-  if (b.excerpt) return refuseExcerptWrite();
+  const b = cur();
+  if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
+  const name = str(f), remote = Ed.hooks.remoteFiles;
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const from = s === false ? 0 : pos(b, s), to = e === false ? b.rope.length : pos(b, e);
   const whole = from === 0 && to === b.rope.length, file = b.file;
@@ -2378,16 +2608,17 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    A buffer visiting a file keeps the file's stamp (host.files.stamp: inode, modification time to the nanosecond,
    size) as it last read or wrote it, in b.disk. global-auto-revert-mode looks every auto-revert-interval seconds:
    an unmodified buffer follows disk, and standalone tries a three-way merge into a modified buffer against
-   the last accepted disk text. A conflict leaves the stamp and buffer alone, so saving still asks first.
+   the last accepted disk text. A conflict leaves the accepted stamp and buffer alone; a projected save refuses it.
    Text changes use Ed.applyLineDiff with origin disk, preserving point and marks in one undo step. Binary
    changes cannot merge; on an unmodified buffer they install a fresh byte view or text, without undo.
    Never looked at:
    SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
-async function yesOrNo(prompt: string) {
+async function yesOrNo(prompt: string, validate?: () => void) {
   for (;;) {
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] : undefined));
+    const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();
@@ -2444,11 +2675,11 @@ function disarmPoll() { if (poll !== null) { clearInterval(poll); poll = null; }
    into that step, the revert would be undone with it, the buffer left with the file's new stamp and older
    text, and a save would write over the other program's version without asking. While a language server watches
    files (hooks.filesChanged) the look tells what it found: a file changed, made since it was visited, gone (once,
-   b.disk.gone), or back. Hosts without a merge provider still look only at unmodified files. */
+   b.disk.gone), or back. A dirty source without a merge baseline reports the change but keeps its text. */
 function autoRevert() {
   if (!truthy(L.get('global-auto-revert-enabled'))) { disarmPoll(); return 0; }
   if (E.running || E.mini) return 0;
-  let looked = false, n = 0;
+  let looked = false, statusChanged = false, n = 0;
   const merge = Ed.hooks.mergeDisk, told = Ed.hooks.filesChanged, changes: { path: string; type: 1 | 2 | 3 }[] = [];
   const tell = (b: EdBuffer, type: 1 | 2 | 3) => { if (told) changes.push({ path: host.files!.resolve(b.file!), type }); };
   for (const b of E.buffers) {
@@ -2459,13 +2690,28 @@ function autoRevert() {
     if (!state || !b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
     looked = true;
     const dirty = b.modified, base = dirty && merge ? diskBases.get(state) : undefined;
-    if ((dirty && !base) || b.pendingUndo || Ed.hooks.inSession?.(b)) continue;
+    if (b.pendingUndo || Ed.hooks.inSession?.(b)) continue;
     let now: string | null;
     try { now = host.files!.stamp!(b.file); } catch (e) { continue; }
-    if (now === null) { if (state.stamp !== null && !state.gone) { state.gone = true; tell(b, 3); } continue; }
-    if (state.gone) { delete state.gone; tell(b, 1); }
+    if (now === null) {
+      if (state.stamp !== null && !state.gone) {
+        state.gone = statusChanged = true; tell(b, 3);
+        Ed.message(`${fileLabel(b.file)} disappeared on disk; keeping its buffer`);
+      }
+      continue;
+    }
+    if (state.gone) { delete state.gone; statusChanged = true; tell(b, 1); }
     else if (now !== state.stamp && now !== state.seen && now !== state.conflict) tell(b, state.stamp === null ? 1 : 2);
-    if (now === state.stamp || now === state.seen || (dirty && now === state.conflict)) continue;
+    if (now === state.stamp) {
+      if (state.conflict || state.seen) { delete state.conflict; delete state.seen; statusChanged = true; }
+      continue;
+    }
+    if (now === state.seen || (dirty && now === state.conflict)) continue;
+    if (dirty && !base) {
+      state.conflict = now; statusChanged = true;
+      Ed.message(`Cannot merge disk changes in ${fileLabel(b.file)}; local edits and disk contents kept`);
+      continue;
+    }
     /* A version that cannot be read is tried once; the stamp stays, so a save over it still asks. */
     let disk: (EdDecodedFile & { revision?: string }) | null = null, text: string | null = null;
     try {
@@ -2477,7 +2723,10 @@ function autoRevert() {
       }
       else text = Ed.Store.get(b.file);
     } catch (e) { /* below */ }
-    if (text === null || (b.fileFormat?.binary && !disk)) { state.seen = now; continue; }
+    if (text === null || (b.fileFormat?.binary && !disk)) {
+      state.seen = now; statusChanged = true;
+      continue;
+    }
     const prev = b.fileFormat, ours = b.text;
     let target = text, savedText: string | undefined;
     if (base) {
@@ -2486,6 +2735,7 @@ function autoRevert() {
         : text === savedText ? ours : ours === savedText ? text : merge!(savedText, ours, text).text;
       if (merged === null) {
         state.conflict = now;
+        statusChanged = true;
         Ed.message(`Disk change conflicts with edits in ${fileLabel(b.file)}`);
         continue;
       }
@@ -2499,7 +2749,9 @@ function autoRevert() {
     const differentText = target !== ours;
     const differentFormat = disk && nextCoding && (!prev || nextCoding.encoding !== prev.encoding || nextCoding.bom !== prev.bom ||
       disk.eol !== prev.eol || disk.binary !== prev.binary);
+    const merged = !!base && (text !== savedText || !!differentFormat);
     // A disk revision carries no occurrence identity, even when the new bytes are identical.
+    if (merged) globalThis.EdExcerptLists?.release(b, true);
     Ed.releaseExcerpt(b);
     if (disk && (disk.binary || prev?.binary) && (differentText || differentFormat)) {
       Ed.withOrigin('disk', () => Ed.installDiskFile(b, disk));
@@ -2520,9 +2772,10 @@ function autoRevert() {
     if (!codingPending) b.fileCodingVersion = undefined;
     else if (codingOnly) b.fileCodingVersion = b.ver;
     recordDisk(b, now, text, disk ?? b.fileFormat);
+    if (merged) b.disk!.merged = true;
     // A stamp-only update can also advance a dirty edit's recovery checkpoint.
     if (dirty && !differentText) Ed.withOrigin('disk', () => Ed.hooks.edited?.(b, null));
-    if (differentText || differentFormat || dirty !== b.modified) {
+    if (differentText || differentFormat || dirty !== b.modified || merged) {
       Ed.message(dirty ? `Merged disk changes in ${fileLabel(b.file)}`
         : `Reverted ${fileLabel(b.file)}${b.fileFormat?.binary ? ' (binary, read-only)' : ''}`);
       n++;
@@ -2530,7 +2783,7 @@ function autoRevert() {
   }
   if (changes.length) told!(changes);
   if (!looked) disarmPoll();
-  if (n) Ed.scheduleRender();
+  if (n || statusChanged) Ed.scheduleRender();
   return n;
 }
 defineMinorMode({ name: 'global-auto-revert-mode', global: true, pretty: 'Global Auto-Revert mode',
@@ -3031,6 +3284,7 @@ function wire(f: EdFrame) {
     const p = Ed.posFromPoint(e.clientX, e.clientY, w, !!cursors);
     if (p === null) { Ed.render(); return; }
     const b = w.buffer;
+    if (b.excerptList) Ed.invalidateInputTarget();
     if (E.isearch) E.isearch = null;
     if (cursors) {
       cursors.toggle(w, p); Ed.render(); return;

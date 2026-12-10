@@ -456,7 +456,7 @@ H.autoFill = autoFill;
 const prevPost2 = H.postCommand;
 H.postCommand = (def, b, failed) => {
   if (prevPost2) prevPost2(def, b, failed);
-  if (!failed && !E.current.excerpt && L.cmdSym(def) === intern('self-insert-command')) autoFill(E.current);
+  if (!failed && !E.current.excerpt && !E.current.excerptList && L.cmdSym(def) === intern('self-insert-command')) autoFill(E.current);
 };
 const BM = 'edwin:bookmarks';
 function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }

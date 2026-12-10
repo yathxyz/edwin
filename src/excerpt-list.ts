@@ -33,6 +33,9 @@ interface Piece {
   mapped: boolean;
 }
 const owners = new WeakMap<EdBuffer, Owner>();
+// Grants are consumed by the exact published batch, never by a surrounding
+// source-edit scope that a hook could reenter.
+const authorized = new WeakMap<EdAppliedOp[], number>();
 const pendingOwners = new Set<Owner>();
 let pendingGeneration = 0;
 function readable(o: Owner) { return o.version === o.source.ver && o.rope === o.source.rope; }
@@ -128,15 +131,168 @@ function countLines(p: Piece) {
   return p.lo < p.hi ? r.lineOf(p.hi) - r.lineOf(p.lo) : 0;
 }
 
-class ExcerptList implements EdExcerptList {
+type Side = 'left' | 'right';
+function describe(p: Piece, base: number): EdListOccurrence {
+  const { id, start, end, lo, hi } = p;
+  return { source: p.owner!.source, id, start, end, base, lo, hi };
+}
+function locate(p: Piece, base: number, at: number) {
+  return { source: p.owner!.source, pos: p.start + at - base, id: p.id };
+}
+function accessibleEmpty(p: Piece) {
+  return p.start === p.end && p.mapped && readable(p.owner!);
+}
+
+// Both readers search in bounded overlapping slices, so matches and code
+// points may cross any piece seam without materializing the list.
+abstract class ListReader implements EdTextReader {
+  abstract get length(): number;
+  protected abstract read(from: number, to: number): string;
+  protected abstract codeUnitAt(p: number): number;
+  abstract newlines(): number;
+  abstract lineOf(p: number): number;
+  abstract lineStart(n: number): number;
+
+  get flat() { return null; }
+  slice(a = 0, b = Infinity) {
+    const n = this.length;
+    return this.read(sliceGap(a, n), sliceGap(b, n));
+  }
+  substring(a: number, b = Infinity) {
+    const n = this.length;
+    a = clamp(int(a), n); b = clamp(int(b), n);
+    return a <= b ? this.read(a, b) : this.read(b, a);
+  }
+  toString() { return this.read(0, this.length); }
+  valueOf() { return this.toString(); }
+  charCodeAt(p: number) {
+    p = int(p);
+    return p >= 0 && p < this.length ? this.codeUnitAt(p) : NaN;
+  }
+  charAt(p: number) { return this.at(int(p)) ?? ''; }
+  at(p: number) {
+    if (!Number.isInteger(p) || p < 0 || p >= this.length) return undefined;
+    return String.fromCharCode(this.codeUnitAt(p));
+  }
+  codePointAt(p: number) {
+    p = int(p);
+    const a = this.charCodeAt(p);
+    if (Number.isNaN(a)) return undefined;
+    if (high(a)) { const b = this.charCodeAt(p + 1); if (low(b)) return (a - 0xd800) * 1024 + b - 0xdc00 + 0x10000; }
+    return a;
+  }
+  indexOf(needle: string, from = 0) {
+    const n = this.length, len = needle.length;
+    from = clamp(int(from), n);
+    if (!len) return from;
+    if (needle === '\n') {
+      const line = this.lineOf(from);
+      return line <= this.newlines() ? this.lineStart(line + 1) - 1 : -1;
+    }
+    const step = Math.max(2048, len);
+    for (let p = from; p + len <= n; p += step) {
+      const at = this.read(p, Math.min(n, p + step + len - 1)).indexOf(needle);
+      if (at >= 0) return p + at;
+    }
+    return -1;
+  }
+  lastIndexOf(needle: string, from = Infinity) {
+    const n = this.length, len = needle.length;
+    from = clamp(Number.isNaN(from) ? n : int(from), n);
+    if (!len) return from;
+    if (needle === '\n') return this.lineStart(this.lineOf(from + 1)) - 1;
+    const step = Math.max(2048, len);
+    for (let p = Math.min(from, n - len); p >= 0; p -= step) {
+      const start = Math.max(0, p + 1 - step), at = this.read(start, p + len).lastIndexOf(needle);
+      if (at >= 0) return start + at;
+    }
+    return -1;
+  }
+}
+
+// Replace just one range in list coordinates. The leading/trailing masks in
+// the staged body retain their widths as edits change the accessible middle.
+class DraftReader extends ListReader {
+  #list: ExcerptList;
+  #body: Rope;
+  #base: number;
+  #end: number;
+  #head: number;
+  #tail: number;
+  constructor(list: ExcerptList, occ: EdListOccurrence, body: Rope) {
+    super();
+    this.#list = list;
+    this.#body = body;
+    this.#base = occ.base;
+    this.#end = occ.base + occ.end - occ.start;
+    this.#head = occ.lo - occ.start;
+    this.#tail = occ.end - occ.hi;
+  }
+  get length() { return this.#list.length - this.#end + this.#base + this.#body.length; }
+  protected read(from: number, to: number) {
+    if (from >= to) return '';
+    const base = this.#base, len = this.#body.length, end = base + len;
+    let out = '';
+    if (from < base) out = this.#list.slice(from, Math.min(to, base));
+    if (from < end && to > base) {
+      const a = Math.max(0, from - base), b = Math.min(len, to - base);
+      const lo = this.#head, hi = len - this.#tail;
+      if (a < lo) out += ' '.repeat(Math.min(b, lo) - a);
+      if (a < hi && b > lo) out += this.#body.slice(Math.max(a, lo), Math.min(b, hi));
+      if (b > hi) out += ' '.repeat(b - Math.max(a, hi));
+    }
+    if (to > end) {
+      const delta = this.#end - end;
+      out += this.#list.slice(Math.max(from, end) + delta, to + delta);
+    }
+    return out;
+  }
+  protected codeUnitAt(p: number) {
+    const rel = p - this.#base, len = this.#body.length;
+    if (rel < 0) return this.#list.charCodeAt(p);
+    if (rel >= len) return this.#list.charCodeAt(this.#end + rel - len);
+    return rel < this.#head || rel >= len - this.#tail ? 32 : this.#body.charCodeAt(rel);
+  }
+  newlines() { return this.lineOf(Infinity) - 1; }
+  lineOf(p: number) {
+    p = int(p);
+    if (p <= this.#base) return this.#list.lineOf(p);
+    const rel = p - this.#base, len = this.#body.length;
+    let n = this.#list.lineOf(this.#base);
+    if (rel > this.#head) n += this.#body.lineOf(Math.min(len - this.#tail, rel)) - this.#body.lineOf(this.#head);
+    if (rel > len) n += this.#list.lineOf(this.#end + rel - len) - this.#list.lineOf(this.#end);
+    return n;
+  }
+  lineStart(n: number) {
+    n = int(n);
+    if (n <= 1) return 0;
+    const prefix = this.#list.lineOf(this.#base);
+    if (n <= prefix) return this.#list.lineStart(n);
+    const first = this.#body.lineOf(this.#head), len = this.#body.length;
+    const active = this.#body.lineOf(len - this.#tail) - first;
+    let ordinal = n - prefix;
+    if (ordinal > active) {
+      const last = this.#list.lineOf(this.#end);
+      const suffix = Math.min(ordinal - active, this.#list.newlines() + 1 - last);
+      if (suffix) return this.#base + len + this.#list.lineStart(last + suffix) - this.#end;
+      ordinal = active;
+    }
+    return ordinal ? this.#base + this.#body.lineStart(first + ordinal) : this.#list.lineStart(prefix);
+  }
+}
+
+class ExcerptList extends ListReader implements EdExcerptList {
   #pieces: Piece[] = [];
+  #ids = new Map<number, Piece>();
   #owners = new Set<Owner>();
+  #sources?: readonly EdBuffer[];
   #width: Sums;
   #lines: Sums;
   #transient?: { at: number; index: Sums };
   #changed: ((edits: readonly EdExcerptListEdit[]) => void) | null;
 
   constructor(pieces: readonly EdExcerptPiece[], changed: (edits: readonly EdExcerptListEdit[]) => void) {
+    super();
     check(pieces);
     this.#changed = changed;
     this.#width = new Sums(pieces.length);
@@ -161,6 +317,7 @@ class ExcerptList implements EdExcerptList {
         members.add(p);
         p.owner = o;
         p.id = ++nextId;
+        this.#ids.set(p.id, p);
         p.anchors = [source.marker(start, 'before'), source.marker(end, 'after')];
         p.start = start; p.end = end; p.width = end - start;
         clip(p);
@@ -171,7 +328,6 @@ class ExcerptList implements EdExcerptList {
       if (p.lines) this.#lines.add(p.index, p.lines);
     }
   }
-  get flat() { return null; }
   get length() { return this.#width.total; }
   get modified() {
     for (const o of this.#owners) if (o.source.modified) return true;
@@ -182,6 +338,8 @@ class ExcerptList implements EdExcerptList {
     p.anchors = undefined; p.mapped = false;
     const o = p.owner!, members = o.lists.get(this)!;
     p.owner = undefined;
+    this.#sources = undefined;
+    this.#ids.delete(p.id);
     members.delete(p);
     if (!members.size) { o.lists.delete(this); this.#owners.delete(o); }
     if (!o.lists.size) { owners.delete(o.source); done(o); }
@@ -194,22 +352,22 @@ class ExcerptList implements EdExcerptList {
     this.#width = new Sums(0); this.#lines = new Sums(0); this.#transient = undefined;
   }
   notify(edits: readonly EdExcerptListEdit[]) { this.#changed?.(edits); }
-  update(members: Set<Piece>, ops: EdAppliedOp[] | null, retired: boolean): EdExcerptListEdit[] {
+  update(members: Set<Piece>, ops: EdAppliedOp[] | null, retirement?: string, keep?: readonly [number, number]): EdExcerptListEdit[] {
     const edits: EdExcerptListEdit[] = [];
-    this.#transient = undefined;
     // Reverse sets are in view order. The prefix already reflects changes to
     // earlier pieces, so the resulting logical splices are sequential as well.
     for (const p of members) {
       const pos = this.#width.before(p.index), from = edits.length;
       const oldWidth = p.width, oldLines = p.lines;
-      if (retired || !advance(p, ops, pos, edits)) {
-        if (retired) stats.anchorVisits += 2;
+      const intentional = keep !== undefined && p.start === keep[0] && p.end === keep[1];
+      if (retirement || !advance(p, ops, pos, edits, intentional)) {
+        if (retirement) stats.anchorVisits += 2;
         this.#unlink(p);
-        p.literal = unavailable;
-        p.width = unavailable.length;
+        p.literal = retirement ?? unavailable;
+        p.width = p.literal.length;
         p.lines = 0;
         edits.length = from;
-        edits.push([pos, oldWidth, p.width, true]);
+        edits.push([pos, oldWidth, p.width, p.id]);
       }
       if (p.width !== oldWidth) this.#width.add(p.index, p.width - oldWidth);
       if (p.lines !== oldLines) this.#lines.add(p.index, p.lines - oldLines);
@@ -294,70 +452,30 @@ class ExcerptList implements EdExcerptList {
       visit(source, source ? local : 0, view, len);
     });
   }
-  slice(a = 0, b = Infinity) {
+  protected read(from: number, to: number) {
     let out = '';
-    this.#runs(sliceGap(a, this.length), sliceGap(b, this.length), (p, source, local, _view, len) => {
+    this.#runs(from, to, (p, source, local, _view, len) => {
       stats.visibleUnits += len; stats.spanVisits++;
       out += source ? source.rope.slice(local, local + len) : p.literal?.slice(local, local + len) ?? ' '.repeat(len);
     });
     return out;
   }
-  substring(a: number, b = Infinity) {
-    a = clamp(int(a), this.length); b = clamp(int(b), this.length);
-    return a <= b ? this.slice(a, b) : this.slice(b, a);
-  }
-  toString() { return this.slice(); }
-  valueOf() { return this.toString(); }
-  charCodeAt(p: number) {
-    p = int(p);
-    if (p < 0 || p >= this.length) return NaN;
+  protected codeUnitAt(p: number) {
     const i = this.#width.find(p), piece = this.#pieces[i], at = p - this.#width.before(i);
     if (piece.literal !== undefined) return piece.literal.charCodeAt(at);
     const o = piece.owner!, q = piece.start + at;
     return q >= piece.lo && q < piece.hi && readable(o) ? o.rope.charCodeAt(q) : 32;
   }
-  charAt(p: number) { return this.at(int(p)) ?? ''; }
-  at(p: number) {
-    if (!Number.isInteger(p) || p < 0 || p >= this.length) return undefined;
-    return String.fromCharCode(this.charCodeAt(p));
-  }
-  codePointAt(p: number) {
-    p = int(p);
-    const a = this.charCodeAt(p);
-    if (Number.isNaN(a)) return undefined;
-    if (high(a)) { const b = this.charCodeAt(p + 1); if (low(b)) return (a - 0xd800) * 1024 + b - 0xdc00 + 0x10000; }
-    return a;
-  }
-  indexOf(needle: string, from = 0) {
-    const n = this.length, len = needle.length;
-    from = clamp(int(from), n);
-    if (!len) return from;
-    if (needle === '\n') {
-      const line = this.lineOf(from);
-      return line <= this.newlines() ? this.lineStart(line + 1) - 1 : -1;
-    }
-    const step = Math.max(2048, len);
-    for (let p = from; p + len <= n; p += step) {
-      const at = this.slice(p, Math.min(n, p + step + len - 1)).indexOf(needle);
-      if (at >= 0) return p + at;
-    }
-    return -1;
-  }
-  lastIndexOf(needle: string, from = Infinity) {
-    const n = this.length, len = needle.length;
-    from = clamp(Number.isNaN(from) ? n : int(from), n);
-    if (!len) return from;
-    if (needle === '\n') return this.lineStart(this.lineOf(from + 1)) - 1;
-    const step = Math.max(2048, len);
-    for (let p = Math.min(from, n - len); p >= 0; p -= step) {
-      const start = Math.max(0, p + 1 - step), at = this.slice(start, p + len).lastIndexOf(needle);
-      if (at >= 0) return start + at;
-    }
-    return -1;
-  }
 
-  location(p: number, side?: 'left' | 'right') {
-    if (!Number.isSafeInteger(p) || p < 0 || p > this.length || splitGap(this, p)) return null;
+  #validGap(p: number) {
+    return Number.isSafeInteger(p) && p >= 0 && p <= this.length && !splitGap(this, p);
+  }
+  #atGap<T>(p: number, side: Side | undefined, read: (piece: Piece, base: number, p: number) => T, emptyId?: number) {
+    if (!this.#validGap(p)) return null;
+    if (emptyId !== undefined) {
+      const piece = this.#ids.get(emptyId);
+      if (piece && accessibleEmpty(piece) && this.#width.before(piece.index) === p) return read(piece, p, p);
+    }
     const left = (side ?? (p === this.length ? 'left' : 'right')) === 'left';
     const at = left ? p - 1 : p;
     const i = at >= 0 && at < this.length ? this.#width.find(at) : left ? 0 : this.#pieces.length - 1;
@@ -365,8 +483,35 @@ class ExcerptList implements EdExcerptList {
     if (!o || !piece.mapped || !readable(o)) return null;
     const base = this.#width.before(i), pos = piece.start + p - base, ch = piece.start + at - base;
     if (piece.width ? ch < piece.lo || ch >= piece.hi : p !== base) return null;
-    return splitGap(o.rope, pos) ? null : { source: o.source, pos, id: piece.id };
+    return splitGap(o.rope, pos) ? null : read(piece, base, p);
   }
+  location(p: number, side?: Side) { return this.#atGap(p, side, locate); }
+  occurrenceAt(p: number, side?: Side, emptyId?: number) { return this.#atGap(p, side, describe, emptyId); }
+  occurrence(id: number) {
+    const piece = this.#ids.get(id);
+    return piece?.mapped && readable(piece.owner!)
+      ? describe(piece, this.#width.before(piece.index)) : null;
+  }
+  emptyOccurrenceAt(p: number, side: Side = 'right') {
+    if (!this.#validGap(p)) return null;
+    let i = p ? this.#width.find(p - 1) + 1 : 0;
+    if (this.#width.before(i) !== p) return null;
+    let last: Piece | undefined;
+    for (; i < this.#pieces.length && !this.#pieces[i].width; i++) {
+      const piece = this.#pieces[i];
+      if (!accessibleEmpty(piece)) continue;
+      if (side === 'right') return describe(piece, p);
+      last = piece;
+    }
+    return last ? describe(last, p) : null;
+  }
+  sources() {
+    if (this.#sources) return this.#sources;
+    const seen = new Set<EdBuffer>();
+    for (const piece of this.#pieces) if (piece.owner) seen.add(piece.owner.source);
+    return this.#sources = Object.freeze([...seen]);
+  }
+  draftReader(occ: EdListOccurrence, body: Rope): EdTextReader { return new DraftReader(this, occ, body); }
   positions(source: EdBuffer, p: number) {
     const o = owners.get(source), members = o?.lists.get(this), out: number[] = [];
     if (!o || !members || !readable(o) || !Number.isSafeInteger(p) || p < 0 || p > o.length || splitGap(o.rope, p)) return out;
@@ -380,7 +525,7 @@ class ExcerptList implements EdExcerptList {
 
 // Keep published bounds distinct from the ordinary markers: the latter can have
 // moved before publication, and undo can restore their exact pre-splice gaps.
-function advance(p: Piece, ops: EdAppliedOp[] | null, base: number, edits: EdExcerptListEdit[]) {
+function advance(p: Piece, ops: EdAppliedOp[] | null, base: number, edits: EdExcerptListEdit[], intentional: boolean) {
   const o = p.owner!, r = o.rope, s = p.anchors![0].pos, e = p.anchors![1].pos;
   let start = p.start, end = p.end;
   const firstEdit = edits.length, oldLo = p.lo - start, oldHi = p.hi - start;
@@ -390,7 +535,8 @@ function advance(p: Piece, ops: EdAppliedOp[] | null, base: number, edits: EdExc
     const del = removed.length, ins = inserted.length, stop = at + del, delta = ins - del;
     // Once an outside edit destroys the entire occurrence, later edits (even
     // undo) cannot prove that text at that position is the same occurrence.
-    if (del && (start === end ? at < start && stop > end : at <= start && stop >= end)) return false;
+    if (del && (start === end ? at < start && stop > end : at <= start && stop >= end) &&
+        !(intentional && at === start && stop === end)) return false;
     const a = start < at ? start : start > stop || del && start === stop ? start + delta : at;
     const b = end < at ? end : end >= stop ? end + delta : at + ins;
     const from = Math.max(start, at), gone = Math.max(0, Math.min(end, stop) - from);
@@ -412,19 +558,26 @@ function advance(p: Piece, ops: EdAppliedOp[] | null, base: number, edits: EdExc
   return true;
 }
 
-function tell(o: Owner, ops: EdAppliedOp[] | null, retired: boolean) {
+function tell(o: Owner, ops: EdAppliedOp[] | null, retirement?: string, id?: number) {
+  let keep: readonly [number, number] | undefined;
+  if (id !== undefined) outer: for (const members of o.lists.values()) for (const p of members) {
+    // Capture the bounds before any occurrence (in this or another list) moves.
+    if (p.id === id) { keep = [p.start, p.end]; break outer; }
+  }
   const notices: [ExcerptList, EdExcerptListEdit[]][] = [];
-  for (const [list, members] of o.lists) notices.push([list, list.update(members, ops, retired)]);
+  for (const [list, members] of o.lists) notices.push([list, list.update(members, ops, retirement, keep)]);
   // Every set of source spans is coherent before any observer can read them.
   for (const [list, edits] of notices) list.notify(edits);
 }
-function release(source: EdBuffer) {
+function release(source: EdBuffer, merged = false) {
   const o = owners.get(source);
   if (!o) return;
   done(o);
-  tell(o, null, true);
+  tell(o, null, merged ? `[unavailable: ${source.name.replace(/[\r\n]+/g, ' ')} merged on disk; refresh]` : unavailable);
 }
 function changed(source: EdBuffer, ops: EdAppliedOp[] | null) {
+  const id = ops ? authorized.get(ops) : undefined;
+  if (id !== undefined) authorized.delete(ops!);
   const o = owners.get(source);
   if (!o) return;
   if (source.rope !== o.rope) { release(source); return; }
@@ -439,11 +592,12 @@ function changed(source: EdBuffer, ops: EdAppliedOp[] | null) {
   if (length !== source.rope.length) { release(source); return; }
   o.version = source.ver; o.length = length;
   done(o);
-  tell(o, count ? ops : null, false);
+  tell(o, count ? ops : null, undefined, count ? id : undefined);
 }
 
 globalThis.EdExcerptLists = {
   limits, stats, release, changed,
+  authorize: (ops, id) => { authorized.set(ops, id); },
   create: (pieces, onChange) => new ExcerptList(pieces, onChange),
   has: source => owners.has(source),
   pending(source) {

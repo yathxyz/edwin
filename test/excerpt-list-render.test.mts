@@ -124,6 +124,27 @@ test('model rows preserve source faces and UTF-16 hit positions on clipped and r
   assert.equal(shifted.car, a); assert.equal(shifted.cdr, next + 6);
 });
 
+test('clicking the separator clears left-end edit affinity; the modeline names dirty owners', async () => {
+  let model: Edwin;
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 8 }), draw: (m: Edwin) => { model = m; } } });
+  try {
+    Ed.selectFrame(frame); frame.focused = true;
+    const a = Ed.getBufferCreate('left.txt'), b = Ed.getBufferCreate('right.txt');
+    a.text = 'aa'; b.text = 'bb';
+    const view = Ed.makeExcerptList('hits', [{ source: a, start: 0, end: 2 }, '|', { source: b, start: 0, end: 2 }]);
+    frame.showBuffer(view); ed.eval('(evil-emacs-state) (set! display-line-numbers #f)');
+    frame.setPoint(1); await ed.keys('C-f'); await ed.type('x'); Ed.render();
+    assert.equal(view.text, 'aax|bb');
+    assert.ok(model.lines.some((s: Edwin[]) => s.map(c => c.text).join('').includes('left.txt: modified')));
+    const separator = model.lines[0].map((s: Edwin) => s.text).join('').indexOf('|');
+    Ed.display.input(frame, { type: 'mouse', action: 'down', x: separator, y: 0, button: 0 });
+    Ed.display.input(frame, { type: 'mouse', action: 'up', x: separator, y: 0, button: 0 });
+    await ed.type('y');
+    assert.match(Ed.E.echo, /excerpt|separator/i);
+    assert.equal(a.text, 'aax'); assert.equal(b.text, 'bb');
+  } finally { Ed.deleteFrame(frame); }
+});
+
 test('a cold multi-MiB owner and an exceptional projected line have bounded redisplay work', () => {
   const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 76, rows: 14 }), draw() {} } });
   const b = Ed.getBufferCreate('excerpt long source.scm');

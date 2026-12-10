@@ -27,7 +27,7 @@ See [Markdown editing and notes](docs/markdown.md) for outline commands, links, 
 See [performance measurements](docs/performance.md) for the private text, redisplay, startup and replication benchmarks, baseline distributions and trade-offs.
 See [parallel Scheme and editor jobs](docs/threads.md) for the worker API, revisioned edits, and multicore benchmarks.
 
-## Read-only excerpt lists
+## Live excerpt lists
 
 After a structured `grep` finishes, press `C-c C-l` in `*grep*` to read the matches as live source text.
 `RET` visits the source at point. `C-c C-l` replaces the current 80-hit page with the next;
@@ -37,8 +37,14 @@ This is separate from `C-c C-p`, which stages edits to grep results.
 For a reading list, select a region and run `M-x excerpt-list-add-region`. Repeat in the desired
 order, including repeated regions or regions in other buffers, then run `M-x excerpt-list-open`.
 If a queued source changes before opening, use `M-x excerpt-list-clear` and select again.
-Opened lists follow source edits. Copy across excerpts and separators, but visit the source to edit,
-undo or save. Killing a source or reloading it does not point an old entry at a replacement.
+Edit within one hit; repeats update together. Copy can cross separators, but edits cannot, even
+between adjacent hits from the same file. At a shared endpoint, motion from inside the hit keeps
+that side. `M-x excerpt-list-focus-left` and `excerpt-list-focus-right` choose a side explicitly.
+Undo and redo act on the source under point. If its next group reaches hidden text, visit the
+source instead. `C-c C-s` saves only the source at point, **including** hidden edits; `C-x C-s`
+asks before saving the distinct dirty sources in display order. A conflict stops the remaining
+saves; earlier successful writes stand. Closing the list saves nothing. Shared sources are
+view-only. Killing or reloading a source never retargets an old hit; refresh to select it again.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 

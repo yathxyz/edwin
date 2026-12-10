@@ -27,7 +27,8 @@ const PATH = /[^\s"'()\[\]{}<>`]/u;
 function pathPrefixAt(b: EdBuffer): CompletePrefix | null {
   const t = b.rope;
   let s = b.pt;
-  while (s > 0 && PATH.test(t.at(s - 1)!)) s--;
+  const floor = b.restriction?.s ?? 0;
+  while (s > floor && PATH.test(t.at(s - 1)!)) s--;
   let text = t.slice(s, b.pt);
   const k = Math.max(text.lastIndexOf(':'), text.lastIndexOf('='));
   if (k >= 0) { s += k + 1; text = text.slice(k + 1); }
@@ -101,7 +102,7 @@ function candidates(b: EdBuffer, prefix: string) {
   const seen = new Map<string, number>();
   for (const w of nearWords(b, re)) seen.set(w, 0);
   for (const buf of E.buffers) {
-    if (buf.name.startsWith(' ')) continue;
+    if (buf.name.startsWith(' ') || buf.excerptList) continue;
     const d = buf === b ? 1 : 1e9;
     P.wordsWithPrefix(P.wordsIn(buf, symbolChar(buf).source), lower, (w: string) => { if (!seen.has(w)) seen.set(w, d); });
   }
@@ -122,6 +123,8 @@ function candidates(b: EdBuffer, prefix: string) {
   return out.slice(0, 200);
 }
 function open(b: EdBuffer, auto: boolean, min?: number) {
+  const display = Ed.listLanguageDisplay(b) ?? (b.excerptList ? b : null);
+  if (display) return openList(display, auto, min ?? 1);
   const r = completionAt(b, min || 1);
   if (!r) { close(); return false; }
   const popup = show(r.p.start, r.p.text, r.cs, auto, b);
@@ -146,6 +149,33 @@ function open(b: EdBuffer, auto: boolean, min?: number) {
       break;
     }
   }
+  return true;
+}
+function openList(display: EdBuffer, auto: boolean, min: number) {
+  const valid = Ed.captureListTarget(display), occurrence = Ed.listOccurrence(display), point = display.pt;
+  const found = valid && occurrence && Ed.readListLanguage(display, (reader, map) => {
+    const r = completionAt(reader, min);
+    return r && { ...r, reader, start: map(r.p.start), end: reader.pt };
+  });
+  if (!found || !valid || !occurrence) { close(); return false; }
+  const { p, cs, reader, start, end } = found, mode = occurrence.source.mode;
+  show(start, p.text, cs.map(c => ({ ...c, apply: view => {
+    const check = () => {
+      if (view !== display || !valid() || occurrence.source.mode !== mode)
+        return signal('user-error', 'Completion cancelled: the excerpt or point changed');
+    };
+    check();
+    const ops: EdEditOp[] = [[start, point - start, c.text]];
+    const plan = reader.excerpt ? Ed.planListFenceOps(display, reader, [[p.start, end - p.start, c.text]]) : null;
+    Ed.applyCheckedListOps(display, plan?.ops ?? ops, () => {
+      if (occurrence.source.mode !== mode) return signal('user-error', 'Completion cancelled: the language changed');
+    });
+    const caret = plan?.point(p.start + c.text.length) ?? start + c.text.length;
+    Ed.afterTextPublication(display, () => {
+      display.pt = caret;
+      if (E.sel?.buffer === display) E.sel.pt = caret;
+    });
+  } })), auto, display);
   return true;
 }
 /* The popup over CANDS, completing the text from START (PREFIX) to point. */
@@ -194,7 +224,7 @@ let source: CompleteSource | null = null;
 function atPoint(b: EdBuffer): boolean | Promise<boolean> {
   const local = () => {
     if (!open(b, false)) return false;
-    if (E.corfu!.cands.length === 1) accept();
+    if (E.corfu!.cands.length === 1 && !Ed.listLanguageDisplay(b)) accept();
     return true;
   };
   const r = source ? source.ask(b) : null;

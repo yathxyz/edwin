@@ -693,10 +693,16 @@ type EdTextReader = Pick<Rope, 'length' | 'toString' | 'valueOf' | 'charCodeAt' 
 
 /* Ordered, read-only UTF-16 slices of ordinary live buffers and synthetic text. */
 type EdExcerptPiece = string | { source: EdBuffer; start: number; end: number };
-type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, retired?: true];
+type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, retiredId?: number];
+type EdListOccurrence = { source: EdBuffer; id: number; start: number; end: number; base: number; lo: number; hi: number };
 interface EdExcerptList extends EdTextReader {
   readonly modified: boolean;
   location(p: number, side?: 'left' | 'right'): { source: EdBuffer; pos: number; id: number } | null;
+  occurrence(id: number): EdListOccurrence | null;
+  occurrenceAt(p: number, side?: 'left' | 'right', emptyId?: number): EdListOccurrence | null;
+  emptyOccurrenceAt(p: number, side?: 'left' | 'right'): EdListOccurrence | null;
+  sources(): readonly EdBuffer[];
+  draftReader(occ: EdListOccurrence, body: Rope): EdTextReader;
   positions(source: EdBuffer, p: number): number[];
   spans(from: number, to: number, visit: (source: EdBuffer | null, sourceStart: number, viewStart: number, length: number) => void): void;
   dispose(): void;
@@ -708,8 +714,9 @@ declare var EdExcerptLists: {
   create(pieces: readonly EdExcerptPiece[], changed: (edits: readonly EdExcerptListEdit[]) => void): EdExcerptList;
   has(source: EdBuffer): boolean;
   pending(source: EdBuffer): void;
+  authorize(ops: EdAppliedOp[], id: number): void;
   changed(source: EdBuffer, ops: EdAppliedOp[] | null): void;
-  release(source: EdBuffer): void;
+  release(source: EdBuffer, merged?: boolean): void;
 };
 interface EdRopeWindow extends EdPhysicalText {
   readonly local: Rope;
@@ -986,7 +993,7 @@ interface EdBuffer extends SchemeForeign {
   /* the visited file's stamp as the buffer last read or wrote it (host.files.stamp), and one a save over it
      was allowed for, a version auto-revert could not read or merge, and whether a look found the file gone
      since; absent when the file is not looked at (editor-prims.ts) */
-  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean };
+  disk?: { stamp: string | null; ok?: string; seen?: string; conflict?: string; gone?: boolean; merged?: boolean };
   /* The filesystem authority and directory associated with a directory view. */
   directory?: EdDirectoryContext;
   /* the visited file's EditorConfig properties, as last read (editorconfig.ts) */
@@ -1532,6 +1539,8 @@ interface EdHistoryOwner {
 
 /* ---------- editor: hooks (Ed.hooks) ----------
    The seams other files plug into; editor-core calls each when set. Several files chain the previous one. */
+interface EdFormatSaveApproval { source: EdBuffer; check: () => void; changed: () => void }
+
 interface EdHooks {
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
@@ -1590,7 +1599,7 @@ interface EdHooks {
   aiReview?: (kind: string, prompt: string, preview: string, cancel: EdPromptCancel) => Promise<{ review: true; approved: boolean }>;
   /* before the command NAME runs from the command loop with ARGS: when it saves buffers in format-on-save-mode,
      their formatting, giving what to say once the command is done (format.ts); else null */
-  formatOnSave?: ((name: string, args: SchemeValue[]) => Promise<() => void> | null) | null;
+  formatOnSave?: ((name: string, args: SchemeValue[], approved?: EdFormatSaveApproval) => Promise<() => void> | null) | null;
   /* the keymaps of B's Evil state, ahead of the mode's */
   stateMaps?: ((b: EdBuffer) => EdKeymap[]) | null;
   canSelfInsert?: ((b: EdBuffer) => boolean) | null;
@@ -1760,6 +1769,16 @@ interface EdApi {
   getBufferCreate(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer;
+  listOccurrence(b: EdBuffer): EdListOccurrence | null;
+  captureListTarget(b: EdBuffer, exactPoint?: boolean): (() => boolean) | null;
+  captureListWindow(b: EdBuffer): () => boolean;
+  focusListSide(b: EdBuffer, side: 'left' | 'right'): void;
+  applyCheckedListOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
+  openListCursorDraft(b: EdBuffer, initial: EdCursorPosition[]): EdListCursorDraft;
+  listLanguageDisplay(b: EdBuffer): EdBuffer | null;
+  readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
+  planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
+  checkListSave(b: EdBuffer): void;
   excerptSourceToken(source: EdBuffer): number;
   observeFence(source: EdBuffer, bounds: EdFenceBody, changed: (view: EdBuffer, available: boolean) => void): EdBuffer;
   inputGeneration(): number;
@@ -1896,7 +1915,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[]): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -2004,7 +2023,7 @@ interface EdApi {
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
-  yesOrNo(prompt: string): Promise<boolean>;
+  yesOrNo(prompt: string, validate?: () => void): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];

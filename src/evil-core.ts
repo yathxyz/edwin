@@ -82,6 +82,12 @@ function setState(b: EdBuffer, s: EdEvilState) {
 }
 function clampNormal(b: EdBuffer) {
   const t = b.rope;
+  // Empty slots and endpoint affinity in a composition are real insertion
+  // points. Normal-state clamping must not put them on another occurrence.
+  if (b.excerptList) {
+    const o = Ed.listOccurrence(b);
+    if (o && b.pt === o.base + o.lo - o.start) return;
+  }
   if (b.pt === t.length && t.length && t.at(t.length - 1) === '\n') b.pt = bol(t, t.length - 1);
   if (b.pt > 0 && (b.pt === t.length || t.at(b.pt) === '\n') && b.pt > bol(t, b.pt)) b.pt--;
 }
@@ -865,8 +871,18 @@ CMD('evil-execute-macro', async () => [E.prefixArg === null ? 1 : Ed.prefixNumer
   });
 
 /* ---------- undo, marks and jumps ---------- */
-CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b); clampNormal(b); return false; });
-CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => { const b = cur(); for (let k = 0; k < optNum(n, 1); k++) Ed.redoStep(b); clampNormal(b); return false; });
+CMD('evil-undo', '<c>', '&optional COUNT', 'Undo COUNT changes.', ([n]: SchemeValue[]) => {
+  const b = cur();
+  for (let k = 0; k < optNum(n, 1); k++) Ed.undoStep(b);
+  if (!b.excerptList) clampNormal(b);
+  return false;
+});
+CMD('evil-redo', '<c>', '&optional COUNT', 'Redo COUNT changes.', ([n]: SchemeValue[]) => {
+  const b = cur();
+  for (let k = 0; k < optNum(n, 1); k++) Ed.redoStep(b);
+  if (!b.excerptList) clampNormal(b);
+  return false;
+});
 function pushJump(b: EdBuffer, pos: number) {
   const t = b.rope, ln = lineNo(t, pos);
   const js: (EdMarker | number)[] = b.jumps.filter(j => lineNo(t, j.pos!) !== ln);

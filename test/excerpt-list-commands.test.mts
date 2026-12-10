@@ -7,7 +7,7 @@ import { excerptFixture } from './excerpt-fixture.mts';
 const { ed, Ed, E, L, ev, command, paste, groups } = await excerptFixture();
 const file = (name: string) => join(Ed.host.files.cwd, name);
 
-test('neither commands, bulk edits, writable overrides nor save hooks get authority over an excerpt list', async () => {
+test('no file identity, dirty flag override or writable override can cross from one occurrence into another', async () => {
   const aFile = file('a.txt'), bFile = file('b.txt'), output = file('out.txt');
   writeFileSync(aFile, 'shown-hidden'); writeFileSync(bFile, 'context');
   const a = L.call('find-file', [aFile]), b = L.call('find-file', [bFile]);
@@ -25,15 +25,18 @@ test('neither commands, bulk edits, writable overrides nor save hooks get author
       (define (count-list-save) (set! saves-from-list (+ saves-from-list 1)))
       (add-hook! 'before-save-hook count-list-save)`);
   try {
-    for (const expression of ['(parameterize ((inhibit-read-only #t)) (insert "NO"))', '(delete-region 3 10)',
-      '(apply-buffer-edits! #(#(3 4 "x") #(9 10 "y")))', '(set-buffer-modified-p #f)', '(set-buffer-read-only! #f)',
+    // Narrowed point is in A. Disabling read-only never authorizes a
+    // cross-piece edit, including across two ordinary source buffers.
+    ev('(set-buffer-read-only! #f)');
+    for (const expression of ['(parameterize ((inhibit-read-only #t)) (delete-region 3 10))',
+      '(apply-buffer-edits! #(#(3 4 "x") #(9 10 "y")))', '(set-buffer-modified-p #f)',
       `(write-region #f #f ${JSON.stringify(output)})`, `(write-file ${JSON.stringify(output)})`,
-      `(evil-write ${JSON.stringify(output)} #t)`, '(evil-write #f #t)']) {
-      assert.throws(() => ev(expression), /read.only|not editable/i, expression);
+      `(evil-write ${JSON.stringify(output)} #t)`]) {
+      assert.throws(() => ev(expression), /excerpt|source|occurrence|write/i, expression);
     }
-    for (const name of ['undo', 'undo-redo', 'save-buffer', 'write-file']) {
+    for (const name of ['undo', 'undo-redo', 'write-file']) {
       await command(name);
-      assert.match(E.echo, /read.only/i, name); assert.ok(!E.mini, name);
+      assert.match(E.echo, /source|excerpt|newest|a\.txt/i, name); assert.ok(!E.mini, name);
     }
     assert.equal(ev('saves-from-list'), 0);
     assert.equal(v.text, 'shown + ont');
@@ -101,4 +104,19 @@ test('search reports use a live excerpt list but replacing commands refuse even 
   assert.equal(v.text, 'hit here\n---\nhit here\n');
   assert.equal(a.text, before);
   assert.equal(groups(a), history);
+});
+
+test('retiring an empty or left-focused endpoint does not move typing into its neighbour', async () => {
+  for (const width of [0, 3]) {
+    const a = Ed.getBufferCreate(`retired-${width}`), b = Ed.getBufferCreate(`neighbour-${width}`);
+    a.text = 'abc'; b.text = 'NEXT';
+    const v = Ed.makeExcerptList('joined', [{ source: a, start: 0, end: width }, { source: b, start: 0, end: 4 }]);
+    Ed.setWindowBuffer(v); ev('(evil-emacs-state)'); v.pt = width;
+    await command('excerpt-list-focus-left');
+    Ed.releaseExcerpt(a);
+    await paste('!');
+    assert.equal(b.text, 'NEXT');
+    assert.equal(v.text, '[unavailable]NEXT');
+    assert.match(E.echo, /excerpt|live source/i);
+  }
 });

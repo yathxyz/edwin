@@ -652,8 +652,8 @@ C-c C-k aborts the rebase."
 (define-key grep-edit-mode-map "C-x C-s" 'grep-edit-finish)
 (define-key grep-edit-mode-map "C-c C-k" 'grep-edit-abort)
 
-(define-derived-mode excerpt-list-mode special-mode "Live Excerpts"
-  "Read selections from their live source buffers. RET visits the source at point."
+(define-derived-mode excerpt-list-mode text-mode "Live Excerpts"
+  "Edit live source excerpts. RET visits the origin. C-x C-s confirms a save of dirty source files; C-c C-s saves just the source at point."
   #f)
 (defvar-local excerpt-list--grep-page #f)
 (defvar excerpt-list--draft '())
@@ -700,7 +700,7 @@ C-c C-k aborts the rebase."
 (define-command (grep-open-live-excerpts)
   "Open the first page of live match excerpts from this completed structured grep (C-c C-l).
 RET on a match visits its source; C-c C-l loads the next page, C-c C-r reruns the same search.
-Changed or unverifiable hits are shown as unavailable. The excerpt list is read-only."
+Edits apply to the source under point. Changed or unverifiable hits are shown as unavailable."
   (let ((from (current-buffer)))
     (%call-with-editor-io-or-defer excerpt-list--show-grep from (selected-window)
                                    (%grep-excerpt-search from) 0 #f)))
@@ -749,7 +749,7 @@ Source edits before opening invalidate their queued ranges; open with excerpt-li
   (message "Excerpt queue cleared"))
 
 (define-command (excerpt-list-open)
-  "Open a read-only reading list from the queued regions in their original order, then clear the queue.
+  "Open an editable reading list from the queued regions in their original order, then clear the queue.
 RET visits the source at point. If a queued region became stale, clear the queue and select it again."
   (when (null? excerpt-list--draft) (user-error "No queued regions; use excerpt-list-add-region"))
   (let ((live (buffer-list)))
@@ -773,6 +773,8 @@ RET visits the source at point. If a queued region became stale, clear the queue
 (define-key grep-mode-map "C-c C-l" 'grep-open-live-excerpts)
 (define-key excerpt-list-mode-map "RET" 'excerpt-list-go-to-origin)
 (define-key excerpt-list-mode-map "C-c C-l" 'excerpt-list-load-more)
+(define-key excerpt-list-mode-map "C-c C-s" 'save-source-at-point)
+(define-key excerpt-list-mode-map "C-x C-s" 'save-buffer)
 (define-key excerpt-list-mode-map "C-c C-r" 'excerpt-list-refresh)
 
 ;; *xref* (src/lsp.ts), out of Evil and in Emacs state: RET visits the row at point, o shows it

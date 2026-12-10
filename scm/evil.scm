@@ -1236,7 +1236,7 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
   (interactive "<!>")
   (cond ((pair? (cdr (window-list))) (delete-window))
         ((can-kill-emacs?) (evil--quit-program force 0))
-        ((and (buffer-modified?) (not force))
+        ((and (not (excerpt-list-buffer?)) (buffer-modified?) (not force))
          (user-error "E37: No write since last change (add ! to override)"))
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
@@ -1278,17 +1278,17 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
 (evil-define-command (evil-save-and-quit)
   "Save, then close this buffer (:wq)."
   #:no-repeat
-  (if (brain-note-buffer?)
-      (%brain-note-save-and-quit)
-      (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f)))))
+  (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
+        ((brain-note-buffer?) (%brain-note-save-and-quit))
+        (else (%after-file-save (evil-write #f #f) (lambda () (evil-quit #f))))))
 
 (evil-define-command (evil-save-modified-and-close)
   "Save if there are changes, then close this buffer (:x and ZZ)."
   #:no-repeat
-  (if (brain-note-buffer?)
-      (%brain-note-save-and-quit)
-      (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
-                        (lambda () (evil-quit #f)))))
+  (cond ((excerpt-list-buffer?) (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
+        ((brain-note-buffer?) (%brain-note-save-and-quit))
+        (else (%after-file-save (when (and (or (buffer-file-name) (excerpt-buffer?)) (buffer-modified?)) (save-buffer))
+                                (lambda () (evil-quit #f))))))
 
 (evil-define-command (evil-quit-without-saving)
   "Close this buffer, dropping changes (ZQ)."
@@ -1298,6 +1298,8 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
 (evil-define-command (evil-write-all)
   "Save every buffer that visits a file and has changes (:wa)."
   #:no-repeat
+  (when (excerpt-list-buffer?)
+    (user-error "Use :w to confirm saving the sources, then :q to close the excerpt list"))
   (let loop ((files (modified-file-buffers)) (n 0))
     (if (null? files)
         (message "Saved ~a buffer~a" n (if (= n 1) "" "s"))
@@ -1709,7 +1711,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "RET" 'evil-buffer-menu-visit)
 
 (set! evil-motion-state-modes (append evil-motion-state-modes '(git-status-mode git-log-mode git-revision-mode git-blame-mode
-                                                                jj-log-mode jj-change-mode excerpt-list-mode)))
+                                                                jj-log-mode jj-change-mode)))
 
 ;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
 ;; the section at point, g r reads the repository again, C-j and C-k step
@@ -1895,8 +1897,13 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "C-c C-p" 'grep-change-to-grep-edit-mode
   "C-c C-l" 'grep-open-live-excerpts)
 (evil-define-key 'motion 'excerpt-list-mode
+  "q" 'quit-window
   "RET" 'excerpt-list-go-to-origin
   "C-c C-l" 'excerpt-list-load-more
+  "C-c C-s" 'save-source-at-point
+  "C-x C-s" 'save-buffer
+  "Z Z" 'evil-save-modified-and-close
+  "Z Q" 'evil-quit-without-saving
   "C-c C-r" 'excerpt-list-refresh
   "g r" 'excerpt-list-refresh)
 (evil-define-key '(normal insert visual) 'grep-edit-mode

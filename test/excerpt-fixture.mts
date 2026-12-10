@@ -13,7 +13,7 @@ export async function excerptFixture() {
   Ed.host.files = { cwd: dir, resolve: path, truename: path, label: basename, list: () => [], exists: (n: string) => existsSync(path(n)),
     read: (n: string) => existsSync(path(n)) ? readFileSync(path(n), 'utf8') : null,
     write: (n: string, text: string) => writeFileSync(path(n), text) };
-  after(() => rmSync(dir, { recursive: true, force: true }));
+  after(() => { ev('(global-auto-revert-mode 0)'); rmSync(dir, { recursive: true, force: true }); });
   ev('(set! corfu-auto #f) (set! require-final-newline #f)');
   const command = (name: string) => ed.keys(`<cmd:${name}>`);
   const paste = (s: string) => { E.pasteText = s; return command('clipboard-yank'); };

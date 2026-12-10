@@ -119,11 +119,11 @@ function keepLines(b: EdBuffer, old: string) {
    words on what was left). */
 interface FormatResult { changed: boolean; failed: boolean; msg: string }
 
-async function runFormatter(b: EdBuffer, onSave = false): Promise<FormatResult> {
+async function runFormatter(b: EdBuffer, onSave = false, approved?: EdFormatSaveApproval): Promise<FormatResult> {
   // Unknown fence languages have no inline facade. The explicit command still
   // cannot hand their note to a formatter; an intentional file save can.
   const body = !onSave && !b.excerpt && H.fenceBody?.(b, b.pt);
-  if (b.excerpt || body && b.pt >= body.start && b.pt < body.close)
+  if (b.excerpt || b.excerptList || body && b.pt >= body.start && b.pt < body.close)
     signal('user-error', 'Visit the source outside the fence to run a file formatter');
   const why = Ed.proc.refusal();
   if (why) signal('process-error', `format-buffer: ${why}`);
@@ -142,6 +142,7 @@ async function runFormatter(b: EdBuffer, onSave = false): Promise<FormatResult> 
   const cwd = dir || '/', ver = b.ver, visited = b.file;
   if (!await Ed.proc.requestProjectTrust(cwd)) return { changed: false, failed: true, msg: `Formatting skipped: the project is untrusted` };
   const launch = await Ed.proc.toolFor(args, cwd, { requireTrust: true });
+  approved?.check();
   if (b.file !== visited || Ed.changedSince(b, ver) || !E.buffers.includes(b))
     return { changed: false, failed: true, msg: `${b.name} changed before ${prog} started` };
   const text = b.text;
@@ -164,12 +165,14 @@ async function runFormatter(b: EdBuffer, onSave = false): Promise<FormatResult> 
   if (b.file !== visited) return left(`${b.name} changed its visited file while ${prog} ran`);
   if (Ed.changedSince(b, ver)) return left(`${b.name} changed while ${prog} ran`);
   if (result === text) return { changed: false, failed: false, msg: `${b.name} is formatted already (${prog})` };
+  approved?.check();
   Ed.checkRO(b);
   const before = b !== E.current && !b.shared ? Ed.snap(b) : null;
   const keep = keepLines(b, text), applied = Ed.applyLineDiff(b, result);
   keep(applied, result);
   if (applied.length) b.modified = true;
   if (before) Ed.recordUndo(b, before, false);
+  approved?.changed();
   return { changed: true, failed: false, msg: `Formatted ${b.name} with ${prog}` };
 }
 
@@ -208,12 +211,12 @@ const formatsOnSave = (b: EdBuffer) => L.truthy(Ed.localValue(b, MODE_VAR)) && b
   && formatters.has(b.mode) && localFile(b) !== null && Ed.proc.available();
 
 /* Formats each of BS in turn; what failed is said by the function it gives, called once the save is done. */
-async function beforeSave(bs: EdBuffer[]): Promise<() => void> {
+async function beforeSave(bs: EdBuffer[], approved?: EdFormatSaveApproval): Promise<() => void> {
   const why: string[] = [];
   for (const b of bs) {
     if (!E.buffers.includes(b) || !formatsOnSave(b)) continue;
     try {
-      const r = await runFormatter(b, true);
+      const r = await runFormatter(b, true, approved);
       if (r.failed) why.push(`${r.msg}; ${b.name} is saved as it was`);
     } catch (e) {
       if (L.isQuit(e)) throw e;
@@ -222,7 +225,9 @@ async function beforeSave(bs: EdBuffer[]): Promise<() => void> {
   }
   return () => { if (why.length) Ed.message(why.join('; ')); };
 }
-H.formatOnSave = (name: string, args: SchemeValue[]) => {
+H.formatOnSave = (name, args, approved) => {
+  if (approved) return formatsOnSave(approved.source) ? beforeSave([approved.source], approved) : null;
+  if (E.current.excerptList || Ed.listLanguageDisplay(E.current)) return null;
   const pick = SAVES[name];
   if (!pick) return null;
   const bs = pick(args);

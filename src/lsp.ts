@@ -187,19 +187,19 @@ function eligibleBody(h: BodyHandle) {
   return ownsBody(h.owner, h.file, h.ownerMode) && !!Ed.excerptBounds(h.view) &&
     h.s.root === rootOf(h.owner) && !occupied(Ed.host.files!, h.path);
 }
-function bodyBounds(b: EdBuffer) {
+function bodyBounds(b: EdBuffer, pt = b.pt) {
   if (b.excerptList) return null;
   if (b.excerpt) return Ed.excerptBounds(b);
-  const f = b.pt && H.fenceBody?.(b, b.pt);
-  return f && b.pt >= f.start && b.pt <= f.end && b.pt < f.close ? f : null;
+  const f = pt && H.fenceBody?.(b, pt);
+  return f && pt >= f.start && pt <= f.end && pt < f.close ? f : null;
 }
 const inFenceBody = (b: EdBuffer) => !!b.excerpt || !!bodyBounds(b);
-function existingBody(b: EdBuffer) {
+function existingBody(b: EdBuffer, pt = b.pt) {
   if (!bodyHandles.size) return null;
   const owner = b.excerpt ? b.excerpt.source : b, bounds = b.excerpt ? Ed.excerptBounds(b) : null;
   for (const h of bodyHandles.values()) if (h.owner === owner) {
     const f = Ed.excerptBounds(h.view);
-    if (f && (b.excerpt ? bounds?.open === f.open : b.pt < f.close && Ed.excerptPoint(h.view, b.pt) !== null)) return h;
+    if (f && (b.excerpt ? bounds?.open === f.open : pt < f.close && Ed.excerptPoint(h.view, pt) !== null)) return h;
   }
   return null;
 }
@@ -226,13 +226,13 @@ function readerChanged(b: EdBuffer, available: boolean) {
   if (d && d.checked !== b.ver) scheduleChange(b, d);
   bodyDiagnosticsChanged(h);
 }
-function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle | null {
-  const had = existingBody(b);
+function bodyFor(b: EdBuffer, create: boolean, interactive = false, pt = b.pt): BodyHandle | null {
+  const had = existingBody(b, pt);
   if (!create) return had;
-  const saved = had && !b.excerpt ? Ed.excerptBounds(had.view) : bodyBounds(b);
+  const saved = had && !b.excerpt ? Ed.excerptBounds(had.view) : bodyBounds(b, pt);
   if (!b.excerpt) {
     if (!saved) return null;
-    if (!had && !Ed.fenceBodyContainsPoint(b, saved, b.pt))
+    if (!had && !Ed.fenceBodyContainsPoint(b, saved, pt))
       return signal('user-error', 'Point is outside the logical fence body');
   }
   if (navigating) return signal('user-error', 'Language servers are not started by a location visit hook');
@@ -1231,6 +1231,24 @@ function docParams(b: EdBuffer) {
   checkSentText(b, d);
   return { textDocument: { uri: d ? d.uri : fileUri(b) }, position: position(b.text, b.pt) };
 }
+interface ListOrigin { display: EdBuffer; item: EdListOccurrence; point: number }
+function listOrigin(display: EdBuffer): ListOrigin | null {
+  let item = Ed.listOccurrence(display);
+  if (!item) return null;
+  const q = display.restriction, offset = item.start - item.base;
+  if (q) item = { ...item, lo: Math.max(item.lo, q.s + offset), hi: Math.min(item.hi, q.e + offset) };
+  return { display, item, point: offset + display.pt };
+}
+function listSession(origin: ListOrigin) {
+  const { item: { source }, point } = origin;
+  return existingBody(source, point)?.s ?? (!bodyBounds(source, point) ? ofBuffer.get(source) : undefined);
+}
+function startHere(b: EdBuffer, interactive = false) {
+  if (!b.excerptList) return bodyFor(b, true, interactive)?.s ?? start(b, interactive);
+  const origin = listOrigin(b);
+  if (!origin) return signal('user-error', 'Point is not in an accessible excerpt');
+  return bodyFor(origin.item.source, true, interactive, origin.point)?.s ?? start(origin.item.source, interactive);
+}
 /* B's session once its server is ready (waiting at most timing.request; C-g quits the wait), when its
    capabilities give CAP; else a user-error that it gives no WHAT. */
 async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable): Promise<Session> {
@@ -1240,8 +1258,27 @@ async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable
   if (!(s.capabilities || {})[cap]) return signal('user-error', `${s.name} gives no ${what}`);
   return s;
 }
-interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: (checkPoint?: boolean) => boolean }
+interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: (checkPoint?: boolean) => boolean; list?: ListOrigin }
+const documentBuffer = (t: ReadTarget) => t.body?.view ?? t.list?.item.source ?? t.b;
+function readListTarget(origin: ListOrigin, create: boolean): ReadTarget {
+  const { display: b, item: { source }, point } = origin, valid = Ed.captureListTarget(b), stable = Ed.captureListTarget(b, false);
+  const mode = source.mode, file = source.file, fence = bodyBounds(source, point);
+  const body = bodyFor(source, create, false, point);
+  if (fence && !body) return signal('user-error', 'This excerpt has no attached code body');
+  const doc = body?.view ?? source, s = ofBuffer.get(doc), gen = s?.gen;
+  const pt = body ? Ed.excerptPoint(doc, point) : point;
+  if (pt === null) return signal('user-error', 'Point is outside the logical fence body');
+  return { b, body, pt, list: origin, valid: (checkPoint = true) => !!(checkPoint ? valid : stable)?.() &&
+    source.mode === mode && source.file === file &&
+    !!s && s.gen === gen && ofBuffer.get(doc) === s &&
+    (!body || bodyHandles.get(body.path) === body && Ed.excerptPoint(doc, point) === pt && !!Ed.excerptBounds(doc)) };
+}
 function readTarget(b: EdBuffer, create = true): ReadTarget {
+  if (b.excerptList) {
+    const origin = listOrigin(b);
+    if (!origin) return signal('user-error', 'Point is not in an accessible excerpt');
+    return readListTarget(origin, create);
+  }
   const body = bodyFor(b, create), surface = Ed.inlineSource(b) ?? b;
   const point = () => body && !surface.excerpt ? Ed.excerptPoint(body.view, surface.pt) : surface.pt;
   const pt = body && b.excerpt ? b.pt : point();
@@ -1254,17 +1291,17 @@ function readTarget(b: EdBuffer, create = true): ReadTarget {
     (!body || !!Ed.excerptBounds(body.view) && (!surface.excerpt || !!Ed.excerptBounds(surface)) && bodyHandles.get(body.path) === body) };
 }
 async function askRead(t: ReadTarget, method: string, cap: string, what: string, params: Record<string, unknown> = {}, wait = quittable) {
-  const b = t.body?.view ?? t.b;
+  const b = documentBuffer(t);
   let s: Session;
   try { s = await readyFor(b, cap, what, wait); }
-  catch (e) { if (t.body && !t.valid()) return undefined; throw e; }
+  catch (e) { if ((t.body || t.list) && !t.valid() && ofBuffer.has(b)) return undefined; throw e; }
   if (!t.valid()) return undefined;
   flush(b);
   const d = docs.get(b);
   if (t.body && (!d || !bodyCurrent(t.body, d))) return signal('user-error', 'The server cannot sync this unsaved fence document');
   if (!t.body) checkSentText(b, d);
   const text = d ? d.text : b.text, p = t.pt;
-  if (t.body && !textGap(text, p)) return signal('user-error', 'Point is not an LSP text boundary');
+  if ((t.body || t.list) && !textGap(text, p)) return signal('user-error', 'Point is not an LSP text boundary');
   const sent = d?.sent;
   try {
     const res = await wait(s.conn!.request(method, { textDocument: { uri: d?.uri ?? fileUri(b) }, position: position(text, p), ...params }, { timeout: timing.request }));
@@ -1400,12 +1437,12 @@ function list(xs: Xref[], root: string, what: string, body: XrefBody | null, ski
    point's place recorded first either way (xref-go-back, and C-o in the buffer). */
 async function find(name: string) {
   const kind = XREF_KINDS[name], display = E.sel!.buffer, target = readTarget(cur());
-  const s = target.body?.s ?? ofBuffer.get(target.b), pt = target.pt;
+  const s = ofBuffer.get(documentBuffer(target)), pt = target.pt;
   const answer = await askRead(target, kind.method, kind.cap, kind.what,
     kind === XREF_KINDS.references ? { context: { includeDeclaration: true } } : {});
   if (!s || answer === undefined) return false;
-  const body = target.body ? xrefBody(target.body, display) : null;
-  const origin = body ? xrefBodyPoint(body.h, display, pt) : pt;
+  const body = target.body ? xrefBody(target.body, target.list?.item.source ?? display) : null;
+  const origin = target.list ? display.pt : body ? xrefBodyPoint(body.h, display, pt) : pt;
   if ((target.body && !body) || origin === null) return false;
   const { xs, foreign, rejected } = places(answer, body);
   if (!xs.length) return signal('user-error', rejected ? `No verified ${kind.what} in a live code body` :
@@ -1414,7 +1451,8 @@ async function find(name: string) {
   const f = Ed.host.files!, x = xs[0], one = xs.length === 1 && !kind.list && (x.virtual || inProject(f, x.path, s.root));
   if (one && !x.virtual && !f.exists(x.path)) return signal('user-error', `${oneLine(abbr(x.path), 200)}: no such file`);
   if (one) visitXref(x, s.root, false);
-  if (body) recordBack(bindXref(body.anchor, pt));
+  if (target.list) pushBack(display, origin);
+  else if (body) recordBack(bindXref(body.anchor, pt));
   else pushBack(display, pt);
   EvilCore.pushJump(display, origin);
   if (!one) list(xs, s.root, kind.what, body, skipped);
@@ -1586,10 +1624,12 @@ H.postCommand = (def, b0, failed) => {
   if (prevPostEldoc) prevPostEldoc(def, b0, failed);
   if (E.depth > 0) return;
   const b = cur(), active = !E.mini && !b.minibuf && typing(b);
-  const h = active ? existingBody(b) : null, real = active ? ofBuffer.get(b) : null;
-  const s = h?.s ?? (real && !inFenceBody(b) ? real : null);
+  const origin = active && b.excerptList ? listOrigin(b) : null;
+  const h = active ? origin ? existingBody(origin.item.source, origin.point) : existingBody(b) : null;
+  const real = active ? ofBuffer.get(b) : null;
+  const s = origin ? listSession(origin) : h?.s ?? (real && !inFenceBody(b) ? real : null);
   const want = s?.state === 'running' && !!s.capabilities?.signatureHelpProvider;
-  if (shown && (!want || (shown.body ? shown.body !== h || !shown.valid() : shown.b !== b))) shown = null;
+  if (shown && (!want || (shown.body || b.excerptList ? shown.body !== h || !shown.valid() : shown.b !== b))) shown = null;
   else if (shown && E.echo === '') E.echo = shown.text;
   if (sig && (!want || !sig.target.valid())) cancelSig();
   if (!want) { asked = null; return; }
@@ -1603,12 +1643,12 @@ CMD('eldoc', '', '', "Show the documentation of the identifier at point in the e
   const res = await askRead(target, 'textDocument/hover', 'hoverProvider', 'hover documentation');
   if (res === undefined || !target.valid()) return false;
   const h = target.body, r = res && typeof res === 'object' && 'range' in res ? res.range : undefined;
-  if (h && r !== undefined) {
-    const d = docs.get(h.view), range = rangeOf(r);
-    if (!d || !bodyCurrent(h, d) || !range) return false;
+  if ((h || target.list) && r !== undefined) {
+    const d = docs.get(documentBuffer(target)), range = rangeOf(r);
+    if (!d || (h && !bodyCurrent(h, d)) || !range) return false;
     const { at } = offsetsIn(d.text);
     const a = at(range.start.line, range.start.character, true), z = at(range.end.line, range.end.character, true);
-    if (a < 0 || z < a || Ed.excerptSourcePoint(h.view, a) === null || Ed.excerptSourcePoint(h.view, z) === null) return false;
+    if (a < 0 || z < a || (h && (Ed.excerptSourcePoint(h.view, a) === null || Ed.excerptSourcePoint(h.view, z) === null))) return false;
   }
   const text = hoverText(res);
   if (!text) return signal('user-error', 'No documentation here');
@@ -1926,12 +1966,17 @@ function bodyDiagHits(body: BodyDiags, pt: number, add: (d: Diag) => void, lo = 
   bodyDiagHits(body, pt, add, mid + 1, hi);
 }
 function diagText(b: EdBuffer) {
-  const p = placed.get(b), body = diagnosticsAtBody(b);
+  const origin = b.excerptList ? listOrigin(b) : null;
+  const owner = origin?.item.source ?? b, pt = origin?.point ?? b.pt;
+  const h = origin ? existingBody(owner, pt) : null;
+  const candidate = h?.s.diags.get(h.path)?.body;
+  const body = origin ? candidate && liveBodyDiags(candidate) ? candidate : null : diagnosticsAtBody(b);
+  const p = placed.get(owner);
   if (!p && !body) return '';
   let hits: Diag[] | undefined;
-  for (const it of p?.items ?? []) if (diagContains(it.start.pos, it.end.pos, b.pt)) (hits ??= []).push(it.d);
+  for (const it of p?.items ?? []) if (diagContains(it.start.pos, it.end.pos, pt)) (hits ??= []).push(it.d);
   if (body) {
-    const point = b.excerpt ? b.pt : Ed.excerptPoint(body.h.view, b.pt);
+    const point = b.excerpt ? b.pt : Ed.excerptPoint(body.h.view, pt);
     if (point !== null) bodyDiagHits(body, point, it => (hits ??= []).push(it));
   }
   if (!hits) return '';
@@ -1967,6 +2012,19 @@ H.postCommand = (def, b0, failed) => {
 /* The public diagnostics view uses coordinates of B, not the analysis document's URI. */
 function diagnosticsOf(b: EdBuffer) {
   const out: { start: number; end: number; severity: number; message: string; source: string }[] = [];
+  if (b.excerptList) {
+    const q = b.restriction, cache = new Map<EdBuffer, typeof out>();
+    b.excerptList.spans(q?.s ?? 0, q?.e ?? b.rope.length, (source, at, base, n) => {
+      if (!source) return;
+      let ds = cache.get(source);
+      if (!ds) cache.set(source, ds = diagnosticsOf(source));
+      for (const d of ds) {
+        const s = Math.max(at, d.start), e = Math.min(at + n, d.end);
+        if (s < e || d.start === d.end && s === e) out.push({ ...d, start: base + s - at, end: base + e - at });
+      }
+    });
+    return out;
+  }
   const add = ({ severity, message, source }: Diag, start: number, end: number) => out.push({ start, end, severity, message, source });
   for (const it of placed.get(b)?.items ?? []) add(it.d, it.start.pos, it.end.pos);
   if (b.excerpt) {
@@ -2108,7 +2166,9 @@ function diagsChanged(s: Session, owner?: EdBuffer) {
   Ed.scheduleRender();
   if (owner) diagDirtyOwners.add(owner);
   const b = cur();
-  if (E.depth === 0 && !E.mini && (ofBuffer.get(b) === s || diagShown?.b === b || diagDirtyOwners.has(b.excerpt?.source ?? b))) showDiagAt(b);
+  const origin = b.excerptList ? listOrigin(b) : null;
+  if (E.depth === 0 && !E.mini && (ofBuffer.get(b) === s || origin && listSession(origin) === s || diagShown?.b === b ||
+      diagDirtyOwners.has(origin?.item.source ?? b.excerpt?.source ?? b))) showDiagAt(b);
   diagDirty.add(s);
   if (diagTimer) return;
   diagTimer = setTimeout(() => {
@@ -2129,8 +2189,9 @@ function diagsChanged(s: Session, owner?: EdBuffer) {
    in a buffer of their own, shown and selected in another window, point on the first row; the rows become the
    error list. */
 function showDiags(project: boolean) {
-  const b = E.sel?.buffer ?? cur(), real = ofBuffer.get(b), here = bodyFor(b, false)?.s;
-  let s = project ? here ?? real : real ?? here;
+  const surface = E.sel?.buffer ?? cur(), origin = surface.excerptList ? listOrigin(surface) : null;
+  const b = origin?.item.source ?? surface, real = ofBuffer.get(b), here = bodyFor(b, false)?.s;
+  let s = origin ? listSession(origin) : project ? here ?? real : real ?? here;
   if (!s && !b.excerpt) for (const h of bodyHandles.values()) if (h.owner === b) {
     if (project && s && h.s !== s) return signal('user-error', 'Move point into a fence to choose its language server');
     s = h.s;
@@ -2172,14 +2233,14 @@ const hasUnsupportedEditMetadata = (e: unknown) =>
 /* The files of a WorkspaceEdit, as documentChanges (preferred when both are given) or changes give them. A
    resource operation (creating, renaming or deleting a file: never offered), a document that is no file, one
    named twice, a malformed edit and an edit past the bounds refuse the whole edit. */
-function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): FileEdit[] {
+function fileEdits(edit: unknown, nm: (p: string) => string, onlyPath?: string): FileEdit[] {
   if (edit === null || edit === undefined) return [];
   if (typeof edit !== 'object') return refuse('it is not a workspace edit');
   const o = edit as { documentChanges?: unknown; changes?: unknown };
-  if (body && (Array.isArray(edit) || o.documentChanges !== undefined &&
+  if (onlyPath && (Array.isArray(edit) || o.documentChanges !== undefined &&
       (!Array.isArray(o.documentChanges) || o.changes !== undefined) ||
       o.changes !== undefined && (!o.changes || typeof o.changes !== 'object' || Array.isArray(o.changes))))
-    return refuse('malformed or ambiguous workspace edit for the fence');
+    return refuse('malformed or ambiguous workspace edit for this excerpt');
   const parts: { uri: unknown; version: unknown; edits: unknown }[] = [];
   if (Array.isArray(o.documentChanges)) {
     for (const dc of o.documentChanges) {
@@ -2198,20 +2259,20 @@ function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): F
   for (const p of parts) {
     const path = typeof p.uri === 'string' ? pathOf(p.uri) : null;
     if (!path) return refuse(`${typeof p.uri === 'string' ? cut(clean(p.uri), 200) : 'a document'} is not a file`);
-    if (body ? path !== body.h.path : reservedBodyPath(path))
-      return refuse(body ? `it targets another document (${nm(path)}). Run a project-wide rename from an actual code file`
-                         : 'a fence document cannot be edited from another document');
+    if (onlyPath ? path !== onlyPath : reservedBodyPath(path))
+      return refuse(onlyPath ? `it targets another document (${nm(path)}). Run a project-wide rename from an actual code file`
+                             : 'a fence document cannot be edited from another document');
     if (seen.has(path)) return refuse(`it names ${nm(path)} twice`);
     seen.add(path);
     if (p.version === undefined) return refuse(`the version of ${nm(path)} is missing`);
     if (p.version !== null && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
     if (!Array.isArray(p.edits)) return refuse(`its edits of ${nm(path)} are not a list`);
     if ((n += p.edits.length) > EDIT_EDITS_MAX) return refuse(`it makes more than ${EDIT_EDITS_MAX} edits`);
-    if (body && n > 2048) return refuse('too many fence edits');
+    if (onlyPath && n > 2048) return refuse('too many edits to this excerpt');
     const edits: FileEdit['edits'] = [];
     for (const e of p.edits) {
-      if (body && hasUnsupportedEditMetadata(e))
-        return refuse('annotated or interactive workspace text edits are not supported in a fence');
+      if (onlyPath && hasUnsupportedEditMetadata(e))
+        return refuse('annotated or interactive workspace text edits are not supported in this excerpt');
       const r = e && typeof e === 'object' ? (e as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } } }).range : undefined;
       const text = e && typeof e === 'object' ? (e as { newText?: unknown }).newText : undefined;
       const st = r && typeof r === 'object' ? r.start : undefined, en = r && typeof r === 'object' ? r.end : undefined;
@@ -2284,7 +2345,8 @@ function addFormattingOps(ops: EdEditOp[], at: number, old: string, text: string
 
 /* Validate against real line ends, rejecting out-of-bounds and surrogate-interior positions rather than
    translating them to a different edit. Trim only unchanged, whole characters and keep insertion order. */
-function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: readonly [number, number], formatEol?: string): EdEditOp[] | string {
+function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: readonly [number, number], formatEol?: string,
+    checkRange?: (s: number, e: number) => void): EdEditOp[] | string {
   const { at, lines } = offsetsIn(t);
   const es: { s: number; e: number; text: string; i: number }[] = [];
   let newUnits = 0;
@@ -2293,6 +2355,7 @@ function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: read
     if (byPlace(x.end, x.start) < 0) return `an edit of ${nm(fe.path)} ends before it starts`;
     const s = at(x.start.line, x.start.character, true), e = at(x.end.line, x.end.character, true);
     if (s < 0 || e < 0) return `an edit of ${nm(fe.path)} has an invalid UTF-16 position`;
+    checkRange?.(s, e);
     if (bounds) {
       if (s < bounds[0] || e > bounds[1]) return 'an edit is outside the accessible fence range';
       if ((newUnits += x.text.length) > 2 * 1024 * 1024) return 'the fence edit is too large';
@@ -2360,7 +2423,7 @@ function applyBodyWorkspaceEdit(t: BodyEdit, edit: unknown, view = t.view, forma
   if (cur() !== view || globalThis.EdCursors?.replaying()) return refuse('the fence is not the active editing target');
   Ed.checkRO(view);
   const nm = (p: string) => p === t.h.path ? 'this fence' : cut(clean(p), 200);
-  const files = fileEdits(edit, nm, t);
+  const files = fileEdits(edit, nm, t.h.path);
   if (!files.length) return 0;
   const [file] = files; // only the exact allocated path was allowed, at most once
   if (file.version !== null && file.version !== t.version) return refuse(`stale fence document version ${file.version}; expected ${t.version}`);
@@ -2375,8 +2438,110 @@ function applyBodyEdits(t: BodyEdit, edits: unknown, view = t.view, format?: Bod
   return applyBodyWorkspaceEdit(t, { changes: { [t.doc.uri]: edits } }, view, format);
 }
 
+interface ListEdit {
+  target: ReadTarget & { list: ListOrigin };
+  doc: Doc; version: number; text: string; stamp: string | null; root: string | null;
+}
+async function captureListEdit(target: ReadTarget, cap: string, what: string, wait = quittable): Promise<ListEdit> {
+  const list = target.list!;
+  const b = documentBuffer(target), s = await readyFor(b, cap, what, wait);
+  if (!target.valid()) return refuse('its excerpt, source, point or window changed');
+  flush(b);
+  const doc = docs.get(b);
+  if (!doc || !textGap(doc.text, target.pt)) return refuse('the server document or its UTF-16 position is unavailable');
+  const f = Ed.host.files!;
+  const t = { target: { ...target, list }, doc, version: doc.sent, text: doc.text,
+    stamp: list.item.source.disk?.stamp ?? null, root: f.truename?.(s.root) ?? null };
+  checkListEdit(t);
+  return t;
+}
+function checkListEdit(t: ListEdit, checkPoint = true, verifyDisk = false) {
+  const { target, doc, version, text, stamp, root } = t, b = documentBuffer(target);
+  const { display, item } = target.list, { source } = item, now = listOrigin(display)?.item;
+  if (!target.valid(checkPoint) || !now || now.id !== item.id || now.source !== source || now.base !== item.base ||
+      now.start !== item.start || now.end !== item.end || checkPoint && (now.lo !== item.lo || now.hi !== item.hi) ||
+      docs.get(b) !== doc || !live(doc) || doc.sent !== version || doc.text !== text)
+    return refuse('its excerpt, source, point, window or document version changed');
+  if (target.body) {
+    if (!bodyCurrent(target.body, doc)) return refuse('its code body is no longer synchronized');
+  } else {
+    const f = Ed.host.files!, canonical = doc.canonical;
+    if (source.file !== doc.file || source.mode !== doc.mode || rootOf(source) !== doc.s.root || text !== source.text)
+      return refuse('the real source document is no longer synchronized');
+    if (verifyDisk && (!root || !canonical || !stamp || !f.truename || !f.stamp || f.truename(doc.s.root) !== root ||
+        under(canonical, root) === null || source.disk?.stamp !== stamp || f.truename(doc.path) !== canonical ||
+        f.stamp(doc.path) !== stamp || f.stamp(canonical) !== stamp || f.truename(doc.path) !== canonical))
+      return refuse('the source changed on disk or no longer names the same project file');
+  }
+}
+async function requestListEdit(t: ListEdit, method: string, params: Record<string, unknown>, wait = quittable): Promise<unknown> {
+  checkListEdit(t);
+  const res = await wait(t.doc.s.conn!.request(method, { ...params, textDocument: { uri: t.doc.uri } }, { timeout: timing.request }));
+  checkListEdit(t);
+  return res;
+}
+function checkListRange(t: ListEdit, s: number, e: number) {
+  const reader = t.target.body?.view, { lo, hi } = t.target.list.item;
+  const from = reader ? Ed.excerptSourcePoint(reader, s) : s, to = reader ? Ed.excerptSourcePoint(reader, e) : e;
+  if (from === null || to === null || from < lo || to > hi) return refuse('an edit is outside the accessible excerpt range');
+}
+function applyListWorkspaceEdit(t: ListEdit, edit: unknown, format?: BodyFormat, caret?: number) {
+  checkListEdit(t, true, true);
+  const { display, item } = t.target.list, reader = t.target.body?.view;
+  if (cur() !== display || globalThis.EdCursors?.replaying()) return refuse('the excerpt list is not the active editing target');
+  Ed.checkRO(display);
+  const nm = (p: string) => p === t.doc.path ? 'this excerpt' : cut(clean(p), 200);
+  const [file] = fileEdits(edit, nm, t.doc.path);
+  if (!file) return 0;
+  if (file.version !== null && file.version !== t.version) return refuse(`stale document version ${file.version}; expected ${t.version}`);
+  const planned = opsOf(t.text, file, nm, format?.span ?? [0, t.text.length], format?.eol, (s, e) => checkListRange(t, s, e));
+  if (typeof planned === 'string') return refuse(planned);
+  const offset = item.base - item.start;
+  const plan = reader && planned.length ? Ed.planListFenceOps(display, reader, planned) : null;
+  const ops = plan?.ops ?? planned.map(([p, del, ins]): EdEditOp => [p + offset, del, ins]);
+  const point = caret === undefined ? undefined : plan ? plan.point(caret) :
+    reader ? (Ed.excerptSourcePoint(reader, caret) ?? refuse('invalid completion tabstop')) + offset : caret + offset;
+  if (ops.length) Ed.applyCheckedListOps(display, ops, () => checkListEdit(t, false, true));
+  if (point !== undefined) Ed.afterTextPublication(display, () => {
+    display.pt = point;
+    if (E.sel?.buffer === display) E.sel.pt = point;
+  });
+  return ops.length;
+}
+
+function listActionRange(t: ReadTarget) {
+  const { display, item } = t.list!;
+  const [a, z] = actionRange(display), sourceStart = item.start - item.base;
+  const lo = a + sourceStart, hi = z + sourceStart;
+  if (display.visual === 'block' || lo < item.lo || hi > item.hi) return refuse('the selection extends outside one continuous excerpt');
+  const h = t.body, s = h ? Ed.excerptPoint(h.view, lo) : lo, e = h ? Ed.excerptPoint(h.view, hi) : hi;
+  if (s === null || e === null) return refuse('the selection extends outside the logical code body');
+  return [s, e] as const;
+}
+function checkListSelection(target: ReadTarget, span: readonly [number, number]) {
+  const [lo, hi] = listActionRange(target);
+  if (lo !== span[0] || hi !== span[1]) return refuse('the selection changed');
+}
+async function formatListRegion(b: EdBuffer) {
+  const target = readTarget(b), span = listActionRange(target);
+  const t = await captureListEdit(target, 'documentRangeFormattingProvider', 'range formatting');
+  if (span[0] === span[1] || !span.every(p => textGap(t.text, p))) return refuse('select one continuous range of code to format');
+  checkListSelection(target, span);
+  const mode = target.body?.view ?? t.target.list.item.source;
+  const width = Number(Ed.localValue(mode, 'tab-width'));
+  const edits = await requestListEdit(t, 'textDocument/rangeFormatting', {
+    options: { tabSize: Number.isSafeInteger(width) && width > 0 ? width : 8, insertSpaces: !Ed.localValue(mode, 'indent-tabs-mode') },
+    range: { start: position(t.text, span[0]), end: position(t.text, span[1]) },
+  });
+  checkListSelection(target, span);
+  const ending = target.body && Ed.excerptBounds(mode)?.terminator || /\r\n|\r|\n/.exec(t.text)?.[0] || '\n';
+  const n = applyListWorkspaceEdit(t, { changes: { [t.doc.uri]: edits ?? [] } }, { span, eol: ending });
+  Ed.message(n ? 'Formatted excerpt; source not saved' : 'No formatting changes');
+  return false;
+}
 async function formatBody(region: boolean) {
   const b = cur();
+  if (b.excerptList) return region ? formatListRegion(b) : refuse('format a range in the excerpt, or visit the source to format it');
   if (!b.excerpt) return signal('user-error', 'LSP fence formatting requires an editable code body; use format-buffer for a file');
   Ed.checkRO(b);
   const span = region ? bodyActionRange(b) : undefined;
@@ -2481,20 +2646,31 @@ const bodyEditCount = (n: number) => `${n} edit${n === 1 ? '' : 's'} in this fen
 
 /* The interactive rename's lease goes with its name, not in ambient editor state. */
 class RenameOrigin implements SchemeForeign {
-  readonly edit: BodyEdit;
-  constructor(edit: BodyEdit) { this.edit = edit; }
+  readonly edit: BodyEdit | ListEdit;
+  constructor(edit: BodyEdit | ListEdit) { this.edit = edit; }
   __print() { return '#<rename-origin>'; }
 }
 CMD('eglot-rename', async () => {
   const b = cur(), old = identifierAt(b);
-  const t = inFenceBody(b) ? new RenameOrigin(await captureFenceWrite(b, 'renameProvider', 'renames')) : null;
+  const t = b.excerptList ? new RenameOrigin(await captureListEdit(readTarget(b), 'renameProvider', 'renames'))
+    : inFenceBody(b) ? new RenameOrigin(await captureFenceWrite(b, 'renameProvider', 'renames')) : null;
   const name = await Ed.readMini(old ? `Rename ${old} to: ` : 'Rename to: ', old);
   return t ? [name, t] : [name];
 }, 'NEWNAME', "Rename the identifier at point to NEWNAME. All files in the server's edit must already be synced and unchanged, or none is edited. In a code fence only that fence can be edited; for a project-wide rename, run from an actual code file. Each buffer's part is one undo step; nothing is saved.", async ([n, origin]: SchemeValue[]) => {
   const b = cur(), name = (typeof n === 'string' ? n : '').trim();
   if (!name) return signal('user-error', 'No new name given');
+  const heldEdit = origin instanceof RenameOrigin ? origin.edit : undefined;
+  if (heldEdit ? 'stamp' in heldEdit : b.excerptList) {
+    const t = (heldEdit as ListEdit | undefined) ?? await captureListEdit(readTarget(b), 'renameProvider', 'renames');
+    const res = await requestListEdit(t, 'textDocument/rename', { position: position(t.text, t.target.pt), newName: name });
+    if (res === null || res === undefined) return signal('user-error', `${t.doc.s.name} renames nothing here`);
+    const edits = applyListWorkspaceEdit(t, res);
+    Ed.message(edits ? `Renamed to ${cut(clean(name), 200)}: ${edits} edit${edits === 1 ? '' : 's'} in this excerpt, not saved`
+      : "Nothing to rename: the server's edit changes nothing");
+    return false;
+  }
   if (origin instanceof RenameOrigin || inFenceBody(b)) {
-    const t = origin instanceof RenameOrigin ? origin.edit : await captureFenceWrite(b, 'renameProvider', 'renames');
+    const t = heldEdit && 'h' in heldEdit ? heldEdit : await captureFenceWrite(b, 'renameProvider', 'renames');
     const res = await requestBodyEdit(t, 'textDocument/rename', { position: position(t.text, t.target.pt), newName: name });
     if (res === null || res === undefined) return signal('user-error', `${t.h.s.name} renames nothing here`);
     const edits = applyBodyWorkspaceEdit(t, res);
@@ -2712,10 +2888,37 @@ function chooseAction(actions: CodeAction[], only: string[] | null, sole: boolea
   return sole && actions.length === 1 ? actions[0] : pickAction(actions);
 }
 
+async function listActions(b: EdBuffer, only: string[] | null, sole: boolean) {
+  const target = readTarget(b), span = listActionRange(target), [lo, hi] = span;
+  const t = await captureListEdit(target, 'codeActionProvider', 'code actions');
+  checkListSelection(target, span);
+  if (!span.every(p => textGap(t.text, p))) return refuse('the selection is not on LSP text boundaries');
+  const body = target.body;
+  let diagnostics: Record<string, unknown>[];
+  if (body) {
+    const batch = body.s.diags.get(body.path)?.body;
+    diagnostics = batch?.doc === t.doc && liveBodyDiags(batch) ?
+      batch.items.filter(d => d.start <= hi && d.end >= lo).map(d => d.raw) : [];
+  } else diagnostics = diagnosticsIn(documentBuffer(target), lo, hi);
+  const res = await requestListEdit(t, 'textDocument/codeAction', {
+    range: { start: position(t.text, lo), end: position(t.text, hi) },
+    context: { diagnostics, ...(only ? { only } : {}), triggerKind: 1 },
+  });
+  checkListSelection(target, span);
+  const a = await chooseAction(actionsOf(res, only, true), only, sole);
+  checkListEdit(t);
+  checkListSelection(target, span);
+  if (a.blockedCommand) return refuse('server commands are not run from an excerpt list');
+  const edits = applyListWorkspaceEdit(t, a.edit);
+  Ed.message(`${a.title}: ${edits ? `${edits} edit${edits === 1 ? '' : 's'} in this excerpt, not saved` : 'its edit changes nothing'}`);
+  return false;
+}
+
 /* The code actions at point or of the region, ONLY those kinds when given: one chosen and carried out; with SOLE,
    a single action is carried out without being chosen. */
 async function codeActions(only: string[] | null, sole: boolean) {
   const b = cur();
+  if (b.excerptList) return listActions(b, only, sole);
   if (inFenceBody(b)) return bodyActions(b, only, sole);
   const got = await askActions(b, only);
   if (!got) return false;
@@ -2771,7 +2974,7 @@ function symbolsOf(res: unknown, inPath: string | null): LspSymbol[] {
         const loc = o.location && typeof o.location === 'object' ? o.location as { uri?: unknown; range?: unknown } : {};
         const path = typeof loc.uri === 'string' ? pathOf(loc.uri) : null, at = startOf(loc.range);
         const container = typeof o.containerName === 'string' ? oneLine(o.containerName, ANN_MAX) : '';
-        if (path && at && !reservedBodyPath(path)) out.push({ name, kind, container, x: { path, ...at } });
+      if (path && at && (path === inPath || !reservedBodyPath(path))) out.push({ name, kind, container, x: { path, ...at } });
         continue;
       }
       const at = startOf(o.selectionRange) || startOf(o.range);
@@ -2792,6 +2995,25 @@ function symbolsOf(res: unknown, inPath: string | null): LspSymbol[] {
    quits the wait. The answer to a buffer killed or no longer current meanwhile is dropped with a user-error. */
 Ed.blockingEditorPrimitive('%lsp-document-symbols', '',
   'Vector of #(NAME KIND POSITION) document symbols from the current buffer’s language server, or #f to use local definitions. C-g cancels the request.', async () => {
+    const display = cur();
+    if (display.excerptList) {
+      const origin = listOrigin(display), s = origin && listSession(origin);
+      if (!s?.capabilities?.documentSymbolProvider) return false;
+      const target = readListTarget(origin!, false), b = documentBuffer(target);
+      const res = await askRead(target, 'textDocument/documentSymbol', 'documentSymbolProvider', 'document symbols', { position: undefined });
+      const d = docs.get(b);
+      if (res === undefined || !d) return false;
+      const { item: { start, base, lo, hi } } = origin!, { at } = offsetsIn(d.text), items: [string, string, number][] = [];
+      for (const y of symbolsOf(res, d.path)) {
+        if (y.x.path !== d.path) continue;
+        const p = at(y.x.line, y.x.character, true);
+        const physical = target.body ? Ed.excerptSourcePoint(b, p) : p;
+        if (physical === null || physical < lo || physical > hi) continue;
+        items.push([y.container ? cutStart(`${y.container}.${y.name}`) : y.name, y.kind, physical - start + base + 1]);
+      }
+      items.sort((a, c) => a[2] - c[2]);
+      return items.length ? items : false;
+    }
     const b = cur(), s = ofBuffer.get(b);
     /* a server has capabilities (and a connection) only while it runs */
     if (!s || !(s.capabilities || {}).documentSymbolProvider) return false;
@@ -2831,7 +3053,9 @@ function labelSymbols(syms: LspSymbol[]) {
    error answer is flashed after the input. The one chosen is visited as a definition is (its place recorded for
    xref-go-back and C-o). Leaving the minibuffer cancels what is pending. */
 async function workspaceSymbols() {
-  const b = cur(), s = await readyFor(b, 'workspaceSymbolProvider', 'workspace symbols');
+  const b = cur(), target = b.excerptList ? readTarget(b) : null;
+  const s = await readyFor(target ? documentBuffer(target) : b, 'workspaceSymbolProvider', 'workspace symbols');
+  if (target && !target.valid()) return false;
   const top = s.root.replace(/\/+$/, '') + '/';
   let shown = labelSymbols([]), answered = '', timer: ReturnType<typeof setTimeout> | null = null, req: LspRpcRequest | null = null;
   const stop = () => { if (timer) clearTimeout(timer); timer = null; if (req) req.cancel(); req = null; };
@@ -2872,6 +3096,7 @@ async function workspaceSymbols() {
   let label: string;
   try { label = await Ed.readMini('Workspace symbol: ', '', () => shown.labels, { kind: 'eglot-symbol', require: true, keepOrder: true, query: text => text === answered ? '' : text, annotate, onChange }); }
   finally { stop(); }
+  if (target && !target.valid()) return false;
   const y = shown.by.get(label)!;   // require: one of them
   const pt = b.pt;
   visitXref(y.x, s.root, true);
@@ -2908,8 +3133,9 @@ let answer: FileCompletionAnswer | null = null;
 /* The one request while typing: where point was when it was scheduled, the shortest word that opens the popup,
    its debounce timer, then its request. */
 interface BodyCompletion { target: ReadTarget; h: BodyHandle; start: number; ownerVer: number }
+interface ListCompletion { target: ReadTarget; start: number; displayStart: number; context: Record<string, unknown> }
 interface CompletionAsk extends InteractiveRead {
-  b: EdBuffer; pt: number; ver: number; start: number; min: number; origin: () => boolean; body?: BodyCompletion;
+  b: EdBuffer; pt: number; ver: number; start: number; min: number; origin: () => boolean; body?: BodyCompletion; list?: ListCompletion;
 }
 let asking: CompletionAsk | null = null;
 
@@ -3146,9 +3372,8 @@ function answerOf(b: EdBuffer, req: number, start: number, text: string, res: un
 
 /* The start of the word before point, or null if a complete prefix cannot be read within the bound. */
 const WORD_CHAR = /[\p{L}\p{N}_$]/u, LISP_CHAR = /[\p{L}\p{N}_\-!?*<>=+\/.:$]/u;
-function wordStart(b: EdBuffer) {
-  const t = b.rope, pt = b.pt, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
-  const floor = b.excerpt ? b.restriction?.s ?? 0 : 0;
+function wordStart(b: EdBuffer, pt = b.pt, floor = b.excerpt ? b.restriction?.s ?? 0 : 0) {
+  const t = b.rope, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
   if (EdOT.splitsPair(t, pt)) return null;
   const limit = pt - WORD_MAX;
   let s = pt;
@@ -3257,11 +3482,8 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
   b.pt = main.s + caret + all.reduce((n, x) => n + (x.rank === 0 ? x.text.length - (x.e - x.s) : 0), 0);
 }
 
-async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, view: EdBuffer) {
+function completionRanges(t: BodyEdit | ListEdit, prefix: number, it: CompletionItem) {
   if (it.readOnly) refuseItem(it.ann);
-  checkBodyEdit(t, view);
-  Ed.checkRO(view);
-  if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
   const here = position(t.text, t.target.pt), range = it.range ?? { start: position(t.text, prefix), end: here };
   if (range.start.line !== here.line || range.end.line !== here.line ||
       byPlace(range.start, here) > 0 || byPlace(range.end, here) < 0)
@@ -3273,7 +3495,12 @@ async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, v
     refuseItem('its insert range is not a prefix of its replace range');
   const replaceEnd = r ? at(r.end.line, r.end.character, true) : end;
   if (start < 0 || end < 0 || replaceEnd < 0) refuseItem('its edit has an invalid UTF-16 position');
-  if (t.access && (start < t.access.s || replaceEnd > t.access.e)) refuseItem('its edit is outside the accessible fence range');
+  const check = (s: number, e: number) => {
+    if ('h' in t) {
+      if (t.access && (s < t.access.s || e > t.access.e)) refuseItem('its edit is outside the accessible fence range');
+    } else checkListRange(t, s, e);
+  };
+  check(start, replaceEnd);
   // Account for earlier splices when placing point in the inserted text. The common writer checks the
   // entire batch before applying it. Completion also forbids two insertions at the same offset.
   let point = start;
@@ -3281,12 +3508,20 @@ async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, v
   for (const { range: r, newText } of it.extra) {
     const s = at(r.start.line, r.start.character, true), e = at(r.end.line, r.end.character, true);
     if (s < 0 || e < s) refuseItem('one of its other edits has an invalid range');
+    check(s, e);
     if (s === e) {
       if (inserts!.has(s)) refuseItem('two of its edits overlap');
       inserts!.add(s);
     }
     if (e <= start) point += newText.length + s - e;
   }
+  return { range, point };
+}
+async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, view: EdBuffer) {
+  checkBodyEdit(t, view);
+  Ed.checkRO(view);
+  if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
+  const { range, point } = completionRanges(t, prefix, it);
   const snippet = completionSnippet(it);
   const { text, caret } = snippet ? await readCompletionSnippet(t, view, snippet) : { text: it.text, caret: it.text.length };
   if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
@@ -3322,6 +3557,59 @@ function completionContext(b: EdBuffer, start: number, s: Session) {
   return prev && Array.isArray(triggers) && triggers.includes(prev) ? { triggerKind: 2, triggerCharacter: prev } : null;
 }
 
+function listCompletionAt(b: EdBuffer, create: boolean): ListCompletion | null {
+  const origin = listOrigin(b);
+  if (!origin) return null;
+  const { item: { source, lo, base, start: sourceStart }, point } = origin;
+  if (!listSession(origin) && (!create || !hasBodyServer(source, point) || point === lo || /\s/.test(source.rope.charAt(point - 1)))) return null;
+  const target = readListTarget(origin, create), doc = documentBuffer(target), h = target.body, s = ofBuffer.get(doc)!;
+  if (s.state === 'running' ? !s.capabilities?.completionProvider : !create) return null;
+  let floor = lo;
+  if (h) {
+    let a = 0, z = target.pt;
+    while (a < z) {
+      const m = a + ((z - a) >> 1), at = Ed.excerptSourcePoint(doc, m);
+      if (at !== null && at < lo) a = m + 1; else z = m;
+    }
+    floor = a;
+  }
+  const start = wordStart(doc, target.pt, floor);
+  if (start === null) return refuseItem(badCompletionPrefix);
+  const before = target.pt > floor ? doc.rope.charAt(target.pt - 1) : '';
+  const cp = s.capabilities?.completionProvider;
+  const triggers = cp && typeof cp === 'object' && 'triggerCharacters' in cp ? cp.triggerCharacters : undefined;
+  const context = start !== target.pt || s.state !== 'running' ? { triggerKind: 1 } :
+    before && Array.isArray(triggers) && triggers.includes(before) ? { triggerKind: 2, triggerCharacter: before } : null;
+  if (!context) return null;
+  const phys = h ? Ed.excerptSourcePoint(doc, start) : start;
+  return phys === null ? null : { target, start, displayStart: phys - sourceStart + base, context };
+}
+
+async function askListCandidates(c: ListCompletion, pending?: CompletionAsk) {
+  const { target, start, displayStart, context } = c, { b, pt } = target;
+  const valid = () => target.valid() && (!pending || asking === pending && !E.mini && typing(b));
+  const wait = pending ? trackRead(pending) : quittable;
+  try {
+    if (!valid()) return true;
+    const t = await captureListEdit(target, 'completionProvider', 'completions', wait);
+    if (!valid()) return true;
+    const res = await requestListEdit(t, 'textDocument/completion', { position: position(t.text, pt), context }, wait);
+    if (!valid()) return true;
+    const a = answerOf(b, pt, start, t.text, res, true);
+    return showAnswer({ ...a, start: displayStart }, b, !!pending, async (it, view) => {
+      if (view !== b) return refuseItem('its excerpt or window changed');
+      checkListEdit(t);
+      const { range, point } = completionRanges(t, start, it), snippet = completionSnippet(it);
+      const { text, caret } = snippet ? renderSnippet(snippet.parts, snippet.fields) : { text: it.text, caret: it.text.length };
+      if (!textGap(text, caret)) return refuseItem('its final tabstop splits a Unicode character or CRLF');
+      applyListWorkspaceEdit(t, { changes: { [t.doc.uri]: [...it.extra, { range, newText: text }] } }, undefined, point + caret);
+    });
+  } catch (e) {
+    if (!L.isQuit(e) && !valid()) return true;
+    throw e;
+  }
+}
+
 function cancelCompletion() {
   const c = asking;
   asking = null;
@@ -3331,13 +3619,14 @@ function cancelCompletion() {
 }
 /* B no longer uses its server: nothing more asked of it, its answer forgotten. */
 function forgetCompletion(b: EdBuffer) {
-  if (asking && (asking.b === b || asking.body?.h.view === b)) cancelCompletion();
+  if (asking && (asking.b === b || asking.body?.h.view === b || asking.list && documentBuffer(asking.list.target) === b)) cancelCompletion();
   if (answer && answer.b === b) answer = null;
 }
 /* Ask about point in B after timing.completion, the request scheduled before cancelled. */
-function scheduleCompletion(b: EdBuffer, min: number, start: number, body?: BodyCompletion) {
+function scheduleCompletion(b: EdBuffer, min: number, start: number, body?: BodyCompletion, list?: ListCompletion) {
   cancelCompletion();
-  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, start, min, timer: null, body, origin: body?.target.valid ?? fileCompletionOrigin(b) };
+  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, start, min, timer: null, body, list,
+    origin: (body ?? list)?.target.valid ?? fileCompletionOrigin(b) };
   c.timer = setTimeout(() => askCompletion(c), timing.completion);
   asking = c;
 }
@@ -3352,6 +3641,16 @@ function askCompletion(c: CompletionAsk) {
   c.timer = null;
   if (asking !== c) return;
   const b = c.b;
+  if (c.list) {
+    const finish = (shown: boolean) => {
+      if (asking !== c) return;
+      const active = currentCompletionAsk(c);
+      asking = null;
+      if (!shown && active) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
+    };
+    void askListCandidates(c.list, c).then(finish, () => finish(false));
+    return;
+  }
   if (c.body) {
     const { h, target, ownerVer } = c.body;
     const finish = (shown: boolean) => {
@@ -3391,6 +3690,12 @@ Complete.setSource({
   /* after a key typed: the answer kept, filtered again, while it fits (asked again when incomplete); else a
      request once the keys stop. A word shorter than MIN is the words' and file names' (a path). */
   typed(b, min) {
+    if (b.excerptList) {
+      const c = listCompletionAt(b, false);
+      if (!c || b.pt - c.displayStart < min) return false;
+      scheduleCompletion(b, min, c.displayStart, undefined, c);
+      return true;
+    }
     const fence = inFenceBody(b), h = fence && b.excerpt ? bodyFor(b, false) : null;
     if (fence ? !h || h.s.state !== 'running' || !h.s.capabilities?.completionProvider : !completes(b)) return false;
     const start = wordStart(b);
@@ -3409,6 +3714,13 @@ Complete.setSource({
   },
   /* TAB and C-SPC: ask about the word before point, or after a character the server names as a trigger */
   ask(b) {
+    const display = Ed.listLanguageDisplay(b) ?? (b.excerptList ? b : null);
+    if (display) {
+      const c = listCompletionAt(display, true);
+      if (!c) return null;
+      cancelCompletion();
+      return askListCandidates(c);
+    }
     const fence = inFenceBody(b);
     if (fence && !b.excerpt) return signal('user-error', 'Complete from inside the code fence');
     if (!fence && !completes(b)) return null;
@@ -3526,13 +3838,16 @@ function settingsJson(name: string, v: SchemeValue, depth = 0): unknown {
   if (items === 'improper') bad(`hold ${flat(v as SchemePair) ? L.S.write(v).slice(0, 80) + ', ' : ''}an improper list, which is no JSON (an object's keys are symbols)`);
   return bad(`hold ${L.S.write(v).slice(0, 80)}, which is no JSON`);
 }
-function hasBodyServer(b: EdBuffer) {
-  const owner = b.excerpt ? b.excerpt.source : b, bounds = owner && bodyBounds(b);
+function hasBodyServer(b: EdBuffer, pt = b.pt) {
+  const owner = b.excerpt ? b.excerpt.source : b, bounds = owner && bodyBounds(b, pt);
   if (!owner || !bounds || Ed.proc.refusal() || !rootOf(owner)) return false;
   const mode = L.call('fence-language-mode', [bounds.lang]);
   return mode instanceof L.S.Sym && !!serverForMode(mode.name);
 }
-D('%lsp-body-server?', '', 'Is point in a local fence whose editing mode has a declared language server? Does not attach or start a process.', () => hasBodyServer(cur()));
+D('%lsp-body-server?', '', 'Is point in a local fence whose editing mode has a declared language server? Does not attach or start a process.', () => {
+  const b = cur(), origin = b.excerptList ? listOrigin(b) : null;
+  return origin ? hasBodyServer(origin.item.source, origin.point) : hasBodyServer(b);
+});
 D('%lsp-declare', 'NAME MODES COMMAND [SETTINGS]', 'Declare the language server NAME for the major modes MODES, run as the argv COMMAND, with SETTINGS (a value, or a procedure of the root) when given (define-language-server, scm/lsp.scm).',
   ([n, m, c, st]: SchemeValue[]) => {
     const name = n instanceof L.S.Sym ? n.name : n;
@@ -3553,6 +3868,19 @@ L.addHook('after-change-major-mode-hook', intern('lsp--ensure'));
 Ed.defineMinorMode({ name: 'eglot-mode', variable: MODE_VAR, pretty: 'Eglot',
   doc: "Toggle this buffer's use of the language server declared for its mode (define-language-server): on, the server for its project is started when none runs there and is told of the buffer's text and each change, save and close; off, it is told the buffer closed. In a code fence or its excerpt, toggle that occurrence instead of the note. Visiting a file turns it on when a server is declared for the file's mode. The buffer state is eglot-enabled.",
   redirect: (b: EdBuffer, decide: (was: boolean) => boolean) => {
+    if (b.excerptList) {
+      const origin = listOrigin(b);
+      if (!origin) return signal('user-error', 'Point is not in an accessible excerpt');
+      const { item: { source }, point } = origin, had = existingBody(source, point);
+      if (had || bodyBounds(source, point)) {
+        const on = decide(!!had);
+        if (on) bodyFor(source, true, true, point); else if (had) releaseBody(had);
+        return on;
+      }
+      const on = decide(ofBuffer.has(source));
+      if (on) start(source, true); else detach(source);
+      return on;
+    }
     if (!inFenceBody(b)) return undefined;
     const had = existingBody(b), on = decide(!!had);
     try {
@@ -3567,14 +3895,15 @@ Ed.defineMinorMode({ name: 'eglot-mode', variable: MODE_VAR, pretty: 'Eglot',
   } });
 
 const sessionHere = () => {
-  const b = cur(), s = inFenceBody(b) ? existingBody(b)?.s : ofBuffer.get(b);
+  const b = cur(), origin = b.excerptList ? listOrigin(b) : null;
+  const s = origin ? listSession(origin) : inFenceBody(b) ? existingBody(b)?.s : ofBuffer.get(b);
   if (!s) signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
   return s!;
 };
 CMD('eglot', '', '', "Start the language server for this buffer's mode in its project, or use the one already running there. A project tool may require trust; C-g quits the wait for startup.", () => {
   const had = new Map([...sessions.values()].map(s => [s, s.state]));
   /* what is refused at once (no server, the image's replay) throws here, before any wait */
-  const s = bodyFor(cur(), true, true)?.s ?? start(cur(), true);
+  const s = startHere(cur(), true);
   const was = had.get(s);
   if (!was || was === 'failed') return quittable(s.launching!).then(() => false);
   Ed.message(`${label(s)}: ${s.state === 'running' ? 'already running' : s.state}`);
@@ -3598,9 +3927,14 @@ CMD('eglot-stderr-buffer', '', '', "Show the last of what this buffer's language
 
 Ed.lsp = {
   timing, uri, define, serverFor, rootOf, ready, shutdown, shutdownAll, reconnect, languageId,
-  start: b => bodyFor(b, true)?.s ?? start(b),
+  start: b => startHere(b),
   flush: b => {
     flush(b);
+    if (b.excerptList) {
+      const origin = listOrigin(b);
+      if (origin) flush(existingBody(origin.item.source, origin.point)?.view ?? origin.item.source);
+      return;
+    }
     if (b.excerpt) { const h = existingBody(b); if (h) flush(h.view); }
     else for (const h of bodyHandles.values()) if (h.owner === b) flush(h.view);
   },
@@ -3608,7 +3942,10 @@ Ed.lsp = {
   sessions: () => [...sessions.values()],
   /* the suites: whether PATTERN (a server's glob, braces expanded) matches the path P; null for a pattern refused */
   globMatches: (pattern, p) => { const w = watcherOf({ globPattern: pattern }); return w ? w.alts.some(a => globMatch(a.parts, p)) : null; },
-  sessionOf: b => bodyFor(b, false)?.s ?? ofBuffer.get(b) ?? null,
+  sessionOf: b => {
+    const origin = b.excerptList ? listOrigin(b) : null;
+    return (origin ? listSession(origin) : bodyFor(b, false)?.s ?? ofBuffer.get(b)) ?? null;
+  },
   stderr: s => (s as Session).err.slice(-STDERR_MAX),
   diagnostics: diagnosticsOf,
 };

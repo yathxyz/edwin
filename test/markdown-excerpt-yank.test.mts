@@ -36,3 +36,22 @@ for (const interrupt of ['source edit', 'focus out and back', 'native blur and r
     await ed.keys('M-y'); assert.equal(source.text, after); assert.match(E.echo, /last yank|cancel/i);
   });
 }
+
+test('native yank-pop uses occurrence-local offsets when an earlier duplicate also grows', async () => {
+  Ed.selectFrame(frame);
+  const owner = Ed.getBufferCreate('repeated yank hit');
+  owner.text = 'prefix:abcdefghijk:suffix';
+  const piece = { source: owner, start: 7, end: 18 };
+  const v = Ed.makeExcerptList('duplicate yank', [piece, '|', piece]);
+  Ed.setWindowBuffer(v); ed.eval('(evil-emacs-state)');
+  v.pt = 12 + 5;
+  L.call('kill-new', ['old']); L.call('kill-new', ['new']);
+  await ed.keys('C-y');
+  assert.equal(owner.text, 'prefix:abcdenewfghijk:suffix', E.echo);
+  await ed.keys('M-y');
+  assert.equal(owner.text, 'prefix:abcdeoldfghijk:suffix', E.echo);
+  assert.equal(v.text, 'abcdeoldfghijk|abcdeoldfghijk');
+  Ed.editText(owner, 0, 0, '!');
+  await ed.keys('M-y');
+  assert.equal(owner.text, '!prefix:abcdeoldfghijk:suffix');
+});
