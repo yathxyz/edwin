@@ -864,9 +864,7 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
            (goal (and (<= (abs count) (abs (- limit start)))
                       (grapheme-offset-position start count limit #t))))
       (if goal (goto-char goal)
-          (begin
-            (goto-char (grapheme-offset-position start count limit))
-            (signal (if forward? 'end-of-buffer 'beginning-of-buffer))))))
+          (signal (if forward? 'end-of-buffer 'beginning-of-buffer)))))
   #f)
 
 (define-command (forward-char #!optional n)

@@ -2850,6 +2850,7 @@ interface EvilCoreApi {
   keysToText(keys: string[]): string;
   textToKeys(text: string): string[];
   clampNormal(b: EdBuffer): void;
+  graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow?: number): number;
   firstNonBlank(t: EdText, p: number): number;
   pushJump(b: EdBuffer, pos?: number): void;
   exitVisual(b: EdBuffer): void;

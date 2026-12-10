@@ -1043,6 +1043,20 @@ The same harness checks both projected corners of a two-row block:
 | Visual `o` | 0.021 / 0.034 → 0.024 / 0.037 | 0.021 / 0.029 → 0.026 / 0.043 |
 | Visual `O` | 0.022 / 0.078 → 0.027 / 0.262 | 0.022 / 0.073 → 0.031 / 0.258 |
 
+Review follow-up (`071b24a` → fixed, same harness and units). The mixed-row
+fixture changes a byte outside the timed span before each sample, so the
+grapheme cache cannot hide the first move's cost.
+
+| Key | Direct p50 / p95 | Generator p50 / p95 |
+|---|---:|---:|
+| `100000 C-f`, ASCII | 0.995 / 1.036 → 0.091 / 0.161 | 0.874 / 1.025 → 0.100 / 0.182 |
+| One `C-f`, edited mixed 100k row | 0.174 / 0.352 → 0.066 / 0.290 | 0.180 / 0.338 → 0.087 / 0.203 |
+| `10000f`, end of buffer | 2.731 / 4.389 → 0.129 / 1.360 | 2.444 / 3.965 → 0.129 / 0.300 |
+| `10000f`, interior line end | 2.919 / 3.035 → 0.111 / 0.297 | 2.491 / 2.612 → 0.113 / 0.289 |
+
+Literal count uses one bounded pass. Verified ASCII runs skip the per-unit
+walk; mixed text segments locally only at known grapheme boundaries.
+
 ## Mark exchange and jump history
 
 `node --random-seed=1 --no-concurrent-recompilation test/mark-jump-bench.mts MODE`;

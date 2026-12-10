@@ -38,12 +38,12 @@ test('line motions stop at the accessible gaps and do not move a sibling window'
   assert.equal(sibling.pt, 8);
 });
 
-test('a count beyond a narrowed character range reaches only its accessible end', async () => {
-  const b = text('L😀aR'); ev('(narrow-to-region 2 5) (goto-char 2)');
-  await keys('C-u 3 C-f');
-  assert.equal(b.pt, 4); assert.match(E.echo, /End of buffer/i);
-  await keys('C-u 3 C-b');
-  assert.equal(b.pt, 1); assert.match(E.echo, /Beginning of buffer/i);
+test('a count beyond a narrowed character range leaves point unchanged', async () => {
+  const b = text('L😀aR'); ev('(narrow-to-region 2 5) (goto-char 4)');
+  await keys('C-u 9 C-f');
+  assert.equal(b.pt, 3); assert.match(E.echo, /End of buffer/i);
+  await keys('C-u 9 C-b');
+  assert.equal(b.pt, 3); assert.match(E.echo, /Beginning of buffer/i);
 });
 
 test('f and F cannot take a match hidden by narrowing', async () => {

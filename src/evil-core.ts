@@ -514,6 +514,7 @@ async function surroundEdit(b: EdBuffer, opSym: SchemeValue, count: number | nul
     return;
   }
 }
+let operatorMotionPublication: SchemeValue = false;
 async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, forced: string | null, opSym: SchemeValue): Promise<EdRange> {
   let cmd = def;
   const start = b.pt;
@@ -546,17 +547,27 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
     const [s, e] = [(r[0] as number) - 1, (r[1] as number) - 1];
     return type === 'line' ? normalize(b, s, Math.max(s, e - 1), 'line', editing) : [Math.min(s, e), Math.max(s, e), type === 'inclusive' ? 'exclusive' : type];
   }
+  const savedType = L.get('evil-this-type'), savedPublication = L.get('evil--motion-publication');
+  let dyn: SchemeValue, publication: SchemeValue;
   L.set('evil-this-type', false);
-  await Ed.callInteractively(cmd);
+  L.set('evil--motion-publication', true);
+  try {
+    await Ed.callInteractively(cmd);
+    dyn = L.get('evil-this-type');
+    publication = L.get('evil--motion-publication');
+  } finally {
+    L.set('evil-this-type', savedType);
+    L.set('evil--motion-publication', savedPublication);
+  }
   const end = b.pt; b.pt = start;
-  const dyn = L.get('evil-this-type');
   let type = dyn instanceof Sym ? dyn.name : motionType(cmd);
-  L.set('evil-this-type', false);
   if (forced === 'line') type = 'line';
   else if (forced === 'block') type = 'block';
   else if (forced === 'char') type = type === 'line' ? 'exclusive' : type === 'exclusive' ? 'inclusive' : 'exclusive';
   if (type === 'block') E.blockCols = null;
-  return normalize(b, start, end, type, editing);
+  const range = normalize(b, start, end, type, editing);
+  if (publication !== true && !globalThis.EdCursors?.secondary()) operatorMotionPublication = publication;
+  return range;
 }
 
 /* ---------- visual selections ---------- */
@@ -564,7 +575,11 @@ async function motionRange(b: EdBuffer, def: SchemeValue, count: number | null, 
 // the middle of a grapheme. Ordinary ASCII needs neither a copy nor ICU.
 let graphemes: Intl.Segmenter | undefined;
 // Both sides of an ordinary ASCII gap are independent clusters (except CRLF).
-// Ask ICU about other gaps; reuse its row for counted walks in the same revision.
+// Ask ICU about other gaps, but cut at nearby independent gaps when possible.
+function asciiGraphemeGap(t: EdText, p: number) {
+  const l = t.charCodeAt(p - 1), r = t.charCodeAt(p);
+  return l < 128 && r < 128 && !(l === 13 && r === 10);
+}
 const graphemeRows = new WeakMap<EdBuffer, { text: EdText; version: number; start: number; end: number; segments: Intl.Segments }>();
 function graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow = Infinity): number {
   const t = b.rope;
@@ -575,8 +590,16 @@ function graphemeEdge(b: EdBuffer, p: number, after: boolean, maxRow = Infinity)
   if (left < 128 && right < 128) return left === 13 && right === 10 ? gap + (after ? 1 : -1) : gap;
   let row = graphemeRows.get(b);
   if (!row || row.text !== t || row.version !== b.ver || p < row.start || p >= row.end || row.end - row.start > maxRow) {
-    const line = t.lineOf(p), start = t.lineStart(line), end = line <= t.newlines() ? t.lineStart(line + 1) : t.length;
-    if (end - start > maxRow) return signal('user-error', 'Line too large to locate a grapheme safely');
+    const line = t.lineOf(p), bol = t.lineStart(line), eol = line <= t.newlines() ? t.lineStart(line + 1) : t.length;
+    let start = p, end = p + 1;
+    const left = Math.max(bol, p - 128), right = Math.min(eol, p + 128);
+    while (start > left && !asciiGraphemeGap(t, start)) start--;
+    while (end < right && !asciiGraphemeGap(t, end)) end++;
+    // Don't segment unbounded Unicode context in small pieces: RI parity, ZWJ
+    // sequences and combining runs may depend on arbitrarily distant text.
+    if (start === left && left !== bol) start = bol;
+    if (end === right && right !== eol) end = eol;
+    if (end - start > maxRow) return signal('user-error', 'Text too large to locate a grapheme safely');
     const segments = (graphemes ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })).segment(t.slice(start, end));
     graphemeRows.set(b, row = { text: t, version: b.ver, start, end, segments });
   }
@@ -588,10 +611,15 @@ D('grapheme-start-position', 'POSITION [MAX-ROW]', 'Return the start of the grap
   if (p < (b.restriction?.s ?? 0)) return signal('user-error', 'The accessible range splits a grapheme');
   return p + 1;
 });
+const complexGrapheme = /[^\x00-\x7f]|\r\n/;
 D('grapheme-offset-position', 'POSITION COUNT LIMIT [EXACT?]', 'Walk COUNT graphemes from POSITION toward LIMIT without moving point. Stop at the last complete unit; return #f on a short walk when EXACT? is true.', ([position, count, bound, exact]: SchemeValue[]) => {
   const b = cur(), n = num(count), limit = displayGap(b, bound);
   let p = displayGap(b, position);
   if (n > 0 && p > limit || n < 0 && p < limit) return signal('args-out-of-range', position, bound);
+  const end = p + n, text = b.rope.flat;
+  if (text != null && Math.abs(n) >= 64 && (n < 0 ? end >= limit : end <= limit) &&
+      !complexGrapheme.test(text.slice(Math.max(0, Math.min(p, end) - 1), Math.max(p, end) + 1)))
+    return end + 1;
   for (let left = Math.abs(n); left; left--) {
     const next = p === limit ? p : n < 0 ? graphemeEdge(b, p - 1, false) : graphemeEdge(b, p, true);
     if (p === next || (n < 0 ? next < limit : next > limit)) return truthy(exact) ? false : p + 1;
@@ -960,6 +988,8 @@ H.postCommand = (def, b, failed) => {
     else if (def !== intern('evil-next-line') && def !== intern('evil-previous-line')) blockToEol.delete(owner);
   }
   if (E.depth > 0) return;
+  const publication = operatorMotionPublication; operatorMotionPublication = false;
+  if (!failed && publication) L.apply(publication);
   finishVisual?.(failed); finishVisual = undefined;
   const w = E.win, st = stateOf(w);
   if (st === 'operator') w!.evilState = 'normal';
@@ -1490,5 +1520,5 @@ CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));
-globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, firstNonBlank, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
+globalThis.EvilCore = { stateOf, setState, visualBounds, visualRange, readRange, keysToText, textToKeys, clampNormal, graphemeEdge, firstNonBlank, pushJump, exitVisual, enterInsert, defvar, D, CMD, put, get, aux, KM };
 })();

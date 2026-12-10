@@ -319,22 +319,33 @@ D('match-end', 'SUBEXP', 'End of group SUBEXP in the last match.', ([n]) => matc
 let matchOneBased = false;
 
 /* ---------- searching ---------- */
-D('buffer-find-string', 'LITERAL FROM TO', 'Position of the first exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. Does not move point or change match data.', ([s, from, to]) => {
+D('buffer-find-string', 'LITERAL FROM TO [COUNT]', 'Position of the COUNTth (default first) nonoverlapping exact LITERAL from FROM towards TO, or #f. Both ends of the match must fit between these accessible positions. An empty literal matches once at FROM. Does not move point or change match data.', ([s, from, to, count]) => {
   const b = cur(), r = b.rope, needle = str(s), a = pos(b, from, positionNumber), z = pos(b, to, positionNumber);
-  if (!needle.length) return a + 1;
-  const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - needle.length + 1;
-  if (slots <= 0) return false;
-  if (forward ? z === r.length : z === 0) {
+  let left = L.absent(count) ? 1 : L.S.int(count);
+  if (left < 1) return signal('args-out-of-range', count);
+  const size = needle.length;
+  if (!size) return left === 1 ? a + 1 : false;
+  const forward = a <= z, lo = Math.min(a, z), slots = Math.abs(z - a) - size + 1;
+  if (slots <= 0 || left * size > Math.abs(z - a)) return false;
+  if (left === 1 && (forward ? z === r.length : z === 0)) {
     const hit = forward ? r.indexOf(needle, a) : r.lastIndexOf(needle, a - needle.length);
     return hit < 0 ? false : hit + 1;
   }
   // Stop at an interior bound even on misses. Overlap the windows so a literal can cross their edges.
-  const text = r.flat ?? r, step = Math.max(4096, needle.length);
+  const text = r.flat ?? r, step = Math.max(4096, size);
+  let next = forward ? a : a - size;
   for (let i = 0; i < slots; i += step) {
     const n = Math.min(step, slots - i), start = forward ? lo + i : lo + slots - i - n;
-    const window = text.slice(start, start + n + needle.length - 1);
-    const hit = forward ? window.indexOf(needle) : window.lastIndexOf(needle);
-    if (hit >= 0) return start + hit + 1;
+    let at = forward ? Math.max(0, next - start) : Math.min(n - 1, next - start);
+    if (at < 0 || at >= n) continue;
+    const window = text.slice(start, start + n + size - 1);
+    while (at >= 0 && at < n) {
+      const hit = forward ? window.indexOf(needle, at) : window.lastIndexOf(needle, at);
+      if (hit < 0) break;
+      if (--left === 0) return start + hit + 1;
+      at = hit + (forward ? size : -size);
+      next = start + at;
+    }
   }
   return false;
 });

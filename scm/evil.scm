@@ -144,7 +144,10 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
 ;;;; Visual selection corners
 
 (define (evil--place-corners cursor anchor)
-  (push-mark anchor #t (mark-active?))
+  (unless (and (= cursor (grapheme-start-position cursor))
+               (= anchor (grapheme-start-position anchor)))
+    (user-error "A visual corner splits a grapheme"))
+  (set-marker (mark-marker) anchor)
   (goto-char cursor)
   #f)
 
@@ -354,61 +357,54 @@ After an operator, a word at the end of a line stops at the line end, as in Vim.
 (define evil-last-find #f
   "The last f, F, t or T as (CHAR FORWARD TILL).")
 
+;; An operator reads its motion before applying the edit. Only publish its
+;; repeat state once the operator has actually succeeded.
+(define evil--motion-publication #f)
+(define (evil--publish-motion thunk)
+  (if evil--motion-publication (set! evil--motion-publication thunk) (thunk)))
+
 (define (evil--find count char forward till repeat)
-  (let* ((needle (string char)) (p (point))
-         (lo (max (point-min) (line-beginning-position)))
-         (hi (min (point-max) (line-end-position)))
-         (bound (if forward hi lo))
-         (entry (cond (forward (grapheme-offset-position p (if (and repeat till) 2 1) hi))
-                      ((and repeat till) (grapheme-offset-position p -1 lo))
-                      (else p)))
-         (hit (let loop ((from entry) (left (max 1 (motion--count count))))
-                (let ((at (buffer-find-string needle from bound)))
-                  (and at
-                       (if (= left 1) at
-                           (loop (if forward (+ at (string-length needle)) at) (- left 1))))))))
-    (unless hit (signal 'search-failed needle))
-    (set! evil-this-type (if forward 'inclusive 'exclusive))
-    (let ((at (grapheme-start-position hit)))
-      (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))))
+  (let ((n (motion--count count)))
+    (when (negative? n) (user-error "Find count must be nonnegative"))
+    (unless (zero? n)
+      (let* ((needle (string char)) (p (point))
+             (lo (max (point-min) (line-beginning-position)))
+             (hi (min (point-max) (line-end-position)))
+             (bound (if forward hi lo))
+             (entry (cond (forward (grapheme-offset-position p (if (and repeat till) 2 1) hi))
+                          ((and repeat till) (grapheme-offset-position p -1 lo))
+                          (else p)))
+             (hit (buffer-find-string needle entry bound n)))
+        (unless hit (signal 'search-failed needle))
+        (let ((at (grapheme-start-position hit)))
+          (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))
+        (set! evil-this-type (if forward 'inclusive 'exclusive))
+        (unless repeat
+          (evil--publish-motion (lambda () (set! evil-last-find (list char forward till)))))))))
 
 (evil-define-motion (evil-find-char count char)
   "Move to the COUNTth CHAR to the right on this line (f)."
   (interactive "<c><C>") #:type inclusive
-  (set! evil-last-find (list char #t #f))
   (evil--find count char #t #f #f))
 
 (evil-define-motion (evil-find-char-backward count char)
   "Move to the COUNTth CHAR to the left on this line (F)."
   (interactive "<c><C>")
-  (set! evil-last-find (list char #f #f))
   (evil--find count char #f #f #f))
 
 (evil-define-motion (evil-find-char-to count char)
   "Move to just before the COUNTth CHAR to the right (t)."
   (interactive "<c><C>") #:type inclusive
-  (set! evil-last-find (list char #t #t))
   (evil--find count char #t #t #f))
 
 (evil-define-motion (evil-find-char-to-backward count char)
   "Move to just after the COUNTth CHAR to the left (T)."
   (interactive "<c><C>")
-  (set! evil-last-find (list char #f #t))
   (evil--find count char #f #t #f))
 
 (for-each (lambda (cmd) (put cmd 'input-at-origin 'key-snapshot))
           '(evil-find-char evil-find-char-backward evil-find-char-to evil-find-char-to-backward))
 
-(evil-define-motion (evil-repeat-find-char count)
-  "Repeat the last f, F, t or T (;)."
-  #:type inclusive
-  (unless evil-last-find (user-error "No previous f, F, t or T"))
-  (apply (lambda (char forward till) (evil--find count char forward till #t)) evil-last-find))
-
-(evil-define-motion (evil-repeat-find-char-reverse count)
-  "Repeat the last f, F, t or T the other way (,)."
-  (unless evil-last-find (user-error "No previous f, F, t or T"))
-  (apply (lambda (char forward till) (evil--find count char (not forward) till #t)) evil-last-find))
 
 (evil-define-motion (evil-jump-item count)
   "Move to the bracket matching the next bracket on this line (%).
@@ -941,10 +937,19 @@ go as ds OLD takes them, and the lines inside stay."
 (define evil-snipe-last #f "The last snipe as (STRING FORWARD TILL).")
 
 (define (evil--snipe count string forward repeat . till)
-  (let ((pos (evil--find-string (or count 1) string forward repeat (and (pair? till) (car till)))))
-    (unless pos (signal 'search-failed string))
-    (set! evil-this-type (if forward 'inclusive 'exclusive))
-    (goto-char pos)))
+  (let ((n (motion--count count))
+        (before (and (pair? till) (car till))))
+    (when (negative? n) (user-error "Find count must be nonnegative"))
+    (unless (zero? n)
+      (let ((pos (evil--find-string n string forward repeat before)))
+        (unless pos (signal 'search-failed string))
+        (goto-char (grapheme-start-position pos))
+        (set! evil-this-type (if forward 'inclusive 'exclusive))
+        (unless repeat
+          (evil--publish-motion
+           (lambda ()
+             (set! evil-snipe-last (list string forward before))
+             (set! evil-last-find #f))))))))
 
 (define (evil--snipe-till)
   (and (pair? (cddr evil-snipe-last)) (caddr evil-snipe-last)))
@@ -952,18 +957,12 @@ go as ds OLD takes them, and the lines inside stay."
 (evil-define-motion (evil-snipe-s count c1 c2)
   "Jump forward to the next C1 C2 on screen (s).  ; and , repeat it."
   (interactive "<c><C><C>") #:type inclusive
-  (let ((str (string c1 c2)))
-    (set! evil-snipe-last (list str #t))
-    (set! evil-last-find #f)
-    (evil--snipe count str #t #f)))
+  (evil--snipe count (string c1 c2) #t #f))
 
 (evil-define-motion (evil-snipe-S count c1 c2)
   "Jump backward to the previous C1 C2 on screen (S)."
   (interactive "<c><C><C>")
-  (let ((str (string c1 c2)))
-    (set! evil-snipe-last (list str #f))
-    (set! evil-last-find #f)
-    (evil--snipe count str #f #f)))
+  (evil--snipe count (string c1 c2) #f #f))
 
 ;; ; and , repeat whichever of f/t or s/S came last.
 (evil-define-motion (evil-repeat-find-char count)
@@ -986,10 +985,7 @@ go as ds OLD takes them, and the lines inside stay."
 ;; evil-snipe-override-mode: f, F, t and T become one-character snipes over the
 ;; visible part of the buffer, boxed and repeated with ; and , like s.
 (define (evil--snipe-1 count char forward till)
-  (let ((str (string char)))
-    (set! evil-snipe-last (list str forward till))
-    (set! evil-last-find #f)
-    (evil--snipe count str forward #f till)))
+  (evil--snipe count (string char) forward #f till))
 
 (evil-define-motion (evil-snipe-f count char)
   "Jump to the COUNTth CHAR ahead on screen (f under evil-snipe-override-mode)."
