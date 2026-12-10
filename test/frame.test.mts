@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { setImmediate as ioTurn } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { makeDir, startEdwind, stopEdwind, EditClient, EDWIN, transport } from './edit-client.mts';
@@ -14,12 +13,13 @@ import type { Msg, TestDir, EdwindChild, ClientOptions, FakeSocket } from './edi
 import { rng, randOp } from './ot-sim.mts';
 import type { EditOp, OTModule } from './ot-sim.mts';
 import { makeDocument, assertOrdinaryFrameInput, type FakeEvent } from './frame-input.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 type Batch = { seq: number; base: number; ops: EditOp[] };
 
 const require = createRequire(import.meta.url);
-const { createHost, loadEdwin, memoryStorage, coreSource, FILES } = require('../src/host-node.cts');
+const { createHost, loadEdwin, memoryStorage } = require('../src/host-node.cts');
 const OT = require('../src/ot.ts') as OTModule;
 
 let dir: TestDir, child: EdwindChild, Ed: EdwinCore, E: EdwinCore, L: EdwinCore, sync: EdwinCore;
@@ -35,15 +35,6 @@ const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '
 const show = (b: EdwinCore) => { Ed.setWindowBuffer(b); E.current = b; };
 const messages = () => Ed.getBuffer('*Messages*').text;
 async function serverText(id: string) { const c = await client(); const o = await c.open(id); c.close(); return o.text; }
-
-function freshFrame() {
-  const ctx = vm.createContext({ console, performance, queueMicrotask, setTimeout, clearTimeout, TextEncoder, TextDecoder, EdHost: createHost({ workers: false }) });
-  for (const name of FILES) {
-    const { text, filename } = coreSource(name);
-    vm.runInContext(text, ctx, { filename });
-  }
-  return ctx;
-}
 
 test('a legacy welcome rejects boot instead of leaving an online, unready frame', { timeout: 3000 }, async () => {
   const { Ed } = freshFrame();

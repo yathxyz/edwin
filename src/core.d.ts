@@ -794,6 +794,10 @@ interface EdSnap {
 type EdEditOp = [pos: number, del: number | string, ins: string];
 /* An edit applied: the removed text itself. */
 type EdAppliedOp = [pos: number, del: string, ins: string];
+/* Captured only on an acknowledged replica. History is an exact source group,
+   not an inverse transformed across peer edits to preserve a projection. */
+interface EdGuardHistory { ops: EdAppliedOp[]; g: string | number }
+type EdGuardDelivery = (group: string) => boolean;
 
 interface EdBufferEditTarget extends EdBufferEditPin, SchemeForeign {
   live(): boolean;
@@ -855,6 +859,7 @@ interface EdAgentSessionState {
 
 /* A shared buffer's sync state (sync.ts). */
 interface EdBufferSync {
+  guardedPending?: boolean;
   /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
   sverText: EdText;
   seq: number;
@@ -1550,6 +1555,9 @@ interface EdHistoryOwner {
 interface EdFormatSaveApproval { source: EdBuffer; check: () => void; changed: () => void }
 
 interface EdHooks {
+  guardShared?: (source: EdBuffer) => (() => boolean) | null;
+  planGuardedHistory?: (source: EdBuffer, undo: boolean, branch?: number) => EdGuardHistory;
+  commitGuarded?: (source: EdBuffer, valid: () => boolean, ops: EdAppliedOp[], history?: EdGuardHistory, delivery?: EdGuardDelivery) => Promise<void>;
   /* the major mode for a buffer name (markdown.ts) */
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
@@ -2223,6 +2231,8 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
+  prepareProjectionSave(b: EdBuffer): Promise<string>;
+  saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
   setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding): Promise<EdServerReply>;
   anchorAdd(buf: EdBuffer | string, pos: number, label: string, id?: string): Promise<unknown>;

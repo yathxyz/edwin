@@ -2053,7 +2053,40 @@ function runAfterSave(b: EdBuffer) {
     });
   } catch (e) { Ed.reportError(e); }
 }
-async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null) {
+
+function hasUnsavedSourceWork(source: EdBuffer) {
+  return source.modified || !!(source.shared &&
+    (source.inflight || source.queue?.length || source.saving || source.sync?.opening || source.sync?.guardedPending));
+}
+async function saveSharedProjection(view: EdBuffer, source: EdBuffer, permit: string, validate: () => void) {
+  E.current = source;
+  try {
+    L.runHook('before-save-hook');
+    if (E.current !== source) return signal('user-error', `${source.name}: save hook changed the current buffer`);
+  } finally { if (E.current === source) E.current = view; }
+  // The approval covered one exact source revision. A hook that changes it
+  // must not silently expand that approval (or race its edits against the save).
+  validate();
+  await Ed.sync.saveProjection(source, permit);
+  runAfterSave(source);
+}
+async function saveSharedExcerpt(view: EdBuffer, source: EdBuffer) {
+  const file = source.file, token = Ed.excerptSourceToken(source), format = source.fileFormat;
+  const currentWindow = Ed.captureListWindow(E.sel?.buffer === source ? source : view);
+  const validate = () => {
+    if (!currentWindow() || E.current !== view || view.excerpt?.source !== source ||
+        !Ed.excerptBounds(view) || source.file !== file || Ed.excerptSourceToken(source) !== token || source.fileFormat !== format)
+      return signal('user-error', `${source.name}: selected source changed; save again`);
+    Ed.checkExcerptSave(view);
+  };
+  if (!hasUnsavedSourceWork(source)) { Ed.message('(No source changes need to be saved)'); return false; }
+  const permit = await Ed.sync.prepareProjectionSave(source);
+  validate();
+  await saveSharedProjection(view, source, permit, validate);
+  Ed.message(`Wrote ${file}`);
+  return false;
+}
+async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null, permit?: string) {
   const b = target.source;
   const unchanged = () => Ed.excerptSourceToken(b) === target.token && b.fileFormat === target.format &&
     b.fileCodingVersion === target.coding && b.modified;
@@ -2063,6 +2096,7 @@ async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigi
       return signal('user-error', `${target.label}: the selected source or its changes are stale; save again`);
   };
   checkSelected();
+  if (permit !== undefined) return saveSharedProjection(view, b, permit, checkSelected);
   checkListDisk(target);
 
   // Format the approved owner, not the view. Formatting may retire raw
@@ -2109,7 +2143,7 @@ async function saveList(view: EdBuffer, single: boolean) {
   const list = view.excerptList!, active = single ? Ed.captureListTarget(view) : null, currentWindow = Ed.captureListWindow(view);
   const selected = active && Ed.listOccurrence(view);
   if (single && !selected) return signal('user-error', 'No live source at point to save');
-  const sources = (selected ? [selected.source] : list.sources()).filter(source => source.modified);
+  const sources = (selected ? [selected.source] : list.sources()).filter(hasUnsavedSourceWork);
   if (!sources.length) { Ed.message('(No source changes need to be saved)'); return false; }
   const targets: ListSaveTarget[] = sources.map(source => ({
     source, file: source.file, label: source.file ?? source.name, token: Ed.excerptSourceToken(source),
@@ -2127,7 +2161,7 @@ async function saveList(view: EdBuffer, single: boolean) {
     checkOrigin();
     const b = target.source;
     if (E.current !== view) return signal('user-error', 'The excerpt list is no longer current; save again');
-    if (!b.modified || !list.sources().includes(b) || Ed.excerptSourceToken(b) !== target.token || b.file !== target.file ||
+    if (!hasUnsavedSourceWork(b) || !list.sources().includes(b) || Ed.excerptSourceToken(b) !== target.token || b.file !== target.file ||
         b.disk !== target.disk || b.fileFormat !== target.format || b.fileCodingVersion !== target.coding)
       return signal('user-error', `${target.label}: changed ${answering ? 'while awaiting confirmation' : 'since the save began'}; save again`);
   };
@@ -2139,9 +2173,11 @@ async function saveList(view: EdBuffer, single: boolean) {
     for (; i < targets.length; i++) {
       const target = targets[i];
       checkPending(target);
+      const permit = target.source.shared ? await Ed.sync.prepareProjectionSave(target.source) : undefined;
+      if (permit !== undefined) checkPending(target);
       if (!all) {
         // An alias with another dirty writer must not get an approval prompt.
-        checkListWriter(target, listSaveAuthority(target));
+        if (permit === undefined) checkListWriter(target, listSaveAuthority(target));
         const point = view.pt, version = view.ver, atPoint = Ed.captureListTarget(view);
         let answer: string | undefined;
         for (;;) {
@@ -2158,7 +2194,7 @@ async function saveList(view: EdBuffer, single: boolean) {
         if (answer === 'n') { skipped.push(target); continue; }
         all = answer === '!';
       }
-      await saveListSource(view, target, checkOrigin, active);
+      await saveListSource(view, target, checkOrigin, active, permit);
       saved.push(target);
     }
   } catch (e) {
@@ -2193,6 +2229,7 @@ function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
       return signal('user-error', 'This excerpt is unavailable; visit its source to save');
     if (from.excerpt && !b.file && !b.brainBody && !b.brainNote && !b.saveLocalBuffer)
       return signal('user-error', `Visit ${b.name} (M-x excerpt-visit-source) to choose its save target`);
+    if (from.excerpt && b.shared) return saveSharedExcerpt(from, b);
     // Both hooks, require-final-newline and the backend see the owner, never the projection.
     // Do not retain a dynamic current-buffer binding while remote/browser I/O is pending.
     const result = withSaveUndo(b, checkpoint => {

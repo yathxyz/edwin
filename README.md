@@ -51,8 +51,16 @@ Undo and redo act on the source under point. If its next group reaches hidden te
 source instead. `C-c C-s` saves only the source at point, **including** hidden edits; `C-x C-s`
 asks about each dirty source once in display order: `y` saves it, `n` skips it, `!` saves it
 and the rest without asking again, and `q` stops. A conflict stops the remaining saves; earlier
-successful writes stand. Closing the list saves nothing. Shared sources are view-only. Killing
-or reloading a source never retargets an old hit; refresh to select it again.
+successful writes stand. Closing the list saves nothing. Killing or reloading a source never
+retargets an old hit; refresh to select it again.
+
+On an attached frame, a list edit or bounded fence edit waits for edwind to commit one
+change to the source. It needs a connected, caught-up replica and a daemon supporting
+guarded edits. If another writer got there first, the command refuses; it never retries
+at a new location. Look for `*Refused shared input*` in the refusal message to copy an
+unsent insertion. Undo in an excerpt refuses intervening shared history; visit the
+source for ordinary collaborative undo. Save explicitly; the daemon, not the frame,
+writes its source file.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 

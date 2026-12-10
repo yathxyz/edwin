@@ -513,7 +513,8 @@ function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, 
   Object.defineProperty(b, 'modified', { get: () => !!owner.source?.modified, set() {} });
   let localReadOnly = false;
   Object.defineProperty(b, 'readOnly', {
-    get: () => localReadOnly || !excerptStates.has(b) || !owner.source || owner.source.readOnly || !!owner.source.shared,
+    get: () => localReadOnly || !excerptStates.has(b) || !owner.source || owner.source.readOnly ||
+      !!owner.source.shared && !hooks.guardShared?.(owner.source),
     set: (value: boolean) => { localReadOnly = value; },
   });
   const reader = globalThis.Rope.view(() => {
@@ -1331,8 +1332,8 @@ function readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay:
 function stageRawLanguage(t: InlineTarget, ops: EdEditOp[]) {
   const l = t.list!, { lo, hi, source } = l.item;
   checkInlineTarget(t);
-  if (E.current !== t.view || timerActive || excerptCallbackOutsideCommand || source.readOnly || source.shared || t.source.readOnly)
-    return denyList(t.source, 'Excerpt language editing requires a writable local occurrence');
+  if (E.current !== t.view || timerActive || excerptCallbackOutsideCommand || source.readOnly || t.source.readOnly)
+    return denyList(t.source, 'Excerpt language editing requires a writable occurrence');
   const b = l.raw!.view;
   const d: NonNullable<ListLanguage['draft']> = l.draft ??= { rope: source.rope.stage(lo, hi), ops: [], units: 0 };
   d.published = undefined;
@@ -1528,6 +1529,7 @@ type EcExcerptCommand = {
   window: EdWindow | null; frame: EdFrame | null; generation: number;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
+  guard?: (() => boolean) | null; sharedHistory?: EdGuardHistory; historyUndo?: boolean; delivered?: number;
   afterEdit?: (() => void)[];
 };
 type EcMaterialization = { op: number; open: number; terminator: string };
@@ -1616,6 +1618,7 @@ function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCo
   const window = selWin();
   const c: EcExcerptCommand = { view: b, source, ver: source.ver, viewVer: b.ver, rope: source.rope,
     window: window?.buffer === b || inlineFacades.has(b) && window?.buffer === source ? window : null, frame: E.frame,
+    guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     generation: selectionGeneration,
     pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, name };
   excerptCommands.set(b, c);
@@ -1635,12 +1638,18 @@ function checkExcerptLocation(c: EcExcerptCommand) {
 function checkedExcerpt(c: EcExcerptCommand): EdFenceBody {
   const b = c.view, source = c.source;
   checkExcerptLocation(c);
-  if (source.shared) return denyExcerpt(b, `Cannot edit a shared source from a fence view. ${visitSource(b)}`);
+  checkSharedPin(c);
   if (source.fileFormat?.binary || b.readOnly)
     return denyExcerpt(b, `The fence view or ${source.name} is read-only. ${visitSource(b)}`);
   const bounds = excerptBounds(b);
   if (!bounds) return denyExcerpt(b, `The fence is no longer fully accessible. ${visitSource(b)}`);
   return bounds;
+}
+function checkSharedPin(c: EcExcerptCommand | EcListCommand) {
+  if (c.source.shared || c.guard !== undefined) {
+    if (!c.source.shared || !c.guard?.())
+      return signal('user-error', `${c.source.name}: shared source not at the acknowledged revision; wait for sync or visit the source.`);
+  }
 }
 function excerptCoordinateBackup(c: Pick<EcExcerptCommand, 'view' | 'pt' | 'mark' | 'active' | 'visual'>) {
   const b = c.view, q = b.restriction, low = q?.s, high = q?.e, lastStart = b.lastStart;
@@ -1806,7 +1815,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[], validate?: () => 
   if (d.validate) return denyExcerpt(b, 'Cannot combine a checked fence edit with other edits');
   d.validate = validate;
   d.published = undefined;
-  if (d.move) return denyExcerpt(b, 'Cannot mix undo or redo with edits to a fence view');
+  if (d.move || c.sharedHistory) return denyExcerpt(b, 'Cannot mix undo or redo with edits to a fence view');
   const out: EdAppliedOp[] = [];
   for (const [pos, del, ins] of ops) {
     const old = d.body, first = d.ops.length;
@@ -1997,6 +2006,7 @@ function openListCommand(b: EdBuffer, name: SchemeValue = false) {
   if (!occ) return undefined;
   const source = occ.source;
   const c: EcListCommand = { view: b, occ, source, ver: source.ver, rope: source.rope, sourceRestriction: source.restriction,
+    guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     viewVer: b.ver, viewRestriction: b.restriction, window: selWin(), frame: E.frame, generation: selectionGeneration, pt: b.pt,
     mark: b.mark, active: b.markActive, visual: b.visual, name };
   listCommands.set(b, c);
@@ -2017,7 +2027,7 @@ function checkedList(c: EcListCommand) {
       source.rope !== c.rope || source.restriction !== c.sourceRestriction || b.restriction !== c.viewRestriction || b.ver !== c.viewVer ||
       o.start !== occ.start || o.end !== occ.end || o.base !== occ.base || o.lo !== occ.lo || o.hi !== occ.hi)
     return denyList(b, 'Excerpt command cancelled: its occurrence, source or window changed');
-  if (source.shared) return denyList(b, 'Shared source: visit the source to edit');
+  checkSharedPin(c);
   if (source.readOnly || b.readOnly || source.fileFormat?.binary) return denyList(b, 'Excerpt or source is read-only');
 }
 function beginListDraft(c: EcListCommand, checkedCursors = false): EcListDraft {
@@ -2040,7 +2050,7 @@ function rawEndpointOK(c: EcListCommand, d: EcListDraft, p: number) {
 function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, history?: readonly EdLogEntry[]) {
   checkedList(c);
   const d = c.draft ?? beginListDraft(c), { view, occ } = c;
-  if (d.move && !history || d.validate || validate && d.ops.length) return denyList(view, 'Cannot mix checked edits, undo or redo with other edits');
+  if (c.sharedHistory || d.move && !history || d.validate || validate && d.ops.length) return denyList(view, 'Cannot mix checked edits, undo or redo with other edits');
   d.validate = validate; d.published = undefined;
   const applied: EdAppliedOp[] = [];
   const anchors = history && view.excerptList!.anchors(occ.id);
@@ -2141,6 +2151,7 @@ function openListCursorDraft(b: EdBuffer, initial: EdCursorPosition[]): EdListCu
       const move = (offset: number) => finish(p => p < occ.base || p > end ? null : p + offset);
       b.pt = pt;
       d.published = () => move(b.pt - pt);
+      if (source.shared && active && d.ops.length) { visit = undefined; return; } // The outer command awaits sequencing.
       finishListCommand(command);
       if (b.ver === command.viewVer && source.ver === command.ver) move(0);
     },
@@ -2170,7 +2181,9 @@ function checkRO(b: EdBuffer) {
   if (b.excerpt) {
     const source = b.excerpt.source;
     if (!source) denyExcerpt(b, EXCERPT_OWNER_GONE);
-    if (source.shared) denyExcerpt(b, `Cannot edit a shared source from a fence view. ${visitSource(b)}`);
+    const c = excerptCommands.get(b);
+    if (c) checkSharedPin(c);
+    else if (source.shared) denyExcerpt(b, `Shared fence edits require a selected command. ${visitSource(b)}`);
     if (b.readOnly || source.fileFormat?.binary) denyExcerpt(b, `The fence view or source is read-only. ${visitSource(b)}`);
     return;
   }
@@ -4470,6 +4483,15 @@ function requireInputTarget(input: InputTarget | undefined, mini?: EdMini) {
 
 const SENTINEL = '\u0000end-of-keys';
 const queue: EdQueuedKey[] = [];
+// Typeahead received during a bounded round trip belongs to the displayed
+// occurrence, not to whatever replaces it if a snapshot/peer edit wins.
+type SharedInputPin = { window: EdWindow; generation: number; valid: () => boolean };
+let awaitingInput: SharedInputPin | undefined;
+const queuedPins = new WeakMap<EdQueuedKey, SharedInputPin>();
+function pinQueuedKey(it: EdQueuedKey, pin: SharedInputPin) {
+  if (it.real && keyChar(it.k) !== null && pin.window === selWin() && pin.generation === selectionGeneration)
+    queuedPins.set(it, pin);
+}
 let wake: (() => void) | null = null;
 const MINI_RESUME = '\u0000minibuffer-ready';
 const DEFERRED_COMMAND = '\u0000deferred-command';
@@ -4480,7 +4502,9 @@ let commandSlices = 0;
 let interruptWait: (() => boolean) | undefined;
 function feedKey(k: string) {
   if (k === 'C-g' && interruptWait?.()) return;
-  queue.push({ k, real: true }); wakeUp();
+  const it = { k, real: true };
+  if (awaitingInput) pinQueuedKey(it, awaitingInput);
+  queue.push(it); wakeUp();
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit() {
@@ -4555,6 +4579,13 @@ async function nextKey(opts?: KeyReadOpts) {
     if (resume && (resume.done || ((!queue.length || sentinel) && resume.action && !resume.pending && E.mini === resume))) return MINI_RESUME;
     if (queue.length && !(sentinel && resume?.action && resume.pending)) {
       const it = queue.shift()!;
+      const pin = queuedPins.get(it);
+      if (pin && !pin.valid()) {
+        let text = keyChar(it.k) ?? '';
+        while (queue.length && queuedPins.get(queue[0]) === pin) text += keyChar(queue.shift()!.k) ?? '';
+        message(`Shared typeahead cancelled: its source or window changed.${keepSharedInput(text)}`);
+        continue;
+      }
       if (it.k === SENTINEL && !(opts && opts.sentinel)) { queue.unshift(it); quietQuit(); }
       if (it.clipboard && (!it.clipboard.valid() || (!opts?.commands && it.clipboard.name === 'primary-yank'))) continue;
       // Only an opted-in reader preserves a key for the destination.
@@ -5320,8 +5351,36 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
     b.pin = pin;
   }
 }
+type MappedEdge = NonNullable<LocalEdge['excerpt']>;
+// Only structural permissions, never a second history or a copy of the text.
+// Losing this bounded hint makes a boundary replay refuse, not guess.
+const guardedEdges = new WeakMap<EdBuffer, Map<string | number, MappedEdge>>();
+function rememberGuardedEdge(source: EdBuffer, g: string, edge: MappedEdge) {
+  let edges = guardedEdges.get(source);
+  if (!edges) guardedEdges.set(source, edges = new Map());
+  if (edges.size >= 128) edges.delete(edges.keys().next().value!);
+  edges.set(g, edge);
+}
+function guardedHistory(c: EcExcerptCommand | EcListCommand, undo: boolean, branch?: number) {
+  if (!hooks.planGuardedHistory || c.draft?.ops.length || c.sharedHistory)
+    return signal('user-error', `${c.source.name}: shared history requires a single undo or redo command.`);
+  checkSharedPin(c);
+  c.historyUndo = undo;
+  return hooks.planGuardedHistory(c.source, undo, branch);
+}
 function stageListHistory(c: EcListCommand, undo: boolean, branch?: number) {
   const d = c.draft ?? beginListDraft(c), previous = d.move, { source, occ } = c;
+  if (source.shared) {
+    const h = guardedHistory(c, undo, branch), edge = guardedEdges.get(source)?.get(h.g);
+    const own = edge?.occurrence === occ.id && edge.view === c.view.id;
+    for (const [pos, del, ins] of h.ops) {
+      if (!own && ins && (pos <= occ.lo || pos + del.length >= occ.hi + d.rope.length - c.rope.length))
+        return denyList(c.view, 'History may recover text outside this occurrence; visit the source.');
+      stageListOps(c, [[pos + occ.base - occ.start, del, ins]]);
+    }
+    c.sharedHistory = h;
+    return;
+  }
   if (previous ? previous.undo !== undo : d.ops.length)
     return signal('user-error', `Cannot mix different edits with undo or redo in ${source.name}.`);
   const tree = previous?.tree ?? localTree(source).tree, current = previous?.to ?? tree.current;
@@ -5348,20 +5407,29 @@ function checkoutListHistory(c: EcListCommand, d: EcListDraft) {
 function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number) {
   if (c.draft) checkedExcerpt(c);
   const d = c.draft ?? beginExcerptDraft(c), b = c.view, source = c.source;
-  const previous = d.move, tree = previous?.tree ?? localTree(source).tree;
+  const previous = d.move, shared = source.shared ? guardedHistory(c, undo, branch) : undefined;
+  const tree = shared ? undefined : previous?.tree ?? localTree(source).tree;
   if (previous ? previous.undo !== undo : d.ops.length)
     return denyExcerpt(b, `Cannot mix different edits with fence undo or redo. ${visitSource(b)}`);
-  const current = previous?.to ?? tree.current;
-  const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
-  if (!node) return denyExcerpt(b, `${undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
-  const edge = (undo ? current : node).data, entries = edge.ops!;
-  const { materialization, boundaries } = edge.excerpt ?? {};
+  let entries: EdLogEntry[] | undefined, edge: MappedEdge | undefined;
+  if (tree) {
+    const current = previous?.to ?? tree.current;
+    const node = undo ? current.parent : branch === undefined ? current.preferred : current.children[branch - 1];
+    if (!node) return denyExcerpt(b, `${undo ? 'Already at oldest change' : branch === undefined ? 'Already at newest change' : 'No such redo branch'}. ${visitSource(b)}`);
+    const data = (undo ? current : node).data;
+    entries = data.ops!; edge = data.excerpt;
+    d.move = { tree, from: previous?.from ?? current, to: node, undo };
+  } else {
+    edge = guardedEdges.get(source)?.get(shared!.g);
+    c.sharedHistory = shared;
+  }
+  const { materialization, boundaries } = edge ?? {};
   const old = d.body, first = d.ops.length, replay: EcExcerptReplay[] = [];
   let lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? excerptLength(old);
-  d.move = { tree, from: previous?.from ?? current, to: node, undo };
-  for (let i = 0; i < entries.length; i++) {
-    const index = undo ? entries.length - i - 1 : i;
-    const e = entries[index], del = undo ? e.ins : e.del, ins = undo ? e.del : e.ins;
+  const count = entries?.length ?? shared!.ops.length;
+  for (let i = 0; i < count; i++) {
+    const index = undo ? count - i - 1 : i, e = entries?.[index];
+    const [pos, del, ins] = e ? [e.pos, undo ? e.ins : e.del, undo ? e.del : e.ins] as const : shared!.ops[i];
     // Only the splice which materialized this fence can replay its separator.
     const term = materialization?.op === index && materialization.open === d.bounds.open ? materialization.terminator : '';
     const body = d.body, bodyDel = del.length - (undo ? term.length : 0), bodyIns = ins.length - (undo ? 0 : term.length);
@@ -5369,22 +5437,22 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
     const prefix = rowStarts ? undefined : boundary, before = prefix?.[undo ? 1 : 0] ?? 0, after = prefix?.[undo ? 0 : 1] ?? 0;
     const locate = rowStarts ? excerptRowLogical : excerptLogical;
     const onlyPrefix = prefix && bodyDel === before && bodyIns === after;
-    const from = locate(body, e.pos + before);
-    const to = locate(body, e.pos + bodyDel);
+    const from = locate(body, pos + before);
+    const to = locate(body, pos + bodyDel);
     const outside = `The source undo group extends outside the accessible fence body. ${visitSource(b)}`;
-    if (e.pos < body.start || from === null || to === null || from > to || (!onlyPrefix && (from < lo || to > hi)) ||
-        (term ? e.pos !== body.start || (undo ? d.terminator !== term || e.pos + del.length !== d.close
-                                            : !!d.terminator || e.pos !== d.close) : !d.terminator && !!ins))
+    if (pos < body.start || from === null || to === null || from > to || (!onlyPrefix && (from < lo || to > hi)) ||
+        (term ? pos !== body.start || (undo ? d.terminator !== term || pos + del.length !== d.close
+                                            : !!d.terminator || pos !== d.close) : !d.terminator && !!ins))
       return denyExcerpt(b, outside);
     const indexBefore = d.ops.length;
-    stageSourceSplice(c, d, e.pos, del, ins);
+    stageSourceSplice(c, d, pos, del, ins);
     if (term) d.terminator = undo ? '' : term;
     refreshExcerptDraft(c, d, indexBefore);
-    const newFrom = locate(d.body, e.pos + after);
-    const newTo = locate(d.body, e.pos + bodyIns);
+    const newFrom = locate(d.body, pos + after);
+    const newTo = locate(d.body, pos + bodyIns);
     if (newFrom !== from || newTo === null || newTo < newFrom) return denyExcerpt(b, outside);
     if (d.ops.length !== indexBefore) {
-      replay.push(excerptReplayStep(b, e, undo, d.bounds.openToken));
+      if (e) replay.push(excerptReplayStep(b, e, undo, d.bounds.openToken));
       const shift = globalThis.EdOT.shiftMarker;
       lo = shift(lo, 'before', from, to - from, newTo - from);
       hi = shift(hi, 'after', from, to - from, newTo - from);
@@ -5393,15 +5461,75 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
   const next = parseExcerptDraft(c, d);
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
-  rebaseExcerptCoordinates(b, old, d.body, d.ops.slice(first), replay);
-  (d.replay ??= []).push(...replay);
+  rebaseExcerptCoordinates(b, old, d.body, d.ops.slice(first), entries ? replay : undefined);
+  if (entries) (d.replay ??= []).push(...replay);
   invalidateExcerptSyntax(b);
 }
-function finishExcerptCommand(c: EcExcerptCommand) {
+function keepSharedInput(text: string) {
+  if (!text) return '';
+  let name = '*Refused shared input*';
+  for (let i = 2; getBuffer(name); i++) name = `*Refused shared input*<${i}>`;
+  const copy = new Buffer(name); copy.rope.reset(text); copy.readOnly = true; E.buffers.push(copy);
+  return ` Input kept in ${name}.`;
+}
+// Keep prepared text private until the sender receives the sequenced source edit.
+// On a focus change the source still receives it, but no stale caret/marks/effects
+// are installed. A reply is never permission to apply the plan locally.
+function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | EcListDraft, interactive: boolean,
+    edge: MappedEdge, install: () => void): Promise<void> {
+  const { source, view: b, window, guard } = c;
+  if (!interactive || !window || !guard || !hooks.commitGuarded)
+    return signal('user-error', `${source.name}: a shared edit needs an interactive command in its selected window.`);
+  if (c.sharedHistory && (c.sharedHistory.ops.length !== d.ops.length ||
+      c.sharedHistory.ops.some(([p, del, ins], i) => p !== d.ops[i][0] || del !== d.ops[i][1] || ins !== d.ops[i][2])))
+    return signal('user-error', `${source.name}: mapped replay differs from the shared history group.`);
+  const resume = excerptCoordinateBackup({ view: b, pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual });
+  const bindings: DraftMarkerBindings = new Map();
+  for (const m of d.markerBindings?.keys() ?? [])
+    bindings.set(m, { buffer: m.buffer, pos: m.pos, dead: m.dead, binding: m.binding, ver: m.buffer?.ver });
+  if ('occ' in c) discardListDraft(c); else discardExcerptDraft(c);
+  const restriction = b.restriction, sourceRestriction = source.restriction, s = restriction?.s, e = restriction?.e;
+  const point = b.pt, sourcePoint = source.pt, inline = inlineFacades.has(b);
+  c.sealed = true;
+  const pending = `${source.name}: shared edit pending`;
+  E.echo = pending; scheduleRender();
+  const pin = awaitingInput = { window, generation: c.generation, valid: () =>
+    !c.failed && c.delivered === source.ver && c.generation === selectionGeneration && c.frame === E.frame &&
+    window === selWin() && window.buffer === (inline ? source : b) &&
+    ('occ' in c ? listOccurrence(b)?.id === c.occ.id : !!excerptBounds(b) && (!inline || fenceContext(source, source.pt) === b)) };
+  for (const it of queue) {
+    if (!it.real || !keyChar(it.k)) break;
+    const old = queuedPins.get(it);
+    if (!old || old.valid()) pinQueuedKey(it, pin);
+  }
+  return hooks.commitGuarded(source, guard, d.ops, c.sharedHistory, group => {
+    if (c.failed || c.ver !== source.ver || c.viewVer !== b.ver || c.rope !== source.rope ||
+        c.generation !== selectionGeneration || c.frame !== E.frame || window !== selWin() ||
+        window.buffer !== (inline ? source : b) || E.current !== b || b.pt !== point || inline && source.pt !== sourcePoint ||
+        b.restriction !== restriction || restriction?.s !== s || restriction?.e !== e || source.restriction !== sourceRestriction ||
+        ('occ' in c ? !b.excerptList?.occurrence(c.occ.id) : !excerptBounds(b))) return false;
+    restoreDraftMarkers(b, bindings);
+    resume();
+    const origin = c.sharedHistory ? guardedEdges.get(source)?.get(c.sharedHistory.g) : edge;
+    if (origin) rememberGuardedEdge(source, group, origin);
+    install();
+    c.delivered = source.ver;
+    return true;
+  }).then(() => {
+    if (c.delivered !== source.ver) c.failed = true; // snapshot/ordinary delivery; do not project the caret
+    if (E.echo === pending) E.echo = '';
+    if (c.sharedHistory) message(`${c.historyUndo ? 'Undo' : 'Redo'} in ${source.name}`);
+  }, (err: unknown) => {
+    // Keep the proposed insertion(s) for inspection/copy, never retry at a new base.
+    const recover = keepSharedInput(d.ops.map(op => op[2]).join(''));
+    return signal('user-error', `${err instanceof Error ? err.message : String(err)}.${recover}`);
+  }).finally(() => { if (awaitingInput === pin) awaitingInput = undefined; });
+}
+function finishExcerptCommand(c: EcExcerptCommand, interactive = false) {
   const d = c.draft, b = c.view, source = c.source;
   if (c.failed && c.attempted) return denyExcerpt(b, `The fence command was not applied. ${visitSource(b)}`);
   if (!d || (!d.ops.length && !d.move)) { publishEditEffects(c); return; }
-  if (!d.move && !d.bounds.terminator && !excerptLength(d.body)) {
+  if (!d.move && !c.sharedHistory && !d.bounds.terminator && !excerptLength(d.body)) {
     discardExcerptDraft(c); d.published?.(); publishEditEffects(c); return;
   }
   const next = parseExcerptDraft(c, d);
@@ -5429,12 +5557,18 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   if (move && (localTree(source).tree !== move.tree || move.tree.current !== move.from))
     return denyExcerpt(b, `The source history changed during this command. ${visitSource(b)}`);
   const len = d.body.rope.length, oldLen = source.rope.length;
-  c.draft = undefined;
   if (!move && len === oldLen && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.body.rope.slice(start, end))) {
+    c.draft = undefined;
     d.rollback(); d.published?.(); publishEditEffects(c); return;
   }
   const edge = { view: b.id, command: c.name, materialization: d.materialization, boundaries: d.boundaries };
+  if (source.shared) return submitMapped(c, d, interactive, edge, () => publishFenceDraft(c, d, edge));
+  c.draft = undefined;
+  publishFenceDraft(c, d, edge);
+}
+function publishFenceDraft(c: EcExcerptCommand, d: EcExcerptDraft, edge: MappedEdge) {
+  const { view: b, source } = c, { move } = d;
   c.committing = true;
   try {
     if (move) {
@@ -5443,7 +5577,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
       return;
     }
     commitMappedSource(source, d.ops, edge, (entry, i) => {
-      excerptProjections.set(entry, d.projections![i]);
+      if (d.projections?.[i]) excerptProjections.set(entry, d.projections[i]);
       const lost = d.markerMoves?.get(i);
       if (lost) rememberExcerptMarkers(b, { entry, undo: false, lost });
     }, d.published, !!d.validate);
@@ -5454,7 +5588,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
 // between source splices; synchronous after-change edits share the undo edge.
 function commitMappedSource(source: EdBuffer, ops: EdAppliedOp[], edge: NonNullable<LocalEdge['excerpt']>,
     record?: (entry: EdLogEntry, i: number) => void, published?: () => void, captureUndo = false) {
-  flushPendingUndo(source);
+  if (!source.shared) flushPendingUndo(source);
   const before = snap(source), pin = source.pin, oldLen = source.rope.length;
   let pre = oldLen, suf = oldLen;
   source.pin = Math.min(pin, before.ver);
@@ -5472,7 +5606,7 @@ function commitMappedSource(source: EdBuffer, ops: EdAppliedOp[], edge: NonNulla
     source.modified = true;
     if (source.folds?.length) { source.folds = []; source._foldVer = (source._foldVer || 0) + 1; }
     publishCheckedSource(source, ops, pre, oldLen - suf, source.rope.length - suf);
-    recordUndo(source, before, false, edge);
+    if (!source.shared) recordUndo(source, before, false, edge);
     if (source.ver === before.ver + ops.length) published?.();
   } finally {
     if (captureUndo) {
@@ -5503,7 +5637,7 @@ function reportListHook(c: EcListCommand, version: number, delta: number, availa
     hi += ins.length - del.length;
   }
 }
-function finishListCommand(c: EcListCommand) {
+function finishListCommand(c: EcListCommand, interactive = false) {
   const { view: b, source, occ, draft: d } = c;
   if (c.failed && c.attempted) return denyList(b, 'Excerpt command was not applied');
   if (!d) { publishEditEffects(c); return; }
@@ -5517,21 +5651,35 @@ function finishListCommand(c: EcListCommand) {
   const delta = d.rope.length - source.rope.length;
   if (pt < occ.base || pt > occ.base + occ.end - occ.start + delta || b.pt !== pt)
     return denyList(b, 'Edit would leave the active occurrence');
-  discardListDraft(c, true);
   if (!d.move && !delta && changes.every(({ start, end, oldStart, oldEnd }) =>
     end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.rope.slice(start, end))) {
+    discardListDraft(c, true);
     b.pt = pt; b.mark = mark; b.markActive = active; b.visual = visual;
     d.published?.();
     publishEditEffects(c);
     return;
   }
+  const edge = { view: b.id, occurrence: occ.id, command: c.name };
+  const install = () => {
+    // Restore pre-batch display coordinates (except explicit marker bindings)
+    // before notifying all occurrences, including duplicates in this list.
+    c.draft = undefined;
+    d.rollback(d.markerBindings);
+    publishListDraft(c, d, edge, delta, pt, mark, active, visual);
+  };
+  if (source.shared) return submitMapped(c, d, interactive, edge, install);
+  install();
+}
+function publishListDraft(c: EcListCommand, d: EcListDraft, edge: MappedEdge, delta: number, pt: number,
+    mark: number | null, active: boolean, visual: EdBuffer['visual']) {
+  const { view: b, source, occ } = c;
   c.committing = true;
   if (d.markerBindings) c.markerProjection = { bindings: d.markerBindings, end: occ.base + d.rope.local.length };
   try {
     if (d.move) checkoutListHistory(c, d);
     else {
       globalThis.EdExcerptLists.authorize(d.ops, occ.id);
-      commitMappedSource(source, d.ops, { view: b.id, occurrence: occ.id, command: c.name });
+      commitMappedSource(source, d.ops, edge);
       publishEditEffects(c);
     }
     const next = b.excerptList!.occurrence(occ.id);
@@ -5676,7 +5824,7 @@ async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValu
   if (raw) {
     raw.range = { rope: item.source.rope, start: item.lo, end: item.hi };
     view.locals = item.source.locals ? new Map(item.source.locals) : null;
-    view.readOnly = item.source.readOnly || !!item.source.shared || display.readOnly;
+    view.readOnly = item.source.readOnly || display.readOnly;
   }
   view.restriction = access;
   view.pt = point; view.mark = mark; view.markActive = display.markActive; view.visual = display.visual;
@@ -5806,7 +5954,31 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     const cursors = globalThis.EdCursors;
     if (clipboard && !clipboard.valid()) quietQuit();
     const invoke = async () => {
-      if (!clipboard) return callInteractivelySafe(def);
+      if (!clipboard) {
+        const result = await callInteractivelySafe(def);
+        const c = list ?? excerpt;
+        // Drain a waiting burst of unbound word characters, not a macro, prefix,
+        // menu, electric pair or custom key. Run the actual language self-insert
+        // for each; the checked writer still decides the bounds of the whole batch.
+        if (c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
+            E.lastKeyReal && !E.depth && !E.prefixArg && (cursors?.count(c.window!) ?? 1) === 1) {
+          for (let i = 1; i < SELF_INSERT_LIMIT && c.guard() && !c.failed; i++) {
+            const it = queue[0], w = selWin(), reader = E.current;
+            if (!it?.real || !/^[\p{L}\p{N}]$/u.test(it.k) || !w || w !== c.window || selectionGeneration !== c.generation ||
+                (queuedPins.has(it) && !queuedPins.get(it)!.valid()) ||
+                lookupWith(activeMaps(w.buffer), it.k) !== undefined || lookupWith(activeMaps(E.current), it.k) !== undefined ||
+                hooks.canSelfInsert && !hooks.canSelfInsert(E.current)) break;
+            queue.shift();
+            if (!it.noRecord) hooks.recordKey?.(it);
+            if (await hooks.beforeKey?.(it.k)) break;
+            if (E.current !== reader || w !== selWin() || c.generation !== selectionGeneration || !c.guard())
+              return signal('user-error', `Shared insert burst cancelled: its source or window changed.${keepSharedInput(it.k)}`);
+            L.set('last-command-event', L.mkchar(it.k)); E.thisKeys = it.k;
+            await callInteractivelySafe(def);
+          }
+        }
+        return result;
+      }
       L.resetOps(); await clipboard.run();
       return false;
     };
@@ -5814,7 +5986,8 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (cursors) await cursors.run(def, b, run); else await run();
     if (list && !outerList) {
       if (!list.failed && list.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command')) hooks.autoFill?.(b);
-      finishListCommand(list);
+      const request = finishListCommand(list, true);
+      if (request) await request;
       if (!list.failed && !list.attempted && list.pt !== b.pt && list.viewVer === b.ver && list.window === selWin() &&
           b === E.current && b.pt >= list.occ.base && b.pt <= list.occ.base + list.occ.end - list.occ.start)
         rememberListOccurrence(b, list.occ.id);
@@ -5825,8 +5998,9 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
       if (!excerpt.failed && excerpt.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command'))
         hooks.autoFill?.(b);
       const revision = excerpt.source.ver;
-      finishExcerptCommand(excerpt);
-      if (inlineRunning?.view === b) {
+      const request = finishExcerptCommand(excerpt, true);
+      if (request) await request;
+      if (!excerpt.failed && inlineRunning?.view === b) {
         inlineRunning.ver = excerpt.source.ver; inlineRunning.point = excerpt.source.pt;
       }
       else if (!excerpt.failed && excerpt.source.ver !== revision) editedExcerptRevision = excerpt.source.ver;
