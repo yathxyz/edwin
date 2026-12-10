@@ -10,16 +10,18 @@ function columnsOfLength(n: number, columns: SchemeValue[][]) {
 }
 // For repeated enum values, modes, sizes and timestamps a formatted field is often a constant.
 // Build its array only once the first differing result occurs. Raw projections always stay vectors.
-D('table-column', 'ROWS INDEX [FORMAT]', 'Project field INDEX of each row. Omit FORMAT for a vector; #t compacts a uniform non-vector value into a broadcast constant. A pure synchronous FORMAT procedure first maps distinct field values.', ([rows, k, format]: SchemeValue[]) => {
+D('table-column', 'ROWS INDEX [FORMAT]', 'Project field INDEX of each row. Omit FORMAT for a vector; #t compacts a uniform non-vector value into a broadcast constant. A format string formats each value. A pure synchronous FORMAT procedure first maps distinct field values.', ([rows, k, format]: SchemeValue[]) => {
   if (typeof k !== 'number' || !Number.isSafeInteger(k) || k < 0) return signal('args-out-of-range', 'Expected a non-negative column number', k);
   const xs = vector(rows), n = xs.length, compact = !L.absent(format);
-  const fn = compact && format !== true ? L.toFn(format) : null;
+  const pattern = typeof format === 'string' ? format : null;
+  const fn = compact && format !== true && pattern === null ? L.toFn(format) : null;
   const cache = fn ? new Map<SchemeValue, SchemeValue>() : null;
   let out = compact && n ? null : new Array<SchemeValue>(n), first: SchemeValue;
   for (let i = 0; i < n; i++) {
     const r = xs[i];
     if (!Array.isArray(r) || k >= r.length) return signal('args-out-of-range', 'No such column in row', k);
     let x = r[k];
+    if (pattern !== null) x = L.S.fmt(pattern, [x]);
     if (fn && cache) {
       let v = cache.get(x);
       if (v === undefined) { v = L.callProc(fn, [x]); if (v instanceof Promise) return signal('wrong-type-argument', 'Expected a synchronous table formatter'); cache.set(x, v); }

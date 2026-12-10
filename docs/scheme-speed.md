@@ -439,3 +439,40 @@ Scheme owns field prompts, replacement, indentation policy and point
 placement. Existing markers and window/buffer objects validate the target
 after a prompt. TAB detection and the no-snippet path remain in the host.
 No median crossed 16 ms.
+
+## Help and buffer/message lists
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-medium-bench.mts MODE help`
+measures 21 warm command samples. Reader open and acceptance are separate;
+the large fixture adds 10,000 bindings in the active map.
+
+| Command | Direct: TS → Scheme (ms) | Generator: TS → Scheme (ms) |
+|---|---:|---:|
+| `describe-bindings` | 0.228 → 1.038 | 0.178 → 0.549 |
+| `describe-bindings` (10,000 keys) | 4.714 → 7.476 | 5.378 → 8.247 |
+| `list-buffers` | 0.026 → 0.270 | 0.029 → 0.195 |
+| `view-messages` | 0.029 → 0.083 | 0.033 → 0.039 |
+| `describe-browser-keys` | 0.031 → 0.106 | 0.042 → 0.156 |
+| `edwin-getting-started` | 0.023 → 0.055 | 0.026 → 0.105 |
+| `describe-function` (open / RET) | 0.052 / 1.913 → 0.078 / 3.094 | 0.068 / 2.006 → 0.073 / 2.095 |
+| `describe-variable` (open / RET) | 0.037 / 0.469 → 0.042 / 0.611 | 0.036 / 0.485 → 0.055 / 0.682 |
+| `where-is` (open / RET) | 0.031 / 0.711 → 0.039 / 0.857 | 0.042 / 1.097 → 0.038 / 0.806 |
+| `describe-key` (open / key) | 0.007 / 0.057 → 0.024 / 0.257 | 0.008 / 0.060 → 0.021 / 0.191 |
+| `describe-key-briefly` (open / key) | 0.006 / 0.016 → 0.006 / 0.019 | 0.006 / 0.016 → 0.008 / 0.022 |
+
+`active-bindings` supplies effective keys, definitions and owning map
+names; `where-is-internal` only finds keys for one known command and
+has no map-owner metadata. `call-with-procedure-info` supplies argument
+lists, runtime, native module, advice and properties that the existing
+arity and docstring getters don't expose. Attached native doc loading
+stays in the host, lazy and using its existing cache; network time is
+not part of these timings. `buffer-mode-name` and `frame-released-key`
+expose display names and the embedding application's reserved key, which
+are not the mode symbol and ordinary key bindings. Existing
+`buffer-set-table!` does the report write in one transaction; its column
+adapter can now use a format string as well as a procedure. No median
+crossed 16 ms.
+
+The native startup heap does not retain the parsed help library. Native
+Edwin loads it after restoring the snapshot, before user init and image
+replay, so commands are registered before the first input.

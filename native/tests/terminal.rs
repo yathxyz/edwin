@@ -2956,6 +2956,21 @@ fn the_user_init_runs_and_settings_persist() {
     assert_eq!(read(d.join("p.txt")), "a\nb\nd\n");
 }
 
+#[test]
+fn shipped_help_is_available_before_user_init() {
+    let d = workdir("help-init");
+    std::fs::create_dir_all(d.join("config/edwin")).unwrap();
+    std::fs::write(
+        d.join("config/edwin/init.scm"),
+        "(define-key evil-normal-state-map \"Q\" describe-browser-keys)\n",
+    ).unwrap();
+    std::fs::write(d.join("p.txt"), "a note\n").unwrap();
+    let mut t = Pty::spawn(&d, &["p.txt"], &[]);
+    t.ready().keys_until("Q", b"Keys the browser keeps");
+    t.keys("\x18\x03");
+    assert_eq!(t.exit(), 0);
+}
+
 /// global-auto-revert-mode in the program: another program's write (a new file renamed over the old one: a new
 /// inode) reaches the unmodified buffer, point on its line; saving a changed buffer over a file changed since asks.
 /// A file under $TMPDIR is never looked at.

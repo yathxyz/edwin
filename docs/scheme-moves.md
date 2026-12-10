@@ -13,7 +13,7 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | 4 ✓ | Window cycling, previous window and new window now in Scheme | 3 | None; splitting, selecting and displaying a window stay in the host | Follow live window ordering; selecting a window changes which point is current |
 | 5 ✓ | Ex sort, move, and copy now in Scheme; no align command to move | 41 | Added `evil-ex-address-line`; sort comparisons reuse host `order-by-columns` | Stable sort/unique/reverse; edits stay within the accessible range |
 | 6 ✓ | Quick calculator (`calc-eval`, `quick-calc`, `calc`) is in Scheme | 55 | General double-precision divide, exponentiation and logarithms; significant-digit formatting | Preserve the grammar, IEEE arithmetic, error messages and dedicated history; no `eval` |
-| 7 deferred | Help and buffer/message lists (`editor-prims.ts`) | 180 | Effective bindings, lazy procedure metadata, and report-buffer state; see below | Preserve key shadowing, ordering, help buffers and focus; avoid per-command metadata RPCs |
+| 7 ✓ | Help and buffer/message lists (`scm/help.scm`) | — | Effective key bindings, lazy procedure metadata and small frame/buffer facts | Verified in both evaluators, including two views of a narrowed, read-only fence excerpt |
 | 8 ✓ | Themes, centered/visual-line modes, ligatures and frame zoom are in Scheme | 85 | `display-preference` and `frame-text-size`; renderer and native sizing stay in the host | Frame-local versus global settings; CSS/terminal parity |
 | 9 ✓ | Evil register puts, yank range extraction, and register/mark reports are in Scheme; mark set/go already were | 265 | `evil-read-register` and `evil-store-yank!`; existing marker access and `buffer-set-table!` cover reports | Clipboard grants and automatic registers, kill coalescing, cursor replay and position tracking stay in the host |
 | 10 ✓ | Lisp expression/list/defun motions and `transpose-sexps` are in Scheme | 85 | `scan-syntax` reads cached syntax without moving point or crossing the accessible bounds | Scan failures after partial motion, nested syntax/quotes, narrow bounds and repeated scans |
@@ -34,24 +34,6 @@ not estimated savings; mixed rows include host code that stays. Rows can overlap
 | Host | Rectangles/Visual Block, multiple cursors, and Evil operator/macro execution (`evil-core.ts`, `multiple-cursors.ts`) | 1,400 | Not proposed: keep block ranges, padding, edit planning and dispatch together. There is no separate Emacs rectangle command family in `src/` | Per-keystroke edit replay, screen columns, tab width, register state, partial edits and grouped undo |
 | Host | Motion, comment and fill engines (`editor-prims.ts`, `evil-core.ts`, `extras.ts`, `text.ts`, `syntax.ts`) | 1,000+ | Not proposed for engines. Comment commands and most Evil motion/operator policy already live in Scheme; raw scans and auto-fill remain | Character/line movement is on the keystroke path; layout and syntax caches depend on the rope and window state |
 | Host | CAPF/Corfu, minibuffer ranking, display, buffer facade, undo/OT, RPC, file codecs, process I/O and evaluator (`complete.ts`, `fuzzy.ts`, `display.ts`, `editor-core.ts`, `undo-tree.ts`, `ot.ts`, `sync.ts`, `scheme.ts`, etc.) | 15,000+ | Not proposed: leave small composable facts, transactions and callbacks at the boundary | Keep authority and atomicity in one place; don't copy whole ropes, repaint or round-trip per character. Babel transport/sandbox and Markdown fence internals stay put during this work |
-
-### Why row 7 is deferred
-
-One small interface could handle the binding side: `(active-bindings [buffer])`
-returns a vector of `#(KEY DEFINITION OWNER)` rows. KEY is the canonical full
-key sequence; DEFINITION is the effective symbol or procedure; OWNER names
-the active map that supplied it. Derive shadowing and owner from the existing
-active-map traversal, preserve map precedence, and leave presentation to Scheme.
-`where-is-internal` only looks up keys for one known command and cannot supply
-this snapshot.
-
-That does not cover `describe-function` and `describe-key`: both load native
-primitive docs on demand in an attached frame. They also need a procedure
-description with full arguments, runtime, alias, advice and property data;
-the existing docstring and arity getters do not supply that description.
-Report buffers also need a way to replace display text and reset history,
-and `list-buffers` needs the human-readable mode name. These are separate
-interfaces. Row 7 stays in TypeScript; none of those interfaces was added.
 
 Resume with row 12. Keep feature policy in Scheme, not behind a new
 command-shaped primitive. Measure both evaluators and test the accessible

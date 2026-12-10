@@ -818,12 +818,6 @@ D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. 
     Ed.message(`Loaded ${f}`); return T;
   });
 }
-D('evil--show-help-text', 'TEXT', 'Show TEXT in the *Help* buffer.', ([t]: SchemeValue[]) => {
-  const b = Ed.getBufferCreate('*Help*');
-  b.mode = 'special-mode'; b.readOnly = true; b.evilState = undefined;
-  b.text = String(t); b.pt = 0; b.modified = false; Ed.clearUndo(b);
-  Ed.popToBuffer(b, true); Ed.message('q returns to the previous buffer'); return false;
-});
 /* The order :bn walks: local buffers by their number (creation order), then shared ones by edwind's string id. */
 const byId = (a: number | string, z: number | string) => typeof a === typeof z ? (a < z ? -1 : a > z ? 1 : 0) : typeof a === 'number' ? -1 : 1;
 function cycleBuffer(d: number) {
