@@ -791,3 +791,18 @@ boundaries. On each typed key the preview samples only patterns safe on the
 editor thread; other patterns use a deadline-limited worker on RET.
 Accepted highlights are a bounded sample in the originating window.
 Redisplay never executes a user-supplied regexp.
+
+## Occur and highlight-all
+
+`test/search-bench.mts MODE reports`, 200 lines with two matches each.
+These commands have no native baseline. Median (p95) milliseconds:
+
+| Key | Direct | Generator |
+|---|---:|---:|
+| Occur, open matching-line picker | 3.818 (7.304) | 1.757 (6.670) |
+| Highlight-all, install 400 spans | 0.905 (12.517) | 0.371 (0.739) |
+
+Occur shows up to 1,000 distinct matching lines in source order. The
+selected row is checked against the original revision before moving point.
+Highlight-all installs up to 3,000 spans in one window and uses no
+additional host primitive.

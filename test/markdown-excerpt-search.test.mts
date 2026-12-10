@@ -192,3 +192,45 @@ test('Vim motions wrap, retain preview history and paint only the owning read-on
   b.readOnly = false;
   ev('(widen)');
 });
+
+test('occur deduplicates visible lines and rejects a row from an edited buffer', async () => {
+  const b = Ed.getBufferCreate('occur-report');
+  Ed.setWindowBuffer(b, E.sel);
+  Ed.deleteOtherWindows(E.sel);
+  b.text = 'hit before\nrow hit hit\nlast hit\nhit after\n';
+  const text = b.text, lo = text.indexOf('row'), hi = text.lastIndexOf('hit after') - 1;
+  const w = E.sel, sibling = Ed.splitWindow(w, 'below'), ver = b.ver;
+  sibling.pt = lo; b.pt = lo; b.readOnly = true;
+  ev(`(evil-emacs-state) (narrow-to-region ${lo + 1} ${hi + 1})`);
+  const enter = () => keys('<cmd:occur> h i t RET');
+  await enter();
+  assert.deepEqual(Ed.miniCandidates(), ['2: row hit hit', '3: last hit'], E.echo);
+  await keys('C-n RET');
+  assert.equal(b.pt, text.indexOf('hit', text.indexOf('last')));
+  assert.equal(b.ver, ver);
+  assert.equal(sibling.pt, lo);
+  await keys('<cmd:highlight-all> h i t RET');
+  assert.equal(Ed.windowState(w).opts.search.spans.length, 3);
+  assert.equal(Ed.windowState(sibling).opts.search, undefined);
+  await keys('<cmd:highlight-all> RET');
+  assert.equal(Ed.windowState(w).opts.search, undefined, 'empty input clears only this window');
+  b.readOnly = false;
+  await enter();
+  Ed.editText(b, lo + 1, 0, '-');
+  const after = b.pt;
+  await keys('RET');
+  assert.match(E.echo, /Occur source changed/);
+  assert.equal(b.pt, after, 'a stale row did not move point');
+  ev('(widen)');
+});
+
+test('incremental search reads from and moves only the primary caret', async () => {
+  const b = Ed.getBufferCreate('multi-search');
+  Ed.setWindowBuffer(b, E.sel);
+  b.text = 'one target\nnext target\n';
+  b.pt = 0;
+  ev('(evil-emacs-state) (add-cursor 12)');
+  await keys('C-s t a r g e t RET');
+  assert.deepEqual(L.arr(ev('(cursors)')).map((cursor: unknown) => L.arr(cursor)[0]), [11, 12]);
+  await keys('C-g');
+});

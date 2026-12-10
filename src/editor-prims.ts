@@ -956,7 +956,7 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
   ([prompt, initial, changed, history, atOrigin]) => {
     if (!E.frame && L.fnOrNull(intern('%image-server?'))?.([])) return signal('user-error', 'There is no frame for minibuffer input');
     const callback = L.absent(changed) ? null : L.toFn(changed);
-    const origin = callback && truthy(atOrigin) ? new SearchDisplay() : null;
+    const origin = truthy(atOrigin) ? new SearchDisplay() : null;
     const result = Ed.readMini(str(prompt), L.absent(initial) ? '' : str(initial), null, {
       history: L.absent(history) ? [] : undefined, kind: history === true || L.absent(history) ? undefined : str(history),
       onChange: callback ? text => {

@@ -377,3 +377,30 @@ test('a secondary cursor reveals the source of a replacement image preview', asy
   `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
   assert.deepEqual(JSON.parse(result), [[true, false, false], [true, true, true], [true, false, false]]);
 });
+
+test('the standalone Vim search paints and clears its preview in the actual window', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.E.current;
+    b.text = 'one target\\nnext target\\n';
+    b.pt = 0;
+    function key(key, ctrlKey = false) {
+      const event = new win.KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true });
+      if (doc.activeElement.dispatchEvent(event)) throw Error('Unhandled key: ' + key);
+    }
+    const currentMatches = () => [...doc.querySelectorAll('#windows .ln .im')].map(e => e.textContent);
+    for (const k of '/target') key(k);
+    await Ed.whenIdle();
+    Ed.render();
+    const preview = currentMatches();
+    key('g', true);
+    await Ed.whenIdle();
+    Ed.render();
+    const cancelled = [currentMatches(), b.pt];
+    for (const k of '/target') key(k);
+    key('Enter');
+    await Ed.whenIdle();
+    Ed.render();
+    return JSON.stringify([preview, cancelled, b.pt, !!doc.querySelector('#windows .ln .lz')]);
+  `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
+  assert.deepEqual(JSON.parse(result), [['target'], [[], 0], 4, true]);
+});

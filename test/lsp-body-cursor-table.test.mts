@@ -176,6 +176,25 @@ for (const excerpt of [false, true]) {
     await checkHover(0, 15);
   });
 
+  test(`${surface}: occur and highlight-all enumerate only the attached logical document`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const start = ['(list sentinel target)', '(target)'];
+    const { b, checkText, changes, checkHover } = await openFence(surface + '-search-reports', excerpt, start, 'sentinel');
+    ev('(evil-emacs-state)');
+    await key('<cmd:highlight-all>');
+    for (const k of [...'target', 'RET']) await key(k);
+    assert.equal(Ed.windowState(E.sel).opts.search.spans.length, 2, E.echo);
+    await key('<cmd:occur>');
+    for (const k of [...'target', 'RET']) await key(k);
+    assert.deepEqual(Ed.miniCandidates(), ['1: (list sentinel target)', '2: (target)'], E.echo);
+    await key('C-n');
+    await key('RET');
+    assert.equal(b.pt, point(b, '(target)') + 1);
+    checkText(start);
+    assert.deepEqual(changes(), []);
+    await checkHover(1, 1);
+  });
+
   test(`${surface}: cursor sets use visible coordinates without granting a fence edit`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(display "😀 sentinel")', '  target first', '  target second', '  target third'];

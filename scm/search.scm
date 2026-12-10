@@ -339,4 +339,63 @@
   "Hide search highlighting in the selected window until the next search (:noh)."
   (search-highlights! #f))
 
+(define (search--bounded-rows iterator limit project)
+  (let ((out '()) (size 0))
+    (let ((complete?
+           (call/ec (lambda (done)
+                      (search--each iterator 128
+                                    (lambda (row)
+                                      (let ((record (project row)))
+                                        (when record
+                                          (when (= size limit) (done #f))
+                                          (set! out (cons record out))
+                                          (set! size (+ size 1))))))
+                      #t))))
+      (values (list->vector (reverse out)) complete?))))
+
+(define-command (occur pattern)
+  "Pick a line matching the Emacs regexp PATTERN in the accessible buffer. RET visits its first match."
+  (interactive (list (read-minibuffer-string "Occur (regexp): " #f #f "occur-pattern" #t)))
+  (when (string-null? pattern) (user-error "Search string is empty"))
+  (let* ((low (point-min)) (high (point-max))
+         (handle (search-compile pattern 'emacs 'smart))
+         (iterator (search-open handle low high low 1))
+         (previous #f))
+    (define (project row)
+      (let* ((at (vector-ref row 0)) (line (line-number-at-pos at)))
+        (and (not (eqv? line previous))
+             (begin
+               (set! previous line)
+               (save-excursion
+                 (goto-char at)
+                 (let* ((start (max low (line-beginning-position)))
+                        (end (min (+ start 200) high (line-end-position))))
+                   (vector (format #f "~a: ~a" line (buffer-substring start end)) at)))))))
+    (unwind-protect
+     (let-values (((rows complete?) (search--bounded-rows iterator 1000 project)))
+       (when (zero? (vector-length rows)) (user-error "No matching line"))
+       (let* ((names (vector-map (lambda (row) (vector-ref row 0)) rows))
+              (chosen (completing-read (if complete? "Occur: " "Occur (first 1000 lines): ") names #f #t #f
+                                       '((order . source))))
+              (index (hash-ref (column-index names) chosen)))
+         (unless (search-valid? iterator) (user-error "Occur source changed; rerun occur"))
+         (goto-char (vector-ref (vector-ref rows index) 1))))
+     (search-close! iterator))))
+
+(define-command (highlight-all pattern)
+  "Highlight up to 3,000 matches of the Emacs regexp PATTERN in the selected window. Empty input clears it."
+  (interactive (list (read-minibuffer-string "Highlight (regexp, empty to clear): " #f #f "highlight-pattern" #t)))
+  (if (string-null? pattern) (search-highlights! #f)
+      (let* ((low (point-min)) (handle (search-compile pattern 'emacs 'smart))
+             (iterator (search-open handle low (point-max) low 1)))
+        (unwind-protect
+         (let-values (((rows complete?) (search--bounded-rows iterator 3000 (lambda (row) row))))
+           (unless (search-valid? iterator) (user-error "Highlight source changed"))
+           (search-highlights! rows)
+           (message "Highlighted ~a~a matches" (if complete? "" "the first ") (vector-length rows)))
+         (search-close! iterator)))))
+
+(set-command-cooperative! 'occur)
+(set-command-cooperative! 'highlight-all)
+
 (provide 'search)

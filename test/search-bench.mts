@@ -62,4 +62,14 @@ if (group === 'isearch') {
   await measure('/ preview key', async () => { ready(); await keys('/ o n'); }, () => keys('e'), () => assert.equal(b.pt, 0), () => keys('C-g'));
   await measure('/ accept', async () => { ready(); await keys('/ o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 12));
   await measure('? accept', async () => { ready(); b.pt = 12; await keys('? o n e'); }, () => keys('RET'), () => assert.equal(b.pt, 0));
+} else if (group === 'reports') {
+  const rows = 200, text = 'before one one after\n'.repeat(rows);
+  const ready = async (command: string) => {
+    b.text = text; b.pt = 0; ev('(evil-emacs-state)');
+    await keys(`<cmd:${command}> o n e`);
+  };
+  await measure('occur (200 distinct lines by number)', () => ready('occur'), () => keys('RET'),
+    () => assert.equal(Ed.miniCandidates().length, rows), () => keys('C-g'));
+  await measure('highlight-all (400 spans)', () => ready('highlight-all'), () => keys('RET'),
+    () => assert.equal(Ed.searchPaint.get(E.sel)?.spans.length, 2 * rows));
 } else assert.fail(`unknown group ${group}`);

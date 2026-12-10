@@ -15,9 +15,9 @@ strings. Tagged results distinguish exhaustion from cancellation and timeout.
 |---|---|
 | `search-compile SOURCE SYNTAX CASE` | Pattern handle; syntax `literal`, `emacs` or `vim`, case `sensitive`, `insensitive` or `smart`. Effective flags are immutable. Invalid syntax signals before scanning. Keep Vim conversion in the host. |
 | `search-open PATTERN BEG END START DIRECTION` | An iterator tied to the current buffer, accessible bounds and text revision. `START` is inclusive; the caller handles repeat and wrap. The host retains projection identity if present. |
-| `search-next ITERATOR LIMIT MILLISECONDS` | Return a tagged batch of ordered matches, exhausted, or pending. A match carries start/end and capture strings; capture data never changes the editor's ambient match data. An empty match advances by one Unicode code point. Reverse iteration preserves the corresponding search semantics. A hard deadline signals, rather than yielding a false miss. |
+| `search-next ITERATOR LIMIT MILLISECONDS` | Yield if a worker is needed, then return `#(more-or-done ROWS)`. A row is `#(BEG END CAPTURES)`; unmatched captures are `#f`. Empty matches advance by one Unicode code point. A hard deadline signals, rather than yielding a false miss. |
 | `search-close! ITERATOR` | Idempotent cancellation. Holding a handle does not keep a killed buffer, frame or occurrence alive. |
-| Window highlight handle | An owned, revision-bound overlay set of typed spans with an optional current span. Set/clear through the host; on a revision or owner change discard it. Painting consumes spans, not executable regexps. |
+| `search-highlights! SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]` | Install or clear a bounded set in that window. Base and preview sets are separate. Check the revision and restriction before painting; rebinding the window clears both. |
 | Replacement plan | Scheme accumulates ascending disjoint `#(BEG END TEXT)` rows in original coordinates. Revalidate the iterator's owner, revision and accessible bounds just before `apply-buffer-edits!`. Publish once, with one undo group, or do not write. |
 
 Use the existing cooperative editor thread and input queue: a key is a key
@@ -31,27 +31,29 @@ window or write a stale point into a reused one.
 
 - Fast literal probes use the rope and a fixed span budget. Do not join a
   huge buffer on a keypress. Resume at the next unexamined candidate (carry
-  enough overlap for a complete match), and cancel obsolete work on new
-  input. Only report failure after the range was exhausted. Never cache a
-  result across a revision or a narrowing change.
+  enough overlap for a complete match), giving C-g a turn between quanta.
+  Other incremental-search keys stay queued in order. Only report failure
+  after exhaustion; never reuse results across revisions or restrictions.
 - Arbitrary regexps use an interruptible worker with a hard deadline; a
   JavaScript `RegExp.exec` is not interruptible on the editor thread. Never
   retry a timed-out or worker-unavailable regexp synchronously. Reject work
   that exceeds the snapshot/answer budget, including a huge cross-line
   pattern that cannot be split without changing anchors or lookaround.
-  A bounded linear literal can still run when workers are unavailable.
+  Snapshots are capped at 2 Mi UTF-16 units. Fixed patterns still use the
+  rope, and a conservatively classified regexp can run on a small range
+  without a worker. Typed preview samples only those foreground-safe cases.
 - Highlight only bounded batches/ranges; never rescan an untrusted regexp
   during redisplay. Superseded jobs, dead windows and revision mismatches
-  cannot publish highlights. An incomplete iterate can show partial results,
+  cannot publish highlights. An incomplete iterator can show partial results,
   but an incomplete replacement plan cannot be applied.
 - Search cannot inspect inaccessible text. In a fence use the logical rope
   and source-revision/occurrence pin; map highlights at display time. Inline
   commands pin that occurrence and originating window across reads. Explicit
   views use the same check. A changed pin gets the existing fence cancellation,
   not a note-wide search or write. The LSP virtual document is not a target.
-- Interactive search and confirmation run once at the primary cursor, not
-  once per replayed caret. A replacement plan is one buffer edit; cursor
-  markers reconcile after it. Never grant a multi-caret write in a fence.
+- Search and confirmation run once from the primary cursor. Minibuffer
+  prompts use the editor's existing single-caret policy. One edit batch
+  reconciles other live markers; inline fences still require one caret.
 
 ## Delivery
 
