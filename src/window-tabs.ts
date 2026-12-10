@@ -216,24 +216,35 @@ function move(index: number) {
   f.tabIndex = index;
   Ed.scheduleRender();
 }
-function number(x: SchemeValue, what: string, min: number, max: number) {
-  const n = typeof x === 'string' && /^[+-]?\d+$/.test(x.trim()) ? Number(x) : x;
-  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < min || n > max)
-    return signal('user-error', `${what} must be an integer${min >= 0 ? ` from ${min} to ${max}` : ''}`) as never;
-  return n;
+function tabIndex(n: SchemeValue): number {
+  const count = frame().tabs.length;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1 || n > count)
+    return signal('user-error', `Tab number must be an integer from 1 to ${count}`);
+  return n - 1;
 }
-const absent = (x: SchemeValue) => L.absent(x) || x === '';
-const tabNumber = (x: SchemeValue) => number(x, 'Tab number', 1, frame().tabs.length) - 1;
 L.D('tab-count', '', 'Number of tabs in the current frame.', () => frame().tabs.length);
-L.D('tab-position', '[NUMBER]', 'Current tab number, starting at 1. With NUMBER, select that tab and return its number.', ([n]) => {
-  if (n !== undefined) select(tabNumber(n));
+L.D('tab-position', '[NUMBER]', 'Current tab number, starting at 1. With NUMBER, select that tab and return its number.', ([n]: SchemeValue[]) => {
+  if (n !== undefined) select(tabIndex(typeof n === 'string' && /^[+-]?\d+$/.test(n.trim()) ? Number(n) : n));
   return frame().tabIndex + 1;
+});
+L.D('%close-tab-at!', 'POSITION', 'Close the tab at POSITION in the current frame.', ([n]: SchemeValue[]) => { close(tabIndex(n)); return false; });
+L.D('%move-selected-tab!', 'POSITION', 'Place the selected tab at POSITION in the current frame.', ([n]: SchemeValue[]) => {
+  move(tabIndex(n));
+  return false;
+});
+L.D('%set-selected-tab-name!', 'NAME', 'Set the selected tab label to NAME, or clear it with #f.', ([name]: SchemeValue[]) => {
+  if (typeof name !== 'string' && name !== false) return signal('wrong-type-argument', 'expected a string or #f', name);
+  const f = frame();
+  requireIdle(f);
+  f.tab.name = typeof name === 'string' ? name : undefined;
+  Ed.scheduleRender();
+  return false;
 });
 CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]: SchemeValue[]) => {
   const f = frame(), original = f.tab;
   requireIdle(f);
   const project = useProjects() ? null : undefined;
-  if (absent(file)) { makeTab(project); return false; }
+  if (L.absent(file) || file === '') { makeTab(project); return false; }
   const open = Ed.visit(String(file), false);
   const show = (b: EdBuffer | null | false) => {
     if (!b) return false;
@@ -242,19 +253,6 @@ CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new 
     return b;
   };
   return open instanceof Promise ? open.then(show) : show(open);
-});
-CMD('tab-close', '', '&optional NUMBER', 'Close tab NUMBER (default: current), keeping its buffers open.', ([n]: SchemeValue[]) => { close(absent(n) ? frame().tabIndex : tabNumber(n)); return false; });
-CMD('tab-move', 'nMove tab to position: ', 'NUMBER', 'Move the current tab to position NUMBER, starting at 1.', ([n]: SchemeValue[]) => { move(tabNumber(n)); return false; });
-CMD('evil-tab-move', '', '&optional NUMBER', 'Move this tab after tab NUMBER (0: first; default: last).', ([n]: SchemeValue[]) => {
-  const f = frame(), z = absent(n) ? f.tabs.length : number(n, 'Tab number', 0, f.tabs.length);
-  move(z > f.tabIndex ? z - 1 : z); return false;
-});
-CMD('tab-rename', 'sRename tab (empty for default): ', 'NAME', 'Name the current tab NAME; empty restores its default name.', ([n]: SchemeValue[]) => {
-  const f = frame();
-  requireIdle(f);
-  f.tab.name = String(n).trim() || undefined;
-  Ed.scheduleRender();
-  return false;
 });
 CMD('tab-undo', '', '', 'Reopen the most recently closed tab.', () => { reopen(); return false; });
 

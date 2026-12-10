@@ -51,11 +51,15 @@
   #f)
 
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))
+(define (tab--absent? arg) (or (not arg) (equal? arg "")))
+(define (tab--number arg)
+  (if (string? arg)
+      (let ((text (string-trim arg)))
+        (and (regexp-match tab--decimal text) (string->number text)))
+      arg))
 (define (tab--default-count args)
   (let* ((arg (and (pair? args) (car args)))
-         (value (cond ((or (not arg) (equal? arg "")) 1)
-                      ((and (string? arg) (regexp-match tab--decimal (string-trim arg))) (string->number (string-trim arg)))
-                      (else arg))))
+         (value (if (tab--absent? arg) 1 (tab--number arg))))
     (if (and (integer? value) (<= (abs value) 9007199254740991)) value (user-error "Count must be an integer"))))
 (define (tab--step count)
   (tab-position (+ 1 (modulo (+ (- (tab-position) 1) count) (tab-count))))
@@ -72,7 +76,7 @@
   "Switch to the next tab, or to tab NUMBER (gt)."
   (interactive "<c>")
   (let ((n (and (pair? number) (car number))))
-    (if (or (not n) (equal? n "")) (tab--step 1) (tab-position n)))
+    (if (tab--absent? n) (tab--step 1) (tab-position n)))
   #f)
 (define-command (tab-first) "Switch to the first tab." (tab-position 1) #f)
 (define-command (tab-last) "Switch to the last tab." (tab-position (tab-count)) #f)
@@ -81,5 +85,34 @@
   (interactive "nSelect tab number: ")
   (tab-position number)
   #f)
+
+(define (tab--checked-position arg first last)
+  (let ((n (tab--number arg)))
+    (if (and (integer? n) (<= first n last))
+        n
+        (user-error "Tab number must be an integer from ~a to ~a" first last))))
+
+(define-command (tab-close #!optional number)
+  "Close tab NUMBER (default: current), keeping its buffers open."
+  (%close-tab-at! (if (tab--absent? number)
+                      (tab-position)
+                      (tab--checked-position number 1 (tab-count)))))
+
+(define-command (tab-move number)
+  "Move the current tab to position NUMBER, starting at 1."
+  (interactive "nMove tab to position: ")
+  (%move-selected-tab! (tab--checked-position number 1 (tab-count))))
+
+(define-command (evil-tab-move #!optional number)
+  "Move this tab after tab NUMBER (0: first; default: last)."
+  (let* ((count (tab-count))
+         (after (if (tab--absent? number) count (tab--checked-position number 0 count))))
+    (%move-selected-tab! (if (>= after (tab-position)) after (+ after 1)))))
+
+(define-command (tab-rename name)
+  "Name the current tab NAME; empty restores its default name."
+  (interactive "sRename tab (empty for default): ")
+  (let ((label (string-trim (display->string name))))
+    (%set-selected-tab-name! (and (not (string-null? label)) label))))
 
 (provide 'window-commands)

@@ -600,3 +600,21 @@ active selection without exiting it. Scheme chooses whitespace,
 linewise vs characterwise bounds, and Visual growth. Block delete uses
 the existing displayed-row ranges and performs the deletes bottom-up;
 block change still owns Insert-state multi-caret setup in the host.
+
+## Tab move, rename and close
+
+`test/tab-commands-bench.mts MODE`, median milliseconds for submission:
+
+| Key | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `C-x t m` | 0.037 → 0.048 | 0.040 → 0.061 |
+| `C-x t r` | 0.031 → 0.047 | 0.059 → 0.049 |
+| `C-x t 0` | 0.037 → 0.048 | 0.043 → 0.070 |
+| `:tabmove 0` | 0.110 → 0.155 | 0.147 → 0.266 |
+| `:tabrename` | 0.087 → 0.104 | 0.111 → 0.138 |
+| `:tabclose 1` | 0.070 → 0.083 | 0.086 → 0.110 |
+
+Tab indices, title, move and close are now Scheme-accessible; the existing
+count/selection operations could neither reorder nor title a tab. Host
+operations still commit these changes to the live layout. Scheme owns the
+prompts, number bounds and Emacs/Vim index conventions.
