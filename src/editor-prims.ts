@@ -1789,24 +1789,20 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-/* One batch of deletions (applyOps, in sequential coordinates), not one command each: a save that trims every line
-   of a large file stays well inside a frame's budget. */
-D('delete-trailing-blanks', 'RANGES', 'Delete the spaces and tabs at the end of the lines in RANGES, a list of (FIRST . LAST) line numbers in ascending order, in one change. Point and the markers move as for any deletion.', ([rs]) => {
-  const b = cur(), t = b.text, ops: EdEditOp[] = [];
-  Ed.checkRO(b);
-  let done = 0, p = 0, line = 1;
-  for (const r of arr(rs)) {
-    const first = num((r as SchemePair).car), last = num((r as SchemePair).cdr);
-    for (; line < first && p < t.length; line++) { const k = t.indexOf('\n', p); p = k < 0 ? t.length : k + 1; }
-    for (; line <= last && p <= t.length; line++) {
-      const k = t.indexOf('\n', p), e = k < 0 ? t.length : k;
-      let s = e; while (s > p && (t.charCodeAt(s - 1) === 32 || t.charCodeAt(s - 1) === 9)) s--;
-      if (s < e) { ops.push([s - done, e - s, '']); done += e - s; }
-      if (k < 0) { p = t.length + 1; break; }
-      p = k + 1;
-    }
+D('apply-buffer-edits!', 'EDITS', 'Apply a vector of #(BEG END TEXT) splices to the current buffer as one change. Ranges refer to the current revision, are accessible and disjoint, and must have strictly ascending starts.', ([edits]) => {
+  if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
+  const b = cur(), patches: EdCursorPatch[] = [];
+  let start = -1, end = 0, delta = 0;
+  for (const row of edits) {
+    if (!Array.isArray(row) || row.length !== 3) return signal('wrong-type-argument', 'expected #(BEG END TEXT)', row);
+    const a = pos(b, row[0], positionNumber), z = pos(b, row[1], positionNumber), text = str(row[2]);
+    if (z < a || a < end || a <= start) return signal('user-error', 'Edit ranges are reversed, overlapping or unordered');
+    start = a; end = z;
+    if (z === a && !text) continue;
+    patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
+    delta += text.length - (z - a);
   }
-  if (ops.length) { Ed.applyOps(b, ops); b.modified = true; }
+  Ed.applyBufferEdits(b, patches);
   return false;
 });
 

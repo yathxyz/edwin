@@ -239,6 +239,29 @@ in init.scm. Buffers already open keep their state; M-x format-on-save-mode turn
 
 ;;;; ws-butler: trailing blanks removed on save from the lines that changed, and from no others
 
+(define (delete-trailing-blanks ranges)
+  "Remove trailing spaces and tabs from the specified inclusive line RANGES, in one change."
+  (let* ((lo (point-min)) (hi (point-max))
+         (first (line-number-at-pos lo)) (last (line-number-at-pos hi))
+         (edits '()) (done (- first 1)))
+    (save-excursion
+      (for-each
+       (lambda (range)
+         (let ((start (max (+ done 1) (car range))) (stop (min last (cdr range))))
+           (when (<= start stop)
+             (goto-char (%absolute-line-position start))
+             (do ((line start (+ line 1))) ((> line stop))
+               (let ((beg (max lo (line-beginning-position)))
+                     (end (line-end-position)))
+                 (when (<= end hi)
+                   (goto-char end)
+                   (skip-chars-backward " \t" beg)
+                   (when (< (point) end) (set! edits (cons (vector (point) end "") edits)))))
+               (when (< line stop) (forward-line 1)))
+             (set! done stop))))
+       ranges))
+    (apply-buffer-edits! (list->vector (reverse edits)))))
+
 (define ws-butler-mode #t
   "Non-#f: saving a programming buffer (a mode derived from prog-mode) or a Scheme buffer removes the trailing
 spaces and tabs of the lines that differ from its file (buffer-changed-lines) and leaves the other lines as they are.")
