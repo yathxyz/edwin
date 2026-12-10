@@ -610,14 +610,19 @@ export class Buffers {
     const r = this.resolve(msg.buf, create, boundedBytes);
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
-    if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
-    /* A resume can send a replay ack. Wait for the newest batch before publishing the buffer;
-       on failure the sequencer rolls the group back before this continuation runs. */
-    for (let pending; (pending = sb.history.entries.get(sb.ver)?.pending);) {
-      try { await pending; } catch { /* rolled back */ }
+    /* A dirty hold already changed the rope but has no version yet. Its eventual journal
+       commit (or rollback) must settle before we subscribe or choose a snapshot/replay head. */
+    for (;;) {
+      if (sb.hold?.ops.length) await this.seq.waitHeld(sb, client);
+      else {
+        const pending = sb.history.entries.get(sb.ver)?.pending;
+        if (!pending) break;
+        try { await pending; } catch { /* rolled back */ }
+      }
       if (client.closed) return;
       if (!this.byJid.has(sb.jid)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(msg.buf)}`);
     }
+    if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
     sb.lastOpen = Date.now();
     if (since !== undefined && (incarnation === undefined || incarnation === sb.incarnation) && this.seq.inHistory(sb, since) && this.mayReplay(sb, since)) {

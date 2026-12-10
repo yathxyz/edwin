@@ -10,7 +10,7 @@ import { randomId } from './journal.mts';
 import type { BatchLine } from './journal.mts';
 import { afterOps as anchorsAfterOps, snapshot as anchorsSnapshot } from './anchors.mts';
 import type { By, EditsMsg, GuardedEditMsg, Op, Undo } from './proto.mts';
-import type { HistEntry, SBuf, UndoTag } from './buffers.mts';
+import type { HistEntry, SBuf, SourceGrant, UndoTag } from './buffers.mts';
 import type { Client } from './session.mts';
 import type { Thread } from './threads.mts';
 import type { Ed, Log } from './main.mts';
@@ -46,6 +46,9 @@ const guardedFingerprint = (msg: GuardedEditMsg): string => sha256(JSON.stringif
 const batchLine = ({ ver, cid, seq, by, ops, undo, at, guarded }: HistEntry): BatchLine =>
   ({ t: 'b', ver, cid, seq, by, ops, undo, at, guarded });
 const unsubscribed = (buf: string): ProtoError => new ProtoError('no_buffer', `no subscribed source ${JSON.stringify(buf)}`);
+const sameOps = (a: Op[], b: Op[]) => a.length === b.length && a.every(([p, d, i], k) => {
+  const op = b[k]; return p === op[0] && d === op[1] && i === op[2];
+});
 
 export class Sequencer {
   declare Ed: Ed;
@@ -58,20 +61,19 @@ export class Sequencer {
 
   inHistory(sb: SBuf, base: number): boolean { return base >= sb.history.oldest.ver && base <= sb.ver; }
 
-  /* Rebase OPS made against version BASE to the current text and check them: the ops as they apply now.
-     Throws ProtoError stale_base or bad_edit. */
-  rebase(sb: SBuf, ops: Op[], base: number): Op[] {
-    if (base > sb.ver) throw new ProtoError('bad_request', `base ${base} is ahead of the buffer (version ${sb.ver})`);
+  /* Rebase to the head, or to the original commit boundary when verifying a resend. */
+  rebase(sb: SBuf, ops: Op[], base: number, ver = sb.ver, text: string | SBuf['ed']['rope'] = sb.ed.rope): Op[] {
+    if (base > ver) throw new ProtoError('bad_request', `base ${base} is ahead of the buffer (version ${ver})`);
     if (!this.inHistory(sb, base)) throw new ProtoError('stale_base', `base ${base} is older than the retained history`);
     const later: HistEntry[] = [];
-    for (let v = base + 1; v <= sb.ver; v++) later.push(sb.history.entries.get(v)!);
+    for (let v = base + 1; v <= ver; v++) later.push(sb.history.entries.get(v)!);
     let applied: Op[];
     try {
       /* The ops are checked against the text the client saw (R7.7, R7.8); a rebase alone would silently
          take the deleted text from the current buffer. */
-      OT.check(later.length ? OT.textBefore(sb.ed.rope.toString(), later) : sb.ed.rope, ops);
-      const op = later.length ? OT.rebase(ops, later[0].len, later) : OT.fromOps(ops, sb.ed.rope.length);
-      applied = OT.toOps(op, sb.ed.rope);
+      OT.check(later.length ? OT.textBefore(text.toString(), later) : text, ops);
+      const op = later.length ? OT.rebase(ops, later[0].len, later) : OT.fromOps(ops, text.length);
+      applied = OT.toOps(op, text);
     } catch (e) { throw new ProtoError('bad_edit', e.message); }
     return applied;
   }
@@ -157,18 +159,27 @@ export class Sequencer {
 
   hashIf(sb: SBuf): number | undefined { return hashDue(sb.ver, sb.ed.rope.length) ? OT.hash(sb.ed.rope) : undefined; }
 
+  private async ackResend(client: Client, sb: SBuf, msg: EditRequest, ver: number, grant: SourceGrant): Promise<void> {
+    const entry = sb.history.entries.get(ver)!, { base, seq, ops, undo } = msg;
+    const conflict = () => new ProtoError('bad_edit', 'sequence already belongs to a different edit', { buf: sb.id, seq });
+    if (base >= ver || undo?.g !== entry.undo?.g || undo?.of !== entry.undo?.of) throw conflict();
+    if (base !== ver - 1 || !sameOps(ops, entry.ops)) {
+      // A packet may use its initial coordinates or have been transformed during replay.
+      // Compare at the boundary where the original actually sequenced, never at today's head.
+      const before = await sb.history.text(ver - 1, sb.ver, sb.ed.rope);
+      if (!sameOps(this.rebase(sb, ops, base, ver - 1, before), entry.ops)) throw conflict();
+    }
+    if (entry.pending) { try { await entry.pending; } catch { /* rolled back */ } }
+    sb.owner.checkGrant(sb, grant);
+    if (sb.history.entries.get(ver) !== entry) throw new ProtoError('stale_base', 'the original batch is no longer available', { buf: sb.id, seq });
+    client.send({ t: 'ack', buf: sb.id, seq, ver });
+  }
+
   /* One `edit` from CLIENT (R7.11, R7.15). Resolves after the ack is queued. */
   async edit(client: Client, sb: SBuf, msg: EditRequest): Promise<void> {
     const { base, seq, ops, undo } = msg;
-    const known = sb.seqIndex.get(client.cid!);
-    if (known && known.has(seq)) { // a resend: the original ack, once the batch is on disk (R7.15, R8.3)
-      const ver = known.get(seq)!;
-      const entry = sb.history.entries.get(ver);
-      if (entry && entry.pending) { try { await entry.pending; } catch (e) { /* reported below */ } }
-      if (!sb.seqIndex.get(client.cid!) || !sb.seqIndex.get(client.cid!)!.has(seq)) throw new ProtoError('read_only', typeof sb.readOnly === 'string' ? sb.readOnly : 'the batch was not journaled', { buf: sb.id, seq });
-      client.send({ t: 'ack', buf: sb.id, seq, ver });
-      return;
-    }
+    const knownVer = sb.seqIndex.get(client.cid!)?.get(seq);
+    if (knownVer !== undefined) return this.ackResend(client, sb, msg, knownVer, grant);
     if (sb.readOnly) throw new ProtoError('read_only', typeof sb.readOnly === 'string' ? sb.readOnly : 'the buffer is read-only', { buf: sb.id, seq });
     if (sb.hold) await this.waitHeld(sb);
     const applied = this.rebase(sb, ops, base);

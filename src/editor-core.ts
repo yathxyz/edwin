@@ -2557,6 +2557,7 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
   const preview = globalThis.EdCursors?.preview(b, ops, origin);
   if (preview) return preview;
   const out: EdAppliedOp[] = [];
+  const before = b.ver;
   withOrigin(eff, () => {
     for (const op of ops) {
       const pos = op[0], n = typeof op[1] === 'string' ? op[1].length : op[1], ins = op[2];
@@ -2564,7 +2565,8 @@ function applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string)
       if (removed || ins) out.push([pos, removed, ins]);
     }
   });
-  if (whole !== undefined && b.rope.length === whole.length) b.rope.flat = whole;
+  // A modifying callback may have made another edit of the same length.
+  if (whole !== undefined && b.ver === before + out.length && b.rope.length === whole.length) b.rope.flat = whole;
   publishEdits(b, out, eff);
   return out;
 }

@@ -1291,7 +1291,7 @@ test('an attached REPL keeps its last value across source evaluations and releas
 test('R7.14, R7.17 bad_edit and stale_base recover: the buffer reopens and matches the server', async () => {
   const id = note('e.md', 'safe\n');
   const b = await sync.open(id); show(b);
-  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: ++b.sync.seq, ops: [[999, '', 'x']], undo: { g: 1 } }));
+  sync.sock.send(JSON.stringify({ t: 'edit', buf: id, base: b.sver, seq: 1, ops: [[999, '', 'x']], undo: { g: 1 } }));
   await until(() => /refused an edit/.test(messages()), 'bad_edit reported');
   await settled(b);
   assert.equal(b.text, 'safe\n'); assert.equal(b.shared, true);
