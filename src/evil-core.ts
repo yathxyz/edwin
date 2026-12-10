@@ -1125,18 +1125,13 @@ function blockRanges(b: EdBuffer, beg: number, end: number): [number, number][] 
   }
   return out;
 }
-D('evil--change-block', 'BEG END', 'Delete the block from BEG to END, then insert on each of its lines.', ([s, e]: SchemeValue[]) => {
-  const b = cur(), beg = num(s) - 1, end = num(e) - 1, rs = blockRanges(b, beg, end);
-  const block = E.blockCols, source = Ed.inlineSource(b), t = source?.rope ?? b.rope;
-  const col = block?.buffer === b && block.beg === beg && block.end === end ? block.c1 : column(t, rs[0][0]);
-  const rows: [number, number][] = [];
-  let deleted = 0;
-  for (const [a, z] of rs) {
-    if (!rows.length || a < z || column(t, source ? Ed.excerptSourcePoint(b, a)! : a) >= col)
-      rows.push([a - deleted, 0]);
-    deleted += z - a;
-  }
-  for (let i = rs.length - 1; i >= 0; i--) Ed.deleteText(b, rs[i][0], rs[i][1]);
+D('evil--begin-replicated-insert', 'POSITIONS', 'Enter Insert state at the first given position and replay that insertion at the remaining positions.', ([points]: SchemeValue[]) => {
+  const b = cur(), rows = arr(points).map(p => {
+    const at = num(p) - 1;
+    if (at !== Ed.clampPoint(b, at)) return signal('args-out-of-range', p) as never;
+    return [at, 0] as [number, number];
+  });
+  if (!rows.length) return signal('user-error', 'No positions for replicated insert');
   beginBlockInsert(b, rows);
   return false;
 });

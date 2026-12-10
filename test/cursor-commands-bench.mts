@@ -1,5 +1,5 @@
 // Node 24: node --random-seed=1 --no-concurrent-recompilation test/cursor-commands-bench.mts direct|gen [placement|sets]
-// Set EDWIN_ROOT to use a comparison tree; EDWIN_CURSOR_LOAD=1 loads unbundled Scheme.
+// Set EDWIN_ROOT to use a comparison tree.
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +12,6 @@ const root = process.env.EDWIN_ROOT ?? resolve(import.meta.dirname, '..');
 const { startEdwin }: typeof import('./headless.mts') = await import(pathToFileURL(resolve(root, 'test/headless.mts')).href);
 const { Ed, E, L, eval: ev, keys } = await startEdwin({ mode, workers: false });
 assert.equal(L.S.mode, mode);
-if (process.env.EDWIN_CURSOR_LOAD) ev('(load "cursor-commands.scm")');
 const cursorApi = (globalThis as typeof globalThis & { EdCursors: Edwin }).EdCursors;
 const b = Ed.getBufferCreate('cursor-commands-bench.txt');
 Ed.setWindowBuffer(b);
@@ -39,7 +38,7 @@ async function measure(name: string, setup: () => void | Promise<void>, run: () 
     if (i >= 0) times.push(elapsed);
   }
   times.sort((a, b) => a - b);
-  console.log(`${mode} ${name}: median ${times[times.length >> 1].toFixed(3)} ms`);
+  console.log(`${mode} ${name}: median ${times[times.length >> 1].toFixed(3)} ms; p95 ${times[Math.ceil(times.length * 0.95) - 1].toFixed(3)} ms`);
 }
 
 if (group === 'placement') {
@@ -78,4 +77,16 @@ if (group === 'placement') {
   await measure(`${rows} known placements through individual add-cursor calls`, () => {}, () => {
     L.resetOps(); L.callProc(oneByOne, []);
   }, fullSet, 7);
+  if (L.fnOrNull(L.intern('cursor-set'))) {
+    const known = Array.from({ length: rows - 1 }, (_, i) => [point(i + 1) + 6, point(i + 1), true, false]);
+    const bulk = L.evalText("(lambda (placements) (cursor-set 'set placements))");
+    await measure(`${rows} carets in one set (primary plus ${rows - 1} supplied)`, () => {}, () => {
+      L.resetOps(); L.callProc(bulk, [known]);
+    }, fullSet);
+    const addBulk = L.evalText("(lambda (placements) (cursor-set 'add placements))");
+    const many = [...known, [point(rows - 1) + 10, false, false, false]];
+    await measure(`${rows} placements in one add (in addition to primary)`, () => {}, () => {
+      L.resetOps(); L.callProc(addBulk, [many]);
+    }, () => assert.equal(cursorApi.count(E.sel), rows + 1));
+  }
 }

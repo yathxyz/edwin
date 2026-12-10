@@ -1796,6 +1796,13 @@ function setDefault<T extends SchemeValue>(name: string, v: T): T { const ent = 
 L.hooking.defaultValue = defaultValue;
 /* Run F with (edit-origin) answering ORIGIN: remote, server, disk or agent (E1 applies edits with it). */
 function withOrigin<T>(origin: string, f: () => T): T { const save = E.editOrigin; E.editOrigin = origin; try { return f(); } finally { E.editOrigin = save; } }
+function beginTimerEdit(b: EdBuffer) {
+  if (!timerActive || b.shared || E.suppressUndo || timerUndo.has(b)) return;
+  // Close any pending Insert group before this timer's first edit, not on a read-only tick.
+  flushPendingUndo(b);
+  timerUndo.set(b, [snap(b), b.pin]);
+  b.pin = Math.min(b.ver, b.pin);
+}
 /* One change: hooks, the rope, the log, the markers. WHOLE is the whole new text when the caller has it
    (assigning b.text), so a large replacement resets the rope instead of splicing it. */
 function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: string) {
@@ -1803,12 +1810,7 @@ function editOne(b: EdBuffer, pos: number, n: number, ins: string, whole?: strin
   const hk = changeHooks();
   if (hk) runChangeHook(b, 'before-change-functions', [pos + 1, pos + n + 1]);
   let removed: string;
-  if (timerActive && (n || ins) && !b.shared && !E.suppressUndo && !timerUndo.has(b)) {
-    // Close any pending Insert group before this timer's first edit, not on a read-only tick.
-    flushPendingUndo(b);
-    timerUndo.set(b, [snap(b), b.pin]);
-    b.pin = Math.min(b.ver, b.pin);
-  }
+  if (n || ins) beginTimerEdit(b);
   if (whole !== undefined && n + ins.length > (whole.length >> 1)) { removed = b.rope.slice(pos, pos + n); b.rope.reset(whole); if (removed || ins) logEdit(b as Buffer, pos, removed, ins); }
   else removed = ropeEdit(b, pos, n, ins);
   if (removed || ins) {
@@ -1907,9 +1909,10 @@ function publishEdits(b: EdBuffer, out: EdAppliedOp[], origin: string) {
 }
 /* Patches are disjoint in the original revision. Apply right-to-left so their
    offsets stay valid, then sweep the sorted markers once in that same space. */
-function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void) {
+function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => void, preflight?: () => void) {
   if (b.excerpt) denyExcerpt(b, 'Multiple-cursor editing is not available in a fence view');
   checkRO(b);
+  preflight?.();
   const capture = cursorUndoScope.get(b);
   if (capture?.cursorEdits) {
     let units = (b.pendingUndo?.cursorUnits ?? 0) + (capture.cursorUnits ?? 0);
@@ -1920,12 +1923,14 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => voi
   const hk = changeHooks(), ver = b.ver;
   if (hk) {
     runChangeHook(b, 'before-change-functions', [first + 1, end + 1]);
-    if (b.ver !== ver) signal('user-error', 'A change hook modified the buffer before the cursor edit');
+    if (b.ver !== ver) signal('user-error', 'A change hook modified the buffer before the batch edit');
+    preflight?.();
   }
+  if (preflight) beginTimerEdit(b);
   const out: EdAppliedOp[] = [], entries: EdLogEntry[] = [];
   for (let i = edits.length - 1; i >= 0; i--) {
     const { pos, del, ins } = edits[i], removed = b.rope.splice(pos, del, ins);
-    entries[i] = logEdit(b as Buffer, pos, removed, ins);
+    entries[i] = logEdit(b as Buffer, pos, removed, ins, !!preflight);
     if (b.textProperties) shiftTextProperties(b, pos, del, ins.length);
     out.push([pos, removed, ins]);
   }
@@ -1957,9 +1962,36 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => voi
     m.pos = q + edit.target - edit.pos;
   }
   b.modified = true;
-  finish();
+  finish?.();
+  if (preflight) {
+    try { hooks.edited?.(b, null, { ops: out, ver: b.ver }); }
+    catch (e) { reportError(e); }
+  }
   publishEdits(b, out, E.editOrigin);
   if (hk) runChangeHook(b, 'after-change-functions', [first + 1, last.target + last.ins.length + 1, end - first]);
+}
+/* The caller supplies disjoint, ascending ranges in one revision. Fence
+   drafts and cursor visits already stage all edits before publishing them.
+   Else use the disjoint-splice path and call observers only after the commit. */
+function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[]) {
+  const preflight = () => {
+    checkRO(b);
+    for (const { pos, del, ins } of edits) {
+      checkRestriction(b, pos, pos + del);
+      hooks.checkEdit?.(b, pos, del, ins);
+    }
+  };
+  if (!edits.length) { checkRO(b); return; }
+  if (b.excerpt || globalThis.EdCursors?.replaying()) {
+    preflight();
+    const ops = edits.map(({ pos, del, ins }): EdEditOp => [pos, del, ins]).reverse();
+    if (b.excerpt || globalThis.EdCursors?.preview(b, ops)) {
+      if (b.excerpt) applyOps(b, ops);
+      b.modified = true;
+      return;
+    }
+  }
+  applyCursorEdits(b, edits, undefined, preflight);
 }
 /* The per-op entry the server and the editing primitives use: one change at POS of N characters into INS;
    the origin is the current one (Ed.withOrigin). Returns the removed text. */
@@ -5945,6 +5977,7 @@ globalThis.Ed = {
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   applyCursorEdits,
+  applyBufferEdits,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,
   setBufferFolds, getBufferFolds, revealFold,
   applyBackgroundEdit, applyBackgroundEdits,

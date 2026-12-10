@@ -492,10 +492,36 @@ for the parent checkbox count and table alignment. Medians in milliseconds:
 | Previous task keyword | 0.040 → 0.061 | 0.033 → 0.098 |
 | Align a table (discarded port) | 2.823 → 11.810 | 3.136 → 27.477 |
 
-Table alignment stays in TypeScript: the trial crossed 16 ms in generator
-mode. `markdown-line-context` and `markdown-list-match` let the accepted
+The discarded table trial crossed 16 ms in generator mode.
+`markdown-line-context` and `markdown-list-match` let the accepted list
 edits share the cached lexer and configured grammar instead of rescanning
 fences or maintaining a second parser. They return facts, not edits.
+
+The discarded format pass is superseded by the batched table port below.
+
+## Markdown table alignment
+
+`test/markdown-table-bench.mts MODE [--distinct] ROWS`, compared with
+`main-9`. Numbers are **first key / median / p95**, milliseconds:
+
+| Fixture | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| 200 distinct rows | 4.249 / 0.317 / 2.997 → 11.120 / 1.274 / 4.197 | 4.471 / 0.384 / 3.103 → 11.844 / 0.899 / 4.827 |
+| 200 repeated rows | 4.268 / 0.262 / 2.668 → 4.917 / 0.309 / 1.810 | 4.396 / 0.348 / 2.894 → 5.685 / 0.434 / 1.648 |
+| 2,000 distinct rows | 9.699 / 2.431 / 10.815 → 20.150 / 6.444 / 10.470 | 9.736 / 2.548 / 10.888 → 19.769 / 6.115 / 10.100 |
+| 2,000 repeated rows | 7.822 / 2.026 / 10.439 → 6.067 / 1.185 / 4.131 | 8.806 / 1.931 / 10.360 → 4.849 / 1.258 / 8.019 |
+
+All measured 200-row keystrokes fit the 16 ms budget, including first keys
+on the distinct fixture. The first key on 2,000 distinct rows exceeds it.
+
+In a reconstructed generator trial (2,000 rows), formatting took 6.366 ms,
+discovery 2.450 ms, width reduction 1.916 ms and replacement/caret work
+0.577 ms. The formatter's per-cell calls and intermediate strings, not
+buffer publication, were the largest cost. `markdown-table-rows` batches
+bounded row discovery, delimiter tokens and cached display widths. Existing
+Scheme bulk combinators handle column maxima and row traversal. Scheme
+still decides which rows form a table, padding, alignment and point
+placement, and uses one existing `replace-region` to commit.
 
 ## Local Ex options and buffer cycling
 
@@ -545,11 +571,54 @@ selection operation while keeping tab activation and lifecycle in the host.
 | Next line | 5,000 | 1.531 → 3.065 | 1.306 → 4.133 |
 | Previous line | 5,000 | 0.638 → 2.261 | 0.633 → 3.803 |
 
-No new primitives. Match, skip and region-line commands still need an
-atomic cursor-set update. In the `sets` run, applying 1,024 precomputed
-points one at a time took 59.680 / 34.718 ms (direct / generator), before
-search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
-the last match without losing its marker identity.
+This initial move added no primitives. At the time, applying 1,023
+precomputed secondary placements one at a time took 59.680 / 34.718 ms
+(direct / generator), before search. The atomic interface below replaces
+that path for bulk placement.
+
+## Atomic cursor sets and match commands
+
+`test/cursor-commands-bench.mts MODE sets` on a 1,024-row buffer. Units:
+milliseconds, median before → after; p95 after in parentheses.
+
+| Step | Direct | Generator |
+|---|---:|---:|
+| 1,024 placements: individual adds → one `cursor-set 'add`¹ | 26.456 → 0.190 (0.335) | 28.662 → 0.167 (0.181) |
+| `cursor-set 'set` (1,024 total carets) | — → 0.198 (3.007) | — → 0.185 (2.377) |
+| Next match near the end | 0.148 → 1.855 (4.394) | 0.165 → 2.529 (11.781) |
+| Skip near the end | 0.142 → 1.371 (1.689) | 0.159 → 2.104 (2.794) |
+| All 1,024 matches | 0.209 → 1.980 (3.768) | 0.207 → 3.202 (6.085) |
+| Region lines, 1,024 rows | 0.166 → 1.730 (10.495) | 0.305 → 1.267 (9.379) |
+
+¹ The per-caret baseline adds 1,023 secondaries to an existing primary.
+The bulk `add` supplies 1,024 secondaries. Both measurements use known
+placements, not search.
+
+The old API normalized and scheduled redisplay once per addition.
+`cursor-set` reads one window snapshot or validates an entire write before
+changing any markers, then normalizes and schedules redisplay once.
+Stable secondary IDs let Scheme implement skip even after an intervening
+edit shifts the selection. Marker ownership, replay and fence edit guards
+remain in the host.
+
+## Atomic single-buffer text edits
+
+`test/atomic-edit-bench.mts MODE`, 200 rows; median milliseconds:
+
+| Edit | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| Trim the specified lines | 0.354 → 0.986 | 0.501 → 0.985 |
+| Visual-block change, deletion step | 1.065 → 1.147 | 1.433 → 1.661 |
+
+`apply-buffer-edits!` validates ascending, disjoint ranges in the original
+revision. Unlike repeated `replace-region`, it shifts the points/markers
+and publishes the complete batch once. Fence drafts use their existing
+staging path, with no additional permission to write outside the body.
+Whitespace trimming supplies the ranges on behalf of ws-butler and
+EditorConfig. Visual-block change also supplies the post-delete insertion
+positions; the host still owns Insert-state input and marker lifetime.
+In a fence, deletion, primary typing and replica insertion retain their
+existing separate undo edges.
 
 ## Lispy structural edits
 

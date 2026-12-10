@@ -17,7 +17,7 @@
 const L = globalThis.L, Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, EC = globalThis.EvilCore;
 const { intern, signal, truthy, listOf, arr, NIL, Sym } = L;
 const { D, CMD } = L;
-const { bol, eol, physicalContentEnd, lineNoB, lineStartB } = Ed;
+const { bol, eol, physicalContentEnd, lineStartB } = Ed;
 const cur = () => E.current;
 const str = (x: SchemeValue) => { if (typeof x !== 'string') signal('wrong-type-argument', 'expected a string, got', x); return x as string; };
 const num = (x: SchemeValue) => { if (typeof x !== 'number') signal('wrong-type-argument', 'expected an integer, got', x); return Math.trunc(x as number); };
@@ -1117,50 +1117,72 @@ D('markdown-list-match', 'LINE', 'Match LINE with the configured notes-list gram
   const match = rx('notes-list-item-regexp').exec(str(s));
   return match ? listOf(Array.from(match, value => value ?? false)) : false;
 });
-function tableCells(line: string) {
-  const text = line.trim(), cells: string[] = [];
+function tableCells(text: string) {
+  const cells: string[] = [];
   let p = text.startsWith('|') ? 1 : 0, i = tablePipe(text, p);
   if (i < 0 && p === 0) return [];
   for (; i >= 0; i = tablePipe(text, p)) { cells.push(text.slice(p, i).trim()); p = i + 1; }
   if (p < text.length) cells.push(text.slice(p).trim());
   return cells;
 }
-D('%markdown-table-align', '', 'Align the Markdown table at point; #f when point is not in a table.', () => {
-  const b = cur(), r = b.rope, ls = bol(r, b.pt), lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
-  const row = (p: number) => {
-    if (p <= frontMatterEnd(b) || inFence(b, p)) return [];
-    const t = r.slice(p, eol(r, p));
-    return /^\s*(?:>|#{1,6}\s)|^\s*(?:[-*+]|\d+[.)])\s/.test(t) ? [] : tableCells(t);
-  };
-  if (!row(ls).length) return false;
-  let start = ls;
-  while (start > lo) { const p = bol(r, start - 1); if (!row(p).length) break; start = p; }
-  const rows: string[][] = [];
-  let end = start;
-  for (let p = start; p <= hi; p = end + 1) {
-    const cells = row(p); if (!cells.length) break;
-    rows.push(cells); end = eol(r, p);
+D('markdown-table-rows', 'POSITION', 'Lex the accessible pipe-row run at POSITION. Return #(START END ROW INDENT ROWS) with a zero-based ROW index, each row #(delimiter? cells widths), or #f.', ([pos]: SchemeValue[]) => {
+  const b = cur(), r = b.rope;
+  let lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? r.length;
+  const point = num(pos) - 1;
+  if (point < lo || point > hi) return false;
+  // A cut through a physical row is not a table boundary. Do not lex that row.
+  if (lo > 0 && r.at(lo - 1) !== '\n') {
+    const next = r.lineStart(r.lineOf(lo) + 1);
+    if (next <= lo || point < next) return false;
+    lo = next;
   }
-  const separator = rows.findIndex(a => a.every(c => /^:?-+:?$/.test(c)));
-  if (separator !== 1 || rows[0].length !== rows[1].length) return false;
-  const widths = rows[1].map(c => 3 + Number(c.startsWith(':')) + Number(c.endsWith(':')));
-  const width = (s: string) => {
-    let n = 0; for (const c of s) n += Ed.display?.charWidth(c.codePointAt(0)!) ?? 1; return n;
+  if (hi < r.length && r.at(hi) !== '\n') {
+    hi = r.lineStart(r.lineOf(hi));
+    if (point >= hi) return false;
+  }
+  const front = frontMatterEnd(b), fences = fenceCache(b).ranges;
+  let cached: Map<string, number> | undefined;
+  const width = (cell: string) => {
+    let n = cached?.get(cell);
+    if (n === undefined) {
+      n = 0;
+      for (const c of cell) n += Ed.display?.charWidth(c.codePointAt(0)!) ?? 1;
+      (cached ??= new Map()).set(cell, n);
+    }
+    return n;
   };
-  for (let j = 0; j < rows.length; j++) if (j !== 1)
-    for (let i = 0; i < widths.length; i++) widths[i] = Math.max(widths[i], width(rows[j][i] ?? ''));
+  // Successive rows with the same spelling can share read-only lexer facts.
+  let previousText = '', previous: [boolean, string[], number[]] | null = null;
+  const row = (s: number, e: number) => {
+    if (s <= front || fenceAt(fences, s)) return null;
+    const text = r.slice(s, e).trim();
+    if (text === previousText) return previous;
+    if (/^(?:>|#{1,6}\s|(?:[-*+]|\d+[.)])\s)/.test(text)) return null;
+    const cells = tableCells(text);
+    if (!cells.length) return null;
+    previousText = text;
+    return previous = [TABLE_DELIM_RE.test(text), cells, cells.map(width)];
+  };
+  let start = bol(r, point), end = eol(r, point);
+  const at = row(start, end);
+  if (!at) return false;
+  const rows = [at];
+  while (start > lo) {
+    const prev = bol(r, start - 1), cells = row(prev, start - 1);
+    if (!cells) break;
+    rows.push(cells);
+    start = prev;
+  }
+  rows.reverse();
+  const index = rows.length - 1;
+  for (let p = end + 1; p < hi; p = end + 1) {
+    const next = eol(r, p), cells = row(p, next);
+    if (!cells) break;
+    rows.push(cells);
+    end = next;
+  }
   const indent = /^[ \t]*/.exec(r.slice(start, eol(r, start)))![0];
-  const text = rows.map((a, j) => indent + '| ' + widths.map((n, i) => {
-    const c = a[i] ?? '', align = rows[1][i];
-    const left = align.startsWith(':'), right = align.endsWith(':');
-    if (j === 1) return (left ? ':' : '') + '-'.repeat(n - Number(left) - Number(right)) + (right ? ':' : '');
-    const pad = n - width(c), before = right ? left ? pad >> 1 : pad : 0;
-    return ' '.repeat(before) + c + ' '.repeat(pad - before);
-  }).concat(a.slice(widths.length)).join(' | ') + ' |').join('\n');
-  const ln = lineNoB(b, ls), col = b.pt - ls;
-  if (r.slice(start, end) !== text) Ed.replaceText(b, start, end, text);
-  const pos = lineStartB(b, ln); b.pt = Math.min(eol(b.rope, pos), pos + col);
-  return true;
+  return [start + 1, end + 1, index, indent, rows];
 });
 D('markdown-link-at', '[pos]', 'The link at POS (default point): #(kind target start end) with kind wiki, ref, inline or url and 1-based positions, or #f.', ([p]: SchemeValue[]) => {
   const b = cur(), lk = linkAt(b, L.absent(p) ? b.pt : num(p) - 1);
