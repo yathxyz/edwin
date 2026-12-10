@@ -12,9 +12,9 @@ import { startEdwin } from './headless.mts';
 
 const checked = { skip: process.platform !== 'linux' || !fs.existsSync('/proc/self/fd') };
 const { Ed } = await startEdwin({ workers: false, mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
-function fixture(t: TestContext, exists = true) {
+function fixture(t: TestContext, exists = true, initial = 'original\n') {
   const dir = makeDir(), file = path.join(dir.dirs.notes, 'note');
-  if (exists) { fs.writeFileSync(file, 'original\n'); fs.chmodSync(file, 0o640); }
+  if (exists) { fs.writeFileSync(file, initial); fs.chmodSync(file, 0o640); }
   const log = { info() {}, warn() {}, error() {}, debug() {} };
   const registry = () => new Buffers({ Ed, auth: new Authority(dir.cfg), stateDir: dir.dirs.state, log });
   let B = registry();
@@ -247,4 +247,60 @@ test('a legacy dirty journal without an accepted file state cannot adopt a new s
   });
   await assert.rejects(recovered.owner.save(recovered), /disk|baseline/);
   assert.equal(fs.readFileSync(file, 'utf8'), 'outside\n'); assert.equal(recovered.text, 'edited\n');
+});
+
+for (const replaced of [false, true]) test(`lost rename journal line ${replaced ? 'does not adopt a same-byte replacement' : 'retains the accepted moved revision across restarts'}`, checked, async t => {
+  const { B, sb, file, edit, restart } = fixture(t), dest = file + '-moved';
+  await edit();
+  const journal = sb.journal!, append = journal.append.bind(journal);
+  journal.append = line => line.t === 'mv' || line.t === 'file-format' ? Promise.reject(new Error('disk full')) : append(line);
+  await B.rename(file, dest);
+  await restart(() => {
+    if (replaced) { fs.writeFileSync(file + '.other', 'original\n', { mode: 0o640 }); fs.renameSync(file + '.other', dest); }
+  });
+  const recovered = await restart();
+  assert.equal(recovered.text, 'edited\n');
+  if (replaced) {
+    const ino = fs.lstatSync(dest, { bigint: true }).ino;
+    await assert.rejects(recovered.owner.save(recovered));
+    assert.equal(fs.readFileSync(dest, 'utf8'), 'original\n'); assert.equal(fs.lstatSync(dest, { bigint: true }).ino, ino);
+  } else {
+    await recovered.owner.save(recovered);
+    assert.equal(fs.readFileSync(dest, 'utf8'), 'edited\n');
+  }
+});
+
+for (const change of ['narrowed', 'widened', 'replacement', 'hardlink', 'automatic'] as const) test(`empty write-only save: ${change}`, checked, async t => {
+  const { B, sb, file, edit } = fixture(t, true, '');
+  if (change === 'replacement') { fs.writeFileSync(file + '.new', ''); fs.renameSync(file + '.new', file); }
+  if (change === 'hardlink') fs.linkSync(file, file + '.link');
+  fs.chmodSync(file, change === 'widened' ? 0o220 : 0o200);
+  await edit();
+  if (change === 'narrowed') {
+    await B.save(sb); assert.equal(fs.statSync(file).mode & 0o777, 0o200);
+    fs.chmodSync(file, 0o600); assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+  } else {
+    const ino = fs.lstatSync(file, { bigint: true }).ino;
+    await assert.rejects(B.save(sb, undefined, change === 'automatic' ? { automatic: true } : {}));
+    assert.equal(fs.statSync(file).size, 0); assert.equal(fs.lstatSync(file, { bigint: true }).ino, ino);
+  }
+});
+
+test('unreadable parent without a sync handle refuses before changing the destination', { skip: checked.skip || process.getuid?.() === 0 }, t => {
+  const { file, sb } = fixture(t, true, ''), dir = path.dirname(file), mode = fs.statSync(dir).mode;
+  fs.chmodSync(file, 0o200); fs.chmodSync(dir, 0o300);
+  try {
+    const disk = sb.fileState!.disk;
+    assert.throws(() => saveAtomic(file, 'local', disk.format, disk), /sync.*directory|directory.*sync/);
+    assert.equal(fs.statSync(file).size, 0);
+  } finally { fs.chmodSync(dir, mode); }
+});
+
+test('narrowing an empty file cannot authorize removal of its parent sticky bit', checked, t => {
+  const { file } = fixture(t, true, ''), dir = path.dirname(file);
+  fs.chmodSync(dir, 0o1700);
+  const disk = readText(file).disk;
+  fs.chmodSync(dir, 0o700); fs.chmodSync(file, 0o200);
+  assert.throws(() => saveAtomic(file, 'local', disk.format, disk), /baseline|changed/);
+  assert.equal(fs.statSync(file).size, 0);
 });

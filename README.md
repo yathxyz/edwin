@@ -333,6 +333,13 @@ it refuses the save. Linux also pins the parent directory. On other hosts edwind
 the canonical parent by name; this is **not** a pinned rename. No host locks out external
 writers between the last check and replacement.
 
+An explicit Unix save can still fill a previously visited **empty** file whose mode was
+narrowed to owner-write-only (`0200`). The daemon verifies the original empty-byte receipt,
+inode, single link, owner, group, size and modification time, and keeps `0200`. The same
+parent may have lost access bits but not gained any or changed its sticky/set-ID bits.
+It must still allow writing and searching. If edwind cannot get a handle to sync that
+directory, it refuses before changing the file. Autosave and export do not use this exception.
+
 On Unix, edwind keeps staged bytes owner-only and syncs the containing directory. If
 the file was written but its final state or durability cannot be confirmed, inspect the
 file and revert before saving again. On Windows, ordinary edwind saves inherit the target

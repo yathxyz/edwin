@@ -11,7 +11,7 @@ import { writeAtomic, sha256 } from './files.mts';
 import type { By, Op, Undo } from './proto.mts';
 import type { HistoryStamp } from './buffer-history.mts';
 import type { CompactPrefix, StagedPrefix } from './journal-compact-worker.mts';
-import type { FileState } from './files.mts';
+import type { FileState, SaveRevision } from './files.mts';
 
 export const FORMAT = 1;
 export const GROUP_COMMIT_MS = 2;
@@ -312,7 +312,7 @@ export const header = ({ jid, id, name, file, mode, fileState, baseVer, baseText
 /* The buffers by jid, and the moved records of renames (R6.1, §7: old id → {to, at, dir}). The moved records live
    here rather than in the journals so they outlive a kill of the buffer and a restart; the caller prunes them. */
 /* An index entry (SBuf.indexEntry) and a moved record. */
-export interface IndexEntry { jid: string; id: string; name: string; file: string | null; mode: string; ver: number; modified: boolean; lastOpen: number }
+export interface IndexEntry { jid: string; id: string; name: string; file: string | null; mode: string; ver: number; modified: boolean; lastOpen: number; pendingMove?: { from: SaveRevision; to: SaveRevision } }
 export interface MovedRecord { to: string; at: number; dir: boolean }
 export class Index {
   declare file: string;

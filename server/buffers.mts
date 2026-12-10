@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomic, checkedSaves, checkSaveRevision, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveCommittedError, BIG } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomic, checkedSaves, checkSaveRevision, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveCommittedError, SaveDirectoryHandles, BIG } from './files.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
@@ -138,6 +138,7 @@ export class SBuf {
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   declare savedText: string; declare savedHash: string | null; declare savedVer: number;
   declare fileState?: FileState;
+  pendingMove?: IndexEntry['pendingMove'];
   lastGuardedSaveVersion = -1;
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
@@ -220,7 +221,7 @@ export class SBuf {
       }, AUTOSAVE_MS);
     }
   }
-  indexEntry(): IndexEntry { return { jid: this.jid, id: this.id, name: this.name, file: this.file, mode: this.ed.mode, ver: this.ver, modified: this.modified, lastOpen: this.lastOpen }; }
+  indexEntry(): IndexEntry { return { jid: this.jid, id: this.id, name: this.name, file: this.file, mode: this.ed.mode, ver: this.ver, modified: this.modified, lastOpen: this.lastOpen, pendingMove: this.pendingMove }; }
   /* meta (§7.3). */
   meta(): Meta {
     return {
@@ -263,6 +264,7 @@ export class Buffers {
   declare index: Index; declare seq: Sequencer; declare watcher: Watcher;
   declare moved: Map<string, MovedRecord>;
   private compacting = new Map<SBuf, CompactionJob>();
+  private readonly syncHandles = new SaveDirectoryHandles();
   private compactionQueue = Promise.resolve();
   private stoppingCompaction = false;
   declare hooks: BufferHooks; declare listeners: Map<keyof BufferEvents, Listener[]>;
@@ -400,7 +402,13 @@ export class Buffers {
       if (sha256(lastSaved) === header.base.sha256) base = lastSaved;
       else baseWhy = `${path.basename(saved)} does not match the journal base`;
     }
-    const state = fileState ?? header.fileState;
+    let state = fileState ?? header.fileState;
+    const before = state?.disk.revision, moved = e?.pendingMove;
+    const pending = before?.entry && before.content && moved?.to?.entry && moved.to.content === before.content &&
+      e?.file === file && JSON.stringify(before) === JSON.stringify(moved.from) ? moved : undefined;
+    // The index was synced with a verified post-rename receipt, not just the
+    // new pathname. Never adopt the inode that happens to be there at startup.
+    if (state && pending) state = { ...state, disk: { ...state.disk, revision: pending.to } };
     let disk: TextFile | undefined;
     let unread: 'missing' | 'oversized' | undefined;
     let normalized: string | undefined;
@@ -421,6 +429,7 @@ export class Buffers {
     if (base === null && header.base.ver === 0 && !batches.length && header.base.sha256 === sha256('')) base = '';
     const loadedState = disk ? { ...state, disk: disk.disk, writeCoding: disk.disk.format.binary ? undefined : state?.writeCoding } : state;
     const sb = this.create({ id, jid, name: (last && last.name) || header.name, file, text: base ?? '', fileState: loadedState });
+    sb.pendingMove = pending;
     sb.disk = disk?.disk.identity ?? null;
     const savedText = lastSaved ?? (normalized === undefined ? disk?.text : base === normalized ? base : undefined);
     const knownLegacyBaseline = normalized !== undefined && normalized === savedText;
@@ -466,7 +475,11 @@ export class Buffers {
     healTail(jfile, read);
     sb.journal = new Journal(jfile).open();
     sb.journal.lines = count;   // every line on disk, anchors lines too, as appends count them
-    if (mvLost) sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() }).catch(err => this.log.error('reload', { buf: id, journal: err.code || err.message }));
+    if (mvLost || pending) try {
+      if (mvLost) await sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at: Date.now() });
+      if (pending) await sb.journal.append({ t: 'file-format', state: state! });
+      sb.pendingMove = undefined;
+    } catch (err) { this.log.error('reload', { buf: id, journal: err.code || err.message }); }
     let migrationError: string | undefined;
     if (!bad) {
       try {
@@ -546,7 +559,10 @@ export class Buffers {
       ed.pt = 0; ed.modified = false; Ed.clearUndo(ed);
     }
     const sb = new SBuf(this, { id, jid, name: ed.name, file, ed });
-    if (file) sb.setFileState(fileState ?? newFileState());
+    if (file) {
+      sb.setFileState(fileState ?? newFileState());
+      this.syncHandles.remember(file, sb.fileState?.disk.revision);
+    }
     sb.special = special;
     if (this.moved.delete(id)) this.index.schedule();
     sb.savedText = text; sb.savedHash = sha256(text);
@@ -908,7 +924,7 @@ export class Buffers {
           return { buf: sb.id, ver, saved: true };
         }
         const kind = expected ? 'export' : projection || sb.requiresExplicitSave ? 'guarded' : automatic ? 'automatic' : 'ordinary';
-        r = saveAtomic(file, text, format, before, checkAuthority, kind);
+        r = saveAtomic(file, text, format, before, checkAuthority, kind, this.syncHandles);
       } catch (e) {
         if (e instanceof SaveCommittedError) {
           sb.saveNeedsRevert = true;
@@ -1130,12 +1146,16 @@ export class Buffers {
       this.byId.delete(sb.id); sb.id = id; sb.file = file; sb.ed.file = file; this.byId.set(id, sb);
       if (sb.ed.name !== name) sb.ed.name = this.Ed.getBuffer(name) ? (globalThis as unknown as { L: Lisp }).L.call('generate-new-buffer-name', [name]) : name;
       sb.name = sb.ed.name;
+      const previousMove = sb.pendingMove; sb.pendingMove = undefined;
       if (moveRevision && sb.fileState) {
         // The move is already visible. If unprovable, leave the old receipt in
         // place: the watcher or an explicit revert can reconcile, never a blind save.
         try {
           const revision = moveRevision(file);
-          if (revision) sb.fileState = { ...sb.fileState, disk: { ...sb.fileState.disk, revision } };
+          if (revision) {
+            sb.pendingMove = { from: previousMove?.from ?? sb.fileState.disk.revision!, to: revision };
+            sb.fileState = { ...sb.fileState, disk: { ...sb.fileState.disk, revision } };
+          }
         } catch (e) { this.log.warn('rename', { buf: id, error: e.message }); }
       }
       /* sb.disk stays: a rename keeps the inode, mtime and size, so a write that landed just before it still
@@ -1155,8 +1175,11 @@ export class Buffers {
     await Promise.all(moved.map(({ sb }) => {
       if (!sb.journal) return;
       const move = sb.journal.append({ t: 'mv', id: sb.id, file: sb.file, name: sb.name, at });
-      const state = moveRevision && sb.fileState && sb.journal.append({ t: 'file-format', state: sb.fileState });
-      return Promise.all([move, state]).catch(e => this.log.error('rename', { buf: sb.id, journal: e.code || e.message }));
+      const pending = sb.pendingMove;
+      const state = pending && sb.journal.append({ t: 'file-format', state: sb.fileState! });
+      return Promise.all([move, state]).then(() => {
+        if (pending && sb.pendingMove === pending) { sb.pendingMove = undefined; this.index.set(sb.indexEntry()); }
+      }, e => this.log.error('rename', { buf: sb.id, journal: e.code || e.message }));
     }));
     return { ok: true, src: srcAbs, dst: dstAbs, from, to, ...(dir ? { dir: true } : {}) };
   }
@@ -1315,6 +1338,7 @@ export class Buffers {
     this.stoppingCompaction = true;
     for (const sb of this.all()) if (sb.autosave) { clearTimeout(sb.autosave); sb.autosave = null; }
     await Promise.all(this.all().map(sb => sb.drainFileOps()));
+    this.syncHandles.close();
     await this.compactionQueue;
     for (const sb of this.all()) if (sb.journal) { await sb.journal.drain(); sb.journal.close(); }
     this.index.write();
