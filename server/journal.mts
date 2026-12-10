@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { writeAtomic, sha256 } from './files.mts';
+import { textBlocks } from './save-blocks.mts';
 import type { By, Op, Undo } from './proto.mts';
 import type { HistoryStamp } from './buffer-history.mts';
 import type { CompactPrefix, StagedPrefix } from './journal-compact-worker.mts';
@@ -206,21 +207,8 @@ export class Journal {
 }
 
 /* Snapshot writes yield between bounded chunks, without flattening the rope or splitting a UTF-16 pair. */
-const COMPACT_CHUNK = 64 * 1024;
-function* snapshotBlocks(chunks: readonly string[]): Generator<string> {
-  let block = '';
-  for (const chunk of chunks) {
-    block += chunk;
-    if (block.length < COMPACT_CHUNK) continue;
-    const last = block.charCodeAt(block.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) { yield block.slice(0, -1); block = block.slice(-1); }
-    else { yield block; block = ''; }
-  }
-  if (block) yield block;
-}
-
 export async function stageCompaction(job: CompactPrefix, chunks: readonly string[]): Promise<StagedPrefix> {
-  await fs.promises.writeFile(job.snapshot, snapshotBlocks(chunks), { mode: 0o600, flush: true });
+  await fs.promises.writeFile(job.snapshot, textBlocks(chunks), { mode: 0o600, flush: true });
   return new Promise<StagedPrefix>((resolve, reject) => {
     const worker = new Worker(new URL('./journal-compact-worker.mts', import.meta.url), { workerData: job });
     let result: StagedPrefix | undefined, failure: Error | undefined;

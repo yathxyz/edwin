@@ -2,18 +2,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, test, type TestContext } from 'node:test';
+import { mock, test, type TestContext } from 'node:test';
+import { exclusiveRename } from '../server/exclusive-rename.mts';
 
-// Exercise the real non-procfs branch on Linux CI, with real descriptors and
-// temporary files. No simulated stat, inode or content for the disk-change tests.
-// This file runs in its own Node test process. Restore the platform even on failure.
-const host = Object.getOwnPropertyDescriptor(process, 'platform')!;
-function enterPortable() { if (host.value === 'linux') Object.defineProperty(process, 'platform', { ...host, value: 'darwin' }); }
-function restorePlatform() { Object.defineProperty(process, 'platform', host); }
-enterPortable();
-const files: typeof import('../server/files.mts') = await import(new URL('../server/files.mts?portable', import.meta.url).href).finally(restorePlatform);
-beforeEach(enterPortable);
-afterEach(restorePlatform);
+// Exercise the real named-path implementation on Linux too. Make just the
+// descriptor portal unavailable at discovery; all file I/O and metadata are real.
+const access = fs.accessSync;
+const portal = mock.method(fs, 'accessSync', (p: fs.PathLike, mode?: number) => {
+  if (String(p).startsWith('/proc/self/fd/')) throw Object.assign(new Error('no procfs'), { code: 'ENOENT' });
+  access(p, mode);
+});
+const files: typeof import('../server/files.mts') = await import(new URL('../server/files.mts?portable', import.meta.url).href)
+  .finally(() => portal.mock.restore());
 function fixture(t: TestContext, exists = true) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'edwind-portable-'))), file = path.join(dir, 'note');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -38,7 +38,7 @@ for (const change of ['same-size write', 'identical replacement', 'link added', 
     assert.deepEqual(fs.readFileSync(file), bytes); assert.equal(fs.lstatSync(file, { bigint: true }).ino, before.ino);
   });
 
-test('portable Unix save keeps final mode private until commit', { skip: host.value === 'win32' }, t => {
+test('portable Unix save keeps final mode private until commit', { skip: process.platform === 'win32' }, t => {
   const { dir, file } = fixture(t); fs.chmodSync(file, 0o775);
   const disk = files.readText(file).disk, sync = fs.fsyncSync;
   t.mock.method(fs, 'fsyncSync', (fd: number) => {
@@ -60,7 +60,7 @@ for (const exists of [false, true]) test(`portable ${exists ? 'replacement' : 'c
   assert.equal(fs.readFileSync(file, 'utf8'), 'again\n');
 });
 
-test('portable Unix save detects parent substitution during staging and leaves the new directory alone', { skip: host.value === 'win32' }, t => {
+test('portable Unix save detects parent substitution during staging and leaves the new directory alone', { skip: process.platform === 'win32' }, t => {
   const { dir, file } = fixture(t, false), parent = path.join(dir, 'parent'), moved = path.join(dir, 'moved');
   fs.mkdirSync(parent); const target = path.join(parent, path.basename(file)); fs.writeFileSync(target, 'seed\n');
   const disk = files.readText(target).disk, sync = fs.fsyncSync;
@@ -114,6 +114,7 @@ test('portable save does not acknowledge other bytes written to the committed in
 
 test('portable creation does not unlink a replacement at its former stage name', t => {
   const { file, save } = fixture(t, false), link = fs.linkSync;
+  if (exclusiveRename) t.mock.method(exclusiveRename, 'rename', () => 'ENOSYS');
   let replacement = '';
   t.mock.method(fs, 'linkSync', (from: string, to: string) => {
     link(from, to); fs.unlinkSync(from); fs.writeFileSync(from, 'unrelated\n'); replacement = from;
@@ -123,7 +124,17 @@ test('portable creation does not unlink a replacement at its former stage name',
   assert.equal(fs.readFileSync(replacement, 'utf8'), 'unrelated\n');
 });
 
-test('portable Unix creates a new file under an owner-restricting umask', { skip: host.value === 'win32' }, t => {
+test('portable stage is retired when the same parent changes permissions immediately after mkdir', { skip: process.platform === 'win32' }, t => {
+  const { dir, file } = fixture(t);
+  fs.chmodSync(file, 0o644);
+  const disk = files.readText(file).disk, mkdir = fs.mkdirSync;
+  t.mock.method(fs, 'mkdirSync', (p: string, mode: number) => { mkdir(p, mode); fs.chmodSync(dir, 0o750); });
+  assert.throws(() => files.saveAtomic(file, 'edited', disk.format, disk), /save directory changed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original\n');
+  assert.deepEqual(fs.readdirSync(dir), ['note']);
+});
+
+test('portable Unix creates a new file under an owner-restricting umask', { skip: process.platform === 'win32' }, t => {
   const { file, save } = fixture(t, false);
   const old = process.umask(0o400);
   try { save(); } finally { process.umask(old); }
