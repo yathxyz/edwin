@@ -282,7 +282,17 @@ function* lineCandidates(lines: Line[], from: number) {
     if (f) yield f;
   }
 }
-function parse(text: string): Parsed {
+// Maps are needed only by the preview. Record the reader's actual prefix decisions;
+// never reconstruct a source position by searching the note for rendered body text.
+type BodyMaps = Map<number, BabelTangleRun[]>;
+function addRun(runs: BabelTangleRun[], from: number, to: number, origin: number, block: number, kind: BabelTangleRun['kind']) {
+  if (from === to) return;
+  const prev = runs.at(-1);
+  if (prev && prev.to === from && prev.block === block && prev.kind === kind &&
+      origin === prev.origin + (kind === 'literal' ? prev.to - prev.from : 0)) prev.to = to;
+  else runs.push({ from, to, origin, block, kind });
+}
+function parse(text: string, bodyMaps?: BodyMaps): Parsed {
   const ls = linesOf(text);
   const blocks: Block[] = [], results: Result[] = [];
   let environment: string | null = null, first = 0;
@@ -301,7 +311,27 @@ function parse(text: string): Parsed {
     const a = fenceInfo(ls[i].text, opener), { lang } = a;
     if (!lang) continue;
     const closed = closer !== null, end = closed ? ls[j].next : ls[j]?.start ?? text.length;
-    const body = ls.slice(i + 1, j).map(({ text }) => text.slice(fenceLinePrefix(text, opener.prefix, 0, opener.quotePadding)!)).join('\n');
+    const runs: BabelTangleRun[] | undefined = bodyMaps && lang !== 'result' && a.attrs.tangle !== undefined ? [] : undefined;
+    if (runs) bodyMaps!.set(ls[i].start, runs);
+    const bodyRows: string[] = [];
+    let offset = 0;
+    for (let k = i + 1; k < j; k++) {
+      const row = ls[k], prefix = fenceLinePrefix(row.text, opener.prefix, 0, opener.quotePadding) ?? 0;
+      const content = row.text.slice(prefix);
+      bodyRows.push(content);
+      if (runs) {
+        addRun(runs, offset, offset + content.length, row.start + prefix, ls[i].start, 'literal');
+        offset += content.length;
+        if (k + 1 < j) {
+          const eol = row.start + row.text.length;
+          // Joining lines across a hidden quote/list/indent is not a literal edit, even for an LF.
+          addRun(runs, offset, offset + 1, eol, ls[i].start,
+            closed && !opener.prefix && text.charCodeAt(eol) === 10 ? 'literal' : 'generated');
+          offset++;
+        }
+      }
+    }
+    const body = bodyRows.join('\n');
     const begin = ls[i].start, bodyStart = ls[i].next, bodyEnd = closed ? ls[j].start : end;
     if (lang === 'result') {
       const error = a.attrs.error !== undefined;
@@ -334,30 +364,84 @@ function attach(text: string, blocks: Block[], results: Result[]) {
 }
 
 /* ---------- noweb (<<name>>) ---------- */
-/* The body of B with every <<name>> replaced by the bodies of the blocks named name (or whose noweb-ref is
-   name), expanded in turn; a reference's line prefix is repeated on each line it brings in. */
-const expanded = new WeakMap<Parsed, Map<Block, string>>();   // a block expands the same wherever it is referenced
-function expand(parsed: Parsed, b: Block, depth = 0, seen: Set<Block> = new Set()): string {
+// Emit pieces of the logical body, carrying the offset that caused each piece. Only the
+// outermost reference site is authoritative: a nested expansion is text, never an editor.
+type Emit = (text: string, offset: number, kind: BabelTangleRun['kind']) => void;
+interface Expansion { text: string; height: number }
+const expanded = new WeakMap<Parsed, Map<Block, Expansion>>();
+const references = new WeakMap<Parsed, Map<string, Block[]>>();
+function named(parsed: Parsed, ref: string) {
+  let names = references.get(parsed);
+  if (!names) {
+    references.set(parsed, names = new Map());
+    const add = (name: string, b: Block) => {
+      const parts = names!.get(name);
+      if (parts) parts.push(b); else names!.set(name, [b]);
+    };
+    for (const b of parsed.blocks) {
+      if (b.id) add(b.id, b);
+      const alias = b.attrs['noweb-ref'];
+      if (typeof alias === 'string' && alias !== b.id) add(alias, b);
+    }
+  }
+  const parts = names.get(ref);
+  if (!parts) throw new BabelError(`noweb: no block named ${ref}`);
+  return parts;
+}
+function emitExpanded(parsed: Parsed, b: Block, depth: number, seen: Set<Block>, emit: Emit): number {
   if (depth > NOWEB_DEPTH) throw new BabelError('noweb references nest too deep');
   if (seen.has(b)) throw new BabelError(`noweb reference cycle through ${b.id || 'the block at line ' + b.line}`);
+  seen.add(b);
+  try {
+    let length = 0, height = 0;
+    const put: Emit = (s, at, kind) => {
+      if (!s.length) return;
+      length += s.length;
+      if (length > NOWEB_MAX) throw new BabelError(`noweb: ${b.id || 'the block at line ' + b.line} expands past ${NOWEB_MAX} characters`);
+      emit(s, at, kind);
+    };
+    const body = b.body, re = /<<([^<>\s()]+)>>/g;
+    let start = 0, line = 0, lf = body.indexOf('\n');
+    for (let m; (m = re.exec(body));) {
+      while (lf >= 0 && lf < m.index) { line = lf + 1; lf = body.indexOf('\n', line); }
+      put(body.slice(start, m.index), start, 'literal');
+      const parts = named(parsed, m[1]);
+      let prefix: string | undefined;
+      for (let i = 0; i < parts.length; i++) {
+        const part = expandedBlock(parsed, parts[i], depth + 1, seen);
+        height = Math.max(height, 1 + part.height);
+        if (i) {
+          put('\n', m.index, 'generated');
+          if (m.index > line) put(prefix ??= body.slice(line, m.index), line, 'generated');
+        }
+        let p = 0;
+        if (m.index > line) for (let n; (n = part.text.indexOf('\n', p)) >= 0; p = n + 1) {
+          put(part.text.slice(p, n + 1), m.index, 'expansion');
+          put(prefix ??= body.slice(line, m.index), line, 'generated'); // As written, including earlier <<refs>>.
+        }
+        put(part.text.slice(p), m.index, 'expansion');
+      }
+      start = re.lastIndex;
+    }
+    put(body.slice(start), start, 'literal');
+    return height;
+  } finally { seen.delete(b); }
+}
+function expandedBlock(parsed: Parsed, b: Block, depth: number, seen: Set<Block>): Expansion {
   let memo = expanded.get(parsed);
   if (!memo) expanded.set(parsed, memo = new Map());
   const done = memo.get(b);
-  if (done !== undefined) return done;
-  seen.add(b);
-  try {
-    /* Each reference on a line expands in place; its prefix is the line's text before it. */
-    const out = b.body.split('\n').map(line => line.replace(/<<([^<>\s()]+)>>/g, (all, ref: string, at: number) => {
-      const parts = parsed.blocks.filter(x => x.id === ref || x.attrs['noweb-ref'] === ref);
-      if (!parts.length) throw new BabelError(`noweb: no block named ${ref}`);
-      const pre = line.slice(0, at);
-      return parts.map(x => expand(parsed, x, depth + 1, seen)).join('\n').split('\n').join('\n' + pre);
-    })).join('\n');
-    if (out.length > NOWEB_MAX) throw new BabelError(`noweb: ${b.id || 'the block at line ' + b.line} expands past ${NOWEB_MAX} characters`);
-    memo.set(b, out);
-    return out;
-  } finally { seen.delete(b); }
+  if (done) {
+    if (depth + done.height > NOWEB_DEPTH) throw new BabelError('noweb references nest too deep');
+    return done;
+  }
+  let text = '';
+  const height = emitExpanded(parsed, b, depth, seen, s => { text += s; });
+  const result = { text, height };
+  memo.set(b, result);
+  return result;
 }
+const expand = (parsed: Parsed, b: Block) => expandedBlock(parsed, b, 0, new Set()).text;
 const nowebOn = (b: Block, set: Set<string>) => { const v = b.attrs.noweb; return v === true || (typeof v === 'string' && set.has(v.toLowerCase())); };
 const executionCode = (parsed: Parsed, b: Block) => b.kind === 'src' && nowebOn(b, NOWEB_EVAL) ? expand(parsed, b) : b.body;
 
@@ -411,17 +495,85 @@ function resultText(id: string | null, text: string, error: boolean, image = fal
 }
 
 /* ---------- tangle ---------- */
-/* Files the blocks of PARSED tangle to: [path as written (relative to the note), text]; BASE names tangle=yes. */
-function tangleFiles(parsed: Parsed, base: string): [string, string][] {
-  const files = new Map<string, string[]>();
+function tangleName(b: Block, base: string) {
+  const t = b.attrs.tangle;
+  return t === undefined || t === 'no' ? null :
+    t === true || t === 'yes' ? `${base}.${TANGLE_EXT[b.lang] || b.lang || 'txt'}` : t;
+}
+function tangleTargetNames(parsed: Parsed, base: string): string[] {
+  const names = new Set<string>();
   for (const b of parsed.blocks) {
-    const t = b.attrs.tangle;
-    if (t === undefined || t === 'no') continue;
-    const p = t === true || t === 'yes' ? `${base}.${TANGLE_EXT[b.lang] || b.lang || 'txt'}` : t;
-    if (!files.has(p)) files.set(p, []);
-    files.get(p)!.push(nowebOn(b, NOWEB_TANGLE) ? expand(parsed, b) : b.body);
+    const name = tangleName(b, base);
+    if (name !== null) names.add(name);
   }
-  return [...files].map(([p, parts]) => [p, parts.join('\n\n').replace(/\n*$/, '\n')]);
+  return [...names];
+}
+function runAt(runs: BabelTangleRun[], pos: number) {
+  let lo = 0, hi = runs.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (runs[mid].to <= pos) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+const sourceGap = (run: BabelTangleRun, offset: number) => run.origin + (run.kind === 'literal' ? offset - run.from : 0);
+
+// The same stream writes explicit exports and previews; source maps never decide output bytes.
+function renderTargets(parsed: Parsed, base: string, maps?: BodyMaps): BabelTangleOutput[] {
+  const files = new Map<string, { text: string; runs: BabelTangleRun[]; last: Block }>();
+  for (const b of parsed.blocks) {
+    const name = tangleName(b, base);
+    if (name === null) continue;
+    const existing = files.get(name), file = existing ?? { text: '', runs: [], last: b };
+    if (existing) {
+      if (maps) addRun(file.runs, file.text.length, file.text.length + 2, b.begin, b.begin, 'generated');
+      file.text += '\n\n';
+      file.last = b;
+    } else files.set(name, file);
+    const bodyRuns = maps?.get(b.begin);
+    const emit: Emit = (s, offset, kind) => {
+      const at = file.text.length;
+      file.text += s;
+      if (!bodyRuns || !s.length) return;
+      let i = runAt(bodyRuns, offset);
+      if (kind !== 'literal') {
+        addRun(file.runs, at, at + s.length, sourceGap(bodyRuns[i], offset), b.begin, kind);
+        return;
+      }
+      const limit = offset + s.length;
+      for (let p = offset; p < limit; i++) {
+        const r = bodyRuns[i], end = Math.min(r.to, limit);
+        addRun(file.runs, at + (p - offset), at + (end - offset), sourceGap(r, p), b.begin, b.closed ? r.kind : 'generated');
+        p = end;
+      }
+    };
+    if (nowebOn(b, NOWEB_TANGLE)) emitExpanded(parsed, b, 0, new Set(), emit);
+    else emit(b.body, 0, 'literal');
+  }
+  return Array.from(files, ([name, { text, runs, last }]) => {
+    let end = text.length;
+    while (end && text.charCodeAt(end - 1) === 10) end--;
+    if (maps) {
+      let origin = last.fence?.end ?? last.bodyEnd, block = last.begin;
+      if (end < text.length) {
+        const i = runAt(runs, end), r = runs[i];
+        origin = sourceGap(r, end); block = r.block;
+        runs.length = i + (end !== r.from ? 1 : 0);
+        r.to = end;
+      }
+      addRun(runs, end, end + 1, origin, block, 'generated');
+    }
+    return { name, text: text.slice(0, end) + '\n', runs };
+  });
+}
+function tangleProjection(text: string, base: string, onParsed?: (parsed: Parsed) => void): BabelTangleOutput[] {
+  const maps: BodyMaps = new Map(), parsed = parse(text, maps);
+  const outputs = renderTargets(parsed, base, maps);
+  onParsed?.(parsed);
+  return outputs;
+}
+function tangleFiles(parsed: Parsed, base: string): [string, string][] {
+  return renderTargets(parsed, base).map(({ name, text }) => [name, text]);
 }
 
 function babelTanglePlan({ text, base }: BabelTangleArgs): BabelTanglePlan {
@@ -462,7 +614,7 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
     resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error), !L.absent(image) && S.truthy(image)));
 }
 
-return { parse, resultText, expand, executionCode, tangleFiles, delimited, markdownAttrs, babelTanglePlan, install,
+return { parse, resultText, expand, executionCode, tangleFiles, tangleTargetNames, tangleProjection, delimited, markdownAttrs, babelTanglePlan, install,
   fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd,
   frontMatterFrom, hasFrontMatterOpener, hasFrontMatterCloser };
 })();

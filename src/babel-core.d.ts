@@ -86,6 +86,12 @@ interface BabelSourceBlock {
 interface BabelParsed { blocks: BabelSourceBlock[]; results: BabelResult[]; environment: string | null }
 interface BabelTangleArgs { text: string; base: string }
 type BabelTanglePlan = { files: [string, string][] } | { error: string };
+interface BabelTangleRun {
+  from: number; to: number; // Half-open UTF-16 output span
+  origin: number; block: number; // Physical note gap and containing opener line start
+  kind: 'literal' | 'expansion' | 'generated'; // Only literal advances origin with the output
+}
+interface BabelTangleOutput { name: string; text: string; runs: BabelTangleRun[] }
 
 type BabelValue<V> = V | string | number | boolean;
 interface BabelScheme<V> {
@@ -119,6 +125,8 @@ interface BabelCoreApi {
   expand(parsed: BabelParsed, b: BabelSourceBlock): string;
   executionCode(parsed: BabelParsed, b: BabelSourceBlock): string;
   tangleFiles(parsed: BabelParsed, base: string): [string, string][];
+  tangleTargetNames(parsed: BabelParsed, base: string): string[];
+  tangleProjection(text: string, base: string, onParsed?: (parsed: BabelParsed) => void): BabelTangleOutput[];
   delimited(text: string, sep: string): string[][];
   markdownAttrs(s?: string): BabelAttrs;
   babelTanglePlan(args: BabelTangleArgs): BabelTanglePlan;
