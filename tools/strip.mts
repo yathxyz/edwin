@@ -6,8 +6,8 @@
 //                                           .ts itself when its .js is stale
 //   The native/js pass also strips the static ES module graph rooted at native/js/ai-runtime.mts.
 //
-// Node's stripper replaces each type with whitespace, so a stripped file keeps every line and column of its .ts
-// and a stack trace from the browser points at the source. It accepts erasable syntax only (the configs set
+// Node's stripper replaces each type with whitespace. Keep the line and column of every surviving token,
+// so a stack trace from the browser points at the source. It accepts erasable syntax only (the configs set
 // erasableSyntaxOnly), so a construct that would need code generation fails here instead of changing the program.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -17,7 +17,13 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 export function strip(src: string, file: string): string {
-  try { return stripTypeScriptTypes(src, { mode: 'strip' }); } catch (e) { throw new Error(`${file}: ${e.message}`); }
+  let js: string;
+  try { js = stripTypeScriptTypes(src, { mode: 'strip' }); } catch (e) { throw new Error(`${file}: ${e.message}`); }
+  // V8 keeps script sources in the startup snapshot. Don't ship a line of padding for
+  // each erased declaration. Preserve original blank lines verbatim (e.g. template data),
+  // all line terminators, and all columns on lines that contain JavaScript.
+  if (js.length !== src.length) return js;
+  return js.replace(/^[ \t]+$/gm, (line, offset: number) => src.startsWith(line, offset) ? line : '');
 }
 
 const SKIP = (f: string) => f.endsWith('.d.ts') || /^tsconfig.*\.json$/.test(f);
