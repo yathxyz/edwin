@@ -575,3 +575,28 @@ reader-prefix boundaries, string bounds and lexical trivia. `scan-syntax`
 does not distinguish those cases, in particular blanks that are escaped
 and comments that move with delimiters. Replacement and indentation use
 the existing Scheme operations; no command dispatcher remains in the host.
+
+## Evil text objects and Visual-block delete
+
+`test/scheme-medium-bench.mts MODE evil-local` and `MODE delimiters`;
+median milliseconds:
+
+| Key / object | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `diw`, `daw` (short line) | 0.132 / 0.079 → 0.142 / 0.114 | 0.139 / 0.114 → 0.156 / 0.156 |
+| `diW`, `daW` | 0.050 / 0.045 → 0.087 / 0.066 | 0.080 / 0.071 → 0.148 / 0.115 |
+| `diw`, `daw` (10,000-character word) | 0.221 / 0.229 → 0.254 / 0.219 | 0.256 / 0.276 → 0.304 / 0.305 |
+| Visual-block `d` (128 rows) | 0.496 → 0.507 | 0.647 → 0.710 |
+| Inner / outer pair | 0.205 / 0.113 → 0.379 / 0.217 | 0.435 / 0.296 → 0.247 / 0.181 |
+| Linewise inner pair | 0.100 → 0.263 | 0.311 → 0.254 |
+| Inner quote (10,000 characters) | 0.358 → 0.345 | 0.741 → 0.399 |
+| Outer quote | 0.093 → 0.094 | 0.269 → 0.155 |
+
+`evil--class-run-boundary` scans a homogeneous run in one rope walk.
+`delimiter-pair-at` and `quote-pair-at` return the delimiter positions,
+not Evil ranges; existing Scheme syntax scans do not handle these
+language/quote distinctions. `evil-visual-range` can now inspect an
+active selection without exiting it. Scheme chooses whitespace,
+linewise vs characterwise bounds, and Visual growth. Block delete uses
+the existing displayed-row ranges and performs the deletes bottom-up;
+block change still owns Insert-state multi-caret setup in the host.

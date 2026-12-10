@@ -203,6 +203,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("threads.scm", include_str!("../../scm/threads.scm")),
     ("window-commands.scm", include_str!("../../scm/window-commands.scm")),
     ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),
+    ("evil-edit.scm", include_str!("../../scm/evil-edit.scm")),
 ];
 
 pub fn js(name: &str) -> Option<&'static str> {

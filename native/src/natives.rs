@@ -3286,6 +3286,9 @@ mod syntax_tests {
                 assert!(super::run_source(scope, name), "{name} failed");
                 scope.perform_microtask_checkpoint();
             }
+            // The desktop driver loads deferred command libraries before its first command.
+            let setup = v8::String::new(scope, "Ed.finishStartup()").unwrap();
+            v8::Script::compile(scope, setup, None).unwrap().run(scope).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             let code = v8::String::new(tc, &code).unwrap();
             match v8::Script::compile(tc, code, None).and_then(|s| s.run(tc)) {

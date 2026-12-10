@@ -101,6 +101,7 @@
   "scm/debug.scm",
   "scm/window-commands.scm",
   "scm/cursor-commands.scm",
+  "scm/evil-edit.scm",
   "modules/notmuch/1.0.0/notmuch.scm"
  ]
 }

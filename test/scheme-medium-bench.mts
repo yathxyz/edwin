@@ -269,3 +269,42 @@ else if (group === 'window-local') {
     return [open, step];
   });
 }
+else if (group === 'evil-local') {
+  for (const [source, cases] of [
+    ['one two! three\n', [['diw', 'one ! three\n'], ['daw', 'one! three\n'], ['diW', 'one  three\n'], ['daW', 'one three\n']]],
+    ['one ' + 'x'.repeat(10000) + ' three\n', [['diw', 'one  three\n'], ['daw', 'one three\n']]],
+  ] as const) {
+    for (const [key, expected] of cases) await measure(`${key} (${source.length} chars)`, async delta => {
+      b.text = source; b.pt = 4;
+      ev('(evil-normal-state)');
+      const step = await delta(() => keys(key.replaceAll('', ' ').trim()));
+      assert.equal(b.text, expected);
+      return [step];
+    });
+  }
+  await measure('Visual-block delete (128 rows)', async delta => {
+    b.text = 'abcde\n'.repeat(128); b.pt = 1;
+    ev('(evil-normal-state)'); await keys('C-v 1 2 7 j l');
+    const step = await delta(() => keys('d'));
+    assert.equal(b.text, 'ade\n'.repeat(128));
+    return [step];
+  });
+}
+else if (group === 'delimiters') {
+  ev('(scheme-mode)');
+  for (const [label, source, needle, key, expected] of [
+    ['inner pair', '(begin (one two))\n', 'two', 'd i (', '(begin ())\n'],
+    ['outer pair', '(begin (one two))\n', 'two', 'd a (', '(begin )\n'],
+    ['linewise inner pair', '(\n  (list 1)\n)\n', 'list', 'd 2 i (', '(\n)\n'],
+    ['inner quote (10,000 chars)', '("'+ 'x'.repeat(10000) + '" next)\n', 'xxx', 'd i "', '("" next)\n'],
+    ['outer quote', '(a "a\\\"b" c)\n', 'a\\', 'd a "', '(a c)\n'],
+  ] as const) {
+    await measure(label, async delta => {
+      b.text = source; b.pt = source.indexOf(needle);
+      ev('(evil-normal-state)');
+      const step = await delta(() => keys(key));
+      assert.equal(b.text, expected);
+      return [step];
+    });
+  }
+}
