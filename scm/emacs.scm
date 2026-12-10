@@ -767,7 +767,7 @@ Edits apply to the source under point. Changed or unverifiable hits are shown as
                                                 (+ (or shown 0) 1) end
                                                 (if next " C-c C-l continues the search." "")))
                                 (view (excerpt-list--show "*Search Excerpts*" (cons header (reverse pieces))
-                                                         #f (string-length header) (cons scan end))))
+                                                          #f (string-length header) (cons scan end))))
                            (if next
                                (begin
                                  (vector-set! scan 1 view)
