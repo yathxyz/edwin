@@ -119,16 +119,18 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (forward-line (or offset 0))
     (buffer-substring (point) (begin (skip-chars-forward " \t") (point)))))
 
-(define (evil--lines count)
+(define (evil--lines count #!optional editing?)
   "BEG and END of COUNT whole lines from point, as a list."
-  (list (line-beginning-position)
-        (min (point-max) (+ 1 (line-end-position (or count 1))))))
+  (or (and editing? (evil--list-whole-lines (point) (or count 1)))
+      (list (line-beginning-position)
+            (min (point-max) (+ 1 (line-end-position (or count 1)))))))
 
-(define (evil--whole-lines beg end)
+(define (evil--whole-lines beg end #!optional editing?)
   "BEG and END grown to whole lines, as a list."
-  (list (save-excursion (goto-char beg) (line-beginning-position))
-        (save-excursion (goto-char (max beg (- end 1)))
-                        (min (point-max) (+ 1 (line-end-position))))))
+  (or (and editing? (evil--list-whole-lines beg 1 (max beg (- end 1))))
+      (list (save-excursion (goto-char beg) (line-beginning-position))
+            (save-excursion (goto-char (max beg (- end 1)))
+                            (min (point-max) (+ 1 (line-end-position)))))))
 
 (define (evil--map-range beg end type f)
   "Call F with the start and end of each piece of the range (one per line of a block)."
@@ -485,9 +487,10 @@ With COUNT, move to COUNT percent of the way through the buffer."
 ;;;; Operators
 
 (define (evil--delete-lines beg end)
-  (let ((beg (if (and (= end (point-max)) (> beg (point-min)) (not (eqv? (char-before end) #\newline)))
-                 (- beg 1)
-                 beg)))
+  (let ((beg (or (evil--list-line-delete-start beg end)
+                 (if (and (= end (point-max)) (> beg (point-min)) (not (eqv? (char-before end) #\newline)))
+                     (- beg 1)
+                     beg))))
     (delete-region beg end)
     (goto-char (min beg (point-max)))
     (when (and (eobp) (bolp) (not (bobp))) (forward-line -1))
@@ -508,11 +511,12 @@ With COUNT, move to COUNT percent of the way through the buffer."
 (evil-define-operator (evil-delete beg end type register)
   "Delete the text from BEG to END, saving it in REGISTER (d)."
   (interactive "<R><x>")
-  (evil--yank beg end type register #t)
-  (case type
-    ((block) (evil--delete-block beg end))
-    ((line) (evil--delete-lines beg end))
-    (else (delete-region beg end) (goto-char beg))))
+  (evil--yank beg end type register
+    (lambda ()
+      (case type
+        ((block) (evil--delete-block beg end))
+        ((line) (evil--delete-lines beg end))
+        (else (delete-region beg end) (goto-char beg))))))
 
 (evil-define-operator (evil-change beg end type register)
   "Delete the text from BEG to END into REGISTER, then enter Insert state (c).
@@ -520,16 +524,16 @@ On whole lines the first line and its indentation stay."
   (interactive "<R><x>")
   (case type
     ((line)
-     (evil--yank beg end type register #t)
-     (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
-       (goto-char beg)
-       (skip-chars-forward " \t")
-       (delete-region (point) (max (point) stop)))
-     (when (and (lisp-buffer?) (bolp)) (lisp-indent-line))
+     (evil--yank beg end type register
+       (lambda ()
+         (let ((stop (if (and (> end beg) (eqv? (char-before end) #\newline)) (- end 1) end)))
+           (goto-char beg)
+           (skip-chars-forward " \t")
+           (delete-region (point) (max (point) stop)))
+         (when (and (lisp-buffer?) (bolp)) (lisp-indent-line))))
      (evil-insert-state))
     ((block)
-     (evil--yank beg end type register #t)
-     (evil--change-block beg end))
+     (evil--yank beg end type register (lambda () (evil--change-block beg end))))
     (else (evil-delete beg end type register)
           (evil-insert-state))))
 
@@ -602,7 +606,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-delete-whole-lines beg end type register)
   "Delete the whole lines of the range (D and X in Visual state)."
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end)))
+  (apply (lambda (b e) (evil-delete b e 'line register)) (evil--whole-lines beg end #t)))
 
 (evil-define-operator (evil-yank-whole-lines beg end type register)
   "Yank the whole lines of the range (Y in Visual state)."
@@ -613,7 +617,7 @@ On whole lines the first line and its indentation stay."
 (evil-define-operator (evil-change-whole-lines beg end type register)
   "Change the whole lines of the range (S, R and C in Visual state)."
   (interactive "<R><x>")
-  (apply (lambda (b e) (evil-change b e 'line register)) (evil--whole-lines beg end)))
+  (apply (lambda (b e) (evil-change b e 'line register)) (evil--whole-lines beg end #t)))
 
 ;;;; Commands that act on a fixed range
 
@@ -637,17 +641,19 @@ On whole lines the first line and its indentation stay."
 (evil-define-command (evil-change-whole-line count register)
   "Change COUNT whole lines, keeping the indentation (S and cc)."
   (interactive "<c><x>")
-  (apply (lambda (b e) (evil-change b e 'line register)) (evil--lines count)))
+  (apply (lambda (b e) (evil-change b e 'line register)) (evil--lines count #t)))
 
 (evil-define-command (evil-change-line count register)
   "Change to the end of the line, COUNT - 1 lines down (C)."
   (interactive "<c><x>")
-  (evil-change (point) (line-end-position (or count 1)) 'exclusive register))
+  (let ((n (or count 1)))
+    (evil-change (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
 
 (evil-define-command (evil-delete-line count register)
   "Delete to the end of the line, COUNT - 1 lines down (D)."
   (interactive "<c><x>")
-  (evil-delete (point) (line-end-position (or count 1)) 'exclusive register))
+  (let ((n (or count 1)))
+    (evil-delete (point) (or (evil--list-line-end n) (line-end-position n)) 'exclusive register)))
 
 (evil-define-command (evil-yank-line count register)
   "Yank COUNT whole lines (Y)."

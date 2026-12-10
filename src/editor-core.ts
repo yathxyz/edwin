@@ -1214,6 +1214,35 @@ function boundedListOccurrence(display: EdBuffer) {
   const offset = o.start - o.base;
   return { ...o, lo: Math.max(o.lo, q.s + offset), hi: Math.min(o.hi, q.e + offset) };
 }
+
+// Edit ranges, unlike motion keys, use natural line endpoints and must fit
+// in the active hit. A slice boundary is neither a line break nor EOF.
+function resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null {
+  const t = inlineRunning?.view === b && inlineRunning.list ? inlineRunning : null;
+  const display = t?.source ?? b;
+  if (!display.excerptList) return null;
+  const command = listCommands.get(display), language = t?.list;
+  const item = language?.item ?? command?.occ ?? listOccurrence(display);
+  if (!item) return denyList(display, 'No live excerpt at point: cannot edit a line');
+  let lo = b.restriction?.s ?? 0, hi = b.restriction?.e ?? b.rope.length;
+  let owner = b, rope = b.rope, offset = 0;
+  if (!language || language.raw) {
+    owner = item.source;
+    rope = owner.rope;
+    const draft = language ? language.draft : command?.draft;
+    if (draft?.ops.length) {
+      rope = rope.fork();
+      for (const [pos, del, ins] of draft.ops) rope.splice(pos, del.length, ins);
+    }
+    offset = language ? item.lo : item.start - item.base;
+    lo = Math.max(lo, item.lo - offset);
+    hi = Math.min(hi, item.hi - offset + rope.length - owner.rope.length);
+  }
+  const [a, z] = resolve(rope, offset, owner);
+  if (Math.min(a, z) - offset < lo || Math.max(a, z) - offset > hi)
+    return denyList(display, 'The requested line edit extends beyond the accessible occurrence');
+  return [a - offset, z - offset];
+}
 function rawListReader(display: EdBuffer, item: EdListOccurrence) {
   let readers = rawListReaders.get(display);
   if (!readers) rawListReaders.set(display, readers = new Map());
@@ -1458,6 +1487,7 @@ type EcExcerptCommand = {
   window: EdWindow | null; frame: EdFrame | null; generation: number;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
+  afterEdit?: (() => void)[];
 };
 type EcMaterialization = { op: number; open: number; terminator: string };
 // Replay permits these precise hidden units, never an arbitrary edit in a gap.
@@ -1501,6 +1531,21 @@ function denyExcerpt(b: EdBuffer, why: string): never {
 function afterTextPublication(b: EdBuffer, f: () => void) {
   const d = excerptCommands.get(b)?.draft ?? readableListDraft(b);
   if (d) d.published = f; else f();
+}
+
+// These effects belong to a successful transaction, even if a later splice
+// moves the caret or a source observer advances the revision.
+function afterMappedEdit(b: EdBuffer, publish: () => void) {
+  const command = listCommands.get(listLanguageDisplay(b) ?? b) ?? excerptCommands.get(b);
+  if (!command || command.sealed) { publish(); return; }
+  if (!globalThis.EdCursors?.secondary()) (command.afterEdit ??= []).push(publish);
+}
+function publishEditEffects(c: EcExcerptCommand | EcListCommand) {
+  const effects = c.afterEdit;
+  c.afterEdit = undefined;
+  if (effects) for (const publish of effects) {
+    try { publish(); } catch (e) { reportError(e); }
+  }
 }
 function checkExcerptSave(b: EdBuffer) {
   const command = excerptCommands.get(b);
@@ -5152,6 +5197,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
       const lost = d.markerMoves?.get(i);
       if (lost) rememberExcerptMarkers(b, { entry, undo: false, lost });
     }, d.published, !!d.validate);
+    publishEditEffects(c);
   } finally { c.committing = false; }
 }
 // The only publication path for fresh list and fence edits. No callbacks
@@ -5230,6 +5276,7 @@ function finishListCommand(c: EcListCommand) {
     else {
       globalThis.EdExcerptLists.authorize(d.ops, occ.id);
       commitMappedSource(source, d.ops, { view: b.id, occurrence: occ.id, command: c.name });
+      publishEditEffects(c);
     }
     const next = b.excerptList!.occurrence(occ.id);
     if (!d.move && source.ver !== c.ver + d.ops.length) reportListHook(c, c.ver + d.ops.length, delta, !!next);
@@ -7082,8 +7129,8 @@ globalThis.Ed = {
   makeExcerptList, excerptSourceToken,
   listOccurrence, captureListTarget, captureListWindow, focusListSide, applyCheckedListOps, checkListSave,
   openListCursorDraft,
-  listLanguageDisplay, planListFenceOps, readListLanguage,
-  captureFenceTarget, afterTextPublication, invalidateInputTarget,
+  listLanguageDisplay, planListFenceOps, readListLanguage, resolveListLineRange, failedTextWrite,
+  captureFenceTarget, afterTextPublication, afterMappedEdit, invalidateInputTarget,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,
   insertText, deleteText, replaceText, spanOf, changedSince, installLex, metrics, bol, eol, lineNo, column, posAtColumn, lastLineStart, lineStartOf, lex, lexOf, codeLexOf, markDocstrings,

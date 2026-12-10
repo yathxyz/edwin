@@ -227,12 +227,13 @@ minibuffer aside."
 With a numeric prefix ARG, kill that many whole lines."
   (interactive "*P")
   (kill-region (point)
-               (begin
-                 (cond (arg (forward-line (prefix-numeric-value arg)))
-                       ((eobp) (signal 'end-of-buffer))
-                       ((looking-at "[ \t]*$") (forward-line 1))
-                       (else (end-of-line)))
-                 (point))))
+               (or (%list-kill-line-end (and arg (prefix-numeric-value arg)))
+                   (begin
+                     (cond (arg (forward-line (prefix-numeric-value arg)))
+                           ((eobp) (signal 'end-of-buffer))
+                           ((looking-at "[ \t]*$") (forward-line 1))
+                           (else (end-of-line)))
+                     (point)))))
 
 (define-command (newline #!optional n)
   "Insert N newlines.  In Scheme buffers, indent the new line, and inside a ; comment go on with it; where the

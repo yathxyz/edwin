@@ -432,13 +432,38 @@ D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend i
   toClipboard(E.killRing[0]); return false;
 });
 D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
+D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #f outside a list.', ([count]) => {
+  const b = cur(), n = L.absent(count) ? null : num(count);
+  const r = Ed.resolveListLineRange(b, (t, offset) => {
+    const p = b.pt + offset;
+    if (n !== null) {
+      const line = t.lineOf(p) + n;
+      return [p, line > t.lineOf(t.length) ? t.length : t.lineStart(line)];
+    }
+    if (p === t.length) return signal('end-of-buffer');
+    const e = Ed.eol(t, p), end = Ed.physicalContentEnd(t, e);
+    for (let k = p; k < end; k++) {
+      const unit = t.charCodeAt(k);
+      if (unit !== 32 && unit !== 9) return [p, end];
+    }
+    return [p, Math.min(t.length, e + 1)];
+  });
+  return r ? r[1] + 1 : false;
+});
 cmdEdit('kill-region', 'r', 'BEG END', 'Kill the text between BEG and END, saving it in the kill ring. Consecutive kills append.', ([s, e]) => {
   const b = cur(), [a, z] = region(b, s, e);
   const text = b.rope.slice(a, z);
-  if (b.readOnly && !E.inhibitRO) { L.call('kill-new', [text]); signal('buffer-read-only', b); }
+  if (b.readOnly && !E.inhibitRO) {
+    if (!b.excerpt && !b.excerptList && !Ed.listLanguageDisplay(b)) L.call('kill-new', [text]);
+    signal('buffer-read-only', b);
+  }
+  const before = num(e) < num(s);
   Ed.deleteText(b, a, z);
-  if (E.lastCommand === intern('kill-region') && E.killRing.length) L.call('kill-append', [text, bool(num(e) < num(s))]);
-  else L.call('kill-new', [text]);
+  const append = E.lastCommand === intern('kill-region');
+  Ed.afterMappedEdit(b, () => {
+    if (append && E.killRing.length) L.call('kill-append', [text, bool(before)]);
+    else L.call('kill-new', [text]);
+  });
   E.thisCommand = intern('kill-region'); b.markActive = false; return false;
 });
 CMD('kill-ring-save', 'r', 'BEG END', 'Save the region in the kill ring without deleting it.', ([s, e]) => {

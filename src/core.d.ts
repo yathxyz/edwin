@@ -1679,6 +1679,8 @@ interface EdHooks {
   suspendFrame?: (() => void) | null;
 }
 
+type EdListLineRangeResolver = (text: Rope, sourceOffset: number, owner: EdBuffer) => [number, number];
+
 /* ---------- editor: Ed, the editor's API (editor-core.ts) ----------
    editor-core.ts makes the object; the members marked "set by" are added by the file named, when it loads. */
 interface EdApi {
@@ -1779,6 +1781,7 @@ interface EdApi {
   listLanguageDisplay(b: EdBuffer): EdBuffer | null;
   failedTextWrite(b: EdBuffer): void;
   readListLanguage<T>(display: EdBuffer, f: (reader: EdBuffer, toDisplay: (p: number) => number) => T): T | null;
+  resolveListLineRange(b: EdBuffer, resolve: EdListLineRangeResolver): [number, number] | null;
   planListFenceOps(display: EdBuffer, reader: EdBuffer, ops: EdEditOp[]): { ops: EdEditOp[]; point(p: number): number };
   checkListSave(b: EdBuffer): void;
   excerptSourceToken(source: EdBuffer): number;
@@ -1789,6 +1792,7 @@ interface EdApi {
   excerptBounds(b: EdBuffer): EdFenceBody | null;
   captureFenceTarget(): (() => boolean) | null;
   afterTextPublication(b: EdBuffer, f: () => void): void;
+  afterMappedEdit(b: EdBuffer, publish: () => void): void;
   invalidateInputTarget(): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
