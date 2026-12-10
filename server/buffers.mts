@@ -9,7 +9,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
 import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
-import { Journal, JournalRecovery, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
+import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
 import { diffOps, merge3 } from '../src/disk-merge.mts';
@@ -357,8 +357,9 @@ export class Buffers {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');
     if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
-    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count, recovery } = read;
-    if (!e && (header.jid !== jid || (!recovery && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
+    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count, interrupted } = read;
+    let recovery = read.recovery;
+    if (!e && (header.jid !== jid || (!recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
@@ -438,6 +439,11 @@ export class Buffers {
       if (b.guarded) sb.lastGuardedSaveVersion = Math.max(sb.lastGuardedSaveVersion, b.ver);
       applied++;
       if (knownLegacyBaseline && savedBatch === -1 && sb.ed.rope.length === savedText?.length && sb.text === savedText) savedBatch = applied;
+    }
+    if (interrupted !== undefined) {
+      if (bad) recovery = new JournalRecovery(interrupted, bad);
+      else try { rollbackInterrupted(jfile, interrupted); }
+      catch (err) { if (!(err instanceof JournalRecovery)) throw err; recovery = err; }
     }
     if (recovery) {
       // Only the proved prefix was read. Never heal, compact, save or replay

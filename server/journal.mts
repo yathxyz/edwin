@@ -30,7 +30,7 @@ export interface AnchorsLine { t: 'a'; ver: number; anchors: JournalAnchor[] }
 export interface FileStateLine { t: 'file-format'; state: FileState }
 export type JournalLine = BatchLine | MvLine | AnchorsLine | FileStateLine;
 /* count: the whole lines read, the header and every kind of line included (Journal.lines, for compaction). */
-export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; fileState: FileState | undefined; torn: boolean; count: number; whole: number; unterminated: boolean; recovery?: JournalRecovery }
+export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; fileState: FileState | undefined; torn: boolean; count: number; whole: number; unterminated: boolean; interrupted?: number; recovery?: JournalRecovery }
 
 export class JournalError extends Error {
   declare line: number;
@@ -48,13 +48,13 @@ export class JournalRecovery extends Error {
   }
 }
 const intentFile = (file: string): string => file + '.pending';
-function pendingRecovery(file: string): JournalRecovery | undefined {
+function readIntent(file: string): { offset: number; interrupted: boolean } | undefined {
   let marker: string;
   try { marker = fs.readFileSync(intentFile(file), 'utf8'); }
   catch (e) { if (e.code === 'ENOENT') return; throw e; }
-  const offset = Number(marker);
-  if (!Number.isSafeInteger(offset) || offset <= 0) throw new JournalError('invalid pending journal boundary; recovery required', 0);
-  return new JournalRecovery(offset);
+  const m = /^(append:)?([1-9]\d*)$/.exec(marker);
+  if (!m || !Number.isSafeInteger(Number(m[2]))) throw new JournalError('invalid pending journal boundary; recovery required', 0);
+  return { offset: Number(m[2]), interrupted: !!m[1] };
 }
 function clearIntent(file: string): void {
   fs.unlinkSync(intentFile(file));
@@ -62,6 +62,22 @@ function clearIntent(file: string): void {
     const dir = fs.openSync(path.dirname(file), 'r');
     try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   }
+}
+// The append marker is durable before the first journal byte. A normal crash
+// there can discard the unacknowledged tail. Record an actual disk failure
+// separately so a healthy restart doesn't mistake it for an interrupted write.
+function quarantine(file: string, start: number, detail: string): JournalRecovery {
+  try { writeAtomic(intentFile(file), String(start), process.platform !== 'win32'); }
+  catch (e) { detail += `; quarantine marker: ${e.code || e.message}`; }
+  return new JournalRecovery(start, detail);
+}
+export function rollbackInterrupted(file: string, offset: number): void {
+  try {
+    const fd = fs.openSync(file, 'r+');
+    try { fs.ftruncateSync(fd, offset); fs.fdatasyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    clearIntent(file);
+  } catch (e) { throw quarantine(file, offset, `crash rollback: ${e.code || e.message}`); }
 }
 
 /* One buffer's journal file, appended to with group commit. */
@@ -163,7 +179,7 @@ export class Journal {
       const fault = process.env.EDWIND_FAULT;
       if (fault === 'enospc-journal') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
       const file = this.file;
-      writeAtomic(intentFile(file), String(start), process.platform !== 'win32');
+      writeAtomic(intentFile(file), `append:${start}`, process.platform !== 'win32');
       try {
         let off = 0;
         while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);
@@ -171,11 +187,11 @@ export class Journal {
         fs.fdatasyncSync(this.fd!);
       } catch (e) {
         try { fs.ftruncateSync(this.fd!, start); fs.fdatasyncSync(this.fd!); clearIntent(file); }
-        catch (rollback) { throw new JournalRecovery(start, `${e.code || e.message}; rollback: ${rollback.code || rollback.message}`); }
+        catch (rollback) { throw quarantine(file, start, `${e.code || e.message}; rollback: ${rollback.code || rollback.message}`); }
         throw e;
       }
       try { clearIntent(file); }
-      catch (e) { throw new JournalRecovery(start, `commit marker: ${e.code || e.message}`); }
+      catch (e) { throw quarantine(file, start, `commit marker: ${e.code || e.message}`); }
       this.lines += batch.length + Number(!!finalLine); this.bytes += data.length;
     } catch (e) {
       this.failed = failed = e;
@@ -244,8 +260,10 @@ export async function appendCompactionTail(source: string, staged: string, from:
    a JournalError (the buffer then opens read-only, R8.4). `whole` is the byte length of the whole lines and
    `unterminated` says the kept last line has no newline: healTail uses them before the journal is appended to. */
 export function readJournal(file: string): JournalContents {
-  const recovery = pendingRecovery(file);
-  const text = recovery ? fs.readFileSync(file).toString('utf8', 0, recovery.offset) : fs.readFileSync(file, 'utf8');
+  const intent = readIntent(file), bytes = fs.readFileSync(file);
+  if (intent && (intent.offset > bytes.length || bytes[intent.offset - 1] !== 10))
+    throw new JournalError('pending journal boundary is not a complete prefix; recovery required', 0);
+  const text = bytes.toString('utf8', 0, intent?.offset);
   const lines = text.split('\n');
   /* The last line ends with a newline when the file is whole; without one it is the tail of a write that
      did not finish and is dropped (R8.4). A complete JSON object without its newline is kept. */
@@ -274,7 +292,9 @@ export function readJournal(file: string): JournalContents {
     else if (o.t === 'file-format') fileState = o.state;
     /* Unknown line kinds are skipped: a newer edwind may add some (R15.15 covers the format version). */
   }
-  return { header, batches, mv, anchors, fileState, torn, count, whole, unterminated, recovery };
+  return { header, batches, mv, anchors, fileState, torn, count, whole, unterminated,
+    interrupted: intent?.interrupted ? intent.offset : undefined,
+    recovery: intent && !intent.interrupted ? new JournalRecovery(intent.offset) : undefined };
 }
 /* Before a read journal is appended to again: cut off a torn last line, and end a whole one that lost only its
    newline. Appended after them, the next line would be glued to that tail and be lost with it at the next read. */

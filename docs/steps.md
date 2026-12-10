@@ -94,7 +94,9 @@ Choices E1 made where the spec left one open, and where it had to deviate:
 - **Journal failure.** If the append was durably rolled back, the refusal names the disk error; an explicit
   save or restart can recover the read-only buffer. If rollback cannot be proved, all subscribers see
   “Recovery required: journal write outcome unknown”. Only the last proven prefix is shown, even on restart.
-  Saving, reverting and compaction cannot clear this condition. Stop edwind and back up the state directory.
+  An interrupted append (`append:OFFSET` in `.pending`) is distinct: no acknowledgment was issued, and
+  restart can resume writing only after it truncates to that verified prefix and syncs the journal.
+  Saving, reverting and compaction cannot clear an I/O quarantine. Stop edwind and back up the state directory.
   The affected `<jid>.jsonl.pending` contains the last proven byte offset in `<jid>.jsonl`; preserve that
   prefix. Reconcile the remaining lines against the intended edits and file before keeping or removing
   them. Sync the repaired journal, remove its `.pending` file, and run `edwind --check` before restarting.

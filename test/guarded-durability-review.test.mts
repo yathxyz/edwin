@@ -110,3 +110,18 @@ for (const kind of ['ordinary', 'guarded']) for (const rollback of ['truncate', 
     await assert.rejects(recovered.owner.save(recovered), /recovery required/i);
     assert.deepEqual(fs.readFileSync(journal.file), evidence);
   });
+
+for (const suffix of ['', '{"t":"b"', JSON.stringify({ t: 'b', ver: 2, by: { kind: 'server' }, ops: [[0, '', '?']] }) + '\n'])
+  test(`restart rolls back an interrupted append (${suffix === '' ? 'empty' : suffix.endsWith('\n') ? 'whole line' : 'partial line'}) before granting writes`, async t => {
+    const { sb, buffers, a, restart } = await fixture(t);
+    await buffers.seq.edit(a.client, sb, { seq: 1, base: 0, ops: [[3, '', '!']], undo: undefined });
+    const file = sb.journal!.file, committed = fs.readFileSync(file);
+    // SIGKILL after the intent landed, before the ack or an I/O error report.
+    fs.writeFileSync(file + '.pending', `append:${committed.length}`);
+    fs.appendFileSync(file, suffix);
+    const recovered = await restart();
+    assert.deepEqual([recovered.text, recovered.ver], ['abc!\n', 1]);
+    assert.ok(!recovered.readOnly);
+    assert.deepEqual(fs.readFileSync(file), committed);
+    assert.equal(fs.existsSync(file + '.pending'), false);
+  });
