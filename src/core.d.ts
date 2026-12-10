@@ -1477,7 +1477,6 @@ interface EdState {
   /* stack.ts and others */
   snipeHl?: { b: EdBuffer; str: string; whole?: boolean; fwd?: boolean; pt: number } | null;
   printed?: unknown;
-  nu?: unknown;
   bookmarks?: Record<string, { buffer: string; file: string | null; pt: number } | { excerpt: string }>;
   [field: string]: unknown;
 }

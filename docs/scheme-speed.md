@@ -496,3 +496,18 @@ Table alignment stays in TypeScript: the trial crossed 16 ms in generator
 mode. `markdown-line-context` and `markdown-list-match` let the accepted
 edits share the cached lexer and configured grammar instead of rescanning
 fences or maintaining a second parser. They return facts, not edits.
+
+## Local Ex options and buffer cycling
+
+`test/scheme-medium-bench.mts MODE ex-local`; values are median milliseconds.
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `:set` (open / RET after options and query) | 0.118 / 0.352 → 0.106 / 0.559 | 0.066 / 0.224 → 0.063 / 0.394 |
+| `evil-next-buffer` | 0.055 → 0.126 | 0.020 → 0.115 |
+| `evil-prev-buffer` | 0.048 → 0.120 | 0.031 → 0.135 |
+
+`buffer-id` provides the creation/served identity not exposed by `buffer-name`.
+The Scheme cycle walks the live list once per transition; it does not sort
+or pass buffer names back into the host. Ex still owns address resolution,
+recursive input and dispatch but gets option completion names from Scheme.

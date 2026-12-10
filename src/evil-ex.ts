@@ -385,7 +385,6 @@ async function exExecute(line: string) {
 }
 EC.exExecute = exExecute;
 D('evil-ex-execute', 'STRING', 'Run STRING as an ex command line.', ([s]: SchemeValue[]) => exExecute(s as string).catch(err => { Ed.reportError(err); }));
-const EX_OPTIONS = ['number', 'nonumber', 'relativenumber', 'norelativenumber', 'wrap', 'nowrap', 'ignorecase', 'noignorecase', 'smartcase', 'nosmartcase', 'hlsearch', 'nohlsearch', 'wrapscan', 'nowrapscan', 'shiftwidth='];
 function exCompleter(text: string) {
   const m = /^(\s*(?:%|'<,'>|[.$\d,;+\-]*)\s*)([a-zA-Z]*)(!?)(\s+(.*))?$/.exec(text);
   if (!m) return [];
@@ -397,7 +396,7 @@ function exCompleter(text: string) {
   let items: string[] = [];
   if (kind === intern('file')) items = Ed.Store.list().concat(E.buffers.filter(x => x.file).map(x => x.file!));
   else if (kind === intern('buffer')) items = Ed.bufferNames();
-  else if (kind === intern('option')) items = EX_OPTIONS;
+  else if (kind === intern('option')) items = arr(L.get('evil-ex-option-names') ?? NIL) as string[];
   else if (kind === intern('function')) items = Ed.functionNames();
   items = [...new Set(items)].sort();
   const a = arg || '';
@@ -760,48 +759,6 @@ D('evil-ex-address-line', 'ADDRESS', 'Resolve an Ex line address from the curren
   const b = cur();
   return parseAddress(b, arg.trim(), 0, lineNo(b.rope, b.pt))?.line ?? false;
 });
-const OPTS = (): Record<string, () => boolean> => ({
-  number: () => { const v = L.get('display-line-numbers'); return truthy(v); },
-  relativenumber: () => L.get('display-line-numbers') === intern('relative'),
-  wrap: () => !truthy(L.get('truncate-lines')),
-  ignorecase: () => L.get('evil-ex-search-case') !== intern('sensitive'),
-  smartcase: () => L.get('evil-ex-search-case') === intern('smart'),
-  hlsearch: () => truthy(L.get('evil-ex-search-highlight-all')),
-  wrapscan: () => truthy(L.get('evil-search-wrap')),
-});
-const ALIASES: Record<string, string | undefined> = { nu: 'number', rnu: 'relativenumber', ic: 'ignorecase', scs: 'smartcase', hls: 'hlsearch', ws: 'wrapscan', sw: 'shiftwidth', shiftwidth: 'shiftwidth' };
-function setOpt(name: string, on: boolean) {
-  const v = (n: string, x: SchemeValue) => { L.set(n, x); };
-  switch (name) {
-    case 'number': v('display-line-numbers', on ? (OPTS().relativenumber() ? intern('relative') : T) : (OPTS().relativenumber() ? intern('relative') : false)); E.nu = on; break;
-    case 'relativenumber': v('display-line-numbers', on ? intern('relative') : (E.nu !== false && truthy(L.get('display-line-numbers')) ? T : false)); break;
-    case 'wrap': v('truncate-lines', on ? false : T); break;
-    case 'ignorecase': v('evil-ex-search-case', on ? (OPTS().smartcase() ? intern('smart') : intern('insensitive')) : intern('sensitive')); break;
-    case 'smartcase': v('evil-ex-search-case', on ? intern('smart') : (OPTS().ignorecase() ? intern('insensitive') : intern('sensitive'))); break;
-    case 'hlsearch': v('evil-ex-search-highlight-all', on ? T : false); break;
-    case 'wrapscan': v('evil-search-wrap', on ? T : false); break;
-    default: signal('user-error', `E518: Unknown option: ${name}`);
-  }
-}
-CMD('evil-ex-set', '<a>', 'OPTIONS', 'Set options (:set nu, :set nornu, :set sw=4, :set ic?). Supported: number relativenumber wrap ignorecase smartcase hlsearch wrapscan shiftwidth.', ([a]: [string | false]) => {
-  const opts = OPTS();
-  if (a === false) { Ed.message(Object.keys(opts).map(k => (opts[k]() ? '  ' : 'no') + k).join('  ') + `  shiftwidth=${L.get('evil-shift-width')}`); return false; }
-  const out: string[] = [];
-  for (const w of a.trim().split(/\s+/)) {
-    let m: RegExpExecArray | null;
-    if ((m = /^(\w+)=(\d+)$/.exec(w))) { const n = ALIASES[m[1]] || m[1]; if (n !== 'shiftwidth') signal('user-error', `E518: Unknown option: ${m[1]}`); L.set('evil-shift-width', +m[2]); continue; }
-    if ((m = /^(\w+)\?$/.exec(w))) { const n = ALIASES[m[1]] || m[1]; if (n === 'shiftwidth') out.push(`shiftwidth=${L.get('evil-shift-width')}`); else if (opts[n]) out.push((opts[n]() ? '  ' : 'no') + n); else signal('user-error', `E518: Unknown option: ${m[1]}`); continue; }
-    if ((m = /^(\w+)!$/.exec(w))) { const n = ALIASES[m[1]] || m[1]; if (!opts[n]) signal('user-error', `E518: Unknown option: ${m[1]}`); setOpt(n, !opts[n]()); continue; }
-    let n = w, on = true;
-    if (!opts[ALIASES[n] || n] && /^no/.test(n)) { n = n.slice(2); on = false; }
-    n = ALIASES[n] || n;
-    if (!opts[n]) signal('user-error', `E518: Unknown option: ${w}`);
-    setOpt(n, on);
-  }
-  if (out.length) Ed.message(out.join('  '));
-  return false;
-});
-put('evil-ex-set', 'evil-ex-complete', intern('option'));
 for (const n of ['evil-ex', 'evil-ex-substitute', 'evil-ex-global', 'evil-ex-vglobal', 'evil-ex-normal', 'evil-ex-repeat-substitute'])
   put(n, 'evil-repeat', intern('abort'));
 
@@ -818,16 +775,6 @@ D('insert-file-contents', 'FILENAME', 'Insert the saved file FILENAME at point. 
     Ed.message(`Loaded ${f}`); return T;
   });
 }
-/* The order :bn walks: local buffers by their number (creation order), then shared ones by edwind's string id. */
-const byId = (a: number | string, z: number | string) => typeof a === typeof z ? (a < z ? -1 : a > z ? 1 : 0) : typeof a === 'number' ? -1 : 1;
-function cycleBuffer(d: number) {
-  const list = E.buffers.filter(x => !x.name.startsWith(' ') && !/^\*(Messages|Help|Registers|Marks|Buffer List)\*$/.test(x.name)).sort((a, z) => byId(a.id, z.id));
-  if (!list.length) return;
-  let k = list.indexOf(E.win!); k = ((k < 0 ? 0 : k + d) % list.length + list.length) % list.length;
-  Ed.setWindowBuffer(list[k]);
-}
-CMD('evil-next-buffer', '<c>', '&optional COUNT', 'Show the next buffer (:bn, ]b).', ([n]: SchemeValue[]) => { for (let i = 0; i < optNum(n, 1); i++) cycleBuffer(1); return false; });
-CMD('evil-prev-buffer', '<c>', '&optional COUNT', 'Show the previous buffer (:bp, [b).', ([n]: SchemeValue[]) => { for (let i = 0; i < optNum(n, 1); i++) cycleBuffer(-1); return false; });
 
 /* ---------- what the mode line and echo area show ---------- */
 const NAMES = { normal: 'NORMAL', insert: 'INSERT', replace: 'REPLACE', operator: 'O-PENDING', motion: 'MOTION', emacs: 'EMACS' };

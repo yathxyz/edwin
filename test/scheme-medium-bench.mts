@@ -206,3 +206,23 @@ else if (group === 'markdown-edit') {
     });
   }
 }
+else if (group === 'ex-local') {
+  const neighbor = Ed.getBufferCreate('bench-buffer-neighbor');
+  await measure(':set (open / RET)', async delta => {
+    Ed.setWindowBuffer(b);
+    ev('(evil-normal-state)');
+    const open = await delta(() => keys(':'));
+    await type('set rnu nornu sw=4 sw?');
+    const accept = await delta(() => keys('RET'));
+    assert.match(E.echo, /shiftwidth=4/);
+    return [open, accept];
+  });
+  for (const [name, from, to] of [['evil-next-buffer', b, neighbor], ['evil-prev-buffer', neighbor, b]]) {
+    await measure(name, async delta => {
+      Ed.setWindowBuffer(from);
+      const step = await delta(() => command(name));
+      assert.equal(E.current, to);
+      return [step];
+    });
+  }
+}
