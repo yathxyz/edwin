@@ -127,7 +127,28 @@ Start with ordinary anchors for active excerpts, a bounded result page and a “
 | 7. Live editing and per-source save in those lists. | Source-local history and partial save are understandable without a global undo stack. | Two files, duplicate hit, dirty hidden text, cross-seam delete, peer/source edit then undo, auto-revert merge/conflict, second save refused. Verify named outcomes and on-disk contents; failed operations never alter another excerpt. |
 | 8. Guarded editing of shared excerpts. | A bounded command can reject stale meaning without a projection OT stream. | Two frames with different lists; race same-gap insert and deletion of a fence, hold, lost reply, journal failure, reconnect with a fresh snapshot. Assert source convergence, at-most-once edit/undo group and no write into prose. |
 | 9. Live tangle preview with editable literal runs. | Provenance describes the actual planner output, including lossy transformations. | Compare with explicit tangle for two targets, noweb repeats, indented blocks and final newline; edit a literal, reject a generated span, rerun without executing note code. |
-| 10. Opt-in source-save materialization. | Async target writes can detect a competing owner before destructive output. | Race a second source save, a modified target visitor, path alias to the note and external target change; no loop, no silent overwrite, newest approved output only. |
+| 10. Opt-in source-save materialization — **parked**. | Async target writes can detect a competing owner before destructive output. | Race a second source save, a modified target visitor, path alias to the note and external target change; no loop, no silent overwrite, newest approved output only. |
+
+### Step 10 — parked; use explicit export
+
+Two independent reviews found ways for an ordinary save to overwrite a derived file without a deliberate export. Neither a queued key nor an editable confirmation proves which person, frame, source and destination authorized a write. Keep the live preview; use `babel-tangle` when a file should be written. Do not ship the save trigger.
+
+Open review points for any future proposal:
+
+1. Scheme can manufacture a directly dispatched save.
+2. Synthetic input can approve the review.
+3. A queued save can be credited to the wrong frame.
+4. Saving can accept an intervening replacement of the armed source.
+5. Saving a newly hard-linked source can overwrite the target.
+6. A pre-command hook can redirect save-source-at-point.
+7. An on-disk case variant can escape destination checks.
+8. Cross-directory aliases go unresolved; sibling link payloads are read without a grant.
+9. Native approval does not bind the target visitor’s lifetime or version.
+10. A dirty native visitor can become an unrecognized target alias.
+11. Staged bytes can become readable before publication.
+12. Native creation can report success with a staging hard link left behind.
+13. Queued work is bounded per approval, not per output.
+14. Disconnect can disarm silently; an approval message can reach the wrong frame.
 
 ## Non-goals and owner decisions
 
