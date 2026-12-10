@@ -592,6 +592,14 @@ D('set-window-buffer', 'window buffer', 'Show BUFFER in WINDOW of the active tab
   return false;
 });
 D('window-point', '[window]', 'Point in WINDOW.', ([w]) => { const win = w instanceof Ed.Window ? w : E.sel!; return (win === E.sel ? win.buffer.pt : win.pt) + 1; });
+D('set-window-point!', 'WINDOW POSITION', 'Set WINDOW’s point to an accessible POSITION without selecting it.', ([w, p]) => {
+  if (!(w instanceof Ed.Window)) return signal('wrong-type-argument', 'expected a window, got', w);
+  const win = w as EdWindow;
+  Ed.requireWindow(win);
+  win.pt = clampPos(win.buffer, num(p) - 1);
+  if (win === E.sel) win.buffer.pt = win.pt;
+  return false;
+});
 D('pop-to-buffer', 'buffer [select]', 'Show BUFFER in another window (splitting if needed) and select it unless SELECT is #f.', ([b, sel]) => { const buf = b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)); return Ed.popToBuffer(buf, sel === undefined || truthy(sel)); });
 D('display-buffer', 'buffer', 'Show BUFFER in another window without selecting it.', ([b]) => Ed.popToBuffer(b instanceof Ed.Buffer ? b : Ed.getBufferCreate(str(b)), false));
 CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one above the other (C-x 2).', () => { Ed.splitWindow(E.sel, 'below'); return E.sel; });
@@ -606,31 +614,19 @@ CMD('winner-redo', '', '', 'Go forward again after winner-undo (C-c <right>).', 
   if (!E.winFuture.length) signal('user-error', 'No later window configuration');
   E.winHistory.push(Ed.winConfig()); Ed.restoreWinConfig(E.winFuture.pop()!); return false;
 });
-function windowRect(w: EdWindow) { if (!w.el) Ed.ensureWindowDom(); return w.el!.getBoundingClientRect(); }
-function windowInDirection(dir: string) {
-  if (E.frame?.root && E.frame.preview) { Ed.ensureWindowDom(); Ed.scheduleRender(); }
-  const me = windowRect(E.sel!), cx = (me.left + me.right) / 2, cy = (me.top + me.bottom) / 2;
-  let best: EdWindow | null = null, bestD = Infinity;
-  for (const w of Ed.windowList()) {
-    if (w === E.sel) continue;
-    const r = windowRect(w);
-    const ok = dir === 'left' ? r.right <= me.left + 1 && r.bottom > me.top && r.top < me.bottom
-      : dir === 'right' ? r.left >= me.right - 1 && r.bottom > me.top && r.top < me.bottom
-      : dir === 'up' ? r.bottom <= me.top + 1 && r.right > me.left && r.left < me.right
-      : r.top >= me.bottom - 1 && r.right > me.left && r.left < me.right;
-    if (!ok) continue;
-    const d = Math.hypot((r.left + r.right) / 2 - cx, (r.top + r.bottom) / 2 - cy);
-    if (d < bestD) { bestD = d; best = w; }
+D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
+  const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
+  if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
+  if (preview) Ed.scheduleRender();
+  const rows: SchemeValue[] = [];
+  for (const w of windows) {
+    if (!w.el) continue;
+    const r = w.el.getBoundingClientRect();
+    rows.push([w, r.left, r.top, r.right, r.bottom]);
   }
-  return best;
-}
-for (const dir of ['left', 'right', 'up', 'down'])
-  CMD(`windmove-${dir}`, '', '', `Select the window ${dir === 'up' ? 'above' : dir === 'down' ? 'below' : 'to the ' + dir} (C-w ${dir[0] === 'l' ? 'h' : dir === 'right' ? 'l' : dir === 'up' ? 'k' : 'j'}).`, () => {
-    const w = windowInDirection(dir); if (!w) signal('user-error', `No window ${dir}`); Ed.selectWindow(w!); return false;
-  });
-alias('evil-window-left', 'windmove-left'); alias('evil-window-right', 'windmove-right'); alias('evil-window-up', 'windmove-up'); alias('evil-window-down', 'windmove-down');
+  return listOf(rows);
+});
 alias('evil-window-split', 'split-window-below'); alias('evil-window-vsplit', 'split-window-right'); alias('evil-window-delete', 'delete-window');
-CMD('evil-window-rotate-downwards', '', '', 'Rotate the buffers through the windows (C-w r).', () => { const ws = Ed.windowList(); if (ws.length < 2) return false; const bs = ws.map(w => w.buffer), ps = ws.map(w => w === E.sel ? w.buffer.pt : w.pt); ws.forEach((w, i) => { Ed.setWindowBuffer(bs[(i - 1 + ws.length) % ws.length], w); w.pt = ps[(i - 1 + ws.length) % ws.length]; if (w === E.sel) w.buffer.pt = w.pt; }); return false; });
 
 /* ---------- keymaps ---------- */
 function keymapOf(x: SchemeValue): EdKeymap;
@@ -2548,7 +2544,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'lazy'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');

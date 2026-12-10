@@ -216,10 +216,6 @@ function move(index: number) {
   f.tabIndex = index;
   Ed.scheduleRender();
 }
-function step(n: number) {
-  const f = frame(), len = f.tabs.length;
-  select(((f.tabIndex + n) % len + len) % len, f);
-}
 function number(x: SchemeValue, what: string, min: number, max: number) {
   const n = typeof x === 'string' && /^[+-]?\d+$/.test(x.trim()) ? Number(x) : x;
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < min || n > max)
@@ -228,7 +224,11 @@ function number(x: SchemeValue, what: string, min: number, max: number) {
 }
 const absent = (x: SchemeValue) => L.absent(x) || x === '';
 const tabNumber = (x: SchemeValue) => number(x, 'Tab number', 1, frame().tabs.length) - 1;
-const count = (x: SchemeValue) => absent(x) ? 1 : number(x, 'Count', -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+L.D('tab-count', '', 'Number of tabs in the current frame.', () => frame().tabs.length);
+L.D('tab-position', '[NUMBER]', 'Current tab number, starting at 1. With NUMBER, select that tab and return its number.', ([n]) => {
+  if (n !== undefined) select(tabNumber(n));
+  return frame().tabIndex + 1;
+});
 CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]: SchemeValue[]) => {
   const f = frame(), original = f.tab;
   requireIdle(f);
@@ -244,12 +244,6 @@ CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new 
   return open instanceof Promise ? open.then(show) : show(open);
 });
 CMD('tab-close', '', '&optional NUMBER', 'Close tab NUMBER (default: current), keeping its buffers open.', ([n]: SchemeValue[]) => { close(absent(n) ? frame().tabIndex : tabNumber(n)); return false; });
-CMD('tab-next', 'p', '&optional COUNT', 'Switch to the next tab, wrapping at the end.', ([n]: SchemeValue[]) => { step(count(n)); return false; });
-CMD('tab-previous', '<c>', '&optional COUNT', 'Switch to the previous tab, wrapping at the start.', ([n]: SchemeValue[]) => { step(-count(n)); return false; });
-CMD('evil-tab-next', '<c>', '&optional NUMBER', 'Switch to the next tab, or to tab NUMBER (gt).', ([n]: SchemeValue[]) => { if (absent(n)) step(1); else select(tabNumber(n)); return false; });
-CMD('tab-first', '', '', 'Switch to the first tab.', () => { select(0); return false; });
-CMD('tab-last', '', '', 'Switch to the last tab.', () => { select(frame().tabs.length - 1); return false; });
-CMD('tab-select', 'nSelect tab number: ', 'NUMBER', 'Switch to tab NUMBER, starting at 1.', ([n]: SchemeValue[]) => { select(tabNumber(n)); return false; });
 CMD('tab-move', 'nMove tab to position: ', 'NUMBER', 'Move the current tab to position NUMBER, starting at 1.', ([n]: SchemeValue[]) => { move(tabNumber(n)); return false; });
 CMD('evil-tab-move', '', '&optional NUMBER', 'Move this tab after tab NUMBER (0: first; default: last).', ([n]: SchemeValue[]) => {
   const f = frame(), z = absent(n) ? f.tabs.length : number(n, 'Tab number', 0, f.tabs.length);

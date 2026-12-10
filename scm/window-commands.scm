@@ -1,0 +1,85 @@
+;;; Window and tab navigation policy.
+
+(define (windmove--eligible? direction here there)
+  (let ((l (vector-ref here 1)) (t0 (vector-ref here 2)) (r (vector-ref here 3)) (b (vector-ref here 4))
+        (nl (vector-ref there 1)) (nt (vector-ref there 2)) (nr (vector-ref there 3)) (nb (vector-ref there 4)))
+    (case direction
+      ((left) (and (<= nr (+ l 1)) (> nb t0) (< nt b)))
+      ((right) (and (>= nl (- r 1)) (> nb t0) (< nt b)))
+      ((up) (and (<= nb (+ t0 1)) (> nr l) (< nl r)))
+      ((down) (and (>= nt (- b 1)) (> nr l) (< nl r))))))
+
+(define (windmove--center-distance a b)
+  ;; Use twice the difference in centers; the factor of four cancels when comparing squares.
+  (let ((dx (- (+ (vector-ref a 1) (vector-ref a 3)) (+ (vector-ref b 1) (vector-ref b 3))))
+        (dy (- (+ (vector-ref a 2) (vector-ref a 4)) (+ (vector-ref b 2) (vector-ref b 4)))))
+    (+ (* dx dx) (* dy dy))))
+
+(define (windmove--select direction)
+  (let* ((w (selected-window)) (rows (window-geometry)) (here (find (lambda (r) (eq? w (vector-ref r 0))) rows))
+         (best (and here
+                    (let scan ((rest rows) (best #f) (distance +inf.0))
+                      (if (null? rest) best
+                          (let ((r (car rest)))
+                            (if (and (not (eq? r here)) (windmove--eligible? direction here r))
+                                (let ((d (windmove--center-distance here r)))
+                                  (if (< d distance) (scan (cdr rest) r d) (scan (cdr rest) best distance)))
+                                (scan (cdr rest) best distance))))))))
+    (unless best (user-error "No window ~a" direction))
+    (select-window (vector-ref best 0)))
+  #f)
+
+(define-command (windmove-left) "Select the window to the left (C-w h)." (windmove--select 'left))
+(define-command (windmove-right) "Select the window to the right (C-w l)." (windmove--select 'right))
+(define-command (windmove-up) "Select the window above (C-w k)." (windmove--select 'up))
+(define-command (windmove-down) "Select the window below (C-w j)." (windmove--select 'down))
+(alias! 'evil-window-left 'windmove-left)
+(alias! 'evil-window-right 'windmove-right)
+(alias! 'evil-window-up 'windmove-up)
+(alias! 'evil-window-down 'windmove-down)
+
+(define-command (evil-window-rotate-downwards)
+  "Rotate the buffers through the windows (C-w r)."
+  (let ((windows (window-list)))
+    (when (pair? (cdr windows))
+      (let* ((reversed (reverse windows))
+             (state (map (lambda (w) (cons (window-buffer w) (window-point w))) reversed)))
+        (for-each (lambda (w entry)
+                    (set-window-buffer w (car entry))
+                    (set-window-point! w (cdr entry)))
+                  windows (cons (car state) (reverse (cdr state)))))))
+  #f)
+
+(define tab--decimal (regexp "^[+-]?[0-9]+$"))
+(define (tab--default-count args)
+  (let* ((arg (and (pair? args) (car args)))
+         (value (cond ((or (not arg) (equal? arg "")) 1)
+                      ((and (string? arg) (regexp-match tab--decimal (string-trim arg))) (string->number (string-trim arg)))
+                      (else arg))))
+    (if (and (integer? value) (<= (abs value) 9007199254740991)) value (user-error "Count must be an integer"))))
+(define (tab--step count)
+  (tab-position (+ 1 (modulo (+ (- (tab-position) 1) count) (tab-count))))
+  #f)
+(define-command (tab-next . count)
+  "Switch to the next tab, wrapping at the end."
+  (interactive "p")
+  (tab--step (tab--default-count count)))
+(define-command (tab-previous . count)
+  "Switch to the previous tab, wrapping at the start."
+  (interactive "<c>")
+  (tab--step (- (tab--default-count count))))
+(define-command (evil-tab-next . number)
+  "Switch to the next tab, or to tab NUMBER (gt)."
+  (interactive "<c>")
+  (let ((n (and (pair? number) (car number))))
+    (if (or (not n) (equal? n "")) (tab--step 1) (tab-position n)))
+  #f)
+(define-command (tab-first) "Switch to the first tab." (tab-position 1) #f)
+(define-command (tab-last) "Switch to the last tab." (tab-position (tab-count)) #f)
+(define-command (tab-select number)
+  "Switch to tab NUMBER, starting at 1."
+  (interactive "nSelect tab number: ")
+  (tab-position number)
+  #f)
+
+(provide 'window-commands)

@@ -511,3 +511,25 @@ fences or maintaining a second parser. They return facts, not edits.
 The Scheme cycle walks the live list once per transition; it does not sort
 or pass buffer names back into the host. Ex still owns address resolution,
 recursive input and dispatch but gets option completion names from Scheme.
+
+## Directional windows, rotation and tab navigation
+
+`test/scheme-medium-bench.mts MODE window-local`, median milliseconds. The
+directional run samples laid-out rectangles, not DOM creation.
+
+| Step | Direct: TS → Scheme | Generator: TS → Scheme |
+|---|---:|---:|
+| `windmove-right` | 0.033 → 0.069 | 0.029 → 0.057 |
+| `windmove-left` | 0.015 → 0.023 | 0.014 → 0.037 |
+| `windmove-down` | 0.013 → 0.021 | 0.012 → 0.024 |
+| `windmove-up` | 0.013 → 0.020 | 0.012 → 0.027 |
+| Rotate window buffers and points | 0.016 → 0.024 | 0.015 → 0.025 |
+| Tab next / previous | 0.015 / 0.014 → 0.020 / 0.017 | 0.015 / 0.015 → 0.027 / 0.024 |
+| Tab first / last | 0.012 / 0.012 → 0.012 / 0.012 | 0.012 / 0.012 → 0.016 / 0.015 |
+| `gt` | 0.015 → 0.015 | 0.012 → 0.022 |
+| `tab-select` (open / RET) | 0.014 / 0.024 → 0.016 / 0.024 | 0.016 / 0.027 → 0.021 / 0.033 |
+
+`window-geometry` snapshots visible rectangles; the existing window list
+has no geometry. `set-window-point!` changes an unselected window without
+stealing focus. `tab-count` and `tab-position` provide the tab index and
+selection operation while keeping tab activation and lifecycle in the host.

@@ -99,6 +99,7 @@
   "scm/lsp.scm",
   "scm/lispy.scm",
   "scm/debug.scm",
+  "scm/window-commands.scm",
   "modules/notmuch/1.0.0/notmuch.scm"
  ]
 }

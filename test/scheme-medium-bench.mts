@@ -226,3 +226,46 @@ else if (group === 'ex-local') {
     });
   }
 }
+else if (group === 'window-local') {
+  const first = E.sel, second = Ed.splitWindow(first, 'right');
+  const other = Ed.getBufferCreate('bench-window-two');
+  b.text = 'first window\n'; other.text = 'second window\n';
+  const rect = (left: number, top: number, right: number, bottom: number) => ({ getBoundingClientRect: () => ({ left, top, right, bottom }) });
+  for (const [direction, from, to, vertical, backwards] of [
+    ['right', first, second, false, false], ['left', second, first, false, true],
+    ['down', first, second, true, false], ['up', second, first, true, true],
+  ] as const) {
+    await measure(`windmove-${direction}`, async delta => {
+      first.el = rect(0, 0, 30, 30);
+      second.el = vertical ? rect(0, 30, 30, 60) : rect(30, 0, 60, 30);
+      Ed.selectWindow(backwards ? second : first);
+      const step = await delta(() => command(`windmove-${direction}`));
+      assert.equal(E.sel, to);
+      assert.notEqual(E.sel, from);
+      return [step];
+    });
+  }
+  await measure('evil-window-rotate-downwards', async delta => {
+    Ed.selectWindow(first); Ed.setWindowBuffer(b, first); Ed.setWindowBuffer(other, second);
+    const step = await delta(() => command('evil-window-rotate-downwards'));
+    assert.equal(first.buffer, other); assert.equal(second.buffer, b);
+    return [step];
+  });
+  await command('tab-new');
+  for (const [name, to] of [['tab-next', 1], ['tab-previous', 0], ['tab-first', 0], ['tab-last', 1], ['evil-tab-next', 1]] as const) {
+    await measure(name, async delta => {
+      await command(to ? 'tab-first' : 'tab-last');
+      const step = await delta(() => command(name));
+      assert.equal(E.implicit.tabIndex, to);
+      return [step];
+    });
+  }
+  await measure('tab-select (open / RET)', async delta => {
+    await command('tab-first');
+    const open = await delta(() => command('tab-select'));
+    await type('2');
+    const step = await delta(() => keys('RET'));
+    assert.equal(E.implicit.tabIndex, 1);
+    return [open, step];
+  });
+}
