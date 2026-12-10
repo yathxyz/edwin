@@ -195,6 +195,7 @@ export class Client {
         case 'guarded-edit': return this.onGuardedEdit(msg, wireBytes);
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
+        case 'review-save': return this.onReviewSave(msg);
         case 'projected-save': return this.onProjectedSave(msg);
         case 'call': return this.onCall(msg);
         case 'editor-frame-close': {
@@ -236,6 +237,7 @@ export class Client {
     const bootstrap = kind === 'frame' && isObj(resume);
     const imageEpoch = this.server.image.servedEpoch();
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
+    if (kind === 'frame' && this.caps.reviewedSave === true) caps.reviewedSave = true;
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
     if (this.guardedEdits) caps.guardedEdit = true;
@@ -304,6 +306,22 @@ export class Client {
     const value = permit === undefined ? await buffers.prepareProjectionSave(sb, request)
       : await buffers.save(sb, undefined, { projection: { ...request, permit } });
     if (permit !== undefined && sb.serverEdit) sb.serverEdit.saved = true;
+    this.send({ t: 'result', rid, value });
+  }
+  private async onReviewSave(msg: WireMessage): Promise<void> {
+    const frame = this.callingFrame(msg.frame), rid = ridOf(msg), base = int(msg, 'base');
+    if (!frame || this.caps.reviewedSave !== true || !rid || !Number.isSafeInteger(base))
+      throw new ProtoError('bad_request', 'review-save needs a negotiated editor frame, rid and source version');
+    const buffers = this.server.buffers, sb = buffers.get(str(msg, 'buf')), grant = buffers.sourceGrant(this, sb);
+    const action = str(msg, 'action', true);
+    if (!action) {
+      this.send({ t: 'result', rid, value: await buffers.prepareSaveReview(sb, frame, grant, base) });
+      return;
+    }
+    if (action !== 'overwrite' && action !== 'revert') throw new ProtoError('bad_request', 'Unknown conflict review action');
+    const review = buffers.consumeSaveReview(sb, frame, str(msg, 'permit'));
+    const value = action === 'overwrite' ? await buffers.save(sb, undefined, { grant, review }) : await buffers.revert(sb, undefined, grant, review);
+    if (action === 'overwrite' && sb.serverEdit) sb.serverEdit.saved = true;
     this.send({ t: 'result', rid, value });
   }
   async onFileOperation(msg: WireMessage): Promise<void> {

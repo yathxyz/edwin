@@ -8,7 +8,8 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomic, checkedSaves, checkSaveRevision, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveCommittedError, SaveDirectoryHandles, BIG } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG } from './files.mts';
+import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
@@ -19,7 +20,7 @@ import { restore as restoreAnchors, record as anchorsRecord, publicAnchors } fro
 import { ensureNoteDir } from './notes.mts';
 import type { Ed as Edwin, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';
 import type { Authority, ParsedId } from './paths.mts';
-import type { Client } from './session.mts';
+import type { Client, EditorFrame } from './session.mts';
 import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
 import type { DiskFormat, DiskState, FileState, TextFile } from './files.mts';
@@ -36,8 +37,10 @@ export const UNLOAD_AFTER_MS = 7 * 24 * 3600 * 1000;
 const DISK_BY: By = { kind: 'disk' };
 const BINARY_READ_ONLY = 'Binary file (read-only)';
 const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
+const REVIEW_SAVE = 'Revert with revert-buffer, compare with diff-buffer-with-file, or invoke Save in the source to review and confirm an overwrite';
 const MIXED_MIGRATION = 'legacy mixed line endings: ';
 const MIXED_SAVED = '.saved.mixed';
+const SAVE_CHECKPOINT = '.saved.next';
 const quarantinedRopes = new WeakMap<EdBuffer, string>();
 /* Test hook (R16.5): EDWIND_FAULT=kill-compact-snap or kill-compact-journal kills edwind between the steps of a compaction. */
 const crashPoint = (name: string): void => { if (process.env.EDWIND_FAULT === name) process.kill(process.pid, 'SIGKILL'); };
@@ -129,20 +132,49 @@ export interface Moved { moved: string }
 export interface SBufInit { id: string; jid: string; name: string; file: string | null; ed: EdBuffer }
 export type SourceGrant = { readonly client: Client; readonly generation: string };
 type ProjectedSave = { client: Client; buf: string; incarnation: string; base: number; file: string };
-type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string } };
+type SaveReview = { permit: string; disk: DiskFormat; check(): void };
+type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string }; review?: SaveReview };
+type CapturedText = string | readonly string[];
+type SaveCheckpoint = { file: string; text: CapturedText; state: FileState; staged: boolean };
+// An edit usually changes only one rope chunk. Compare immutable segments in
+// place, even when equal text was split differently; don't join a 500 MB rope
+// just to send its modified bit after saving or while another edit is waiting.
+function sameText(a: CapturedText, b: CapturedText): boolean {
+  if (typeof a === 'string' && typeof b === 'string') return a === b;
+  const left = typeof a === 'string' ? [a] : a, right = typeof b === 'string' ? [b] : b;
+  let i = 0, j = 0, p = 0, q = 0;
+  while (i < left.length && j < right.length) {
+    const x = left[i], y = right[j], n = Math.min(x.length - p, y.length - q);
+    if (x.slice(p, p + n) !== y.slice(q, q + n)) return false;
+    p += n; q += n;
+    if (p === x.length) { i++; p = 0; }
+    if (q === y.length) { j++; q = 0; }
+  }
+  return true; // caller has already checked total length
+}
 
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
   readonly incarnation = randomId();
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
-  declare savedText: string; declare savedHash: string | null; declare savedVer: number;
+  private saved: CapturedText = '';
+  private savedLength = 0;
+  get savedText(): string { return typeof this.saved === 'string' ? this.saved : this.saved = this.saved.join(''); }
+  set savedText(value: CapturedText) {
+    this.saved = value;
+    this.savedLength = typeof value === 'string' ? value.length : value.reduce((n, chunk) => n + chunk.length, 0);
+  }
+  declare savedHash: string | null; declare savedVer: number;
   declare fileState?: FileState;
   pendingMove?: IndexEntry['pendingMove'];
+  saveCheckpoint?: SaveCheckpoint;
   lastGuardedSaveVersion = -1;
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
   conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
+  diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
+  readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
   saveNeedsRevert = false;
   private fileOp = Promise.resolve<unknown>(undefined);
   declare clients: Set<Client>; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
@@ -185,10 +217,10 @@ export class SBuf {
     this.anchors = []; this.anchorsDirty = false;
   }
   get text(): string { return this.ed.rope.toString(); }
-  get modified(): boolean { return this.isModified(); }
-  isModified(text?: string): boolean {
-    return (this.fileState?.writeCoding !== undefined && !sameFormat(this.ed.fileFormat!, this.fileState.disk.format))
-      || this.ed.rope.length !== this.savedText.length || (text ?? this.text) !== this.savedText;
+  get modified(): boolean {
+    return !!this.saveCheckpoint || this.saveNeedsRevert
+      || (this.fileState?.writeCoding !== undefined && !sameFormat(this.ed.fileFormat!, this.fileState.disk.format))
+      || this.ed.rope.length !== this.savedLength || !sameText(this.ed.rope.flat ?? this.ed.rope.ch, this.saved);
   }
   setFileState(state: FileState): void {
     this.fileState = state;
@@ -205,7 +237,7 @@ export class SBuf {
   setReadOnly(reason: string | false): void { this.readOnly = quarantinedRopes.get(this.ed) ?? reason; this.ed.readOnly = !!this.readOnly; this.owner.sendMeta(this); }
   setDiskChanged(v: DiskChange): void {
     if (v !== 'conflict') this.conflictDisk = undefined;
-    if (this.diskChanged !== v) { this.diskChanged = v; this.owner.sendMeta(this); }
+    if (this.diskChanged !== v) { this.diskChanged = v; this.diskNotice++; this.owner.sendMeta(this); }
   }
   /* After every batch: modified may have changed, autosave may be due. */
   touched(): void {
@@ -520,6 +552,16 @@ export class Buffers {
     }
     if (file) { if (disk) this.setDiskReadOnly(sb, disk); this.markOutsideWriteRoots(sb); }
     const expected = state?.disk.revision;
+    const staged = jidPath(this.stateDir, jid, SAVE_CHECKPOINT);
+    if (file && fs.existsSync(staged)) {
+      // Publication preceded this file. Only a durable journal receipt can identify
+      // the published revision; matching today's bytes alone grants no authority.
+      const text = fs.readFileSync(staged, 'utf8');
+      if (state?.savedCopy && state.savedCopy.ver <= sb.ver && sha256(text) === state.savedCopy.hash)
+        sb.saveCheckpoint = { file, text, state, staged: true };
+      else { sb.saveNeedsRevert = true; sb.setDiskChanged('conflict'); }
+    } else if (state?.savedCopy && state.savedCopy.hash === sb.savedHash && state.savedCopy.ver <= sb.ver)
+      sb.savedVer = state.savedCopy.ver;
     if (file && state && sb.modified) {
       // Replaying local edits must not accept whatever inode happened to be
       // present at startup. The saved receipt, not the recovery read, owns them.
@@ -734,6 +776,8 @@ export class Buffers {
     sb.checkJournal();
     if (sb.saveNeedsRevert && (mode === 'save' || mode === 'file'))
       throw new ProtoError('refused_path', `${sb.file}: previous write requires reconciliation; revert before saving`);
+    if (sb.saveCheckpoint && mode === 'file')
+      throw new ProtoError('refused_path', `${sb.file}: file written; reconciliation required; retry Save in the source buffer`, { written: true });
     const recovering = mode === 'save' && sb.journal?.failed && sb.readOnly && sb.readOnly.startsWith('journal write failed:');
     const owned = sb.scopedWriter && sb.scopedWriter.file === sb.file && (mode === 'edit' || mode === 'save');
     if (!owned && (mode === 'save' || mode === 'file')) this.checkSavePath(sb);
@@ -839,19 +883,50 @@ export class Buffers {
     const grant = sb.grants.get(request.client);
     return sb.runFileOp(async () => {
       const permit = this.projectionSavePermit(sb, request, grant);
-      try { checkSaveRevision(request.file, sb.fileState?.disk.revision); }
+      try { await checkSaveRevisionAsync(request.file, sb.fileState?.disk.revision, 'guarded'); }
       catch (e) { throw new ProtoError('refused_path', osMessage(e)); }
+      if (this.projectionSavePermit(sb, request, grant) !== permit)
+        throw new ProtoError('stale_base', `${request.file}: the save target changed during preparation`);
       return { permit };
     });
   }
   private checkSaveConflict(sb: SBuf): void {
     if (sb.diskChanged) throw new ProtoError('refused_path', `${sb.file}: ${sb.diskChanged === 'deleted'
-      ? 'deleted on disk' : 'disk changes conflict with source edits'}; disk contents kept`);
+      ? 'deleted on disk' : 'disk changes conflict with source edits'}; disk contents kept. ${REVIEW_SAVE}`, { reviewConflict: true });
+  }
+  prepareSaveReview(sb: SBuf, frame: EditorFrame, grant: SourceGrant, base: number) {
+    return sb.runFileOp(async () => {
+      const file = sb.file, state = sb.fileState!, format = sb.ed.fileFormat!, notice = sb.diskNotice;
+      const conflict = sb.conflictDisk, deleted = sb.diskChanged === 'deleted';
+      const check = () => {
+        this.checkSourceWrite(sb, grant, undefined, 'save');
+        if (frame.closed || frame.client !== grant.client || sb.file !== file || sb.ver !== base || sb.hold?.ops.length ||
+            sb.history.entries.get(base)?.pending || sb.fileState !== state || sb.ed.fileFormat !== format ||
+            sb.diskNotice !== notice || sb.conflictDisk !== conflict)
+          throw new ProtoError('stale_base', `${file}: the reviewed target changed; review again`);
+      };
+      check();
+      const disk: DiskFormat | undefined = deleted && state.disk.revision?.entry ? { ...state.disk, revision: { parent: state.disk.revision.parent, entry: null } }
+        : sb.diskChanged === 'conflict' ? conflict : undefined;
+      if (!disk?.revision || sb.requiresExplicitSave || sb.scopedWriter)
+        throw new ProtoError('refused_path', `${file}: no safely replaceable disk conflict; compare with diff-buffer-with-file or revert`);
+      const permit = randomId();
+      sb.saveReviews.set(frame, { permit, disk, check });
+      return { permit, deleted, revision: deleted ? 'absent' : `${disk.fileIdentity}, SHA-256 ${disk.revision.content}` };
+    });
+  }
+  consumeSaveReview(sb: SBuf, frame: EditorFrame, permit: string): SaveReview {
+    const review = sb.saveReviews.get(frame);
+    if (!review || review.permit !== permit) throw new ProtoError('stale_base', 'No current approval from this frame for this file; review again');
+    sb.saveReviews.delete(frame);
+    review.check();
+    return review;
   }
   private async recordFileState(sb: SBuf, state: FileState): Promise<void> {
     const old = sb.fileState;
     if (!sb.journal || (old && old.writeCoding === state.writeCoding && old.disk.coding === state.disk.coding
       && old.explicitSaveThrough === state.explicitSaveThrough
+      && old.savedCopy?.ver === state.savedCopy?.ver && old.savedCopy?.hash === state.savedCopy?.hash
       && JSON.stringify(old.disk.revision) === JSON.stringify(state.disk.revision)
       && old.disk.trailing === state.disk.trailing && sameFormat(old.disk.format, state.disk.format)
       && (!state.disk.coding || sameDisk(old.disk.identity, state.disk.identity)))) return;
@@ -874,11 +949,68 @@ export class Buffers {
       return { buf: sb.id, fileFormat: sb.ed.fileFormat! };
     });
   }
+  private async checkpointSave(sb: SBuf, cp: SaveCheckpoint, retry?: () => void): Promise<{ buf: string; ver: number; saved: true }> {
+    const { file, text, state } = cp, { hash, ver } = state.savedCopy!;
+    const saved = jidPath(this.stateDir, sb.jid, '.saved'), stage = jidPath(this.stateDir, sb.jid, SAVE_CHECKPOINT);
+    const checkLive = () => {
+      if (this.byJid.get(sb.jid) !== sb || file !== sb.file) throw new Error('source was closed or moved');
+      sb.checkJournal();
+    };
+    try {
+      retry?.();
+      if (!cp.staged) {
+        const out = await fs.promises.open(stage, 'wx', 0o600);
+        try {
+          await out.writeFile(textBlocks(typeof text === 'string' ? [text] : text)); await out.sync(); cp.staged = true;
+        } finally {
+          await out.close();
+          if (!cp.staged) await fs.promises.rm(stage, { force: true });
+        }
+      }
+      if (sb.journal?.failed) {
+        checkLive();
+        await this.compact(sb); // only recover a proved rollback
+      }
+      checkLive();
+      await this.recordFileState(sb, state);
+      checkLive();
+      if (retry) {
+        retry();
+        await checkSaveRevisionAsync(file, state.disk.revision, 'ordinary');
+        checkLive(); retry();
+      }
+      // Never replace the previous .saved before its successor's exact disk
+      // receipt and text digest are journaled. Startup can finish either side.
+      fs.renameSync(stage, saved); cp.staged = false;
+      if (!windows) {
+        const dir = await fs.promises.open(path.dirname(saved), 'r');
+        try { await dir.sync(); } finally { await dir.close(); }
+      }
+      checkLive();
+      retry?.();
+    } catch (e) {
+      if (this.byJid.get(sb.jid) !== sb) await fs.promises.rm(stage, { force: true });
+      this.log.error('save', { buf: sb.id, receipt: 'written; reconciliation required', error: e.code || e.message });
+      this.sendMeta(sb);
+      if (sb.journal?.failed instanceof JournalRecovery)
+        throw new ProtoError('recovery_required', `${file}: file written; ${sb.journal.failed.message}`, { written: true });
+      throw new ProtoError('refused_path', `${file}: file written; reconciliation required (${e.message}); retry Save to record the checkpoint, or revert to take the disk version`, { written: true });
+    }
+    sb.savedText = text; sb.savedHash = hash; sb.savedVer = ver; sb.saveCheckpoint = undefined;
+    if (sameDisk(sb.disk, state.disk.identity)) sb.setDiskChanged(null);
+    this.updateFileState(sb, state);
+    this.log.info('save', { buf: sb.id, bytes: state.disk.identity!.size, ver });
+    this.watcher.add(sb);
+    this.emit('saved', sb);
+    if (sb.journal) await this.compact(sb).catch(e => this.log.error('compact', { buf: sb.id, error: e.code || e.message }));
+    if (retry && (sb.ver !== ver || sb.hold?.ops.length))
+      throw new ProtoError('stale_base', `${file}: checkpoint recorded; newer edits were not saved; save again`, { written: true });
+    return { buf: sb.id, ver, saved: true };
+  }
   /* A tangle admits only the version and encoding it prepared, not a later edit or coding change. */
   save(sb: SBuf, expected?: { file: string; ver: number; format: EdFileFormat; checkTarget?: () => void }, options: SaveOptions = {}): Promise<{ buf: string; ver: number; saved: true }> {
-    const { automatic, projection } = options;
+    const { automatic, projection, review } = options;
     const grant = projection ? sb.grants.get(projection.client) : options.grant;
-    const notice = sb.diskChanged, observed = sb.conflictDisk;
     return sb.runFileOp(async () => {
       for (;;) {
         if (projection && this.projectionSavePermit(sb, projection, grant) !== projection.permit)
@@ -903,33 +1035,51 @@ export class Buffers {
         throw new ProtoError('stale_base', 'The source no longer allows autosave');
       if (!projection) this.checkSourceWrite(sb, grant, undefined, automatic || expected ? 'file' : 'save');
       const file = sb.file!;
+      if (sb.saveCheckpoint) {
+        if (review) throw new ProtoError('stale_base', `${file}: checkpoint pending; retry Save, not the previous overwrite approval`);
+        return this.checkpointSave(sb, sb.saveCheckpoint, () => this.checkSourceWrite(sb, grant, undefined, 'save'));
+      }
+      if (review) review.check();
+      else this.checkSaveConflict(sb);
       if (sb.scopedWriter?.file === file && !projection && !expected && !automatic) {
         sb.scopedWriter.write(sb.text); this.sendMeta(sb); this.emit('saved', sb);
         return { buf: sb.id, ver: sb.ver, saved: true };
       }
-      const ordinary = !automatic && !expected && !projection && !sb.requiresExplicitSave;
-      if (!ordinary || notice !== sb.diskChanged || (sb.diskChanged === 'conflict' && (!observed || observed !== sb.conflictDisk)))
-        this.checkSaveConflict(sb);
-      const text = sb.text, ver = sb.ver, format = sb.ed.fileFormat!;
-      let before = sb.fileState!.disk;
-      if (ordinary && sb.diskChanged === 'conflict') before = observed!;
-      else if (ordinary && notice === 'deleted' && sb.diskChanged === notice && before.revision)
-        before = { ...before, revision: { parent: before.revision.parent, entry: null } };
-      let r: ReturnType<typeof saveAtomic>;
-      const checkAuthority = () => { this.checkSavePath(sb); expected?.checkTarget?.(); };
+      const ver = sb.ver, format = sb.ed.fileFormat!, stateBefore = sb.fileState!;
+      const before = review?.disk ?? stateBefore.disk;
+      let r: Awaited<ReturnType<typeof saveAtomicAsync>>;
+      const checkAuthority = () => {
+        this.checkSourceWrite(sb, grant, undefined, automatic || expected || projection ? 'file' : 'save');
+        if (sb.file !== file || sb.ver !== ver || sb.fileState !== stateBefore || sb.ed.fileFormat !== format ||
+            sb.scopedWriter || sb.hold?.ops.length || sb.history.entries.get(ver)?.pending)
+          throw new ProtoError('stale_base', `${file}: source changed during save; disk contents kept`);
+        if (review) review.check(); else this.checkSaveConflict(sb);
+        expected?.checkTarget?.();
+      };
+      // Capture immutable strings, not the mutable rope index. Use an existing
+      // flat image when one is already cached, never flatten merely to save.
+      const text: CapturedText = sb.ed.rope.flat ?? sb.ed.rope.ch.slice();
       try {
-        if (expected && before.revision?.entry && !sb.isModified(text)) {
-          checkSaveRevision(file, before.revision, true);
+        if (expected && before.revision?.entry && !sb.modified) {
+          await checkSaveRevisionAsync(file, before.revision, 'export');
           checkAuthority();
           return { buf: sb.id, ver, saved: true };
         }
         const kind = expected ? 'export' : projection || sb.requiresExplicitSave ? 'guarded' : automatic ? 'automatic' : 'ordinary';
-        r = saveAtomic(file, text, format, before, checkAuthority, kind, this.syncHandles);
+        r = await saveAtomicAsync(file, text, format, before, checkAuthority, kind, this.syncHandles,
+          stat => { sb.disk = diskState(stat); }); // the watcher need not decode our own write while its receipt is checked
       } catch (e) {
+        if (e instanceof ProtoError) throw e;
         if (e instanceof SaveCommittedError) {
           sb.saveNeedsRevert = true;
           sb.conflictDisk = undefined;
           sb.setDiskChanged('conflict');
+        }
+        if (e instanceof SaveRevisionChanged && !expected && !projection && !automatic) {
+          // A precise checked write can detect a change that the stat sweep missed.
+          // Queue its observation, never wait on this file operation from inside it.
+          this.watcher.check(sb, true);
+          throw new ProtoError('refused_path', `${e.message}. ${REVIEW_SAVE}`);
         }
         this.log.error('save', { buf: sb.id, error: e.code || e.message });
         const reason = windows && e.code && !(e instanceof FileError || e instanceof ProtoError) ? e.code : osMessage(e);
@@ -941,36 +1091,35 @@ export class Buffers {
         disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
           fileIdentity: 'file:' + r.revision.entry.split(':', 2).join(':') },
         explicitSaveThrough: sb.requiresExplicitSave ? ver : sb.fileState!.explicitSaveThrough,
+        savedCopy: { ver, hash: r.hash },
       };
-      sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;
-      // The owner file was replaced. A later journal housekeeping failure cannot undo that write.
-      try {
-        this.writeSaved(sb);
-        if (sb.journal?.failed) await this.compact(sb); // explicit save is the recovery path for a failed journal
-        await this.recordFileState(sb, state);
-      } catch (e) { this.log.error('save', { buf: sb.id, receipt: 'written; could not checkpoint file state', error: e.code || e.message }); }
-      sb.setDiskChanged(null);
-      this.updateFileState(sb, state);
-      this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
-      this.watcher.add(sb);
-      this.emit('saved', sb);
-      if (sb.journal) await this.compact(sb).catch(e => this.log.error('compact', { buf: sb.id, error: e.code || e.message }));
-      return { buf: sb.id, ver, saved: true };
+      sb.disk = state.disk.identity;
+      return this.checkpointSave(sb, sb.saveCheckpoint = { file, text, state, staged: false });
     });
   }
   /* Reload the file as one batch by disk (R6.23). A coding override decodes the bytes again, never
      transcodes the text in the buffer or writes the original. */
-  revert(sb: SBuf, coding?: EdFileCoding, grant?: SourceGrant): Promise<{ buf: string; ver: number; saved: true }> {
+  revert(sb: SBuf, coding?: EdFileCoding, grant?: SourceGrant, review?: SaveReview): Promise<{ buf: string; ver: number; saved: true }> {
     return sb.runFileOp(async () => {
       // Reload publishes the disk's own bytes (also for read-only file visits), not caller-supplied text.
       if (grant) this.checkGrant(sb, grant);
       if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
       if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith(MIXED_MIGRATION)) throw new ProtoError('read_only', sb.readOnly);
+      if (sb.saveCheckpoint && sb.journal?.failed) {
+        await this.compact(sb);
+        if (this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: source was closed`);
+        sb.checkJournal();
+        if (grant) this.checkGrant(sb, grant);
+      }
+      review?.check();
       let r: TextFile;
-      try { r = this.readVisited(sb.file, coding, sb.fileState!.disk); }
+      try { r = this.readVisited(sb.file, coding, sb.saveCheckpoint?.state.disk ?? sb.fileState!.disk); }
       catch (e) { throw new ProtoError(e.code || 'refused_path', e.message); }
+      if (review && JSON.stringify(review.disk.revision) !== JSON.stringify(r.disk.revision)) {
+        this.watcher.check(sb, true);
+        throw new ProtoError('stale_base', `${sb.file}: changed on disk since review; not reverted`);
+      }
       await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
-      sb.saveNeedsRevert = false;
       return { buf: sb.id, ver: sb.ver, saved: true };
     });
   }
@@ -1004,16 +1153,21 @@ export class Buffers {
     sb.savedText = r.text; sb.savedHash = hash; sb.disk = r.disk.identity;
     if (text === r.text) sb.savedVer = loadedVer;
     this.setDiskReadOnly(sb, r);
-    this.updateFileState(sb, state);
+    sb.setFileState(state);
     if (!sb.journal && !sb.readOnly) this.startJournal(sb);
     else if (sb.journal) this.writeSaved(sb);
+    if (explicitRevert && (sb.saveCheckpoint || sb.saveNeedsRevert)) {
+      fs.rmSync(jidPath(this.stateDir, sb.jid, SAVE_CHECKPOINT), { force: true });
+      sb.saveCheckpoint = undefined; sb.saveNeedsRevert = false;
+    }
+    this.index.set(sb.indexEntry()); this.sendMeta(sb);
     sb.setDiskChanged(null);
     this.emit('saved', sb);
   }
   diskChanged(sb: SBuf, r: TextFile): void {
     sb.runFileOp(async () => {
       if (!this.byJid.has(sb.jid) || !sameDisk(sb.disk, r.disk.identity)) return;
-      if (sb.saveNeedsRevert) return; // only an explicit reconciliation clears an uncertain commit
+      if (sb.saveNeedsRevert || sb.saveCheckpoint) return; // watchers cannot acknowledge a failed checkpoint
       if (sb.readOnly && sb.readOnly !== OUTSIDE_WRITE_ROOTS && sb.readOnly !== BINARY_READ_ONLY) return;
       const hash = sha256(r.text);
       const pendingCoding = sb.fileState!.writeCoding;
@@ -1032,6 +1186,7 @@ export class Buffers {
         await this.recordFileState(sb, state);
         this.setDiskReadOnly(sb, r);
         this.updateFileState(sb, state);
+        sb.setDiskChanged(null);
         return;
       }
       if (!dirty) {
@@ -1041,7 +1196,7 @@ export class Buffers {
       }
       const m = r.disk.format.binary ? { conflict: true as const } : merge3(sb.savedText, sb.text, r.text);
       if (m.conflict) {
-        if (sb.diskChanged !== 'conflict') sb.conflictDisk = r.disk;
+        sb.conflictDisk = r.disk;
         this.setDiskReadOnly(sb, r); sb.setDiskChanged('conflict'); this.log.info('disk', { buf: sb.id, change: 'conflict' }); return;
       }
       await this.takeDisk(sb, r, m.text!, hash, pendingCoding);
@@ -1124,7 +1279,10 @@ export class Buffers {
     /* edwind's journals, snapshots and image log are its own: nothing moves out of, into or inside stateDir. */
     if (auth.inState(srcReal) || auth.inState(dstReal)) throw new ProtoError('refused_path', `${auth.inState(srcReal) ? srcReal : dstReal}: inside edwind's state directory`);
     const dir = st.isDirectory();
-    for (const sb of this.all()) if (sb.file && under(sb.file, srcReal)) sb.checkJournal();
+    for (const sb of this.all()) if (sb.file && under(sb.file, srcReal)) {
+      sb.checkJournal();
+      if (sb.saveCheckpoint) throw new ProtoError('refused_path', `${sb.file}: reconcile the written file before renaming`);
+    }
     if (windows && dir) throw new ProtoError('bad_request', 'Node cannot rename a directory over its reserved destination on Windows');
     if (this.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
     const moveRevision = !dir ? movingSaveRevision(srcReal, this.byFile(srcReal)?.fileState?.disk.revision) : undefined;
@@ -1295,7 +1453,7 @@ export class Buffers {
   forget(sb: SBuf): void {
     for (const c of sb.clients) { c.send({ t: 'killed', buf: sb.id }); this.close(c, sb); }
     if (sb.autosave) clearTimeout(sb.autosave);
-    if (sb.journal) { sb.journal.close(); for (const ext of ['.jsonl', '.snap', SNAP_NEW, '.saved', MIXED_SAVED]) { try { fs.unlinkSync(jidPath(this.stateDir, sb.jid, ext)); } catch (e) { /* gone */ } } }
+    if (sb.journal) { sb.journal.close(); for (const ext of ['.jsonl', '.snap', SNAP_NEW, '.saved', MIXED_SAVED, SAVE_CHECKPOINT]) { try { fs.unlinkSync(jidPath(this.stateDir, sb.jid, ext)); } catch (e) { /* gone */ } } }
     this.byId.delete(sb.id); this.byJid.delete(sb.jid); this.index.delete(sb.jid);
     if (sb.serverEdit) { for (const w of sb.serverEdit.waiters) w(sb.serverEdit.saved ? 0 : 1); sb.serverEdit = null; }
     if (this.hooks.killed) this.hooks.killed(sb);

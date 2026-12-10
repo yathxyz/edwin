@@ -5,6 +5,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { Buffers, type SBuf } from '../server/buffers.mts';
 import { checkSaveRevision, missingSaveRevision, newFileState, readText, saveAtomic } from '../server/files.mts';
+import { exclusiveRename } from '../server/exclusive-rename.mts';
 import { Authority } from '../server/paths.mts';
 import { Scheduler, type Thread } from '../server/threads.mts';
 import { makeDir } from './edit-client.mts';
@@ -94,19 +95,14 @@ for (const request of ['ordinary', 'automatic', 'export', 'coding'] as const) te
   assert.equal(fs.readFileSync(file, 'utf8'), 'original\n'); assert.equal(sb.modified, true);
 });
 
-for (const changedAgain of [false, true]) test(`explicit save of an observed conflict checks the observed entry (${changedAgain ? 'later change' : 'unchanged'})`, checked, async t => {
+test('a watcher conflict never authorizes an ordinary, automatic, or export save', checked, async t => {
   const { B, sb, file, edit } = fixture(t); await edit();
   fs.writeFileSync(file, 'outside\n'); B.watcher.check(sb); await sb.drainFileOps();
   assert.equal(sb.diskChanged, 'conflict');
   await assert.rejects(B.save(sb, undefined, { automatic: true }), /conflict/);
   await assert.rejects(B.save(sb, { file, ver: sb.ver, format: sb.ed.fileFormat! }), /disk|conflict/);
-  if (changedAgain) {
-    fs.writeFileSync(file, 'new outside\n');
-    await assert.rejects(B.save(sb), /disk|conflict/);
-    assert.equal(fs.readFileSync(file, 'utf8'), 'new outside\n');
-  } else {
-    await B.save(sb); assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
-  }
+  await assert.rejects(B.save(sb), /conflict.*revert.*diff.*overwrite/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'outside\n'); assert.equal(sb.modified, true);
 });
 
 test('a reported deletion does not authorize replacing a later occupant', checked, async t => {
@@ -154,21 +150,108 @@ for (const mask of [0, 0o027, 0o400]) test(`new ordinary file uses 0600 narrowed
 test('directory-sync failure after replacement is reported as written, never a successful save', checked, async t => {
   const { B, sb, file, edit } = fixture(t); await edit();
   let saved = 0; B.on('saved', () => { saved++; });
-  const sync = fs.fsyncSync, targetDir = fs.statSync(path.dirname(file));
-  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+  const sync = fs.fsync, targetDir = fs.statSync(path.dirname(file));
+  t.mock.method(fs, 'fsync', (fd: number, done: (e: NodeJS.ErrnoException | null) => void) => {
     const st = fs.fstatSync(fd);
-    if (st.ino === targetDir.ino && st.dev === targetDir.dev) throw new Error('directory sync fault');
-    sync(fd);
+    if (st.ino === targetDir.ino && st.dev === targetDir.dev && fs.readFileSync(file, 'utf8') === 'edited\n')
+      return done(Object.assign(new Error('directory sync fault'), { code: 'EIO' }));
+    sync(fd, done);
   });
   await assert.rejects(B.save(sb), { extra: { written: true }, message: /written.*durability|durability.*unconfirmed/i });
   assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n'); assert.equal(sb.modified, true); assert.equal(saved, 0);
   await assert.rejects(B.save(sb), /revert|reconcil/i);
 });
 
+function blockSavedCopy(sb: SBuf) {
+  const copy = sb.journal!.file.replace(/\.jsonl$/, '.saved');
+  fs.renameSync(copy, copy + '.old'); fs.mkdirSync(copy);
+  return () => { fs.rmdirSync(copy); fs.renameSync(copy + '.old', copy); };
+}
+
+for (const part of ['saved text', 'journal receipt'] as const) test(`failed ${part} checkpoint reports written and retries without rewriting the owner`, async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  const saved: number[] = []; B.on('saved', b => saved.push(b.savedVer));
+  const fault = process.env.EDWIND_FAULT;
+  const restore = part === 'saved text' ? blockSavedCopy(sb) : () => {
+    if (fault === undefined) delete process.env.EDWIND_FAULT; else process.env.EDWIND_FAULT = fault;
+  };
+  if (part === 'journal receipt') process.env.EDWIND_FAULT = 'enospc-journal';
+  try { await assert.rejects(B.save(sb), { extra: { written: true }, message: /written.*reconcil/i }); }
+  finally { restore(); }
+  assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
+  const published = readText(file).disk.revision;
+  B.watcher.check(sb); await sb.drainFileOps();
+  assert.deepEqual(saved, []); assert.equal(sb.meta().modified, true); assert.equal(sb.savedVer, 0);
+  B.auth.refuse.push(file);
+  try { await assert.rejects(B.save(sb), /refused/); } finally { B.auth.refuse.pop(); }
+  assert.deepEqual(saved, []); assert.equal(sb.modified, true);
+  assert.deepEqual(await B.save(sb), { buf: sb.id, ver: 1, saved: true });
+  assert.deepEqual(readText(file).disk.revision, published);
+  assert.deepEqual(saved, [1]); assert.equal(sb.modified, false);
+});
+
+test('checkpoint retry preserves newer edits as unsaved, including after reload', async t => {
+  const { B, sb, file, edit, restart } = fixture(t); await edit();
+  const restore = blockSavedCopy(sb);
+  try { await assert.rejects(B.save(sb), { extra: { written: true } }); } finally { restore(); }
+  const published = readText(file).disk.revision;
+  await edit('newer\n');
+  await assert.rejects(B.save(sb), /newer edits.*not saved/i);
+  assert.deepEqual(readText(file).disk.revision, published);
+  assert.equal(sb.savedVer, 1); assert.equal(sb.modified, true);
+  const recovered = await restart();
+  assert.equal(recovered.text, 'newer\n'); assert.equal(recovered.modified, true);
+  assert.equal(recovered.savedText, 'edited\n');
+  assert.equal(recovered.savedVer, 1);
+  await recovered.owner.save(recovered); assert.equal(fs.readFileSync(file, 'utf8'), 'newer\n');
+});
+
+test('checkpoint retry never adopts an externally replaced written entry', async t => {
+  const { B, sb, file, edit } = fixture(t); await edit();
+  const restore = blockSavedCopy(sb);
+  try { await assert.rejects(B.save(sb), { extra: { written: true } }); } finally { restore(); }
+  fs.writeFileSync(file + '.other', 'outside\n'); fs.renameSync(file + '.other', file);
+  B.watcher.check(sb); await sb.drainFileOps();
+  await assert.rejects(B.save(sb), /revert|reconcil/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'outside\n'); assert.equal(sb.text, 'edited\n');
+  assert.equal(sb.modified, true);
+  await B.revert(sb);
+  assert.equal(sb.text, 'outside\n'); assert.equal(sb.modified, false);
+});
+
+test('reverting a failed checkpoint decodes the published coding, not the previous coding', async t => {
+  const { B, sb, file, edit } = fixture(t);
+  await B.setFileCoding(sb, 'latin-1');
+  await edit('\u00c3\u00a9\n'); // These Latin-1 bytes also form valid UTF-8 for a different string.
+  const restore = blockSavedCopy(sb);
+  try { await assert.rejects(B.save(sb), { extra: { written: true } }); } finally { restore(); }
+  assert.deepEqual(fs.readFileSync(file), Buffer.from([0xc3, 0xa9, 0x0a]));
+  await B.revert(sb);
+  assert.equal(sb.text, '\u00c3\u00a9\n'); assert.equal(sb.ed.fileFormat!.encoding, 'latin-1');
+});
+
+for (const part of ['saved text', 'journal receipt'] as const) test(`restart after a failed ${part} checkpoint uses only a durable matching receipt`, async t => {
+  const { B, sb, file, edit, restart } = fixture(t); await edit();
+  if (part === 'saved text') {
+    const restore = blockSavedCopy(sb);
+    try { await assert.rejects(B.save(sb), { extra: { written: true } }); } finally { restore(); }
+  } else {
+    const journal = sb.journal!, append = journal.append.bind(journal);
+    journal.append = line => line.t === 'file-format' ? Promise.reject(new Error('disk full')) : append(line);
+    await assert.rejects(B.save(sb), { extra: { written: true } });
+  }
+  const published = readText(file).disk.revision, recovered = await restart();
+  assert.equal(recovered.text, 'edited\n'); assert.equal(recovered.modified, true);
+  if (part === 'saved text') await recovered.owner.save(recovered);
+  else await assert.rejects(recovered.owner.save(recovered), /revert|reconcil|conflict/);
+  assert.deepEqual(readText(file).disk.revision, published);
+});
+
 test('checked creation does not acknowledge a committed inode with extra links', checked, t => {
-  const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, link = fs.linkSync;
-  t.mock.method(fs, 'linkSync', (from: string, to: string) => {
-    link(from, to); link(to, file + '.extra');
+  const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, sync = fs.fsyncSync;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.existsSync(file) && !fs.existsSync(file + '.extra')) fs.linkSync(file, file + '.extra');
+    sync(fd);
   });
   assert.throws(() => saveAtomic(file, 'complete', disk.format, disk, () => {}), /written.*reconcil/i);
   assert.equal(fs.readFileSync(file, 'utf8'), 'complete\n');
@@ -238,6 +321,7 @@ test('an empty export to an accepted absent file creates it before reporting suc
 
 test('failure to unlink a new file stage is a committed error, not a pre-write refusal', checked, t => {
   const { file, sb } = fixture(t, false), disk = sb.fileState!.disk, unlink = fs.unlinkSync;
+  if (exclusiveRename) t.mock.method(exclusiveRename, 'rename', () => 'ENOSYS');
   let fault = true;
   t.mock.method(fs, 'unlinkSync', (p: string) => {
     if (fault && fs.existsSync(file)) { fault = false; throw new Error('injected unlink failure'); }
