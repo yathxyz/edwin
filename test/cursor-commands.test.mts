@@ -95,6 +95,60 @@ test('adding an adjacent caret ends the old skip-match sequence', async () => {
   assert.deepEqual(points(), [18, 14], 'skip moves the primary instead of dropping the former last match');
 });
 
+test('batch cursor changes publish once, preserve other windows and never install a partial plan', async () => {
+  const b = show('first\nsecond\nthird\nfourth\n', 8), main = E.sel;
+  const other = Ed.splitWindow(main, 'right');
+  Ed.selectWindow(other);
+  b.pt = 18;
+  ev('(add-cursor 21)');
+  Ed.selectWindow(main);
+  ev('(narrow-to-region 5 24)');
+  b.readOnly = true;
+  const before = groups(b);
+  const render = Ed.scheduleRender;
+  let published = 0;
+  Ed.scheduleRender = () => { published++; };
+  try {
+    ev("(cursor-set 'set #(#(6 #f #f #f) #(14 #f #f #f)))");
+    const [revision, rows] = ev('(cursor-set)');
+    assert.deepEqual(points(), [8, 6, 14]);
+    assert.equal(published, 1);
+    assert.throws(() => ev("(cursor-set 'set #(#(9 #f #f #f) #(2 #f #f #f)))"), /out of range/i);
+    assert.deepEqual(ev('(cursor-set)'), [revision, rows]);
+    assert.equal(published, 1);
+    ev(`(cursor-set 'add #(#(10 #f #f #f)) #(${rows[1][0]}))`);
+    const [, updated] = ev('(cursor-set)');
+    assert.equal(updated.find((row: number[]) => row[1] === 14)[0], rows[2][0]);
+    assert.deepEqual(points(), [8, 10, 14]);
+    assert.equal(published, 2);
+    ev(`(cursor-set 'remove #(${updated[1][0]} ${updated[2][0]}))`);
+    assert.deepEqual(points(), [8]);
+    assert.equal(published, 3);
+  } finally { Ed.scheduleRender = render; b.readOnly = false; }
+  assert.equal(groups(b), before);
+  Ed.selectWindow(other);
+  assert.deepEqual(points(), [19, 21]);
+});
+
+test('narrowed word matching skips longer words and follows a shifted occurrence by identity', async () => {
+  const text = 'hit | hit hitch hit hit | hit';
+  const first = text.indexOf('hit', 3), second = text.indexOf('hit hit |'), third = second + 4;
+  const b = show(text, first + 1);
+  ev(`(narrow-to-region ${first + 1} ${third + 4})`);
+  await command('cursor-add-next-match');
+  assert.deepEqual(points(), [first + 4, second + 4]);
+  // An ordinary text edit shifts the last match but does not discard it.
+  Ed.replaceText(b, second - 1, second - 1, ' z');
+  await command('cursor-skip-match');
+  assert.deepEqual(points(), [first + 4, third + 6]);
+  await command('cursor-add-previous-match');
+  assert.deepEqual(points(), [first + 4, second + 6, third + 6]);
+  await ed.type('a');
+  assert.equal(b.text, 'hit | a hitch z a a | hit');
+  await command('undo');
+  assert.equal(b.text, 'hit | hit hitch z hit hit | hit');
+});
+
 for (const inline of [true, false]) {
   const context = inline ? 'inline' : 'excerpt';
   test(`${context}: cursor placement does not grant multiple-caret fence edits`, async () => {

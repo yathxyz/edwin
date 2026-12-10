@@ -61,7 +61,7 @@ declare var EdCursors: EdCursorApi | undefined;
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
-const { intern, signal, CMD, D } = L;
+const { intern, signal, D } = L;
 
 type Local = Pick<EdState, 'killRing' | 'killIdx' | 'registers' | 'ins' | 'goalCol' | 'goalX'> & {
   lastVisual: EdBuffer['lastVisual'];
@@ -78,11 +78,11 @@ interface SetOfCursors {
   b: EdBuffer;
   extras: Cursor[];
   parked?: Cursor;
-  match?: { needle: string; word: boolean; last: Cursor | null };
+  version: number;
 }
 const sets = new WeakMap<EdWindow, SetOfCursors>();
 const owners = new WeakMap<EdBuffer, Set<EdWindow>>();
-let cursorId = 0;
+let cursorId = 0, cursorVersion = 0;
 const selected = () => (E.frame ?? E.implicit).sel;
 function currentWindow() {
   const w = selected();
@@ -97,7 +97,7 @@ function get(w: EdWindow) {
 function ensure(w: EdWindow) {
   let s = get(w);
   if (!s) {
-    s = { b: w.buffer, extras: [] }; sets.set(w, s);
+    s = { b: w.buffer, extras: [], version: ++cursorVersion }; sets.set(w, s);
     let ws = owners.get(w.buffer);
     if (!ws) owners.set(w.buffer, ws = new Set());
     ws.add(w);
@@ -171,7 +171,6 @@ function bounds(b: EdBuffer, p: EdCursorPosition): [number, number] {
 }
 function remove(s: SetOfCursors, c: Cursor) {
   s.extras.splice(s.extras.indexOf(c), 1); release(c);
-  if (s.match?.last === c) s.match.last = null;
 }
 function blockBounds(t: Rope, p: EdCursorPosition) {
   const a = p.mark!, q = p.pt, c = Ed.column(t, a), d = Ed.column(t, q);
@@ -247,7 +246,6 @@ function normalize(w: EdWindow, s = get(w)) {
   if (removed.size) {
     for (const c of removed) release(c);
     s.extras = s.extras.filter(c => !removed.has(c));
-    if (s.match?.last && removed.has(s.match.last)) s.match.last = null;
   }
 }
 function edited(b: EdBuffer) {
@@ -636,7 +634,7 @@ function cancel() {
   if (pass) return false;
   if (!w || E.current !== w.buffer || !s?.extras.length) return false;
   for (const c of s.extras) release(c);
-  s.extras.length = 0; s.match = undefined;
+  s.extras.length = 0; s.version = ++cursorVersion;
   E.lastCommand = false;
   Ed.scheduleRender(); return true;
 }
@@ -650,58 +648,7 @@ function toggle(w: EdWindow, pos: number) {
   else if (pos !== main(w, s).pt) add(s, caret(pos));
   else return;
   E.lastCommand = false;
-  s.match = undefined; normalize(w, s); Ed.scheduleRender();
-}
-const word = (c: string) => /^[\p{L}\p{N}\p{M}_]$/u.test(c);
-function wordAt(text: string, pt: number): [number, number] {
-  let lo = pt, hi = pt;
-  while (lo > 0 && word(text.charAt(lo - 1))) lo--;
-  while (hi < text.length && word(text.charAt(hi))) hi++;
-  return [lo, hi];
-}
-function matches(dir: -1 | 0 | 1, skip = false) {
-  const w = currentWindow(), s = ensure(w), b = s.b, text = b.text;
-  const current = main(w, s);
-  let [lo, hi] = bounds(b, current);
-  const fromWord = lo === hi;
-  if (fromWord) [lo, hi] = wordAt(text, b.pt);
-  const needle = text.slice(lo, hi);
-  if (!needle) return signal('user-error', 'No word or active selection at point');
-  const m = s.match?.needle === needle ? s.match : { needle, word: fromWord, last: null };
-  s.match = m;
-  const visual = E.evil && (b.evilState === 'normal' || b.evilState === 'visual') ? 'char' : null;
-  const selection = (p: number): EdCursorPosition => ({ pt: p + needle.length - (visual ? 1 : 0), mark: p, markActive: true, visual });
-  const occupied = new Set([lo]);
-  for (const c of s.extras) occupied.add(bounds(b, position(c))[0]);
-  const from = m.last ? bounds(b, position(m.last))[0] : lo;
-  let target: number | undefined;
-  for (let p = text.indexOf(needle); p !== -1; p = text.indexOf(needle, p + needle.length)) {
-    if (occupied.has(p) || (m.word && (word(text.charAt(p - 1)) || word(text.charAt(p + needle.length))))) continue;
-    if (!dir) m.last = add(s, selection(p));
-    else if (dir > 0 ? p > from : p < from) { target = p; if (dir > 0) break; }
-  }
-  if (dir && target === undefined) return signal('user-error', dir > 0 ? 'No next match' : 'No previous match');
-  if (target !== undefined) {
-    if (skip && m.last) remove(s, m.last);
-    if (skip && from === lo) { setMain(w, s, selection(target)); m.last = null; }
-    else m.last = add(s, selection(target));
-  }
-  if (!(skip && from === lo && target !== undefined)) setMain(w, s, selection(lo));
-  if (visual) b.evilState = 'visual';
-  normalize(w, s); Ed.scheduleRender(); return false;
-}
-function regionLines() {
-  const w = currentWindow(), s = ensure(w), b = s.b, t = b.rope, p = main(w, s);
-  const [lo, hi] = bounds(b, p);
-  if (lo === hi) return signal('user-error', 'No active region');
-  const first = Ed.bol(t, lo), last = Ed.bol(t, hi - 1), primary = Math.min(last, Math.max(first, Ed.bol(t, p.pt)));
-  const col = Ed.column(t, p.pt);
-  for (let start = first; start <= last; start = Ed.eol(t, start) + 1) {
-    const next = caret(Ed.posAtColumn(t, start, col));
-    if (start === primary) setMain(w, s, next); else add(s, next);
-  }
-  if (b.evilState === 'visual') b.evilState = 'normal';
-  s.match = undefined; normalize(w, s); Ed.scheduleRender(); return false;
+  s.version = ++cursorVersion; normalize(w, s); Ed.scheduleRender();
 }
 function schemePos(x: SchemeValue, b: EdBuffer) {
   if (typeof x !== 'number' || !Number.isInteger(x) || x < 1 || x > b.rope.length + 1)
@@ -719,7 +666,7 @@ D('add-cursor', 'POINT &optional MARK', 'Add a cursor at POINT and optionally an
   const w = currentWindow(), b = w.buffer, mark = L.absent(m) ? null : schemePos(m, b), pt = schemePos(p, b);
   const s = ensure(w);
   add(s, { ...caret(pt), mark, markActive: mark !== null });
-  s.match = undefined;
+  s.version = ++cursorVersion;
   E.lastCommand = false;
   normalize(w, s); Ed.scheduleRender(); return false;
 });
@@ -734,15 +681,86 @@ D('for-each-cursor', 'THUNK', 'Call THUNK at each cursor of the selected window,
   const w = currentWindow(), s = get(w), invoke = () => L.callProc(f, []);
   return s?.extras.length ? each(w, s, invoke, false) : invoke();
 });
-for (const [name, doc, fn] of [
-  ['add-next-match', 'Select the next occurrence of the word or active region.', () => matches(1)],
-  ['add-previous-match', 'Select the previous occurrence of the word or active region.', () => matches(-1)],
-  ['add-all-matches', 'Select all occurrences of the word or active region.', () => matches(0)],
-  ['add-region-lines', 'Add one cursor per line of the active region.', regionLines],
-  ['skip-match', 'Drop the current occurrence and select the next one instead.', () => matches(1, true)],
-] as const) {
-  CMD(`cursor-${name}`, '', '', doc, () => pass ? signal('user-error', 'Cannot change the cursor set during replay') : fn());
+/* Validate the whole request before creating/releasing any markers. Never
+   replay, normalize or publish an intermediate set. Existing secondaries
+   not removed by the request retain their marker identity and local state. */
+function cursorRow(x: SchemeValue, b: EdBuffer): EdCursorPosition {
+  if (!Array.isArray(x) || x.length !== 4)
+    return signal('wrong-type-argument', 'expected #(POINT MARK ACTIVE VISUAL)', x) as never;
+  const [p, m, active, visual] = x;
+  const bounded = (x: SchemeValue) => {
+    const p = schemePos(x, b);
+    if (p !== Ed.clampPoint(b, p)) return signal('args-out-of-range', x) as never;
+    return p;
+  };
+  const mark = m === false ? null : bounded(m);
+  if (active !== true && active !== false || mark === null && active)
+    return signal('wrong-type-argument', 'expected a boolean ACTIVE with a mark when active', active) as never;
+  const style = visual === false ? null : visual === intern('char') ? 'char' :
+    visual === intern('line') ? 'line' : visual === intern('block') ? 'block' : undefined;
+  if (style === undefined || style && !active)
+    return signal('wrong-type-argument', 'expected #f or an active char, line or block selection', visual) as never;
+  return { pt: bounded(p), mark, markActive: active === true, visual: style };
 }
+function cursorIds(x: SchemeValue) {
+  if (!Array.isArray(x)) return signal('wrong-type-argument', 'expected a vector of cursor IDs', x) as never;
+  const ids = new Set<number>();
+  for (const id of x) {
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
+      return signal('wrong-type-argument', 'expected a secondary cursor ID', id) as never;
+    ids.add(id);
+  }
+  return ids;
+}
+D('cursor-set', '[OP [ROWS [REMOVE [PRIMARY]]]]',
+  `Read the selected window's cursor set as #(VERSION ROWS). Each row is #(ID POINT MARK ACTIVE VISUAL BEG END);
+the primary (ID 0) comes first. BEG and END are the half-open selection bounds.
+For add or set, ROWS is a vector of #(POINT MARK ACTIVE VISUAL). Set replaces all secondary cursors; add
+can also remove the secondary IDs in REMOVE. With remove, ROWS is a vector of IDs to remove and REMOVE is #f.
+A non-#f PRIMARY updates the primary cursor using the same row format. Positions are one-based and accessible.
+Writes return #(VERSION LAST-ADDED-ID), with #f when no cursor was added. A later snapshot will omit IDs
+that did not survive normalization. Only one redisplay is scheduled.`,
+  ([op, rows, rem, primary]: SchemeValue[]) => {
+    const w = currentWindow(), b = w.buffer;
+    if (op === undefined) {
+      const s = get(w), batch = pass?.w === w ? pass : null, out: SchemeValue[] = [];
+      const push = (id: number, p: EdCursorPosition) => {
+        const [beg, end] = bounds(b, p);
+        out.push([id, p.pt + 1, p.mark === null ? false : p.mark + 1, p.markActive,
+          p.visual ? intern(p.visual) : false, beg + 1, end + 1]);
+      };
+      push(0, batch?.primary ?? main(w, s));
+      for (const c of s?.extras ?? []) push(c.id, c === batch?.cursor ? readPosition(b) : position(c));
+      return [s?.version ?? 0, out];
+    }
+    if (pass) return signal('user-error', 'Cannot change the cursor set during replay');
+    const set = op === intern('set'), adding = op === intern('add'), removing = op === intern('remove');
+    if (!set && !adding && !removing) return signal('wrong-type-argument', 'expected set, add or remove', op);
+    if (!adding && !L.absent(rem)) return signal('wrong-type-argument', 'REMOVE is only supported with add', rem);
+    const ids = removing ? cursorIds(rows) : L.absent(rem) ? null : cursorIds(rem);
+    if (!Array.isArray(rows)) return signal('wrong-type-argument', 'expected a vector of cursor rows', rows);
+    const plan = removing ? null : rows.map(row => cursorRow(row, b));
+    const p = L.absent(primary) ? null : cursorRow(primary, b);
+    const s = ensure(w);
+    if (set) { for (const c of s.extras) release(c); s.extras.length = 0; }
+    else if (ids?.size) s.extras = s.extras.filter(c => {
+      if (!ids.has(c.id)) return true;
+      release(c); return false;
+    });
+    let last: number | false = false;
+    if (plan) for (const row of plan) last = add(s, row).id;
+    if (p) {
+      setMain(w, s, p);
+      if (p.visual) b.evilState = 'visual';
+      else if (b.evilState === 'visual') b.evilState = 'normal';
+    }
+    s.version = ++cursorVersion;
+    // As with the single-cursor API, changing only the set separates typing undo groups.
+    // A command replacing the primary also owns selection, not the current edit group.
+    if (!p) E.lastCommand = false;
+    normalize(w, s); Ed.scheduleRender();
+    return [s.version, last];
+  });
 globalThis.EdCursors = { overlays: w => get(w)?.extras.map(position) ?? [], count: w => (get(w)?.extras.length ?? 0) + 1,
   primaryRegion(w) {
     const parked = get(w)?.parked;

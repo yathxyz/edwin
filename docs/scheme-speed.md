@@ -551,6 +551,31 @@ points one at a time took 59.680 / 34.718 ms (direct / generator), before
 search; native match-all took 0.497 / 0.541 ms. Skip also needs to replace
 the last match without losing its marker identity.
 
+## Atomic cursor sets and match commands
+
+`test/cursor-commands-bench.mts MODE sets` on a 1,024-row buffer. Units:
+milliseconds, median before → after; p95 after in parentheses.
+
+| Step | Direct | Generator |
+|---|---:|---:|
+| 1,024 placements: individual adds → one `cursor-set 'add`¹ | 26.456 → 0.190 (0.335) | 28.662 → 0.167 (0.181) |
+| `cursor-set 'set` (1,024 total carets) | — → 0.198 (3.007) | — → 0.185 (2.377) |
+| Next match near the end | 0.148 → 1.855 (4.394) | 0.165 → 2.529 (11.781) |
+| Skip near the end | 0.142 → 1.371 (1.689) | 0.159 → 2.104 (2.794) |
+| All 1,024 matches | 0.209 → 1.980 (3.768) | 0.207 → 3.202 (6.085) |
+| Region lines, 1,024 rows | 0.166 → 1.730 (10.495) | 0.305 → 1.267 (9.379) |
+
+¹ The per-caret baseline adds 1,023 secondaries to an existing primary.
+The bulk `add` supplies 1,024 secondaries. Both measurements use known
+placements, not search.
+
+The old API normalized and scheduled redisplay once per addition.
+`cursor-set` reads one window snapshot or validates an entire write before
+changing any markers, then normalizes and schedules redisplay once.
+Stable secondary IDs let Scheme implement skip even after an intervening
+edit shifts the selection. Marker ownership, replay and fence edit guards
+remain in the host.
+
 ## Lispy structural edits
 
 `test/lispy-bench.mts MODE`; median milliseconds:
