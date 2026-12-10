@@ -194,6 +194,11 @@ function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number
   const validate = (limit: number) => {
     if (!open?.containers.length) return;
     while (check < limit) {
+      const validated = resume?.validatedThrough?.(open, check);
+      if (validated !== undefined && validated > check) {
+        check = Math.min(limit, validated);
+        if (check === limit) break;
+      }
       const { text, next } = rows.read(check);
       if (continuation(text, open.containers).depth !== open.containers.length) return finish(null, check);
       check = next;
@@ -203,6 +208,10 @@ function fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number
     if (f.pos < check || f.pos < from) continue;
     if (validate(f.pos)) return list;
     if (open) {
+      if (open.containers.length && (resume?.validatedThrough?.(open, f.pos) ?? f.pos) >= f.next) {
+        check = f.next;
+        continue;
+      }
       const c = continuation(f.line, open.containers);
       if (c.depth === open.containers.length) {
         const close = delimiter(f, open.containers, c.at, markdown);

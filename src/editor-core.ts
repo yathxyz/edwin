@@ -212,13 +212,54 @@ function bufferHandle(b: EdBuffer): EdBufferHandle {
   return handle;
 }
 
-function excerptLineAt(lines: readonly EdTextViewLine[], p: number, key: 'logical' | 'start') {
-  let lo = 0, hi = lines.length;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (lines[mid][key] <= p) lo = mid; else hi = mid;
+/* Immutable row runs: an edit can keep whole stretches of the previous map,
+   with one translation per run rather than rebasing each following row. */
+interface EcRowRun {
+  rows: EdTextViewLine[]; from: number; to: number; index: number;
+  start: number; logical: number;
+}
+class EcExcerptMap implements EdTextViewMap {
+  readonly runs: EcRowRun[] = [];
+  length = 0;
+  count = 0;
+  private lastRun(p: number, key: 'logical' | 'start' | 'index') {
+    let lo = 0, hi = this.runs.length;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >>> 1, run = this.runs[mid];
+      if ((key === 'index' ? run.index : run.rows[run.from][key] + run[key]) <= p) lo = mid;
+      else hi = mid;
+    }
+    return lo;
   }
-  return lo;
+  at(i: number) {
+    const r = this.runs[this.lastRun(i, 'index')], l = r.rows[r.from + i - r.index];
+    return r.start || r.logical
+      ? { start: l.start + r.start, source: l.source + r.start, logical: l.logical + r.logical } : l;
+  }
+  lineAt(p: number, key: 'logical' | 'start' = 'logical') {
+    const r = this.runs[this.lastRun(p, key)];
+    let lo = r.from, hi = r.to;
+    p -= r[key];
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (r.rows[mid][key] <= p) lo = mid; else hi = mid;
+    }
+    return r.index + lo - r.from;
+  }
+  append(rows: EdTextViewLine[], from = 0, to = rows.length, start = 0, logical = 0) {
+    if (from >= to) return;
+    const last = this.runs.at(-1);
+    if (last && last.rows === rows && last.to === from && last.start === start && last.logical === logical) last.to = to;
+    else this.runs.push({ rows, from, to, start, logical, index: this.count });
+    this.count += to - from;
+  }
+  copyTo(target: EcExcerptMap, i: number, end: number, physical: number, logical: number) {
+    for (let k = this.lastRun(i, 'index'); i < end; k++) {
+      const r = this.runs[k], next = Math.min(end, r.index + r.to - r.from);
+      target.append(r.rows, r.from + i - r.index, r.from + next - r.index, r.start + physical, r.logical + logical);
+      i = next;
+    }
+  }
 }
 function excerptPrefixLimit(prefix: string) {
   // The matcher permits up to three additional spaces before each quote marker.
@@ -240,31 +281,50 @@ function fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, p: number
   return width !== null && p >= at + width;
 }
 function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number, bounds: EdFenceBody, adjacent: boolean,
-    old?: EdTextViewRange, from = 0, to = 0): EdTextViewRange | null {
+    old?: EdTextViewRange, changes: readonly EdChangedSpan[] = []): EdTextViewRange | null {
   const { prefix } = bounds;
   if (!prefix) return { rope, start, end };
-  const m = old?.projection, first = m?.lineAt(from) ?? 0, after = m ? m.lineAt(to) + 1 : 0;
-  const lines: EdTextViewLine[] = m ? m.lines.slice(0, first) : [];
-  const tail = m?.lines[after], delta = old ? (end - start) - (old.end - old.start) : 0;
+  const m = old?.projection as EcExcerptMap | undefined, map = new EcExcerptMap();
   const limit = excerptPrefixLimit(prefix);
-  const finish = (length: number) => ({ rope, start, end, projection: { length, lines,
-    lineAt: (p: number) => excerptLineAt(lines, p, 'logical') } });
-  for (let at = start + (m?.lines[first].start ?? 0), logical = m?.lines[first].logical ?? 0;;) {
-    if (m && tail && at === start + tail.start + delta) {
-      // No splice crossed into the next row. Its original prefix and all
-      // subsequent rows are unchanged. Rebase offsets without reading text.
-      const shift = logical - tail.logical;
-      for (let i = after; i < m.lines.length; i++) {
-        const l = m.lines[i];
-        lines.push(delta || shift ? { start: l.start + delta, source: l.source + delta, logical: l.logical + shift } : l);
+  let rows: EdTextViewLine[] = [], i = 0, delta = 0, logical = 0;
+  const finish = (length: number) => {
+    map.append(rows);
+    map.length = length;
+    return { rope, start, end, projection: map };
+  };
+  for (let at = start;;) {
+    while (i < changes.length && changes[i].end <= at) {
+      const span = changes[i++];
+      delta = span.end - span.oldEnd;
+    }
+    const dirty = changes[i], stopBefore = Math.min(dirty?.start ?? end, end);
+    if (m && old && !adjacent && at <= stopBefore) {
+      const pos = at - delta - old.start, first = m.lineAt(pos, 'start'), head = m.at(first);
+      if (head.start === pos) {
+        const physical = old.start + delta - start, shift = logical - head.logical;
+        if (stopBefore === end && old.end + delta === end && (!dirty || dirty.start > end)) {
+          map.append(rows);
+          rows = [];
+          m.copyTo(map, first, m.count, physical, shift);
+          return finish(m.length + shift);
+        }
+        const tail = m.lineAt(stopBefore - delta - old.start, 'start');
+        if (tail > first) {
+          map.append(rows);
+          rows = [];
+          m.copyTo(map, first, tail, physical, shift);
+          const next = m.at(tail);
+          at = old.start + next.start + delta;
+          logical = next.logical + shift;
+          continue;
+        }
       }
-      return finish(m.length + shift);
     }
     const stop = Math.min(eol(rope, at), end);
     const width = adjacent ? 0 : excerptRowPrefix(rope, at, stop, end, bounds, limit);
     if (width === null) return null;
     const source = at + width;
-    lines.push({ start: at - start, source: source - start, logical });
+    rows.push({ start: at - start, source: source - start, logical });
     if (stop === end) return finish(logical + end - source);
     logical += stop + 1 - source;
     at = stop + 1;
@@ -273,7 +333,7 @@ function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number,
 const excerptLength = (r: EdTextViewRange) => r.projection?.length ?? r.end - r.start;
 function excerptPhysical(r: EdTextViewRange, p: number) {
   if (!r.projection) return r.start + p;
-  const l = r.projection.lines[r.projection.lineAt(p)];
+  const l = r.projection.at(r.projection.lineAt(p));
   return r.start + l.source + p - l.logical;
 }
 function excerptLogical(r: EdTextViewRange, p: number, clip = false) {
@@ -281,15 +341,36 @@ function excerptLogical(r: EdTextViewRange, p: number, clip = false) {
   if (p > r.end) return clip ? excerptLength(r) : null;
   if (!r.projection) return p - r.start;
   p -= r.start;
-  const { lines } = r.projection, l = lines[excerptLineAt(lines, p, 'start')];
+  const m = r.projection, l = m.at(m.lineAt(p, 'start'));
   return p < l.source ? (clip ? l.logical : null) : l.logical + p - l.source;
 }
 function excerptRowLogical(r: EdTextViewRange, p: number) {
-  const lines = r.projection?.lines;
-  if (!lines) return null;
+  const m = r.projection;
+  if (!m) return null;
   p -= r.start;
-  const l = lines[excerptLineAt(lines, p, 'start')];
+  const l = m.at(m.lineAt(p, 'start'));
   return p === l.start ? l.logical : null;
+}
+
+/* Preserve the last requested string for readers such as LSP. Changes are
+   lazy: rapid consecutive edits coalesce before anyone asks for the bytes. */
+function carryExcerptText(old: EdTextViewRange, next: EdTextViewRange, rows: EdChangedSpan[]) {
+  const cached = old.materialized;
+  if (!cached) return;
+  const spans: EdChangedSpan[] = [];
+  let from = 0, to = 0;
+  for (const row of rows) {
+    const oldStart = excerptLogical(old, row.oldStart, true)!, oldEnd = excerptLogical(old, row.oldEnd, true)!;
+    const start = excerptLogical(next, row.start, true)!, end = excerptLogical(next, row.end, true)!;
+    if (start - to !== oldStart - from) return;
+    if (end > start || oldEnd > oldStart) spans.push({ start, end, oldStart, oldEnd });
+    from = oldEnd;
+    to = end;
+  }
+  if (excerptLength(next) - to !== excerptLength(old) - from) return;
+  for (const { start, end, oldStart, oldEnd } of spans)
+    appendTextChange(cached.changes, start, oldEnd - oldStart, end - start);
+  next.materialized = cached;
 }
 
 function accessibleFence(source: EdBuffer, bounds: EdFenceBody, closeEnd: number) {
@@ -443,6 +524,7 @@ hooks.excerptChanged = (source, ops) => {
   const views = sourceExcerpts.get(source);
   if (!views) return;
   const rope = source.rope;
+  let changes: EdChangedSpan[] | undefined;
   for (const b of views) {
     const s = excerptStates.get(b)!;
     const { bounds: prev, visible: old, version, range: oldRange } = s;
@@ -453,19 +535,23 @@ hooks.excerptChanged = (source, ops) => {
       const openWidth = prev.openTokenEnd - prev.openToken, closeWidth = prev.closeTokenEnd - prev.closeToken;
       const open = mapFenceToken(prev.openToken, openWidth, ops), close = mapFenceToken(prev.closeToken, closeWidth, ops);
       const delta = unchangedBodyShift(prev, ops);
-      const known = delta !== null && prev.prefix ? { start: prev.start + delta, close: prev.close + delta } : undefined;
-      const bounds = open !== null && close !== null ? hooks.fenceBody?.(source, open, undefined, known) : null;
+      const bounds = open !== null && close !== null ? hooks.fenceBody?.(source, open) : null;
       if (!bounds || open === null || close === null || bounds.lang !== prev.lang ||
           bounds.openToken !== open || bounds.openTokenEnd !== open + openWidth ||
           bounds.closeToken !== close || bounds.closeTokenEnd !== close + closeWidth) {
         retireExcerpt(b); continue;
       }
-      const reusable = delta !== null && bounds.start === prev.start + delta && bounds.end === prev.end + delta &&
-        bounds.close === prev.close + delta && bounds.prefix === prev.prefix && bounds.minIndent === prev.minIndent &&
+      const samePrefix = bounds.prefix === prev.prefix && bounds.minIndent === prev.minIndent &&
         bounds.quotePadding?.length === prev.quotePadding?.length && !bounds.quotePadding?.some((q, i) => q !== prev.quotePadding![i]);
-      const range = reusable ? { rope, start: bounds.start, end: bounds.end, projection: oldRange.projection }
-        : excerptRange(rope, bounds.start, bounds.end, bounds, !bounds.terminator);
+      const reusable = samePrefix && delta !== null && bounds.start === prev.start + delta &&
+        bounds.end === prev.end + delta && bounds.close === prev.close + delta;
+      const incremental = samePrefix && !!prev.terminator && !!bounds.terminator && !!oldRange.projection;
+      const range = reusable
+        ? { rope, start: bounds.start, end: bounds.end, projection: oldRange.projection, materialized: oldRange.materialized }
+        : excerptRange(rope, bounds.start, bounds.end, bounds, !bounds.terminator, incremental ? oldRange : undefined,
+          incremental ? changes ??= changedRows(rope, textChanges(ops)) : undefined);
       if (!range) { retireExcerpt(b); continue; }
+      if (!reusable && incremental) carryExcerptText(oldRange, range, changes!);
       s.version = source.ver; s.bounds = bounds; s.closeEnd = physicalContentEnd(rope, eol(rope, bounds.close));
       s.range = range;
     }
@@ -1218,7 +1304,7 @@ function beginExcerptDraft(c: EcExcerptCommand): EcExcerptDraft {
   // Capture the complete delimiters and their line endings. All edits, including
   // materializing an adjacent body, stay between them in source coordinates.
   const rope = c.rope.stage(Math.max(0, bounds.open - 2), Math.min(c.rope.length, eol(c.rope, bounds.close) + 1));
-  const body = { ...activeExcerpt(c.view)!.range, rope };
+  const { start, end, projection } = activeExcerpt(c.view)!.range, body = { rope, start, end, projection };
   return c.draft = { bounds, body, close: bounds.close, terminator: bounds.terminator, ops: [], units: 0,
     rollback: excerptCoordinateBackup(c) };
 }
@@ -1248,23 +1334,24 @@ function stageSourceSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: number, 
   d.ops.push([pos, removed, ins]);
   return removed;
 }
-function refreshExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft, from: number, to: number) {
+function refreshExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft, first: number) {
   const { rope, start } = d.body;
-  const body = excerptRange(rope, start, d.close - d.terminator.length, d.bounds, !d.terminator, d.body, from, to);
+  const body = excerptRange(rope, start, d.close - d.terminator.length, d.bounds, !d.terminator,
+    d.body, d.body.projection ? changedRows(rope, textChanges(d.ops, first)) : undefined);
   if (!body) return denyExcerpt(c.view, `Edit would leave the fence's Markdown container. ${visitSource(c.view)}`);
   d.body = body;
 }
 
 function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: number, del: number | string, ins: string, term: string) {
   const r = d.body, m = r.projection!, n = typeof del === 'string' ? del.length : del;
-  const last = pos + n, i = m.lineAt(pos), j = m.lineAt(last), a = m.lines[i], z = m.lines[j];
+  const last = pos + n, i = m.lineAt(pos), j = m.lineAt(last), a = m.at(i), z = m.at(j);
   const aSource = r.start + a.source, from = aSource + pos - a.logical, to = r.start + z.source + last - z.logical;
   const { rope } = r, prefix = d.bounds.prefix, { fenceLinePrefix } = globalThis.EdBabelCore;
   if (!excerptGap(rope, from) || !excerptGap(rope, to))
     return denyExcerpt(c.view, 'Edit crosses a fence, CRLF or Unicode scalar boundary.');
   let removed = '';
   for (let k = i, p = pos; p < last; k++) {
-    const l = m.lines[k], e = Math.min(last, m.lines[k + 1]?.logical ?? m.length);
+    const l = m.at(k), e = Math.min(last, k + 1 < m.count ? m.at(k + 1).logical : m.length);
     removed += rope.slice(r.start + l.source + p - l.logical, r.start + l.source + e - l.logical);
     p = e;
   }
@@ -1306,7 +1393,7 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   const separate = pos !== a.logical && (before !== 0 || after !== 0);
   let encoded = (separate ? '' : firstPrefix.slice(shared)) + parts[0];
   for (let k = 1; k <= final; k++) {
-    const l = k === final && (j > i || rightEdge) ? z : i + k < j ? m.lines[i + k] : undefined;
+    const l = k === final && (j > i || rightEdge) ? z : i + k < j ? m.at(i + k) : undefined;
     const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], k === final) : prefix;
     encoded += '\n' + head + parts[k];
   }
@@ -1345,7 +1432,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
       d.terminator = term;
       d.materialization = { op: d.ops.length - 1, open: d.bounds.open, terminator: term };
     }
-    refreshExcerptDraft(c, d, pos, pos + n);
+    refreshExcerptDraft(c, d, first);
     if (excerptLength(d.body) !== length + ins.length - n)
       return denyExcerpt(b, `Edit cannot be represented in the fence's Markdown container. ${visitSource(b)}`);
     moveRestriction(b, pos, n, ins.length);
@@ -1355,7 +1442,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
     if (index !== first) {
       // The first splice only adjusts hidden indentation; the code stays
       // put logically even for a before marker at its physical start.
-      const [, del, ins] = d.ops[first], row = start + projection!.lines[projection!.lineAt(pos)].source;
+      const [, del, ins] = d.ops[first], row = start + projection!.at(projection!.lineAt(pos)).source;
       delta = ins.length - del.length;
       projections[first] = { token, before: [row, row], after: [row + delta, row + delta] };
     }
@@ -1377,7 +1464,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
   checkExcerptLocation(c);
-  const next = hooks.fenceDraftBody?.(c.source, d.bounds, d.body.rope, d.close);
+  const next = hooks.fenceDraftBody?.(c.source, d.bounds, d.body.rope, d.close, changedRows(d.body.rope, textChanges(d.ops)));
   if (!next || next.lang !== d.bounds.lang || next.prefix !== d.bounds.prefix ||
       next.open !== d.bounds.open || next.close !== d.close || next.start !== d.bounds.start)
     return denyExcerpt(c.view, `Edit would change the fence delimiters. ${visitSource(c.view)}`);
@@ -2160,6 +2247,44 @@ function syncExcerpt(b: EdBuffer, old: EdTextViewRange | null, next: EdTextViewR
 /* Line and column helpers take a string or a rope (the rope has the String read methods). */
 const bol = (t: EdPhysicalText, p: number) => p <= 0 ? 0 : t.lastIndexOf('\n', p - 1) + 1;
 const eol = (t: EdPhysicalText, p: number) => { const k = t.indexOf('\n', p); return k < 0 ? t.length : k; };
+/* Compose sequential splice coordinates into disjoint dirty spans. The gaps
+   are byte-identical in both revisions, even after edits inside an insertion. */
+function textChanges(edits: readonly (EdLogEntry | EdAppliedOp)[], first = 0): EdChangedSpan[] {
+  const spans: EdChangedSpan[] = [];
+  for (let k = first; k < edits.length; k++) {
+    const edit = edits[k], [pos, del, ins] = Array.isArray(edit) ? edit : [edit.pos, edit.del, edit.ins];
+    if (del !== ins) appendTextChange(spans, pos, del.length, ins.length);
+  }
+  return spans;
+}
+function appendTextChange(spans: EdChangedSpan[], pos: number, removed: number, inserted: number) {
+  const stop = pos + removed, shift = inserted - removed;
+  let i = 0;
+  while (i < spans.length && spans[i].end < pos) i++;
+  let j = i;
+  while (j < spans.length && spans[j].start <= stop) j++;
+  const prev = spans[i - 1], last = spans[j - 1];
+  const start = i < j ? Math.min(pos, spans[i].start) : pos;
+  const end = i < j ? Math.max(stop, last.end) : stop;
+  spans.splice(i, j - i, { start, end: end + shift,
+    oldStart: start - (prev ? prev.end - prev.oldEnd : 0), oldEnd: end - (last ? last.end - last.oldEnd : 0) });
+  if (shift) for (let k = i + 1; k < spans.length; k++) {
+    spans[k].start += shift;
+    spans[k].end += shift;
+  }
+}
+/* Include complete rows on both edges: a splice can split or join CRLF
+   without containing the CR or LF that changes interpretation. */
+function changedRows(r: EdPhysicalText, spans: EdChangedSpan[]) {
+  const rows: EdChangedSpan[] = [];
+  for (const s of spans) {
+    const start = bol(r, s.start), end = eol(r, s.end) + 1;
+    const last = rows.at(-1), oldEnd = end - s.end + s.oldEnd;
+    if (last && start <= last.end) { last.end = end; last.oldEnd = oldEnd; }
+    else rows.push({ start, end, oldStart: start - s.start + s.oldStart, oldEnd });
+  }
+  return rows;
+}
 /* The rope behind T: T itself, or the buffer whose cached whole text is T. */
 function ropeOf(t: EdText) {
   if (typeof t !== 'string') return t;
@@ -4085,7 +4210,7 @@ function stageExcerptHistory(c: EcExcerptCommand, undo: boolean, branch?: number
     const indexBefore = d.ops.length;
     stageSourceSplice(c, d, e.pos, del, ins);
     if (term) d.terminator = undo ? '' : term;
-    refreshExcerptDraft(c, d, from, to);
+    refreshExcerptDraft(c, d, indexBefore);
     const newFrom = locate(d.body, e.pos + after);
     const newTo = locate(d.body, e.pos + bodyIns);
     if (newFrom !== from || newTo === null || newTo < newFrom) return denyExcerpt(b, outside);
@@ -4124,7 +4249,10 @@ function finishExcerptCommand(c: EcExcerptCommand) {
     suf = Math.min(suf, len - pos - ins.length);
   }
   c.draft = undefined;
-  if (!move && len === oldLen && source.rope.slice(pre, oldLen - suf) === d.body.rope.slice(pre, len - suf)) { d.published?.(); return; }
+  if (!move && len === oldLen && textChanges(d.ops).every(({ start, end, oldStart, oldEnd }) =>
+    end - start === oldEnd - oldStart && source.rope.slice(oldStart, oldEnd) === d.body.rope.slice(start, end))) {
+    d.published?.(); return;
+  }
   const pin = source.pin;
   c.committing = true;
   try {
@@ -4838,7 +4966,7 @@ function textFaceSegment(b: EdBuffer, from: number, to: number, lisp: ArrayLike<
       } else if (!m) { paint(source.serverFaces, body.start); paint(faces, body.start); }
       else if (source.serverFaces?.length || faces?.length) {
         for (let p = from, i = m.lineAt(from); p < to; i++) {
-          const l = m.lines[i], end = Math.min(to, m.lines[i + 1]?.logical ?? m.length);
+          const l = m.at(i), end = Math.min(to, i + 1 < m.count ? m.at(i + 1).logical : m.length);
           if (end <= p) break;
           paint(source.serverFaces, body.start + l.source - l.logical, p, end);
           paint(faces, body.start + l.source - l.logical, p, end);
@@ -5822,7 +5950,7 @@ globalThis.Ed = {
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
-  physicalContentEnd,
+  physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   captureFenceTarget, afterTextPublication, invalidateInputTarget,
   observeFence, inputGeneration: () => selectionGeneration,

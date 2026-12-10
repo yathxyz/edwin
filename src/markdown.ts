@@ -311,13 +311,14 @@ function emphasize(s: string, cls: Uint8Array, off: number, base: number, free: 
 
 /* Markdown retains its physical-row regexp and whitespace policy. Editable bounds require
    the same effective opener, closer and continuation in Babel's stricter reader. */
-function addFenceCandidates(r: EdPhysicalText, pos: number, end: number, c: MdCandidates) {
+function addFenceCandidates(r: EdPhysicalText, pos: number, end: number, c: MdCandidates, bare?: number[]) {
   const { fenceCandidate } = globalThis.EdBabelCore, line = r.slice(pos, end);
   const f = fenceCandidate(line, pos, end + 1);
   if (f) c.markdown.push(f);
   // Babel also recognizes bare CR; Markdown uses the editor's LF-based physical rows.
   for (let from = 0;;) {
     const cr = line.indexOf('\r', from);
+    if (cr >= 0 && (cr + 1 !== line.length || end === r.length)) bare?.push(pos + cr);
     const next = cr < 0 || cr + 1 === line.length && end < r.length ? end + 1 : pos + cr + 1;
     const candidate = cr < 0 && !from ? f : fenceCandidate(line.slice(from, cr < 0 ? line.length : cr), pos + from, next);
     if (candidate) c.babel.push(candidate);
@@ -447,7 +448,13 @@ function pairFences(candidates: MdIndex<BabelFenceCandidate>, from: number, r: E
   const parsed = globalThis.EdBabelCore.fenceDelimiters(candidates.from(candidates.lowerBound(from)), from, fenceRows(r, !re), re);
   return new MdIndex(openerPos, moveFence, parsed);
 }
-function readFences(r: EdText, re: RegExp, mdFrom: number) {
+const crPos = (p: number) => p, moveCr = (p: number, by: number) => p + by;
+function bareCarriageReturns(r: EdPhysicalText) {
+  const bare: number[] = [];
+  for (let p = r.indexOf('\r'); p >= 0; p = r.indexOf('\r', p + 1)) if (r.charCodeAt(p + 1) !== 10) bare.push(p);
+  return new MdIndex(crPos, moveCr, bare);
+}
+function readFences(r: EdText, re: RegExp, mdFrom: number): MdFences {
   const c = fenceCandidates(r);
   const markdown = new MdIndex(candidatePos, moveDelimiter, c.markdown), babel = new MdIndex(candidatePos, moveDelimiter, c.babel);
   const ranges = pairFences(markdown, mdFrom, r, re);
@@ -456,7 +463,7 @@ function readFences(r: EdText, re: RegExp, mdFrom: number) {
   // identical rows, prefixes and closer tails. A subsequent edit can make them
   // disagree, so give each its own mutable index over the immutable parse.
   const shared = ranges.length && mdFrom === babelFrom && re.source === DEFAULTS[FENCE_NAME] &&
-    r.indexOf('\r') < 0 && c.markdown.every(f => /^ {0,3}(?:```|~~~)/.test(f.line) && !/[^\S \t]/.test(f.line));
+    c.markdown.every(f => /^ {0,3}(?:```|~~~)/.test(f.line) && !/[^\S \t]/.test(f.line)) && r.indexOf('\r') < 0;
   const babelRanges = shared ? ranges.fork() : ranges.length ? pairFences(babel, babelFrom, r) : null;
   return { rope: r, len: r.length, re, markdown, babel, mdFrom, babelFrom, ranges, babelRanges };
 }
@@ -508,7 +515,7 @@ function fenceGrammarLabel(f: BabelFenceDelimiter) {
   const lang = globalThis.EdBabelCore.fenceInfo(f.line, f).lang, end = lang.search(/[^\w+#.-]/);
   return end < 0 ? lang : lang.slice(0, end);
 }
-function agreedFenceBody(r: EdPhysicalText, md: BabelFenceRange | null, base: BabelFenceRange | null, knownCrSafe?: { start: number; close: number }): EdFenceBody | null {
+function agreedFenceBody(r: EdPhysicalText, md: BabelFenceRange | null, base: BabelFenceRange | null, cache: Pick<MdFences, 'bareCr'>): EdFenceBody | null {
   if (!md?.closer || !base?.closer) return null;
   const { opener: a, closer: z } = base, { opener: ma, closer: mz } = md;
   if (a.pos !== ma.pos || z.pos !== mz.pos || a.indent !== ma.indent || z.indent !== mz.indent
@@ -516,35 +523,30 @@ function agreedFenceBody(r: EdPhysicalText, md: BabelFenceRange | null, base: Ba
       || a.containers.some((container, i) => container !== ma.containers[i])) return null;
   const le = ma.next - 1, ce = mz.next - 1;
   if (a.pos + a.line.length !== physicalContentEnd(r, le) || z.pos + z.line.length !== physicalContentEnd(r, ce)) return null;
-  if (a.prefix && (knownCrSafe?.start !== le + 1 || knownCrSafe.close !== z.pos)) {
-    // The projected rows are LF/CRLF rows. Babel would strip another prefix after a bare CR.
-    for (let p = le + 1; p < z.pos;) {
-      const end = Math.min(p + 4096, z.pos), part = r.slice(p, Math.min(end + 1, z.pos));
-      const cr = /\r(?!\n)/.exec(part);
-      if (cr && p + cr.index < end) return null;
-      p = end;
-    }
+  // The projected rows are LF/CRLF rows. Babel would strip another prefix after a bare CR.
+  if (a.prefix) {
+    const bareCr = cache.bareCr ??= bareCarriageReturns(r);
+    if ((bareCr.at(bareCr.lowerBound(le + 1)) ?? Infinity) < z.pos) return null;
   }
   const { fenceInfo, fenceBodySpan } = globalThis.EdBabelCore, { lang } = fenceInfo(a.line, a);
   if (!lang || lang === 'result') return null;
   return fenceBodySpan(r, a.pos, z.pos, le + 1, lang, a, z);
 }
-H.fenceBody = (b, pos, r = b.rope, knownCrSafe) => {
+H.fenceBody = (b, pos, r = b.rope) => {
   if (!isMd(b) || pos < 0 || pos > r.length) return null;
-  const { ranges, babelRanges } = r === b.rope ? fenceCache(b)
-    : readFences(r, fenceRegexp(b), readFrontMatterEnd(r) + 1);
+  const cache = r === b.rope ? fenceCache(b) : readFences(r, fenceRegexp(b), readFrontMatterEnd(r) + 1);
+  const { ranges, babelRanges } = cache;
   const ls = bol(r, pos), md = fenceAt(ranges, ls);
   if (!md?.closer || ls === md.limit) return null;
-  const body = agreedFenceBody(r, md, fenceAt(babelRanges, md.opener.pos), knownCrSafe);
+  const body = agreedFenceBody(r, md, fenceAt(babelRanges, md.opener.pos), cache);
   return body && pos <= (ls === body.open ? physicalContentEnd(r, body.start - 1) : body.end) ? body : null;
 };
 /* The caller splices only inside PREV's body (including inserting its separator when adjacent).
    The unchanged prefix of the document proves front matter and container entry for both readers. */
-H.fenceDraftBody = (b, prev, r, close) => {
+H.fenceDraftBody = (b, prev, r, close, rows) => {
   if (!isMd(b) || close < prev.start || close > r.length || bol(r, close) !== close) return null;
-  const { re, ranges, babelRanges } = fenceCache(b);
-  const md = fenceAt(ranges, prev.open), base = fenceAt(babelRanges, prev.open);
-  const current = agreedFenceBody(b.rope, md, base);
+  const c = fenceCache(b), md = fenceAt(c.ranges, prev.open), base = fenceAt(c.babelRanges, prev.open);
+  const current = agreedFenceBody(b.rope, md, base, c);
   if (!current || current.open !== prev.open || current.close !== prev.close || current.start !== prev.start
       || current.end !== prev.end || current.openToken !== prev.openToken || current.openTokenEnd !== prev.openTokenEnd
       || current.closeToken !== prev.closeToken || current.closeTokenEnd !== prev.closeTokenEnd
@@ -553,17 +555,18 @@ H.fenceDraftBody = (b, prev, r, close) => {
       || current.terminator !== prev.terminator) return null;
   const end = eol(r, close);
   if (r.slice(prev.open, prev.start - 1) !== md!.opener.line || r.slice(close, end) !== md!.closer!.line) return null;
-  const candidates: MdCandidates = { markdown: [], babel: [] };
-  for (let p = prev.start; p <= close;) {
-    const le = eol(r, p);
-    addFenceCandidates(r, p, le, candidates);
-    p = le + 1;
-  }
+  const markdown = c.markdown.fork(), babel = c.babel.fork(), draft = { bareCr: c.bareCr?.fork() };
+  patchCandidates(r, rows, markdown, babel, draft.bareCr);
   const { fenceDelimiters } = globalThis.EdBabelCore;
-  const [m] = fenceDelimiters(candidates.markdown, prev.open, fenceRows(r, false, end + 1), re, md!.opener);
+  const pair = (index: MdIndex<BabelFenceCandidate>, old: BabelFenceRange, re?: RegExp) =>
+    fenceDelimiters(index.from(index.lowerBound(prev.start)), prev.start, fenceRows(r, !re, end + 1), re, old.opener, {
+      floor: prev.open, seed: [], validatedThrough: reuseFenceRows(old, rows),
+      afterRange: () => true,
+    })[0];
+  const m = pair(markdown, md!, c.re);
   if (m?.closer?.pos !== close) return null;
-  const [a] = fenceDelimiters(candidates.babel, prev.open, fenceRows(r, true, end + 1), undefined, base!.opener);
-  return a?.closer?.pos === close ? agreedFenceBody(r, m, a) : null;
+  const a = pair(babel, base!);
+  return a?.closer?.pos === close ? agreedFenceBody(r, m, a, draft) : null;
 };
 D('%markdown-fence-body-bounds', 'POS', 'The accessible code body at POS as (start . end), excluding fence lines and the final separator, or #f.', ([p]: SchemeValue[]) => {
   const b = cur(), at = L.S.int(p) - 1, f = H.fenceBody!(b, at), q = b.restriction;
@@ -642,9 +645,24 @@ function frontMatterEnd(b: MdFenceBuffer) {
 function sameContainers(a: BabelFenceContainer[], b: BabelFenceContainer[]) {
   return a.length === b.length && a.every((container, i) => container === b[i]);
 }
+/* Gaps between dirty rows were already validated for this exact opener
+   (including its container stack). Never skip the former loss/closer row. */
+function reuseFenceRows(range: BabelFenceRange, changes: readonly EdChangedSpan[]) {
+  let i = 0, delta = 0;
+  return (open: BabelFenceDelimiter, check: number) => {
+    if (open !== range.opener) return check;
+    while (i < changes.length && changes[i].end <= check) {
+      const row = changes[i++];
+      delta = row.end - row.oldEnd;
+    }
+    if (check - delta < open.next || check >= (changes[i]?.start ?? Infinity)) return check;
+    return Math.min(changes[i]?.start ?? Infinity, range.limit + delta);
+  };
+}
 function repairPairs(old: MdIndex<BabelFenceRange>, candidates: MdIndex<BabelFenceCandidate>, r: EdText,
-    start: number, oldStart: number, change: { dirty: number; suffix: number; shift: number }, re?: RegExp) {
-  const { dirty, suffix, shift } = change, sameEnvelope = start === oldStart;
+    start: number, oldStart: number, rows: EdChangedSpan[], re?: RegExp) {
+  const dirty = rows[0].start, last = rows.at(-1)!;
+  const suffix = last.end, shift = last.end - last.oldEnd, sameEnvelope = start === oldStart;
   const from = sameEnvelope ? Math.max(start, dirty) : start;
   /* A changed front matter boundary resets the prefix proof. Otherwise, a container
      lost on the first edited row can now continue, but a preceding closer is final. */
@@ -658,6 +676,7 @@ function repairPairs(old: MdIndex<BabelFenceRange>, candidates: MdIndex<BabelFen
   const parsed = globalThis.EdBabelCore.fenceDelimiters(candidates.from(candidate), from, fenceRows(r, !re), re, initial, {
     floor: prev ? afterFence(prev) : start,
     seed: prev?.opener.containers ?? [],
+    validatedThrough: initial ? reuseFenceRows(affected!, rows) : undefined,
     afterRange(floor, seed) {
       if (floor < suffix) return false;
       const oldFloor = floor - shift, i = old.lowerBound(oldFloor, afterFence), range = old.at(i);
@@ -678,40 +697,40 @@ function repairPairs(old: MdIndex<BabelFenceRange>, candidates: MdIndex<BabelFen
   });
   old.replace(first, reuse, parsed, shift);
 }
+function patchCandidates(r: EdPhysicalText, rows: EdChangedSpan[], markdown: MdIndex<BabelFenceCandidate>,
+    babel: MdIndex<BabelFenceCandidate>, bareCr?: MdIndex<number>) {
+  for (const { start, end, oldStart, oldEnd } of rows) {
+    const touched: MdCandidates = { markdown: [], babel: [] }, bare: number[] | undefined = bareCr ? [] : undefined;
+    for (let pos = start; pos < end;) {
+      const le = eol(r, pos);
+      addFenceCandidates(r, pos, le, touched, bare);
+      pos = le + 1;
+    }
+    // Earlier runs have already moved this interval into its final start.
+    const beforeEnd = start + oldEnd - oldStart, shift = end - beforeEnd;
+    markdown.replace(markdown.lowerBound(start), markdown.lowerBound(beforeEnd), touched.markdown, shift);
+    babel.replace(babel.lowerBound(start), babel.lowerBound(beforeEnd), touched.babel, shift);
+    if (bareCr) bareCr.replace(bareCr.lowerBound(start), bareCr.lowerBound(beforeEnd), bare!, shift);
+  }
+}
 function updateFences(b: MdFenceBuffer, c: MdFences, edits: readonly (EdLogEntry | EdAppliedOp)[], first = 0) {
-  let len = c.len, prefix = len, suffix = len;
-  for (let i = first; i < edits.length; i++) {
-    const edit = edits[i];
-    const pos = Array.isArray(edit) ? edit[0] : edit.pos;
-    const del = Array.isArray(edit) ? edit[1] : edit.del, ins = Array.isArray(edit) ? edit[2] : edit.ins;
-    len += ins.length - del.length;
-    prefix = Math.min(prefix, pos);
-    suffix = Math.min(suffix, len - pos - ins.length);
-  }
-  // There is no surviving coordinate run to repair after loading/replacing a
-  // whole note. The fresh sparse scan visits delimiter candidates, not every row.
-  if (!prefix && !suffix) return rebuildFences(b, c.re);
-  const r = b.rope, shift = len - c.len, dirty = bol(r, prefix), unchanged = eol(r, len - suffix) + 1;
-  const touched: MdCandidates = { markdown: [], babel: [] };
-  for (let pos = dirty; pos < unchanged;) {
-    const end = eol(r, pos);
-    addFenceCandidates(r, pos, end, touched);
-    pos = end + 1;
-  }
-  const { markdown, babel } = c, oldUnchanged = unchanged - shift;
-  markdown.replace(markdown.lowerBound(dirty), markdown.lowerBound(oldUnchanged), touched.markdown, shift);
-  babel.replace(babel.lowerBound(dirty), babel.lowerBound(oldUnchanged), touched.babel, shift);
+  const spans = Ed.textChanges(edits, first), r = b.rope, len = r.length;
+  if (!spans.length) { c.ver = b.ver; return c; }
+  const prefix = spans[0].start;
+  // A full replacement has no surviving rows to validate.
+  if (spans.length === 1 && !prefix && spans[0].end === len) return rebuildFences(b, c.re);
+  const rows = Ed.changedRows(r, spans), { markdown, babel, bareCr } = c;
+  patchCandidates(r, rows, markdown, babel, bareCr);
   // An unclosed header masks the whole note; unlike a proven closer, its end is not reusable.
   if (c.mdFrom > 0 && c.mdFrom <= c.len && prefix >= c.mdFrom)
     b._mdfm = { rope: r, ver: b.ver, end: c.mdFrom - 1 };
   const mdFrom = frontMatterEnd(b) + 1;
   const babelFrom = mdFrom > len ? 0 : c.babelFrom > 0 && prefix > c.babelFrom
     ? c.babelFrom : globalThis.EdBabelCore.frontMatterFrom(r);
-  const change = { dirty, suffix: unchanged, shift };
-  repairPairs(c.ranges, markdown, r, mdFrom, c.mdFrom, change, c.re);
+  repairPairs(c.ranges, markdown, r, mdFrom, c.mdFrom, rows, c.re);
   if (!c.ranges.length) c.babelRanges = null;
   else if (!c.babelRanges) c.babelRanges = pairFences(babel, babelFrom, r);
-  else repairPairs(c.babelRanges, babel, r, babelFrom, c.babelFrom, change);
+  else repairPairs(c.babelRanges, babel, r, babelFrom, c.babelFrom, rows);
   c.mdFrom = mdFrom; c.babelFrom = babelFrom; c.len = len; c.ver = b.ver;
   MD.stats.fenceUpdates++;
   return c;
@@ -1555,6 +1574,7 @@ interface MdCandidates { markdown: BabelFenceCandidate[]; babel: BabelFenceCandi
 interface MdFences {
   rope: EdText; len: number; ver?: number; re: RegExp; mdFrom: number; babelFrom: number;
   markdown: MdIndex<BabelFenceCandidate>; babel: MdIndex<BabelFenceCandidate>;
+  bareCr?: MdIndex<number>;
   ranges: MdIndex<BabelFenceRange>; babelRanges: MdIndex<BabelFenceRange> | null;
 }
 interface MdFrontMatter { rope: EdText; ver?: number; end: number }

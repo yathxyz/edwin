@@ -126,8 +126,9 @@ test('staged pairing validates shifted delimiters, earlier closers in both reade
   const f = query(b, text.indexOf('x'));
   const staged = (replacement: string) => {
     const r = b.rope.fork(), cut = f.end - f.start;
-    r.splice(f.start, cut, replacement);
-    return ed.Ed.hooks.fenceDraftBody(b, f, r, f.close + replacement.length - cut);
+    const removed = r.splice(f.start, cut, replacement);
+    const rows = ed.Ed.changedRows(r, ed.Ed.textChanges([[f.start, removed, replacement]]));
+    return ed.Ed.hooks.fenceDraftBody(b, f, r, f.close + replacement.length - cut, rows);
   };
   const valid = '> x\r\n>(+ 1 2)';
   assert.deepEqual(staged(valid), babel.parse(text.slice(0, f.start) + valid + text.slice(f.end)).blocks[0].fence);

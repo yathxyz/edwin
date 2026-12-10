@@ -113,7 +113,7 @@ for (const head of ['', '> ']) test(`draft reads ${head ? 'quoted' : 'plain'} CR
   const { source, view } = await openNote(note, prefix.length);
   const count = groups(source), checkDraft = Ed.hooks.fenceDraftBody;
   const observations: unknown[] = [];
-  Ed.hooks.fenceDraftBody = (owner: Edwin, bounds: Edwin, draft: Edwin, close: number) => {
+  Ed.hooks.fenceDraftBody = (owner: Edwin, bounds: Edwin, draft: Edwin, close: number, rows: Edwin) => {
     if (owner === source) {
       const { rope } = view, line = rope.lineStart(2);
       observations.push({
@@ -124,7 +124,7 @@ for (const head of ['', '> ']) test(`draft reads ${head ? 'quoted' : 'plain'} CR
         search: [rope.indexOf('first\r\nlast'), rope.lastIndexOf('😀')],
       });
     }
-    return checkDraft(owner, bounds, draft, close);
+    return checkDraft(owner, bounds, draft, close, rows);
   };
   try { await command('excerpt-test-edit-both-edges'); }
   finally { Ed.hooks.fenceDraftBody = checkDraft; }
