@@ -317,6 +317,7 @@ class TextRowCursor {
   private readonly display: EdBuffer;
   private readonly project: ((p: number) => number) | null;
   private readonly displayOrigin: number;
+  private readonly displayPoint: number;
   private readonly logicalLo: number;
   private readonly logicalHi: number;
   private readonly physicalLines: boolean;
@@ -342,6 +343,7 @@ class TextRowCursor {
     this.displayOrigin = map ? map(origin) : origin;
     this.fold = this.display._foldVer;
     this.point = b.pt;
+    this.displayPoint = this.point === origin ? this.displayOrigin : map ? map(this.point) : this.point;
     this.line = this.lineAt(this.displayOrigin); this.last = this.lineAt(this.hi);
     const first = this.lineAt(this.lo);
     this.first = this.lineStart(first) < Ed.bol(this.display.rope, this.lo) ? first + 1 : first;
@@ -395,8 +397,10 @@ class TextRowCursor {
       try {
         // A logical goal is relative to the natural line, even when point-min
         // clips its prefix. Only the returned positions are clipped.
+        // Only a painted EOL caret can create an otherwise empty wrapped row.
+        const endCaret = this.width > 0 && this.displayPoint === end && (b.evilState === 'emacs' || b.evilState === 'insert');
         const rows = page ?? (this.width || this.goal !== edgeOnly ?
-          cellRows(b, this.width ? start : naturalStart, end, this.width, b.evilState === 'emacs' || b.evilState === 'insert') : null);
+          cellRows(b, this.width ? start : naturalStart, end, this.width, endCaret) : null);
         const requestedColumn = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
         if (rows instanceof CellRows && !rows.cover(work,
           this.index === null ? Math.min(end, this.displayOrigin) : this.index === -1 ? end : rows.startOf(this.index),
@@ -463,10 +467,13 @@ function goalMap(w: EdWindow | null) {
   if (!map) windowGoals.set(w, map = new WeakMap());
   return map;
 }
-const beforeRowMotion = Ed.hooks.preCommand;
-Ed.hooks.preCommand = (def, b) => {
-  beforeRowMotion?.(def, b);
-  if (!L.prop(def, 'keeps-row-goal')) goalMap(E.sel).delete(b);
+Ed.hooks.resetRowGoal = (def, b) => {
+  if (L.prop(def, 'keeps-row-goal')) return;
+  const map = E.sel ? windowGoals.get(E.sel) : bareGoals;
+  const scope = map?.get(b);
+  if (!map || !scope) return;
+  map.delete(b);
+  return () => { if (!map.has(b)) map.set(b, scope); };
 };
 D('window-goal-column', 'KIND [COLUMN]', 'Read or remember a goal owned by the current window, buffer and caret. A nonvertical command breaks the chain. Constant-time lookup; multi-cursor writes publish only on success.', ([kind, col]) => {
   const b = cur(), map = goalMap(E.sel);

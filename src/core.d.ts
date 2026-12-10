@@ -1611,6 +1611,7 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;

@@ -80,8 +80,9 @@ graphemes in that bounded probe. Longer rows use the cell index.
 
 `window-goal-column KIND [COLUMN]` reads or remembers a column (`end` is also
 valid) at the current gap, isolated by window, buffer and editing cursor.
-Non-vertical commands break the chain, and a multi-cursor refusal publishes
-no new goal. Lookup and update are constant-time.
+A successful non-vertical command breaks the chain. A refusal keeps the
+previous goals, and multi-cursor writes publish only after every caret
+succeeds. Lookup and update are constant-time.
 `window-text-start TARGET [POSITION]` reads or sets the viewport's text
 anchor, including a wrapped subrow. It checks the same target and a whole
 accessible grapheme gap and uses indexed line and projection lookups.

@@ -37,13 +37,15 @@ test('2: a fold headed outside narrowing is not a reachable row', async () => {
 });
 
 test('3: failure at a secondary cursor preserves both remembered columns', async () => {
-  const b = open('abcdef\nx\nabcdef', 4, 20);
-  ev('(add-cursor 8)');
+  const b = open('abcdef\nx\nabcdef\nabcdef\nx', 4, 20);
+  const secondary = b.text.lastIndexOf('abcdef') + 4;
+  ev(`(add-cursor ${secondary + 1})`);
   await keys('C-n'); assert.equal(b.pt, 8, E.echo);
   const before = ev('(vector-ref (cursor-set) 1)');
   await keys('C-n'); assert.match(E.echo, /End of buffer/i);
   assert.deepEqual(ev('(vector-ref (cursor-set) 1)'), before);
   await keys('C-p'); assert.equal(b.pt, 4, E.echo);
+  assert.equal(ev('(vector-ref (cursor-set) 1)')[1][1], secondary + 1, E.echo);
 });
 
 test('4: Evil C-e scrolls one wrap and keeps any already visible point', async () => {
@@ -63,7 +65,6 @@ test('5: cold long rows and long indentation do not refuse a one-row command', a
 
 test('6: a short wrapped row keeps the landing; an exact-width EOL has a caret row', async () => {
   const b = open('abcdefgh\nab cdefghij', 7, 8, true);
-  await keys('C-n'); assert.equal(b.pt, 8, E.echo); // The displaced EOL caret occupies its own row.
   await keys('C-n'); assert.equal(b.pt, 11, E.echo); // Last character of the row `ab `, not the next row.
   const c = open('abcdefgh\nx', 8, 8, true);
   await keys('C-p'); assert.equal(c.pt, 0, E.echo);
@@ -118,6 +119,10 @@ test('11: repeated C-a escapes the prompt field', async () => {
   ev("(put-text-property 1 9 'field 'prompt)");
   await keys('C-a'); assert.equal(b.pt, 8, E.echo);
   await keys('C-a'); assert.equal(b.pt, 0, E.echo);
+  const wrapped = open('p'.repeat(20) + 'typing', 22, 8, true);
+  ev("(put-text-property 1 21 'field 'prompt)");
+  await keys('C-a'); assert.equal(wrapped.pt, 20, E.echo);
+  await keys('C-a'); assert.equal(wrapped.pt, 0, E.echo);
 });
 
 test('12a: no goal comes back after a horizontal round trip and a refusal', async () => {
@@ -129,13 +134,18 @@ test('12b: $ in one window never changes the goal in another', async () => {
   const other = Ed.splitWindow(w, 'right'); other.pt = 0;
   await keys('$'); Ed.selectWindow(other); await keys('j'); assert.equal(b.pt, 5, E.echo);
 });
+test('12c: a refused horizontal motion does not break the vertical goal', async () => {
+  const b = open('abcdef\nx\nabcdef', 4, 20, false, true);
+  await keys('j l'); assert.match(E.echo, /End of line/i);
+  await keys('k'); assert.equal(b.pt, 4, E.echo);
+});
 
 test('13: a single-step row query never traverses an entire new fold index', { skip: !hostRows }, () => {
   const b = open('h\nhide\n'.repeat(3000) + 'tail');
   Ed.setBufferFolds(b, Array.from({ length: 3000 }, (_, i) => ({ s: 7 * i + 1, e: 7 * i + 6 })));
   const rope = b.rope, lineOf = rope.lineOf;
   let calls = 0;
-  rope.lineOf = (...args) => { calls++; return lineOf.apply(rope, args); };
+  rope.lineOf = (p: number) => { calls++; return lineOf.call(rope, p); };
   try { ev("(window-text-row (capture-buffer-edit-target) 1 1 'visible 1 #f 'edge)"); }
   finally { rope.lineOf = lineOf; }
   assert.ok(calls < 64, `${calls} line-number lookups in a one-step motion`);
@@ -151,14 +161,18 @@ test('14: killing a buffer drops its remembered goal even when Scheme retained t
 
 test('15: a completed row continuation is idempotent', { skip: !hostRows }, () => {
   open('ab\tcd ef '.repeat(60), 0, 20, true);
-  assert.deepEqual(...ev(`(let* ((pin (capture-buffer-edit-target))
-                                (scan (lambda (c) (window-text-row pin 1 8 'screen 1 c)))
-                                (cursor (scan #f)))
-                           (let ((result (let loop ((c cursor)) (if (vector? c) c (loop (scan c))))))
-                             (vector result (scan cursor))))`));
+  const [first, repeated] = ev(`(let* ((pin (capture-buffer-edit-target))
+                                      (scan (lambda (c) (window-text-row pin 1 8 'screen 1 c)))
+                                      (cursor (scan #f)))
+                                 (let ((result (let loop ((c cursor)) (if (vector? c) c (loop (scan c))))))
+                                   (vector result (scan cursor))))`);
+  assert.deepEqual(first, repeated);
 });
 
 test('16: positions carried by markers are checked as integers', { skip: !hostRows }, () => {
   open('');
   assert.throws(() => ev("(buffer-field-span (capture-buffer-edit-target) (copy-marker +nan.0) 'right)"), /range|position/i);
+  ev('(define malformed-position (point-marker))');
+  ev('malformed-position').pos = NaN;
+  assert.throws(() => ev("(buffer-field-span (capture-buffer-edit-target) malformed-position 'right)"), /range|position/i);
 });

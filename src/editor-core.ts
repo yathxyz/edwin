@@ -6270,11 +6270,13 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
   let layout = windowLayout(), failed = false;
+  let restoreRowGoal: (() => void) | undefined;
   let editedExcerptRevision: number | undefined;
   const outerRecipe = replayRecipe;
   replayRecipe ??= captureRecipeInput();
   E.running++;
   try {
+    restoreRowGoal = hooks.resetRowGoal?.(def, b);
     if (hooks.preCommand) hooks.preCommand(def, b);
     try { L.resetOps(); L.runHook('pre-command-hook'); }
     catch (e) { if (excerpt) excerpt.failed = true; if (list) list.failed = true; reportError(e); }
@@ -6341,6 +6343,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
       discardExcerptDraft(excerpt);
     }
     if (inlineRunning?.view === b && !outerExcerpt) inlineRunning.failed = failed || excerpt?.failed;
+    if (failed || list?.failed || excerpt?.failed) restoreRowGoal?.();
     E.running--;
     if (cursorUndoScope.get(b) === before) {
       if (priorCapture) cursorUndoScope.set(b, priorCapture); else cursorUndoScope.delete(b);
