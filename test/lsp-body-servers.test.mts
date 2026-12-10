@@ -144,3 +144,94 @@ test('TypeScript: scope of script-mode fence documents in the same project', {
   await until(() => ds().filter(d => /redeclar/i.test(d.message) && b.text.slice(d.start, d.end) === 'local').length === 2,
     'both const declarations share TypeScript script scope');
 });
+
+test('TypeScript: rename and organize imports write only the quoted Markdown body', {
+  skip: !process.env.EDWIN_LSP_BODY_TYPESCRIPT, timeout: 30_000,
+}, async t => {
+  const { Ed, E, L, dir, put, until, command, opened, sent } = fixture!;
+  const root = join(dir, 'writes');
+  mkdirSync(join(root, '.git'), { recursive: true });
+  put('writes/tsconfig.json', '{"compilerOptions":{"strict":true},"include":["*.ts"]}');
+  const declarations = 'export const zebra = 1, apple = 2;\n';
+  const sibling = put('writes/constants.ts', declarations);
+  const original = [
+    '# Project notes', '', '> ```ts',
+    "> import { zebra as stripes, apple } from './constants';",
+    '> const ordinaryName = stripes + apple;',
+    '  > console.log(ordinaryName);',
+    '> ```', '', 'Keep this prose and ordinaryName unchanged.', '',
+  ].join('\n');
+  const file = put('writes/notes.md', original);
+  const diskBefore = readdirSync(root, { recursive: true }).sort();
+  const server = Ed.lsp.servers().find((s: { name: string }) => s.name === 'typescript-language-server');
+  Ed.lsp.define(server.name, server.modes, [process.env.EDWIN_LSP_BODY_TYPESCRIPT, ...server.argv.slice(1)], server.settings);
+  t.after(() => Ed.lsp.shutdownAll());
+
+  const note = L.call('find-file', [file]), owner = E.sel;
+  note.pt = note.text.indexOf('ordinaryName');
+  await command('markdown-edit-code-body');
+  const view = E.current, excerpt = E.sel;
+  assert.notEqual(view, note);
+  assert.ok(!view.file);
+  const before = sent('textDocument/didOpen').length;
+  await command('eglot');
+  await until(() => sent('textDocument/didOpen').length > before, 'new TypeScript didOpen');
+  const { uri } = await opened('typescript');
+  const virtual = fileURLToPath(uri);
+  assert.equal(dirname(virtual), root);
+  assert.equal(existsSync(virtual), false);
+
+  const type = (text: string) => { for (const ch of text) Ed.feedKey(ch === ' ' ? 'SPC' : ch); };
+  const done = async () => { await until(() => E.running === 0, 'body edit to finish'); await Ed.whenIdle(); };
+  async function rename(from: string, to: string) {
+    view.pt = view.text.indexOf(from) + 1;
+    Ed.feedKey('<cmd:eglot-rename>');
+    await until(() => E.mini?.prompt.startsWith('Rename'), 'rename prompt');
+    for (let i = E.minibuf.text.length; i > 0; i--) Ed.feedKey('DEL');
+    type(to);
+    Ed.feedKey('RET');
+    await done();
+  }
+  async function undoFromOwner() {
+    Ed.selectWindow(owner);
+    assert.equal(E.current, note);
+    await command('undo');
+    assert.equal(note.text, original, E.echo);
+    Ed.selectWindow(excerpt);
+  }
+
+  await rename('ordinaryName', 'renamedValue');
+  assert.match(E.echo, /Renamed/);
+  assert.equal(note.text, original.replace('const ordinaryName', 'const renamedValue')
+    .replace('log(ordinaryName)', 'log(renamedValue)'));
+  await undoFromOwner();
+
+  view.pt = view.text.indexOf('zebra') + 1;
+  await command('eldoc');
+  assert.match(E.echo, /\bzebra: 1\b/, 'the import resolves to the real declaration');
+
+  // Renaming the original side of the aliased import would also change the real declaration.
+  await rename('zebra as stripes', 'lion');
+  assert.match(E.echo, /another document.*constants\.ts/);
+  assert.equal(sent('textDocument/rename', uri).length, 2);
+  assert.equal(note.text, original);
+  assert.ok(!E.buffers.some((b: { file?: string }) => b.file === sibling), 'no automatic file visit');
+
+  view.pt = 0;
+  Ed.feedKey('<cmd:eglot-code-actions>');
+  await until(() => E.mini?.prompt === 'Code action: ', 'TypeScript code action picker');
+  assert.ok(Ed.miniCandidates(true).includes('Organize Imports'));
+  type('Organize Imports');
+  Ed.feedKey('RET');
+  await done();
+  assert.equal(sent('textDocument/codeAction', uri).length, 1);
+  assert.equal(note.text, original.replace('zebra as stripes, apple', 'apple, zebra as stripes'), E.echo);
+  await undoFromOwner();
+
+  assert.equal(sent('workspace/executeCommand').length, 0);
+  assert.equal(sent('textDocument/didOpen', uri).length, 1);
+  assert.ok(!E.buffers.some((b: { file?: string }) => b.file === virtual));
+  assert.deepEqual(readdirSync(root, { recursive: true }).sort(), diskBefore);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(readFileSync(sibling, 'utf8'), declarations);
+});
