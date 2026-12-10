@@ -464,13 +464,16 @@ test('fenced documents can read a read-only source; masking or a sibling file co
   assert.equal(b.text, '~~~python\nabc\n~~~\n');
 });
 test('fenced reads cannot bypass file/process policy and writes never go to the Markdown server', async t => {
+  const markdown = fake(1, { mode: 'markdown-mode', name: 'fake-markdown' });
   const b = fencedNote('fenced policy', '~~~python\nabc\n~~~\n');
+  await run('eglot', b);
   b.pt = b.text.indexOf('abc');
   const v = Ed.makeFenceExcerpt(b, b.pt, 'policy');
-  for (const display of [b, v]) {
-    await assert.rejects(async () => run('eglot-rename', display, ['bad']), /disabled in code fences/);
-    await assert.rejects(async () => run('eglot-code-actions', display), /disabled in code fences/);
-  }
+  // An unprojected call at the Markdown source cannot fall through to its server.
+  await assert.rejects(async () => run('eglot-rename', b, ['bad']), /run this command in the code fence/i);
+  await assert.rejects(async () => run('eglot-code-actions', b), /run this command in the code fence/i);
+  assert.deepEqual(markdown.of('textDocument/rename'), []);
+  assert.deepEqual(markdown.of('textDocument/codeAction'), []);
   const before = proc.calls.length, real = b.file;
   const remote = Ed.hooks.remoteFiles;
   Ed.hooks.remoteFiles = { isPath: (p: string | null) => p?.startsWith('/ssh:') ?? false };

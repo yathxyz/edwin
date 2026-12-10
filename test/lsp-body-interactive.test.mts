@@ -29,6 +29,7 @@ process.stdin.on('data', data => {
     buf = buf.subarray(head + 4 + length);
     if (m.method === 'initialize') send(m.id, { capabilities: {
       textDocumentSync: JSON.parse(fs.readFileSync(answers, 'utf8')).sync ?? 1, hoverProvider: true, signatureHelpProvider: {}, completionProvider: {},
+      documentFormattingProvider: true, documentRangeFormattingProvider: true,
     } });
     else if (m.method === 'exit') process.exit(0);
     else if (m.method === 'test/reply') {
@@ -201,11 +202,16 @@ for (const focused of [false, true]) {
     assert.equal(note.text, exact);
 
     const edit = { range: range(0, 0, 5), newText: 'outside prefix' };
+    answer({ [COMPLETE]: [{ label: 'print', textEdit: edit }] });
+    await command('completion-at-point');
+    await key('RET');
+    assert.match(E.echo, /around where it was asked/);
+    assert.equal(note.text, exact);
+
     for (const result of [
-      [{ label: 'print', textEdit: edit }],
-      [{ label: 'print', additionalTextEdits: [edit] }],
+      [{ label: 'print', additionalTextEdits: [{ range: edit.range }] }],
       [{ label: 'print', command: { title: 'server write', command: 'server-write' } }],
-      [{ label: 'print', insertText: '${1:snippet}', insertTextFormat: 2 }],
+      [{ label: 'print', insertText: 'print', insertTextMode: 2 }],
       { items: [{ label: 'print' }], itemDefaults: { editRange: edit.range } },
     ]) {
       answer({ [COMPLETE]: result });
@@ -214,11 +220,13 @@ for (const focused of [false, true]) {
       assert.match(E.corfu?.cands[0].ann ?? '', /read-only/);
       await key('RET');
       assert.match(E.echo, /read-only/);
+      if (Array.isArray(result) && 'command' in result[0]) assert.match(E.echo, /server commands are not run/);
       assert.equal(note.text, exact);
     }
     assert.equal(sent('workspace/executeCommand').length, 0);
 
-    answer({ [COMPLETE]: [{ label: 'print' }] });
+    const column = 'value = "😀"; '.length;
+    answer({ [COMPLETE]: [{ label: 'print', textEdit: { range: range(0, column, column + 3), newText: 'print' } }] });
     note.readOnly = true;
     await command('completion-at-point');
     assert.equal(E.corfu?.cands[0].text, 'print', 'showing a candidate does not require writability');
@@ -253,6 +261,110 @@ for (const focused of [false, true]) {
     await key('RET');
     assert.equal(note.text, 'Changed prose\n' + exact.replace('priNT', 'prixChosenNT'));
     await key('ESC');
+  });
+
+  test(`${surface}: snippet InsertReplaceEdit with out-of-order imports is one CRLF-preserving body edit`, async () => {
+    const code = ['# start', 'value = "😀"; priNT', '# end'], name = `snippet-${surface}`;
+    const { note, b, place } = await noteCase(name, false, code);
+    const raw = ['Prose', '> - ~~~python', '>   ' + code[0], '  >   ' + code[1], '>   ' + code[2], '>   ~~~', 'Tail', ''].join('\r\n');
+    note.text = raw; // Visiting decodes CRLF; exercise CRLF in the wire text and physical source.
+    place('priNT', 3);
+    const observer = Ed.makeFenceExcerpt(note, note.pt, `Observer ${surface}`);
+    if (focused) await command('markdown-edit-code-body');
+    const active = focused ? E.current : b;
+    active.pt = active.text.indexOf('priNT') + 3;
+    const start = 'value = "😀"; '.length;
+    answer({ [COMPLETE]: [{
+      label: 'print', insertTextFormat: 2,
+      textEdit: {
+        insert: range(1, start, start + 3), replace: range(1, start, start + 5),
+        newText: 'print(${2:right}, ${1:left}, $1)\r\n$0done()',
+      },
+      additionalTextEdits: [
+        { range: range(2, 0, 0), newText: 'import late\r\n' },
+        { range: range(0, 0, 0), newText: 'import early\r\n' },
+      ],
+    }] });
+    await command('completion-at-point');
+    assert.equal(E.corfu?.cands[0].text, 'print');
+    const request = sent(COMPLETE).at(-1)!;
+    const uri = request.textDocument!.uri;
+    assert.deepEqual(request.position, pos(1, start + 3));
+    assert.equal(sent('textDocument/didOpen', uri).at(-1)?.textDocument?.text, code.join('\r\n'));
+    Ed.feedKey('RET');
+    await until(() => E.mini?.prompt === 'Snippet field 1 (left): ', 'first snippet field');
+    await key('z');
+    await key('RET');
+    assert.equal(E.mini?.prompt, 'Snippet field 2 (right): ');
+    assert.equal(note.text, raw, 'neither the main edit nor imports are published while fields are open');
+    await key('RET');
+
+    const logical = ['import early', '# start', 'value = "😀"; print(right, z, z)', 'done()NT', 'import late', '# end'].join('\r\n');
+    assert.equal(observer.text, logical, 'the second view observes the whole transaction');
+    assert.equal(note.text, raw.replace('>   # start', '>   import early\r\n>   # start')
+      .replace('priNT', 'print(right, z, z)\r\n>   done()NT').replace('>   # end', '>   import late\r\n>   # end'), E.echo);
+    assert.equal(active.pt, active.text.indexOf('done()NT'), 'point is at $0, adjusted for preceding imports and CRLF');
+    assert.equal(existsSync(fileURLToPath(uri)), false);
+    await command('undo');
+    assert.equal(note.text, raw, 'one undo restores the exact note, including quote prefixes and endings');
+    assert.equal(observer.text, code.join('\r\n'));
+  });
+
+  test(`${surface}: completion rejects overlapping and invalid edits without an import or partial replacement`, async () => {
+    const { note, place } = await noteCase(`invalid-completion-${surface}`, focused, ['"😀"; priNT', '# end']);
+    const exact = note.text, ver = note.ver, start = '"😀"; '.length;
+    const edit = { range: range(0, start, start + 3), newText: 'print' };
+    const extra = { range: range(1, 0, 0), newText: 'import io\n' };
+    for (const [textEdit, additional, reason] of [
+      [edit, [{ range: range(0, start + 1, start + 2), newText: '?' }, extra], /overlap/],
+      [edit, [extra, extra], /overlap/],
+      [edit, [extra, { range: range(2, 0, 0), newText: 'prose?' }], /invalid range|last line/],
+      [edit, [extra, { range: range(0, 2, 3), newText: '?' }], /invalid range|UTF-16/],
+      [{ newText: 'print', insert: edit.range, replace: range(0, start + 1, start + 5) }, [extra], /prefix of its replace range/],
+    ] as const) {
+      place('priNT', 3);
+      answer({ [COMPLETE]: [{ label: 'print', textEdit, additionalTextEdits: additional }] });
+      await command('completion-at-point');
+      assert.equal(E.corfu?.cands[0].text, 'print');
+      await key('RET');
+      assert.match(E.echo, reason);
+      assert.equal(note.text, exact);
+      assert.equal(note.ver, ver, 'reject before publishing any source revisions');
+    }
+    answer({ [COMPLETE]: [{ label: 'print', insertTextFormat: 2, insertText: 'p\r$0\nr', additionalTextEdits: [extra] }] });
+    await command('completion-at-point');
+    await key('RET');
+    assert.match(E.echo, /tabstop splits/);
+    assert.equal(note.ver, ver);
+  });
+
+  test(`${surface}: a pending snippet cannot edit another identical occurrence`, async () => {
+    const { note } = await noteCase(`wrong-completion-${surface}`, false, ['pri!']);
+    const exact = note.text + note.text;
+    note.text = exact;
+    const first = exact.indexOf('pri!') + 3, second = exact.lastIndexOf('pri!') + 3;
+    note.pt = first;
+    const other = focused ? Ed.makeFenceExcerpt(note, second, `Wrong ${surface}`) : note;
+    if (focused) {
+      await command('markdown-edit-code-body');
+      E.current.pt = 3;
+    }
+    answer({ [COMPLETE]: [{
+      label: 'print', insertText: '${1:field}$0', insertTextFormat: 2,
+      additionalTextEdits: [{ range: range(0, 4, 4), newText: ' # import' }],
+    }] });
+    await command('completion-at-point');
+    Ed.feedKey('RET');
+    await until(() => E.mini?.prompt === 'Snippet field 1 (field): ', 'snippet field over original occurrence');
+    if (focused) {
+      other.pt = 3;
+      Ed.setWindowBuffer(other, E.sel);
+    } else note.pt = second;
+    await key('x');
+    await key('RET');
+    assert.equal(E.mini, null);
+    assert.match(E.echo, /changed|cancelled/i);
+    assert.equal(note.text, exact, 'neither the original occurrence nor the second one may be edited');
   });
 }
 
@@ -528,4 +640,91 @@ test('real-file hover refuses unsent changes instead of mixing the caret and did
   Ed.applyOps(b, [[0, 1, '']]); b.pt = 3;
   await command('eldoc');
   assert.deepEqual(sent(HOVER, u).at(-1)?.position, pos(0, 3));
+});
+
+const FORMAT = 'textDocument/formatting', REGION = 'textDocument/rangeFormatting';
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  test(`${surface}: LSP formatting preserves the note's actual CRLF and nonuniform quote/list prefixes`, async () => {
+    await Ed.lsp.shutdownAll();
+    Ed.deleteOtherWindows(E.sel);
+    answer({});
+    Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+    const raw = ['Prose 😀', '> - ~~~python', '>   a="😀"', '  >   b=2', '>   ~~~', 'Tail', ''].join('\r\n');
+    const note = L.call('find-file', [put(`format-${surface}.md`, raw)]);
+    // Visiting decodes CRLF; exercise CRLF in the actual logical document too.
+    note.text = raw;
+    note.pt = raw.indexOf('b=2');
+    const sibling = Ed.makeFenceExcerpt(note, note.pt, `Observer ${surface}`);
+    if (focused) await command('markdown-edit-code-body');
+    const b = E.current;
+    assert.equal(sibling.text, 'a="😀"\r\nb=2');
+    answer({ [FORMAT]: [
+      { range: range(1, 1, 2), newText: ' = ' },
+      { range: range(0, 1, 2), newText: ' = ' },
+    ] });
+    await command('eglot-format-buffer');
+    assert.equal(note.text, raw.replace('a=', 'a = ').replace('b=', 'b = '), E.echo);
+    assert.equal(sibling.text, 'a = "😀"\r\nb = 2');
+    await command('undo');
+    assert.equal(note.text, raw, 'one undo restores both original physical rows');
+    assert.equal(sibling.text, 'a="😀"\r\nb=2');
+    answer({ [FORMAT]: [{ range: { start: pos(0, 0), end: pos(1, 3) }, newText: 'a = "😀"\nb = 2' }] });
+    await command('eglot-format-buffer');
+    assert.equal(note.text, raw.replace('a=', 'a = ').replace('b=', 'b = '), 'whole-body LF response must not normalize the note');
+    await command('undo');
+    assert.equal(note.text, raw);
+
+    const select = () => { b.pt = b.text.indexOf('b=2') + 1; b.mark = b.pt + 1; b.markActive = true; };
+    select();
+    const before = note.ver;
+    // The change after trimming would fit, but the specified range does not.
+    answer({ [REGION]: [{ range: range(1, 0, 3), newText: 'b = 2' }] });
+    await command('eglot-format-region');
+    assert.equal(note.ver, before, E.echo);
+    assert.match(E.echo, /outside the accessible fence range/i);
+    select();
+    answer({ [REGION]: [{ range: range(1, 1, 2), newText: ' = ' }] });
+    await command('eglot-format-region');
+    assert.deepEqual(sent(REGION).at(-1)?.range, range(1, 1, 2));
+    assert.equal(note.text, raw.replace('b=2', 'b = 2'), E.echo);
+    await command('undo');
+    assert.equal(note.text, raw);
+
+    const ver = note.ver;
+    for (const [invalid, reason] of [
+      [{ range: range(0, 4, 5), newText: '?' }, /UTF-16/], // inside 😀
+      [{ range: range(0, 99, 99), newText: 'x' }, /UTF-16/],
+      [{ range: range(1, 0, 2), newText: 'three' }, /overlap/],
+      [{ range: range(0, 0, 0), newText: '~~~\r\n' }, /fence|delimiter/i],
+    ] as const) {
+      answer({ [FORMAT]: [{ range: range(1, 1, 2), newText: ' = ' }, invalid] });
+      await command('eglot-format-buffer');
+      assert.equal(note.ver, ver, E.echo);
+      assert.equal(note.text, raw);
+      assert.match(E.echo, reason);
+    }
+    note.readOnly = true;
+    answer({ [FORMAT]: [{ range: range(1, 1, 2), newText: ' = ' }] });
+    await command('eglot-format-buffer');
+    assert.equal(note.ver, ver);
+    assert.match(E.echo, /read.only/i);
+  });
+}
+
+test('checked publication revalidates the allocated URI after source edit hooks', async () => {
+  const { note } = await noteCase('format-commit-collision', true, ['code']);
+  await command('eglot');
+  const conn = Ed.lsp.sessionOf(E.current);
+  await Ed.lsp.ready(conn);
+  const doc = sent('textDocument/didOpen').at(-1)!.textDocument!;
+  const exact = note.text, orig = Ed.hooks.checkEdit;
+  Ed.hooks.checkEdit = () => writeFileSync(fileURLToPath(doc.uri), 'real file at allocated path');
+  try {
+    answer({ [FORMAT]: [{ range: range(0, 0, 4), newText: 'changed' }] });
+    await command('eglot-format-buffer');
+    assert.ok(existsSync(fileURLToPath(doc.uri)), 'collision occurred between planning and publication');
+    assert.equal(note.text, exact, E.echo);
+    assert.equal(sent('textDocument/didClose', doc.uri).length, 1);
+  } finally { Ed.hooks.checkEdit = orig; }
 });

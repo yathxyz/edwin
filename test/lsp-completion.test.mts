@@ -162,11 +162,11 @@ const range = (l1: number, c1: number, l2: number, c2: number) => ({ start: pos(
 const items = (list: unknown) => ({ 'textDocument/completion': { result: list } });
 const HANG = { 'textDocument/completion': 'hang' };
 
-test('initialize says what the client asks for: completion, no snippets, the context', async () => {
+test('initialize asks for completion snippets, insert/replace ranges and trigger context', async () => {
   const f = fake();
   await open(project('caps', { 'a.fake': 'x\n' })['a.fake']);
   const td = f.of('initialize')[0].capabilities.textDocument;
-  assert.deepEqual(td.completion, { completionItem: { snippetSupport: false }, contextSupport: true });
+  assert.deepEqual(td.completion, { completionItem: { snippetSupport: true, insertReplaceSupport: true }, contextSupport: true });
   assert.ok(td.hover && td.rename, 'the other requests are still asked for');
 });
 

@@ -1219,6 +1219,7 @@ type EcExcerptDraft = {
   bounds: EdFenceBody; body: EdTextViewRange;
   close: number; terminator: string; ops: EdAppliedOp[]; units: number;
   rollback: () => void;
+  validate?: () => void;
   published?: () => void;
   materialization?: EcMaterialization;
   boundaries?: Map<number, EcSpliceBoundary>;
@@ -1359,15 +1360,6 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
     return denyExcerpt(c.view, 'The text to replace in the fence view no longer matches.');
 
   const parts = ins.split('\n'), final = parts.length - 1;
-  if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
-    // Both sides of the splice are complete rows. Keep the surviving right
-    // row outside the edit, including its original prefix if it has one.
-    let rows = '';
-    for (let k = 0; k < final; k++) rows += prefix + parts[k] + '\n';
-    stageSourceSplice(c, d, r.start + a.start, z.start - a.start, rows);
-    (d.boundaries ??= new Map()).set(d.ops.length - 1, 'row-starts');
-    return removed;
-  }
   const oldPrefix = rope.slice(r.start + a.start, aSource);
   // Splitting at a nonempty line's start leaves the existing text and its
   // original spelling of the prefix together on the right.
@@ -1383,6 +1375,19 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
     const row = original + leading + (minIndent ? code : code.slice(0, limit)) + rest;
     return fenceLinePrefix(row, prefix, minIndent, quotePadding) === original.length ? original : prefix;
   };
+  if (!term && pos === a.logical && last === z.logical && (!ins || parts[final] === '')) {
+    // Both sides are complete rows. Preserve the surviving right row, and
+    // in a checked batch retain the prefix spelling of each replaced row.
+    let rows = '';
+    for (let k = 0; k < final; k++) {
+      const l = d.validate && i + k < j ? m.at(i + k) : null;
+      const head = l ? spellPrefix(rope.slice(r.start + l.start, r.start + l.source), '', parts[k], false) : prefix;
+      rows += head + parts[k] + '\n';
+    }
+    stageSourceSplice(c, d, r.start + a.start, z.start - a.start, rows);
+    (d.boundaries ??= new Map()).set(d.ops.length - 1, 'row-starts');
+    return removed;
+  }
   const firstPrefix = term || rightEdge ? prefix : pos === a.logical
     ? spellPrefix(oldPrefix, '', parts[0], !final)
     : minIndent && oldPrefix !== prefix ? spellPrefix(oldPrefix, rope.slice(aSource, from), parts[0], !final) : oldPrefix;
@@ -1411,9 +1416,11 @@ function stageProjectedSplice(c: EcExcerptCommand, d: EcExcerptDraft, pos: numbe
   return removed;
 }
 
-function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
+function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[], validate?: () => void) {
   if (c.draft) checkedExcerpt(c);
   const d = c.draft ?? beginExcerptDraft(c), b = c.view;
+  if (d.validate) return denyExcerpt(b, 'Cannot combine a checked fence edit with other edits');
+  d.validate = validate;
   d.published = undefined;
   if (d.move) return denyExcerpt(b, 'Cannot mix undo or redo with edits to a fence view');
   const out: EdAppliedOp[] = [];
@@ -1461,6 +1468,17 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[]) {
     out.push([pos, removed, ins]);
   }
   return out;
+}
+
+// A batch computed against published text cannot consume an earlier private
+// draft. Recheck its external authority after synchronous edit hooks, just
+// before publishing. The mapping, rollback and undo are the ordinary ones.
+function applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void) {
+  if (!b.excerpt || E.editOrigin !== 'local') return signal('user-error', 'Expected a local fence editing command');
+  withExcerptCommand(b, c => {
+    if (c.draft) denyExcerpt(b, 'A checked edit requires an unchanged fence body');
+    stageExcerptOps(c, ops, validate);
+  });
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
   checkExcerptLocation(c);
@@ -4269,6 +4287,7 @@ function finishExcerptCommand(c: EcExcerptCommand) {
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
   for (const [pos, del, ins] of d.ops) hooks.checkEdit?.(source, pos, del.length, ins);
+  d.validate?.();
   checkedExcerpt(c);
   const move = d.move;
   if (move && (localTree(source).tree !== move.tree || move.tree.current !== move.from))
@@ -5976,6 +5995,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  applyCheckedExcerptOps,
   applyCursorEdits,
   applyBufferEdits,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,

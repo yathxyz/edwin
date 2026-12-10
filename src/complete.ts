@@ -181,7 +181,7 @@ function accept() {
   if ((held || b.excerpt) && (!held || held.b !== b || held.ver !== b.ver || held.sourceVer !== b.excerpt?.source?.ver || held.pt !== b.pt ||
       held.window !== E.sel || !Ed.excerptBounds(b) || b.rope.slice(c.start, b.pt) !== c.prefix))
     return signal('user-error', 'Completion cancelled: the fence or point changed');
-  if (pick.apply) { pick.apply(b); return; }
+  if (pick.apply) return pick.apply(b);
   Ed.replaceText(b, c.start, b.pt, pick.text); b.pt = c.start + pick.text.length;
 }
 /* A language server's candidates, set by lsp.ts. typed, after a key typed while corfu-auto is on: whether it
@@ -205,13 +205,13 @@ function atPoint(b: EdBuffer): boolean | Promise<boolean> {
   }) : local();
 }
 CMD('completion-at-point', '', '', "Complete the word before point from this buffer's language server, else from the open buffers and the global names, or a path from the saved file names (TAB, C-SPC).", async () => {
-  if (E.corfu) { accept(); return false; }
+  if (E.corfu) { await accept(); return false; }
   if (!await atPoint(cur())) signal('user-error', 'No completions');
   return false;
 });
 CMD('corfu-next', '', '', 'Highlight the next completion.', () => { const c = E.corfu; if (c) c.index = (c.index + 1) % c.cands.length; return false; });
 CMD('corfu-previous', '', '', 'Highlight the previous completion.', () => { const c = E.corfu; if (c) c.index = (c.index - 1 + c.cands.length) % c.cands.length; return false; });
-CMD('corfu-insert', '', '', 'Insert the highlighted completion.', () => { accept(); return false; });
+CMD('corfu-insert', '', '', 'Insert the highlighted completion.', async () => { await accept(); return false; });
 CMD('corfu-quit', '', '', 'Close the completion popup.', () => { close(); return false; });
 
 /* Keys while the popup is open. Other keys close it and are handled as usual. */

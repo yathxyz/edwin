@@ -42,21 +42,22 @@
    Workspace edits and rename (docs/steps.md, "Workspace edits and rename"): every target must already be
    synced to this server, writable and unchanged since the request, with the same local file identity.
    All ranges are checked before changing any buffer. Each buffer's part is one batch and undo step;
-   no file is visited or saved by the edit.
+   no file is visited or saved by the edit. From a fence only that occurrence can be edited.
 
    Completion (docs/steps.md, "Completion"): the server's items in complete.ts's popup, before the words and file
    names. While typing, once a word has corfu-auto-prefix characters, the server is asked after timing.completion
    with no further key, one request at a time, cancelled by the next key; the keys never wait for it. Its answer
    is filtered again as the word grows, asked again only when the server says it is incomplete. TAB and C-SPC ask
    and wait (C-g quits). In ordinary files an item goes in with its textEdit and additionalTextEdits, all or none,
-   one undo step; a snippet as its plain text. In a fence only an explicitly selected plain item may replace the
-   local prefix; server edits, snippets and commands are read-only.
+   one undo step; a snippet as its plain text. In a fence, a selected completion applies to the logical body
+   in one checked edit, after reading any numbered snippet fields; server commands remain read-only.
 
    Code actions (docs/steps.md, "Code actions"): eglot-code-actions asks the buffer's server for the actions at point
    or of the region, with the diagnostics there, and carries out the one chosen; eglot-code-action-quickfix asks for
    quick fixes alone and carries out a single one at once. An action's workspace edit is applied as a rename's is.
-   Its command is run by the server (workspace/executeCommand) only when the server lists it and the user says
-   yes. Independent workspace/applyEdit requests are always refused. Nothing a server names is run here.
+   In an ordinary file, its command is run by the server (workspace/executeCommand) only when the server lists
+   it and the user says yes; a fence action with a command is refused. Independent workspace/applyEdit requests
+   are always refused.
 
    Symbols (docs/steps.md, "Symbols"): consult-imenu in a buffer whose server gives document symbols lists the
    server's (textDocument/documentSymbol), else the buffer's own definitions as before; consult-eglot-symbols (SPC p
@@ -431,7 +432,7 @@ function initializeParams(s: Session) {
         hover: { contentFormat: ['plaintext', 'markdown'] },
         signatureHelp: { signatureInformation: { documentationFormat: ['plaintext', 'markdown'], parameterInformation: { labelOffsets: true }, activeParameterSupport: true } },
         publishDiagnostics: { versionSupport: true },
-        completion: { completionItem: { snippetSupport: false }, contextSupport: true },
+        completion: { completionItem: { snippetSupport: true, insertReplaceSupport: true }, contextSupport: true },
         codeAction: { codeActionLiteralSupport: { codeActionKind: { valueSet: ACTION_KINDS } }, isPreferredSupport: true },
         documentSymbol: { hierarchicalDocumentSymbolSupport: true, symbolKind },
       },
@@ -628,6 +629,8 @@ function position(t: string, p: number) {
   return { line, character: p - start };
 }
 const isHigh = (c: number) => (c & 0xfc00) === 0xd800, isLow = (c: number) => (c & 0xfc00) === 0xdc00;
+const textGap = (t: string, p: number) => Number.isSafeInteger(p) && p >= 0 && p <= t.length &&
+  !(isHigh(t.charCodeAt(p - 1)) && isLow(t.charCodeAt(p))) && !(t.charCodeAt(p - 1) === 13 && t.charCodeAt(p) === 10);
 /* The one change that makes OLD into NEW: the range of OLD between their common prefix and suffix, and NEW's text
    there. Neither end splits a surrogate pair or a \r\n. */
 function change(old: string, now: string) {
@@ -698,7 +701,7 @@ function flush(b: EdBuffer) {
   const changes = d.sync.change === 2 ? [change(d.text, text)] : [{ text }];
   const version = h ? d.sent + 1 : ver;
   try { d.s.conn!.notify('textDocument/didChange', { textDocument: { uri: d.uri, version }, contentChanges: changes }); d.text = text; d.sent = version; }
-  catch (e) { /* lost: it is opened again on the next start */ }
+  catch (e) { if (h) d.checked = -1; /* not a sent snapshot; retry before the next request */ }
 }
 function scheduleChange(b: EdBuffer, d: Doc) {
   if (!d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
@@ -1227,7 +1230,7 @@ async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable
   if (!(s.capabilities || {})[cap]) return signal('user-error', `${s.name} gives no ${what}`);
   return s;
 }
-interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: () => boolean }
+interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: (checkPoint?: boolean) => boolean }
 function readTarget(b: EdBuffer, create = true): ReadTarget {
   const body = bodyFor(b, create), surface = Ed.inlineSource(b) ?? b;
   const point = () => body && !surface.excerpt ? Ed.excerptPoint(body.view, surface.pt) : surface.pt;
@@ -1235,9 +1238,9 @@ function readTarget(b: EdBuffer, create = true): ReadTarget {
   if (pt === null || create && b.excerpt && !body) return signal('user-error', 'Point is outside the logical fence body');
   const ver = (body?.view ?? b).ver, frame = E.frame, window = E.sel, generation = Ed.inputGeneration();
   const s = body?.s ?? ofBuffer.get(b), gen = s?.gen;
-  return { b, body, pt, valid: () => window === E.sel && frame === E.frame && window?.buffer === surface &&
+  return { b, body, pt, valid: (checkPoint = true) => window === E.sel && frame === E.frame && window?.buffer === surface &&
     generation === Ed.inputGeneration() && (cur() === surface || Ed.inlineSource(cur()) === surface) &&
-    (body?.view ?? b).ver === ver && s?.gen === gen && !!s && ofBuffer.get(body?.view ?? b) === s && point() === pt &&
+    (body?.view ?? b).ver === ver && s?.gen === gen && !!s && ofBuffer.get(body?.view ?? b) === s && (!checkPoint || point() === pt) &&
     (!body || !!Ed.excerptBounds(body.view) && (!surface.excerpt || !!Ed.excerptBounds(surface)) && bodyHandles.get(body.path) === body) };
 }
 async function askRead(t: ReadTarget, method: string, cap: string, what: string, params: Record<string, unknown> = {}, wait = quittable) {
@@ -1251,8 +1254,7 @@ async function askRead(t: ReadTarget, method: string, cap: string, what: string,
   if (t.body && (!d || !bodyCurrent(t.body, d))) return signal('user-error', 'The server cannot sync this unsaved fence document');
   if (!t.body) checkSentText(b, d);
   const text = d ? d.text : b.text, p = t.pt;
-  if (t.body && (p < 0 || p > text.length || (isHigh(text.charCodeAt(p - 1)) && isLow(text.charCodeAt(p))) ||
-      (text.charCodeAt(p - 1) === 13 && text.charCodeAt(p) === 10))) return signal('user-error', 'Point is not an LSP text boundary');
+  if (t.body && !textGap(text, p)) return signal('user-error', 'Point is not an LSP text boundary');
   const sent = d?.sent;
   try {
     const res = await wait(s.conn!.request(method, { textDocument: { uri: d?.uri ?? fileUri(b) }, position: position(text, p), ...params }, { timeout: timing.request }));
@@ -2158,10 +2160,14 @@ const refuse = (why: string): never => signal('user-error', `The server's edit i
 /* The files of a WorkspaceEdit, as documentChanges (preferred when both are given) or changes give them. A
    resource operation (creating, renaming or deleting a file: never offered), a document that is no file, one
    named twice, a malformed edit and an edit past the bounds refuse the whole edit. */
-function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
+function fileEdits(edit: unknown, nm: (p: string) => string, body?: BodyEdit): FileEdit[] {
   if (edit === null || edit === undefined) return [];
   if (typeof edit !== 'object') return refuse('it is not a workspace edit');
   const o = edit as { documentChanges?: unknown; changes?: unknown };
+  if (body && (Array.isArray(edit) || o.documentChanges !== undefined &&
+      (!Array.isArray(o.documentChanges) || o.changes !== undefined) ||
+      o.changes !== undefined && (!o.changes || typeof o.changes !== 'object' || Array.isArray(o.changes))))
+    return refuse('malformed or ambiguous workspace edit for the fence');
   const parts: { uri: unknown; version: unknown; edits: unknown }[] = [];
   if (Array.isArray(o.documentChanges)) {
     for (const dc of o.documentChanges) {
@@ -2180,14 +2186,19 @@ function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
   for (const p of parts) {
     const path = typeof p.uri === 'string' ? pathOf(p.uri) : null;
     if (!path) return refuse(`${typeof p.uri === 'string' ? cut(clean(p.uri), 200) : 'a document'} is not a file`);
-    if (reservedBodyPath(path)) return refuse('fence documents are read-only to language servers');
+    if (body ? path !== body.h.path : reservedBodyPath(path))
+      return refuse(body ? `it targets another document (${nm(path)}). Run a project-wide rename from an actual code file`
+                         : 'a fence document cannot be edited from another document');
     if (seen.has(path)) return refuse(`it names ${nm(path)} twice`);
     seen.add(path);
     if (p.version !== null && p.version !== undefined && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
     if (!Array.isArray(p.edits)) return refuse(`its edits of ${nm(path)} are not a list`);
     if ((n += p.edits.length) > EDIT_EDITS_MAX) return refuse(`it makes more than ${EDIT_EDITS_MAX} edits`);
+    if (body && n > 2048) return refuse('too many fence edits');
     const edits: FileEdit['edits'] = [];
     for (const e of p.edits) {
+      if (body && e && typeof e === 'object' && ('annotationId' in e || 'snippet' in e))
+        return refuse('annotated or interactive workspace text edits are not supported in a fence');
       const r = e && typeof e === 'object' ? (e as { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } } }).range : undefined;
       const text = e && typeof e === 'object' ? (e as { newText?: unknown }).newText : undefined;
       const st = r && typeof r === 'object' ? r.start : undefined, en = r && typeof r === 'object' ? r.end : undefined;
@@ -2201,15 +2212,32 @@ function fileEdits(edit: unknown, nm: (p: string) => string): FileEdit[] {
 
 /* Validate against real line ends, rejecting out-of-bounds and surrogate-interior positions rather than
    translating them to a different edit. Trim only unchanged, whole characters and keep insertion order. */
-function opsOf(t: string, fe: FileEdit, nm: (p: string) => string): EdEditOp[] | string {
+function opsOf(t: string, fe: FileEdit, nm: (p: string) => string, bounds?: readonly [number, number], formatEol?: string): EdEditOp[] | string {
   const { at, lines } = offsetsIn(t);
   const es: { s: number; e: number; text: string; i: number }[] = [];
+  let newUnits = 0;
   for (const [i, x] of fe.edits.entries()) {
     if (x.start.line >= lines || x.end.line >= lines) return `an edit of ${nm(fe.path)} is past its last line, ${lines}`;
     if (byPlace(x.end, x.start) < 0) return `an edit of ${nm(fe.path)} ends before it starts`;
     const s = at(x.start.line, x.start.character, true), e = at(x.end.line, x.end.character, true);
     if (s < 0 || e < 0) return `an edit of ${nm(fe.path)} has an invalid UTF-16 position`;
-    es.push({ s, e, text: x.text, i });
+    if (bounds) {
+      if (s < bounds[0] || e > bounds[1]) return 'an edit is outside the accessible fence range';
+      if ((newUnits += x.text.length) > 2 * 1024 * 1024) return 'the fence edit is too large';
+      if (!x.text.isWellFormed()) return 'the replacement contains an invalid UTF-16 sequence';
+    }
+    let text = x.text;
+    if (formatEol && /[\r\n]/.test(text)) {
+      // Formatters often return LF even for CRLF input. Keep the endings of
+      // replaced rows in order. New rows inherit the local line ending.
+      let row = x.start.line;
+      text = text.replace(/\r\n|[\r\n]/g, () => {
+        const next = row + 1 < lines ? at(row + 1, 0) : -1;
+        if (row < x.end.line) row++;
+        return next < 0 ? formatEol : t.charCodeAt(next - 1) === 10 && t.charCodeAt(next - 2) === 13 ? '\r\n' : t[next - 1];
+      });
+    }
+    es.push({ s, e, text, i });
   }
   /* by place; at one place an insertion first, then the server's order */
   es.sort((a, c) => a.s - c.s || (a.e === a.s ? 0 : 1) - (c.e === c.s ? 0 : 1) || a.i - c.i);
@@ -2227,6 +2255,89 @@ function opsOf(t: string, fe: FileEdit, nm: (p: string) => string): EdEditOp[] |
   }
   return ops;
 }
+
+/* The read target can follow an unchanged body after intervening prose edits.
+   A write cannot: capture the source revision before waiting even for startup.
+   Doc is mutable; keep the version and text that actually went on the wire. */
+interface BodyEdit {
+  target: ReadTarget; h: BodyHandle; view: EdBuffer; ownerVer: number;
+  doc: Doc; version: number; text: string;
+  access: EdBuffer['restriction'];
+}
+async function captureBodyEdit(target: ReadTarget, cap: string, what: string, ownerVer = target.body?.owner.ver, wait = quittable): Promise<BodyEdit> {
+  const { body: h, b: view } = target;
+  if (!h || ownerVer === undefined || view.excerpt?.source !== h.owner) return refuse('invoke this command inside the editable fence body');
+  const access = view.restriction && { ...view.restriction };
+  await readyFor(h.view, cap, what, wait);
+  if (!target.valid() || h.owner.ver !== ownerVer) return refuse('its fence, source, point or window changed');
+  flush(h.view);
+  const doc = docs.get(h.view);
+  if (!doc || !bodyCurrent(h, doc)) return refuse('its fence document is no longer synchronized');
+  if (!textGap(doc.text, target.pt)) return refuse('point is not on an LSP text boundary');
+  const t = { target, h, view, ownerVer, access, doc, version: doc.sent, text: doc.text };
+  checkBodyEdit(t);
+  return t;
+}
+function checkBodyEdit(t: BodyEdit, view = t.view, checkPoint = true) {
+  if (checkPoint && (view.restriction?.s !== t.access?.s || view.restriction?.e !== t.access?.e))
+    refuse('the accessible fence range changed');
+  if (view !== t.view || view.excerpt?.source !== t.h.owner || t.ownerVer !== t.h.owner.ver ||
+      !t.target.valid(checkPoint) || !Ed.excerptBounds(view) || t.version !== t.doc.sent || !bodyCurrent(t.h, t.doc))
+    refuse('its fence, source, point, window or document version changed');
+}
+async function requestBodyEdit(t: BodyEdit, method: string, params: Record<string, unknown>, wait = quittable): Promise<unknown> {
+  checkBodyEdit(t);
+  const res = await wait(t.h.s.conn!.request(method, { ...params, textDocument: { uri: t.doc.uri } }, { timeout: timing.request }));
+  checkBodyEdit(t);
+  return res;
+}
+
+/* The only server-to-fence writer. Check the original ranges (not just the
+   trimmed diff) before staging anything. The usual projection transaction
+   checks the physical encoding and final delimiter pairing and owns undo. */
+interface BodyFormat { span?: readonly [number, number]; eol: string }
+function applyBodyWorkspaceEdit(t: BodyEdit, edit: unknown, view = t.view, format?: BodyFormat): number {
+  checkBodyEdit(t, view);
+  if (cur() !== view || globalThis.EdCursors?.replaying()) return refuse('the fence is not the active editing target');
+  Ed.checkRO(view);
+  const nm = (p: string) => p === t.h.path ? 'this fence' : cut(clean(p), 200);
+  const files = fileEdits(edit, nm, t);
+  if (!files.length) return 0;
+  const [file] = files; // only the exact allocated path was allowed, at most once
+  if (file.version !== null && file.version !== t.version) return refuse(`stale fence document version ${file.version}; expected ${t.version}`);
+  const q = view.restriction, within = format?.span;
+  const limits: [number, number] = [Math.max(q?.s ?? 0, within?.[0] ?? 0), Math.min(q?.e ?? t.text.length, within?.[1] ?? t.text.length)];
+  const ops = opsOf(t.text, file, nm, limits, format?.eol);
+  if (typeof ops === 'string') return refuse(ops);
+  if (ops.length) Ed.applyCheckedExcerptOps(view, ops, () => checkBodyEdit(t, view, false));
+  return ops.length;
+}
+function applyBodyEdits(t: BodyEdit, edits: unknown, view = t.view, format?: BodyFormat) {
+  return applyBodyWorkspaceEdit(t, { changes: { [t.doc.uri]: edits } }, view, format);
+}
+
+async function formatBody(region: boolean) {
+  const b = cur();
+  if (!b.excerpt) return signal('user-error', 'LSP fence formatting requires an editable code body; use format-buffer for a file');
+  Ed.checkRO(b);
+  const span = region ? actionRange(b) : undefined;
+  if (span && (span[0] === span[1] || b.visual === 'block')) return refuse('select one continuous range of code to format');
+  const t = await captureFenceWrite(b, region ? 'documentRangeFormattingProvider' : 'documentFormattingProvider', 'formatting');
+  if (span && !span.every(p => textGap(t.text, p))) return refuse('the formatting range is not on LSP text boundaries');
+  const width = Number(Ed.localValue(b, 'tab-width'));
+  const edits = await requestBodyEdit(t, region ? 'textDocument/rangeFormatting' : 'textDocument/formatting', {
+    options: { tabSize: Number.isSafeInteger(width) && width > 0 ? width : 8, insertSpaces: !Ed.localValue(b, 'indent-tabs-mode') },
+    ...(span && { range: { start: position(t.text, span[0]), end: position(t.text, span[1]) } }),
+  });
+  if (span && actionRange(b).some((p, i) => p !== span[i])) return refuse('the selected range changed');
+  const f = Ed.excerptBounds(b)!;
+  const eol = f.terminator || (t.h.owner.rope.charCodeAt(f.start - 2) === 13 ? '\r\n' : '\n');
+  const n = applyBodyEdits(t, edits ?? [], b, { span, eol });
+  Ed.message(n ? 'Formatted fence code; note not saved' : 'No formatting changes');
+  return false;
+}
+CMD('eglot-format-region', '', '', "Ask the fence's language server to format just the selected code.", () => formatBody(true));
+CMD('eglot-format-buffer', '', '', "Ask the fence's language server to format its logical body, not the Markdown file.", () => formatBody(false));
 
 interface HeldDoc { b: EdBuffer; d: Doc; sent: number; text: string; stamp: string | null }
 interface Held { s: Session; root: string | null; gen: number; paths: Map<string, HeldDoc> }
@@ -2300,14 +2411,37 @@ function identifierAt(b: EdBuffer) {
   while (e < t.length && re.test(t.slice(e, e + 1))) e++;
   return t.slice(s, e);
 }
+/* Enter through the inline dispatcher or a focused excerpt, never edit the note
+   as a whole when invoked programmatically on the source inside a fence. */
+function captureFenceWrite(b: EdBuffer, cap: string, what: string) {
+  if (!b.excerpt) return signal('user-error', 'Run this command in the code fence or its focused excerpt');
+  const ownerVer = b.excerpt.source?.ver;
+  return captureBodyEdit(readTarget(b), cap, what, ownerVer);
+}
+const bodyEditCount = (n: number) => `${n} edit${n === 1 ? '' : 's'} in this fence, not saved`;
+
+/* The interactive rename's lease goes with its name, not in ambient editor state. */
+class RenameOrigin implements SchemeForeign {
+  readonly edit: BodyEdit;
+  constructor(edit: BodyEdit) { this.edit = edit; }
+  __print() { return '#<rename-origin>'; }
+}
 CMD('eglot-rename', async () => {
-  refuseBodyWrite(cur());
   const b = cur(), old = identifierAt(b);
-  return [await Ed.readMini(old ? `Rename ${old} to: ` : 'Rename to: ', old)];
-}, 'NEWNAME', "Rename the identifier at point to NEWNAME. All files in the server's edit must already be synced and unchanged, or none is edited. Each buffer's part is one undo step; nothing is saved.", async ([n]: SchemeValue[]) => {
+  const t = inFenceBody(b) ? new RenameOrigin(await captureFenceWrite(b, 'renameProvider', 'renames')) : null;
+  const name = await Ed.readMini(old ? `Rename ${old} to: ` : 'Rename to: ', old);
+  return t ? [name, t] : [name];
+}, 'NEWNAME', "Rename the identifier at point to NEWNAME. All files in the server's edit must already be synced and unchanged, or none is edited. In a code fence only that fence can be edited; for a project-wide rename, run from an actual code file. Each buffer's part is one undo step; nothing is saved.", async ([n, origin]: SchemeValue[]) => {
   const b = cur(), name = (typeof n === 'string' ? n : '').trim();
-  refuseBodyWrite(b);
   if (!name) return signal('user-error', 'No new name given');
+  if (origin instanceof RenameOrigin || inFenceBody(b)) {
+    const t = origin instanceof RenameOrigin ? origin.edit : await captureFenceWrite(b, 'renameProvider', 'renames');
+    const res = await requestBodyEdit(t, 'textDocument/rename', { position: position(t.text, t.target.pt), newName: name });
+    if (res === null || res === undefined) return signal('user-error', `${t.h.s.name} renames nothing here`);
+    const edits = applyBodyWorkspaceEdit(t, res);
+    Ed.message(edits ? `Renamed to ${cut(clean(name), 200)}: ${bodyEditCount(edits)}` : "Nothing to rename: the server's edit changes nothing");
+    return false;
+  }
   let held: Held | null = null;
   const res = await askAt(b, 'textDocument/rename', 'renameProvider', 'renames', { newName: name }, s => { held = heldBy(s); });
   const s = ofBuffer.get(b);
@@ -2331,7 +2465,10 @@ const ACTION_MAX = 500;
 /* A code action as kept: its title and kind made fit to show, whether the server prefers it, its workspace edit
    (null: none) and its command (null: none): the name the server knows it by and its arguments, given back as they
    came. A bare Command is an action with a command alone. */
-interface CodeAction { title: string; kind: string; preferred: boolean; edit: object | null; command: { name: string; args: unknown[] | undefined } | null }
+interface CodeAction {
+  title: string; kind: string; preferred: boolean; edit: object | null;
+  command: { name: string; args: unknown[] | undefined } | null; blockedCommand?: true;
+}
 
 /* A Command ({title, command, arguments}) as code action requests give it, or null when it is malformed. */
 function commandOf(c: unknown): CodeAction['command'] {
@@ -2341,12 +2478,17 @@ function commandOf(c: unknown): CodeAction['command'] {
 }
 /* One item of a code action answer, or null when it is malformed, disabled, or does nothing (an action whose edit
    would come from codeAction/resolve, which initialize does not offer). */
-function actionOf(it: unknown): CodeAction | null {
+function actionOf(it: unknown, fence: boolean): CodeAction | null {
   if (!it || typeof it !== 'object') return null;
   const o = it as { title?: unknown; kind?: unknown; isPreferred?: unknown; disabled?: unknown; edit?: unknown; command?: unknown };
   if (typeof o.title !== 'string') return null;
   const title = oneLine(o.title, LABEL_MAX);
   if (!title) return null;
+  if (fence && Object.hasOwn(o, 'command')) {
+    if (o.disabled !== undefined && o.disabled !== null) return null;
+    return { title, kind: typeof o.kind === 'string' ? oneLine(o.kind, ANN_MAX) : '', preferred: o.isPreferred === true,
+      edit: null, command: null, blockedCommand: true };
+  }
   if (typeof o.command === 'string') {
     const command = commandOf(o);
     return command && { title, kind: '', preferred: false, edit: null, command };
@@ -2375,15 +2517,22 @@ function diagnosticsIn(b: EdBuffer, lo: number, hi: number): Record<string, unkn
   return p.items.filter(it => it.start.pos <= hi && lo <= it.end.pos).map(it => ({ ...it.d.raw, range: { start: at(it.start.pos), end: at(it.end.pos) } }));
 }
 
+function actionsOf(res: unknown, only: string[] | null, fence = false) {
+  const actions: CodeAction[] = [];
+  /* The kinds asked for alone, as LSP has the client filter them (a bare Command has no kind). */
+  for (const it of Array.isArray(res) ? res : []) {
+    if (actions.length >= ACTION_MAX) break;
+    const a = actionOf(it, fence);
+    if (a && (!only || only.some(k => a.kind === k || a.kind.startsWith(k + '.')))) actions.push(a);
+  }
+  return actions;
+}
+
 /* Ask B's server for the code actions of the range (ONLY: of those kinds alone), point or the region, with the
    diagnostics there. Gives the session, the actions (malformed and disabled ones left out, at most ACTION_MAX) and
    the text the server held of each document when it was asked (heldBy); null when the answer is dropped (the buffer
    killed, no longer current, or out of its server, said). */
-function refuseBodyWrite(b: EdBuffer) {
-  if (inFenceBody(b)) return signal('user-error', 'Language-server writes are disabled in code fences');
-}
 async function askActions(b: EdBuffer, only: string[] | null) {
-  refuseBodyWrite(b);
   const [lo0, hi0] = actionRange(b);
   /* kept as positions that follow edits while the server is waited for */
   const lo = { pos: lo0 }, hi = { pos: hi0 };
@@ -2401,11 +2550,7 @@ async function askActions(b: EdBuffer, only: string[] | null) {
   const s = ofBuffer.get(b);
   if (!E.buffers.includes(b)) return null;
   if (!s || cur() !== b) { Ed.message(`Code actions dropped: ${cut(clean(b.name), 200)} ${s ? 'is no longer the current buffer' : 'left its language server'}`); return null; }
-  const actions: CodeAction[] = [];
-  /* the kinds asked for alone, as LSP has the client filter them (a bare Command has no kind) */
-  const wanted = (a: CodeAction) => !only || only.some(k => a.kind === k || a.kind.startsWith(k + '.'));
-  for (const it of Array.isArray(res) ? res : []) { if (actions.length >= ACTION_MAX) break; const a = actionOf(it); if (a && wanted(a)) actions.push(a); }
-  return { s, actions, held: held as Held | null };
+  return { s, actions: actionsOf(res, only), held: held as Held | null };
 }
 
 /* Choose one of ACTIONS in the minibuffer, the server's preferred ones first (the first selected), each shown by its
@@ -2458,18 +2603,52 @@ async function runAction(s: Session, b: EdBuffer, a: CodeAction, held: Held | nu
   return false;
 }
 
+async function bodyActions(b: EdBuffer, only: string[] | null, sole: boolean) {
+  const [lo, hi] = actionRange(b);
+  const t = await captureFenceWrite(b, 'codeActionProvider', 'code actions');
+  const { h, text } = t;
+  if (!textGap(text, lo) || !textGap(text, hi)) return signal('user-error', 'The selection must start and end at LSP text boundaries in this fence');
+  const diagnostics: Record<string, unknown>[] = [];
+  const batch = h.s.diags.get(h.path)?.body;
+  if (batch?.doc === t.doc && liveBodyDiags(batch)) for (const d of batch.items) {
+    if (d.start > hi) break;
+    if (d.end >= lo) diagnostics.push({ ...d.raw, range: {
+      start: { line: d.line, character: d.character }, end: { line: d.endLine, character: d.endCharacter },
+    } });
+  }
+  const res = await requestBodyEdit(t, 'textDocument/codeAction', {
+    range: { start: position(text, lo), end: position(text, hi) },
+    // The empty kind is the root: explicitly include source actions, which
+    // servers may omit when no kind filter was requested.
+    context: { diagnostics, only: only ?? [''], triggerKind: 1 },
+  });
+  const a = await chooseAction(actionsOf(res, only, true), only, sole);
+  if (a.blockedCommand) {
+    checkBodyEdit(t);
+    return signal('user-error', `${a.title}: code actions with commands are not run in code fences; no edit applied`);
+  }
+  const edits = applyBodyWorkspaceEdit(t, a.edit);
+  Ed.message(`${a.title}: ${edits ? bodyEditCount(edits) : 'its edit changes nothing'}`);
+  return false;
+}
+
+function chooseAction(actions: CodeAction[], only: string[] | null, sole: boolean) {
+  if (!actions.length) return signal('user-error', only ? `No ${only.join(', ')} code actions here` : 'No code actions here');
+  return sole && actions.length === 1 ? actions[0] : pickAction(actions);
+}
 
 /* The code actions at point or of the region, ONLY those kinds when given: one chosen and carried out; with SOLE,
    a single action is carried out without being chosen. */
 async function codeActions(only: string[] | null, sole: boolean) {
-  const b = cur(), got = await askActions(b, only);
+  const b = cur();
+  if (inFenceBody(b)) return bodyActions(b, only, sole);
+  const got = await askActions(b, only);
   if (!got) return false;
   const { s, actions, held } = got;
-  if (!actions.length) return signal('user-error', only ? `No ${only.join(', ')} code actions here` : 'No code actions here');
-  const a = sole && actions.length === 1 ? actions[0] : await pickAction(actions);
+  const a = await chooseAction(actions, only, sole);
   return runAction(s, b, a, held);
 }
-CMD('eglot-code-actions', '', '', "Choose one of the code actions this buffer's language server offers at point (or for the region) and carry it out: its edit applied to every file it names or to none, each buffer's part one undo step, nothing saved; a command of the server's run only once you say yes.", () => codeActions(null, false));
+CMD('eglot-code-actions', '', '', "Choose one of the code actions this buffer's language server offers at point (or for the region) and carry it out. In a code fence, only edits to that fence are allowed, and no commands. In an ordinary file, the edit is applied to every file it names or none, and a server command is run only once you say yes. Each buffer's part is one undo step; nothing is saved.", () => codeActions(null, false));
 CMD('eglot-code-action-quickfix', '', '', 'Carry out the quick fix this buffer\'s language server offers for the diagnostics at point (or in the region): a single one at once, else the one chosen; as eglot-code-actions does.', () => codeActions(['quickfix'], true));
 
 /* ---- symbols ---- */
@@ -2638,9 +2817,12 @@ const KINDS = ['', 'text', 'method', 'function', 'constructor', 'field', 'variab
 type LspPos = { line: number; character: number };
 type LspRange = { start: LspPos; end: LspPos };
 /* An item as kept: its label (made fit for the popup), what it is matched by (its filterText, else label, in lower
-   case) and sorted by (its sortText, else label), the text it inserts (a snippet's plain text), the range that
-   text replaces (null: the word before point), its other edits (an import) and its annotation. */
-interface CompletionItem { label: string; key: string; sort: string; text: string; range: LspRange | null; extra: (LspRange & { text: string })[]; ann: string; plain?: boolean }
+   case) and sorted by (its sortText, else label), the text it inserts, the range that text replaces (null: the
+   word before point), its other edits (e.g. an import) and its annotation. */
+interface CompletionItem {
+  label: string; key: string; sort: string; text: string; range: LspRange | null; replace?: LspRange;
+  extra: { range: LspRange; newText: string }[]; ann: string; snippet?: boolean; readOnly?: boolean;
+}
 /* A server's answer: the buffer, point when it was asked (REQ), the word's start there (START) and the word up to
    point then (HEAD); the text the server held (TEXT), its items in order and whether the server says typing more
    gives other items (INCOMPLETE). */
@@ -2655,39 +2837,100 @@ interface CompletionAsk extends InteractiveRead {
 }
 let asking: CompletionAsk | null = null;
 
-/* A snippet's plain text: a tab stop ($1, ${1}) and a variable ($NAME) left out, a placeholder (${1:text}, ${NAME:text})
-   its text, a choice (${1|a,b|}) its first, an escape (\$, \}, \\) the character. Linear in the text: the end of
-   a choice is looked for only at a ${N| and only until a look finds none (i only grows, so none is found after
-   that either), and a choice found is consumed. */
-function snippetText(s: string): string {
-  let i = 0, noChoice = false;
+/* Snippets are data. Numeric tabstops carry a default (the first choice for a choice list); variables have
+   only their literal fallback, never an editor/environment value. No transforms or evaluation. */
+type SnippetParts = (string | { id: string | null; fallback?: SnippetParts })[];
+function parseSnippet(s: string, fields?: Map<string, SnippetParts | undefined>): SnippetParts {
+  const root: SnippetParts = [], stack = [root];
+  let out = root, text = '', i = 0, noChoice = false;
   const stop = /\$(\d+|[A-Za-z_][A-Za-z0-9_]*)/y, open = /\$\{(\d+|[A-Za-z_][A-Za-z0-9_]*)/y;
-  const run = (inner: boolean): string => {
-    let out = '';
-    while (i < s.length) {
-      const c = s[i];
-      if (c === '\\' && i + 1 < s.length && '$}\\,|'.includes(s[i + 1])) { out += s[i + 1]; i += 2; continue; }
-      if (inner && c === '}') return out;
-      if (c === '$') {
-        stop.lastIndex = i;
-        if (stop.test(s)) { i = stop.lastIndex; continue; }
-        open.lastIndex = i;
-        if (open.test(s)) {
-          const j = open.lastIndex;
-          if (s[j] === '}') { i = j + 1; continue; }
-          if (s[j] === ':') { i = j + 1; out += run(true); if (s[i] === '}') i++; continue; }
-          if (s[j] === '|' && !noChoice) {
-            const k = s.indexOf('|}', j + 1);
-            if (k < 0) noChoice = true;
-            else { out += s.slice(j + 1, k).split(/(?<!\\),/)[0].replace(/\\(.)/g, '$1'); i = k + 2; continue; }
+  const flush = () => { if (text) { out.push(text); text = ''; } };
+  const add = (name: string, fallback?: SnippetParts) => {
+    const id = /^\d/.test(name) ? name.replace(/^0+(?=\d)/, '') : null;
+    flush();
+    out.push({ id, fallback });
+    if (fields && id && id !== '0' && (!fields.has(id) || !fields.get(id) && fallback)) fields.set(id, fallback);
+  };
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\' && i + 1 < s.length && '$}\\,|'.includes(s[i + 1])) { text += s[i + 1]; i += 2; continue; }
+    if (c === '}' && stack.length > 1) { flush(); stack.pop(); out = stack[stack.length - 1]; i++; continue; }
+    if (c === '$') {
+      stop.lastIndex = open.lastIndex = i;
+      const bare = stop.exec(s);
+      if (bare) { add(bare[1]); i = stop.lastIndex; continue; }
+      const braced = open.exec(s);
+      if (braced) {
+        const j = open.lastIndex;
+        if (s[j] === '}') { add(braced[1]); i = j + 1; continue; }
+        if (s[j] === ':') {
+          const fallback: SnippetParts = [];
+          add(braced[1], fallback); stack.push(fallback); out = fallback; i = j + 1; continue;
+        }
+        if (s[j] === '|' && !noChoice) {
+          let k = j + 1, first = '', more = false;
+          for (; k < s.length && !(s[k] === '|' && s[k + 1] === '}'); k++) {
+            if (s[k] === '\\' && k + 1 < s.length) { if (!more) first += s[k + 1]; k++; }
+            else if (s[k] === ',') more = true;
+            else if (!more) first += s[k];
           }
+          if (k === s.length) noChoice = true;
+          else { add(braced[1], [first]); i = k + 2; continue; }
         }
       }
-      out += c; i++;
     }
-    return out;
-  };
-  return run(false);
+    text += c; i++;
+  }
+  flush();
+  return root;
+}
+
+/* With no fields (ordinary files), only the plain expansion. For a fence, repeated tabstops share the
+   first explicit default or the user's answer. Track $0 in that final text, not the wire template. */
+function renderSnippet(parts: SnippetParts, fields?: Map<string, SnippetParts | undefined>, answers?: Map<string, string>, outer?: string) {
+  let text = '', caret = -1, work = 0;
+  const stack = [{ parts, at: 0, id: outer ?? null }], expanding = fields && new Set(outer ? [outer] : []);
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    if (top.at === top.parts.length) {
+      if (top.id) expanding?.delete(top.id);
+      stack.pop(); continue;
+    }
+    const p = top.parts[top.at++];
+    if (typeof p === 'string') text += p;
+    else {
+      const id = fields && p.id;
+      if (id === '0' && caret < 0) caret = text.length;
+      const value = id ? answers?.get(id) : undefined;
+      if (value !== undefined) text += value;
+      else if (!id || !expanding?.has(id)) {
+        const fallback = id && id !== '0' ? fields?.get(id) : p.fallback;
+        if (fallback) {
+          if (id) expanding?.add(id);
+          stack.push({ parts: fallback, at: 0, id: id || null });
+        }
+      }
+    }
+    if (text.length > COMPLETION_TEXT_MAX || ++work > 4 * COMPLETION_TEXT_MAX) refuseItem('its snippet expands past the size limit');
+  }
+  return { text, caret: caret < 0 ? text.length : caret };
+}
+
+async function readCompletionSnippet(t: BodyEdit, view: EdBuffer, template: string) {
+  const fields = new Map<string, SnippetParts | undefined>(), answers = new Map<string, string>();
+  const snippet = parseSnippet(template, fields);
+  // Decimal strings keep even very large field numbers ordered without rounding.
+  const ids = [...fields.keys()].sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
+  for (const id of ids) {
+    checkBodyEdit(t, view);
+    const fallback = fields.get(id);
+    const display = fallback ? oneLine(renderSnippet(fallback, fields, answers, id).text, ANN_MAX) : '';
+    const value = await Ed.readMini(`Snippet field ${cut(id, LABEL_MAX)}${display ? ` (${display})` : ''}: `, '');
+    if (value.length > COMPLETION_TEXT_MAX) refuseItem('its snippet field is too long');
+    if (value) answers.set(id, value);
+  }
+  checkBodyEdit(t, view);
+  return renderSnippet(snippet, fields, answers);
 }
 /* A Range of whole non-negative numbers, else null. */
 function rangeOf(r: unknown): LspRange | null {
@@ -2713,37 +2956,39 @@ function itemOf(it: unknown, mode: 'file' | 'body' | 'body-read-only'): Completi
   const detail = typeof o.detail === 'string' && o.detail.length <= COMPLETION_TEXT_MAX ? oneLine(o.detail, ANN_MAX) : '';
   const kind = typeof o.kind === 'number' && Number.isInteger(o.kind) && o.kind > 0 && o.kind < KINDS.length ? KINDS[o.kind] : '';
   const ann = detail || kind;
-  let text = typeof o.insertText === 'string' ? o.insertText : raw, range: LspRange | null = null;
-  if (mode !== 'file') {
-    /* For bodies, never even parse server edit coordinates or commands. */
-    const plain = mode === 'body' && (o.insertText == null || typeof o.insertText === 'string') &&
-      (o.insertTextFormat == null || o.insertTextFormat === 1) && (o.insertTextMode == null || o.insertTextMode === 1) &&
-      o.textEdit == null && o.textEditText == null && o.command == null &&
-      (o.additionalTextEdits == null || Array.isArray(o.additionalTextEdits) && o.additionalTextEdits.length === 0) &&
-      text.length <= COMPLETION_TEXT_MAX;
-    return { label, key, sort, text: plain ? text : '', range: null, extra: [], ann: plain ? ann : 'read-only (server edit)', plain };
-  }
-  if (o.textEdit !== undefined && o.textEdit !== null) {
-    const te = o.textEdit as { newText?: unknown; range?: unknown; insert?: unknown };
-    if (typeof te !== 'object' || typeof te.newText !== 'string') return null;
-    /* an InsertReplaceEdit inserts: the text after point stays */
+  const readOnly = (reason = 'unsupported server edit'): CompletionItem | null => mode === 'file' ? null :
+    { label, key, sort, text: '', range: null, extra: [], ann: `read-only (${reason})`, readOnly: true };
+  if (mode !== 'file' && o.command != null) return readOnly('server commands are not run in code fences');
+  if (mode === 'body-read-only' || mode === 'body' && (o.textEditText != null ||
+      o.insertText != null && typeof o.insertText !== 'string' ||
+      o.insertTextFormat != null && o.insertTextFormat !== 1 && o.insertTextFormat !== 2 ||
+      o.insertTextMode != null && o.insertTextMode !== 1)) return readOnly();
+  let text = typeof o.insertText === 'string' ? o.insertText : raw, range: LspRange | null = null, replace: LspRange | undefined;
+  if (o.textEdit != null) {
+    const te = o.textEdit as { newText?: unknown; range?: unknown; insert?: unknown; replace?: unknown };
+    if (typeof te !== 'object' || typeof te.newText !== 'string') return readOnly();
+    /* As in a file, prefer the InsertReplaceEdit's insert range: text after it stays. */
     range = rangeOf(te.range !== undefined ? te.range : te.insert);
-    if (!range) return null;
+    if (!range) return readOnly();
+    if (mode === 'body') {
+      if (te.range === undefined) {
+        replace = rangeOf(te.replace) ?? undefined;
+        if (!replace) return readOnly();
+      } else if (te.insert !== undefined || te.replace !== undefined) return readOnly();
+    }
     text = te.newText;
   }
-  /* bounded before a snippet is read (its plain text is never longer), so its nesting is too */
-  if (text.length > COMPLETION_TEXT_MAX) return null;
-  if (o.insertTextFormat === 2) text = snippetText(text);
+  if (text.length > COMPLETION_TEXT_MAX) return readOnly();
   const extra: CompletionItem['extra'] = [];
-  if (o.additionalTextEdits !== undefined && o.additionalTextEdits !== null) {
-    if (!Array.isArray(o.additionalTextEdits) || o.additionalTextEdits.length > COMPLETION_EDITS_MAX) return null;
+  if (o.additionalTextEdits != null) {
+    if (!Array.isArray(o.additionalTextEdits) || o.additionalTextEdits.length > COMPLETION_EDITS_MAX) return readOnly();
     for (const e of o.additionalTextEdits) {
-      const r = rangeOf(e && typeof e === 'object' ? (e as { range?: unknown }).range : undefined), t = e && typeof e === 'object' ? (e as { newText?: unknown }).newText : undefined;
-      if (!r || typeof t !== 'string' || t.length > COMPLETION_TEXT_MAX) return null;
-      extra.push({ ...r, text: t });
+      const range = rangeOf(e?.range), newText: unknown = e?.newText;
+      if (!range || typeof newText !== 'string' || newText.length > COMPLETION_TEXT_MAX) return readOnly();
+      extra.push({ range, newText });
     }
   }
-  return { label, key, sort, text, range, extra, ann };
+  return { label, key, sort, text, range, replace, extra, ann, snippet: o.insertTextFormat === 2 };
 }
 /* The answer RES (a list of items, or a CompletionList) to a request about B at REQ, the word from START, the
    server holding TEXT: its items by sortText, then label. */
@@ -2803,7 +3048,7 @@ function fits(a: FileCompletionAnswer, b: EdBuffer, start: number) {
 }
 /* The candidates of A for B's word as typed now: the items it matches the start of (ignoring case), then those
    holding it, each in A's order. */
-function candidatesOf(a: CompletionAnswer, b: EdBuffer, apply: (it: CompletionItem, b: EdBuffer) => void): EdCompletion[] {
+function candidatesOf(a: CompletionAnswer, b: EdBuffer, apply: (it: CompletionItem, b: EdBuffer) => Promise<void> | void): EdCompletion[] {
   const typed = b.rope.slice(a.start, b.pt).toLowerCase(), first: CompletionItem[] = [], then: CompletionItem[] = [];
   for (const it of a.items) {
     const k = it.key.indexOf(typed);
@@ -2813,7 +3058,7 @@ function candidatesOf(a: CompletionAnswer, b: EdBuffer, apply: (it: CompletionIt
   return first.concat(then).slice(0, COMPLETION_SHOWN).map(it => ({ text: it.label, score: 0, ann: it.ann, apply: buf => apply(it, buf) }));
 }
 /* The popup over A's candidates in B (AUTO: opened by typing), when it has any. */
-function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean, apply: (it: CompletionItem, view: EdBuffer) => void) {
+function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean, apply: (it: CompletionItem, view: EdBuffer) => Promise<void> | void) {
   const cs = candidatesOf(a, b, apply);
   if (!cs.length) return false;
   Complete.show(a.start, b.rope.slice(a.start, b.pt), cs, auto, b);
@@ -2850,15 +3095,15 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
   }
   /* in the text as it is now: before the item's range as the server had it, after it moved on by what was typed */
   /* RANK: 0 an other edit before the item's text, 1 the item's, 2 one after it; I the server's order */
-  const main = { s: ms, e: me + typed, text: it.text, rank: 1, i: 0 };
+  const main = { s: ms, e: me + typed, text: it.snippet ? renderSnippet(parseSnippet(it.text)).text : it.text, rank: 1, i: 0 };
   const all = [main];
-  for (const [i, x] of it.extra.entries()) {
+  for (const [i, { range: x, newText }] of it.extra.entries()) {
     if (x.start.line >= lines || x.end.line >= lines) refuseItem(`one of its other edits is past the last line, ${lines}`);
     if (byPlace(x.end, x.start) < 0) refuseItem('one of its other edits ends before it starts');
     const s = at(x.start.line, x.start.character, true), e = at(x.end.line, x.end.character, true);
     if (s < 0 || e < 0) refuseItem('one of its other edits has an invalid UTF-16 position');
-    if (e <= ms) all.push({ s, e, text: x.text, rank: 0, i });
-    else if (s >= me) all.push({ s: s + typed, e: e + typed, text: x.text, rank: 2, i });
+    if (e <= ms) all.push({ s, e, text: newText, rank: 0, i });
+    else if (s >= me) all.push({ s: s + typed, e: e + typed, text: newText, rank: 2, i });
     else refuseItem('one of its other edits overlaps its text');
   }
   /* by place; at one place an insertion first (an other edit's before the item's), then the server's order, as
@@ -2874,35 +3119,61 @@ function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
   b.pt = main.s + main.text.length + all.reduce((n, x) => n + (x.rank === 0 ? x.text.length - (x.e - x.s) : 0), 0);
 }
 
-/* Use the surface's logical prefix for display and the existing checked
-   excerpt writer on selection. A read may survive relocation; a write may
-   not, even if the body and its server's version did not change. */
+async function insertBodyItem(t: BodyEdit, prefix: number, it: CompletionItem, view: EdBuffer) {
+  if (it.readOnly) refuseItem(it.ann);
+  checkBodyEdit(t, view);
+  Ed.checkRO(view);
+  if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
+  const here = position(t.text, t.target.pt), range = it.range ?? { start: position(t.text, prefix), end: here };
+  if (range.start.line !== here.line || range.end.line !== here.line ||
+      byPlace(range.start, here) > 0 || byPlace(range.end, here) < 0)
+    refuseItem('its edit is not on the line of point, around where it was asked');
+  const { at } = offsetsIn(t.text), start = at(range.start.line, range.start.character, true);
+  const end = at(range.end.line, range.end.character, true);
+  if (start < 0 || end < 0) refuseItem('its edit has an invalid UTF-16 position');
+  if (it.replace) {
+    const r = it.replace;
+    if (byPlace(r.start, range.start) !== 0 || r.end.line !== here.line ||
+        byPlace(r.end, range.end) < 0 || at(r.end.line, r.end.character, true) < 0)
+      refuseItem('its insert range is not a prefix of its replace range');
+  }
+  // Account for earlier splices when placing point in the inserted text. The common writer checks the
+  // entire batch before applying it. Completion also forbids two insertions at the same offset.
+  let point = start;
+  const inserts = it.extra.length ? new Set<number>(start === end ? [start] : []) : null;
+  for (const { range: r, newText } of it.extra) {
+    const s = at(r.start.line, r.start.character, true), e = at(r.end.line, r.end.character, true);
+    if (s < 0 || e < s) refuseItem('one of its other edits has an invalid range');
+    if (s === e) {
+      if (inserts!.has(s)) refuseItem('two of its edits overlap');
+      inserts!.add(s);
+    }
+    if (e <= start) point += newText.length + s - e;
+  }
+  const { text, caret } = it.snippet ? await readCompletionSnippet(t, view, it.text) : { text: it.text, caret: it.text.length };
+  if (!textGap(text, caret)) refuseItem('its final tabstop splits a Unicode character or CRLF');
+  applyBodyEdits(t, [...it.extra, { range, newText: text }], view);
+  view.pt = point + caret;
+}
+
+/* Display candidates even for a read-only fence. Application must still be bound to the exact source
+   revision, document, caret and selection; an inline popup is accepted through its editing facade. */
 async function askBodyCandidates(c: BodyCompletion, context: Record<string, unknown>, auto: boolean, pending?: CompletionAsk) {
   const { h, target, start, ownerVer } = c, { b, pt } = target;
-  const valid = () => target.valid() && b.pt === pt && (!pending || asking === pending && !E.mini && typing(cur()));
-  let res: unknown;
+  const valid = () => target.valid() && b.pt === pt && h.owner.ver === ownerVer &&
+    (!pending || asking === pending && !E.mini && typing(cur()));
+  const wait = pending ? trackRead(pending) : quittable;
   try {
-    res = await askRead({ ...target, valid }, 'textDocument/completion', 'completionProvider', 'completions', { context },
-      pending ? trackRead(pending) : quittable);
+    if (!valid()) return true;
+    const t = await captureBodyEdit(target, 'completionProvider', 'completions', ownerVer, wait);
+    if (!valid()) return true;
+    const res = await requestBodyEdit(t, 'textDocument/completion', { position: position(t.text, pt), context }, wait);
+    if (!valid()) return true;
+    return showAnswer(answerOf(b, pt, start, t.text, res, true), b, auto, (it, view) => insertBodyItem(t, start, it, view));
   } catch (e) {
-    if (!L.isQuit(e) && (!valid() || h.owner.ver !== ownerVer)) return true;
+    if (!L.isQuit(e) && !valid()) return true;
     throw e;
   }
-  if (!valid() || res === undefined) return true;
-  const d = docs.get(h.view);
-  if (!d || !bodyCurrent(h, d)) return true;
-  const sent = d.sent, a = answerOf(b, pt, start, d.text, res, true);
-  const prefix = a.head;
-  return showAnswer(a, b, auto, (it, view) => {
-    if (!it.plain) refuseItem('this language-server candidate is read-only in a code fence');
-    if (view !== b || view.excerpt?.source !== h.owner || view.pt !== pt || h.owner.ver !== ownerVer ||
-        !target.valid() || docs.get(h.view) !== d || d.sent !== sent || !bodyCurrent(h, d) ||
-        view.rope.slice(start, pt) !== prefix || Ed.excerptSourcePoint(view, start) === null || Ed.excerptSourcePoint(view, pt) === null)
-      refuseItem('its fence, source, point or window changed');
-    /* A single local prefix replacement, with no server edits or commands. */
-    if (globalThis.EdCursors?.replaying()) refuseItem('it cannot run during multiple-cursor replay');
-    Ed.replaceText(view, start, pt, it.text);
-  }) || h.owner.ver !== ownerVer;
 }
 
 function completionContext(b: EdBuffer, start: number, s: Session) {
@@ -3038,7 +3309,7 @@ Complete.setSource({
       if (moved()) return true;
       answer = { ...answerOf(b, pt, start, text, res), origin };
       if (!showFileAnswer(answer, false)) return false;
-      if (E.corfu!.cands.length === 1) Complete.accept();
+      if (E.corfu!.cands.length === 1) await Complete.accept();
       return true;
     })();
   },

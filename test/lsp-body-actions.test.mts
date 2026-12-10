@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { after, afterEach, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { bodyProject } from './lsp-body-project.mts';
+
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const { Ed, E, L, put, sent, until, command, close } = await bodyProject(mode);
+after(close);
+
+const server = put('actions-server.cjs', String.raw`
+let input = Buffer.alloc(0), serial = 0;
+const pending = new Map(), applied = new Map();
+const send = m => {
+  const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...m }));
+  process.stdout.write('Content-Length: ' + body.length + '\r\n\r\n');
+  process.stdout.write(body);
+};
+process.stdin.on('data', chunk => {
+  input = Buffer.concat([input, chunk]);
+  for (;;) {
+    const end = input.indexOf('\r\n\r\n');
+    if (end < 0) return;
+    const size = Number(/Content-Length: (\d+)/i.exec(input.subarray(0, end).toString('ascii'))[1]);
+    if (input.length < end + 4 + size) return;
+    const { method, id, params, result } = JSON.parse(input.subarray(end + 4, end + 4 + size));
+    input = input.subarray(end + 4 + size);
+    if (method === 'exit') process.exit(0);
+    if (method === 'textDocument/rename' || method === 'textDocument/codeAction') {
+      pending.set(method, id);
+      continue;
+    }
+    if (method === 'test/reply') {
+      const target = pending.get(params.method);
+      if (target === undefined) throw Error('no pending ' + params.method);
+      pending.delete(params.method);
+      send({ id: target, result: params.result });
+    }
+    if (method === 'test/publish') send({ method: 'textDocument/publishDiagnostics', params });
+    if (method === 'test/applyEdit') {
+      const key = 'server-' + serial++;
+      applied.set(key, id);
+      send({ id: key, method: 'workspace/applyEdit', params });
+      continue;
+    }
+    if (!method && applied.has(id)) {
+      send({ id: applied.get(id), result });
+      applied.delete(id);
+    } else if (method && id !== undefined) send({ id, result: method === 'initialize' ? {
+      capabilities: { textDocumentSync: 1, renameProvider: true, codeActionProvider: true,
+        executeCommandProvider: { commands: ['test.command'] } },
+    } : null });
+  }
+});
+`);
+Ed.lsp.define('fake-body-actions', ['scheme-mode', 'markdown-mode'], [process.execPath, server]);
+
+const RENAME = 'textDocument/rename', ACTION = 'textDocument/codeAction';
+const exact = 'Before.\r\n\r\n> - ~~~scheme\r\n>   😀bad\r\n>   (bad)\r\n>   tail\r\n>   ~~~\r\n\r\nAfter.\r\n';
+const logical = '😀bad\r\n(bad)\r\ntail';
+const range = (l0: number, c0: number, l1: number, c1: number) => ({
+  start: { line: l0, character: c0 }, end: { line: l1, character: c1 },
+});
+const edit = (l0: number, c0: number, l1: number, c1: number, newText: string) => ({ range: range(l0, c0, l1, c1), newText });
+const start = (name: string) => Ed.feedKey(`<cmd:${name}>`);
+const done = async () => { await until(() => E.running === 0, 'command to finish'); await Ed.whenIdle(); };
+afterEach(async () => { if (E.mini) { Ed.feedKey('C-g'); await done(); } });
+const nextRequest = (method: string, uri: string, n: number) =>
+  until(() => sent(method, uri).length === n + 1, `${method} for ${uri}`);
+const renamePrompt = async (viaMx = false) => {
+  if (viaMx) {
+    Ed.feedKey('M-x');
+    for (const k of 'eglot-rename') Ed.feedKey(k);
+    Ed.feedKey('RET');
+  } else start('eglot-rename');
+  await until(() => E.mini?.prompt === 'Rename bad to: ', 'rename prompt');
+  assert.equal(E.minibuf.text, 'bad');
+};
+const newName = () => { for (const k of ['DEL', 'DEL', 'DEL', 'f', 'r', 'e', 's', 'h', 'RET']) Ed.feedKey(k); };
+const menu = () => until(() => E.mini?.prompt === 'Code action: ', 'code action menu');
+const single = (uri: string) => ({ changes: { [uri]: [edit(0, 2, 0, 5, 'fresh')] } });
+const quickfix = (edit: unknown) => ({ title: 'Fix body', kind: 'quickfix', edit });
+
+async function openNote(name: string, focused: boolean) {
+  Ed.deleteOtherWindows(E.sel);
+  const before = sent('textDocument/didOpen').length;
+  const file = put(name + '.md', exact), note = L.call('find-file', [file]);
+  note.pt = exact.indexOf('bad');
+  Ed.feedKey('ESC');
+  await Ed.whenIdle();
+  if (focused) await command('markdown-edit-code-body');
+  const b = E.current;
+  if (focused) { assert.notEqual(b, note, E.echo); assert.equal(b.text, logical); }
+  b.pt = b.text.indexOf('bad');
+  await command('eglot');
+  const opened = () => sent('textDocument/didOpen').slice(before).find(m => m.textDocument?.languageId === 'scheme')?.textDocument;
+  await until(opened, 'this occurrence opened');
+  const doc = opened()!;
+  assert.equal(doc.text, logical);
+  const conn = Ed.lsp.sessionOf(b).conn;
+  const call = (method: string, params: unknown) => conn.request(method, params, { timeout: 5000 });
+  const reply = (method: string, result: unknown) => call('test/reply', { method, result });
+  return { file, note, b, doc, call, reply };
+}
+
+for (const focused of [false, true]) {
+  const surface = focused ? 'focused' : 'inline';
+  test(`${surface}: rename a quoted list fence, with exact UTF-16 ranges, one undo and no disk write`, async () => {
+    const { file, note, doc, reply } = await openNote(`rename-${surface}`, focused);
+    await renamePrompt(!focused);
+    newName();
+    await nextRequest(RENAME, doc.uri, 0);
+    assert.deepEqual(sent(RENAME).at(-1), { textDocument: { uri: doc.uri }, position: { line: 0, character: 2 }, newName: 'fresh' });
+    await reply(RENAME, { documentChanges: [{ textDocument: { uri: doc.uri, version: doc.version },
+      edits: [edit(1, 1, 1, 4, 'fresh'), edit(0, 2, 0, 5, 'fresh')],
+    }] });
+    await done();
+    assert.equal(note.text, exact.replace('😀bad', '😀fresh').replace('(bad)', '(fresh)'), E.echo);
+    assert.equal(note.modified, true);
+    assert.equal(readFileSync(file, 'utf8'), exact);
+    await command('undo');
+    assert.equal(note.text, exact);
+    assert.equal(note.modified, false);
+  });
+
+  test(`${surface}: code actions receive the logical selected region and the diagnostics in this body`, async () => {
+    const { file, note, b, doc, call, reply } = await openNote(`actions-${surface}`, focused);
+    const diag = { range: range(0, 2, 0, 5), message: 'not defined', code: 'unknown', severity: 2,
+      data: { name: 'bad', offer: 5 }, source: 'test', tags: [1] };
+    await call('test/publish', { uri: doc.uri, version: doc.version, diagnostics: [diag,
+      { range: range(2, 0, 2, 4), message: 'outside the region' },
+    ] });
+    await call('test/publish', { uri: Ed.lsp.uri(file), diagnostics: [{ range: range(3, 6, 3, 9), message: 'Markdown diagnostic' }] });
+    b.mark = b.text.indexOf('bad');
+    b.pt = b.text.indexOf('(bad)') + 4;
+    b.markActive = true;
+    start('eglot-code-actions');
+    await nextRequest(ACTION, doc.uri, 0);
+    assert.deepEqual(sent(ACTION).at(-1), { textDocument: { uri: doc.uri }, range: range(0, 2, 1, 4),
+      context: { diagnostics: [diag], only: [''], triggerKind: 1 },
+    });
+    await reply(ACTION, [{ title: 'Fix selected body', kind: 'refactor.rewrite', edit: { changes: { [doc.uri]: [
+      edit(1, 0, 1, 5, '(ok)\r\n(next)'), edit(0, 2, 0, 5, 'ok'),
+    ] } } }]);
+    await menu();
+    Ed.feedKey('RET');
+    await done();
+    assert.equal(note.text, exact.replace('😀bad', '😀ok').replace('(bad)', '(ok)\r\n>   (next)'), E.echo);
+    assert.equal(readFileSync(file, 'utf8'), exact);
+    await command('undo');
+    assert.equal(note.text, exact);
+    assert.equal(note.modified, false);
+  });
+}
+
+test('inline rename cannot resume after a round trip between windows showing the same source and point', async () => {
+  const { note, doc } = await openNote('rename-window', false);
+  const here = E.sel, there = Ed.splitWindow(here, 'below');
+  await renamePrompt();
+  Ed.selectWindow(there);
+  Ed.selectWindow(here);
+  newName();
+  await done();
+  assert.match(E.echo, /window.*changed/i);
+  assert.equal(sent(RENAME, doc.uri).length, 0);
+  assert.equal(note.text, exact);
+});
+
+test('focused rename cannot reuse a prompt after only prose changed', async () => {
+  const { note, b, doc } = await openNote('rename-prose', true);
+  await renamePrompt();
+  Ed.applyOps(note, [[note.text.length, 0, 'Appended.\r\n']]);
+  assert.equal(b.text, logical);
+  newName();
+  await done();
+  assert.match(E.echo, /source.*changed/i);
+  assert.equal(sent(RENAME, doc.uri).length, 0);
+  assert.equal(note.text, exact + 'Appended.\r\n');
+});
+
+test('an inline code action choice is stale after a source-only edit', async () => {
+  const { note, doc, reply } = await openNote('actions-prose', false);
+  start('eglot-code-actions');
+  await nextRequest(ACTION, doc.uri, 0);
+  await reply(ACTION, [quickfix(single(doc.uri))]);
+  await menu();
+  Ed.applyOps(note, [[note.text.length, 0, 'Appended.\r\n']]);
+  Ed.feedKey('RET');
+  await done();
+  assert.match(E.echo, /source.*changed/i);
+  assert.equal(note.text, exact + 'Appended.\r\n');
+});
+
+test('a focused code action choice cannot edit a second view of the very same occurrence', async () => {
+  const { note, b, doc, reply } = await openNote('actions-wrong-view', true);
+  const other = Ed.makeFenceExcerpt(note, exact.indexOf('bad'), '*Another view of this occurrence*');
+  other.pt = b.pt;
+  assert.equal(other.text, b.text);
+  start('eglot-code-actions');
+  await nextRequest(ACTION, doc.uri, 0);
+  await reply(ACTION, [quickfix(single(doc.uri))]);
+  await menu();
+  Ed.setWindowBuffer(other);
+  Ed.feedKey('RET');
+  await done();
+  assert.match(E.echo, /window changed/i);
+  assert.equal(E.sel.buffer, other);
+  assert.equal(other.text, logical);
+  assert.equal(note.text, exact);
+});
+
+test('fenced rename refuses a second document and resource operations atomically', async () => {
+  const { file, note, doc, reply } = await openNote('rename-restricted', true);
+  const realUri = Ed.lsp.uri(file), body = { uri: doc.uri, version: doc.version }, edits = single(doc.uri).changes[doc.uri];
+  await renamePrompt(); newName();
+  await nextRequest(RENAME, doc.uri, 0);
+  await reply(RENAME, { changes: { ...single(doc.uri).changes, [realUri]: [edit(0, 0, 0, 6, 'changed')] } });
+  await done();
+  assert.match(E.echo, /actual code file/i);
+  assert.equal(note.text, exact);
+
+  await renamePrompt(); newName();
+  await nextRequest(RENAME, doc.uri, 1);
+  await reply(RENAME, { documentChanges: [{ textDocument: body, edits }, { kind: 'delete', uri: realUri }] });
+  await done();
+  assert.match(E.echo, /delete a file|resource operation/i);
+  assert.equal(note.text, exact);
+  assert.equal(note.modified, false);
+  assert.equal(readFileSync(file, 'utf8'), exact);
+});
+
+test('a quickfix computed for another virtual version is refused, even on an unchanged owner', async () => {
+  const { note, b, doc, reply } = await openNote('wrong-document-version', true);
+  const before = note.ver;
+  start('eglot-code-action-quickfix');
+  await nextRequest(ACTION, doc.uri, 0);
+  await reply(ACTION, [quickfix({ documentChanges: [{ textDocument: { uri: doc.uri, version: doc.version! - 1 },
+    edits: [edit(1, 1, 1, 4, 'fresh'), edit(0, 2, 0, 5, 'fresh')] }] })]);
+  await done();
+  assert.match(E.echo, /stale fence document version/);
+  assert.equal(note.ver, before);
+  assert.equal(b.text, logical);
+});
+
+test('a pending rename cannot follow unchanged code into a re-languaged occurrence', async () => {
+  const { note, b, doc, reply } = await openNote('rename-re-language', true);
+  await renamePrompt(); newName();
+  await nextRequest(RENAME, doc.uri, 0);
+  const at = exact.indexOf('scheme');
+  Ed.replaceText(note, at, at + 6, 'python');
+  assert.equal(Ed.excerptBounds(b), null);
+  const before = note.ver;
+  await reply(RENAME, single(doc.uri));
+  await done();
+  assert.equal(note.ver, before);
+  assert.equal(note.text, exact.replace('scheme', 'python'));
+  assert.match(E.echo, /changed|unavailable/);
+});
+
+test('a sole quickfix can edit the fence, but not via applyEdit or an action with a command', async () => {
+  const { note, doc, call, reply } = await openNote('quickfix-policy', false);
+  const changes = single(doc.uri);
+  start('eglot-code-action-quickfix');
+  await nextRequest(ACTION, doc.uri, 0);
+  assert.deepEqual(sent(ACTION, doc.uri).at(-1), { textDocument: { uri: doc.uri }, range: range(0, 2, 0, 2),
+    context: { diagnostics: [], only: ['quickfix'], triggerKind: 1 },
+  });
+  const result = await call('test/applyEdit', { edit: changes });
+  assert.equal(result.applied, false);
+  assert.match(result.failureReason, /requested action or rename/);
+  assert.equal(note.text, exact);
+  await reply(ACTION, [{ ...quickfix(changes), command: { title: 'Command', command: 'test.command' } }]);
+  await done();
+  assert.match(E.echo, /commands are not run in code fences/i);
+  assert.equal(note.text, exact);
+  assert.equal(note.modified, false);
+  assert.deepEqual(sent('workspace/executeCommand'), []);
+
+  start('eglot-code-action-quickfix');
+  await nextRequest(ACTION, doc.uri, 1);
+  await reply(ACTION, [quickfix(changes)]);
+  await done();
+  assert.equal(note.text, exact.replace('😀bad', '😀fresh'), E.echo);
+  await command('undo');
+  assert.equal(note.text, exact);
+  assert.equal(note.modified, false);
+});

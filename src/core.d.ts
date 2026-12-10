@@ -1673,6 +1673,7 @@ interface EdApi {
   shiftMarkers(b: EdBuffer, pos: number, del: number, ins: number, entry?: EdLogEntry): void;
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
+  applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
@@ -2764,7 +2765,7 @@ interface CompleteApi {
   /* the popup over CANDS, completing the text from START (PREFIX) to point */
   show(start: number, prefix: string, cands: EdCompletion[], auto: boolean, b?: EdBuffer): void;
   close(): void;
-  accept(): boolean | void;
+  accept(): Promise<void> | void;
   /* TAB and C-SPC: the popup opened (one candidate inserted at once); a promise while a language server is asked */
   atPoint(b: EdBuffer): boolean | Promise<boolean>;
   prefixAt(b: EdBuffer): { start: number; text: string; [k: string]: unknown } | null;
@@ -2781,7 +2782,7 @@ interface CompleteSource {
 }
 /* A completion candidate: its text, its score and an annotation shown beside it; APPLY, when given, inserts it
    instead of the text (a language server's item and its other edits). */
-interface EdCompletion { text: string; score: number; ann: string; apply?: (b: EdBuffer) => void }
+interface EdCompletion { text: string; score: number; ann: string; apply?: (b: EdBuffer) => Promise<void> | void }
 
 /* Display-only suggestion from the editor owner's command controller. */
 declare var EdInline: {
