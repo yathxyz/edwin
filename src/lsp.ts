@@ -793,21 +793,18 @@ function watcherOf(w: unknown): Watcher | null {
   return { base, alts: alts.map(a => ({ abs: base === null && a.startsWith('/'), parts: globParts(a) })), kind: kind === undefined ? 7 : kind as number };
 }
 const WATCH_METHOD = 'workspace/didChangeWatchedFiles';
-/* client/registerCapability: S's server's watchers kept by registration id, past WATCHED_MAX alternatives in
-   all the rest dropped; a malformed watcher is dropped, the others kept. Other methods are not taken up. */
+/* Validate the capability batch before replacing even an existing watcher.
+   Individual glob patterns retain the usual per-session resource limits. */
 function register(s: Session, params: unknown) {
   const regs = params && typeof params === 'object' ? (params as { registrations?: unknown }).registrations : undefined;
-  if (!Array.isArray(regs)) return;
-  for (const r of regs) {
-    if (!r || typeof r !== 'object') continue;
-    const { id, method, registerOptions: o } = r as { id?: unknown; method?: unknown; registerOptions?: unknown };
-    if (method !== WATCH_METHOD || typeof id !== 'string' || id.length > WATCH_ID_MAX) continue;
+  if (!Array.isArray(regs) || !regs.every(r => r?.method === WATCH_METHOD &&
+      typeof r.id === 'string' && r.id.length <= WATCH_ID_MAX && Array.isArray(r.registerOptions?.watchers)))
+    throw new L.S.SchemeError('lsp-error', 'Only watched-file registrations with a string id and watchers are supported', [-32602]);
+  for (const { id, registerOptions: { watchers } } of regs) {
     removeWatch(s, id);
     if (s.watchCount === WATCHED_MAX || s.watched.size === WATCHED_MAX) continue;
-    const ws = o && typeof o === 'object' ? (o as { watchers?: unknown }).watchers : undefined;
-    if (!Array.isArray(ws)) continue;
     const kept: Watcher[] = [];
-    for (const x of ws) {
+    for (const x of watchers) {
       if (s.watchCount === WATCHED_MAX) break;
       const w = watcherOf(x);
       if (!w || s.watchCount + w.alts.length > WATCHED_MAX) continue;

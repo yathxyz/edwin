@@ -180,7 +180,10 @@ function connect(opts: LspRpcOptions): LspRpcConnection {
       if (typeof h !== 'function') { reply(id, null, { code: METHOD_NOT_FOUND, message: `Edwin does not handle ${method}` }); return; }
       Promise.resolve().then(() => h(m.params)).then(
         v => reply(id, v),
-        e => reply(id, null, { code: INTERNAL_ERROR, message: Ed.errorText(e) }));
+        e => {
+          const code = e instanceof SchemeError && e.kind === 'lsp-error' ? e.irritants[0] : null;
+          reply(id, null, { code: typeof code === 'number' && Number.isSafeInteger(code) ? code : INTERNAL_ERROR, message: Ed.errorText(e) });
+        });
       return;
     }
     /* a response: to a request of ours still waiting, else dropped (cancelled, timed out, or never asked) */

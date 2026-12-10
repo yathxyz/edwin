@@ -69,7 +69,7 @@ host.files = {
   },
 };
 host.dirs = { home: HOME, cwd: DIR, config: path.join(HOME, '.config/edwin'), state: path.join(HOME, '.local/state/edwin') };
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -133,7 +133,7 @@ process.stdin.on('end', () => process.exit(1));
 const script = path.join(tmp, 'fake-server.cjs');
 fs.writeFileSync(script, FAKE);
 let logs = 0;
-type Msg = { id?: string | number; method?: string; params?: any; result?: unknown }; // any: what the stand-in was sent
+type Msg = { id?: string | number; method?: string; params?: any; result?: unknown; error?: { code: number } }; // any: what the stand-in was sent
 let log = '';
 /* The messages logged so far: the stand-in may be writing a last line, so only the text before the last newline is
    read. */
@@ -165,7 +165,7 @@ let regs = 0;
 async function ask(s: Session, method: string, params: unknown) {
   const rid = `req-${++regs}`;
   s.conn.notify('test/send', { jsonrpc: '2.0', id: rid, method, params });
-  await until(() => lines().some(m => m.id === rid && 'result' in m), `${method} answered`);
+  return await until(() => lines().find(m => m.id === rid && ('result' in m || 'error' in m)), `${method} answered`) as Msg;
 }
 const WATCH = 'workspace/didChangeWatchedFiles';
 /* S's server registers WATCHERS under ID (a new one by default) for METHOD (watched files by default). */
@@ -390,6 +390,18 @@ test('unregistering stops a watcher, the others stay; a server started again hol
   assert.deepEqual(told().slice(n), [[['u.fake', 2]]], 'the new registration heard exactly one change');
   await Ed.lsp.shutdown(s);
   assert.ok(!Ed.hooks.filesChanged, 'a shutdown drops its watchers');
+});
+
+test('dynamic registration refuses an unsupported capability without installing a sibling watcher', async () => {
+  const s = await serve();
+  for (const method of ['textDocument/willSave', 'textDocument/formatting']) {
+    const response = await ask(s, 'client/registerCapability', { registrations: [
+      { id: 'uncommitted', method: WATCH, registerOptions: { watchers: [{ globPattern: '**/partial.fake' }] } },
+      { id: 'unsupported', method },
+    ] });
+    const observed = await changes(() => Ed.Store.set(at('partial.fake'), method));
+    assert.deepEqual({ code: response.error?.code, observed }, { code: -32602, observed: [] });
+  }
 });
 
 test('registrations: only watched files under a string id; an id given again replaces its watchers, within the 256; an unregistration of another method keeps them', async () => {
