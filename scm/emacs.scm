@@ -791,6 +791,49 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
 
 ;;;; Moving around
 
+(define (motion--count n)
+  (cond ((marker? n) (or (marker-position n) (error "Marker does not point anywhere")))
+        ((not n) 1)
+        ((real? n) (truncate n))
+        (else (signal 'wrong-type-argument "expected an integer" n))))
+
+(define (motion--character count)
+  (unless (zero? count)
+    (let* ((start (point)) (forward? (positive? count))
+           (limit (if forward? (point-max) (point-min)))
+           (goal (and (<= (abs count) (abs (- limit start)))
+                      (grapheme-offset-position start count limit #t))))
+      (if goal (goto-char goal)
+          (begin
+            (goto-char (grapheme-offset-position start count limit))
+            (signal (if forward? 'end-of-buffer 'beginning-of-buffer))))))
+  #f)
+
+(define-command (forward-char #!optional n)
+  "Move point N characters forward, counting a grapheme or CRLF as one."
+  (interactive "^p")
+  (motion--character (motion--count n)))
+
+(define-command (backward-char #!optional n)
+  "Move point N characters backward, counting a grapheme or CRLF as one."
+  (interactive "^p")
+  (motion--character (- (motion--count n))))
+
+(define-command (beginning-of-line #!optional n)
+  "Move point to the accessible beginning of the line N-1 lines away."
+  (interactive "^p")
+  (goto-char (grapheme-start-position (max (point-min) (line-beginning-position (motion--count n)))))
+  #f)
+
+(define-command (end-of-line #!optional n)
+  "Move point to the accessible end of the line N-1 lines away, before its line break."
+  (interactive "^p")
+  (goto-char (grapheme-start-position (min (point-max) (line-end-position (motion--count n)))))
+  #f)
+
+(alias! 'move-beginning-of-line 'beginning-of-line)
+(alias! 'move-end-of-line 'end-of-line)
+
 (define-command (other-window #!optional count)
   "Select the COUNTth next window (C-x o, M-o), wrapping around."
   (interactive "p")

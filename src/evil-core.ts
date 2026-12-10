@@ -1119,18 +1119,6 @@ D('evil--line-move', 'COUNT &optional NOERROR', 'Move COUNT lines down (up if ne
   return false;
 });
 D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
-D('evil--find-char', 'COUNT CHAR FORWARD TILL &optional REPEAT', 'Position of the COUNTth CHAR on this line for f, F, t and T, or nil.', ([n, c, fwd, till, rep]: SchemeValue[]) => {
-  const b = cur(), t = b.rope, ch = chr(c), ls = bol(t, b.pt), le = eol(t, b.pt);
-  let p = b.pt, cnt = optNum(n, 1);
-  const f = truthy(fwd), tl = truthy(till);
-  if (truthy(rep) && tl) p += f ? 1 : -1;
-  for (; cnt > 0; cnt--) {
-    p = f ? t.indexOf(ch!, p + 1) : t.lastIndexOf(ch!, p - 1);
-    if (p < 0 || (f ? p >= le : p < ls)) return false;
-  }
-  if (tl) p += f ? -1 : 1;
-  return p + 1;
-});
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
 /* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
    by its mode's quotes and comment-syntax, so that % passes over a bracket in a string or a comment (B11); null

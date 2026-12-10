@@ -328,10 +328,22 @@ After an operator, a word at the end of a line stops at the line end, as in Vim.
   "The last f, F, t or T as (CHAR FORWARD TILL).")
 
 (define (evil--find count char forward till repeat)
-  (let ((pos (evil--find-char (or count 1) char forward till repeat)))
-    (unless pos (signal 'search-failed (char->string char)))
+  (let* ((needle (string char)) (p (point))
+         (lo (max (point-min) (line-beginning-position)))
+         (hi (min (point-max) (line-end-position)))
+         (bound (if forward hi lo))
+         (entry (cond (forward (grapheme-offset-position p (if (and repeat till) 2 1) hi))
+                      ((and repeat till) (grapheme-offset-position p -1 lo))
+                      (else p)))
+         (hit (let loop ((from entry) (left (max 1 (motion--count count))))
+                (let ((at (buffer-find-string needle from bound)))
+                  (and at
+                       (if (= left 1) at
+                           (loop (if forward (+ at (string-length needle)) at) (- left 1))))))))
+    (unless hit (signal 'search-failed needle))
     (set! evil-this-type (if forward 'inclusive 'exclusive))
-    (goto-char pos)))
+    (let ((at (grapheme-start-position hit)))
+      (goto-char (if till (grapheme-offset-position at (if forward -1 1) (if forward lo hi)) at)))))
 
 (evil-define-motion (evil-find-char count char)
   "Move to the COUNTth CHAR to the right on this line (f)."
@@ -356,6 +368,9 @@ After an operator, a word at the end of a line stops at the line end, as in Vim.
   (interactive "<c><C>")
   (set! evil-last-find (list char #f #t))
   (evil--find count char #f #t #f))
+
+(for-each (lambda (cmd) (put cmd 'input-at-origin #t))
+          '(evil-find-char evil-find-char-backward evil-find-char-to evil-find-char-to-backward))
 
 (evil-define-motion (evil-repeat-find-char count)
   "Repeat the last f, F, t or T (;)."

@@ -131,17 +131,7 @@ function forwardLine(b: EdBuffer, n: number) {
   else { p = Ed.bol(t, p); for (let k = 0; k < -n; k++) { if (p === 0) { short = -n - k; break; } p = Ed.bol(t, p - 1); } }
   b.pt = clampPos(b, p); return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
 }
-CMD('forward-char', '^p', '&optional N', 'Move point N characters forward.', ([n]) => {
-  const b = cur(), p = b.pt + optNum(n, 1);
-  if (p > (b.restriction?.e ?? b.rope.length)) { b.pt = (b.restriction?.e ?? b.rope.length); signal('end-of-buffer'); }
-  if (p < (b.restriction?.s ?? 0)) { b.pt = (b.restriction?.s ?? 0); signal('beginning-of-buffer'); }
-  b.pt = p; return false;
-});
-CMD('backward-char', '^p', '&optional N', 'Move point N characters backward.', ([n]) => L.call('forward-char', [-optNum(n, 1)]));
 CMD('forward-line', '^p', '&optional N', 'Move to the start of the Nth next line. Return the count of lines not moved.', ([n]) => forwardLine(cur(), optNum(n, 1)));
-CMD('beginning-of-line', '^p', '&optional N', 'Move point to the beginning of the line.', ([n]) => { const b = cur(); if (optNum(n, 1) !== 1) forwardLine(b, optNum(n, 1) - 1); b.pt = Ed.bol(b.rope, b.pt); return false; });
-CMD('end-of-line', '^p', '&optional N', 'Move point to the end of the line.', ([n]) => { const b = cur(); if (optNum(n, 1) !== 1) forwardLine(b, optNum(n, 1) - 1); b.pt = Ed.eol(b.rope, b.pt); return false; });
-alias('move-beginning-of-line', 'beginning-of-line'); alias('move-end-of-line', 'end-of-line');
 function lineMove(n: number) {
   const b = cur();
   const vert = [intern('next-line'), intern('previous-line')];

@@ -1008,3 +1008,30 @@ and no supplementary character is treated as two independent UTF-16 units.
 | Transpose characters | 0.115 / 0.224 → 0.208 / 0.767 | 0.134 / 0.287 → 0.261 / 0.923 |
 | Transpose words (new) | 0.288 / 1.107 | 0.587 / 1.413 |
 | Transpose lines (new) | 0.203 / 1.028 | 0.236 / 1.100 |
+
+## Character, line-edge and line-local find motions
+
+`node --random-seed=1 --no-concurrent-recompilation test/scheme-motion-bench.mts MODE`;
+set `EDWIN_ROOT` to a `main-19` checkout for the baseline. Node 24, 21 samples
+after four warm-ups, p50 / p95 milliseconds. Every sample checks the
+destination and unchanged text. Prefix keys are outside the timed step.
+
+| Key | Direct before → Scheme | Generator before → Scheme |
+|---|---:|---:|
+| `C-f` | 0.080 / 0.167 → 0.082 / 0.189 | 0.084 / 0.184 → 0.112 / 0.219 |
+| `C-b` | 0.022 / 0.039 → 0.027 / 0.042 | 0.028 / 0.106 → 0.042 / 0.062 |
+| `100000 C-f`, ASCII | 0.019 / 0.093 → 0.672 / 0.743 | 0.025 / 0.099 → 0.635 / 0.801 |
+| `1024 C-f`, CJK | 0.019 / 0.038 → 0.121 / 0.159 | 0.023 / 0.045 → 0.141 / 0.207 |
+| `C-a` | 0.037 / 0.122 → 0.039 / 0.138 | 0.043 / 0.133 → 0.048 / 0.143 |
+| `C-e` | 0.019 / 0.078 → 0.028 / 0.094 | 0.030 / 0.155 → 0.030 / 0.107 |
+| `f` | 0.041 / 0.077 → 0.033 / 0.121 | 0.032 / 0.126 → 0.042 / 0.130 |
+| `F` | 0.043 / 0.127 → 0.020 / 0.154 | 0.020 / 0.082 → 0.029 / 0.258 |
+| `t` | 0.013 / 0.092 → 0.020 / 0.130 | 0.016 / 0.068 → 0.035 / 0.144 |
+| `T` | 0.013 / 0.014 → 0.021 / 0.045 | 0.016 / 0.085 → 0.023 / 0.102 |
+| `1024f` | 0.035 / 0.145 → 0.686 / 4.707 | 0.044 / 0.170 → 0.459 / 5.762 |
+| `10000f` | 0.117 / 0.388 → 3.371 / 4.449 | 0.120 / 0.584 → 2.744 / 4.234 |
+| `;` | 0.022 / 0.173 → 0.030 / 0.196 | 0.028 / 0.184 → 0.035 / 0.197 |
+| `,` | 0.021 / 0.044 → 0.025 / 0.079 | 0.025 / 0.079 → 0.039 / 0.090 |
+
+Scheme owns boundary and count behavior. Grapheme walking, line lookup
+and bounded exact search reuse existing host primitives.
