@@ -195,213 +195,242 @@ blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tan
   }
   return S.listOf(targets.map(({ target }) => target));
 });
-
-/* Save-triggered output has less authority than explicit tangle: one named entry inside the
-   note directory, with an existing parent and a checked baseline. No hooks or note code run
-   on the output; the only producer below is a receipt from an explicit source save. */
-if (!files.readWithRevision || !files.diskState || !files.replaceCheckedEntry || !files.sameFile) return;
+/* Only the initiating frame's interactive save can queue this one reviewed output.
+   The receipt is rendered from immutable saved text; the checked host replaces one leaf. */
+if (!files.readMaterialization || !files.materializationEntry || !files.diskState || !files.replaceCheckedEntry) return;
+interface Header { from: number; to: number; bodyEnd: number; plainBody: boolean; text: string }
 interface Binding {
-  b: EdBuffer; file: string; source: string; base: string; named: string; path: string;
-  accepted: EdWritableDiskRevision; original: string; format: EdFileFormat;
+  b: EdBuffer; frame: EdFrame | null; armed: boolean;
+  file: string; source: string; sourceKey: string; base: string; named: string; path: string; targetKey: string;
+  headers: Header[]; accepted: EdWritableDiskRevision; original: string; format: EdFileFormat;
 }
-type Saved = { text: string; revision: EdDiskFileRevision; plans: Map<string, BabelTanglePlan> };
-const owners = new Map<EdBuffer, Set<Binding>>();
-const pending = new Map<Binding, { input: Saved; output?: string }>();
-const utf8: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
+interface Job { text: string; index?: BabelTangleIndex; output?: string }
+const owners = new Map<EdBuffer, Binding>(), pending = new Map<Binding, Job>();
 const fail = (why: string): never => signal('file-error', `Babel on save: ${why}`);
-function actual(path: string) {
-  if (files.exists(path)) return files.truename(path);
-  // truename of an absent file on the desktop is its spelling, not its resolved parent.
-  return H.join(files.truename(H.dirname(path)), path.slice(path.lastIndexOf('/') + 1));
+const leaf = (p: string) => p.slice(p.lastIndexOf('/') + 1);
+const entryKey = (parent: string, p: string) => parent + '/' + EdBabelCore.missingTangleKey(leaf(p));
+const safeBufferPath = (b: EdBuffer) => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) &&
+  !b.file.startsWith('//') && !b.file.includes('\\');
+function validNames(index: BabelTangleIndex, named: string) {
+  if (!index.names.includes(named)) fail(`${named}: not a literal tangle target of this note`);
+  for (const n of index.names) if (!EdBabelCore.literalTanglePath(n) ||
+      /^[a-z]:\//i.test(n) && !files.tree?.windows || /(?:^|\/)\.{1,2}$/.test(n))
+    fail(`unsafe tangle target ${S.write(n)}; use a literal local file name`);
 }
+// Only already visited names may be inspected for visitor aliases. An unchecked tangle
+// operand, including its parent, NEVER goes through truename: the host walks it no-follow.
+function visitorEntry(p: string) { return H.join(files.truename(H.dirname(p)), leaf(p)); }
 function sameRevision(a: EdDiskRevision | undefined, b: EdWritableDiskRevision) {
   return a?.kind === b.kind && a.parent === b.parent && (a.kind === 'missing' || b.kind === 'file' &&
-    a.location === b.location && a.identity === b.identity && a.content === b.content && a.permissions === b.permissions);
+    a.location === b.location && a.identity === b.identity && a.stamp === b.stamp && a.content === b.content && a.permissions === b.permissions);
 }
+const noteMode = (b: EdBuffer) => /\.org$/i.test(b.file ?? '') || Ed.modeChain(b.mode).includes('markdown-mode');
 function sourceBuffer() {
   noReplay();
   const b = localBuffer();
   if (!b.file || b.excerpt || b.excerptList || Ed.listLanguageDisplay(b) || b.saveLocalBuffer ||
-      !E.buffers.includes(b) || !Ed.modeChain(b.mode).includes('markdown-mode'))
-    fail('visit the actual local Markdown note');
+      !E.buffers.includes(b) || !safeBufferPath(b) || !noteMode(b))
+    fail('visit the actual local Markdown or Org note');
   return b;
 }
-function targetPath(file: string, source: string, named: string) {
-  if (actual(file) !== source) fail('the note path changed');
-  const path = actual(localPath(named, H.dirname(file))), root = H.dirname(source);
-  if (sameFile(file, path)) fail(`${path}: a note cannot tangle onto itself`);
-  if (!path.startsWith(root.endsWith('/') ? root : root + '/')) fail(`${path}: outside the note directory`);
-  return path;
-}
 function pathStillBound(a: Binding) {
-  if (Ed.host.files !== files || a.b.shared || !a.b.file || localPath(a.b.file) !== a.file || !E.buffers.includes(a.b) ||
-      !Ed.modeChain(a.b.mode).includes('markdown-mode') || targetPath(a.file, a.source, a.named) !== a.path)
-    fail(`${a.path}: source or target path changed`);
+  if (Ed.host.files !== files || !safeBufferPath(a.b) || files.resolve(a.b.file!) !== a.file || !E.buffers.includes(a.b) ||
+      !noteMode(a.b) || a.frame && !E.frames.includes(a.frame) || files.truename(a.file) !== a.source)
+    fail(`${a.path}: source or frame changed`);
 }
-// Missing entries have no inode; conservatively reserve case/normalization aliases as well.
-// Both names are canonical (including the resolved parent of an absent file).
-function sameEntry(a: string, b: string) {
-  return a === b || files.sameFile!(a, b) ||
-    a.normalize().toUpperCase() === b.normalize().toUpperCase() && !files.exists(a) && !files.exists(b);
+function sameEntry(key: string, r: EdWritableDiskRevision | undefined, other: string, s: EdWritableDiskRevision | undefined) {
+  return key === other || r?.kind === 'file' && s?.kind === 'file' && r.identity === s.identity;
 }
-function checkOwnership(file: string, path: string, self?: Binding) {
-  // Traverse only armed edges. Same-file checks include inode aliases, not just canonical strings.
-  const edges: Binding[] = [];
-  for (const set of owners.values()) for (const edge of set) {
-    if (edge === self) continue;
-    if (sameEntry(edge.path, path)) fail(`${path}: already owned by ${edge.source}`);
-    edges.push(edge);
+function checkOwnership(a: Binding) {
+  const seen = new Set<Binding>(), walk = [a];
+  for (const e of owners.values()) if (e !== a) {
+    if (sameEntry(e.sourceKey, e.b.disk?.revision, a.sourceKey, a.b.disk?.revision)) fail(`${a.source}: already armed`);
+    if (sameEntry(e.targetKey, e.accepted, a.targetKey, a.accepted)) fail(`${a.path}: already owned by ${e.source}`);
   }
-  const source = actual(file), walk = [path], seen = new Set<Binding>();
   while (walk.length) {
-    const from = walk.pop()!;
-    if (sameEntry(from, source)) fail(`${path}: cycle in armed tangles`);
-    for (const edge of edges) if (!seen.has(edge) && sameEntry(edge.source, from)) {
-      seen.add(edge); walk.push(edge.path);
+    const e = walk.pop()!;
+    if (sameEntry(e.targetKey, e.accepted, a.sourceKey, a.b.disk?.revision))
+      fail(`${a.path}: a note cannot tangle onto itself or form a cycle`);
+    for (const n of owners.values()) if (n !== a && !seen.has(n) && sameEntry(e.targetKey, e.accepted, n.sourceKey, n.b.disk?.revision)) {
+      seen.add(n); walk.push(n);
     }
   }
 }
-function planned(plan: BabelTanglePlan, file: string, named: string, path: string) {
-  if ('error' in plan) return fail(plan.error);
-  let output: string | undefined;
-  let matches = 0;
-  for (const [name, text] of plan.files) {
-    if (Ed.hooks.remoteFiles?.isPath(name)) continue;
-    const candidate = localPath(name, H.dirname(file));
-    const intended = name === named || actual(candidate) === path;
-    if (!intended && !sameFile(candidate, path)) continue;
-    if (++matches > 1) fail(`${path}: multiple tangle names resolve to the same file`);
-    // Replacing a different hard link would not publish this named entry.
-    if (intended) output = text;
+function distinct(index: BabelTangleIndex, a: Binding) {
+  const dir = H.dirname(a.path);
+  for (const name of index.names) {
+    if (name === a.named) continue;
+    const p = files.resolve(H.join(H.dirname(a.file), name));
+    // A header naming a different directory is not authority to probe it. Use only a
+    // separately visited path or a sibling of the explicitly selected destination.
+    if (H.dirname(p) !== dir && !E.buffers.some(b => safeBufferPath(b) && b.file === p))
+      fail(`${name}: cannot rule out a target alias; visit that output or move its header`);
+    const entry = files.materializationEntry!(p);
+    if (entryKey(entry.parentIdentity, p) === a.targetKey) fail(`${name}: ambiguous duplicate target name`);
+    if (entry.kind === 'other') fail(`${name}: possible linked alias; move its header`);
   }
-  return output ?? fail(`${named}: target is not in the saved tangle plan`);
 }
-const matchingVisitors = (path: string) => E.buffers.filter(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) &&
-  sameEntry(actual(localPath(b.file)), path));
+function matchingVisitors(path: string, targetKey: string, revision: EdWritableDiskRevision) {
+  return E.buffers.filter(b => {
+    if (!safeBufferPath(b)) return false;
+    const p = files.resolve(b.file!), disk = b.disk?.revision;
+    if (p === path || disk && (disk.parent === revision.parent ||
+        disk.kind === 'file' && revision.kind === 'file' && disk.identity === revision.identity)) return true;
+    return EdBabelCore.missingTangleKey(leaf(p)) === EdBabelCore.missingTangleKey(leaf(path)) &&
+      entryKey(files.materializationEntry!(visitorEntry(p)).parentIdentity, p) === targetKey;
+  });
+}
 function checkVisitors(path: string, visitors: EdBuffer[], rev: EdWritableDiskRevision, text: string, format: EdFileFormat, output: string) {
   for (const b of visitors) {
     if (b.modified || b.fileCodingVersion !== undefined) fail(`${path}: modified target visitor ${b.name}`);
+    // A different leaf may refer to this object (e.g. a visitor through a symlink).
+    // Replacing an entry is not authority to rebind a visitor of an uncertain alias.
+    if (files.resolve(b.file!) !== path) fail(`${path}: ambiguous target visitor ${b.name}`);
     if (b.readOnly || b.fileFormat?.binary || b.excerpt || b.excerptList || b.brainNote || b.brainBody)
       fail(`${path}: read-only or unsupported target visitor ${b.name}`);
     if (text !== output && b.textProperties?.has('read-only') && Ed.planHitsReadOnlyText(b, [[0, text, output]]))
       fail(`${path}: target visitor ${b.name} has read-only text`);
-    const disk = b.disk?.revision;
-    if (disk?.kind !== rev.kind || disk.kind === 'file' && (rev.kind !== 'file' ||
-        disk.identity !== rev.identity || disk.content !== rev.content) || b.text !== text)
+    if (!sameRevision(b.disk?.revision, rev) || b.text !== text)
       fail(`${path}: target visitor ${b.name} does not match disk; revert it first`);
     const f = b.fileFormat;
     if (f && (f.encoding !== format.encoding || f.bom !== format.bom || f.eol !== format.eol))
       fail(`${path}: target coding changed; review again`);
   }
 }
-function checkTarget(a: Binding, output: string, plan: BabelTanglePlan) {
+function checkTarget(a: Binding, output: string, index: BabelTangleIndex) {
   pathStillBound(a);
-  if (planned(plan, a.file, a.named, a.path) !== output) fail(`${a.path}: target mapping changed`);
-  checkOwnership(a.file, a.path, a);
-  if (!sameRevision(files.diskState!(a.path), a.accepted)) fail(`${a.path}: changed on disk`);
-  const visitors = matchingVisitors(a.path);
+  distinct(index, a); checkOwnership(a);
+  const revision = files.readMaterialization!(a.path, a.format.encoding).diskRevision;
+  if (!sameRevision(revision, a.accepted)) fail(`${a.path}: changed on disk`);
+  const visitors = matchingVisitors(a.path, a.targetKey, revision);
   checkVisitors(a.path, visitors, a.accepted, a.original, a.format, output);
   return visitors;
 }
 function remove(a: Binding) {
-  const set = owners.get(a.b);
-  set?.delete(a);
-  if (!set?.size) owners.delete(a.b);
+  if (owners.get(a.b) === a) owners.delete(a.b);
   pending.delete(a);
 }
+function retire(a: Binding, why: string) {
+  remove(a); Ed.message(`Babel on save disarmed: ${a.path}: ${why}`);
+}
 function patch(a: Binding, old: string, proposed: string) {
-  return `Source: ${S.write(a.source)}\nTarget: ${S.write(a.path)}\n\n` + Ed.aiRewriteDiff(a.path, old, proposed, 0);
+  const mode = a.accepted.kind === 'missing' ? '0644 (subject to umask)' :
+    ((a.accepted.mode ?? fail('cannot review target permissions')) & 0o7777).toString(8).padStart(4, '0');
+  return `Source: ${S.write(a.source)}\nTarget: ${S.write(a.path)}\nMode: ${mode}\nReviewed headers:\n` +
+    a.headers.map(h => h.text).join('') + '\n' + Ed.aiRewriteDiff(a.path, old, proposed, 0);
 }
 function showConflict(a: Binding, why: unknown, output: string | undefined) {
-  // Never follow a changed path just to produce the diagnostic. A dirty visitor is the version
-  // the user stands to lose; otherwise show the actual current bytes when still safely readable.
-  let old = a.original, title = 'Last accepted target';
-  try {
-    pathStillBound(a);
-    const dirty = matchingVisitors(a.path).find(b => b.modified);
-    if (dirty) { old = dirty.text; title = `Modified visitor ${S.write(dirty.name)}`; }
-    else {
-      let now = files.readWithRevision!(a.path);
-      if ('binary' in now && now.binary && a.format.encoding.startsWith('utf-16'))
-        now = files.readWithRevision!(a.path, a.format.encoding);
-      if (!('binary' in now) || !now.binary) { old = 'text' in now ? now.text : ''; title = 'Current target'; }
-    }
-  } catch { /* No current bytes may be available (deleted directory, revoked access, retarget). */ }
-  const whyText = why instanceof Error && !(why instanceof S.SchemeError) ? why.message : Ed.errorText(why);
+  // Reporting refusal conveys no new read authority. In particular never follow a path
+  // that changed after a check to fill this diff with an unreviewed referent's text.
+  const whyText = errorMessage(why);
   const report = Ed.getBufferCreate(S.str(L.call('generate-new-buffer-name', ['*Babel Save Conflict*'])));
-  report.text = `Stopped: ${whyText}\n` + (output === undefined
-    ? `No proposed output; comparing last accepted bytes with ${title.toLowerCase()}.\n\n` + patch(a, a.original, old)
-    : `${title}\n\n` + patch(a, old, output));
+  report.text = `Stopped: ${whyText}\nLast accepted target\n\n` +
+    (output === undefined ? `No proposed output.\nSource: ${S.write(a.source)}\nTarget: ${S.write(a.path)}\n` : patch(a, a.original, output));
   report.mode = 'special-mode'; report.modified = false; report.readOnly = true; report.pt = 0;
   Ed.popToBuffer(report, false);
   Ed.message(`Babel on save stopped: ${whyText} (see ${report.name})`);
 }
+function errorMessage(e: unknown) {
+  return e instanceof Error && !(e instanceof S.SchemeError) ? e.message : Ed.errorText(e);
+}
+function checkedHeaders(a: Binding, index: BabelTangleIndex, text: string, positions: boolean) {
+  const blocks = index.blocks(a.named);
+  if (blocks.length !== a.headers.length) return false;
+  return blocks.every((b, i) => {
+    const h = a.headers[i];
+    if (positions) { h.bodyEnd = b.bodyEnd; h.plainBody = b.fence?.prefix === ''; }
+    return (!positions || h.from === b.headerStart) && h.text.length === b.bodyStart - b.headerStart &&
+      text.startsWith(h.text, b.headerStart);
+  });
+}
 blocking('%babel-arm-target', 'base target', 'Review and arm one checked tangle on successful local source save.', function* ([baseArg, targetArg]) {
-  const b = sourceBuffer(), file = localPath(b.file!), source = actual(file);
-  const base = S.str(baseArg), named = S.str(targetArg), path = targetPath(file, source, named);
+  const b = sourceBuffer(), frame = E.frame, file = files.resolve(b.file!);
+  if (owners.has(b)) return fail(`${file}: already armed or under review; disarm it first`);
+  const base = S.str(baseArg), named = S.str(targetArg), index = EdBabelCore.tangleSourceIndex(b, base);
+  validNames(index, named); // ALL raw names before ANY target lookup.
+  if (files.tree?.windows) return fail('cannot verify Unix target permissions on this host');
+  const path = files.resolve(H.join(H.dirname(file), named)), source = files.truename(file);
   const noteRevision = b.disk?.revision;
   if (!noteRevision || !sameRevision(files.diskState!(file), noteRevision)) return fail(`${source}: visit or revert the current note first`);
-  const plan = EdBabelCore.babelTanglePlan({ text: b.text, base });
-  if ('error' in plan) return fail(plan.error);
-  if (!plan.files.some(([name]) => name === named)) return fail(`${named}: not a tangle target of this note`);
-  const output = planned(plan, file, named, path);
-  checkOwnership(file, path);
-  const visitors = matchingVisitors(path), vf = visitors[0]?.fileFormat;
-  const disk = files.readWithRevision!(path, vf?.encoding), accepted = disk.diskRevision;
+  const output = index.project(named)?.text ?? fail(`${named}: not a tangle target of this note`);
+  // Only an exact-path visitor can supply a coding override. An uncertain alias is
+  // later rejected, not a basis for interpreting the reviewed bytes.
+  const vf = E.buffers.find(b => safeBufferPath(b) && b.file === path)?.fileFormat;
+  let disk: EdLocalDiskRead | EdLocalMissingFileSnapshot, targetKey: string;
+  try {
+    const entry = files.materializationEntry!(path);
+    disk = files.readMaterialization!(path, vf?.encoding);
+    if (entry.parent !== disk.diskRevision.parent) fail('target parent changed during review');
+    targetKey = entryKey(entry.parentIdentity, path);
+  }
+  catch (e) { return fail(`${path}: ${errorMessage(e)}; use the real directory and an unlinked regular file or a missing leaf`); }
+  const accepted = disk.diskRevision;
   if ('binary' in disk && disk.binary || accepted.kind === 'file' && accepted.readOnly) return fail(`${path}: binary or read-only target`);
   const original = 'text' in disk ? disk.text : '';
-  const format = vf ?? ('encoding' in disk ? { encoding: disk.encoding, bom: disk.bom, eol: disk.eol, binary: false } : utf8);
-  const a: Binding = { b, file, source, base, named, path, accepted, original, format };
-  checkVisitors(path, visitors, accepted, original, format, output);
+  const format: EdFileFormat = vf ?? ('encoding' in disk ? { encoding: disk.encoding, bom: disk.bom, eol: disk.eol, binary: false } :
+    { encoding: 'utf-8', bom: false, eol: 'lf', binary: false });
+  const headers = index.blocks(named).map(block => ({
+    from: block.headerStart, to: block.bodyStart, bodyEnd: block.bodyEnd,
+    plainBody: block.fence?.prefix === '', text: b.text.slice(block.headerStart, block.bodyStart),
+  }));
+  const sourceKey = entryKey(files.materializationEntry!(source).parentIdentity, source);
+  const a: Binding = { b, frame, armed: false, file, source, sourceKey, base, named, path, targetKey, headers, accepted, original, format };
+  distinct(index, a); checkOwnership(a);
+  checkVisitors(path, matchingVisitors(path, targetKey, accepted), accepted, original, format, output);
   const sel = E.sel, shown = sel?.buffer;
-  if (!(yield* confirm(`Arm tangle on successful saves of ${S.write(source)} into ${S.write(path)}?`, b, patch(a, original, output)))) return false;
-  if (sel !== E.sel || shown !== E.sel?.buffer || E.current !== b || sourceBuffer() !== b ||
-      !sameRevision(files.diskState!(file), noteRevision)) return fail('source changed during review');
-  try { checkTarget(a, output, plan); } catch (e) { showConflict(a, e, output); throw e; }
-  let set = owners.get(b);
-  if (!set) owners.set(b, set = new Set());
-  set.add(a);
-  return path;
+  owners.set(b, a); // Invalidate a pending consent prompt just like an armed binding.
+  try {
+    if (!(yield* confirm(`Arm tangle on successful saves of ${S.write(source)} into ${S.write(path)}?`, b, patch(a, original, output)))) return false;
+    if (owners.get(b) !== a || frame !== E.frame || sel !== E.sel || shown !== E.sel?.buffer || E.current !== b || sourceBuffer() !== b ||
+        !sameRevision(files.diskState!(file), noteRevision)) return fail('source changed during review');
+    try { checkTarget(a, output, index); } catch (e) { showConflict(a, e, output); throw e; }
+    a.armed = true;
+    return path;
+  } finally { if (!a.armed) remove(a); }
 });
 L.D('%babel-disarm-target', 'base target', 'Disarm one local source/target pair, including queued jobs.', ([_base, arg]: SchemeValue[]) => {
-  const b = sourceBuffer(), name = S.str(arg);
-  for (const a of owners.get(b) ?? []) if (a.named === name || a.path === name || actual(localPath(name, H.dirname(a.file))) === a.path) {
-    remove(a); return a.path;
-  }
+  const b = sourceBuffer(), name = S.str(arg), a = owners.get(b);
+  if (a && a.frame === E.frame && a.named === name) { remove(a); return a.path; }
   return fail(`${name}: not armed for this note`);
 });
-function publish(a: Binding, input: Saved, output: string) {
-  if (!sameRevision(a.b.disk?.revision, input.revision) || !sameRevision(files.diskState!(a.file), input.revision))
-    fail(`${a.source}: saved revision is no longer on disk`);
-  const visitors = checkTarget(a, output, input.plans.get(a.base)!);
+function publish(a: Binding, job: Job, output: string) {
+  // A later ordinary save can advance disk without authorizing or invalidating this
+  // immutable job. An unaccepted external change is still a conflict.
+  const current = a.b.disk?.revision;
+  if (!current || !sameRevision(files.diskState!(a.file), current)) fail(`${a.source}: source changed on disk`);
+  const visitors = checkTarget(a, output, job.index!);
   if (a.accepted.kind === 'file' && a.original === output) return;
   const wasMissing = a.accepted.kind === 'missing';
-  const written = files.replaceCheckedEntry!(a.path, output, a.format, a.accepted);
-  a.accepted = written; a.original = output;
-  for (const b of visitors) {
-    // Replacement detaches other hard links. Only update visitors that still name the published entry.
-    if (b.modified || !b.file || actual(localPath(b.file)) !== a.path) continue;
-    const receipt = files.diskState!(b.file);
-    if (receipt.kind !== 'file' || receipt.identity !== written.identity || receipt.content !== written.content) continue;
-    const { file, fileFormat, ver } = b;
-    // A disk replacement cannot prove which of two identical old fences survived.
-    Ed.releaseExcerpt(b);
-    if (b.ver !== ver || b.modified || b.file !== file || b.fileFormat !== fileFormat || !E.buffers.includes(b)) continue;
-    if (b.text !== output) {
-      Ed.flushPendingUndo(b);
-      const before = Ed.snap(b), pin = b.pin;
-      b.pin = Math.min(pin, before.ver);
-      try { Ed.applyLineDiff(b, output, 'disk'); Ed.recordUndo(b, before, false); } finally { b.pin = pin; }
+  let published = false;
+  try {
+    const written = files.replaceCheckedEntry!(a.path, output, a.format, a.accepted);
+    published = true;
+    a.accepted = written; a.original = output;
+    for (const b of visitors) {
+      const { file, ver, fileFormat } = b;
+      Ed.releaseExcerpt(b);
+      if (b.file !== file || b.ver !== ver || b.modified || b.fileFormat !== fileFormat || !E.buffers.includes(b))
+        fail(`visitor ${b.name} changed during reconciliation`);
+      if (b.text !== output) {
+        Ed.flushPendingUndo(b);
+        const before = Ed.snap(b), pin = b.pin;
+        b.pin = Math.min(pin, before.ver);
+        try { Ed.applyLineDiff(b, output, 'disk'); Ed.recordUndo(b, before, false); } finally { b.pin = pin; }
+      }
+      if (b.file !== file || b.fileFormat !== fileFormat || b.text !== output || !E.buffers.includes(b)) fail(`visitor ${b.name} changed`);
+      b.fileFormat = a.format;
+      Ed.markSaved(b); Ed.noteDisk(b, written.stamp, written);
     }
-    if (b.file !== file || b.fileFormat !== fileFormat || b.text !== output || !E.buffers.includes(b)) continue;
-    b.fileFormat = a.format;
-    Ed.markSaved(b); Ed.noteDisk(b, receipt.stamp, receipt);
+    Ed.hooks.filesChanged?.([{ path: a.path, type: wasMissing ? 1 : 2 }]);
+  } catch (e) {
+    if (!published && !(typeof e === 'object' && e !== null && 'published' in e && e.published === true)) throw e;
+    // The disk commit is irrevocable. Keep any unadopted visitor's old baseline so its
+    // next save requires reconciliation rather than silently accepting the new bytes.
+    remove(a);
+    Ed.message(`Babel on save wrote ${a.path}; output published, but reconciliation failed: ${errorMessage(e)}. Revert the target visitor and review again.`);
   }
-  Ed.hooks.filesChanged?.([{ path: a.path, type: wasMissing ? 1 : 2 }]);
 }
-// One plan or commit per idle turn. Replacing a pending slot drops both obsolete input and a
-// prepared proposal; targets from the same save share their parse/plan. The final gate and
-// descriptor-checked commit are synchronous, so no other editor command can interleave them.
+// Plan and commit on separate idle turns; only a newer eligible frame save supersedes its slot.
 let scheduled = false;
 function schedule() {
   if (scheduled || !pending.size) return;
@@ -414,26 +443,64 @@ function schedule() {
       pending.delete(a);
       try {
         if (job.output === undefined) {
-          let plan = job.input.plans.get(a.base);
-          if (!plan) job.input.plans.set(a.base, plan = EdBabelCore.babelTanglePlan({ text: job.input.text, base: a.base }));
-          job.output = planned(plan, a.file, a.named, a.path);
+          const index = job.index = a.b.rope.flat === job.text ? EdBabelCore.tangleSourceIndex(a.b, a.base) :
+            EdBabelCore.tangleIndex(job.text, a.base, a.file);
+          validNames(index, a.named);
+          if (!checkedHeaders(a, index, job.text, false)) fail(`${a.named}: reviewed headers changed`);
+          job.output = index.project(a.named)?.text ?? fail(`${a.named}: not in the saved plan`);
           pending.set(a, job);
-        } else publish(a, job.input, job.output);
+        } else publish(a, job, job.output);
       } catch (e) { remove(a); showConflict(a, e, job.output); }
     } finally { scheduled = false; schedule(); }
   });
 }
-Ed.hooks.localExplicitSaved = (b, file, text, revision) => {
-  const set = owners.get(b);
-  if (!set) return;
-  const input: Saved = { text, revision, plans: new Map() };
-  for (const a of set) if (a.file === localPath(file)) pending.set(a, { input });
-  schedule();
+Ed.hooks.localExplicitSaved = (b, file, text, _revision, frame) => {
+  const a = owners.get(b);
+  if (a?.armed && a.frame === frame && file === a.file) { pending.set(a, { text }); schedule(); }
 };
-const killed = Ed.hooks.bufferKilled, wrote = Ed.hooks.wrote;
-Ed.hooks.bufferKilled = b => { for (const a of owners.get(b) ?? []) remove(a); killed?.(b); };
+const killed = Ed.hooks.bufferKilled, invalidated = Ed.hooks.sourceInvalidated, edited = Ed.hooks.edited, wrote = Ed.hooks.wrote;
+Ed.hooks.bufferKilled = b => { const a = owners.get(b); if (a) retire(a, 'source killed'); killed?.(b); };
+Ed.hooks.sourceInvalidated = (b, why) => { const a = owners.get(b); if (a) retire(a, why); invalidated?.(b, why); };
 Ed.hooks.wrote = (b, name) => {
-  for (const a of owners.get(b) ?? []) if (!b.file || Ed.hooks.remoteFiles?.isPath(b.file) || files.resolve(b.file) !== a.file) remove(a);
+  const a = owners.get(b);
+  if (a && b.file !== a.file) retire(a, 'source saved under another name');
   wrote?.(b, name);
+};
+Ed.onFrameEvent(ev => {
+  if (ev.type === 'blur' && ev.frame && !E.frames.includes(ev.frame))
+    for (const a of owners.values()) if (a.frame === ev.frame) retire(a, 'arming frame closed');
+});
+Ed.hooks.edited = (b, entry, batch) => {
+  const a = owners.get(b);
+  if (a) {
+    // Even an undo or a batch that restores identical header bytes must not revive
+    // an opener that was removed. Advance only headers untouched by each splice.
+    let plainBodyEdit = false;
+    const shift = (pos: number, del: string, ins: string) => {
+      for (const h of a.headers) {
+        if (pos < h.bodyEnd) {
+          if (h.plainBody && pos >= h.to && pos + del.length <= h.bodyEnd &&
+              (!batch || batch.ops.length === 1) && !/[\r\n]/.test(del) && !/[\r\n]/.test(ins)) {
+            // Inside an unprefixed closed body only a delimiter row can expose a new
+            // header. Ordinary typing moves byte ranges without rebuilding the index.
+            let i = Ed.bol(b.rope, pos), c = b.rope.charCodeAt(i);
+            while (c === 32 || c === 9) c = b.rope.charCodeAt(++i);
+            plainBodyEdit = c !== 35 && c !== 96 && c !== 126;
+          }
+          h.bodyEnd += ins.length - del.length;
+        }
+        if (pos >= h.to) continue;
+        if (pos + del.length > h.from || pos === h.from && ins && !ins.endsWith('\n')) return false;
+        h.from += ins.length - del.length; h.to += ins.length - del.length;
+      }
+      return true;
+    };
+    try {
+      const intact = batch ? batch.ops.every(([p, d, i]) => shift(p, d, i)) : entry && shift(entry.pos, entry.del, entry.ins);
+      if (!intact || !plainBodyEdit && !checkedHeaders(a, EdBabelCore.tangleSourceIndex(b, a.base, batch?.ops), b.text, true))
+        retire(a, 'source or reviewed header changed');
+    } catch { retire(a, 'cannot establish the reviewed header'); }
+  }
+  edited?.(b, entry, batch);
 };
 })();
