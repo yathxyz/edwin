@@ -16,6 +16,7 @@ export class FileError extends Error {
   declare code: FileErrorCode;
   constructor(code: FileErrorCode, msg: string) { super(msg); this.code = code; }
 }
+export class FileReadLimit extends FileError {}
 
 export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
@@ -82,7 +83,7 @@ export function missingSaveRevision(real: string): SaveRevision | undefined {
 }
 export function readText(real: string, { limit, coding, known, check, followSymlink }: TextReadOptions = {}): TextFile {
   const cap = limit ?? BIG;
-  const exceeded = () => new FileError('refused_path', `${real}: file exceeds the ${limit === undefined ? `${BIG >> 20} MiB` : 'layout'} read limit`);
+  const exceeded = () => new FileReadLimit('refused_path', `${real}: file exceeds the ${limit === undefined ? `${BIG >> 20} MiB` : 'layout'} read limit`);
   try {
     return withRegularRead(real, (fd, stat) => {
       check?.(fd);
@@ -153,7 +154,8 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   if (entryRevision(st) !== expected.entry) return fail('changed on disk since it was read');
   if (content) withRegularRead(target, (fd, stat) => {
     const current = () => entryRevision(fs.fstatSync(fd, { bigint: true }));
-    if (current() !== expected.entry || !expected.content || stat.size > BIG) return fail('cannot verify disk content');
+    // BIG bounds visiting/decoding, not streaming verification of a previously saved revision.
+    if (current() !== expected.entry || !expected.content) return fail('cannot verify disk content');
     const hash = createHash('sha256');
     const buf = Buffer.allocUnsafe(Math.min(stat.size + 1, 64 * 1024));
     for (let count = 0, n; (n = fs.readSync(fd, buf, 0, buf.length, null)) !== 0;) {

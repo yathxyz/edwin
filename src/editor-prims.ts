@@ -1864,7 +1864,7 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
 const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
 const refusePrivateListSave = () => signal('user-error', 'Finish the excerpt edit command before saving or writing files');
 type LocalSavePermit = { files: EdHostFiles; revision: EdWritableDiskRevision };
-type ProjectedSave = { permit: LocalSavePermit; validate: () => void };
+type ProjectedSave = { permit?: LocalSavePermit; validate: () => void };
 const fileHostError = (e: unknown) =>
   e !== null && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
 function checkedDiskState(files: EdHostFiles, name: string) {
@@ -1934,7 +1934,7 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
   };
   if (ssh || host.asyncFiles) return write();
   const files = host.files, visited = b.file === name;
-  if (projected || files?.writeChecked) {
+  if (projected?.permit || files?.writeChecked) {
     const permit = projected?.permit ?? { files: files!, revision: checkedDiskState(files!, name) };
     const { revision } = permit, baseline = visited ? b.disk?.revision : undefined;
     if (baseline && !sameDiskLocation(baseline, revision))
@@ -1952,10 +1952,10 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
           return signal('user-error', `${name}: save target changed before writing; save again`);
         if (addedNewline) projected?.validate();
         writeLocalFile(b, name, permit, readOnly);
-        if (!projected) Ed.message(`Wrote ${fileLabel(name)}`);
+        if (!projected?.permit) Ed.message(`Wrote ${fileLabel(name)}`);
       } finally { if (E.current === b) E.current = previous; }
     };
-    const conflict = !projected && !((baseline && sameDiskRevision(baseline, revision)) || (!visited && revision.kind === 'missing'));
+    const conflict = !projected?.permit && !((baseline && sameDiskRevision(baseline, revision)) || (!visited && revision.kind === 'missing'));
     if (!conflict && !readOnly) return commit();
     const reason = conflict ? baseline ? 'changed on disk' : visited ? 'has no verified disk baseline' : 'already exists' : '';
     return confirmLocalWrite(b, name, reason + (readOnly ? (reason ? ' and ' : '') + 'is read-only on disk' : ''), commit);
@@ -1996,7 +1996,7 @@ type ListSaveTarget = {
   source: EdBuffer; file: string | null; label: string; token: number; disk: EdBuffer['disk'];
   format: EdBuffer['fileFormat']; coding: EdBuffer['fileCodingVersion']; canonical?: string;
 };
-type ListSaveAuthority = { files: EdHostFiles; file: string; canonical: string; revision: EdWritableDiskRevision };
+type ListSaveAuthority = { files: EdHostFiles; file: string; revision: EdWritableDiskRevision };
 function listSaveAuthority(target: ListSaveTarget): ListSaveAuthority {
   const { source: b, file, label, disk } = target, files = host.files;
   if (!file) return signal('user-error', `${label} has no visited file; visit its source to choose a save target`);
@@ -2010,18 +2010,20 @@ function listSaveAuthority(target: ListSaveTarget): ListSaveAuthority {
   if (target.canonical !== undefined && target.canonical !== canonical)
     return signal('user-error', `${label}: file identity changed; visit its source`);
   target.canonical = canonical;
-  return { files, file, canonical, revision: disk.revision };
+  checkListWriter(b, file, files, canonical);
+  return { files, file, revision: disk.revision };
 }
-function checkListWriter(target: ListSaveTarget, { files, file, canonical }: ListSaveAuthority) {
+function checkListWriter(source: EdBuffer, file: string, files: EdHostFiles, canonical?: string) {
   for (const other of E.buffers) {
-    if (other === target.source || !other.modified || !other.file || other.shared || Ed.hooks.remoteFiles?.isPath(other.file)) continue;
-    if (files.truename(other.file) === canonical || files.sameFile!(file, other.file))
-      return signal('user-error', `Ambiguous writers for the same file: ${target.label} and ${other.file} (${other.name})`);
+    if (other === source || !other.file || Ed.hooks.remoteFiles?.isPath(other.file)) continue;
+    if (other.shared && (source.shared || !Ed.hooks.localDaemonFiles)) continue;
+    if (!other.modified && !(other.shared && (other.inflight || other.queue?.length || other.sync?.guardedPending))) continue;
+    if (files.sameFile?.(file, other.file) || files.truename(other.file) === (canonical ??= files.truename(file)))
+      return signal('user-error', `Ambiguous writers for the same file: ${file} and ${other.file} (${other.name})`);
   }
 }
 function checkListDisk(target: ListSaveTarget): LocalSavePermit {
-  const authority = listSaveAuthority(target), { files, file, revision } = authority;
-  checkListWriter(target, authority);
+  const { files, file, revision } = listSaveAuthority(target);
   const now = checkedDiskState(files, file);
   if (now.kind === 'missing' && revision.kind === 'file') return signal('file-error', `${file}: deleted on disk; not saved`);
   if (!sameDiskRevision(now, revision)) return signal('file-error',
@@ -2058,6 +2060,17 @@ function hasUnsavedSourceWork(source: EdBuffer) {
   return source.modified || !!(source.shared &&
     (source.inflight || source.queue?.length || source.saving || source.sync?.opening || source.sync?.guardedPending));
 }
+function checkSharedWriter(source: EdBuffer) {
+  // Only a host attached over its local daemon transport can interpret these paths locally.
+  if (Ed.hooks.localDaemonFiles && host.files && !host.asyncFiles && source.file)
+    checkListWriter(source, source.file, host.files);
+}
+async function prepareSharedProjection(source: EdBuffer) {
+  checkSharedWriter(source);
+  const permit = await Ed.sync.prepareProjectionSave(source);
+  checkSharedWriter(source); // A local visitor may have become dirty while the daemon checked the file.
+  return permit;
+}
 async function saveSharedProjection(view: EdBuffer, source: EdBuffer, permit: string, validate: () => void) {
   E.current = source;
   try {
@@ -2067,6 +2080,7 @@ async function saveSharedProjection(view: EdBuffer, source: EdBuffer, permit: st
   // The approval covered one exact source revision. A hook that changes it
   // must not silently expand that approval (or race its edits against the save).
   validate();
+  checkSharedWriter(source);
   await Ed.sync.saveProjection(source, permit);
   runAfterSave(source);
 }
@@ -2080,7 +2094,7 @@ async function saveSharedExcerpt(view: EdBuffer, source: EdBuffer) {
     Ed.checkExcerptSave(view);
   };
   if (!hasUnsavedSourceWork(source)) { Ed.message('(No source changes need to be saved)'); return false; }
-  const permit = await Ed.sync.prepareProjectionSave(source);
+  const permit = await prepareSharedProjection(source);
   validate();
   await saveSharedProjection(view, source, permit, validate);
   Ed.message(`Wrote ${file}`);
@@ -2126,7 +2140,7 @@ async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigi
       if (E.current !== b) return signal('user-error', `${target.label}: save hook changed the current buffer`);
       const validate = () => {
         checkOrigin();
-        checkListWriter(target, listSaveAuthority(target));
+        listSaveAuthority(target);
       };
       return writeTo(b, target.file!, true, { permit: checkListDisk(target), validate }, checkpoint);
     } finally { if (E.sel?.buffer === view) E.current = view; }
@@ -2173,11 +2187,11 @@ async function saveList(view: EdBuffer, single: boolean) {
     for (; i < targets.length; i++) {
       const target = targets[i];
       checkPending(target);
-      const permit = target.source.shared ? await Ed.sync.prepareProjectionSave(target.source) : undefined;
+      const permit = target.source.shared ? await prepareSharedProjection(target.source) : undefined;
       if (permit !== undefined) checkPending(target);
       if (!all) {
         // An alias with another dirty writer must not get an approval prompt.
-        if (permit === undefined) checkListWriter(target, listSaveAuthority(target));
+        if (permit === undefined) listSaveAuthority(target);
         const point = view.pt, version = view.ver, atPoint = Ed.captureListTarget(view);
         let answer: string | undefined;
         for (;;) {
@@ -2218,7 +2232,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
 };
 // The save and write-file commands may finish in another buffer after a shared or remote save.
 function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
-    save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void) => SchemeValue | void | Promise<unknown>) {
+    save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void, fromExcerpt?: boolean) => SchemeValue | void | Promise<unknown>) {
   CMD(name, spec, params, doc, args => {
     const from = cur(), b = from.excerpt?.source ?? from;
     if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
@@ -2240,7 +2254,7 @@ function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
         if (E.current !== b || !E.buffers.includes(b) || b.file !== file || b.shared !== shared)
           return signal('user-error', 'Source changed during save hook');
         if (from.excerpt) Ed.checkExcerptSave(from);
-        return save(b, args, checkpoint);
+        return save(b, args, checkpoint, !!from.excerpt);
       } finally { if (from !== b) E.current = from; }
     });
     if (result instanceof Promise) return result.then(value => { runAfterSave(b); return value; });
@@ -2254,7 +2268,7 @@ saveCommand('save-buffer', async () => {
   return [await (Ed.hooks.readFileName?.('File to save in: ') ||
     Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
 },
-  '&optional FILENAME', 'Save the current buffer. In an excerpt list, ask for each dirty whole source in display order: y saves it, n skips it, ! saves it and the remaining sources, and q stops. A fileless ordinary buffer asks for a file name.', (b, [n], checkpoint) => {
+  '&optional FILENAME', 'Save the current buffer. In an excerpt list, ask for each dirty whole source in display order: y saves it, n skips it, ! saves it and the remaining sources, and q stops. A fileless ordinary buffer asks for a file name.', (b, [n], checkpoint, fromExcerpt) => {
     if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
     if (b.brainBody) {
       if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
@@ -2266,7 +2280,11 @@ saveCommand('save-buffer', async () => {
     }
     if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
     if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
-    return writeTo(b, n === undefined ? b.file! : str(n), true, undefined, checkpoint) ?? false;
+    const file = n === undefined ? b.file! : str(n), files = host.files;
+    const projected = fromExcerpt && files?.writeChecked && !host.asyncFiles && !Ed.hooks.remoteFiles?.isPath(file)
+      ? { validate: () => checkListWriter(b, file, files) } : undefined;
+    projected?.validate();
+    return writeTo(b, file, true, projected, checkpoint) ?? false;
   });
 saveCommand('write-file', async () => cur().excerptList || cur().excerpt || Ed.listLanguageDisplay(cur())
   ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', (b, [n], checkpoint) => {

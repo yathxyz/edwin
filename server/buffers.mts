@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, BIG } from './files.mts';
+import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
@@ -391,6 +391,7 @@ export class Buffers {
     }
     const state = fileState ?? header.fileState;
     let disk: TextFile | undefined;
+    let unread: 'missing' | 'oversized' | undefined;
     let normalized: string | undefined;
     if (file) {
       try {
@@ -398,7 +399,13 @@ export class Buffers {
         if (!state) normalized = legacyMixedText(disk);
         if (base === null && sha256(disk.text) === header.base.sha256) base = disk.text;
         if (base === null && normalized !== undefined && sha256(normalized) === header.base.sha256) base = normalized;
-      } catch (err) { if (err.code !== 'no_buffer') baseWhy = `${file}: ${err.message}`; }
+      } catch (err) {
+        if (err.code === 'no_buffer') unread = 'missing';
+        else {
+          if (err instanceof FileReadLimit) unread = 'oversized';
+          baseWhy = `${file}: ${err.message}`;
+        }
+      }
     }
     if (base === null && header.base.ver === 0 && !batches.length && header.base.sha256 === sha256('')) base = '';
     const loadedState = disk ? { ...state, disk: disk.disk, writeCoding: disk.disk.format.binary ? undefined : state?.writeCoding } : state;
@@ -483,9 +490,18 @@ export class Buffers {
       return sb;
     }
     if (file) { if (disk) this.setDiskReadOnly(sb, disk); this.markOutsideWriteRoots(sb); }
-    if (file && sb.modified && sb.requiresExplicitSave && state?.disk.revision &&
-        JSON.stringify(state.disk.revision) !== JSON.stringify(disk?.disk.revision))
-      sb.setDiskChanged(!disk && state.disk.revision.entry !== null ? 'deleted' : 'conflict');
+    const expected = state?.disk.revision;
+    if (file && sb.modified && sb.requiresExplicitSave && expected) {
+      if ((unread === 'missing' && expected.entry === null) || (unread === 'oversized' && expected.entry !== null)) {
+        // Verify the accepted parent/absent entry or stream-check the previous output without decoding it.
+        // Never reinterpret another read refusal as absence or as permission to inspect the file.
+        try {
+          checkSaveRevision(this.checkSavePath(sb), expected);
+          sb.disk = state.disk.identity;
+        } catch { sb.setDiskChanged('conflict'); }
+      } else if (JSON.stringify(expected) !== JSON.stringify(disk?.disk.revision))
+        sb.setDiskChanged(unread === 'missing' && expected.entry !== null ? 'deleted' : 'conflict');
+    }
     /* The file may have changed while edwind was down. */
     if (file) { this.watcher.add(sb); this.watcher.check(sb); }
     this.log.info('reload', { buf: id, ver: sb.ver, batches: batches.length });

@@ -63,6 +63,11 @@ already have committed the edit: check the source before inserting it again.
 keys never fall through to prose when their excerpt disappears. Undo in an excerpt
 refuses intervening shared history; visit the source for ordinary collaborative
 undo. Save explicitly; the daemon, not the frame, writes its source file.
+A local frame refuses an excerpt save if another dirty buffer in that frame visits
+the same file. A matching path on an SSH host is not a local alias. For an existing
+file, another program can still change its directory entry between the daemon's
+final check and rename. That entry is replaced; if it is now a symlink, its target
+is not followed. Creating a new file never overwrites a competing entry.
 Very long lines are clipped for display, not for copying or jumping. Source syntax colors are
 reused when available; cold syntax that would exceed the viewport's context budget stays plain.
 
@@ -391,7 +396,8 @@ replacement before reporting it saved. If the file changed or vanished, Edwin as
 replacing it; `M-x remote-check-file` checks without writing. Edwin saves to the same directory
 serialize. New files never overwrite a racing creation. For an existing file, an external writer
 that ignores the lock can still win the window between Edwin's final version check and rename;
-POSIX has no conditional replacement.
+POSIX has no conditional replacement. A symlink substituted in that interval is
+itself replaced; Edwin does not follow it to overwrite its target.
 
 Before commit authorization, cancelling the upload cannot publish it. After authorization the
 job waits for acknowledgement; a lost acknowledgement or forced exit reports an unknown outcome.
