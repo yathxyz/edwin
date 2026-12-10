@@ -214,6 +214,54 @@ test('switching windows or removing a fence drops a pending hover', async () => 
   assert.equal(note.text.includes('call(arg)'), false);
 });
 
+async function quotedNote(name: string) {
+  await Ed.lsp.shutdownAll();
+  Ed.deleteOtherWindows(E.sel);
+  answer({ [HOVER]: { contents: 'code hover' }, [SIG]: { signatures: [{ label: 'call(arg)' }] } });
+  Ed.lsp.timing.eldoc = 30;
+  Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
+  return L.call('find-file', [put(name, 'Before\n\n> ```python\n> call(arg)\n> ```\n')]);
+}
+
+test('explicit hover on a quote prefix does not start a fence server', async () => {
+  const note = await quotedNote('prefix-hover.md');
+  const starts = sent('initialize').length, opens = sent('textDocument/didOpen').length;
+  const hovers = sent(HOVER).length;
+  note.pt = note.text.indexOf('> call');
+  await command('eldoc');
+  assert.equal(sent('initialize').length, starts, 'refusal must precede server startup');
+  assert.equal(sent('textDocument/didOpen').length, opens, 'refusal must precede document attachment');
+  assert.equal(Ed.lsp.sessions().length, 0, 'no fence session was allocated');
+  assert.equal(sent(HOVER).length, hovers);
+  assert.match(E.echo, /outside the logical fence body/i);
+
+  note.pt += 2;
+  await command('eldoc');
+  assert.equal(E.echo, 'code hover');
+  assert.deepEqual(sent(HOVER).at(-1)?.position, pos(0, 0));
+});
+
+test('motion onto a quote prefix neither errors nor asks for signature help', async () => {
+  const note = await quotedNote('prefix-signature.md');
+  const prefix = note.text.indexOf('> call');
+  note.pt = prefix + 2;
+  await command('eglot');
+  await Ed.lsp.ready(Ed.lsp.sessionOf(note));
+  const signatures = sent(SIG).length;
+
+  note.evilState = 'insert';
+  note.pt = prefix - 1;
+  await command('forward-char');
+  assert.equal(note.pt, prefix);
+  assert.doesNotMatch(E.echo, /outside the logical fence body/i);
+  assert.equal(sent(SIG).length, signatures);
+  note.pt = prefix + 2;
+  await command('forward-char');
+  await until(() => sent(SIG).length > signatures, 'signature inside the logical body');
+  assert.equal(sent(SIG).length, signatures + 1);
+  assert.deepEqual(sent(SIG).at(-1)?.position, pos(0, 1));
+});
+
 test('explicit formatting in an inline fence never gives the formatter the Markdown file', async () => {
   const { note, place } = await noteCase('format-note', false, ['abc']);
   const original = note.text;

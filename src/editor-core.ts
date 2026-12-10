@@ -226,13 +226,27 @@ function excerptPrefixLimit(prefix: string) {
   for (let i = prefix.indexOf('>'); i >= 0; i = prefix.indexOf('>', i + 1)) length += 3;
   return length;
 }
-function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number, { prefix, quotePadding }: EdFenceBody, adjacent: boolean,
+function excerptRowPrefix(rope: EdPhysicalText, at: number, stop: number, end: number, { prefix, quotePadding }: EdFenceBody, limit: number) {
+  const textEnd = stop < end ? physicalContentEnd(rope, stop) : end;
+  return globalThis.EdBabelCore.fenceLinePrefix(rope.slice(at, Math.min(textEnd, at + limit)), prefix, 0, quotePadding);
+}
+/* Test one row without building a projection or creating an excerpt. The closer
+   of an adjacent empty body represents logical zero only in the excerpt. */
+function fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, p: number) {
+  if (p < bounds.start || p > bounds.end || p >= bounds.close) return false;
+  if (!bounds.prefix) return true;
+  const rope = source.rope, at = bol(rope, p);
+  const width = excerptRowPrefix(rope, at, Math.min(eol(rope, at), bounds.end), bounds.end, bounds, excerptPrefixLimit(bounds.prefix));
+  return width !== null && p >= at + width;
+}
+function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number, bounds: EdFenceBody, adjacent: boolean,
     old?: EdTextViewRange, from = 0, to = 0): EdTextViewRange | null {
+  const { prefix } = bounds;
   if (!prefix) return { rope, start, end };
   const m = old?.projection, first = m?.lineAt(from) ?? 0, after = m ? m.lineAt(to) + 1 : 0;
   const lines: EdTextViewLine[] = m ? m.lines.slice(0, first) : [];
   const tail = m?.lines[after], delta = old ? (end - start) - (old.end - old.start) : 0;
-  const { fenceLinePrefix } = globalThis.EdBabelCore, limit = excerptPrefixLimit(prefix);
+  const limit = excerptPrefixLimit(prefix);
   const finish = (length: number) => ({ rope, start, end, projection: { length, lines,
     lineAt: (p: number) => excerptLineAt(lines, p, 'logical') } });
   for (let at = start + (m?.lines[first].start ?? 0), logical = m?.lines[first].logical ?? 0;;) {
@@ -247,8 +261,7 @@ function excerptRange(rope: EdTextViewRange['rope'], start: number, end: number,
       return finish(m.length + shift);
     }
     const stop = Math.min(eol(rope, at), end);
-    const textEnd = stop < end ? physicalContentEnd(rope, stop) : end;
-    const width = adjacent ? 0 : fenceLinePrefix(rope.slice(at, Math.min(textEnd, at + limit)), prefix, 0, quotePadding);
+    const width = adjacent ? 0 : excerptRowPrefix(rope, at, stop, end, bounds, limit);
     if (width === null) return null;
     const source = at + width;
     lines.push({ start: at - start, source: source - start, logical });
@@ -5810,7 +5823,7 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   physicalContentEnd,
-  makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, syncExcerpt, checkExcerptSave,
+  makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   captureFenceTarget, afterTextPublication, invalidateInputTarget,
   observeFence, inputGeneration: () => selectionGeneration,
   inlineSource, displayedColumn, pointAtDisplayedColumn,

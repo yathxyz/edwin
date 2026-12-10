@@ -189,3 +189,33 @@ test('unsent edits, old/future versions, ambiguous publishes, restart and close 
   assert.equal(E.current.text, 'No diagnostics\n', 'a late publish on a retired URI is not a real-file diagnostic');
   assertNoVisit(doc.uri);
 });
+
+test('project diagnostics for an adjacent empty body visit the excerpt, not the closer', async t => {
+  t.after(() => Ed.lsp.shutdownAll());
+  Ed.deleteOtherWindows(E.sel);
+  const note = L.call('find-file', [put('empty-body.md', 'Before\n\n> ```scheme\n> ```\nAfter\n')]);
+  note.pt = note.text.indexOf('scheme');
+  await command('markdown-edit-code-body');
+  const view = E.current;
+  assert.notEqual(view, note, E.echo);
+  await command('eglot');
+  const session = Ed.lsp.sessionOf(view);
+  await Ed.lsp.ready(session);
+  const doc = bodyOpen();
+  assert.equal(doc.text, '');
+  await publish(session, doc.uri, [diagnostic(0, 0, 0, 0, 'missing expression')]);
+  assert.deepEqual(placed(view), [[0, 0, 1, 'missing expression']]);
+
+  await command('flymake-show-project-diagnostics');
+  assert.match(E.current.text, /error +missing expression/);
+  await command('flymake-goto-diagnostic');
+  assert.equal(E.current.name, view.name, 'the project row must not select the Markdown closer');
+  assert.equal(view.pt, 0);
+  assert.deepEqual(placed(note), [], 'there is no source diagnostic range in the closer');
+
+  await command('flymake-show-project-diagnostics');
+  await command('next-error');
+  assert.equal(E.current.name, view.name, 'next-error also visits the logical body');
+  assert.equal(view.pt, 0);
+  assertNoVisit(doc.uri);
+});

@@ -159,7 +159,7 @@ function eligibleBody(h: BodyHandle) {
 function bodyBounds(b: EdBuffer) {
   if (b.excerpt) return Ed.excerptBounds(b);
   const f = b.pt && H.fenceBody?.(b, b.pt);
-  return f && b.pt >= f.start && b.pt < f.close ? f : null;
+  return f && b.pt >= f.start && b.pt <= f.end && b.pt < f.close ? f : null;
 }
 const inFenceBody = (b: EdBuffer) => !!b.excerpt || !!bodyBounds(b);
 function existingBody(b: EdBuffer) {
@@ -167,7 +167,7 @@ function existingBody(b: EdBuffer) {
   const owner = b.excerpt ? b.excerpt.source : b, bounds = b.excerpt ? Ed.excerptBounds(b) : null;
   for (const h of bodyHandles.values()) if (h.owner === owner) {
     const f = Ed.excerptBounds(h.view);
-    if (f && (b.excerpt ? bounds?.open === f.open : b.pt >= f.start && b.pt <= f.end && b.pt < f.close)) return h;
+    if (f && (b.excerpt ? bounds?.open === f.open : b.pt < f.close && Ed.excerptPoint(h.view, b.pt) !== null)) return h;
   }
   return null;
 }
@@ -189,7 +189,12 @@ function readerChanged(b: EdBuffer, available: boolean) {
 function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle | null {
   const had = existingBody(b);
   if (!create) return had;
-  if (!had && !inFenceBody(b)) return null;
+  const saved = had && !b.excerpt ? Ed.excerptBounds(had.view) : bodyBounds(b);
+  if (!b.excerpt) {
+    if (!saved) return null;
+    if (!had && !Ed.fenceBodyContainsPoint(b, saved, b.pt))
+      return signal('user-error', 'Point is outside the logical fence body');
+  }
   if (navigating) return signal('user-error', 'Language servers are not started by a location visit hook');
   const why = Ed.proc.refusal();
   if (why) return signal('process-error', why);
@@ -199,7 +204,6 @@ function bodyFor(b: EdBuffer, create: boolean, interactive = false): BodyHandle 
     if (had) releaseBody(had);
     return signal('user-error', 'A fence needs a local, non-shared source file to use a language server');
   }
-  const saved = bodyBounds(b);
   const bounds = saved && (b.excerpt ? H.fenceBody?.(owner, saved.open) : saved);
   if (!bounds) return signal('user-error', 'This fence is unavailable');
   const mode = L.call('fence-language-mode', [bounds.lang]);
@@ -1492,8 +1496,8 @@ H.postCommand = (def, b0, failed) => {
   if (prevPostEldoc) prevPostEldoc(def, b0, failed);
   if (E.depth > 0) return;
   const b = cur(), active = !E.mini && !b.minibuf && typing(b);
-  const h = active ? bodyFor(b, false) : null;
-  const s = active ? h?.s ?? (inFenceBody(b) ? null : ofBuffer.get(b)) : null;
+  const h = active ? existingBody(b) : null, real = active ? ofBuffer.get(b) : null;
+  const s = h?.s ?? (real && !inFenceBody(b) ? real : null);
   const want = s?.state === 'running' && !!s.capabilities?.signatureHelpProvider;
   if (shown && (!want || (shown.body ? shown.body !== h || !shown.valid() : shown.b !== b))) shown = null;
   else if (shown && E.echo === '') E.echo = shown.text;
@@ -1880,9 +1884,14 @@ function diagnosticsOf(b: EdBuffer) {
   } else {
     const bodies = bodyDiagsByOwner.get(b)?.sets;
     if (!bodies) return out;
-    for (const body of bodies) if (liveBodyDiags(body)) for (const d of body.items) {
-      const start = Ed.excerptSourcePoint(body.h.view, d.start), end = Ed.excerptSourcePoint(body.h.view, d.end);
-      if (start !== null && end !== null) add(d, start, end);
+    for (const body of bodies) {
+      if (!liveBodyDiags(body)) continue;
+      const { view } = body.h, bounds = Ed.excerptBounds(view)!;
+      if (bounds.start === bounds.close) continue;
+      for (const d of body.items) {
+        const start = Ed.excerptSourcePoint(view, d.start), end = Ed.excerptSourcePoint(view, d.end);
+        if (start !== null && end !== null) add(d, start, end);
+      }
     }
     out.sort((a, c) => a.start - c.start || a.severity - c.severity);
   }
@@ -1902,18 +1911,28 @@ function realDiagRows(s: Session, path: string, batch: DiagBatch, out: DiagRow[]
 }
 function bodyDiagRows(body: BodyDiags, b: EdBuffer, out: DiagRow[]) {
   const { h } = body;
-  if (!liveBodyDiags(body) || b.excerpt && bodyFor(b, false) !== h) return;
+  const bounds = Ed.excerptBounds(h.view);
+  if (!bounds || !liveBodyDiags(body) || b.excerpt && bodyFor(b, false) !== h) return;
   const snapshot = new WeakRef(body), target = new WeakRef(b), { path } = h;
   for (const d of body.items) {
-    const { start } = d, pos = b.excerpt ? start : Ed.excerptSourcePoint(h.view, start);
+    // Identify an adjacent empty occurrence by its opener in the source list,
+    // but never use that label (or its closer) as the destination.
+    const { start } = d, pos = b.excerpt ? start : bounds.start === bounds.close
+      ? bounds.openToken : Ed.excerptSourcePoint(h.view, start);
     if (pos === null) continue;
     const line = Ed.lineNoB(b, pos);
     const virtual = () => {
-      const snap = snapshot.deref(), b = target.deref();
+      const snap = snapshot.deref();
+      let b = target.deref();
       if (!snap || !b) return null;
       const { h, doc } = snap;
       if (h.s.diags.get(path)?.body !== snap || !bodyCurrent(h, doc) || !E.buffers.includes(b) ||
           b.excerpt && bodyFor(b, false) !== h) return null;
+      const f = Ed.excerptBounds(h.view)!;
+      if (!b.excerpt && f.start === f.close) {
+        b = E.buffers.find(view => view.excerpt?.source === h.owner && Ed.excerptBounds(view)?.open === f.open);
+        if (!b) return null;
+      }
       const pt = b.excerpt ? start : Ed.excerptSourcePoint(h.view, start), q = b.restriction;
       return pt !== null && (!q || pt >= q.s && pt <= q.e) ? { b, pt } : null;
     };

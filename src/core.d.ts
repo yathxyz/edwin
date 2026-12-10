@@ -1735,6 +1735,7 @@ interface EdApi {
   invalidateInputTarget(): void;
   excerptPoint(b: EdBuffer, sourcePos: number): number | null;
   excerptSourcePoint(b: EdBuffer, logicalPos: number): number | null;
+  fenceBodyContainsPoint(source: EdBuffer, bounds: EdFenceBody, sourcePos: number): boolean;
   inlineSource(b: EdBuffer): EdBuffer | null;
   displayedColumn(b: EdBuffer): number;
   pointAtDisplayedColumn(b: EdBuffer, column: number): number;
