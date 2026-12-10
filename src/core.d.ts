@@ -1729,6 +1729,9 @@ interface EdApi {
   editText(b: EdBuffer, pos: number, n: number, ins: string): string;
   planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]): boolean;
   applyOps(b: EdBuffer, ops: EdEditOp[], origin?: string, whole?: string): EdAppliedOp[];
+  checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
+  installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
+  notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string): void;
   applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void): void;
   captureBufferEditTarget(): EdBufferEditTarget;
   isBufferEditTarget(v: SchemeValue): v is EdBufferEditTarget;

@@ -1589,6 +1589,7 @@ function onError(msg: SyncErrorMsg) {
     case 'stale_base':
       if (b) { Ed.message(`${b.name}: your edits were made against a version edwind no longer has`); divergence(b, 'stale base'); }
       break;
+    case 'recovery_required':
     case 'read_only':
       if (b) { Ed.message(`${b.name} is read-only: ${(b.meta && b.meta.readOnly) || msg.msg}`); b.readOnly = true; if (b.inflight || b.queue.length) { offlineCopy(b, 'read-only'); reopen(b, 'read_only', { snap: true }); } }
       else Ed.message(msg.msg || 'read-only');

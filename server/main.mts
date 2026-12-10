@@ -532,7 +532,8 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
     n++;
     const jid = f.slice(0, -6);
     try {
-      const { header, batches, mv, fileState, torn } = readJournal(path.join(dir, f));
+      const { header, batches, mv, fileState, torn, recovery } = readJournal(path.join(dir, f));
+      if (recovery) throw recovery;
       let base = null;
       for (const ext of ['.snap', SNAP_NEW, '.saved']) { const p = jidPath(cfg.stateDir, jid, ext); if (fs.existsSync(p)) { const t = fs.readFileSync(p, 'utf8'); if (sha256(t) === header.base.sha256) { base = t; break; } } }
       const disk = mv.length ? mv[mv.length - 1].file : header.file;

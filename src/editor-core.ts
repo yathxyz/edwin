@@ -2200,9 +2200,9 @@ function clearEditLog(b: EdBuffer) {
   b.log.length = 0;
   (b as Buffer)._logUnits = 0;
 }
-function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = false) {
+function logEdit(b: Buffer, pos: number, del: string, ins: string, silent = false, deferPending = false) {
   const log = b.log, entry: EdLogEntry = { v: ++b.ver, pos, del, ins, len: b.rope.length, o: E.editOrigin };
-  globalThis.EdExcerptLists?.pending(b);
+  if (!deferPending) globalThis.EdExcerptLists?.pending(b);
   const units = del.length + ins.length;
   const capture = cursorUndoScope.get(b) ?? timerUndo.get(b)?.[0];
   if (capture?.cursorEdits) {
@@ -2702,6 +2702,34 @@ function beginBufferEditPlan() {
       if (edits.length) applyBufferEdits(b, edits, pin, placed); else placed();
     },
   };
+}
+
+function checkSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
+  const check = hooks.checkEdit;
+  if (check) withOrigin(origin, () => { for (const [pos, del, ins] of ops) check(b, pos, del.length, ins); });
+  if (b.excerpt || b.excerptList || rawLanguageBuffers.has(b))
+    signal('user-error', 'Sequenced edits require a physical source, not a projection');
+}
+/* The sequencer has proved these sequential splices against this physical rope.
+   Do not call out (even for log maintenance) between splices. The matching
+   version and history must be published before observers can run. */
+function installSequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
+  withOrigin(origin, () => {
+    for (const [pos, del, ins] of ops) {
+      if (!del && !ins) continue;
+      b.rope.splice(pos, del.length, ins);
+      const entry = logEdit(b as Buffer, pos, del, ins, true, true);
+      shiftMarkers(b, pos, del.length, ins.length, entry);
+    }
+  });
+}
+function notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
+  if (!ops.length) return;
+  withOrigin(origin, () => {
+    try { globalThis.EdExcerptLists?.pending(b); hooks.edited?.(b, null, { ops, ver: b.ver }); }
+    catch (e) { console.error(e); }
+    try { publishEdits(b, ops, origin); } catch (e) { console.error(e); }
+  });
 }
 
 /* A server edit targets checked local buffers only. Preflight all ranges and commit all ropes, markers
@@ -7621,6 +7649,7 @@ globalThis.Ed = {
   E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
+  checkSequencedOps, installSequencedOps, notifySequencedOps,
   applyCheckedExcerptOps,
   applyCursorEdits,
   applyBufferEdits,

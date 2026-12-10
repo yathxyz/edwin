@@ -719,12 +719,16 @@ export async function install(server: Server): Promise<void> {
   };
   /* Held buffers: a local edit from a thread, or making a shared buffer current, holds it. */
   const prevEdited = Ed.hooks.edited;
-  Ed.hooks.edited = (b: EdBuffer, entry: { pos: number; del: string; ins: string }) => {
-    if (prevEdited) prevEdited(b, entry);
+  Ed.hooks.edited = (b: EdBuffer, entry: { pos: number; del: string; ins: string } | null, batch?: { ops: readonly Op[]; ver: number }) => {
+    if (prevEdited) prevEdited(b, entry, batch);
     const t = sched.current;
     if (!t || E.editOrigin !== 'local') return;
     const sb = server.buffers.ofEd(b);
-    if (sb && !sb.special) sched.hold(t, sb).ops.push([entry.pos, entry.del, entry.ins]);
+    if (sb && !sb.special) {
+      const { ops } = sched.hold(t, sb);
+      if (entry) ops.push([entry.pos, entry.del, entry.ins]);
+      else if (batch) for (const op of batch.ops) ops.push(op);
+    }
   };
   const holdCurrent = () => { const t = sched.current; if (t) sched.holdCurrent(t); };
   for (const nm of ['set-buffer', 'switch-to-buffer']) { const f = L.fnOrNull(S.intern(nm)); if (f) { const inner = f; const wrapped = (args: SchemeValue[]) => { const r = inner(args); holdCurrent(); return r; }; Object.assign(wrapped, { procName: inner.procName, doc: inner.doc, params: inner.params, interactive: inner.interactive, where: inner.where }); S.gdef(nm, wrapped); } }

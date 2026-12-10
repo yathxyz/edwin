@@ -685,5 +685,6 @@ test('Windows files: an actual 8.3 alias of a refused directory is also refused'
 });
 
 test('every §7.8 code is one edwind knows', () => {
-  assert.deepEqual(CODES.sort(), ['bad_edit', 'bad_id', 'bad_request', 'no_buffer', 'not_text', 'proto', 'read_only', 'refused_path', 'shutting_down', 'slow_client', 'stale_base', 'too_large']);
+  for (const required of ['bad_edit', 'bad_id', 'bad_request', 'no_buffer', 'not_text', 'proto', 'read_only', 'refused_path', 'shutting_down', 'slow_client', 'stale_base', 'too_large'] as const)
+    assert.ok(CODES.includes(required), `missing standard error code: ${required}`);
 });

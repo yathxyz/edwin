@@ -1,8 +1,7 @@
 // The sequencer (spec §7.6–§7.7): one authoritative order of batches per buffer. An incoming edit is
-// transformed against every batch sequenced after its base, checked, applied to the Edwin buffer through
-// editText (so markers and change hooks run, R6.8), journaled and fsynced, then acknowledged to its
-// sender and sent as `edits` to everyone else. Server-made batches (disk reverts, merges, undo) take
-// the same path from applyBatch.
+// transformed against every batch sequenced after its base and installed exactly as checked, with
+// markers and the log following each splice. Only a journalled batch is acknowledged and published.
+// Guarded batches are synced before install. Server-made batches take the same path from applyBatch.
 import { createRequire } from 'node:module';
 import { CLIENT_QUEUE_CAP, encode, ProtoError } from './proto.mts';
 import { sha256 } from './files.mts';
@@ -35,7 +34,7 @@ export const hashDue = (ver: number, len: number): boolean => ver % (HASH_EVERY 
 
 /* An edit as the session checked it (R7.11). */
 export interface EditRequest { base: number; seq: number; ops: Op[]; undo: Undo | undefined }
-export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null; replayAt?: number; guarded?: true }
+export interface BatchOpts { cid?: string | null; seq?: number | null; undo?: UndoTag | null; replayAt?: number; guarded?: true; policyChecked?: true }
 /* An undo group (R6.19). */
 export interface UndoGroup { cid: string | null; g: string | number }
 
@@ -80,12 +79,25 @@ export class Sequencer {
     return applied;
   }
 
+  /* Consult the editor's last fallible policy before authority is rechecked.
+     No observer or modifying hook runs inside a sequenced install or rollback. */
+  checkEditPolicy(sb: SBuf, ops: Op[], by: By): void {
+    sb.checkJournal();
+    const edVer = sb.ed.ver, ver = sb.ver;
+    try { this.Ed.checkSequencedOps(sb.ed, ops, originOf(by)); }
+    catch (e) { throw e instanceof ProtoError ? e : new ProtoError('bad_edit', e.message); }
+    if (sb.ed.ver !== edVer || sb.ver !== ver) throw new ProtoError('stale_base', 'source changed while checking the batch');
+  }
+
   /* Check and apply OPS (already against the current text) to SB as one sequenced batch by BY.
      Returns the history entry. Throws ProtoError bad_edit with nothing applied (every op is checked
      against the text before the rope changes). */
   applyBatch(sb: SBuf, ops: Op[], by: By, opts: BatchOpts = {}): HistEntry {
     /* A thread holding SB (R4.41) has its pending edits sequenced first, so the history stays in rope order. */
-    if (sb.hold && this.flushHold) this.flushHold(sb);
+    if (!opts.policyChecked) {
+      if (sb.hold && this.flushHold) this.flushHold(sb);
+      if (opts.replayAt === undefined) this.checkEditPolicy(sb, ops, by);
+    }
     const entry = this.prepareBatch(sb, ops, by, opts);
     this.applyPreparedBatch(sb, entry, opts.replayAt !== undefined);
     return entry;
@@ -111,13 +123,7 @@ export class Sequencer {
     const { by, ops, guarded, ver, cid, seq } = entry, Ed = this.Ed;
     // Guarded text is already durable: unlike an ordinary tentative batch, it cannot roll back.
     const anchorsBefore = !guarded && !replaying ? anchorsSnapshot(sb) : null;
-    Ed.withOrigin(originOf(by), () => {
-      const save = Ed.E.inhibitRO, hooks = Ed.E.inhibitModHooks;
-      Ed.E.inhibitRO = true;
-      if (guarded) Ed.E.inhibitModHooks = true; // Hooks must not change the checked splice sequence.
-      try { for (const [pos, del, ins] of ops) Ed.editText(sb.ed, pos, del.length, ins); }
-      finally { Ed.E.inhibitRO = save; if (guarded) Ed.E.inhibitModHooks = hooks; }
-    });
+    Ed.installSequencedOps(sb.ed, ops, originOf(by));
     sb.ver = ver;
     /* The shared anchors follow the batch (R9.12); the copy lets a failed journal line roll them back. */
     if (anchorsBefore) entry.anchorsBefore = anchorsBefore;
@@ -128,7 +134,7 @@ export class Sequencer {
     sb.history.push(entry, sb.ed.rope);
     if (cid !== null && seq !== null) { let m = sb.seqIndex.get(cid); if (!m) { m = new Map(); sb.seqIndex.set(cid, m); } m.set(seq, sb.ver); }
     if (replaying) this.trim(sb);
-    else if (!guarded) sb.touched();
+    else if (!guarded) { sb.touched(); Ed.notifySequencedOps(sb.ed, ops, originOf(by)); }
   }
 
   /* Record OPS, already applied to SB's rope by a thread (R4.41), as one sequenced batch by BY: the history
@@ -251,11 +257,15 @@ export class Sequencer {
       // unaccounted queue of command payloads behind the journal promise.
       if (sb.history.entries.get(sb.ver)?.pending)
         throw new ProtoError('stale_base', 'the source has an unacknowledged change');
+      const by = client.by();
+      if (base === sb.ver) this.checkEditPolicy(sb, ops, by);
+      if (sb.hold || sb.history.entries.get(sb.ver)?.pending)
+        throw new ProtoError('stale_base', 'source changed while checking the guarded batch');
       if (base !== sb.ver) throw new ProtoError('stale_base', `expected source version ${base}, found ${sb.ver}`);
       buffers.checkSourceWrite(sb, grant, ops, 'guarded');
       if (!sb.journal) throw new ProtoError('read_only', 'the source is not journaled');
       if (!ops.some(([, del, ins]) => del || ins)) throw new ProtoError('bad_edit', 'guarded-edit needs a text change');
-      const entry = this.prepareBatch(sb, ops, client.by(), { cid: client.cid, undo, guarded: true });
+      const entry = this.prepareBatch(sb, ops, by, { cid: client.cid, undo, guarded: true });
       this.checkPublication(sb, entry);
       const fingerprint = guardedFingerprint(msg);
       // Do not expose a tentative rope to a thread, snapshot, or later writer. The exact checked
@@ -278,15 +288,13 @@ export class Sequencer {
   rollback(sb: SBuf, entry: HistEntry): void {
     const Ed = this.Ed;
     if (sb.history.entries.get(sb.ver) !== entry) throw new Error('rollback of a batch that is not the newest');
-    Ed.withOrigin('server', () => {
-      const save = Ed.E.inhibitRO; Ed.E.inhibitRO = true;
-      try { for (const [pos, del, ins] of OT.invert(entry.ops)) Ed.editText(sb.ed, pos, del.length, ins); }
-      finally { Ed.E.inhibitRO = save; }
-    });
+    const inverse = OT.invert(entry.ops);
+    Ed.installSequencedOps(sb.ed, inverse, 'server');
     sb.history.rollback(entry); sb.ver--;
     if (entry.cid !== null && entry.seq !== null) { const m = sb.seqIndex.get(entry.cid); if (m) { m.delete(entry.seq); if (!m.size) sb.seqIndex.delete(entry.cid); } }
     if (entry.anchorsBefore) { sb.anchors = entry.anchorsBefore; sb.anchorsDirty = false; delete entry.anchorsBefore; }
     sb.touched();
+    Ed.notifySequencedOps(sb.ed, inverse, 'server');
   }
 
   /* Roll back ENTRY and every newer batch of SB, newest first. The batches of one failed group commit reject
@@ -302,9 +310,11 @@ export class Sequencer {
   private journalFailure(sb: SBuf, entry: HistEntry, e: NodeJS.ErrnoException): ProtoError {
     const error = e.code || e.message;
     this.log.error('journal', { buf: sb.id, error });
-    const reason = `journal write failed: ${error}`;
-    sb.setReadOnly(reason);
-    return new ProtoError('read_only', reason, entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
+    const reason = e instanceof JournalRecovery ? e.message : `journal write failed: ${error}`;
+    if (e instanceof JournalRecovery) sb.quarantine(e);
+    else sb.setReadOnly(reason);
+    return new ProtoError(e instanceof JournalRecovery ? 'recovery_required' : 'read_only', reason,
+      entry.guarded ? { buf: sb.id } : { buf: sb.id, seq: entry.seq });
   }
 
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */
@@ -315,7 +325,7 @@ export class Sequencer {
       try { entry.pending = sb.journal.append(batchLine(entry)); await entry.pending; delete entry.pending; }
       catch (e) {
         delete entry.pending;
-        /* None of the failed journal group is durable (R16.7). Restore the last committed version. */
+        /* Restore the last proved in-memory prefix. An uncertain on-disk suffix is quarantined. */
         this.rollbackThrough(sb, entry);
         throw this.journalFailure(sb, entry, e);
       }
@@ -331,6 +341,7 @@ export class Sequencer {
     if (sender) sender.send(h === undefined ? { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver } : { t: 'ack', buf: sb.id, seq: entry.seq, ver: entry.ver, h });
     const edits = this.editsMessage(sb, entry, h);
     for (const c of recipients) if (c !== sender) c.sendBulkish(edits);
+    if (entry.guarded) this.Ed.notifySequencedOps(sb.ed, entry.ops, originOf(entry.by));
     sb.owner.afterBatch(sb, entry);
   }
 

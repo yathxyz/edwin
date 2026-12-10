@@ -9,7 +9,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
 import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, BIG } from './files.mts';
-import { Journal, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
+import { Journal, JournalRecovery, readJournal, healTail, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
 import { diffOps, merge3 } from '../src/disk-merge.mts';
@@ -37,6 +37,7 @@ const BINARY_READ_ONLY = 'Binary file (read-only)';
 const OUTSIDE_WRITE_ROOTS = 'outside the writable paths';
 const MIXED_MIGRATION = 'legacy mixed line endings: ';
 const MIXED_SAVED = '.saved.mixed';
+const quarantinedRopes = new WeakMap<EdBuffer, string>();
 /* Test hook (R16.5): EDWIND_FAULT=kill-compact-snap or kill-compact-journal kills edwind between the steps of a compaction. */
 const crashPoint = (name: string): void => { if (process.env.EDWIND_FAULT === name) process.kill(process.pid, 'SIGKILL'); };
 /* The new snapshot of a compaction becomes the snapshot (an atomic rename). A failure is logged: SNAP_NEW still
@@ -140,7 +141,28 @@ export class SBuf {
   get requiresExplicitSave(): boolean { return this.lastGuardedSaveVersion > (this.fileState?.explicitSaveThrough ?? -1); }
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
   private fileOp = Promise.resolve<unknown>(undefined);
-  declare clients: Set<Client>; declare journal: Journal | null; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
+  declare clients: Set<Client>; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
+  private activeJournal: Journal | null = null;
+  get journal(): Journal | null { return this.activeJournal; }
+  set journal(j: Journal | null) {
+    this.activeJournal = j;
+    if (j) j.onRecovery = error => this.quarantine(error);
+  }
+  quarantine(error: JournalRecovery): void {
+    if (quarantinedRopes.has(this.ed)) return;
+    quarantinedRopes.set(this.ed, error.message);
+    this.readOnly = error.message; this.ed.readOnly = true;
+    // Block even reentrant writes now; send metadata once the rejected journal
+    // group's tentative versions have rolled back to the proved prefix.
+    queueMicrotask(() => {
+      this.owner.sendMeta(this);
+      for (const c of this.clients) c.send({ t: 'msg', level: 'error', text: `${this.id}: ${error.message}` });
+    });
+  }
+  checkJournal(): void {
+    const error = this.journal?.failed;
+    if (error instanceof JournalRecovery) throw new ProtoError('recovery_required', error.message, { buf: this.id });
+  }
   declare special: boolean; declare writers: By[]; declare serverEdit: ServerEdit | null;
   declare anchors: Anchor[]; declare anchorsDirty: boolean;
   declare replayMeta?: boolean;
@@ -166,14 +188,14 @@ export class SBuf {
     this.ed.fileFormat = state.writeCoding === undefined ? state.disk.format : globalThis.EdFileCodec.withCoding(state.disk.format, state.writeCoding);
   }
   runFileOp<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.fileOp.then(fn);
+    const result = this.fileOp.then(() => { this.checkJournal(); return fn(); });
     this.fileOp = result.catch(() => { /* A failed operation does not prevent another visit or save. */ });
     return result;
   }
   async drainFileOps(): Promise<void> { await this.fileOp; }
   /* The buffer-list's notion of who is attached. */
   attached(): By[] { return [...this.clients].map(c => c.by()); }
-  setReadOnly(reason: string | false): void { this.readOnly = reason; this.ed.readOnly = !!reason; this.owner.sendMeta(this); }
+  setReadOnly(reason: string | false): void { this.readOnly = quarantinedRopes.get(this.ed) ?? reason; this.ed.readOnly = !!this.readOnly; this.owner.sendMeta(this); }
   setDiskChanged(v: DiskChange): void { if (this.diskChanged !== v) { this.diskChanged = v; this.owner.sendMeta(this); } }
   /* After every batch: modified may have changed, autosave may be due. */
   touched(): void {
@@ -249,6 +271,12 @@ export class Buffers {
     /* Listeners of the E2 modules: on('afterBatch', (sb, entry) => …), on('killed', sb => …),
        on('created', sb => …), on('saved', sb => …), on('renamed', (fromReal, toReal) => …). */
     this.listeners = new Map();
+    const checkEdit = Ed.hooks.checkEdit;
+    Ed.hooks.checkEdit = (b: EdBuffer, pos: number, del: number, ins: string) => {
+      const reason = quarantinedRopes.get(b);
+      if (reason) throw new ProtoError('read_only', reason);
+      checkEdit?.(b, pos, del, ins);
+    };
     // Publish display data only, once for a burst of Scheme puts. Never label an
     // unsequenced or uncommitted rope with a version a replica already displays.
     const dirtyFaces = new Set<SBuf>(), queuedFaces = new Set<SBuf>();
@@ -278,6 +306,7 @@ export class Buffers {
     const wrapped = function killBuffer(args: SchemeValue[]): SchemeValue {
       const b = args.length && args[0] !== false && args[0] !== undefined ? Ed.toBuffer(args[0]) : Ed.E.current;
       const sb = self.ofEd(b);
+      sb?.checkJournal();
       if (sb && self.hooks.beforeKill) self.hooks.beforeKill(sb);
       const r = orig(args);
       if (sb && !Ed.E.buffers.includes(b)) self.forget(sb);
@@ -325,8 +354,8 @@ export class Buffers {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');
     if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
-    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count } = read;
-    if (!e && (header.jid !== jid || (!batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
+    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count, recovery } = read;
+    if (!e && (header.jid !== jid || (!recovery && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
     let last: { id: string; file?: string | null; name?: string } | null = mv.length ? mv[mv.length - 1] : null;
     /* A rename whose mv line never became durable (a crash right after it, or a full disk): the index, written
@@ -350,7 +379,7 @@ export class Buffers {
       const t = fs.readFileSync(f, 'utf8');
       if (sha256(t) === header.base.sha256) {
         base = t; baseSnapshot = true;
-        if (f === next) promoteSnap(next, snap, this.log, header.id);
+        if (f === next && !recovery) promoteSnap(next, snap, this.log, header.id);
         break;
       }
       if (f !== next) baseWhy = `${path.basename(f)} does not match the journal base`;
@@ -380,7 +409,9 @@ export class Buffers {
     if (savedText !== undefined) { sb.savedText = savedText; sb.savedHash = sha256(savedText); }
     if (base === null) {
       sb.setReadOnly(`journal base is missing: ${baseWhy || 'no snapshot, saved copy or file matches'}`);
-      sb.journal = new Journal(jfile); this.log.warn('reload', { buf: id, readOnly: sb.readOnly });
+      sb.journal = new Journal(jfile);
+      if (recovery) { sb.journal.failed = recovery; sb.quarantine(recovery); }
+      this.log.warn('reload', { buf: id, readOnly: sb.readOnly });
       return sb;
     }
     sb.ver = header.base.ver;
@@ -397,6 +428,16 @@ export class Buffers {
       if (b.guarded) sb.lastGuardedSaveVersion = Math.max(sb.lastGuardedSaveVersion, b.ver);
       applied++;
       if (knownLegacyBaseline && savedBatch === -1 && sb.ed.rope.length === savedText?.length && sb.text === savedText) savedBatch = applied;
+    }
+    if (recovery) {
+      // Only the proved prefix was read. Never heal, compact, save or replay
+      // the uncertain suffix; it is evidence for offline reconciliation.
+      sb.journal = new Journal(jfile);
+      sb.journal.failed = recovery;
+      restoreAnchors(sb, anchors, applied === batches.length ? batches : batches.slice(0, applied));
+      sb.quarantine(recovery);
+      this.log.error('reload', { buf: id, error: recovery.message });
+      return sb;
     }
     if (torn) this.log.warn('reload', { buf: id, truncated: 'a torn last journal line was dropped' });
     healTail(jfile, read);
@@ -475,6 +516,7 @@ export class Buffers {
   }
   /* A fresh journal for SB, based on its current text at its current version. */
   startJournal(sb: SBuf): void {
+    sb.checkJournal();
     const jfile = jidPath(this.stateDir, sb.jid, '.jsonl');
     const text = sb.text, stamp = { at: Date.now(), by: null };
     sb.journal = Journal.create(jfile, journalHeader({ jid: sb.jid, id: sb.id, name: sb.name, file: sb.file, fileState: sb.fileState, mode: sb.ed.mode, baseVer: sb.ver, baseText: text, stamp }));
@@ -681,7 +723,10 @@ export class Buffers {
   }
 
   sendMeta(sb: SBuf): void { const m = { t: 'meta', buf: sb.id, ...sb.meta() }; for (const c of sb.clients) c.send(m); }
-  afterBatch(sb: SBuf, entry: HistEntry): void { if (this.hooks.afterBatch) this.hooks.afterBatch(sb, entry); this.emit('afterBatch', sb, entry); }
+  afterBatch(sb: SBuf, entry: HistEntry): void {
+    try { this.hooks.afterBatch?.(sb, entry); } catch (e) { this.log.error('listener', { event: 'afterBatch', error: e.stack || e.message }); }
+    this.emit('afterBatch', sb, entry);
+  }
   on<K extends keyof BufferEvents>(event: K, fn: (...args: BufferEvents[K]) => void): () => void { let l = this.listeners.get(event); if (!l) { l = []; this.listeners.set(event, l); } l.push(fn); return () => { const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }; }
   emit<K extends keyof BufferEvents>(event: K, ...args: BufferEvents[K]): void { const l = this.listeners.get(event); if (l) for (const fn of l) { try { fn(...args); } catch (e) { this.log.error('listener', { event, error: e.stack || e.message }); } } }
   compactSoon(sb: SBuf): void {
@@ -953,6 +998,7 @@ export class Buffers {
     /* edwind's journals, snapshots and image log are its own: nothing moves out of, into or inside stateDir. */
     if (auth.inState(srcReal) || auth.inState(dstReal)) throw new ProtoError('refused_path', `${auth.inState(srcReal) ? srcReal : dstReal}: inside edwind's state directory`);
     const dir = st.isDirectory();
+    for (const sb of this.all()) if (sb.file && under(sb.file, srcReal)) sb.checkJournal();
     if (windows && dir) throw new ProtoError('bad_request', 'Node cannot rename a directory over its reserved destination on Windows');
     if (this.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
     /* Node has no renameat2: the destination is claimed first (an exclusive create, or mkdir), so a name that
@@ -1043,7 +1089,7 @@ export class Buffers {
     const journal = sb.journal;
     if (!journal || !sb.history.available || (journal.failed && !job.recover)) return;
     if (typeof sb.readOnly === 'string' && (sb.readOnly.startsWith('journal replay failed:') || sb.readOnly.startsWith(MIXED_MIGRATION))) return;
-    const live = () => !this.stoppingCompaction && !journal.closed && sb.journal === journal && this.byJid.get(sb.jid) === sb;
+    const live = () => !this.stoppingCompaction && !journal.closed && !(journal.failed instanceof JournalRecovery) && sb.journal === journal && this.byJid.get(sb.jid) === sb;
     if (!live()) return;
     // No drain is needed: the retained base is durable and journal.bytes stops at a synced line
     // boundary. The pending group stays with its writer throughout compaction.
@@ -1094,6 +1140,7 @@ export class Buffers {
 
   /* ---------- kill (R6.3) ---------- */
   kill(sb: SBuf): void {
+    sb.checkJournal();
     const L = (globalThis as unknown as { L: Lisp }).L;
     if (this.Ed.E.buffers.includes(sb.ed)) L.call('kill-buffer', [sb.ed]);
     else { if (this.hooks.beforeKill) this.hooks.beforeKill(sb); this.forget(sb); }

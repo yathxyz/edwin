@@ -30,11 +30,38 @@ export interface AnchorsLine { t: 'a'; ver: number; anchors: JournalAnchor[] }
 export interface FileStateLine { t: 'file-format'; state: FileState }
 export type JournalLine = BatchLine | MvLine | AnchorsLine | FileStateLine;
 /* count: the whole lines read, the header and every kind of line included (Journal.lines, for compaction). */
-export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; fileState: FileState | undefined; torn: boolean; count: number; whole: number; unterminated: boolean }
+export interface JournalContents { header: JournalHeader; batches: BatchLine[]; mv: MvLine[]; anchors: AnchorsLine | null; fileState: FileState | undefined; torn: boolean; count: number; whole: number; unterminated: boolean; recovery?: JournalRecovery }
 
 export class JournalError extends Error {
   declare line: number;
   constructor(msg: string, line: number) { super(msg); this.line = line; }
+}
+
+/* A complete JSON line need not be a committed line. Arm the last proved
+   byte boundary durably BEFORE appending: after a device error it may no
+   longer even be possible to create a quarantine marker. */
+export class JournalRecovery extends Error {
+  readonly offset: number;
+  constructor(offset: number, detail?: string) {
+    super(`Recovery required: journal write outcome unknown after byte ${offset}${detail ? ` (${detail})` : ''}; reconcile the journal offline before writing`);
+    this.offset = offset;
+  }
+}
+const intentFile = (file: string): string => file + '.pending';
+function pendingRecovery(file: string): JournalRecovery | undefined {
+  let marker: string;
+  try { marker = fs.readFileSync(intentFile(file), 'utf8'); }
+  catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  const offset = Number(marker);
+  if (!Number.isSafeInteger(offset) || offset <= 0) throw new JournalError('invalid pending journal boundary; recovery required', 0);
+  return new JournalRecovery(offset);
+}
+function clearIntent(file: string): void {
+  fs.unlinkSync(intentFile(file));
+  if (process.platform !== 'win32') {
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  }
 }
 
 /* One buffer's journal file, appended to with group commit. */
@@ -48,6 +75,7 @@ export class Journal {
   declare bytes: number;
   declare closed: boolean;
   declare failed: Error | undefined;
+  declare onRecovery?: (error: JournalRecovery) => void;
   private compactBytes = COMPACT_BYTES;
   private compactLines = COMPACT_LINES;
   constructor(file: string) { this.file = file; this.fd = null; this.pending = []; this.timer = null; this.lines = 0; this.bytes = 0; this.closed = false; }
@@ -69,6 +97,7 @@ export class Journal {
   /* Install a fully synced replacement without yielding. Keep the pending group and its promises: its
      lines weren't in the old durable byte count and will flush to the new descriptor in order. */
   installCompaction(staged: string, bytes: number, lines: number): void {
+    if (this.failed instanceof JournalRecovery) throw this.failed;
     const fd = fs.openSync(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
     const old = this.fd;
     try {
@@ -100,11 +129,11 @@ export class Journal {
     this.compactBytes = this.bytes + COMPACT_BYTES;
     this.compactLines = this.lines + COMPACT_LINES;
   }
-  /* Append OBJ as a line; resolves once it is on disk (fdatasync). Rejects on a write error (ENOSPC), in
-     which case nothing of the line counts as written: the caller drops the batch. */
+  /* Append OBJ as a line; resolves once it is on disk. A JournalRecovery
+     rejection means that neither commitment nor rollback was established. */
   append(obj: JournalLine): Promise<void> {
-    this.open();
     if (this.failed) return Promise.reject(this.failed);
+    this.open();
     const line = JSON.stringify(obj) + '\n';
     return new Promise<void>((resolve, reject) => {
       this.pending.push({ line, resolve, reject });
@@ -114,8 +143,9 @@ export class Journal {
   /* A guarded edit must know the sync outcome before touching the rope. Keep any earlier journal
      lines ordered before it in the same disk write. */
   appendSynced(obj: JournalLine): void {
+    if (this.failed) throw this.failed;
     this.open();
-    if (!this.failed) this.flush(JSON.stringify(obj) + '\n');
+    this.flush(JSON.stringify(obj) + '\n');
     if (this.failed) throw this.failed;
   }
   /* Write every pending line, one fdatasync for all of them. */
@@ -124,27 +154,34 @@ export class Journal {
     this.timer = null;
     const batch = this.pending; this.pending = [];
     if (!batch.length && !finalLine) return;
-    let failed: Error | null = null, start: number | null = null;
+    let failed: Error | undefined;
     try {
       const data = Buffer.from(batch.length ? batch.map(b => b.line).join('') + finalLine : finalLine, 'utf8');
-      start = fs.fstatSync(this.fd!).size;
+      const start = fs.fstatSync(this.fd!).size;
       /* Test hooks (R16.7): EDWIND_FAULT=enospc-journal fails every append as a full disk does;
          enospc-journal-partial writes the lines and then fails, as a failing fdatasync does. */
       const fault = process.env.EDWIND_FAULT;
       if (fault === 'enospc-journal') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-      let off = 0;
-      while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);
-      if (fault === 'enospc-journal-partial') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-      fs.fdatasyncSync(this.fd!);
+      const file = this.file;
+      writeAtomic(intentFile(file), String(start), process.platform !== 'win32');
+      try {
+        let off = 0;
+        while (off < data.length) off += fs.writeSync(this.fd!, data, off, data.length - off);
+        if (fault === 'enospc-journal-partial') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+        fs.fdatasyncSync(this.fd!);
+      } catch (e) {
+        try { fs.ftruncateSync(this.fd!, start); fs.fdatasyncSync(this.fd!); clearIntent(file); }
+        catch (rollback) { throw new JournalRecovery(start, `${e.code || e.message}; rollback: ${rollback.code || rollback.message}`); }
+        throw e;
+      }
+      try { clearIntent(file); }
+      catch (e) { throw new JournalRecovery(start, `commit marker: ${e.code || e.message}`); }
       this.lines += batch.length + Number(!!finalLine); this.bytes += data.length;
     } catch (e) {
-      failed = e;
-      /* Whatever of the group reached the file is taken back, so a restart never replays a batch that was
-         refused; from here on every append fails until a save makes a new journal. */
-      if (start !== null) { try { fs.ftruncateSync(this.fd!, start); fs.fdatasyncSync(this.fd!); } catch (e2) { /* the disk is in trouble */ } }
-      this.failed = e;
+      this.failed = failed = e;
     }
     for (const b of batch) failed ? b.reject(failed) : b.resolve();
+    if (failed instanceof JournalRecovery) this.onRecovery?.(failed);
   }
   /* Flush now (shutdown). */
   async drain(): Promise<void> { this.flush(); }
@@ -207,7 +244,8 @@ export async function appendCompactionTail(source: string, staged: string, from:
    a JournalError (the buffer then opens read-only, R8.4). `whole` is the byte length of the whole lines and
    `unterminated` says the kept last line has no newline: healTail uses them before the journal is appended to. */
 export function readJournal(file: string): JournalContents {
-  const text = fs.readFileSync(file, 'utf8');
+  const recovery = pendingRecovery(file);
+  const text = recovery ? fs.readFileSync(file).toString('utf8', 0, recovery.offset) : fs.readFileSync(file, 'utf8');
   const lines = text.split('\n');
   /* The last line ends with a newline when the file is whole; without one it is the tail of a write that
      did not finish and is dropped (R8.4). A complete JSON object without its newline is kept. */
@@ -236,7 +274,7 @@ export function readJournal(file: string): JournalContents {
     else if (o.t === 'file-format') fileState = o.state;
     /* Unknown line kinds are skipped: a newer edwind may add some (R15.15 covers the format version). */
   }
-  return { header, batches, mv, anchors, fileState, torn, count, whole, unterminated };
+  return { header, batches, mv, anchors, fileState, torn, count, whole, unterminated, recovery };
 }
 /* Before a read journal is appended to again: cut off a torn last line, and end a whole one that lost only its
    newline. Appended after them, the next line would be glued to that tail and be lost with it at the next read. */

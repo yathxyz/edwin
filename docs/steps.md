@@ -91,10 +91,13 @@ Choices E1 made where the spec left one open, and where it had to deviate:
 - **The journal is recoverable without its index entry.** Startup replays indexed journals first, then
   replays unindexed journals with recorded changes. The index timer need not run before an edit is
   acknowledged: the journal and its base are enough to recover its text and version.
-- **Journal `ENOSPC`.** An append that fails rolls the batch back (text, history, version) and refuses the edit
-  with `read_only` naming the error; the buffer stays read-only until a save or a restart. A save needs no
-  append and clears it. Nothing acked is lost (R16.7). `EDWIND_FAULT=enospc-save|enospc-journal` injects the
-  failure for the crash suite; the container has no quota filesystem.
+- **Journal failure.** If the append was durably rolled back, the refusal names the disk error; an explicit
+  save or restart can recover the read-only buffer. If rollback cannot be proved, all subscribers see
+  “Recovery required: journal write outcome unknown”. Only the last proven prefix is shown, even on restart.
+  Saving, reverting and compaction cannot clear this condition. Stop edwind and back up the state directory.
+  The affected `<jid>.jsonl.pending` contains the last proven byte offset in `<jid>.jsonl`; preserve that
+  prefix. Reconcile the remaining lines against the intended edits and file before keeping or removing
+  them. Sync the repaired journal, remove its `.pending` file, and run `edwind --check` before restarting.
 - **A whole last journal line without its newline counts;** a torn one is dropped and logged (R16.6).
 - **The watchdog interrupt reports as the `timeout` condition** (R14.13), with the deadline 2 s for frames and
   web, 30 s for `wb`; `server-edit` calls have none.
