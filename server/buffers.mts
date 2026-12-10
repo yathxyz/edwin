@@ -18,7 +18,7 @@ import { restore as restoreAnchors, record as anchorsRecord, publicAnchors } fro
 import { ensureNoteDir } from './notes.mts';
 import type { Ed as Edwin, EdBuffer, Lisp, Log, SchemeValue } from './main.mts';
 import type { Authority, ParsedId } from './paths.mts';
-import type { Client } from './session.mts';
+import type { Client, EditorFrame } from './session.mts';
 import type { Hold } from './threads.mts';
 import type { By, Meta, Op, Undo } from './proto.mts';
 import type { DiskFormat, DiskState, FileState, TextFile } from './files.mts';
@@ -126,14 +126,17 @@ export interface ServerEdit { waiters: ((exit: number) => void)[]; saved: boolea
 /* The result of resolve() for an id whose file was renamed. */
 export interface Moved { moved: string }
 export interface SBufInit { id: string; jid: string; name: string; file: string | null; ed: EdBuffer }
-export type SourceGrant = { readonly client: Client; readonly generation: string };
+export type SourceGrant = { readonly client: Client; readonly generation: string; visitedAliases?: Set<string> };
 type ProjectedSave = { client: Client; buf: string; incarnation: string; base: number; file: string };
-type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string } };
+type SaveOptions = { automatic?: true; grant?: SourceGrant; publication?: EditorFrame; projection?: ProjectedSave & { permit: string } };
 
 /* One shared buffer as edwind keeps it (§6.2). */
 export class SBuf {
   declare owner: Buffers; declare id: string; declare jid: string; declare name: string; declare file: string | null; declare ed: EdBuffer;
   readonly incarnation = randomId();
+  visitEpoch = 0;
+  publication?: { readonly grant: SourceGrant; readonly frame: EditorFrame; readonly nonce: string; sourceDisk: DiskFormat };
+  materializationNeedsRevert = false;
   declare ver: number; declare history: BufferHistory; declare seqIndex: Map<string, Map<number, number>>;
   declare savedText: string; declare savedHash: string | null; declare savedVer: number;
   declare fileState?: FileState;
@@ -238,7 +241,8 @@ export interface BufferEvents {
   created: [sb: SBuf];
   closed: [sb: SBuf, client: Client];
   saved: [sb: SBuf];
-  explicitSave: [sb: SBuf, file: string, ver: number, text: string];
+  explicitSave: [sb: SBuf, file: string, ver: number, text: string, grant: SourceGrant, frame: EditorFrame];
+  visitReset: [sb: SBuf, reason: string, materialized: boolean];
   renamed: [fromReal: string, toReal: string];
 }
 type Listener = (...args: any[]) => void; // any: one map holds the listeners of every event
@@ -677,6 +681,8 @@ export class Buffers {
     if (this.byId.get(sb.id) !== sb) throw new ProtoError('no_buffer', `no live source ${JSON.stringify(sb.id)}`);
     if (grant) this.checkGrant(sb, grant);
     sb.checkJournal();
+    if (sb.materializationNeedsRevert && (mode === 'save' || mode === 'file'))
+      throw new ProtoError('refused_path', `${sb.file}: output was published; revert to reconcile the visitor before another write`);
     const recovering = mode === 'save' && sb.journal?.failed && sb.readOnly && sb.readOnly.startsWith('journal write failed:');
     const owned = sb.scopedWriter && sb.scopedWriter.file === sb.file && (mode === 'edit' || mode === 'save');
     if (!owned && (mode === 'save' || mode === 'file')) this.checkSavePath(sb);
@@ -718,6 +724,10 @@ export class Buffers {
     client.server.debugger?.checkViewAccess(client, sb.id);
     if (boundedBytes !== undefined && Buffer.byteLength(sb.text) > boundedBytes) throw new ProtoError('refused_path', 'Buffer exceeds the layout read limit');
     sb.clients.add(client); client.buffers.add(sb);
+    if (sb.file && msg.buf !== sb.id && !msg.buf.startsWith('name:')) {
+      const visited = path.resolve(this.auth.notesDir, expandHome(msg.buf));
+      if (visited !== sb.file) (grant.visitedAliases ??= new Set()).add(visited);
+    }
     sb.lastOpen = Date.now();
     if (since !== undefined && (incarnation === undefined || incarnation === sb.incarnation) && this.seq.inHistory(sb, since) &&
         this.mayReplay(sb, since) && client.sendReplay(this.seq.replayMessages(client, sb, since))) {
@@ -780,12 +790,13 @@ export class Buffers {
     return sha256(JSON.stringify([sb.incarnation, sb.ver, sb.file, grant.generation, sb.fileState]));
   }
   prepareProjectionSave(sb: SBuf, request: ProjectedSave): Promise<{ permit: string }> {
-    const grant = sb.grants.get(request.client);
+    const grant = sb.grants.get(request.client), approval = sb.publication;
     return sb.runFileOp(async () => {
       const permit = this.projectionSavePermit(sb, request, grant);
       try { checkSaveRevision(request.file, sb.fileState?.disk.revision); }
       catch (e) { throw new ProtoError('refused_path', osMessage(e)); }
-      return { permit };
+      return { permit: approval && approval === sb.publication && approval.grant === grant
+        ? `${permit}:${sha256(approval.nonce + permit)}` : permit };
     });
   }
   private checkSaveConflict(sb: SBuf): void {
@@ -820,11 +831,16 @@ export class Buffers {
   }
   /* A tangle admits only the version and encoding it prepared, not a later edit or coding change. */
   save(sb: SBuf, expected?: { file: string; ver: number; format: EdFileFormat }, options: SaveOptions = {}): Promise<{ buf: string; ver: number; saved: true }> {
-    const { automatic, projection } = options;
+    const { automatic, projection, publication } = options;
     const grant = projection ? sb.grants.get(projection.client) : options.grant;
+    // Pin approval at request admission, not after a file queue or journal await.
+    const proof = projection && /^([a-f0-9]{64})(?::([a-f0-9]{64}))?$/.exec(projection.permit);
+    const arm = sb.publication;
+    const approved = arm && arm.frame === publication && arm.grant === grant &&
+      (!projection || (proof?.[2] && sha256(arm.nonce + proof[1]) === proof[2])) ? arm : undefined;
     return sb.runFileOp(async () => {
       for (;;) {
-        if (projection && this.projectionSavePermit(sb, projection, grant) !== projection.permit)
+        if (projection && this.projectionSavePermit(sb, projection, grant) !== proof?.[1])
           throw new ProtoError('stale_base', `${projection.file}: the approved save target changed; save again`);
         if (sb.scopedWriter && sb.hold) this.seq.flushHold?.(sb);
         if (expected) {
@@ -833,9 +849,13 @@ export class Buffers {
           if (sb.ver !== expected.ver || !sameFormat(sb.ed.fileFormat!, expected.format))
             throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
         }
+        if (sb.hold?.ops.length) throw new ProtoError('stale_base', `${sb.id}: unsequenced held edits; save again after they settle`);
         const pending = sb.history.entries.get(sb.ver)?.pending;
         if (!pending) break;
-        try { await pending; } catch { /* the sequencer rolls uncommitted edits back */ }
+        try { await pending; } catch (e) {
+          sb.checkJournal();
+          throw new ProtoError('read_only', `Uncommitted source edit rolled back: ${e.message}; save again after journal recovery`);
+        }
       }
       sb.checkJournal(); // an awaited tentative write may just have quarantined the source
       if (automatic && (sb.requiresExplicitSave || !sb.modified || this.byJid.get(sb.jid) !== sb))
@@ -864,6 +884,7 @@ export class Buffers {
         explicitSaveThrough: sb.requiresExplicitSave ? ver : sb.fileState!.explicitSaveThrough,
       };
       sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;
+      if (sb.publication) sb.publication.sourceDisk = state.disk;
       // The owner file was replaced. A later journal housekeeping failure cannot undo that write.
       try {
         this.writeSaved(sb);
@@ -875,9 +896,8 @@ export class Buffers {
       this.log.info('save', { buf: sb.id, bytes: r.bytes, ver });
       this.watcher.add(sb);
       this.emit('saved', sb);
-      // Only a subscriber's explicit save (ordinary or projected). `saved` also reports
-      // auto-reverts, autosaves and programmatic writes; none may drive derived outputs.
-      if (grant && !automatic && !expected) this.emit('explicitSave', sb, file, ver, text);
+      if (approved && sb.publication === approved && grant && publication && !publication.closed && !automatic && !expected)
+        this.emit('explicitSave', sb, file, ver, text, grant, publication);
       if (sb.journal) await this.compact(sb).catch(e => this.log.error('compact', { buf: sb.id, error: e.code || e.message }));
       return { buf: sb.id, ver, saved: true };
     });
@@ -890,10 +910,13 @@ export class Buffers {
       if (grant) this.checkGrant(sb, grant);
       if (!sb.file) throw new ProtoError('bad_request', `${sb.id} visits no file`);
       if (typeof sb.readOnly === 'string' && sb.readOnly.startsWith(MIXED_MIGRATION)) throw new ProtoError('read_only', sb.readOnly);
+      if (sb.materializationNeedsRevert && sb.journal?.failed) await this.compact(sb);
       let r: TextFile;
       try { r = this.readVisited(sb.file, coding, sb.fileState!.disk); }
       catch (e) { throw new ProtoError(e.code || 'refused_path', e.message); }
+      this.resetVisit(sb, 'The visited file was reverted');
       await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
+      sb.materializationNeedsRevert = false;
       return { buf: sb.id, ver: sb.ver, saved: true };
     });
   }
@@ -908,6 +931,10 @@ export class Buffers {
   }
 
   /* ---------- disk changes (R8.12–R8.14) ---------- */
+  private resetVisit(sb: SBuf, reason: string, materialized = false): void {
+    sb.visitEpoch++;
+    this.emit('visitReset', sb, reason, materialized);
+  }
   private async takeDisk(sb: SBuf, r: TextFile, text: string, hash: string, writeCoding: EdFileCoding | undefined, explicitRevert = false): Promise<void> {
     const state = { disk: r.disk, writeCoding, explicitSaveThrough: sb.fileState?.explicitSaveThrough };
     const binary = r.disk.format.binary;
@@ -933,16 +960,24 @@ export class Buffers {
     sb.setDiskChanged(null);
     this.emit('saved', sb);
   }
-  /* Adopt our own checked output exactly like a disk refresh. Caller holds the file queue;
-     install the known disk identity before the first journal wait or watcher notification. */
-  adoptMaterialized(sb: SBuf, published: TextFile, hash: string): Promise<void> {
+  /* The caller holds the target file queue. A successful disk write cannot be undone by
+     a failed visitor checkpoint. Preserve that fact and refuse saves until reconciled. */
+  async adoptMaterialized(sb: SBuf, published: TextFile, hash: string): Promise<void> {
+    this.resetVisit(sb, 'The source was replaced by a derived output', true);
     sb.disk = published.disk.identity;
-    return this.takeDisk(sb, published, published.text, hash, undefined);
+    try { await this.takeDisk(sb, published, published.text, hash, undefined); }
+    catch (e) {
+      await sb.history.entries.get(sb.ver)?.pending?.catch(() => {});
+      sb.materializationNeedsRevert = true; sb.setDiskChanged('conflict');
+      throw e;
+    }
   }
   diskChanged(sb: SBuf, r: TextFile): void {
     sb.runFileOp(async () => {
       if (!this.byJid.has(sb.jid) || !sameDisk(sb.disk, r.disk.identity)) return;
+      if (sb.materializationNeedsRevert) return;
       if (sb.readOnly && sb.readOnly !== OUTSIDE_WRITE_ROOTS && sb.readOnly !== BINARY_READ_ONLY) return;
+      this.resetVisit(sb, 'The visited file changed on disk');
       const hash = sha256(r.text);
       const pendingCoding = sb.fileState!.writeCoding;
       if (sb.modified && sb.fileState!.disk.revision?.entry === null) {
@@ -1059,6 +1094,7 @@ export class Buffers {
     const moved: { sb: SBuf; was: { id: string; file: string } }[] = [];
     for (const sb of this.all()) {
       if (!sb.file || !under(sb.file, srcReal)) continue;
+      this.resetVisit(sb, 'The visited file was renamed');
       const was = { id: sb.id, file: sb.file };
       const file = dstReal + sb.file.slice(srcReal.length), id = auth.idOf(file), name = path.basename(file);
       this.byId.delete(sb.id); sb.id = id; sb.file = file; sb.ed.file = file; this.byId.set(id, sb);
