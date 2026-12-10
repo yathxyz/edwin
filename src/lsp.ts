@@ -2571,11 +2571,14 @@ interface CompletionItem { label: string; key: string; sort: string; text: strin
    point then (HEAD); the text the server held (TEXT), its items in order and whether the server says typing more
    gives other items (INCOMPLETE). */
 interface CompletionAnswer { b: EdBuffer; req: number; start: number; head: string; text: string; items: CompletionItem[]; incomplete: boolean }
-let answer: CompletionAnswer | null = null;
+interface FileCompletionAnswer extends CompletionAnswer { origin: () => boolean }
+let answer: FileCompletionAnswer | null = null;
 /* The one request while typing: where point was when it was scheduled, the shortest word that opens the popup,
    its debounce timer, then its request. */
 interface BodyCompletion { target: ReadTarget; h: BodyHandle; start: number; ownerVer: number }
-interface CompletionAsk extends InteractiveRead { b: EdBuffer; pt: number; ver: number; min: number; body?: BodyCompletion }
+interface CompletionAsk extends InteractiveRead {
+  b: EdBuffer; pt: number; ver: number; start: number; min: number; origin: () => boolean; body?: BodyCompletion;
+}
 let asking: CompletionAsk | null = null;
 
 /* A snippet's plain text: a tab stop ($1, ${1}) and a variable ($NAME) left out, a placeholder (${1:text}, ${NAME:text})
@@ -2680,25 +2683,42 @@ function answerOf(b: EdBuffer, req: number, start: number, text: string, res: un
   return { b, req, start, head: text.slice(start, req), text, items, incomplete: obj?.isIncomplete === true };
 }
 
-/* The start of the word before point in B: letters, digits, _ and $ (a Lisp's symbol characters in a Lisp). */
+/* The start of the word before point, or null if a complete prefix cannot be read within the bound. */
 const WORD_CHAR = /[\p{L}\p{N}_$]/u, LISP_CHAR = /[\p{L}\p{N}_\-!?*<>=+\/.:$]/u;
 function wordStart(b: EdBuffer) {
-  const t = b.rope, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
-  let s = b.pt;
+  const t = b.rope, pt = b.pt, re = Ed.isLisp(b) ? LISP_CHAR : WORD_CHAR;
   const floor = b.excerpt ? b.restriction?.s ?? 0 : 0;
-  while (s > floor && b.pt - s < WORD_MAX && re.test(t.slice(s - 1, s))) s--;
+  if (EdOT.splitsPair(t, pt)) return null;
+  const limit = pt - WORD_MAX;
+  let s = pt;
+  while (s > floor) {
+    const p = s - (s > floor + 1 && EdOT.splitsPair(t, s - 1) ? 2 : 1);
+    if (!re.test(t.slice(p, s))) break;
+    if (p < limit) return null;
+    s = p;
+  }
   return s;
 }
+const badCompletionPrefix = 'its prefix is too long or not on a character boundary';
 /* Whether B's server completes in it now: it runs and gives completions. */
 function completes(b: EdBuffer) {
   const s = ofBuffer.get(b);
   return !!s && s.state === 'running' && !!(s.capabilities || {}).completionProvider;
 }
+/* Bind to a selection and document incarnation, not a document revision: an answer
+   can still be filtered as more of its word is typed in the originating window. */
+function fileCompletionOrigin(b: EdBuffer, s = ofBuffer.get(b)!) {
+  const window = E.sel, frame = E.frame, generation = Ed.inputGeneration();
+  const d = docs.get(b), file = b.file, mode = b.mode, conn = s.conn;
+  return () => cur() === b && E.sel === window && window?.buffer === b && E.frame === frame &&
+    Ed.inputGeneration() === generation && b.file === file && b.mode === mode && docs.get(b) === d &&
+    ofBuffer.get(b) === s && s.state === 'running' && s.conn === conn && conn?.closed() === null;
+}
 /* Whether A still answers about B's word: point at or after where it was asked, the word starting where it did and
    as it was up to there (word characters typed on since). Cheap, for each key: a list shown that no longer fits
    the text is refused when an item is inserted, which checks the whole text. */
-function fits(a: CompletionAnswer, b: EdBuffer) {
-  return a.b === b && b.pt >= a.req && wordStart(b) === a.start && b.rope.slice(a.start, a.req) === a.head;
+function fits(a: FileCompletionAnswer, b: EdBuffer, start: number) {
+  return a.b === b && a.origin() && b.pt >= a.req && start === a.start && b.rope.slice(a.start, a.req) === a.head;
 }
 /* The candidates of A for B's word as typed now: the items it matches the start of (ignoring case), then those
    holding it, each in A's order. */
@@ -2712,12 +2732,15 @@ function candidatesOf(a: CompletionAnswer, b: EdBuffer, apply: (it: CompletionIt
   return first.concat(then).slice(0, COMPLETION_SHOWN).map(it => ({ text: it.label, score: 0, ann: it.ann, apply: buf => apply(it, buf) }));
 }
 /* The popup over A's candidates in B (AUTO: opened by typing), when it has any. */
-function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean, apply = (it: CompletionItem, view: EdBuffer) => insertItem(a, it, view)) {
+function showAnswer(a: CompletionAnswer, b: EdBuffer, auto: boolean, apply: (it: CompletionItem, view: EdBuffer) => void) {
   const cs = candidatesOf(a, b, apply);
   if (!cs.length) return false;
   Complete.show(a.start, b.rope.slice(a.start, b.pt), cs, auto, b);
   Ed.scheduleRender();
   return true;
+}
+function showFileAnswer(a: FileCompletionAnswer, auto: boolean) {
+  return showAnswer(a, a.b, auto, (it, view) => insertItem(a, it, view));
 }
 
 /* Why an item is not inserted: nothing has changed. */
@@ -2727,12 +2750,14 @@ const refuseItem = (why: string): never => signal('user-error', `The completion 
    step), point after its text. Refused when the text is no longer the server's with the word typed on, when its
    range is not on point's line around where it was asked (LSP's rule: a server may not replace text elsewhere
    through it), and when an other edit runs past the end, ends before it starts, overlaps another or the item's. */
-function insertItem(a: CompletionAnswer, it: CompletionItem, b: EdBuffer) {
+function insertItem(a: FileCompletionAnswer, it: CompletionItem, b: EdBuffer) {
+  if (a.b !== b || !a.origin()) refuseItem('its window or document changed');
   if (globalThis.EdCursors?.replaying()) refuseItem('its edit cannot run during multiple-cursor replay');
   Ed.checkRO(b);
   const typed = b.pt - a.req;
   if (b.pt < a.req || b.rope.slice(0, a.req) !== a.text.slice(0, a.req) || b.rope.slice(b.pt) !== a.text.slice(a.req))
     refuseItem('the buffer has changed since its server answered');
+  if (wordStart(b) === null) refuseItem(badCompletionPrefix);
   const { at, lines } = offsetsIn(a.text), here = position(a.text, a.req);
   let ms = a.start, me = a.req;
   if (it.range) {
@@ -2820,14 +2845,16 @@ function forgetCompletion(b: EdBuffer) {
   if (answer && answer.b === b) answer = null;
 }
 /* Ask about point in B after timing.completion, the request scheduled before cancelled. */
-function scheduleCompletion(b: EdBuffer, min: number, body?: BodyCompletion) {
+function scheduleCompletion(b: EdBuffer, min: number, start: number, body?: BodyCompletion) {
   cancelCompletion();
-  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, min, timer: null, body };
+  const c: CompletionAsk = { b, pt: b.pt, ver: b.ver, start, min, timer: null, body, origin: body?.target.valid ?? fileCompletionOrigin(b) };
   c.timer = setTimeout(() => askCompletion(c), timing.completion);
   asking = c;
 }
 /* Whether the popup may open in B now: it is current and typed in, no minibuffer. */
 const mayShow = (b: EdBuffer) => cur() === b && !E.mini && typing(b);
+const currentCompletionAsk = (c: CompletionAsk) => c.origin() && !E.mini && typing(cur()) &&
+  (!!c.body || c.b.pt === c.pt && c.b.ver === c.ver);
 /* The debounce of C ran out: the pending change sent, then the request, when point is still where C was
    scheduled. Its answer opens the popup when point is still there; with no candidate, or an error, the words and file names
    are tried. */
@@ -2848,11 +2875,11 @@ function askCompletion(c: CompletionAsk) {
     void askBodyCandidates(c.body, { triggerKind: 1 }, true, c).then(finish, () => finish(false));
     return;
   }
-  if (b.pt !== c.pt || b.ver !== c.ver || !mayShow(b) || !completes(b)) { asking = null; return; }
+  if (!currentCompletionAsk(c)) { asking = null; return; }
   flush(b);
-  const s = ofBuffer.get(b), conn = s && s.conn;
-  if (!conn || conn.closed() !== null) { asking = null; return; }
-  const req = b.pt, start = wordStart(b), text = b.text, again = !!answer && answer.b === b && answer.incomplete && fits(answer, b);
+  if (!currentCompletionAsk(c)) { asking = null; return; }
+  const conn = ofBuffer.get(b)!.conn!;
+  const { pt: req, start } = c, text = b.text, again = !!answer && answer.incomplete && fits(answer, b, start);
   let request: LspRpcRequest;
   try { request = conn.request('textDocument/completion', { ...docParams(b), context: { triggerKind: again ? 3 : 1 } }, { timeout: timing.request }); }
   catch (e) { asking = null; return; }
@@ -2860,41 +2887,47 @@ function askCompletion(c: CompletionAsk) {
   request.then(res => {
     if (asking !== c) return;
     asking = null;
-    if (b.pt !== c.pt || b.ver !== c.ver || !mayShow(b)) return;
-    answer = answerOf(b, req, start, text, res);
-    if (!showAnswer(answer, b, true)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
+    if (!currentCompletionAsk(c)) return;
+    answer = { ...answerOf(b, req, start, text, res), origin: c.origin };
+    if (!showFileAnswer(answer, true)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
   }, () => {
     if (asking !== c) return;   // cancelled: nothing shown
     asking = null;
-    /* timed out, an error answer, the session lost: the words and file names, as for an empty answer */
-    if (b.pt === c.pt && b.ver === c.ver && mayShow(b)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
+    /* A timeout or an error answer: try the words and file names, as for an empty answer. */
+    if (currentCompletionAsk(c)) { Complete.open(b, true, c.min); Ed.scheduleRender(); }
   });
 }
 Complete.setSource({
   /* after a key typed: the answer kept, filtered again, while it fits (asked again when incomplete); else a
      request once the keys stop. A word shorter than MIN is the words' and file names' (a path). */
   typed(b, min) {
-    if (inFenceBody(b)) {
-      const h = b.excerpt && bodyFor(b, false);
-      if (!h || h.s.state !== 'running' || !h.s.capabilities?.completionProvider) return false;
-      const start = wordStart(b);
-      if (b.pt - start < min) { cancelCompletion(); return false; }
-      scheduleCompletion(b, min, { h, target: readTarget(b, false), start, ownerVer: h.owner.ver });
+    const fence = inFenceBody(b), h = fence && b.excerpt ? bodyFor(b, false) : null;
+    if (fence ? !h || h.s.state !== 'running' || !h.s.capabilities?.completionProvider : !completes(b)) return false;
+    const start = wordStart(b);
+    if (start === null || b.pt - start < min) {
+      cancelCompletion();
+      return start === null; // A truncated prefix must not reach the local sources either.
+    }
+    if (h) {
+      scheduleCompletion(b, min, start, { h, target: readTarget(b, false), start, ownerVer: h.owner.ver });
       return true;
     }
-    if (!completes(b)) return false;
-    const start = wordStart(b);
-    if (b.pt - start < min) { cancelCompletion(); return false; }
-    const a = answer && fits(answer, b) ? answer : null;
-    if (!a) { answer = null; scheduleCompletion(b, min); return true; }
-    if (a.incomplete) scheduleCompletion(b, min);
-    return showAnswer(a, b, true) || a.incomplete;
+    const a = answer && fits(answer, b, start) ? answer : null;
+    if (!a) { answer = null; scheduleCompletion(b, min, start); return true; }
+    if (a.incomplete) scheduleCompletion(b, min, start);
+    return showFileAnswer(a, true) || a.incomplete;
   },
   /* TAB and C-SPC: ask about the word before point, or after a character the server names as a trigger */
   ask(b) {
-    if (inFenceBody(b)) {
-      if (!b.excerpt) return signal('user-error', 'Complete from inside the code fence');
-      const start = wordStart(b);
+    const fence = inFenceBody(b);
+    if (fence && !b.excerpt) return signal('user-error', 'Complete from inside the code fence');
+    if (!fence && !completes(b)) return null;
+    const start = wordStart(b);
+    if (start === null) {
+      cancelCompletion();
+      return refuseItem(badCompletionPrefix);
+    }
+    if (fence) {
       const active = existingBody(b);
       // TAB also calls us at indentation. With neither a word nor a
       // known trigger, leave it synchronous and let the language cycle indent.
@@ -2907,21 +2940,23 @@ Complete.setSource({
       cancelCompletion();
       return askBodyCandidates({ h, target: readTarget(b, false), start, ownerVer: h.owner.ver }, context, false);
     }
-    if (!completes(b)) return null;
-    const start = wordStart(b), context = completionContext(b, start, ofBuffer.get(b)!);
+    const s = ofBuffer.get(b)!, context = completionContext(b, start, s);
     if (!context) return null;
     cancelCompletion();
     return (async () => {
-      const pt = b.pt, ver = b.ver;
-      let req = pt, text = '';
-      const moved = () => !E.buffers.includes(b) || cur() !== b || b.pt !== pt || b.ver !== ver;
+      const pt = b.pt, ver = b.ver, origin = fileCompletionOrigin(b, s);
+      const moved = () => !origin() || b.pt !== pt || b.ver !== ver;
+      if (moved()) return true;
+      flush(b);
+      if (moved()) return true;
+      const text = b.text;
       let res: unknown;
-      /* an error (C-g's quit aside) after moving on is dropped as an answer is; else complete.ts tries the words */
-      try { res = await askAt(b, 'textDocument/completion', 'completionProvider', 'completions', { context }, () => { req = b.pt; text = b.text; }); }
+      /* An error after moving on is dropped as an answer is; else complete.ts tries the words. */
+      try { res = await quittable(s.conn!.request('textDocument/completion', { ...docParams(b), context }, { timeout: timing.request })); }
       catch (e) { if (!L.isQuit(e) && moved()) return true; throw e; }
-      if (moved()) return true;   // moved on while it waited: dropped
-      answer = answerOf(b, req, start, text, res);
-      if (!showAnswer(answer, b, false)) return false;
+      if (moved()) return true;
+      answer = { ...answerOf(b, pt, start, text, res), origin };
+      if (!showFileAnswer(answer, false)) return false;
       if (E.corfu!.cands.length === 1) Complete.accept();
       return true;
     })();
@@ -2935,10 +2970,9 @@ H.postCommand = (def, b0, failed) => {
   const prior = asking;
   if (prevPostCompletion) prevPostCompletion(def, b0, failed);
   if (E.depth > 0) return;
-  if (answer && !mayShow(answer.b)) answer = null;
+  if (answer && (!mayShow(answer.b) || !answer.origin())) answer = null;
   if (!asking || asking !== prior) return;
-  const { b, body, pt, ver } = asking;
-  if (body ? !body.target.valid() || E.mini || !typing(cur()) : b.pt !== pt || b.ver !== ver || !mayShow(b)) cancelCompletion();
+  if (!currentCompletionAsk(asking)) cancelCompletion();
 };
 
 /* ---- Scheme and commands ---- */

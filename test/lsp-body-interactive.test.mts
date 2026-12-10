@@ -130,6 +130,20 @@ async function noteCase(name: string, focused: boolean, code: string[]) {
   return { b, note, place, reply };
 }
 
+async function realCase(name: string, text: string) {
+  await Ed.lsp.shutdownAll();
+  await key('ESC');
+  Ed.deleteOtherWindows(E.sel);
+  L.evalText('(set! corfu-auto #f)');
+  Ed.lsp.timing.completion = 30;
+  Ed.lsp.define('fake-markdown', ['markdown-mode'], [process.execPath, script, answers]);
+  const b = L.call('find-file', [put(name + '.md', text)]);
+  const s = Ed.lsp.sessionOf(b);
+  assert.ok(s, E.echo);
+  await Ed.lsp.ready(s);
+  return { b, s };
+}
+
 for (const focused of [false, true]) {
   const surface = focused ? 'focused' : 'inline';
   test(`${surface}: K and signature help use the compact body and UTF-16 caret`, async () => {
@@ -268,6 +282,166 @@ test('switching windows or removing a fence drops a pending hover', async () => 
   assert.doesNotMatch(E.echo, /obsolete hover/);
   assert.equal(note.text.includes('call(arg)'), false);
 });
+
+const realCandidates = [
+  { label: 'print', additionalTextEdits: [{ range: range(0, 0, 0), newText: 'Inserted header\n' }] },
+  { label: 'printf' },
+];
+
+test('real completion cannot edit an identical note in a different window', async () => {
+  const exact = 'Header\npri!\n';
+  const { b: a } = await realCase('completion-origin', exact);
+  const here = E.sel, there = Ed.splitWindow(here, 'above');
+  Ed.selectWindow(there);
+  const b = L.call('find-file', [put('completion-other.md', exact)]);
+  Ed.selectWindow(here);
+  a.pt = exact.indexOf('!'); 
+  answer({ [COMPLETE]: realCandidates });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'print');
+  Ed.selectWindow(there);
+  b.pt = a.pt;
+  await key('RET');
+  assert.equal(b.text, exact, `neither the main edit nor the header may be applied to B: ${E.echo}`);
+  assert.equal(a.text, exact);
+});
+
+test('real completion cannot outlive a round trip between windows showing the same note', async () => {
+  const exact = 'Header\npri!\n';
+  const { b } = await realCase('completion-window-generation', exact);
+  b.pt = exact.indexOf('!');
+  const here = E.sel, there = Ed.splitWindow(here, 'above');
+  answer({ [COMPLETE]: realCandidates });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'print');
+  Ed.selectWindow(there);
+  Ed.selectWindow(here);
+  await key('RET');
+  assert.equal(b.text, exact, `returning to the same window and point cannot revive its popup: ${E.echo}`);
+});
+
+test('real completion cannot edit a document reopened in the same language server', async () => {
+  const exact = 'Header\npri!\n';
+  const { b, s } = await realCase('completion-doc-incarnation', exact);
+  b.pt = exact.indexOf('!');
+  answer({ [COMPLETE]: realCandidates });
+  await command('completion-at-point');
+  assert.equal(E.corfu?.cands[0].text, 'print');
+  const uri = sent(COMPLETE).at(-1)?.textDocument?.uri;
+  assert.ok(uri);
+  L.call('eglot-mode', [0]);
+  L.call('eglot-mode', [1]);
+  assert.equal(Ed.lsp.sessionOf(b), s);
+  assert.equal(sent('textDocument/didClose', uri).length, 1);
+  assert.equal(sent('textDocument/didOpen', uri).length, 2);
+  await key('RET');
+  assert.equal(b.text, exact, `the old popup cannot edit the new document incarnation: ${E.echo}`);
+});
+
+test('a pending explicit real completion is dropped after leaving and returning to its window', async () => {
+  const { b, s } = await realCase('completion-pending-explicit', 'Header\npri\n');
+  b.pt = b.text.lastIndexOf('\n');
+  const here = E.sel, there = Ed.splitWindow(here, 'above');
+  const n = sent(COMPLETE).length;
+  answer({ [COMPLETE]: 'hold' });
+  Ed.feedKey('<cmd:completion-at-point>');
+  await until(() => sent(COMPLETE).length === n + 1, 'explicit completion request');
+  Ed.selectWindow(there);
+  Ed.selectWindow(here);
+  s.conn.notify('test/reply', { method: COMPLETE, index: 0, result: realCandidates });
+  await s.conn.request('test/barrier');
+  await Ed.whenIdle();
+  assert.equal(E.corfu, null, 'the explicit reply belongs to the old window selection');
+});
+
+for (const stage of ['debounce', 'request'] as const) {
+  test(`real completion discards a pending automatic ${stage} from the old window`, async t => {
+    const { b, s } = await realCase('completion-pending-' + stage, 'Header\n\n');
+    b.pt = b.text.lastIndexOf('\n');
+    const here = E.sel, there = Ed.splitWindow(here, 'above');
+    const n = sent(COMPLETE).length;
+    answer({ [COMPLETE]: 'hold' });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    L.evalText('(set! corfu-auto #t)');
+    await key('i');
+    for (const k of 'pri') await key(k);
+    if (stage === 'request') {
+      t.mock.timers.tick(Ed.lsp.timing.completion);
+      assert.equal(sent(COMPLETE).length, n + 1);
+    }
+    Ed.selectWindow(there, true);
+    Ed.selectWindow(here, true);
+    if (stage === 'debounce') {
+      t.mock.timers.tick(Ed.lsp.timing.completion);
+      assert.equal(sent(COMPLETE).length, n, 'the debounce belongs to the old window selection');
+    } else {
+      s.conn.notify('test/reply', { method: COMPLETE, index: 0, result: realCandidates });
+      await s.conn.request('test/barrier');
+      assert.equal(E.corfu, null, 'the automatic reply belongs to the old window selection');
+    }
+    await key('ESC');
+  });
+}
+
+for (const surface of ['real', 'excerpt']) {
+  const setup = async (id: string, word: string, rest = '') => {
+    const line = word + '!';
+    if (surface === 'excerpt') {
+      const { note, place } = await noteCase('unicode-excerpt-' + id, true, rest ? [line, rest] : [line]);
+      place(line, word.length);
+      return note;
+    }
+    const { b } = await realCase('unicode-real-' + id, `Header\n${line}\n${rest}\n`);
+    b.pt = b.text.indexOf('!');
+    return b;
+  };
+  for (const [id, word, leading] of [
+    ['astral', '𝒜b', ''],
+    ['exact-limit', '𝒜' + 'b'.repeat(254), ''],
+    ['after-delimiter', 'b'.repeat(256), '😀'],
+  ] as const) {
+    test(`Unicode completion (${surface}): replace the whole ${id} prefix using UTF-16 offsets`, async () => {
+      const note = await setup(id, leading + word);
+      const before = note.text;
+      answer({ [COMPLETE]: [{ label: 'suggestion', filterText: word, insertText: word + 'eta' }] });
+      await command('completion-at-point');
+      assert.deepEqual(sent(COMPLETE).at(-1)?.position, pos(surface === 'excerpt' ? 0 : 1, leading.length + word.length));
+      if (surface === 'excerpt') await key('RET');
+      assert.equal(note.text, before.replace(word + '!', word + 'eta!'));
+    });
+  }
+
+  test(`Unicode completion (${surface}): an overlong ASCII word cannot be replaced from its tail`, async () => {
+    const tail = 'q'.repeat(256);
+    const note = await setup('overlong-ascii', 'a' + tail);
+    const before = note.text, n = sent(COMPLETE).length;
+    answer({ [COMPLETE]: [{ label: 'suggestion', filterText: tail, insertText: 'wrong tail' }] });
+    await command('completion-at-point');
+    if (E.corfu) await key('RET');
+    assert.equal(note.text, before);
+    assert.equal(sent(COMPLETE).length, n);
+  });
+
+  test(`Unicode completion (${surface}): a cutoff inside a surrogate pair cannot fall back to a tail candidate`, async () => {
+    const tail = 'x'.repeat(255);
+    const note = await setup('overlong-astral', '𝒜' + tail, tail + 'Wrong');
+    const before = note.text, n = sent(COMPLETE).length;
+    answer({ [COMPLETE]: [] });
+    await command('completion-at-point');
+    if (E.corfu) await key('RET');
+    assert.equal(note.text, before, 'local completion must not replace the tail of the long identifier');
+    assert.equal(sent(COMPLETE).length, n);
+  });
+
+  test(`Unicode completion (${surface}): local fallback uses the full astral prefix`, async () => {
+    const word = '𝒞qaedz';
+    const note = await setup('fallback', word, `${word}Right qaedzWrong`);
+    const before = note.text;
+    answer({ [COMPLETE]: [] });
+    await command('completion-at-point');
+    assert.equal(note.text, before.replace(word + '!', word + 'Right!'));
+  });
+}
 
 async function quotedNote(name: string) {
   await Ed.lsp.shutdownAll();

@@ -34,9 +34,14 @@ function pathPrefixAt(b: EdBuffer): CompletePrefix | null {
   return text && /\/|^[~.]/.test(text) && !/^\.{1,2}$/.test(text) ? { start: s, text, file: true } : null;
 }
 function wordPrefixAt(b: EdBuffer): CompletePrefix | null {
-  const t = b.rope, re = symbolChar(b);
+  const t = b.rope, re = symbolChar(b), floor = b.restriction?.s ?? 0;
   let s = b.pt;
-  while (s > 0 && re.test(t.at(s - 1)!)) s--;
+  if (EdOT.splitsPair(t, s)) return null;
+  while (s > floor) {
+    const p = s - (s > floor + 1 && EdOT.splitsPair(t, s - 1) ? 2 : 1);
+    if (!re.test(t.slice(p, s))) break;
+    s = p;
+  }
   return s < b.pt ? { start: s, text: t.slice(s, b.pt) } : null;
 }
 function prefixAt(b: EdBuffer) { return pathPrefixAt(b) || wordPrefixAt(b); }
