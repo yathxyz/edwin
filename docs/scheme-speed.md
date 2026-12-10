@@ -939,3 +939,25 @@ Lisp's syntax pass reads a private evolving rope because one row's
 indentation may depend on the adjusted margin of an earlier row. Only the
 resulting whitespace changes reach the original buffer. Shifts need no
 parser. Refused plans leave prior rows and undo untouched.
+
+## Filling
+
+`node --random-seed=1 --no-concurrent-recompilation test/indent-fill-bench.mts MODE fill`;
+use `fill-existing` on the previous tree. Node 24, p50 / p95 milliseconds,
+four warm-ups and 21 samples. Explicit reflow uses 96 comment-prefixed
+rows; typing cases use a single line and time one key. No Edit/Undo
+policy is in the host key router.
+
+| Operation | Direct | Generator |
+|---|---:|---:|
+| `fill-paragraph` | 1.056 / 4.611 → 2.388 / 8.922 | 1.240 / 4.341 → 1.336 / 3.987 |
+| Auto-fill space | 0.226 / 0.410 → 0.207 / 0.594 | 0.095 / 0.225 → 0.124 / 0.231 |
+| Non-space self-insert, auto-fill on | 0.120 / 0.238 → 0.100 / 0.415 | 0.062 / 0.198 → 0.042 / 0.137 |
+| `fill-region` (new) | 1.111 / 3.050 | 0.354 / 1.129 |
+| `gqG` (new) | 1.505 / 4.298 | 0.369 / 1.855 |
+| `gwG` (new) | 0.919 / 1.180 | 0.337 / 3.380 |
+
+Auto-fill and the space it handles are one plan. A refused wrap publishes
+neither change, including in an ordinary buffer. Reflow uses the paragraph's
+line terminator, preserves inferred prefixes, and leaves blank separators
+outside the edit ranges.

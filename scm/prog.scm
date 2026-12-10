@@ -182,6 +182,7 @@ each time the mode is turned on, after prog-mode's. The option values are evalua
   '(self-insert-command clipboard-yank system-clipboard-yank primary-yank yank yank-pop
                         newline open-line indent-for-tab-command lisp-indent-line indent-region format-buffer
                         indent-rigidly dedent-region
+                        fill-paragraph fill-region evil-fill evil-fill-and-keep-point
                         markdown-outline-enter markdown-insert-tab markdown-outdent-list markdown-toggle-checkbox
                         markdown-todo-cycle markdown-todo-cycle-backward
                         eglot-rename eglot-code-actions eglot-code-action-quickfix eglot-code-action-organize-imports

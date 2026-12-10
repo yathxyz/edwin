@@ -239,10 +239,15 @@ D('remove-text-property', 'START END PROPERTY &optional BUFFER', 'Remove PROPERT
 });
 D('buffer-string', '', 'The accessible text of the current buffer.', () => { const b = cur(), q = b.restriction; return q ? b.rope.slice(q.s, q.e) : b.text; });
 defEdit('erase-buffer', '', 'Delete the entire contents of the current buffer.', () => { const b = cur(); Ed.deleteText(b, b.restriction?.s ?? 0, b.restriction?.e ?? b.rope.length); return false; });
+L.defvar('self-insert-handlers', false, 'Table of typed characters (strings) to synchronous procedures. A handler receives the repeated text and returns non-#f to handle the top-level insertion itself.');
 cmdEdit('self-insert-command', '*p', 'N', 'Insert the character you typed, N times.', ([n]) => {
   const c = L.chr(L.get('last-command-event'));
   if (c === null || c === undefined) return false;
-  Ed.insertText(cur(), c.repeat(Math.max(0, optNum(n, 1)))); return false;
+  const b = cur(), text = c.repeat(Math.max(0, optNum(n, 1)));
+  const handlers = text && !E.depth && L.get('self-insert-handlers');
+  const hook = handlers instanceof Map && handlers.get(c);
+  if (!hook || L.callProc(L.toFn(hook), [text]) === false) Ed.insertText(b, text);
+  return false;
 });
 CMD('clipboard-yank', '*', '', 'Insert text pasted from the system clipboard.', () => { const s = E.pasteText; if (s) { const b = cur(); b.mark = b.pt; Ed.insertText(b, s); Ed.pushKill(s); } return false; });
 D('skip-chars-forward', 'STRING &optional LIM', 'Move forward over characters in STRING (a set like "a-z" or "^ \\n").', ([s, lim]) => skipChars(s, lim, 1));

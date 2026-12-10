@@ -256,9 +256,41 @@ minibuffer aside."
 
 ;;;; Paragraphs
 
+(defvar fill-column 70 "Column at which to wrap paragraphs or auto-fill.")
+
+(define-minor-mode auto-fill-mode
+  "Toggle wrapping as you type past fill-column (SPC y a). The state is auto-fill-enabled."
+  :pretty "Auto fill" :lighter " Fill")
+
+(define (fill--column)
+  (let ((n (if (string? fill-column) (string->number fill-column) fill-column)))
+    (if (and (real? n) (not (nan? n)) (not (zero? n))) n 70)))
+
+(define (fill--typed-space spaces)
+  (and auto-fill-enabled (> (+ (current-column) (string-length spaces)) (fill--column))
+       (let* ((p (point)) (start (max (point-min) (line-beginning-position)))
+              (cut (save-excursion
+                     (skip-chars-backward " " start)
+                     (skip-chars-backward "^ " start)
+                     (- (point) 1))))
+         (and (> cut start)
+              (begin
+                (call-with-checked-text-write
+                 (lambda ()
+                   (check-edit-line-range! p p)
+                   (apply-buffer-edits! (vector (vector cut (+ cut 1) (%line-terminator cut))
+                                                (vector p p spaces))
+                                        (capture-buffer-edit-target))))
+                #t)))))
+
+(unless self-insert-handlers (set! self-insert-handlers (make-string-hash-table)))
+(hash-table-set! self-insert-handlers " " fill--typed-space)
+
 (define fill--indent (regexp "^[ \t]*"))
 (define fill--opener (regexp "^[ \t]*((?:;+|#+|//+|>)\\s?)"))
 (define fill--whitespace (regexp "\\s+"))
+(define fill--break (regexp "(^(?:[^\\S\\r\\n]*\\r?\\n)+|\\r?\\n(?:[^\\S\\r\\n]*\\r?\\n)+)"))
+(define fill--trailing-break (regexp "\\r?\\n$"))
 
 (define (fill--paragraph-edge pos bound step line-edge clamp)
   (let loop ((pos pos))
@@ -268,7 +300,7 @@ minibuffer aside."
           (let ((edge (clamp bound (line-edge))))
             (if (string-null? (string-trim (buffer-substring next edge))) pos (loop edge)))))))
 
-(define (fill--wrap paragraph width)
+(define (fill--wrap paragraph width newline)
   (let* ((open (regexp-match fill--opener paragraph))
          (prefix (if open (cadr open) ""))
          (leader (string-append (car (regexp-match fill--indent paragraph)) prefix))
@@ -278,28 +310,80 @@ minibuffer aside."
          (available (- width (string-length leader))))
     (let loop ((words (regexp-split fill--whitespace (string-trim body))) (line "") (lines '()))
       (cond ((null? words)
-             (string-join (reverse (if (string-null? line) lines (cons (string-append leader line) lines))) "\n"))
+             (string-join (reverse (if (string-null? line) lines (cons (string-append leader line) lines))) newline))
             ((string-null? line) (loop (cdr words) (car words) lines))
             ((> (+ (string-length line) 1 (string-length (car words))) available)
              (loop (cdr words) (car words) (cons (string-append leader line) lines)))
             (else (loop (cdr words) (string-append line " " (car words)) lines))))))
 
+(define (fill--row start paragraph width)
+  (and (not (string-null? (string-trim paragraph)))
+       (let ((text (fill--wrap paragraph width (%line-terminator start))))
+         (and (not (string=? paragraph text))
+              (vector start (+ start (string-length paragraph)) text)))))
+
+(define (fill--region-edits beg end)
+  (unless (= beg end) (check-edit-line-range! beg (- end 1)))
+  (let ((width (fill--column)) (rows (regexp-split fill--break (buffer-substring beg end))))
+    (let loop ((rows rows) (start beg) (edits '()))
+      (if (null? rows) (reverse edits)
+          (let* ((piece (car rows))
+                 (stop (regexp-match-index fill--trailing-break piece))
+                 (row (fill--row start (if stop (substring piece 0 stop) piece) width))
+                 (edits (if row (cons row edits) edits)))
+            (if (null? (cdr rows)) (reverse edits)
+                (loop (cddr rows)
+                      (+ start (string-length piece) (string-length (cadr rows)))
+                      edits)))))))
+
+(define (fill--mapped-point p rows)
+  (let loop ((rows rows) (delta 0))
+    (if (null? rows) (+ p delta)
+        (let* ((row (car rows)) (a (vector-ref row 0)) (z (vector-ref row 1))
+               (length (string-length (vector-ref row 2))))
+          (cond ((< p a) (+ p delta))
+                ((< p z) (+ (min p (+ a length)) delta))
+                (else (loop (cdr rows) (+ delta length (- a z)))))))))
+
+(define (fill--apply rows target point)
+  (unless (null? rows)
+    (apply-buffer-edits! (list->vector rows) target point))
+  #f)
+
+(define-command (fill-region beg end)
+  "Wrap paragraphs in the region to fill-column, leaving their separating blank lines alone."
+  (interactive "*r")
+  (call-with-checked-text-write
+   (lambda ()
+     (line-number-at-pos beg)
+     (line-number-at-pos end)
+     (let* ((target (capture-buffer-edit-target)) (p (point))
+            (a (if (marker? beg) (marker-position beg) (truncate beg)))
+            (z (if (marker? end) (marker-position end) (truncate end)))
+            (rows (fill--region-edits (min a z) (max a z))))
+       (fill--apply rows target (lambda () (goto-char (fill--mapped-point p rows))))))))
+
 (define-command (fill-paragraph)
   "Re-wrap the accessible paragraph at point to fill-column (SPC y w)."
   (interactive "*")
-  (let* ((lo (point-min)) (hi (point-max))
-         (bol (max lo (line-beginning-position)))
-         (eol (min hi (line-end-position))))
-    (unless (string-null? (string-trim (buffer-substring bol eol)))
-      (let* ((range (save-excursion
-                      (cons (fill--paragraph-edge bol lo -1 line-beginning-position max)
-                            (fill--paragraph-edge eol hi 1 line-end-position min))))
-             (beg (car range)) (end (cdr range))
-             (paragraph (buffer-substring beg end))
-             (column (if (string? fill-column) (string->number fill-column) fill-column))
-             (text (fill--wrap paragraph (if (and (real? column) (not (zero? column))) column 70))))
-        (unless (string=? paragraph text)
-          (replace-region beg end text)))))
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target)) (p (point))
+            (lo (point-min)) (hi (point-max))
+            (bol (max lo (line-beginning-position)))
+            (eol (min hi (line-end-position))))
+       (unless (string-null? (string-trim (buffer-substring bol eol)))
+         (let* ((range (save-excursion
+                         (cons (fill--paragraph-edge bol lo -1 line-beginning-position max)
+                               (fill--paragraph-edge eol hi 1 line-end-position min))))
+                (beg (car range)) (stop (cdr range))
+                (end (if (and (eqv? (char-after stop) #\newline) (eqv? (char-before stop) #\return))
+                         (- stop 1) stop))
+                (row (fill--row beg (buffer-substring beg end) (fill--column))))
+           (check-edit-line-range! beg end)
+           (when row
+             (let ((rows (list row)))
+               (fill--apply rows target (lambda () (goto-char (fill--mapped-point p rows)))))))))))
   #f)
 
 ;;;; Lines and editing

@@ -264,6 +264,35 @@ On whole lines the first line and its indentation stay."
 (for-each (lambda (command) (put command 'input-at-origin #t))
           '(evil-shift-right evil-shift-left evil-indent))
 
+(define (evil--fill beg end save-place?)
+  (call-with-checked-text-write
+   (lambda ()
+     (let* ((target (capture-buffer-edit-target))
+            (line (line-number-at-pos)) (col (current-column))
+            (a (max (point-min) (%absolute-line-position (line-number-at-pos beg))))
+            (z (save-excursion
+                 (goto-char (max beg (- end 1)))
+                 (min (point-max) (+ 1 (line-end-position)))))
+            (rows (fill--region-edits a z)))
+       (fill--apply rows target #f)
+       (if save-place?
+           (begin (goto-char (%absolute-line-position line))
+                  (move-to-column col) (goto-char (point)))
+           (begin (goto-char (fill--mapped-point z rows))
+                  (when (and (> (point) a) (bolp)) (backward-char 1))
+                  (back-to-indentation)))))))
+
+(evil-define-operator (evil-fill beg end type)
+  "Fill the lines selected by the motion or selection (gq)."
+  (evil--fill beg end #f))
+
+(evil-define-operator (evil-fill-and-keep-point beg end type)
+  "Fill the selected lines without changing the cursor's line and column (gw)."
+  (evil--fill beg end #t))
+
+(for-each (lambda (command) (put command 'input-at-origin #t))
+          '(evil-fill evil-fill-and-keep-point))
+
 (evil-define-operator (evil-upcase beg end type)
   "Make the text from BEG to END upper case (gU)."
   (if (eq? type 'block) (evil--transform-block beg end string-upcase)

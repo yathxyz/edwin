@@ -1466,6 +1466,7 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "u" 'evil-undo            "C-r" 'evil-redo
   "g ~" 'evil-invert-case   "g u" 'evil-downcase      "g U" 'evil-upcase
   "g ?" 'evil-rot13
+  "g q" 'evil-fill          "g w" 'evil-fill-and-keep-point
   ">" 'evil-shift-right     "<" 'evil-shift-left      "=" 'evil-indent
   "!" 'evil-shell-command
   "." 'evil-repeat

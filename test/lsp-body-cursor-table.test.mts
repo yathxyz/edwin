@@ -170,6 +170,19 @@ for (const excerpt of [false, true]) {
     await checkChange(expected);
   });
 
+  test(`${surface}: fill-paragraph sends only the wrapped logical document to the attached server`, async t => {
+    t.after(() => Ed.lsp.shutdownAll());
+    const { checkText, checkChange } = await openFence(surface + '-fill', excerpt,
+      [';; sentinel alpha beta gamma', ';; delta'], 'sentinel');
+    ev('(set! fill-column 16)');
+    try {
+      await command('fill-paragraph');
+      const expected = [';; sentinel', ';; alpha beta', ';; gamma delta'];
+      checkText(expected);
+      await checkChange(expected);
+    } finally { ev('(set! fill-column 70)'); }
+  });
+
   test(`${surface}: Vim search stays inside the attached logical document`, async t => {
     t.after(() => Ed.lsp.shutdownAll());
     const start = ['(list sentinel target)', '(target)'];

@@ -6115,7 +6115,6 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     const run = around ? () => around(invoke) : invoke;
     if (cursors) await cursors.run(def, b, run); else await run();
     if (list && !outerList) {
-      if (!list.failed && list.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command')) hooks.autoFill?.(b);
       const request = finishListCommand(list, true);
       if (request) await request;
       if (!list.failed && !list.attempted && list.pt !== b.pt && list.viewVer === b.ver && list.window === selWin() &&
@@ -6124,9 +6123,6 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     }
     if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
     if (excerpt && !outerExcerpt) {
-      // Auto-fill belongs to self-insert, not to the observers of the finished command.
-      if (!excerpt.failed && excerpt.draft?.ops.length && E.current === b && L.cmdSym(def) === intern('self-insert-command'))
-        hooks.autoFill?.(b);
       const revision = excerpt.source.ver;
       const request = finishExcerptCommand(excerpt, true);
       if (request) await request;
