@@ -1528,6 +1528,7 @@ type EcExcerptCommand = {
   view: EdBuffer; source: EdBuffer; ver: number; viewVer: number; rope: Rope;
   window: EdWindow | null; frame: EdFrame | null; generation: number;
   pt: number; mark: number | null; active: boolean; visual: EdBuffer['visual'];
+  evilState: EdBuffer['evilState'];
   name: SchemeValue; draft?: EcExcerptDraft; attempted?: boolean; failed?: boolean; committing?: boolean; sealed?: boolean;
   guard?: (() => boolean) | null; sharedHistory?: EdGuardHistory; historyUndo?: boolean; delivered?: number;
   afterEdit?: (() => void)[];
@@ -1620,7 +1621,7 @@ function openExcerptCommand(b: EdBuffer, name: SchemeValue = false): EcExcerptCo
     window: window?.buffer === b || inlineFacades.has(b) && window?.buffer === source ? window : null, frame: E.frame,
     guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     generation: selectionGeneration,
-    pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, name };
+    pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual, evilState: b.evilState, name };
   excerptCommands.set(b, c);
   return c;
 }
@@ -2008,7 +2009,7 @@ function openListCommand(b: EdBuffer, name: SchemeValue = false) {
   const c: EcListCommand = { view: b, occ, source, ver: source.ver, rope: source.rope, sourceRestriction: source.restriction,
     guard: source.shared ? hooks.guardShared?.(source) ?? null : undefined,
     viewVer: b.ver, viewRestriction: b.restriction, window: selWin(), frame: E.frame, generation: selectionGeneration, pt: b.pt,
-    mark: b.mark, active: b.markActive, visual: b.visual, name };
+    mark: b.mark, active: b.markActive, visual: b.visual, evilState: b.evilState, name };
   listCommands.set(b, c);
   return c;
 }
@@ -5614,11 +5615,13 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
   if (c.sharedHistory && (c.sharedHistory.ops.length !== d.ops.length ||
       c.sharedHistory.ops.some(([p, del, ins], i) => p !== d.ops[i][0] || del !== d.ops[i][1] || ins !== d.ops[i][2])))
     return signal('user-error', `${source.name}: mapped replay differs from the shared history group.`);
+  const evilState = b.evilState;
   const resume = excerptCoordinateBackup({ view: b, pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual });
   const bindings: DraftMarkerBindings = new Map();
   for (const m of d.markerBindings?.keys() ?? [])
     bindings.set(m, { buffer: m.buffer, pos: m.pos, dead: m.dead, binding: m.binding, ver: m.buffer?.ver });
   if ('occ' in c) discardListDraft(c); else discardExcerptDraft(c);
+  b.evilState = c.evilState;
   const restriction = b.restriction, sourceRestriction = source.restriction, s = restriction?.s, e = restriction?.e;
   const point = b.pt, sourcePoint = source.pt, inline = inlineFacades.has(b);
   c.sealed = true;
@@ -5629,10 +5632,12 @@ function submitMapped(c: EcExcerptCommand | EcListCommand, d: EcExcerptDraft | E
     if (c.failed || c.ver !== source.ver || c.viewVer !== b.ver || c.rope !== source.rope ||
         c.generation !== selectionGeneration || c.frame !== E.frame || window !== selWin() ||
         window.buffer !== (inline ? source : b) || E.current !== b || b.pt !== point || inline && source.pt !== sourcePoint ||
+        b.evilState !== c.evilState ||
         b.restriction !== restriction || restriction?.s !== s || restriction?.e !== e || source.restriction !== sourceRestriction ||
         ('occ' in c ? !b.excerptList?.occurrence(c.occ.id) : !excerptBounds(b))) return false;
     restoreDraftMarkers(b, bindings);
     resume();
+    b.evilState = evilState;
     const origin = c.sharedHistory ? guardedEdges.get(source)?.get(c.sharedHistory.g) : edge;
     if (origin) rememberGuardedEdge(source, group, origin);
     install();
