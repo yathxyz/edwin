@@ -82,18 +82,22 @@ test('point and markers on an unchanged line stay on it, at the same column', ()
   }), RUNS);
 });
 
-test('a before marker follows its unchanged line through undo and redo', () => {
-  const buf = buffer('a\nb\nc\n');
+test('a before marker follows its unchanged line through undo and redo across a soft log trim', () => {
+  const buf = Ed.getBufferCreate('linediff-undo');
+  for (let i = 0; i < 637; i++) buf.text = i % 2 ? '' : 'x';
+  buf.text = 'a\nb\nc\n';
+  Ed.clearUndo(buf);
   const m = buf.marker(2, 'before');
   const before = Ed.snap(buf);
-  Ed.applyLineDiff(buf, 'a\nnew\nb\nc\n');
+  // The second diff splice takes the log from 639 entries to 640.
+  Ed.applyLineDiff(buf, 'a\nnew\nb\nC!\n');
   Ed.recordUndo(buf, before, false);
   assert.equal(m.pos, 6);
   Ed.undoStep(buf);
   assert.equal(buf.text, 'a\nb\nc\n');
   assert.equal(m.pos, 2);
   Ed.redoStep(buf);
-  assert.equal(buf.text, 'a\nnew\nb\nc\n');
+  assert.equal(buf.text, 'a\nnew\nb\nC!\n');
   assert.equal(m.pos, 6);
 });
 
