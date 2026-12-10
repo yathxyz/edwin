@@ -423,6 +423,8 @@ test('R6.1 rename-file: the buffer takes the new id, attached clients get moved 
   // A client opening the old id is sent on; a save writes the new path.
   const c = await client();
   assert.equal((await c.open(id)).moved, '~/mv-b.md');
+  assert.equal((await c.request({ t: 'save', buf: '~/mv-b.md' })).code, 'no_buffer', 'a redirect is not a grant');
+  assert.equal((await c.open('~/mv-b.md')).text, now.text);
   assert.equal((await c.request({ t: 'save', buf: '~/mv-b.md' })).value.saved, true);
   assert.equal(fs.readFileSync(dst, 'utf8'), '1 unsaved alpha\n'); assert.equal(fs.existsSync(p), false);
   // A new file at the old path is that file again, not the moved one.
