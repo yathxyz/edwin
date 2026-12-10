@@ -607,6 +607,15 @@ function resultText(id: string | null, text: string, error: boolean, image = fal
 }
 
 /* ---------- tangle ---------- */
+// This predicate consumes the original header operand, before any adapter may resolve it.
+// In particular a network or device namespace must never become a local path by normalization.
+function literalTanglePath(name: string): boolean {
+  return !!name && !/[~\\$\x00-\x1f\x7f*?{}[\]<>]|%[^%/]+%/.test(name) &&
+    !/^(?:\/\/|\/[\w+-]+:|[\w+.-]+:\/\/|[a-z]:(?!\/))|\/$|(?:^|\/)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:[./]|$)/i.test(name);
+}
+// A missing entry has no inode. Err on the side of refusing case/Unicode aliases
+// even on a case-sensitive filesystem rather than let the second create replace the first.
+const missingTangleKey = (canonical: string) => 'missing:' + canonical.normalize('NFKC').toUpperCase().normalize('NFC');
 function tangleName(b: Block, base: string) {
   const t = b.attrs.tangle;
   return t === undefined || t === 'no' ? null :
@@ -800,7 +809,7 @@ function install<V>(L: BabelLisp<V>, where?: 'server') {
     resultText(L.absent(id) ? null : S.str(id, '%babel-result-text'), S.str(payload, '%babel-result-text'), S.truthy(error), !L.absent(image) && S.truthy(image)));
 }
 
-return { parse, resultText, expand, executionCode, tangleFiles, tangleTargetNames, tangleProjection, delimited, markdownAttrs, babelTanglePlan, install,
+return { parse, resultText, expand, executionCode, tangleFiles, tangleTargetNames, tangleProjection, literalTanglePath, missingTangleKey, delimited, markdownAttrs, babelTanglePlan, install,
   tangleIndex, tangleSourceIndex,
   fenceCandidate, fenceDelimiters, fenceInfo, fenceLinePrefix, fenceBodySpan, fenceContentEnd,
   frontMatterFrom, hasFrontMatterOpener, hasFrontMatterCloser };

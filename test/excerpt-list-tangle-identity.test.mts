@@ -147,6 +147,7 @@ test('the sequencer, not the preview, publishes an edit, its undo and a race wit
   const { author, peer, note, stop } = await sharedFrames({}); t.after(stop);
   const id = 'tangle-preview.md'; note(id, literal);
   const a = await author.sync.open(id), b = await peer.sync.open(id);
+  await author.sync.open('out', { create: true });
   const v = author.Ed.makeTanglePreview(a, 'note', 'out'); author.show(v, 1);
   let guards = 0, ordinary = 0, hold = false, release: (() => void) | undefined;
   author.wire.outgoing = (m, send) => {

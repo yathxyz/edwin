@@ -697,6 +697,7 @@ type EdExcerptListEdit = [pos: number, delLength: number, insLength: number, occ
 type EdListOccurrence = { source: EdBuffer; id: number; start: number; end: number; base: number; lo: number; hi: number };
 interface EdTangleList {
   readonly generation: number;
+  byteFormat(): EdFileFormat;
   origin(p: number): { source: EdBuffer; pos: number } | null;
   validate(occ: EdListOccurrence, draft: EdRopeWindow, ops: EdAppliedOp[]): void;
 }
@@ -892,6 +893,7 @@ interface EdBufferMeta {
   diskChanged?: string | null;
   eol?: string;
   fileFormat?: EdFileFormat | null;
+  fileIdentity?: string | null;
   anchors?: { id: string; pos: number; label?: string }[];
   locals?: Record<string, unknown>;
   [field: string]: unknown;

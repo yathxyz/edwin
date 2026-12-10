@@ -16,6 +16,7 @@ test('two served previews agree with explicit tangle; only a literal submits a s
   const id = 't.md', pathA = join(dir.dirs.notes, 'a.scm'), pathB = join(dir.dirs.notes, 'b.sh');
   note(id, input);
   const a = await author.sync.open(id), b = await peer.sync.open(id);
+  for (const frame of [author, peer]) for (const output of ['a.scm', 'b.sh']) await frame.sync.open(output, { create: true });
   author.show(a); peer.show(b);
   const view = author.L.call('babel-tangle-preview', ['a.scm']);
   const other = peer.L.call('babel-tangle-preview', ['b.sh']);
@@ -49,6 +50,7 @@ test('a remote delimiter deletion retires a preview before queued editing keys c
   const id = 'retired.md', source = 'head\n~~~sh {tangle=out.sh}\nabc\n~~~\n(prose)\n';
   note(id, source);
   const a = await author.sync.open(id), b = await peer.sync.open(id); author.show(a);
+  await author.sync.open('out.sh', { create: true });
   const view = author.L.call('babel-tangle-preview', ['out.sh']); author.show(view, 1);
   const held = Promise.withResolvers<() => void>(); let guards = 0;
   author.wire.outgoing = (m, send) => {

@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
+import { readText, legacyMixedText, saveAtomic, checkSaveRevision, missingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, diskObjectKey, tangleEntryKey, sameFormat, FileError, FileReadLimit, BIG } from './files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
@@ -220,6 +220,7 @@ export class SBuf {
     return {
       file: this.file, mode: this.ed.mode, modified: this.modified, readOnly: this.readOnly, saved: this.savedVer,
       diskChanged: this.diskChanged, eol: this.ed.fileFormat?.eol ?? 'lf', fileFormat: this.ed.fileFormat ?? null,
+      fileIdentity: this.fileState?.disk.fileIdentity ?? null,
       anchors: publicAnchors(this), locals: {}, ver: this.ver,
       ...(this.ed.textFaceTick && !this.hold?.ops.length && !this.history.entries.get(this.ver)?.pending ? { textFaces: this.faceRanges() } : {}),
     };
@@ -599,6 +600,7 @@ export class Buffers {
       if (!create) throw new ProtoError('no_buffer', `no file ${p.real}`);
       try { this.auth.checkWrite(p.real); } catch (e) { throw new ProtoError('refused_path', e.message); }
       const state = newFileState(); state.disk.revision = missingSaveRevision(p.real);
+      state.disk.fileIdentity = tangleEntryKey(p.real, true);
       const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: '', fileState: state });
       nb.disk = null;
       this.startJournal(nb); this.watcher.add(nb);
@@ -813,8 +815,8 @@ export class Buffers {
       return { buf: sb.id, fileFormat: sb.ed.fileFormat! };
     });
   }
-  /* A tangle admits only the version it produced, not a later edit made while it waited for the file queue. */
-  save(sb: SBuf, expected?: { file: string; ver: number }, options: SaveOptions = {}): Promise<{ buf: string; ver: number; saved: true }> {
+  /* A tangle admits only the version and encoding it prepared, not a later edit or coding change. */
+  save(sb: SBuf, expected?: { file: string; ver: number; format: EdFileFormat }, options: SaveOptions = {}): Promise<{ buf: string; ver: number; saved: true }> {
     const { automatic, projection } = options;
     const grant = projection ? sb.grants.get(projection.client) : options.grant;
     return sb.runFileOp(async () => {
@@ -825,7 +827,8 @@ export class Buffers {
         if (expected) {
           if (sb.file !== expected.file || this.byJid.get(sb.jid) !== sb) throw new ProtoError('no_buffer', `${sb.id}: tangle target moved or closed`);
           if (sb.hold) this.seq.flushHold?.(sb);
-          if (sb.ver !== expected.ver) throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
+          if (sb.ver !== expected.ver || !sameFormat(sb.ed.fileFormat!, expected.format))
+            throw new ProtoError('stale_base', `${sb.id}: tangle target changed before saving`);
         }
         const pending = sb.history.entries.get(sb.ver)?.pending;
         if (!pending) break;
@@ -845,7 +848,7 @@ export class Buffers {
       if (expected && !sb.isModified(text)) return { buf: sb.id, ver, saved: true };
       const before = sb.fileState!.disk;
       let r: ReturnType<typeof saveAtomic>;
-      const checked = !!projection || sb.requiresExplicitSave || (automatic && !!before.revision);
+      const checked = !!projection || sb.requiresExplicitSave || (!!automatic || !!expected) && !!before.revision;
       try { r = saveAtomic(file, text, format, before, checked ? () => { this.checkSavePath(sb); } : undefined); }
       catch (e) {
         this.log.error('save', { buf: sb.id, error: e.code || e.message });
@@ -853,7 +856,8 @@ export class Buffers {
       }
       const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
       const state = {
-        disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision },
+        disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
+          fileIdentity: r.revision?.entry ? 'file:' + r.revision.entry.split(':', 2).join(':') : diskObjectKey(r.stat) },
         explicitSaveThrough: sb.requiresExplicitSave ? ver : sb.fileState!.explicitSaveThrough,
       };
       sb.savedText = text; sb.savedHash = r.hash; sb.savedVer = ver; sb.disk = state.disk.identity;

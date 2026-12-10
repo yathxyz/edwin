@@ -16,6 +16,7 @@ interface EdNativeFileDecoder {
 declare var EdFileCodec: {
   decode(bytes: Uint8Array, coding?: EdFileCoding): EdDecodedFile;
   encode(text: string, format: EdFileFormat): Uint8Array;
+  encodingError(text: string, encoding: EdFileEncoding): string | null;
   preview(bytes: Uint8Array, capped: boolean): string | null;
   withCoding(format: EdFileFormat | undefined, coding: EdFileCoding): EdFileFormat;
   install(): void; // self-contained codec initializer, also used by native worker tasks

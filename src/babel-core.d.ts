@@ -122,6 +122,8 @@ interface BabelLisp<V> {
   absent(value: V): boolean;
 }
 interface BabelCoreApi {
+  literalTanglePath(name: string): boolean;
+  missingTangleKey(canonical: string): string;
   fenceCandidate(line: string, pos: number, next: number): BabelFenceCandidate | null;
   fenceDelimiters(candidates: Iterable<BabelFenceCandidate>, from: number, rows: BabelFenceRows, markdown?: RegExp,
     initial?: BabelFenceDelimiter, resume?: BabelFenceResume): BabelFenceRange[];

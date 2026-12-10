@@ -285,7 +285,19 @@ class DraftReader extends ListReader {
 // delimiter identities, run metadata and bounded synthetic pieces, not a second
 // note or backing output file. Positions in a plan are never persistent names.
 type TangleFence = { open: number; width: number; close: number | null; closeWidth: number; lang: string };
-type TanglePlan = { runs: BabelTangleRun[]; pieces: EdExcerptPiece[]; fences: Map<number, TangleFence> };
+type TanglePlan = { runs: BabelTangleRun[]; pieces: EdExcerptPiece[]; fences: Map<number, TangleFence>; destinations?: EdBuffer[] };
+const newTargetFormat: EdFileFormat = { encoding: 'utf-8', eol: 'lf', bom: false, binary: false };
+function tangleFile(b: EdBuffer) {
+  const file = b.shared ? b.meta?.file : b.file;
+  return file && /^[a-z]:\\/i.test(file) ? file.replace(/\\/g, '/') : file;
+}
+function visitedIdentity(b: EdBuffer) {
+  if (b.shared) return Ed.sync.state === 'online' && !b.meta?.diskChanged && b.sver !== undefined && b.sver >= 0 ? b.meta?.fileIdentity : null;
+  const disk = b.disk;
+  if (!disk || disk.gone || disk.conflict) return null;
+  const rev = disk.revision;
+  return rev?.kind === 'file' ? 'file:' + rev.identity : rev?.kind === 'missing' ? 'entry:' + rev.parent : null;
+}
 class TangleRecipe implements EdTangleList {
   generation = 0;
   plan: TanglePlan | null = null;
@@ -293,19 +305,76 @@ class TangleRecipe implements EdTangleList {
   #version: number;
   #rope: Rope | null;
   #prepared = new WeakMap<EdAppliedOp[], { before: TanglePlan; after: TanglePlan }>();
+  #destination?: EdBuffer;
+  #sourceFile: string | null | undefined;
   readonly base: string;
   readonly target: string;
   readonly mapToken: (p: number, width: number, ops: EdAppliedOp[]) => number | null;
   constructor(note: EdBuffer, base: string, target: string, mapToken: TangleRecipe['mapToken']) {
     this.base = base; this.target = target; this.mapToken = mapToken;
+    this.#sourceFile = tangleFile(note);
     this.source = note; this.#version = note.ver; this.#rope = note.rope;
     this.plan = this.parse();
   }
+  // Match header spellings against names the authority already returned to THIS frame.
+  // No expansion, find-file, stat, truename, executor, or daemon call belongs on this path.
+  targets(names: readonly string[], destinations?: EdBuffer[]) {
+    const note = this.source!, file = tangleFile(note);
+    if (file !== this.#sourceFile) return L.signal('user-error', 'Tangle note moved; reopen preview');
+    const prefix = file?.slice(0, file.lastIndexOf('/') + 1);
+    for (const name of names) {
+      if (!EdBabelCore.literalTanglePath(name) || /(?:^|\/)\.{1,2}(?:\/|$)|\/\//.test(name))
+        return L.signal('user-error', `Cannot prove tangle target ${name} without path expansion; use its literal name`);
+    }
+    if (!file) return; // A fileless note has logical output only: never promise exported bytes for it.
+    const self = visitedIdentity(note);
+    if (!self) return L.signal('user-error', 'Revisit the source note to establish its file identity');
+    const visitors = new Map<string, EdBuffer>();
+    for (const b of Ed.E.buffers) {
+      if (!!b.shared !== !!note.shared) continue;
+      const path = tangleFile(b);
+      if (!path) continue;
+      visitors.set(path, b);
+      if (prefix && path.startsWith(prefix)) visitors.set(path.slice(prefix.length), b);
+    }
+    const seen = new Set<string>(), missing = new Set<string>();
+    for (const name of names) {
+      const b = visitors.get(name), id = b && visitedIdentity(b);
+      if (!b || !id || b.fileFormat?.binary || (!b.fileFormat && b.disk?.revision?.kind !== 'missing'))
+        return L.signal('user-error', `Visit tangle target ${name} in this frame to establish its text format and file identity`);
+      if (id === self || b === note) return L.signal('user-error', 'A note cannot tangle onto itself');
+      if (seen.has(id)) return L.signal('user-error', `${name}: duplicate tangle destination`);
+      seen.add(id);
+      destinations?.push(b);
+      if (b.disk?.revision?.kind === 'missing') {
+        const key = EdBabelCore.missingTangleKey(tangleFile(b)!);
+        if (missing.has(key)) return L.signal('user-error', `${name}: duplicate tangle destination`);
+        missing.add(key);
+      }
+      if (name === this.target) {
+        if (this.#destination && b !== this.#destination) return L.signal('user-error', 'Tangle target was revisited; reopen preview');
+        this.#destination = b;
+      }
+    }
+  }
+  byteFormat() {
+    const note = this.source;
+    if (!note || !this.plan || this.#version !== note.ver || this.#rope !== note.rope || note.restriction || note.fileFormat?.binary)
+      return L.signal('user-error', 'Tangle preview unavailable; reopen preview');
+    if (!tangleFile(note)) return L.signal('user-error', 'A fileless note has logical output only, not export bytes');
+    this.targets(EdBabelCore.tangleSourceIndex(note, this.base).names);
+    return this.#destination!.fileFormat ?? newTargetFormat;
+  }
   parse(text?: string, emptiedBlock?: number, ops?: EdAppliedOp[]): TanglePlan {
     const index = EdBabelCore.tangleSourceIndex(this.source!, this.base, ops, text);
-    this.targets(index.names);
+    const destinations = this.#sourceFile ? [] as EdBuffer[] : undefined;
+    this.targets(index.names, destinations);
     const blocks = index.blocks(this.target), output = index.project(this.target, limits);
     if (!output) return L.signal('user-error', `No tangle output for ${this.target}`);
+    if (this.#destination) {
+      const error = EdFileCodec.encodingError(output.text, this.#destination.fileFormat?.encoding ?? 'utf-8');
+      if (error) return L.signal('user-error', error);
+    }
     const pieces: EdExcerptPiece[] = [], fences = new Map<number, TangleFence>();
     let i = 0;
     const pin = (b: BabelSourceBlock) => {
@@ -330,7 +399,7 @@ class TangleRecipe implements EdTangleList {
       if (b) pin(b);
     }
     check(pieces, text);
-    return { runs: output.runs, pieces, fences };
+    return { runs: output.runs, pieces, fences, destinations };
   }
   // Both delimiter tokens must survive EVERY splice, including a deletion
   // followed by identical text in the same notification. Neither a name nor
@@ -403,7 +472,7 @@ class TangleRecipe implements EdTangleList {
     this.plan = plan; this.#version = this.source!.ver;
     if (!own) this.generation++;
   }
-  retire() { this.plan = null; this.source = null; this.#rope = null; this.generation++; }
+  retire() { this.plan = null; this.source = null; this.#rope = null; this.#destination = undefined; this.generation++; }
 }
 
 class ExcerptList extends ListReader implements EdExcerptList {
@@ -494,6 +563,9 @@ class ExcerptList extends ListReader implements EdExcerptList {
     this.#width = new Sums(0); this.#lines = new Sums(0); this.#transient = undefined;
   }
   notify(edits: readonly EdExcerptListEdit[]) { this.#changed?.(edits); }
+  targetReleased(target: EdBuffer) {
+    if (this.tangle?.plan?.destinations?.includes(target)) this.notify(this.#stale('target visit ended', []));
+  }
   #detachTangle() {
     if (!this.#watch) return;
     const o = this.#watch;
@@ -810,6 +882,9 @@ function tell(o: Owner, ops: EdAppliedOp[] | null, retirement?: string, id?: num
   for (const [list, edits] of notices) list.notify(edits);
 }
 function release(source: EdBuffer, merged = false) {
+  if (tangleFile(source)) for (const b of Ed.E.buffers) {
+    if (b.excerptList instanceof ExcerptList) b.excerptList.targetReleased(source);
+  }
   const o = owners.get(source);
   if (!o) return;
   done(o);
