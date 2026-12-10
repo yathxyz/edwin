@@ -165,15 +165,16 @@ function openList(display: EdBuffer, auto: boolean, min: number) {
         return signal('user-error', 'Completion cancelled: the excerpt or point changed');
     };
     check();
-    const ops: EdEditOp[] = [[start, point - start, c.text]];
     const plan = reader.excerpt ? Ed.planListFenceOps(display, reader, [[p.start, end - p.start, c.text]]) : null;
-    Ed.applyCheckedListOps(display, plan?.ops ?? ops, () => {
+    const withinHit = (plan ? plan.point(p.start + c.text.length) : start + c.text.length) - occurrence.base;
+    Ed.applyCheckedListOps(display, plan?.ops ?? [[start, point - start, c.text]], () => {
       if (occurrence.source.mode !== mode) return signal('user-error', 'Completion cancelled: the language changed');
     });
-    const caret = plan?.point(p.start + c.text.length) ?? start + c.text.length;
     Ed.afterTextPublication(display, () => {
-      display.pt = caret;
-      if (E.sel?.buffer === display) E.sel.pt = caret;
+      const current = display.excerptList?.occurrence(occurrence.id);
+      if (!current) return;
+      display.pt = current.base + withinHit;
+      if (E.sel?.buffer === display) E.sel.pt = display.pt;
     });
   } })), auto, display);
   return true;

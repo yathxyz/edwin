@@ -130,3 +130,39 @@ for (const nested of [false, true]) test(`list LSP uses the ${nested ? 'containi
   assert.equal(list.text, `head\n${replacement}\n---\n${replacement}`);
   assert.equal(readFileSync(path, 'utf8'), raw);
 });
+
+for (const nested of [false, true]) test(`LSP snippet completion keeps the third ${nested ? 'projected fence' : 'raw'} hit for the next key`, async () => {
+  const hitText = '(ab trailer)', body = `outside\r\n${hitText}\r\nother`;
+  const raw = nested ? `prose\r\n\r\n> - ~~~scheme\r\n>   ${body.replaceAll('\r\n', '\r\n>   ')}\r\n>   ~~~\r\n` : body;
+  const path = put(nested ? 'third-lsp-hit.md' : 'third-lsp-hit.js', raw), source = L.call('find-file', [path]);
+  const start = raw.indexOf(hitText), hit = [source, start + 1, start + hitText.length + 1];
+  const list = L.call('compose-excerpts', [`Third LSP hit ${nested}`, L.list(hit, '|', hit, '|', hit)]);
+  Ed.setWindowBuffer(list);
+  L.evalText('(evil-emacs-state)');
+  list.pt = list.text.lastIndexOf('ab') + 2;
+  await command('eglot');
+  const opened = () => sent('textDocument/didOpen').findLast(m => m.textDocument?.text === body)?.textDocument;
+  await until(opened, 'document for third hit opened');
+  const req = await runRequest('completion-at-point', COMPLETION, opened()!.uri, [{
+    label: 'abcd', insertTextFormat: 2, textEdit: edit(1, 1, 3, 'abcd\r\nef${1:gh}$0ij'),
+    additionalTextEdits: [edit(1, 0, 1, 'x(')],
+  }]);
+  assert.deepEqual(req.position, { line: 1, character: 3 });
+  assert.equal(E.corfu?.cands[0].text, 'abcd');
+  await command('corfu-insert');
+  const beforeCaret = `x(abcd\r\n${nested ? '>   ' : ''}efgh`, afterCaret = 'ij trailer)';
+  const completed = beforeCaret + afterCaret;
+  const copies = (hit: string) => Array(3).fill(hit).join('|');
+  assert.equal(source.text, raw.replace(hitText, completed), E.echo);
+  assert.equal(list.text, copies(completed));
+  const expectedPoint = copies(completed).lastIndexOf(beforeCaret) + beforeCaret.length;
+  const completionPoint = list.pt, completionWindowPoint = E.sel.pt;
+  Ed.feedKey('Z');
+  await Ed.whenIdle();
+  const typed = beforeCaret + 'Z' + afterCaret;
+  assert.deepEqual({ completionPoint, completionWindowPoint, text: source.text, display: list.text, point: list.pt }, {
+    completionPoint: expectedPoint, completionWindowPoint: expectedPoint,
+    text: raw.replace(hitText, typed), display: copies(typed), point: expectedPoint + 3,
+  });
+  assert.equal(readFileSync(path, 'utf8'), raw);
+});

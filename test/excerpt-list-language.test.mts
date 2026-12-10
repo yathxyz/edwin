@@ -76,3 +76,34 @@ test('local completion at a raw seam uses the source word and does not index syn
   assert.equal(owner.text, 'prefix string-append suffix', E.echo);
   assert.equal(list.text, 'headerstring-append');
 });
+
+for (const nested of [false, true]) test(`local completion keeps the third ${nested ? 'projected fence' : 'raw'} hit for the next key`, async () => {
+  const word = 'ab', completed = 'abthirdcandidate';
+  ev(`(define ${completed} 0)`);
+  const raw = nested ? `prose\r\n\r\n> - ~~~scheme\r\n>   (${word} tail)\r\n>   ~~~\r\n` : `(${word} tail)`;
+  const owner = Ed.getBufferCreate(nested ? 'third-local-hit.md' : 'third-local-hit.scm');
+  owner.text = raw;
+  const start = raw.indexOf(word);
+  const hit = [owner, start + 1, start + word.length + 1];
+  const list = L.call('compose-excerpts', [`Third local hit ${nested}`, L.list(hit, '|', hit, '|', hit)]);
+  Ed.setWindowBuffer(list);
+  ev('(evil-emacs-state)');
+  list.pt = list.text.lastIndexOf(word) + word.length;
+  await command('completion-at-point');
+  if (E.corfu) {
+    const index = E.corfu.cands.findIndex(c => c.text === completed);
+    assert.ok(index >= 0, 'local candidate is offered');
+    E.corfu.index = index;
+    await command('corfu-insert');
+  }
+  const copies = (text: string) => Array(3).fill(text).join('|');
+  assert.equal(owner.text, raw.replace(word, completed), E.echo);
+  assert.equal(list.text, copies(completed));
+  const expectedPoint = copies(completed).lastIndexOf(completed) + completed.length;
+  const completionPoint = list.pt, completionWindowPoint = E.sel.pt;
+  await ed.keys('Z');
+  assert.deepEqual({ completionPoint, completionWindowPoint, text: owner.text, display: list.text, point: list.pt }, {
+    completionPoint: expectedPoint, completionWindowPoint: expectedPoint,
+    text: raw.replace(word, completed + 'Z'), display: copies(completed + 'Z'), point: expectedPoint + 3,
+  });
+});

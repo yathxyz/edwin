@@ -2499,12 +2499,14 @@ function applyListWorkspaceEdit(t: ListEdit, edit: unknown, format?: BodyFormat,
   const offset = item.base - item.start;
   const plan = reader && planned.length ? Ed.planListFenceOps(display, reader, planned) : null;
   const ops = plan?.ops ?? planned.map(([p, del, ins]): EdEditOp => [p + offset, del, ins]);
-  const point = caret === undefined ? undefined : plan ? plan.point(caret) :
-    reader ? (Ed.excerptSourcePoint(reader, caret) ?? refuse('invalid completion tabstop')) + offset : caret + offset;
+  const withinHit = caret === undefined ? undefined : plan ? plan.point(caret) - item.base :
+    (reader ? Ed.excerptSourcePoint(reader, caret) ?? refuse('invalid completion tabstop') : caret) - item.start;
   if (ops.length) Ed.applyCheckedListOps(display, ops, () => checkListEdit(t, false, true));
-  if (point !== undefined) Ed.afterTextPublication(display, () => {
-    display.pt = point;
-    if (E.sel?.buffer === display) E.sel.pt = point;
+  if (withinHit !== undefined) Ed.afterTextPublication(display, () => {
+    const current = display.excerptList?.occurrence(item.id);
+    if (!current) return;
+    display.pt = current.base + withinHit;
+    if (E.sel?.buffer === display) E.sel.pt = display.pt;
   });
   return ops.length;
 }
