@@ -83,6 +83,9 @@ function setState(b: EdBuffer, s: EdEvilState) {
 }
 function clampNormal(b: EdBuffer) {
   const t = b.rope;
+  // A missed search can preserve a restored non-index point. It is not a
+  // text gap for the grapheme scanner to normalize.
+  if (!Number.isInteger(b.pt) || b.pt < 0 || b.pt > t.length) return;
   // Empty slots and endpoint affinity in a composition are real insertion
   // points. Normal-state clamping must not put them on another occurrence.
   if (b.excerptList) {

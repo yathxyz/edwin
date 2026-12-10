@@ -37,7 +37,8 @@ for (const [command, result] of [
   ev(`(set-buffer-read-only! #f) (set-mark ${first})`);
   await keys(`<cmd:${command}>`);
   assert.equal(b.text, `head\n${result}\ntail`);
-  assert.deepEqual(ev('(vector (point) (point-min) (point-max))'), [end, first, first + result.length]);
+  const mappedEnd = first + result.length;
+  assert.deepEqual(ev('(vector (point) (point-min) (point-max))'), [mappedEnd, first, mappedEnd]);
   assert.equal(other.pt, sibling + result.length - source.length);
   await keys('<cmd:undo>');
   assert.equal(b.text, `head\n${source}\ntail`);
