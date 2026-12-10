@@ -5,7 +5,7 @@
 import { createRequire } from 'node:module';
 import { CLIENT_QUEUE_CAP, encode, ProtoError } from './proto.mts';
 import { sha256 } from './files.mts';
-import { randomId } from './journal.mts';
+import { JournalRecovery, randomId } from './journal.mts';
 import type { BatchLine } from './journal.mts';
 import { afterOps as anchorsAfterOps, snapshot as anchorsSnapshot } from './anchors.mts';
 import type { AckMsg, By, EditsMsg, GuardedEditMsg, Op, Undo } from './proto.mts';
@@ -113,7 +113,7 @@ export class Sequencer {
     return this.applyBatch(sb, ops, by, { ...opts, policyChecked: true });
   }
 
-  private prepareBatch(sb: SBuf, ops: Op[], by: By, { cid = null, seq = null, undo = null, replayAt, guarded }: BatchOpts): HistEntry {
+  private prepareBatch(sb: SBuf, ops: Op[], by: By, { cid = by.cid ?? null, seq = null, undo = null, replayAt, guarded }: BatchOpts): HistEntry {
     /* OT.check reads one op off the rope itself; joining the rope into a string first cost a 10 MB buffer 5 ms
        an edit. */
     try { OT.check(sb.ed.rope, ops); } catch (e) { throw new ProtoError('bad_edit', e.message); }
@@ -215,13 +215,21 @@ export class Sequencer {
     }
     if (entry.pending) { try { await entry.pending; } catch { /* rolled back */ } }
     sb.owner.checkGrant(sb, grant);
-    if (sb.history.entries.get(ver) !== entry) throw new ProtoError('stale_base', 'the original batch is no longer available', { buf: sb.id, seq });
+    if (sb.history.entries.get(ver) !== entry) {
+      sb.checkJournal();
+      throw new ProtoError('stale_base', 'the original batch is no longer available', { buf: sb.id, seq });
+    }
     client.send({ t: 'ack', buf: sb.id, seq, ver });
   }
 
   /* One `edit` from CLIENT (R7.11, R7.15). Resolves after the ack is queued. */
   async edit(client: Client, sb: SBuf, msg: EditRequest, wireBytes?: number): Promise<void> {
     const { base, seq, ops, undo } = msg;
+    const grant = sb.owner.sourceGrant(client, sb);
+    if (sb.hold) {
+      await this.waitHeld(sb, client, wireBytes ?? Buffer.byteLength(encode({ t: 'edit', buf: sb.id, ...msg })));
+      sb.owner.checkGrant(sb, grant);
+    }
     const knownVer = sb.seqIndex.get(client.cid!)?.get(seq);
     if (knownVer !== undefined) return this.ackResend(client, sb, msg, knownVer, grant);
     const applied = this.rebase(sb, ops, base);

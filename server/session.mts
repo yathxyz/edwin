@@ -138,7 +138,12 @@ export class Client {
       if (!this.socket.write(line)) { this.writing = true; return; } // the drain event resumes
     }
   }
-  destroy(): void { if (this.closed) return; this.closed = true; try { this.socket.end(); } catch (e) { /* closing */ } setTimeout(() => this.socket.destroy(), 100).unref(); }
+  destroy(): void {
+    if (this.closed) return;
+    this.onClose();
+    try { this.socket.end(); } catch (e) { /* closing */ }
+    setTimeout(() => this.socket.destroy(), 100).unref();
+  }
   onClose(): void {
     if (this.detached) return;
     this.detached = true;

@@ -142,6 +142,9 @@ export class SBuf {
   declare readOnly: string | false; declare diskChanged: DiskChange; declare disk: DiskState | null;
   private fileOp = Promise.resolve<unknown>(undefined);
   declare clients: Set<Client>; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
+  readonly grants = new WeakMap<Client, SourceGrant>();
+  /* A locked prompt store owns these particular drafts; never grant access to its directory. */
+  scopedWriter?: { file: string; write(text: string): void };
   private activeJournal: Journal | null = null;
   get journal(): Journal | null { return this.activeJournal; }
   set journal(j: Journal | null) {
@@ -725,7 +728,10 @@ export class Buffers {
     client.sendBulk({ t: 'snap', rid, buf: sb.id, ver: sb.ver, text: pieces[0], meta, more: true });
     for (let k = 1; k < pieces.length; k++) client.sendBulk({ t: 'chunk', rid, buf: sb.id, text: pieces[k], more: k < pieces.length - 1 });
   }
-  close(client: Client, sb: SBuf): void { sb.clients.delete(client); client.buffers.delete(sb); client.detachGuardedSource(sb); }
+  close(client: Client, sb: SBuf): void {
+    sb.clients.delete(client); client.buffers.delete(sb); sb.grants.delete(client);
+    this.seq.cancelHeld(client, sb);
+  }
   detachAll(client: Client): void { for (const sb of client.buffers) this.close(client, sb); }
   /* A loaded buffer by id, else no_buffer. */
   get(id: string): SBuf {
@@ -819,6 +825,7 @@ export class Buffers {
         if (!pending) break;
         try { await pending; } catch { /* the sequencer rolls uncommitted edits back */ }
       }
+      sb.checkJournal(); // an awaited tentative write may just have quarantined the source
       if (automatic && (sb.requiresExplicitSave || !sb.modified || this.byJid.get(sb.jid) !== sb))
         throw new ProtoError('stale_base', 'The source no longer allows autosave');
       if (!projection) this.checkSourceWrite(sb, grant, undefined, automatic || expected ? 'file' : 'save');

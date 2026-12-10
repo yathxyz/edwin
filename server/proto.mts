@@ -17,8 +17,8 @@ export const HELLO_TIMEOUT_MS = 5000;
 export const SEL_PER_SECOND = 20;
 
 /* The error codes of §7.8. */
-export type ErrorCode = 'bad_request' | 'too_large' | 'bad_id' | 'no_buffer' | 'not_text' | 'bad_edit' | 'stale_base' | 'read_only' | 'refused_path' | 'slow_client' | 'proto' | 'shutting_down';
-export const CODES: ErrorCode[] = ['bad_request', 'too_large', 'bad_id', 'no_buffer', 'not_text', 'bad_edit', 'stale_base', 'read_only', 'refused_path', 'slow_client', 'proto', 'shutting_down'];
+export const CODES = ['bad_request', 'too_large', 'bad_id', 'no_buffer', 'not_text', 'bad_edit', 'stale_base', 'read_only', 'recovery_required', 'refused_path', 'slow_client', 'proto', 'shutting_down', 'writer_replaced'] as const;
+export type ErrorCode = typeof CODES[number];
 
 /* Fields an error frame carries besides code and msg (buf, seq, …). */
 export type ErrorExtra = Record<string, unknown>;
