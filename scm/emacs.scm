@@ -424,16 +424,6 @@ takes the -N lines above the current one, as Emacs's; 0 takes none."
     (while (re-search-forward "[ \t]+$" #f #t)
       (replace-match ""))))
 
-(define-command (replace-string from to)
-  "Replace every FROM after point with TO."
-  (interactive "*sReplace string: \nsReplace with: ")
-  (let ((n 0))
-    (save-excursion
-      (while (search-forward from #f #t)
-        (replace-match to)
-        (inc! n)))
-    (message "Replaced ~a occurrence~a" n (if (= n 1) "" "s"))))
-
 ;;;; Moving around
 
 (define-command (other-window #!optional count)

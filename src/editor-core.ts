@@ -2069,7 +2069,7 @@ function applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish?: () => vo
 /* The caller supplies disjoint, ascending ranges in one revision. Fence
    drafts and cursor visits already stage all edits before publishing them.
    Else use the disjoint-splice path and call observers only after the commit. */
-function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[]) {
+function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], checked = false) {
   const preflight = () => {
     checkRO(b);
     for (const { pos, del, ins } of edits) {
@@ -2078,6 +2078,27 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[]) {
     }
   };
   if (!edits.length) { checkRO(b); return; }
+  if (checked && b.excerpt) {
+    checkRO(b);
+    const target = captureFenceTarget(), bounds = excerptBounds(b);
+    if (!target || !bounds || !target())
+      return denyExcerpt(b, 'Fence command cancelled: its source or window changed');
+    const ops = edits.map(({ pos, del, ins }): EdEditOp => {
+      if (ins.includes('\n')) {
+        // A bare newline follows the row it splits. The last logical row
+        // omits the structural separator, whose byte spelling is still known.
+        const end = eol(b.rope, pos);
+        const crlf = end < b.rope.length ? b.rope.charCodeAt(end - 1) === 13 :
+          bounds.terminator === '\r\n' || (!bounds.terminator && b.excerpt!.source!.rope.charCodeAt(bounds.start - 2) === 13);
+        if (crlf) ins = ins.replace(/(?<!\r)\n/g, '\r\n');
+      }
+      return [pos, del, ins];
+    }).reverse();
+    applyCheckedExcerptOps(b, ops, () => {
+      if (!target()) denyExcerpt(b, 'Fence command cancelled: its source or window changed');
+    });
+    return;
+  }
   if (b.excerpt || globalThis.EdCursors?.replaying()) {
     preflight();
     const ops = edits.map(({ pos, del, ins }): EdEditOp => [pos, del, ins]).reverse();

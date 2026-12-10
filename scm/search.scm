@@ -135,11 +135,16 @@
                      (set! n (+ n 1))
                      (unless (= line last-line) (set! lines (+ lines 1)) (set! last-line line)))
                    (when (eq? choice 'last) (done #f)))))))))
-       (unless (search-valid? iterator) (user-error "Search target changed before replacement"))
-       (let* ((rows (list->vector (reverse accepted))) (plan (edits rows)))
-         (unless (zero? (vector-length plan)) (apply-buffer-edits! plan))
-         (set! complete? #t)
-         (finish! rows plan n lines)))
+       (let* ((rows (list->vector (reverse accepted))) (plan (edits rows))
+              (last (and (> n 0) (vector-ref (vector-ref rows (- n 1)) 1))))
+         (unless (search-valid? iterator) (user-error "Search target changed before replacement"))
+         (let ((end (if (and last (positive? (vector-length plan))) (copy-marker last #t) last)))
+           (unwind-protect
+            (begin
+              (unless (zero? (vector-length plan)) (apply-buffer-edits! plan #t))
+              (set! complete? #t)
+              (finish! end n lines))
+            (when (markerp end) (set-marker end #f))))))
      (when confirm?
        (search-highlights! #f #f window #f #t)
        (when (and (not complete?) (search-valid? iterator)) (goto-char origin)))
@@ -154,19 +159,54 @@
 (define-command (query-replace from to)
   "Ask which occurrences of the literal FROM to replace with TO, from point onward. C-g discards the plan."
   (interactive "*sQuery replace: \nsReplace with: ")
+  (check-buffer-writable!)
   (when (string-null? from) (user-error "Search string is empty"))
   (let* ((beg (if (region-active?) (region-beginning) (point)))
          (end (if (region-active?) (region-end) (point-max))))
     (search--plan (search-compile from 'literal 'smart) (max beg (point-min)) (min end (point-max)) #t (lambda (row line) #t)
                   (lambda (rows) (search--literal-edits rows to))
-                  (lambda (rows edits n lines)
-                    (when (> n 0)
-                      (let ((delta 0))
-                        (vector-for-each (lambda (row)
-                                           (set! delta (+ delta (string-length to) (vector-ref row 0) (- (vector-ref row 1))))) rows)
-                        (goto-char (+ (vector-ref (vector-ref rows (- n 1)) 1) delta))))
+                  (lambda (end n lines)
+                    (when end (goto-char end))
                     (message "Replaced ~a occurrence~a" n (if (= n 1) "" "s"))))))
 (set-command-cooperative! 'query-replace)
+
+(define (search--replacement-template template)
+  (let scan ((start 0) (i 0) (out '()))
+    (cond
+     ((>= (+ i 1) (string-length template))
+      (reverse (cons (substring template start (string-length template)) out)))
+     ((char=? (string-ref template i) #\\)
+      (let ((c (string-ref template (+ i 1))))
+        (cond
+         ((or (char=? c #\&) (char=? c #\0))
+          (scan (+ i 2) (+ i 2) (cons #t (cons (substring template start i) out))))
+         ((char<=? #\1 c #\9)
+          (scan (+ i 2) (+ i 2) (cons (substring template start i) out)))
+         (else (scan start (+ i 1) out)))))
+     (else (scan start (+ i 1) out)))))
+
+(define-command (replace-string from to)
+  "Replace every literal FROM after point with TO. \\& and \\0 insert the matched text."
+  (interactive "*sReplace string: \nsReplace with: ")
+  (check-buffer-writable!)
+  (when (string-null? from) (user-error "Search string is empty"))
+  (let ((template (search--replacement-template to))
+        (casing (if (and (bound? 'case-fold-search) (global-ref 'case-fold-search)) 'smart 'sensitive)))
+    (save-excursion
+      (search--plan
+       (search-compile from 'literal casing) (point) (point-max) #f
+       (lambda (row line) #t)
+       (lambda (rows)
+         (let ((size (apply + (map (lambda (part) (string-length (if (eq? part #t) from part))) template))))
+           (when (> (* (vector-length rows) size) (* 2 1024 1024))
+             (user-error "Replacement plan is too large; use a smaller range")))
+         (vector-map
+          (lambda (row)
+            (let* ((matched (vector-ref (vector-ref row 2) 0))
+                   (text (string-join (map (lambda (part) (if (eq? part #t) matched part)) template) "")))
+              (vector (vector-ref row 0) (vector-ref row 1) text))) rows))
+       (lambda (end n lines) (message "Replaced ~a occurrence~a" n (if (= n 1) "" "s")))))))
+(set-command-cooperative! 'replace-string)
 
 (define (search--vim-edits replacement rows)
   (let ((rendered (vim-expand-replacements replacement (vector-map (lambda (row) (vector-ref row 2)) rows))))
@@ -189,6 +229,7 @@
          (flags-case (cond ((evil--substitute-flag? flags #\i) "\\c")
                            ((evil--substitute-flag? flags #\I) "\\C") (else "")))
          (previous-line #f) (seen? #f))
+    (unless count? (check-buffer-writable!))
     (unless text (user-error "E35: No previous regular expression"))
     (when (> low high) (user-error "E16: Invalid range"))
     (let ((handle (search-compile (string-append flags-case text) 'vim evil-ex-search-case))
@@ -206,15 +247,11 @@
                 (unless (evil--substitute-flag? flags #\e) (user-error "E486: Pattern not found: ~a" text)) #())
                (count? #())
                (else (search--vim-edits replacement rows))))
-       (lambda (rows plan n lines)
+       (lambda (end n lines)
          (cond
           (count? (message "~a match~a on ~a line~a" n (if (= n 1) "" "es") lines (if (= lines 1) "" "s")))
-          ((positive? n)
-           (let* ((last (vector-ref (vector-ref rows (- n 1)) 1))
-                  (at last))
-             (vector-for-each (lambda (row) (set! at (+ at (string-length (vector-ref row 2))
-                                                        (vector-ref row 0) (- (vector-ref row 1))))) plan)
-             (goto-char at) (beginning-of-line) (skip-chars-forward " \t" (line-end-position)))
+          (end
+           (goto-char end) (beginning-of-line) (skip-chars-forward " \t" (line-end-position))
            (when (or (> n 1) (> lines 1))
              (message "~a substitution~a on ~a line~a" n (if (= n 1) "" "s") lines (if (= lines 1) "" "s"))))))))))
 
@@ -228,6 +265,7 @@
 (define-command (evil-ex-substitute beg end arg)
   "Replace Vim regexp matches in the Ex range. Flags include g (all), c (confirm), i/I (case), n (count), e (quiet miss)."
   (interactive "<L><a>")
+  (check-buffer-writable! #t)
   (if (or (not arg) (regexp-match evil--substitute-flags arg))
       (evil--repeat-substitution beg end (or arg ""))
       (let ((parsed (evil-ex-delimited-arguments arg 2)))
@@ -236,6 +274,7 @@
 (define-command (evil-ex-repeat-substitute beg end flags)
   "Repeat the last :s on the given lines. && keeps its flags."
   (interactive "<L><a>")
+  (check-buffer-writable! #t)
   (evil--repeat-substitution beg end (or flags "")))
 (for-each (lambda (cmd) (set-command-cooperative! cmd) (put cmd 'ex-project #t) (put cmd 'evil-repeat 'abort))
           '(evil-ex-substitute evil-ex-repeat-substitute))

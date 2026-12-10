@@ -14,11 +14,11 @@ strings. Tagged results distinguish exhaustion from cancellation and timeout.
 | Value / operation | Contract |
 |---|---|
 | `search-compile SOURCE SYNTAX CASE` | Pattern handle; syntax `literal`, `emacs` or `vim`, case `sensitive`, `insensitive` or `smart`. Effective flags are immutable. Invalid syntax signals before scanning. Keep Vim conversion in the host. |
-| `search-open PATTERN BEG END START DIRECTION` | An iterator tied to the current buffer, accessible bounds and text revision. `START` is inclusive; the caller handles repeat and wrap. The host retains projection identity if present. |
-| `search-next ITERATOR LIMIT MILLISECONDS` | Yield if a worker is needed, then return `#(more-or-done ROWS)`. A row is `#(BEG END CAPTURES)`; unmatched captures are `#f`. Empty matches advance by one Unicode code point. A hard deadline signals, rather than yielding a false miss. |
+| `search-open PATTERN BEG END START DIRECTION [SOURCE]` | By default pin the current buffer, window, accessible bounds, revision and any projection. Explicit `SOURCE` must be a live physical buffer object (not a name or projection); pin its revision and restriction independent of window selection. `START` is inclusive. |
+| `search-next ITERATOR LIMIT MILLISECONDS` | Yield if a worker is needed. Window scans return `#(STATUS ROWS)` in view coordinates. Explicit source scans return `#(STATUS ROWS SOURCE REVISION CONTINUATION)` with exact source UTF-16 gaps, a token accepted by `compose-excerpts`, and an iterator to resume (`#f` on `done`). `STATUS` is `more` or `done`; each row is `#(BEG END CAPTURES)`, with `#f` for unmatched captures. Empty matches advance by one Unicode code point. A hard deadline signals, rather than yielding a false miss. |
 | `search-close! ITERATOR` | Idempotent cancellation. Holding a handle does not keep a killed buffer, frame or occurrence alive. |
 | `search-highlights! SPANS [CURRENT [WINDOW [OPTION [PREVIEW?]]]]` | Install or clear a bounded set in that window. Base and preview sets are separate. Check the revision and restriction before painting; rebinding the window clears both. |
-| Replacement plan | Scheme accumulates ascending disjoint `#(BEG END TEXT)` rows in original coordinates. Revalidate the iterator's owner, revision and accessible bounds just before `apply-buffer-edits!`. Publish once, with one undo group, or do not write. |
+| Replacement plan | Scheme accumulates ascending disjoint `#(BEG END TEXT)` rows in original coordinates. Revalidate the iterator just before `apply-buffer-edits!`. Fence batches also use the checked mapped writer, which revalidates after edit hooks and preserves quote prefixes and the local newline style. Publish once, with one undo group, or do not write. |
 
 Use the existing cooperative editor thread and input queue: a key is a key
 value, not Scheme to evaluate. Preserve lookup of rebound search repeat keys
@@ -51,6 +51,9 @@ window or write a stale point into a reused one.
   commands pin that occurrence and originating window across reads. Explicit
   views use the same check. A changed pin gets the existing fence cancellation,
   not a note-wide search or write. The LSP virtual document is not a target.
+- Ordered excerpt lists can be searched and highlighted in view coordinates;
+  occur stays in the list. Replacement refuses before scanning or prompting.
+  Compose new lists from explicit source scans, not from projection offsets.
 - Search and confirmation run once from the primary cursor. Minibuffer
   prompts use the editor's existing single-caret policy. One edit batch
   reconciles other live markers; inline fences still require one caret.

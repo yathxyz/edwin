@@ -93,6 +93,7 @@ const MAX_SOURCE = 16384, MAX_SNAPSHOT = 2 << 20, LOCAL_SNAPSHOT = 16384;
 const MAX_ROWS = 1024, NEAR_PROBE = 2048, FORWARD_PROBE = 65536;
 const FORWARD_BUDGET = 262144, SMALL_BUDGET = 32768;
 const more = L.intern('more'), done = L.intern('done');
+type Batch = [typeof more, Row[]];
 const workers = globalThis.EdPool;
 if (workers && (Ed.host.kind !== 'node' || workers.ok)) workers.define(JOB, searchMatchJob, [splitsPair, advance, scanRegex]);
 S.defineConditionType('search-timeout', 'timeout');
@@ -203,6 +204,8 @@ class Search {
   readonly restriction: EdBuffer['restriction'];
   readonly low: number;
   readonly high: number;
+  readonly sourceToken: number | null;
+  readonly sourceRope: WeakRef<EdPhysicalText> | null;
   readonly projection: EdFenceBody | null;
   readonly source: WeakRef<EdBuffer> | null;
   readonly sourceVersion: number | undefined;
@@ -214,16 +217,18 @@ class Search {
   snapshot: string | null = null;
   pending: EdPoolPromise<ScanResult> | null = null;
   closed = false;
-  constructor(pattern: Pattern, b: EdBuffer, beg: number, end: number, start: number, dir: Direction, legacy: boolean) {
+  constructor(pattern: Pattern, b: EdBuffer, beg: number, end: number, start: number, dir: Direction, legacy: boolean, sourceOnly: boolean) {
     this.pattern = pattern;
-    const window = E.sel, source = b.excerpt?.source;
+    const window = sourceOnly ? null : E.sel, source = b.excerpt?.source;
     this.buffer = new WeakRef(b);
     this.window = window && new WeakRef(window);
     this.display = window && new WeakRef(window.buffer);
-    this.frame = E.frame && new WeakRef(E.frame);
+    this.frame = !sourceOnly && E.frame ? new WeakRef(E.frame) : null;
     this.version = b.ver;
     this.restriction = b.restriction;
     this.low = b.restriction?.s ?? 0; this.high = b.restriction?.e ?? b.rope.length;
+    this.sourceToken = sourceOnly ? Ed.excerptSourceToken(b) : null;
+    this.sourceRope = sourceOnly ? new WeakRef(b.rope) : null;
     this.projection = b.excerpt ? Ed.excerptBounds(b) : null;
     this.source = source ? new WeakRef(source) : null;
     this.sourceVersion = source?.ver;
@@ -239,11 +244,14 @@ class Search {
   __print() { return '#<search-iterator>'; }
   get __type() { return 'search-iterator'; }
   valid() {
-    const b = this.buffer.deref(), window = this.window?.deref() ?? null, frame = this.frame?.deref() ?? null;
-    if (this.closed || !b || b !== E.current || b.ver !== this.version || Ed.inputGeneration() !== this.generation ||
-        E.sel !== window || E.frame !== frame || window && window.buffer !== this.display?.deref() ||
-        b.restriction !== this.restriction || (b.restriction?.s ?? 0) !== this.low || (b.restriction?.e ?? b.rope.length) !== this.high)
+    const b = this.buffer.deref();
+    if (this.closed || !b || b.ver !== this.version || b.restriction !== this.restriction ||
+        (b.restriction?.s ?? 0) !== this.low || (b.restriction?.e ?? b.rope.length) !== this.high)
       return false;
+    if (this.sourceToken !== null) return b.rope === this.sourceRope?.deref() && E.buffers.includes(b);
+    const window = this.window?.deref() ?? null, frame = this.frame?.deref() ?? null;
+    if (b !== E.current || Ed.inputGeneration() !== this.generation ||
+        E.sel !== window || E.frame !== frame || window && window.buffer !== this.display?.deref()) return false;
     if (!b.excerpt) return E.buffers.includes(b);
     const source = this.source?.deref();
     return !!source && b.excerpt.source === source && source.ver === this.sourceVersion && source.restriction === this.sourceRestriction &&
@@ -372,13 +380,19 @@ function range(b: EdBuffer, beg: SchemeValue, end: SchemeValue): Span {
     return L.signal('args-out-of-range', beg, end);
   return [lo, hi];
 }
-function open(pattern: Pattern, beg: SchemeValue, end: SchemeValue, start: SchemeValue, dir: SchemeValue) {
-  const b = E.current, [lo, hi] = range(b, beg, end);
+function open(pattern: Pattern, beg: SchemeValue, end: SchemeValue, start: SchemeValue, dir: SchemeValue, source: SchemeValue) {
+  const sourceOnly = !L.absent(source);
+  if (sourceOnly && (!(source instanceof Ed.Buffer) || source.excerpt || source.excerptList || !E.buffers.includes(source)))
+    return L.signal('wrong-type-argument', 'expected a live source buffer, not a projection', source);
+  if (sourceOnly && (typeof start !== 'number' || !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(beg) || !Number.isSafeInteger(end) || start < 1 || start > source.rope.length + 1))
+    return L.signal('args-out-of-range', beg, end, start);
+  const b: EdBuffer = sourceOnly ? source : E.current, [lo, hi] = range(b, beg, end);
   if (typeof dir !== 'number' || (dir !== 1 && dir !== -1)) return L.signal('wrong-type-argument', 'expected a search direction: -1 or +1', dir);
-  const legacy = pattern.literal && !pattern.flags && !b.restriction && lo === 0 && hi === b.rope.length && start === b.pt + 1;
+  const legacy = !sourceOnly && pattern.literal && !pattern.flags && !b.restriction && lo === 0 && hi === b.rope.length && start === b.pt + 1;
   const at = (legacy ? b.pt : S.int(start) - 1);
   if (!Number.isFinite(at)) return L.signal('args-out-of-range', start);
-  const iterator = new Search(pattern, b, lo, hi, at, dir, legacy);
+  const iterator = new Search(pattern, b, lo, hi, at, dir, legacy, sourceOnly);
   checkOwner(iterator);
   return iterator;
 }
@@ -398,7 +412,7 @@ function checkOwner(iterator: Search) {
   }
   return iterator.buffer.deref()!;
 }
-function literalNext(iterator: Search, b: EdBuffer, limit: number, expires: number): SchemeValue {
+function literalNext(iterator: Search, b: EdBuffer, limit: number, expires: number): Batch {
   const { scan, re, pattern } = iterator;
   const word = (i: number) => {
     if (i < scan.beg || i >= scan.end) return false;
@@ -427,7 +441,7 @@ function regexpJob(iterator: Search, b: EdBuffer, limit: number, expires: number
   return { text: iterator.snapshot, source: pattern.source, flags: pattern.flags, from: Math.min(scan.at, scan.end) - scan.beg,
     direction: scan.dir, limit };
 }
-function acceptRegex(iterator: Search, result: ScanResult, expires: number): SchemeValue {
+function acceptRegex(iterator: Search, result: ScanResult, expires: number): Batch {
   checkOwner(iterator);
   if (result === 'timeout' || performance.now() >= expires) return L.signal('search-timeout', 'Search timed out');
   if (result === 'budget') return L.signal('search-budget', 'Regexp search captures are too large');
@@ -441,7 +455,7 @@ function acceptRegex(iterator: Search, result: ScanResult, expires: number): Sch
 function localRegex(iterator: Search) {
   return iterator.pattern.simple && iterator.scan.end - iterator.scan.beg <= LOCAL_SNAPSHOT;
 }
-function syncNext(iterator: Search, limit: number, expires: number): SchemeValue {
+function syncNext(iterator: Search, limit: number, expires: number): Batch {
   const b = checkOwner(iterator);
   if (iterator.scan.exhausted) return [done, []];
   try {
@@ -457,12 +471,22 @@ function syncNext(iterator: Search, limit: number, expires: number): SchemeValue
 
 L.D('search-compile', 'SOURCE SYNTAX CASE', 'Compile a literal, Emacs or Vim search pattern with immutable case handling.',
   ([source, syntax, casing]: SchemeValue[]) => compile(source, syntax, casing));
-L.D('search-open', 'HANDLE BEG END START DIR', 'Open an owned match iterator over BEG..END. START is inclusive; DIR is +1 or -1.',
-  ([pattern, beg, end, start, dir]: SchemeValue[]) => open(patternOf(pattern), beg, end, start, dir));
-const next = L.D('search-next', 'ITER LIMIT MS', 'Return #(more-or-done match-vector) within the deadline MS. A match is #(beg end captures).',
-  ([value, limit, ms]: SchemeValue[]) => syncNext(iteratorOf(value), rowLimit(limit), deadline(ms))) as SchemeProcedure;
+function sourceResult(iterator: Search, result: Batch): SchemeValue {
+  if (iterator.sourceToken === null) return result;
+  return [...result, checkOwner(iterator), iterator.sourceToken, result[0] === more ? iterator : false];
+}
+L.D('search-open', 'HANDLE BEG END START DIR [SOURCE]', 'Open an owned match iterator over BEG..END. START is inclusive; DIR is +1 or -1. Explicit SOURCE pins a live physical buffer instead of the selected window.',
+  ([pattern, beg, end, start, dir, source]: SchemeValue[]) => open(patternOf(pattern), beg, end, start, dir, source));
+const next = L.D('search-next', 'ITER LIMIT MS', 'Return #(more-or-done match-vector) within the deadline MS. A match is #(beg end captures). An explicit source iterator also returns the live source, its revision token and the continuation iterator (or #f when done).',
+  ([value, limit, ms]: SchemeValue[]) => {
+    const iterator = iteratorOf(value);
+    return sourceResult(iterator, syncNext(iterator, rowLimit(limit), deadline(ms)));
+  }) as SchemeProcedure;
 next.gen = function* ([value, max, ms]) {
-  const iterator = iteratorOf(value), limit = rowLimit(max), expires = deadline(ms);
+  const iterator = iteratorOf(value);
+  return sourceResult(iterator, yield* nextBatch(iterator, rowLimit(max), deadline(ms)));
+};
+function* nextBatch(iterator: Search, limit: number, expires: number): Generator<InstanceType<typeof S.Block>, Batch, unknown> {
   if (iterator.pattern.literal || localRegex(iterator) || !S.canSuspendHere()) return syncNext(iterator, limit, expires);
   const b = checkOwner(iterator);
   if (iterator.scan.exhausted) return [done, []];
@@ -490,8 +514,8 @@ next.gen = function* ([value, max, ms]) {
     pending.cancel?.({ hard: true });
     if (iterator.pending === pending) iterator.pending = null;
   }
-};
-L.D('search-valid?', 'ITER', 'Whether the search still owns the same buffer revision, accessible range, window and projection.',
+}
+L.D('search-valid?', 'ITER', 'Whether the search still owns the same buffer revision and accessible range, and for window scans the same window and projection.',
   ([value]: SchemeValue[]) => iteratorOf(value).valid());
 L.D('search-close!', 'ITER', 'Cancel the iterator and release its snapshot. Safe to call twice.',
   ([value]: SchemeValue[]) => { iteratorOf(value).close(); return L.UNSPEC; });

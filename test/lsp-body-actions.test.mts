@@ -591,3 +591,45 @@ test('review 5: a code action can replace a complete LF with CRLF', async () => 
   await command('undo');
   assert.equal(note.text, raw);
 });
+
+for (const focused of [false, true]) {
+  test(`${focused ? 'focused' : 'inline'}: Scheme replacement uses checked quoted CRLF splices`, async () => {
+    const raw = exact.replace('After.', 'bad outside');
+    const { file, note, b, doc } = await openNote(`search-write-${focused}`, focused, put, { source: raw });
+    const keys = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k); await Ed.whenIdle(); };
+    await keys('ESC', ...':%s/bad/good\\rtidy/gc', 'RET');
+    assert.match(E.prompt, /Replace/);
+    await keys('!');
+    const expected = raw.replace('😀bad', '😀good\r\n>   tidy').replace('(bad)', '(good\r\n>   tidy)');
+    assert.equal(note.text, expected, E.echo);
+    Ed.lsp.flush(note);
+    assert.deepEqual(sent('textDocument/didChange', doc.uri).at(-1)?.contentChanges,
+      [{ text: logical.replace('😀bad', '😀good\r\ntidy').replace('(bad)', '(good\r\ntidy)') }]);
+    assert.equal(readFileSync(file, 'utf8'), raw);
+    await command('undo');
+    assert.equal(note.text, raw);
+
+    // Checked commits reject a changed caret during physical validation;
+    // ordinary projection staging alone would publish this replacement.
+    b.pt = b.text.indexOf('😀bad');
+    const old = Ed.hooks.checkEdit;
+    Ed.hooks.checkEdit = (target: typeof note, pos: number, del: number, ins: string) => {
+      old?.(target, pos, del, ins);
+      if (target === note) E.current.pt++;
+    };
+    try {
+      await keys('<cmd:query-replace>', ...'bad', 'RET', ...'fresh', 'RET');
+      assert.match(E.prompt, /Replace/);
+      await keys('!');
+      assert.match(E.echo, /caret or restriction changed/i);
+      assert.equal(note.text, raw);
+      if (focused) assert.equal(b.text, logical);
+    } finally { Ed.hooks.checkEdit = old; }
+
+    b.pt = b.text.indexOf('😀bad');
+    await keys('<cmd:replace-string>', ...'bad', 'RET', ...'\\&-\\0\\1', 'RET');
+    assert.equal(note.text, raw.replace('😀bad', '😀bad-bad').replace('(bad)', '(bad-bad)'), E.echo);
+    await command('undo');
+    assert.equal(note.text, raw);
+  });
+}

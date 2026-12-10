@@ -24,6 +24,38 @@ for (const mode of ['direct', 'gen']) test(`typed matches, UTF-16 gaps and captu
   assert.throws(() => open('[[:invalid', 'emacs'), { kind: 'invalid-regexp' });
 });
 
+for (const mode of ['direct', 'gen']) test(`source batches return composable UTF-16 ranges and reject stale continuations (${mode})`, () => {
+  L.S.setMode(mode);
+  const original = E.current;
+  const source = Ed.getBufferCreate(`source scan ${mode}`);
+  source.text = '😀hit hit hit';
+  const pattern = call('search-compile', 'hit', L.intern('literal'), L.intern('sensitive'));
+  const iter = call('search-open', pattern, 1, source.rope.length + 1, 1, 1, source);
+  const [more, rows, live, token, cursor] = call('search-next', iter, 1, 1000);
+  assert.equal(more.name, 'more');
+  assert.deepEqual(rows, [[3, 6, ['hit']]]);
+  assert.equal(live, source);
+  assert.equal(cursor, iter);
+  const view = call('compose-excerpts', `search hits ${mode}`, L.list([live, rows[0][0], rows[0][1], token]));
+  Ed.setWindowBuffer(view);
+  assert.equal(view.text, 'hit');
+  const [, next, same, revision, resume] = call('search-next', cursor, 1, 1000);
+  assert.deepEqual(next, [[7, 10, ['hit']]]);
+  assert.equal(same, source);
+  assert.equal(revision, token);
+  assert.equal(resume, cursor);
+  const [, last, , , end] = call('search-next', resume, 2, 1000);
+  assert.deepEqual(last, [[11, 14, ['hit']]]);
+  assert.equal(end, false);
+  assert.throws(() => call('search-open', pattern, 1, 4, 1, 1, view), { kind: 'wrong-type-argument' });
+  assert.throws(() => call('search-open', pattern, 1.5, 4, 1, 1, source), { kind: 'args-out-of-range' });
+  const stale = call('search-open', pattern, 1, 14, 1, 1, source);
+  Ed.editText(source, 0, 0, '!');
+  assert.throws(() => call('search-next', stale, 1, 1000), { kind: 'search-stale' });
+  assert.throws(() => call('compose-excerpts', 'old search hits', L.list([same, 7, 10, revision])), /revision|changed/i);
+  Ed.setWindowBuffer(original);
+});
+
 test('literal batches resume across rope windows and retain Vim case flags', () => {
   const gap = 262145;
   setText('x'.repeat(gap) + 'ſ.a');

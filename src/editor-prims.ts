@@ -378,7 +378,9 @@ D('match-string', 'NUM &optional STRING', 'Text matched by group NUM of the last
   return typeof s === 'string' ? s.slice(d[0], d[1]) : cur().rope.slice(d[0], d[1]);
 });
 D('replace-match', 'NEWTEXT', 'Replace the text of the last buffer match with NEWTEXT (\\& and \\N refer to the match).', ([nt]) => {
-  const b = cur(), md = matchData, d = md[0]; if (!d) signal('error', 'No previous search');
+  const b = cur();
+  Ed.checkRO(b);
+  const md = matchData, d = md[0]; if (!d) signal('error', 'No previous search');
   const groups = md.map(g => g ? b.rope.slice(g[0], g[1]) : '');
   const rep = str(nt).replace(/\\(&|\d)/g, (m, g) => g === '&' ? groups[0] : (groups[+g] ?? ''));
   b.pt = d![0]; Ed.deleteText(b, d![0], d![1]); b.pt = d![0]; Ed.insertText(b, rep); return false;
@@ -548,6 +550,11 @@ D('excerpt-source-buffer', '[buffer]', 'The live owner of BUFFER, or #f if it is
 });
 D('excerpt-source-position', '', 'Source position corresponding to point in this excerpt, or #f when no longer available.', () => {
   const b = cur(), p = Ed.excerptSourcePoint(b, b.pt); return p === null ? false : p + 1;
+});
+D('check-buffer-writable!', '[LISTS-ONLY?]', 'Signal if the current buffer cannot be edited; otherwise return #f. LISTS-ONLY? checks only immutable ordered excerpt lists, for commands with a non-editing mode.', ([only]) => {
+  const b = cur();
+  if (!truthy(only) || b.excerptList) Ed.checkRO(b);
+  return false;
 });
 D('buffer-modified-p', '&optional BUFFER', 'Non-nil if BUFFER has unsaved changes.', ([b]) => bool(Ed.toBuffer(b).modified));
 D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.', ([f]) => {
@@ -1920,7 +1927,7 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (old === null && host.files?.exists(b.file)) return false;
   return listOf(globalThis.Rope.changedLines(old ?? '', b.text).map(([f, e]) => L.cons(f + 1, e)));
 });
-D('apply-buffer-edits!', 'EDITS', 'Apply a vector of #(BEG END TEXT) splices to the current buffer as one change. Ranges refer to the current revision, are accessible and disjoint, and must have strictly ascending starts.', ([edits]) => {
+D('apply-buffer-edits!', 'EDITS [CHECKED?]', 'Apply a vector of #(BEG END TEXT) splices to the current buffer as one change. Ranges refer to the current revision, are accessible and disjoint, and must have strictly ascending starts. CHECKED? pins a fence batch to its published body and uses its line endings for inserted bare newlines.', ([edits, checked]) => {
   if (!Array.isArray(edits)) return signal('wrong-type-argument', 'expected a vector of edits', edits);
   const b = cur(), patches: EdCursorPatch[] = [];
   let start = -1, end = 0, delta = 0;
@@ -1933,7 +1940,7 @@ D('apply-buffer-edits!', 'EDITS', 'Apply a vector of #(BEG END TEXT) splices to 
     patches.push({ pos: a, del: z - a, ins: text, target: a + delta });
     delta += text.length - (z - a);
   }
-  Ed.applyBufferEdits(b, patches);
+  Ed.applyBufferEdits(b, patches, truthy(checked));
   return false;
 });
 

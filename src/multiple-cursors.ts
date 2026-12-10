@@ -21,7 +21,7 @@ interface EdHooks {
 }
 interface EdApi {
   applyCursorEdits(b: EdBuffer, edits: EdCursorPatch[], finish: () => void): void;
-  applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[]): void;
+  applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], checked?: boolean): void;
 }
 interface EdCursorPatch { pos: number; del: number; ins: string; target: number }
 type CursorKillState = Pick<EdState, 'killRing' | 'killIdx' | 'registers'>;
