@@ -19,11 +19,12 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-/* Install these after shipped Scheme. Replication, history, layouts and
-   rendering can wait until restore, before any frame or user init. */
-const AFTER_SNAPSHOT = ['file-tree', 'language-documents', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
+/* Install these after shipped Scheme. Restore-time modules keep their previous
+   initialization order and are ready before the first frame or user init. */
+const AFTER_SNAPSHOT = ['vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot',
+  'file-tree', 'language-documents', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'view-stream', 'window-layouts',
   'display', 'vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
-const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot'];
+const LATE = ['multiple-cursors', 'inline-images', 'palette'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !LATE.includes(f) && !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }

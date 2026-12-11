@@ -3529,7 +3529,7 @@ mod syntax_tests {
       'ok'
     "#;
 
-    /// Boot with the native host and shipped Scheme, then load the runtime syntax layer and evaluate CODE.
+    /// Boot with the native host and shipped Scheme, finish native startup, then evaluate CODE.
     /// Returns its value as a string or what it threw.
     fn with_core(code: String) -> String {
         let dir = crate::syntax::tests::bundle();
@@ -3540,18 +3540,12 @@ mod syntax_tests {
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
             super::install(scope, context);
-            for name in [
-                "native/prelude",
-                "native/host-native",
-                "native/term",
-                "native/boot",
-                "syntax",
-            ] {
+            for name in ["native/prelude", "native/host-native", "native/term", "native/boot"] {
                 assert!(super::run_source(scope, name), "{name} failed");
                 scope.perform_microtask_checkpoint();
             }
-            // The desktop driver loads deferred command libraries before its first command.
-            let setup = v8::String::new(scope, "Ed.finishStartup()").unwrap();
+            // Use the driver's restore step rather than loading individual command dependencies.
+            let setup = v8::String::new(scope, "EdFinishNativeBoot(); Ed.finishStartup()").unwrap();
             v8::Script::compile(scope, setup, None).unwrap().run(scope).unwrap();
             let tc = &mut v8::TryCatch::new(scope);
             let code = v8::String::new(tc, &code).unwrap();
