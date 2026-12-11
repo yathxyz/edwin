@@ -208,6 +208,7 @@ pub const SCM: &[(&str, &str)] = &[
     ("syntax-motion.scm", include_str!("../../scm/syntax-motion.scm")),
     ("threads.scm", include_str!("../../scm/threads.scm")),
     ("window-commands.scm", include_str!("../../scm/window-commands.scm")),
+    ("saved-layouts.scm", include_str!("../../scm/saved-layouts.scm")),
     ("cursor-commands.scm", include_str!("../../scm/cursor-commands.scm")),
     ("evil-edit.scm", include_str!("../../scm/evil-edit.scm")),
 ];

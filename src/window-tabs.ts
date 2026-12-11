@@ -2,7 +2,7 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
-const { CMD, signal, truthy } = L;
+const { signal, truthy } = L;
 const frame = () => E.frame || E.implicit;
 const useProjects = () => truthy(L.get('project-switch-use-tabs'));
 function projectRoot() { const p = L.get('project-root'); return typeof p === 'string' && p ? p : null; }
@@ -11,7 +11,7 @@ function setProject(tab: EdTab) { L.set('project-root', tab.project || false); }
 L.defvar('tab-bar-show-always', false, 'Show the tab bar even when the frame has only one tab.');
 L.defvar('project-switch-use-tabs', false, 'Switch projects in their own tabs, preserving each project’s windows.');
 
-const generated = new WeakMap<EdBuffer, { name: string; ver: number }>();
+const generated = new WeakMap<EdBuffer, { name: string; ver: number; held: boolean }>();
 function updateGenerated(b: EdBuffer, text: string) {
   const stamp = generated.get(b);
   const pristine = stamp && stamp.name === b.name && stamp.ver === b.ver && !b.modified && !b.file;
@@ -21,16 +21,20 @@ function updateGenerated(b: EdBuffer, text: string) {
   if (pristine) stamp.ver = b.ver;
 }
 function newGenerated(name: string, text?: string) {
-  const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
-  generated.set(b, { name: b.name, ver: b.ver });
+  let unique = name;
+  for (let k = 2; Ed.getBuffer(unique); k++) unique = `${name}<${k}>`;
+  const b = new Ed.Buffer(unique), stamp = { name: unique, ver: b.ver, held: true };
+  generated.set(b, stamp);
   if (text !== undefined) { updateGenerated(b, text); b.pt = 0; }
-  return b;
+  Ed.registerBuffer(b);
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+  return { buffer: b, release(failed = false) { stamp.held = false; if (failed) collectGenerated(b); } };
 }
-function collectGenerated() {
+function collectGenerated(only?: EdBuffer) {
   const candidates = new Set<EdBuffer>();
-  for (const b of E.buffers) {
+  for (const b of only ? [only] : E.buffers) {
     const stamp = generated.get(b);
-    if (stamp && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
+    if (stamp && !stamp.held && Ed.bufferLive(b) && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
   }
   if (!candidates.size) return;
   const keepConfig = (config: EdWinConfig) => {
@@ -50,16 +54,34 @@ function collectGenerated() {
     for (const tab of f.tabs) keepTab(tab);
     for (const { tab } of f.closedTabs) keepTab(tab);
   }
-  for (const b of candidates) L.call('kill-buffer', [b]);
+  let ranHooks = false;
+  for (const b of candidates) {
+    // Killing one buffer can run hooks that edit or display another candidate.
+    if (ranHooks) { collectGenerated(b); continue; }
+    ranHooks = true;
+    try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); }
+  }
 }
 
 const transient = new WeakMap<EdTab, { previous: EdTab; dispose: () => void }>();
 const isTransient = (tab: EdTab) => transient.has(tab);
-function persistentPredecessor(tab: EdTab) {
-  let temporary;
-  while ((temporary = transient.get(tab))) tab = temporary.previous;
-  return tab;
-}
+const tabIndices = new WeakMap<object, Map<EdTab, number>>();
+L.D('%layout-tab-predecessor', 'TOKEN ORIGIN', 'Read a comparison tab’s direct predecessor index (-1 if gone), or #f for a normal tab.', (args: SchemeValue[]) => {
+  if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-tab-predecessor', args.length);
+  const [token, origin] = args, { frame: f } = Ed.frameLayouts.target(token, true);
+  if (typeof origin !== 'number' || !Number.isSafeInteger(origin) || origin < 0 || origin >= f.tabs.length)
+    return signal('invalid-layout', 'Invalid tab origin');
+  const link = transient.get(f.tabs[origin]);
+  if (!link) return false;
+  // A saved layout may ask about all tabs; index the bounded frame at most once per token.
+  let indices = tabIndices.get(token as object);
+  if (!indices) {
+    indices = new Map();
+    for (let i = 0; i < f.tabs.length; i++) indices.set(f.tabs[i], i);
+    tabIndices.set(token as object, indices);
+  }
+  return indices.get(link.previous) ?? -1;
+});
 
 function openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void) {
   const f = frame(), previous = f.tab;
@@ -111,6 +133,7 @@ function activate(f: EdFrameState, index: number) {
     if (useProjects()) setProject(f.tab);
     if (E.frame) Ed.frameEvent('point', E.frame, b);
   }
+  Ed.layouts?.changed();
   Ed.scheduleRender();
 }
 function select(index: number, f = frame()) {
@@ -120,30 +143,39 @@ function select(index: number, f = frame()) {
   rememberProject(f.tab);
   activate(f, index);
 }
-function replace(f: EdFrameState, tabs: EdTab[], selected: number) {
-  requireIdle(f);
-  const old = f.tabs;
-  for (const tab of old) if (!tabs.includes(tab)) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
-  for (const { tab } of f.closedTabs) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
-  f.tabs = tabs;
-  f.closedTabs = [];
-  activate(f, selected);
-  for (const tab of old) {
-    if (!tabs.includes(tab)) {
-      const temporary = transient.get(tab);
-      transient.delete(tab);
-      temporary?.dispose();
-    }
-    cancelClosedProject(tab.project);
+let sweepQueued = false;
+// The layout primitive has already published the new tree. Never discard parked editing state
+// for a normal close: those exact windows may be reopened, with their cursors and jumps.
+function finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null, replacing: boolean) {
+  const discard = (tab: EdTab) => { for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w); };
+  let collect = closeIndex === null;
+  if (replacing) {
+    for (const { tab } of f.closedTabs) discard(tab);
+    f.closedTabs.length = 0;
   }
-  collectGenerated();
-}
-function makeTab(project?: string | null, buffer?: EdBuffer) {
-  const f = frame();
-  requireIdle(f);
-  const w = new Ed.Window(buffer ?? newGenerated('*untitled*'));
-  f.tabs.splice(f.tabIndex + 1, 0, { wroot: w, sel: w, buffers: [w.buffer], winHistory: [], winFuture: [], project });
-  select(f.tabIndex + 1, f);
+  for (const tab of removed) {
+    const temporary = transient.get(tab);
+    if (temporary) {
+      transient.delete(tab);
+      if (closeIndex !== null) for (const other of f.tabs) {
+        const link = transient.get(other);
+        if (link?.previous === tab) link.previous = temporary.previous;
+      }
+      discard(tab);
+      try { temporary.dispose(); } catch (e) { Ed.reportError(e); }
+      collect = true;
+    } else if (closeIndex === null) discard(tab);
+    else {
+      f.closedTabs.push({ tab, index: closeIndex });
+      if (f.closedTabs.length > 20) { discard(f.closedTabs.shift()!.tab); collect = true; }
+    }
+    const project = tab.project;
+    if (project) queueMicrotask(() => cancelClosedProject(project));
+  }
+  if (collect && !sweepQueued) {
+    sweepQueued = true;
+    queueMicrotask(() => { sweepQueued = false; collectGenerated(); });
+  }
 }
 function switchProject(root: string | null) {
   const f = frame();
@@ -155,10 +187,11 @@ function switchProject(root: string | null) {
     if (previous !== root) cancelClosedProject(previous);
     return false;
   }
-  rememberProject(f.tab);
-  const index = f.tabs.findIndex(tab => (tab.project ?? null) === root);
-  if (index < 0) { makeTab(root); return false; }
-  select(index, f);
+  const active = f.tab, current = projectRoot();
+  const index = f.tabs.findIndex(tab => (tab === active ? current : tab.project ?? null) === root);
+  if (index < 0) { L.call('tab--new', [false, root || false]); return false; }
+  if (index === f.tabIndex) active.project = current;
+  else select(index, f);
   return true;
 }
 function frameSelected(old: EdFrameState, next: EdFrameState) {
@@ -167,52 +200,14 @@ function frameSelected(old: EdFrameState, next: EdFrameState) {
   if (old === E.implicit && next.tab.project === undefined) next.tab.project = old.tab.project;
   setProject(next.tab);
 }
-function close(index: number) {
-  const f = frame();
-  requireIdle(f);
-  if (f.tabs.length === 1) signal('user-error', 'Cannot close the sole tab');
-  const tab = f.tabs[index], temporary = transient.get(tab);
-  if (!temporary && !f.tabs.some(other => other !== tab && !isTransient(other)))
-    signal('user-error', 'Cannot close the last normal tab');
-  const active = f.tab;
-  if (index === f.tabIndex && f.sel) {
-    f.sel.pt = f.sel.buffer.pt; if (f === frame()) globalThis.EdCursors?.park(f.sel);
-    rememberProject(f.tab);
-  }
-  f.tabs.splice(index, 1);
-  if (temporary) {
-    transient.delete(tab);
-    for (const other of f.tabs) {
-      const link = transient.get(other);
-      if (link?.previous === tab) link.previous = temporary.previous;
-    }
-  } else f.closedTabs.push({ tab, index });
-  const evicted = f.closedTabs.length > 20 && f.closedTabs.shift();
-  if (evicted) for (const w of Ed.leaves(evicted.tab.wroot)) Ed.discardWindowState(w);
-  if (temporary) for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w);
-  const previous = temporary ? f.tabs.indexOf(temporary.previous) : -1;
-  if (tab === active) activate(f, previous < 0 ? Math.min(index, f.tabs.length - 1) : previous);
-  else { f.tabIndex = f.tabs.indexOf(active); Ed.scheduleRender(); }
-  temporary?.dispose();
-  if (temporary || evicted) collectGenerated();
-  cancelClosedProject(tab.project);
-}
-function reopen() {
-  const f = frame();
-  requireIdle(f);
-  const closed = f.closedTabs.pop();
-  if (!closed) return signal('user-error', 'No closed tab');
-  const active = f.tab, index = Math.min(closed.index, f.tabs.length);
-  f.tabs.splice(index, 0, closed.tab);
-  f.tabIndex = f.tabs.indexOf(active);
-  select(index, f);
-}
+function close(index: number) { L.call('tab-close', [index + 1]); }
 function move(index: number) {
   const f = frame(), from = f.tabIndex;
   requireIdle(f);
   if (index === from) return;
   f.tabs.splice(index, 0, f.tabs.splice(from, 1)[0]);
   f.tabIndex = index;
+  Ed.layouts?.changed();
   Ed.scheduleRender();
 }
 function tabIndex(n: SchemeValue): number {
@@ -226,7 +221,6 @@ L.D('tab-position', '[NUMBER]', 'Current tab number, starting at 1. With NUMBER,
   if (n !== undefined) select(tabIndex(typeof n === 'string' && /^[+-]?\d+$/.test(n.trim()) ? Number(n) : n));
   return frame().tabIndex + 1;
 });
-L.D('%close-tab-at!', 'POSITION', 'Close the tab at POSITION in the current frame.', ([n]: SchemeValue[]) => { close(tabIndex(n)); return false; });
 L.D('%move-selected-tab!', 'POSITION', 'Place the selected tab at POSITION in the current frame.', ([n]: SchemeValue[]) => {
   move(tabIndex(n));
   return false;
@@ -235,31 +229,37 @@ L.D('%set-selected-tab-name!', 'NAME', 'Set the selected tab label to NAME, or c
   if (typeof name !== 'string' && name !== false) return signal('wrong-type-argument', 'expected a string or #f', name);
   const f = frame();
   requireIdle(f);
-  f.tab.name = typeof name === 'string' ? name : undefined;
+  const label = typeof name === 'string' ? name : undefined;
+  if (f.tab.name !== label) Ed.layouts?.changed();
+  f.tab.name = label;
   Ed.scheduleRender();
   return false;
 });
-CMD('tab-new', '', '&optional FILE', 'Open an empty tab, or visit FILE in a new tab.', ([file]: SchemeValue[]) => {
-  const f = frame(), original = f.tab;
-  requireIdle(f);
-  const project = useProjects() ? null : undefined;
-  if (L.absent(file) || file === '') { makeTab(project); return false; }
-  const open = Ed.visit(String(file), false);
-  const show = (b: EdBuffer | null | false) => {
-    if (!b) return false;
-    if (frame() !== f || f.tab !== original) signal('user-error', 'Tab changed while opening the file');
-    makeTab(project, b);
-    return b;
-  };
-  return open instanceof Promise ? open.then(show) : show(open);
+L.D('%call-with-tab-buffer', 'TOKEN FILE THEN', 'Call THEN with a generated buffer or the result of an explicit, non-displaying file visit.', (args: SchemeValue[]) => {
+  if (args.length !== 3) return signal('wrong-number-of-arguments', '%call-with-tab-buffer', args.length);
+  const [token, file, proc] = args, { frame: f, limit, windows } = Ed.frameLayouts.checked(token);
+  if (f.tabs.length + windows.size + 2 > limit) return signal('layout-limit', 'No room for another tab');
+  const then = L.toFn(proc);
+  if (file === false) {
+    const { buffer, release } = newGenerated('*untitled*');
+    const failed = (e: unknown): never => { release(true); throw e; };
+    try {
+      const result = L.apply(then, [buffer]);
+      if (result instanceof Promise) return result.then(v => { release(); return v; }, failed);
+      release(); return result;
+    } catch (e) { return failed(e); }
+  }
+  if (typeof file !== 'string') return signal('wrong-type-argument', 'Expected a file name or #f', file);
+  const opened = Ed.visit(file, false);
+  const show = (b: EdBuffer | null | false) => b ? L.apply(then, [b]) : false;
+  return opened && 'then' in opened ? opened.then(b => { L.resetOps(); return show(b); }) : show(opened);
 });
-CMD('tab-undo', '', '', 'Reopen the most recently closed tab.', () => { reopen(); return false; });
 
 function click(tab: EdTab, button: number) {
   const f = frame(), index = f.tabs.indexOf(tab);
   if (f.mini || index < 0) return;
   if (button === 0) select(index, f);
-  else if (button === 1) { try { close(index); } catch (e) { Ed.reportError(e); } }
+  else if (button === 1) { try { L.resetOps(); close(index); } catch (e) { Ed.reportError(e); } }
   Ed.render();
 }
 const domKeys = new WeakMap<HTMLElement, string>();
@@ -314,6 +314,13 @@ interface HistoryReceipt {
   token: SchemeValue; tab: EdTab; entry: EdWinConfig; undo: boolean; selected: number; survivors: Map<number, EdWindow>;
 }
 const historyReceipts = new WeakMap<SchemeValue[], HistoryReceipt>();
+function historyBuffer(n: Extract<EdWinConfig, { windowId: number }>, w: EdWindow | undefined, tab: EdTab) {
+  const saved = n.ref.source;
+  if (saved && Ed.bufferLive(saved)) return saved;
+  if (w && Ed.bufferLive(w.buffer)) return w.buffer;
+  const fallback = tab.sel!.buffer;
+  return Ed.bufferLive(fallback) ? fallback : signal('invalid-layout', `Cannot restore killed buffer ${n.name}`);
+}
 function historyEntry(token: SchemeValue, direction: SchemeValue) {
   const { frame: f, available, windows } = Ed.frameLayouts.target(token);
   if (f !== frame()) return signal('stale-layout', 'Window history belongs to the active frame');
@@ -342,9 +349,7 @@ function historyEntry(token: SchemeValue, direction: SchemeValue) {
   function encode(n: EdWinConfig): SchemeValue[] {
     if (n.dir) return [n.dir, n.children.map(encode)];
     const w = survivors.get(n.windowId);
-    // Killing a buffer detaches its history handle. Reuse an existing view's
-    // buffer rather than looking up its name, creating a buffer, or visiting a file.
-    const b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
+    const b = historyBuffer(n, w, tab);
     return [w ?? false, b, Ed.clampPoint(b, n.pt) + 1, Ed.clampPoint(b, n.start) + 1, n.popup];
   }
   const root = encode(entry), receipt: SchemeValue[] = [];
@@ -355,31 +360,34 @@ L.D('%layout-history-entry', 'TOKEN DIRECTION', 'Peek at the active tab’s undo
   if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-history-entry expects TOKEN and DIRECTION');
   return historyEntry(args[0], args[1]);
 });
-function historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue) {
+function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState, activeTabPlan: SchemeValue) {
   const r = Array.isArray(receipt) && historyReceipts.get(receipt);
   if (!r || r.token !== token) return signal('invalid-layout', 'Invalid window history receipt');
   const { survivors } = r;
-  const f = frame(), tab = r.tab, from = r.undo ? tab.winHistory : tab.winFuture, into = r.undo ? tab.winFuture : tab.winHistory;
+  const tab = r.tab, from = r.undo ? tab.winHistory : tab.winFuture, into = r.undo ? tab.winFuture : tab.winHistory;
   if (tab !== f.tab || from.at(-1) !== r.entry) return signal('stale-layout', 'Window history changed');
   // The caller has validated the plan's shape and bounds. Compare its *values*
   // against the private entry, not against the mutable vector handed to Scheme.
+  let skipped: Set<string> | undefined;
   function matches(n: EdWinConfig, node: SchemeValue): boolean {
     if (!Array.isArray(node)) return false;
     if (n.dir) {
       const kids = node[1];
-      return node[0] === n.dir && Array.isArray(kids) && kids.length === n.children.length &&
+      return node.length === 2 && node[0] === n.dir && Array.isArray(kids) && kids.length === n.children.length &&
         n.children.every((child, i) => matches(child, kids[i]));
     }
-    const w = survivors.get(n.windowId), b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
-    return node[0] === (w ?? false) && node[1] === b && node[2] === Ed.clampPoint(b, n.pt) + 1 &&
+    const w = survivors.get(n.windowId), b = historyBuffer(n, w, tab);
+    if (b !== n.ref.source) (skipped ??= new Set()).add(n.name);
+    return node.length === 5 && node[0] === (w ?? false) && node[1] === b && node[2] === Ed.clampPoint(b, n.pt) + 1 &&
       node[3] === Ed.clampPoint(b, n.start) + 1 && node[4] === n.popup;
   }
-  if (!Array.isArray(activeTabPlan) || activeTabPlan[0] !== f.tabIndex || activeTabPlan[1] !== r.selected ||
+  if (!Array.isArray(activeTabPlan) || activeTabPlan.length !== 3 || activeTabPlan[0] !== f.tabIndex || activeTabPlan[1] !== r.selected ||
       !matches(r.entry, activeTabPlan[2])) return signal('invalid-layout', 'Plan does not restore the specified window history entry');
-  const inverse = Ed.winConfig();
-  return () => { into.push(inverse); from.pop(); };
+  const inverse = Ed.winConfig(f);
+  const notice = skipped && `Skipped killed buffer(s): ${[...skipped].join(', ')}`;
+  return () => { into.push(inverse); from.pop(); if (notice) f.echo = notice; };
 }
 
-Ed.tabs = { items, dom, click, switchProject, frameSelected, replace, requireIdle, newGenerated, updateGenerated, collectGenerated,
-  openTransient, isTransient, persistentPredecessor, close, historyCommit };
+Ed.tabs = { items, dom, click, switchProject, frameSelected, finishRemoval, requireIdle, newGenerated, updateGenerated, collectGenerated,
+  openTransient, isTransient, close, historyCommit };
 })();

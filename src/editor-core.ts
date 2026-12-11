@@ -175,11 +175,18 @@ function lispDialect(b: EdBuffer): LispDialect | null {
 }
 const isLisp = (b: EdBuffer) => lispDialect(b) !== null;
 
+// The list supplies MRU order; membership must not depend on scanning it.
+const bufferOrder: EdBuffer[] = [], liveBuffers = new Set<EdBuffer>();
+const bufferLive = (b: EdBuffer) => liveBuffers.has(b);
+function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); }
+function unregisterBuffer(b: EdBuffer) { if (liveBuffers.delete(b)) bufferOrder.splice(bufferOrder.indexOf(b), 1); }
+function resetBuffers(next: EdBuffer[]) { bufferOrder.length = 0; liveBuffers.clear(); for (const b of next) registerBuffer(b); }
+
 /* E.headless: no page to draw on (edwind, tests), as the host says. Redisplay and the browser wiring are
    then skipped, and everything else runs as in the page. */
 const E = {
   headless: !!host.headless, host, frames: [], frame: null,
-  buffers: [], win: null, current: null as unknown as EdBuffer,
+  buffers: bufferOrder, win: null, current: null as unknown as EdBuffer,
   history: [], pendingKeys: '',
   prefixArg: null, keepPrefix: false, uArg: false, uDigits: null, depth: 0,
   lastCommand: false, thisCommand: false, thisKeys: '', killRing: [], killIdx: 0,
@@ -192,7 +199,7 @@ const E = {
 function getBuffer(name: string) { return E.buffers.find(b => b.name === name) || null; }
 function getBufferCreate(name: string) {
   let b = getBuffer(name);
-  if (!b) { b = new Buffer(name); E.buffers.push(b); if (E.booted) runHookSafely('buffer-list-update-hook', []); }
+  if (!b) { b = new Buffer(name); registerBuffer(b); if (E.booted) runHookSafely('buffer-list-update-hook', []); }
   return b;
 }
 
@@ -513,7 +520,7 @@ function makeListBuffer(name: string, build: (changed: (edits: readonly EdExcerp
     rope: { get: () => readableListDraft(b)?.reader ?? list },
     modified: { get: () => list.modified, set() {} },
   });
-  E.buffers.push(b);
+  registerBuffer(b);
   if (E.booted) runHookSafely('buffer-list-update-hook', []);
   return b;
 }
@@ -565,7 +572,7 @@ function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, 
   if (readerChanged) { fenceReaders.set(b, readerChanged); b.readOnly = true; }
   else if (privateView) inlineFacades.add(b);
   else {
-    E.buffers.push(b);
+    registerBuffer(b);
     if (E.booted) runHookSafely('buffer-list-update-hook', []);
   }
   return b;
@@ -687,6 +694,11 @@ class Window {
   declare static count: number | undefined;
   jumps: (EdJumpEntry | null)[] = [];
   jumpIdx = 0;
+  private shown!: EdBuffer;
+  private binding?: object;
+  get displayBinding() { return this.binding ??= {}; }
+  get buffer() { return this.shown; }
+  set buffer(b: EdBuffer) { if (b !== this.shown) { this.binding = undefined; this.shown = b; } }
   constructor(buffer: EdBuffer) {
     this.id = Window.count = (Window.count || 0) + 1;
     this.buffer = buffer; this.pt = buffer ? buffer.pt : 0; this.start = 0; this.lastLine = 0; this.rows = 20; this.prev = []; this.popup = false;
@@ -803,13 +815,20 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   invalidateInputTarget();
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; globalThis.EdCursors?.park(E.sel); }
   E.sel = w;
+  Ed.layouts?.changed();
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
   globalThis.EdCursors?.activate(w);
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
 }
-function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
+function requireDisplayBuffer(b: EdBuffer) {
   if (inlineFacades.has(b) || fenceReaders.has(b)) signal('user-error', 'Use markdown-edit-code-body to display a fence');
+  if (!bufferLive(b)) signal('user-error', `Buffer ${b.name} is not live`);
+}
+function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
+  requireDisplayBuffer(b);
   w = w || E.sel!;
+  // Killing the dedicated buffer itself must still move its view to a live buffer.
+  if (w.dedicated && w.buffer !== b && bufferLive(w.buffer)) signal('dedicated-window', 'Cannot rebind a dedicated window');
   if (w.buffer && w.buffer !== b) {
     if (w === selWin()) invalidateInputTarget();
     globalThis.EdCursors?.discard(w);
@@ -820,7 +839,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
     globalThis.EdSideDiff?.windowRebound(w);
   }
   const i = E.buffers.indexOf(b);
-  if (i > 0) { E.buffers.splice(i, 1); E.buffers.unshift(b); }
+  if (i > 0) { bufferOrder.splice(i, 1); bufferOrder.unshift(b); }
   w.buffer = b; w.pt = b.pt;
   if (w === E.sel) {
     globalThis.EdCursors?.activate(w);
@@ -850,12 +869,14 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   // dir: 'below' or 'right'. The new window shows the same buffer and goes after W.
   w = w || E.sel!;
   requireWindow(w);
+  requireDisplayBuffer(w.buffer);
   saveWinConfig();
   const nw = new Window(w.buffer); nw.pt = w.buffer.pt; nw.start = w.start;
   const axis = dir === 'right' ? 'h' : 'v';
   const p = w.parent;
   if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; }
   else { const parent = w.parent; const sp = new Split(axis, [w, nw]); sp.parent = parent; if (!parent) E.root = sp; else parent.children[parent.children.indexOf(w)] = sp; }
+  Ed.layouts?.changed();
   return nw;
 }
 // Leave tombstones until traversal: a killed current slot still has an older
@@ -873,17 +894,18 @@ function discardWindowState(w: EdWindow) {
   for (const entry of w.jumps) entry?.marker.release();
   w.jumps = []; w.jumpIdx = 0;
 }
-function deleteWindow(w: EdWindow | null) {
+function deleteWindow(w: EdWindow | null, checkpoint = true) {
   w = w || E.sel!;
   requireWindow(w);
   if (windowList().length === 1) signal('user-error', 'Attempt to delete the sole window');
-  saveWinConfig();
+  if (checkpoint) saveWinConfig();
   discardWindowState(w);
   const p = w.parent!;
   p.children.splice(p.children.indexOf(w), 1);
   if (p.children.length === 1) replaceNode(p, p.children[0]);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
   if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  Ed.layouts?.changed();
   return true;
 }
 function deleteOtherWindows(w: EdWindow | null) {
@@ -896,47 +918,41 @@ function deleteOtherWindows(w: EdWindow | null) {
     if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   }
   w.parent = null; E.root = w; selectWindow(w);
+  Ed.layouts?.changed();
 }
 function viewStart(w: EdWindow) {
   const wrap = w._wrapStart;
-  return wrap?.version === w.buffer.ver && wrap.line === w.start ? wrap.gap : w.start;
+  // Redisplay stores a physical line start, which can precede a mid-line narrowing.
+  // A saved viewport describes the first accessible gap, not that renderer coordinate.
+  return clampPoint(w.buffer, wrap?.version === w.buffer.ver && wrap.line === w.start ? wrap.gap : w.start);
 }
 function restoreViewStart(w: EdWindow, gap: number) {
-  if (gap === viewStart(w)) return;
-  const b = w.buffer, line = gap > 0 ? b.rope.lineStart(b.rope.lineOf(gap)) : 0;
-  w.start = gap;
-  // Redisplay normalizes start to its physical line before consulting this subrow.
+  const b = w.buffer, wrap = w._wrapStart;
+  if (wrap?.gap === gap && wrap.line === w.start && wrap.version === b.ver) return;
+  const line = gap > 0 ? b.rope.lineStart(b.rope.lineOf(gap)) : 0;
+  // Keep the renderer coordinate and the first visible wrapped gap in sync, even before paint.
+  w.start = line;
   w._wrapStart = line < gap ? { line, gap, version: b.ver } : undefined;
 }
-function winConfig() {
-  const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? { windowId: n.id, ref: bufferHandle(n.buffer), pt: n === E.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === E.sel, popup: n.popup }
-    : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
-  return snap(E.root!);
+function winConfig(f: EdFrameState) {
+  const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? {
+    windowId: n.id, name: n.buffer.name, ref: bufferLive(n.buffer) ? bufferHandle(n.buffer) : { source: null },
+    pt: n === f.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === f.sel, popup: n.popup,
+  } : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
+  return snap(f.wroot!);
 }
-function restoreWinConfig(cfg: EdWinConfig) {
-  for (const x of windowList()) {
-    discardWindowState(x);
-    if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
-  }
-  let sel: EdWindow | null = null;
-  const build = (c: EdWinConfig): EdWindowNode => {
-    if (c.dir) return new Split(c.dir, c.children.map(build));
-    const saved = c.ref.source;
-    const b = saved && E.buffers.includes(saved) ? saved : (E.buffers.find(x => !x.excerpt && !x.name.startsWith(' ')) || getBufferCreate('*scratch*'));
-    const w = new Window(b); w.pt = Math.min(c.pt, b.rope.length); restoreViewStart(w, Math.min(c.start || 0, b.rope.length)); w.popup = c.popup; if (c.sel) sel = w; return w;
-  };
-  E.root = build(cfg); E.root.parent = null;
-  E.sel = null; selectWindow(sel || windowList()[0]);
+function saveWinConfig() {
+  const f = FS(); f.winHistory.push(winConfig(f)); if (f.winHistory.length > 50) f.winHistory.shift(); f.winFuture = [];
 }
-function saveWinConfig() { E.winHistory.push(winConfig()); if (E.winHistory.length > 50) E.winHistory.shift(); E.winFuture = []; }
 function windowFor(b: EdBuffer) { return windowList().find(w => w.buffer === b) || null; }
 /* Show B in a window other than the selected one: reuse one, or split. */
 function popToBuffer(b: EdBuffer, select?: boolean) {
+  requireDisplayBuffer(b); // Before splitting, including for a private excerpt facade.
   const existing = windowFor(b);
   let w: EdWindow;
   if (existing) w = existing;
   else {
-    const others = windowList().filter(x => x !== E.sel);
+    const others = windowList().filter(x => x !== E.sel && !x.dedicated);
     if (others.length) w = others.find(x => x.popup) || others[others.length - 1];
     else { const sel = E.sel; w = splitWindow(sel, 'below'); w.popup = true; }
     setWindowBuffer(b, w);
@@ -1013,11 +1029,12 @@ function frameLive(x: SchemeValue): x is EdFrame { return x instanceof Frame && 
    lays the frame out on backend.size()'s cell grid and hands the result to backend.draw (display.ts). */
 function makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts) {
   opts = opts || {};
-  if (!root) return makeModelFrame(opts);
+  const b = opts.buffer ? toBuffer(opts.buffer) : bufferLive(E.current) ? E.current : E.sel?.buffer ?? E.buffers[0];
+  if (b) requireDisplayBuffer(b);
+  if (!root) return makeModelFrame(opts, b);
   const built = 'kind' in opts || 'buffer' in opts || 'fontSize' in opts;
   const f = new Frame(root, built ? {} : opts as Record<string, HTMLElement>);
   if (built) buildFrame(f, root, opts);
-  const b = (opts.buffer && toBuffer(opts.buffer)) || E.current || E.buffers[0];
   if (b) f.wroot = f.sel = new Window(b);
   else if (built || E.booted) signal('error', 'Ed.makeFrame: no buffer for the initial window');
   E.frames.push(f);
@@ -1028,12 +1045,12 @@ function makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts) {
   if (built) { watchTheme(root); scheduleRender(); }
   return f;
 }
-function makeModelFrame(opts: EdMakeFrameOpts) {
+function makeModelFrame(opts: EdMakeFrameOpts, b: EdBuffer) {
   const be = opts.backend;
   if (!be || typeof be.size !== 'function' || typeof be.draw !== 'function') signal('error', 'Ed.makeFrame: a frame needs an element, or a backend with size() and draw()');
+  if (!b) signal('error', 'Ed.makeFrame: no buffer for the initial window');
   const f = new Frame(null, {});
   f.backend = be; f.legacy = false; f.kind = opts.kind === 'card' ? 'card' : 'console'; f.theme = opts.theme || null;
-  const b = (opts.buffer && toBuffer(opts.buffer)) || E.current || E.buffers[0];
   f.wroot = f.sel = new Window(b); f.sel.pt = b.pt;
   E.frames.push(f);
   liveFrames.add(f);
@@ -5890,7 +5907,7 @@ function keepSharedInput(text: string) {
   if (!text) return '';
   let name = '*Refused shared input*';
   for (let i = 2; getBuffer(name); i++) name = `*Refused shared input*<${i}>`;
-  const copy = new Buffer(name); copy.rope.reset(text); copy.readOnly = true; E.buffers.push(copy);
+  const copy = new Buffer(name); copy.rope.reset(text); copy.readOnly = true; registerBuffer(copy);
   return ` Input kept in ${name}.`;
 }
 // Keep prepared text private until the sender receives the sequenced source edit.
@@ -6469,6 +6486,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
     const now = windowLayout(), published = layoutNotices.get(FS());
+    if (!failed && now !== layout) Ed.layouts?.changed();
     if (now !== layout && (notice === published || now !== published?.layout))
       try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
     if (excerpt && excerpt.source.ver === editedExcerptRevision && excerpt.generation === selectionGeneration && E.current === b)
@@ -6485,6 +6503,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
 // ordinary window operations, but must not notify a second time for the very same swap.
 const layoutNotices = new WeakMap<EdFrameState, { layout: string }>();
 function notifyLayoutChange() {
+  Ed.layouts?.changed();
   if (E.running) layoutNotices.set(FS(), { layout: windowLayout() });
   try { L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
 }
@@ -8123,7 +8142,7 @@ ${markDocstrings}
 ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
-  clampPoint, restrictBuffer,
+  clampPoint, restrictBuffer, bufferHandle, frameContext: FS,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
@@ -8137,6 +8156,7 @@ globalThis.Ed = {
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
+  bufferLive, registerBuffer, unregisterBuffer, resetBuffers,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,
@@ -8160,7 +8180,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

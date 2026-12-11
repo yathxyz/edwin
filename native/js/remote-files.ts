@@ -222,7 +222,6 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       if (!h || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size) return invalid();
       if (op === 'read') {
         if (!('token' in h) || !validToken(h.token) || (h.token === null && bytes !== 0)) return invalid();
-        if (typeof args[0] === 'number' && bytes > args[0]) return signal('file-error', 'Remote file exceeds the layout read limit');
       } else if (bytes > 65536 || !('capped' in h) || typeof h.capped !== 'boolean' || !('found' in h) || typeof h.found !== 'boolean') return invalid();
       const data = new Uint8Array(bytes);
       let at = 0, yieldAt = 1 << 20;
@@ -255,10 +254,10 @@ function describe<T>(name: string, op: string, args: unknown[] = [], background 
 }
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function read(ctx: EdJobContext, name: string, maxBytes?: number, coding?: EdFileCoding, known?: State) {
-  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', maxBytes === undefined ? [] : [maxBytes]);
+async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State) {
+  const { meta, data } = await request<ReadHeader>(ctx, name, 'read');
   coding ??= meta.token !== null && meta.token === known?.token ? known.readCoding : undefined;
-  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, bytes: meta.size, coding }; }
+  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, coding }; }
   catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
 }
 
@@ -299,20 +298,18 @@ function use(b: EdBuffer, name: string, { token, coding }: { token: Version; cod
   states.set(b, s);
   return s;
 }
-async function open(name: string, display: boolean, maxBytes?: number, background = false) {
+async function open(name: string, display: boolean, background: boolean) {
   const destination = Ed.beginFileVisit(display, background);
   const existing = () => E.buffers.find(b => b.file === name && states.has(b));
   const useExisting = (b: EdBuffer) => {
     if (destination.current()) { Ed.setWindowBuffer(b); const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     H.visited?.(b, name, false);
-    return { buffer: b, bytes: 0 };
+    return b;
   };
   const before = existing();
   if (before) return useExisting(before);
-  if (maxBytes === 0) return signal('file-error', 'layout file read budget exhausted');
-  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name, maxBytes));
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name));
   const r = await (background ? job.promise : Ed.jobs.wait(job));
-  if (maxBytes !== undefined && r.token === null) return { buffer: null, bytes: 0 };
   const opened = existing();
   if (opened) return useExisting(opened);
   const show = destination.current();
@@ -329,7 +326,7 @@ async function open(name: string, display: boolean, maxBytes?: number, backgroun
   const notice = Ed.fileNotice(b);
   if (show && notice) Ed.message(notice);
   Ed.runFileVisitHooks(b);
-  return { buffer: b, bytes: r.bytes };
+  return b;
 }
 
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
@@ -454,7 +451,7 @@ async function save(b: EdBuffer, name: string) {
 async function revert(b: EdBuffer, coding?: EdFileCoding) {
   const name = b.file!, ver = b.ver, old = states.get(b);
   const job = remoteJob(`Reloading ${printable(name)}`, b, true, async ctx => {
-    const r = await read(ctx, name, undefined, coding, old);
+    const r = await read(ctx, name, coding, old);
     if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
     if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
     Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
@@ -474,14 +471,13 @@ function transfer(op: string, src: string, dst: string) { return describe(src, o
 const fs: EdRemoteFiles = {
   isPath, parent, save, revert,
   visit(name, display = true, background = false) {
-    const opened = open(name, display, undefined, background);
-    if (!background) return opened.then(r => r.buffer!);
+    const opened = open(name, display, background);
+    if (!background) return opened;
     void opened.then(Ed.scheduleRender, e => {
       if (!(e instanceof L.SchemeError && e.kind === 'job-cancelled')) { Ed.reportError(e); Ed.scheduleRender(); }
     });
     return null;
   },
-  openForLayout: (name, maxBytes) => open(name, false, maxBytes),
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const { authority, path } = address(dir);

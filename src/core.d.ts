@@ -866,6 +866,8 @@ interface EdAgentSessionState {
 
 /* A shared buffer's sync state (sync.ts). */
 interface EdBufferSync {
+  /** Endpoint of the transport that confirmed this replica's open, retained while offline. */
+  owner?: string;
   guardedPending?: boolean;
   /* A snapshot string until the first batch; the acknowledged text is then edited in chunks. */
   sverText: EdText;
@@ -1077,6 +1079,7 @@ interface EdJumpEntry {
 interface EdWindow extends SchemeForeign {
   id: number;
   buffer: EdBuffer;
+  readonly displayBinding: object; // Identity of this uninterrupted display of buffer.
   jumps: (EdJumpEntry | null)[];
   jumpIdx: number;
   /* point while not selected, the first shown position, the last line drawn, the rows it holds */
@@ -1361,9 +1364,9 @@ interface EdSearchPaint {
 
 /* ---------- editor: redisplay ---------- */
 
-/* Ed.winConfig: the window tree as it was, for restoreWinConfig */
+/* Native entries in a tab's winner history. */
 type EdWinConfig =
-  | { dir?: undefined; windowId: number; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
+  | { dir?: undefined; windowId: number; ref: EdBufferHandle; name: string; pt: number; start: number; sel: boolean; popup: boolean }
   | { dir: 'h' | 'v'; children: EdWinConfig[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
@@ -1464,7 +1467,7 @@ interface EdState {
   frame: EdFrame | null;
   /* the state when there is no frame */
   implicit: EdFrameState;
-  buffers: EdBuffer[];
+  readonly buffers: readonly EdBuffer[];
   /* the selected window's buffer */
   win: EdBuffer | null;
   /* the buffer commands act on (the minibuffer while one is read) */
@@ -1736,6 +1739,7 @@ interface EdApi {
   frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null): void;
   frameScale(f: EdFrame): number;
   withFrame<T>(f: EdFrameState | null, fn: () => T): T;
+  frameContext(): EdFrameState;
   allWindows(): EdWindow[];
   allMinibufs(): EdBuffer[];
   renderFrame(f: EdFrame): void;
@@ -1854,6 +1858,10 @@ interface EdApi {
   checkExcerptSave(b: EdBuffer): void;
   syncExcerpt(b: EdBuffer, oldRange: EdTextViewRange | null, range: EdTextViewRange | null, ops: EdAppliedOp[] | null): void;
   toBuffer(x: SchemeValue): EdBuffer;
+  bufferLive(b: EdBuffer): boolean;
+  registerBuffer(b: EdBuffer): void;
+  unregisterBuffer(b: EdBuffer): void;
+  resetBuffers(next: EdBuffer[]): void;
   setWindowBuffer(b: EdBuffer, w?: EdWindow | null): void;
   otherBuffer(): EdBuffer;
   checkRO(b: EdBuffer): void;
@@ -2051,13 +2059,14 @@ interface EdApi {
   setWindowPreview(window: EdWindow | null): void;
   selectWindow(w: EdWindow, keepPoint?: boolean): void;
   splitWindow(w: EdWindow | null, dir: string, size?: number): EdWindow;
-  deleteWindow(w: EdWindow): void;
+  deleteWindow(w: EdWindow, checkpoint?: boolean): void;
   discardWindowState(w: EdWindow): void;
   deleteOtherWindows(w: EdWindow): void;
+  wholeGap(b: EdBuffer, gap: number): number;
   viewStart(w: EdWindow): number;
   restoreViewStart(w: EdWindow, gap: number): void;
-  winConfig(): EdWinConfig;
-  restoreWinConfig(cfg: EdWinConfig): void;
+  bufferHandle(b: EdBuffer): EdBufferHandle;
+  winConfig(f: EdFrameState): EdWinConfig;
   saveWinConfig(): void;
   windowFor(b: EdBuffer): EdWindow | null;
   popToBuffer(b: EdBuffer, select?: boolean): EdWindow;
@@ -2240,6 +2249,7 @@ declare var EdSchemeDev: EdSchemeDevelopment;
 
 /* A WebSocket-shaped transport (the page's WebSocket, native main.ts's socket). */
 interface EdTransport {
+  readonly owner?: string;
   onopen: (() => void) | null;
   onmessage: ((ev: { data: string }) => void) | null;
   onclose: ((ev: { code: number }) => void) | null;
@@ -2328,7 +2338,6 @@ interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
   visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
-  openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
   sameFile(a: string, b: string): Promise<boolean>;

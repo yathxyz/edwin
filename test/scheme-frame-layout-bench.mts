@@ -66,14 +66,13 @@ try {
         assert.equal(f.lastModel.windows.length, n, 'grid fell back to the selected pane');
         return shape(f.wroot);
       }
-      const after = build(true), savedAfter = Ed.winConfig();
       const before = build(false);
+      Ed.saveWinConfig(); // Seed with the editor's normal checkpoint, not a crafted history entry.
+      const history = E.winHistory;
+      E.winHistory = []; // Don't include intermediate splits made while building the other endpoint.
+      const after = build(true);
+      E.winHistory = history;
       assert.notDeepEqual(before, after);
-      // Seed via the editor's normal history checkpoint, not a crafted history entry.
-      Ed.deleteOtherWindows(E.sel); // records the entire before configuration
-      Ed.restoreWinConfig(savedAfter);
-      Ed.render();
-      assert.deepEqual(shape(f.wroot), after);
       const arms = [
         { command: 'winner-undo', expected: before, total: [] as number[], model: [] as number[], other: [] as number[] },
         { command: 'winner-redo', expected: after, total: [] as number[], model: [] as number[], other: [] as number[] },

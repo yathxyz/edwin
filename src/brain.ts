@@ -183,14 +183,14 @@ async function setCliNote(id: unknown, fields: unknown): Promise<BrainReply> {
   return saved;
 }
 
-async function request(cmd: string, args: unknown[], onCancel?: (cancel: () => void) => void): Promise<BrainReply> {
+async function request(cmd: string, args: unknown[], onCancel?: (cancel: () => void) => void, active?: () => boolean): Promise<BrainReply> {
   if (!useCli()) return legacyReply(cmd, ...args);
   const hasRef = cmd === 'brain-node' || cmd === 'brain-task-set' || cmd === 'brain-note-set';
   const r = cmd === 'brain-note-set' ? await setCliNote(args[0], args[1])
     : await cliReply(cmd, hasRef ? args[0] : null, args[hasRef ? 1 : 0], onCancel);
   /* Only the default executable failing to start can select legacy credentials automatically. Never fall
      back on an auth error, a refusal, a timeout or any other result from a running client. */
-  if (r.error?.condition === 'brain-program-missing' && L.get('brain-program') === 'brain' && attached()) {
+  if (r.error?.condition === 'brain-program-missing' && L.get('brain-program') === 'brain' && attached() && (!active || active())) {
     const legacy = await legacyReply(cmd, ...args);
     if (!legacy.error || legacy.error.condition === 'brain-note-conflict' || legacy.error.condition === 'brain-refused') return legacy;
     return { error: { ...legacy.error, report: `${r.error.report} Legacy edwind: ${legacy.error.report}` } };
@@ -581,10 +581,15 @@ CMD('brain-follow', '', '', 'Open the link at point, or the first link of the li
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
 interface AgendaLine { text: string; spans: [number, number, number][]; task?: BrainTask }
 type AgendaView = 'week' | 'list';
-/* OWN: the window was made for the agenda, so q closes it. STALE: a task changed in brain and the view could
-   not be asked for again, so its lines are not what brain has. ASKED: which question to brain it answers,
-   counted in `fills`. */
-interface Agenda { view: AgendaView; lines: AgendaLine[]; win: EdWinConfig | null; own: boolean; stale: boolean; asked: number; legacy?: boolean }
+/* STALE: brain changed but the view could not be refreshed. ASKED identifies the query in `fills`. */
+interface Agenda { view: AgendaView; lines: AgendaLine[]; stale: boolean; asked: number; legacy?: boolean }
+// #f means the agenda created this popup. A rebind (even away and back) ends the return entry.
+const agendaReturns = new WeakMap<object, SchemeValue>();
+function brainTarget() {
+  const frame = E.frame ?? E.implicit, tab = frame.tab, w = frame.sel!, b = w.buffer, generation = Ed.inputGeneration();
+  return { w, active: () => generation === Ed.inputGeneration() && frame === (E.frame ?? E.implicit) &&
+    tab === frame.tab && frame.sel === w && E.sel === w && w.buffer === b };
+}
 interface AgendaRows { lines: AgendaLine[]; today: number; legacy?: boolean }
 let fills = 0, explicitFills = 0;
 interface AgendaLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
@@ -717,12 +722,14 @@ async function listView(): Promise<AgendaRows> {
 /* Ask brain and write VIEW into the agenda buffer. brain is asked first, so a brain that cannot answer leaves
    the buffer as it was. With KEEP point stays on its task where the new view has it, else on its line; without,
    it goes to today's line, or the first task. */
-async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: EdBuffer; agenda: Agenda }) {
+async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: EdBuffer; agenda: Agenda }, active?: () => boolean) {
   const mine = polling ? fills : ++fills;
   if (!polling) explicitFills++;
   let built: AgendaRows;
   try { built = view === 'list' ? await listView() : await weekView(); }
+  catch (e) { if (active && !active()) return null; throw e; }
   finally { if (!polling) explicitFills--; }
+  if (active && !active()) return null;
   if (polling) {
     const { buffer, agenda } = polling;
     if (agendaShown() !== buffer || buffer.agenda !== agenda || mine !== fills) return buffer;
@@ -740,7 +747,7 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   if (b.mode !== 'brain-agenda-mode') Ed.switchMajorMode(b, 'brain-agenda-mode');
   b.readOnly = true; b.evilState = 'motion';
   b.text = built.lines.map(l => l.text).join('\n') + '\n';
-  b.agenda = { view, lines: built.lines, win: old ? old.win : null, own: old ? old.own : false, stale: false, asked: mine, legacy: built.legacy };
+  b.agenda = { view, lines: built.lines, stale: false, asked: mine, legacy: built.legacy };
   b.modified = false; Ed.clearUndo(b);
   let line = built.today >= 0 ? built.today : Math.max(0, built.lines.findIndex(l => l.task));
   if (was >= 0) {
@@ -755,21 +762,25 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   b._balx = undefined;
   return b;
 }
-/* Show VIEW. The agenda takes a window of its own below, or one that is there: the popup window it is asked
-   for from, else another window. The window is its own when it was made for it, now or earlier (a record
-   opened from the agenda is shown in the agenda's window): q closes that one, and gives any other window back
-   what it showed. */
-async function showAgenda(view: AgendaView) {
+async function showAgenda(key: SchemeValue) {
+  const { w: sel, active } = brainTarget();
+  if (key === undefined) key = await Notes.keyOf('Agenda: [a] agenda  [t] all open tasks ', ['a', 't']);
+  if (!active()) return;
   /* For an explicitly legacy frame, place the feed before the first query. Auto-fallback places it in
      postCommand and refreshes once to catch any intervening change. */
   if (!useCli()) await watch(true);
-  const b = await fillAgenda(view, false), ag = b.agenda as Agenda, shown = Ed.windowFor(b);
+  if (!active()) return;
+  const b = await fillAgenda(String(key)[0] === 't' ? 'list' : 'week', false, undefined, active);
+  if (!b || !active()) return;
+  const shown = sel.buffer === b ? sel : Ed.windowFor(b);
   if (shown) { Ed.selectWindow(shown); schedulePoll(); return; }
-  const sel = E.sel!, before = Ed.windowList().length;
-  ag.win = Ed.winConfig();
-  let w = sel;
-  if (sel.popup && before > 1) Ed.setWindowBuffer(b); else w = Ed.popToBuffer(b, true);
-  ag.own = Ed.windowList().length > before || w.prev.includes(b);
+  const reuse = !!sel.parent && sel.popup && !sel.dedicated;
+  const displacing = reuse || (!!sel.parent && Ed.windowList().some(w => w !== sel && !w.dedicated));
+  const saved = (reuse ? agendaReturns.get(sel.displayBinding) : undefined) ??
+    (displacing ? L.call('%window-configuration-save') : false);
+  if (reuse) Ed.setWindowBuffer(b, sel);
+  const w = reuse ? sel : Ed.popToBuffer(b, true);
+  agendaReturns.set(w.displayBinding, saved);
   schedulePoll();
 }
 /* The agenda that is shown, asked for again. What was done is said either way: SAID alone, or with why the
@@ -934,18 +945,24 @@ async function readWhen(prompt: string) { const d = await Notes.readDate(prompt,
 /* A field's value as brain takes it: the text, or null (the field is cleared) for #f. */
 const orNull = (x: SchemeValue, what: string) => { if (x === false) return null; return given(x, what); };
 
-CMD('brain-agenda', async () => [await Notes.keyOf('Agenda: [a] agenda  [t] all open tasks ', ['a', 't'])],
+CMD('brain-agenda', '',
   'KEY', 'Show brain\'s tasks: with KEY "a" the agenda of the week from today (what is overdue, each day, the next actions), with "t" every open task by state (SPC m a).',
-  async ([k]: SchemeValue[]) => { await showAgenda(String(k)[0] === 't' ? 'list' : 'week'); return false; });
+  async ([k]: SchemeValue[]) => { await showAgenda(k); return false; });
 CMD('brain-agenda-redo', '', '', 'Ask brain again for what the agenda shows (r, g r).', async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
-CMD('brain-agenda-quit', '', '', 'Leave the agenda: close its window when it was opened for it, else bring back the windows as they were (q).', () => {
-  const b = cur(), ag = agendaOf(b), w = Ed.windowFor(b), win = ag.win;
-  ag.win = null;
-  if (w && ag.own && w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
-  if (win) { try { Ed.restoreWinConfig(win); return false; } catch (e) { /* the windows are not those any more */ } }
-  return L.call('quit-window', []);
+CMD('brain-agenda-quit', '', '', 'Close the agenda popup, or restore the view it displaced (q).', () => {
+  agendaOf(cur());
+  const key = E.sel!.displayBinding, saved = agendaReturns.get(key);
+  if (!saved) return L.call('quit-window');
+  L.call('%window-configuration-restore!', [saved]);
+  agendaReturns.delete(key);
+  return false;
 });
-CMD('brain-agenda-open', '', '', 'Open the record of the task at point, with its links and who wrote it (o).', async () => { await open(taskAt().id); return false; });
+CMD('brain-agenda-open', '', '', 'Open the record of the task at point, with its links and who wrote it (o).', async () => {
+  const { w, active } = brainTarget(), saved = agendaReturns.get(w.displayBinding);
+  const record = await open(taskAt().id, active);
+  if (record && w.buffer === record && saved !== undefined) agendaReturns.set(w.displayBinding, saved);
+  return false;
+});
 /* TASK in the commands below is the id of a task the agenda shows, for the task at point when it is not given. */
 const readState = async () => STATE_KEYS[await Notes.keyOf('State: [t]odo [n]ext [w]aiting [h]old [s]omeday [d]one [c]ancelled ', Object.keys(STATE_KEYS))];
 /* A priority read as one key: "A", "B" or "C", and false for none. */
@@ -1016,12 +1033,13 @@ CMD('brain-task-add', async () => {
    change it. TASK: the task being changed, with the fields (WAS) and the text (BODY) the buffer started with. */
 const CAPTURE = '*Task*';
 interface Edited { id: string; revision: number; ref: string; was: Record<string, string>; body: string }
-interface Capture { win: EdWinConfig; sending: boolean; task?: Edited }
+interface Capture { win: SchemeValue; owner: WeakRef<EdTab>; sending: boolean; done?: string; task?: Edited }
 interface Matter { lines: string[]; close: number; fields: Map<string, { value: string; line: number }> }
 /* The fields a buffer always lists, and after them those that have a line when they have a value. */
 const LISTED = ['title', 'state'], FIELDS = [...LISTED, 'priority', 'scheduled', 'due', 'tags', 'recur', 'waiting_on'];
 const STATES = Object.values(STATE_KEYS);
-const captureKeys = (c: Capture) => (c.task ? `C-c C-c saves ${c.task.ref}, C-c C-k leaves it as it was` : 'C-c C-c adds the task, C-c C-k drops it');
+const captureKeys = (c: Capture) => c.done ? `${c.done}; C-c C-c retries the return to your windows` :
+  (c.task ? `C-c C-c saves ${c.task.ref}, C-c C-k leaves it as it was` : 'C-c C-c adds the task, C-c C-k drops it');
 Ed.defineMinorMode({ name: 'brain-capture-mode', lighter: ' Capture', pretty: 'Task capture', doc: 'The keys of a buffer a task is written in (brain-task-capture, brain-task-edit): C-c C-c adds the task to brain, or saves what was changed of one it has, and C-c C-k drops it; C-c C-t sets its state, C-c , its priority, C-c C-s and C-c C-d when it is scheduled and due, C-c C-q its tags. The state is brain-capture-enabled.' });
 function capturing(): EdBuffer {
   const b = Ed.getBuffer(CAPTURE);
@@ -1103,17 +1121,21 @@ function setField(key: string, value: string) {
   Ed.message(value ? `${key}: ${value}` : `No ${key}`);
   return false;
 }
+function requireOwner(c: Capture) {
+  if ((E.frame ?? E.implicit).tab !== c.owner.deref()) signal('user-error', 'The task belongs to another frame or tab');
+  if (c.sending) signal('user-error', c.task ? 'The task is being saved' : 'The task is being added');
+}
 /* Leave B: it is killed and the windows are as they were before it was shown. */
 function leaveCapture(b: EdBuffer) {
-  const win = (b.capture as Capture).win;
-  b.capture = undefined;
+  L.call('%window-configuration-restore!', [(b.capture as Capture).win]);
   L.call('kill-buffer', [b]);
-  try { Ed.restoreWinConfig(win); } catch (e) { /* the windows are not those any more */ }
+  b.capture = undefined;
 }
 /* Go back to the task being written, when there is one: one is written at a time. */
 function resumed() {
   const old = Ed.getBuffer(CAPTURE);
   if (!old || !old.capture) return false;
+  requireOwner(old.capture as Capture);
   const w = Ed.windowFor(old);
   if (w) Ed.selectWindow(w); else Ed.popToBuffer(old, true);
   Ed.message(`A task is being written already: ${captureKeys(old.capture as Capture)}`);
@@ -1123,7 +1145,8 @@ function resumed() {
    task in Insert state. TASK is the one being changed, when it is one brain has. A field that is not LISTED
    has a line when it has a value. */
 function writeTask(values: Record<string, string>, text: string, task?: Edited) {
-  const c: Capture = { win: Ed.winConfig(), sending: false, task }, b = Ed.getBufferCreate(CAPTURE), head = '---\ntitle: ';
+  const c: Capture = { win: L.call('%window-configuration-save'), owner: new WeakRef((E.frame ?? E.implicit).tab), sending: false, task };
+  const b = Ed.getBufferCreate(CAPTURE), head = '---\ntitle: ';
   Ed.switchMajorMode(b, 'markdown-mode');
   b.text = `${head}${values.title || ''}\n${FIELDS.slice(1).filter(k => LISTED.includes(k) || values[k]).map(k => `${k}: ${values[k] || ''}`).join('\n')}\n---\n\n${text ? text + '\n' : ''}`;
   b.modified = false; Ed.clearUndo(b);
@@ -1153,18 +1176,35 @@ CMD('brain-task-edit', '', '&optional TASK', 'Change the task at point in a buff
 });
 CMD('brain-capture-finalize', '', '', 'Add the task being written to brain, or save what was changed of the one being changed, and leave its buffer. A field brain cannot take is said with its line, and what brain refuses in its words: the buffer stays as it is (C-c C-c).', async () => {
   const b = capturing(), c = b.capture as Capture, task = c.task;
-  if (c.sending) signal('user-error', task ? 'The task is being saved' : 'The task is being added');
-  const fields = task ? changedFields(b, task) : taskFields(b);
-  if (task && !Object.keys(fields).length) { leaveCapture(b); Ed.message(`${task.ref}: nothing changed`); return false; }
-  c.sending = true;
-  let v: unknown, t: BrainTask;
-  try { v = task ? await ask('brain-task-set', task.id, { ...fields, base_revision: task.revision }) : await ask('brain-task-add', fields); t = taskOf(v); } finally { c.sending = false; }
-  leaveCapture(b);
-  Ed.message(await refreshed(task ? `${refOfTask(t)}: saved${replacedText(v)}` : addedText(t)));
+  requireOwner(c);
+  const { w, active } = brainTarget();
+  if (!active() || w.buffer !== b || cur() !== b) signal('user-error', 'Select the task draft to finish it');
+  if (!c.done) {
+    const fields = task ? changedFields(b, task) : taskFields(b);
+    if (task && !Object.keys(fields).length) { leaveCapture(b); Ed.message(`${task.ref}: nothing changed`); return false; }
+    c.sending = true;
+    try {
+      const r = await request(task ? 'brain-task-set' : 'brain-task-add',
+        task ? [task.id, { ...fields, base_revision: task.revision }] : [fields], undefined, active);
+      if (r.error && !active()) return false;
+      const v = replyValue(r), t = taskOf(v);
+      c.done = task ? `${refOfTask(t)}: saved${replacedText(v)}` : addedText(t);
+      if (b.capture === c) b.readOnly = true;
+      if (!active() || b.capture !== c) return false;
+    } finally { c.sending = false; }
+  }
+  try { leaveCapture(b); }
+  catch (e) {
+    Ed.message(`${c.done}; could not return to your windows: ${Ed.errorText(e)}. C-c C-c retries only the return; kill *Task* to dismiss.`);
+    return false;
+  }
+  Ed.message(await refreshed(c.done));
   return false;
 });
 CMD('brain-capture-kill', '', '', 'Drop the task being written: nothing is added or changed, and its buffer is left (C-c C-k).', () => {
-  const b = capturing(), task = (b.capture as Capture).task;
+  const b = capturing(), c = b.capture as Capture, task = c.task;
+  requireOwner(c);
+  if (c.done) return L.call('brain-capture-finalize');
   leaveCapture(b);
   Ed.message(task ? `${task.ref} is as it was` : 'The task is dropped');
   return false;

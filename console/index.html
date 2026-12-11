@@ -214,6 +214,7 @@ if (navigator.maxTouchPoints > 0) {
     'scm/babel.scm', 'scm/strudel.scm', 'scm/brain.scm', 'scm/pi.scm', 'scm/gptel.scm', 'scm/prog.scm',
     'scm/syntax-motion.scm', 'scm/snippets.scm',
     'scm/next-error.scm', 'scm/lsp.scm', 'scm/lispy.scm', 'scm/debug.scm', 'scm/window-commands.scm',
+    'scm/saved-layouts.scm',
     'scm/cursor-commands.scm', 'scm/evil-edit.scm', 'modules/notmuch/1.0.0/notmuch.scm'
   ];
   const st = document.querySelector('#status .st'), who = document.getElementById('who');
@@ -232,7 +233,7 @@ if (navigator.maxTouchPoints > 0) {
   try {
     await Promise.all(SCM.map(async file => { const r = await fetch(file, { cache: 'no-cache' }); if (!r.ok) throw new Error(`${file}: HTTP ${r.status}`); sources[file.slice(file.lastIndexOf('/') + 1)] = await r.text(); }));
   } catch (e) { st.textContent = 'cannot load the Scheme sources: ' + e.message; st.dataset.state = 'error'; return; }
-  const transport = () => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit');
+  const transport = () => Object.assign(new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/edit'), { owner: location.origin });
   Ed.sync.on('state', state);
   Ed.sync.on('ready', () => state(Ed.sync.state));
   Ed.sync.on('epoch', () => { session.set('wb-edwin-console-pending', JSON.stringify(Ed.sync.exportPending())); location.reload(); });

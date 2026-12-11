@@ -591,7 +591,7 @@ test('native tabs and restored layouts reflow at the receiving window’s zoom',
   const name = 'native-zoom-tabs', key = `edwin:layout:layout-${name}`;
   try {
     Ed.selectFrame(view);
-    const b = Ed.getBufferCreate('*zoomed layout text*');
+    const b = Ed.getBufferCreate('zoomed layout text');
     b.text = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n';
     Ed.setWindowBuffer(b);
     await call('tab-rename', 'Split');
@@ -599,11 +599,14 @@ test('native tabs and restored layouts reflow at the receiving window’s zoom',
     Ed.selectWindow(right);
     b.pt = 26;
     await call('tab-new');
+    Ed.setWindowBuffer(Ed.getBuffer('*scratch*'));
     await call('tab-rename', 'Single');
     await call('layout-save', name);
     const saved = host.storage.get(key);
     assert.ok(saved);
-    assert.deepEqual(Object.keys(JSON.parse(saved)), ['version', 'selected', 'tabs']);
+    const data = JSON.parse(saved);
+    assert.equal(data.selected, 1); assert.equal(data.tabs.length, 2);
+    assert.ok(!('fontSize' in data), 'zoom is a frame setting, not layout state');
 
     ev('(set-font-size! 28)');
     send({ type: 'resize' });

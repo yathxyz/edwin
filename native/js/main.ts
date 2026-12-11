@@ -446,7 +446,7 @@ globalThis.__native.handlers.sock = (id, line) => {
 /* A WebSocket-shaped transport over edwind's stream (one JSON message per line), as sync.ts wants. A remote
    one reconnects without waiting: ssh connects while the editor runs, and a failure is a close. */
 const transport = (path: string) => (): EdTransport => {
-  const ws: EdTransport = { onopen: null, onmessage: null, onclose: null, onerror: null, readyState: 0 };
+  const ws: EdTransport = { owner: path, onopen: null, onmessage: null, onclose: null, onerror: null, readyState: 0 };
   const initial = firstId !== null;
   let id: number;
   try { if (firstId !== null) { id = firstId; firstId = null; } else id = N.sockOpen(path); } catch (e) {

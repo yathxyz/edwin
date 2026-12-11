@@ -50,6 +50,50 @@
                   windows (cons (car state) (reverse (cdr state)))))))
   #f)
 
+;; Split detached proposals on the same integer edges as redisplay. If space is
+;; short, keep the selected branch in preference to the last surviving sibling.
+(define (layout--leaves! node visit!)
+  (if (= (vector-length node) 2)
+      (vector-for-each (lambda (k) (layout--leaves! k visit!)) (vector-ref node 1))
+      (visit! node)))
+(define (layout--fit node cols rows selected keep! skip!)
+  (define (contains? k)
+    (or (eq? k selected) (and (= (vector-length k) 2) (vector-index contains? (vector-ref k 1)))))
+  (cond ((not cols) (layout--leaves! node keep!) node)
+        ((or (< cols 1) (< rows 2)) (skip! node "no room") #f)
+        ((not (= (vector-length node) 2)) (keep! node) node)
+        (else
+         (let* ((h? (string=? (vector-ref node 0) "h")) (kids (vector-ref node 1)) (len (vector-length kids))
+                (n (min len (if h? (quotient (+ cols 1) 2) (quotient rows 2))))
+                (space (if h? (- (+ cols 1) n) rows)))
+           (when (< n len)
+             (let* ((sel (vector-index contains? kids)) (last (max (or sel 0) (- n 1))))
+               (do ((i (- n 1) (+ i 1))) ((= i len))
+                 (unless (= i last) (skip! (vector-ref kids i) "no room")))
+               (vector-set! kids (- n 1) (vector-ref kids last))))
+           (let fit ((i 0) (edge 0))
+             (when (< i n)
+               (let* ((next (quotient (* space (+ i 1)) n)) (span (- next edge)))
+                 (vector-set! kids i (layout--fit (vector-ref kids i) (if h? span cols) (if h? rows span)
+                                                  selected keep! skip!))
+                 (fit (+ i 1) next))))
+           (if (= n 1) (vector-ref kids 0)
+               (begin (when (< n len) (vector-set! node 1 (vector-copy kids 0 n))) node))))))
+
+(define (layout--fit-tab! token count spec)
+  (let ((room (%layout-room token count)) (root (vector-ref spec 2)) (target (vector-ref spec 1))
+        (selected #f) (i 0) (skipped '()))
+    (define (skip! node reason)
+      (layout--leaves! node (lambda (leaf) (set! skipped (cons (buffer-name (vector-ref leaf 1)) skipped)))))
+    (when room
+      (layout--leaves! root (lambda (leaf) (when (= i target) (set! selected leaf)) (set! i (+ i 1))))
+      (set! i 0)
+      (let ((fitted (layout--fit root (vector-ref room 0) (vector-ref room 1) selected
+                                 (lambda (leaf) (when (eq? selected leaf) (vector-set! spec 1 i)) (set! i (+ i 1))) skip!)))
+        (unless fitted (user-error "No windows fit; skipped: ~a" (string-join (reverse skipped) "; ")))
+        (vector-set! spec 2 fitted)))
+    (reverse skipped)))
+
 (define (winner--restore direction)
   (let* ((snapshot (frame-layout (selected-frame) 1024))
          (token (vector-ref snapshot 0))
@@ -69,6 +113,35 @@
 (define-command (winner-redo)
   "Go forward again after winner-undo (C-c <right>)."
   (winner--restore 'redo))
+
+;; Retain only stable tab identity, split shape and detachable views; never the
+;; capture token (which would keep the captured frame and all its windows alive).
+(define window--configurations (make-weak-hash-table))
+(define (window--config-map leaf node)
+  (if (and (vector? node) (= (vector-length node) 2))
+      (vector (vector-ref node 0) (vector-map (lambda (child) (window--config-map leaf child)) (vector-ref node 1)))
+      (leaf node)))
+(define (%window-configuration-save)
+  (let* ((snap (frame-layout (selected-frame) 1024)) (token (vector-ref snap 0))
+         (plan (vector-ref snap 1)) (i (vector-ref plan 1)) (tab (vector-ref (vector-ref plan 2) i))
+         (root (window--config-map (lambda (leaf) (%layout-save-view token (vector-ref leaf 0))) (vector-ref tab 2)))
+         (key (vector)))
+    (hash-table-set! window--configurations key (vector (%layout-tab-id token i) (vector-ref tab 1) root))
+    key))
+
+(define (%window-configuration-restore! key)
+  (let* ((saved (hash-table-ref/default window--configurations key #f))
+         (snap (frame-layout (selected-frame) 1024)) (token (vector-ref snap 0))
+         (plan (vector-ref snap 1)) (i (vector-ref plan 1)) (tabs (vector-ref plan 2)))
+    (unless (and saved (eq? (%layout-tab-id token i) (vector-ref saved 0)))
+      (user-error "Window configuration belongs to another frame or tab"))
+    (let* ((root (window--config-map (lambda (view) (%layout-resolve-view token view)) (vector-ref saved 2)))
+           (tab (vector i (vector-ref saved 1) root))
+           (skipped (layout--fit-tab! token (vector-length tabs) tab)))
+      (vector-set! tabs i tab)
+      (frame-layout-apply! token plan)
+      (when (pair? skipped) (message "Skipped (no room): ~a" (string-join skipped "; ")))
+      #f)))
 
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))
 (define (tab--absent? arg) (or (not arg) (equal? arg "")))
@@ -112,11 +185,57 @@
         n
         (user-error "Tab number must be an integer from ~a to ~a" first last))))
 
+;; Insert SPEC at AT, or omit the old tab at AT if SPEC is #f. Reuse all other
+;; captured specs, including their leaf identities and independent points.
+(define (tab--publish snapshot at spec active receipt)
+  (let* ((tabs (vector-ref (vector-ref snapshot 1) 2))
+         (result (make-vector (+ (vector-length tabs) (if spec 1 -1)))))
+    (vector-copy! result 0 tabs 0 at)
+    (when spec (vector-set! result at spec))
+    (vector-copy! result (if spec (+ at 1) at) tabs (if spec at (+ at 1)))
+    (frame-layout-apply! (vector-ref snapshot 0) (vector 1 active result receipt))))
+
+(define (tab--new file project)
+  ;; Capture before an explicit visit: its file read can suspend, and its hooks can edit the frame.
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (at (+ 1 (vector-ref (vector-ref snapshot 1) 1))))
+    (%call-with-tab-buffer
+     (vector-ref snapshot 0) file
+     (lambda (buffer)
+       (let* ((leaf (with-current-buffer buffer (vector #f buffer (point) (point-min) #f)))
+              (spec (if project (vector #f 0 leaf (vector #f project (vector buffer))) (vector #f 0 leaf))))
+         (tab--publish snapshot at spec at #f)
+         (and file buffer))))))
+
+(define-command (tab-new #!optional file)
+  "Open an empty tab, or visit FILE in a new tab."
+  (tab--new (and (not (tab--absent? file)) file) #f))
+
 (define-command (tab-close #!optional number)
   "Close tab NUMBER (default: current), keeping its buffers open."
-  (%close-tab-at! (if (tab--absent? number)
-                      (tab-position)
-                      (tab--checked-position number 1 (tab-count)))))
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (token (vector-ref snapshot 0)) (plan (vector-ref snapshot 1))
+         (active (vector-ref plan 1)) (count (vector-length (vector-ref plan 2)))
+         (at (if (tab--absent? number) active (- (tab--checked-position number 1 count) 1)))
+         (previous (%layout-tab-predecessor token at)))
+    (when (= count 1) (user-error "Cannot close the sole tab"))
+    (unless (or previous
+                (let scan ((i 0))
+                  (and (< i count)
+                       (or (and (not (= i at)) (not (%layout-tab-predecessor token i))) (scan (+ i 1))))))
+      (user-error "Cannot close the last normal tab"))
+    (let* ((keep (if (= at active) previous active))
+           (next (if (and keep (>= keep 0)) (if (> keep at) (- keep 1) keep)
+                     (min at (- count 2)))))
+      (tab--publish snapshot at #f next 'close))))
+
+(define-command (tab-undo)
+  "Reopen the most recently closed tab."
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (entry (%layout-closed-tab (vector-ref snapshot 0))))
+    (unless entry (user-error "No closed tab"))
+    (let ((at (min (vector-ref entry 0) (vector-length (vector-ref (vector-ref snapshot 1) 2)))))
+      (tab--publish snapshot at (vector-ref entry 1) at #f))))
 
 (define-command (tab-move number)
   "Move the current tab to position NUMBER, starting at 1."

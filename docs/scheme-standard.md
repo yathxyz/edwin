@@ -125,8 +125,29 @@ Failures signal `stale-layout`, `invalid-layout`, `layout-limit`,
 `%layout-history-entry` reads (without popping) the active tab's `undo` or `redo`
 entry as `#(selected-leaf root receipt)`, or `#f`. Passing its receipt with
 that tree commits the corresponding history change in the same swap. A fresh
-history read can substitute the selected window's live buffer for a killed one;
-a plan already naming the killed object cannot install it.
+history read can substitute a surviving pane’s buffer for a killed one and
+reports what it skipped. A plan already naming the killed object cannot install
+it. Winner and closed-tab receipts require room for every pane they reinstate.
+
+`%layout-closed-tab` reads the last closure as `#(index tab)` without popping.
+Its `closed` origin refers only to the exact tree read with that token; undo
+pops it on publication. A `close` receipt removes one tab and parks it (or
+disposes a linked comparison); `replace` installs all-new tabs and clears the
+closed-tab stack. Omitting a normal tab from an ordinary plan discards it
+without changing the closed-tab stack. Unreferenced pristine tab buffers are
+reclaimed after publication. A new tab may append `#(name project recent-buffers)` and a
+new leaf `#(horizontal-scroll previous-buffers)`; names/projects may be `#f`,
+and history vectors hold at most 20 live buffer handles. No vector from the
+caller becomes mutable editor state. `%layout-tab-id` identifies a tab across
+reordering. `%layout-room` measures the target frame in cells for a proposed
+tab count; applying after the measured size changes signals `stale-layout`.
+
+`%layout-save-view TOKEN WINDOW` captures one leaf in the selected tab without
+retaining its window. `%layout-resolve-view TOKEN VIEW` returns the five leaf
+fields with a surviving window or `#f`, point and start clamped to the buffer’s
+accessible range. A detached buffer refuses restoration. Persistent restores
+instead recheck file paths and replica owners for every surviving reference,
+including history, before publication.
 
 ## Running the contract
 

@@ -164,6 +164,7 @@ function wholeGap(b: EdBuffer, p: number) {
   if (globalThis.EvilCore.graphemeEdge(b, p, false, ROW_SEGMENT) !== p) return signal('user-error', 'The text row range splits a grapheme');
   return p;
 }
+Ed.wholeGap = wholeGap;
 function lowerIndex(values: readonly number[], p: number) {
   let a = 0, z = values.length;
   while (a < z) { const m = (a + z) >>> 1; if (values[m] <= p) a = m + 1; else z = m; }
@@ -514,8 +515,7 @@ D('window-text-start', 'TARGET [POSITION]', 'Read or set the selected text viewp
     const gap = wholeGap(b, rowGap(b, position, lo, hi));
     const at = toDisplay(gap);
     if (at === null) return signal('user-error', 'No displayed position for the text viewport');
-    w.start = Math.max(w.buffer.restriction?.s ?? 0, Ed.bol(w.buffer.rope, at));
-    w._wrapStart = at > w.start ? { line: w.start, gap: at, version: w.buffer.ver } : undefined;
+    Ed.restoreViewStart(w, at);
     E.recenter = null;
     return false;
   };
@@ -997,10 +997,12 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
     if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
   }
-  if (E.buffers.includes(b)) {
+  if (Ed.bufferLive(b)) {
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
-    E.buffers = E.buffers.filter(x => x !== b);
+    const windows = Ed.windowList();
+    if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
+    Ed.unregisterBuffer(b);
     bareGoals.delete(b);
     Ed.releaseBufferReferences(b);
     Ed.jobs.cancelOwner(b);
@@ -1013,8 +1015,8 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
   for (const w of Ed.allWindows()) {
     windowGoals.get(w)?.delete(b);
     if (w.buffer !== b) continue;
-    const prev = w.prev.find(x => E.buffers.includes(x));
-    if (w.popup && here.includes(w) && Ed.windowList().length > 1) { Ed.deleteWindow(w); continue; }
+    if (w.popup && here.includes(w) && Ed.windowList().length > 1) { Ed.deleteWindow(w, false); continue; }
+    const prev = w.prev.find(Ed.bufferLive);
     Ed.setWindowBuffer(prev || E.buffers.find(x => !x.name.startsWith(' ') && x !== b) || E.buffers[0], w);
   }
   for (const w of Ed.allWindows()) w.prev = w.prev.filter(x => x !== b);
@@ -1075,9 +1077,9 @@ D('window?', 'x', '#t if X is a window.', ([x]) => x instanceof Ed.Window);
 D('get-buffer-window', 'buffer', 'A window showing BUFFER, or #f.', ([b]) => Ed.windowFor(Ed.toBuffer(b)) || false);
 D('select-window', 'window', 'Make WINDOW the selected window.', ([w]) => { if (!(w instanceof Ed.Window)) signal('wrong-type-argument', 'expected a window, got', w); Ed.selectWindow(w as EdWindow); return w; });
 D('set-window-buffer', 'window buffer', 'Show BUFFER in WINDOW of the active tab.', ([w, b]) => {
-  const win = w instanceof Ed.Window ? w : E.sel!;
-  Ed.requireWindow(win);
-  Ed.setWindowBuffer(Ed.toBuffer(b), win);
+  if (!(w instanceof Ed.Window)) return signal('wrong-type-argument', 'expected a window, got', w);
+  Ed.requireWindow(w);
+  Ed.setWindowBuffer(Ed.toBuffer(b), w);
   return false;
 });
 D('window-point', '[window]', 'Point in WINDOW.', ([w]) => { const win = w instanceof Ed.Window ? w : E.sel!; return (win === E.sel ? win.buffer.pt : win.pt) + 1; });
@@ -3591,7 +3593,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
+const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'], ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
 const markdownFeature = intern('markdown');
@@ -3799,7 +3801,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   /* deferUserInit: the host evaluates the user's init later, with Ed.loadUserInit() (the desktop shell boots
      into its startup snapshot first, DT1). */
   const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) errors.push(userErr);
-  E.buffers = [scratch, ...CONFIG.filter(c => !c[1] && !servedBoot).map(([n]) => Ed.getBuffer(n)).filter(Boolean) as EdBuffer[], msgs];
+  Ed.resetBuffers([scratch, ...CONFIG.filter(c => !c[1] && !servedBoot).map(([n]) => Ed.getBuffer(n)).filter(Boolean) as EdBuffer[], msgs]);
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
   if (errors.length) errors.forEach(e => Ed.message(e));

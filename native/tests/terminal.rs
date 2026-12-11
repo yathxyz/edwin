@@ -961,12 +961,12 @@ fn ordinary_local_open_refuses_a_sparse_file_over_the_byte_limit() {
 }
 
 #[test]
-fn session_restore_reads_only_bounded_regular_files() {
+fn session_restore_bounds_state_and_never_opens_unvisited_files() {
     let d = workdir("layout-regular");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
     std::fs::write(
         d.join("config/edwin/init.scm"),
-        "(set! layout-restore-last-session #t)\n",
+        "(set! edwin-start-screen #f)\n(set! layout-restore-last-session #t)\n",
     )
     .unwrap();
     let layouts = d.join("state/edwin/layouts");
@@ -983,12 +983,11 @@ fn session_restore_reads_only_bounded_regular_files() {
     exact.resize(256 * 1024, b' ');
     std::fs::write(&session, &exact).unwrap();
     let shape = d.join("shape.txt");
-    std::fs::write(&shape, "\u{feff}restored text\r\nnext line\r\n").unwrap();
+    std::fs::write(&shape, "must not be visited\n").unwrap();
     let mut t = Pty::spawn(&d, &[], &[]);
-    t.ready().wait_for(0, b"restored text");
-    t.keys("Ax").esc().keys(":wq\r");
-    assert_eq!(t.exit(), 0);
-    assert_eq!(read(&shape), "\u{feff}restored textx\r\nnext line\r\n");
+    t.ready().keys_until(":(with-current-buffer \"*Messages*\" (number? (string-contains (buffer-string) \"shape.txt\")))\r", b"#t");
+    t.keys_until(":(and (not (get-buffer \"shape.txt\")) (buffer-name))\r", b"*scratch*");
+    assert_eq!(t.keys(":q\r").exit(), 0);
 
     // One more byte of valid JSON whitespace exceeds the layout-state cap.
     exact.push(b' ');
@@ -1001,30 +1000,12 @@ fn session_restore_reads_only_bounded_regular_files() {
     let fifo = cstr(d.join("waiting.pipe").to_str().unwrap());
     // SAFETY: fifo is a NUL-terminated name in this test's own directory.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    std::fs::write(d.join("invalid.txt"), b"restored legacy text: \xff\r\n").unwrap();
-    std::fs::write(&session, layout("invalid.txt")).unwrap();
+    std::fs::write(&session, layout("waiting.pipe")).unwrap();
     let mut t = Pty::spawn(&d, &[], &[]);
-    t.ready().wait_for(0, b"restored legacy text");
-    t.keys("Ax").esc().keys(":wq\r");
-    assert_eq!(t.exit(), 0);
-    assert_eq!(std::fs::read(d.join("invalid.txt")).unwrap(), b"restored legacy text: \xffx\r\n");
-
-    std::fs::File::create(d.join("large.txt"))
-        .unwrap()
-        .set_len(16 * 1024 * 1024 + 1)
-        .unwrap();
-    for (name, warning) in [
-        ("waiting.pipe", "not a regular file"),
-        ("missing.txt", "file does not exist"),
-        ("large.txt", "file exceeds 16777216 bytes"),
-    ] {
-        std::fs::write(&session, layout(name)).unwrap();
-        let mut t = Pty::spawn(&d, &[], &[]);
-        // The FIFO has no writer. A blocking open would prevent the frame from becoming ready.
-        t.ready().wait_for(0, warning.as_bytes());
-        t.keys(":q\r");
-        assert_eq!(t.exit(), 0);
-    }
+    // Neither restore nor startup blocks for a writer, and no placeholder is created.
+    t.ready().keys_until(":(with-current-buffer \"*Messages*\" (number? (string-contains (buffer-string) \"waiting.pipe\")))\r", b"#t");
+    t.keys_until(":(buffer-name)\r", b"*scratch*");
+    assert_eq!(t.keys(":q\r").exit(), 0);
 
     // A normal visit must not wait for a writer either.
     let mut t = Pty::spawn(&d, &["waiting.pipe"], &[]);
@@ -4069,7 +4050,7 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
 }
 
 #[test]
-fn restoring_a_local_note_uses_the_attached_daemons_live_buffer() {
+fn a_local_layout_does_not_select_an_attached_replica_of_the_same_note() {
     if !have_node() {
         return;
     }
@@ -4082,17 +4063,13 @@ fn restoring_a_local_note_uses_the_attached_daemons_live_buffer() {
     assert_eq!(local.exit(), 0);
 
     let c = client(&d);
-    let mut writer = Pty::spawn_program(&d, &c, &["--socket", &up.socket, note.to_str().unwrap()], &[]);
-    writer.ready();
-    writer.keys("Gounsaved-daemon-edit").esc().keys(":q!\r");
-    assert_eq!(writer.exit(), 0); // Quit waits for edwind to acknowledge the edit.
-    let mut restore = Pty::spawn_program(&d, &c, &["--socket", &up.socket], &[]);
-    restore.ready();
-    let from = restore.out.len();
-    restore.keys(":(layout-restore \"local note\")\r");
-    restore.wait_for(from, b"unsaved-daemon-edit");
-    restore.keys(":q!\r");
-    assert_eq!(restore.exit(), 0);
+    let mut attached = Pty::spawn_program(&d, &c, &["--socket", &up.socket, note.to_str().unwrap()], &[]);
+    attached.ready();
+    attached.keys("Gounsaved-daemon-edit").esc().keys_until(":b *scratch*\r", b"*scratch*");
+    attached.keys(":(layout-restore \"local note\")\r");
+    attached.keys_until(":(string=? (buffer-name) \"*scratch*\")\r", b"#t");
+    attached.keys_until(":b a.md\r", b"unsaved-daemon-edit");
+    assert_eq!(attached.keys(":q!\r").exit(), 0);
     assert_eq!(read(&note), "# Shared page\n");
     up.finish();
 }

@@ -184,7 +184,7 @@ function encode(p: EdDrawingPicture, id?: string): string {
 
 const indices = new WeakMap<EdBuffer, { ver: number; rows: Map<number, Stored> }>();
 function index(b: EdBuffer): Map<number, Stored> | undefined {
-  if (b.mode !== 'markdown-mode' && (!Ed.modeParents.size || !Ed.modeChain(b.mode).includes('markdown-mode'))) return;
+  if (b.mode !== 'markdown-mode' && (!Ed.modeParents.has(b.mode) || !Ed.modeChain(b.mode).includes('markdown-mode'))) return;
   let cached = indices.get(b);
   if (cached?.ver === b.ver) return cached.rows;
   const rows = new Map<number, Stored>();

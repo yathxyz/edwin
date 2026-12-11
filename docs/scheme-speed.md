@@ -1197,13 +1197,14 @@ asserts the final caret offset and unchanged text.
 ## Frame layout: winner history
 
 Single-key dispatch through idle, **p95 milliseconds** (20th of 21 samples,
-after four warmups per command). Node 24.22.3, Linux x64; workers off.
+after four warmups per command). Post-review measurement: Node 24.22.3,
+Linux x64; workers off, pinned to one performance core (`taskset -c 4`).
 
 | Windows | Winner undo, direct | Undo, generator | Winner redo, direct | Redo, generator |
 |---:|---:|---:|---:|---:|
-| 2 | 3.057 | 3.120 | 0.645 | 0.791 |
-| 20 | 3.830 | 3.740 | 2.152 | 1.733 |
-| 200 | 8.950 | 11.492 | 11.804 | 9.826 |
+| 2 | 2.915 | 1.485 | 3.570 | 4.040 |
+| 20 | 3.015 | 2.550 | 2.990 | 3.579 |
+| 200 | 10.510 | 12.850 | 10.156 | 12.781 |
 
 Run `node --random-seed=1 --no-concurrent-recompilation test/scheme-frame-layout-bench.mts direct`
 and repeat with `gen`. Undo and redo alternate between two balanced trees
@@ -1212,3 +1213,31 @@ reversed buffer order and different selections. Timing includes drawing all
 panes on the 120×40 model frame, not OS presentation. Every sample checks the
 tree, buffers, points, starts, selection and drawn window IDs outside the
 clock. All twelve measured p95s were below 16 ms.
+
+## Tabs and saved layouts
+
+p95 milliseconds, **direct / generator**. Same post-review setup as Winner; 21
+dispatches after four warmups. Run `taskset -c 4 node --random-seed=1 --no-concurrent-recompilation
+test/scheme-layout-tabs-bench.mts direct`, then `gen`.
+
+| Action | 2 windows | 20 windows | 200 windows |
+|---|---:|---:|---:|
+| Tab new | 3.137 / 0.963 | 0.830 / 1.311 | 2.190 / 2.283 |
+| Tab close | 0.662 / 0.859 | 0.415 / 1.280 | 0.600 / 0.699 |
+| Tab undo | 1.071 / 1.055 | 1.207 / 1.602 | 4.110 / 4.637 |
+| Named save, RET | 1.491 / 1.003 | 2.313 / 2.477 | 4.489 / 4.742 |
+| Open layout chooser | 1.020 / 0.919 | 1.232 / 0.902 | 4.109 / 3.859 |
+| Named restore, RET | 2.275 / 2.114 | 1.699 / 2.222 | 14.276 / 15.389 |
+| Session save | 0.515 / 0.396 | 0.300 / 0.367 | 3.442 / 4.115 |
+| Session restore | 1.397 / 1.086 | 1.158 / 1.253 | 5.591 / 6.911 |
+| Configuration save | 1.109 / 1.288 | 1.974 / 1.719 | 3.524 / 7.052 |
+| Configuration restore | 8.432 / 1.635 | 3.019 / 2.392 | 7.398 / 14.472 |
+
+The fixture has one distinct live buffer per pane in a balanced 120×40
+model frame. Tab new leaves that frame’s large tab; close parks the large tab;
+undo reopens it. Times include dispatch and model draw through idle. Session
+save/restore time the suspend/start hooks with in-memory metadata storage,
+not disk or network latency. Every restore checks the selected buffer, point,
+ordered buffers and drawn window IDs. Each timed named and session save changes
+the persisted point; the matching restore must return that exact point. Maximum
+measured p95: 15.389 ms (named restore, generator, 200 windows).

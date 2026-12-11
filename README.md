@@ -191,20 +191,19 @@ argument last); the Emacs command takes the final position. An empty name restor
 `M-x layout-save` saves the tabs, splits, and each file window's point and scroll position under a
 name. `M-x layout-restore` picks a name and replaces the frame's tabs. Desktop layouts are readable
 JSON under `$XDG_STATE_HOME/edwin/layouts/` (default `~/.local/state/edwin/layouts/`); the web page
-uses browser storage. Layouts do not back up unsaved text, but restore reuses a matching live buffer
-before opening a file. Missing or refused files get an empty buffer and a message. A shared buffer can
-only reopen on the daemon recorded for that reference; an older daemon without bounded opens cannot
-load a new replica from a layout. Desktop clients restore notes through their attached daemon. Last
-sessions are separate for standalone Edwin and for each daemon endpoint.
+uses browser storage. Layouts do not back up unsaved text. Restore only uses already-open buffers:
+files must still have the recorded path and shared replicas must belong to the recorded daemon.
+It never opens a file or connects to a server. Last sessions are separate for standalone Edwin
+and for each daemon endpoint.
 Native window zoom is a separate window preference: switching tabs or restoring a layout reflows
 it at the current zoom. Saved layouts do not change the window's text size.
 
-Restore asks before opening new paths outside the working directory, unusual daemon IDs, or any
-`/ssh:…` path, including paths in hidden histories. Answering no leaves the current layout in place.
-SSH restores run asynchronously, and `C-g` stops the foreground wait. The JSON is limited to 256 KiB, 32 tabs,
-128 windows, and 20 history entries per tab or window. New files must be regular, at most 16 MiB each
-and within a 64 MiB restore budget. A small terminal shows only the selected pane when splits cannot
-fit, and hides the tab strip below four rows.
+Restore names panes it skipped because their buffers are missing or their splits won't fit.
+It collapses empty splits and drops empty tabs; if nothing can be restored, your current layout
+and history stay unchanged. A later resize can still make a small terminal show just the
+selected pane. The tab strip hides below four rows.
+A failed session restore keeps the saved session until you explicitly save a layout
+or change the layout. Winner and tab undo require the whole saved split to fit.
 
 All three settings default to `#f`. Enable any of them in `init.scm`:
 

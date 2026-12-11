@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { freshFrame } from './frame-runtime.mts';
+import { makeDocument } from './frame-input.mts';
 import type { Edwin } from './headless.mts';
 
 for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (${mode})`, async t => {
@@ -81,7 +82,7 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
       [[1, 0, [[2, 0, x]], false], 'tab origin out of range'], [[1, 0, [[0, 0, x], [0, 0, y]], false], 'duplicate origin'],
       [plan(split(y), 2), 'selected leaf out of range'], [plan(split(y), -1), 'negative selection'],
       [plan(['x', [x, y]]), 'unknown split direction'], [plan(['h', [x]]), 'unary split'],
-      [plan(split(x)), 'duplicate window'], [[1, 0, [[0, 0, x], [false, 0, x]], false], 'window in two tabs'],
+      [plan(split(x.slice())), 'duplicate window'],
       [plan(split(leaf([right.id], b))), 'forged window'], [plan(split(leaf(right, [b.name]))), 'forged buffer'],
       [plan(split(leaf(right, gone))), 'dead buffer even when a live one has its name'],
       [plan(split([...y.slice(0, 4), 1])), 'non-boolean popup'], [[...good.slice(0, 3), ['history']], 'forged receipt']] as const)
@@ -105,6 +106,9 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
     let deep = x; for (let i = 0; i < 66; i++) deep = ['v', [deep, fresh()]];
     refuse('frame-layout-apply!', [max, plan(deep)], bounded, 'tree too deep but within leaf budget');
     refuse('frame-layout-apply!', [max, plan(['h', Array.from({ length: 1024 }, fresh)])], bounded, '1024 leaves plus tab');
+    await call('tab-new');
+    refuse('frame-layout-apply!', [capture(f)[0], [1, 0, [[0, 0, x], [1, 0, y]], false]], invalid,
+      'move a window from the first tab into the second');
   });
 
   await t.test('tokens detect hidden rebinding, selection, split identity and an identical looking replacement window', async t => {
@@ -129,6 +133,65 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
     refuse('frame-layout-apply!', [token, [1, 0, [tab], false]], ['dedicated-window'], 'drop dedicated tab');
     refuse('frame-layout-apply!', [token, [1, 1, [[0, 0, leaf(protectedWindow, E.current)], tab], false]],
       ['dedicated-window'], 'rebind hidden dedicated window');
+  });
+
+  await t.test('layout metadata and stack operations validate before dropping the old tree', async t => {
+    const f = frame(t, 'metadata'), b = E.current;
+    await call('tab-new'); await call('tab-close');
+    const [token, p] = capture(f);
+    for (const [tabInfo, info] of [
+      [[42, false, []], [0, []]], [[false, true, []], [0, []]], [[false, false, [b.name]], [0, []]],
+      [[false, false, []], [-1, []]], [[false, false, []], [0, Array(21).fill(b)]],
+    ]) refuse('frame-layout-apply!', [token, [1, 0, [[false, 0, [...leaf(false, b), info], tabInfo]], L.intern('replace')]], invalid, 'bad metadata');
+    for (const intent of ['close', 'replace']) refuse('frame-layout-apply!', [token, [...p.slice(0, 3), L.intern(intent)]], invalid, 'no tabs removed');
+    const [, closedSpec] = call('%layout-closed-tab', token), [fresh] = capture(f);
+    refuse('frame-layout-apply!', [fresh, [1, 1, [...p[2], closedSpec], false]], invalid, 'closed tab not pinned on new token');
+    const old = f.closedTabs.at(-1).tab.sel;
+    old.pt++;
+    refuse('frame-layout-apply!', [token, [1, 1, [...p[2], closedSpec], false]], ['stale-layout'], 'closed point changed');
+    const [now] = capture(f), tabInfo = ['Work', '/project', [b]], info = [13, [b]];
+    apply(now, [1, 0, [[false, 0, [...leaf(false, b), info], tabInfo]], L.intern('replace')]);
+    assert.equal(f.tab.name, 'Work'); assert.equal(f.tab.project, '/project'); assert.equal(f.tab.buffers[0], b);
+    assert.equal(E.sel._hs, 13); assert.equal(E.sel.prev[0], b); assert.equal(f.closedTabs.length, 0);
+  });
+
+  await t.test('a resize between planning and restore refuses the stale dimensions', t => {
+    const f = frame(t, 'resize'), [token, p] = capture(f);
+    assert.deepEqual(Array.from(call('%layout-room', token, 1)), [80, 23]);
+    f.backend.size = () => ({ cols: 4, rows: 4 });
+    refuse('frame-layout-apply!', [token, p], ['stale-layout'], 'changed frame dimensions');
+  });
+
+  for (const command of ['winner-undo', 'tab-undo']) await t.test(`${command} refuses without consuming panes that cannot fit`, t => {
+    const f = frame(t, command); Ed.splitWindow(f.sel, 'right');
+    if (command === 'tab-undo') { call('tab-new'); call('tab-close', 1); } else Ed.deleteOtherWindows(f.sel);
+    const size = f.backend.size; f.backend.size = () => ({ cols: 2, rows: 24 });
+    refuse(command, [], ['user-error'], 'insufficient width');
+    if (command === 'tab-undo') { // A raw reopen may leave the restored tab hidden.
+      const [token, p] = capture(f); p[2].push(call('%layout-closed-tab', token)[1]);
+      refuse('frame-layout-apply!', [token, p], ['user-error'], 'hidden tab must fit too');
+    }
+    f.backend.size = size; call(command); assert.equal(f.wroot.dir, 'h'); assert.equal(Ed.windowList().length, 2);
+  });
+  await t.test('a temporary restore keeps the selected pane and reports the skipped one', t => {
+    const f = frame(t, 'skipped pane'), left = f.sel, right = Ed.splitWindow(left, 'right'), other = Ed.getBufferCreate('kept pane');
+    Ed.setWindowBuffer(other, right); Ed.selectWindow(right); const saved = call('%window-configuration-save');
+    Ed.deleteOtherWindows(left); f.backend.size = () => ({ cols: 2, rows: 24 });
+    call('%window-configuration-restore!', saved);
+    assert.equal(f.wroot.buffer, other); assert.equal(f.sel, f.wroot); assert.match(E.echo, /skipped pane/); assert.match(E.echo, /no room/i);
+  });
+  for (const dim of ['clientWidth', 'clientHeight']) await t.test(`a measured page with zero ${dim} has no room`, t => {
+    const doc = makeDocument(), el = doc.createElement('div'); doc.body.appendChild(el);
+    const f = Ed.makeFrame(el, { buffer: Ed.getBufferCreate(t.name), kind: 'card' }); t.after(() => f.destroy());
+    Ed.splitWindow(f.sel, 'right'); Ed.render(); call('layout-save', t.name);
+    Ed.deleteOtherWindows(f.sel); Ed.render(); Object.defineProperty(f.el('windows'), dim, { value: 0 });
+    refuse('layout-restore', [t.name], ['user-error'], 'no room');
+  });
+  await t.test('an interior surrogate cannot become the text viewport', t => {
+    const f = frame(t, 'whole gap'); E.current.text = '😀ok';
+    const [token, p] = capture(f); p[2][0][2][3] = 2;
+    refuse('frame-layout-apply!', [token, p], ['user-error'], 'start splits a grapheme');
+    assert.equal(call('window-text-start', call('capture-buffer-edit-target')), 1);
   });
 
   await t.test('one swap reorders tabs, selects a new leaf, preserves other identities and notifies once before returning', async t => {
@@ -163,6 +226,30 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
     assert.equal(L.get('layout-test-visits'), visits);
   });
 
+  await t.test('foreign-frame callbacks may not apply a plan or consume selected-frame history', t => {
+    const a = frame(t, 'callback owner'), b = frame(t, 'selected during callback');
+    Ed.selectFrame(b); Ed.splitWindow(b.sel, 'right');
+    const snapshot = capture(b), original = b.buffer;
+    Ed.withFrame(a, () => {
+      refuse('winner-undo', [], ['stale-layout'], 'foreign-frame Winner');
+      refuse('frame-layout-apply!', snapshot, ['stale-layout'], 'foreign-frame publication');
+    });
+    call('winner-undo'); call('winner-redo');
+    assert.ok(Ed.windowList().every((w: Edwin) => w.buffer === original));
+    assert.equal(Ed.windowList().length, 2);
+  });
+
+  await t.test('a history receipt cannot add view metadata to a resurrected pane', t => {
+    const f = frame(t, 'history metadata'), w = f.sel;
+    Ed.splitWindow(w, 'right'); Ed.deleteOtherWindows(w);
+    const [token, p] = capture(f), [selected, root, receipt] = call('%layout-history-entry', token, L.intern('undo'));
+    const missing = root[1].find((pane: Edwin) => pane[0] === false);
+    missing.push([17, [w.buffer]]);
+    refuse('frame-layout-apply!', [token, [1, 0, [[0, selected, root]], receipt]], invalid, 'unauthenticated view');
+    missing.pop(); p[2][0] = [0, selected, root]; p[3] = receipt; apply(token, p);
+    assert.equal(Ed.windowList().length, 2);
+  });
+
   await t.test('winner preserves the displayed subrow, not just its logical line', async t => {
     const f = frame(t, 'wrapped layout'), b = E.current;
     b.text = 'x'.repeat(8000);
@@ -175,7 +262,9 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
     b.pt = 0; Ed.render();
     await call('winner-undo');
     assert.equal(call('window-text-start', call('capture-buffer-edit-target')), top + 1);
+    const [token, p] = capture(f);
     Ed.render();
     assert.equal(E.sel._wrapStart.gap, top);
+    p[2][0][2][4] = true; apply(token, p); assert.equal(f.sel.popup, true, 'painting the same subrow does not expire its token');
   });
 });

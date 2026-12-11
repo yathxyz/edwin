@@ -174,25 +174,22 @@ test('a browser comparison shows the source of a preview without adding aligned 
   assert.deepEqual(JSON.parse(result), [true, true, true, false, true]);
 });
 
-test('a saved session wins over startup and restores the start screen in its own tab', async t => {
-  const tab = (name: string) => ({
-    root: { buffer: { kind: 'buffer', name }, point: 0, start: 0, hscroll: 0, previous: [] },
+test('a fresh browser session restores its first live tab without opening the missing selected file', async t => {
+  const tab = (kind: string, name: string) => ({
+    root: { buffer: { kind, name }, point: 0, start: 0, hscroll: 0, previous: [] },
     selected: 0, history: [],
   });
   const result = await inStandalonePage(t, `
-    const selected = Ed.E.current.name;
-    win.L.call('tab-first', []);
-    Ed.render();
-    const screen = doc.querySelector('#windows').innerText;
-    const ev = new win.KeyboardEvent('keydown', { key: 'q', bubbles: true, cancelable: true });
-    doc.activeElement.dispatchEvent(ev);
-    await Ed.whenIdle();
-    return JSON.stringify([selected, screen.includes('Recent projects'), Ed.E.current.name]);
+    return JSON.stringify([Ed.E.current.name, Ed.E.frame.tabs.length, !!Ed.getBuffer('saved.txt'),
+      !!Ed.getBuffer('*Edwin*'), !!Ed.E.mini, Ed.getBuffer('*Messages*').text.includes('saved.txt')]);
   `, false, {
     'lmacs:file:init.scm': '(set! layout-restore-last-session #t)',
-    'edwin:layout:session-local': JSON.stringify({ version: 2, selected: 1, tabs: [tab('*Edwin*'), tab('restored')] }),
+    'lmacs:file:saved.txt': 'exists, but has not been visited',
+    'edwin:layout:session-local': JSON.stringify({ version: 2, selected: 2, tabs: [
+      tab('buffer', '*Edwin*'), tab('buffer', '*scratch*'), tab('file', 'saved.txt'),
+    ] }),
   });
-  assert.deepEqual(JSON.parse(result), ['restored', true, '*scratch*']);
+  assert.deepEqual(JSON.parse(result), ['*scratch*', 1, false, false, false, true]);
 });
 
 test('frame lifecycle: a new frame starts at its buffer’s point', async t => {

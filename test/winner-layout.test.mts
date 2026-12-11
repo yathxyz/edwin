@@ -125,11 +125,59 @@ for (const mode of ['direct', 'gen'] as const) {
     const b = setup(t);
     b.pt = 29; E.sel.start = 26;
     ev('(split-window-right) (narrow-to-region 5 10) (winner-undo)');
-    assert.equal(b.pt, 9); assert.equal(E.sel.start, 9);
+    assert.equal(b.pt, 9); assert.equal(Ed.viewStart(E.sel), 9);
     let w = E.sel;
     for (let i = 0; i < 66; i++) w = Ed.splitWindow(w, i % 2 ? 'right' : 'below');
     Ed.deleteOtherWindows(E.sel);
     unchangedBy(() => ev('(winner-undo)'));
+  });
+
+  for (const command of ['set-window-buffer', 'display-buffer', 'pop-to-buffer']) {
+    test(`${mode}: ${command} refuses a killed snapshot buffer without changing the layout`, t => {
+      setup(t);
+      const [, plan] = call('frame-layout', E.frame, 1024), dead = plan[2][0][2][1];
+      call('kill-buffer', dead); Ed.getBufferCreate(dead.name); // The name is live again, not the handle.
+      unchangedBy(() => call(command, ...(command === 'set-window-buffer' ? [E.sel, dead] : [dead])));
+    });
+  }
+  test(`${mode}: set-window-buffer requires its window`, t => {
+    setup(t); const other = Ed.getBufferCreate(`invalid window target ${mode}`);
+    unchangedBy(() => call('set-window-buffer', false, other), 'wrong-type-argument');
+  });
+  test(`${mode}: display respects dedication without breaking kill of a dedicated buffer`, t => {
+    const b = setup(t), other = Ed.getBufferCreate(`dedication target ${mode}`);
+    E.sel.dedicated = true;
+    unchangedBy(() => call('set-window-buffer', E.sel, other), 'dedicated-window');
+    const w = Ed.splitWindow(E.sel, 'right'); w.dedicated = true;
+    call('display-buffer', other); assert.equal(w.buffer, b);
+    call('kill-buffer', b);
+    assert.ok(E.buffers.includes(E.sel.buffer)); // Killing the dedicated view still replaces it.
+  });
+  test(`${mode}: a killed initial buffer cannot create a frame`, t => {
+    const b = setup(t), frames = E.frames.slice(); call('kill-buffer', b);
+    unchangedBy(() => Ed.makeFrame(null, { buffer: b, backend: E.frame.backend }));
+    assert.deepEqual(E.frames, frames);
+  });
+  test(`${mode}: popup kill leaves Winner undo usable and reports the skipped buffer`, t => {
+    const b = setup(t), doomed = Ed.getBufferCreate(`doomed popup ${mode}`);
+    call('pop-to-buffer', doomed);
+    call('kill-buffer', doomed); Ed.getBufferCreate(doomed.name);
+    assert.equal(Ed.windowList().length, 1);
+    ev('(winner-undo)');
+    assert.equal(Ed.windowList().length, 2);
+    assert.ok(Ed.windowList().every((w: Edwin) => w.buffer === b));
+    assert.ok(E.echo.includes(doomed.name), E.echo);
+    ev('(winner-redo)'); assert.equal(Ed.windowList().length, 1);
+  });
+  test(`${mode}: Winner reads and verifies a startup history handle against current membership`, async t => {
+    const { Ed, L, EdHost } = freshFrame(mode), stale = Ed.getBufferCreate('early frame');
+    const f = Ed.makeFrame(null, { buffer: stale, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    t.after(() => f.destroy());
+    Ed.splitWindow(f.sel, 'right'); Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    assert.equal(Ed.getBuffer(stale.name), null); // Boot replaced the list without killing this object.
+    const live = f.sel.buffer;
+    L.resetOps(); L.evalText('(winner-undo)');
+    assert.equal(f.sel.buffer, live); assert.ok(f.echo.includes(stale.name));
   });
 
   test(`${mode}: killing the history target's selected buffer during a minibuffer prompt cannot install it or consume history`, async t => {

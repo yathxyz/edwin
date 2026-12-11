@@ -231,6 +231,7 @@ export class EditClient {
 
 /* A WebSocket-like object over the unix socket: onopen/onmessage/onclose/onerror, send(text), close(). */
 export interface FakeSocket {
+  readonly owner?: string;
   onopen: (() => void) | null;
   onmessage: ((e: { data: string }) => void) | null;
   onclose: (() => void) | null;
@@ -241,7 +242,7 @@ export interface FakeSocket {
 export function transport(sockPath: string) {
   return () => {
     const s = net.connect(sockPath); s.setEncoding('utf8');
-    const ws: FakeSocket = { onopen: null, onmessage: null, onclose: null, onerror: null, send: str => { s.write(str + '\n'); }, close: () => s.destroy() };
+    const ws: FakeSocket = { owner: sockPath, onopen: null, onmessage: null, onclose: null, onerror: null, send: str => { s.write(str + '\n'); }, close: () => s.destroy() };
     let buf = '';
     s.on('connect', () => ws.onopen && ws.onopen());
     s.on('data', d => { buf += d; let i: number; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line && ws.onmessage) ws.onmessage({ data: line }); } });

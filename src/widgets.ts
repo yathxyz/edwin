@@ -2,6 +2,7 @@
 /// <reference path="./babel-core.d.ts" />
 
 declare var EdWidgets: {
+  active(b: EdBuffer): boolean;
   at(b: EdBuffer, line: number): readonly EdWidgetView[] | undefined;
   selected(f: EdFrame, widget: EdWidgetView): boolean;
   use(f: EdFrame, w: EdWindow, widget: EdWidgetView, action: EdWidgetAction): void;
@@ -143,7 +144,9 @@ if (Ed.host.kind === 'browser') {
 }
 
 function scan(b: EdBuffer): Map<number, Widget[]> {
-  const mode = b.mode, registry = EdWidgetParser.version;
+  const mode = b.mode;
+  if (mode !== 'markdown-mode' && mode !== 'scheme-mode' && mode !== 'scheme-interaction-mode' && !Ed.modeParents.has(mode)) return emptyRows;
+  const registry = EdWidgetParser.version;
   const executors = L.get('babel-executors'), old = index.get(b);
   if (old && old.ver === b.ver && old.mode === mode && old.registry === registry &&
       old.executors === executors && old.frameRegistry === frameRegistry) return old.rows;
@@ -399,5 +402,5 @@ function wire(f: EdFrame, root: HTMLElement) {
   });
 }
 
-globalThis.EdWidgets = { at, selected, use, key, html, wire };
+globalThis.EdWidgets = { active: b => !b.fileFormat?.binary && !b.minibuf && scan(b).size > 0, at, selected, use, key, html, wire };
 })();

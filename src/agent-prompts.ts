@@ -12,19 +12,37 @@ const cur = () => E.current;
 const metadata = (b: EdBuffer): Json | null => { const m = b.meta?.locals?.agentPrompt; return object(m) ? m : null; };
 const sendWarning = (targets?: Target[]) => targets?.length ? ` Possibly sent to ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; will not resend.` : '';
 const receiptWarning = (targets?: Target[]) => targets?.length ? ` Unconfirmed: ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; send checks the hub receipt first.` : '';
-const windows = new Map<string, EdWinConfig>();
+type DraftView = { saved: SchemeValue; sent?: Json };
+interface DraftOrigin {
+  views: Map<string, DraftView>; window: EdWindow | null; saved: SchemeValue;
+  entry(id: string): DraftView | undefined; live(): boolean; valid(id: string): boolean;
+}
+const windows = new WeakMap<EdTab, Map<string, DraftView>>();
+const knownDraft = (value?: unknown): string | undefined => typeof value === 'string' && value ? value : metadata(cur())?.id;
+// null denotes a new draft; only a picker with an unknown id needs a snapshot of existing entries.
+function draftOrigin(key: string | null | undefined, opening = false): DraftOrigin {
+  const frame = E.frame ?? E.implicit, tab = frame.tab, window = frame.sel, generation = Ed.inputGeneration();
+  let views = windows.get(tab); if (!views) windows.set(tab, views = new Map());
+  const held = key ? views.get(key) : undefined, choices = key === undefined && views.size ? new Map(views) : undefined;
+  const entry = (id: string) => id === key ? held : choices?.get(id);
+  const live = () => frame === (E.frame ?? E.implicit) && frame.tab === tab && frame.sel === window &&
+    E.sel === window && generation === Ed.inputGeneration();
+  return { views, entry, window, live, valid: (id: string) => live() && views.get(id) === entry(id),
+    saved: opening && (held?.saved ?? L.call('%window-configuration-save')) };
+}
 async function sessions(): Promise<Target[]> {
   const v = await rpc('agent-session-list');
   const rows = Array.isArray(v) ? v : object(v) && Array.isArray(v.sessions) ? v.sessions : [];
   return rows.filter((s: Json) => (s.kind === 'acp' || s.kind === undefined) && typeof s.sid === 'string' && typeof s.createdAt === 'number').map((s: Json) => ({ sid: s.sid, epoch: s.createdAt }));
 }
-async function readSession(prompt = 'Agent session: '): Promise<Target> {
+async function readSession(origin?: DraftOrigin): Promise<Target> {
   const targets = await sessions(), labels = targets.map(t => `${t.sid} (${t.epoch})`);
+  if (origin && !origin.live()) L.quit(true);
   if (!targets.length) return signal('user-error', 'The configured agent hub has no ACP sessions to target. Start one on the hub first.');
-  const selected = await Ed.readMini(prompt, '', () => labels, { require: true });
+  const selected = await Ed.readMini('Agent session: ', '', () => labels, { require: true });
   return targets[labels.indexOf(selected)];
 }
-async function targetOrRead(given?: SchemeValue): Promise<Target> {
+async function targetOrRead(given?: SchemeValue, origin?: DraftOrigin): Promise<Target> {
   const sid = typeof given === 'string' && given ? given : undefined, locals = cur().meta?.locals;
   if (!sid && (locals?.agentSession || locals?.agentList)) return api().identity();
   if (sid) {
@@ -36,12 +54,12 @@ async function targetOrRead(given?: SchemeValue): Promise<Target> {
     const target = (await sessions()).find(t => t.sid === sid);
     return target || signal('user-error', 'No such ACP session') as never;
   }
-  return readSession();
+  return readSession(origin);
 }
-async function chooseDraft(given?: unknown): Promise<string> {
-  if (typeof given === 'string' && given) return given;
-  const m = metadata(cur()); if (m) return m.id;
+async function chooseDraft(given?: unknown, origin?: DraftOrigin): Promise<string> {
+  const known = knownDraft(given); if (known) return known;
   const list = await rpc('agent-prompt-drafts') as Json[];
+  if (origin && !origin.live()) L.quit(true);
   if (!list.length) signal('user-error', 'No prompt drafts; use agent-prompt-compose first');
   if (list.length === 1) return list[0].id;
   const labels = list.map(d => `${d.id}  ${d.name || d.targets.map((t: Json) => `${t.sid} (${t.epoch ?? 'unbound'})`).join(', ')}${sendWarning(d.possiblySent)}${receiptWarning(d.pending)}`);
@@ -72,9 +90,12 @@ async function synced(id: string): Promise<EdBuffer> {
   const off = sync.on('state', () => check());
   checks.add(check); check(); return promise;
 }
-async function showDraft(id: string) {
-  const previous = Ed.winConfig(), b = await api().show(id);
-  if (!windows.has(id)) windows.set(id, previous);
+async function showDraft(origin: DraftOrigin, id: string) {
+  if (!origin.valid(id)) return;
+  const b = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+  if (!origin.valid(id)) return;
+  Ed.setWindowBuffer(b, origin.window); Ed.scheduleRender();
+  if (!origin.entry(id)) origin.views.set(id, { saved: origin.saved });
   Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
   if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
   const send = L.isCommand(intern('agent-prompt-send')) ? 'C-c C-c sends; ' : '';
@@ -82,10 +103,14 @@ async function showDraft(id: string) {
   Ed.message(`${send}C-c C-k leaves this durable draft; C-c C-p previews exact blocks.${sendWarning(meta?.possiblySent)}${receiptWarning(meta?.pending)}`);
   return b;
 }
-function leave(id: string) {
-  const saved = windows.get(id); windows.delete(id);
-  if (saved) { try { Ed.restoreWinConfig(saved); return; } catch (e) { /* a window was closed meanwhile */ } }
-  L.call('quit-window', []);
+function leave(origin: DraftOrigin, id: string) {
+  if (!origin.valid(id)) return false;
+  const view = origin.entry(id);
+  if (view) {
+    L.call('%window-configuration-restore!', [view.saved]);
+    origin.views.delete(id);
+  } else if (metadata(cur())?.id === id) signal('user-error', 'No draft window configuration in this frame or tab');
+  return true; // Sending by ID need not have an open draft view.
 }
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
@@ -113,30 +138,42 @@ H.bufferMeta = (b, locals, ver) => {
 
 // Steering stage: durable compose, exact preview, and globally reachable pending answers.
 CMD('agent-prompt-compose', '', '&optional SID', 'Compose in a durable Markdown draft for SID; no existing journal text is changed.', async ([sid]: SchemeValue[]) => {
-  const target = await targetOrRead(sid);
-  await showDraft(await rpc('agent-prompt-create', [target]) as string); return false;
+  const origin = draftOrigin(null, true), target = await targetOrRead(sid, origin);
+  if (origin.live()) await showDraft(origin, await rpc('agent-prompt-create', [target]) as string); return false;
 });
 CMD('agent-prompt-open', '', '&optional ID', 'Reopen a durable draft, including one whose buffer was killed.', async ([id]: SchemeValue[]) => {
-  await showDraft(await rpc('agent-prompt-open', [await chooseDraft(id)]) as string); return false;
+  const origin = draftOrigin(knownDraft(id), true), key = await chooseDraft(id, origin);
+  if (origin.valid(key)) await showDraft(origin, await rpc('agent-prompt-open', [key]) as string); return false;
 });
 CMD('agent-prompt-preview', '', '&optional ID', 'Show the exact JSON content blocks and destinations that send will snapshot.', async ([value]: SchemeValue[]) => {
   const id = await chooseDraft(value); await synced(id);
   jsonView('*Agent Prompt Preview*', await rpc('agent-prompt-preview', [id])); return false;
 });
 if (steer) CMD('agent-prompt-send', '', '&optional ID', 'Send sequenced draft text/resources. Retain the draft on any failure, removing successful destinations durably.', async ([value]: SchemeValue[]) => {
-  const id = await chooseDraft(value); await synced(id);
-  const result = await rpc('agent-prompt-send', [id]) as Json;
-  leave(id); Ed.message(`Prompt sent to ${(result.sent || []).join(', ')}; draft retained.${sendWarning(result.possiblySent)}`); return false;
+  const origin = draftOrigin(knownDraft(value)), id = await chooseDraft(value, origin), view = origin.entry(id);
+  let result = view?.sent;
+  if (!result) {
+    await synced(id); if (!origin.valid(id)) return false;
+    result = await rpc('agent-prompt-send', [id]) as Json;
+    if (view) view.sent = result; // A refused or stale return can retry cleanup, never delivery.
+  }
+  if (view ? leave(origin, id) : origin.valid(id)) Ed.message(`Prompt sent to ${(result.sent || []).join(', ')}; draft retained.${sendWarning(result.possiblySent)}`);
+  return false;
 });
 CMD('agent-prompt-abandon', '', '&optional ID', 'Leave this view without sending or deleting the durable draft.', async ([value]: SchemeValue[]) => {
-  const id = await chooseDraft(value); await synced(id); await rpc('agent-prompt-abandon', [id]); leave(id); return false;
+  const origin = draftOrigin(knownDraft(value)), id = await chooseDraft(value, origin); await synced(id);
+  if (origin.valid(id)) { await rpc('agent-prompt-abandon', [id]); leave(origin, id); } return false;
 });
 if (steer) {
 CMD('agent-session-quick-prompt', '', '&optional TEXT SID', 'Send a minibuffer prompt through a durable draft; a failed/ambiguous reply leaves it recoverable.', async ([value, sid]: SchemeValue[]) => {
-  const target = await targetOrRead(sid), body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '');
+  const origin = draftOrigin(null, true), target = await targetOrRead(sid, origin);
+  if (!origin.live()) return false;
+  const body = typeof value === 'string' ? value : await Ed.readMini(`Prompt ${target.sid}: `, '');
+  if (!origin.live()) return false;
   const id = await rpc('agent-prompt-create', [{ ...target, text: body }]) as string;
-  try { await rpc('agent-prompt-send', [id]); Ed.message(`Prompt sent to ${target.sid}`); }
-  catch (e) { await showDraft(id); throw e; }
+  if (!origin.live()) return false;
+  try { await rpc('agent-prompt-send', [id]); if (origin.live()) Ed.message(`Prompt sent to ${target.sid}`); }
+  catch (e) { await showDraft(origin, id); throw e; }
   return false;
 });
 CMD('agent-session-revive', '', '&optional SID', 'Explicitly revive the selected dead ACP session.', async ([sid]: SchemeValue[]) => { const target = await targetOrRead(sid); await rpc('agent-session-revive', [target.sid, { epoch: target.epoch }]); return false; });
@@ -197,7 +234,7 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
     signal('user-error', 'Agent request changed; refresh pending requests');
   const captured = { req: request.req, epoch: request.epoch, requestKey: request.requestKey }, kind = request.kind;
   if (kind === 'permission') {
-    const previous = Ed.winConfig();
+    const previous = L.call('%window-configuration-save');
     try {
       jsonView('*Agent Permission Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, request });
       const options = request.options || request.event?.options || [];
@@ -205,7 +242,7 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       const selected = await Ed.readMini('Permission: ', '', () => [...choices, cancelled], { require: true });
       const outcome = selected === cancelled ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: options[choices.indexOf(selected)].optionId };
       await rpc('agent-session-permission', [chosen.sid, { ...captured, outcome }]);
-    } finally { Ed.restoreWinConfig(previous); }
+    } finally { L.call('%window-configuration-restore!', [previous]); }
   } else if (kind === 'elicitation') {
     const q = request.request || request.event?.request || request;
     if (q.url) {
@@ -265,11 +302,14 @@ CMD('agent-prompt-save', '', '&optional NAME ID', 'Save exact text and resource 
   await rpc('agent-prompt-save', [id, label]); Ed.message(`Saved prompt ${label}`); return false;
 });
 CMD('agent-prompt-load', '', '&optional NAME SID', 'Reuse a named prompt and its resources in a new editable draft.', async ([name, sid]: SchemeValue[]) => {
+  const origin = draftOrigin(null, true);
   const names = await rpc('agent-prompt-list') as string[];
+  if (!origin.live()) return false;
   if (!names.length) signal('user-error', 'No named prompts have been saved');
   const label = typeof name === 'string' ? name : await Ed.readMini('Reuse prompt: ', '', () => names, { require: true });
-  const target = await targetOrRead(sid);
-  await showDraft(await rpc('agent-prompt-load', [label, [target]]) as string); return false;
+  if (!origin.live()) return false;
+  const target = await targetOrRead(sid, origin);
+  if (origin.live()) await showDraft(origin, await rpc('agent-prompt-load', [label, [target]]) as string); return false;
 });
 CMD('agent-prompt-list', '', '', 'List saved prompt names; agent-prompt-load reuses one with completion.', async () => { jsonView('*Agent Named Prompts*', await rpc('agent-prompt-list')); return false; });
 };

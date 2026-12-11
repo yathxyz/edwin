@@ -1,23 +1,20 @@
-/* Versioned layout data, not a buffer backup. File content always comes from disk or edwind. */
+/* Codec and storage for layout metadata. A reference describes a live buffer, never a request to visit a path. */
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L, host = Ed.host;
-const { CMD, signal, truthy } = L;
+const { D, signal, truthy } = L;
 L.defvar('layout-restore-last-session', false, 'Save the layout on exit and restore it on the next start without a file argument.');
 
 type FileRef = { kind: 'file'; name: string } | { kind: 'shared'; name: string; source: string | null };
-type BufferRef = FileRef | { kind: 'buffer' | 'excerpt'; name: string };
+type BufferRef = FileRef | { kind: 'buffer'; name: string; id?: number } | { kind: 'excerpt'; name: string };
 type Node = { split: 'h' | 'v'; children: Node[] } | {
-  buffer: BufferRef; point: number; start: number; hscroll: number; previous: BufferRef[];
+  buffer: BufferRef; point: number; start: number; hscroll: number; previous: BufferRef[]; popup?: boolean;
 };
 interface Tab { name?: string; project?: string | null; selected: number; root: Node; history: BufferRef[] }
-interface Layout { version: 1 | 2; source?: string; selected: number; tabs: Tab[] }
-interface DecodedLayout { layout: Layout; refs: Map<string, FileRef> }
-const missing = new WeakMap<EdBuffer, BufferRef>();
+interface Layout { version: 1 | 2; source?: string; runtime?: string; selected: number; tabs: Tab[] }
+let runtime: string | undefined; // Initialized at first save, never in the native startup snapshot.
 let session: { source?: string; key: string; ready: boolean } | undefined;
-let startup: { decoded: DecodedLayout; resolve: (restored: boolean) => void; reject: (e: unknown) => void } | undefined;
-const MAX_LAYOUT = 256 * 1024, MAX_FILE = 16 * 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
-const MAX_TABS = 32, MAX_WINDOWS = 128, MAX_DEPTH = 16, MAX_HISTORY = 20, MAX_REFS = 256;
+const MAX_LAYOUT = 256 * 1024, MAX_TABS = 32, MAX_WINDOWS = 512, MAX_DEPTH = 16, MAX_HISTORY = 20;
 function connection() {
   return session?.source ?? (host.kind === 'browser' && Ed.sync.started && typeof location !== 'undefined' ? location.origin : undefined);
 }
@@ -30,7 +27,12 @@ function byteLength(s: string, limit = Infinity) {
   }
   return bytes;
 }
-function refKey(r: BufferRef) { return JSON.stringify([r.kind, r.name, r.kind === 'shared' ? r.source : null]); }
+const bad = (): never => signal('file-error', 'Invalid or oversized saved layout');
+const invalid = (): never => signal('invalid-layout', 'Expected tabs and windows from this layout capture');
+const index = (x: SchemeValue, length: number): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 && x < length;
+function arity(args: SchemeValue[], n: number, who: string) {
+  if (args.length !== n) signal('wrong-number-of-arguments', who, args.length);
+}
 const browserStore = () => host.pageStorage || host.storage;
 const dir = () => host.dirs && host.files?.tree ? host.dirs.state + '/layouts' : null;
 const prefix = 'edwin:layout:';
@@ -40,8 +42,8 @@ function get(key: string) {
   return root ? host.files!.readRegular(`${root}/${key}.json`, MAX_LAYOUT) : browserStore().get(prefix + key);
 }
 function put(key: string, data: Layout) {
-  const text = JSON.stringify(data, null, 2) + '\n', root = dir();
-  decode(text);
+  const text = JSON.stringify(data), root = dir();
+  if (text.length > MAX_LAYOUT || byteLength(text, MAX_LAYOUT) > MAX_LAYOUT) bad();
   if (root) {
     const files = host.files!;
     const parent = root + (key.includes('/') ? '/' + key.slice(0, key.lastIndexOf('/')) : '');
@@ -63,68 +65,83 @@ function names() {
   return out.sort();
 }
 function nameKey(name: SchemeValue) {
-  if (typeof name !== 'string' || !name.trim()) return signal('user-error', 'A layout needs a name') as never;
-  const key = named + encodeURIComponent(name.trim());
+  if (name === false && session) return session.key;
+  if (typeof name !== 'string') return signal('user-error', 'A layout needs a name') as never;
+  if (name.length > 240 || !name.isWellFormed()) return signal('user-error', 'Invalid layout name') as never;
+  const label = name.trim();
+  if (!label) return signal('user-error', 'A layout needs a name') as never;
+  const key = named + encodeURIComponent(label);
   if (key.length > 240) return signal('user-error', 'Layout name is too long') as never;
   return key;
 }
-function ref(b: EdBuffer): BufferRef {
-  if (b.excerpt || b.excerptList) return { kind: 'excerpt', name: b.name }; // Label only, not a restorable occurrence.
-  if (b.shared) return { kind: 'shared', name: String(b.id), source: connection() ?? null };
-  if (b.file) return { kind: 'file', name: b.file };
-  return missing.get(b) ?? { kind: 'buffer', name: b.name };
-}
-function capture(): Layout {
-  const f = E.frame || E.implicit;
-  const preferred = Ed.tabs.persistentPredecessor(f.tab), tabs: Tab[] = [];
-  const currentProject = L.get('project-root');
-  let selectedTab = 0; // Fall back to the first normal tab if the predecessor was closed.
-  for (const tab of f.tabs) {
-    if (Ed.tabs.isTransient(tab)) continue;
-    if (tab === preferred) selectedTab = tabs.length;
-    let selected = 0, i = 0;
-    const node = (n: EdWindowNode): Node => {
-      if (!(n instanceof Ed.Window)) return { split: n.dir, children: n.children.map(node) };
-      if (n === tab.sel) selected = i;
-      i++;
-      return { buffer: ref(n.buffer), point: n === f.sel ? n.buffer.pt : n.pt, start: n.start, hscroll: n._hs || 0, previous: n.prev.map(ref) };
-    };
-    const root = node(tab.wroot!);
-    const project = tab === f.tab && truthy(L.get('project-switch-use-tabs'))
-      ? (typeof currentProject === 'string' && currentProject ? currentProject : null) : tab.project;
-    tabs.push({ name: tab.name, project, selected, root, history: tab.buffers.map(ref) });
-  }
-  return { version: 2, source: connection(), selected: selectedTab, tabs };
+function save(args: SchemeValue[]) {
+  arity(args, 4, '%saved-layout-write!');
+  const [name, token, active, specs] = args, key = nameKey(name), { frame: f } = Ed.frameLayouts.checked(token, true);
+  if (!Array.isArray(specs) || specs.length > MAX_TABS || !index(active, specs.length)) return invalid();
+  const source = connection(), seen = new Set<EdTab>();
+  let windows = 0, chars = 0;
+  const ref = (b: EdBuffer): BufferRef => {
+    const r: BufferRef = b.excerpt || b.excerptList ? { kind: 'excerpt', name: b.name } :
+      b.shared ? { kind: 'shared', name: String(b.id), source: b.sync?.owner ?? null } :
+      b.file ? { kind: 'file', name: b.file } : { kind: 'buffer', name: b.name, ...(typeof b.id === 'number' ? { id: b.id } : {}) };
+    chars += r.name.length + (r.kind === 'shared' ? r.source?.length ?? 0 : 0);
+    if (chars > MAX_LAYOUT) bad();
+    return r;
+  };
+  const tabs = specs.map(spec => {
+    if (!Array.isArray(spec) || spec.length !== 3 || !index(spec[0], f.tabs.length)) return invalid();
+    const t = f.tabs[spec[0]];
+    if (seen.has(t) || Ed.tabs.isTransient(t)) return invalid();
+    seen.add(t);
+    let leaves = 0;
+    function encode(v: SchemeValue, n: EdWindowNode, depth: number): Node {
+      if (!Array.isArray(v) || depth > MAX_DEPTH) return invalid();
+      if (!(n instanceof Ed.Window)) {
+        const [dir, kids] = v;
+        if (v.length !== 2 || dir !== n.dir || !Array.isArray(kids) || kids.length !== n.children.length) return invalid();
+        return { split: n.dir, children: kids.map((c, i) => encode(c, n.children[i], depth + 1)) };
+      }
+      if (++windows > MAX_WINDOWS) return bad();
+      const [w, b, point, start, popup] = v;
+      if (v.length !== 5 || w !== n || b !== n.buffer || typeof point !== 'number' || typeof start !== 'number' ||
+          point !== 1 + Ed.clampPoint(n.buffer, n === f.sel ? n.buffer.pt : n.pt) || start !== 1 + Ed.viewStart(n) || popup !== n.popup) return invalid();
+      leaves++;
+      return { buffer: ref(n.buffer), point: point - 1, start: start - 1, hscroll: n._hs || 0,
+        previous: n.prev.map(ref), ...(popup ? { popup: true } : {}) };
+    }
+    const root = encode(spec[2], t.wroot!, 0);
+    if (!index(spec[1], leaves)) return invalid();
+    const project = t === f.tab && truthy(L.get('project-switch-use-tabs')) ? L.get('project-root') : t.project;
+    return { selected: spec[1], root, name: t.name, project: typeof project === 'string' && project || null, history: t.buffers.map(ref) };
+  });
+  runtime ??= typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+  const layout: Layout = { version: 2, source, runtime, selected: active, tabs };
+  validate(layout);
+  put(key, layout);
+  if (name !== false) layoutChanged();
+  return false;
 }
 
-function decode(text: string): DecodedLayout {
-  const bad = () => signal('file-error', 'Invalid or oversized saved layout') as never;
-  if (text.length > MAX_LAYOUT || byteLength(text, MAX_LAYOUT) > MAX_LAYOUT) return bad();
+function validate(layout: unknown): Layout {
   const shape = (v: unknown, keys: string[]): v is Record<string, unknown> =>
     !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(k => keys.includes(k));
   const string = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096 &&
     !/[\x00-\x1f\x7f-\x9f]/.test(v) && v.isWellFormed();
   const offset = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0x40000000;
-  let layout: unknown;
-  try { layout = JSON.parse(text); } catch { return bad(); }
-  if (!shape(layout, ['version', 'source', 'selected', 'tabs']) || (layout.version !== 1 && layout.version !== 2) ||
+  if (!shape(layout, ['version', 'source', 'runtime', 'selected', 'tabs']) || (layout.version !== 1 && layout.version !== 2) ||
+      (layout.runtime !== undefined && (layout.version !== 2 || !string(layout.runtime))) ||
       (layout.source !== undefined && !string(layout.source)) || !Array.isArray(layout.tabs) || layout.tabs.length > MAX_TABS ||
       !offset(layout.selected) || layout.selected >= layout.tabs.length) return bad();
   const version = layout.version, source = layout.source;
-  const refs = new Map<string, FileRef>();
   const buffer = (v: unknown) => {
-    if (!shape(v, ['kind', 'name', 'source']) || !string(v.name)) return bad();
+    if (!shape(v, ['kind', 'name', 'source', 'id']) || !string(v.name) ||
+        ('id' in v && (v.kind !== 'buffer' || !layout.runtime || typeof v.id !== 'number' || !Number.isSafeInteger(v.id) || v.id < 1))) return bad();
     if (v.kind === 'shared') {
       if (version === 1) {
         if ('source' in v) return bad();
         v.source = source ?? null;
       } else if (v.source !== null && !string(v.source)) return bad();
     } else if ((v.kind !== 'file' && v.kind !== 'buffer' && v.kind !== 'excerpt') || 'source' in v) return bad();
-    const r = v as BufferRef;
-    if (r.kind === 'file' || r.kind === 'shared') {
-      refs.set(refKey(r), r);
-      if (refs.size > MAX_REFS) return bad();
-    }
   };
   const list = (v: unknown) => {
     if (!Array.isArray(v) || v.length > MAX_HISTORY) return bad();
@@ -141,7 +158,8 @@ function decode(text: string): DecodedLayout {
         if (!Array.isArray(v.children) || v.children.length < 2 || v.children.length > MAX_WINDOWS) return bad();
         for (const child of v.children) node(child, depth + 1);
       } else {
-        if (!shape(v, ['buffer', 'point', 'start', 'hscroll', 'previous']) ||
+        if (!shape(v, ['buffer', 'point', 'start', 'hscroll', 'previous', 'popup']) ||
+            (v.popup !== undefined && typeof v.popup !== 'boolean') ||
             !offset(v.point) || !offset(v.start) || !offset(v.hscroll) || ++windows > MAX_WINDOWS) return bad();
         buffer(v.buffer);
         list(v.previous);
@@ -151,197 +169,117 @@ function decode(text: string): DecodedLayout {
     if (t.selected >= windows - first) return bad();
     list(t.history);
   }
-  return { layout: layout as unknown as Layout, refs };
+  return layout as unknown as Layout;
 }
 
-type Target = { kind: 'local' | 'remote' | 'shared' | 'unavailable'; name: string; reason?: string };
-function liveShared(id: string) {
-  const b = Ed.sync.buffers.get(id);
-  return b?.shared && (b.sver ?? -1) >= 0 ? b : null;
+// Legacy names have no durable identity. Pin associations only for the lifetime of a restore picker.
+const picked = new WeakMap<EdLayoutTarget, WeakMap<EdBuffer, string>>();
+D('%saved-layout-pin-names!', 'TOKEN', 'Remember live private names before asking which layout to restore.', (args: SchemeValue[]) => {
+  arity(args, 1, '%saved-layout-pin-names!');
+  const pin = Ed.frameLayouts.target(args[0]);
+  if (!picked.has(pin)) {
+    const names = new WeakMap<EdBuffer, string>();
+    for (const b of E.buffers) if (!b.shared && !b.file && !b.excerpt && !b.excerptList) names.set(b, b.name);
+    picked.set(pin, names);
+  }
+  return false;
+});
+
+function identifies(r: BufferRef, b: EdBuffer) {
+  if (b.excerpt || b.excerptList) return false;
+  if (r.kind === 'shared') return b.shared && r.source !== null && b.sync?.owner === r.source &&
+    b.id === r.name && (b.sver ?? -1) >= 0 && Ed.sync.buffers.get(r.name) === b;
+  return !b.shared && (r.kind === 'file' ? b.file === r.name :
+    r.kind === 'buffer' && !b.file && (r.id !== undefined ? b.id === r.id : b.name === r.name));
 }
-async function install({ layout, refs }: DecodedLayout) {
-  const frame = E.frame || E.implicit, original = frame.tab, source = connection(), files = host.files;
-  const checkFrame = () => {
-    if ((E.frame || E.implicit) !== frame || frame.tab !== original) signal('user-error', 'Tab or frame changed during layout restore');
-    Ed.tabs.requireIdle(frame);
+class SavedRefs {
+  __print() { return '#<saved-layout-references>'; }
+  token: SchemeValue;
+  constructor(token: SchemeValue) { this.token = token; }
+  slots = new WeakMap<SchemeValue[], [EdBuffer, BufferRef][]>();
+  check: EdSavedRefCheck = (slots, i, b, live) => {
+    const fact = this.slots.get(slots)?.[i];
+    if (!fact || fact[0] !== b) return invalid();
+    if (!live || !identifies(fact[1], fact[0])) signal('stale-layout', `Saved buffer identity changed: ${fact[1].name}`);
   };
-  checkFrame();
-  const targets = new Map<string, Target>(), unexpected = new Set<string>();
-  const cwd = files?.truename(files.cwd).replace(/\/$/, '');
-  for (const [key, r] of refs) {
-    if (r.kind === 'shared' && (r.source === null || r.source !== source)) {
-      const reason = !Ed.sync.started
-        ? 'Reopen this layout in a frame connected to the original owner of its shared buffers.'
-        : 'Shared layout buffer belongs to an unknown or different edwind connection';
-      targets.set(key, { kind: 'unavailable', name: r.name, reason });
-      continue;
-    }
-    // SSH is not a local absolute path, even on a host without SSH support.
-    if (r.kind === 'file' && r.name.startsWith('/ssh:')) {
-      targets.set(key, { kind: 'remote', name: r.name });
-      unexpected.add(JSON.stringify(r.name));
-      continue;
-    }
-    const path = r.kind === 'file' && files ? files.truename(r.name) : r.name;
-    const id = r.kind === 'shared' ? r.name : Ed.hooks.servedFileId?.(path) ?? null;
-    if (id !== null) {
-      targets.set(key, { kind: 'shared', name: id });
-      if (!liveShared(id) && /^(?:[~/\\]|[a-z]:|name:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(id)) unexpected.add(`edwind buffer ${JSON.stringify(id)}`);
-    } else {
-      targets.set(key, { kind: 'local', name: path });
-      if (files && !Ed.findLocalFile(path) && (!cwd || /^[a-z]:$/i.test(cwd) || !path.startsWith(cwd + '/') ||
-          r.name.split(/[/\\]/).includes('..'))) unexpected.add(JSON.stringify(path));
-    }
-  }
-  for (const name of unexpected) {
-    const answer = await Ed.readMini(`Layout requests ${name}. Open it? (yes or no) `, '');
-    checkFrame();
-    if (answer.trim() !== 'yes') signal('user-error', 'Layout not restored');
-  }
+}
+function verifier(receipt: SchemeValue, token: SchemeValue) {
+  if (!(receipt instanceof SavedRefs)) return undefined;
+  if (receipt.token !== token) return invalid();
+  return receipt.check;
+}
 
-  const buffers = new Map<string, EdBuffer>(), placeholders = new Map<string, EdBuffer>(), warnings: string[] = [];
+// Return candidate facts, not a plan to install. Index the live editor once. In particular,
+// basename equality, a disk entry, or a stale/disconnected owner's id is not a buffer identity.
+function load(args: SchemeValue[]) {
+  arity(args, 2, '%saved-layout-read');
+  const [name, token] = args, key = nameKey(name);
+  const pin = Ed.frameLayouts.target(token);
+  const primary = get(key), text = primary ?? (name === false && session?.source ? get('session-edwind') : null);
+  if (text === null) return name === false ? false : signal('user-error', `No layout named ${name}`);
+  if (text.length > MAX_LAYOUT || byteLength(text, MAX_LAYOUT) > MAX_LAYOUT) return bad();
+  let json: unknown;
+  try { json = JSON.parse(text); } catch { return bad(); }
+  const layout = validate(json), source = connection();
+  if (name === false && layout.source !== source) return primary === null ? false : signal('file-error', 'Saved session belongs to a different owner');
+  const sameRuntime = runtime !== undefined && layout.runtime === runtime;
+  const privateBuffers = new Map<number | string, EdBuffer>(), files = new Map<string, EdBuffer>(), names = picked.get(pin);
   for (const b of E.buffers) {
-    const r = missing.get(b);
-    if (r && !b.file) placeholders.set(refKey(r), b);
-  }
-  let budget = MAX_TOTAL;
-  const reopen = async (r: BufferRef) => {
-    const key = refKey(r), seen = buffers.get(key);
-    if (seen) return seen;
-    checkFrame();
-    let b: EdBuffer | null = null;
-    let why = 'file does not exist';
-    const target = targets.get(key);
-    const name = target?.kind === 'remote' ? r.name.split('/').pop() || r.name :
-      r.kind === 'file' ? Ed.fileLabel(r.name) : r.name;
-    const existing = r.kind === 'buffer' ? Ed.getBuffer(name) : null;
-    const excerptUnavailable = r.kind === 'excerpt' || !!(existing?.excerpt || existing?.excerptList);
-    try {
-      if (excerptUnavailable) why = 'Excerpt is unavailable in saved layouts';
-      else if (!target) {
-        b = existing && !existing.file && !missing.has(existing) ? existing :
-          Ed.hooks.startScreenBuffer?.(name) ?? Ed.tabs.newGenerated(name);
-      } else if (target.kind === 'unavailable') why = target.reason!;
-      else if (target.kind === 'shared') {
-        b = liveShared(target.name);
-        if (!b) {
-          if (Ed.sync.state !== 'online') why = 'Shared layout buffer is offline. Reconnect to its owner.';
-          else if (budget === 0) why = 'layout file read budget exhausted';
-          else {
-            b = await Ed.sync.open(target.name, { boundedBytes: Math.min(budget, MAX_FILE) });
-            if (b) budget = Math.max(0, budget - byteLength(b.text, budget));
-          }
-        }
-      } else if (target.kind === 'remote') {
-        const remote = Ed.hooks.remoteFiles;
-        if (!remote?.openForLayout) why = 'SSH files are not available on this host';
-        else {
-          const result = await remote.openForLayout(target.name, Math.min(budget, MAX_FILE));
-          b = result.buffer;
-          budget -= result.bytes;
-        }
-      } else if (host.asyncFiles) {
-        b = Ed.findLocalFile(target.name);
-        if (!b) {
-          if (!budget) throw new Error('layout file read budget exhausted');
-          const disk = await host.asyncFiles.read(target.name, Math.min(budget, MAX_FILE));
-          checkFrame();
-          if (disk) {
-            budget -= disk.bytes.byteLength;
-            b = Ed.openLocalFile(target.name, false, () => ({ ...EdFileCodec.decode(disk.bytes), revision: disk.revision }));
-          }
-        }
-      } else {
-        b = Ed.openLocalFile(target.name, false, path => {
-          const limit = Math.min(budget, MAX_FILE);
-          if (!limit) throw new Error('layout file read budget exhausted');
-          if (files?.readForBoundedVisit || files?.readRegularDisk) {
-            const disk = files.readForBoundedVisit ? files.readForBoundedVisit(path, limit, false) : files.readRegularDisk!(path, limit);
-            if (disk) budget -= disk.bytes;
-            return disk;
-          }
-          const text = files ? files.readRegular(path, limit) : Ed.Store.get(path);
-          if (text !== null) {
-            const size = byteLength(text, limit);
-            if (size > limit) throw new Error('file exceeds the layout read limit');
-            budget -= size;
-          }
-          return text;
-        });
-      }
-    } catch (e) {
-      if (L.isQuit(e)) throw e;
-      why = e instanceof Error ? e.message : Ed.errorText(e);
+    if (b.excerpt || b.excerptList || b.shared) continue;
+    if (b.file) files.set(b.file, b);
+    else {
+      if (!names || names.get(b) === b.name) privateBuffers.set(b.name, b);
+      if (sameRuntime && typeof b.id === 'number') privateBuffers.set(b.id, b);
     }
-    if (!b) {
-      b = placeholders.get(key) ?? Ed.tabs.newGenerated(`${name} [unavailable]`);
-      missing.set(b, r);
-      if (excerptUnavailable) b.readOnly = true;
-      warnings.push(`${name}: ${why}; ${b.modified ? 'kept the unsaved buffer' : 'opened an empty buffer'}`);
+  }
+  const receipt = new SavedRefs(token);
+  const resolve = (r: BufferRef) => {
+    if (r.kind === 'buffer') return privateBuffers.get(r.id ?? r.name);
+    if (r.kind === 'file') return files.get(r.name);
+    const b = r.kind === 'shared' && Ed.sync.buffers.get(r.name);
+    return b && Ed.bufferLive(b) && identifies(r, b) ? b : undefined;
+  };
+  const missingHistory = new Set<string>();
+  const history = (refs: BufferRef[]) => {
+    if (!refs.length) return [];
+    const buffers: EdBuffer[] = [], facts: [EdBuffer, BufferRef][] = [];
+    for (const ref of refs) {
+      const b = resolve(ref);
+      if (b) { buffers.push(b); facts.push([b, ref]); } else missingHistory.add(ref.name);
     }
-    buffers.set(key, b);
-    return b;
+    if (facts.length) receipt.slots.set(buffers, facts);
+    return buffers;
   };
-  const reopenList = async (refs: BufferRef[]) => {
-    const result: EdBuffer[] = [];
-    for (const r of refs) result.push(await reopen(r));
-    return result;
-  };
-  const tabs: EdTab[] = [];
-  for (const t of layout.tabs) {
-    const windows: EdWindow[] = [];
-    const build = async (n: Node): Promise<EdWindowNode> => {
-      if ('split' in n) {
-        const children: EdWindowNode[] = [];
-        for (const child of n.children) children.push(await build(child));
-        return new Ed.Split(n.split, children);
-      }
-      const b = await reopen(n.buffer), w = new Ed.Window(b);
-      w.pt = Math.min(n.point, b.rope.length);
-      w.start = Math.min(n.start, b.rope.length);
-      w._hs = n.hscroll;
-      w.prev = await reopenList(n.previous);
-      windows.push(w);
-      return w;
-    };
-    const wroot = await build(t.root);
-    tabs.push({ wroot, sel: windows[t.selected], buffers: await reopenList(t.history), winHistory: [], winFuture: [], name: t.name, project: t.project });
+  let missingLeaves = false;
+  const leaves: SchemeValue[][] = [];
+  const tabs = layout.tabs.map((t): SchemeValue[] => {
+    let i = 0, selected: SchemeValue = false;
+    function node(n: Node): SchemeValue[] {
+      if ('split' in n) return [n.split, n.children.map(node)];
+      const b = resolve(n.buffer);
+      if (!b) missingLeaves = true;
+      const leaf = [n.buffer.name, b || false, b ? 1 + Ed.clampPoint(b, n.point) : 1,
+        b ? 1 + Ed.clampPoint(b, n.start) : 1, n.popup ?? false, [n.hscroll, history(n.previous)]];
+      leaves.push(leaf);
+      if (b) receipt.slots.set(leaf, [[b, n.buffer]]);
+      if (i++ === t.selected) selected = leaf;
+      return leaf;
+    }
+    const root = node(t.root);
+    return [false, selected, root, [t.name || false, t.project || false, history(t.history)]];
+  });
+  // The checked decoder already holds the entire candidate. When every pane
+  // resolves and fits, Scheme can publish it without walking it a second time.
+  const intact = !missingLeaves && Ed.frameLayouts.allFit(token, tabs);
+  if (intact) {
+    for (const leaf of leaves) leaf[0] = false;
+    tabs.forEach((tab, i) => { tab[1] = layout.tabs[i].selected; });
   }
-  if (frame !== E.implicit && !E.frames.includes(frame as EdFrame)) {
-    Ed.tabs.collectGenerated();
-    return false;
-  }
-  checkFrame();
-  Ed.tabs.replace(frame, tabs, layout.selected);
-  if (warnings.length) Ed.withFrame(frame, () => Ed.message(warnings.join('; ')));
-  return true;
+  return [layout.selected, tabs, Array.from(missingHistory), missingLeaves, receipt, intact];
 }
-
-CMD('layout-save', 'sSave layout as: ', 'NAME', 'Save the frame’s tabs, splits and file positions as NAME.', ([name]: SchemeValue[]) => {
-  put(nameKey(name), capture());
-  Ed.message(`Saved layout ${String(name).trim()}`);
-  return false;
-});
-CMD('layout-restore', async () => {
-  const choices = names();
-  if (!choices.length) signal('user-error', 'No saved layouts');
-  return [await Ed.readMini('Restore layout: ', '', () => choices, { kind: 'layout', require: true })];
-}, 'NAME', 'Restore a saved layout by name, replacing this frame’s tabs.', async ([name]: SchemeValue[]) => {
-  Ed.tabs.requireIdle(E.frame || E.implicit);
-  const text = get(nameKey(name));
-  if (text === null) return signal('user-error', `No layout named ${name}`);
-  await install(decode(text));
-  return false;
-});
-
-CMD('%layout-restore-startup', '', '', 'Restore the queued startup layout.', async () => {
-  const request = startup;
-  startup = undefined;
-  if (!request) return false;
-  try { request.resolve(await install(request.decoded)); }
-  catch (e) { request.reject(e); }
-  return false;
-});
+D('%saved-layout-names', '', 'Names of stored layouts.', (args: SchemeValue[]) => { arity(args, 0, '%saved-layout-names'); return names(); });
+D('%saved-layout-read', 'NAME TOKEN', 'Decode metadata and resolve live buffer identities in bulk. #f requests the current session.', load);
+D('%saved-layout-write!', 'NAME TOKEN ACTIVE TABS', 'Store captured normal tabs. #f denotes the current session.', save);
 
 /* Reversible, case-insensitive-filesystem-safe key. Chunks keep each path component short. */
 function sessionKey(source?: string) {
@@ -350,30 +288,31 @@ function sessionKey(source?: string) {
   for (const byte of new TextEncoder().encode(source)) hex += byte.toString(16).padStart(2, '0');
   return `sessions/${hex.match(/.{1,96}/g)!.join('/')}/session`;
 }
+function layoutChanged() { if (session) session.ready = true; }
 async function start(source?: string, restore = true) {
   const active = { source, key: sessionKey(source), ready: false };
   if (!session) host.onSuspend(() => {
-    if (session?.ready && truthy(L.get('layout-restore-last-session')) && (E.frame || E.implicit).wroot) put(session.key, capture());
+    if (session?.ready && truthy(L.get('layout-restore-last-session')) && (E.frame || E.implicit).wroot) {
+      try { L.resetOps(); L.call('saved-layout--save', [false]); }
+      catch (e) { Ed.message(`Cannot save last session: ${Ed.errorText(e)}`); }
+    }
   });
   session = active;
 
   try {
     if (restore && truthy(L.get('layout-restore-last-session'))) {
-      const text = get(active.key) ?? (source ? get('session-edwind') : null);
-      if (text !== null) {
-        const decoded = decode(text);
-        if (decoded.layout.source === source) {
-          const { promise, resolve, reject } = Promise.withResolvers<boolean>();
-          startup = { decoded, resolve, reject };
-          // Own the command queue while asking for paths, just as interactive restore does.
-          Ed.unreadKeys(['<cmd:%layout-restore-startup>']);
-          return await promise;
-        }
-      }
+      L.resetOps();
+      const restored = truthy(L.call('saved-layout--restore', [false]));
+      active.ready = true; // Includes "no saved session".
+      return restored;
     }
-  } catch (e) { Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender(); }
-  finally { active.ready = true; }
+    active.ready = true;
+  } catch (e) {
+    // Keep existing state until a user layout change or an explicit save supersedes it.
+    active.ready = false;
+    Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender();
+  }
   return false;
 }
-Ed.layouts = { start };
+Ed.layouts = { start, changed: layoutChanged, verifier };
 })();
