@@ -382,6 +382,8 @@ in
     "display.test.mts"
     "inline-images.test.mts"
     "window-layouts.test.mts"
+    "frame-layout.test.mts"
+    "winner-layout.test.mts"
     "widgets-parser.test.mts"
     "widget-display.test.mts"
     "widgets.test.mts"

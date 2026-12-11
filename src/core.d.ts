@@ -1363,7 +1363,7 @@ interface EdSearchPaint {
 
 /* Ed.winConfig: the window tree as it was, for restoreWinConfig */
 type EdWinConfig =
-  | { dir?: undefined; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
+  | { dir?: undefined; windowId: number; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
   | { dir: 'h' | 'v'; children: EdWinConfig[] };
 /* A rendered line (renderBuffer): offset O, length N, classes CL, its HTML or its runs and text. */
 interface EdRenderedLine {
@@ -1729,6 +1729,7 @@ interface EdApi {
   Frame: EdFrameConstructor;
   FrameState: EdFrameStateConstructor;
   makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts): EdFrame;
+  frameLive(value: SchemeValue): value is EdFrame;
   selectFrame(f: EdFrame): EdFrame;
   deleteFrame(f: EdFrame): boolean;
   onFrameEvent(fn: (ev: EdFrameEvent) => void): () => void;
@@ -2053,6 +2054,8 @@ interface EdApi {
   deleteWindow(w: EdWindow): void;
   discardWindowState(w: EdWindow): void;
   deleteOtherWindows(w: EdWindow): void;
+  viewStart(w: EdWindow): number;
+  restoreViewStart(w: EdWindow, gap: number): void;
   winConfig(): EdWinConfig;
   restoreWinConfig(cfg: EdWinConfig): void;
   saveWinConfig(): void;

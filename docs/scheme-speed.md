@@ -1193,3 +1193,22 @@ away from the beginning. `gj`/`gk` still time the final key of the sequence.
 
 Consecutive traversal does not reset point or viewport between keys. It
 asserts the final caret offset and unchanged text.
+
+## Frame layout: winner history
+
+Single-key dispatch through idle, **p95 milliseconds** (20th of 21 samples,
+after four warmups per command). Node 24.22.3, Linux x64; workers off.
+
+| Windows | Winner undo, direct | Undo, generator | Winner redo, direct | Redo, generator |
+|---:|---:|---:|---:|---:|
+| 2 | 3.057 | 3.120 | 0.645 | 0.791 |
+| 20 | 3.830 | 3.740 | 2.152 | 1.733 |
+| 200 | 8.950 | 11.492 | 11.804 | 9.826 |
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/scheme-frame-layout-bench.mts direct`
+and repeat with `gen`. Undo and redo alternate between two balanced trees
+with exactly the indicated number of windows, transposed split directions,
+reversed buffer order and different selections. Timing includes drawing all
+panes on the 120×40 model frame, not OS presentation. Every sample checks the
+tree, buffers, points, starts, selection and drawn window IDs outside the
+clock. All twelve measured p95s were below 16 ms.

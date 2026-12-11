@@ -91,6 +91,43 @@ only to an active linked comparison, which already bounds viewport work.
 `read-clipboard SELECTION [CHANGED?]` can ignore the last text the editor
 wrote; this adds only a text comparison and does not change clipboard grants.
 
+### Live frame layouts
+
+`(frame-layout frame limit)` returns `#(token plan)`. Use `(selected-frame)`
+for the current frame (`#f` only in a frameless runtime). An inactive frame can
+be inspected without selecting it. `limit` is an exact integer from 1 to 1024:
+each tab and each leaf window costs one. The host counts before constructing
+the snapshot. Capture is O(tabs + windows); the maximum split depth is 64.
+
+| Version 1 vector | Fields |
+|---|---|
+| Plan | `#(1 active-tab tabs receipt)`; `tabs` is a nonempty vector; normally `receipt` is `#f`. |
+| Tab | `#(origin selected-leaf root)`; `origin` is a tab index in the captured frame, or `#f` for a new tab. |
+| Split | `#("h" children)` or `#("v" children)`, at least two children in display order. |
+| Leaf | `#(window buffer point start popup?)`; `#f` for a new window, otherwise a captured window of this tab. |
+
+Tab and leaf indices start at **zero**; selected leaves are numbered in display
+order within their tab. Point and the first shown text position (including a
+wrapped subrow) are **one-based** accessible buffer gaps. Buffer handles are
+live objects, never filenames or names to look up.
+
+`(frame-layout-apply! token plan)` requires the originating frame to be current,
+with no minibuffer edit. It checks the input generation and every tab, split,
+window, displayed buffer revision, point, start and selection against private
+capture data. Editing the plan cannot edit those checks. The new tree must fit
+the same limit; duplicate identities, invalid indices, dead buffers, and
+removing or rebinding a dedicated window are refused. Linked comparison tabs
+keep their own panes. Success consumes the token, installs the layout and runs
+`window-configuration-change-hook` once. Neither operation visits files.
+Failures signal `stale-layout`, `invalid-layout`, `layout-limit`,
+`dedicated-window` or the argument/minibuffer error without publishing.
+
+`%layout-history-entry` reads (without popping) the active tab's `undo` or `redo`
+entry as `#(selected-leaf root receipt)`, or `#f`. Passing its receipt with
+that tree commits the corresponding history change in the same swap. A fresh
+history read can substitute the selected window's live buffer for a killed one;
+a plan already naming the killed object cannot install it.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.

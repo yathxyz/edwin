@@ -1016,8 +1016,10 @@ H.postCommand = (def, b, failed) => {
     const abort = get(c.cmd, 'evil-repeat') === intern('abort');
     if (!failed && !abort && (replay || c.keys.length) && Ed.changedSince(c.buf, c.startVer)) E.dotLast = replay ?? finishDot(c);
   }
-  if (cs === 'normal' || cs === 'motion') clampNormal(E.current);
-  if (cs === 'visual') E.current.pt = Ed.clampPoint(E.current, graphemeEdge(E.current, E.current.pt, false));
+  // A refused command did not place point. In particular a layout restore that
+  // lost its buffer during a prompt must not normalize the old window's point.
+  if (!failed && (cs === 'normal' || cs === 'motion')) clampNormal(E.current);
+  if (!failed && cs === 'visual') E.current.pt = Ed.clampPoint(E.current, graphemeEdge(E.current, E.current.pt, false));
   if (cs === 'visual' && E.current.mark === null) setState(E.current, 'normal');
   if (fenceModal?.owner === b && E.current === b && !isFenceModal(b)) fenceModal = null;
   E.blockCols = null;

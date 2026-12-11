@@ -48,7 +48,7 @@ ${files(['runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core'])}
   const { Ed, EdFileCodec, EdFuzzy, EdUndoTree } = globalThis;
   if (modal) {
     globalThis.EdBabelCore = embedBabel;
-${files(['editor-prims', 'evil-core', 'evil-ex', 'search-matches', 'markdown', 'window-tabs'])}
+${files(['editor-prims', 'evil-core', 'evil-ex', 'search-matches', 'markdown', 'window-tabs', 'frame-layout'])}
   }
   var EvilCore = globalThis.EvilCore;
 }
