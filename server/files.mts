@@ -564,6 +564,18 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
           if (existing) fs.renameSync(stage, target);
           else if (!tryExclusiveRename(stage, target)) { fs.linkSync(stage, target); linked = true; }
           committed = true;
+          if (windows && linked) {
+            // NTFS can finish updating link metadata when the handle opened by
+            // the removed name closes. Pin the published name before retiring
+            // the stage handle, so nlink/ctime below describe the surviving link.
+            const stageFd = fd;
+            fd = fs.openSync(target, 'r');
+            try {
+              const s = fs.fstatSync(fd, { bigint: true });
+              if (!s.isFile() || s.dev !== owner.dev || s.ino !== owner.ino)
+                throw new Error('published hard link is not the staging file');
+            } finally { fs.closeSync(stageFd); }
+          }
           if (linked) {
             if (!checkedSaves) checkStageDir();
             const link = fs.lstatSync(stage, { bigint: true });
@@ -575,7 +587,7 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
           const result = fs.fstatSync(fd, { bigint: true }), entry = entryRevision(result);
           if (result.nlink !== 1n || result.size !== staged.size || result.mtimeNs !== staged.mtimeNs ||
               permissions(staged) !== permissions(result))
-            throw new Error('could not verify the written entry');
+            throw new Error(`could not verify the written entry (staged ${entryRevision(staged)}, published handle ${entry})`);
           // Rename/link necessarily changes ctime. Verify the bytes before accepting that
           // new metadata, rather than pairing another writer's content with our digest.
           yield* verify(result);
@@ -591,8 +603,9 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
     checkDir();
     if (!windows) yield { op: 'sync', fd: syncFd! };
     checkDir();
-    if (entryRevision(fs.lstatSync(target, { bigint: true })) !== saved.revision.entry)
-      throw new Error('could not verify the written entry');
+    const named = entryRevision(fs.lstatSync(target, { bigint: true }));
+    if (named !== saved.revision.entry)
+      throw new Error(`could not verify the written entry (published handle ${saved.revision.entry}, final name ${named})`);
     return saved;
   }, true, portableSave(kind), sync ?? true); } catch (e) {
     if (committed) throw new SaveCommittedError(`${real}: file written; durability or final state unconfirmed (${e.message}); revert to reconcile`, { cause: e });
