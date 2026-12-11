@@ -44,13 +44,18 @@ const files = {
   write(n: string, t: string) { fs.writeFileSync(resolve(n), t); },
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
-  async projectFiles(dir: string | null, publish: (names: string[], count: number) => void) {
+  async projectFiles(dir: string | null, publish: (names: string[], count: number, revisions?: string[]) => void,
+                     _register: unknown, _discover = false, checked = false) {
     const root = resolve(dir ?? CWD);
     let count = 0;
     for await (const entry of await fs.promises.opendir(root, { recursive: true })) {
-      if (entry.isFile()) publish([files.label(path.join(entry.parentPath, entry.name))], ++count);
+      if (!entry.isFile()) continue;
+      const name = path.join(entry.parentPath, entry.name);
+      if (checked) publish([name], ++count, [directoryId(await fs.promises.stat(name, { bigint: true }))]);
+      else publish([files.label(name)], ++count);
     }
     projectListed?.();
+    if (checked) return { root, rootIdentity: directoryId(await fs.promises.stat(root, { bigint: true })) };
   },
   exists: (n: string) => fs.existsSync(resolve(n)),
   /* a file's stamp, null for a directory, as host-native.ts: global-auto-revert-mode looks where there is one */
@@ -784,10 +789,15 @@ test('the palette and project grep use the selected Dired directory, not the wor
   assert.deepEqual(Ed.miniCandidates(), [`f:~/other/scope/nested/inside-scope.txt`]);
   await keys('C-g');
   const previous = Ed.host.files;
-  Ed.host.files = { ...previous, async readForVisit(name: string) {
+  Ed.host.files = { ...previous, async readForVisit(name: string, _register: unknown, _coding: unknown, _known: unknown,
+                                                   guard: { root: string; rootIdentity: string; revision: string }) {
     const fd = await fs.promises.open(resolve(name), 'r');
     try {
-      const stat = await fd.stat({ bigint: true }), rope = new (cur().rope.constructor)(await fd.readFile('utf8'));
+      const stat = await fd.stat({ bigint: true });
+      assert.equal(guard.root, at(dir));
+      assert.equal(guard.rootIdentity, directoryId(await fs.promises.stat(at(dir), { bigint: true })));
+      assert.equal(guard.revision, directoryId(stat));
+      const rope = new (cur().rope.constructor)(await fd.readFile('utf8'));
       return { rope, revision: directoryId(stat), format: { encoding: 'utf-8', eol: 'lf', bom: false, binary: false } };
     } finally { await fd.close(); }
   } };
