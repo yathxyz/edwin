@@ -1081,13 +1081,12 @@ test('without a local process runner or edwind, Brain reports its transport opti
   from.pt = from.text.indexOf('held.md');
   await ed.keys('RET');
   assert.equal(ed.E.current.name, 'held.md'); assert.equal(lineAt(), '## File Destination');
-  const d = new Date(), day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  const daily = `daily/${day}.md`;
+  const dailyCalls = count();
   await ed.keys('SPC n r d t');
-  for (let i = 0; i < 200 && ed.E.current.name === 'held.md'; i++) await new Promise(r => setTimeout(r, 5));
-  const dailyText = ed.Ed.Store.get(daily);
-  assert.match(dailyText, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "[^"\\n]+"\\ntags: \\[\\]\\n---\\n\\n## \\d\\d:\\d\\d\\n\\n$`));
-  assert.equal(ed.E.current.name, daily); assert.equal(ed.point(), dailyText.length - 1);
+  for (let i = 0; i < 200 && count() === dailyCalls; i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(count(), dailyCalls + 1, 'a Brain daily needs the Brain transport');
+  assert.equal(ed.E.current.name, 'held.md', 'a failed visit leaves the current note alone');
+  assert.ok(!ed.Ed.Store.list().some((f: string) => f.startsWith('daily/')), 'no local daily is created');
   const n = count();
   await ed.keys('SPC m a a');
   for (let i = 0; i < 200 && count() === n; i++) await new Promise(r => setTimeout(r, 5));

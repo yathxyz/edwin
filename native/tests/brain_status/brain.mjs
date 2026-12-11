@@ -63,7 +63,20 @@ const save = (value, invalid = false) => {
 const byId = id => nodes.find(n => n.id === id) || refuse('Unknown fixture reference: ' + id);
 const from = option('from');
 const open = n => n.kind === 'task' && !['done', 'cancelled'].includes(n.props.state);
-if (command === 'whoami') out({ actor_name: 'Fixture User', trust: 'owner' });
+if (command === 'whoami') out({ actor_name: 'Fixture User', trust: 'owner', hiding: existsSync('journal-cleared') ? { prv: 'Only this fixture' } : {} });
+else if (command === 'journal' && sub === 'list') {
+  const [day] = positional, end = option('to') ?? day, limit = Number(option('limit'));
+  if (!day || !Number.isInteger(limit) || limit < 1 || limit > 200) refuse('Invalid journal query');
+  const entries = nodes.filter(n => n.props.journal && n.props.journal.date >= day && n.props.journal.date <= end)
+    .map(n => ({ id: n.id, title: n.title, revision: n.revision, tags: n.tags, ...n.props.journal,
+      occurred_at: n.props.journal.date + 'T00:00:00Z', snippet: 'Journal list snippet' }));
+  out({ entries: entries.slice(0, limit), next_cursor: null });
+} else if (command === 'journal' && sub === 'add') {
+  if (option('body-file') !== '-') refuse('Use stdin for journal text');
+  const [date] = positional, tz = option('tz'), n = note('00000000-0000-4000-8000-000000000033', date, readFileSync(0, 'utf8'));
+  n.tags = many('tag'); n.props.journal = { date, tz };
+  nodes.push(n); save({ id: n.id, revision: n.revision });
+}
 else if (command === 'agenda') {
   const hasDate = (n, pred) => ['due', 'scheduled'].some(k => n.props[k] && pred(n.props[k].slice(0, 10)));
   const today = nodes.filter(n => open(n) && (hasDate(n, d => d === from) || n.id === 'today-id'));

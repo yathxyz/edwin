@@ -17,6 +17,11 @@
   more). From the source, `flymake-goto-next-error` and `flymake-goto-prev-error`
   step between diagnostics without opening a list.
 
+- **Brain daily journal.** `SPC n r d t` opens today's private Markdown entry,
+  ready to type. Browsing an empty day creates nothing until you save text.
+  Notes and tasks made from private journal selections inherit their hiding
+  tags. If a day has multiple visible entries, the mode line says so.
+  `SPC n j j` still opens the separate file journal.
 
 ## 0.9.0
 

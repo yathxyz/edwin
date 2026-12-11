@@ -759,7 +759,7 @@ in
   # and opening a node; the backlinks window; id: and title links; a new note and a daily made on disk through
   # edwind. Held notes are edited with a notes token and a revision check; tests cover creation and stale saves.
   # Tasks use the read and task tokens; the agenda's views and keys; task capture, edit, clashes and refusals.
-  edit-brain = suite "brain" [ "brain.test.mts" ];
+  edit-brain = suite "brain" [ "brain.test.mts" "journal-write-replies.test.mts" ];
 
   # pi agents in chat notes (server/agent.mts, scm/pi.scm): the agent loop, a tool after a yes, a no, the saved
   # session, and a switch of provider mid-session.

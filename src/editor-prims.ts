@@ -1,6 +1,6 @@
 /* Lmacs primitives: the editor as seen from Lisp, plus the built-in commands and startup. */
 interface EdApi {
-  pushKill(text: string): void;
+  pushKill(text: string, buffer?: EdBuffer): void;
   splitsEditingUnit(t: EdText, pos: number): boolean;
   emacsSearchSource(source: string): string;
 }
@@ -57,7 +57,7 @@ defEdit('call-with-checked-text-write', 'THUNK', 'Abort an enclosing mapped edit
 const getter = L.magic;
 
 /* ---------- variables that reflect editor state ---------- */
-getter('kill-ring', () => listOf(E.killRing.slice()), v => { E.killRing = arr(v).filter((s): s is string => typeof s === 'string'); });
+getter('kill-ring', () => listOf(Ed.yankState().killRing.slice()), v => { Ed.yankState().killRing = arr(v).filter((s): s is string => typeof s === 'string'); });
 getter('this-command', () => E.thisCommand, v => { E.thisCommand = v; });
 getter('last-command', () => E.lastCommand, v => { E.lastCommand = v; });
 getter('current-prefix-arg', () => E.prefixArg ?? false, null, 'The raw prefix argument of this command.');
@@ -803,13 +803,13 @@ D('region-active-p', '', 'Non-nil if the region is active.', () => bool(cur().ma
 alias('use-region-p', 'region-active-p');
 D('deactivate-mark!', '', 'Deactivate the mark without changing its position.', () => { cur().markActive = false; return false; });
 D('activate-mark', '', 'Activate the mark.', () => { const b = cur(); if (b.mark !== null) { b.markActive = true; E.keepMark = true; } return false; });
-Ed.pushKill = (text: string) => {
-  const ring = E.killRing, limit = 60;
+Ed.pushKill = (text: string, b = cur()) => {
+  const state = Ed.yankState(b), ring = state.killRing, limit = 60;
   if (ring.length >= limit) ring.length = limit - 1;
-  ring.unshift(text); E.killIdx = 0;
+  ring.unshift(text); state.killIdx = 0;
 };
 function toClipboard(b: EdBuffer, s: string) {
-  if (!globalThis.EdCursors?.secondary()) Ed.afterTextPublication(b, () => host.setClipboard(s));
+  if (Ed.yankState(b) === E && !globalThis.EdCursors?.secondary()) Ed.afterTextPublication(b, () => host.setClipboard(s));
 }
 function setKill(f: (b: EdBuffer) => void) {
   const b = cur();
@@ -819,17 +819,18 @@ function setKill(f: (b: EdBuffer) => void) {
 }
 D('kill-new', 'STRING', 'Make STRING the latest kill.', ([s]) => {
   const text = str(s);
-  return setKill(b => { Ed.pushKill(text); toClipboard(b, text); });
+  return setKill(b => { Ed.pushKill(text, b); toClipboard(b, text); });
 });
 D('kill-append', 'STRING BEFORE-P', 'Append STRING to the latest kill (prepend if BEFORE-P).', ([s, before]) => {
   const text = str(s);
   return setKill(b => {
-    if (!E.killRing.length) Ed.pushKill(text);
-    else E.killRing[0] = truthy(before) ? text + E.killRing[0] : E.killRing[0] + text;
-    toClipboard(b, E.killRing[0]);
+    const ring = Ed.yankState(b).killRing;
+    if (!ring.length) Ed.pushKill(text, b);
+    else ring[0] = truthy(before) ? text + ring[0] : ring[0] + text;
+    toClipboard(b, ring[0]);
   });
 });
-D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { if (!E.killRing.length) signal('error', 'Kill ring is empty'); return E.killRing[((num(n) % E.killRing.length) + E.killRing.length) % E.killRing.length]; });
+D('current-kill', 'N', 'The Nth most recent kill.', ([n]) => { const ring = Ed.yankState().killRing; if (!ring.length) signal('error', 'Kill ring is empty'); return ring[((num(n) % ring.length) + ring.length) % ring.length]; });
 D('%list-kill-line-end', 'COUNT', 'Natural endpoint of kill-line in a list, or #f outside a list.', ([count]) => {
   const b = cur(), n = L.absent(count) ? null : num(count);
   const r = Ed.resolveListLineRange(b, (t, offset) => {
@@ -854,19 +855,19 @@ D('after-mapped-edit!', 'THUNK', 'Run THUNK after a successful mapped text comma
   return false;
 });
 
-D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring.', () => E.killRing.length);
-getter('kill-ring-index', () => E.killIdx, v => { E.killIdx = num(v); });
+D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring.', () => Ed.yankState().killRing.length);
+getter('kill-ring-index', () => Ed.yankState().killIdx, v => { Ed.yankState().killIdx = num(v); });
 D('%push-kill!', 'TEXT', 'Remember TEXT in the current kill ring without writing to the clipboard.', ([text]) => { Ed.pushKill(str(text)); return false; });
 
-const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION [CHANGED?]', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable. CHANGED? ignores a clipboard that still matches the editor’s last write.', ([selection, changed]) =>
-  clipboardText(selection, changed, false) as SchemeValue);
-function clipboardText(selection: SchemeValue, changed: SchemeValue, suspend: boolean) {
-  const clipboard = E.frame?.backend?.clipboard;
+const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION [POLICY]', 'Read a native selection, or #f if unavailable. #t ignores the editor’s last write; yank uses the buffer’s kill ring when it is isolated.', ([selection, policy]) =>
+  clipboardText(selection, policy, false) as SchemeValue);
+function clipboardText(selection: SchemeValue, policy: SchemeValue, suspend: boolean) {
+  const clipboard = E.frame?.backend?.clipboard, implicit = policy === intern('yank');
   const name = selection === intern('clipboard') ? 'clipboard' : selection === intern('primary') ? 'primary' :
     signal('wrong-type-argument', 'Expected clipboard or primary', selection);
-  if (!clipboard || name === 'primary' && !clipboard.primary) return false;
+  if (!clipboard || name === 'primary' && !clipboard.primary || implicit && Ed.yankState() !== E) return false;
   if (!suspend) return signal('cannot-block', 'Reading the native clipboard requires a cooperative command');
-  return Ed.display.readClipboard(name, text => text && (!truthy(changed) || text !== Ed.host.clipboard) ? text : false);
+  return Ed.display.readClipboard(name, text => text && (implicit || !truthy(policy) || text !== Ed.host.clipboard) ? text : false);
 }
 readClipboard.gen = function* ([selection, changed]) {
   const text = clipboardText(selection, changed, L.S.canSuspendHere());

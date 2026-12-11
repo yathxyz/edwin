@@ -557,7 +557,8 @@ the active identity and clearance and `M-x brain-logout` to sign out. These comm
 Brain client that supports the respective subcommand. Edwin does not store a copy of the token.
 
 Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
-UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
+UTF-8 stdout are refused. Ordinary CLI timeouts may include a short stderr
+excerpt; journal diagnostics do not quote the service response.
 
 The visible agenda refreshes automatically. With the standard CLI, standalone open tasks
 use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTTP) and
@@ -568,6 +569,10 @@ use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTT
 The Node prompt also accepts Brain task references such as `task:20261201-151207`
 and legacy references such as `task:45`.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
+`SPC n r d t` opens today's [Brain journal](docs/markdown.md#links-notes-and-tasks)
+for writing; the first nonblank save requires clearance for `journal-hiding-tag`
+(default `"prv"`). The standard native Brain connection can use HTTP directly;
+custom CLI adapters must accept journal Markdown on stdin (`--body-file=-`).
 `SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
 one directly. All three work in standalone `edwin` and in attached frames; `C-c C-c` submits
 the capture and `C-c C-k` discards it. CLI note creation uses `brain-note-tags`:

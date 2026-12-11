@@ -207,6 +207,15 @@ or queued page; it neither installs a foreground quit handler nor retires
 other tasks on the same connection. Resume with `#(cursor task)`. A foreground
 reader can take over a cursor from its still-live background owner. Display
 code checks its own input/echo ownership before publishing a late page.
+### Brain journal
+
+`(%brain-journal-visit DATE 'day)` resolves the date expression (for example
+`"today"` or `"2026-03-01"`) in the local zone before the lookup. A skipped
+civil date signals `user-error`. With `#f` and `'previous` or `'next`, it
+navigates from the current journal entry. The request uses the configured Brain identity, reads at most
+200 rows per page, and never creates an entry. It checks the originating
+frame, tab, window and buffer before showing the result. An unsupported
+journal or unavailable identity signals `user-error` without visiting a file.
 
 ## Running the contract
 

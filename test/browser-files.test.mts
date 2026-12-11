@@ -219,6 +219,39 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [null, 'unnamed draft', true]);
 });
 
+test('browser crash recovery excludes Brain journal drafts and editable conflict comparisons', { timeout: 30000, skip: !web }, async t => {
+  const { evaluate } = await editor(t);
+  const records = await evaluate(`(async () => {
+    const day = '2031-12-10', id = '9142d95c-20a8-452b-bc5a-d7292a70ed36';
+    const entry = { id, kind: 'note', title: 'Private recovery fixture', body: 'Private baseline', tags: ['journal', 'prv'],
+      props: { journal: { date: day, tz: 'UTC' } }, revision: 1 };
+    Ed.sync.started = true;
+    Ed.sync.call = async ({ cmd }) => {
+      if (cmd === 'brain-journal-list') return { value: { entries: [{ id, date: day }], next_cursor: null } };
+      if (cmd === 'brain-journal-whoami') return { value: { hiding: { prv: 'fixture' } } };
+      if (cmd === 'brain-journal-node') return { value: entry };
+      if (cmd === 'brain-note-set' || cmd === 'brain-journal-set') return {
+        error: { condition: 'brain-note-conflict', report: 'Changed', currentBody: 'Private comparison contents' } };
+      throw new Error('Unexpected journal fixture command');
+    };
+    await L.call('dailies-goto-date', [day]);
+    const source = Ed.E.current;
+    Ed.insertText(source, 'Private unsaved draft'); ++entry.revision; entry.body = 'Private comparison contents';
+    try { await L.call('save-buffer', []); } catch { /* expected revision conflict */ }
+    const comparison = Ed.windowList().find(w => w.buffer !== source && w.buffer.text === entry.body)?.buffer;
+    if (!comparison) throw new Error('No journal conflict comparison to edit');
+    comparison.readOnly = false; Ed.insertText(comparison, 'Private merge text');
+    const other = Ed.getBufferCreate('Ordinary recovery control'); Ed.insertText(other, 'Public recovery control');
+    await EdBrowserRecovery.flush();
+    const db = await new Promise(resolve => { const r = indexedDB.open('edwin-recovery'); r.onsuccess = () => resolve(r.result); });
+    try { return await new Promise(resolve => { const r = db.transaction('drafts').objectStore('drafts').getAll();
+      r.onsuccess = () => resolve(r.result); }); }
+    finally { db.close(); }
+  })()`);
+  assert.ok(records.some((r: { text: string }) => r.text === 'Public recovery control'));
+  assert.doesNotMatch(JSON.stringify(records), /Private (baseline|recovery fixture|unsaved draft|comparison contents|merge text)/);
+});
+
 test('phone import and confirmed download use real gestures', { timeout: 30000, skip: !web }, async t => {
   const { dir, call, evaluate, until, tap, buffer, echo, reload, find } = await editor(t, true);
   const fixture = join(dir, 'profile', 'from-device.txt'), downloaded = join(dir, 'from-device.txt');

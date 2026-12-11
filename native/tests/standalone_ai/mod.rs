@@ -223,6 +223,47 @@ fn standalone_ai_agent_reviews_scoped_edits_before_execution() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn standalone_journal_pins_clearance_through_the_private_write_only() {
+    let provider = Provider::start("standalone-journal-credential", false);
+    let init = provider.home.join("config/edwin/init.scm");
+    std::fs::write(&init, read(&init) + r#"
+(set! journal-hiding-tag "fixture-private")
+(define-command (fixture-open-journal) (dailies-goto-date "2032-01-03"))
+(define-command (fixture-next-journal) (dailies-goto-date "2032-01-04"))
+(define-command (fixture-edit-journal)
+  (erase-buffer)
+  (insert "Guarded native edit.\n")
+  (save-buffer))
+(define-command (fixture-write-journal)
+  (erase-buffer)
+  (insert "Only the synthetic Brain receives this.\n")
+  (save-buffer))
+"#).unwrap();
+    // brain_editor configures a recognized CLI name at a path with no executable.
+    let mut t = provider.brain_editor();
+    t.ready().resize(118, 32);
+    t.keys_until("\x1bxfixture-open-journal\r", b"2032-01-03");
+    std::fs::write(provider.home.join("rotate-journal-token"), "").unwrap();
+    t.keys_until("\x1bxfixture-write-journal\r", b"Saved Brain journal: 2032-01-03");
+    let write = provider.brain_requests().into_iter()
+        .find(|r| r["path"] == "/v1/journal" && !r["body"].is_null()).unwrap();
+    assert_eq!(read(provider.home.join("brain-token")), "different-fixture-token\n");
+    let body = &write["body"];
+    assert!(body["tz"].as_str().is_some_and(|tz| !tz.is_empty()));
+    assert_eq!(body, &json!({ "date": "2032-01-03", "tz": body["tz"],
+        "body": "Only the synthetic Brain receives this.\n", "tags": ["journal", "fixture-private"] }));
+    // A later visit must not reuse the previous save's authenticated callback.
+    t.keys_until("\x1bxfixture-next-journal\r", b"HTTP 401");
+    // Restore the writer and edit the still-open entry. No CLI is installed.
+    std::fs::write(provider.home.join("brain-token"), "synthetic-brain-fixture\n").unwrap();
+    std::fs::remove_file(provider.home.join("rotate-journal-token")).unwrap();
+    t.keys_until("\x1bxfixture-edit-journal\r", b"Saved Brain journal: 2032-01-03");
+    let update = provider.brain_requests().into_iter()
+        .find(|r| r["path"] == "/v1/nodes/1bf02e67-e873-4344-b50b-5cb647ab2f18" && !r["body"].is_null()).unwrap();
+    assert_eq!(update["body"], json!({ "body": "Guarded native edit.\n", "expect_revision": 1 }));
+}
+
 fn review_brain(t: &mut Pty, provider: &Provider, prompt: &str) {
     t.keys_until("\x1bxmemory-fixture\r", b"Brain fixture:");
     t.keys_until(&format!("{prompt}\r"), b"M-x ai-review-tool");

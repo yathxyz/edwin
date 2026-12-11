@@ -487,7 +487,7 @@ function selectedFrom(s: Status) {
 }
 
 function enableBodySave(b: EdBuffer, opened: Item) {
-  if (b.brainBody) return;
+  if (b.brainBody || b.brainNote?.journal) return;
   let baseline = opened;
   b.brainBody = { id: opened.id, save() {
     if (b.saving) return signal('user-error', 'Brain save in progress');
@@ -508,22 +508,22 @@ function enableBodySave(b: EdBuffer, opened: Item) {
   } };
 }
 
-function showNoteDraft(n: BrainNode) {
-  const b = cli.openNoteDraft(n);
-  enableBodySave(b, { kind: 'note', id: n.id, title: n.title, tags: n.tags ?? [], revision: n.revision, body: n.body });
-  return b;
-}
-
 async function editBody(s: Status, item: Item) {
   const selected = selectedFrom(s);
-  const existingDraft = cli.draft(item.id);
-  if (existingDraft?.brainBody) { Ed.setWindowBuffer(existingDraft); return; }
+  if (item.kind === 'task') {
+    const existing = cli.draft(item.id);
+    if (existing?.brainBody) { Ed.setWindowBuffer(existing); return; }
+  }
   const n = await cli.node(item.id);
   if (!selected()) return;
   if (n.id !== item.id || !Number.isSafeInteger(n.revision)) return signal('user-error', 'Brain did not return this item and its revision');
   if (item.kind === 'note') {
     if (n.props && Object.hasOwn(n.props, 'sources')) return signal('user-error', 'This note is projected from a file; use RET to visit the source');
-    showNoteDraft(n);
+    const display = await cli.prepareNoteDraft(n);
+    if (!selected()) return;
+    const b = display();
+    if (b.brainNote?.journal) { Ed.scheduleRender(); return; }
+    enableBodySave(b, { kind: 'note', id: n.id, title: n.title, tags: n.tags ?? [], revision: n.revision, body: n.body });
   } else {
     const liveDraft = cli.draft(item.id);
     if (liveDraft) { Ed.setWindowBuffer(liveDraft); Ed.scheduleRender(); return; }
