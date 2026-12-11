@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0
+
 - **Edit live excerpt lists.** Grep hits and reading lists are editable, including
   eligible shared sources in an attached frame. Edit within one excerpt; repeated
   hits update together. Copy and select across hits, but edits cannot cross a
