@@ -10,6 +10,11 @@ import { loadScheme, MODE, SCHEME_SOURCE } from './scheme-load.mts';
 import type { Scheme, SchemeValue, SymObject } from './scheme-load.mts';
 
 type Globals = typeof globalThis & { Scheme: Scheme; schemeSource: string; window: unknown };
+interface ThreadScheme extends Scheme {
+  readonly threadState: object;
+  ThreadState: new (name: string) => object;
+  switchTo(state: object): object;
+}
 const S = loadScheme(MODE);
 const run = (src: string, file?: string) => S.evalString(src, file);
 const ev = (src: string, file?: string) => S.write(run(src, file));
@@ -483,6 +488,92 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(S.stackDepth(), 0, 'restored at the evaluation boundary');
     S.resetStack();
     assert.equal(S.stackDepth(), 0);
+  });
+
+  test('R4.34 inspected and captured locals belong to their invocation', () => {
+    const seen: SchemeValue[][] = [];
+    S.def('%inspect-argument', () => {
+      const frame = S.backtrace().find(f => f.proc.procName === 'observed-argument')!.frame;
+      assert.equal(frame.length, 2);
+      seen.push(frame);
+      frame[1] += 1;
+    });
+    run('(define (observed-argument x) (%inspect-argument) x)');
+    assert.equal(run('(observed-argument 10)'), 11);
+    assert.equal(run('(observed-argument 20)'), 21);
+    assert.deepEqual(seen.map(frame => frame[1]), [11, 21]);
+
+    // A definition through an inspected frame grows the procedure's scope, not the next
+    // invocation's values. Its new local must start unassigned on the next call.
+    assert.equal(ev(`(define latest-frame #f)
+      (define (save-frame x) (set! latest-frame (stack-frame/environment (car (stack-backtrace)))) x)
+      (save-frame 17) (define first-frame latest-frame)
+      (environment-define first-frame 'extra 40)
+      (save-frame 29)
+      (list (eval 'x first-frame) (environment-lookup first-frame 'extra) (eval 'x latest-frame)
+            (guard (e ((unbound-variable? e) 'unassigned)) (environment-lookup latest-frame 'extra)))`), '(17 40 29 unassigned)');
+
+    assert.equal(ev(`(define-syntax later (syntax-rules () ((_ x) (delay x))))
+      (define (delayed x) (later x)) (define (closed x) (lambda () x))
+      (define (saved-env x) (the-environment))
+      (let ((p (delayed 1)) (q (delayed 2)) (f (closed 3)) (g (closed 4))
+            (a (saved-env 5)) (b (saved-env 6)))
+        (list (force p) (force q) (f) (g) (eval 'x a) (eval 'x b)))`), '(1 2 3 4 5 6)');
+  });
+
+  test('R4.34 retained thread states do not expose mutable call frames', () => {
+    const threads = S as ThreadScheme;
+    const results = [];
+    for (const state of [threads.threadState, new threads.ThreadState('host-created')]) {
+      const previous = threads.switchTo(state);
+      try {
+        let held: unknown[] | undefined;
+        const f = run('(let ((p 7)) (lambda (x) (%hold-private-frame) (+ p x)))');
+        S.def('%hold-private-frame', () => {
+          for (const key of Reflect.ownKeys(state)) {
+            const value = Reflect.get(state, key);
+            const slot = Array.isArray(value) && value[S.stackDepth()];
+            if (slot?.proc === f) held ??= slot.frame;
+          }
+          return false;
+        });
+        assert.equal(S.callProc(f, [1]), 8);
+        if (held) held[0] = [null, 100];
+        results.push([S.callProc(f, [2]), held?.[1]]);
+      } finally { threads.switchTo(previous); }
+    }
+    assert.deepEqual(results, [[9, undefined], [9, undefined]]);
+  });
+
+  test('R4.34 saved thread metadata cannot revive a returned call in a backtrace', () => {
+    const threads = S as ThreadScheme, state = new threads.ThreadState('returned call');
+    const previous = threads.switchTo(state);
+    try {
+      run('(define (finished-call x) x) (finished-call 42)');
+      threads.switchTo(previous);
+      Reflect.set(state, 'sp', 2);
+      threads.switchTo(state);
+      assert.equal(S.backtrace().find(f => f.proc.procName === 'finished-call')?.frame?.[1], undefined);
+    } finally { threads.switchTo(previous); }
+  });
+
+  test('R4.34 define-values does not leave a marker in this or another call frame', () => {
+    S.def('%values-marker', ([name]) => Object.hasOwn(S.backtrace().find(f => f.proc.procName === name)!.frame, '__vals'));
+    assert.equal(ev(`
+      (define (dirty-values x y inspect)
+        (define-values (x y) (values y x))
+        (if inspect (list x y (%values-marker "dirty-values")) x))
+      (define (clean-values x) (if (%values-marker "clean-values") #t #f))
+      (dirty-values 1 2 #f)
+      (list (clean-values 7) (dirty-values 3 4 #t))`), '(#f (4 3 #f))');
+  });
+
+  test('R4.34 a host argument can re-enter while a procedure is binding its arguments', () => {
+    const f = run('(begin (define (decimal-pair x y) (+ (* x 10) y)) decimal-pair)');
+    assert.equal(S.callProc(f, [3, 4]), 34);
+    const args = [1, 0];
+    Object.defineProperty(args, 1, { get() { assert.equal(S.callProc(f, [8, 9]), 89); return 2; } });
+    assert.equal(S.callProc(f, args), 12);
   });
 
   test('R4.34 on a stack too small for the cap, guard still catches a recursion-depth condition', async () => {
