@@ -795,17 +795,20 @@ fn gui_loop(
 
 #[cfg(test)]
 mod tests {
-    /// Restoring the startup snapshot costs time and memory at every start. The 12 MiB budget
-    /// accommodates the booted language and version-control features on Windows too. Measure
-    /// first draw (`tests/terminal.rs`, `the_snapshot_reduces_first_draw_work`) before raising it again.
+    /// Restoring the startup snapshot costs time and memory at every start.
     const SNAPSHOT_MAX: usize = 12 << 20;
+    // At #142, the Windows x64 snapshot was 103,212 bytes larger than the
+    // Linux x64 terminal snapshot on the same sources. Reserve that margin
+    // (rounded up) on Linux, which cannot measure the MSVC V8 image.
+    const WINDOWS_MARGIN: usize = 128 << 10;
 
     #[test]
     fn the_snapshot_stays_within_its_size() {
         let n = super::SNAPSHOT.0.len();
+        let max = SNAPSHOT_MAX - if cfg!(target_os = "linux") { WINDOWS_MARGIN } else { 0 };
         assert!(
-            n <= SNAPSHOT_MAX,
-            "the snapshot is {n} bytes, over {SNAPSHOT_MAX}"
+            n <= max,
+            "the snapshot is {n} bytes, over this platform's budget of {max}"
         );
     }
 }

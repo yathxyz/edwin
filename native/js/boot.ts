@@ -19,10 +19,11 @@ const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
-/* Install these after shipped Scheme. The renderer and optional comparison
-   views can initialize after restore: no frame is drawn in the snapshot. */
-const AFTER_SNAPSHOT = ['display', 'vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
-const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot', 'sync', 'history-view', 'window-tabs', 'window-layouts'];
+/* Install these after shipped Scheme. Replication, history, layouts and
+   rendering can wait until restore, before any frame or user init. */
+const AFTER_SNAPSHOT = ['sync', 'history-view', 'window-tabs', 'window-layouts',
+  'display', 'vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot'];
 for (const f of FILES) {
   if (globalThis.EdBootAttach || !LATE.includes(f) && !AFTER_SNAPSHOT.includes(f)) N.load(f);
 }

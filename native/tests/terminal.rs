@@ -3030,6 +3030,28 @@ fn shipped_help_is_available_before_user_init() {
     assert_eq!(t.exit(), 0);
 }
 
+#[test]
+fn restored_commands_are_available_during_user_init() {
+    let d = workdir("restored-commands-init");
+    let config = d.join("config/edwin");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("init.scm"),
+        r#"(set! edwin-start-screen #f)
+(set! initial-major-mode 'fundamental-mode)
+(if (and (command? 'undo-tree-visualize) (command? 'tab-new) (command? 'layout-save))
+    (set! initial-scratch-message "History, tabs and layouts ready during init"))
+"#,
+    )
+    .unwrap();
+    for env in [&[][..], &[("EDWIN_NO_SNAPSHOT", "1")][..]] {
+        let mut t = Pty::spawn(&d, &["-nw"], env);
+        t.ready().wait_for(0, b"History, tabs and layouts ready during init");
+        t.keys(":q\r");
+        assert_eq!(t.exit(), 0);
+    }
+}
+
 /// global-auto-revert-mode in the program: another program's write (a new file renamed over the old one: a new
 /// inode) reaches the unmodified buffer, point on its line; saving a changed buffer over a file changed since asks.
 /// A file under $TMPDIR is never looked at.
