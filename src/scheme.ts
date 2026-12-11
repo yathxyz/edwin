@@ -1530,19 +1530,23 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       const size = inner.size, a = n > 0 ? args[0] : null, b = n > 1 ? args[1] : null, c = n > 2 ? args[2] : null;
       const t = sp; if (t > depthLimit) depthExceeded();
       const e = shadowSlot(t);
-      let frame = e.scratchSize ? e.frame : null;
-      if (size === n + 1) {
-        if (!frame) e.frame = frame = new Array(4);
+      let frame: SchFrame;
+      // The same closure captures the same parent env. A snapshot clears scratchSize before
+      // publishing the frame, so a matching nonzero size leaves only the arguments to refresh.
+      if (e.proc === f && e.scratchSize === size) {
+        frame = e.frame!; frame[1] = a; frame[2] = b; frame[3] = c;
+      } else if (size === n + 1) {
+        frame = e.scratchSize ? e.frame! : (e.frame = new Array(4));
         frame[0] = env; frame[1] = a; frame[2] = b; frame[3] = c;
-        e.scratchSize = size;
+        e.scratchSize = size; e.proc = f;
       } else {
         // A definition in a previously inspected environment can have grown this scope.
-        e.frame = frame = new Array(size); e.scratchSize = 0; frame[0] = env;
+        e.frame = frame = new Array(size); e.scratchSize = 0; frame[0] = env; e.proc = f;
         if (n > 0) frame[1] = a;
         if (n > 1) frame[2] = b;
         if (n > 2) frame[3] = c;
       }
-      e.proc = f; e.loc = site; sp = t + 1;
+      e.loc = site; sp = t + 1;
       const r = run(frame); sp = t; return r;
     } : function (args: SchemeValue[]): SchemeValue {
       const n = args.length;

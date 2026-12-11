@@ -498,6 +498,16 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(run('(observed-argument 20)'), 21);
     assert.deepEqual(seen.map(frame => frame[1]), [11, 21]);
 
+    // A definition through an inspected frame grows the procedure's scope, not the next
+    // invocation's values. Its new local must start unassigned on the next call.
+    assert.equal(ev(`(define latest-frame #f)
+      (define (save-frame x) (set! latest-frame (stack-frame/environment (car (stack-backtrace)))) x)
+      (save-frame 17) (define first-frame latest-frame)
+      (environment-define first-frame 'extra 40)
+      (save-frame 29)
+      (list (eval 'x first-frame) (environment-lookup first-frame 'extra) (eval 'x latest-frame)
+            (guard (e ((unbound-variable? e) 'unassigned)) (environment-lookup latest-frame 'extra)))`), '(17 40 29 unassigned)');
+
     assert.equal(ev(`(define-syntax later (syntax-rules () ((_ x) (delay x))))
       (define (delayed x) (later x)) (define (closed x) (lambda () x))
       (define (saved-env x) (the-environment))
