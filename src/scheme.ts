@@ -1548,7 +1548,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       }
       e.loc = site; sp = t + 1;
       const r = run(frame); sp = t; return r;
-    } : function (args: SchemeValue[]): SchemeValue {
+    } as SchClosure : function (args: SchemeValue[]): SchemeValue {
       const n = args.length;
       if (n < nReq || (!hasRest && n > nReq + nOpt)) badCallArity(f, n, nReq, nOpt, hasRest);
       const frame = new Array(inner.size);
@@ -1561,7 +1561,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
         const r = run(frame); sp = t; return r;
       }
       return run(frame);
-    };
+    } as SchClosure;
     f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
     f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc;
     return f;
