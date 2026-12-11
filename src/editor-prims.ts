@@ -1095,14 +1095,6 @@ CMD('split-window-below', 'P', '[size]', 'Split the selected window in two, one 
 CMD('split-window-right', 'P', '[size]', 'Split the selected window in two, side by side (C-x 3).', () => { Ed.splitWindow(E.sel, 'right'); return E.sel; });
 CMD('delete-window', '', '', 'Close the selected window (C-x 0).', () => { Ed.deleteWindow(E.sel!); return false; });
 CMD('delete-other-windows', '', '', 'Make the selected window the only one (C-x 1).', () => { Ed.deleteOtherWindows(E.sel!); return false; });
-CMD('winner-undo', '', '', 'Go back to the previous window arrangement (C-c <left>).', () => {
-  if (!E.winHistory.length) signal('user-error', 'No earlier window configuration');
-  E.winFuture.push(Ed.winConfig()); Ed.restoreWinConfig(E.winHistory.pop()!); return false;
-});
-CMD('winner-redo', '', '', 'Go forward again after winner-undo (C-c <right>).', () => {
-  if (!E.winFuture.length) signal('user-error', 'No later window configuration');
-  E.winHistory.push(Ed.winConfig()); Ed.restoreWinConfig(E.winFuture.pop()!); return false;
-});
 D('window-geometry', '', 'Visible windows as a list of #(WINDOW LEFT TOP RIGHT BOTTOM) in frame coordinates.', () => {
   const windows = Ed.windowList(), preview = E.frame?.root && E.frame.preview;
   if (E.frame?.root && (preview || windows.some(w => !w.el))) Ed.ensureWindowDom();
@@ -3556,7 +3548,7 @@ D('open-buffer-output-port', 'buffer [marker]', 'An output port that inserts wha
 const toFrame = (f: SchemeValue) => (L.absent(f) || f === false ? E.frame : f instanceof Ed.Frame ? f : signal('wrong-type-argument', 'expected a frame, got', f));
 D('framep', 'x', '#t if X is a frame.', ([x]) => x instanceof Ed.Frame);
 alias('frame?', 'framep');
-D('frame-live-p', 'x', '#t if X is a frame that has not been deleted.', ([x]) => x instanceof Ed.Frame && E.frames.includes(x));
+D('frame-live-p', 'x', '#t if X is a frame that has not been deleted.', ([x]) => Ed.frameLive(x));
 D('selected-frame', '', 'The selected frame, or #f in a runtime with no frames.', () => E.frame || false);
 D('frame-list', '', 'All live frames.', () => listOf(E.frames.slice()));
 D('select-frame', 'frame', 'Make FRAME the selected frame and give it the keyboard.', ([f]) => { Ed.selectFrame(f as EdFrame); (f as EdFrame).focus(); Ed.render(); return f; });

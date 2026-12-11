@@ -74,6 +74,9 @@
   Under an operator, `j`/`k` stay linewise. `C-v`/`M-v` keep point if it is still
   visible; a count on Evil `C-d`/`C-u` sets that window’s half-page amount.
   Scrolling counts text rows, not individual rows inside an inline image.
+- **Window history.** Winner undo and redo restore the selected window, point
+  and wrapped scroll position together. If a dedicated pane or stale layout
+  prevents the restore, neither direction of history advances.
 - The served browser editor includes kill, yank, and the quick calculator.
 - **Personal init.** On standalone desktop and terminal starts, Jujutsu and
   side-by-side diff commands are available before your init runs. If you bound

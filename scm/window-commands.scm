@@ -50,6 +50,26 @@
                   windows (cons (car state) (reverse (cdr state)))))))
   #f)
 
+(define (winner--restore direction)
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (token (vector-ref snapshot 0))
+         (plan (vector-ref snapshot 1))
+         (entry (%layout-history-entry token direction)))
+    (unless entry
+      (user-error (if (eq? direction 'undo) "No earlier window configuration" "No later window configuration")))
+    (let ((tab (vector-ref (vector-ref plan 2) (vector-ref plan 1))))
+      (vector-set! tab 1 (vector-ref entry 0))
+      (vector-set! tab 2 (vector-ref entry 1))
+      (vector-set! plan 3 (vector-ref entry 2))
+      (frame-layout-apply! token plan))))
+
+(define-command (winner-undo)
+  "Go back to the previous window arrangement (C-c <left>)."
+  (winner--restore 'undo))
+(define-command (winner-redo)
+  "Go forward again after winner-undo (C-c <right>)."
+  (winner--restore 'redo))
+
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))
 (define (tab--absent? arg) (or (not arg) (equal? arg "")))
 (define (tab--number arg)

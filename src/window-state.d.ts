@@ -21,6 +21,8 @@ interface EdHooks {
   startScreenBuffer?: (name: string) => EdBuffer | undefined;
 }
 interface EdApi {
+  frameLayouts: { target(token: SchemeValue): { frame: EdFrameState; limit: number; available: number; windows: ReadonlyMap<EdWindow, EdTab> } };
+  notifyLayoutChange(): void;
   requireWindow(w: EdWindow): void;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding): EdBuffer | Promise<EdBuffer> | null;
@@ -33,6 +35,7 @@ interface EdApi {
     frameSelected(old: EdFrameState, next: EdFrameState): void;
     replace(f: EdFrameState, tabs: EdTab[], selected: number): void;
     requireIdle(f: EdFrameState): void;
+    historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue): () => void;
     newGenerated(name: string, text?: string): EdBuffer;
     updateGenerated(b: EdBuffer, text: string): void;
     collectGenerated(): void;

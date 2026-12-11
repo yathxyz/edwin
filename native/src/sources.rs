@@ -60,6 +60,7 @@ pub const JS: &[(&str, &str)] = &[
     ("scheme-repl", include_str!("../../src/scheme-repl.js")),
     ("history-view", include_str!("../../src/history-view.js")),
     ("window-tabs", include_str!("../../src/window-tabs.js")),
+    ("frame-layout", include_str!("../../src/frame-layout.js")),
     ("window-layouts", include_str!("../../src/window-layouts.js")),
     ("display", include_str!("../../src/display.js")),
     ("side-diff-algorithm", include_str!("../../src/side-diff-algorithm.js")),

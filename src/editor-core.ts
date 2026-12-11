@@ -897,8 +897,19 @@ function deleteOtherWindows(w: EdWindow | null) {
   }
   w.parent = null; E.root = w; selectWindow(w);
 }
+function viewStart(w: EdWindow) {
+  const wrap = w._wrapStart;
+  return wrap?.version === w.buffer.ver && wrap.line === w.start ? wrap.gap : w.start;
+}
+function restoreViewStart(w: EdWindow, gap: number) {
+  if (gap === viewStart(w)) return;
+  const b = w.buffer, line = gap > 0 ? b.rope.lineStart(b.rope.lineOf(gap)) : 0;
+  w.start = gap;
+  // Redisplay normalizes start to its physical line before consulting this subrow.
+  w._wrapStart = line < gap ? { line, gap, version: b.ver } : undefined;
+}
 function winConfig() {
-  const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? { ref: bufferHandle(n.buffer), pt: n === E.sel ? n.buffer.pt : n.pt, start: n.start, sel: n === E.sel, popup: n.popup }
+  const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? { windowId: n.id, ref: bufferHandle(n.buffer), pt: n === E.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === E.sel, popup: n.popup }
     : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
   return snap(E.root!);
 }
@@ -912,7 +923,7 @@ function restoreWinConfig(cfg: EdWinConfig) {
     if (c.dir) return new Split(c.dir, c.children.map(build));
     const saved = c.ref.source;
     const b = saved && E.buffers.includes(saved) ? saved : (E.buffers.find(x => !x.excerpt && !x.name.startsWith(' ')) || getBufferCreate('*scratch*'));
-    const w = new Window(b); w.pt = Math.min(c.pt, b.rope.length); w.start = Math.min(c.start || 0, b.rope.length); w.popup = c.popup; if (c.sel) sel = w; return w;
+    const w = new Window(b); w.pt = Math.min(c.pt, b.rope.length); restoreViewStart(w, Math.min(c.start || 0, b.rope.length)); w.popup = c.popup; if (c.sel) sel = w; return w;
   };
   E.root = build(cfg); E.root.parent = null;
   E.sel = null; selectWindow(sel || windowList()[0]);
@@ -991,6 +1002,8 @@ class Frame extends FrameState {
   __print() { return '#<frame ' + this.id + '>'; }
   get __type() { return 'frame'; }
 }
+const liveFrames = new WeakSet<EdFrame>();
+function frameLive(x: SchemeValue): x is EdFrame { return x instanceof Frame && liveFrames.has(x); }
 /* Ed.makeFrame(el, {buffer, kind: 'card' | 'console', fontSize}) builds a frame's parts inside EL: the
    windows, the echo area, the hidden input textarea and the presence layer, with a menubar for a console
    (R9.2, R9.3). The older form makeFrame(root, parts) takes a page that already holds the parts
@@ -1008,6 +1021,7 @@ function makeFrame(root: HTMLElement | null, opts?: EdMakeFrameOpts) {
   if (b) f.wroot = f.sel = new Window(b);
   else if (built || E.booted) signal('error', 'Ed.makeFrame: no buffer for the initial window');
   E.frames.push(f);
+  liveFrames.add(f);
   E.headless = false;
   if (!E.frame) selectFrame(f);
   if (built && hooks.wireFrame) hooks.wireFrame(f);
@@ -1022,6 +1036,7 @@ function makeModelFrame(opts: EdMakeFrameOpts) {
   const b = (opts.buffer && toBuffer(opts.buffer)) || E.current || E.buffers[0];
   f.wroot = f.sel = new Window(b); f.sel.pt = b.pt;
   E.frames.push(f);
+  liveFrames.add(f);
   E.headless = false;
   if (!E.frame) selectFrame(f);
   scheduleRender();
@@ -1070,7 +1085,7 @@ function watchTheme(root: HTMLElement) {
    to place overlays, and measured rectangles are divided by it to get layout pixels (R9.9). */
 function frameScale(f: EdFrame) { const r = f.root; if (!r || !r.offsetWidth) return 1; const w = r.getBoundingClientRect().width; return w > 0 ? w / r.offsetWidth : 1; }
 function selectFrame(f: EdFrame) {
-  if (!(f instanceof Frame) || !E.frames.includes(f)) signal('wrong-type-argument', 'not a live frame', f);
+  if (!frameLive(f)) signal('wrong-type-argument', 'not a live frame', f);
   if (E.frame === f) return f;
   parkFrameInput(E.frame);
   invalidateInputTarget();
@@ -1086,6 +1101,7 @@ function selectFrame(f: EdFrame) {
 function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
+  liveFrames.delete(f);
   for (const tab of f.tabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
   for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
   const windows = f.el('windows');
@@ -6356,6 +6372,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
   let layout = windowLayout(), failed = false;
+  let notice = layoutNotices.get(FS());
   let restoreRowGoal: (() => void) | undefined;
   let editedExcerptRevision: number | undefined;
   const outerRecipe = replayRecipe;
@@ -6372,6 +6389,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (saveOrigin && !saveOrigin()) signal('user-error', 'The save occurrence changed before the command began');
     if (commandGeneration !== selectionGeneration || b !== E.current) checkOutputOrigin(def);
     layout = windowLayout();
+    notice = layoutNotices.get(FS());
     const cursors = globalThis.EdCursors;
     if (clipboard && !clipboard.valid()) quietQuit();
     const invoke = async () => {
@@ -6450,7 +6468,9 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     try { if (hooks.postCommand) hooks.postCommand(def, b, failed); } catch (e) { reportError(e); }
     if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
-    if (windowLayout() !== layout) try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
+    const now = windowLayout(), published = layoutNotices.get(FS());
+    if (now !== layout && (notice === published || now !== published?.layout))
+      try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
     if (excerpt && excerpt.source.ver === editedExcerptRevision && excerpt.generation === selectionGeneration && E.current === b)
       hooks.finishFenceModal?.(b, b, true);
     if (list?.publishedVer !== undefined && list.source.ver === list.publishedVer && list.generation === selectionGeneration && E.current === b)
@@ -6460,6 +6480,13 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     replayRecipe = outerRecipe;
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
+}
+// Explicit publications also notify direct Scheme callers. Dispatch still detects subsequent
+// ordinary window operations, but must not notify a second time for the very same swap.
+const layoutNotices = new WeakMap<EdFrameState, { layout: string }>();
+function notifyLayoutChange() {
+  if (E.running) layoutNotices.set(FS(), { layout: windowLayout() });
+  try { L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
 }
 /* The window tree and what each window shows, as a string: a command that changes it runs
    window-configuration-change-hook. */
@@ -8097,7 +8124,7 @@ ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   clampPoint, restrictBuffer,
-  E, hooks, host, Frame, FrameState, makeFrame, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   checkSequencedOps, installSequencedOps, notifySequencedOps,
@@ -8131,7 +8158,7 @@ globalThis.Ed = {
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
-  discardWindowState,
+  discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },

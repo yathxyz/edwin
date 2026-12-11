@@ -331,6 +331,40 @@ test('restoring a shared file opens a fresh replica through edwind', async t => 
   assert.equal(restored.pt, 10);
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`layout transactions are local to the served frame, not the shared replica (${mode})`, async t => {
+  const contents = 'left line\nright line\n', id = note(`layout-frames-${mode}.txt`, contents);
+  const attach = async (device: string) => {
+    const { Ed: core, L: scheme } = freshFrame(mode);
+    await core.bootServed({ device, transport: transport(dir.cfg.socket) });
+    t.after(() => core.sync.shutdown());
+    await core.whenIdle();
+    const b = await core.sync.open(id);
+    const make = () => {
+      const f = core.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+      t.after(() => f.destroy()); return f;
+    };
+    const capture = (f: EdwinCore) => { scheme.resetOps(); return scheme.call('frame-layout', [f, 4]); };
+    return { core, scheme, b, make, capture };
+  };
+  const a = await attach('layout-client-a'), remote = await attach('layout-client-b');
+  const first = a.make(), parked = a.make(), peer = remote.make();
+  a.b.pt = 3; first.sel.start = 2; remote.b.pt = 15; peer.sel.start = 10;
+  a.core.selectFrame(parked); a.b.pt = 11; parked.sel.start = 10; a.core.selectFrame(first);
+  const root = (snap: EdwinCore) => snap[1][2][0][2];
+  assert.equal(root(a.capture(parked))[2], 12, 'capture the parked window point, not the shared buffer point');
+  const snap = a.capture(first), old = root(snap);
+  assert.equal(old[0], first.sel); assert.equal(old[1], a.b); assert.equal(old[2], 4); assert.equal(old[3], 3);
+  snap[1][2][0] = [0, 1, ['h', [old, [false, a.b, 8, 1, false]]]];
+  a.scheme.call('frame-layout-apply!', snap);
+  assert.equal(a.core.E.sel, a.core.windowList()[1]); assert.equal(a.b.pt, 7);
+  assert.equal(root(a.capture(parked))[2], 12);
+  a.core.selectFrame(parked); assert.equal(a.core.windowList().length, 1); assert.equal(a.b.pt, 11);
+  const theirs = root(remote.capture(peer));
+  assert.equal(theirs[0], peer.sel); assert.equal(theirs[1], remote.b); assert.equal(theirs[2], 16); assert.equal(theirs[3], 11);
+  assert.equal(remote.core.E.frame, peer); assert.equal(remote.b.pt, 15);
+  assert.equal(await serverText(id), contents);
+});
+
 test('a disconnected restore keeps the unsaved replica of the same daemon and ID', async () => {
   const id = note('layout-offline.md', 'disk\n');
   const { Ed: core, L: l } = freshFrame();

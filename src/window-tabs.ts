@@ -307,6 +307,79 @@ function dom(f: EdFrame) {
     bar.scrollLeft = selected.offsetLeft;
   return true;
 }
+
+/* The window stacks are private: looking at a branch only issues a receipt. The
+   apply primitive stages its inverse and advances the stacks with the tree swap. */
+interface HistoryReceipt {
+  token: SchemeValue; tab: EdTab; entry: EdWinConfig; undo: boolean; selected: number; survivors: Map<number, EdWindow>;
+}
+const historyReceipts = new WeakMap<SchemeValue[], HistoryReceipt>();
+function historyEntry(token: SchemeValue, direction: SchemeValue) {
+  const { frame: f, available, windows } = Ed.frameLayouts.target(token);
+  if (f !== frame()) return signal('stale-layout', 'Window history belongs to the active frame');
+  const undo = direction === L.intern('undo');
+  if (!undo && direction !== L.intern('redo')) return signal('wrong-type-argument', 'Expected undo or redo');
+  const tab = f.tab, entry = (undo ? tab.winHistory : tab.winFuture).at(-1);
+  if (!entry) return false;
+  // The target may be larger or deeper than the captured tree. Count before
+  // building even a children vector; AVAILABLE already excludes the other tabs.
+  let leaves = 0, selected = 0;
+  function measure(n: EdWinConfig, depth: number) {
+    if (depth > 64) return signal('layout-limit', 'Window history tree is too deep');
+    if (n.dir) {
+      if (n.children.length > available - leaves) return signal('layout-limit', 'Too many windows in history');
+      for (const child of n.children) measure(child, depth + 1);
+    } else {
+      if (n.sel) selected = leaves;
+      if (++leaves > available) return signal('layout-limit', 'Too many windows in history');
+    }
+  }
+  measure(entry, 0);
+  // Resolve numeric identities against the bounded capture only. History itself
+  // must not keep deleted windows (and their buffers, jumps and DOM) alive.
+  const survivors = new Map<number, EdWindow>();
+  for (const [w, owner] of windows) if (owner === tab) survivors.set(w.id, w);
+  function encode(n: EdWinConfig): SchemeValue[] {
+    if (n.dir) return [n.dir, n.children.map(encode)];
+    const w = survivors.get(n.windowId);
+    // Killing a buffer detaches its history handle. Reuse an existing view's
+    // buffer rather than looking up its name, creating a buffer, or visiting a file.
+    const b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
+    return [w ?? false, b, Ed.clampPoint(b, n.pt) + 1, Ed.clampPoint(b, n.start) + 1, n.popup];
+  }
+  const root = encode(entry), receipt: SchemeValue[] = [];
+  historyReceipts.set(receipt, { token, tab, entry, undo, selected, survivors });
+  return [selected, root, receipt];
+}
+L.D('%layout-history-entry', 'TOKEN DIRECTION', 'Peek at the active tab’s undo or redo branch: #(SELECTED ROOT RECEIPT) or #f.', (args: SchemeValue[]) => {
+  if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-history-entry expects TOKEN and DIRECTION');
+  return historyEntry(args[0], args[1]);
+});
+function historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue) {
+  const r = Array.isArray(receipt) && historyReceipts.get(receipt);
+  if (!r || r.token !== token) return signal('invalid-layout', 'Invalid window history receipt');
+  const { survivors } = r;
+  const f = frame(), tab = r.tab, from = r.undo ? tab.winHistory : tab.winFuture, into = r.undo ? tab.winFuture : tab.winHistory;
+  if (tab !== f.tab || from.at(-1) !== r.entry) return signal('stale-layout', 'Window history changed');
+  // The caller has validated the plan's shape and bounds. Compare its *values*
+  // against the private entry, not against the mutable vector handed to Scheme.
+  function matches(n: EdWinConfig, node: SchemeValue): boolean {
+    if (!Array.isArray(node)) return false;
+    if (n.dir) {
+      const kids = node[1];
+      return node[0] === n.dir && Array.isArray(kids) && kids.length === n.children.length &&
+        n.children.every((child, i) => matches(child, kids[i]));
+    }
+    const w = survivors.get(n.windowId), b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
+    return node[0] === (w ?? false) && node[1] === b && node[2] === Ed.clampPoint(b, n.pt) + 1 &&
+      node[3] === Ed.clampPoint(b, n.start) + 1 && node[4] === n.popup;
+  }
+  if (!Array.isArray(activeTabPlan) || activeTabPlan[0] !== f.tabIndex || activeTabPlan[1] !== r.selected ||
+      !matches(r.entry, activeTabPlan[2])) return signal('invalid-layout', 'Plan does not restore the specified window history entry');
+  const inverse = Ed.winConfig();
+  return () => { into.push(inverse); from.pop(); };
+}
+
 Ed.tabs = { items, dom, click, switchProject, frameSelected, replace, requireIdle, newGenerated, updateGenerated, collectGenerated,
-  openTransient, isTransient, persistentPredecessor, close };
+  openTransient, isTransient, persistentPredecessor, close, historyCommit };
 })();
