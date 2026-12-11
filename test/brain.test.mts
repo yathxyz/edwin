@@ -1393,19 +1393,34 @@ for (const outcome of ['success', 'refusal'] as const) test(`journal save diagno
 });
 
 test('edwind autosaves other notes without journaling a fileless Brain draft', async t => {
-  await journalCase(t, '2030-09-10');
-  await keys('SPC n r d t'); const draft = await showingDay('2030-09-09');
+  // Give the audit its own writer: other tests' notes, index timers and checkpoints cannot
+  // race the walk, and the draft stays open for a real autosave before we drain that writer.
+  const d = makeDir({ brain: dir.cfg.brain }), c = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
+  t.after(async () => { await stopEdwind(c); fs.rmSync(d.root, { recursive: true, force: true }); });
+  const { Ed: frame } = freshFrame(), session = await frame.bootServed({ device: 'autosave-audit', transport: transport(d.cfg.socket) });
+  t.after(() => session.shutdown());
+  const send = async (keys: string[]) => { for (const k of keys) frame.feedKey(k); await frame.whenIdle(); };
+  await send(frame.kbd('SPC n r d t').split(' '));
+  await until(() => frame.E.current.file === null && frame.E.current.mode === 'markdown-mode', 'fileless journal');
+  const draft = frame.E.current;
   const marker = 'Synthetic fileless autosave sentinel';
-  await type(marker);
+  await send([...marker].map(k => k === ' ' ? 'SPC' : k));
   const file = 'autosave-control.md';
-  const control = await sync.call({ cmd: 'notes-append', args: [{ path: file, text: 'ordinary autosave control' }] });
-  assert.ok(!control.error); await until(() => onDisk(file)?.includes('ordinary autosave control'), 'ordinary daemon checkpoint');
+  const control = await session.call({ cmd: 'notes-append', args: [{ path: file, text: 'ordinary autosave control' }] });
+  assert.ok(!control.error);
+  const observer = new EditClient(d.cfg.socket); await observer.connect(); t.after(() => observer.close()); await observer.hello();
+  const opened = await observer.open(file);
+  assert.ok(!opened.error); assert.match(opened.text!, /ordinary autosave control/);
+  const saved = (m: Msg | null) => m?.saved === opened.ver && m?.modified === false;
+  if (!saved(opened.meta)) await observer.next(m => m.t === 'meta' && m.buf === opened.buf && saved(m), 8000);
   assert.equal(draft.text, marker); assert.ok(draft.modified);
-  for (const root of [dir.dirs.notes, dir.dirs.state]) {
+  await stopEdwind(c);
+  assert.match(fs.readFileSync(path.join(d.dirs.notes, file), 'utf8'), /ordinary autosave control/);
+  for (const root of [d.dirs.notes, d.dirs.state]) {
     for (const f of fs.readdirSync(root, { recursive: true, withFileTypes: true }))
       if (f.isFile()) assert.ok(!fs.readFileSync(path.join(f.parentPath, f.name)).includes(marker), `${f.name} must exclude the draft`);
   }
-  assert.ok(!child.logs.includes(marker)); assert.equal(journal.length, 0);
+  assert.ok(!c.logs.includes(marker)); assert.equal(journal.length, 0);
 });
 
 for (const owner of ['dirty', 'unrelated'] as const) test(`journal conflict comparison: ${owner} buffer is not replaced`, async t => {

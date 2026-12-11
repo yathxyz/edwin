@@ -19,6 +19,7 @@ export const GROUP_COMMIT_MS = 2;
 export const COMPACT_BYTES = 4 * 1024 * 1024;
 export const COMPACT_LINES = 20000;
 
+
 /* ---------- the journal format (R8.1) ---------- */
 export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; lastGuardedSaveVersion?: number; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
@@ -247,8 +248,20 @@ export async function appendCompactionTail(source: string, staged: string, from:
    anchors.mts) or null. A torn last line (no newline, or not JSON) is dropped and reported; any other bad line is
    a JournalError (the buffer then opens read-only, R8.4). `whole` is the byte length of the whole lines and
    `unterminated` says the kept last line has no newline: healTail uses them before the journal is appended to. */
-export function readJournal(file: string): JournalContents {
-  const intent = readIntent(file), bytes = fs.readFileSync(file);
+export function readJournal(file: string, inspect = false): JournalContents {
+  let bytes: Buffer, intent: ReturnType<typeof readIntent>;
+  for (;;) {
+    const before = inspect && fs.statSync(file, { bigint: true });
+    intent = readIntent(file);
+    bytes = fs.readFileSync(file);
+    if (!before) break;
+    // A commit can remove the boundary while we read; a failed write can also grow
+    // the journal and roll back between two absent markers. Retry the changed view.
+    const now = readIntent(file), after = fs.statSync(file, { bigint: true });
+    if (now?.offset === intent?.offset && now?.interrupted === intent?.interrupted
+      && before.dev === after.dev && before.ino === after.ino && before.ctimeNs === after.ctimeNs
+      && before.size === after.size && after.size === BigInt(bytes.length)) break;
+  }
   if (intent && (intent.offset > bytes.length || bytes[intent.offset - 1] !== 10))
     throw new JournalError('pending journal boundary is not a complete prefix; recovery required', 0);
   const text = bytes.toString('utf8', 0, intent?.offset);
@@ -307,7 +320,8 @@ export class Index {
   declare buffers: Map<string, IndexEntry>;
   declare moved: Map<string, MovedRecord>;
   declare timer: NodeJS.Timeout | null;
-  constructor(file: string) { this.file = file; this.buffers = new Map(); this.moved = new Map(); this.timer = null; this.load(); }
+  private readonly persist: boolean;
+  constructor(file: string, persist = true) { this.file = file; this.persist = persist; this.buffers = new Map(); this.moved = new Map(); this.timer = null; this.load(); }
   load(): void {
     try {
       const o = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -319,8 +333,9 @@ export class Index {
   set(entry: IndexEntry): void { this.buffers.set(entry.jid, entry); this.schedule(); }
   delete(jid: string): void { this.buffers.delete(jid); this.schedule(); }
   /* R16.5 can hold back the index timer without changing journal writes or explicit index flushes. */
-  schedule(): void { if (!this.timer && process.env.EDWIND_FAULT !== 'skip-index-timer') this.timer = setTimeout(() => this.write(), 50); }
+  schedule(): void { if (this.persist && !this.timer && process.env.EDWIND_FAULT !== 'skip-index-timer') this.timer = setTimeout(() => this.write(), 50); }
   write(): void {
+    if (!this.persist) return;
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     const moved = [...this.moved].map(([from, m]) => ({ from, to: m.to, at: m.at, ...(m.dir ? { dir: true } : {}) }));
     writeAtomic(this.file, JSON.stringify({ format: FORMAT, buffers: [...this.buffers.values()], ...(moved.length ? { moved } : {}) }, null, 1) + '\n');

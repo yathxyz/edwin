@@ -17,6 +17,9 @@
   more). From the source, `flymake-goto-next-error` and `flymake-goto-prev-error`
   step between diagnostics without opening a list.
 
+- Live `edwind --export` no longer rolls back an in-progress journal append.
+  A second daemon cannot take over a running daemon's buffer journals.
+
 - **Brain daily journal.** `SPC n r d t` opens today's private Markdown entry,
   ready to type. Browsing an empty day creates nothing until you save text.
   Notes and tasks made from private journal selections inherit their hiding

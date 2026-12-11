@@ -12,6 +12,7 @@ import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSa
 import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
+import { claimJournalWriter } from './writer-identity.mts';
 import { Sequencer } from './sequencer.mts';
 import { BufferHistory } from './buffer-history.mts';
 import { diffOps, merge3 } from '../src/disk-merge.mts';
@@ -199,6 +200,7 @@ export class SBuf {
     });
   }
   checkJournal(): void {
+    this.owner.checkWriter();
     const error = this.journal?.failed;
     if (error instanceof JournalRecovery) throw new ProtoError('recovery_required', error.message, { buf: this.id });
   }
@@ -280,7 +282,7 @@ export interface BufferEvents {
 }
 type Listener = (...args: any[]) => void; // any: one map holds the listeners of every event
 export interface BufferHooks { beforeKill?: (sb: SBuf) => void; killed: ((sb: SBuf) => void) | null; afterBatch: ((sb: SBuf, entry: HistEntry) => void) | null }
-export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log: Log }
+export interface BuffersInit { Ed: Edwin; auth: Authority; stateDir: string; log: Log; inspect?: boolean }
 export interface CreateInit { id: string; jid: string; name: string; file: string | null; text: string; fileState?: FileState; special?: boolean }
 /* buffer-list (§13.1). */
 export interface BufferListEntry { id: string; name: string; mode: string; modified: boolean; readOnly: string | false; ver: number; file: string | null; writers: By[] }
@@ -300,11 +302,16 @@ export class Buffers {
   private compactionQueue = Promise.resolve();
   private stoppingCompaction = false;
   declare hooks: BufferHooks; declare listeners: Map<keyof BufferEvents, Listener[]>;
-  constructor({ Ed, auth, stateDir, log }: BuffersInit) {
+  private writer: ReturnType<typeof claimJournalWriter>;
+  checkWriter(): void { if (!this.writer) throw new ProtoError('read_only', 'Buffer journals belong to another writer'); }
+  constructor({ Ed, auth, stateDir, log, inspect = false }: BuffersInit) {
     this.Ed = Ed; this.auth = auth; this.stateDir = stateDir; this.log = log;
     this.byId = new Map(); this.byJid = new Map();
     fs.mkdirSync(path.join(stateDir, 'buffers'), { recursive: true, mode: 0o700 });
-    this.index = new Index(path.join(stateDir, 'index.json'));
+    this.writer = claimJournalWriter(stateDir);
+    if (!this.writer && !inspect) throw new Error('Buffer journals already have a writer');
+    try { this.index = new Index(path.join(stateDir, 'index.json'), !!this.writer); }
+    catch (e) { this.writer?.close(); throw e; }
     this.seq = new Sequencer(Ed, log);
     this.watcher = new Watcher(this, log);
     /* Renames (R6.1, §7 moved): old id → {to, at, dir}, kept 24 h in index.json; a directory's record covers the
@@ -398,7 +405,7 @@ export class Buffers {
     const jfile = jidPath(this.stateDir, jid, '.jsonl');
     if (e && !fs.existsSync(jfile)) { this.index.delete(jid); return; }
     /* Unload stale saved buffers: a header-only journal and no open for 7 days (R8.6). */
-    const read = readJournal(jfile), { header, batches, mv, anchors, fileState, torn, count, interrupted } = read;
+    const read = readJournal(jfile, !this.writer), { header, batches, mv, anchors, fileState, torn, count, interrupted } = read;
     let recovery = read.recovery;
     if (!e && (header.jid !== jid || (!recovery && !interrupted && !batches.length && !mv.length && !anchors && !fileState && header.base.ver === 0))) return;
     /* The newest mv line names the current id, file and name (R8.1); compaction folds them into the header. */
@@ -424,7 +431,7 @@ export class Buffers {
       const t = fs.readFileSync(f, 'utf8');
       if (sha256(t) === header.base.sha256) {
         base = t; baseSnapshot = true;
-        if (f === next && !recovery) promoteSnap(next, snap, this.log, header.id);
+        if (f === next && !recovery && this.writer) promoteSnap(next, snap, this.log, header.id);
         break;
       }
       if (f !== next) baseWhy = `${path.basename(f)} does not match the journal base`;
@@ -487,6 +494,13 @@ export class Buffers {
       if (b.guarded || b.explicitSave) sb.lastGuardedSaveVersion = Math.max(sb.lastGuardedSaveVersion, b.ver);
       applied++;
       if (knownLegacyBaseline && savedBatch === -1 && sb.ed.rope.length === savedText?.length && sb.text === savedText) savedBatch = applied;
+    }
+    // A live metadata reader exports the committed prefix. Only the owner may truncate a
+    // tail, promote a checkpoint, migrate a journal, or arm watchers that will write it.
+    if (!this.writer) {
+      restoreAnchors(sb, anchors, applied === batches.length ? batches : batches.slice(0, applied));
+      sb.setReadOnly(bad || 'Live journal snapshot');
+      return sb;
     }
     if (interrupted !== undefined) {
       if (bad) recovery = new JournalRecovery(interrupted, bad);
@@ -1519,6 +1533,6 @@ export class Buffers {
     this.syncHandles.close();
     await this.compactionQueue;
     for (const sb of this.all()) if (sb.journal) { await sb.journal.drain(); sb.journal.close(); }
-    this.index.write();
+    try { this.index.write(); } finally { this.writer?.close(); this.writer = undefined; }
   }
 }
