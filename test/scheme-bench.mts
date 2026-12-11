@@ -90,28 +90,37 @@ async function* editorSamples(root: string, mode: typeof MODES[number]): AsyncGe
   }
 }
 
-// Run only one group at a time. Match V8's hash seed across variants, vary it across
-// groups, and let the normal optimizing tiers compile synchronously during warmup.
-// This avoids treating many observations of one lucky JIT layout as independent votes.
+// A persistent child sleeps on stdin. All IPC and result checks are outside the
+// evaluator timer; each request resumes exactly one child for one observation.
+function sampleWorker(args: string[], flags: string[]) {
+  const child = spawn(process.execPath, [...process.execArgv, ...flags, import.meta.filename, String(REPS), ...args],
+    { stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const closed = new Promise<number | null>(resolve => child.once('close', resolve));
+  let failure: Error | undefined;
+  child.on('error', e => { failure = e; });
+  child.stdin.on('error', e => { failure ??= e; });
+  return {
+    async next(): Promise<Sample> {
+      child.stdin.write('\n');
+      const line = await lines.next();
+      if (line.done) throw failure ?? new Error(`benchmark child exited: ${args.join(' ')}`);
+      return JSON.parse(line.value);
+    },
+    async close() {
+      child.stdin.end();
+      const status = await closed;
+      if (failure) throw failure;
+      assert.equal(status, 0, args.join(' '));
+    },
+  };
+}
+
+// Match V8's hash seed across variants and vary it across independent layouts.
 async function measure(jobs: string[][], cellCount: number): Promise<Cell[]> {
   const cells: Cell[] = Array.from({ length: cellCount }, () => []);
   for (let i = 0; i < LAYOUTS; i++) {
-    const workers = jobs.map(args => {
-      const child = spawn(process.execPath, [...process.execArgv, `--random-seed=${i + 1}`,
-        '--no-concurrent-recompilation', import.meta.filename, String(REPS), ...args],
-      { stdio: ['pipe', 'pipe', 'inherit'] });
-      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-      const closed = new Promise<number | null>(resolve => child.once('close', resolve));
-      return {
-        async next(): Promise<Sample> {
-          child.stdin.write('\n');
-          const line = await lines.next();
-          if (line.done) throw new Error(`benchmark child exited: ${args.join(' ')}`);
-          return JSON.parse(line.value);
-        },
-        async close() { child.stdin.end(); assert.equal(await closed, 0, args.join(' ')); },
-      };
-    });
+    const workers = jobs.map(args => sampleWorker(args, [`--random-seed=${i + 1}`, '--no-concurrent-recompilation']));
     try {
       for (const cell of cells) {
         const trials: Trial[] = [];
@@ -216,8 +225,7 @@ function baselineCommit(): string | undefined {
 }
 
 function evaluator(variant: string, commit?: string): Scheme {
-  // Separate scripts in the ordinary JS realm: independent compiled functions and
-  // Scheme state, without measuring sandbox global proxies or different workers.
+  // Ordinary JS realm, as in the editor: no sandbox global proxies in the timed code.
   const g = globalThis as typeof globalThis & { SCHEME_MODE: string; SCHEME_SHADOW_STACK: boolean; Scheme: Scheme };
   g.SCHEME_MODE = variant === 'gen' ? 'gen' : 'direct';
   g.SCHEME_SHADOW_STACK = variant !== 'off';
@@ -230,56 +238,63 @@ function evaluator(variant: string, commit?: string): Scheme {
   return S;
 }
 
-// AB…BA, with equal weight for each direction in log-ratio space. Time the evaluator
-// thread, including natural GC on that thread; do not time the collector's helper pool
-// or force collections that discard the JIT's weak feedback between observations.
-function evaluatorLayout(layout: number, base?: string): Trial[][] {
-  const variants = ['on', 'off', 'gen', ...(base ? ['original'] : [])];
-  const forward = variants.map((_, i) => i), reverse = [...forward].reverse();
-  const engines: Scheme[] = [];
-  for (const i of layout % 2 ? reverse : forward) engines[i] = evaluator(variants[i], i === 3 ? base : undefined);
-  const workloads = BENCHES.map(([, setup, expr], j) => engines.map(S => {
+function* evaluatorSamples(variant: string, base?: string): Generator<Sample> {
+  const S = evaluator(variant, base);
+  const forms = BENCHES.map(([, setup, expr], j) => {
     if (setup) S.evalString(setup);
     // Keep the compiled workload reachable and use the same evaluator entry in all modes.
     S.evalString(`(define (bench-sample-${j}) ${expr})`);
     return S.readAll(`(bench-sample-${j})`)[0];
-  }));
-  // Warm the entire mix, not just the first program to specialize a shared call site.
-  for (let r = 0; r < 2 * WARMUP; r++) for (const forms of workloads) {
-    for (const i of (r + layout) % 2 ? reverse : forward) {
-      engines[i].watchdog.reset();
-      engines[i].evalForm(forms[i]);
-    }
-  }
-  return workloads.map((forms, j) => {
-    const trials: Trial[] = [];
-    for (let rep = 0; rep < REPS; rep++) {
-      const trial: Trial = [];
-      for (let pass = 0; pass < 2; pass++) for (const i of (layout + rep + pass) % 2 ? reverse : forward) {
-        const S = engines[i];
-        S.watchdog.reset();
-        const start = process.threadCpuUsage(), t = performance.now();
-        const value = S.evalForm(forms[i]);
-        const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
-        const ms = (cpu.user + cpu.system) / 1000, result = String(value), prev = trial[i];
-        if (prev) assert.equal(result, prev[2]);
-        trial[i] = prev ? [Math.sqrt(prev[0] * ms), Math.sqrt(prev[1] * wall), result] : [ms, wall, result];
-      }
-      assert.ok(trial.every(s => s[2] === trial[0][2]), `evaluators disagree on ${BENCHES[j][0]}`);
-      trials.push(trial);
-    }
-    return trials;
   });
+  function sample(j: number): Sample {
+    S.watchdog.reset();
+    const start = process.threadCpuUsage(), t = performance.now();
+    const value = S.evalForm(forms[j]);
+    const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
+    return [(cpu.user + cpu.system) / 1000, wall, String(value)];
+  }
+  // Warm the entire workload mix in the same isolate that will time it.
+  for (let r = 0; r < 2 * WARMUP; r++) for (let j = 0; j < forms.length; j++) yield sample(j);
+  for (let j = 0; j < forms.length; j++) for (let n = 0; n < 2 * REPS; n++) yield sample(j);
+}
+
+// One heap per variant per layout: an allocation in 'on' cannot cause a collection
+// in 'off'. Keep natural collections on the timed thread; do not force GC between calls.
+async function evaluatorLayout(layout: number, base?: string): Promise<Trial[][]> {
+  const variants = ['on', 'off', 'gen', ...(base ? ['original'] : [])];
+  const forward = variants.map((_, i) => i), reverse = [...forward].reverse();
+  const order = (n: number) => (layout + n) % 2 ? reverse : forward;
+  const flags = [`--random-seed=${layout + 1}`, '--no-concurrent-recompilation', '--single-threaded-gc'];
+  const workers: ReturnType<typeof sampleWorker>[] = [];
+  try {
+    for (const i of order(0)) workers[i] = sampleWorker(['--evaluator-child', variants[i], ...(i === 3 ? [base!] : [])], flags);
+    for (let r = 0; r < 2 * WARMUP; r++) for (let j = 0; j < BENCHES.length; j++) {
+      for (const v of order(r)) await workers[v].next();
+    }
+    const layoutTrials: Trial[][] = [];
+    for (const [name] of BENCHES) {
+      const trials: Trial[] = [];
+      for (let rep = 0; rep < REPS; rep++) for (let pass = 0; pass < 2; pass++) {
+        const trial: Trial = [];
+        for (const v of order(rep + pass)) trial[v] = await workers[v].next();
+        const expected = pass ? trials[trials.length - 1][0][2] : trial[0][2];
+        assert.ok(trial.every(s => s[2] === expected), `evaluators disagree on ${name}`);
+        trials.push(trial);
+      }
+      layoutTrials.push(trials);
+    }
+    return layoutTrials;
+  } finally { await Promise.all(workers.map(w => w.close())); }
 }
 
 const [mode, arg, childMode] = args;
-if (mode === '--evaluator-layout') {
-  console.log(JSON.stringify(evaluatorLayout(Number(arg), childMode)));
-  process.exit(0);
-}
-if (mode === '--command-child') {
-  if (childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
-  const samples = editorSamples(arg, childMode);
+if (mode === '--command-child' || mode === '--evaluator-child') {
+  function samplesForChild() {
+    if (mode === '--evaluator-child') return evaluatorSamples(arg, childMode);
+    if (childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
+    return editorSamples(arg, childMode);
+  }
+  const samples = samplesForChild();
   for await (const _ of createInterface({ input: process.stdin })) {
     const sample = await samples.next();
     assert.ok(!sample.done);
@@ -301,26 +316,31 @@ const variants = ['shadow on', 'shadow off', 'generator mode'];
 if (base) variants.push(`original ${base.slice(0, 8)}`);
 const cells: Cell[] = BENCHES.map(() => []);
 for (let i = 0; i < LAYOUTS; i++) {
-  const argv = [...process.execArgv, `--random-seed=${i + 1}`, '--no-concurrent-recompilation', '--single-threaded-gc',
-    import.meta.filename, String(REPS), '--evaluator-layout', String(i), ...(base ? [base] : [])];
-  const layout: Trial[][] = JSON.parse(execFileSync(process.execPath, argv, { encoding: 'utf8' }));
+  const layout = await evaluatorLayout(i, base);
   layout.forEach((trials, j) => cells[j].push(trials));
 }
 
 const pct = (ratio: number): string => ((ratio - 1) * 100).toFixed(1).padStart(6) + '%';
-const head = ['benchmark'.padEnd(22), ...variants.map(v => v.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
+const head = ['benchmark (ms/run)'.padEnd(22), ...variants.map(v => v.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
 /* The stack the run had (nix/checks.nix runs the bench with --stack-size, as the deep recursions need it). */
 const stack = [...process.execArgv, ...(process.env.NODE_OPTIONS || '').split(/\s+/)].filter(f => /^--stack[-_]size\b/.test(f)).pop();
-console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, ${LAYOUTS} processes × ${REPS} counterbalanced evaluator CPU-time pairs`);
+console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, ${LAYOUTS} layouts × ${variants.length} isolates × ${REPS} counterbalanced evaluator CPU-time pairs`);
 console.log(head.join(' '));
 const ratios: number[][] = [], genRatios: number[][] = []; // [workload][layout]
 for (const [i, cell] of cells.entries()) {
   const name = BENCHES[i][0], info = name === 'fib 25 inside guard';
-  const times = variants.map((_, v) => typical(cell, t => t[v][0]));
-  const shadow = layoutMedians(cell, t => t[0][0] / t[1][0]), gen = layoutMedians(cell, t => t[2][0] / t[0][0]);
+  // Fixed work: include every timed pass and repetition, including those that paid for GC.
+  const totals = cell.map(trials => {
+    const sum = variants.map(() => 0);
+    for (const t of trials) for (let v = 0; v < sum.length; v++) sum[v] += t[v][0];
+    return sum;
+  });
+  const times = variants.map((_, v) => median(totals.map((sum, layout) => sum[v] / cell[layout].length)));
+  const ratio = (a: number, b: number) => totals.map(sum => sum[a] / sum[b]);
+  const shadow = ratio(0, 1), gen = ratio(2, 0);
   if (!info) { ratios.push(shadow); genRatios.push(gen); }
   console.log([name.padEnd(22), ...times.map(t => (t.toFixed(2) + ' ms').padStart(18)), pct(median([...shadow])).padStart(12),
-    (median([...gen]).toFixed(2) + 'x').padStart(12), base ? pct(typical(cell, t => t[0][0] / t[3][0])).padStart(12) : ''].join(' ')
+    (median([...gen]).toFixed(2) + 'x').padStart(12), base ? pct(median(ratio(0, 3))).padStart(12) : ''].join(' ')
     + (info ? '   (handler installed: informational)' : ''));
 }
 function geomean(xs: number[]): number { return Math.exp(xs.reduce((s, x) => s + Math.log(x), 0) / xs.length); }

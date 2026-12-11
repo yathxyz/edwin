@@ -208,7 +208,7 @@ in
   # Evaluator budgets and per-workload CPU/wall limits for key dispatch and eval in both modes.
   # The build tree has no Git history. Deep recursion needs more stack than Node's default.
   edwin-bench = pkgs.runCommand "edwin-bench" {
-    nativeBuildInputs = [ pkgs.nodejs ];
+    nativeBuildInputs = [ pkgs.nodejs ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
     EDWIN_SCHEME_BASELINE = pkgs.fetchFromGitHub {
       owner = "yathxyz";
       repo = "edwin";
@@ -219,8 +219,15 @@ in
     node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts --commands
     # A thread can migrate between performance and efficiency cores between (or within)
     # observations. Use the first allowed CPU, chosen independently of any timing.
-    allowed=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
-    ${pkgs.util-linux}/bin/taskset -c "''${allowed%%[,-]*}" node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts --evaluators
+    if [ -r /proc/self/status ] &&
+       allowed=$(awk '/^Cpus_allowed_list:/{print $2; exit}' /proc/self/status) &&
+       cpu=''${allowed%%[,-]*} && [ -n "$cpu" ] &&
+       taskset -pc "$cpu" "$BASHPID" >/dev/null 2>&1; then
+      echo "Evaluator reading pinned to CPU $cpu"
+    else
+      echo "Evaluator reading unpinned (CPU affinity unavailable)"
+    fi
+    node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts --evaluators
     touch $out
   '';
 
