@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.0
+
 - **Page through language-server references.** `g r` and `M-?` show one
   page in `*xref*`; `C-c C-l` shows the next, `RET` visits a result, and
   `M-,` returns to the origin. Definition and reference replies are discarded
