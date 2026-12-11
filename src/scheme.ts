@@ -22,7 +22,6 @@ let GEN = g.SCHEME_MODE === 'gen';
    to the value (in tail position, possibly a TailCall). In generator mode a node is direct (flagged d) or a
    generator function of the frame. */
 type SchFrame = SchemeValue[];
-interface SchValsFrame extends Array<SchemeValue> { __vals: SchemeValue[] }
 type SchNode = (env: SchFrame | null) => SchemeValue;
 interface SchDNode { (env: SchFrame | null): SchemeValue; d: true; gbox?: Box; box?: undefined; vname?: undefined }
 interface SchYNode { (env: SchFrame | null): SchemeGen; d?: undefined; box?: Box; vname?: string; gbox?: undefined }
@@ -903,7 +902,14 @@ let MAX_DEPTH = 10000;
 const DEPTH_SLACK = 2000;
 let depthLimit = MAX_DEPTH, sp = 1, site: SrcLoc | null = null, siteProc: SchemeValue = null;
 interface ShadowSlot { proc: SchemeValue; loc: SrcLoc | null; frame: SchFrame | null; scratchSize: number }
-let ST: ShadowSlot[] = [];
+class ShadowStack {
+  readonly slots: ShadowSlot[] = [];
+  sp = 1;
+}
+// Neither the slots nor the saved depth (which selects the frames a snapshot publishes)
+// belongs on the thread handle. Only a thread switch needs the map.
+const savedStacks = new WeakMap<ThreadState, ShadowStack>();
+let stack = new ShadowStack(), ST = stack.slots;
 function shadowSlot(t: number): ShadowSlot {
   return ST[t] ??= { proc: null, loc: null, frame: null, scratchSize: 0 };
 }
@@ -917,7 +923,7 @@ function resetStack() {
    slice and its deadline (absolute, performance.now() terms; the scheduler sets both), whether the
    debugger may hold it, and a slot for the scheduler's own data. Each thread grows its own stack. */
 interface ThreadState extends SchemeThreadState {
-  name: string | null; ST: ShadowSlot[]; sp: number; site: SrcLoc | null; siteProc: SchemeValue; depthLimit: number;
+  name: string | null; site: SrcLoc | null; siteProc: SchemeValue; depthLimit: number;
   handlers: SchHandler | null; restarts: SchRestartLink | null; dyn: SchemeValue[]; sliceEnd: number; deadlineAt: number; canSuspend: boolean; data: unknown;
   syncDepth: number;
   liveStack: unknown[]; callSerial: number; level: number;
@@ -926,23 +932,25 @@ interface ThreadState extends SchemeThreadState {
 }
 class ThreadState {
   constructor(name?: string | null) {
-    this.name = name || null; this.ST = []; this.sp = 1; this.site = null; this.siteProc = null; this.depthLimit = MAX_DEPTH;
+    this.name = name || null; this.site = null; this.siteProc = null; this.depthLimit = MAX_DEPTH;
     this.handlers = null; this.restarts = null; this.dyn = []; this.sliceEnd = Infinity; this.deadlineAt = Infinity; this.canSuspend = false; this.data = null;
     this.syncDepth = 0;
     this.liveStack = []; this.callSerial = 0; this.level = 0; this.unwinding = false;
   }
 }
-let TS = new ThreadState('main'); TS.ST = ST;
+let TS = new ThreadState('main');
 /* Make TS the running thread: the current state is saved into the state that was running, which is
    returned. Parameter bindings are undone and redone so each thread sees its own. */
 function switchTo(ts: ThreadState) {
   const prev = TS;
   if (ts === prev) return prev;
-  prev.ST = ST; prev.sp = sp; prev.site = site; prev.siteProc = siteProc; prev.depthLimit = depthLimit; prev.handlers = handlers; prev.restarts = restarts;
+  stack.sp = sp; savedStacks.set(prev, stack);
+  prev.site = site; prev.siteProc = siteProc; prev.depthLimit = depthLimit; prev.handlers = handlers; prev.restarts = restarts;
   const pd = prev.dyn;
   for (let i = pd.length - 3; i >= 0; i -= 3) { const p = pd[i] as Param; pd[i + 2] = p.value; p.value = pd[i + 1]; }
   if (hooks.threadSwitch) hooks.threadSwitch(prev, ts);
-  TS = ts; ST = ts.ST; sp = ts.sp; site = ts.site; siteProc = ts.siteProc; depthLimit = ts.depthLimit; handlers = ts.handlers; restarts = ts.restarts;
+  stack = savedStacks.get(ts) ?? new ShadowStack(); ST = stack.slots; sp = stack.sp;
+  TS = ts; site = ts.site; siteProc = ts.siteProc; depthLimit = ts.depthLimit; handlers = ts.handlers; restarts = ts.restarts;
   const d = ts.dyn;
   for (let i = 0; i < d.length; i += 3) { const p = d[i] as Param; d[i + 1] = p.value; p.value = d[i + 2]; }
   return prev;
@@ -1618,6 +1626,14 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
   return (env, v) => { if (box.value === undefined) return unboundSet(box, name, v); box.value = v; return UNSPEC; };
 }
 function compSet(id: SchemeValue, valc: SchNode, scope: Scope | null, define: boolean, doc: string | null = null): SchNode { const st = compStore(id, scope, define, doc); return env => st(env, valc(env)); }
+function compValuesStore(ids: SchemeValue[], scope: Scope | null) {
+  const setters = ids.map(id => compStore(id, scope, true));
+  return (env: SchFrame | null, v: SchemeValue) => {
+    const vals = v instanceof Values ? v.vals : null;
+    for (let i = 0; i < setters.length; i++) setters[i](env, vals ? vals[i] : i === 0 ? v : undefined);
+    return UNSPEC;
+  };
+}
 function compCall(form: Pair, scope: Scope | null, tail: boolean): SchNode {
   const fc = comp(form.car, scope, false);
   const argcs = arr(form.cdr).map(a => comp(a, scope, false));
@@ -1937,8 +1953,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       if (name === 'define-values') {
         need(2);
         const formals = arr(a[0]), prodc = comp(a[1], scope, false);
-        const setters = formals.map((id, i) => compSet(id, env => (env as SchValsFrame).__vals[i], scope, true));
-        return env => { const v = prodc(env); const vals = v instanceof Values ? v.vals : [v]; const e2 = (env || []) as SchValsFrame; const saved = e2.__vals; e2.__vals = vals; try { for (const s of setters) s(e2); } finally { e2.__vals = saved; } return UNSPEC; };
+        const store = compValuesStore(formals, scope);
+        return env => store(env, prodc(env));
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: comp(bb[1], scope, false) }; });
@@ -2922,14 +2938,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (name === 'define-values') {
         need(2);
         const formals = arr(a[0]), prodc = compG(a[1], scope, false);
-        const setters = formals.map((id, i) => compSet(id, env => (env as SchValsFrame).__vals[i], scope, true));
-        return function* (env) {
-          const v = prodc.d ? prodc(env) : yield* prodc(env);
-          const vals = v instanceof Values ? v.vals : [v];
-          const e2 = (env || []) as SchValsFrame; const saved = e2.__vals; e2.__vals = vals;
-          try { for (const s of setters) s(e2); } finally { e2.__vals = saved; }
-          return UNSPEC;
-        };
+        const store = compValuesStore(formals, scope);
+        return function* (env) { return store(env, prodc.d ? prodc(env) : yield* prodc(env)); };
       }
       need(1);
       const bs = arr(a[0]).map(b => { const bb = arr(b); return { formals: parseParams(bb[0]), prod: compG(bb[1], scope, false) }; });
