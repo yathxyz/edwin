@@ -447,7 +447,8 @@ fn ssh_layout_reuses_only_live_exact_paths_without_asking_or_reading() {
 fn ssh_grep_revalidates_a_live_buffer_reused_by_layout_restore() {
     let f = Fixture::new("ssh-layout-grep");
     fs::write(f.file("local.txt"), "local tab\n").unwrap();
-    let name = f.name("fake", "result.txt");
+    std::os::unix::fs::symlink("repo", f.0.join("alias")).unwrap();
+    let name = format!("/ssh:fake:{}/alias/result.txt", f.0.display());
     fs::write(f.file("result.txt"), "original remote text\n").unwrap();
     let mut t = f.start(&["repo/local.txt"]);
     t.ready().wait_for(0, b"local tab");

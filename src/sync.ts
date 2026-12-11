@@ -101,6 +101,7 @@ interface SyncBufState extends EdBufferSync {
   guarded?: GuardRequest;
   create: boolean;
   boundedBytes?: number;
+  expectedOpen?: string;
   waiters: OpenWaiter[];
   abandonedOpen?: boolean;
   queuedEditsSent?: PromiseWithResolvers<boolean | 'timeout'> & { timer: SyncTimer };
@@ -432,7 +433,8 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
     failOpen(b, new Error('edwind does not support bounded layout opens'));
     return;
   }
-  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; create?: boolean; boundedBytes?: number } = { t: 'open', rid, buf: b.id };
+  const m: { t: 'open'; rid: string; buf: string; since?: number; incarnation?: string; create?: boolean; boundedBytes?: number; expectedOpen?: string } =
+    { t: 'open', rid, buf: b.id, expectedOpen: s.expectedOpen };
   const guarded = sync.welcome?.caps.guardedEdit === true;
   if (!opts.snap && !s.awaitingSnap && s.replicaVer === b.ver && b.sver >= 0 && (!guarded || s.incarnation)) {
     m.since = b.sver;
@@ -451,10 +453,12 @@ function sendOpen(b: SyncBuffer, opts: { snap?: boolean } = {}) {
 function bufOf(msg: { buf: string }) { return sync.buffers.get(msg.buf) || null; }
 
 /* ---------- open, snap, opened ---------- */
-function open(id: string, { create, boundedBytes, register }: { create?: boolean; boundedBytes?: number; register?: EdRegisterCancel } = {}): Promise<SyncBuffer> {
+function open(id: string, { create, boundedBytes, register, incarnation }: { create?: boolean; boundedBytes?: number; register?: EdRegisterCancel; incarnation?: string } = {}): Promise<SyncBuffer> {
   if (typeof id !== 'string' || !id) return Promise.reject(new Error('Ed.sync.open needs a buffer id'));
   if (!id.startsWith('name:') && /[\uD800-\uDFFF]/u.test(id)) return Promise.reject(new Error('edwind cannot address this non-UTF-8 path'));
   let b = sync.buffers.get(id);
+  if (b && incarnation !== undefined && (b.sync.incarnation !== incarnation || b.sver < 0))
+    return Promise.reject(new Error('Listed buffer changed before opening'));
   if (b) return b.sync.opening || b.sver < 0 ? openPromise(b, register) : Promise.resolve(b);
   if (boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) return Promise.reject(new Error('edwind does not support bounded layout opens'));
   let name = basename(id);
@@ -463,7 +467,7 @@ function open(id: string, { create, boundedBytes, register }: { create?: boolean
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
-  b.sync = { sverText: '', gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
+  b.sync = { sverText: '', gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, expectedOpen: incarnation, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
   Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
@@ -604,6 +608,7 @@ function onOpened(msg: SyncOpenedMsg) {
   s.openedOn = sync.sock ?? undefined;
   s.owner = sync.sock?.owner;
   s.opening = null;
+  s.expectedOpen = undefined;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;
   if (b.inflight) sendEdit(b);   // R7.16: resend the unacknowledged batch

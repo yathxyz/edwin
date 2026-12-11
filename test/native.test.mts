@@ -94,6 +94,30 @@ test('a file under a second name (a symbolic link) is the buffer already open', 
   assert.equal(E.buffers.filter((x: Edwin) => x.file).length, 1);
 });
 
+test('SSH accepts only a bounded listing of single components for the requested directory', async () => {
+  const entry = { name: 'child', kind: 'file', size: 2, mtime: 0, mode: 0o600, revision: '1:2:3' };
+  const listing = { dir: '/tree', identity: '1:1:0', truncated: false, entries: [entry] };
+  let reply: unknown = listing;
+  const ctx = vm.createContext({ Ed: { ...Ed, hooks: {} }, L, __n: { load() {} }, edwinRemoteHelper: '',
+    performance, crypto: { randomUUID: () => 'id' }, EdNativeHost: { async runSsh() {
+      if (reply === null) return { status: 'exited', code: 255, stderr: 'disconnected' };
+      const text = JSON.stringify(['id', 'list', reply]) + '\n';
+      return { status: 'exited', code: 0, stdoutChunks: [text], stdoutBytes: text.length };
+    } } });
+  vm.runInContext(coreSource('remote-files', NATIVE_JS).text, ctx);
+  const list = () => ctx.Ed.hooks.remoteFiles.list('/ssh:test:/tree', true);
+  assert.equal((await list()).entries[0].name, 'child');
+  for (reply of [
+    { ...listing, dir: '/other' }, { ...listing, entries: [{ ...entry, name: 'two/components' }] },
+    { ...listing, entries: [{ ...entry, name: '.' }] }, { ...listing, entries: [{ ...entry, mode: 'bad' }] },
+    { ...listing, entries: [entry, entry] }, { ...listing, entries: Array(10001).fill(entry) },
+  ]) await assert.rejects(list(), /Invalid SSH directory listing/);
+  const remote = ctx.Ed.hooks.remoteFiles, current = remote.pinDirectory('/ssh:test:/tree'), other = remote.pinDirectory('/ssh:peer:/tree');
+  assert.throws(() => remote.pinDirectory('/ssh:bad#0:/tree'), /Invalid SSH file name/);
+  reply = null; await assert.rejects(list(), /disconnected/);
+  assert.equal(current(), false); assert.equal(other(), true);
+});
+
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
   const N = { windows: () => false, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };

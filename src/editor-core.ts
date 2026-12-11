@@ -42,13 +42,15 @@ const hooks: EdHooks = {};
    completion offers. While a language server watches files (hooks.filesChanged, lsp.ts), a write there is told
    as the file made or changed, and a removal of a file that was there as it deleted. */
 const PFX = 'lmacs:file:';
+const savedRevisions = new Map<string, number>();
+let nextSavedRevision = 0;
 const Store = {
-  generation: 0, // Conservative revision for this editor's value-only saved file table.
+  revision(n: string) { return savedRevisions.get(n) ?? 0; },
   get(n: string) { return host.files ? host.files.read(n) : host.storage.get(PFX + n); },
   set(n: string, v: string, format?: EdFileFormat) {
     if (!host.files) {
       if (host.storage.set(PFX + n, v) === false) return false;
-      Store.generation++; return true;
+      savedRevisions.set(n, ++nextSavedRevision); return true;
     }
     const told = hooks.filesChanged, had = told ? host.files.exists(n) : true;
     host.files.write(n, v, format);
@@ -56,7 +58,7 @@ const Store = {
     return true;
   },
   del(n: string) {
-    if (!host.files) { host.storage.remove(PFX + n); Store.generation++; return; }
+    if (!host.files) { host.storage.remove(PFX + n); savedRevisions.delete(n); return; }
     const told = hooks.filesChanged, had = !!told && host.files.exists(n);
     host.files.remove(n);
     if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
@@ -5284,12 +5286,14 @@ function requestMiniAction(kind: EdMiniAction) {
   else if (kind === 'insert' && m.index >= 0 && m.index < c.length) insertMiniCandidate(m, c[m.index]);
   else if (m.completer) completeMiniCandidates(m, c);
 }
-function markUsed(m: EdMini, v: string) {
-  if (m.opts.kind) {
-    prescientBump(prescient, m.opts.kind, v);
-    prescient.save?.(m.opts.kind, v);
-  }
+function recordChoice(v: string, history: string[], kind?: string) {
+  if (!v) return;
+  if (kind) { prescientBump(prescient, kind, v); prescient.save?.(kind, v); }
+  if (history[0] !== v) { history.unshift(v); if (history.length > 100) history.length = 100; }
 }
+L.D('%record-completion!', 'KIND KEY', 'Record a committed completion in the named history and ranking.', ([k, v]: SchemeValue[]) => {
+  const kind = L.S.str(k); recordChoice(L.S.str(v), historyFor(kind), kind); return false;
+});
 /* RET: take the highlighted candidate; with none highlighted, the input itself. */
 function exitMini(inputOnly?: boolean) { requestMiniAction(inputOnly ? 'literal' : 'accept'); }
 function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
@@ -5306,8 +5310,7 @@ function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
   }
   if (v === '' && m.opts.def !== undefined) v = m.opts.def;
   if (m.opts.require && m.completer && !selected && !has(v) && !(v === '' && m.opts.def !== undefined)) { E.miniFlash = ' [No match]'; return; }
-  if (m.completer && v) markUsed(m, v);
-  if (v && m.history[0] !== v) { m.history.unshift(v); if (m.history.length > 100) m.history.length = 100; }
+  if (!m.opts.deferHistory) recordChoice(v, m.history, m.completer ? m.opts.kind : undefined);
   m.done = { value: v };
 }
 function miniMove(d: number, cycle = true) {
@@ -8228,7 +8231,7 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
-  miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
+  miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,

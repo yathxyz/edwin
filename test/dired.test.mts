@@ -68,6 +68,24 @@ before(async () => {
 });
 after(async () => { if (sync) sync.shutdown(); if (child) await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
 
+test('checked server operations compare the selected object at use', async () => {
+  put('checked-source/sub/report', 'report');
+  const src = at('checked-source/sub'), dst = at('checked-copy');
+  const call = (cmd: string, a: unknown) => sync.call({ cmd, args: [a] });
+  const { value: listing } = await call('fs-list', { dir: path.dirname(src) });
+  const entry = listing.entries.find((e: { name: string }) => e.name === 'sub');
+  const listed = { parentIdentity: listing.identity, entryRevision: entry.revision, referent: entry.revision };
+  const wrong = { ...listed, entryRevision: 'other-entry' };
+  for (const [cmd, args] of [
+    ['fs-delete', { dir: path.dirname(src), identity: listing.identity, name: 'sub', recursive: true, listed: wrong }],
+    ['fs-copy', { src, dst, listed: wrong }], ['fs-list', { dir: src, listed: { ...listed, referent: 'other-directory' } }],
+  ] as const) assert.match((await call(cmd, args)).error.report, /Listed directory changed/);
+  assert.equal(fs.existsSync(dst), false);
+  const copied = await call('fs-copy', { src, dst, listed });
+  assert.ok(copied.value?.ok, copied.error?.report);
+  assert.equal(fs.readFileSync(path.join(dst, 'report'), 'utf8'), 'report');
+});
+
 test('SPC f d reads a directory, offering the notes directory; the listing has directories first and point on a name', async () => {
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
   await keys('SPC f d');
@@ -287,11 +305,21 @@ test('find-file lists the same pathname on the local machine or edwind according
   const routed = (name: string) => name === named || name.startsWith(named + '/');
   // Map the client machine's path to separate fixture files but keep its displayed names unchanged.
   const localPath = (p: string) => routed(p) ? disk + p.slice(named.length) : p;
+  const identity = (st: fs.Stats) => `${st.dev}:${st.ino}:${st.ctimeMs}`;
   Ed.host.files = {
     cwd: named, resolve: (p: string) => path.resolve(named, p), truename: (p: string) => path.resolve(named, p),
     read: (p: string) => fs.readFileSync(localPath(p), 'utf8'), label: (p: string) => p,
     tree: {
-      list: (p: string) => ({ names: fs.readdirSync(localPath(p)), identity: null }),
+      list: (p: string) => ({ names: fs.readdirSync(localPath(p)), identity: identity(fs.statSync(localPath(p))) }),
+      async readListed(p: string, guard: { parentIdentity: string; entryRevision: string; referent: string }) {
+        const file = localPath(p), fd = fs.openSync(file, 'r');
+        try {
+          if (identity(fs.statSync(path.dirname(file))) !== guard.parentIdentity || identity(fs.lstatSync(file)) !== guard.entryRevision
+              || identity(fs.fstatSync(fd)) !== guard.referent) throw new Error('Listed directory changed');
+          const { text, ...format } = globalThis.EdFileCodec.decode(fs.readFileSync(fd));
+          return { rope: new (Ed.E.current.rope.constructor)(text), format, revision: guard.referent };
+        } finally { fs.closeSync(fd); }
+      },
       entry: (p: string) => {
         const st = fs.statSync(localPath(p), { throwIfNoEntry: false });
         return st ? { kind: st.isDirectory() ? 'dir' : 'file', revision: `${st.dev}:${st.ino}:${st.ctimeMs}`, size: st.size, mode: st.mode, mtime: st.mtimeMs } : null;

@@ -534,6 +534,7 @@ async function start() {
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
+    Ed.hooks.servedRoot = root;
     Ed.hooks.servedPath = p => servedPath(p) !== null;
   } else {
     screen?.bindScaleKeys();

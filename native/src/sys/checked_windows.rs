@@ -201,6 +201,27 @@ fn filename(name: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 impl Dir {
+    pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(revision(&file_info(&self.file)?)) }
+    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+        Ok(revision(&file_info(&self.open_at(name, FILE_READ_ATTRIBUTES, false, FILE_OPEN_REPARSE_POINT)?)?))
+    }
+    pub(super) fn rename_listed(&self, name: &OsStr, expected: &str, dst: &Path) -> io::Result<()> {
+        let target = Dir::open(dst.parent().ok_or_else(super::changed)?)?;
+        let source = self.open_at(name, FILE_READ_ATTRIBUTES | DELETE, false, FILE_OPEN_REPARSE_POINT)?;
+        if revision(&file_info(&source)?) != expected { return Err(super::changed()) }
+        target.rename_handle(&source, dst.file_name().ok_or_else(super::changed)?, false)
+    }
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
+    }
+
+    pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+        let file = self.open_at(name, FILE_READ_ATTRIBUTES | FILE_TRAVERSE, false, FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE)?;
+        let info = file_info(&file)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return Err(Error::other("project directory changed")) }
+        Ok(Self { file, identity: file_id(&info) })
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let file = open_disk_file(path, OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
             .share_mode(SHARE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS))?;
@@ -252,7 +273,7 @@ impl Dir {
         }
     }
 
-    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<bool>) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo};
         let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), FILE_LIST_DIRECTORY, SHARE, FILE_FLAG_BACKUP_SEMANTICS) };
         if handle == INVALID_HANDLE_VALUE { return Err(Error::last_os_error()) }
@@ -275,7 +296,7 @@ impl Dir {
                 let entry = unsafe { &*record.cast::<FILE_ID_BOTH_DIR_INFO>() };
                 let wide = unsafe { std::slice::from_raw_parts(
                     record.add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)).cast(), entry.FileNameLength as usize / 2) };
-                visit(&std::ffi::OsString::from_wide(wide))?;
+                if !visit(&std::ffi::OsString::from_wide(wide))? { return Ok(()) }
                 if entry.NextEntryOffset == 0 { break }
                 offset += entry.NextEntryOffset as usize;
             }
@@ -344,29 +365,34 @@ impl Stage {
     }
 
     pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+        // Never put a deny-all object at the public name, even for one syscall.
+        set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
+        self.final_dacl.verify(stage)?;
+        stage.sync_all()?;
+        parent.rename_handle(stage, dest, replacing)
+    }
+}
+
+impl Dir {
+    fn rename_handle(&self, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         let dest = filename(dest)?;
-        // FILE_RENAME_INFORMATION's trailing flexible array must fit the UTF-16 name, and the
-        // header still needs its normal alignment. NtSetInformationFile honors the root handle.
         let offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
         let length = (offset + size_of_val(dest.as_slice())).max(size_of::<FILE_RENAME_INFORMATION>());
         let mut buf = vec![0usize; length.div_ceil(size_of::<usize>())];
         let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         let mut status = IO_STATUS_BLOCK::default();
-        // Still exclusively open in the protected directory, with all bytes complete and
-        // approved. Never put a deny-all object at the public name, even for one syscall.
-        set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
-        self.final_dacl.verify(stage)?;
-        stage.sync_all()?;
         // SAFETY: the aligned buffer holds the struct and full counted name, both handles are live,
         // and the kernel borrows the buffers until this synchronous call returns.
         nt_result(unsafe {
             (*info).Anonymous.ReplaceIfExists = replacing;
-            (*info).RootDirectory = parent.file.as_raw_handle();
+            (*info).RootDirectory = self.file.as_raw_handle();
             (*info).FileNameLength = size_of_val(dest.as_slice()) as u32;
             std::ptr::copy_nonoverlapping(dest.as_ptr(), info.cast::<u8>().add(offset).cast(), dest.len());
             NtSetInformationFile(stage.as_raw_handle(), &mut status, info.cast(), length as u32, FileRenameInformation)
         })
     }
+}
+impl Stage {
 
     pub(super) fn discard(self, _parent: &Dir, stage: File) -> io::Result<()> {
         delete_on_close(&stage)?;

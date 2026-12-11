@@ -133,13 +133,13 @@ function installFileVisitWorker() {
   }, [installFileCodec]);
   visitWorkerInstalled = true;
 }
-async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
+async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
   const path = checkedPath(resolve(name));
   const snapshot = await fileIo<EdLocalMissingFileSnapshot | { bytes: Uint8Array; revision: string; diskRevision: EdDiskFileRevision }>((done, fail) =>
     N.visitFile(path, (...[bytes, revision, error, diskRevision]) => {
       if (error !== null) return fail(new Error(error));
       done(bytes === null ? { diskRevision } : { bytes, revision, diskRevision });
-    }), register);
+    }, expected?.revision, expected?.root, expected?.rootIdentity, expected?.listed?.parent, expected?.listed?.entry), register);
   if (!('bytes' in snapshot)) return snapshot;
   const { bytes, revision, diskRevision } = snapshot;
   const diskStamp = diskRevision.stamp;
@@ -207,8 +207,8 @@ function label(p: string) {
   if (HOME !== '/' && a.startsWith(HOME + '/')) return '~/' + a.slice(HOME.length + 1);
   return a;
 }
-function rename(src: string, dst: string) {
-  N.rename(src, dst);
+function rename(src: string, dst: string, listed?: EdListedFile) {
+  N.rename(src, dst, listed?.parentIdentity, listed?.entryRevision);
   listCache = null;
 }
 const files: EdHostFiles = {
@@ -230,27 +230,33 @@ const files: EdHostFiles = {
     const capped = bytes.length > 65536;
     return EdFileCodec.preview(capped ? bytes.subarray(0, 65536) : bytes, capped);
   },
-  projectFiles(root, publish, register, discover = false) {
+  projectFiles(root, publish, register, discover = false, checked = false, excluded) {
     const start = root === null ? CWD : resolve(root);
     // Implicit CWD must not turn a switch-project inventory into a home/volume scan either.
     if (root === null && !discover && (start === normalize(HOME) || dirname(start) === start)) return Promise.resolve();
     return fileIo<EdProjectInventory>((done, fail) => {
-      const id = N.inventoryFiles(start, HOME, discover, (names, count, status, error) => {
+      const id = N.inventoryFiles(start, HOME, discover, (names, count, status, error, revisions) => {
         if (error) return fail(new Error(error));
-        if (names === null) return done(status!);
+        if (names === null) {
+          if (status?.root) status.root = fromSystemPath(status.root);
+          return done(status!);
+        }
         try {
-          for (let i = 0; i < names.length; i++) names[i] = label(slashes(names[i]));
-          publish(names, count!);
+          for (let i = 0; i < names.length; i++) names[i] = checked ? fromSystemPath(names[i]) : label(slashes(names[i]));
+          publish(names, count!, revisions);
         } catch (e) { N.cancelFileIo(id); fail(e); }
-      });
+      }, checked, excluded);
       return id;
     }, register);
   },
   tree: {
-    windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]), list: dir => N.treeList(dir), rename,
-    copy: (src, dst) => { N.copyTree(src, dst); listCache = null; },
-    removeAt: (dir, identity, name, recursive) => {
-      const result = N.treeRemove(dir, identity, name, recursive);
+    windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]),
+    list: (dir, listed, spelling) => N.treeList(dir, listed && spelling, listed?.parentIdentity, listed?.entryRevision, listed?.referent), rename,
+    readListed: (path, expected, register) => readForVisit(path, register, undefined, undefined,
+      { revision: expected.referent!, listed: { parent: expected.parentIdentity, entry: expected.entryRevision } }),
+    copy: (src, dst, listed) => { N.copyTree(src, dst, listed?.parentIdentity, listed?.entryRevision); listCache = null; },
+    removeAt: (dir, identity, name, recursive, listed) => {
+      const result = N.treeRemove(dir, identity, name, recursive, listed?.entryRevision);
       if (result.deleted) listCache = null;
       return result;
     },

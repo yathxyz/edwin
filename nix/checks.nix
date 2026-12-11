@@ -751,6 +751,7 @@ in
     "buffer-table.test.mts"
     "dired.test.mts"
     "dired-local.test.mts"
+    "dired-refresh.test.mts"
     "path-picker.test.mts"
   ];
 

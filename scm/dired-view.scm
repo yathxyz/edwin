@@ -30,18 +30,21 @@
                               (map-columns file-path-display (map-columns assq-ref '((#f . "")) targets targets)))))
     (vector rows raw (map-columns file-path-display raw) details ordinary suffix)))
 
+;; Apply the query to names, returning a selector for receipt or presentation columns.
+;; A printed escape participates only when the query explicitly asks for one.
+(define (dired--selector q names labels)
+  (let* ((matches (lambda (col) (map-columns string-contains (map-columns string-downcase col) q)))
+         (raw (matches names)) (printed (and (string-contains q "\\") (matches labels))))
+    (lambda (col)
+      (cond ((not (vector? col)) col)
+            (printed (select-by-columns col raw printed))
+            (else (select-by-columns col raw))))))
+
 (define (dired--apply-filter!)
   (let ((q (string-downcase dired--filter-text)))
     (set! dired--visible
           (if (string-null? q) dired--all
-              (let* ((matches (lambda (col) (map-columns string-contains (map-columns string-downcase col) q)))
-                     (raw (matches (vector-ref dired--all 1)))
-                     (printed (and (string-contains q "\\") (matches (vector-ref dired--all 2)))))
-                (vector-map (lambda (col)
-                              (cond ((not (vector? col)) col)
-                                    (printed (select-by-columns col raw printed))
-                                    (else (select-by-columns col raw))))
-                            dired--all))))))
+              (vector-map (dired--selector q (vector-ref dired--all 1) (vector-ref dired--all 2)) dired--all)))))
 
 (define (dired-skipped-message n)
   (format "Skipped ~a ~a that edwind cannot address as UTF-8" n (if (= n 1) "name" "names")))
@@ -101,13 +104,14 @@
 
 (define (dired--marked mark)
   (dired--require-listing)
-  (let ((q (string-downcase dired--filter-text)))
-    (filter-map (lambda (name)
-                  (and (equal? mark (hash-ref dired--marks name))
-                       (or (string-contains (string-downcase name) q)
-                           (string-contains (string-downcase (file-path-display name)) q))
-                       (hash-ref dired--marked-rows name)))
-                (hash-table-keys dired--marks))))
+  (let* ((rows (filter-map (lambda (name)
+                             (and (equal? mark (hash-ref dired--marks name)) (hash-ref dired--marked-rows name)))
+                           (hash-table-keys dired--marks)))
+         (q (string-downcase dired--filter-text)))
+    (if (or (null? rows) (string-null? q)) rows
+        (let* ((v (list->vector rows)) (names (table-column v 0))
+               (select (dired--selector q names (and (string-contains q "\\") (map-columns file-path-display names)))))
+          (vector->list (select v))))))
 (define (dired-targets)
   (let ((es (dired--marked "*"))) (if (null? es) (list (dired--require-entry)) es)))
 (define (dired-flagged) (dired--marked "D"))

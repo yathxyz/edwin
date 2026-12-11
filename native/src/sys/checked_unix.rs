@@ -43,6 +43,38 @@ fn from_fd(fd: libc::c_int) -> io::Result<File> {
 }
 
 impl Dir {
+    pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(super::super::dired_stamp(&self.file.metadata()?)) }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_EVTONLY | libc::O_SYMLINK;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+        let name = c_name(name)?;
+        // The metadata descriptor names the link itself, not its target.
+        let fd = from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
+        Ok(super::super::listed_revision(&fd.metadata()?))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn rename_listed(&self, name: &OsStr, _entry: &str, dst: &Path) -> io::Result<()> {
+        let (src, dst) = (c_name(name)?, c_name(dst.as_os_str())?);
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::renameatx_np(self.file.as_raw_fd(), src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_EXCL) } == 0 { return Ok(()) }
+        Err(Error::last_os_error())
+    }
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
+    }
+
+    pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let file = File::from(openat(&self.file, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let m = file.metadata()?;
+        Ok(Self { file, identity: format!("{}:{}", m.dev(), m.ino()) })
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let name = c_name(path.as_os_str())?;
         #[cfg(target_os = "linux")]
@@ -80,12 +112,12 @@ impl Dir {
         }
     }
 
-    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<bool>) -> io::Result<()> {
         // Opening "." grants read access separately from the ordinary search-only parent pin.
         let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
             rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
         for entry in rustix::fs::Dir::new(fd)? {
-            visit(OsStr::from_bytes(entry?.file_name().to_bytes()))?;
+            if !visit(OsStr::from_bytes(entry?.file_name().to_bytes()))? { break }
         }
         Ok(())
     }

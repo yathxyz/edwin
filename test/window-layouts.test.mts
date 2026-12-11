@@ -312,6 +312,7 @@ test('grep preview and jump use the actual buffer mirror version scanned by the 
   const origin = Ed.getBufferCreate('grep mirror origin'), fresh = Ed.getBufferCreate('grep-fresh.txt'), stale = Ed.getBufferCreate('grep-stale.txt');
   const project = '/grep-mirror-fixture', root = L.get('project-root');
   fresh.file = `${project}/${fresh.name}`; stale.file = `${project}/${stale.name}`;
+  Ed.Store.set(fresh.file, 'saved'); Ed.Store.set(stale.file, 'saved');
   fresh.text = stale.text = 'Text before the worker takes its mirror\n';
   origin.text = 'original point'; origin.pt = 4;
   Ed.setWindowBuffer(origin);
@@ -340,6 +341,7 @@ test('grep preview and jump use the actual buffer mirror version scanned by the 
     if (E.mini) await keys('C-g');
     pool.run = originalRun; Object.defineProperty(pool, 'ok', ok);
     L.set('project-root', root);
+    Ed.Store.del(fresh.file); Ed.Store.del(stale.file);
     frame.destroy();
     for (const b of [origin, fresh, stale]) call('kill-buffer', b);
   });

@@ -161,11 +161,54 @@ struct Target<'a> {
     for_export: bool,
 }
 
+/// Absolute labels are presentation only. Walk each relative component from the pinned
+/// root, without following a substitution at any level (including Windows reparse points).
+pub(crate) struct ProjectRoot {
+    pub(crate) path: std::path::PathBuf,
+    dir: Dir,
+}
+
+impl ProjectRoot {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let dir = Dir::open(path)?;
+        let path = std::fs::canonicalize(path)?;
+        if Dir::open(&path)?.identity != dir.identity { return Err(changed()) }
+        Ok(Self { path, dir })
+    }
+
+    pub(crate) fn identity(&self) -> &str { &self.dir.identity }
+
+    fn parent(&self, path: &Path) -> io::Result<Dir> {
+        let rel = path.strip_prefix(&self.path).map_err(|_| changed())?;
+        let mut dir = self.dir.try_clone()?;
+        for component in rel.parent().ok_or_else(changed)?.components() {
+            let std::path::Component::Normal(name) = component else { return Err(changed()) };
+            dir = dir.child(name)?;
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
+        self.parent(path)?.open_file(path.file_name().ok_or_else(changed)?, Access::Read, false)
+    }
+
+    pub(crate) fn revision(&self, path: &Path) -> io::Result<String> {
+        Ok(metadata(&self.open_file(path)?)?.revision)
+    }
+
+    pub(crate) fn read<T>(&self, path: &Path, expected: &str, read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
+        read_checked_target(Target::in_dir(path, false, self.parent(path)?)?, false, Some(expected), read)
+    }
+}
+
 impl<'a> Target<'a> {
     fn pin(path: &'a Path, for_export: bool) -> io::Result<Self> {
+        Self::in_dir(path, for_export, Dir::open(path.parent().ok_or_else(changed)?)?)
+    }
+
+    fn in_dir(path: &'a Path, for_export: bool, dir: Dir) -> io::Result<Self> {
         let name = path.file_name().filter(|name| path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes()))
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing file name"))?;
-        let dir = Dir::open(path.parent().unwrap())?;
         let parent = format!("{}:{}", dir.identity, disk_digest(name.as_encoded_bytes()));
         Ok(Self { path, dir, name, parent, for_export })
     }
@@ -180,7 +223,7 @@ impl<'a> Target<'a> {
             } else if entry.to_str().is_some_and(|s| s.chars().flat_map(char::to_uppercase).eq(wanted.chars())) {
                 return Err(Error::other("case variant of the export target exists"));
             }
-            Ok(())
+            Ok(true)
         })?;
         if !exact && self.dir.entry(self.name, false)? != Entry::Missing {
             return Err(Error::other("export target does not have the exact directory spelling"));
@@ -318,6 +361,41 @@ impl<'a> Target<'a> {
     }
 }
 
+pub(crate) fn list_dired(path: &Path, expected: Option<&str>, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<String> {
+    let dir = Dir::open(path)?;
+    let id = dir.dired_stamp()?;
+    if expected.is_some_and(|s| s != id) { return Err(changed()) }
+    let mut count = 0;
+    dir.each_name(|n| {
+        if n != "." && n != ".." { visit(n)?; count += 1; }
+        Ok(count <= 10_000) // send one overflow name so Dired reports a truncated listing
+    })?;
+    Ok(id)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn check_listed(path: &Path, parent: &str, entry: &str) -> io::Result<()> {
+    let dir = Dir::open(path.parent().ok_or_else(changed)?)?;
+    if dir.dired_stamp()? != parent || dir.listed_stamp(path.file_name().ok_or_else(changed)?)? != entry { return Err(changed()) }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str, copy: bool) -> io::Result<()> {
+    let dir = Dir::open(path.parent().ok_or_else(changed)?)?;
+    let name = path.file_name().ok_or_else(changed)?;
+    if dir.dired_stamp()? != parent || dir.listed_stamp(name)? != entry { return Err(changed()) }
+    if !copy { return dir.rename_listed(name, entry, dst) }
+    let mut fd = dir.open_file(name, Access::Read, false)?;
+    let m = fd.metadata()?;
+    if !m.is_file() || m.file_type().is_symlink() || super::file_revision(&fd)? != entry {
+        return Err(Error::other("This host can copy only checked regular files"))
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    { use std::os::unix::fs::{MetadataExt, OpenOptionsExt}; opts.mode(m.mode() & 0o777); }
+    std::io::copy(&mut fd, &mut opts.create_new(true).write(true).open(dst)?).map(|_| ())
+}
 pub(crate) use platform::entry_identity;
 #[cfg(all(test, unix))]
 pub(crate) use tests::at_next_commit;
@@ -341,7 +419,12 @@ pub(crate) fn read_checked_disk<T>(
     for_export: bool,
     read: impl FnOnce(&File) -> io::Result<(T, String)>,
 ) -> io::Result<DiskRead<T>> {
-    let target = Target::pin(path, for_export)?;
+    read_checked_target(Target::pin(path, for_export)?, follow_links, None, read)
+}
+
+fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>,
+    read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
+    let for_export = target.for_export;
     target.check_spelling()?;
     let link = match target.dir.entry(target.name, false)? {
         Entry::Missing => return Ok(DiskRead::Missing(target.parent)),
@@ -361,6 +444,7 @@ pub(crate) fn read_checked_disk<T>(
     };
     let file = target.dir.open_file(target.name, Access::Read, link)?;
     let before = metadata(&file)?;
+    if expected.is_some_and(|r| r != before.revision) { return Err(changed()) }
     if for_export { before.check_export()?; }
     let location = target.location(link, &before)?;
     let (data, content) = read(&file)?;
@@ -492,6 +576,18 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn dired_compares_the_open_directory_before_exposing_names() {
+        let dir = test_directory("listed-directory");
+        fs::write(dir.join("note"), "").unwrap();
+        assert!(list_dired(&dir, Some("another directory"), |_| panic!("unexpected listing")).is_err());
+        let mut names = Vec::new();
+        let id = list_dired(&dir, None, |n| { names.push(n.to_owned()); Ok(()) }).unwrap();
+        assert_eq!(names, [std::ffi::OsString::from("note")]);
+        assert!(list_dired(&dir, Some(&id), |_| Ok(())).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn observe(path: &Path) -> DiskRead<()> {
         read_checked_disk(path, true, false, |file| Ok(((), digest_file(file, 1024)?))).unwrap()
     }
@@ -506,6 +602,20 @@ mod tests {
             parent: &disk.parent, location: &disk.location, identity: &disk.identity,
             content: &disk.content, permissions: &disk.permissions, links: disk.links,
         }
+    }
+
+    #[test]
+    fn project_reader_requires_the_listed_revision_before_invoking_the_byte_reader() {
+        let dir = test_directory("project");
+        let project = ProjectRoot::open(&dir).unwrap();
+        let (first, second) = (project.path.join("first"), project.path.join("second"));
+        fs::write(&first, "same").unwrap();
+        fs::write(&second, "same").unwrap();
+        let receipt = project.revision(&first).unwrap();
+        assert!(project.read::<()>(&second, &receipt, |_| panic!("unexpected byte access")).is_err());
+        assert!(matches!(project.read(&first, &receipt, |f| Ok(((), digest_file(f, 4)?))).unwrap(), DiskRead::File { .. }));
+        drop(project);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -14,9 +14,14 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) use checked::{check_listed, transfer_listed};
+pub(crate) use checked::list_dired;
+
 #[path = "checked.rs"]
 mod checked;
 pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, PublishedError, digest_file, disk_digest, entry_identity, preflight_export_metadata, read_checked_disk, write_checked_disk};
+pub(crate) use checked::ProjectRoot;
 #[cfg(all(test, unix))]
 pub(crate) use checked::at_next_commit;
 

@@ -1,6 +1,31 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pathPicker } from './path-picker-fixture.mts';
+import { posix } from 'node:path';
+
+for (const mode of ['direct', 'gen'] as const) test(`directory route hints are scoped to their origin (${mode})`, async () => {
+  const { Ed, L } = await pathPicker(mode, ['from-local']);
+  const b = Ed.E.current;
+  const local = L.call('file-backend', ['/work']);
+  Ed.host.files.resolve = posix.normalize;
+  Ed.hooks.servedPath = (p: string) => p.startsWith('/notes');
+  Ed.sync = { ...Ed.sync, started: true, state: 'online', call: async () => ({
+    value: { dir: '/notes', home: '/', entries: [{ name: 'from-daemon', kind: 'file', size: 1, mode: 420, mtime: 1 }] },
+  }) };
+  const served = L.call('file-backend', ['/notes']);
+  const list = async (path: string, from: unknown) => {
+    const route = L.call('resolve-directory-route', [b, path, from]);
+    const s = L.call('view-stream-open', [b, [L.intern('directory'), route, L.intern('dired'), '']]);
+    try { return (await Ed.callWithEditorIO(L.intern('view-stream-next'), [s, 2, 4]))[0][0][0]; }
+    finally { L.call('view-stream-close!', [s]); }
+  };
+  b.file = '/work/example';
+  assert.equal(await list('/notes', local), 'from-daemon');
+  b.shared = true; b.file = '/notes/example';
+  assert.equal(await list('/work', served), 'from-local');
+  assert.equal(await list('/notes/../work', served), 'from-local');
+  assert.equal(L.call('file-path-beneath?', ['/notes/../work', '/notes']), false);
+});
 
 for (const mode of ['direct', 'gen'] as const) test(`paged path choices (${mode})`, async () => {
   const names = Array.from({ length: 130 }, (_, i) => `match-common-${i.toString().padStart(3, '0')}`);

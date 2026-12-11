@@ -1359,6 +1359,8 @@ Wall time in milliseconds, p95. Node 24.22.3, Linux x64; four warmups and
 names in memory: these are not disk or network service times. Project grep
 searches a 100,000-line diagnostic buffer with workers off. Each sample checks
 the compiled page, rendered listing, minibuffer choices or visited position.
+The Dired key-dispatch timing excludes the directory provider interval, including
+its enumeration and sorting. It does not bound event-loop delay during that interval.
 
 | Action (in measurement order) | Direct | Generator |
 |---|---:|---:|

@@ -5,6 +5,7 @@ const mode = process.argv[2]; assert.ok(mode === 'direct' || mode === 'gen');
 const { Ed, E, L, keys, type } = await startEdwin({ mode, workers: false });
 const origin = Ed.getBufferCreate('build origin'), log = Ed.getBufferCreate('build.log');
 log.file = 'project/build.log'; L.set('project-root', 'project');
+Ed.Store.set(log.file, 'before live edits');
 log.text = Array.from({ length: 100000 }, (_, i) => `unit-${i}.cc:22: error: missing definition`).join('\n');
 const samples: number[][] = [];
 for (let i = -4; i < 21; i++) {

@@ -133,6 +133,26 @@ test('XIM Compose commits text, not its NUL placeholder keydown', { timeout: 300
   }
 });
 
+test('IndexedDB copies get their own listed read identity', { timeout: 10000, skip: !web }, async t => {
+  const { call, evaluate, until } = await openChromium(t, true);
+  const url = await staticUrl(t) + 'src/browser-files.js';
+  await call('Page.navigate', { url });
+  await until(() => evaluate('location.href').then(href => href === url), 'browser-store fixture');
+  const [original, copied] = await evaluate(`(async () => {
+    window.EdHost = {};
+    Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });
+    await import('/src/browser-files.js');
+    const files = EdHost.asyncFiles, a = '/browser/a', b = '/browser/b';
+    await files.write(a, new TextEncoder().encode('fixture'));
+    await files.copy(a, b);
+    const listed = await files.list('/browser'), guard = { revision: listed.entries.find(e => e.name === 'a').revision, parentIdentity: listed.identity };
+    const read = async path => new TextDecoder().decode((await files.read(path, 256, guard)).bytes);
+    return [await read(a), await read(b).catch(error => error.message)];
+  })()`);
+  assert.equal(original, 'fixture');
+  assert.match(copied, /changed|stale/i, 'a receipt for the original cannot authorize its byte-identical copy');
+});
+
 for (const fallback of [false, true]) test(`daemon-free static files (${fallback ? 'IndexedDB' : 'OPFS'})`, { timeout: 30000, skip: !web }, async t => {
   const b = await editor(t, fallback), { evaluate, until, tap, key, text, ex, find, prompt, echo, buffer, reload } = b;
   const contents = 'Reliable — café 🐈\n';

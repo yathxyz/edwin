@@ -137,7 +137,7 @@
       (let* ((preview (lambda (key input)
                         (let ((r (and key (hash-table-ref/default table key #f))))
                           (%project-grep-preview! stream (and r (vector-ref r 0)) (and r (vector-ref r 1))))))
-             (key (picker-read "Match: " table #t `((kind . "grep-match") (order . unfiltered) (on-select . ,preview)))))
+             (key (picker-read "Match: " table #t `((kind . "grep-match") (defer-history . #t) (order . unfiltered) (on-select . ,preview)))))
         (cond ((equal? key more)
                (preview #f #f)
                (pages (if (pair? after) (car after) (read-page)) (cons page before) (if (pair? after) (cdr after) '())))
@@ -145,7 +145,8 @@
                (preview #f #f)
                (pages (car before) (cdr before) (cons page after)))
               (else (let ((r (hash-table-ref table key)))
-                      (%project-grep-visit! stream (vector-ref r 0) (vector-ref r 1)))))))))
+                      (%project-grep-visit! stream (vector-ref r 0) (vector-ref r 1))
+                      (%record-completion! "grep-match" key))))))))
 
 (define (project-grep--read)
   (let* ((root (%project-grep-root-label))

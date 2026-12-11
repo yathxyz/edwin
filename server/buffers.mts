@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, pinListed, withRegularRead } from './files.mts';
 import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
@@ -635,10 +635,15 @@ export class Buffers {
       throw e;
     }
   }
-  private resolveBuffer(id: string, create: boolean | undefined, boundedBytes: number | undefined, forExport: boolean | 'review'): SBuf | Moved {
+  listedBuffer(id: string, check: (fd: number) => void): SBuf {
+    const sb = this.resolveBuffer(id, false, undefined, false, check);
+    if ('moved' in sb) throw new ProtoError('refused_path', 'Listed file moved');
+    return sb;
+  }
+  private resolveBuffer(id: string, create: boolean | undefined, boundedBytes: number | undefined, forExport: boolean | 'review', check?: (fd: number) => void): SBuf | Moved {
     if (typeof id === 'string' && !id.startsWith('name:')) try { checkPathName(id); } catch (e) { throw new ProtoError(e.code, e.message); }
     const existing = this.byId.get(id);
-    if (existing && !forExport) return existing;
+    if (existing && !forExport && !check) return existing;
     const operand = forExport ? lexicalPath(this.auth, id) : undefined;
     if (operand) this.auth.checkWrite(operand);
     /* A renamed file's old id names where it went, unless a file is at the old path again. */
@@ -689,6 +694,11 @@ export class Buffers {
     const canon = this.auth.idOf(p.real);
     const byReal = this.byFile(p.real);
     if (byReal) {
+      if (check) withRegularRead(this.auth.checkRead(p.real), fd => {
+        check(fd);
+        if (diskObjectKey(fs.fstatSync(fd, { bigint: true })) !== byReal.fileState?.disk.fileIdentity)
+          throw new ProtoError('refused_path', 'Open buffer no longer visits the listed file');
+      });
       if (forExport) checkSaveRevision(p.real, byReal.fileState?.disk.revision, true);
       return byReal;
     }
@@ -710,7 +720,7 @@ export class Buffers {
       const agent = this.auth.agent;
       r = forExport ? readExportTarget(p.real, { limit: boundedBytes,
         check: agent ? fd => checkProtected(agent.exclusions, p.real, fd) : undefined })
-        : agent ? agent.readText(p.real, { limit: boundedBytes }) : readText(p.real, { limit: boundedBytes });
+        : readText(p.real, { limit: boundedBytes, check: fd => { check?.(fd); if (agent) checkProtected(agent.exclusions, p.real, fd); } });
     } catch (e) { if (e instanceof FileError || e instanceof PathError) throw new ProtoError(e.code, e.message); throw e; }
     const nb = this.create({ id: canon, jid: randomId(), name: path.basename(p.real), file: p.real, text: r.text, fileState: { disk: r.disk } });
     nb.disk = r.disk.identity;
@@ -797,8 +807,10 @@ export class Buffers {
   }
 
   /* ---------- open / close (§7.3) ---------- */
-  async open(client: Client, msg: { buf: string }, { rid, since, incarnation, create, boundedBytes }: OpenOptions): Promise<void> {
-    const r = this.resolve(msg.buf, create, boundedBytes);
+  async open(client: Client, msg: { buf: string; expectedOpen?: unknown }, { rid, since, incarnation, create, boundedBytes }: OpenOptions): Promise<void> {
+    const r = msg.expectedOpen === undefined ? this.resolve(msg.buf, create, boundedBytes) : this.byId.get(msg.buf);
+    if (!r || msg.expectedOpen !== undefined && (!('incarnation' in r) || r.incarnation !== msg.expectedOpen))
+      throw new ProtoError('refused_path', 'Listed buffer changed before opening');
     if ((r as Moved).moved) { client.send({ t: 'moved', buf: msg.buf, to: (r as Moved).moved }); return; }
     const sb = r as SBuf;
     let grant = sb.grants.get(client);
@@ -1257,7 +1269,7 @@ export class Buffers {
      attached client, who stays attached.
      Returns {ok, src, dst, from, to, dir?}: the expanded paths and the ids of both ends, so a caller holding ids of
      buffers that are not loaded can follow too. Throws ProtoError. */
-  async rename(src: unknown, dst: unknown): Promise<RenameResult> {
+  async rename(src: unknown, dst: unknown, listed?: unknown): Promise<RenameResult> {
     const auth = this.auth;
     const real = realEntry;
     const srcAbs = lexicalPath(auth, src);
@@ -1289,10 +1301,12 @@ export class Buffers {
     const moveRevision = !dir ? movingSaveRevision(srcReal, this.byFile(srcReal)?.fileState?.disk.revision) : undefined;
     /* Node has no renameat2: the destination is claimed first (an exclusive create, or mkdir), so a name that
        appears meanwhile is never replaced, and the rename then replaces only the claim. */
+    const pin = listed === undefined ? undefined : pinListed(srcReal, listed);
     try { if (dir) fs.mkdirSync(dstReal, 0o700); else fs.closeSync(fs.openSync(dstReal, 'wx', 0o600)); }
-    catch (e) { throw new ProtoError('bad_request', e.code === 'EEXIST' ? 'destination exists' : osMessage(e)); }
-    try { fs.renameSync(srcReal, dstReal); }
+    catch (e) { pin?.close(); throw new ProtoError('bad_request', e.code === 'EEXIST' ? 'destination exists' : osMessage(e)); }
+    try { pin?.recheck(); fs.renameSync(pin?.entry ?? srcReal, dstReal); }
     catch (e) { try { if (dir) fs.rmdirSync(dstReal); else fs.unlinkSync(dstReal); } catch (x) { /* gone */ } throw new ProtoError('bad_request', osMessage(e)); }
+    finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     if (path.dirname(srcReal) !== path.dirname(dstReal)) fsyncDir(path.dirname(srcReal));
     /* From here to the first await the buffers follow, so the watcher never sees their files missing (R8.15). */

@@ -8,13 +8,13 @@ type Entry = EdFileEntry & { revision?: string };
 type Listing = { entries: (EdFileEntry & { name: string })[]; identity: string; truncated?: boolean; parentHandle?: FileSystemHandle };
 type Read = { bytes: Uint8Array; revision: string };
 interface Backend {
-  read(path: string, maxBytes?: number): Promise<Read | null>;
+  read(path: string, maxBytes?: number, expected?: EdListedRead): Promise<Read | null>;
   write(path: string, bytes: Uint8Array, onlyNew?: boolean): Promise<string>;
-  entry(path: string): Promise<Entry | null>;
-  list(path: string): Promise<Listing>;
+  entry(path: string, snapshots?: boolean): Promise<Entry | null>;
+  list(path: string, listed?: EdListedFile, snapshots?: boolean): Promise<Listing>;
   remove(path: string): Promise<void>;
-  removeAt(path: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
-  transfer(from: string, to: string, move: boolean): Promise<void>;
+  removeAt(path: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile): Promise<EdFileDeletion>;
+  transfer(from: string, to: string, move: boolean, listed?: EdListedFile): Promise<void>;
   mkdir(path: string): Promise<void>;
 }
 const parent = (p: string) => p.slice(0, p.lastIndexOf('/'));
@@ -135,10 +135,13 @@ function indexedFiles(db: IDBDatabase): Backend {
     return true;
   }
   return {
-    read: (path, maxBytes) => run(false, async (s, bytes) => {
+    read: (path, maxBytes, expected) => run(false, async (s, bytes) => {
       const found = await get(s, path);
       if (!found) return null;
       if (found.kind !== 'file') throw notFile(path);
+      if (expected && (expected.revision !== found.id
+          || expected.parentIdentity && (await get(s, parent(path)))?.id !== expected.parentIdentity
+          || expected.root && (await get(s, expected.root.path))?.id !== expected.root.identity)) throw stale();
       checkSize(found.size, maxBytes);
       const data = await request<Uint8Array | undefined>(bytes.get(path));
       if (!data) throw new Error('IndexedDB has metadata but no contents for this file');
@@ -155,21 +158,25 @@ function indexedFiles(db: IDBDatabase): Backend {
       return value.id;
     }),
     entry: path => run(false, async s => { const r = await get(s, path); return r ? rowEntry(r) : null; }),
-    list: path => run(false, async s => {
-      const found = await dir(s, path), rows = await children(s, path, LIMIT + 1), truncated = rows.length > LIMIT;
+    list: (path, listed) => run(false, async s => {
+      const found = await dir(s, path);
+      if (listed && (found.id !== listed.entryRevision || (await get(s, parent(path)))?.id !== listed.parentIdentity)) throw stale();
+      const rows = await children(s, path, LIMIT + 1), truncated = rows.length > LIMIT;
       if (truncated) rows.length = LIMIT;
       return { entries: rows.map(r => ({ name: basename(r.path), ...rowEntry(r) })), identity: found.id, truncated };
     }),
     remove: path => run(true, async (s, bytes) => {
       if (!await remove(s, bytes, path, false)) throw new Error('The directory is not empty');
     }),
-    removeAt: (path, identity, name, recursive) => run(true, async (s, bytes) => {
+    removeAt: (path, identity, name, recursive, listed) => run(true, async (s, bytes) => {
       const found = await get(s, path);
       if (found?.kind !== 'dir' || found.id !== identity) throw stale();
+      if (listed && (await get(s, join(path, name)))?.id !== listed.entryRevision) throw stale();
       return { deleted: await remove(s, bytes, join(path, name), recursive), identity };
     }),
-    transfer: (from, to, move) => run(true, async (s, bytes) => {
+    transfer: (from, to, move, listed) => run(true, async (s, bytes) => {
       const found = await get(s, from);
+      if (listed && (found?.id !== listed.entryRevision || (await get(s, parent(from)))?.id !== listed.parentIdentity)) throw stale();
       if (!found) throw absent(from);
       await dir(s, parent(to));
       if (await get(s, to)) throw occupied(to);
@@ -182,7 +189,7 @@ function indexedFiles(db: IDBDatabase): Backend {
           await request(bytes.add(data, path));
           if (move) await request(bytes.delete(item.path));
         }
-        await request(s.add({ ...item, path, parent: parent(path), id: item.kind === 'dir' ? token() : item.id }));
+        await request(s.add({ ...item, path, parent: parent(path), id: move && item.kind === 'file' ? item.id : token() }));
         if (move) await request(s.delete(item.path));
       }
     }),
@@ -253,10 +260,12 @@ async function rollback(made: Created[]) {
   }
   return complete;
 }
-async function copyTree(source: Handle, dir: FileSystemDirectoryHandle, name: string, made: Created[], remember: boolean): Promise<Copied | null> {
+async function copyTree(source: Handle, dir: FileSystemDirectoryHandle, name: string, made: Created[], remember: boolean, listed?: EdListedFile): Promise<Copied | null> {
   if (await child(dir, name)) throw occupied(name);
   if (!isDir(source)) {
-    const file = await source.getFile(), { handle, receipt } = await newFile(dir, name, made);
+    const file = listed?.snapshot ?? await source.getFile();
+    if (listed && (file.lastModified !== listed.mtime || file.size !== listed.size)) throw stale();
+    const { handle, receipt } = await newFile(dir, name, made);
     await commitFile(handle, file);
     receipt.state = await handle.getFile();
     return remember ? { handle: source, file } : null;
@@ -304,6 +313,19 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     if (!isDir(h)) throw notDir(path);
     return h;
   }
+  // File System Access compares locators, not inode incarnations. For name
+  // commits a same-metadata replacement may be indistinguishable; reads use the listed File.
+  async function listedChild(path: string, expected: { parentHandle?: FileSystemHandle; handle?: FileSystemHandle; size?: number; mtime?: number }, at?: FileSystemDirectoryHandle) {
+    const d = at ?? await dir(parent(path));
+    if (!expected.parentHandle || !await expected.parentHandle.isSameEntry(d)) throw stale();
+    const h = await child(d, basename(path));
+    if (!h || !expected.handle || !await expected.handle.isSameEntry(h)) throw stale();
+    if (!isDir(h) && expected.mtime !== undefined) {
+      const file = await h.getFile();
+      if (file.lastModified !== expected.mtime || file.size !== expected.size) throw stale();
+    }
+    return h;
+  }
   async function remove(path: string, at: FileSystemDirectoryHandle, recursive: boolean) {
     const name = basename(path), handle = await child(at, name);
     if (!handle) return true;
@@ -316,11 +338,20 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     return true;
   }
   return {
-    async read(path, maxBytes) {
-      const handle = await locate(path);
+    async read(path, maxBytes, expected) {
+      const handle = expected?.parentHandle ? await listedChild(path, expected) : await locate(path);
       if (!handle) return null;
       if (isDir(handle)) throw notFile(path);
-      const file = await handle.getFile();
+      if (expected && !await expected.handle?.isSameEntry(handle)) throw stale();
+      if (expected?.root?.handle) {
+        const { handle: root, path: base } = expected.root;
+        const relative = await root.resolve(handle);
+        if (!relative || join(base, relative.join('/')) !== path || !await root.isSameEntry(await dir(base))) throw stale();
+      }
+      if (expected && !expected.snapshot) throw stale();
+      const file = expected?.snapshot ?? await handle.getFile();
+      if (expected && (expected.size !== undefined && expected.size !== file.size ||
+          expected.mtime !== undefined && expected.mtime !== file.lastModified)) throw stale();
       checkSize(file.size, maxBytes);
       const bytes = new Uint8Array(await file.arrayBuffer());
       return { bytes, revision: await digest(bytes) };
@@ -343,15 +374,16 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       }
       return revision;
     },
-    async entry(path) {
+    async entry(path, snapshots) {
       const h = await locate(path);
       if (!h) return null;
       if (isDir(h)) return { ...dirEntry(), handle: h };
       const f = await h.getFile();
-      return { ...fileEntry(f.size, f.lastModified), handle: h };
+      return { ...fileEntry(f.size, f.lastModified), handle: h, snapshot: snapshots ? f : undefined };
     },
-    async list(path) {
-      const handle = await dir(path), old = dirs.get(path);
+    async list(path, listed, snapshots) {
+      const handle = listed?.parentHandle ? await listedChild(path, listed) : await dir(path), old = dirs.get(path);
+      if (!isDir(handle) || listed && (!listed.handle || !await listed.handle.isSameEntry(handle))) throw stale();
       const identity = old && await old.handle.isSameEntry(handle) ? old.id : token();
       dirs.set(path, { handle, id: identity });
       const entries: Listing['entries'] = [];
@@ -360,7 +392,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
         if (!component(name)) continue;
         if (entries.length >= LIMIT) { truncated = true; break; }
         if (isDir(h)) entries.push({ name, ...dirEntry(), handle: h });
-        else try { const f = await h.getFile(); entries.push({ name, ...fileEntry(f.size, f.lastModified), handle: h }); }
+        else try { const f = await h.getFile(); entries.push({ name, ...fileEntry(f.size, f.lastModified), handle: h, snapshot: snapshots ? f : undefined }); }
         catch (e) { if (!missing(e)) throw e; }
       }
       return { entries, identity, truncated, parentHandle: handle };
@@ -371,18 +403,24 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       if (!isDir(at)) throw notDir(parent(path));
       if (!await remove(path, at, false)) throw new Error('The directory is not empty');
     },
-    async removeAt(path, identity, name, recursive) {
+    async removeAt(path, identity, name, recursive, listed) {
       const at = await locate(path), old = dirs.get(path);
       if (!at || !isDir(at) || !old || old.id !== identity || !await old.handle.isSameEntry(at)) throw stale();
+      if (listed) {
+        const h = await listedChild(join(path, name), listed, at) as Handle & { remove?: (opts: { recursive: boolean }) => Promise<void> };
+        try { if (h.remove) await h.remove({ recursive }); else await at.removeEntry(name, { recursive }); }
+        catch (e) { if (!recursive && isDir(h) && named(e, 'InvalidModificationError')) return { deleted: false, identity }; throw e; }
+        forget(join(path, name)); return { deleted: true, identity };
+      }
       return { deleted: await remove(join(path, name), at, recursive), identity };
     },
-    async transfer(from, to, move) {
+    async transfer(from, to, move, listed) {
       const fromDir = await dir(parent(from)), toDir = await dir(parent(to));
-      const source = await child(fromDir, basename(from)), name = basename(to);
+      const source = listed ? await listedChild(from, listed, fromDir) : await child(fromDir, basename(from)), name = basename(to);
       if (!source) throw absent(from);
       if (await child(toDir, name)) throw occupied(to);
-      // Chromium exposes an atomic native move for OPFS files, but not for device files or directories.
-      if (move && opfs && !isDir(source)) {
+      // Prefer a move on the verified source handle wherever the implementation supports it.
+      if (move && (listed || opfs && !isDir(source))) {
         const native = (source as FileSystemFileHandle & { move?: (parent: FileSystemDirectoryHandle, name: string) => Promise<void> }).move;
         if (typeof native === 'function') {
           try { await native.call(source, toDir, name); return; }
@@ -391,7 +429,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       }
       const made: Created[] = [];
       let snapshot: Copied | null;
-      try { snapshot = await copyTree(source, toDir, name, made, move); }
+      try { snapshot = await copyTree(source, toDir, name, made, move, listed); }
       catch (e) {
         if (!await rollback(made)) throw new Error(`${describe(e)}; a partial copy may remain at ${to}; the source was not removed`, { cause: e });
         throw e;
@@ -412,7 +450,15 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
         throw new Error(`The source was not removed; a copy may remain at ${to}: ${describe(e)}`, { cause: e });
       }
       try {
-        if (now) await fromDir.removeEntry(basename(from), { recursive: isDir(source) });
+        if (now) {
+          // Prefer the checked handle. The name fallback has POSIX's final name-commit gap.
+          const h = now as Handle & { remove?: (opts: { recursive: boolean }) => Promise<void> };
+          if (listed && h.remove) await h.remove({ recursive: isDir(source) });
+          else {
+            if (listed) await listedChild(from, listed, fromDir);
+            await fromDir.removeEntry(basename(from), { recursive: isDir(source) });
+          }
+        }
         forget(from);
       } catch (e) {
         // Destination already contains the complete copy, even if a recursive source removal fails partway.
@@ -542,7 +588,7 @@ async function use<T>(action: string, p: string, fn: (s: Backend, path: string) 
     return serial(async () => fn(await store(path), path));
   });
 }
-async function transfer(from: string, to: string, move: boolean) {
+async function transfer(from: string, to: string, move: boolean, listed?: EdListedFile) {
   const src = resolve(from), dst = resolve(to);
   return operation(`${move ? 'Move' : 'Copy'} ${src} to ${dst}`, async () => {
     writable(src); writable(dst);
@@ -551,7 +597,7 @@ async function transfer(from: string, to: string, move: boolean) {
     if (src === dst) throw occupied(dst);
     if (beneath(dst, src)) throw new Error('Cannot place an entry inside itself');
     await allowWrite(dst);
-    return serial(async () => (await store(src)).transfer(src, dst, move));
+    return serial(async () => (await store(src)).transfer(src, dst, move, listed));
   });
 }
 function supportsPicker(kind: Kind) {
@@ -597,16 +643,16 @@ const files: EdHostAsyncFiles = {
     if (p === DEVICE) return 'Device';
     return mounts.get(p)?.handle.name ?? basename(p);
   },
-  async read(p, maxBytes) {
+  async read(p, maxBytes, expected) {
     if (resolve(p) === DEVICE) throw notFile(DEVICE);
-    return use('Read', p, (s, path) => s.read(path, maxBytes));
+    return use('Read', p, (s, path) => s.read(path, maxBytes, expected));
   },
   write: (p, bytes) => use('Write', p, (s, path) => s.write(path, bytes), 'update'),
   entry(p) {
     if (resolve(p) === DEVICE) return Promise.resolve(dirEntry());
     return use('Inspect', p, (s, path) => s.entry(path));
   },
-  async list(p) {
+  async list(p, listed, snapshots) {
     const dir = p === null ? BROWSER : resolve(p), home = device(dir) ? DEVICE : BROWSER;
     if (dir === DEVICE) {
       return operation('List device grants', () => serial(async () => {
@@ -614,7 +660,7 @@ const files: EdHostAsyncFiles = {
         for (const [path, m] of mounts) {
           if (entries.length >= LIMIT) break;
           let e: EdFileEntry | null;
-          try { e = await m.store.entry(path); }
+          try { e = await m.store.entry(path, snapshots); }
           catch (error) {
             if (!missing(error) && !named(error, 'NotAllowedError') && !named(error, 'SecurityError')) throw error;
             e = isDir(m.handle) ? dirEntry() : fileEntry(0, 0);
@@ -624,20 +670,20 @@ const files: EdHostAsyncFiles = {
         return { dir, home, entries, identity: deviceIdentity, truncated: mounts.size > LIMIT };
       }));
     }
-    return use('List', dir, async (s, path) => ({ dir, home, ...await s.list(path) }));
+    return use('List', dir, async (s, path) => ({ dir, home, ...await s.list(path, listed, snapshots) }));
   },
   remove: p => use('Remove', p, (s, path) => s.remove(path), 'edit'),
-  async removeAt(p, identity, name, recursive) {
+  async removeAt(p, identity, name, recursive, listed) {
     if (!component(name)) throw new Error('Expected one valid name from the directory listing');
     const path = resolve(p);
     if (path === DEVICE) throw protectedRoot();
     return operation(`Remove ${join(path, name)}`, async () => {
       await allowWrite(path);
-      return serial(async () => (await store(path)).removeAt(path, identity, name, recursive));
+      return serial(async () => (await store(path)).removeAt(path, identity, name, recursive, listed));
     });
   },
-  rename: (from, to) => transfer(from, to, true),
-  copy: (from, to) => transfer(from, to, false),
+  rename: (from, to, listed) => transfer(from, to, true, listed),
+  copy: (from, to, listed) => transfer(from, to, false, listed),
   mkdir: p => use('Create directory', p, (s, path) => s.mkdir(path), 'edit'),
   pick,
   supportsPicker,

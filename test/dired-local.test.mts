@@ -61,8 +61,11 @@ const files = {
       lstats++;
       let st: fs.Stats;
       try { st = fs.lstatSync(p); } catch (e) { return null; }
-      const e: { kind: string; size: number; mtime: number; mode: number; target?: string; dir?: boolean } =
-        { kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777 };
+      const e: { kind: string; size: number; mtime: number; mode: number; target?: string; dir?: boolean; revision: string; referent?: string } =
+        { kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777,
+          revision: directoryId(fs.lstatSync(p, { bigint: true })) };
+      const target = fs.statSync(p, { bigint: true, throwIfNoEntry: false });
+      if (target) e.referent = directoryId(target);
       if (e.kind === 'link') { e.target = fs.readlinkSync(p); try { if (fs.statSync(p).isDirectory()) e.dir = true; } catch (err) { /* dangling */ } }
       return e;
     },
@@ -70,6 +73,16 @@ const files = {
     list(d: string) {
       const identity = directoryId(fs.lstatSync(d, { bigint: true }));
       return { names: this.names(d), identity };
+    },
+    async readListed(p: string, expected: { parentIdentity: string; entryRevision: string; referent?: string }) {
+      const fd = fs.openSync(p, 'r');
+      try {
+        if (directoryId(fs.statSync(path.dirname(p), { bigint: true })) !== expected.parentIdentity ||
+            directoryId(fs.lstatSync(p, { bigint: true })) !== expected.entryRevision ||
+            directoryId(fs.fstatSync(fd, { bigint: true })) !== expected.referent) throw new Error('Listed directory changed');
+        const { text, ...format } = globalThis.EdFileCodec.decode(fs.readFileSync(fd));
+        return { rope: new (Ed.E.current.rope.constructor)(text), format, revision: expected.referent };
+      } finally { fs.closeSync(fd); }
     },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true }),
@@ -244,6 +257,42 @@ test('a stale local listing does not delete an identically named file from a rep
   assert.equal(fs.readFileSync(at('stale/old/report.txt'), 'utf8'), 'shown\n');
 });
 
+test(`${mode}: filtered flag targets are the matching directory rows`, async () => {
+  put('flag-filter/a\nb'); put('flag-filter/name');
+  await Ed.callWithEditorIO(L.intern('dired'), [at('flag-filter')]);
+  goTo('a\\nb'); await keys('d'); goTo('name'); await keys('d');
+  await keys('f'); await type('n'); await keys('RET');
+  assert.deepEqual(names(), ['name']);
+  assert.deepEqual(Array.from(ev('(list->vector (map (lambda (row) (vector-ref row 0)) (dired-flagged)))')), names());
+});
+
+test(`${mode}: a listed visit passes its identity to the reader before publication`, async () => {
+  put('read-boundary/file.txt');
+  const original = Ed.host.files;
+  let bytesRead = false;
+  Ed.host.files = { ...files, tree: { ...files.tree, entry(p: string) {
+    const e = files.tree.entry(p);
+    return e && { ...e, revision: e.kind === 'dir' ? directoryId(fs.statSync(p, { bigint: true })) : 'listed',
+      referent: 'listed' };
+  }, async readListed(_p: string, expected: { referent?: string; parentIdentity: string; entryRevision: string }) {
+    // The operation sees a different object than the metadata probe. No actual file is changed.
+    if (expected.entryRevision === 'listed' && expected.parentIdentity === directoryId(fs.statSync(at('read-boundary'), { bigint: true }))
+        && expected.referent !== 'opened') throw new Error('Listed directory changed');
+    bytesRead = true;
+    return { rope: new (Ed.E.current.rope.constructor)('fixture'), format: globalThis.EdFileCodec.decode(new Uint8Array()), revision: 'opened' };
+  } } };
+  try {
+    await Ed.callWithEditorIO(L.intern('dired'), [at('read-boundary')]);
+    const b = cur();
+    await assert.rejects(Ed.callWithEditorIO(L.intern('dired-find-file'), []), /Listed directory changed/);
+    assert.equal(bytesRead, false);
+    assert.equal(cur(), b);
+    await keys('SPC f f'); await type('file.txt'); await keys('RET');
+    assert.equal(cur(), b, 'find-file consumes the checked picker receipt, not its spelling');
+    assert.equal(bytesRead, false);
+  } finally { Ed.host.files = original; }
+});
+
 test(`${mode}: a reused file name is not an authority to open its replacement`, async () => {
   put('stale-file/report.txt', 'old');
   await Ed.callWithEditorIO(L.intern('dired'), [at('stale-file')]);
@@ -305,10 +354,14 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
   const source = coreSource('host-native', new URL('../native/js', import.meta.url).pathname).text;
   const mock = (windows: boolean, cwd: string, realpath: (p: string) => string) => {
     const folders = new Map([['C:/', ['work']], ['C:/work', []], ['//box/share/', ['room']], ['//box/share/room', []]]);
-    const treeList = (d: string) => {
+    const treeList = (d: string, spelling?: string, parent?: string, entry?: string, referent?: string) => {
       const names = folders.get(d);
       assert.ok(names, `expected normalized directory, got ${d}`);
-      return { names, identity: null };
+      if (spelling !== undefined) {
+        const [p, children] = [...folders].find(([p, names]) => names.some(n => p.replace(/\/$/, '') + '/' + n === spelling)) ?? [];
+        assert.ok(children && parent === p && entry === spelling && referent === d, 'checked directory identity');
+      }
+      return { names, identity: d };
     };
     const ctx = vm.createContext({ __n: {
       windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
@@ -614,12 +667,14 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
       assert.equal(pattern, 'needle');
       publish(hits);
     },
-    async visitMatch(name: string, revision: string) {
+    async visitMatch(name: string, revision: string, _register: unknown, check: () => void, commit: (b: EdwinCore) => void) {
+      check();
       assert.equal(revision, hits.find(hit => hit.name === name)!.revision);
       visits.push(name);
       const b = Ed.getBufferCreate(`remote grep result ${visits.length}`);
       b.file = name; b.text = 'first\n0123needle\n';
       results.push(b);
+      commit(b);
       return b;
     },
   };

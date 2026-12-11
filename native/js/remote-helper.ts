@@ -110,20 +110,36 @@ def preview(path):
         return None, False
     return data[:size], capped
 
+def listed_stamp(st):
+    return f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}' if st is not None else None
+
+def check_entry(src, expected):
+    if directory_identity(src.fd) != expected['parentIdentity'] or listed_stamp(src.info()) != expected['entryRevision']:
+        raise ValueError('Listed directory changed; refresh Dired')
+
+def check_listed(path, expected, opened_stat):
+    with locate(path, False) as src:
+        check_entry(src, expected)
+        if listed_stamp(opened_stat) != expected['referent']:
+            raise ValueError('Listed directory changed; refresh Dired')
+
 def listed_entry(ent, fd):
     st = ent.stat(follow_symlinks=False)
     mode = st.st_mode
     e = dict(name=ent.name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
-    e['revision'] = f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}'
+    e['revision'] = listed_stamp(st)
     if stat.S_ISLNK(mode):
         e.update(kind='link', target=os.readlink(ent.name, dir_fd=fd), dir=ent.is_dir())
+        try:
+            e['referent'] = listed_stamp(ent.stat())
+        except FileNotFoundError:
+            pass
     else:
         e['kind'] = 'dir' if stat.S_ISDIR(mode) else 'file' if stat.S_ISREG(mode) else 'other'
     return e
 
 def directory_identity(fd):
-    st = os.fstat(fd)
-    return f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}'
+    return listed_stamp(os.fstat(fd))
 
 def remove_at(fd, name, recursive):
     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -347,17 +363,21 @@ def no_replace(src, dst):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), dst.name)
 
-def copy_private(src, dst):
+def copy_private(src, dst, expected=None):
     # Build under a private directory; publish only when all bytes and access checks are done.
     st = src.info()
     if st is None:
         raise FileNotFoundError(src.name)
     if stat.S_ISLNK(st.st_mode):
-        os.symlink(os.readlink(src.name, dir_fd=src.fd), dst.name, dir_fd=dst.fd)
+        link = os.readlink(src.name, dir_fd=src.fd)
+        if expected and listed_stamp(src.info()) != expected['entryRevision']: raise ValueError('Listed link changed')
+        os.symlink(link, dst.name, dir_fd=dst.fd)
     elif stat.S_ISDIR(st.st_mode):
         os.mkdir(dst.name, 0o700, dir_fd=dst.fd)
         source = os.open(src.name, DIR | os.O_NOFOLLOW, dir_fd=src.fd)
         try:
+            if expected and listed_stamp(os.fstat(source)) != expected['entryRevision']:
+                raise ValueError('Listed directory changed')
             target = os.open(dst.name, DIR | os.O_NOFOLLOW, dir_fd=dst.fd)
             try:
                 for name in os.listdir(source):
@@ -370,6 +390,8 @@ def copy_private(src, dst):
             os.close(source)
     else:
         with src.regular() as original, staging_file(dst.fd, dst.name) as payload:
+            if expected and listed_stamp(os.fstat(original.fileno())) != expected['entryRevision']:
+                raise ValueError('Listed directory changed')
             shutil.copyfileobj(original, payload, 65536)
             payload.flush()
             preserve_access(original.fileno(), payload.fileno(), os.fstat(original.fileno()))
@@ -423,17 +445,51 @@ def search_text(data):
         text = text.replace('\r\n', '\n')
     return text
 
-def grep_file(fd, name, full, rx):
-    entry = Entry(fd, name)
+@contextmanager
+def project_child(root_fd, relative):
+    parts = relative.split('/')
+    if len(parts) > PROJECT_DEPTH + 1 or any(p in ('', '.', '..') for p in parts):
+        raise ValueError('Invalid project match path')
+    fd = root_fd
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, DIR | os.O_NOFOLLOW, dir_fd=fd)
+            if fd != root_fd:
+                os.close(fd)
+            fd = child
+        yield Entry(fd, parts[-1])
+    finally:
+        if fd != root_fd:
+            os.close(fd)
+
+def project_key(fd):
+    return '%d:%d' % inode(os.fstat(fd))
+
+@contextmanager
+def locate_match(path, root, key):
+    prefix = root.rstrip('/') + '/'
+    fd = os.open(root, DIR)
+    try:
+        if not path.startswith(prefix) or project_key(fd) != key:
+            raise ValueError('Project match is stale; run project search again')
+        with project_child(fd, path[len(prefix):]) as entry:
+            yield entry
+    finally:
+        os.close(fd)
+
+def still_listed(location, revision):
+    with location as entry:
+        return entry.token(entry.info()) == revision
+
+def grep_file(entry, relative, rx, revision, root, location):
     with entry.regular(buffering=0) as f:
         before = os.fstat(f.fileno())
         size = before.st_size
-        if size > GREP_FILE_BYTES:
+        if size > GREP_FILE_BYTES or entry.token(before) != revision or not still_listed(location, revision):
             return
         data = f.read(size + 1)
         if data is None or len(data) != size:  # Skip unstable lengths rather than searching partial content.
             return
-        revision = entry.token(before)
         if revision != entry.token(os.fstat(f.fileno())):
             return
     text = search_text(data)
@@ -449,7 +505,7 @@ def grep_file(fd, name, full, rx):
         m = rx.search(excerpt)
         if m:
             col = m.start() if excerpt.isascii() else len(excerpt[:m.start()].encode('utf-16-le')) // 2
-            yield dict(name=full, line=line, col=col, text=excerpt[:200], revision=revision)
+            yield dict(name=relative, line=line, col=col, text=excerpt[:200], revision=revision, root=root)
         start, line = end + 1, line + 1
 
 @contextmanager
@@ -536,23 +592,24 @@ def project_entries(path, status):
                         dirs_left -= 1
                         child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
                         try:
-                            yield from walk(child, rel, depth + 1, ignored)
+                            if os.fstat(child).st_ino == entry.inode():
+                                yield from walk(child, rel, depth + 1, ignored)
                         finally:
                             os.close(child)
                         if exhausted:
                             return
                     elif entry.is_file(follow_symlinks=False) and not ignored(rel):
-                        yield fd, name, os.path.join(path, rel)
+                        yield root_fd, fd, entry, rel
                 except OSError:
                     if directory:
                         status['skippedDirs'] += 1
 
-    fd = os.open(path, DIR)
+    root_fd = os.open(path, DIR)
     try:
         with ignore_rules(path) as ignored:
-            yield from walk(fd, '', 0, ignored)
+            yield from walk(root_fd, '', 0, ignored)
     finally:
-        os.close(fd)
+        os.close(root_fd)
 
 class SearchFrames:
     def __init__(self):
@@ -604,10 +661,16 @@ def grep(path, pattern, status):
         rx = re.compile(pattern, re.I if pattern == pattern.lower() else 0)
     except re.error:
         rx = re.compile(re.escape(pattern), re.I if pattern == pattern.lower() else 0)
+    key = None
     with closing(project_entries(path, status)) as entries:
-        for fd, name, full in entries:
+        for root_fd, fd, ent, rel in entries:
             try:
-                yield from grep_file(fd, name, full, rx)
+                if key is None:
+                    key = project_key(root_fd)
+                st = ent.stat(follow_symlinks=False)
+                if ent.inode() == st.st_ino and stat.S_ISREG(st.st_mode):
+                    target = Entry(fd, ent.name)
+                    yield from grep_file(target, rel, rx, target.token(st), key, project_child(root_fd, rel))
             except (OSError, ValueError):
                 continue
 
@@ -615,13 +678,13 @@ def write_search(path, pattern=None):
     frames = SearchFrames()
     if pattern is None:
         with closing(project_entries(path, frames.status)) as entries:
-            for _, _, full in entries:
-                if not frames.add(full):
+            for _, _, _, rel in entries:
+                if not frames.add(os.path.join(path, rel)):
                     break
     else:
-        # Preserve grep's canonical spelling and pathname resolution, inside the worker.
+        # Pin the aliased directory itself; emit only names relative to that directory.
         os.chdir(path)
-        with closing(grep(os.getcwd(), pattern, frames.status)) as rows:
+        with closing(grep('.', pattern, frames.status)) as rows:
             for hit in rows:
                 if not frames.add(hit):
                     break
@@ -680,13 +743,19 @@ signal.signal(signal.SIGTERM, interrupted)
 
 def main():
     if op == 'read':
-        limit = args[0] if args else None
-        if args and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
+        match = len(args) == 3
+        listed = len(args) == 1 and isinstance(args[0], dict)
+        limit = args[0] if args and not match and not listed else None
+        if args and not match and not listed and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
             raise ValueError('Invalid layout read limit')
-        with locate(path) as target:
+        def location():
+            return locate_match(path, *args[:2]) if match else locate(path)
+        with location() as target:
             try:
                 f = target.regular()
             except FileNotFoundError:
+                if match or listed:
+                    raise ValueError('File changed before visit')
                 reply(dict(token=None, size=0))
                 return
             with f:
@@ -694,8 +763,12 @@ def main():
                 if limit is not None and st.st_size > limit:
                     raise ValueError('Remote file exceeds the layout read limit')
                 before = target.token(st)
+                if match and (before != args[2] or st.st_size > GREP_FILE_BYTES or not still_listed(location(), before)):
+                    raise ValueError('Project match is stale; run project search again')
+                if listed:
+                    check_listed(path, args[0], st)
                 reply(dict(token=before, size=st.st_size))
-                if limit is None:
+                if limit is None and not match:
                     shutil.copyfileobj(f, sys.stdout.buffer, 65536)
                 else:
                     remaining = st.st_size
@@ -707,8 +780,9 @@ def main():
                         remaining -= len(chunk)
                     if f.read(1):
                         raise ValueError('Remote file changed while being read; try again')
-                if version(path) != before:
+                if target.token(os.fstat(f.fileno())) != before or not still_listed(location(), before):
                     raise ValueError('Remote file changed while being read; try again')
+                if listed: check_listed(path, args[0], os.fstat(f.fileno()))
     elif op == 'preview':
         data, capped = preview(path)
         reply(dict(size=len(data) if data is not None else 0, capped=capped, found=data is not None))
@@ -723,9 +797,9 @@ def main():
         except FileNotFoundError:
             reply(dict(token=None, dir=False))
     elif op == 'list':
-        real = os.path.realpath(path)
-        fd = os.open(real, DIR | os.O_NOFOLLOW)
+        fd = os.open(path, DIR)
         try:
+            if args: check_listed(path, args[0], os.fstat(fd))
             rows = []
             truncated = False
             with os.scandir(fd) as listing:
@@ -737,7 +811,7 @@ def main():
                         rows.append(listed_entry(e, fd))
                     except FileNotFoundError:
                         pass
-            reply(dict(dir=real, entries=rows, identity=directory_identity(fd), truncated=truncated))
+            reply(dict(dir=path.rstrip('/') or '/', entries=rows, identity=directory_identity(fd), truncated=truncated))
         finally:
             os.close(fd)
     elif op == 'write':
@@ -758,7 +832,7 @@ def main():
                 os.fsync(target.fd)
         reply(True)
     elif op == 'remove-at':
-        expected, name, recursive = args
+        expected, name, recursive = args[:3]
         if not name or name in ('.', '..') or os.path.basename(name) != name:
             raise ValueError('Expected one directory entry name')
         changed = 'Listed directory changed; refresh Dired before deleting'
@@ -771,6 +845,7 @@ def main():
         try:
             if directory_identity(fd) != expected:
                 raise ValueError(changed)
+            if len(args) > 3: check_entry(Entry(fd, name), args[3])
             deleted = remove_at(fd, name, recursive)
             reply(dict(deleted=deleted, identity=directory_identity(fd) if deleted else expected))
         finally:
@@ -801,6 +876,8 @@ def main():
         if os.path.isdir(dst):
             dst = os.path.join(dst, os.path.basename(path))
         with locate(path, False) as src, locate(dst, False) as target:
+            listed = args[1] if len(args) > 1 else None
+            if listed: check_entry(src, listed)
             if op == 'rename':
                 no_replace(src, target)
                 os.fsync(src.fd)
@@ -809,7 +886,7 @@ def main():
                     raise ValueError('Cannot copy a directory into itself')
                 with staging(target) as work:
                     staged = Entry(work, 'data')
-                    copy_private(src, staged)
+                    copy_private(src, staged, listed)
                     no_replace(staged, target)
             os.fsync(target.fd)
         reply(dst)

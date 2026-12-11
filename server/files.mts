@@ -22,6 +22,30 @@ export class FileError extends Error {
 export class FileReadLimit extends FileError {}
 export class SaveRevisionChanged extends FileError {}
 
+export const listedStamp = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.ctimeNs}`;
+export function pinListed(real: string, value: unknown, visit = false) {
+  const guard = value as { parentIdentity?: unknown; entryRevision?: unknown; referent?: unknown } | null;
+  const stale = () => new FileError('refused_path', 'Listed directory changed; refresh Dired');
+  if (!guard || typeof guard.parentIdentity !== 'string' || typeof guard.entryRevision !== 'string') throw stale();
+  const dir = path.dirname(real), anchored = process.platform === 'linux';
+  if (!anchored && !visit) throw new FileError('refused_path', 'This server cannot operate relative to an open directory on this platform');
+  const parent = fs.openSync(dir, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const anchor = `/proc/self/fd/${parent}`, entry = anchored ? path.join(anchor, path.basename(real)) : real;
+    if (anchored && canonicalFilePath(anchor) !== dir || listedStamp(fs.fstatSync(parent, { bigint: true })) !== guard.parentIdentity) throw stale();
+    const recheck = () => {
+      if (!anchored && listedStamp(fs.statSync(dir, { bigint: true })) !== guard.parentIdentity ||
+          listedStamp(fs.lstatSync(entry, { bigint: true })) !== guard.entryRevision) throw stale();
+    };
+    recheck();
+    const check = (fd: number, follow = true) => {
+      recheck();
+      if (listedStamp(fs.fstatSync(fd, { bigint: true })) !== (follow ? guard.referent : guard.entryRevision)) throw stale();
+    };
+    return { entry, recheck, check, close: () => fs.closeSync(parent) };
+  } catch (e) { fs.closeSync(parent); throw e; }
+}
+
 export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
 export interface SaveRevision { parent: string; entry: string | null; content?: string }

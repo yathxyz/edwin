@@ -107,7 +107,7 @@ function searchReader(id: string, op: string, receive: (rows: unknown[], count: 
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
 function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
-    retry = false, receive?: (rows: unknown[], count: number) => void): Promise<{ meta: T; data?: Uint8Array }> {
+    retry = false, receive?: (rows: unknown[], count: number) => void, check?: () => void): Promise<{ meta: T; data?: Uint8Array }> {
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files';
   const raw = op === 'read' || op === 'preview';
@@ -115,6 +115,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
   let stop: (() => void) | undefined, lastProgress = -Infinity, received = 0;
   const run = async () => {
     ctx.throwIfCancelled();
+    check?.(); // The previous request on this authority may have disconnected while this one waited.
     ctx.progress({ message: input === null ? 'Connecting over SSH' : 'Sending over SSH' });
     if (helper === undefined) {
       N.load('native/remote-helper');
@@ -254,8 +255,8 @@ function describe<T>(name: string, op: string, args: unknown[] = [], background 
 }
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State) {
-  const { meta, data } = await request<ReadHeader>(ctx, name, 'read');
+async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State, args?: unknown[], check?: () => void) {
+  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', args, null, false, undefined, check);
   coding ??= meta.token !== null && meta.token === known?.token ? known.readCoding : undefined;
   try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, coding }; }
   catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
@@ -299,24 +300,28 @@ function use(b: EdBuffer, name: string, { token, coding }: { token: Version; cod
   return s;
 }
 async function open(name: string, display: boolean, background: boolean,
-    match?: { revision: string; register: EdRegisterCancel; check(): void }) {
+    checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
+      { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void })) {
+  const match = checked && 'revision' in checked ? checked : undefined;
   const destination = Ed.beginFileVisit(display, background);
   const existing = () => E.buffers.find(b => b.file === name && states.has(b));
   const useExisting = (b: EdBuffer) => {
     if (destination.current()) { Ed.setWindowBuffer(b); const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
-    H.visited?.(b, name, false);
+    const notify = () => { H.visited?.(b, name, false); };
+    if (match) match.commit(b, notify); else notify();
     return b;
   };
   const before = existing();
-  if (before && !match) return useExisting(before);
-  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name));
-  match?.register(() => job.cancel());
+  if (before && !checked) return useExisting(before);
+  const args = checked && ('listed' in checked ? [checked.listed] : [checked.root, checked.key, checked.revision]);
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name, undefined, undefined, args, checked?.check));
+  checked?.register(() => job.cancel());
   const r = await (background ? job.promise : Ed.jobs.wait(job));
   const opened = existing();
-  if (match) {
-    match.check();
-    if (r.token !== match.revision || opened && (opened.modified || states.get(opened)?.token !== r.token))
-      return signal('user-error', 'Project match is stale; run project search again');
+  if (checked) {
+    checked.check();
+    if (match && r.token !== match.revision || opened && (opened.modified || states.get(opened)?.token !== r.token))
+      return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
   }
   if (opened) return useExisting(opened);
   const show = destination.current();
@@ -324,6 +329,10 @@ async function open(name: string, display: boolean, background: boolean,
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
   use(b, name, r);
+  if (match) {
+    match.commit(b, () => { H.visited?.(b, name, true); Ed.runFileVisitHooks(b); });
+    return b;
+  }
   H.visited?.(b, name, true);
   if (show) {
     Ed.setWindowBuffer(b);
@@ -332,9 +341,7 @@ async function open(name: string, display: boolean, background: boolean,
   }
   const notice = Ed.fileNotice(b);
   if (show && notice) Ed.message(notice);
-  const version = b.ver;
   Ed.runFileVisitHooks(b);
-  if (match && b.ver !== version) return signal('user-error', 'Project match changed in a file visit hook');
   return b;
 }
 
@@ -476,9 +483,16 @@ function sameHost(src: string, dst: string) {
   if (a.authority !== b.authority) return signal('file-error', 'Dired cannot transfer between SSH destinations');
   return b.path;
 }
-function transfer(op: string, src: string, dst: string) { return describe(src, op, [sameHost(src, dst)]); }
+function transfer(op: string, src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
+  const to = sameHost(src, dst);
+  return describe(src, op, listed ? [to, listed] : [to], false, register);
+}
 const fs: EdRemoteFiles = {
   isPath, parent, save, revert,
+  pinDirectory(name) {
+    const c = connection(address(name)), epoch = c.generation;
+    return () => c.generation === epoch;
+  },
   visit(name, display = true, background = false) {
     const opened = open(name, display, background);
     if (!background) return opened;
@@ -487,21 +501,43 @@ const fs: EdRemoteFiles = {
     });
     return null;
   },
-  visitMatch(name, revision, register, check) {
-    return open(name, false, true, { revision, register, check });
+  visitListed(name, listed, register, check) { return open(name, true, false, { listed, register, check }); },
+  visitMatch(name, revision, register, check, commit, root) {
+    const [epoch, key, token] = JSON.parse(revision) as [number, string, string], a = address(root), c = connection(a);
+    if (address(name).authority !== a.authority) return signal('file-error', 'SSH project route changed');
+    return open(name, false, true, { root: a.path, key, revision: token, register, commit, check() {
+      if (c.generation !== epoch) signal('file-error', 'SSH project route changed');
+      check();
+    } });
   },
-  async list(dir, background, register) {
+  async list(dir, background, register, listed) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const { authority, path } = address(dir);
     const owner = authority + (path.replace(/\/+$/, '') || '/');
-    const listing = await describe<{ dir: string; entries: EdRemoteEntry[]; identity: string; truncated: boolean }>(dir, 'list', [], background, register, owner);
-    return { ...listing, dir: authority + listing.dir, home: '' };
+    const listing = await describe<{ dir: string; identity: string; truncated: boolean; entries: (EdRemoteEntry & { revision: string; referent?: string })[] }>(
+      dir, 'list', listed ? [listed] : [], background, register, owner);
+    const text = (v: unknown, limit: number): v is string =>
+      typeof v === 'string' && v.length > 0 && v.length <= limit && !/[\0\ud800-\udc7f\udd00-\udfff]/u.test(v);
+    const invalid = () => signal('file-error', 'Invalid SSH directory listing');
+    if (!listing || listing.dir !== owner.slice(authority.length) || !text(listing.identity, 256)
+        || typeof listing.truncated !== 'boolean' || !Array.isArray(listing.entries) || listing.entries.length > 10000) return invalid();
+    const names = new Set<string>();
+    for (const e of listing.entries) {
+      if (!e || typeof e !== 'object' || 'handle' in e || !text(e.name, 4096) || e.name === '.' || e.name === '..' || e.name.includes('/') || names.has(e.name)
+          || !['file', 'dir', 'link', 'other'].includes(e.kind) || !Number.isSafeInteger(e.size) || e.size < 0
+          || !Number.isFinite(e.mtime) || !Number.isInteger(e.mode) || e.mode < 0 || e.mode > 0o7777
+          || (e.referent !== undefined && (e.kind !== 'link' || !text(e.referent, 256)))
+          || !text(e.revision, 256) || (e.kind === 'link' ? !text(e.target, 32768) || typeof e.dir !== 'boolean'
+            : e.target !== undefined || e.dir !== undefined)) return invalid();
+      names.add(e.name);
+    }
+    return { dir: owner, entries: listing.entries, identity: listing.identity, truncated: listing.truncated, home: '' };
   },
   async resolve(name) { return { dir: (await stat(name)).dir, name }; },
   remove: (name, recursive) => describe(name, 'remove', [recursive]),
-  removeAt: (dir, identity, name, recursive) => describe(dir, 'remove-at', [identity, name, recursive]),
-  rename: (src, dst) => transfer('rename', src, dst),
-  copy: (src, dst) => transfer('copy', src, dst),
+  removeAt: (dir, identity, name, recursive, listed, register) => describe(dir, 'remove-at', listed ? [identity, name, recursive, listed] : [identity, name, recursive], false, register),
+  rename: (src, dst, listed, register) => transfer('rename', src, dst, listed, register),
+  copy: (src, dst, listed, register) => transfer('copy', src, dst, listed, register),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },
   async sameFile(a, b) {
@@ -528,16 +564,22 @@ const fs: EdRemoteFiles = {
     const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
   },
   async grep(dir, pattern, publish, register) {
-    const { authority } = address(dir);
+    const prefix = dir.replace(/\/+$/, '') + '/', c = connection(address(dir));
+    let root: string | undefined;
     const job = remoteJob(`SSH grep ${printable(dir)}`, dir, false, async ctx => {
       await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, false, rows => {
         for (const row of rows) {
-          const hit = row as EdRemoteHit;
-          if (!hit || !searchPath(hit.name) || !Number.isSafeInteger(hit.line) || hit.line < 1 ||
+          const hit = row as EdRemoteHit & { root: string };
+          if (!hit || typeof hit.name !== 'string' || prefix.length + hit.name.length > 4096 ||
+              /(?:^|\/)\.{0,2}(?:\/|$)|[\0\ud800-\udc7f\udd00-\udfff]/u.test(hit.name) ||
+              typeof hit.root !== 'string' || !/^\d{1,20}:\d{1,20}$/.test(hit.root) || root !== undefined && hit.root !== root ||
+              !Number.isSafeInteger(hit.line) || hit.line < 1 ||
               !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string' ||
               typeof hit.revision !== 'string' || !hit.revision || hit.revision.length > 4096)
             signal('file-error', 'Invalid SSH grep reply');
-          hit.name = authority + hit.name;
+          root = hit.root;
+          hit.name = prefix + hit.name;
+          hit.revision = JSON.stringify([c.generation, root, hit.revision]);
         }
         publish(rows as EdRemoteHit[]);
       });

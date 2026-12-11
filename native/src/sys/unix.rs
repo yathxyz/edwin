@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::{Error, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -467,11 +467,56 @@ pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 // Linux exposes a pinned directory as a path, so Rust's no-follow recursive removal can use
 // it as the parent without resolving any of the directory's original ancestors again.
-#[cfg(target_os = "linux")]
-fn dired_stamp(st: &std::fs::Metadata) -> String {
+pub fn dired_stamp(st: &std::fs::Metadata) -> String {
     // Include the directory change time so a newly created directory with a recycled inode
     // cannot validate an old listing. A successful unlink returns the new stamp to Dired.
     format!("{}:{}:{}.{}", st.dev(), st.ino(), st.ctime(), st.ctime_nsec())
+}
+
+pub fn listed_revision(st: &std::fs::Metadata) -> String {
+    if st.is_dir() { dired_stamp(st) } else { revision(st) }
+}
+
+#[cfg(target_os = "linux")]
+pub fn listed_source(path: &Path, parent: &str, entry: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let stale = || Error::other("Listed directory changed; refresh Dired");
+    let (fd, anchor, stamp) = dired_directory(path.parent().ok_or_else(stale)?)?;
+    let src = anchor.join(path.file_name().ok_or_else(stale)?);
+    if stamp != parent || listed_revision(&std::fs::symlink_metadata(&src)?) != entry { return Err(stale()); }
+    Ok((fd, src))
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_listed(path: &Path, parent: &str, entry: &str) -> std::io::Result<()> {
+    listed_source(path, parent, entry).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+pub fn transfer_listed(path: &Path, dst: &Path, parent: &str, entry: &str, copy: bool) -> std::io::Result<()> {
+    let (_parent, src) = listed_source(path, parent, entry)?;
+    // POSIX rename/unlink commit by name, not inode: the pinned parent cannot be
+    // redirected, but a concurrent exchange after the final lstat cannot be ruled out.
+    if !copy {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let src = CString::new(src.as_os_str().as_bytes())?;
+        let dst = CString::new(dst.as_os_str().as_bytes())?;
+        // Never replace a destination that appeared since Dired chose the name.
+        let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) };
+        return if r == 0 { Ok(()) } else { Err(Error::last_os_error()) };
+    }
+    let m = std::fs::symlink_metadata(&src)?;
+    if m.is_symlink() {
+        let link = std::fs::read_link(&src)?;
+        if listed_revision(&std::fs::symlink_metadata(&src)?) != entry { return Err(Error::other("Listed link changed")); }
+        return std::os::unix::fs::symlink(link, dst);
+    }
+    let mut fd = open_for_read(&src, false)?;
+    let m = fd.metadata()?;
+    if listed_revision(&m) != entry { return Err(Error::other("Listed directory changed")); }
+    if m.is_dir() { return copy_into(&PathBuf::from(format!("/proc/self/fd/{}/.", fd.as_raw_fd())), dst); }
+    if !m.is_file() { return Err(Error::other("Not a regular file")); }
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(dst)?;
+    std::io::copy(&mut fd, &mut out).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -491,6 +536,7 @@ pub fn dired_remove(
     identity: &str,
     name: &Path,
     recursive: bool,
+    entry: Option<&str>,
 ) -> std::io::Result<(bool, String)> {
     let changed = || std::io::Error::other("Listed directory changed; refresh Dired before deleting");
     let (handle, anchor, actual) = dired_directory(dir).map_err(|e| match e.raw_os_error() {
@@ -501,7 +547,9 @@ pub fn dired_remove(
         return Err(changed());
     }
     let path = anchor.join(name);
-    if !std::fs::symlink_metadata(&path)?.is_dir() {
+    let st = std::fs::symlink_metadata(&path)?;
+    if entry.is_some_and(|expected| listed_revision(&st) != expected) { return Err(changed()); }
+    if !st.is_dir() {
         std::fs::remove_file(path)?;
     } else if recursive {
         // std uses the Unix *at syscalls and never follows symlinks on recursive removal.

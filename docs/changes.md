@@ -25,8 +25,13 @@
 
 - **Dired and project search.** In Dired, `]` shows the next page of names
   and `[` goes back. `SPC p g` offers **More matches…** and **Previous matches…**
-  in its match picker. Refresh or search again if a selected file was replaced;
-  the old row does not authorize opening the replacement.
+  in its match picker. Refresh keeps the current Dired row and marks on unchanged
+  files. Filtering a listing excludes hidden flags from `x`. Refresh or search
+  again if a selected file was replaced.
+  Dired refuses operations a backend cannot check. The macOS and Windows desktop
+  support checked visits, rename and regular-file copy, but not checked deletion or
+  recursive/link copy. Non-Linux edwind supports checked regular-file visits,
+  not directory-relative mutations.
 
 ## 0.9.0
 
