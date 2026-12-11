@@ -485,6 +485,35 @@ describe(`Edwin Scheme (${MODE})`, () => {
     assert.equal(S.stackDepth(), 0);
   });
 
+  test('R4.34 inspected and captured locals belong to their invocation', () => {
+    const seen: SchemeValue[][] = [];
+    S.def('%inspect-argument', () => {
+      const frame = S.backtrace().find(f => f.proc.procName === 'observed-argument')!.frame;
+      assert.equal(frame.length, 2);
+      seen.push(frame);
+      frame[1] += 1;
+    });
+    run('(define (observed-argument x) (%inspect-argument) x)');
+    assert.equal(run('(observed-argument 10)'), 11);
+    assert.equal(run('(observed-argument 20)'), 21);
+    assert.deepEqual(seen.map(frame => frame[1]), [11, 21]);
+
+    assert.equal(ev(`(define-syntax later (syntax-rules () ((_ x) (delay x))))
+      (define (delayed x) (later x)) (define (closed x) (lambda () x))
+      (define (saved-env x) (the-environment))
+      (let ((p (delayed 1)) (q (delayed 2)) (f (closed 3)) (g (closed 4))
+            (a (saved-env 5)) (b (saved-env 6)))
+        (list (force p) (force q) (f) (g) (eval 'x a) (eval 'x b)))`), '(1 2 3 4 5 6)');
+  });
+
+  test('R4.34 a host argument can re-enter while a procedure is binding its arguments', () => {
+    const f = run('(begin (define (decimal-pair x y) (+ (* x 10) y)) decimal-pair)');
+    assert.equal(S.callProc(f, [3, 4]), 34);
+    const args = [1, 0];
+    Object.defineProperty(args, 1, { get() { assert.equal(S.callProc(f, [8, 9]), 89); return 2; } });
+    assert.equal(S.callProc(f, args), 12);
+  });
+
   test('R4.34 on a stack too small for the cap, guard still catches a recursion-depth condition', async () => {
     // Node's default stack holds about 1,500 Scheme calls. The JavaScript RangeError is turned into a
     // recursion-depth condition at the guard, after unwinding; edwind runs with a stack sized for the cap.
