@@ -4513,11 +4513,11 @@ buffer and jump back; proved by edwin-lsp.
   `*compilation*` is untouched and a buffer with no server has neither): `g d` definitions, `g r` references.
   `C-t` in Normal state (Evil's `pop-tag-mark`) and `M-,` go back; `M-.` and `M-?` are global, as in Emacs.
   `eglot-find-implementation`, `-typeDefinition` and `-declaration` have no key, as in the Emacs config: `M-x`.
-- **The answer** may be null, a Location, or a list of Locations or LocationLinks; a link goes to its
-  `targetSelectionRange`, else its `targetRange`. Only `file:` URIs with no host (or `localhost`) are places; a
+- **The answer** may be null, a Location, or a list of Locations or LocationLinks. A link needs both
+  `targetRange` and a `targetSelectionRange` inside it; the latter is visited. Only local `file:` URIs are places; a
   place of another scheme (`jdt:`, `untitled:`) or a malformed escape is left out, and an answer of only such
   places says `No definitions in a file: the server names N elsewhere`. An item of another shape, a negative or
-  fractional position and a place given twice are left out; at most 5000 places are kept. None left: `No
+  fractional position and a place given twice are left out; replies over 5000 wire entries are refused. None left: `No
   definitions found` (or references, implementations...). A server whose capabilities lack the method is not
   asked: `NAME gives no implementations`. No server for the buffer: `No language server for this buffer (M-x
   eglot starts one)`. An error answer is signalled as lsp-rpc gives it (`lsp-error`).
@@ -4528,10 +4528,9 @@ buffer and jump back; proved by edwin-lsp.
 - **References, and several places of any kind**, go to `*xref*` (`xref-mode`, under special-mode: Motion state,
   read-only, q and SPC as there), shown and selected in another window: for each file, in the order the server
   first names it, a heading (its path from the project root, else with `~`), then a row per place by line,
-  `LINE: TEXT`, the text of that line trimmed and cut at 200 characters. The text is a visiting buffer's, else
-  the file's read with a bound (`host.files.read(path, 4 MiB)`: the desktop program reads only a regular file up to
-  it), else none: a FIFO, a device or a large file a server names is never read, and once the files read for one
-  list come to 16 MiB the rest are not read. Each file's rows are found in one pass over its text. The echo area says `N references`.
+  `LINE: TEXT`. A preview comes only from an already-open in-project file or its verified code body,
+  with a bounded slice at an indexed position. No file is read to render a preview. Each page inspects at
+  most 16 wire entries; `C-c C-l` advances. If every entry is unusable, no report or history is published.
   `RET` (`xref-goto-xref`) visits the row's place in another window (one not showing `*xref*`, a split when there
   is none) and selects it; `o` (`xref-show-location-at-point`) shows it there and stays in `*xref*`; both also in
   Emacs state (`xref-mode-map`). On a heading: `No reference here`. The rows are the error list too
@@ -4572,15 +4571,15 @@ buffer and jump back; proved by edwin-lsp.
   - `g g` and `g U U` still work in a buffer with eglot-mode on; `g d` after an edit not yet sent: the didChange first, the position after `😀` in UTF-16 units, the place in
     another file on line 3 past `\n` and a lone `\r`, after two astral characters; `C-t` back; again and back by
     `M-,`; `C-t` once more: the history is empty.
-  - In one buffer: `C-o` comes back; a LocationLink's `targetSelectionRange`, and its `targetRange` without one.
+  - In one buffer: `C-o` comes back; a LocationLink goes to its selection; a link missing either required range is refused.
   - `g r`: `includeDeclaration`; `*xref*`'s text exactly (files in the server's order, rows by line, a place given
     twice once, a CRLF file's line, a file out of the project with `~`, a `jdt:` place, a malformed item, a
-    negative line and a null left out), `6 references`, the files not open read once each with the bound; `RET`
+    negative line and a null left out), `6 references`, no content reads for previews; `RET`
     on the third row visits it in the other window, `*xref*` still shown; `o` shows a row, `*xref*` still
     selected; `RET` on a heading; `M-g n` the first row, `M-g n M-g p` back to it; `RET` in Emacs state visits a row; `C-t` to where
     `g r` was typed.
-  - A single reference listed; two definitions listed, one in a file over 4 MiB and one in a directory, both rows
-    with no text; `RET` visits the first.
+  - A single reference listed; two definitions listed, one in a file over 16 MiB and one in a directory.
+    No preview read; selecting either must be refused without changing navigation state.
   - null, `[]`, an `untitled:` place, a malformed escape, an error answer, a file not there and a capability
     missing (not asked) each say so; nothing moved, nothing recorded; a buffer with no server: `M-.` says so.
   - implementation, type definition and declaration by `M-x`; a character between the halves of `𝄞` goes to its

@@ -618,6 +618,17 @@ for (const workspace of [false, true]) {
   });
 }
 
+test('workspace symbols do not enumerate unrelated open files to snapshot destination identity', async t => {
+  const f = fake(), pr = project('bounded-symbol', { 'other.fake': 'unrelated\n', 'a.fake': 'origin\n' });
+  await open(pr['other.fake']); const a = await open(pr['a.fake']);
+  const doc = L.call('document-ref', [a]), files = Ed.host.files!, resolve = files.resolve.bind(files);
+  let visits = 0;
+  t.mock.method(files, 'resolve', (p: string) => { if (p === pr['other.fake']) visits++; return resolve(p); });
+  f.answer({ 'workspace/symbol': { result: [symInfo('alpha', 12, uri(pr['a.fake']), 0, 0)] } });
+  const page = await Ed.callWithEditorIO(L.intern('language-request'), [doc, L.intern('workspaceSymbol'), ['a']]);
+  assert.equal(page[1][0][0], 'alpha'); assert.equal(visits, 0);
+});
+
 test('a workspace row refuses a changed open destination without switching windows or recording a jump', async () => {
   const f = fake(), pr = project('changed-row', { 'a.fake': 'origin\n', 'b.fake': 'destination\n' });
   const b = await open(pr['b.fake']), a = await open(pr['a.fake']), window = E.sel;

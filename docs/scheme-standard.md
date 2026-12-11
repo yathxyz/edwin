@@ -160,6 +160,12 @@ The gap must be accessible and cannot split a surrogate pair or CRLF.
 Interactive xref prepares the target asynchronously on first use of a
 fence. Lookup returns `#f` if the prepared attachment expired in the
 meantime. A bare lookup does not attach a fence.
+An explicit gap remains pinned across caret motion. An interactive consumer
+can separately require the original caret before publishing a reply. If the
+server omits open/close sync, a real file has a local attachment incarnation.
+Pinning does no disk I/O. Reads verify its saved revision, canonical path and
+accepted disk stamp; unverifiable or edited text and virtual fences cannot be
+sent as disk-backed documents.
 
 `(language-request DOCUMENT KIND ARGS)` runs on a suspending thread. For a
 server request the client checks the advertised capability before synchronizing
@@ -188,6 +194,12 @@ reply on a fresh input turn, never by re-querying the server. Cursors are
 single-use and bound to that document. Xref refuses more than 5,000 wire
 locations. Closing, reattaching, restarting the server or editing the source
 invalidates the pin, even when the path or text is unchanged.
+Failed, cancelled and permanently stale resumptions consume their cursor; no
+partially decoded page can be retried. Empty pages are skipped on separate
+input turns. An xref answer with no usable row records no jump or error list.
+The host binds a report it created, its revision, and the identity under each
+displayed line at publication. Neither a major mode nor a Scheme variable
+grants permission to replace a buffer or to follow an external row.
 
 The optional final argument in `ARGS` is an opaque `(%language-task)` for a
 prompt or idle display. `(%language-cancel! task)` cancels that owner's RPC

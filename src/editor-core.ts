@@ -5570,6 +5570,7 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
+  initialVersion?: number; // The original root can predate the first saved undo-node id.
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
 };
@@ -5588,7 +5589,7 @@ function historyAt(b: Buffer, base: EdSnap) {
   if (!h || h.ver !== base.ver) {
     h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
   }
-  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => {
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined;
   });
   return h;
@@ -6165,6 +6166,11 @@ function markSaved(b: EdBuffer) {
   if (!h) return;
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+// Unlike the user-settable modified flag, these identities only match the accepted save point.
+function atSavedRevision(b: EdBuffer) {
+  const h = (b as Buffer)._history, node = h?.tree?.current;
+  return !!h && (h.savedVer === b.ver || h.ver === b.ver && !!node && (node.id === h.saved || node.data.initialVersion === h.savedVer));
 }
 /* The saved revision moved on disk while the buffer stayed dirty. No existing undo node is its save point. */
 function invalidateSaved(b: EdBuffer) {
@@ -8178,7 +8184,7 @@ globalThis.Ed = {
   reportError, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,

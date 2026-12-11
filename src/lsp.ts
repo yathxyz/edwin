@@ -96,6 +96,9 @@ let attachmentSerial = 0;
 const attachmentIds = new WeakMap<EdBuffer, number>();
 /* The documents the servers were told of, by buffer. */
 const docs = new WeakMap<EdBuffer, Doc>();
+// Disk-only read incarnations are never didOpen documents (in particular, not workspace-edit targets).
+const diskDocs = new WeakMap<EdBuffer, ReadDocument>();
+const readDocument = (b: EdBuffer) => docs.get(b) ?? diskDocs.get(b);
 const navigationOnly = new WeakSet<EdBuffer>();
 let navigating = false;
 /* eglot-mode's variable: on while the buffer is attached to a session. */
@@ -137,10 +140,12 @@ interface Session extends LspSession {
 /* How a server wants documents synced (its textDocumentSync): whether opening and closing are told, changes as
    none (0), the whole text (1) or a range (2), and whether a save is told and with the text. */
 interface Sync { openClose: boolean; change: number; save: { includeText: boolean } | null }
+interface ReadDocument {
+  s: Session; gen: number; file: string; mode: string; uri: string; path: string; canonical: string | null;
+}
 /* A document's identity and exact last-sent version and text; CHECKED is the buffer version last considered by
    flush, which can advance without SENT when nothing went on the wire. */
-interface Doc {
-  s: Session; gen: number; file: string; mode: string; uri: string; path: string; canonical: string | null;
+interface Doc extends ReadDocument {
   opened: number; checked: number; sent: number; text: string; sync: Sync;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -149,6 +154,7 @@ interface Doc {
    The pin, not the note or any particular window, occupies one session slot. */
 interface BodyHandle {
   view: EdBuffer; owner: EdBuffer; file: string; ownerMode: string; path: string; s: Session;
+  preparing: number; // Nonzero only while owned exclusively by unfinished prepares.
   snippetPrompt?: { ownerVer: number; cancel: () => void };
 }
 const BODY_LIMIT = 16;
@@ -252,7 +258,8 @@ function readerChanged(b: EdBuffer, available: boolean) {
   if (d && d.checked !== b.ver) scheduleChange(b, d);
   bodyDiagnosticsChanged(h);
 }
-function bodyFor(b: EdBuffer, create: boolean, interactive = false, pt = b.pt): BodyHandle | null {
+interface BodyPreparation { acquired?: BodyHandle }
+function bodyFor(b: EdBuffer, create: boolean, interactive = false, pt = b.pt, lease?: BodyPreparation): BodyHandle | null {
   const had = existingBody(b, pt);
   if (!create) return had;
   const saved = had && !b.excerpt ? Ed.excerptBounds(had.view) : bodyBounds(b, pt);
@@ -281,6 +288,10 @@ function bodyFor(b: EdBuffer, create: boolean, interactive = false, pt = b.pt): 
     const server = mode instanceof L.S.Sym && serverForMode(mode.name);
     if (server && had.s.name === server.name && eligibleBody(had)) {
       if (had.s.state === 'failed') sessionAt(server, root, interactive);
+      if (had.preparing) {
+        if (lease) { lease.acquired = had; had.preparing++; }
+        else had.preparing = 0; // A caller explicitly retained the attachment.
+      }
       return had;
     }
     releaseBody(had);
@@ -302,7 +313,8 @@ function bodyFor(b: EdBuffer, create: boolean, interactive = false, pt = b.pt): 
     s = sessionAt(server, root, interactive);
     if (!ownsBody(owner, file, ownerMode) || !Ed.excerptBounds(view) || s.root !== rootOf(owner))
       return signal('user-error', 'This fence is unavailable');
-    h = { view, owner, file, ownerMode, path: allocateBodyPath(f, file, ext), s };
+    h = { view, owner, file, ownerMode, path: allocateBodyPath(f, file, ext), s, preparing: lease ? 1 : 0 };
+    if (lease) lease.acquired = h;
   } catch (e) {
     if (pending.view) Ed.releaseExcerpt(pending.view);
     if (s) idleWhenUnused(s);
@@ -609,6 +621,8 @@ function attach(s: Session, b: EdBuffer) {
   if (was && was !== s) detach(b);
   setFlag(b, true);
   if (was === s) return;
+  const source = byReader.get(b)?.owner ?? b;
+  if (!pathsOfBuffers.has(source)) trackPreview(source);
   s.buffers.add(b); ofBuffer.set(b, s);
   attachmentIds.set(b, ++attachmentSerial);
   if (s.idle) { clearTimeout(s.idle); s.idle = null; }
@@ -679,7 +693,7 @@ function change(old: string, now: string) {
 }
 
 const fileUri = (b: EdBuffer) => uri(Ed.host.files!.resolve(b.file!));
-const live = (d: Doc) => d.s.state === 'running' && d.s.gen === d.gen && !!d.s.conn && d.s.conn.closed() === null;
+const live = (d: ReadDocument) => d.s.state === 'running' && d.s.gen === d.gen && !!d.s.conn && d.s.conn.closed() === null;
 /* Tell S's server of B as it is now (didOpen), when the server wants it. Never throws: a connection that broke
    has made the session lost, which opens it again on the next start. */
 function openDoc(s: Session, b: EdBuffer) {
@@ -691,16 +705,47 @@ function openDoc(s: Session, b: EdBuffer) {
   forgetDoc(b);
   place(s, b);
   const file = h?.path ?? b.file;
-  if (!sync.openClose || !s.conn || !file) return;
-  const text = b.text, f = Ed.host.files!, path = f.resolve(file);
-  const version = h ? 1 : b.ver;
-  const d: Doc = { s, gen: s.gen, file, mode: b.mode, uri: uri(path), path, canonical: h ? null : f.truename?.(path) ?? null,
-    opened: version, checked: b.ver, sent: version, text, sync, timer: null };
+  if (!s.conn || !file) return;
+  const f = Ed.host.files!, path = f.resolve(file);
+  const identity = { s, gen: s.gen, file, mode: b.mode, uri: uri(path), path, canonical: h ? null : f.truename?.(path) ?? null };
+  if (!sync.openClose) { diskDocs.set(b, identity); return; }
+  const text = b.text, version = h ? 1 : b.ver;
+  const d: Doc = { ...identity, opened: version, checked: b.ver, sent: version, text, sync, timer: null };
   docs.set(b, d);
   try { s.conn.notify('textDocument/didOpen', { textDocument: { uri: d.uri, languageId: languageId(b.mode), version: d.sent, text } }); }
   catch (e) { docs.delete(b); }
 }
+// Keep a decoder only while *all* its owning buffer revisions are live. Each
+// buffer owns one link of a short chain of weak maps (ordinary files: one).
+// An edit or close drops one table in O(1), without scanning pins or retaining
+// a wire reply until its abandoned cursor is next read or garbage collected.
+const replyLinks = new WeakMap<EdBuffer, WeakMap<object, object>>();
+function readLease(owners: EdBuffer[], key: object) {
+  return () => {
+    let value: object | undefined = key;
+    for (const owner of owners) {
+      value = replyLinks.get(owner)?.get(value);
+      if (!value) return undefined;
+    }
+    return value as EdLanguagePages;
+  };
+}
+function retainPages(pages: EdLanguagePages, reader: EdBuffer, source: EdBuffer, display: EdBuffer) {
+  const owners = [reader];
+  if (source !== reader) owners.push(source);
+  if (display !== source && display !== reader) owners.push(display);
+  const key = {}; let token = key;
+  for (let i = 0; i < owners.length; i++) {
+    const b = owners[i]; let table = replyLinks.get(b);
+    if (!table) replyLinks.set(b, table = new WeakMap());
+    const next = i + 1 === owners.length ? pages : {};
+    table.set(token, next); token = next;
+  }
+  return readLease(owners, key);
+}
 function forgetDoc(b: EdBuffer) {
+  replyLinks.delete(b);
+  diskDocs.delete(b);
   const d = docs.get(b);
   if (!d) return;
   if (d.timer) clearTimeout(d.timer);
@@ -743,9 +788,49 @@ function flush(b: EdBuffer) {
 function scheduleChange(b: EdBuffer, d: Doc) {
   if (!d.timer) d.timer = setTimeout(() => { d.timer = null; if (docs.get(b) === d) flush(b); }, timing.change);
 }
+// Index the lexical path on visit/write, including files with no server. A listing
+// never walks the MRU list or opens a destination just to find a preview.
+const pathsOfBuffers = new WeakMap<EdBuffer, string>(), previewBuffers = new Map<string, EdBuffer>();
+// A workspace reply can span many turns. Remember recent pathname membership changes,
+// not a copy of the entire open-file table per reply. If the journal laps a reader, it
+// cannot acquire any *new* destination bindings; already displayed ones remain checked.
+const pathChanges = new Map<string, number>();
+let pathVersion = 0, pathFloor = 0;
+function changedPath(path: string) {
+  pathChanges.delete(path); pathChanges.set(path, ++pathVersion);
+  if (pathChanges.size > 256) {
+    const [old, ver] = pathChanges.entries().next().value!;
+    pathChanges.delete(old); pathFloor = ver;
+  }
+}
+function forgetPreview(b: EdBuffer) {
+  const path = pathsOfBuffers.get(b);
+  if (path === undefined) return;
+  if (previewBuffers.get(path) === b) { previewBuffers.delete(path); changedPath(path); }
+  pathsOfBuffers.delete(b);
+}
+function trackPreview(b: EdBuffer) {
+  const path = b.file && !b.shared && !b.excerpt && !b.excerptList && !H.remoteFiles?.isPath(b.file) && Ed.host.files?.resolve(b.file);
+  if (path && previewBuffers.get(path) === b) return;
+  forgetPreview(b);
+  if (!path) return;
+  pathsOfBuffers.set(b, path); previewBuffers.set(path, b); changedPath(path);
+  if (!b.fileFormat?.binary) b.rope.fix();
+}
+function indexedFile(path: string) {
+  const b = previewBuffers.get(path);
+  return b && Ed.bufferLive(b) && b.file && !b.shared && !H.remoteFiles?.isPath(b.file) &&
+    Ed.host.files!.resolve(b.file) === path ? b : undefined;
+}
+function previewBuffer(path: string) { const b = indexedFile(path); return b?.fileFormat?.binary ? undefined : b; }
+const prevVisit = H.visited, prevKill = H.bufferKilled;
+H.visited = (b, name, fresh) => { trackPreview(b); prevVisit?.(b, name, fresh); };
+H.bufferKilled = b => { replyLinks.delete(b); forgetPreview(b); prevKill?.(b); };
 const prevEdited = H.edited;
 H.edited = (b, entry, batch) => {
+  replyLinks.delete(b);
   prevEdited?.(b, entry, batch);
+  if (pathsOfBuffers.has(b)) b.rope.fix();
   const d = docs.get(b);
   if (d) scheduleChange(b, d);
 };
@@ -754,6 +839,7 @@ H.edited = (b, entry, batch) => {
 const prevWrote = H.wrote;
 H.wrote = (b, name) => {
   if (prevWrote) prevWrote(b, name);
+  trackPreview(b);
   if (bodyNamespace && b.file) {
     const collision = bodyHandles.get(Ed.host.files!.resolve(b.file));
     if (collision) releaseBody(collision);
@@ -1102,12 +1188,17 @@ interface XrefDestination { b: EdBuffer; pt: number }
 interface Xref { path: string; line: number; character: number; virtual?: () => XrefDestination | null }
 /* The transport accepts only these operations and their advertised capabilities. */
 interface LanguageReadFamily {
-  what: string; cap?: string; method?: string; focus?: boolean;
+  what: string; cap?: string; method?: string;
   args?(args: SchemeValue[]): boolean;
   params?(pin: LanguagePin, args: SchemeValue[]): Record<string, unknown>;
   pages(pin: LanguagePin, raw: unknown, args: SchemeValue[]): EdLanguagePages;
 }
 const readFamilies = new Map<string, LanguageReadFamily>();
+function readCapable(s: Session, family: LanguageReadFamily) {
+  if (!family.cap) return true;
+  const value = s.capabilities?.[family.cap];
+  return value === true || value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 for (const [kind, spec] of Object.entries({
   definition: { method: 'textDocument/definition', cap: 'definitionProvider', what: 'definitions' },
   references: { method: 'textDocument/references', cap: 'referencesProvider', what: 'references' },
@@ -1117,7 +1208,10 @@ for (const [kind, spec] of Object.entries({
 })) readFamilies.set(kind, { ...spec, pages: locationPages });
 /* Vectors are public, mutable facts, never path or source authority. Row bindings don't retain
    the source pin: a rendered final page must not keep the retired document or its text alive. */
-const rowLocations = new WeakMap<SchemeValue[], { x: Xref; root: string }>();
+interface XrefIdentity { canonical: string | undefined; inside: boolean }
+interface XrefRow { x: Xref; root: string; identity?: XrefIdentity; heading: string; preview: string }
+const rowLocations = new WeakMap<SchemeValue[], XrefRow>();
+const xrefPages = new WeakMap<SchemeValue[], { rows: Set<SchemeValue>; more: SchemePair | false }>();
 const pageOrigins = new WeakMap<SchemeValue[], LanguagePin>();
 
 /* The local absolute path a file: URI names (with no host, or localhost); null for another scheme, an SSH
@@ -1159,41 +1253,38 @@ function offsetOf(t: string, pos: { line: number; character: number }) {
   if (p > i && isHigh(t.charCodeAt(p - 1)) && isLow(t.charCodeAt(p))) p--;
   return p;
 }
-/* An unserved regular file still has its rope's LF index. Supplement it with just the
-   lone-CR breaks once per revision, without flattening the rope. */
-type LocationIndex = { at: (line: number, character: number) => number };
-const localLines = new WeakMap<EdBuffer, { ver: number; index: LocationIndex }>();
+// Physical ropes maintain universal line summaries per chunk. A fence reader projects
+// those same lines to its prefix-stripped coordinates; neither lookup flattens text.
+interface LocationIndex {
+  at(line: number, character: number, strict?: boolean): number;
+  position(offset: number): LspPos;
+}
 function locationIndex(b: EdBuffer): LocationIndex {
-  const d = docs.get(b);
-  if (d && d.checked === b.ver && d.sent === d.checked) return sentIndex(d);
-  const cached = localLines.get(b);
-  if (cached?.ver === b.ver) return cached.index;
-  const r = b.rope, extra: { line: number; at: number }[] = [];
-  let base = 0;
-  for (const chunk of r.ch) {
-    for (let k = chunk.indexOf('\r'); k >= 0; k = chunk.indexOf('\r', k + 1)) {
-      const p = base + k + 1;
-      if (r.charCodeAt(p) !== 10) extra.push({ line: r.lineOf(p) + extra.length, at: p });
-    }
-    base += chunk.length;
-  }
-  const last = r.newlines() + extra.length;
-  const start = (line: number) => {
-    let lo = 0, hi = extra.length;
-    while (lo < hi) { const mid = (lo + hi) >>> 1; if (extra[mid].line < line) lo = mid + 1; else hi = mid; }
-    return extra[lo]?.line === line ? extra[lo].at : r.lineStart(line - lo + 1);
+  const r = b.rope;
+  let last: number | undefined;
+  return {
+    at(line, character, strict = false) {
+      last ??= r.lineOf(Infinity, true) - 1;
+      if (line > last) return strict ? -1 : r.length;
+      const a = r.lineStart(line + 1, true);
+      if (!character) return a;
+      let end = line === last ? r.length : r.lineStart(line + 2, true) - 1;
+      if (end > a && r.charCodeAt(end) === 10 && r.charCodeAt(end - 1) === 13) end--;
+      if (strict && character > end - a) return -1;
+      const p = Math.min(end, a + character);
+      return p > a && isHigh(r.charCodeAt(p - 1)) && isLow(r.charCodeAt(p)) ? (strict ? -1 : p - 1) : p;
+    },
+    position(p) {
+      const line = r.lineOf(p, true);
+      return { line: line - 1, character: p - r.lineStart(line, true) };
+    },
   };
-  const index = { at: (line: number, character: number) => {
-    if (line > last) return r.length;
-    const a = start(line);
-    if (!character) return a;
-    let z = line === last ? r.length : start(line + 1) - 1;
-    if (z > a && r.charCodeAt(z) === 10 && r.charCodeAt(z - 1) === 13) z--;
-    const p = Math.min(z, a + character);
-    return p > a && isHigh(r.charCodeAt(p - 1)) && isLow(r.charCodeAt(p)) ? p - 1 : p;
-  } };
-  localLines.set(b, { ver: b.ver, index });
-  return index;
+}
+// LSP uinteger is limited to 2^31-1, not JavaScript's largest safe integer.
+function locationRange(wire: unknown) {
+  const r = rangeOf(wire);
+  return r && Math.max(r.start.line, r.start.character, r.end.line, r.end.character) <= 0x7fffffff &&
+    byPlace(r.start, r.end) <= 0 ? r : null;
 }
 const isCount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 const xrefKey = (path: string, line: number, character: number) => `${path}\0${line}\0${character}`;
@@ -1251,49 +1342,50 @@ function locationPages(pin: LanguagePin, raw: unknown): EdLanguagePages {
 /* Deduplicate by position, preserving response order. Real targets keep their usual navigation rules;
    both endpoints of every virtual range (including a link's enclosing range) must map exactly. */
 function decodeLocationPage(pin: LanguagePin, raw: unknown[], start: number, end: number, seen: Set<string>): EdLanguageChunk | false {
-  const { target, display, doc, s } = pin, body = target.body && xrefBody(target.body, target.list?.item.source ?? display);
+  const { target, display, s } = pin, body = target.body && xrefBody(target.body, target.list?.item.source ?? display);
   if (target.body && !body) return false;
   const rows: SchemeValue[][] = [], f = Ed.host.files!;
-  const files = new Map<string, { label: string; access: SchemeSym; b?: EdBuffer; index?: LocationIndex }>();
-  const opened = new Map<string, EdBuffer>();
-  for (const b of E.buffers) if (b.file && !b.shared && !b.excerpt && !b.excerptList && !H.remoteFiles?.isPath(b.file)) opened.set(f.resolve(b.file), b);
+  const files = new Map<string, { label: string; access: SchemeSym; identity?: XrefIdentity; b?: EdBuffer; index?: LocationIndex }>();
+  const bodyIndex = body && locationIndex(body.h.view);
   let foreign = 0, rejected = 0;
-  const range = (r: unknown): [number, number] | null => {
-    const start = startOf(r), end = r && typeof r === 'object' && 'end' in r ? r.end : undefined;
-    if (!start || !end || typeof end !== 'object' || !('line' in end) || !('character' in end) ||
-        !isCount(end.line) || !isCount(end.character)) return null;
-    const offset = sentIndex(doc).at;
-    const a = offset(start.line, start.character, true), z = offset(end.line, end.character, true);
-    return a < 0 || z < a ? null : [a, z];
+  const exact = (r: LspRange): [number, number] | null => {
+    const a = bodyIndex!.at(r.start.line, r.start.character, true), z = bodyIndex!.at(r.end.line, r.end.character, true);
+    return a < 0 || z < 0 ? null : [a, z];
   };
   for (let i = start; i < end; i++) {
     const it = raw[i];
     if (!it || typeof it !== 'object') continue;
     const o = it as { uri?: unknown; range?: unknown; targetUri?: unknown; targetSelectionRange?: unknown; targetRange?: unknown };
     const link = o.targetUri !== undefined, u = link ? o.targetUri : o.uri;
-    const r = link ? o.targetSelectionRange || o.targetRange : o.range, start = startOf(r);
-    if (typeof u !== 'string' || !start) continue;
+    if (typeof u !== 'string') continue;
     const path = pathOf(u);
     if (!path) { foreign++; continue; }
+    const outer = locationRange(link ? o.targetRange : o.range);
+    const selection = link ? locationRange(o.targetSelectionRange) : outer;
+    if (!outer || !selection || byPlace(selection.start, outer.start) < 0 || byPlace(selection.end, outer.end) > 0) {
+      if (reservedBodyPath(path)) rejected++;
+      continue;
+    }
+    const start = selection.start;
     const key = xrefKey(path, start.line, start.character);
     if (seen.has(key)) continue;
     const x: Xref = { path, ...start };
     if (reservedBodyPath(path)) {
-      if (!body || bodyHandles.get(path) !== body.h ||
-          (link && o.targetSelectionRange !== undefined && r !== o.targetSelectionRange)) { rejected++; continue; }
-      const bounds = range(r), enclosing = link && r !== o.targetRange && o.targetRange !== undefined ? range(o.targetRange) : undefined;
-      if (!bounds || enclosing === null || (enclosing && (bounds[0] < enclosing[0] || bounds[1] > enclosing[1])) ||
+      if (!body || bodyHandles.get(path) !== body.h) { rejected++; continue; }
+      const bounds = exact(selection), enclosing = outer === selection ? undefined : exact(outer);
+      if (!bounds || enclosing === null ||
           xrefBodyRange(body.h, body.b, bounds[0], bounds[1], enclosing) === null) { rejected++; continue; }
       x.virtual = bindXref(body.anchor, bounds[0], bounds[1], enclosing);
     }
     seen.add(key);
     let file = files.get(path);
     if (!file) {
-      const inside = !x.virtual && inProject(f, path, s.root);
-      const b = x.virtual ? body!.h.view : inside ? opened.get(path) : undefined;
+      const canonical = x.virtual ? undefined : f.truename?.(path);
+      const inside = canonical !== undefined && inProject(f, path, s.root, canonical);
+      const b = x.virtual ? body!.h.view : inside ? previewBuffer(path) : undefined;
       file = { label: oneLine(x.virtual ? body!.b.name : inside ? under(path, s.root)! : abbr(path), 300),
-        access: intern(x.virtual ? 'body' : inside ? 'project' : 'external'), b,
-        index: x.virtual ? sentIndex(doc) : b && locationIndex(b) };
+        access: intern(x.virtual ? 'body' : inside ? 'project' : 'external'), b, identity: x.virtual ? undefined : { canonical, inside },
+        index: x.virtual ? bodyIndex! : b && locationIndex(b) };
       files.set(path, file);
     }
     let preview = '';
@@ -1303,7 +1395,8 @@ function decodeLocationPage(pin: LanguagePin, raw: unknown[], start: number, end
       preview = ownText(cut(text, ROW_MAX));
     }
     const row = [path, x.line + 1, x.character + 1, file.label, file.access, preview];
-    rowLocations.set(row, { x, root: s.root });
+    const heading = file.label + (x.virtual ? ' [code body]' : file.identity?.inside ? '' : ' [outside project]');
+    rowLocations.set(row, { x, root: s.root, identity: file.identity, heading, preview });
     rows.push(row);
   }
   return { rows, more: end < raw.length, extra: [foreign, rejected] };
@@ -1352,10 +1445,10 @@ async function readyFor(b: EdBuffer, cap: string, what: string, wait = quittable
 }
 interface ReadTarget { b: EdBuffer; body: BodyHandle | null; pt: number; valid: (checkPoint?: boolean) => boolean; list?: ListOrigin }
 const documentBuffer = (t: ReadTarget) => t.body?.view ?? t.list?.item.source ?? t.b;
-function readListTarget(origin: ListOrigin, create: boolean): ReadTarget {
+function readListTarget(origin: ListOrigin, create: boolean, lease?: BodyPreparation): ReadTarget {
   const { display: b, item: { source }, point } = origin, valid = Ed.captureListTarget(b), stable = Ed.captureListTarget(b, false);
   const mode = source.mode, file = source.file, fence = bodyBounds(source, point);
-  const body = bodyFor(source, create, false, point);
+  const body = bodyFor(source, create, false, point, lease);
   if (fence && !body) return signal('user-error', 'This excerpt has no attached code body');
   const doc = body?.view ?? source, s = ofBuffer.get(doc), gen = s?.gen;
   const pt = body ? Ed.excerptPoint(doc, point) : point;
@@ -1365,13 +1458,13 @@ function readListTarget(origin: ListOrigin, create: boolean): ReadTarget {
     !!s && s.gen === gen && ofBuffer.get(doc) === s &&
     (!body || bodyHandles.get(body.path) === body && Ed.excerptPoint(doc, point) === pt && !!Ed.excerptBounds(doc)) };
 }
-function readTarget(b: EdBuffer, create = true): ReadTarget {
+function readTarget(b: EdBuffer, create = true, lease?: BodyPreparation): ReadTarget {
   if (b.excerptList) {
     const origin = listOrigin(b);
     if (!origin) return signal('user-error', 'Point is not in an accessible excerpt');
-    return readListTarget(origin, create);
+    return readListTarget(origin, create, lease);
   }
-  const body = bodyFor(b, create), surface = Ed.inlineSource(b) ?? b;
+  const body = bodyFor(b, create, false, b.pt, lease), surface = Ed.inlineSource(b) ?? b;
   const point = () => body && !surface.excerpt ? Ed.excerptPoint(body.view, surface.pt) : surface.pt;
   const pt = body && b.excerpt ? b.pt : point();
   if (pt === null || create && b.excerpt && !body) return signal('user-error', 'Point is outside the logical fence body');
@@ -1386,7 +1479,7 @@ function readTarget(b: EdBuffer, create = true): ReadTarget {
    projection and exact source incarnation. In particular a URI, current buffer name or sent text
    alone is not evidence that a buffer was not closed and reopened. */
 interface LanguagePin extends EdLanguageDocument {
-  target: ReadTarget; display: EdBuffer; window: EdWindow; doc: Doc; s: Session;
+  target: ReadTarget; display: EdBuffer; window: EdWindow; doc: ReadDocument; s: Session;
 }
 function languageSite(b: EdBuffer, p: number) {
   const q = b.restriction;
@@ -1415,11 +1508,27 @@ function documentIfReady(b: EdBuffer) {
     throw e;
   }
 }
+// Acquiring a document only inspects the accepted revision. A disk-only request
+// must additionally prove that revision still names the same regular file on disk.
+function savedDiskRevision(b: EdBuffer, d: ReadDocument) {
+  const f = Ed.host.files;
+  return !!(b.disk?.stamp && f?.stamp && d.canonical && !b.modified && Ed.atSavedRevision(b) &&
+    b.file === d.file && b.mode === d.mode && !b.shared && !b.fileFormat?.binary && !H.remoteFiles?.isPath(b.file) &&
+    !(Ed.sync?.started && H.servedPath?.(b.file)));
+}
+function diskSynchronized(b: EdBuffer, d: ReadDocument) {
+  if (!savedDiskRevision(b, d)) return false;
+  const f = Ed.host.files!;
+  try { return f.truename!(d.path) === d.canonical && f.stamp!(d.path) === b.disk!.stamp; }
+  catch { return false; } // The host can no longer verify this path.
+}
 function documentAt(b: EdBuffer, offset: number): LanguagePin {
   const { source, body, reader, pt, list, physical } = languageSite(b, offset);
-  const doc = docs.get(reader), s = ofBuffer.get(reader), window = E.sel;
+  const synced = docs.get(reader), doc = synced ?? diskDocs.get(reader), s = ofBuffer.get(reader), window = E.sel;
   if (!window || !doc || !s || !live(doc) || b.excerpt && !body)
     return signal('user-error', 'No open language server document for this buffer');
+  const disk = !synced && reader.disk;
+  if (!synced && !savedDiskRevision(reader, doc)) return signal('user-error', 'The buffer is not synchronized with its file on disk');
   const display = Ed.inlineSource(b) ?? b, frame = E.frame, generation = Ed.inputGeneration(), caret = display.pt;
   const token = Ed.excerptSourceToken(source), ver = reader.ver, displayVer = display.ver;
   const file = source.file, mode = source.mode, readerMode = reader.mode, map = display.excerptList;
@@ -1428,7 +1537,8 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
     return () => buffer.restriction === q && q?.s === lo && q?.e === hi;
   };
   const sourceRange = restriction(source), surfaceRange = restriction(display);
-  const current = () => docs.get(reader) === doc && doc.s === s && ofBuffer.get(reader) === s && live(doc) &&
+  const current = () => readDocument(reader) === doc && doc.s === s && ofBuffer.get(reader) === s && live(doc) &&
+    (!!synced || reader.disk === disk && diskSynchronized(reader, doc)) &&
     reader.ver === ver && reader.mode === readerMode && Ed.excerptSourceToken(source) === token &&
     source.file === file && source.mode === mode && !source.shared && !source.fileFormat?.binary &&
     sourceRange() && surfaceRange() && display.ver === displayVer && display.excerptList === map &&
@@ -1439,13 +1549,21 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
     window.buffer === display && (!checkPoint || display.pt === caret);
   const valid = (checkPoint = true) => current() && focused(checkPoint);
   const target: ReadTarget = { b, body, pt, list: list ?? undefined, valid };
-  const atOrigin = window.buffer === display;
+  if (body) body.preparing = 0; // A pin owns this otherwise provisional attachment.
   return { target, display, window, s, doc, current, atPoint: valid,
-    bind(page) { pageOrigins.set(page, this); },
+    retainPages(pages) { return retainPages(pages, reader, source, display); },
+    bind(page, document) {
+      pageOrigins.set(page, this);
+      const rows = page[1];
+      if (Array.isArray(rows) && Array.isArray(rows[0]) && rowLocations.has(rows[0]))
+        xrefPages.set(page, { rows: new Set(rows), more: page[2] ? Object.freeze(L.cons(document, page[2])) : false });
+      const diags = Array.isArray(rows) && diagnosticPages.get(rows);
+      if (diags) { diagnosticPages.delete(rows); diagnosticPages.set(page, diags); }
+    },
     supports(name, required = false) {
       if (!current()) return false;
       const family = readFamilies.get(name);
-      if (family && (!family.cap || s.capabilities?.[family.cap])) return true;
+      if (family && readCapable(s, family)) return true;
       if (required) return signal('user-error', family ? `${s.name} gives no ${family.what}` : 'Unknown language request kind');
       return false;
     },
@@ -1454,46 +1572,58 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
       if (!family) return signal('user-error', 'Unknown language request kind');
       if (!(family.args ? family.args(args) : !args.length))
         return signal('wrong-type-argument', `Invalid ${name} request arguments`);
-      const fresh = () => current() && (family.focus === false || !atOrigin || focused());
-      if (!fresh()) return undefined;
-      if (!family.cap) return family.pages(this, null, args);
-      if (!s.capabilities?.[family.cap]) return signal('user-error', `${s.name} gives no ${family.what}`);
-      if (!body && bodyBounds(source, physical)) return signal('user-error', 'This fence has no attached language document');
-      flush(reader);
       if (!current()) return undefined;
-      checkSentText(reader, doc);
-      const sent = doc.sent;
-      if (doc.checked !== ver || !textGap(doc.text, pt)) return signal('user-error', 'Not a synchronized document position');
-      const params = family.params ? family.params(this, args) : { textDocument: { uri: doc.uri }, position: sentIndex(doc).position(pt),
+      if (!family.cap) return family.pages(this, null, args);
+      if (!readCapable(s, family)) return signal('user-error', `${s.name} gives no ${family.what}`);
+      if (!body && bodyBounds(source, physical)) return signal('user-error', 'This fence has no attached language document');
+      if (synced) {
+        flush(reader);
+        if (!current()) return undefined;
+        checkSentText(reader, synced);
+        if (synced.checked !== ver || !textGap(synced.text, pt)) return signal('user-error', 'Not a synchronized document position');
+      }
+      const sent = synced?.sent;
+      const params = family.params ? family.params(this, args) : { textDocument: { uri: doc.uri }, position: locationIndex(reader).position(pt),
         context: name === 'references' ? { includeDeclaration: true } : undefined };
       const rpc = s.conn!.request(family.method ?? `textDocument/${name}`, params, { timeout: timing.request });
       try {
         const answer = await wait(rpc, () => rpc.cancel());
-        return fresh() && doc.sent === sent ? family.pages(this, answer, args) : undefined;
-      } catch (e) { if (!fresh() && !L.isQuit(e)) return undefined; throw e; }
+        return current() && synced?.sent === sent ? family.pages(this, answer, args) : undefined;
+      } catch (e) { if (!current() && !L.isQuit(e)) return undefined; throw e; }
     },
   };
 }
-async function prepareDocument(turn: () => Promise<void>) {
+async function prepareDocument(turn: () => Promise<void>, accept: (valid: () => boolean) => boolean) {
   const b = cur(), offset = b.pt, generation = Ed.inputGeneration();
   const { source, reader, body } = languageSite(b, offset);
-  const token = Ed.excerptSourceToken(source), id = attachmentIds.get(reader), old = docs.get(reader);
+  const token = Ed.excerptSourceToken(source), id = attachmentIds.get(reader), old = readDocument(reader);
   const original = () => cur() === b && b.pt === offset && Ed.inputGeneration() === generation &&
     Ed.excerptSourceToken(source) === token;
   // An attached document (and an already indexed fence) needs no parse or
   // initialization. The request itself still yields before sync and send.
-  if (old && live(old) && (body || !globalThis.Markdown?.isMarkdown(source)))
-    return () => original() && attachmentIds.get(reader) === id && docs.get(reader) === old &&
-      (!body || bodyHandles.get(body.path) === body);
+  if (old && live(old) && (body || !globalThis.Markdown?.isMarkdown(source))) {
+    const kept = accept(() => original() && attachmentIds.get(reader) === id && readDocument(reader) === old &&
+      (!body || bodyHandles.get(body.path) === body));
+    if (kept && body) body.preparing = 0;
+    return kept;
+  }
   await turn();
-  if (!original() || attachmentIds.get(reader) !== id || old && docs.get(reader) !== old ||
+  if (!original() || attachmentIds.get(reader) !== id || old && readDocument(reader) !== old ||
       body && bodyHandles.get(body.path) !== body) return false;
   // Only this interactive slow path may parse a cold fence, attach a virtual document or wait for initialize.
-  const t = readTarget(b), actual = documentBuffer(t), s = ofBuffer.get(actual), serial = attachmentIds.get(actual);
-  if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
-  if (s.state !== 'running') await ready(s, quittable);
-  const doc = docs.get(actual);
-  return () => original() && t.valid() && attachmentIds.get(actual) === serial && docs.get(actual) === doc;
+  const lease: BodyPreparation = {};
+  try {
+    const t = readTarget(b, true, lease), actual = documentBuffer(t), s = ofBuffer.get(actual), serial = attachmentIds.get(actual);
+    if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
+    if (s.state !== 'running') await ready(s, quittable);
+    const doc = readDocument(actual);
+    const kept = !!doc && accept(() => original() && t.valid() && attachmentIds.get(actual) === serial && readDocument(actual) === doc);
+    if (kept && lease.acquired) lease.acquired.preparing = 0;
+    return kept;
+  } finally {
+    const h = lease.acquired;
+    if (h?.preparing && --h.preparing === 0) releaseBody(h);
+  }
 }
 /* Ask B's server METHOD about point, PARAMS beside the document and position, when its capabilities give CAP
    (else a user-error that it gives no WHAT): its answer. Waits for the server to be ready (readyFor) and then for
@@ -1508,16 +1638,16 @@ async function askAt(b: EdBuffer, method: string, cap: string, what: string, par
   return quittable(conn.request(method, { ...docParams(b), ...params }, { timeout: timing.request }));
 }
 /* Both paths must stay in the originating project (not a nested project). */
-function inProject(f: EdHostFiles, path: string, root: string): boolean {
+function inProject(f: EdHostFiles, path: string, root: string, canonical?: string): boolean {
   if (!f.truename || reservedBodyPath(path) || under(path, root) === null || (Ed.sync?.started && H.servedPath?.(path))) return false;
-  const t = f.truename(path), rt = f.truename(root);
+  const t = canonical ?? f.truename(path), rt = f.truename(root);
   return !reservedBodyPath(t) && under(t, rt) !== null && projectOf(f, path) === root && projectOf(f, t) === rt;
 }
 
 function exactDestination(resolve: NonNullable<Xref['virtual']>): XrefDestination {
   return resolve() ?? signal('user-error', 'The code body location is no longer available');
 }
-function resolveXref(x: Xref, root: string, chosen: boolean, publishedPath?: string): XrefDestination {
+function resolveXref(x: Xref, root: string, chosen: boolean, publishedPath?: string, identity?: XrefIdentity): XrefDestination {
   if (x.virtual) return exactDestination(x.virtual);
   const f = Ed.host.files!, where = oneLine(abbr(x.path), 200);
   if (!f.truename || (!f.readRegularDisk && !f.readRegular) || (Ed.sync?.started && H.servedPath?.(x.path)))
@@ -1527,45 +1657,154 @@ function resolveXref(x: Xref, root: string, chosen: boolean, publishedPath?: str
     return signal('user-error', `${where}: the diagnostic target changed`);
   if (reservedBodyPath(x.path) || reservedBodyPath(canonical))
     return signal('user-error', 'A virtual code body URI is not a file to visit');
-  const inside = inProject(f, x.path, root);
+  const inside = inProject(f, x.path, root, canonical);
   if (!inside && !chosen) return signal('user-error', `${where}: choose this external target from the list to visit it`);
+  if (identity && (canonical !== identity.canonical || inside !== identity.inside))
+    return signal('user-error', `${where}: the target changed; refresh the reference list`);
   if (!chosen && !f.exists(x.path)) return signal('user-error', `${where}: no such file`);
+  const check = (path: string) => {
+    if (f.truename!(path) !== canonical || reservedBodyPath(path) || reservedBodyPath(canonical) ||
+        Ed.sync?.started && (H.servedPath?.(path) || H.servedPath?.(canonical)) || inProject(f, path, root, canonical) !== inside)
+      return signal('user-error', `${where}: the target changed, choose it again`);
+  };
   const saved = navigating;
   let b: EdBuffer | null;
   navigating = true;
   try {
     b = Ed.openLocalFile(x.path, false, file => {
-      const check = () => {
-        if (f.truename!(file) !== canonical || reservedBodyPath(file) || reservedBodyPath(canonical) ||
-            (!chosen && !inProject(f, file, root)))
-          return signal('user-error', `${where}: the target changed, choose it again`);
-      };
-      check();
+      check(file);
       const text = f.readRegularDisk ? f.readRegularDisk(canonical, NAV_FILE_MAX) : f.readRegular!(canonical, NAV_FILE_MAX);
-      check();
+      check(file);
       return text;
     });
   } finally { navigating = saved; }
   if (!b) return signal('user-error', `${where}: no such file`);
-  if (publishedPath === undefined && inside && b.file && f.truename(b.file) === canonical && inProject(f, x.path, root) && inProject(f, b.file, root))
+  check(x.path);
+  if (!b.file || f.truename(b.file) !== canonical) return signal('user-error', `${where}: the visited file changed`);
+  const pt = locationIndex(b).at(x.line, x.character), q = b.restriction;
+  if (q && (pt < q.s || pt > q.e)) return signal('args-out-of-range', 'The location is outside the accessible source');
+  if (publishedPath === undefined && inside && inProject(f, b.file, root, canonical))
     ensure(b, false);
   else if (!ofBuffer.has(b))
     navigationOnly.add(b);
-  return { b, pt: locationIndex(b).at(x.line, x.character) };
+  return { b, pt };
 }
-/* Reading a row may open a bounded regular file, but does not touch the window or history.
-   The mutable vector cannot redirect the visit. Only the explicit row selection in the
-   listing may cross a project boundary. */
-D('%xref-location', 'ROW CHOSEN?', 'Resolve a decoded location to (BUFFER . POSITION). Recheck the project or exact live projection before opening any file.', ([row, chosen]: SchemeValue[]) => {
-  const entry = Array.isArray(row) && rowLocations.get(row);
-  if (!entry || typeof chosen !== 'boolean') return signal('wrong-type-argument', 'Expected a language location and selection flag');
-  if (chosen) {
-    const b = cur(), slots = Ed.localValue(b, 'xref--slots');
-    if (b.mode !== 'xref-mode' || !Array.isArray(slots) || slots[Ed.lineNoB(b, b.pt) - 1] !== row)
-      return signal('user-error', 'Choose the location in the reference list');
+/* The buffer name, mode, local variables and even all the public row vectors can be changed
+   by Scheme. Only the buffer we created, at the exact revision we wrote, has selectable rows. */
+class OwnedLocationReport<Row> {
+  private owner?: WeakRef<EdBuffer>;
+  private published = new WeakMap<EdBuffer, { ver: number; mode: string; slots: (Row | false)[]; more: SchemePair | false }>();
+  private owned(b: EdBuffer) {
+    return this.owner?.deref() === b && Ed.bufferLive(b) && !b.file && !b.shared && !b.excerpt && !b.excerptList;
   }
-  const { b, pt } = resolveXref(entry.x, entry.root, chosen);
+  private untouched(b: EdBuffer) {
+    const page = this.published.get(b);
+    return this.owned(b) && !b.restriction && (page ? b.ver === page.ver && b.mode === page.mode && b.readOnly : b.ver === 0);
+  }
+  release(b: EdBuffer) {
+    if (this.owner?.deref() === b) this.owner = undefined;
+    this.published.delete(b);
+  }
+  buffer(name: string) {
+    let b = this.owner?.deref();
+    if (b && this.untouched(b)) return b;
+    if (b) this.release(b);
+    // Nothing provided by Scheme (including a suggested existing buffer or a name generator) is an identity.
+    let fresh = name, n = 1;
+    while (Ed.getBuffer(fresh)) fresh = `${name}<${++n}>`;
+    b = Ed.getBufferCreate(fresh);
+    this.owner = new WeakRef(b);
+    if (!this.untouched(b)) { this.release(b); return signal('user-error', 'The report buffer was repurposed during creation'); }
+    return b;
+  }
+  publish(b: EdBuffer, texts: string[], slots: (Row | false)[], more: SchemePair | false) {
+    if (!this.untouched(b)) { this.release(b); return signal('user-error', 'The report buffer is no longer available'); }
+    if (texts.length !== slots.length || texts.some(s => s.includes('\n')))
+      return signal('user-error', 'Expected a single line per report slot');
+    this.published.delete(b);
+    const text = texts.join('\n') + '\n', saved = E.inhibitModHooks;
+    E.inhibitModHooks = true;
+    try { b.text = text; } finally { E.inhibitModHooks = saved; }
+    if (!this.owned(b) || b.text !== text) { this.release(b); return signal('user-error', 'The report changed while being rendered'); }
+    b.modified = false; Ed.clearUndo(b); b.readOnly = true;
+    this.published.set(b, { ver: b.ver, mode: b.mode, slots, more });
+    Ed.scheduleRender();
+  }
+  current(b: EdBuffer) {
+    const page = this.published.get(b);
+    if (!page) return undefined;
+    if (!this.untouched(b)) { this.release(b); return undefined; }
+    return page;
+  }
+  rowAtPoint() {
+    const b = cur();
+    return E.sel?.buffer === b && this.current(b)?.slots[Ed.lineNoB(b, b.pt) - 1];
+  }
+  clearMore(next: SchemeValue) {
+    const b = this.owner?.deref(), page = b && this.published.get(b);
+    if (page && page.more === next) page.more = false;
+  }
+}
+const xrefReport = new OwnedLocationReport<XrefRow>();
+D('%xref-more', '', 'Return the current report continuation, or #f.', () => xrefReport.current(cur())?.more || false);
+D('%xref-clear-more!', 'NEXT', 'Drop NEXT if the report still owns it.', ([next]: SchemeValue[]) => { xrefReport.clearMore(next); return false; });
+D('%xref-publish!', 'PAGE ORDER', 'Render a permutation of this genuine page in the owned report. Text and line identities are published together.', ([page, order]: SchemeValue[]) => {
+  const original = Array.isArray(page) && xrefPages.get(page), pin = Array.isArray(page) && pageOrigins.get(page);
+  if (!original || !pin || !Array.isArray(order) || !order.length || order.length !== original.rows.size)
+    return signal('wrong-type-argument', 'Expected an xref page and its ordered rows');
+  const used = new Set<SchemeValue>();
+  const rows = order.map(row => {
+    if (!Array.isArray(row) || !original.rows.has(row) || used.has(row)) return signal('user-error', 'Unexpected row in xref page');
+    used.add(row); return rowLocations.get(row)!;
+  });
+  const texts: string[] = [], slots: (XrefRow | false)[] = [];
+  for (let i = 0; i < rows.length;) {
+    const first = rows[i];
+    let end = i + 1, max = first.x.line;
+    while (end < rows.length && rows[end].x.path === first.x.path) max = Math.max(max, rows[end++].x.line);
+    const width = String(max + 1).length + 2;
+    texts.push(first.heading); slots.push(false);
+    for (; i < end; i++) {
+      const row = rows[i];
+      texts.push(String(row.x.line + 1).padStart(width) + ': ' + row.preview); slots.push(row);
+    }
+  }
+  if (!pin.current()) return L.quit(true);
+  const origin = cur(), caret = origin.pt, generation = Ed.inputGeneration();
+  const b = xrefReport.buffer('*xref*');
+  if (b.mode !== 'xref-mode') Ed.switchMajorMode(b, 'xref-mode');
+  // Buffer creation and mode hooks can run Scheme.
+  if (b.mode !== 'xref-mode' || !pin.current() || origin !== cur() || origin.pt !== caret || Ed.inputGeneration() !== generation)
+    return L.quit(true);
+  xrefReport.publish(b, texts, slots, original.more);
+  return L.cons(b, texts[0].length + 2);
+});
+D('%xref-location', 'ROW CHOSEN?', 'Resolve a decoded location to (BUFFER . POSITION). For an explicit choice pass #f: only point in the unchanged selected report determines the row.', ([row, chosen]: SchemeValue[]) => {
+  if (typeof chosen !== 'boolean' || (chosen ? row !== false : !Array.isArray(row)))
+    return signal('wrong-type-argument', 'Expected a language location or a report choice');
+  const entry = chosen ? xrefReport.rowAtPoint() : rowLocations.get(row as SchemeValue[]);
+  if (!entry) return signal('user-error', 'No reference here');
+  const { b, pt } = resolveXref(entry.x, entry.root, chosen, undefined, entry.identity);
   return L.cons(b, pt + 1);
+});
+
+/* Buffer and gap form one navigation result. Refuse invalid gaps (including a changed
+   narrowing) before any rebind/split/select; ordinary LSP past-EOL clamping was already
+   done by the resolver. popToBuffer and setWindowBuffer check liveness/dedication. */
+D('%xref-navigate', 'PLACE HOW', 'Visit a checked (buffer . position) in the current window, or show or preview it in another.', ([place, how]: SchemeValue[]) => {
+  if (!(place instanceof L.S.Pair) || !(place.car instanceof Ed.Buffer))
+    return signal('wrong-type-argument', 'Expected a buffer and position');
+  const b = place.car, p = place.cdr, q = b.restriction;
+  if (typeof p !== 'number' || !Number.isSafeInteger(p) || p <= (q?.s ?? 0) ||
+      p - 1 > (q?.e ?? b.rope.length) || !textGap(b.rope, p - 1))
+    return signal('args-out-of-range', 'The location is not an accessible position');
+  if (how !== intern('current') && how !== intern('show') && how !== intern('preview'))
+    return signal('wrong-type-argument', 'Expected current, show or preview');
+  const w = how === intern('current') ? (Ed.setWindowBuffer(b), E.sel!) : Ed.popToBuffer(b, how === intern('show'));
+  w.pt = p - 1;
+  // An unselected window saves its own point; remember that position for a later visit too.
+  if (w === E.sel || E.sel?.buffer !== b) b.pt = w.pt;
+  return b;
 });
 
 /* Prepare an origin before changing the display. Scheme commits it only after successful
@@ -1574,9 +1813,11 @@ D('%xref-location', 'ROW CHOSEN?', 'Resolve a decoded location to (BUFFER . POSI
 function historyResolver(resolve: () => XrefDestination | null): SchemeProcedure {
   return () => { const p = resolve(); return p ? L.cons(p.b, p.pt + 1) : false; };
 }
+const claimedOrigins = new WeakSet<SchemeValue[]>();
 D('%xref-origin', 'PAGE', 'Prepare a jump from the checked source of PAGE, or #f if stale. Calling the result records the Evil jump and gives a marker or a live body-location reader for history.', ([page]: SchemeValue[]) => {
   const pin = Array.isArray(page) && pageOrigins.get(page);
   if (!pin) return signal('wrong-type-argument', 'Expected a decoded language page');
+  if (claimedOrigins.has(page as SchemeValue[])) return false;
   if (!pin.current() || !pin.target.valid()) return false;
   const { target, display, window } = pin;
   const body = target.body && xrefBody(target.body, target.list?.item.source ?? display);
@@ -1584,7 +1825,14 @@ D('%xref-origin', 'PAGE', 'Prepare a jump from the checked source of PAGE, or #f
   if ((target.body && !body) || pt === null) return false;
   const push = EvilCore.prepareJump(window, display, pt, body?.h.view);
   const resolve = body && !target.list ? historyResolver(bindXref(body.anchor, target.pt)) : null;
-  return () => { push(); return resolve ?? display.marker(pt); };
+  claimedOrigins.add(page as SchemeValue[]);
+  let used = false;
+  return () => {
+    if (used) return false;
+    used = true;
+    if (!pin.current()) return false; // intentionally no focus check after switching windows
+    push(); return resolve ?? display.marker(pt);
+  };
 });
 
 /* xref-mode's own keys, outside Evil and in Emacs state (scm/emacs.scm binds RET and o there). */
@@ -1604,11 +1852,11 @@ const clean = (t: string) => t.replace(/\r\n?/g, '\n').replace(/[\x00-\x09\x0b-\
 /* Hover ranges in projections must fit the accessible occurrence, not merely the
    language document. Validate against the same sent index as the request. */
 function hoverRange(pin: LanguagePin, wire: unknown) {
-  const { target: { body, list }, doc, display } = pin;
+  const { target: { body, list }, display } = pin;
   if ((!body && !list && !display.restriction) || wire === undefined) return true;
   const r = rangeOf(wire);
   if (!r) return false;
-  const { at } = sentIndex(doc), a = at(r.start.line, r.start.character, true), z = at(r.end.line, r.end.character, true);
+  const { at } = locationIndex(documentBuffer(pin.target)), a = at(r.start.line, r.start.character, true), z = at(r.end.line, r.end.character, true);
   if (a < 0 || z < a) return false;
   if (list) {
     const lo = body ? Ed.excerptSourcePoint(body.view, a) : a, hi = body ? Ed.excerptSourcePoint(body.view, z) : z;
@@ -1690,7 +1938,7 @@ D('%eldoc-typing?', '', 'Whether the selected editor is accepting text, outside 
   !E.mini && !E.isearch && E.prompt == null && !cur().minibuf && typing(cur()));
 D('%eldoc-same-file?', 'PAGE', 'Whether PAGE came from this still-open ordinary file, outside any projection.', ([page]: SchemeValue[]) => {
   const pin = Array.isArray(page) && pageOrigins.get(page), b = cur();
-  return !!pin && !pin.target.body && !pin.target.list && pin.display === b && docs.get(b) === pin.doc && !inFenceBody(b);
+  return !!pin && !pin.target.body && !pin.target.list && pin.display === b && readDocument(b) === pin.doc && !inFenceBody(b);
 });
 D('%eldoc-echo!', 'ACTION [TEXT PAGE]', 'Publish hover, signature, or diagnostics for a current page, restore an owned signature in an empty echo, or release it.', ([action, text, page]: SchemeValue[]) => {
   if (action === intern('release')) {
@@ -1930,12 +2178,7 @@ function published(s: Session, params: unknown) {
   diagsChanged(s, b ?? undefined);
 }
 /* The offsets in T of LSP positions, as offsetOf finds them, over an index of T's line starts made once. */
-interface SentLineIndex {
-  at(line: number, character: number, strict?: boolean): number;
-  lines: number;
-  position(offset: number): LspPos;
-}
-function offsetsIn(t: string): SentLineIndex {
+function offsetsIn(t: string) {
   const starts = [0];
   for (let i = 0; i < t.length; i++) {
     const c = t.charCodeAt(i);
@@ -1950,23 +2193,7 @@ function offsetsIn(t: string): SentLineIndex {
     const p = Math.min(end, i + character);
     return p > i && isHigh(t.charCodeAt(p - 1)) && isLow(t.charCodeAt(p)) ? (strict ? -1 : p - 1) : p;
   };
-  const position = (offset: number) => {
-    let lo = 0, hi = starts.length;
-    while (lo + 1 < hi) {
-      const m = (lo + hi) >>> 1;
-      if (starts[m] <= offset) lo = m; else hi = m;
-    }
-    return { line: lo, character: offset - starts[lo] };
-  };
-  return { at, lines: starts.length, position };
-}
-const sentIndexes = new WeakMap<Doc, { sent: number; index: SentLineIndex }>();
-function sentIndex(d: Doc) {
-  const saved = sentIndexes.get(d);
-  if (saved?.sent === d.sent) return saved.index;
-  const index = offsetsIn(d.text);
-  sentIndexes.set(d, { sent: d.sent, index });
-  return index;
+  return { at, lines: starts.length };
 }
 /* B's diagnostics from S placed in its text. They are of the text the server holds (its document's, else the
    buffer's own): an edit not yet sent (one change, from the common prefix and suffix) moves those after it. */
@@ -2165,10 +2392,10 @@ function diagnosticsOf(b: EdBuffer) {
 class DiagScope {
   readonly buffer: WeakRef<EdBuffer>;
   readonly reader: WeakRef<EdBuffer>;
-  readonly doc: WeakRef<Doc>;
+  readonly doc: WeakRef<ReadDocument>;
   readonly display: WeakRef<EdBuffer>;
   readonly occurrence?: number;
-  constructor(b: EdBuffer, reader: EdBuffer, d: Doc, display: EdBuffer, occurrence?: number) {
+  constructor(b: EdBuffer, reader: EdBuffer, d: ReadDocument, display: EdBuffer, occurrence?: number) {
     this.buffer = new WeakRef(b); this.reader = new WeakRef(reader); this.doc = new WeakRef(d);
     this.display = new WeakRef(display);
     this.occurrence = occurrence;
@@ -2176,7 +2403,7 @@ class DiagScope {
   live() {
     const b = this.buffer.deref(), reader = this.reader.deref(), d = this.doc.deref(), display = this.display.deref();
     return !!(b && reader && d && display && E.buffers.includes(display) && E.buffers.includes(b) &&
-      docs.get(reader) === d && live(d) && (this.occurrence === undefined ||
+      readDocument(reader) === d && live(d) && (docs.has(reader) || diskSynchronized(reader, d)) && (this.occurrence === undefined ||
         display.excerptList?.occurrence(this.occurrence)?.source === b));
   }
   pin() {
@@ -2211,7 +2438,7 @@ D('%flymake-source', 'PROJECT?', 'Capture an existing attachment for diagnostics
       reader = bodies[0].view;
     }
   }
-  const d = reader && docs.get(reader);
+  const d = reader && readDocument(reader);
   if (!reader || !d || !live(d)) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
   const scope = new DiagScope(b, reader, d, display, list?.item.id), pin = scope.pin();
   return pin && [scope, Ed.languageDocument(pin), b.name, abbr(d.s.root)];
@@ -2224,9 +2451,34 @@ const diagRevision = new WeakMap<object, number>();
 let diagSerial = 0;
 const diagStamp = (s: Session, b: EdBuffer) => Math.max(diagRevision.get(s) ?? 0, diagRevision.get(b.excerpt?.source ?? b) ?? 0);
 const diagLists = new Map<EdBuffer, { scope: DiagScope; session: WeakRef<Session>; stamp: number }>();
+type DiagnosticFacts = [string, number, number, string, SchemeSym, number, string, string, number | false];
+const bufferDiagReports = new WeakMap<object, OwnedLocationReport<SchemeValue[]>>();
+const projectDiagReports = new WeakMap<object, OwnedLocationReport<SchemeValue[]>>();
+const diagReportBuffers = new WeakMap<EdBuffer, OwnedLocationReport<SchemeValue[]>>();
+function diagReport(scope: DiagScope, project: boolean, create: boolean) {
+  const key = project ? scope.doc.deref()?.s : scope.display.deref();
+  if (!key) return;
+  const owners = project ? projectDiagReports : bufferDiagReports;
+  let report = owners.get(key);
+  if (!report && create) owners.set(key, report = new OwnedLocationReport<SchemeValue[]>());
+  return report;
+}
+D('%flymake-report', 'SCOPE PROJECT?', 'Get the host-owned report for this source or project, without adopting a named buffer.', ([scope, project]: SchemeValue[]) => {
+  if (!(scope instanceof DiagScope) || typeof project !== 'boolean') return signal('wrong-type-argument', 'Expected a diagnostic scope and project flag');
+  if (!scope.live()) return L.quit(true);
+  const report = diagReport(scope, project, true)!;
+  const label = project ? 'project ' + abbr(scope.doc.deref()!.s.root) : scope.buffer.deref()!.name;
+  const b = report.buffer(`*Flymake diagnostics for ${label}*`);
+  diagReportBuffers.set(b, report);
+  if (b.mode !== 'flymake-diagnostics-buffer-mode') Ed.switchMajorMode(b, 'flymake-diagnostics-buffer-mode');
+  return b;
+});
+D('%flymake-report-row', 'BUFFER INDEX', 'The existing diagnostic on this line of the unchanged report, or #f.', ([b, i]: SchemeValue[]) =>
+  b instanceof Ed.Buffer && typeof i === 'number' && diagReportBuffers.get(b)?.current(b)?.slots[i] || false);
 D('%flymake-watch!', 'BUFFER SCOPE', 'Subscribe this live list to later diagnostic publications.', ([lb, scope]: SchemeValue[]) => {
   const d = scope instanceof DiagScope && scope.doc.deref(), b = scope instanceof DiagScope && scope.buffer.deref();
   if (!(lb instanceof Ed.Buffer) || !b || !d || !(scope instanceof DiagScope)) return signal('wrong-type-argument', 'Expected a buffer and diagnostic scope');
+  if (!diagReportBuffers.get(lb)?.current(lb)) return false;
   diagLists.set(lb, { scope, session: new WeakRef(d.s), stamp: diagStamp(d.s, b) });
   return false;
 });
@@ -2261,20 +2513,52 @@ function* diagnosticBatches(s: Session, b: EdBuffer, project: boolean, start: st
   }
 }
 type DiagReader = (chosen: boolean, local?: boolean) => XrefDestination;
-const diagLocations = new WeakMap<SchemeValue[], DiagReader>();
-D('%flymake-location', 'ROW CHOSEN?', 'Resolve the bound diagnostic, not its public path or offsets. Selection never starts a server.', ([row, chosen]: SchemeValue[]) => {
-  const read = Array.isArray(row) && diagLocations.get(row);
-  if (!read || typeof chosen !== 'boolean') return signal('wrong-type-argument', 'Expected a diagnostic row and selection flag');
-  if (chosen) {
-    const b = cur(), slots = Ed.localValue(b, 'flymake--slots');
-    if (b.mode !== 'flymake-diagnostics-buffer-mode' || !Array.isArray(slots) || slots[Ed.lineNoB(b, b.pt) - 1] !== row)
-      return signal('user-error', 'Choose the diagnostic in its list');
+const diagLocations = new WeakMap<SchemeValue[], { facts: DiagnosticFacts; read: DiagReader }>();
+const diagnosticPages = new WeakMap<object, { scope: DiagScope; project: boolean; stamp: number; rows: Set<SchemeValue> }>();
+D('%flymake-publish!', 'BUFFER SCOPE PAGE ROWS EMPTY LINE', 'Publish the verified diagnostic labels and line map together. Return the selected line start.', ([b, scope, page, order, empty, line]: SchemeValue[]) => {
+  const report = b instanceof Ed.Buffer && diagReportBuffers.get(b);
+  if (!(b instanceof Ed.Buffer) || !report || !(scope instanceof DiagScope) || !Array.isArray(order) ||
+      typeof line !== 'number' || !Number.isSafeInteger(line) || line < 0 || typeof empty !== 'string')
+    return signal('wrong-type-argument', 'Expected a diagnostic report, scope, page, row order and line');
+  if (page !== false) {
+    const pin = Array.isArray(page) && pageOrigins.get(page), original = Array.isArray(page) && diagnosticPages.get(page);
+    if (!pin || !original || original.scope !== scope || diagReport(scope, original.project, false) !== report ||
+        original.rows.size !== order.length || new Set(order).size !== order.length || !order.every(r => original.rows.has(r)))
+      return signal('user-error', 'Unexpected diagnostic publication');
+    const source = scope.buffer.deref();
+    if (!source || !pin.current() || diagStamp(pin.s, source) !== original.stamp) return L.quit(true);
+  } else if (order.length || !report.current(b) || diagLists.get(b)?.scope !== scope) return L.quit(true);
+  const texts: string[] = [], slots: (SchemeValue[] | false)[] = [];
+  for (let i = 0; i < order.length;) {
+    const facts = (i: number) => diagLocations.get(order[i] as SchemeValue[])!.facts;
+    const [path, , , heading, access] = facts(i), coords: string[] = [];
+    let width = 0;
+    for (let j = i; j < order.length && facts(j)[0] === path; j++) {
+      const [, line, col] = facts(j), coord = `${line}:${col}`;
+      coords.push(coord); width = Math.max(width, coord.length);
+    }
+    texts.push(heading + (access === intern('external') ? ' [outside project]' : '')); slots.push(false);
+    for (const coord of coords) {
+      const [, , , , , severity, message, source] = facts(i);
+      texts.push('  ' + coord.padEnd(width + 2) + (severity === 1 ? 'error' : severity === 2 ? 'warning' : 'note').padEnd(9) + message + (source ? `  (${source})` : ''));
+      slots.push(order[i++] as SchemeValue[]);
+    }
   }
-  const { b, pt } = read(chosen);
+  if (!texts.length) { texts.push(empty); slots.push(false); }
+  report.publish(b, texts, slots, false);
+  return Ed.lineStartB(b, Math.min(line + 1, slots.length)) + 1;
+});
+D('%flymake-location', 'ROW CHOSEN?', 'Resolve the bound diagnostic, not its public path or offsets. Selection never starts a server.', ([row, chosen]: SchemeValue[]) => {
+  if (typeof chosen !== 'boolean' || (chosen ? row !== false : !Array.isArray(row)))
+    return signal('wrong-type-argument', 'Expected a diagnostic row or a report choice');
+  const key = chosen ? diagReportBuffers.get(cur())?.rowAtPoint() : row;
+  const place = Array.isArray(key) && diagLocations.get(key);
+  if (!place) return signal('user-error', 'No diagnostic here');
+  const { b, pt } = place.read(chosen);
   return L.cons(b, pt + 1);
 });
 D('%flymake-source-point', 'ROW', 'Resolve a diagnostic to a gap in the current accessible source occurrence, without visiting a file.', ([row]: SchemeValue[]) => {
-  const read = Array.isArray(row) && diagLocations.get(row);
+  const read = Array.isArray(row) && diagLocations.get(row)?.read;
   if (!read) return signal('wrong-type-argument', 'Expected a diagnostic row');
   const { b, pt } = read(false, true), display = E.sel?.buffer ?? cur();
   const list = display.excerptList && listOrigin(display), source = list ? list.item.source : display;
@@ -2338,13 +2622,14 @@ function diagnosticRows(s: Session, path: string, batch: DiagBatch, b: EdBuffer,
     if (p === null) return false;
     const line = p === undefined ? d.line + 1 : Ed.lineNoB(dest!, p);
     const col = p === undefined ? d.character + 1 : p - Ed.lineStartB(dest!, line) + 1;
-    const row = [group, line, col, heading, access, d.severity, cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), d.source, p ?? false];
-    diagLocations.set(row, bind(logical, p, line, col));
+    const facts: DiagnosticFacts = [group, line, col, heading, access, d.severity, cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), d.source, p ?? false];
+    const row = [...facts];
+    diagLocations.set(row, { facts, read: bind(logical, p, line, col) });
     return row;
   };
 }
 for (const [kind, project] of [['diagnostics', false], ['projectDiagnostics', true]] as const) {
-  readFamilies.set(kind, { what: 'diagnostics', focus: false, args: a => !a.length || a[0] instanceof DiagScope &&
+  readFamilies.set(kind, { what: 'diagnostics', args: a => !a.length || a[0] instanceof DiagScope &&
     (a.length === 1 || a.length === 2 && (a[1] instanceof DiagCheckpoint && a[1].scope === a[0] ||
       !project && (a[1] === intern('after') || a[1] === intern('before')))),
     pages(pin, _, args) {
@@ -2390,6 +2675,7 @@ for (const [kind, project] of [['diagnostics', false], ['projectDiagnostics', tr
           if (value) rows.push(value);
           if (direction || i === batch.items.length) { i = 0; row = undefined; next = batches.next(); }
         }
+        if (!direction) diagnosticPages.set(rows, { scope, project, stamp, rows: new Set(rows) });
         return { rows, more: !next.done, extra };
       } };
     } });
@@ -2417,12 +2703,13 @@ function diagsChanged(s: Session, owner?: EdBuffer) {
     diagDirty.clear(); diagDirtyOwners.clear();
     for (const [lb, { scope, session, stamp }] of diagLists) {
       const b = scope.buffer.deref(), s = session.deref();
-      if (lb.mode !== 'flymake-diagnostics-buffer-mode' || !b || !s) { diagLists.delete(lb); continue; }
+      if (!diagReportBuffers.get(lb)?.current(lb) || !b || !s) { diagLists.delete(lb); continue; }
       if ((!dirty.has(s) && !owners.has(b.excerpt?.source ?? b)) || stamp === diagStamp(s, b)) continue;
       const stopped = s.state === 'stopped' || s.state === 'stopping';
-      if (stopped) diagLists.delete(lb);
+      // The final refresh must still belong to this exact report subscription.
       void Ed.callWithEditorIO(intern('flymake--changed'), [lb, scope, stopped ? label(s) : false], 'background')
-        .then(() => Ed.scheduleRender(), e => Ed.reportError(e));
+        .then(() => Ed.scheduleRender(), e => { if (!L.isQuietQuit(e)) Ed.reportError(e); })
+        .finally(() => { if (stopped && diagLists.get(lb)?.scope === scope) diagLists.delete(lb); });
     }
   }, timing.diagnostics);
 }
@@ -3171,9 +3458,9 @@ const symbolPlaces = new WeakMap<SchemeValue[], SymbolPlace>(), chosenSymbols = 
 /* Convert both ranges, not just the first gap, before allowing a symbol into a projection.
    The ordinary-file picker retains its UTF-16 clamping behavior. */
 function symbolPoint(pin: LanguagePin, selection: unknown, enclosing: unknown): number | null {
-  const { target: { list, body }, display, doc } = pin, item = list?.item;
+  const { target: { list, body }, display } = pin, item = list?.item;
   const sourceRange = (body?.owner ?? item?.source ?? display.excerpt?.source)?.restriction;
-  const strict = !!(list || body || display.restriction || display.excerpt), index = sentIndex(doc);
+  const strict = !!(list || body || display.restriction || display.excerpt), index = locationIndex(documentBuffer(pin.target));
   const project = (p: number) => {
     if (p < 0) return null;
     const physical = body ? Ed.excerptSourcePoint(body.view, p) : p;
@@ -3203,13 +3490,12 @@ function symbolPoint(pin: LanguagePin, selection: unknown, enclosing: unknown): 
 function symbolPages(pin: LanguagePin, raw: unknown, workspace: boolean): EdLanguagePages {
   const { doc, s } = pin, stack = [{ items: Array.isArray(raw) ? raw : [], i: 0, parent: '' }];
   const files = Ed.host.files!, destinations = new Map<string, SymbolFileStamp>(), origin = new WeakRef(pin);
-  const opened = new Map<string, EdBuffer>();
-  if (workspace) for (const b of E.buffers) if (b.file && !b.shared && !b.excerpt && !b.excerptList)
-    opened.set(files.resolve(b.file), b);
+  const arrived = pathVersion;
   function stamp(path: string) {
     let value = destinations.get(path);
     if (!value) {
-      const b = opened.get(path), d = b && docs.get(b);
+      if (arrived < pathFloor || (pathChanges.get(path) ?? 0) > arrived) return;
+      const b = indexedFile(path), d = b && docs.get(b);
       value = { canonical: files.truename?.(path), b: b && new WeakRef(b), ver: b?.ver,
         attachment: b && attachmentIds.get(b), doc: d && new WeakRef(d) };
       destinations.set(path, value);
@@ -3241,7 +3527,12 @@ function symbolPages(pin: LanguagePin, raw: unknown, workspace: boolean): EdLang
       if (path === doc.path && point === null) continue;
       const row = workspace ? [name, kind, container, oneLine(under(path, s.root) ?? abbr(path), 300), at.line + 1, at.character + 1]
         : [full, kind, point! + 1];
-      symbolPlaces.set(row, point !== null ? { origin, point } : { origin, x: { path, ...at }, stamp: stamp(path) });
+      if (point !== null) symbolPlaces.set(row, { origin, point });
+      else {
+        const destination = stamp(path);
+        if (!destination) continue;
+        symbolPlaces.set(row, { origin, x: { path, ...at }, stamp: destination });
+      }
       rows.push(row);
     }
     return { rows, more: !!stack.length && visited < SYMBOL_MAX };
@@ -3249,7 +3540,7 @@ function symbolPages(pin: LanguagePin, raw: unknown, workspace: boolean): EdLang
 }
 readFamilies.set('documentSymbol', { what: 'document symbols', cap: 'documentSymbolProvider',
   params: pin => ({ textDocument: { uri: pin.doc.uri } }), pages: (pin, raw) => symbolPages(pin, raw, false) });
-readFamilies.set('workspaceSymbol', { what: 'workspace symbols', cap: 'workspaceSymbolProvider', method: 'workspace/symbol', focus: false,
+readFamilies.set('workspaceSymbol', { what: 'workspace symbols', cap: 'workspaceSymbolProvider', method: 'workspace/symbol',
   args: a => a.length === 1 && typeof a[0] === 'string' && a[0].length <= 4096 && /\S/.test(a[0]),
   params: (_pin, [query]) => ({ query }),
   pages: (pin, raw) => symbolPages(pin, raw, true) });
@@ -3264,7 +3555,7 @@ D('%symbol-location', 'ROW', 'Resolve the explicitly chosen workspace row agains
   if (!p || !pin || !pin.target.valid()) return false;
   if ('point' in p) return L.cons(pin.display, p.point + 1);
   const { x, stamp } = p, files = Ed.host.files!;
-  const b = E.buffers.find(b => b.file && !b.shared && !b.excerpt && !b.excerptList && files.resolve(b.file) === x.path);
+  const b = indexedFile(x.path);
   if (files.truename?.(x.path) !== stamp.canonical || !!b !== !!stamp.b || b !== stamp.b?.deref() ||
       b && (b.ver !== stamp.ver || attachmentIds.get(b) !== stamp.attachment ||
             docs.has(b) !== !!stamp.doc || docs.get(b) !== stamp.doc?.deref())) return false;
@@ -4063,7 +4354,9 @@ D('%lsp-declare', 'NAME MODES COMMAND [SETTINGS]', 'Declare the language server 
     return define(name as string, modes as string[], (listItems(c) || []) as string[], settings) ? n : false;
   });
 D('lsp--kill-buffer', '', 'kill-buffer-hook: the current buffer no longer uses its language server (didClose).', () => {
-  const b = cur(); diagLists.delete(b); detach(b); return false;
+  const b = cur();
+  xrefReport.release(b); diagReportBuffers.get(b)?.release(b);
+  diagLists.delete(b); detach(b); return false;
 });
 L.addHook('kill-buffer-hook', intern('lsp--kill-buffer'));
 D('lsp--ensure', '', "find-file-hook and after-change-major-mode-hook: turn eglot-mode on in the current buffer when a language server is declared for its mode, starting the server for its project when none runs there; off when none is.", () => { ensure(cur()); return false; });

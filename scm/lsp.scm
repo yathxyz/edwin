@@ -76,8 +76,6 @@ signals lsp-error. Skipped, with a message, while the image replays."
 (define-key xref-mode-map "C-c C-l" 'xref-next-page)
 (evil-define-key 'motion 'xref-mode "C-c C-l" 'xref-next-page)
 
-(defvar-local xref--slots #f) ; one genuine location per displayed row, #f for headings
-(defvar-local xref--more #f)  ; only an unfinished listing holds (document . cursor)
 (defvar xref--history '())
 
 (define (xref--push! place)
@@ -89,10 +87,7 @@ signals lsp-error. Skipped, with a message, while the image replays."
   #f)
 
 (define (xref--goto place)
-  (let ((w (selected-window)))
-    (set-window-buffer w (car place))
-    (set-window-point! w (cdr place)))
-  (car place))
+  (%xref-navigate place 'current))
 
 (define-command (xref-go-back)
   "Go back to the source of the last definition, reference list or workspace symbol (M-, or C-t)."
@@ -120,68 +115,41 @@ signals lsp-error. Skipped, with a message, while the image replays."
                  (case (vector-ref row 4)
                    ((body) " [code body]") ((external) " [outside project]") (else ""))))
 
-(define (xref--visitor rows)
-  ;; next-error's address can only select a row from this bounded page.
-  (lambda (path line col)
-    (let loop ((i 0))
-      (when (= i (vector-length rows)) (user-error "No such reference on this page"))
-      (let ((row (vector-ref rows i)))
-        (if (and (equal? path (vector-ref row 0)) (equal? line (vector-ref row 1))
-                 (equal? col (vector-ref row 2)) (not (eq? (vector-ref row 4) 'external)))
-            (xref--goto (%xref-location row #f))
-            (loop (+ i 1)))))))
-
-(define (xref--draw doc page what)
-  (let* ((raw (vector-ref page 1)) (cursor (vector-ref page 2)) (paths (table-column raw 0))
+(define (xref--draw page)
+  (let* ((raw (vector-ref page 1)) (paths (table-column raw 0))
          (rows (order-by-columns raw (map-columns hash-ref (column-index paths) paths)
                                  (table-column raw 1) (table-column raw 2)))
-         (lines '()) (slots '()) (errors '()) (previous #f) (width 0)
-         (b (if (eq? (major-mode) 'xref-mode) (current-buffer)
-                (or (find (lambda (b) (buffer-local-value 'xref--slots b)) (buffer-list))
-                    (get-buffer-create (generate-new-buffer-name "*xref*"))))))
-    ;; Walk backwards: the last line number of each file gives that group's width.
+         (errors '()) (steps '()))
     (do ((i (- (vector-length rows) 1) (- i 1))) ((< i 0))
-      (let* ((row (vector-ref rows i)) (path (vector-ref row 0))
-             (line (vector-ref row 1)) (num (number->string line))
-             (text (vector-ref row 5)))
-        (unless (equal? path previous)
-          (set! previous path) (set! width (+ 2 (string-length num))))
-        (set! lines (cons (string-append (string-pad-left num width) ": " text) lines))
-        (set! slots (cons row slots))
+      (let ((row (vector-ref rows i)))
         (unless (eq? (vector-ref row 4) 'external)
-          (set! errors (cons (list path line (vector-ref row 2)
-                                   (if (string=? text "") (format "~a:~a" (xref--heading row) num) text)
-                                   'utf-16) errors)))
-        (when (or (zero? i) (not (equal? path (vector-ref (vector-ref rows (- i 1)) 0))))
-          (set! lines (cons (xref--heading row) lines))
-          (set! slots (cons #f slots)))))
-    (let ((position
-           (with-current-buffer b
-             (unless (eq? (major-mode) 'xref-mode) (xref-mode))
-             (widen)
-             (let* ((texts (list->vector (if (null? lines) (list (format "No ~a on this page" what)) lines)))
-                    (starts (parameterize ((inhibit-read-only #t))
-                              (buffer-set-table! (vector (vector texts #f))))))
-               (setq-local xref--slots (list->vector slots))
-               (setq-local xref--more (and cursor (cons doc cursor)))
-               (vector-ref starts (if (null? slots) 0 1))))))
-      (next-error-set-list! errors "xref" (xref--visitor rows))
-      (set-window-point! (pop-to-buffer b) position)
+          (let ((line (vector-ref row 1)) (text (vector-ref row 5)))
+            (set! errors (cons (list (vector-ref row 0) line (vector-ref row 2)
+                                     (if (string=? text "") (format "~a:~a" (xref--heading row) line) text)
+                                     'utf-16) errors))
+            (set! steps (cons row steps))))))
+    ;; Scheme chooses the order. The host writes the corresponding text and binds
+    ;; each line to its original location in the same revision of its own buffer.
+    (let ((place (%xref-publish! page rows)) (steps (list->vector steps)))
+      (next-error-set-list! errors "xref"
+                            (cons 'prepare (lambda (i)
+                                             (let ((dest (%xref-location (vector-ref steps i) #f)))
+                                               (lambda () (xref--goto dest))))))
+      (%xref-navigate place 'show)
       (window-text-start (capture-buffer-edit-target) 1))))
 
 (define (xref--what kind)
   (case kind ((definition) "definitions") ((references) "references") ((declaration) "declarations")
         ((typeDefinition) "type definitions") ((implementation) "implementations")))
 
-(define (xref--present doc page first?)
+(define (xref--present page first? foreign rejected)
   (let* ((kind (vector-ref page 0)) (what (xref--what kind)) (rows (vector-ref page 1))
          (n (vector-length rows)) (more (vector-ref page 2))
-         (foreign (vector-ref page 3)) (rejected (vector-ref page 4))
          (skipped (if (zero? rejected) ""
                       (format "(skipped ~a unverified code body location~a)" rejected (if (= rejected 1) "" "s"))))
          (commit-origin (and first? (%xref-origin page))))
     (when (or (not first?) commit-origin)
-      (cond ((and first? (zero? n) (not more))
+      (cond ((zero? n)
              (cond ((> rejected 0) (user-error "No verified ~a in a live code body" what))
                    ((> foreign 0) (user-error "No ~a in a file: the server names ~a elsewhere" what foreign))
                    (else (user-error "No ~a found" what))))
@@ -190,17 +158,28 @@ signals lsp-error. Skipped, with a message, while the image replays."
              (xref--goto (%xref-location (vector-ref rows 0) #f))
              (when (> rejected 0) (message "~a" skipped)))
             (else
-             (xref--draw doc page what)
+             (xref--draw page)
              (message "~a ~a~a~a" n what (if (zero? rejected) "" (string-append " " skipped))
                       (if more " (C-c C-l for the next page)" ""))))
-      (when commit-origin (xref--push! (commit-origin)))))
+      (when commit-origin
+        (let ((place (commit-origin))) (when place (xref--push! place))))))
   #f)
+
+;; Empty wire pages can consist entirely of duplicates, malformed rows or non-file URIs.
+;; Never publish them or record a jump. Each 'next is a separate cancellable input turn.
+(define (xref--read doc page first? live?)
+  (let loop ((page page) (foreign 0) (rejected 0))
+    (when (and page (live?))
+      (let ((more (vector-ref page 2))
+            (foreign (+ foreign (vector-ref page 3))) (rejected (+ rejected (vector-ref page 4))))
+        (if (and more (zero? (vector-length (vector-ref page 1))))
+            (loop (language-request doc 'next more) foreign rejected)
+            (xref--present page first? foreign rejected))))))
 
 (define (xref--find kind)
   (let* ((target (%language-prepare)) (doc (and target (document-ref target))))
     (when doc
-      (let ((page (language-request doc kind #())))
-        (when page (xref--present doc page #t)))))
+      (xref--read doc (language-request doc kind #()) #t (lambda () (document-at-point? doc)))))
   #f)
 
 (define-command (xref-find-definitions)
@@ -221,21 +200,17 @@ signals lsp-error. Skipped, with a message, while the image replays."
 
 (define-command (xref-next-page)
   "Replace this page of references with the next one (C-c C-l). RET and next-error use the new page."
-  (let ((next xref--more) (target (capture-buffer-edit-target)))
+  (let ((next (%xref-more)) (target (capture-buffer-edit-target)))
     (unless next (user-error "No more reference pages"))
-    (let ((page (language-request (car next) 'next (cdr next))))
-      (when (and page (buffer-edit-target-live? target) (eq? next xref--more))
-        (xref--present (car next) page #f))))
+    (let ((doc (car next)))
+      (unwind-protect
+       (xref--read doc (language-request doc 'next (cdr next)) #f
+                   (lambda () (and (document-live? doc) (buffer-edit-target-live? target) (eq? next (%xref-more)))))
+       (%xref-clear-more! next))))
   #f)
 
 (define (xref--show-row select?)
-  (let* ((i (- (line-number-at-pos) 1))
-         (row (and xref--slots (< i (vector-length xref--slots)) (vector-ref xref--slots i))))
-    (unless row (user-error "No reference here"))
-    ;; Resolve before changing the layout: a dead projection or refused file changes no window.
-    (let ((place (%xref-location row #t)) (here (selected-window)))
-      (set-window-point! (pop-to-buffer (car place)) (cdr place))
-      (unless select? (select-window here))))
+  (%xref-navigate (%xref-location #f #t) (if select? 'show 'preview))
   #f)
 (define-command (xref-goto-xref)
   "Visit the reference at point in the other window (RET)."

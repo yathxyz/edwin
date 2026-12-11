@@ -14,7 +14,7 @@ class Cursor {
   constructor(task?: Task) { this.task = task; }
   __print() { return '#<language-page-cursor>'; }
 }
-interface Stream { doc: DocumentRef; kind: SchemeSym; pages: EdLanguagePages; task?: Task }
+interface Stream { doc: DocumentRef; kind: SchemeSym; held: () => EdLanguagePages | undefined; task?: Task }
 const pending = new WeakMap<Cursor, Stream>();
 Ed.languageDocument = pin => new DocumentRef(pin);
 function asDocument(value: SchemeValue) {
@@ -90,10 +90,13 @@ function inputTurn(wait: EdLanguageWait = Ed.jobs.waitFor) {
 }
 Ed.blockingEditorPrimitive('%language-prepare', '', 'Attach an on-demand fence if necessary and await this exact input target. C-g quits.', async args => {
   arity('%language-prepare', args, 0);
-  const target = Ed.captureBufferEditTarget(), ready = await Ed.lsp.prepareDocument(inputTurn);
-  if (!ready || !target.live()) return false;
-  preparations.set(target, ready);
-  return target;
+  const target = Ed.captureBufferEditTarget();
+  const kept = await Ed.lsp.prepareDocument(inputTurn, valid => {
+    if (!target.live() || !valid()) return false;
+    preparations.set(target, valid);
+    return true;
+  });
+  return kept && target;
 });
 // Several consumers can share one connection. One stdout callback can settle all their
 // promises; don't run all their decoders in its microtask queue. Give each page its own
@@ -113,13 +116,13 @@ function pageTurn(decode: () => SchemeValue, wait: EdLanguageWait) {
   if (!scheduled) { scheduled = true; Ed.host.idle(servePage); }
   return wait(promise, () => { queued.delete(work); resolve(false); });
 }
-function page(stream: Stream) {
-  const { doc, kind, pages } = stream, batch = pages.pull(PAGE);
+function page(doc: DocumentRef, kind: SchemeSym, pages: EdLanguagePages, task?: Task, held?: Stream['held']) {
+  const batch = pages.pull(PAGE);
   if (!batch) return false;
-  const next = batch.more && new Cursor(stream.task), value: SchemeValue[] = [kind, batch.rows, next];
+  const next = batch.more && new Cursor(task), value: SchemeValue[] = [kind, batch.rows, next];
   if (batch.extra) value.push(...batch.extra);
-  doc.pin.bind(value);
-  if (next) (next.task ? (next.task.pages ??= new WeakMap()) : pending).set(next, stream);
+  if (next) (task ? (task.pages ??= new WeakMap()) : pending).set(next, { doc, kind, task, held: held ?? doc.pin.retainPages(pages) });
+  doc.pin.bind(value, doc);
   return value;
 }
 Ed.blockingEditorPrimitive('language-request', 'DOCUMENT KIND ARGS', 'Read one typed bounded page; next resumes its cursor. Optional trailing cancellation task for an owned background read.', async args => {
@@ -141,19 +144,22 @@ Ed.blockingEditorPrimitive('language-request', 'DOCUMENT KIND ARGS', 'Read one t
       const store = cursor.task ? cursor.task.pages! : pending;
       const stream = store.get(cursor), origin = !task && Ed.captureBufferEditTarget();
       if (!stream || stream.doc !== doc || task && task !== stream.task) return L.signal('user-error', 'Invalid language page cursor');
-      return await pageTurn(() => {
-        if (stream.task?.stopped || origin && !origin.live() || !doc.pin.current()) return false;
-        if (store.get(cursor) !== stream) return L.signal('user-error', 'Language page cursor already used');
-        const value = page(stream.task === task ? stream : { ...stream, task });
-        if (value !== false) store.delete(cursor);
-        return value;
-      }, wait);
+      try {
+        return await pageTurn(() => {
+          if (store.get(cursor) !== stream) return L.signal('user-error', 'Language page cursor already used');
+          // Consume before calling the decoder. A failed pull may already have advanced its iterator.
+          store.delete(cursor);
+          if (stream.task?.stopped || origin && !origin.live() || !doc.pin.current()) return false;
+          const pages = stream.held();
+          return !!pages && page(doc, stream.kind, pages, task, stream.held);
+        }, wait);
+      } finally { store.delete(cursor); } // also release a request cancelled before its turn
     }
     await inputTurn(wait);
     if (task?.stopped) return false;
     const pages = await doc.pin.request(tag.name, params, wait);
     if (!pages || !doc.pin.current() || task?.stopped) return false;
-    return await pageTurn(() => !task?.stopped && doc.pin.current() && page({ doc, kind: tag, pages, task }), wait);
+    return await pageTurn(() => !task?.stopped && doc.pin.current() && page(doc, tag, pages, task), wait);
   } catch (e) { if (task?.stopped) return false; throw e; }
 });
 })();

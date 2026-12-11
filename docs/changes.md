@@ -6,6 +6,10 @@
   page in `*xref*`; `C-c C-l` shows the next, `RET` visits a result, and
   `M-,` returns to the origin. Definition and reference replies are discarded
   if their source changes or a code fence is closed and reopened.
+  A reference or Flymake list never takes over a user buffer with the same
+  name. A changed destination must be selected from a fresh report. Malformed
+  ranges and incomplete location links are not visited. Definition lookup also
+  works on verified, unmodified files with servers that read from disk.
 - **Language-server lists follow the document you asked about.** `consult-imenu`
   and `consult-eglot-symbols` read symbols in bounded pages. An old hover or
   signature cannot replace the echo after its source is edited or reopened.

@@ -1326,3 +1326,28 @@ four warm-ups and 21 samples. These commands do not make a server request.
 | Row visit | 2.44 / 3.52 |
 | List next error | 2.69 / 2.35 |
 | List previous error | 4.61 / 4.69 |
+
+### After the language-read review
+
+Linux Node frame, two CPUs, normal concurrent compilation, same fixtures and
+sample counts as above. Key to rendered model, p95 ms:
+
+| Command | Direct | Generator |
+|---|---:|---:|
+| Definition / declaration | 5.56 / 7.52 | 5.18 / 5.08 |
+| Implementation / type definition | 7.44 / 6.72 | 6.80 / 4.94 |
+| Back / preview / visit | 2.00 / 1.71 / 3.55 | 1.31 / 2.24 / 1.36 |
+| References: first / next page | 25.73 / 15.27 | 25.50 / 3.30 |
+| Document / workspace symbols | 5.90 / 8.15 | 5.35 / 7.46 |
+| Hover / signature after insert | 5.86 / 8.40 | 6.38 / 6.94 |
+| Next / previous diagnostic in source | 4.91 / 3.77 | 5.65 / 3.60 |
+| Buffer / project diagnostics | 5.80 / 6.23 | 4.51 / 5.05 |
+| Diagnostic list: page / preview / visit | 3.60 / 1.26 / 1.25 | 2.85 / 1.02 / 1.19 |
+| Diagnostic list: next / previous error | 1.54 / 1.51 | 1.31 / 1.22 |
+
+All 5,000 references were rendered over 313 pages. First-page dispatch p95
+was 0.20 / 0.17 ms; its page-to-draw p95 was 3.23 / 2.18 ms. On the p95
+end-to-end samples, request write through receipt and parse of the complete
+JSON-RPC response took 16.50 / 20.82 ms. A smaller render page cannot bring
+that round trip under 16 ms. Later pages use the indexed buffer/line lookups
+and neither reread file contents nor wait for another response.

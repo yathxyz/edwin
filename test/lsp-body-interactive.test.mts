@@ -519,6 +519,9 @@ for (const stage of ['debounce', 'request'] as const) {
     const here = E.sel, there = Ed.splitWindow(here, 'above');
     const n = sent(COMPLETE).length;
     answer({ [COMPLETE]: 'hold' });
+    // Advance the debounce clock, not the editor's input turns. Resetting the
+    // fake timeout clock would silently discard an unrelated scheduled page.
+    t.mock.method(Ed.host, 'idle', (f: () => void) => setImmediate(f));
     t.mock.timers.enable({ apis: ['setTimeout'] });
     L.evalText('(set! corfu-auto #t)');
     await key('i');

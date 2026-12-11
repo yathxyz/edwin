@@ -306,6 +306,34 @@ test('flymake-show-buffer-diagnostics lists them; RET visits one, M-g n steps; a
   assert.equal(E.echo, "(1 of 1) the compiler's");
 });
 
+test('diagnostic publication reuses only its own unchanged report, never a buffer being used as a file', async () => {
+  const f = fake(), pr = project('report-owner', { 'a.fake': 'text\n' });
+  f.publish([{ diagnostics: [diag(0, 0, 0, 1, 'one', 1)] }]);
+  const b = await open(pr['a.fake']);
+  await until(() => placedOf(b).length === 1, 'one published diagnostic');
+  await mx('flymake-show-buffer-diagnostics');
+  const old = E.current;
+  old.file = path.join(pr.dir, 'my-copy.txt');
+  const ver = old.ver, contents = old.text;
+  Ed.setWindowBuffer(b);
+  f.publish([{ diagnostics: [diag(0, 1, 0, 2, 'two', 2)] }]);
+  await republish(b, () => placedOf(b)[0]?.[3] === 'two', 'next publication');
+  await mx('flymake-show-buffer-diagnostics');
+  assert.notEqual(E.current, old); assert.match(E.current.text, /warning +two/);
+  assert.equal(old.text, contents); assert.equal(old.ver, ver);
+});
+
+test('a diagnostic report revision change invalidates row selection until republished', async () => {
+  const f = fake(), pr = project('report-revision', { 'a.fake': 'text\n' });
+  f.publish([{ diagnostics: [diag(0, 0, 0, 1, 'entry', 1)] }]);
+  const b = await open(pr['a.fake']);
+  await until(() => placedOf(b).length === 1, 'one published diagnostic');
+  await mx('flymake-show-buffer-diagnostics');
+  const list = E.current, w = E.sel, pt = list.pt;
+  list.text = list.text + 'annotation\n'; list.pt = pt;
+  await keys('RET'); assert.equal(E.current === list, true); assert.equal(E.sel, w);
+});
+
 test('flymake-show-project-diagnostics lists every file the server published for; RET opens one not visited', async () => {
   const f = fake();
   const pr = project('proj', { 'a.fake': 'a\n', 'lib/b.fake': 'xx\nyy\n' });

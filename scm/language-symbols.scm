@@ -112,7 +112,8 @@
                                          symbol--workspace-annotation change stop))
            (commit (and origin (%xref-origin origin))) (place (and commit (%symbol-location row))))
       (unless place (user-error "Symbols dropped: the document or destination changed"))
-      (xref--goto place) (xref--push! (commit))))
+      (xref--goto place)
+      (let ((entry (commit))) (when entry (xref--push! entry)))))
   #f)
 
 (define-command (consult-eglot-symbols)
