@@ -92,6 +92,18 @@ test('fs-list: every name with its kind, size, mode and time; links with their t
   assert.equal((await call('fs-list', { dir: '../home' })).code, 'bad_request', 'a relative path may not climb');
 });
 
+test('fs-list supplies a bounded names/type index and checks the parent again for page metadata', async () => {
+  const folder = at('paged-list');
+  put('paged-list/a'); put('paged-list/b'); put('paged-list/sub/c');
+  const { value: inventory } = await call('fs-list', { dir: folder, index: true });
+  assert.deepEqual(inventory.index.map((e: Msg) => [e.name, e.kind]).sort(), [['a', 'file'], ['b', 'file'], ['sub', 'dir']]);
+  const page = { dir: folder, identity: inventory.identity, names: ['b'] };
+  assert.equal((await call('fs-list', page)).value.entries[0].name, 'b');
+  assert.notEqual((await call('fs-list', { ...page, names: ['../sub/c'] })).t, 'result');
+  fs.renameSync(folder, folder + '-old'); put('paged-list/b', 'replacement');
+  assert.notEqual((await call('fs-list', page)).t, 'result');
+});
+
 test('fs-list skips invalid Unix names without aliasing a real replacement-character name', { skip: process.platform !== 'linux' }, async () => {
   const visible = put('byte-names/a\uFFFD.md', 'visible\n');
   const raw = Buffer.concat([Buffer.from(at('byte-names') + '/a'), Buffer.from([0xff]), Buffer.from('.md')]);
@@ -283,6 +295,58 @@ test('the fs commands take one object and refuse anything that is not a path', a
 function preload(source: string): string[] {
   return [...nodeFlags(), '--import', 'data:text/javascript,' + encodeURIComponent(source)];
 }
+
+test('without an anchored directory, metadata paging does not advertise listed mutation authority', async t => {
+  const local = makeDir(), dir = local.dirs.notes;
+  fs.writeFileSync(path.join(dir, 'item'), 'x');
+  const server = await startEdwind(local, { nodeArgs: preload(`
+    import fs from 'node:fs';
+    const exists = fs.existsSync;
+    fs.existsSync = path => path !== '/proc/self/fd' && exists(path);
+  `) });
+  const client = new EditClient(local.cfg.socket);
+  t.after(async () => { client.close(); await stopEdwind(server); fs.rmSync(local.root, { recursive: true, force: true }); });
+  await client.connect(); assert.equal((await client.hello()).t, 'welcome');
+  const inventory = (await client.call('fs-list', [{ dir, index: true }])).value;
+  assert.equal(inventory.canDelete, false);
+  const page = await client.call('fs-list', [{ dir, names: ['item'], identity: inventory.identity }]);
+  assert.equal(page.value.entries[0].name, 'item');
+  assert.equal((await client.call('fs-delete', [{ dir, name: 'item', identity: inventory.identity }])).code, 'refused_path');
+  assert.equal((await client.call('fs-list', [{ dir }])).value.canDelete, false);
+});
+
+test('fs-list stops at the raw cap and only its owner can interrupt a blocked scan', async t => {
+  const local = makeDir(), huge = path.join(local.root, 'huge'), slow = path.join(local.root, 'slow');
+  const count = path.join(local.root, 'read-count'), entered = path.join(local.root, 'entered');
+  fs.mkdirSync(huge); fs.mkdirSync(slow);
+  const server = await startEdwind(local, { nodeArgs: preload(`
+    import fs from 'node:fs';
+    const open = fs.opendirSync, real = fs.realpathSync.native;
+    fs.opendirSync = (path, opts) => {
+      if (real(path) === ${JSON.stringify(slow)}) {
+        fs.writeFileSync(${JSON.stringify(entered)}, '');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+      }
+      if (real(path) !== ${JSON.stringify(huge)}) return open(path, opts);
+      let n = 0;
+      return {
+        readSync: () => ++n <= 200_000 ? { name: 'file' + n, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false } : null,
+        closeSync: () => fs.writeFileSync(${JSON.stringify(count)}, String(n)),
+      };
+    };
+  `) });
+  const owner = new EditClient(local.cfg.socket), other = new EditClient(local.cfg.socket);
+  t.after(async () => { owner.close(); other.close(); await stopEdwind(server); fs.rmSync(local.root, { recursive: true, force: true }); });
+  for (const client of [owner, other]) { await client.connect(); assert.equal((await client.hello()).t, 'welcome'); }
+  const large = await owner.call('fs-list', [{ dir: huge, index: true }]);
+  assert.equal(large.value.truncated, true); assert.equal(large.value.index.length, 10000);
+  assert.equal(fs.readFileSync(count, 'utf8'), '10001', 'one truncation sentinel, no traversal of the tail');
+  const pending = owner.call('fs-list', [{ dir: slow, index: true, request: 17 }]);
+  for (let i = 0; !fs.existsSync(entered); i++) { assert.ok(i < 100, 'worker never reached the blocked directory'); await sleep(20); }
+  assert.equal((await other.call('fs-list-cancel', [{ request: 17 }])).value, false);
+  assert.equal((await owner.call('fs-list-cancel', [{ request: 17 }])).value, true);
+  assert.equal((await pending).code, 'bad_request');
+});
 
 async function project(a: Msg = {}, client = c) {
   const names: string[] = [];

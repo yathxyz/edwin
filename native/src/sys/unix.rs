@@ -267,16 +267,12 @@ pub fn file_stamp_if_revision(file: &std::fs::File, expected: &str) -> std::io::
 }
 
 pub(super) fn revision(m: &std::fs::Metadata) -> String {
-    format!(
-        "{}:{}:{}:{}:{}:{}:{}",
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec()
-    )
+    listed_stamp_parts(m.dev(), m.ino(), m.len(), (m.mtime(), m.mtime_nsec()), (m.ctime(), m.ctime_nsec()), false)
+}
+
+pub(super) fn listed_stamp_parts(dev: u64, ino: u64, size: u64, (mtime, mn): (i64, i64), (ctime, cn): (i64, i64), dir: bool) -> String {
+    if dir { format!("{dev}:{ino}:{ctime}.{cn}") }
+    else { format!("{dev}:{ino}:{size}:{mtime}:{mn}:{ctime}:{cn}") }
 }
 
 pub fn open_for_read(p: &Path, follow_links: bool) -> std::io::Result<std::fs::File> {
@@ -470,7 +466,7 @@ pub fn copy_into(src: &Path, dst: &Path) -> std::io::Result<()> {
 pub fn dired_stamp(st: &std::fs::Metadata) -> String {
     // Include the directory change time so a newly created directory with a recycled inode
     // cannot validate an old listing. A successful unlink returns the new stamp to Dired.
-    format!("{}:{}:{}.{}", st.dev(), st.ino(), st.ctime(), st.ctime_nsec())
+    listed_stamp_parts(st.dev(), st.ino(), st.len(), (st.mtime(), st.mtime_nsec()), (st.ctime(), st.ctime_nsec()), true)
 }
 
 pub fn listed_revision(st: &std::fs::Metadata) -> String {

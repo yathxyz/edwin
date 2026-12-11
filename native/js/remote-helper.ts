@@ -12,6 +12,7 @@ PROJECT_WORK = 50000
 PROJECT_DIRS = 5000
 PROJECT_DEPTH = 64
 SEARCH_BATCH = 64
+DIRECTORY_LIMIT = 10000
 SEARCH_FRAME = 16 << 10
 SEARCH_WIRE = 8 << 20
 PROJECT_SKIP = {'node_modules', 'target', 'result', '__pycache__', 'dist', 'build', 'vendor'}
@@ -123,15 +124,16 @@ def check_listed(path, expected, opened_stat):
         if listed_stamp(opened_stat) != expected['referent']:
             raise ValueError('Listed directory changed; refresh Dired')
 
-def listed_entry(ent, fd):
-    st = ent.stat(follow_symlinks=False)
+def listed_entry(name, fd):
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
     mode = st.st_mode
-    e = dict(name=ent.name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
+    e = dict(name=name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
     e['revision'] = listed_stamp(st)
     if stat.S_ISLNK(mode):
-        e.update(kind='link', target=os.readlink(ent.name, dir_fd=fd), dir=ent.is_dir())
+        e.update(kind='link', target=os.readlink(name, dir_fd=fd), dir=False)
         try:
-            e['referent'] = listed_stamp(ent.stat())
+            target = os.stat(name, dir_fd=fd)
+            e.update(referent=listed_stamp(target), dir=stat.S_ISDIR(target.st_mode))
         except FileNotFoundError:
             pass
     else:
@@ -353,12 +355,16 @@ def replace(path, expected, backup, auto=False):
             os.fsync(target.fd)
             return dict(token=target.token(os.fstat(payload.fileno())))
 
-def no_replace(src, dst):
+def exclusive_rename():
     # POSIX rename() is not no-clobber. Fail closed when the remote kernel has no such primitive.
     libc = ctypes.CDLL(None, use_errno=True)
     rename = getattr(libc, 'renameat2', None)
     if rename is None:
         raise ValueError('Atomic no-clobber rename is unavailable on this SSH host')
+    return rename
+
+def no_replace(src, dst):
+    rename = exclusive_rename()
     if rename(src.fd, os.fsencode(src.name), dst.fd, os.fsencode(dst.name), 1):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), dst.name)
@@ -612,7 +618,8 @@ def project_entries(path, status):
         os.close(root_fd)
 
 class SearchFrames:
-    def __init__(self):
+    def __init__(self, limit):
+        self.limit = limit
         self.status = dict(truncated=False, skippedNames=0, skippedDirs=0)
         self.prefix = json.dumps([request_id, op])[:-1] + ',['
         self.batch = []
@@ -631,7 +638,7 @@ class SearchFrames:
             self.sent_at = time.monotonic()
 
     def add(self, value):
-        if self.count == PROJECT_LIMIT:
+        if self.count == self.limit:
             self.status['truncated'] = True
             return False
         encoded = json.dumps(value, separators=(',', ':'))
@@ -656,6 +663,42 @@ class SearchFrames:
         self.flush()
         reply(self.status)
 
+def directory_page():
+    fd = os.open(path, DIR)
+    try:
+        identity = directory_identity(fd)
+        frames = SearchFrames(DIRECTORY_LIMIT)
+        if op == 'list-index':
+            if args: check_listed(path, args[0], os.fstat(fd))
+            # POSIX readdir is unordered. Inventory only sort keys, not full metadata.
+            with os.scandir(fd) as listing:
+                for n, ent in enumerate(listing):
+                    if n == DIRECTORY_LIMIT:
+                        frames.status['truncated'] = True
+                        break
+                    try:
+                        kind = 'link' if ent.is_symlink() else 'dir' if ent.is_dir() else 'file' if ent.is_file() else 'other'
+                        if not frames.add([ent.name, kind, kind == 'dir' or kind == 'link' and ent.is_dir()]):
+                            break
+                    except FileNotFoundError:
+                        pass
+        else:
+            expected, names = args
+            if expected is not None and expected != identity:
+                raise ValueError('Listed directory changed; refresh Dired')
+            if not isinstance(names, list) or not 1 <= len(names) <= SEARCH_BATCH:
+                raise ValueError('Invalid directory page size')
+            for name in names:
+                if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name or '\0' in name:
+                    raise ValueError('Invalid directory component')
+                frames.add(listed_entry(name, fd))
+        if directory_identity(fd) != identity:
+            raise ValueError('Listed directory changed; refresh Dired')
+        frames.status.update(dir=path.rstrip('/') or '/', identity=identity)
+        frames.finish()
+    finally:
+        os.close(fd)
+
 def grep(path, pattern, status):
     try:
         rx = re.compile(pattern, re.I if pattern == pattern.lower() else 0)
@@ -675,7 +718,7 @@ def grep(path, pattern, status):
                 continue
 
 def write_search(path, pattern=None):
-    frames = SearchFrames()
+    frames = SearchFrames(PROJECT_LIMIT)
     if pattern is None:
         with closing(project_entries(path, frames.status)) as entries:
             for _, _, _, rel in entries:
@@ -796,6 +839,8 @@ def main():
                            identity=json.dumps(inode(st)) if st is not None else None))
         except FileNotFoundError:
             reply(dict(token=None, dir=False))
+    elif op in ('list-index', 'list-rows'):
+        supervise_search(directory_page)
     elif op == 'list':
         fd = os.open(path, DIR)
         try:
@@ -803,12 +848,12 @@ def main():
             rows = []
             truncated = False
             with os.scandir(fd) as listing:
-                for e in listing:
-                    if len(rows) == 10000:
+                for n, e in enumerate(listing):
+                    if n == DIRECTORY_LIMIT:
                         truncated = True
                         break
                     try:
-                        rows.append(listed_entry(e, fd))
+                        rows.append(listed_entry(e.name, fd))
                     except FileNotFoundError:
                         pass
             reply(dict(dir=path.rstrip('/') or '/', entries=rows, identity=directory_identity(fd), truncated=truncated))
@@ -871,9 +916,36 @@ def main():
     elif op == 'mkdir':
         os.makedirs(path)
         reply(True)
+    elif op == 'preflight':
+        action, dst, listed = args
+        if action not in ('delete', 'rename', 'copy'):
+            raise ValueError('Unknown batch operation')
+        with locate(path, False) as src:
+            check_entry(src, listed)
+            st = src.info()
+            write_dir = os.W_OK | os.X_OK
+            if action != 'copy':
+                directory = os.fstat(src.fd)
+                if (not os.access('.', write_dir, dir_fd=src.fd) or
+                    directory.st_mode & stat.S_ISVTX and os.geteuid() not in (0, directory.st_uid, st.st_uid)):
+                    raise PermissionError(os.path.dirname(path))
+            if action != 'delete':
+                exclusive_rename()  # copies also require an exclusive publication
+                with locate(dst, False) as target:
+                    if target.info() is not None: raise ValueError(dst + ': destination exists')
+                    if not os.access('.', write_dir, dir_fd=target.fd): raise PermissionError(os.path.dirname(dst))
+                    if action == 'rename' and st.st_dev != os.fstat(target.fd).st_dev:
+                        raise ValueError('Cannot rename across filesystems')
+                    if stat.S_ISDIR(st.st_mode) and os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
+                        raise ValueError('Cannot transfer a directory into itself')
+                    if action == 'copy' and not stat.S_ISLNK(st.st_mode):
+                        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)): raise ValueError('Not a regular file')
+                        if not os.access(src.name, os.R_OK | (os.X_OK if stat.S_ISDIR(st.st_mode) else 0), dir_fd=src.fd):
+                            raise PermissionError(path)
+        reply(True)
     elif op in ('rename', 'copy'):
         dst = args[0]
-        if os.path.isdir(dst):
+        if not (len(args) > 2 and args[2]) and os.path.isdir(dst):
             dst = os.path.join(dst, os.path.basename(path))
         with locate(path, False) as src, locate(dst, False) as target:
             listed = args[1] if len(args) > 1 else None

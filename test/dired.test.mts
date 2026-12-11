@@ -86,6 +86,39 @@ test('checked server operations compare the selected object at use', async () =>
   assert.equal(fs.readFileSync(path.join(dst, 'report'), 'utf8'), 'report');
 });
 
+test('a configured refusal on a later marked directory prevents the whole delete', async () => {
+  const first = path.join(dir.root, 'disposable'), previous = cur();
+  fs.mkdirSync(first);
+  await Ed.callWithEditorIO(L.intern('dired'), [dir.root]);
+  const listing = cur();
+  try {
+    goTo('disposable'); await keys('d'); goTo(path.basename(dir.dirs.notes)); await keys('d x'); await type('y');
+    assert.ok(fs.existsSync(first), 'no earlier deletion before the server checks all operands');
+    assert.ok(fs.existsSync(dir.dirs.notes));
+    assert.match(messages(), /holds.*configured/);
+  } finally { L.call('switch-to-buffer', [previous]); L.call('kill-buffer', [listing]); }
+});
+
+test('an acknowledgement lost after a copy distinguishes confirmed destinations from the unknown outcome', async () => {
+  const dirName = 'uncertain-batch', root = at(dirName), previous = cur();
+  for (const name of ['a', 'b', 'c']) put(`${dirName}/${name}`, name);
+  fs.mkdirSync(path.join(root, 'out'));
+  await Ed.callWithEditorIO(L.intern('dired'), [root]);
+  const listing = cur(), call = Ed.sync.call, before = messages().length;
+  Ed.sync.call = async (req: { cmd: string; args: { src?: string }[] }) => {
+    const r = await call(req);
+    return req.cmd === 'fs-copy' && req.args[0].src === path.join(root, 'b') && r.value?.ok
+      ? { error: { condition: 'disconnected', report: 'lost reply' } } : r;
+  };
+  try {
+    goTo('a'); await keys('m m m C'); await type('out/'); await keys('RET');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'out')).sort(), ['a', 'b']);
+    const result = messages().slice(before);
+    assert.match(result, /Confirmed: Copied 1 of 3: a -> ~\/uncertain-batch\/out\/a\n/);
+    assert.match(result, /Outcome unknown: b -> ~\/uncertain-batch\/out\/b; check before retrying/);
+  } finally { Ed.sync.call = call; L.call('switch-to-buffer', [previous]); L.call('kill-buffer', [listing]); }
+});
+
 test('SPC f d reads a directory, offering the notes directory; the listing has directories first and point on a name', async () => {
   E.current = Ed.getBuffer('*scratch*'); Ed.setWindowBuffer(E.current);
   await keys('SPC f d');
@@ -123,6 +156,27 @@ test('RET enters a directory and opens a file; - goes up to the directory left; 
   assert.equal(cur().name, '~/tree/sub/'); assert.equal(here(), 'in.md');
   await keys('q');
   assert.equal(cur().text, 'inside\n');
+});
+
+test('a replaced directory link cannot publish a checked child page from its old inventory', async () => {
+  put('linked-page/real/inside');
+  const link = at('linked-page/alias'), previous = cur(), call = Ed.sync.call;
+  fs.symlinkSync('real', link);
+  await Ed.callWithEditorIO(L.intern('dired'), [at('linked-page')]);
+  const listing = cur(), before = messages().length;
+  let replaced = false;
+  Ed.sync.call = async (req: { cmd: string; args: { listed?: unknown; dir?: string; index?: boolean }[] }) => {
+    const r = await call(req), a = req.args[0];
+    if (req.cmd === 'fs-list' && a.dir === link && a.listed && a.index && !replaced && r.value) {
+      fs.renameSync(link, link + '-original'); fs.symlinkSync('real', link); replaced = true;
+    }
+    return r;
+  };
+  try {
+    goTo('alias -> real'); await keys('RET'); assert.equal(replaced, true);
+    assert.match(messages().slice(before), /Listed directory changed/);
+    assert.equal(cur(), listing, 'do not display the child after its listed spelling changed');
+  } finally { Ed.sync.call = call; L.call('switch-to-buffer', [previous]); if (Ed.E.buffers.includes(listing)) L.call('kill-buffer', [listing]); }
 });
 
 test('m, d, u, t and U mark; Y copies the paths of the marked files or of the one at point', async () => {

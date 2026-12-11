@@ -211,6 +211,35 @@ function rename(src: string, dst: string, listed?: EdListedFile) {
   N.rename(src, dst, listed?.parentIdentity, listed?.entryRevision);
   listCache = null;
 }
+// The worker sorts raw UTF-16 names for the version. Append one bounded delivery
+// at a time; don't sort, stat, or join an entire directory on the editor thread.
+async function scanDirectory(dir: string, listed?: EdListedFile, spelling?: string, register?: EdRegisterCancel): Promise<EdTreeScan> {
+  const index: EdFileTreeIndexEntry[] = [], keys = new Map<string, EdFileTreeIndexEntry>();
+  const proof = [listed && (spelling ?? dir), listed?.parentIdentity, listed?.entryRevision, listed?.referent] as const;
+  let version = '';
+  const status = await fileIo<EdTreeScanStatus>((done, fail) => N.treeScan(dir, false, (batch, status, error, truncated) => {
+    if (error) return fail(new Error(error));
+    if (!batch) return done(status!);
+    for (const e of batch) { index.push(e); keys.set(e.name, e); }
+    if (!truncated) version += (version ? '\0' : '') + batch.map(e => e.name).join('\0');
+  }, ...proof), register);
+  return { ...status, dir: windows ? normalize(fromSystemPath(status.dir)) : status.dir, index,
+    version: status.truncated ? undefined : version,
+    async materialize(names, register) {
+      if (names.some(name => !keys.has(name))) throw new Error('Name was not in the directory index');
+      let rows: EdRemoteEntry[] = [];
+      await fileIo<null>((done, fail) => N.treeRows(dir, status.identity, names, (batch, _, error) => {
+        if (error) return fail(new Error(error));
+        if (!batch) return done(null);
+        rows = batch;
+      }, ...proof), register);
+      if (rows.length !== names.length || rows.some((row, i) => {
+        const key = keys.get(names[i])!;
+        return row.name !== key.name || row.kind !== key.kind || !!row.dir !== !!key.dir;
+      })) throw new Error('Listed directory changed; refresh Dired');
+      return rows;
+    } };
+}
 const files: EdHostFiles = {
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
@@ -250,8 +279,26 @@ const files: EdHostFiles = {
     }, register);
   },
   tree: {
-    windows, entry: p => N.lstat(p), names: dir => N.readDir(dir).map(e => e[0]),
-    list: (dir, listed, spelling) => N.treeList(dir, listed && spelling, listed?.parentIdentity, listed?.entryRevision, listed?.referent), rename,
+    windows, entry: p => N.lstat(p), scan: scanDirectory,
+    names: (dir, limit) => N.readDir(dir, limit).map(e => e[0]),
+    version(dir, register) {
+      let version = '';
+      return fileIo<string | undefined>((done, fail) => N.treeScan(dir, true, (batch, status, error) => {
+        if (error) return fail(new Error(error));
+        if (batch) version += (version ? '\0' : '') + batch.join('\0');
+        else done(status!.truncated ? undefined : version);
+      }), register);
+    },
+    async probe(dir, name, register) {
+      const probe = await fileIo<EdTreeProbe>((done, fail) => N.treeProbe(dir, name,
+        (_batch, status, error) => error ? fail(new Error(error)) : done(status!)), register);
+      if (windows) probe.dir = normalize(fromSystemPath(probe.dir));
+      return probe;
+    },
+    mtime: (dir, register) => fileIo<number | null>((done, fail) => N.treeMtime(dir,
+      (_batch, mtime, error) => error ? fail(new Error(error)) : done(mtime ?? null)), register),
+    preflight: (op, src, dst, listed) => N.treePreflight(op, src, dst, listed.parentIdentity, listed.entryRevision),
+    rename,
     readListed: (path, expected, register) => readForVisit(path, register, undefined, undefined,
       { revision: expected.referent!, listed: { parent: expected.parentIdentity, entry: expected.entryRevision } }),
     copy: (src, dst, listed) => { N.copyTree(src, dst, listed?.parentIdentity, listed?.entryRevision); listCache = null; },
@@ -345,6 +392,12 @@ function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProc
 }
 const proc: EdHostProc = {
   pinnedLaunches: N.procPinsAvailable?.() === true,
+  ...(N.procOpenCwd && N.procCwdValid && N.procCloseCwd ? { openCwd(name: string | null): EdCheckedCwd {
+    const path = resolve(name ?? CWD), real = N.realpath(path);
+    if (!real) throw new Error('Cannot resolve compile directory');
+    const id = N.procOpenCwd!(path, real);
+    return { path: real, id, valid: () => N.procCwdValid!(id), close: () => N.procCloseCwd!(id) };
+  } } : {}),
   environment: env,
   executable(path) {
     if (!path.startsWith('/')) return null;

@@ -2,7 +2,7 @@ use super::{Access, Entry, Meta};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
 use std::io::{self, Error, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -40,6 +40,31 @@ fn from_fd(fd: libc::c_int) -> io::Result<File> {
     }
     // SAFETY: the successful open transfers ownership of this new descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn dired_row_at(fd: BorrowedFd<'_>, name: &OsStr) -> io::Result<super::DiredRow> {
+    use rustix::fs::{statat, readlinkat, AtFlags, FileType, Stat};
+    use std::os::unix::ffi::OsStringExt;
+    let name = c_name(name)?;
+    let st = statat(fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+    let ty = |st: &Stat| FileType::from_raw_mode(st.st_mode as _);
+    let kind = match ty(&st) {
+        FileType::Directory => "dir", FileType::RegularFile => "file", FileType::Symlink => "link", _ => "other",
+    };
+    let stamp = |st: &Stat| super::super::unix::listed_stamp_parts(
+        st.st_dev as u64, st.st_ino as u64, st.st_size as u64,
+        (st.st_mtime as i64, st.st_mtime_nsec as i64), (st.st_ctime as i64, st.st_ctime_nsec as i64), ty(st) == FileType::Directory);
+    let (target, referent) = if kind == "link" {
+        (readlinkat(fd, name.as_c_str(), Vec::new()).ok().map(|s| std::ffi::OsString::from_vec(s.into_bytes())),
+         statat(fd, name.as_c_str(), AtFlags::empty()).ok())
+    } else { (None, None) };
+    Ok(super::DiredRow { kind, revision: stamp(&st), size: st.st_size as u64, mode: (st.st_mode & 0o7777) as i32,
+        mtime: st.st_mtime as f64 * 1000.0 + (st.st_mtime_nsec / 1_000_000) as f64, target,
+        dir: referent.as_ref().is_some_and(|r| ty(r) == FileType::Directory), referent: referent.as_ref().map(stamp) })
+}
+
+pub(crate) fn dired_entry(path: &Path) -> io::Result<super::DiredRow> {
+    dired_row_at(rustix::fs::CWD, path.as_os_str())
 }
 
 impl Dir {
@@ -112,12 +137,32 @@ impl Dir {
         }
     }
 
-    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<bool>) -> io::Result<()> {
+    fn kind(st: &libc::stat) -> &'static str {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => "dir", libc::S_IFLNK => "link", libc::S_IFREG => "file", _ => "other",
+        }
+    }
+
+    pub(super) fn kind_at(&self, name: &OsStr, follow: bool) -> io::Result<&'static str> {
+        Ok(Self::kind(&self.stat(&c_name(name)?, follow)?))
+    }
+
+    pub(super) fn dired_row(&self, name: &OsStr) -> io::Result<super::DiredRow> {
+        dired_row_at(self.file.as_fd(), name)
+    }
+
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr, Option<&'static str>) -> io::Result<bool>) -> io::Result<()> {
+        use rustix::fs::FileType;
         // Opening "." grants read access separately from the ordinary search-only parent pin.
         let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
             rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
         for entry in rustix::fs::Dir::new(fd)? {
-            if !visit(OsStr::from_bytes(entry?.file_name().to_bytes()))? { break }
+            let entry = entry?;
+            let kind = match entry.file_type() {
+                FileType::Directory => Some("dir"), FileType::Symlink => Some("link"), FileType::RegularFile => Some("file"),
+                FileType::Unknown => None, _ => Some("other"),
+            };
+            if !visit(OsStr::from_bytes(entry.file_name().to_bytes()), kind)? { break }
         }
         Ok(())
     }

@@ -1354,20 +1354,68 @@ and neither reread file contents nor wait for another response.
 
 ## Paged views: Dired, path completion and project grep
 
-Wall time in milliseconds, p95. Node 24.22.3, Linux x64; four warmups and
-21 samples per command. The directory fixture supplies metadata for 10,000
-names in memory: these are not disk or network service times. Project grep
-searches a 100,000-line diagnostic buffer with workers off. Each sample checks
-the compiled page, rendered listing, minibuffer choices or visited position.
-The Dired key-dispatch timing excludes the directory provider interval, including
-its enumeration and sorting. It does not bound event-loop delay during that interval.
+The directory runs use 10,000 real files on Linux, headless Node 24.22.3 and
+edwind over a local edit-protocol socket. Each open/refresh includes the daemon
+scan worker's startup, real directory iteration, transport, client ordering,
+page metadata and Scheme rendering. No provider interval is subtracted. These
+are warm filesystem-cache timings, not remote-disk or key-to-paint measurements.
+Four warmups, then 21 samples. Each cell gives three **independent p95s (ms)**:
+end-to-end wall / time inside directory source reads (including waits) / worst
+editor event-loop delay within the action. The last measure samples a 1 ms timer
+and includes the last gap up to completion; it does not measure daemon loop
+delay or prove a worst-case bound. Source time need not account for all I/O:
+accepting a choice also validates its identity outside the page reader.
 
-| Action (in measurement order) | Direct | Generator |
+| Action | Direct: wall / source / delay | Generator: wall / source / delay |
 |---|---:|---:|
-| Dired open / next / previous / refresh | 5.42 / 3.08 / 2.52 / 5.41 | 6.57 / 1.92 / 2.56 / 5.47 |
-| Dired type filter / accept | 1.98 / 3.36 | 3.47 / 5.86 |
-| Path picker open / move / next page | 10.92 / 0.16 / 3.25 | 10.65 / 0.14 / 2.53 |
-| Path picker filter dispatch / visible / TAB / RET | 0.43 / 3.26 / 1.81 / 1.52 | 0.48 / 3.14 / 1.68 / 1.61 |
+| Dired open | 128.70 / 127.09 / 7.22 | 137.40 / 135.84 / 6.26 |
+| Next page | 2.77 / 1.29 / 0.51 | 2.53 / 1.15 / 0.59 |
+| Previous page | 3.93 / 1.17 / 0.90 | 3.16 / 1.11 / 0.99 |
+| Refresh | 157.27 / 155.77 / 7.41 | 147.62 / 146.39 / 6.01 |
+| Type Dired filter | 1.73 / 0.00 / 0.73 | 1.31 / 0.00 / 0.31 |
+| Accept Dired filter | 6.19 / 4.43 / 3.17 | 5.93 / 3.43 / 2.06 |
+| Path picker open | 159.24 / 158.71 / 6.19 | 127.78 / 126.91 / 6.64 |
+| Move | 0.14 / 0.00 / 0.00 | 0.13 / 0.00 / 0.00 |
+| Next page | 5.22 / 1.91 / 1.82 | 5.04 / 2.41 / 1.01 |
+| Filter dispatch | 0.27 / 0.00 / 0.00 | 0.26 / 0.00 / 0.00 |
+| Filter through visible result | 3.22 / 1.78 / 0.78 | 5.35 / 3.94 / 1.92 |
+| TAB | 0.72 / 0.00 / 0.00 | 0.60 / 0.00 / 0.00 |
+| RET | 0.59 / 0.00 / 0.00 | 0.57 / 0.00 / 0.00 |
+
+**What a page costs depends on the store.** IndexedDB indexes the actual Dired
+and picker collation (directory status, folded and raw names, and the picker's
+dot-name grouping). Unfiltered pages read only their requested rows; counts
+live on the parent, and seeks and common-prefix extrema use indexes. The `/device` grant list
+is ordered in memory. A filter may need to inspect nonmatching names; fuzzy
+ranking needs all candidate keys because an unseen name could be the best match.
+This does not require fetching every candidate's metadata or file contents.
+IndexedDB limits its ordering and common-prefix indexes to retained members,
+so a completion prefix is based on the displayed inventory, not on excluded
+names beyond the cap. A one-time upgrade backfills the indexes from metadata.
+
+Native POSIX/Windows directories, edwind, SSH, OPFS and granted directories
+do not expose a cursor in Edwin's order. Opening one indexes **at most 10,000
+raw directory entries**, plus one name to distinguish exactly-full from
+truncated. Sorting an underlying OS page in isolation would put entries in the
+wrong place between pages. Names and directory status (including link-to-directory
+checks where applicable) are needed even for page one. Native follow checks use
+the same bounded inventory for names, never a partial inventory as a version.
+SSH also caps its key stream at 8 MiB, in 16 KiB frames; a wire-limited
+inventory is reported as truncated even below 10,000 names.
+Metadata for visible rows is fetched separately; a filtered-out file needn't
+be opened just to display a different row. These stores do **not** offer
+page-sized first-scan latency. The table above measured the edwind path, not
+the native worker, browser, or SSH transport.
+
+In a separate Chromium 155 x64 storage check (512 files, 16-row first page),
+provider-only median / maximum ms were 0.7 / 1.4 for IndexedDB, 10.5 / 13.8
+for OPFS and 1.6 / 2.6 for a granted directory. These are not 10,000-row editor
+latencies: the last two stores enumerate the keys before fetching row metadata.
+
+Project grep uses a separate 100,000-line diagnostic buffer with workers off.
+
+| Action (wall p95 ms) | Direct | Generator |
+|---|---:|---:|
 | Project grep open / first page / filter / more | 0.18 / 4.14 / 0.29 / 3.59 | 0.16 / 2.95 / 0.49 / 3.41 |
 | Project grep preview / TAB / RET | 0.39 / 0.30 / 0.97 | 0.29 / 0.42 / 1.02 |
 | Compilation stream: read a settled 64-row page | 1.46 | 1.48 |

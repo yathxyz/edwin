@@ -229,8 +229,9 @@ multiple-cursor replay cannot open a stream. At most 128 are open in one editor.
 `resolve-directory-route` result for the same owner. `ordering` is `dired`
 or `picker`; `query` is at most 4,096 UTF-16 units. `anchor` is a raw
 entry name or `#f`; `exact?` starts the page at that name. A route pins its
-directory snapshot on first read. Picker filtering can reuse that snapshot;
-Dired refresh resolves a fresh one. The name is not an action capability.
+directory snapshot on first read. Concurrent readers share initialization, not
+cursor positions. Picker filtering can reuse that snapshot; Dired refresh
+resolves a fresh one. The name is not an action capability.
 
 `#(project-grep pattern)` searches the current project; it cannot specify
 another search root. The nonblank pattern is at most 4,096 UTF-16 units.
@@ -239,8 +240,10 @@ the editable display fields are not used to resolve the target.
 
 `#(compile command)` requires a local source buffer and the native compile
 backend. The command is nonblank, NUL-free and at most 16,384 UTF-16 units.
-The first request for rows starts the child, using the existing project and
-environment rules. It does not replace `*compilation*` or its error list.
+Opening this request needs a suspending caller: it checks the local route and
+working directory before returning the stream. The first pull starts the job in
+that directory, using the existing environment rules. It does not replace
+`*compilation*` or its error list.
 Output data is `#("output" text newline?)`; fragments can be shorter than
 a line. A slow reader receives `#("gap" discarded-UTF-16-units)` if the
 bounded queue overflows. The last row reports `"exit"`, code or `#f`, signal
@@ -271,7 +274,9 @@ refused rather than publishing a truncated name, id or revision.
 `(view-stream-close! stream)` releases the cursor, including after EOF, and
 is idempotent. Explicit close, owner death and transport loss discard pending
 pages and stop the source. A source error terminates that stream without
-returning a partial page. A different frame cannot read or close it.
+returning a partial page. A different frame cannot read or close it. Selecting
+another frame does not cancel a pending pull or redirect its reply; `C-g`
+interrupts the foreground wait in the frame it was addressed to.
 
 ## Running the contract
 

@@ -169,35 +169,62 @@
 (define (dired--describe-targets es plural)
   (if (null? (cdr es)) (file-path-display (vector-ref (car es) 0))
       (format "~a ~a" (length es) plural)))
-;; Check the whole selected batch after the prompt and before its first effect.
-;; Each effect also checks again: recursive confirmation may suspend midway.
-(define (dired--check-batch s es)
-  (when (pair? (cdr es)) (for-each (lambda (e) (directory-entry-action! s e 'path)) es)))
+;; Preflight the complete plan, including the final name inside a destination
+;; directory. The checked operations still revalidate at use: this is not a transaction.
+(define (dired--batch buf s es verb past op dst at)
+  (let ((home (dired--home)) (frame (selected-frame)) (keys (make-hash-table))
+        (batch (directory-batch-start s op)) (plan '()) (complete? #f) (total (length es)))
+    (unwind-protect
+     (let ((into? (and dst (directory-batch-into? batch dst))))
+       (when (and dst (> total 1) (not into?))
+         (user-error "~a is not a directory" (file-path-display (file-path-abbreviate dst home))))
+       (set! plan
+             (map (lambda (e)
+                    (let* ((name (vector-ref e 0)) (to (and dst (if into? (file-path-join dst name) dst)))
+                           (key (directory-entry-preflight batch e to))
+                           (label (file-path-display name)))
+                      (when (hash-ref keys key) (user-error "Duplicate batch target: ~a" (file-path-display key)))
+                      (hash-table-set! keys key #t)
+                      (vector e to (if to (format "~a -> ~a" label (file-path-display (file-path-abbreviate to home))) label))))
+                  es))
+       (when (> total 1)
+         (message "~a one at a time; stop at the first refusal: ~a" verb
+                  (string-join (map (lambda (item) (vector-ref item 2)) plan) "; ")))
+       (for-each
+        (lambda (item)
+          (let ((e (vector-ref item 0)))
+            (if dst (directory-batch-apply! batch e (vector-ref item 1))
+                (unless (directory-batch-apply! batch e #f)
+                  (unless (string=? "yes" (string-trim (read-minibuffer-string
+                                                        (format "~a is not empty. Delete it and everything in it? (yes or no) " (vector-ref item 2))
+                                                        "" #f #t)))
+                    (user-error "Kept ~a; deletion stopped" (vector-ref item 2)))
+                  (directory-batch-apply! batch e #t)))))
+        plan)
+       (set! complete? #t))
+     (let* ((result (directory-batch-finish! batch)) (n (vector-ref result 0)) (done (list-head plan n)))
+       (unwind-protect
+        (when (and (positive? n) (eq? frame (selected-frame)) (memq buf (buffer-list)) (eq? s (buffer-local-value 'dired--stream buf)))
+          (with-current-buffer buf
+            ;; On partial completion the remaining marks can safely be retried.
+            (unless (and complete? (eq? op 'copy))
+              (for-each (lambda (item) (dired--set-mark (vector-ref item 0) #f)) done))
+            (if complete? (dired-refresh-buffer buf at)
+                (begin (dired--draw! (dired--entry-name) 0) (ignore-errors (dired-refresh-buffer buf at))))))
+        (if (and dst (= total 1) (= n 1))
+            (message "~a ~a" past (vector-ref (car done) 2))
+            (message "Confirmed: ~a ~a of ~a: ~a" past n total
+                     (if (null? done) "none" (string-join (map (lambda (item) (vector-ref item 2)) done) "; "))))
+        (when (vector-ref result 1)
+          (message "Outcome unknown: ~a; check before retrying" (vector-ref (list-ref plan n) 2)))))))
+  #f)
 (define (dired--delete es)
-  (let ((buf (current-buffer)) (s dired--stream) (done 0) (finished? #f))
+  (let ((buf (current-buffer)) (s dired--stream))
     (unless (vector-ref dired-listing 3) (user-error "This listing cannot safely delete files"))
-    (if (not (y-or-n-p (format "Delete ~a?" (dired--describe-targets es "files"))))
-        (message "Nothing deleted")
-        (begin
-          (dired--check-batch s es)
-          ;; A successful removal changes the directory identity. Don't obtain a new
-          ;; one by pathname between files, or after asking the recursive question.
-          (unwind-protect
-           (begin
-             (for-each
-              (lambda (e)
-                (let* ((name (vector-ref e 0)) (deleted? (directory-entry-action! s e 'delete #f)))
-                  (when (and (not deleted?)
-                             (string=? "yes" (string-trim (read-minibuffer-string
-                                                           (format "~a is not empty. Delete it and everything in it? (yes or no) " (file-path-display name))
-                                                           "" #f #t))))
-                    (set! deleted? (directory-entry-action! s e 'delete #t)))
-                  (when deleted? (set! done (+ done 1)))))
-              es)
-             (set! finished? #t))
-           (if finished? (dired-refresh-buffer buf)
-               (when (> done 0) (ignore-errors (dired-refresh-buffer buf)))))
-          (message "Deleted ~a of ~a" done (length es))))
+    (if (y-or-n-p (format "Delete ~a~a?" (dired--describe-targets es "files")
+                          (if (pair? (cdr es)) " one at a time, stopping at the first refusal" "")))
+        (dired--batch buf s es "Delete" "Deleted" 'delete #f #f)
+        (message "Nothing deleted"))
     #f))
 (define-command (dired-do-delete)
   "Delete the marked files, or the file at point, for good (D)."
@@ -209,23 +236,16 @@
     (dired--delete es)))
 
 (define (dired--transfer verb past operation)
-  (let* ((es (dired-targets)) (buf (current-buffer)) (fs dired-backend) (dir (dired--dir))
-         (home (dired--home)) (single? (null? (cdr es)))
+  (let* ((es (dired-targets)) (buf (current-buffer)) (s dired--stream) (fs dired-backend) (dir (dired--dir))
+         (single? (null? (cdr es)))
          (subject (dired--describe-targets es "files"))
-         (prompt (format "~a ~a to~a: " verb subject (if single? "" " directory")))
+         (prompt (format "~a ~a to~a: ~a" verb subject (if single? "" " directory")
+                         (if single? "" "(one at a time, stopping at the first refusal) ")))
          (dst (file-path-strip-slash (read-directory-path prompt dir fs fs)))
          (at (and (equal? dir (file-path-parent dst)) (file-path-base dst))))
     (unless (eq? (file-path-remote? dst) (file-path-remote? dir))
       (user-error "Cannot transfer between local and SSH directories"))
-    (unless (or single? (file-directory? fs dst))
-      (user-error "~a is not a directory" (file-path-abbreviate dst home)))
-    (let ((changed? #f) (stream dired--stream))
-      (dired--check-batch stream es)
-      (unwind-protect
-       (for-each (lambda (e) (directory-entry-action! stream e operation dst) (set! changed? #t)) es)
-       (when changed? (dired-refresh-buffer buf at))))
-    (message "~a ~a to ~a" past subject (file-path-abbreviate dst home))
-    #f))
+    (dired--batch buf s es verb past operation dst at)))
 (define-command (dired-do-rename)
   "Rename the file at point, or move the marked files into a directory (R). Buffers visiting them follow."
   (dired--transfer "Rename" "Renamed" 'rename))

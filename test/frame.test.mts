@@ -415,17 +415,30 @@ for (const mode of ['direct', 'gen'] as const) test(`view page cannot publish ac
   fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, 'before'), '');
   const call = (name: string, ...args: unknown[]) => a.core.callWithEditorIO(a.scheme.intern(name), args);
   await call('dired', folder.replace(/\\/g, '/'));
-  const listing = a.core.E.current, prior = [listing.text, listing.ver, listing.pt];
+  const listing = a.core.E.current, owner = a.core.E.frame;
   assert.match(listing.text, /before/);
   fs.writeFileSync(path.join(folder, 'after'), '');
   // Hold a real directory page between the RPC reply and its Scheme renderer.
   const factory = a.core.directoryView;
-  const gate = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+  let gate = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
   a.core.directoryView = (...args: unknown[]) => {
     const source = factory(...args), read = source.read.bind(source);
     source.read = async (...args: unknown[]) => { const page = await read(...args); ready.resolve(); await gate.promise; return page; };
     return source;
   };
+  // Another local frame shares this daemon connection and command runtime.
+  const refresh = call('dired-revert');
+  await ready.promise;
+  const sibling = a.core.makeFrame(null, { buffer: a.subject, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => sibling.destroy());
+  a.core.selectFrame(sibling);
+  gate.resolve(); await refresh;
+  assert.match(listing.text, /after/);
+  assert.equal(a.core.E.frame, sibling); assert.equal(sibling.sel.buffer, a.subject);
+  a.core.selectFrame(owner);
+  const prior = [listing.text, listing.ver, listing.pt];
+  fs.writeFileSync(path.join(folder, 'not-published'), '');
+  gate = Promise.withResolvers<void>(); ready = Promise.withResolvers<void>();
   const pending = call('dired-revert');
   const refused = assert.rejects(pending);
   await ready.promise; a.core.sync.shutdown();

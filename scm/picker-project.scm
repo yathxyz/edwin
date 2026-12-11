@@ -1,11 +1,8 @@
 ;;; Project navigation and the combined command palette.
 ;;; A reader row is #(key label choice); a choice carries the kind and raw data.
 
-;;; Path completion keeps typed names raw. The stream orders directories before
-;;; files and dot names last, applying the query before it cuts a page.
-(define (picker--path-open owner route query)
-  (view-stream-open owner (vector 'directory route 'picker query)))
-
+;;; The host owns the picker cursor and its raw path receipts. Present one raw
+;;; key per row in page order; the minibuffer escapes it only for display.
 (define (picker--path-names rows)
   (vector-map (lambda (row)
                 (let* ((e (vector-ref row 2)) (name (vector-ref e 0)))

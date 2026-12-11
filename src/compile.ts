@@ -119,13 +119,15 @@ function directoryFor(b: EdBuffer, project: boolean): string | null {
   if (remote?.isPath(path)) return ran?.dir != null || listed?.dir != null ? path : remote.parent(path);
   const f = Ed.host.files;
   if (!f) return null;
-  const served = (p: string) => !!(Ed.sync && Ed.sync.started && H.servedPath && H.servedPath(p));
+  const served = Ed.sync?.started ? H.servedPath : null;
   let d: string | null = null;
   if (ran && typeof ran.dir === 'string') d = ran.dir;
-  else if (listed && typeof listed.dir === 'string' && !served(listed.dir)) d = boundedDirectory(f.resolve(listed.dir));
-  else if (b.file && !b.shared && !served(b.file)) d = parentOf(boundedDirectory(f.resolve(b.file))!);
+  else if (listed && typeof listed.dir === 'string' && !served?.(listed.dir)) d = boundedDirectory(f.resolve(listed.dir));
+  else if (b.file && !b.shared && !served?.(b.file)) d = parentOf(boundedDirectory(f.resolve(b.file))!);
   if (!d) return boundedDirectory(f.cwd);
-  if (!project) return boundedDirectory(d);
+  return project ? projectDirectory(f, d) : boundedDirectory(d);
+}
+function projectDirectory(f: EdHostFiles, d: string) {
   boundedDirectory(d);
   for (let p = d; ; p = parentOf(p)) {
     if (f.exists(join(p, '.git')) || f.exists(join(p, '.jj'))) return p;
@@ -643,20 +645,21 @@ function stop(kind: Kind, sig: EdProcSignal) {
   return true;
 }
 
-function commandEnv(where: string | null, cancel?: EdPromptCancel) {
+function commandEnv(where: string | null) {
   checkLocalDirectory(where);
-  return Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!, cancel && { cancel });
+  return Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!);
 }
-function startChild(kind: Kind, command: string, where: string | null, env: Record<string, string | null>,
+function startChild(kind: Kind, command: string, where: string | EdCheckedCwd | null, env: Record<string, string | null>,
                     rg: GrepCommand | null, onOut: (s: string) => void, onErr: (s: string) => void) {
   /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
   const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
-  return Ed.proc.spawn(argv, { cwd: where || undefined, env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut, onErr });
+  return Ed.proc.spawn(argv, { ...(where && typeof where !== 'string' ? { cwdHandle: where.id } : { cwd: where || undefined }),
+    env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut, onErr });
 }
 
 /* #(compile COMMAND): the same native shell route as (compile COMMAND), not access to a PID,
-   an argv, a caller-supplied cwd or the compile buffer. Opening validates the grant; the first pull
-   resolves the local project and starts its own child. Never claim or kill another run. */
+   an argv, a caller-supplied cwd or the compile buffer. The open I/O turn checks the source
+   and pins the project directory; only the first pull starts a child. */
 Ed.compileView = (spec, owner) => {
   const command = spec[1], b = cur();
   if (owner !== b) return signal('user-error', 'A compilation view needs its current source buffer');
@@ -665,12 +668,14 @@ Ed.compileView = (spec, owner) => {
   const file = b.file, listing = b.directory?.dir, ran = b.compile?.dir, at = ran ?? listing ?? file;
   const files = Ed.host.files, backend = Ed.host.proc, cwd = files?.cwd;
   const served = H.servedPath, synced = Ed.sync?.started, remote = H.remoteFiles;
-  boundedDirectory(at); boundedDirectory(cwd ?? null);
-  const frame = E.frame ?? E.implicit;
-  const valid = () => Ed.host.proc === backend && Ed.proc.available() && Ed.host.files === files && files?.cwd === cwd &&
+  const ssh = (p: string | null | undefined) => p?.startsWith('/ssh:') || remote?.isPath(p ?? null);
+  const valid = () => Ed.host.proc === backend && !!backend?.openCwd && Ed.proc.available() && Ed.host.files === files && files?.cwd === cwd &&
     b.file === file && b.directory?.dir === listing && b.compile?.dir === ran && !b.shared && !b.directory?.served &&
-    remote === H.remoteFiles && !remote?.isPath(at ?? cwd ?? null) && H.servedPath === served && Ed.sync?.started === synced;
-  if (!valid()) return signal('process-error', Ed.proc.refusal() ?? 'No approved local route for this compile job');
+    remote === H.remoteFiles && H.servedPath === served && Ed.sync?.started === synced;
+  const deny = (): never => signal('process-error', Ed.proc.refusal() ?? 'No approved local route for this compile job');
+  if (!valid() || (synced && !served) || (at && !files) || ssh(file) || ssh(listing) || ssh(ran) || (!at && ssh(cwd))) return deny();
+  boundedDirectory(file); boundedDirectory(listing ?? null); boundedDirectory(ran ?? null); boundedDirectory(cwd ?? null);
+  let directory: EdCheckedCwd | undefined;
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
   let proc: EdProc | null = null, exit: EdProcExit | null = null, wake: (() => void) | null = null;
   let chunks: string[] = [], head = 0, pos = 0, units = 0, partial = '', dropped = 0, id = 0;
@@ -688,21 +693,34 @@ Ed.compileView = (spec, owner) => {
     }
     chunks.push(s); units += s.length; notify();
   };
-  const requireRoute = (where: string | null) => {
-    if (cancel.cancelled || !valid() || (E.frame ?? E.implicit) !== frame) signal('stale-view-stream', 'Compile job route changed');
-    /* A daemon client may canonicalize through native realpath. Only do that on the I/O turn. */
-    if (synced && served && ((at && served(at)) || (where && where !== at && served(where))))
-      signal('process-error', 'No approved local route for this compile job');
+  const requireRoute = () => {
+    if (cancel.cancelled || !valid()) signal('stale-view-stream', 'Compile job route changed');
+    // Only on the I/O turn: an attached local daemon canonicalizes names through native realpath.
+    if (synced && served && ((file && served(file)) || (listing && served(listing)) || (ran && served(ran)) ||
+        (directory && served(directory.path, true)))) deny();
+    if (directory && !directory.valid()) signal('process-error', 'Compile directory changed');
   };
   return {
     valid,
+    admit() {
+      const source = at ? boundedDirectory(files!.resolve(at)) : cwd ?? null;
+      if (ssh(source) || (source && source !== at && synced && served?.(source))) deny();
+      requireRoute();
+      const where = source && at ? projectDirectory(files!, ran != null || listing != null ? source : parentOf(source)) : source;
+      if (where && where !== source && synced && served?.(where)) deny();
+      try { directory = backend!.openCwd!(where); }
+      catch (e) { signal('process-error', Ed.errorText(e)); }
+      if (ssh(boundedDirectory(directory!.path))) deny();
+      requireRoute();
+    },
     async read(limit, ms) {
       if (!proc && !exit) {
-        const where = directoryFor(b, true);
-        requireRoute(where);
-        const env = await commandEnv(where, cancel);
-        requireRoute(where);
-        proc = startChild(COMPILATION, command, where, env, null, take, take);
+        requireRoute();
+        const checked = directory!;
+        const env = await Ed.proc.envFor(checked.path, { cancel, checkedCwd: checked });
+        requireRoute();
+        proc = startChild(COMPILATION, command, checked, env, null, take, take);
+        checked.close(); directory = undefined;
         proc.exit.then(x => { if (!cancel.cancelled) { exit = x; proc = null; notify(); } });
         proc.closeStdin();
       }
@@ -744,6 +762,7 @@ Ed.compileView = (spec, owner) => {
     close() {
       if (cancel.cancelled) return;
       cancel.cancelled = true; chunks = []; partial = ''; notify();
+      directory?.close(); directory = undefined;
       cancel.onCancel?.(); proc?.kill('KILL'); proc = null;
     },
   };

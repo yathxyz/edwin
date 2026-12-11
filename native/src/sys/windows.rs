@@ -183,12 +183,6 @@ pub fn ai_file_identity(path: &Path, directory: bool) -> Option<String> {
     Some(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
-pub fn listed_path_stamp(path: &Path, follow: bool) -> io::Result<String> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    let file = open_disk_file(path, OpenOptions::new().access_mode(0).custom_flags(
-        FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT }))?;
-    file_revision(&file)
-}
 pub fn file_revision(file: &File) -> io::Result<String> {
     Ok(revision(&file_info(file)?))
 }

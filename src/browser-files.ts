@@ -5,13 +5,13 @@
 const BROWSER = '/browser', DEVICE = '/device', LIMIT = 10000;
 const LEGACY = 'lmacs:file:';
 type Entry = EdFileEntry & { revision?: string };
-type Listing = { entries: (EdFileEntry & { name: string })[]; identity: string; truncated?: boolean; parentHandle?: FileSystemHandle };
+type Listing = Pick<EdHostDirectoryListing, 'entries' | 'identity' | 'truncated' | 'page'> & { parentHandle?: FileSystemHandle };
 type Read = { bytes: Uint8Array; revision: string };
 interface Backend {
   read(path: string, maxBytes?: number, expected?: EdListedRead): Promise<Read | null>;
   write(path: string, bytes: Uint8Array, onlyNew?: boolean): Promise<string>;
   entry(path: string, snapshots?: boolean): Promise<Entry | null>;
-  list(path: string, listed?: EdListedFile, snapshots?: boolean): Promise<Listing>;
+  list(path: string, listed?: EdListedFile, snapshots?: boolean, query?: EdHostDirectoryQuery, register?: EdRegisterCancel): Promise<Listing>;
   remove(path: string): Promise<void>;
   removeAt(path: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile): Promise<EdFileDeletion>;
   transfer(from: string, to: string, move: boolean, listed?: EdListedFile): Promise<void>;
@@ -38,6 +38,19 @@ function checkSize(size: number, maxBytes: number | undefined) {
 const token = () => Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join('-');
 const badName = /[\\\0\uD800-\uDFFF]/u;
 const component = (name: string) => !!name && name !== '.' && name !== '..' && !name.includes('/') && !badName.test(name);
+type Name = { name: string; dir: boolean };
+const completionKey = (name: string, dir: boolean) => dir ? name + '/' : name;
+function commonPrefix(a: string, b: string) {
+  if (b.startsWith(a)) return a;
+  let i = 0;
+  while (a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return a.slice(0, i && /[\uD800-\uDBFF]/.test(a[i - 1]) ? i - 1 : i);
+}
+function cancellation(register?: EdRegisterCancel) {
+  let cancelled = false;
+  register?.(() => { cancelled = true; });
+  return () => { if (cancelled) throw new DOMException('Directory listing cancelled', 'AbortError'); };
+}
 
 function resolve(name: string) {
   if (badName.test(name)) throw new Error('A browser file path cannot contain backslashes, NUL, or unpaired surrogates');
@@ -59,8 +72,17 @@ function resolve(name: string) {
    All edits (including moving a subtree) are one strict transaction, acknowledged only on oncomplete. */
 interface Row {
   path: string; parent: string; id: string; mtime: number; size: number; kind: 'dir' | 'file';
+  folded: string; hidden: number; completion: string; slot: number;
+  total?: number; retained?: number[]; generation?: number;
 }
-const row = (path: string, kind: Row['kind'], size = 0): Row => ({ path, parent: parent(path), id: token(), mtime: Date.now(), size, kind });
+// The four counted buckets are exactly picker order; Dired combines the two visibility groups.
+const bucket = (r: Row) => 2 * r.hidden + +(r.kind === 'file');
+function indexFields(path: string, kind: Row['kind']) {
+  const name = basename(path);
+  return { folded: name.toLowerCase(), hidden: +name.startsWith('.'), completion: completionKey(name, kind === 'dir') };
+}
+const row = (path: string, kind: Row['kind'], size = 0): Row =>
+  ({ path, parent: parent(path), id: token(), mtime: Date.now(), size, kind, slot: 0, ...indexFields(path, kind) });
 function rowEntry(r: Row): Entry {
   return { ...(r.kind === 'dir' ? dirEntry(r.mtime) : fileEntry(r.size, r.mtime)), revision: r.id };
 }
@@ -73,13 +95,42 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 function openDB(): Promise<IDBDatabase> {
   if (!globalThis.indexedDB) throw new Error('This browser does not provide OPFS or IndexedDB');
   const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
-  const req = indexedDB.open('edwin-browser-files', 1);
+  const req = indexedDB.open('edwin-browser-files', 2);
   let blocked = false;
-  req.onupgradeneeded = () => {
-    const nodes = req.result.createObjectStore('nodes', { keyPath: 'path' });
-    nodes.createIndex('parent', 'parent');
-    nodes.add(row(BROWSER, 'dir'));
-    req.result.createObjectStore('bytes');
+  req.onupgradeneeded = e => {
+    const nodes = e.oldVersion ? req.transaction!.objectStore('nodes') : req.result.createObjectStore('nodes', { keyPath: 'path' });
+    if (!e.oldVersion) {
+      nodes.createIndex('parent', 'parent');
+      nodes.add(row(BROWSER, 'dir'));
+      req.result.createObjectStore('bytes');
+    } else {
+      // The old parent index yields the v1 inventory (raw primary-key order).
+      // Backfill display keys and counts without touching bytes or replacing identities.
+      const scan = nodes.index('parent').openCursor();
+      let group: IDBValidKey | undefined, total = 0, retained = [0, 0, 0, 0];
+      scan.onsuccess = () => {
+        const c = scan.result;
+        if (group !== c?.key) {
+          if (group) {
+            const count = total, kept = retained, get = nodes.get(group);
+            get.onsuccess = () => { const r = get.result as Row; r.total = count; r.retained = kept; nodes.put(r); };
+          }
+          group = c?.key; total = 0; retained = [0, 0, 0, 0];
+        }
+        if (c) {
+          const r = c.value as Row;
+          Object.assign(r, indexFields(r.path, r.kind), { slot: +(total++ >= LIMIT) });
+          if (!r.slot) retained[bucket(r)]++;
+          c.update(r);
+          c.continue();
+        }
+      };
+    }
+    // The full path breaks folded-name ties in the same UTF-16 order as the basename.
+    nodes.createIndex('members', ['parent', 'slot']);
+    nodes.createIndex('dired', ['slot', 'parent', 'kind', 'folded', 'path']);
+    nodes.createIndex('picker', ['slot', 'parent', 'hidden', 'kind', 'folded', 'path']);
+    nodes.createIndex('completion', ['slot', 'parent', 'completion']);
   };
   req.onsuccess = () => {
     const db = req.result;
@@ -110,6 +161,8 @@ async function transaction<T>(db: IDBDatabase, writable: boolean, run: (nodes: I
   }
 }
 function indexedFiles(db: IDBDatabase): Backend {
+  // A page is a new short transaction, not a cursor held open between user gestures.
+  // Native key seeks/advance and bounded getAll avoid cloning earlier or later rows.
   const run = <T>(write: boolean, f: (nodes: IDBObjectStore, bytes: IDBObjectStore) => Promise<T>) => transaction(db, write, f);
   const get = (s: IDBObjectStore, p: string) => request<Row | undefined>(s.get(p));
   const children = (s: IDBObjectStore, p: string, count: number) => request<Row[]>(s.index('parent').getAll(p, count));
@@ -119,6 +172,109 @@ function indexedFiles(db: IDBDatabase): Backend {
     if (!found) throw absent(path);
     if (found.kind !== 'dir') throw notDir(path);
     return found;
+  }
+  function touch(s: IDBObjectStore, directory: Row) {
+    directory.generation = (directory.generation ?? 0) + 1;
+    return request(s.put(directory));
+  }
+  // Slot 0 is exactly the first LIMIT raw keys. An insertion/deletion can change
+  // the membership of only one other node. The display and completion indexes
+  // therefore answer even a truncated picker's page/prefix without a key scan.
+  async function admit(s: IDBObjectStore, directory: Row, added: Row) {
+    const total = directory.total ?? 0;
+    directory.total = total + 1;
+    added.slot = 0;
+    const kept = directory.retained ??= [0, 0, 0, 0];
+    if (total >= LIMIT) {
+      const tail = (await request(s.index('members').openKeyCursor([directory.path, 0], 'prev')))!.primaryKey as string;
+      if (tail < added.path) { added.slot = 1; return; }
+      const evicted = (await get(s, tail))!;
+      evicted.slot = 1; await request(s.put(evicted)); kept[bucket(evicted)]--;
+    }
+    kept[bucket(added)]++;
+  }
+  async function depart(s: IDBObjectStore, removed: Row) {
+    const directory = await dir(s, removed.parent);
+    directory.total = directory.total! - 1;
+    if (!removed.slot) {
+      const kept = directory.retained!;
+      kept[bucket(removed)]--;
+      if (directory.total >= LIMIT) {
+        const promoted: Row = await request(s.index('members').get([directory.path, 1]));
+        promoted.slot = 0; await request(s.put(promoted)); kept[bucket(promoted)]++;
+      }
+    }
+    await touch(s, directory);
+  }
+  async function indexedPage(s: IDBObjectStore, found: Row, order: EdHostDirectoryQuery['order'], check: () => void) {
+    check();
+    const path = found.path, picker = order === 'picker';
+    const groups = (picker ? [[0,'dir'],[0,'file'],[1,'dir'],[1,'file']] : [['dir'],['file']]).map(parts => {
+      const lo = [0, path, ...parts], hi = [...lo, []], range = IDBKeyRange.bound(lo, hi);
+      return { lo, hi, range, dir: parts.at(-1) === 'dir', start: 0, size: 0, next: 0, last: undefined as IDBValidKey | undefined };
+    });
+    const kept = found.retained ?? [0, 0, 0, 0], sizes = picker ? kept : [kept[0] + kept[2], kept[1] + kept[3]];
+    let count = 0;
+    for (let i = 0; i < sizes.length; i++) {
+      groups[i].start = count;
+      groups[i].size = sizes[i]; count += sizes[i];
+    }
+    const truncated = (found.total ?? 0) > count;
+    const checked = <T>(fn: (s: IDBObjectStore) => Promise<T>) => run(false, async s => {
+      const now = await get(s, path);
+      if (now?.id !== found.id || now.generation !== found.generation) throw stale();
+      return fn(s);
+    });
+    async function slice<T>(s: IDBObjectStore, offset: number, limit: number, names: boolean, check: () => void,
+      make: (r: string | Row, dir: boolean) => T) {
+      const index = s.index(order), out: T[] = [];
+      for (const g of groups) {
+        check();
+        const skip = Math.max(0, offset - g.start), n = Math.min(limit - out.length, g.size - skip);
+        if (n <= 0) continue;
+        let range = g.range;
+        if (skip && skip === g.next && g.last) range = IDBKeyRange.bound(g.last, g.hi, true);
+        else if (skip) {
+          const req = index.openKeyCursor(range), cursor = (await request(req))!;
+          cursor.advance(skip);
+          range = IDBKeyRange.bound((await request(req))!.key, g.hi);
+        }
+        const rows: (Row | string)[] = names ? await request(index.getAllKeys(range, n)) as string[] : await request(index.getAll(range, n));
+        for (const r of rows) out.push(make(r, g.dir));
+        const last = rows.at(-1)!, tail = typeof last === 'string' ? last : last.path;
+        g.next = skip + rows.length;
+        g.last = [...g.lo, basename(tail).toLowerCase(), tail];
+        if (out.length === limit) break;
+      }
+      check();
+      return out;
+    }
+    const asName = (path: string | Row, dir: boolean) => ({ name: basename(path as string), dir });
+    const asEntry = (r: string | Row) => ({ name: basename((r as Row).path), ...rowEntry(r as Row) });
+    let prefix = '';
+    if (picker && count) {
+      const index = s.index('completion'), range = IDBKeyRange.bound([0, path], [0, path, []]);
+      const ends = await Promise.all((['next','prev'] as const).map(d => request(index.openKeyCursor(range, d))));
+      prefix = commonPrefix((ends[0]!.key as IDBValidKey[])[2] as string, (ends[1]!.key as IDBValidKey[])[2] as string);
+    }
+    check();
+    const page: EdHostDirectoryPage = {
+      count, prefix,
+      names: (offset, limit, reg) => { const check = cancellation(reg); return checked(s => slice(s, offset, limit, true, check, asName)); },
+      read: (offset, limit, reg) => { const check = cancellation(reg); return checked(s => slice(s, offset, limit, false, check, asEntry)); },
+      offset: (name, dir) => checked(async s => {
+        const folded = name.toLowerCase(), full = join(path, name);
+        for (const g of groups) {
+          if (!g.size || dir !== undefined && dir !== g.dir || picker && g.lo[2] !== +name.startsWith('.')) continue;
+          const key = [...g.lo, folded, full], index = s.index(order);
+          if (await request(index.getKey(key)) === undefined) continue;
+          const n = await request(index.count(IDBKeyRange.bound(g.lo, key, false, true)));
+          return g.start + n;
+        }
+        return -1;
+      }),
+    };
+    return { entries: [], page, identity: found.id, truncated };
   }
   async function remove(s: IDBObjectStore, bytes: IDBObjectStore, path: string, recursive: boolean) {
     const found = await get(s, path);
@@ -132,6 +288,7 @@ function indexedFiles(db: IDBDatabase): Backend {
       } else if ((await children(s, path, 1)).length) return false;
     } else await request(bytes.delete(path));
     await request(s.delete(path));
+    await depart(s, found);
     return true;
   }
   return {
@@ -148,21 +305,23 @@ function indexedFiles(db: IDBDatabase): Backend {
       return { bytes: data, revision: found.id };
     }),
     write: (path, data, onlyNew) => run(true, async (s, bytes) => {
-      await dir(s, parent(path));
+      const directory = await dir(s, parent(path));
       const old = await get(s, path);
       if (old && onlyNew) throw occupied(path);
       if (old?.kind === 'dir') throw notFile(path);
       const value = row(path, 'file', data.byteLength);
+      if (old) value.slot = old.slot; else await admit(s, directory, value);
       await request(bytes.put(data, path));
       await request(s.put(value));
+      await touch(s, directory);
       return value.id;
     }),
     entry: path => run(false, async s => { const r = await get(s, path); return r ? rowEntry(r) : null; }),
-    list: (path, listed) => run(false, async s => {
+    list: (path, listed, _snapshots, query, register) => run(false, async s => {
       const found = await dir(s, path);
       if (listed && (found.id !== listed.entryRevision || (await get(s, parent(path)))?.id !== listed.parentIdentity)) throw stale();
-      const rows = await children(s, path, LIMIT + 1), truncated = rows.length > LIMIT;
-      if (truncated) rows.length = LIMIT;
+      if (query) return indexedPage(s, found, query.order, cancellation(register));
+      const truncated = (found.total ?? 0) > LIMIT, rows = await children(s, path, LIMIT);
       return { entries: rows.map(r => ({ name: basename(r.path), ...rowEntry(r) })), identity: found.id, truncated };
     }),
     remove: path => run(true, async (s, bytes) => {
@@ -178,9 +337,10 @@ function indexedFiles(db: IDBDatabase): Backend {
       const found = await get(s, from);
       if (listed && (found?.id !== listed.entryRevision || (await get(s, parent(from)))?.id !== listed.parentIdentity)) throw stale();
       if (!found) throw absent(from);
-      await dir(s, parent(to));
       if (await get(s, to)) throw occupied(to);
       const moving = found.kind === 'dir' ? [found, ...await descendants(s, from)] : [found];
+      if (move) { await request(s.delete(from)); await depart(s, found); }
+      const dest = await dir(s, parent(to));
       for (const item of moving) {
         const path = to + item.path.slice(from.length);
         if (item.kind === 'file') {
@@ -189,14 +349,20 @@ function indexedFiles(db: IDBDatabase): Backend {
           await request(bytes.add(data, path));
           if (move) await request(bytes.delete(item.path));
         }
-        await request(s.add({ ...item, path, parent: parent(path), id: move && item.kind === 'file' ? item.id : token() }));
-        if (move) await request(s.delete(item.path));
+        const copy = { ...item, ...indexFields(path, item.kind), path, parent: parent(path), id: move && item.kind === 'file' ? item.id : token() };
+        if (item === found) await admit(s, dest, copy);
+        await request(s.add(copy));
+        if (move && item !== found) await request(s.delete(item.path));
       }
+      await touch(s, dest);
     }),
     mkdir: path => run(true, async s => {
-      await dir(s, parent(path));
+      const directory = await dir(s, parent(path));
       if (await get(s, path)) throw occupied(path);
-      await request(s.add(row(path, 'dir')));
+      const added = row(path, 'dir');
+      await admit(s, directory, added);
+      await request(s.add(added));
+      await touch(s, directory);
     }),
   };
 }
@@ -207,6 +373,92 @@ type Handle = FileSystemDirectoryHandle | FileSystemFileHandle;
 const isDir = (h: Handle): h is FileSystemDirectoryHandle => h.kind === 'directory';
 const directoryEntries = (dir: FileSystemDirectoryHandle) =>
   (dir as FileSystemDirectoryHandle & { entries(): AsyncIterableIterator<[string, Handle]> }).entries();
+interface HandleName extends Name { folded: string; handle: Handle }
+async function handleEntry(h: Handle, snapshots?: boolean): Promise<Entry> {
+  if (isDir(h)) return { ...dirEntry(), handle: h };
+  const f = await h.getFile();
+  return { ...fileEntry(f.size, f.lastModified), handle: h, snapshot: snapshots ? f : undefined };
+}
+function lowerBound(n: number, before: (i: number) => boolean) {
+  let lo = 0, hi = n;
+  while (lo < hi) { const mid = (lo + hi) >>> 1; if (before(mid)) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+// FileSystemDirectoryHandle has no ordered cursor. Index names and handles as they
+// arrive (never a whole-directory sort on the editor frame). Capped leaf arrays
+// also keep a reverse-ordered directory from shifting quadratic numbers of names.
+class HandleIndex {
+  readonly leaves: HandleName[][] = [[]];
+  count = 0;
+  prefix = '';
+  readonly picker: boolean;
+  constructor(picker: boolean) { this.picker = picker; }
+  private position(name: string, dir: boolean, folded: string) {
+    const hidden = name.startsWith('.');
+    const before = (e: HandleName) => {
+      if (this.picker && e.name.startsWith('.') !== hidden) return hidden;
+      return e.dir !== dir ? e.dir : e.folded < folded || e.folded === folded && e.name < name;
+    };
+    const b = lowerBound(this.leaves.length - 1, i => before(this.leaves[i].at(-1)!)), leaf = this.leaves[b];
+    return { b, leaf, i: lowerBound(leaf.length, j => before(leaf[j])) };
+  }
+  add(e: HandleName) {
+    const { b, leaf, i } = this.position(e.name, e.dir, e.folded);
+    leaf.splice(i, 0, e);
+    if (leaf.length > 128) this.leaves.splice(b + 1, 0, leaf.splice(64));
+    if (this.picker && (!this.count || this.prefix)) {
+      const k = completionKey(e.name, e.dir);
+      this.prefix = this.count ? commonPrefix(this.prefix, k) : k;
+    }
+    this.count++;
+  }
+  private *range(offset: number, limit: number) {
+    for (const leaf of this.leaves) {
+      if (offset >= leaf.length) { offset -= leaf.length; continue; }
+      for (let i = offset; i < leaf.length; i++) { if (limit-- <= 0) return; yield leaf[i]; }
+      offset = 0;
+    }
+  }
+  page(materialize: (entry: HandleName) => Promise<Entry>, valid?: () => void): EdHostDirectoryPage {
+    const cache = new Map<HandleName, EdRemoteEntry>();
+    return {
+      count: this.count, prefix: this.prefix,
+      names: async (offset, limit, reg) => {
+        cancellation(reg)(); valid?.();
+        return Array.from(this.range(offset, limit), ({ name, dir }) => ({ name, dir }));
+      },
+      read: (offset, limit, reg) => {
+        const check = cancellation(reg);
+        return serial(async () => {
+          valid?.(); check();
+          const out: EdRemoteEntry[] = [];
+          for (const e of this.range(offset, limit)) {
+            let entry = cache.get(e);
+            if (!entry) {
+              entry = { name: e.name, ...await materialize(e) };
+              check(); cache.set(e, entry);
+            }
+            out.push(entry);
+          }
+          return out;
+        });
+      },
+      offset: async (name, dir) => {
+        valid?.();
+        const folded = name.toLowerCase();
+        for (let d = dir ?? true; ; d = false) {
+          const { b, leaf, i } = this.position(name, d, folded);
+          if (leaf[i]?.name === name && leaf[i].dir === d) {
+            let offset = i;
+            for (let j = 0; j < b; j++) offset += this.leaves[j].length;
+            return offset;
+          }
+          if (!d || dir !== undefined) return -1;
+        }
+      },
+    };
+  }
+}
 const view = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => bytes.buffer instanceof ArrayBuffer
   ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
 async function digest(bytes: Uint8Array<ArrayBuffer>) {
@@ -376,26 +628,37 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     },
     async entry(path, snapshots) {
       const h = await locate(path);
-      if (!h) return null;
-      if (isDir(h)) return { ...dirEntry(), handle: h };
-      const f = await h.getFile();
-      return { ...fileEntry(f.size, f.lastModified), handle: h, snapshot: snapshots ? f : undefined };
+      return h && handleEntry(h, snapshots);
     },
-    async list(path, listed, snapshots) {
+    async list(path, listed, snapshots, query, register) {
+      const check = cancellation(register);
+      check();
       const handle = listed?.parentHandle ? await listedChild(path, listed) : await dir(path), old = dirs.get(path);
       if (!isDir(handle) || listed && (!listed.handle || !await listed.handle.isSameEntry(handle))) throw stale();
       const identity = old && await old.handle.isSameEntry(handle) ? old.id : token();
       dirs.set(path, { handle, id: identity });
       const entries: Listing['entries'] = [];
-      let truncated = false;
+      const index = query && new HandleIndex(query.order === 'picker');
+      let raw = 0, truncated = false, deadline = performance.now() + 4;
       for await (const [name, h] of directoryEntries(handle)) {
+        if (raw++ === LIMIT) { truncated = true; break; }
+        if (!(raw & 31) && performance.now() >= deadline) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          setTimeout(resolve, 0); await promise;
+          deadline = performance.now() + 4;
+        }
+        check();
         if (!component(name)) continue;
-        if (entries.length >= LIMIT) { truncated = true; break; }
-        if (isDir(h)) entries.push({ name, ...dirEntry(), handle: h });
-        else try { const f = await h.getFile(); entries.push({ name, ...fileEntry(f.size, f.lastModified), handle: h, snapshot: snapshots ? f : undefined }); }
+        if (index) { index.add({ name, folded: name.toLowerCase(), dir: isDir(h), handle: h }); continue; }
+        try { entries.push({ name, ...await handleEntry(h, snapshots) }); }
         catch (e) { if (!missing(e)) throw e; }
       }
-      return { entries, identity, truncated, parentHandle: handle };
+      check();
+      const page = index?.page(async e => {
+        try { return await handleEntry(e.handle, snapshots); }
+        catch (error) { if (missing(error)) throw stale(); throw error; }
+      });
+      return { entries, identity, truncated, page, parentHandle: handle };
     },
     async remove(path) {
       const at = await locate(parent(path));
@@ -541,8 +804,16 @@ const pickers = globalThis as typeof globalThis & {
   showOpenFilePicker?: (options: { multiple: boolean }) => Promise<FileSystemFileHandle[]>;
   showDirectoryPicker?: (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
 };
-const mounts = new Map<string, { handle: Handle; store: Backend }>();
+const mounts = new Map<string, HandleName & { store: Backend }>();
+const mountIndexes = { dired: new HandleIndex(false), picker: new HandleIndex(true) };
 const deviceIdentity = token();
+async function grantEntry(e: HandleName, snapshots?: boolean) {
+  try { return await handleEntry(e.handle, snapshots); }
+  catch (error) {
+    if (!missing(error) && !named(error, 'NotAllowedError') && !named(error, 'SecurityError')) throw error;
+    return e.dir ? dirEntry() : fileEntry(0, 0);
+  }
+}
 function mountPath(path: string) {
   const end = path.indexOf('/', DEVICE.length + 1);
   return end < 0 ? path : path.slice(0, end);
@@ -588,15 +859,21 @@ async function use<T>(action: string, p: string, fn: (s: Backend, path: string) 
     return serial(async () => fn(await store(path), path));
   });
 }
+function checkTransferStore(src: string, dst: string) {
+  if (device(src) !== device(dst) || (device(src) && mountPath(src) !== mountPath(dst)))
+    throw new Error('Moves and copies must stay within Browser files or one granted device directory');
+}
+async function checkTransfer(src: string, dst: string) {
+  checkTransferStore(src, dst);
+  writable(src); writable(dst);
+  if (src === dst) throw occupied(dst);
+  if (beneath(dst, src)) throw new Error('Cannot place an entry inside itself');
+  await allowWrite(dst);
+}
 async function transfer(from: string, to: string, move: boolean, listed?: EdListedFile) {
   const src = resolve(from), dst = resolve(to);
   return operation(`${move ? 'Move' : 'Copy'} ${src} to ${dst}`, async () => {
-    writable(src); writable(dst);
-    if (device(src) !== device(dst) || (device(src) && mountPath(src) !== mountPath(dst)))
-      throw new Error('Moves and copies must stay within Browser files or one granted device directory');
-    if (src === dst) throw occupied(dst);
-    if (beneath(dst, src)) throw new Error('Cannot place an entry inside itself');
-    await allowWrite(dst);
+    await checkTransfer(src, dst);
     return serial(async () => (await store(src)).transfer(src, dst, move, listed));
   });
 }
@@ -630,13 +907,15 @@ async function pick(kind: Kind) {
     const suffix = `~${token()}`;
     const id = ext > 0 ? name.slice(0, ext) + suffix + name.slice(ext) : name + suffix;
     const path = join(DEVICE, id);
-    mounts.set(path, { handle: chosen, store: handleFiles(chosen, path, false) });
+    const m = { name: id, dir: isDir(chosen), folded: id.toLowerCase(), handle: chosen, store: handleFiles(chosen, path, false) };
+    mounts.set(path, m);
+    if (mounts.size <= LIMIT) { mountIndexes.dired.add(m); mountIndexes.picker.add(m); }
     return path;
   });
 }
 
 const files: EdHostAsyncFiles = {
-  resolve,
+  resolve, checkTransferStore,
   label(path) {
     const p = resolve(path);
     if (p === BROWSER) return 'Browser files';
@@ -652,27 +931,38 @@ const files: EdHostAsyncFiles = {
     if (resolve(p) === DEVICE) return Promise.resolve(dirEntry());
     return use('Inspect', p, (s, path) => s.entry(path));
   },
-  async list(p, listed, snapshots) {
+  async list(p, listed, snapshots, query, register) {
     const dir = p === null ? BROWSER : resolve(p), home = device(dir) ? DEVICE : BROWSER;
     if (dir === DEVICE) {
       return operation('List device grants', () => serial(async () => {
         const entries: Listing['entries'] = [];
-        for (const [path, m] of mounts) {
-          if (entries.length >= LIMIT) break;
-          let e: EdFileEntry | null;
-          try { e = await m.store.entry(path, snapshots); }
-          catch (error) {
-            if (!missing(error) && !named(error, 'NotAllowedError') && !named(error, 'SecurityError')) throw error;
-            e = isDir(m.handle) ? dirEntry() : fileEntry(0, 0);
-          }
-          if (e) entries.push({ name: basename(path), ...e });
+        const size = mounts.size, truncated = size > LIMIT;
+        if (query) {
+          cancellation(register)();
+          const page = mountIndexes[query.order].page(e => grantEntry(e, snapshots), () => { if (mounts.size !== size) throw stale(); });
+          return { dir, home, entries, identity: deviceIdentity, truncated, page };
         }
-        return { dir, home, entries, identity: deviceIdentity, truncated: mounts.size > LIMIT };
+        for (const m of mounts.values()) {
+          entries.push({ name: m.name, ...await grantEntry(m, snapshots) });
+          if (entries.length === LIMIT) break;
+        }
+        return { dir, home, entries, identity: deviceIdentity, truncated };
       }));
     }
-    return use('List', dir, async (s, path) => ({ dir, home, ...await s.list(path, listed, snapshots) }));
+    return use('List', dir, async (s, path) => ({ dir, home, ...await s.list(path, listed, snapshots, query, register) }));
   },
   remove: p => use('Remove', p, (s, path) => s.remove(path), 'edit'),
+  async preflight(op, from, to) {
+    const src = resolve(from);
+    if (op === 'delete') { writable(src); await allowWrite(src); return; }
+    const dst = resolve(to!);
+    await operation(`Check ${src} to ${dst}`, async () => {
+      await checkTransfer(src, dst);
+      const s = await store(dst);
+      if ((await s.entry(parent(dst)))?.kind !== 'dir') throw notDir(parent(dst));
+      if (await s.entry(dst)) throw occupied(dst);
+    });
+  },
   async removeAt(p, identity, name, recursive, listed) {
     if (!component(name)) throw new Error('Expected one valid name from the directory listing');
     const path = resolve(p);

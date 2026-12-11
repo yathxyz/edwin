@@ -217,7 +217,7 @@ impl<'a> Target<'a> {
         if !self.for_export { return Ok(()) }
         let wanted = self.name.to_str().ok_or_else(|| Error::other("non-Unicode export target"))?.to_uppercase();
         let mut exact = false;
-        self.dir.each_name(|entry| {
+        self.dir.each_name(|entry, _| {
             if entry == self.name {
                 exact = true;
             } else if entry.to_str().is_some_and(|s| s.chars().flat_map(char::to_uppercase).eq(wanted.chars())) {
@@ -361,17 +361,64 @@ impl<'a> Target<'a> {
     }
 }
 
-pub(crate) fn list_dired(path: &Path, expected: Option<&str>, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<String> {
-    let dir = Dir::open(path)?;
-    let id = dir.dired_stamp()?;
-    if expected.is_some_and(|s| s != id) { return Err(changed()) }
-    let mut count = 0;
-    dir.each_name(|n| {
-        if n != "." && n != ".." { visit(n)?; count += 1; }
-        Ok(count <= 10_000) // send one overflow name so Dired reports a truncated listing
-    })?;
-    Ok(id)
+pub(crate) struct DiredDirectory {
+    dir: Dir,
+    pub(crate) identity: String,
 }
+
+pub(crate) struct DiredRow {
+    pub(crate) kind: &'static str,
+    pub(crate) revision: String,
+    pub(crate) size: u64,
+    pub(crate) mtime: f64,
+    pub(crate) mode: i32,
+    pub(crate) target: Option<std::ffi::OsString>,
+    pub(crate) referent: Option<String>,
+    pub(crate) dir: bool,
+}
+
+impl DiredDirectory {
+    pub(crate) fn open(path: &Path, expected: Option<&str>) -> io::Result<Self> {
+        let dir = Dir::open(path)?;
+        let identity = dir.dired_stamp()?;
+        if expected.is_some_and(|id| id != identity) { return Err(Error::other("Listed directory changed; refresh Dired")) }
+        Ok(Self { dir, identity })
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        if self.dir.dired_stamp()? != self.identity { return Err(Error::other("Listed directory changed; refresh Dired")) }
+        Ok(())
+    }
+
+    /// Read one overflow name to distinguish exactly-full from truncated, but never
+    /// inspect it. Count directory entries, not just entries with readable metadata.
+    pub(crate) fn scan(&self, limit: usize, mut visit: impl FnMut(&OsStr, Option<&'static str>) -> io::Result<()>) -> io::Result<bool> {
+        let mut count = 0;
+        let mut truncated = false;
+        self.dir.each_name(|name, kind| {
+            if name == "." || name == ".." { return Ok(true) }
+            if count == limit { truncated = true; return Ok(false) }
+            count += 1;
+            visit(name, kind)?;
+            Ok(true)
+        })?;
+        Ok(truncated)
+    }
+
+    pub(crate) fn key(&self, name: &OsStr, hint: Option<&'static str>) -> io::Result<(&'static str, bool)> {
+        let kind = match hint { Some(kind) => kind, None => self.dir.kind_at(name, false)? };
+        Ok((kind, kind == "link" && self.dir.kind_at(name, true).ok() == Some("dir")))
+    }
+
+    pub(crate) fn row(&self, name: &OsStr) -> io::Result<DiredRow> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(Error::new(ErrorKind::InvalidInput, "expected one directory entry name"));
+        }
+        self.dir.dired_row(name)
+    }
+}
+
+pub(crate) use platform::dired_entry;
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn check_listed(path: &Path, parent: &str, entry: &str) -> io::Result<()> {
@@ -580,12 +627,43 @@ mod tests {
     fn dired_compares_the_open_directory_before_exposing_names() {
         let dir = test_directory("listed-directory");
         fs::write(dir.join("note"), "").unwrap();
-        assert!(list_dired(&dir, Some("another directory"), |_| panic!("unexpected listing")).is_err());
+        assert!(DiredDirectory::open(&dir, Some("another directory")).is_err());
+        let source = DiredDirectory::open(&dir, None).unwrap();
         let mut names = Vec::new();
-        let id = list_dired(&dir, None, |n| { names.push(n.to_owned()); Ok(()) }).unwrap();
+        source.scan(10, |n, _| { names.push(n.to_owned()); Ok(()) }).unwrap();
         assert_eq!(names, [std::ffi::OsString::from("note")]);
-        assert!(list_dired(&dir, Some(&id), |_| Ok(())).is_ok());
+        assert!(DiredDirectory::open(&dir, Some(&source.identity)).is_ok());
+        drop(source);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dired_limits_raw_names_before_inspecting_an_overflow_entry() {
+        let dir = test_directory("listed-cap");
+        for n in 0..4 { fs::write(dir.join(n.to_string()), "").unwrap(); }
+        let source = DiredDirectory::open(&dir, None).unwrap();
+        let mut count = 0;
+        assert!(source.scan(2, |_, _| { count += 1; Ok(()) }).unwrap());
+        assert_eq!(count, 2);
+        assert!(!source.scan(4, |_, _| Ok(())).unwrap());
+        drop(source);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dired_page_metadata_comes_from_the_checked_parent_not_its_replacement() {
+        let root = test_directory("listed-parent-swap");
+        let path = root.join("tree");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("note"), b"old").unwrap();
+        let source = DiredDirectory::open(&path, None).unwrap();
+        fs::rename(&path, root.join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("note"), b"replacement").unwrap();
+        assert_eq!(source.row(OsStr::new("note")).unwrap().size, 3);
+        assert!(DiredDirectory::open(&path, Some(&source.identity)).is_err());
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn observe(path: &Path) -> DiskRead<()> {

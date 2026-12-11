@@ -36,6 +36,11 @@ const resolve = (n: string) => {
 };
 const truename = (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch (e2) { return p; } } };
 const directoryId = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.ctimeNs}`;
+type ListedGuard = { parentIdentity: string; entryRevision: string };
+function checkListed(src: string, guard?: ListedGuard) {
+  if (guard && (directoryId(fs.statSync(path.dirname(src), { bigint: true })) !== guard.parentIdentity ||
+      directoryId(fs.lstatSync(src, { bigint: true })) !== guard.entryRevision)) throw new Error('Listed directory changed');
+}
 const files = {
   resolve, truename, cwd: CWD,
   label: (p: string) => (p.startsWith(CWD + '/') ? p.slice(CWD.length + 1) : p.startsWith(HOME + '/') ? '~/' + p.slice(HOME.length + 1) : p),
@@ -74,10 +79,16 @@ const files = {
       if (e.kind === 'link') { e.target = fs.readlinkSync(p); try { if (fs.statSync(p).isDirectory()) e.dir = true; } catch (err) { /* dangling */ } }
       return e;
     },
-    names: (d: string) => { readdirs++; return fs.readdirSync(d); },
-    list(d: string) {
+    names(d: string, limit = Infinity) {
+      readdirs++;
+      const entries: string[] = [], directory = fs.opendirSync(d, { bufferSize: 1 });
+      try { let e; while (entries.length < limit && (e = directory.readSync())) entries.push(e.name); }
+      finally { directory.closeSync(); }
+      return entries;
+    },
+    list(d: string, _listed?: unknown, _spelling?: string, limit?: number) {
       const identity = directoryId(fs.lstatSync(d, { bigint: true }));
-      return { names: this.names(d), identity };
+      return { names: this.names(d, limit), identity };
     },
     async readListed(p: string, expected: { parentIdentity: string; entryRevision: string; referent?: string }) {
       const fd = fs.openSync(p, 'r');
@@ -89,12 +100,26 @@ const files = {
         return { rope: new (Ed.E.current.rope.constructor)(text), format, revision: expected.referent };
       } finally { fs.closeSync(fd); }
     },
-    rename: (src: string, dst: string) => fs.renameSync(src, dst),
-    copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true }),
-    removeAt(dir: string, identity: string, name: string, recursive: boolean) {
+    preflight(op: string, src: string, dst: string | null, guard: ListedGuard) {
+      checkListed(src, guard);
+      if (op !== 'copy') fs.accessSync(path.dirname(src), fs.constants.W_OK | fs.constants.X_OK);
+      else if (!fs.lstatSync(src).isSymbolicLink()) fs.accessSync(src, fs.constants.R_OK);
+      if (dst !== null) fs.accessSync(path.dirname(dst), fs.constants.W_OK | fs.constants.X_OK);
+    },
+    rename(src: string, dst: string, guard?: ListedGuard) {
+      checkListed(src, guard);
+      if (fs.lstatSync(dst, { throwIfNoEntry: false })) throw new Error('destination exists');
+      fs.renameSync(src, dst);
+    },
+    copy(src: string, dst: string, guard?: ListedGuard) {
+      checkListed(src, guard);
+      fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
+    },
+    removeAt(dir: string, identity: string, name: string, recursive: boolean, guard?: ListedGuard) {
       const st = fs.lstatSync(dir, { bigint: true });
       if (!st.isDirectory() || directoryId(st) !== identity) throw new Error('Listed directory changed');
       const p = path.join(dir, name);
+      checkListed(p, guard);
       if (!fs.lstatSync(p).isDirectory()) fs.unlinkSync(p);
       else if (recursive) fs.rmSync(p, { recursive: true });
       else {
@@ -319,6 +344,89 @@ test(`${mode}: a stale second mark refuses the batch without deleting the first`
   assert.equal(fs.readFileSync(at('stale-marks/a'), 'utf8'), 'x\n');
 });
 
+for (const key of ['C', 'R']) test(`${mode}: ${key} preflights the occupied second destination`, async () => {
+  const dir = `batch-${key}`;
+  put(`${dir}/a`, 'first'); put(`${dir}/b`, 'second'); put(`${dir}/out/b`, 'occupied');
+  await dired(dir);
+  goTo('a'); await keys('m m');
+  const b = cur(), stream = ev('dired--stream'), ver = b.ver, pt = b.pt;
+  await keys(key); await type('out/'); await keys('RET');
+  assert.equal(cur(), b); assert.equal(ev('dired--stream'), stream); assert.equal(b.ver, ver); assert.equal(b.pt, pt);
+  assert.deepEqual(ev('(list->vector (map (lambda (e) (vector-ref e 0)) (dired-targets)))'), ['a', 'b']);
+  assert.deepEqual(fs.readdirSync(at(`${dir}/out`)), ['b']);
+  assert.equal(fs.readFileSync(at(`${dir}/out/b`), 'utf8'), 'occupied');
+  assert.deepEqual(fs.readdirSync(at(dir)).sort(), ['a', 'b', 'out']);
+  assert.match(messages(), /destination exists/);
+});
+
+test(`${mode}: a local listing cannot use an unrelated edwind destination as a local path`, async () => {
+  const src = 'batch-store', dst = at('other/served-destination');
+  put(`${src}/report`, 'source');
+  await dired(src); goTo('report');
+  const started = Ed.sync.started, served = Ed.hooks.servedPath;
+  try {
+    Ed.sync.started = true; Ed.hooks.servedPath = (p: string) => p.startsWith(at('other/'));
+    await assert.rejects(Ed.callWithEditorIO(L.intern('dired--batch'), [cur(), ev('dired--stream'), ev('(dired-targets)'),
+      'Copy', 'Copied', L.intern('copy'), dst, false]), /different file store/);
+    assert.equal(fs.existsSync(dst), false);
+  } finally { Ed.sync.started = started; Ed.hooks.servedPath = served; }
+});
+
+test(`${mode}: a queued quit between copies reports the completed destination`, async () => {
+  const dir = 'batch-quit';
+  fs.mkdirSync(at(`${dir}/out`), { recursive: true }); put(`${dir}/a`); put(`${dir}/b`);
+  await dired(dir);
+  const copy = files.tree.copy, before = messages().length;
+  files.tree.copy = (src, dst, guard) => {
+    copy(src, dst, guard);
+    if (path.basename(src) === 'a') Ed.feedKey('C-g', true);
+  };
+  try { goTo('a'); await keys('m m C'); await type('out/'); await keys('RET'); }
+  finally { files.tree.copy = copy; }
+  assert.deepEqual(fs.readdirSync(at(`${dir}/out`)), ['a']);
+  assert.match(messages().slice(before), /Copied 1 of 2: a -> ~\/batch-quit\/out\/a\n/);
+  assert.deepEqual(L.evalText('(list->vector (map (lambda (e) (vector-ref e 0)) (dired-targets)))'), ['b']);
+});
+
+test(`${mode}: a late copy refusal reports exact completions and marks only the remaining files`, async () => {
+  const dir = 'batch-refusal';
+  fs.mkdirSync(at(`${dir}/out`), { recursive: true });
+  for (const name of ['a', 'b', 'c']) put(`${dir}/${name}`, name);
+  await dired(dir);
+  const before = messages().length, copy = files.tree.copy, attempted: string[] = [];
+  let announced = '';
+  files.tree.copy = (src, dst, guard) => {
+    if (!attempted.length) announced = messages().slice(before);
+    attempted.push(path.basename(src));
+    if (path.basename(src) === 'b') throw new Error('injected refusal');
+    copy(src, dst, guard);
+  };
+  try { goTo('a'); await keys('m m m C'); await type('out/'); await keys('RET'); }
+  finally { files.tree.copy = copy; }
+  assert.deepEqual(attempted, ['a', 'b']);
+  assert.deepEqual(fs.readdirSync(at(`${dir}/out`)), ['a']);
+  assert.match(announced, /one at a time.*stop at the first refusal/i);
+  assert.match(announced, /a -> ~\/batch-refusal\/out\/a.*b -> ~\/batch-refusal\/out\/b.*c -> ~\/batch-refusal\/out\/c/);
+  const after = messages().slice(before);
+  assert.match(after, /Copied 1 of 3: a -> ~\/batch-refusal\/out\/a\n/);
+  assert.match(after, /injected refusal/);
+  assert.deepEqual(L.evalText('(list->vector (map (lambda (e) (vector-ref e 0)) (dired-targets)))'), ['b', 'c']);
+});
+
+for (const answer of ['no', 'C-g']) test(`${mode}: ${answer} stops a sequential deletion at its first refusal`, async () => {
+  const dir = `batch-delete-${answer}`;
+  fs.mkdirSync(at(`${dir}/a`), { recursive: true }); put(`${dir}/b/keep`); put(`${dir}/c`);
+  await dired(dir);
+  const before = messages().length;
+  goTo('a'); await keys('d d d x'); await keys('y');
+  assert.match(E.mini.prompt, /b is not empty/);
+  if (answer === 'no') { await type(answer); await keys('RET'); }
+  else await keys('C-g');
+  assert.deepEqual(fs.readdirSync(at(dir)).sort(), ['b', 'c']);
+  assert.deepEqual(L.evalText('(list->vector (map (lambda (e) (vector-ref e 0)) (dired-flagged)))'), ['b', 'c']);
+  assert.match(messages().slice(before), /Deleted 1 of 3: a\n/);
+});
+
 test(`${mode}: even an unchanged hard link in a substituted directory is not the listed route`, async () => {
   put('swap/in/a'); fs.mkdirSync(at('swap/other')); fs.linkSync(at('swap/in/a'), at('swap/other/a'));
   await Ed.callWithEditorIO(L.intern('dired'), [at('swap/in')]);
@@ -359,18 +467,35 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
   const source = coreSource('host-native', new URL('../native/js', import.meta.url).pathname).text;
   const mock = (windows: boolean, cwd: string, realpath: (p: string) => string) => {
     const folders = new Map([['C:/', ['work']], ['C:/work', []], ['//box/share/', ['room']], ['//box/share/room', []]]);
-    const treeList = (d: string, spelling?: string, parent?: string, entry?: string, referent?: string) => {
+    type Reply = (batch: unknown[] | null, status?: unknown) => void;
+    const treeScan = (d: string, namesOnly: boolean, receive: Reply,
+      spelling?: string, parent?: string, entry?: string, referent?: string) => {
       const names = folders.get(d);
       assert.ok(names, `expected normalized directory, got ${d}`);
       if (spelling !== undefined) {
         const [p, children] = [...folders].find(([p, names]) => names.some(n => p.replace(/\/$/, '') + '/' + n === spelling)) ?? [];
         assert.ok(children && parent === p && entry === spelling && referent === d, 'checked directory identity');
       }
-      return { names, identity: d };
+      receive(namesOnly ? names : names.map(name => ({ name, kind: 'dir' })));
+      receive(null, { dir: realpath(d), identity: d, truncated: false });
+      return 1;
     };
     const ctx = vm.createContext({ __n: {
       windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
-      realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', revision: p, mode: 0o755, size: 0, mtime: 0 } : null,
+      realpath, treeScan,
+      treeRows(d: string, id: string, names: string[], receive: Reply) {
+        assert.equal(d, id);
+        receive(names.map(name => ({ name, kind: 'dir', revision: d.replace(/\/$/, '') + '/' + name, size: 0, mode: 0o755, mtime: 0 })));
+        receive(null, null); return 2;
+      },
+      treeMtime: (_d: string, receive: Reply) => { receive(null, 0); return 3; },
+      treeProbe(d: string, name: string, receive: Reply) {
+        const path = d.replace(/\/$/, '') + '/' + name;
+        receive(null, { dir: realpath(d), identity: d, entry: folders.has(path) ?
+          { kind: 'dir', revision: path, size: 0, mode: 0o755, mtime: 0 } : null });
+        return 4;
+      },
+      cancelFileIo() {}, lstat: (p: string) => folders.has(p) ? { kind: 'dir', revision: p, mode: 0o755, size: 0, mtime: 0 } : null,
       moduleSuffix: () => null, edwind: () => null,
     } });
     vm.runInContext(source, ctx);
@@ -436,8 +561,8 @@ test('a Dired rename carries the visited revision but does not accept disk chang
   const checked = checkedLocalFiles(CWD, globalThis.EdFileCodec), oldHostFiles = Ed.host.files;
   const guarded = { ...files, ...checked, resolve, truename, label: files.label, tree: {
     ...files.tree,
-    rename(src: string, dst: string) {
-      fs.renameSync(src, dst);
+    rename(src: string, dst: string, guard?: ListedGuard) {
+      files.tree.rename(src, dst, guard);
       if (path.basename(src) === 'racing.txt') fs.writeFileSync(dst, 'external\n');
     },
   } };

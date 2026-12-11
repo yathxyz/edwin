@@ -107,7 +107,7 @@ test('directory following compares backend snapshots, not the rows Scheme choose
   const b = call('get-buffer-create', 'file tree watch');
   const changes: { path: string; type: number }[] = [];
   Ed.host.files = { cwd: root, resolve: path.resolve, truename: fs.realpathSync, stamp: () => null,
-    tree: { names: fs.readdirSync, list: (p: string) => ({ names: fs.readdirSync(p), identity: null }),
+    tree: { names: (p: string) => fs.readdirSync(p), list: (p: string) => ({ names: fs.readdirSync(p), identity: null }),
       entry: (p: string) => { const s = fs.lstatSync(p); return { kind: s.isDirectory() ? 'dir' : 'file', mtime: s.mtimeMs, mode: s.mode, size: s.size }; } } };
   try {
     const local = call('file-backend', false), listing = await io('file-list-directory', local, root);

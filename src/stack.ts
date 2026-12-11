@@ -971,7 +971,7 @@ Ed.grepView = spec => {
       active = { limit, ms, resolve: answer.resolve, reject: answer.reject };
       demand.resolve(active);
       job ??= start();
-      return Ed.jobs.waitFor(answer.promise, () => job?.cancel());
+      return answer.promise; // The waiting stream owns C-g and closes this job.
     },
   };
   grepActions.set(source, { preview, visit });

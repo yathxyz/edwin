@@ -75,7 +75,8 @@ interface EdJobs {
 }
 interface EdApi {
   jobs: EdJobs;
-  takeQueuedQuit(): boolean;
+  onForegroundQuit(quit: () => boolean, owner: EdFrameState): () => void;
+  takeQueuedQuit(frame?: EdFrameState): boolean;
 }
 interface EdPoolApi {
   runSchemeJob(thunk: SchemeProcedure | SchemeParam, ctx: EdJobContext): Promise<SchemeValue>;

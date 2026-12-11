@@ -11,6 +11,9 @@ function entry(name: string) {
     handle: { id, isSameEntry: async (other: { id: string }) => other.id === id } };
 }
 const host = Object.assign(createHost({ workers: false }), { asyncFiles: {
+  checkTransferStore(src: string, dst: string) {
+    if (src.split('/')[1] !== dst.split('/')[1]) throw new Error('different file store');
+  },
   resolve: (p: string) => p, label: (p: string) => p, entry: async (p: string) => entry(p.split('/').pop()!),
   list: async (dir: string) => ({ dir, home: '/device', identity: 'fixture', parentHandle: entry(dir.split('/').pop()!).handle,
     entries: names.map(entry) }),
@@ -59,4 +62,16 @@ test('refresh keeps point and restores actual page starts instead of a fixed-wid
   cap = 4; await call('dired-previous-page'); assert.deepEqual(page(), third.slice(0, 2));
   await call('dired-previous-page'); assert.deepEqual(page(), second);
   await call('dired-previous-page'); assert.deepEqual(page(), first);
+});
+
+test('a Browser files batch refuses a device destination before probing it', async () => {
+  const dst = '/device/fixture/inbox', inspect = host.asyncFiles.entry;
+  let probes = 0;
+  host.asyncFiles.entry = p => { if (p === dst) probes++; return inspect(p); };
+  try {
+    await call('dired', '/browser/source');
+    await assert.rejects(call('dired--batch', Ed.E.current, L.evalText('dired--stream'), L.call('dired-targets', []),
+      'Copy', 'Copied', L.intern('copy'), dst, false), /different file store/);
+    assert.equal(probes, 0);
+  } finally { host.asyncFiles.entry = inspect; }
 });

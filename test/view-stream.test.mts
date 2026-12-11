@@ -74,3 +74,76 @@ for (const mode of ['direct', 'gen'] as const) test(`view stream page transactio
     await assert.rejects(next(local), /closed|current/i, 'losing an established session cancels its views');
   } finally { gate.resolve(); b.destroy(); if (Ed.frameLive(a)) a.destroy(); }
 });
+
+for (const mode of ['direct', 'gen'] as const) {
+  test(`exact page budgets clamp before conversion (${mode})`, async () => {
+    const { Ed, L, EdHost } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const calls: unknown[] = [];
+    Ed.jobsView = () => ({ async read(n: number, ms: number) {
+      calls.push([n, ms]); return { rows: [[1, 1, 'ok']], done: true };
+    }, close() {} });
+    const stream = L.call('view-stream-open', [Ed.E.current, [L.intern('jobs')]]);
+    const next = (n: unknown, ms: unknown) => Ed.callWithEditorIO(L.intern('view-stream-next'), [stream, n, ms]);
+    try {
+      for (const bad of [0n, -(1n << 100n), 1.25, Infinity]) await assert.rejects(next(1, bad));
+      const [[row]] = await next(1n << 100n, 1n << 200n);
+      assert.equal(row[2], 'ok'); assert.deepEqual(calls, [[64, 4]]);
+    } finally { L.call('view-stream-close!', [stream]); }
+  });
+
+  test(`a suspended page finishes in its frame without selecting it (${mode})`, async () => {
+    const { Ed, L, EdHost } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const make = (name: string) => Ed.makeFrame(null, { buffer: Ed.getBufferCreate(name),
+      backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    const a = make('frame A page'), b = make('frame B page');
+    const read = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    let closed = 0;
+    Ed.jobsView = () => ({ async read() { read.resolve(); await finish.promise;
+      return { rows: [[1, 1, 'A']], done: true }; }, close() { closed++; } });
+    L.evalText('(define (read-in-owner s) (let ((p (view-stream-next s 1 4))) (message "Page A") (vector (selected-frame) (current-buffer) p)))');
+    try {
+      Ed.selectFrame(a);
+      const stream = L.call('view-stream-open', [a, [L.intern('jobs')]]);
+      const result = Ed.callWithEditorIO(L.intern('read-in-owner'), [stream]);
+      await read.promise; Ed.selectFrame(b);
+      assert.throws(() => Ed.viewStreams.next(stream, 1, 4));
+      finish.resolve();
+      const [owner, buffer, [[row]]] = await result;
+      assert.equal(owner, a); assert.equal(buffer, a.sel.buffer); assert.equal(row[2], 'A');
+      assert.equal(Ed.E.frame, b); assert.equal(Ed.E.current, b.sel.buffer);
+      assert.equal(a.echo, 'Page A'); assert.notEqual(b.echo, 'Page A'); assert.equal(closed, 0);
+    } finally { finish.resolve(); b.destroy(); a.destroy(); }
+  });
+
+  test(`C-g only interrupts the addressed foreground wait (${mode})`, async () => {
+    const { Ed, EdHost } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const make = () => Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    const a = make(), b = make(), held = Promise.withResolvers<number>(), cancelled: string[] = [];
+    const wait = (who: string) => Ed.jobs.waitFor(held.promise, () => cancelled.push(who)).catch(() => -1);
+    try {
+      Ed.selectFrame(a); const first = wait('A');
+      Ed.selectFrame(b); const earlier = wait('earlier B'), last = wait('B');
+      Ed.feedKey('C-g', true, b); assert.equal(await last, -1);
+      held.resolve(42); assert.equal(await earlier, 42); assert.equal(await first, 42);
+      assert.deepEqual(cancelled, ['B']);
+    } finally { held.resolve(42); b.destroy(); a.destroy(); }
+  });
+
+  test(`an earlier job wait cannot take C-g from a later page command (${mode})`, async () => {
+    const { Ed, EdHost, L } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const held = Promise.withResolvers<string>(), reading = Promise.withResolvers<void>();
+    let aborted = false;
+    const older = Ed.jobs.waitFor(held.promise, () => { aborted = true; }).catch(() => 'quit');
+    Ed.jobsView = () => ({ async read() { reading.resolve(); await held.promise; return { rows: [], done: true }; }, close() {} });
+    const s = L.call('view-stream-open', [Ed.E.current, [L.intern('jobs')]]);
+    try {
+      const read = Ed.callWithEditorIO(L.intern('view-stream-next'), [s, 1, 1]).then(() => 'done', () => 'quit');
+      await reading.promise; Ed.feedKey('C-g', true); held.resolve('kept');
+      assert.equal(await read, 'quit'); assert.equal(await older, 'kept'); assert.equal(aborted, false);
+    } finally { held.resolve('kept'); L.call('view-stream-close!', [s]); }
+  });
+}

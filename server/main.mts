@@ -495,8 +495,8 @@ export class Server {
       }
       /* rename-file (R4.49): [{src, dst}] as POST /api/mv sends it, or [src, dst]. */
       case 'rename-file': {
-        const p = (args[0] && typeof args[0] === 'object' ? args[0] : { src: args[0], dst: args[1] }) as { src?: unknown; dst?: unknown; listed?: unknown };
-        return { value: await B.rename(p.src, p.dst, p.listed) };
+        const p = (args[0] && typeof args[0] === 'object' ? args[0] : { src: args[0], dst: args[1] }) as { src?: unknown; dst?: unknown; listed?: unknown; exact?: unknown };
+        return { value: await B.rename(p.src, p.dst, p.listed, p.exact === true) };
       }
       case 'status': return { value: this.status() };
       default: {

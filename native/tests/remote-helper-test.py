@@ -58,6 +58,46 @@ class RemoteHelper(unittest.TestCase):
         self.assertTrue(all(0 < len(frame[2]) <= self.helper['SEARCH_BATCH'] for frame in frames))
         return [name for frame in frames for name in frame[2]], status
 
+    def test_directory_scan_counts_raw_entries_not_just_successful_stats(self):
+        # A disappearing entry still consumes enumeration work.
+        observed = []
+        def listing(_fd):
+            def entries():
+                for n in range(10003):
+                    observed.append(n)
+                    yield SimpleNamespace(name=str(n))
+            return nullcontext(entries())
+        self.helper.update(request_id='test', op='list', path=str(self.root), args=[],
+                           listed_entry=lambda *_: (_ for _ in ()).throw(FileNotFoundError()))
+        output = io.StringIO()
+        with patch.object(os, 'scandir', listing), redirect_stdout(output):
+            self.helper['main']()
+        self.assertTrue(json.loads(output.getvalue())[2]['truncated'])
+        self.assertEqual(len(observed), 10001)
+
+    def test_directory_stream_only_stats_the_requested_page(self):
+        for name in ('alpha', 'beta', 'gamma'):
+            (self.root / name).write_bytes(b'abc')
+        self.helper.update(request_id='test', path=str(self.root), supervise_search=lambda fn: fn())
+        def request(op, args):
+            output = io.StringIO()
+            self.helper.update(op=op, args=args)
+            with redirect_stdout(output):
+                self.helper['main']()
+            frames = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertTrue(all(f[:2] == ['test', op] for f in frames))
+            return [r for f in frames[:-1] for r in f[2]], frames[-1][2]
+        with patch.dict(self.helper, listed_entry=lambda *_: self.fail('materialized metadata past the page')):
+            keys, status = request('list-index', [])
+        self.assertEqual(sorted(k[0] for k in keys), ['alpha', 'beta', 'gamma'])
+        with patch.object(os, 'scandir', side_effect=AssertionError('re-enumerated directory to read one row')):
+            rows, final = request('list-rows', [status['identity'], ['beta']])
+        self.assertEqual([(r['name'], r['size']) for r in rows], [('beta', 3)])
+        self.assertEqual(status['identity'], final['identity'])
+        (self.root / 'new').touch()
+        with self.assertRaisesRegex(ValueError, 'directory changed'):
+            request('list-rows', [status['identity'], ['beta']])
+
     def test_listed_read_refuses_other_referent_before_header(self):
         self.path.write_bytes(b'fixture')
         st = self.path.stat()

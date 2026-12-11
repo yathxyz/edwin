@@ -11,7 +11,7 @@ proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
 });
 Ed.boot({ host }); await Ed.whenIdle();
 const count = 100_000, warmup = 10, samples = 100, pageRows = 64;
-const stream = L.call('view-stream-open', [Ed.E.current, [L.intern('compile'), `seq 1 ${count}`]]);
+const stream = await Ed.callWithEditorIO(L.intern('view-stream-open'), [Ed.E.current, [L.intern('compile'), `seq 1 ${count}`]]);
 const page = () => Ed.callWithEditorIO(L.intern('view-stream-next'), [stream, pageRows, 4]);
 try {
   let lines = (await page())[0].length; await ended.promise; // settled producer: excludes shell startup and pipe waits

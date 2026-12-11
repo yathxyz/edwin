@@ -15,16 +15,10 @@ let expiry: (number & { unref?: () => void }) | undefined, expiryAt = Infinity;
 const objectError = (e: unknown): e is object => (typeof e === 'object' && e !== null) || typeof e === 'function';
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const cancelError = () => new L.SchemeError('job-cancelled', 'Job cancelled', []);
-const waiters = new Set<() => void>();
 function projectKey(path: string) {
   const file = Ed.hooks.remoteFiles?.isPath(path) ? path : Ed.host.files?.resolve(path) ?? path;
   return file.replace(/[/\\]+$/, '') || '/';
 }
-const feed = Ed.feedKey;
-Ed.feedKey = (k, deviceInput, frame) => {
-  if (k !== 'C-g' || !waiters.size) { feed(k, deviceInput, frame); return; }
-  for (const quit of waiters) quit();
-};
 const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 function publish() {
   jobsRevision++;
@@ -293,14 +287,16 @@ const jobs: EdJobs = {
   },
   waitFor<T>(value: Promise<T>, onQuit?: () => void) {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const owner = Ed.frameContext();
     const quit = () => {
-      waiters.delete(quit);
+      remove();
       try { onQuit?.(); } catch (e) { /* The request may have already settled. */ }
       reject(new L.SchemeError('quit', 'Quit', []));
+      return true;
     };
-    waiters.add(quit);
-    if (Ed.takeQueuedQuit()) quit();
-    void value.then(v => { waiters.delete(quit); resolve(v); }, e => { waiters.delete(quit); reject(e); });
+    const remove = Ed.onForegroundQuit(quit, owner);
+    if (Ed.takeQueuedQuit(owner)) quit();
+    void value.then(v => { remove(); resolve(v); }, e => { remove(); reject(e); });
     return promise;
   },
   syncPeer,

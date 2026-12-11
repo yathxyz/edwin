@@ -3,6 +3,9 @@
 
 #[path = "os_string.rs"]
 pub mod os_string;
+#[path = "directory_io.rs"]
+mod directory_io;
+use directory_io::{tree_mtime, tree_probe, tree_rows, tree_scan};
 
 use crate::ai_http::{http_cancel, http_poll, http_start, http_url};
 use crate::module_jobs::{
@@ -960,6 +963,7 @@ fn scan_inventory(
 enum FileWork {
     Preview(PathBuf),
     Visit(PathBuf, Option<ReadGuard>),
+    Directory(directory_io::Work),
     Inventory { start: PathBuf, home: PathBuf, discover: bool, checked: bool, excluded: Option<PathBuf> },
 }
 
@@ -968,6 +972,7 @@ impl FileWork {
         match self {
             Self::Preview(_) => FileReply::Preview(None),
             Self::Visit(..) => FileReply::Visit(Err(error)),
+            Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
             Self::Inventory { .. } => FileReply::InventoryDone(Err(error)),
         }
     }
@@ -977,6 +982,8 @@ enum FileReply {
     Preview(Option<Vec<u8>>),
     Visit(Result<Option<VisitSnapshot>, String>),
     Names(Vec<(PathBuf, Option<String>)>, usize),
+    DirectoryBatch(directory_io::Batch),
+    DirectoryDone(Result<directory_io::Status, String>),
     InventoryDone(Result<ProjectInventory, String>),
 }
 
@@ -996,6 +1003,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 // Even a request cancelled before it starts has to free the lane.
                 let completion = match &work {
                     FileWork::Visit(..) => Some(FileReply::Visit(Ok(None))),
+                    FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
                     FileWork::Inventory { .. } => Some(FileReply::InventoryDone(Ok(ProjectInventory::default()))),
                     FileWork::Preview(_) => None,
                 };
@@ -1016,6 +1024,10 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                         result.map(Some).map_err(|e| sys_msg(&e))
                     };
                     let _ = reply.send((id, FileReply::Visit(result)));
+                }
+                FileWork::Directory(work) => {
+                    let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
+                    let _ = reply.send((id, FileReply::DirectoryDone(result.map_err(|e| sys_msg(&e)))));
                 }
                 FileWork::Inventory { start, home, discover, checked, excluded } => {
                     let result = scan_inventory(&start, &home, discover, &cancelled, checked, excluded.as_deref(), |batch, count| {
@@ -1118,6 +1130,7 @@ impl Drop for PendingFile {
 struct FileIo {
     preview: Option<mpsc::Sender<FileRequest>>,
     inventory: FileLane,
+    directories: FileLane,
     visits: FileLane,
     reply: FileReplies,
     replies: mpsc::Receiver<(u32, FileReply)>,
@@ -1131,6 +1144,7 @@ impl FileIo {
         Self {
             preview: None,
             inventory: FileLane::new("edwin-file-inventory"),
+            directories: FileLane::new("edwin-directory"),
             visits: FileLane::new("edwin-file-read"),
             reply,
             replies,
@@ -1141,7 +1155,7 @@ impl FileIo {
 
     fn queue(&mut self, work: FileWork, receive: v8::Global<v8::Function>) -> std::io::Result<u32> {
         self.seq = self.seq.wrapping_add(1);
-        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) || self.inventory.active(self.seq) {
+        while self.pending.contains_key(&self.seq) || self.visits.active(self.seq) || self.inventory.active(self.seq) || self.directories.active(self.seq) {
             self.seq = self.seq.wrapping_add(1);
         }
         let id = self.seq;
@@ -1152,6 +1166,13 @@ impl FileIo {
             FileWork::Visit(..) => {
                 self.visits.queued.push_back(request);
                 self.visits.dispatch(&self.reply);
+            }
+            FileWork::Directory(_) => {
+                if self.directories.queued.len() == INVENTORY_QUEUE_LIMIT {
+                    return Err(std::io::Error::other("directory I/O queue is full"));
+                }
+                self.directories.queued.push_back(request);
+                self.directories.dispatch(&self.reply);
             }
             FileWork::Inventory { .. } => {
                 if self.inventory.queued.len() == INVENTORY_QUEUE_LIMIT {
@@ -1179,6 +1200,7 @@ impl FileIo {
         drop(pending); // Set the flag before the lane looks for a replacement.
         self.visits.cancel(id, &self.reply);
         self.inventory.cancel(id, &self.reply);
+        self.directories.cancel(id, &self.reply);
     }
 }
 
@@ -1272,6 +1294,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                 let lane = match &reply {
                     FileReply::Visit(_) => Some(&mut io.visits),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
+                    FileReply::DirectoryDone(_) => Some(&mut io.directories),
                     _ => None,
                 };
                 if let Some(lane) = lane {
@@ -1280,7 +1303,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                 }
                 let Some(pending) = io.pending.get(&id) else { continue };
                 let receive = v8::Local::new(tc, &pending.receive);
-                if !matches!(&reply, FileReply::Names(..)) {
+                if !matches!(&reply, FileReply::Names(..) | FileReply::DirectoryBatch(_)) {
                     io.pending.remove(&id);
                 }
                 return Some((receive, reply));
@@ -1317,6 +1340,18 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
                 argc
+            }
+            FileReply::DirectoryBatch(batch) => {
+                let partial = matches!(batch, directory_io::Batch::Index(_, true));
+                args[0] = batch.to_js(tc).into();
+                if partial { args[3] = v8::Boolean::new(tc, true).into(); 4 } else { 1 }
+            }
+            FileReply::DirectoryDone(status) => {
+                match status {
+                    Ok(status) => args[1] = status.to_js(tc),
+                    Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                3
             }
             FileReply::Names(batch, count) => {
                 let names = v8::Array::new(tc, batch.len() as i32);
@@ -2040,7 +2075,8 @@ fn read_dir(
     match std::fs::read_dir(&p) {
         Ok(rd) => {
             let arr = v8::Array::new(scope, 0);
-            for (i, ent) in rd.flatten().enumerate() {
+            let limit = if args.get(1).is_uint32() { args.get(1).uint32_value(scope).unwrap() as usize } else { usize::MAX };
+            for (i, ent) in rd.take(limit).flatten().enumerate() {
                 let dir = ent
                     .file_type()
                     .map(|t| t.is_dir() || (t.is_symlink() && ent.path().is_dir()))
@@ -2088,56 +2124,10 @@ fn lstat(
     mut rv: v8::ReturnValue,
 ) {
     let Some(p) = arg_os(scope, &args, 0) else { return };
-    let Ok(m) = std::fs::symlink_metadata(&p) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let t = m.file_type();
-    let kind = if t.is_dir() {
-        "dir"
-    } else if t.is_file() {
-        "file"
-    } else if t.is_symlink() {
-        "link"
-    } else {
-        "other"
-    };
-    let o = v8::Object::new(scope);
-    let v = v8::String::new(scope, kind).unwrap().into();
-    set(scope, o, "kind", v);
-    let v = v8::Number::new(scope, m.len() as f64).into();
-    set(scope, o, "size", v);
-    let v = v8::Number::new(scope, sys::mtime_ms(&m)).into();
-    set(scope, o, "mtime", v);
-    let v = v8::Integer::new(scope, sys::mode(&m)).into();
-    set(scope, o, "mode", v);
-    #[cfg(unix)]
-    let revision = Some(sys::listed_revision(&m));
-    #[cfg(windows)]
-    let revision = sys::listed_path_stamp(Path::new(&p), false).ok();
-    if let Some(revision) = revision {
-        let v = v8::String::new(scope, &revision).unwrap().into();
-        set(scope, o, "revision", v);
+    match sys::dired_entry(Path::new(&p)) {
+        Ok(row) => rv.set(directory_io::row_object(scope, row).into()),
+        Err(_) => rv.set_null(),
     }
-    if t.is_symlink() {
-        if let Ok(target) = std::fs::read_link(&p) {
-            let Some(v) = os_string::to_js(scope, target.as_os_str()) else {
-                return throw(scope, "link target too long for V8");
-            };
-            set(scope, o, "target", v.into());
-        }
-        if let Ok(target) = std::fs::metadata(&p) {
-            #[cfg(unix)]
-            set_text(scope, o, "referent", &sys::listed_revision(&target));
-            #[cfg(windows)]
-            if let Ok(id) = sys::listed_path_stamp(Path::new(&p), true) { set_text(scope, o, "referent", &id); }
-            if target.is_dir() {
-                let v = v8::Boolean::new(scope, true).into();
-                set(scope, o, "dir", v);
-            }
-        }
-    }
-    rv.set(o.into());
 }
 
 fn path_absent(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -2146,6 +2136,20 @@ fn path_absent(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments,
     let absent = std::fs::symlink_metadata(path)
         .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory));
     rv.set(v8::Boolean::new(scope, absent).into());
+}
+
+fn tree_preflight(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    let op = arg_str(scope, &args, 0);
+    let Some(src) = arg_os(scope, &args, 1) else { return };
+    let dst = if args.get(2).is_null() { None } else {
+        let Some(p) = arg_os(scope, &args, 2) else { return };
+        Some(PathBuf::from(p))
+    };
+    let parent = arg_str(scope, &args, 3);
+    let entry = arg_str(scope, &args, 4);
+    if let Err(e) = sys::preflight_listed(&op, Path::new(&src), dst.as_deref(), &parent, &entry) {
+        throw(scope, &io_msg(&src, &e));
+    }
 }
 
 /// Rename or move within a file system. A destination that exists is replaced, as rename(2) does: the
@@ -2176,35 +2180,6 @@ fn copy_tree(
     if let Err(e) = sys::copy_into(Path::new(&src), Path::new(&dst)) {
         throw(scope, &io_msg(&src, &e));
     }
-}
-/// List the names from the same open directory whose identity we return for Dired deletion.
-fn tree_list(
-    scope: &mut v8::HandleScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    let Some(p) = arg_os(scope, &args, 0) else { return };
-    let path = Path::new(&p);
-    let expected = if args.get(1).is_string() {
-        let Some(spelling) = arg_os(scope, &args, 1) else { return };
-        let parent = arg_str(scope, &args, 2);
-        let entry = arg_str(scope, &args, 3);
-        let referent = arg_str(scope, &args, 4);
-        if sys::check_listed(Path::new(&spelling), &parent, &entry).is_err() {
-            return throw(scope, "Listed directory changed; refresh Dired");
-        }
-        Some(referent)
-    } else { None };
-    let names = v8::Array::new(scope, 0);
-    let result = sys::list_dired(path, expected.as_deref(), |name| {
-        let n = os_string::to_js(scope, name).ok_or_else(|| std::io::Error::other("file name too long for V8"))?;
-        names.set_index(scope, names.length(), n.into()); Ok(())
-    });
-    let identity = match result { Ok(id) => id, Err(e) => return throw(scope, &io_msg(&p, &e)) };
-    let o = v8::Object::new(scope);
-    set(scope, o, "names", names.into());
-    set_text(scope, o, "identity", &identity);
-    rv.set(o.into());
 }
 fn tree_remove(
     scope: &mut v8::HandleScope,
@@ -2365,6 +2340,28 @@ fn sock_close(
 
 /* ---------- child processes (proc.rs): argv only, never a shell ---------- */
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_open_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let (Some(path), Some(canonical)) = (arg_os(scope, &args, 0), arg_os(scope, &args, 1)) else {
+        return throw(scope, "invalid compile directory");
+    };
+    match proc::open_cwd(Path::new(&path), Path::new(&canonical)) {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => throw(scope, &format!("cannot pin compile directory: {e}")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_cwd_valid(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    rv.set(v8::Boolean::new(scope, proc::cwd_valid(id)).into());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_close_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    proc::close_cwd(args.get(0).uint32_value(scope).unwrap_or(0));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// procSpawn(argv, options): the child's id; throws on failure.
 fn proc_spawn(
     scope: &mut v8::HandleScope,
@@ -2429,6 +2426,10 @@ fn proc_spec<'s>(
     let get = |scope: &mut v8::HandleScope<'s>, k: &str| opt(scope, opts, k);
     if let Some(v) = get(scope, "cwd")? {
         spec.cwd = Some(proc_arg(scope, v).ok_or("procSpawn: invalid cwd")?);
+    }
+    if let Some(v) = get(scope, "cwdHandle")? {
+        if !v.is_uint32() { return Err("procSpawn: invalid cwdHandle".into()) }
+        spec.cwd_handle = Some(v.uint32_value(scope).ok_or("procSpawn: invalid cwdHandle")?);
     }
     #[cfg(target_os = "linux")]
     if let Some(v) = get(scope, "pin")? {
@@ -3188,8 +3189,9 @@ macro_rules! natives {
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
             #[cfg(unix)] "pathFromBytes" path_from_bytes,
             "remove" remove, "mkdirs" mkdirs, "lstat" lstat, "rename" rename, "copyTree" copy_tree,
-            "pathAbsent" path_absent,
-            "treeList" tree_list, "treeRemove" tree_remove, "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
+            "pathAbsent" path_absent, "treePreflight" tree_preflight,
+            "treeScan" tree_scan, "treeRows" tree_rows, "treeProbe" tree_probe, "treeMtime" tree_mtime, "treeRemove" tree_remove,
+            "readStdin" read_stdin, "ttyOpen" tty_open, "ttyClose" tty_close,
             "ttyWrite" tty_write, "ttyFlush" tty_flush, "ttySize" tty_size, "suspend" suspend, "exit" exit,
             "sockOpen" sock_open, "sockSend" sock_send, "sockClose" sock_close, "sockError" sock_error, "guiSize" gui_size,
             "guiDraw" gui_draw, "guiAction" gui_action, "guiLoadImage" gui_load_image, "client" client, "edwind" edwind,
@@ -3204,6 +3206,9 @@ macro_rules! natives {
             "tryStateLock" try_state_lock, "releaseStateLock" release_state_lock,
             "sshInputCreate" ssh_input_create, "sshInputAppend" ssh_input_append, "sshInputDrop" ssh_input_drop,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procSpawn" proc_spawn,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procOpenCwd" proc_open_cwd,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCwdValid" proc_cwd_valid,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseCwd" proc_close_cwd,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procWrite" proc_write,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseStdin" proc_close_stdin,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procKill" proc_kill,

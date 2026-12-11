@@ -1261,21 +1261,13 @@ export class Buffers {
   }
 
   /* ---------- rename (R4.49, R6.1, R8.1, R8.8, §7 moved) ---------- */
-  /* Rename the file or directory SRC to DST, or into DST when that is an existing directory, never replacing
-     anything. Paths are absolute, ~/… or notesDir-relative. Both ends pass the file authority (R14.8; a source
-     above a refused path moves it too, so it is refused), and edwind's own directories and everything above them
-     stay where they are. Loaded buffers visiting the file, or files under the directory, keep their SBuf, jid and
-     history and take the new id: an mv journal line each, a moved record kept 24 h, and moved{buf, to} to every
-     attached client, who stays attached.
-     Returns {ok, src, dst, from, to, dir?}: the expanded paths and the ids of both ends, so a caller holding ids of
-     buffers that are not loaded can follow too. Throws ProtoError. */
-  async rename(src: unknown, dst: unknown, listed?: unknown): Promise<RenameResult> {
+  renameOperands(src: unknown, dst: unknown, exact: boolean) {
     const auth = this.auth;
     const real = realEntry;
     const srcAbs = lexicalPath(auth, src);
     let dstAbs = lexicalPath(auth, dst);
     if (srcAbs === path.parse(srcAbs).root) throw new ProtoError('bad_request', `cannot move ${srcAbs}`);
-    try { if (fs.statSync(dstAbs).isDirectory()) dstAbs = path.join(dstAbs, path.basename(srcAbs)); } catch (e) { /* a new name */ }
+    if (!exact && fs.statSync(dstAbs, { throwIfNoEntry: false })?.isDirectory()) dstAbs = path.join(dstAbs, path.basename(srcAbs));
     if (auth.refused(dstAbs)) throw new ProtoError('refused_path', REFUSED_DST);
     const dstReal = real(dstAbs);
     if (auth.refused(dstReal)) throw new ProtoError('refused_path', REFUSED_DST);
@@ -1297,7 +1289,20 @@ export class Buffers {
       if (sb.saveCheckpoint) throw new ProtoError('refused_path', `${sb.file}: reconcile the written file before renaming`);
     }
     if (windows && dir) throw new ProtoError('bad_request', 'Node cannot rename a directory over its reserved destination on Windows');
+    if (dir && under(dstReal, srcReal)) throw new ProtoError('bad_request', 'cannot move a directory into itself');
     if (this.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
+    return { srcAbs, dstAbs, srcReal, dstReal, st, dir };
+  }
+  /* Rename the file or directory SRC to DST, or into DST when that is an existing directory, never replacing
+     anything. Paths are absolute, ~/… or notesDir-relative. Both ends pass the file authority (R14.8; a source
+     above a refused path moves it too, so it is refused), and edwind's own directories and everything above them
+     stay where they are. Loaded buffers visiting the file, or files under the directory, keep their SBuf, jid and
+     history and take the new id: an mv journal line each, a moved record kept 24 h, and moved{buf, to} to every
+     attached client, who stays attached.
+     Returns {ok, src, dst, from, to, dir?}: the expanded paths and the ids of both ends, so a caller holding ids of
+     buffers that are not loaded can follow too. Throws ProtoError. */
+  async rename(src: unknown, dst: unknown, listed?: unknown, exact = false): Promise<RenameResult> {
+    const auth = this.auth, { srcAbs, dstAbs, srcReal, dstReal, st, dir } = this.renameOperands(src, dst, exact);
     const moveRevision = !dir ? movingSaveRevision(srcReal, this.byFile(srcReal)?.fileState?.disk.revision) : undefined;
     /* Node has no renameat2: the destination is claimed first (an exclusive create, or mkdir), so a name that
        appears meanwhile is never replaced, and the rename then replaces only the claim. */

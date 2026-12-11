@@ -153,6 +153,150 @@ test('IndexedDB copies get their own listed read identity', { timeout: 10000, sk
   assert.match(copied, /changed|stale/i, 'a receipt for the original cannot authorize its byte-identical copy');
 });
 
+async function browserStoreFixture(t: TestContext) {
+  const { call, evaluate, until } = await openChromium(t, true);
+  const url = await staticUrl(t) + 'src/browser-files.js';
+  await call('Page.navigate', { url });
+  await until(() => evaluate('location.href').then(href => href === url), 'browser-store fixture');
+  await evaluate(`(async () => { window.EdHost = {}; await import('/src/browser-files.js'); })()`);
+  return evaluate;
+}
+
+async function legacyDirectory(t: TestContext, populate: string) {
+  const evaluate = await browserStoreFixture(t);
+  await evaluate(`(async () => {
+    Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });
+    const req = indexedDB.open('edwin-browser-files', 1);
+    req.onupgradeneeded = () => {
+      const nodes = req.result.createObjectStore('nodes', { keyPath: 'path' }), bytes = req.result.createObjectStore('bytes');
+      nodes.createIndex('parent', 'parent');
+      const add = (path, parent, kind) => {
+        nodes.put({ path, parent, kind, id: path, mtime: 1, size: kind === 'file' ? 1 : 0 });
+        if (kind === 'file') bytes.put(Uint8Array.of(42), path);
+      };
+      add('/browser', '', 'dir');
+      ${populate}
+    };
+    const ready = Promise.withResolvers(); req.onsuccess = () => { req.result.close(); ready.resolve(); };
+    req.onerror = () => ready.reject(req.error); await ready.promise;
+    window.files = EdHost.asyncFiles;
+    await files.entry('/browser');
+  })()`);
+  return evaluate;
+}
+
+test('IndexedDB directory pages seek in display order without cloning intervening metadata', { timeout: 10000, skip: !web }, async t => {
+  const evaluate = await legacyDirectory(t, `
+    for (const [name,kind] of [['z','dir'],['Beta','dir'],['beta','dir'],['.a','dir'],['.b','file'],['A','file']])
+      add('/browser/' + name, '/browser', kind);
+    for (let i=0; i<384; i++) add('/browser/q' + String(i).padStart(3, '0'), '/browser', 'file');
+  `);
+  await evaluate(`(() => {
+    window.cloned = 0;
+    for (const proto of [IDBIndex.prototype, IDBObjectStore.prototype]) {
+      const getAll = proto.getAll;
+      proto.getAll = function (...args) {
+        const req = getAll.apply(this, args); req.addEventListener('success', () => cloned += req.result.length); return req;
+      };
+    }
+    const desc = Object.getOwnPropertyDescriptor(IDBCursorWithValue.prototype, 'value');
+    Object.defineProperty(IDBCursorWithValue.prototype, 'value', { ...desc, get() { cloned++; return desc.get.call(this); } });
+  })()`);
+  const result = await evaluate(`(async () => {
+    const {page, entries, identity} = await files.list('/browser', undefined, true, {order:'dired',limit:3});
+    const first = await page.read(0,3), last = await page.read(388,2), names = await page.names(4,3);
+    const retained = last[1], guard = { revision: retained.revision, parentIdentity: identity };
+    const found = await page.offset('q383'), before = cloned;
+    const {page: picker} = await files.list('/browser', undefined, true, {order:'picker',limit:3});
+    const order = await picker.names(0,4);
+    await files.rename('/browser/q382','/browser/Zed');
+    return {first:first.map(e=>e.name), last:last.map(e=>e.name), found, count:page.count, before, immediate:entries.length,
+      names:names.map(e=>e.name), order:order.map(e=>e.name), prefix:picker.prefix,
+      byte:(await files.read('/browser/q383', 10, guard)).bytes[0], stale:await page.read(0,3).then(()=>'', e=>e.message)};
+  })()`);
+  assert.deepEqual(result.first, ['.a', 'Beta', 'beta']);
+  assert.deepEqual(result.last, ['q382', 'q383']);
+  assert.deepEqual(result.names, ['.b', 'A', 'q000']);
+  assert.deepEqual(result.order, ['Beta', 'beta', 'z', 'A']);
+  assert.equal(result.count, 390); assert.equal(result.found, 389);
+  assert.equal(result.prefix, ''); assert.equal(result.byte, 42); assert.equal(result.immediate, 0);
+  assert.ok(result.before <= 5, `${result.before} child metadata records cloned for five requested rows`);
+  assert.match(result.stale, /changed|stale/i);
+});
+
+test('IndexedDB pages preserve the raw cap and promote or evict only its boundary', { timeout: 30000, skip: !web }, async t => {
+  const evaluate = await legacyDirectory(t, `
+    add('/browser/Z', '/browser', 'dir');
+    for (let i=0; i<10000; i++) add('/browser/x' + String(i).padStart(4,'0'), '/browser', 'dir');
+  `);
+  const result = await evaluate(`(async () => {
+    const open = async () => (await files.list('/browser', undefined, true, {order:'picker',limit:1})).page;
+    // A homogeneous folded prefix can require every key if computed by scanning.
+    // Clipped prefix extrema must also work when the retained set is not contiguous in display order.
+    let visited = 0;
+    for (const method of ['openKeyCursor','openCursor','getAllKeys','getAll']) {
+      const original = IDBIndex.prototype[method];
+      IDBIndex.prototype[method] = function (...args) {
+        const req = original.apply(this,args);
+        req.addEventListener('success', () => { const r = req.result; visited += Array.isArray(r) ? r.length : r ? 1 : 0; });
+        return req;
+      };
+    }
+    const initial = await open(), before = [initial.count, initial.prefix, await initial.offset('Z'), await initial.offset('x9999')];
+    await files.remove('/browser/Z');
+    const next = await open(), promoted = [next.prefix, await next.offset('x9999')];
+    await files.mkdir('/browser/A');
+    const full = await open(), evicted = [full.prefix, await full.offset('x9999')];
+    await files.rename('/browser/A','/browser/zz');
+    visited = 0;
+    const renamed = await open();
+    const firstPageKeys = visited;
+    return { boundary: [before, promoted, evicted, [renamed.prefix, await renamed.offset('x9999'), await renamed.offset('zz')]], firstPageKeys };
+  })()`);
+  assert.deepEqual(result.boundary, [[10000, '', 9999, -1], ['x', 9999], ['', -1], ['x', 9999, -1]]);
+  assert.ok(result.firstPageKeys <= 2, `read ${result.firstPageKeys} names merely to open the capped picker`);
+});
+
+test('OPFS and device grant pages snapshot only emitted files, even for name-only seeks', { timeout: 10000, skip: !web }, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const result = await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory(), dir = await root.getDirectoryHandle('edwin-files', {create:true});
+    const handles = [];
+    for (const n of ['zed','Beta','beta','.dot']) handles.push(await dir.getFileHandle(n,{create:true}));
+    await dir.getDirectoryHandle('Zulu',{create:true});
+    const files = EdHost.asyncFiles;
+    for (const h of handles) { window.showOpenFilePicker = async () => [h]; await files.pick('file'); }
+    const original = FileSystemFileHandle.prototype.getFile, got = [];
+    FileSystemFileHandle.prototype.getFile = function () { got.push(this.name); return original.call(this); };
+    const open = async path => (await files.list(path, undefined, true, {order:'dired',limit:2})).page;
+    const page = await open('/browser'), grants = await open('/device');
+    const names = await page.names(0,page.count), index = await page.offset('beta',false);
+    const registered = (await grants.names(0,4)).map(e=>e.name);
+    const read = await page.read(index,1), device = await grants.read(3,1);
+    return { names:names.map(e=>e.name), index, snapshot:read[0].snapshot.name, got, bound:
+      await device[0].handle.isSameEntry(handles[0]) && device[0].name === registered[3]};
+  })()`);
+  assert.deepEqual(result.names, ['Zulu', '.dot', 'Beta', 'beta', 'zed']);
+  assert.equal(result.index, 3); assert.equal(result.snapshot, 'beta'); assert.equal(result.bound, true);
+  assert.deepEqual(result.got, ['beta', 'zed']);
+});
+
+test('OPFS counts unaddressable names against the raw directory limit', { timeout: 10000, skip: !web }, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const result = await evaluate(`(async () => {
+    const files = EdHost.asyncFiles, root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('edwin-files',{create:true}), h = await dir.getFileHandle('tail',{create:true});
+    let visited = 0;
+    FileSystemDirectoryHandle.prototype.entries = async function* () {
+      for (let i=0; i<10000; i++) { visited++; yield ['bad\\\\' + i,h]; }
+      visited++; yield ['tail',h];
+    };
+    const result = await files.list('/browser', undefined, true, {order:'picker',limit:3});
+    return [result.page.count,result.truncated,visited];
+  })()`);
+  assert.deepEqual(result, [0, true, 10001]);
+});
+
 for (const fallback of [false, true]) test(`daemon-free static files (${fallback ? 'IndexedDB' : 'OPFS'})`, { timeout: 30000, skip: !web }, async t => {
   const b = await editor(t, fallback), { evaluate, until, tap, key, text, ex, find, prompt, echo, buffer, reload } = b;
   const contents = 'Reliable — café 🐈\n';

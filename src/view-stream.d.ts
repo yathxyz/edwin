@@ -4,12 +4,19 @@
 type EdViewOwner = EdFrameState | EdBuffer;
 type EdViewRow = [SchemeValue, SchemeValue, SchemeValue];
 interface EdViewSource {
+  /** Optional I/O admission, finished before the stream is returned to Scheme. */
+  admit?(): void | Promise<void>;
   read(limit: number, ms: number): Promise<{ rows: EdViewRow[]; done: boolean }>;
   valid?(): boolean;
   close(): void;
 }
 type EdViewFactory = (spec: SchemeValue[], owner: EdViewOwner) => EdViewSource;
+interface SchemeThreadState {
+  /** Resume a waiting view command in its own frame, without selecting it for input. */
+  viewFrame?: EdFrameState;
+}
 interface EdApi {
+  withCommandFrame<T>(frame: EdFrameState, run: () => T): T;
   directoryView?: EdViewFactory;
   grepView?: EdViewFactory;
   compileView?: EdViewFactory;

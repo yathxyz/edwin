@@ -387,6 +387,7 @@ in
     "frame-layout.test.mts"
     "project-grep-stream.test.mts"
     "view-stream.test.mts"
+    "directory-provider.test.mts"
     "winner-layout.test.mts"
     "layout-tabs.test.mts"
     "saved-layout.test.mts"

@@ -21,7 +21,7 @@ function owner(v: SchemeValue): EdViewOwner {
 function permitted() {
   if (Ed.proc?.replaying() || globalThis.EdCursors?.replaying()) refuse('Cannot use a view stream during replay');
 }
-function open(v: SchemeValue, spec: SchemeValue) {
+function reserve(v: SchemeValue, spec: SchemeValue) {
   permitted();
   const target = owner(v);
   if (!Array.isArray(spec) || !(spec[0] instanceof L.Sym)) return refuse('Expected a typed view request vector');
@@ -33,10 +33,19 @@ function open(v: SchemeValue, spec: SchemeValue) {
   active.set(s, { frame: frame(), owner: target, source, batch: [], offset: 0, end: false });
   return s;
 }
+function open(v: SchemeValue, spec: SchemeValue) {
+  const s = reserve(v, spec), c = active.get(s)!;
+  if (c.source.admit) {
+    dispose(s, c);
+    return L.signal('cannot-block', 'Opening this stream needs a suspending editor thread');
+  }
+  return s;
+}
 function dispose(s: Stream, c: Cursor) {
   if (!active.delete(s)) return;
   c.pending?.(stale()); c.pending = undefined; c.batch = [];
-  c.source.close();
+  if (c.frame === E.implicit || Ed.frameLive(c.frame)) Ed.withCommandFrame(c.frame, () => c.source.close());
+  else c.source.close(); // Owner destruction still cancels resources.
 }
 function token(v: SchemeValue) {
   if (!(v instanceof Stream)) return L.signal('wrong-type-argument', 'Expected a view stream');
@@ -47,6 +56,10 @@ function cursor(s: Stream) {
   const c = active.get(s);
   // Refusing another frame must not consume or close its cursor.
   if (!c || c.frame !== frame()) throw stale();
+  return live(s, c);
+}
+function live(s: Stream, c: Cursor) {
+  if (active.get(s) !== c) throw stale();
   if (c.source.valid && !c.source.valid()) { dispose(s, c); throw stale(); }
   return c;
 }
@@ -70,6 +83,7 @@ function bytes(value: SchemeValue, depth = 0): number {
   return n;
 }
 function budget(v: SchemeValue, max: number) {
+  if (typeof v === 'bigint' && v > 0n) return v > max ? max : Number(v);
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) return refuse('Expected a positive integer page budget');
   return Math.min(max, v);
 }
@@ -85,9 +99,9 @@ function next(v: SchemeValue, n: SchemeValue, time: SchemeValue): Promise<Page> 
       // I/O (some desktop host operations can complete synchronously).
       const turn = Promise.withResolvers<void>();
       setTimeout(turn.resolve, 0); await turn.promise;
-      cursor(s);
-      const page = await c.source.read(limit, ms);
-      cursor(s);
+      live(s, c);
+      const page = await Ed.withCommandFrame(c.frame, () => c.source.read(limit, ms));
+      live(s, c);
       if (page.rows.length > limit) return refuse('Provider exceeded its row budget');
       c.batch = page.rows; c.offset = 0; c.end = page.done;
     }
@@ -136,15 +150,35 @@ Ed.viewStreams = { owner, open, next, close, shutdown, check: v => cursor(token(
 function arity(args: SchemeValue[], n: number, name: string) {
   if (args.length !== n) L.signal('wrong-number-of-arguments', name, args.length);
 }
-L.D('view-stream-open', 'OWNER SPEC', 'Open a typed request in the current buffer or frame without changing its authority.', (args: SchemeValue[]) => {
+const opening = L.D<SchemeProcedure>('view-stream-open', 'OWNER SPEC', 'Open a typed request in the current buffer or frame without changing its authority.', (args: SchemeValue[]) => {
   arity(args, 2, 'view-stream-open'); return open(args[0], args[1]);
 });
+opening.gen = function* (args) {
+  arity(args, 2, 'view-stream-open');
+  if (!L.S.canSuspendHere()) return open(args[0], args[1]);
+  const s = reserve(args[0], args[1]), c = active.get(s)!;
+  if (c.source.admit) {
+    L.S.threadState!.viewFrame = c.frame;
+    const ready = Promise.withResolvers<void>();
+    c.pending = ready.reject;
+    setTimeout(() => {
+      if (!active.has(s)) return;
+      try { void Promise.resolve(Ed.withCommandFrame(c.frame, () => live(s, c).source.admit!())).then(ready.resolve, ready.reject); }
+      catch (error) { ready.reject(error); }
+    }, 0);
+    try { yield new L.S.Block(ready.promise, 'view-stream-open'); live(s, c); }
+    catch (error) { dispose(s, c); throw error; }
+    finally { c.pending = undefined; }
+  }
+  return s;
+};
 const read = L.D<SchemeProcedure>('view-stream-next', 'STREAM LIMIT MS', 'Read a bounded #(ROWS CONTINUATION) page. Each row is #(ID REVISION DATA).',
   () => L.signal('cannot-block', 'Reading a view stream needs a suspending editor thread'));
 read.gen = function* (args) {
   if (!L.S.canSuspendHere()) return read(args) as SchemeValue;
   arity(args, 3, 'view-stream-next');
   const s = token(args[0]), pending = next(s, args[1], args[2]);
+  L.S.threadState!.viewFrame = active.get(s)!.frame;
   // C-g is thrown into the suspended evaluator, not necessarily into the
   // producer promise. Dispose even when Scheme has no unwind-protect.
   try { return (yield new L.S.Block(pending, 'view-stream-next')) as SchemeValue; }
