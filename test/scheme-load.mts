@@ -1,8 +1,7 @@
 // Load Edwin's Scheme (src/scheme.ts) into Node by itself, with no page stand-ins.
 //
 // loadScheme() runs it in this context (vm.runInThisContext), as the editor does, and returns the
-// Scheme object; loadSchemeIn(source, globals) runs a source text in a fresh context (the benchmark
-// loads several evaluators side by side that way).
+// Scheme object; loadSchemeIn(source, globals) runs a source text in a fresh context.
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
