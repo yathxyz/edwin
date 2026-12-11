@@ -1,9 +1,9 @@
-// Node 24: node --stack-size=6900 test/scheme-bench.mts [repetitions] [--commands]
+// Node 24: node --stack-size=6900 test/scheme-bench.mts [repetitions] [--commands | --evaluators]
 //
 // Runs each benchmark on src/scheme.ts with the shadow stack compiled in and compiled out
 // (globalThis.SCHEME_SHADOW_STACK = false at load), in generator mode (globalThis.SCHEME_MODE = 'gen',
 // edwind's evaluator, R4.38), and, for information, on the evaluator before the shadow stack (the
-// newest commit whose scheme.js has none). Each variant runs alone in a Node process.
+// newest commit whose scheme.js has none). Editor versions boot in independent processes.
 // The evaluator limits are +10% for the shadow stack and 3x direct time for generator mode
 // (geometric means across workloads). Each editor workload/path/mode has its own +10%
 // CPU and elapsed limits against Edwin 0.5.5 (git archive, or EDWIN_SCHEME_BASELINE).
@@ -122,8 +122,6 @@ async function measure(jobs: string[][], cellCount: number): Promise<Cell[]> {
             const v = (r + i + j) % workers.length; // rotate the first variant
             trial[v] = await workers[v].next();
           }
-          if (trial[0][2] !== undefined) assert.ok(trial.every(s => s[2] === trial[0][2]),
-            `evaluators disagree: ${trial.map(s => s[2]).join(' / ')}`);
           if (r >= WARMUP) trials.push(trial);
         }
         cell.push(trials);
@@ -218,38 +216,65 @@ function baselineCommit(): string | undefined {
   } catch (e) { /* no git: skip the baseline */ }
 }
 
-function* evaluatorSamples(variant: string, commit?: string): Generator<Sample> {
-  // Use the ordinary global context, as the real editor does. VM sandboxes in a shared
-  // isolate can share code/feedback and have a different cost for accessing builtins.
+function evaluator(variant: string, commit?: string): Scheme {
+  // Separate scripts in the ordinary JS realm: independent compiled functions and
+  // Scheme state, without measuring sandbox global proxies or different workers.
   const g = globalThis as typeof globalThis & { SCHEME_MODE: string; SCHEME_SHADOW_STACK: boolean; Scheme: Scheme };
   g.SCHEME_MODE = variant === 'gen' ? 'gen' : 'direct';
   g.SCHEME_SHADOW_STACK = variant !== 'off';
-  vm.runInThisContext(commit ? sourceAt(commit) : SCHEME_SOURCE, { filename: 'scheme.js' });
+  vm.runInThisContext(commit ? sourceAt(commit) : SCHEME_SOURCE, { filename: `scheme-${variant}.js` });
   const S = g.Scheme;
   if (!commit) {
     assert.equal(S.shadowStack, g.SCHEME_SHADOW_STACK);
     assert.equal(S.mode, g.SCHEME_MODE);
   }
+  return S;
+}
+
+// Each pair takes the same fixed amount of work in both orders (AB ... BA).
+// Average its two observations before dividing, so a frequency ramp does not
+// consistently favour either variant. Thread CPU excludes time descheduled.
+function evaluatorLayout(layout: number, base?: string): Trial[][] {
   v8.setFlagsFromString('--expose-gc');
   const gc = vm.runInNewContext('gc') as () => void;
-  for (const [, setup, expr] of BENCHES) {
-    if (setup) S.evalString(setup);
-    const form = S.readAll(expr)[0];
+  const variants = ['on', 'off', 'gen', ...(base ? ['original'] : [])];
+  const forward = variants.map((_, i) => i), reverse = [...forward].reverse();
+  const engines: Scheme[] = [];
+  for (const i of layout % 2 ? reverse : forward) engines[i] = evaluator(variants[i], i === 3 ? base : undefined);
+  return BENCHES.map(([, setup, expr]) => {
+    const forms = engines.map(S => {
+      if (setup) S.evalString(setup);
+      return S.readAll(expr)[0];
+    });
+    const trials: Trial[] = [];
     for (let rep = -WARMUP; rep < REPS; rep++) {
-      gc();
-      S.watchdog.reset();
-      const start = process.threadCpuUsage(), t = performance.now();
-      const value = S.evalForm(form);
-      const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
-      yield [(cpu.user + cpu.system) / 1000, wall, String(value)];
+      const trial: Trial = [];
+      for (let pass = 0; pass < 2; pass++) for (const i of (layout + rep + WARMUP + pass) % 2 ? reverse : forward) {
+        const S = engines[i];
+        gc();
+        S.watchdog.reset();
+        const start = process.threadCpuUsage(), t = performance.now();
+        const value = S.evalForm(forms[i]);
+        const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
+        const ms = (cpu.user + cpu.system) / 1000, result = String(value), prev = trial[i];
+        if (prev) assert.equal(result, prev[2]);
+        trial[i] = prev ? [(prev[0] + ms) / 2, (prev[1] + wall) / 2, result] : [ms, wall, result];
+      }
+      assert.ok(trial.every(s => s[2] === trial[0][2]), `evaluators disagree on ${expr}`);
+      if (rep >= 0) trials.push(trial);
     }
-  }
+    return trials;
+  });
 }
 
 const [mode, arg, childMode] = args;
-if (mode === '--command-child' || mode === '--evaluator-child') {
-  if (mode === '--command-child' && childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
-  const samples = mode === '--command-child' ? editorSamples(arg, childMode as typeof MODES[number]) : evaluatorSamples(arg, childMode);
+if (mode === '--evaluator-layout') {
+  console.log(JSON.stringify(evaluatorLayout(Number(arg), childMode)));
+  process.exit(0);
+}
+if (mode === '--command-child') {
+  if (childMode !== 'direct' && childMode !== 'gen') throw new Error('expected editor mode');
+  const samples = editorSamples(arg, childMode);
   for await (const _ of createInterface({ input: process.stdin })) {
     const sample = await samples.next();
     assert.ok(!sample.done);
@@ -257,8 +282,8 @@ if (mode === '--command-child' || mode === '--evaluator-child') {
   }
   process.exit(0);
 }
-if (mode && mode !== '--commands') throw new Error('expected [repetitions] [--commands]');
-const commandsOk = await commandGate();
+if (mode && mode !== '--commands' && mode !== '--evaluators') throw new Error('expected [repetitions] [--commands | --evaluators]');
+const commandsOk = mode === '--evaluators' || await commandGate();
 if (mode === '--commands') process.exit(commandsOk ? 0 : 1);
 
 function median(xs: number[]): number {
@@ -267,17 +292,21 @@ function median(xs: number[]): number {
 }
 
 const base = baselineCommit();
-const jobs = ['on', 'off', 'gen'].map(v => ['--evaluator-child', v]);
-if (base) jobs.push(['--evaluator-child', 'original', base]);
 const variants = ['shadow on', 'shadow off', 'generator mode'];
 if (base) variants.push(`original ${base.slice(0, 8)}`);
-const cells = await measure(jobs, BENCHES.length);
+const cells: Cell[] = BENCHES.map(() => []);
+for (let i = 0; i < LAYOUTS; i++) {
+  const argv = [...process.execArgv, `--random-seed=${i + 1}`, '--no-concurrent-recompilation',
+    import.meta.filename, String(REPS), '--evaluator-layout', String(i), ...(base ? [base] : [])];
+  const layout: Trial[][] = JSON.parse(execFileSync(process.execPath, argv, { encoding: 'utf8' }));
+  layout.forEach((trials, j) => cells[j].push(trials));
+}
 
 const pct = (ratio: number): string => ((ratio - 1) * 100).toFixed(1).padStart(6) + '%';
 const head = ['benchmark'.padEnd(22), ...variants.map(v => v.padStart(18)), 'shadow cost'.padStart(12), 'gen / direct'.padStart(12), base ? 'vs original'.padStart(12) : ''];
 /* The stack the run had (nix/checks.nix runs the bench with --stack-size, as the deep recursions need it). */
 const stack = [...process.execArgv, ...(process.env.NODE_OPTIONS || '').split(/\s+/)].filter(f => /^--stack[-_]size\b/.test(f)).pop();
-console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, ${LAYOUTS} process groups × ${REPS} paired evaluator CPU-time samples`);
+console.log(`node ${process.version}, ${stack || 'the default --stack-size'}, ${LAYOUTS} processes × ${REPS} counterbalanced evaluator CPU-time pairs`);
 console.log(head.join(' '));
 const ratios: number[][] = [], genRatios: number[][] = []; // [workload][layout]
 for (const [i, cell] of cells.entries()) {
