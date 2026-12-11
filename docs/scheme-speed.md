@@ -1129,3 +1129,67 @@ and unchanged text for every sample. Key p95 in milliseconds, `main-21` → Sche
 Both use the same rendered fixture. The new Snipe searches at most 16,384
 visible UTF-16 units without flattening the buffer. `H`/`M`/`L` count visible
 logical rows, excluding folded-away text. Rendering remains native.
+
+## Fields, vertical motion and scrolling
+
+Original comparison at `2a1eae2`: `node --random-seed=1 --no-concurrent-recompilation test/scheme-line-motion-bench.mts MODE`.
+For that script's baseline, set `BASELINE=1 EDWIN_ROOT=/path/to/main-22`. Node 24.22.3,
+a model frame with 120 columns and 20 text rows, four warm-ups and 21 samples
+per key. The long fixture has a 100,000-character wrapped row and a short
+neighbor. Each sample checks the landing position and unchanged text.
+For `gj`/`gk` the timed key is `j`/`k` after sending `g`.
+Key p95 in milliseconds, `main-22` → Scheme:
+
+| Key | 10,000 lines direct | 10,000 lines generator | Long wrap direct | Long wrap generator |
+|---|---:|---:|---:|---:|
+| `C-a` | 1.279 → 1.830 | 1.290 → 3.122 | 8.247 → 8.134 | 16.592 → 7.939 |
+| `C-e` | 3.456 → 4.105 | 3.584 → 4.170 | 9.280 → 2.922 | 20.000 → 2.914 |
+| `C-n` | .933 → .857 | .518 → 1.149 | 11.560 → 2.664 | 23.677 → 2.745 |
+| `C-p` | .619 → .781 | .589 → 1.281 | 8.742 → 2.438 | 19.902 → 2.901 |
+| `j` | .988 → 1.026 | .948 → 1.368 | 6.645 → 2.725 | 20.905 → 4.331 |
+| `k` | .540 → .562 | .825 → 1.006 | 8.922 → 2.877 | 19.877 → 2.224 |
+| `gj` | .758 → 1.896 | .764 → 1.056 | 4.558 → 3.173 | 20.520 → 3.049 |
+| `gk` | .770 → 1.190 | .925 → 1.797 | 10.704 → 3.148 | 24.235 → 2.497 |
+| `C-v` | .301 → .969 | .297 → .777 | 9.134 → 1.816 | 23.936 → 2.286 |
+| `M-v` | 2.875 → 3.291 | 2.171 → 5.579 | 12.632 → 3.242 | 19.290 → 2.191 |
+| `C-d` (Evil) | .383 → .665 | .461 → 1.117 | .593 → 2.188 | .611 → 2.701 |
+| `C-u` (Evil) | .447 → 1.086 | .485 → 1.029 | 4.550 → 2.612 | 18.590 → 2.365 |
+| `C-f` (Evil) | .461 → 1.063 | .499 → .775 | .346 → 1.624 | .623 → 1.931 |
+| `C-b` (Evil) | 1.310 → 1.484 | 1.350 → 2.431 | 9.754 → 1.725 | 20.413 → 3.930 |
+| `C-e` (Evil) | .412 → 1.569 | .510 → 1.724 | .494 → .428 | .839 → .475 |
+| `C-y` (Evil) | .313 → 2.017 | .593 → 1.581 | 4.443 → 3.078 | 19.347 → 2.380 |
+
+The old long-fixture commands often took a different path (logical rather
+than screen rows). In particular, forward page keys could leave the long row
+and no longer draw it. The grid now generates glyphs only for painted rows
+of a long uniform wrap, instead of allocating one object per character on
+every key.
+
+### After the line-motion review
+
+Same model fixtures and sample count, using the current script. Scroll tests
+now assert both the caret and the new viewport start; backward scrolls start
+away from the beginning. `gj`/`gk` still time the final key of the sequence.
+
+| Key p95 (ms) | 10,000 lines direct | Generator | Long wrap direct | Generator |
+|---|---:|---:|---:|---:|
+| `C-a` | 1.286 | 4.076 | 3.209 | 3.396 |
+| `C-e` | 1.598 | 1.047 | 1.781 | 3.304 |
+| `C-n` | 1.015 | 1.009 | 1.554 | 2.729 |
+| `C-p` | .774 | .810 | 2.274 | 3.517 |
+| `j` | 1.520 | 1.059 | 1.907 | 3.354 |
+| `k` | 1.374 | .860 | 1.847 | 1.837 |
+| `gj` | .855 | .848 | 2.165 | 2.770 |
+| `gk` | .484 | 1.116 | 1.894 | 1.778 |
+| `C-v` | .709 | .760 | 2.096 | 1.734 |
+| `M-v` | 1.602 | 1.519 | 3.180 | 1.664 |
+| `C-d` (Evil) | 1.740 | 1.820 | 1.567 | 1.691 |
+| `C-u` (Evil) | 1.970 | 2.052 | 1.807 | 1.693 |
+| `C-f` (Evil) | .840 | 1.242 | 1.703 | 1.547 |
+| `C-b` (Evil) | .788 | 1.086 | 1.743 | 2.506 |
+| `C-e` (Evil) | .377 | .688 | 1.692 | 1.671 |
+| `C-y` (Evil) | 2.050 | .447 | 2.284 | 1.874 |
+| 128 consecutive `j` keys | .598 | .618 | 1.791 | 1.897 |
+
+Consecutive traversal does not reset point or viewport between keys. It
+asserts the final caret offset and unchanged text.

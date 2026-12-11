@@ -520,35 +520,7 @@ the accessible region. Otherwise return #f when no such fact is accessible.`,
   if (end === null) return scanFail();
   return [start + 1, bracketStart(t, start, o) + 1, o + 1, end + 1];
 });
-/* ---------- centred view and bookmarks ---------- */
-const VERT = ['evil-next-line', 'evil-previous-line', 'evil-next-visual-line', 'evil-previous-visual-line'];
-/* Move by screen rows using the rendered lines: the row below or above the cursor at the same x, kept
-   as a goal across consecutive j and k. Rows that are not on screen fall back to buffer lines. */
-D('evil--visual-line-move', 'COUNT', 'Move COUNT screen lines down (up if COUNT is negative) in a visual-line-mode buffer, keeping the x position; #f when this buffer is not in visual-line-mode.', ([n]) => {
-  const b = cur(), w = E.sel, c = Number(n) || 0;
-  if (!truthy(Ed.localValue(b, 'visual-line-enabled')) || !w || w.buffer !== b || !w.view) return false;
-  const last = E.lastCommand instanceof L.Sym ? E.lastCommand.name : '';
-  if (!VERT.includes(last)) E.goalX = null;
-  const st = EC.stateOf(b), dir = c > 0 ? 1 : -1, t = b.rope;
-  const rest = (k: number) => L.call('evil--line-move', [dir * (Math.abs(c) - k)]);
-  for (let k = 0; k < Math.abs(c); k++) {
-    Ed.render();
-    const el = w.view.querySelector('.cur');
-    if (!el) { rest(k); break; }
-    const r = el.getBoundingClientRect(), lh = Ed.metrics(w).lh, vr = w.view.getBoundingClientRect();
-    if (E.goalX === null || E.goalX === undefined) E.goalX = r.left + 1;
-    const y = dir > 0 ? r.bottom + lh / 2 : r.top - lh / 2;
-    if (y < vr.top || y > vr.bottom) { rest(k); break; }
-    let q = Ed.posFromPoint(E.goalX, y, w);
-    if (q === null) { rest(k); break; }
-    const ls = bol(t, q), le = eol(t, q);
-    if ((st === 'normal' || st === 'motion') && q >= le && le > ls) q = le - 1;
-    if (q === b.pt) { rest(k); break; }
-    b.pt = q;
-  }
-  L.set('evil-this-type', intern('exclusive'));
-  return true;
-});
+/* ---------- bookmarks ---------- */
 const BM = 'edwin:bookmarks';
 function bookmarks(): ExtrasBookmarks { try { return JSON.parse(Ed.host.storage.get(BM) || '{}'); } catch (e) { return E.bookmarks || {}; } }
 function saveBookmarks(m: ExtrasBookmarks) { E.bookmarks = m; try { Ed.host.storage.set(BM, JSON.stringify(m)); } catch (e) { /* in memory only */ } }

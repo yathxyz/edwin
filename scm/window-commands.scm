@@ -115,32 +115,122 @@
   (let ((label (string-trim (display->string name))))
     (%set-selected-tab-name! (and (not (string-null? label)) label))))
 
-(define (window--scroll-half count)
-  (or count (max 1 (quotient (window-row-count) 2))))
+(define (window--page-size)
+  (max 1 (- (window-row-count) 2)))
+
+(define (window--scroll-plan target count)
+  (let* ((old (window-text-start target))
+         (top (motion--row target old count 'screen 'edge))
+         (first (vector-ref top 0))
+         (last (motion--row target first (- (max 1 (window-row-count)) 1) 'screen 'edge)))
+    (vector first top last (- count (vector-ref top 5)))))
+
+(define (window--outside-row p top bottom)
+  (cond ((< p (vector-ref top 0)) top)
+        ((if (vector-ref bottom 2) (>= p (vector-ref bottom 2)) (> p (vector-ref bottom 1))) bottom)
+        (else #f)))
+
+(define (window--emacs-page count)
+  (unless (or (zero? count) (scroll-linked-windows! count #t))
+    (let* ((target (capture-buffer-edit-target)) (p (point))
+           (plan (window--scroll-plan target count))
+           (top (vector-ref plan 1)) (bottom (vector-ref plan 2))
+           (outside (window--outside-row p top bottom)))
+      (cond ((zero? (vector-ref plan 3))
+             (let ((edge (if (positive? count) (point-max) (point-min))))
+               (if (= p edge) (motion--boundary count) (goto-char edge))))
+            (else
+             (window-text-start target (vector-ref plan 0))
+             (when outside (goto-char (vector-ref outside 0)))))))
+  #f)
+
+(define (window--page-argument arg)
+  (cond ((eq? arg '-) (- (window--page-size)))
+        (arg (prefix-numeric-value arg))
+        (else (window--page-size))))
+
+(define-command (scroll-up-command #!optional arg)
+  "Scroll the text up nearly a full screen, or ARG rows."
+  (interactive "^P")
+  (window--emacs-page (window--page-argument arg)))
+
+(define-command (scroll-down-command #!optional arg)
+  "Scroll the text down nearly a full screen, or ARG rows."
+  (interactive "^P")
+  (window--emacs-page (- (window--page-argument arg))))
+
+(for-each (lambda (command) (put command 'multiple-cursors 'once))
+          '(scroll-up-command scroll-down-command))
+
+(define window--ink (regexp "[^ \\t]"))
+
+(define (window--row-first-ink row)
+  (let ((beg (vector-ref row 0)) (end (vector-ref row 1)))
+    (let scan ((from beg))
+      (let* ((stop (min end (+ from 4096)))
+             (at (regexp-match-index window--ink (buffer-substring from stop))))
+        (cond (at (grapheme-start-position (+ from at) 8192))
+              ((< stop end) (scan stop))
+              (else (if (= beg end) beg (grapheme-offset-position end -1 beg))))))))
+
+(define (window--evil-scroll count style)
+  (unless (or (zero? count) (scroll-linked-windows! count (not (eq? style 'line))))
+    (let* ((target (capture-buffer-edit-target)) (p (point))
+           (plan (window--scroll-plan target count))
+           (top (vector-ref plan 1)) (bottom (vector-ref plan 2)) (delta (vector-ref plan 3))
+           (place (and (not (zero? delta))
+                       (cond ((eq? style 'page) (if (positive? delta) top bottom))
+                             ((eq? style 'half) (motion--row target p delta 'screen 'edge))
+                             (else (window--outside-row p top bottom)))))
+           (landing (if place (window--row-first-ink place) p)))
+      (window-text-start target (vector-ref plan 0))
+      (goto-char landing)))
+  #f)
+
+(define window--half-scrolls (make-weak-hash-table))
+
+(define (window--scroll-half direction count)
+  (let* ((window (selected-window))
+         (rows (or count (hash-table-ref/default window--half-scrolls window #f)
+                   (max 1 (quotient (window-row-count) 2)))))
+    (window--evil-scroll (* direction rows) 'half)
+    (when count (hash-table-set! window--half-scrolls window count))))
 
 (define (window--scroll-page count)
-  (* (- (window-row-count) 2) (or count 1)))
+  (* (window--page-size) (motion--count count)))
 
 (define-command (evil-scroll-down #!optional count)
   "Scroll the window and point down half a screen (C-d)."
   (interactive "<c>")
-  (scroll-window-by-lines (window--scroll-half count) #t))
+  (window--scroll-half 1 count))
 (define-command (evil-scroll-up #!optional count)
   "Scroll the window and point up half a screen (C-u)."
   (interactive "<c>")
-  (scroll-window-by-lines (- (window--scroll-half count)) #t))
+  (window--scroll-half -1 count))
 (define-command (evil-scroll-page-down #!optional count)
   "Scroll down a screen (C-f)."
   (interactive "<c>")
-  (scroll-window-by-lines (window--scroll-page count) #t))
+  (window--evil-scroll (window--scroll-page count) 'page))
 (define-command (evil-scroll-page-up #!optional count)
   "Scroll up a screen (C-b)."
   (interactive "<c>")
-  (scroll-window-by-lines (- (window--scroll-page count)) #t))
+  (window--evil-scroll (- (window--scroll-page count)) 'page))
 (define-command (evil-scroll-line-down #!optional count)
   "Scroll the text up COUNT lines, keeping point on screen (C-e)."
   (interactive "<c>")
-  (scroll-window-by-lines (or count 1)))
+  (window--evil-scroll (motion--count count) 'line))
+
+(define-command (evil-scroll-line-up #!optional count)
+  "Scroll the text down COUNT lines (C-y). Unprefixed native C-y yanks newer clipboard text instead."
+  (interactive "<c>")
+  (let* ((p (point)) (target (capture-buffer-edit-target))
+         (text (and (not count) (eq? last-command-event 'C-y) (not (buffer-read-only?))
+                    (read-clipboard 'clipboard #t))))
+    (unless (and (= p (point)) (buffer-edit-target-live? target))
+      (user-error "The scroll target changed"))
+    (if text (emacs--yank-clipboard-text text target)
+        (window--evil-scroll (- (motion--count count)) 'line))))
+(set-command-cooperative! 'evil-scroll-line-up)
 
 (define-command (evil-scroll-line-to-top)
   "Scroll so the line with point is at the top (zt)."

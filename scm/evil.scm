@@ -188,15 +188,62 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
     (when (>= (point) limit) (signal 'end-of-line))
     (goto-char (grapheme-offset-position (point) (or count 1) limit))))
 
+(define (evil--line-move count #!optional noerror kind)
+  (let ((n (motion--count count)) (kind (or kind 'visible)))
+    (unless (zero? n)
+      (let* ((origin (point)) (target (capture-buffer-edit-target))
+             (goal (if (eq? this-command 'evil-end-of-line) 'end (window-goal-column kind)))
+             (requested (motion--row target origin n kind (if (eq? goal 'end) 'edge goal)))
+             ;; The virtual insertion row after a final LF is not a Vim text row.
+             (phantom? (and (positive? n) (< origin (point-max))
+                            (= (vector-ref requested 0) (point-max))
+                            (eqv? (char-before (point-max)) #\newline)))
+             (short (+ (vector-ref requested 5) (if phantom? 1 0)))
+             (row (if (and phantom? (not (= short n)))
+                      (motion--row target (point-max) -1 kind
+                                   (if (eq? goal 'end) 'edge (vector-ref requested 3)))
+                      requested))
+             (end (vector-ref row 1)))
+        (if (= short n)
+            (unless noerror (motion--boundary n))
+            (let* ((p (if (eq? goal 'end) end (vector-ref row 4)))
+                   (beg (vector-ref row 0))
+                   (last-char (and (= p end) (> end beg)
+                                   (or (equal? end (vector-ref row 2))
+                                       (evil-normal-state?) (evil-motion-state?)
+                                       (and (evil-visual-state?) (not (eq? goal 'end)))))))
+              (goto-char (if last-char (grapheme-offset-position end -1 beg) p))
+              (unless (evil-operator-state?)
+                (window-goal-column kind (if (eq? goal 'end) 'end (vector-ref row 3))))
+              (when (eq? kind 'screen) (set! evil-this-type 'exclusive)))))))
+  #f)
+
+(define (evil--line-kind)
+  (if (and (bound? 'evil-respect-visual-line-mode) evil-respect-visual-line-mode
+           (motion--visual-lines?) (not (evil-operator-state?))
+           (not (memq (evil-visual-kind) '(line block))))
+      'screen 'visible))
+
 (evil-define-motion (evil-next-line count)
   "Move down COUNT lines, keeping the column (j)."
   #:type line
-  (evil--line-move (or count 1)))
+  (evil--line-move count #f (evil--line-kind)))
 
 (evil-define-motion (evil-previous-line count)
   "Move up COUNT lines, keeping the column (k)."
   #:type line
-  (evil--line-move (- (or count 1))))
+  (evil--line-move (- (motion--count count)) #f (evil--line-kind)))
+
+(evil-define-motion (evil-next-visual-line count)
+  "Move down COUNT displayed rows, keeping the display column (gj)."
+  (evil--line-move count #f 'screen))
+
+(evil-define-motion (evil-previous-visual-line count)
+  "Move up COUNT displayed rows, keeping the display column (gk)."
+  (evil--line-move (- (motion--count count)) #f 'screen))
+
+(for-each (lambda (motion) (set-procedure-property! motion 'keeps-row-goal #t))
+          (list evil-next-line evil-previous-line evil-next-visual-line evil-previous-visual-line))
 
 (evil-define-motion (evil-next-line-first-non-blank count)
   "Move down COUNT lines, to the first non-blank character (+ and RET)."
@@ -229,7 +276,8 @@ Brackets mark the part that may be left out, as in \"w[rite]\"."
   #:type inclusive
   (when (and count (> count 1)) (evil--line-move (- count 1) #t))
   (end-of-line)
-  (unless (or (bolp) (evil-visual-state?)) (backward-char 1)))
+  (unless (or (bolp) (evil-visual-state?)) (backward-char 1))
+  (unless (evil-operator-state?) (window-goal-column (evil--line-kind) 'end)))
 
 (evil-define-motion (evil-last-non-blank count)
   "Move to the last non-blank character of the line (g_)."
@@ -1509,8 +1557,8 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (evil--bind evil-motion-state-map
   "h" 'evil-backward-char       "<left>" 'evil-backward-char   "DEL" 'evil-backward-char
   "l" 'evil-forward-char        "<right>" 'evil-forward-char   "SPC" 'evil-forward-char
-  "j" 'evil-next-line           "<down>" 'evil-next-line       "g j" 'evil-next-line
-  "k" 'evil-previous-line       "<up>" 'evil-previous-line     "g k" 'evil-previous-line
+  "j" 'evil-next-line           "<down>" 'evil-next-line       "g j" 'evil-next-visual-line
+  "k" 'evil-previous-line       "<up>" 'evil-previous-line     "g k" 'evil-previous-visual-line
   "w" 'evil-forward-word-begin  "W" 'evil-forward-WORD-begin
   "b" 'evil-backward-word-begin "B" 'evil-backward-WORD-begin
   "e" 'evil-forward-word-end    "E" 'evil-forward-WORD-end

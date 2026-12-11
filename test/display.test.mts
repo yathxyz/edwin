@@ -164,7 +164,22 @@ test('long lines wrap after the last space that fits; truncate-lines keeps one r
   ev('(set! truncate-lines #f)');
 });
 
-test('gj and gk move a folded visual selection between visible buffer lines in a wrapped window', async () => {
+test('a viewport deep in a long uniform wrap retains faces, hit mapping and the final cursor gap', async () => {
+  const start = 60_000, text = 'a'.repeat(start) + 'XYZ' + 'x'.repeat(57);
+  const b = await show('long-wrap.txt', 'fundamental-mode', text, start + 1);
+  ev(`(evil-emacs-state) (put-text-property ${start + 1} ${start + 4} 'face 'kw)`);
+  const m = draw(), { x, y } = m.cursor!;
+  assert.equal(x, 1);
+  assert.equal(row(m, y).slice(0, 3), 'XYZ');
+  assert.equal(D.posAt(frame, x, y).pos, start + 1);
+  assert.notDeepEqual(faceAt(m, x, y), faceAt(m, x + 3, y));
+  b.pt = text.length;
+  const end = draw().cursor!;
+  assert.equal(end.x, 0);
+  assert.equal(D.posAt(frame, end.x, end.y).pos, text.length);
+});
+
+test('gj and gk step through wrapped text around a fold without exposing the selected hidden rows', async () => {
   const head = 'h'.repeat(70), hidden = 'private'.repeat(11), tail = 'z'.repeat(70);
   const b = await show('*wrapped selection*', 'fundamental-mode', [head, hidden, tail].join('\n'), head.length + 1 + 62);
   const mark = b.pt, pt = mark + 2, fold = { s: head.length, e: head.length + 1 + hidden.length };
@@ -181,8 +196,12 @@ test('gj and gk move a folded visual selection between visible buffer lines in a
     assert.deepEqual(rows(m).slice(0, 4).map(s => s.trimEnd()), [
       head.slice(0, 60), head.slice(60) + ev('fold-ellipsis'), tail.slice(0, 60), tail.slice(60),
     ], 'the hidden selection has not exposed a body row');
-    // The plain-buffer gj/gk bindings move by logical line, retaining column 64 on the second screen row.
-    for (const [motion, dest, y] of [['gj', fold.e + 1 + 64, 3], ['gk', 64, 1]] as const) {
+    // Keep the hidden anchor and move the caret through actual visible rows.
+    b.pt = fold.e + 1 + 64;
+    for (const [motion, dest, y] of [
+      ['gk', fold.e + 1 + 4, 2], ['gk', 64, 1],
+      ['gj', fold.e + 1 + 4, 2], ['gj', fold.e + 1 + 64, 3],
+    ] as const) {
       await type(motion);
       const cursor = draw().cursor!;
       expectSelection(dest);

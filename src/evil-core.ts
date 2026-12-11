@@ -1205,31 +1205,6 @@ function cclass(ch: string | undefined, big: boolean) {
 }
 D('evil--class', 'CHAR &optional BIG', 'Syntax class of CHAR for word motions: 0 blank, 1 word, 2 punctuation, 3 newline, 4 none.',
   ([c, big]: SchemeValue[]) => cclass(chr(c) ?? undefined, truthy(big)));
-D('evil--line-move', 'COUNT &optional NOERROR', 'Move COUNT lines down (up if negative), keeping the goal column.', ([n, noerr]: SchemeValue[]) => {
-  const b = cur(), t = b.rope, c = num(n);
-  const vert = ['evil-next-line', 'evil-previous-line', 'evil-next-visual-line', 'evil-previous-visual-line', 'evil-scroll-down', 'evil-scroll-up', 'next-line', 'previous-line'];
-  const last = E.lastCommand instanceof Sym ? E.lastCommand.name : '';
-  if (last === 'evil-end-of-line') E.goalCol = Infinity;
-  else if (!vert.includes(last) || E.goalCol === null) E.goalCol = column(t, b.pt);
-  if (E.thisCommand === intern('evil-end-of-line')) E.goalCol = Infinity;
-  const q = b.restriction, curLine = lineNo(t, b.pt), first = q ? lineNo(t, q.s) : 1, lastLine = lineNo(t, q?.e ?? lastLineStart(t));
-  let target = curLine + c;
-  /* Folded lines (markdown-outline.ts keeps b.folds) are stepped over, as line-move-ignore-invisible does. */
-  if (H.lineTarget && b.folds && b.folds.length) {
-    target = H.lineTarget(b, curLine, c) as number;
-    if (target === curLine && c !== 0) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
-  } else if (target < first || target > lastLine) {
-    if ((c > 0 && curLine >= lastLine) || (c < 0 && curLine <= first)) { if (truthy(noerr)) return false; signal(c > 0 ? 'end-of-buffer' : 'beginning-of-buffer'); }
-    target = Math.max(first, Math.min(lastLine, target));
-  }
-  const ls = lineStartOf(t, target), le = eol(t, ls);
-  let p = E.goalCol === Infinity ? le : posAtColumn(t, ls, E.goalCol);
-  const st = stateOf(b);
-  if ((st === 'normal' || st === 'motion' || st === 'visual' && E.goalCol !== Infinity) && p >= le && le > ls) p = le - 1;
-  if (st === 'visual' && E.goalCol === Infinity) p = le;
-  b.pt = Ed.clampPoint(b, p);
-  return false;
-});
 D('evil--last-line-position', '', 'Start of the last line that holds text.', () => bol(cur().rope, cur().restriction?.e ?? lastLineStart(cur().rope)) + 1);
 const PAIRS: Record<string, string | undefined> = { '(': ')', '[': ']', '{': '}' }, CLOSE: Record<string, string | undefined> = { ')': '(', ']': '[', '}': '{' };
 /* Outside Lisp, in a programming language's buffer (a mode derived from prog-mode): the classes of Ed.codeLexOf
@@ -1537,34 +1512,6 @@ D('thing-at-point', 'THING', 'The symbol or word at point, as a string, or nil.'
   while (s > 0 && re.test(t.at(s - 1)!)) s--;
   while (e < t.length && re.test(t.at(e)!)) e++;
   return s < e ? t.slice(s, e) : false;
-});
-
-/* ---------- the window: screen lines and scrolling ---------- */
-function scrollBy(lines: number, movePoint: boolean) {
-  const w = E.sel!, b = cur();
-  if (globalThis.EdSideDiff?.scroll(w, lines, movePoint)) return;
-  Ed.scrollWindow(w, lines);
-  if (movePoint) { const total = Ed.lineCountB(b), target = Math.max(1, Math.min(total, Ed.lineNoB(b, b.pt) + lines)); b.pt = firstNonBlank(b.rope, Ed.lineStartB(b, target)); }
-  else {
-    const l = Ed.lineNoB(b, b.pt), l1 = Ed.lineNoB(b, w.start), l2 = l1 + (w.rows || 20) - 1;
-    if (l < l1) b.pt = firstNonBlank(b.rope, w.start); else if (l > l2) b.pt = firstNonBlank(b.rope, Ed.lineStartB(b, l2));
-  }
-}
-D('scroll-window-by-lines', 'LINES [MOVE-POINT]', 'Scroll the selected window, advancing point by LINES when MOVE-POINT is true, otherwise keeping it on screen.', ([n, move]: SchemeValue[]) => {
-  scrollBy(num(n), truthy(move));
-  const b = cur();
-  b.pt = Ed.clampPoint(b, b.pt);
-  return false;
-});
-CMD('evil-scroll-line-up', '<c>', '&optional COUNT', 'Scroll the text down COUNT lines, keeping point on screen (C-y). In a native window, unprefixed C-y yanks newer system clipboard text.', ([n]: SchemeValue[]) => {
-  if (E.thisKeys === 'C-y' && L.absent(n) && !cur().readOnly && E.frame?.backend?.clipboard) {
-    return Ed.display.readClipboard('clipboard', text => {
-      if (text && text !== Ed.host.clipboard) Ed.yankText(text);
-      else scrollBy(-1, false);
-      return false;
-    });
-  }
-  scrollBy(-optNum(n, 1), false); return false;
 });
 
 for (const n of ['evil-repeat', 'evil-undo', 'evil-redo', 'evil-execute-macro', 'undo', 'undo-redo', 'evil-record-macro']) put(n, 'evil-repeat', intern('abort'));

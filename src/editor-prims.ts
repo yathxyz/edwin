@@ -132,33 +132,403 @@ function forwardLine(b: EdBuffer, n: number) {
   b.pt = clampPos(b, p); return n > 0 && short && p === t.length && t.at(t.length - 1) !== '\n' ? short : (n > 0 ? short : -short);
 }
 CMD('forward-line', '^p', '&optional N', 'Move to the start of the Nth next line. Return the count of lines not moved.', ([n]) => forwardLine(cur(), optNum(n, 1)));
-function lineMove(n: number) {
-  const b = cur();
-  const vert = [intern('next-line'), intern('previous-line')];
-  if (!vert.includes(E.lastCommand as SchemeSym) || E.goalCol === null) E.goalCol = Ed.column(b.rope, b.pt);
-  const short = forwardLine(b, n);
-  b.pt = moveToCol(b, E.goalCol);
-  if (short) signal(n > 0 ? 'end-of-buffer' : 'beginning-of-buffer');
-  return false;
-}
-CMD('next-line', '^p', '&optional N', 'Move down N lines, keeping the goal column.', ([n]) => lineMove(optNum(n, 1)));
-CMD('previous-line', '^p', '&optional N', 'Move up N lines, keeping the goal column.', ([n]) => lineMove(-optNum(n, 1)));
-function visibleLines() { return Math.max(1, (E.sel!.rows || Ed.windowRows(E.sel!)) - 2); }
-CMD('scroll-up-command', '^P', '&optional ARG', 'Scroll the text up nearly a full screen.', ([a]) => {
-  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
-  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, n, true)) return false;
-  const b = cur(); if (b.pt === b.rope.length) signal('end-of-buffer'); forwardLine(b, n); E.recenter = 'center'; return false;
-});
-CMD('scroll-down-command', '^P', '&optional ARG', 'Scroll the text down nearly a full screen.', ([a]) => {
-  const n = L.absent(a) ? visibleLines() : Ed.prefixNumeric(a);
-  if (E.sel && globalThis.EdSideDiff?.scroll(E.sel, -n, true)) return false;
-  const b = cur(); if (b.pt === 0) signal('beginning-of-buffer'); forwardLine(b, -n); E.recenter = 'center'; return false;
-});
 D('recenter-point', 'ALIGNMENT', 'Display the line at point at the top, center or bottom of the window.', ([alignment]) => {
   const where = alignment instanceof Sym ? alignment.name : '';
   if (where !== 'top' && where !== 'center' && where !== 'bottom') return signal('wrong-type-argument', 'expected top, center or bottom', alignment);
   E.recenter = where;
   return false;
+});
+
+/* A revision-pinned text row, independent of cursor paint and overlay rows. */
+const ROW_WORK = 4096, ROW_SEGMENT = 8192, DENSE_ROW_LIMIT = 131072;
+const physical = intern('physical'), visible = intern('visible'), screen = intern('screen'), edgeOnly = intern('edge');
+const integer = (x: SchemeValue) => typeof x === 'number' && Number.isSafeInteger(x) ? x : signal('args-out-of-range', x);
+const rowColumn = (x: SchemeValue) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : signal('args-out-of-range', x);
+function rowTarget(target: SchemeValue) {
+  if (!Ed.isBufferEditTarget(target) || !target.live()) return signal('user-error', 'The text row target changed');
+  return target;
+}
+function rowBounds(b: EdBuffer, occurrence = true) {
+  const q = b.restriction, t = b.rope;
+  const item = occurrence && b.excerptList && Ed.listOccurrence(b);
+  if (occurrence && b.excerptList && !item) return signal('user-error', 'No active source occurrence at point');
+  return [Math.max(q?.s ?? 0, item ? item.base + item.lo - item.start : 0),
+    Math.min(q?.e ?? t.length, item ? item.base + item.hi - item.start : t.length)] as const;
+}
+function rowGap(b: EdBuffer, value: SchemeValue, lo: number, hi: number) {
+  const p = value instanceof Ed.Marker ? value.buffer === b ? value.pos : null : integer(value) - 1;
+  if (p === null || !Number.isSafeInteger(p) || p < lo || p > hi) return signal('args-out-of-range', value);
+  return p;
+}
+function wholeGap(b: EdBuffer, p: number) {
+  if (globalThis.EvilCore.graphemeEdge(b, p, false, ROW_SEGMENT) !== p) return signal('user-error', 'The text row range splits a grapheme');
+  return p;
+}
+function lowerIndex(values: readonly number[], p: number) {
+  let a = 0, z = values.length;
+  while (a < z) { const m = (a + z) >>> 1; if (values[m] <= p) a = m + 1; else z = m; }
+  return a - 1;
+}
+
+function fieldRun(b: EdBuffer, p: number, lo: number, hi: number): [number, number, SchemeValue] {
+  const spans = b.textProperties?.get('field');
+  if (!spans?.length) return [lo, hi, false];
+  let a = 0, z = spans.length;
+  while (a < z) { const m = (a + z) >>> 1; if (spans[m].e <= p) a = m + 1; else z = m; }
+  const next = spans[a];
+  return next && next.s <= p ? [Math.max(lo, next.s), Math.min(hi, next.e), next.value] :
+    [Math.max(lo, spans[a - 1]?.e ?? lo), Math.min(hi, next?.s ?? hi), false];
+}
+D('buffer-field-span', 'TARGET POSITION AFFINITY', 'Return #(BEG END FIELD) on the left or right of a pinned gap, clipped to narrowing and the active occurrence. O(log field runs), plus log projection lookups for a fence.', ([pin, position, side]) => {
+  const b = rowTarget(pin).buffer, [lo, hi] = rowBounds(b), p = rowGap(b, position, lo, hi);
+  if (side !== intern('left') && side !== intern('right')) return signal('wrong-type-argument', 'Expected left or right affinity', side);
+  if (lo === hi || p === lo && side === intern('left') || p === hi && side === intern('right')) return [p + 1, p + 1, false];
+  const at = p - Number(side === intern('left'));
+  let [s, e, value] = fieldRun(b, at, lo, hi);
+  const item = b.excerptList && Ed.listOccurrence(b);
+  if (value === false && item) {
+    const offset = item.start - item.base;
+    [s, e, value] = fieldRun(item.source, at + offset, s + offset, e + offset);
+    s -= offset; e -= offset;
+  } else if (value === false && b.excerpt?.source) {
+    const source = b.excerpt.source, mapped = Ed.excerptSourcePoint(b, at);
+    if (mapped !== null) {
+      const [first, last, field] = fieldRun(source, mapped, 0, source.rope.length);
+      const invert = (gap: number) => {
+        let a = s, z = e;
+        while (a < z) { const m = (a + z) >>> 1; if (Ed.excerptSourcePoint(b, m)! < gap) a = m + 1; else z = m; }
+        return a;
+      };
+      const start = invert(first), end = invert(last);
+      s = start; e = end; value = field;
+    }
+  }
+  return [s + 1, e + 1, value];
+});
+
+type RowWork = { remaining: number; until: number };
+function spend(work: RowWork) {
+  return work.remaining-- > 0 && ((work.remaining & 63) !== 63 || performance.now() < work.until);
+}
+class CellRows {
+  private readonly dense: boolean;
+  private readonly points: number[];
+  private readonly columns = [0];
+  private readonly spaces: number[] = [];
+  private readonly rows = [0];
+  private complete = false;
+  private readonly b: EdBuffer;
+  readonly start: number;
+  readonly end: number;
+  private readonly width: number;
+  private readonly endCaret: boolean;
+  constructor(b: EdBuffer, start: number, end: number, width: number, endCaret: boolean) {
+    this.b = b; this.start = start; this.end = end; this.width = width; this.endCaret = endCaret;
+    this.points = [start];
+    this.dense = end - start <= DENSE_ROW_LIMIT &&
+      !(width ? /[^!-~]/ : /[^ -~]/).test(b.rope.slice(start, end));
+  }
+  /* Only index enough of the line to answer this query. Screen queries need
+     its prefix through the requested row and one successor, not its tail. */
+  cover(work: RowWork, p: number, ahead: number, column = 0) {
+    if (this.dense || this.complete) return true;
+    const t = this.b.rope, points = this.points, cols = this.columns;
+    let at = points.at(-1)!;
+    while (true) {
+      const index = points.length - 1;
+      if (!this.width) {
+        if (at >= this.end || at >= p && cols[index] >= column) return true;
+      } else {
+        const row = this.rows.at(-1)!;
+        const edge = cols[index] - cols[row];
+        if (edge > this.width && index - row > 1 || at === this.end && this.endCaret && index > row && edge >= this.width) {
+          const overflow = edge > this.width && index - row > 1 ? index - 1 : index;
+          const space = this.spaces[lowerIndex(this.spaces, overflow - 1)] ?? -1;
+          this.rows.push(Ed.display.wrapBreak(row, overflow, space));
+          continue;
+        }
+        if (at >= this.end) { this.complete = true; return true; }
+        if (at >= p && this.count > this.rowAt(p) + ahead + 1) return true;
+      }
+      if (!spend(work)) return false;
+      const cp = t.charCodeAt(at), col = cols[index];
+      // Printable ASCII is a single grapheme unless the next code unit
+      // could extend it. Do not segment the rest of a long physical line.
+      const following = t.charCodeAt(at + 1);
+      const next = cp >= 32 && cp <= 126 && (at + 1 === this.end || following < 128) ?
+        at + 1 : globalThis.EvilCore.graphemeEdge(this.b, at, true, ROW_SEGMENT);
+      const width = cp === 9 ? 8 - col % 8 : cp < 32 || cp === 127 ? 2 :
+        cp < 127 && next === at + 1 ? 1 : Math.max(1, Ed.display?.strWidth(t.slice(at, next)) ?? 1);
+      if ((cp === 32 || cp === 9) && width === 1 && next === at + 1) this.spaces.push(index);
+      points.push(at = next); cols.push(col + width);
+    }
+  }
+  get count() {
+    return this.dense && this.width ? Math.max(1, Math.ceil((this.end - this.start + Number(this.endCaret)) / this.width)) :
+      this.rows.length;
+  }
+  rowAt(p: number) {
+    return this.dense ? this.width ? Math.min(this.count - 1, Math.floor((p - this.start) / this.width)) : 0 :
+      lowerIndex(this.rows, lowerIndex(this.points, p));
+  }
+  startOf(row: number) {
+    return this.dense ? this.start + row * this.width : this.points[this.rows[row]];
+  }
+  endOf(row: number) { return row + 1 < this.count ? this.startOf(row + 1) : this.end; }
+  column(row: number, p: number) {
+    return this.dense ? p - this.startOf(row) : this.columns[lowerIndex(this.points, p)] - this.columns[this.rows[row]];
+  }
+  atColumn(row: number, col: number) {
+    const begin = this.startOf(row), end = this.endOf(row);
+    const exclusive = row + 1 < this.count;
+    const at = this.dense ? begin + Math.floor(col) : this.points[lowerIndex(this.columns, this.columns[this.rows[row]] + col)];
+    if (at < end || !exclusive) return Math.min(end, at);
+    return this.dense ? Math.max(begin, end - 1) : this.points[Math.max(this.rows[row], this.rows[row + 1] - 1)];
+  }
+}
+const rowIndexes = new WeakMap<EdBuffer, { ver: number; rope: EdBuffer['rope']; rows: Map<string, CellRows> }>();
+function cellRows(b: EdBuffer, start: number, end: number, width: number, endCaret = false) {
+  let cached = rowIndexes.get(b);
+  if (!cached || cached.ver !== b.ver || cached.rope !== b.rope)
+    rowIndexes.set(b, cached = { ver: b.ver, rope: b.rope, rows: new Map() });
+  const key = `${start}:${end}:${width}:${+endCaret}`, hit = cached.rows.get(key);
+  if (hit) return hit;
+  if (cached.rows.size === 24) cached.rows.delete(cached.rows.keys().next().value!);
+  const rows = new CellRows(b, start, end, width, endCaret);
+  cached.rows.set(key, rows);
+  return rows;
+}
+class TextRowCursor {
+  readonly fold;
+  readonly metrics = E.metricsGen;
+  readonly size = E.sizeGen;
+  readonly win = E.sel;
+  readonly point;
+  readonly width;
+  readonly lo;
+  readonly hi;
+  readonly first;
+  readonly last;
+  readonly target: EdBufferEditTarget;
+  readonly origin: number;
+  readonly offset: number;
+  readonly kind: SchemeSym;
+  readonly goal: number | false | SchemeSym;
+  private readonly display: EdBuffer;
+  private readonly project: ((p: number) => number) | null;
+  private readonly displayOrigin: number;
+  private readonly displayPoint: number;
+  private readonly logicalLo: number;
+  private readonly logicalHi: number;
+  private readonly physicalLines: boolean;
+  private line;
+  private index: number | null = null;
+  private column: number | null = null;
+  private left: number;
+  private result: SchemeValue[] | undefined;
+  constructor(target: EdBufferEditTarget, origin: number, offset: number, kind: SchemeSym, goal: number | false | SchemeSym) {
+    this.target = target; this.origin = origin; this.offset = offset; this.kind = kind; this.goal = goal;
+    const b = target.buffer;
+    [this.logicalLo, this.logicalHi] = rowBounds(b, false);
+    this.width = this.columns();
+    const inline = this.width && Ed.inlineSource(b), list = this.width && Ed.listLanguageDisplay(b);
+    this.display = inline || list || b;
+    this.physicalLines = kind === physical || !!(this.win && globalThis.EdSideDiff?.active(this.win));
+    this.project = inline ? p => Ed.excerptSourcePoint(b, p) ?? signal('user-error', 'The fence lost its displayed row') :
+      list ? Ed.readListLanguage(list, (_, toDisplay) => toDisplay) : null;
+    if (this.display !== b && !this.project) signal('user-error', 'The excerpt lost its displayed row');
+    const map = this.project;
+    this.lo = map ? map(this.logicalLo) : this.logicalLo;
+    this.hi = map ? map(this.logicalHi) : this.logicalHi;
+    this.displayOrigin = map ? map(origin) : origin;
+    this.fold = this.display._foldVer;
+    this.point = b.pt;
+    this.displayPoint = this.point === origin ? this.displayOrigin : map ? map(this.point) : this.point;
+    this.line = this.lineAt(this.displayOrigin); this.last = this.lineAt(this.hi);
+    const first = this.lineAt(this.lo);
+    this.first = this.lineStart(first) < Ed.bol(this.display.rope, this.lo) ? first + 1 : first;
+    this.left = offset;
+  }
+  __print() { return '#<text-row-cursor>'; }
+  private logical(p: number) {
+    if (!this.project) return p;
+    let a = this.logicalLo, z = this.logicalHi;
+    while (a < z) { const mid = a + Math.floor((z - a) / 2); if (this.project(mid) < p) a = mid + 1; else z = mid; }
+    return wholeGap(this.target.buffer, a);
+  }
+  private columns() {
+    if (this.kind !== screen || !this.win || this.target.buffer.minibuf) return 0;
+    const b = this.target.buffer, shown = Ed.inlineSource(b) ?? Ed.listLanguageDisplay(b) ?? b;
+    if (this.win.buffer !== shown) return signal('user-error', 'The target is not displayed in the selected window');
+    return Ed.display?.textColumns(this.win) ?? 0;
+  }
+  private lineAt(p: number) {
+    const b = this.display;
+    return this.physicalLines ? b.rope.lineOf(p) : Ed.vLineNo(b, p);
+  }
+  private lineStart(line: number) {
+    const b = this.display;
+    return this.physicalLines ? b.rope.lineStart(line) : Ed.vLineStart(b, line);
+  }
+  resume(work: RowWork): SchemeValue {
+    const b = this.display, t = b.rope;
+    if (this.point !== this.target.buffer.pt || this.fold !== b._foldVer || this.metrics !== E.metricsGen ||
+        this.size !== E.sizeGen || this.width !== this.columns())
+      return signal('user-error', 'The text row layout or point changed');
+    if (this.result) return this.result.slice();
+    if (this.first > this.last) return signal('user-error', 'No visible text row in the accessible range');
+    if (this.line < this.first) {
+      // The origin is hidden by a headline outside the accessible range.
+      // Up cannot reach it. Down reaches the first displayed row in one step.
+      if (this.left <= 0) return [this.lo + 1, this.lo + 1, false, 0, this.origin + 1, this.left];
+      this.left--; this.line = this.first; this.index = 0;
+    }
+    for (;;) {
+      const naturalStart = this.lineStart(this.line), start = wholeGap(b,
+        Math.max(this.project ? (b.restriction?.s ?? 0) : this.lo, naturalStart));
+      const end = wholeGap(b, Math.max(start, Math.min(this.hi, Ed.physicalContentEnd(t, Ed.eol(t, start)))));
+      // Physical edge-only queries and counted physical jumps need no line text.
+      if (!this.width && this.index === null && this.left && (this.goal === edgeOnly || typeof this.goal === 'number')) {
+        const next = Math.max(this.first, Math.min(this.last, this.line + this.left));
+        this.left -= next - this.line;
+        if (next !== this.line) { this.line = next; this.index = 0; continue; }
+      }
+      const page = this.width && this.win?.view ? Ed.display.pageTextLayout(this.win, b, start, end) : undefined;
+      try {
+        // A logical goal is relative to the natural line, even when point-min
+        // clips its prefix. Only the returned positions are clipped.
+        // Only a painted EOL caret can create an otherwise empty wrapped row.
+        const endCaret = this.width > 0 && this.displayPoint === end && (b.evilState === 'emacs' || b.evilState === 'insert');
+        const rows = page ?? (this.width || this.goal !== edgeOnly ?
+          cellRows(b, this.width ? start : naturalStart, end, this.width, endCaret) : null);
+        const requestedColumn = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
+        if (rows instanceof CellRows && !rows.cover(work,
+          this.index === null ? Math.min(end, this.displayOrigin) : this.index === -1 ? end : rows.startOf(this.index),
+          Math.max(0, this.left), requestedColumn)) return this;
+        const count = rows?.count ?? 1;
+        const index: number = this.index === -1 ? count - 1 : this.index ?? rows?.rowAt(Math.min(end, this.displayOrigin)) ?? 0;
+        if (this.column === null && rows && this.goal === false) {
+          const ownStart = Ed.bol(t, this.displayOrigin);
+          if (ownStart > end) {
+            // A position in hidden text uses its own logical column, though
+            // navigation starts from the enclosing displayed headline.
+            const ownEnd = Math.min(this.hi, Ed.physicalContentEnd(t, Ed.eol(t, ownStart)));
+            const origin = cellRows(b, ownStart, ownEnd, 0);
+            if (!origin.cover(work, Math.min(ownEnd, this.displayOrigin), 0)) return this;
+            this.column = origin.column(0, Math.min(ownEnd, this.displayOrigin));
+          } else this.column = rows.column(index, Math.min(end, this.displayOrigin));
+        }
+        const at = Math.max(0, Math.min(count - 1, index + this.left));
+        this.left -= at - index;
+        const dir = Math.sign(this.left);
+        if (dir && this.line + dir >= this.first && this.line + dir <= this.last) {
+          this.index = at;
+          if (!spend(work) || performance.now() >= work.until) return this;
+          if (!this.width) {
+            const next = Math.max(this.first, Math.min(this.last, this.line + this.left));
+            this.left -= next - this.line; this.line = next; this.index = 0;
+          } else {
+            this.left -= dir; this.line += dir; this.index = dir > 0 ? 0 : -1;
+          }
+          continue;
+        }
+        const gap = (p: number) => this.logical(page ? Math.max(start, globalThis.EvilCore.graphemeEdge(b, p, false, ROW_SEGMENT)) : p) + 1;
+        const beg = Math.max(start, rows?.startOf(at) ?? start), last = rows?.endOf(at) ?? end;
+        const next = at + 1 < count ? last : this.line < this.last ? Math.max(this.lo, this.lineStart(this.line + 1)) : null;
+        const goal = typeof this.goal === 'number' ? this.goal : this.column ?? 0;
+        this.result = [gap(beg), gap(last), next === null ? false : gap(next), goal, gap(Math.max(beg, rows?.atColumn(at, goal) ?? beg)), this.left];
+        return this.result.slice();
+      } finally { page?.close(); }
+    }
+  }
+}
+D('window-text-row', 'TARGET POSITION OFFSET KIND BUDGET [CURSOR [COLUMN]]',
+  'Return #(BEG END NEXT COLUMN LANDING SHORT) or an opaque continuation. KIND is physical, visible (logical, skipping folds) or screen. Pass #f for the original column, edge for no column work, or a cell column. Each call does at most BUDGET (1–4096) index steps, with a 2 ms deadline sampled every 64 steps. Cached rows use indexed gap/column lookup.',
+  ([target, position, offset, kind, budget, cursor, col]) => {
+    const pin = rowTarget(target), b = pin.buffer, [lo, hi] = rowBounds(b, false);
+    if (kind !== physical && kind !== visible && kind !== screen) return signal('wrong-type-argument', 'Expected physical, visible or screen rows', kind);
+    const p = wholeGap(b, rowGap(b, position, lo, hi)), n = integer(offset), steps = integer(budget);
+    if (steps < 1 || steps > ROW_WORK) return signal('args-out-of-range', budget);
+    const goal = L.absent(col) ? false : col === edgeOnly ? col : rowColumn(col);
+    if (!L.absent(cursor) && (!(cursor instanceof TextRowCursor) || cursor.target !== pin || cursor.origin !== p ||
+        cursor.offset !== n || cursor.kind !== kind || cursor.goal !== goal))
+      return signal('args-out-of-range', 'Continuation does not belong to this text row query', cursor);
+    const scan = cursor instanceof TextRowCursor ? cursor : new TextRowCursor(pin, p, n, kind as SchemeSym, goal as number | false | SchemeSym);
+    return scan.resume({ remaining: steps, until: performance.now() + 2 });
+  });
+
+type Goal = NonNullable<EdState['cursorGoal']>;
+type GoalScope = { value?: Goal };
+const windowGoals = new WeakMap<EdWindow, WeakMap<EdBuffer, GoalScope>>();
+const bareGoals = new WeakMap<EdBuffer, GoalScope>();
+function goalMap(w: EdWindow | null) {
+  if (!w) return bareGoals;
+  let map = windowGoals.get(w);
+  if (!map) windowGoals.set(w, map = new WeakMap());
+  return map;
+}
+Ed.hooks.resetRowGoal = (def, b) => {
+  if (L.prop(def, 'keeps-row-goal')) return;
+  const map = E.sel ? windowGoals.get(E.sel) : bareGoals;
+  const scope = map?.get(b);
+  if (!map || !scope) return;
+  map.delete(b);
+  return () => { if (!map.has(b)) map.set(b, scope); };
+};
+D('window-goal-column', 'KIND [COLUMN]', 'Read or remember a goal owned by the current window, buffer and caret. A nonvertical command breaks the chain. Constant-time lookup; multi-cursor writes publish only on success.', ([kind, col]) => {
+  const b = cur(), map = goalMap(E.sel);
+  if (kind !== physical && kind !== visible && kind !== screen) return signal('wrong-type-argument', 'Expected a row kind', kind);
+  const cursors = globalThis.EdCursors, secondary = cursors?.secondary();
+  let scope = map.get(b);
+  const saved = secondary ? E.cursorGoal : scope?.value;
+  if (col === undefined) return saved && scope && saved[0] === scope && saved[2] === b.pt &&
+    (saved[1] === kind || saved[3] === intern('end')) ? saved[3] : false;
+  if (col !== intern('end')) rowColumn(col);
+  if (!scope) map.set(b, scope = {});
+  const value = [scope, kind, b.pt, col] as const;
+  if (secondary) E.cursorGoal = value;
+  else {
+    const owner = scope, publish = () => { if (map.get(b) === owner) owner.value = value; };
+    if (!cursors?.afterPublication?.(b, publish)) publish();
+  }
+  return false;
+});
+
+D('scroll-linked-windows!', 'COUNT MOVE-POINT?', 'Scroll the selected linked comparison by COUNT rows. Return #f when no comparison owns scrolling. The comparison backend bounds viewport work.', ([n, move]) => {
+  const count = integer(n), w = E.sel;
+  if (move !== true && move !== false) return signal('wrong-type-argument', 'Expected a boolean', move);
+  return !!w && !!globalThis.EdSideDiff?.scroll(w, count, move === true);
+});
+
+D('window-text-start', 'TARGET [POSITION]', 'Read or set the selected text viewport’s accessible text anchor, including wrapped starts. A position must be an accessible grapheme gap. O(log text), plus log projection lookups for a fence.', ([pin, position]) => {
+  const b = rowTarget(pin).buffer, w = E.sel, [lo, hi] = rowBounds(b);
+  if (!w || b.minibuf) return signal('user-error', 'The target has no text viewport');
+  const wrap = w._wrapStart;
+  const shown = wrap?.line === w.start && wrap.version === w.buffer.ver ? wrap.gap : w.start;
+  const access = (toDisplay: (p: number) => number | null) => {
+    if (position === undefined) {
+      let a = lo, z = hi;
+      while (a < z) { const mid = a + Math.floor((z - a) / 2); if (toDisplay(mid)! < shown) a = mid + 1; else z = mid; }
+      return wholeGap(b, a) + 1;
+    }
+    const gap = wholeGap(b, rowGap(b, position, lo, hi));
+    const at = toDisplay(gap);
+    if (at === null) return signal('user-error', 'No displayed position for the text viewport');
+    w.start = Math.max(w.buffer.restriction?.s ?? 0, Ed.bol(w.buffer.rope, at));
+    w._wrapStart = at > w.start ? { line: w.start, gap: at, version: w.buffer.ver } : undefined;
+    E.recenter = null;
+    return false;
+  };
+  if (w.buffer === b) {
+    if (position === undefined) return wholeGap(b, Math.max(lo, Math.min(hi, shown))) + 1;
+    return access(p => p);
+  }
+  if (w.buffer === Ed.inlineSource(b)) return access(p => Ed.excerptSourcePoint(b, p));
+  if (w.buffer === Ed.listLanguageDisplay(b)) {
+    const result = Ed.readListLanguage(w.buffer, (_, toDisplay) => access(toDisplay));
+    if (result !== null) return result;
+  }
+  return signal('user-error', 'The target is not displayed in the selected window');
 });
 
 /* ---------- insertion and deletion ---------- */
@@ -488,18 +858,18 @@ D('kill-ring-length', '', 'Number of entries in the current cursor’s kill ring
 getter('kill-ring-index', () => E.killIdx, v => { E.killIdx = num(v); });
 D('%push-kill!', 'TEXT', 'Remember TEXT in the current kill ring without writing to the clipboard.', ([text]) => { Ed.pushKill(str(text)); return false; });
 
-const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable.', ([selection]) =>
-  clipboardText(selection, false) as SchemeValue);
-function clipboardText(selection: SchemeValue, suspend: boolean) {
+const readClipboard = D<SchemeProcedure>('read-clipboard', 'SELECTION [CHANGED?]', 'Read native clipboard or primary selection text with the current input grant, or #f if unavailable. CHANGED? ignores a clipboard that still matches the editor’s last write.', ([selection, changed]) =>
+  clipboardText(selection, changed, false) as SchemeValue);
+function clipboardText(selection: SchemeValue, changed: SchemeValue, suspend: boolean) {
   const clipboard = E.frame?.backend?.clipboard;
   const name = selection === intern('clipboard') ? 'clipboard' : selection === intern('primary') ? 'primary' :
     signal('wrong-type-argument', 'Expected clipboard or primary', selection);
   if (!clipboard || name === 'primary' && !clipboard.primary) return false;
   if (!suspend) return signal('cannot-block', 'Reading the native clipboard requires a cooperative command');
-  return Ed.display.readClipboard(name, text => text || false);
+  return Ed.display.readClipboard(name, text => text && (!truthy(changed) || text !== Ed.host.clipboard) ? text : false);
 }
-readClipboard.gen = function* ([selection]) {
-  const text = clipboardText(selection, L.S.canSuspendHere());
+readClipboard.gen = function* ([selection, changed]) {
+  const text = clipboardText(selection, changed, L.S.canSuspendHere());
   return text instanceof Promise ? (yield new L.S.Block(text, 'read-clipboard')) as SchemeValue : text;
 };
 Ed.yankText = text => { L.call('emacs--yank-clipboard-text', [text]); };
@@ -631,6 +1001,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
     const save = E.current; E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
     E.buffers = E.buffers.filter(x => x !== b);
+    bareGoals.delete(b);
     Ed.releaseBufferReferences(b);
     Ed.jobs.cancelOwner(b);
     Ed.syntax?.retire(b);
@@ -640,6 +1011,7 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();
   for (const w of Ed.allWindows()) {
+    windowGoals.get(w)?.delete(b);
     if (w.buffer !== b) continue;
     const prev = w.prev.find(x => E.buffers.includes(x));
     if (w.popup && here.includes(w) && Ed.windowList().length > 1) { Ed.deleteWindow(w); continue; }
@@ -2629,14 +3001,15 @@ D('point-marker', '', 'A new marker at point in the current buffer.', () => cur(
 D('mark-marker', '', 'The marker of the mark in the current buffer (it moves with the mark).', () => cur()._mark);
 D('copy-marker', 'position [type]', 'A new marker at POSITION (a number or marker); TYPE non-#f makes it advance past text inserted at it.', ([p, t]) => {
   const b = p instanceof Ed.Marker ? p.buffer || cur() : cur();
-  return b.marker(p instanceof Ed.Marker && p.buffer ? p.pos : clampPos(b, num(p) - 1), markerType(t));
+  return b.marker(p instanceof Ed.Marker && p.buffer ? integer(p.pos) : clampPos(b, integer(p) - 1), markerType(t));
 });
 D('set-marker', 'marker position [buffer]', 'Point MARKER at POSITION in BUFFER (default current); POSITION #f makes it point nowhere.', ([m, p, buf]) => {
   m = toMarker(m, 'set-marker');
   if (p === false || p === NIL) { (m as EdMarker).release(); return m; }
   const b = L.absent(buf) ? (p instanceof Ed.Marker && p.buffer ? p.buffer : cur()) : Ed.toBuffer(buf);
   // Copying a marker in its own buffer preserves its binding even outside narrowing.
-  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? p.pos : clampPos(b, num(p) - 1));
+  return (m as EdMarker).set(b, p instanceof Ed.Marker && p.buffer === b ? integer(p.pos) :
+    clampPos(b, (p instanceof Ed.Marker ? integer(num(p)) : integer(p)) - 1));
 });
 alias('move-marker', 'set-marker');
 D('marker-position', 'marker', 'The position MARKER points at, or #f.', ([m]) => { m = toMarker(m, 'marker-position'); return (m as EdMarker).pos === null || !(m as EdMarker).buffer ? false : (m as EdMarker).pos! + 1; });

@@ -404,3 +404,46 @@ test('the standalone Vim search paints and clears its preview in the actual wind
   `, false, { 'lmacs:file:init.scm': '(set! edwin-start-screen #f)' });
   assert.deepEqual(JSON.parse(result), [['target'], [[], 0], 4, true]);
 });
+
+test('page visual-line keys use the displayed wrap edge and column', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.getBufferCreate('wrap sample');
+    Ed.setWindowBuffer(b);
+    b.text = 'z'.repeat(1200);
+    b.pt = 3;
+    win.L.evalText('(text-mode) (evil-emacs-state) (set! display-line-numbers #f) (visual-line-mode 1)');
+    Ed.E.sel.view.style.fontFamily = 'sans-serif';
+    Ed.render();
+    const rows = Ed.visibleTextRows(Ed.E.sel);
+    function caretTop() { return doc.querySelector('#windows .cur').getBoundingClientRect().top; }
+    const top = caretTop();
+    Ed.feedKey('C-n');
+    await Ed.whenIdle();
+    Ed.render();
+    const moved = [b.pt, caretTop() > top];
+    Ed.feedKey('C-a');
+    await Ed.whenIdle();
+    return JSON.stringify([rows[1][0].start, moved, b.pt]);
+  `);
+  const [next, [point, below], lineStart] = JSON.parse(result);
+  assert.ok(next > 16 && next < 300);
+  assert.deepEqual([point, below, lineStart], [next + 3, true, next]);
+});
+
+test('page vertical motion keeps the visual column in right-to-left rows', async t => {
+  const result = await inStandalonePage(t, `
+    const b = Ed.getBufferCreate('Hebrew rows');
+    Ed.setWindowBuffer(b);
+    b.text = 'אבגד\\nאבגד';
+    b.pt = 0;
+    win.L.evalText('(text-mode) (evil-emacs-state) (set! display-line-numbers #f) (visual-line-mode 1)');
+    Ed.render();
+    const x = () => doc.querySelector('#windows .cur').getBoundingClientRect().left;
+    const before = x();
+    Ed.feedKey('C-n');
+    await Ed.whenIdle();
+    Ed.render();
+    return JSON.stringify([b.pt, Math.abs(x() - before) < 1]);
+  `);
+  assert.deepEqual(JSON.parse(result), [5, true]);
+});

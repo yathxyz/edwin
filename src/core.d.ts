@@ -1082,6 +1082,7 @@ interface EdWindow extends SchemeForeign {
   /* point while not selected, the first shown position, the last line drawn, the rows it holds */
   pt: number;
   start: number;
+  _wrapStart?: { line: number; gap: number; version: number };
   lastLine: number;
   rows: number;
   onVisibleRows?: (rows: EdVisibleSpan[][]) => void;
@@ -1128,6 +1129,8 @@ interface EdMetrics {
   key: string;
   lh: number;
   ch0: number;
+  cw: number;
+  ch: number;
   [field: string]: unknown;
 }
 
@@ -1477,7 +1480,7 @@ interface EdState {
   killRing: string[];
   killIdx: number;
   isearch: EdIsearch | null;
-  goalCol: number | null;
+  cursorGoal: readonly [object, SchemeValue, number, SchemeValue] | null;
   inhibitRO: boolean;
   pasteText: string;
   /* Frame Scheme timers: retain the timeout handle until its callback runs or is cancelled. */
@@ -1533,7 +1536,6 @@ interface EdState {
   /* the class an operator throws to stop (evil-core.ts) */
   OpDone?: new () => object;
   lastEx?: string | null;
-  goalX?: number | null;
   /* complete.ts: the completion popup */
   corfu?: { start: number; prefix: string; cands: EdCompletion[]; index: number; scroll: number; auto: boolean; wiki?: unknown } | null;
   /* editor-prims.ts: the board leader key */
@@ -1609,6 +1611,7 @@ interface EdHooks {
   undefinedKey?: ((seq: string) => void) | null;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
+  resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
@@ -1647,7 +1650,6 @@ interface EdHooks {
   /* folding (markdown-outline.ts) */
   ellipsis?: ((b?: EdBuffer) => string) | null;
   foldEnd?: ((b: EdBuffer, e: number) => number) | null;
-  lineTarget?: ((b: EdBuffer, line: number, c: unknown) => unknown) | null;
   /* the mouse (evil-ex.ts, markdown.ts) */
   mouseDown?: ((b: EdBuffer, pos: number, ev?: { button?: number; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; detail?: number }) => void) | null;
   mouseDrag?: ((b: EdBuffer, from: number, p: number) => void) | null;
@@ -2030,6 +2032,7 @@ interface EdApi {
   vLineNo(b: EdBuffer, p: number): number;
   vLineStart(b: EdBuffer, n: number): number;
   vLineCount(b: EdBuffer): number;
+  publishClosedFolds(b: EdBuffer, closed: EdFold[]): void;
   windowRows(w: EdWindow): number;
   ensureWindowDom(): void;
   /* windows */
@@ -2819,6 +2822,15 @@ interface EdGlyph {
   k: string;
   cur: boolean;
 }
+interface EdTextRowLayout {
+  count: number;
+  rowAt(p: number): number;
+  startOf(row: number): number;
+  endOf(row: number): number;
+  column(row: number, position: number): number;
+  atColumn(row: number, column: number): number;
+  close(): void;
+}
 interface EdDisplayApi {
   /* the palette tokens of the light and dark themes, and each class's face spec in tokens */
   PALETTE: Record<'light' | 'dark', Record<string, string>>;
@@ -2829,6 +2841,9 @@ interface EdDisplayApi {
   strWidth(s: string): number;
   glyphsOf(line: EdRenderedLine): EdGlyph[];
   wrap(g: EdGlyph[], cols: number, nowrap?: boolean): EdGlyph[][];
+  wrapBreak(first: number, overflow: number, lastSpace: number): number;
+  textColumns(w: EdWindow): number;
+  pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): EdTextRowLayout | undefined;
   frameModel(f: EdFrame): EdDisplayModel;
   posAt(f: EdFrame, x: number, y: number): EdDisplayHit;
   redraw(f: EdFrame): void;
