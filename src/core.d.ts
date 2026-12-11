@@ -1245,6 +1245,11 @@ interface EdQueuedKey {
   k: string;
   real: boolean;
   noRecord?: boolean;
+  frame?: EdFrame | null;
+  generation?: number;
+  resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
+  pasteText?: string;
+  confirmation?: object;
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1697,7 +1702,7 @@ interface EdHooks {
   serverCommand?: ((name: string, f?: SchemeProcedure) => unknown) | null;
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
-  saveShared?: ((b: EdBuffer) => boolean | Promise<boolean>) | null;
+  saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
   revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
@@ -1755,6 +1760,7 @@ interface EdApi {
   dispatchTypedHandler(ch: string, count: number, check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void): boolean;
   typedEditSource(b: EdBuffer): EdBuffer;
   inBufferEditPlan(b?: EdBuffer): boolean;
+  checkSaveContext(): void;
   requireLocalReplay(cmd: SchemeValue): void;
   applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
@@ -1941,7 +1947,8 @@ interface EdApi {
   quietQuit(): never;
   QUIET: SchemeSym;
   /* The job registry intercepts C-g while an interactive job wait is pending. */
-  feedKey(k: string): void;
+  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null): void;
+  confirmationToken(frame: EdFrame | null): object | undefined;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   replayMacro(keys: string[], count: number): void;
@@ -1970,7 +1977,7 @@ interface EdApi {
   annotateBuffer(name: string): string;
   annotateFile(name: string): string;
   readKeySeq(prompt: string): Promise<string>;
-  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void): Promise<SchemeChar>;
+  readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly?: boolean): Promise<SchemeChar>;
   commandNames(): string[];
   functionNames(): string[];
   variableNames(): string[];
@@ -2415,10 +2422,12 @@ interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
-  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding): EdLocalDiskRead | EdLocalMissingFileSnapshot;
+  readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
-  diskState?(name: string): EdDiskRevision;
+  /* With a reviewed export file, also verify that its replacement can retain ownership. */
+  diskState?(name: string, forExport?: boolean, reviewed?: EdDiskFileRevision): EdDiskRevision;
+  entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
@@ -2426,7 +2435,7 @@ interface EdHostFiles {
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
   write(name: string, text: string, format?: EdFileFormat): void;
   /* Verify expected at the write and return the revision of the object written, not a later pathname lookup. */
-  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean): EdDiskFileRevision;
+  writeChecked?(name: string, text: string, format: EdFileFormat | undefined, expected: EdWritableDiskRevision, allowReadOnly?: boolean, forExport?: boolean): EdDiskFileRevision;
   /* Translate raw OS path bytes, such as a search tool's base64-encoded path. */
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
@@ -3265,11 +3274,12 @@ interface EdNatives extends EdNativeFileDecoder {
   tryStateLock(path: string, create: boolean): number | null;
   releaseStateLock(token: number): void;
   writeFile(path: string, text: string | Uint8Array, exclusive?: boolean): void;
-  diskState(path: string): EdDiskRevision;
-  readCheckedDisk(path: string, ...bounded: [] | [maxBytes: number, followLinks: boolean]):
+  diskState(path: string, forExport?: boolean, reviewedParent?: string, reviewedIdentity?: string): EdDiskRevision;
+  entryIdentity(path: string): string | null;
+  readCheckedDisk(path: string, maxBytes?: number, followLinks?: boolean, forExport?: boolean):
     [EdDiskMissingRevision] | [EdDiskFileRevision, Uint8Array, string];
-  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string,
-    ...proof: [] | [location: string, identity: string, content: string, permissions: string, allowReadOnly: boolean]): EdDiskFileRevision;
+  writeCheckedDisk(path: string, bytes: Uint8Array, parent: string, forExport: boolean,
+    ...proof: [] | [location: string, identity: string, content: string, permissions: string, links: number, allowReadOnly: boolean]): EdDiskFileRevision;
   writePrivateState(path: string, text: string): void;
   /* With SINGLELINK, append only to an unaliased regular file without following a final link. */
   appendFile(path: string, text: string, singleLink?: boolean): void;

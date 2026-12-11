@@ -176,7 +176,7 @@ test('checked publication of an existing name does not follow a substituted syml
   fs.symlinkSync(referent, finalEntry);
   const rename = fs.renameSync;
   t.mock.method(fs, 'renameSync', (stage: string) => rename(stage, finalEntry));
-  saveAtomic(file, 'replacement', disk.format, disk, () => {});
+  assert.throws(() => saveAtomic(file, 'replacement', disk.format, disk, () => {}), /file written.*reconcile/);
   assert.equal(fs.readFileSync(referent, 'utf8'), 'untouched\n');
   assert.ok(fs.lstatSync(finalEntry).isFile());
   assert.equal(fs.readFileSync(finalEntry, 'utf8'), 'replacement\n');

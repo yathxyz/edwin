@@ -5,7 +5,7 @@ import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 import '../src/fuzzy.ts';
 
-const { Ed, E, L, keys, type } = await startEdwin({ workers: false });
+const { Ed, E, L, keys, type } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
 const pool = Reflect.get(globalThis, 'EdPool') as { rankAsync(list: FuzzyList, opts: FuzzyQuery): Promise<FuzzyRanks> | null };
 const many = ['alpha-file', ...Array.from({ length: 4999 }, (_, i) => `dummy-${i}`)];
 let choices = many, accepted: string | undefined;
@@ -134,6 +134,23 @@ test('ranking updates the owning model frame even while a different frame has fo
     if (aMinibufferOpen && a.mini) { Ed.selectFrame(a); await keys('C-g'); }
     a.destroy(); b.destroy();
   }
+});
+
+test('a passive minibuffer does not take input for the newly selected frame', async () => {
+  const backend = { size: () => ({ cols: 75, rows: 24 }), draw() {} };
+  const a = Ed.makeFrame(null, { backend, buffer: Ed.getBufferCreate('waiting picker') });
+  const b = Ed.makeFrame(null, { backend, buffer: Ed.getBufferCreate('typing destination') });
+  try {
+    Ed.selectFrame(a);
+    await keys('<cmd:review-minibuffer>');
+    Ed.selectFrame(b);
+    L.evalText('(evil-emacs-state)');
+    await type('x');
+    assert.equal(b.buffer.text, 'x');
+    assert.equal(a.mini, null);
+    assert.equal(a.minibuf.text, '');
+    assert.equal(E.frame, b);
+  } finally { a.destroy(); b.destroy(); }
 });
 
 test('a single long candidate ranks off-thread and supplies its display marks', { timeout: 5000 }, async () => {

@@ -2255,7 +2255,7 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
   if (b.file === name && b.browserRevision !== undefined) {
     const disk = await host.asyncFiles!.entry(name);
     const revision = disk?.revision ?? (disk && (await host.asyncFiles!.read(name))?.revision) ?? null;
-    if (revision !== b.browserRevision && !await Ed.yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`))
+    if (revision !== b.browserRevision && !await yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`, undefined, true))
       return signal('file-error', `${fileLabel(name)} was not saved`);
   }
   const ver = b.ver, format = b.fileFormat;
@@ -2281,6 +2281,10 @@ type LocalSavePermit = { files: EdHostFiles; revision: EdWritableDiskRevision };
 type ProjectedSave = { permit?: LocalSavePermit; validate: () => void };
 const fileHostError = (e: unknown) =>
   e !== null && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
+function checkedWriteError(file: string, error: unknown): never {
+  const committed = error && typeof error === 'object' && 'published' in error && error.published === true;
+  return signal('file-error', `${committed ? file : 'Cannot write ' + file}: ${fileHostError(error)}`);
+}
 function checkedDiskState(files: EdHostFiles, name: string) {
   let now: EdDiskRevision;
   try { now = files.diskState!(name); }
@@ -2293,7 +2297,7 @@ function sameDiskLocation(a: EdWritableDiskRevision, b: EdWritableDiskRevision) 
 }
 function sameDiskRevision(a: EdWritableDiskRevision, b: EdWritableDiskRevision) {
   return sameDiskLocation(a, b) && (a.kind === 'missing' ? b.kind === 'missing'
-    : b.kind === 'file' && a.identity === b.identity && a.content === b.content);
+    : b.kind === 'file' && a.identity === b.identity && a.links === b.links && a.content === b.content);
 }
 async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, write: () => void) {
   const { file, ver, fileFormat, fileCodingVersion, disk, shared } = b, files = host.files;
@@ -2305,7 +2309,7 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
         (view && (shown!.excerptList !== view || shown!.pt !== viewPt || shown!.ver !== viewVer)))
       return signal('user-error', `${fileLabel(name)}: save target changed while awaiting confirmation; save again`);
   };
-  if (!await yesOrNo(`${fileLabel(name)} ${reason}; save anyway?`, validate))
+  if (!await yesOrNo(`${fileLabel(name)} ${reason}; save anyway?`, validate, true))
     return signal('file-error', `${fileLabel(name)} not saved`);
   validate();
   write();
@@ -2353,6 +2357,8 @@ function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projecte
     const { revision } = permit, baseline = visited ? b.disk?.revision : undefined;
     if (baseline && !sameDiskLocation(baseline, revision))
       return signal('file-error', `${name}: file identity changed; revisit its source`);
+    if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
+      return signal('file-error', `${name}: link count changed; revisit its source`);
     const readOnly = revision.kind === 'file' && revision.readOnly === true;
     const commit = () => {
       const previous = E.current;
@@ -2390,7 +2396,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const { file: original, ver, disk, fileFormat: format, text } = b;
   let revision: EdDiskFileRevision;
   try { revision = files.writeChecked!(file, text, format, expected, allowReadOnly); }
-  catch (e) { return signal('file-error', `Cannot write ${file}: ${fileHostError(e)}`); }
+  catch (e) { return checkedWriteError(file, e); }
 
   if (E.buffers.includes(b) && b.file === original && b.disk === disk && !b.shared) {
     b.file = file;
@@ -2610,7 +2616,7 @@ async function saveList(view: EdBuffer, single: boolean) {
         let answer: string | undefined;
         for (;;) {
           const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? (y, n, ! or q) `;
-          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin))?.toLowerCase();
+          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin, true))?.toLowerCase();
           if (answer === 'y' || answer === 'n' || answer === '!' || answer === 'q') break;
           checkPending(target, true);
           Ed.ding();
@@ -2634,6 +2640,7 @@ async function saveList(view: EdBuffer, single: boolean) {
   return false;
 }
 CMD('save-source-at-point', '', '', 'Save only the whole source at point in an excerpt list, including its changes outside the excerpts.', () => {
+  Ed.checkSaveContext();
   const view = cur();
   if (Ed.listLanguageDisplay(view)) return refusePrivateListSave();
   if (!view.excerptList) return signal('user-error', 'This command needs an excerpt list');
@@ -2641,6 +2648,7 @@ CMD('save-source-at-point', '', '', 'Save only the whole source at point in an e
 });
 
 Ed.saveLocalFile = (b, ensureFinalNewline) => {
+  Ed.checkSaveContext();
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
   return writeTo(b, b.file, ensureFinalNewline);
 };
@@ -2648,6 +2656,7 @@ Ed.saveLocalFile = (b, ensureFinalNewline) => {
 function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
     save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void, fromExcerpt?: boolean) => SchemeValue | void | Promise<unknown>) {
   CMD(name, spec, params, doc, args => {
+    Ed.checkSaveContext();
     const from = cur(), b = from.excerpt?.source ?? from;
     if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
     if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
@@ -2675,9 +2684,20 @@ function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
     runAfterSave(b); return result;
   });
 }
+// Only the interactive spec can offer review, and only in the window where the
+// conflict was visible when Save began. A script's (save-buffer) is a plain save.
+class SharedConflictOrigin {
+  readonly current: () => boolean;
+  constructor(b: EdBuffer) {
+    const window = Ed.captureListWindow(b), file = b.file, incarnation = b.sync?.incarnation;
+    this.current = () => window() && b.file === file && b.sync?.incarnation === incarnation;
+  }
+  __print() { return '#<shared save origin>'; }
+}
 saveCommand('save-buffer', async () => {
   const b = cur();
   if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
+  if (b.shared && b.file && b.meta?.diskChanged) return [new SharedConflictOrigin(b)];
   if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
   return [await (Ed.hooks.readFileName?.('File to save in: ') ||
     Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
@@ -2692,7 +2712,7 @@ saveCommand('save-buffer', async () => {
       if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
       return Brain.saveNote(b);
     }
-    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b);
+    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b, n instanceof SharedConflictOrigin ? n.current : undefined);
     if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
     const file = n === undefined ? b.file! : str(n), files = host.files;
     const projected = fromExcerpt && files?.writeChecked && !host.asyncFiles && !Ed.hooks.remoteFiles?.isPath(file)
@@ -2772,6 +2792,7 @@ defEdit('apply-buffer-edits!', 'EDITS [TARGET [PLACE]]', 'Apply ascending disjoi
 });
 
 D('write-region', 'START END FILENAME', 'Write the text from START to END to FILENAME. With both bounds #f, write the whole buffer.', ([s, e, f]) => {
+  Ed.checkSaveContext();
   const b = cur();
   if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
   const name = str(f), remote = Ed.hooks.remoteFiles;
@@ -2796,7 +2817,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
       const readOnly = revision.kind === 'file' && revision.readOnly === true;
       const commit = () => {
         try { files.writeChecked!(path, b.rope.slice(from, to), format, revision, readOnly); }
-        catch (e) { return signal('file-error', `Cannot write ${path}: ${fileHostError(e)}`); }
+        catch (e) { return checkedWriteError(path, e); }
         try { Ed.hooks.filesChanged?.([{ path, type: revision.kind === 'missing' ? 1 : 2 }]); }
         catch (e) { Ed.reportError(e); }
         Ed.message(`Wrote ${fileLabel(path)}`);
@@ -3222,10 +3243,10 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
-async function yesOrNo(prompt: string, validate?: () => void) {
+async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false) {
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate));
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate, freshInputOnly));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();
@@ -3831,12 +3852,14 @@ function wire(f: EdFrame) {
     /* Focus follows the textarea: the frame becomes the selected one, and a minibuffer left open in another
        frame is abandoned (one command loop serves every frame). */
     const prev = E.frame;
-    if (prev && prev !== f && prev.mini) { prev.mini.done = { quit: true }; Ed.feedKey('<cmd:ignore>'); }
+    if (prev && prev !== f && prev.mini) { prev.mini.done = { quit: true }; Ed.wakeInput(); }
     if (E.frames.includes(f)) Ed.selectFrame(f);
     f.focused = true; focusHook('focus-in-hook'); Ed.frameEvent('focus', f); Ed.render();
   };
   on(ta, 'focus', onFocus);
-  on(ta, 'blur', () => { f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
+  let compositionToken: object | undefined;
+  let ximCommit = false;
+  on(ta, 'blur', () => { compositionToken = undefined; f.focused = false; focusHook('focus-out-hook'); Ed.frameEvent('blur', f); Ed.render(); });
   let composing = false, leaderSaid = false;
   const ctrl = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="ctrl"]') : null;
   const meta = touch ? bar?.querySelector<HTMLButtonElement>('[data-modifier="meta"]') : null;
@@ -3857,12 +3880,21 @@ function wire(f: EdFrame) {
     }
     if (k === 'C-v' && Ed.hooks.nativePaste && Ed.hooks.nativePaste()) return true;
     event?.preventDefault();
-    Ed.feedKey(k);
+    Ed.feedKey(k, event?.isTrusted, f);
     return true;
   };
-  const softKey = (key: string, ctrlKey = false, altKey = false) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false });
+  const softKey = (key: string, ctrlKey = false, altKey = false, event?: Event) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false }, event);
   on(ta, 'keydown', e => {
-    if (!composing && !e.isComposing) send(e, e);
+    if (composing || e.isComposing) return;
+    // X11 Compose can give Chromium just a Compose release and a nameless
+    // placeholder keydown. Let the browser deliver the actual committed text.
+    ximCommit = e.key === '\0' && !e.code;
+    if (ximCommit) return;
+    compositionToken = undefined;
+    send(e, e);
+  });
+  on(ta, 'keyup', e => {
+    if (!composing && e.key === 'Compose') compositionToken = e.isTrusted ? Ed.confirmationToken(f) : undefined;
   });
   on(ta, 'beforeinput', e => {
     if (composing || e.isComposing) return;
@@ -3871,23 +3903,37 @@ function wire(f: EdFrame) {
     if (!key) return;
     e.preventDefault();
     if (pressed(ctrl) || pressed(meta)) softKey(key);
-    else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET');
+    else Ed.feedKey(key === 'Backspace' ? 'DEL' : 'RET', false, f);
   });
   let warnedClipboardEncoding = false;
-  const feedText = (v: string) => {
+  const feedText = (v: string, typed = false) => {
     for (const ch of v) {
       if ((pressed(ctrl) || pressed(meta)) && softKey(ch === '\n' ? 'Enter' : ch === '\t' ? 'Tab' : ch)) continue;
-      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch);
+      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch, typed, f);
     }
   };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at
      compositionend. */
-  on(ta, 'compositionstart', () => { composing = true; ta.value = ''; });
-  on(ta, 'compositionend', e => { composing = false; const v = e.data !== undefined && e.data !== null ? e.data : ta.value; ta.value = ''; if (v) feedText(v); });
+  on(ta, 'compositionstart', e => {
+    composing = true; ximCommit = false; ta.value = '';
+    compositionToken = e.isTrusted ? Ed.confirmationToken(f) : undefined;
+  });
+  on(ta, 'compositionend', e => {
+    composing = false;
+    const v = e.data ?? ta.value;
+    const typed = e.isTrusted && !!compositionToken && compositionToken === Ed.confirmationToken(f) &&
+      e.data === v && /^.$/su.test(v);
+    compositionToken = undefined; ta.value = '';
+    if (v) feedText(v, typed);
+  });
   on(ta, 'input', e => {
     if (composing || (e && (e as InputEvent).isComposing)) return;
     const v = ta.value; ta.value = '';
-    feedText(v);
+    const input = e as InputEvent;
+    const typed = input.isTrusted && input.inputType === 'insertText' && input.data === v && /^.$/su.test(v) &&
+      (!ximCommit || !!compositionToken && compositionToken === Ed.confirmationToken(f));
+    ximCommit = false; compositionToken = undefined;
+    feedText(v, typed);
   });
   on(ta, 'paste', e => {
     e.preventDefault();
@@ -3898,7 +3944,7 @@ function wire(f: EdFrame) {
       warnedClipboardEncoding = true;
       Ed.message('Clipboard text contained malformed Unicode; replaced invalid characters');
     }
-    Ed.feedKey('<cmd:clipboard-yank>');
+    Ed.feedKey('<cmd:clipboard-yank>', false, f);
   });
   let dragFrom: number | null = null, dragWin: EdWindow | null = null;
   globalThis.EdWidgets?.wire(f, root);
@@ -4016,7 +4062,7 @@ function wire(f: EdFrame) {
       const key = btn.dataset.touchKey, chord = btn.dataset.chord;
       if (!key) return;
       if (chord || key === 'Escape') clearModifiers();
-      softKey(key, chord === 'ctrl', chord === 'meta');
+      softKey(key, chord === 'ctrl', chord === 'meta', e);
     });
     on(frame, 'mousedown', e => {
       if ((e.target as Element).closest('#touch-keys, .miniline, button.cand, button.wk')) e.preventDefault();
@@ -4055,7 +4101,7 @@ function wire(f: EdFrame) {
   on(echo, 'mousedown', e => { if ((e.target as Element).closest('[data-prompt-key]')) e.preventDefault(); });
   on(echo, 'click', e => {
     const key = (e.target as Element).closest<HTMLElement>('[data-prompt-key]')?.dataset.promptKey;
-    if (key) { focus(); Ed.feedKey(key); }
+    if (key) { focus(); Ed.feedKey(key, e.isTrusted, f); }
   });
   for (const btn of frame.querySelectorAll<HTMLElement>('[data-key], [data-cmd]')) {
     on(btn, 'mousedown', e => e.preventDefault());

@@ -405,29 +405,31 @@ fn keyboard_quit_unwinds_a_running_scheme_command() {
     let d = workdir("scheme-command-interrupt");
     std::fs::create_dir_all(d.join("config/edwin")).unwrap();
     std::fs::write(d.join("config/edwin/init.scm"), r#"
-        (define (spin-until-key)
-          (guard (e ((command-interrupted? e) (write-region #f #f "caught")))
+        (define (spin-until-key step)
+          (guard (e ((command-interrupted? e) (write-region #f #f (string-append step ".caught"))))
             (dynamic-wind (lambda () #f)
-              (lambda () (write-region #f #f "entered") (do () (#f)))
+              (lambda () (write-region #f #f (string-append step ".entered")) (do () (#f)))
               (lambda () (insert "cleaned")))))
-        (define (spin-three-times)
-          (do ((i 0 (+ i 1))) ((= i 3)) (spin-until-key)))
-        (define-command (spin-here) (spin-three-times))
-        (define-command (spin-as-owner) (:where 'server) (spin-three-times))
+        (define (spin-three-times prefix)
+          (do ((i 0 (+ i 1))) ((= i 3)) (spin-until-key (string-append prefix (number->string i)))))
+        (define-command (spin-here) (spin-three-times "here"))
+        (define-command (spin-as-owner) (:where 'server) (spin-three-times "owner"))
         (global-set-key "C-x J" 'spin-here)
         (global-set-key "C-x K" 'spin-as-owner)
     "#).unwrap();
     std::fs::write(d.join("sample.txt"), "end\n").unwrap();
     let mut t = Pty::spawn(&d, &["-nw", "sample.txt"], &[]);
     t.ready();
-    for key in ["\x18J", "\x18K"] {
+    for (key, prefix) in [("\x18J", "here"), ("\x18K", "owner")] {
         t.keys(key);
-        for _ in 0..3 {
-            t.wait_until("command entered its dynamic extent", |_| d.join("entered").exists().then_some(()));
-            std::fs::remove_file(d.join("entered")).unwrap();
+        for i in 0..3 {
+            // Seeing the published name is not a receipt: unlinking it here can
+            // make write-region fail its final link-count check. Only observe it.
+            let entered = d.join(format!("{prefix}{i}.entered"));
+            let caught = d.join(format!("{prefix}{i}.caught"));
+            t.wait_until("command entered its dynamic extent", |_| entered.exists().then_some(()));
             t.keys("\x07");
-            t.wait_until("Scheme guard caught the keyboard interrupt", |_| d.join("caught").exists().then_some(()));
-            std::fs::remove_file(d.join("caught")).unwrap();
+            t.wait_until("Scheme guard caught the keyboard interrupt", |_| caught.exists().then_some(()));
         }
     }
     t.keys(":wq\r");
@@ -4030,7 +4032,9 @@ fn edwinclient_notes_go_through_edwind_and_other_files_stay_local() {
     t.esc();
     std::fs::remove_file(&b).unwrap();
     std::fs::create_dir(&b).unwrap();
-    t.keys_until(":wq\r", b"not quitting");
+    // :wq now awaits the save itself; the file error returns before quit is called.
+    t.keys_until(":wq\r", b"file-error:");
+    assert!(b.is_dir(), "the refused save must not replace the new occupant");
     t.reap(false);
     assert!(t.status.is_none(), "edwinclient quit after a refused save");
     t.keys(":q!\r");

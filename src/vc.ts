@@ -788,7 +788,9 @@ async function offerSave(r: VcRepo, doing: string) {
   for (const b of bs) {
     if (!E.buffers.includes(b)) continue;
     const was = E.current; E.current = b;
-    try { L.call('save-buffer', []); } finally { E.current = was; }
+    let result: SchemeValue;
+    try { result = L.call('save-buffer', []); } finally { E.current = was; }
+    await result;
   }
 }
 

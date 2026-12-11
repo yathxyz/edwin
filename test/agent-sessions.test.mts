@@ -396,10 +396,12 @@ test('configured Buffers.save refuses both backing files and their existing link
     const [config, ordinary, ...files] = process.argv.slice(1), server = new Server(loadConfig(config), makeLog('info'));
     await server.start('metadata');
     try {
-      for (const [i, file] of [ordinary, ...files].entries()) {
+      const ordinaryBuffer = server.buffers.resolve(ordinary, true);
+      await server.buffers.replaceText(ordinaryBuffer, 'saved\\n', { kind: 'server' });
+      assert.equal((await server.buffers.save(ordinaryBuffer)).saved, true);
+      for (const [i, file] of files.entries()) {
         const sb = server.buffers.create({ file, id: file, name: String(i), jid: 'writer-' + i, text: 'saved\\n' });
-        if (i === 0) assert.equal((await server.buffers.save(sb)).saved, true);
-        else await assert.rejects(server.buffers.save(sb), { code: 'refused_path', message: 'Private file: access refused' });
+        await assert.rejects(server.buffers.save(sb), { code: 'refused_path', message: 'Private file: access refused' });
       }
     } finally { await server.stop(); }
   `, dir.file, ordinary, ...files], { encoding: 'utf8', env: edwindEnv(dir) });

@@ -117,15 +117,16 @@ before(async () => {
   child = await startEdwind(dir);
 });
 after(async () => { await stopEdwind(child); await hub.stop(); fs.rmSync(dir.root, { recursive: true, force: true }); });
-const client = async () => { const c = new EditClient(dir.cfg.socket); await c.connect(); const w = await c.hello(); assert.equal(w.t, 'welcome'); return c; };
+const client = async () => { const c = new EditClient(dir.cfg.socket); await c.connect(); const w = await c.hello({ caps: { tangleReview: true } }); assert.equal(w.t, 'welcome'); return c; };
 const value = async (c: EditClient, form: string) => { const r = await c.form(form); assert.equal(r.error, undefined, JSON.stringify(r.error)); return r.value; };
 const note = (name: string, text: string) => { fs.mkdirSync(path.dirname(path.join(dir.dirs.notes, name)), { recursive: true }); fs.writeFileSync(path.join(dir.dirs.notes, name), text); return name; };
 const textOf = async (c: EditClient, id: string) => JSON.parse(await value(c, `(with-current-buffer (%babel-note-buffer ${JSON.stringify(id)}) (buffer-string))`));
 /* C-c C-c as a frame sends it: call{cmd} in the buffer with point (1-based) at NEEDLE. */
-async function ctrlC(c: EditClient, id: string, needle: string, cmd = 'babel-execute-src-block'): Promise<Msg> {
+async function ctrlC(c: EditClient, id: string, needle: string, cmd = 'babel-execute-src-block', targets?: string[]): Promise<Msg> {
   const text = await textOf(c, id), i = text.indexOf(needle);
   assert.ok(i >= 0, needle);
-  return c.request({ t: 'call', cmd, args: [], buf: id, ctx: { point: i + 1 } });
+  const msg = { t: 'call', cmd, args: [], buf: id, ctx: { point: i + 1 } };
+  return targets ? c.reviewedTangle(msg, targets) : c.request(msg);
 }
 const until = async (fn: () => unknown, what: string, ms = 10000) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await new Promise(r => setTimeout(r, 25)); } };
 
@@ -278,7 +279,7 @@ test('babel-tangle writes the tangled files relative to the note through the buf
   const c = await client();
   const id = note('t/lit.md', [`${fence}scheme {#main noweb tangle=src/main.scm}`, '(define (main)', '  <<body>>)', fence, `${fence}scheme {#body}`, '(display "hi")', fence, `${fence}sh {tangle=yes}`, 'echo', fence, ''].join('\n'));
   await value(c, '(%babel-note-buffer "t/lit.md")');
-  const r = await ctrlC(c, id, '(define (main)', 'babel-tangle');
+  const r = await ctrlC(c, id, '(define (main)', 'babel-tangle', ['t/src/main.scm', 't/lit.sh'].map(p => path.join(dir.dirs.notes, p)));
   assert.equal(r.error, undefined, JSON.stringify(r.error));
   assert.equal(r.value, '("t/src/main.scm" "t/lit.sh")');
   await until(() => fs.existsSync(path.join(dir.dirs.notes, 't/src/main.scm')), 'the tangled file');
@@ -293,8 +294,60 @@ test('babel-tangle writes the tangled files relative to the note through the buf
   c.close();
 });
 
-test('tangle guards the exact replacement version and serializes writes through canonical aliases', { skip: process.platform === 'win32' }, async t => {
-  const d = makeDir(), output = path.join(d.root, 'target.scm'), alias = path.join(d.root, 'alias.scm');
+test('only the originating connection and frame may commit the exact reviewed, still-current export', async t => {
+  const c = new EditClient(dir.cfg.socket, { kind: 'frame' }), legacy = new EditClient(dir.cfg.socket);
+  for (const cli of [c, legacy]) { await cli.connect(); await cli.hello(cli === c ? { caps: { tangleReview: true } } : {}); t.after(() => cli.close()); }
+  const rel = 'review', dst = (p: string) => path.join(dir.dirs.notes, rel, p);
+  const id = note(rel + '/plan.md', ['~~~text {tangle=sub/new}', 'new', '~~~', '~~~text {tangle=last}', 'last', '~~~', ''].join('\n'));
+  note(rel + '/last', 'precious');
+  await c.open(id); await legacy.open(id);
+  const msg = { t: 'call', buf: id, cmd: 'babel-tangle' };
+  const raw = await legacy.request(msg);
+  assert.match(raw.error?.report ?? 'silently approved', /editor frame/i);
+  const forged = await c.request({ t: 'call', evaluation: {}, form: `(with-current-buffer (%babel-note-buffer "${id}") (%babel-tangle "~~~text {tangle=forged}\\nno\\n~~~" "plan" ${JSON.stringify(dst(''))} (buffer-file-name)))` });
+  assert.match(forged.error?.report ?? '', /exact source text/);
+  assert.ok(!fs.existsSync(dst('forged')));
+  const paths = [dst('sub/new'), dst('last')];
+  const begin = async () => {
+    // A live Scheme call reports its error instead of suspending in the interactive debugger.
+    const rid = c.newRid(); c.send({ t: 'call', form: '(babel-tangle)', evaluation: {}, buf: id, frame: 1, rid });
+    const ask = await c.next(m => m.rid === rid);
+    assert.equal(ask.kind, 'tangle-review', JSON.stringify(ask)); assert.deepEqual(ask.table, paths);
+    return { rid, approval: { ticket: ask.init.ticket, targets: paths } };
+  };
+  const finish = async (rid: string, value: unknown) => {
+    c.send({ t: 'answer', frame: 1, rid, value });
+    return c.next(m => m.t === 'result' && m.rid === rid);
+  };
+  const kept = (last = 'precious') => {
+    assert.equal(fs.existsSync(dst('sub')), false, 'not even an output directory was created');
+    assert.equal(fs.readFileSync(dst('last'), 'utf8'), last);
+  };
+  const first = await begin();
+  for (const [cli, frame] of [[c, 2], [legacy, 1]] as const) {
+    cli.send({ t: 'answer', frame, rid: first.rid, value: first.approval });
+    const ping = cli.newRid(); cli.send({ t: 'ping', rid: ping }); await cli.next(m => m.t === 'pong' && m.rid === ping);
+  }
+  assert.equal((await finish(first.rid, false)).value, '#f'); kept();
+  const replay = await begin();
+  assert.match((await finish(replay.rid, first.approval)).error?.report ?? '', /exact tangle plan/); kept();
+  const altered = await begin();
+  assert.match((await finish(altered.rid, { ...altered.approval, targets: paths.slice(1) })).error?.report ?? '', /exact tangle plan/); kept();
+  const resubscribed = await begin();
+  c.send({ t: 'close', buf: id }); await c.open(id);
+  assert.match((await finish(resubscribed.rid, resubscribed.approval)).error?.report ?? '', /subscribed source/); kept();
+  const staleSource = await begin();
+  assert.equal((await c.edit(id, 0, [[0, '', 'x']])).t, 'ack');
+  assert.equal((await c.edit(id, 1, [[0, 'x', '']])).t, 'ack');
+  assert.match((await finish(staleSource.rid, staleSource.approval)).error?.report ?? '', /source changed/); kept();
+  const staleDisk = await begin();
+  fs.writeFileSync(dst('last'), 'formatter');
+  assert.ok((await finish(staleDisk.rid, staleDisk.approval)).error); kept('formatter');
+  assert.equal(await textOf(c, rel + '/plan.md'), fs.readFileSync(dst('plan.md'), 'utf8'), 'export never edits its note');
+});
+
+test('tangle protects the target across journal and file waits; linked operands do not confer write authority', { skip: process.platform === 'win32' }, async t => {
+  const d = makeDir({ writablePaths: [] }), output = path.join(d.dirs.config, 'target.scm'), alias = path.join(d.dirs.config, 'alias.scm');
   t.after(() => fs.rmSync(d.root, { recursive: true, force: true }));
   fs.writeFileSync(output, 'original\n');
   fs.symlinkSync('target.scm', alias);
@@ -309,15 +362,70 @@ test('tangle guards the exact replacement version and serializes writes through 
     Promise.race([barrier, run.then(r => { assert.fail(`tangle finished before the barrier: ${JSON.stringify(r)}`); })]);
   try {
     await server.listen();
-    for (const c of [tangler, editor]) { await c.connect(); await c.hello(); }
+    for (const c of [tangler, editor]) { await c.connect(); await c.hello({ caps: { tangleReview: true } }); }
     assert.equal((await editor.open(output)).text, 'original\n');
     const B = server.buffers, target = B.get(output), saved: string[] = [];
-    B.on('saved', sb => { if (sb === target) saved.push(fs.readFileSync(output, 'utf8')); });
+    await t.test('a readable note outside the write roots can export to an authorized target', async () => {
+      const source = path.join(d.root, 'outside.md'), dest = path.join(d.dirs.config, 'authorized');
+      const text = `~~~text {tangle=${dest}}\nfrom the read-only note\n~~~\n`;
+      fs.writeFileSync(source, text);
+      const opened = await tangler.open(source);
+      assert.match(opened.meta!.readOnly, /outside the writable paths/);
+      assert.ok(opened.buf);
+      const reply = await tangler.reviewedTangle({ buf: opened.buf, cmd: 'babel-tangle' }, [dest]);
+      assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+      assert.equal(fs.readFileSync(dest, 'utf8'), 'from the read-only note\n');
+      assert.equal(fs.readFileSync(source, 'utf8'), text);
+    });
     const run = async (c: EditClient, body: string, dest = output) => {
       const id = `${body}.md`;
       fs.writeFileSync(path.join(d.dirs.notes, id), `${fence}scheme {tangle=${JSON.stringify(dest)}}\n${body}\n${fence}\n`);
-      return ctrlC(c, id, body, 'babel-tangle');
+      return ctrlC(c, id, body, 'babel-tangle', [dest]);
     };
+    for (const inside of [false, true]) await t.test(`denied target ${inside ? 'inside' : 'outside'} a write root`, async t => {
+      const denied = path.join(inside ? d.dirs.config : d.root, 'denied.txt');
+      fs.writeFileSync(denied, 'not a writable target', { mode: inside ? 0o444 : 0o644 });
+      const target = fs.statSync(denied, { bigint: true });
+      const matches = (file: fs.PathOrFileDescriptor) => {
+        const s = typeof file === 'number' ? fs.fstatSync(file, { bigint: true }) : fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        return s?.dev === target.dev && s.ino === target.ino;
+      };
+      let opens = 0, bytes = 0, wholeReads = 0;
+      const open = fs.openSync;
+      t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+        const fd = open(...args), flags = args[1];
+        // A Linux O_PATH or a write-only handle isn't a content-readable open.
+        const readable = typeof flags === 'number' ? !(flags & (0o10000000 | fs.constants.O_WRONLY)) : /r|\+/.test(flags);
+        if (readable && matches(fd)) ++opens;
+        return fd;
+      });
+      t.mock.method(fs, 'readSync', new Proxy(fs.readSync, { apply(read, self, args) {
+        const n = Reflect.apply(read, self, args);
+        if (matches(args[0])) bytes += n;
+        return n;
+      } }));
+      t.mock.method(fs, 'readFileSync', new Proxy(fs.readFileSync, { apply(read, self, args) {
+        if (matches(args[0])) ++wholeReads;
+        return Reflect.apply(read, self, args);
+      } }));
+      const r = await run(tangler, inside ? 'inside' : 'outside', denied);
+      assert.match(r.error?.report ?? 'export succeeded', inside ? /read-only/i : /writable|refused/i);
+      if (!inside) assert.equal(opens, 0, 'outside write authority: not even a content open');
+      // A denied mode inside the root can currently be discovered on the opened
+      // descriptor. Neither a chunked nor a whole-content read is authorized.
+      assert.deepEqual({ bytes, wholeReads }, { bytes: 0, wholeReads: 0 }, `denied target had ${opens} content opens`);
+      assert.equal(B.byFile(denied), null, 'an unauthorized operand never becomes a daemon visit');
+      if (!inside && process.platform === 'linux') {
+        // Exercise the observer with an actual descriptor-relative spelling;
+        // a counter matching only the original pathname would report zero.
+        const parent = fs.openSync(path.dirname(denied), fs.constants.O_DIRECTORY);
+        try {
+          const fd = fs.openSync(`/proc/self/fd/${parent}/${path.basename(denied)}`, 'r');
+          try { fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+          assert.equal(opens, 1); assert.equal(wholeReads, 1);
+        } finally { fs.closeSync(parent); }
+      }
+    });
     const edit = async () => assert.equal((await editor.edit(target.id, target.ver, [[0, '', 'ordinary ']])).t, 'ack');
     const refused = async (r: Promise<Msg>, text: string, disk = 'original\n') => {
       const { error } = await r;
@@ -341,6 +449,8 @@ test('tangle guards the exact replacement version and serializes writes through 
     await edit();
     resumeCommit.resolve();
     await refused(duringCommit, 'ordinary during-commit\n');
+    await assert.rejects(B.save(target, undefined, { automatic: true }), /autosave/i);
+    await B.revert(target);
 
     let onSaveQueued: (() => void) | undefined;
     const save = B.save.bind(B);
@@ -374,31 +484,50 @@ test('tangle guards the exact replacement version and serializes writes through 
     // A tangle has no reason to wait on a journal entry it cannot publish.
     resumeEdit.resolve();
     await laterEdit;
+    await B.revert(target);
 
+    B.on('saved', sb => { if (sb === target) saved.push(fs.readFileSync(output, 'utf8')); });
     const serial = waitForSave();
     const first = run(tangler, 'first');
     await reached(serial.waiting, first);
-    const aliasOpened = Promise.withResolvers<void>();
     const resolve = B.resolve.bind(B);
+    const attempted = Promise.withResolvers<void>();
     t.mock.method(B, 'resolve', (...args: Parameters<typeof resolve>) => {
-      const sb = resolve(...args);
-      if (args[0] === alias) aliasOpened.resolve();
-      return sb;
+      try { return resolve(...args); } finally { if (args[0] === alias) attempted.resolve(); }
     });
     const second = run(editor, 'second', alias);
-    await reached(aliasOpened.promise, second);
+    await Promise.race([attempted.promise, second]);
     serial.release();
-    for (const r of await Promise.all([first, second])) assert.equal(r.error, undefined, JSON.stringify(r.error));
-    assert.deepEqual(saved, ['first\n', 'second\n']);
+    assert.equal((await first).error, undefined);
+    assert.match((await second).error?.report ?? 'export succeeded', /link/i);
+    assert.deepEqual(saved, ['first\n']);
     assert.ok(fs.lstatSync(alias).isSymbolicLink());
+
+    // Admission saw a distinct regular draft. Change only that visited leaf
+    // after replacement but before the versioned file operation can commit.
+    const draft = path.join(d.dirs.config, 'draft');
+    fs.writeFileSync(draft, 'draft'); await editor.open(draft);
+    const draftVisitor = B.get(draft);
+    assert.equal((await editor.edit(draft, 0, [[0, '', 'unsaved ']])).t, 'ack');
+    const held = waitForSave(), competing = run(tangler, 'competing');
+    await reached(held.waiting, competing);
+    fs.unlinkSync(draft); fs.symlinkSync(output, draft); held.release();
+    assert.match((await competing).error?.report ?? 'export succeeded', /modified.*alias/i);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'first\n');
+    // The absolute spelling can now resolve to the output (~-relative buffer IDs).
+    assert.equal(B.byJid.get(draftVisitor.jid), draftVisitor);
+    assert.equal(draftVisitor.text, 'unsaved draft');
+    assert.equal(draftVisitor.modified, true);
+    fs.unlinkSync(draft); fs.writeFileSync(draft, 'draft');
+    await B.revert(target);
 
     // No replacement batch is needed, but save admission must still check the observed version.
     const same = waitForSave();
-    const noReplacement = ctrlC(tangler, 'second.md', 'second', 'babel-tangle');
+    const noReplacement = ctrlC(tangler, 'first.md', 'first', 'babel-tangle', [output]);
     await reached(same.waiting, noReplacement);
     await edit();
     same.release();
-    await refused(noReplacement, 'ordinary second\n', 'second\n');
+    await refused(noReplacement, 'ordinary first\n', 'first\n');
   } finally {
     for (const release of releases) release();
     for (const c of [tangler, editor]) if (c.sock) c.close();
@@ -425,7 +554,7 @@ test('a block removed while it runs leaves the result below it alone; tangle ref
   await value(c, '(%babel-note-buffer "other.md")');
   const tangle = note('t.md', `${fence}scheme {tangle=name:other.md}\n(clobber)\n${fence}\n`);
   await value(c, '(%babel-note-buffer "t.md")');
-  const r = await ctrlC(c, tangle, '(clobber', 'babel-tangle');
+  const r = await ctrlC(c, tangle, '(clobber', 'babel-tangle', [path.join(dir.dirs.notes, 'name:other.md')]);
   assert.equal(r.error, undefined, JSON.stringify(r.error));
   assert.equal(await textOf(c, 'other.md'), 'precious\n', 'the buffer named other.md is untouched');
   assert.equal(fs.readFileSync(path.join(dir.dirs.notes, 'name:other.md'), 'utf8'), '(clobber)\n', 'the file name:other.md got the text');

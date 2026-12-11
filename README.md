@@ -63,6 +63,11 @@ already have committed the edit: check the source before inserting it again.
 keys never fall through to prose when their excerpt disappears. Undo in an excerpt
 refuses intervening shared history; visit the source for ordinary collaborative
 undo. Save explicitly; the daemon, not the frame, writes its source file.
+If another program changed the file, the watcher’s notice is not permission to
+overwrite it. Save from the source window to compare, revert, or confirm replacement
+of the reviewed disk version. If edwind reports **written; reconciliation required**,
+the owner file was written. Retry Save from the source to record the missing
+checkpoint, or revert to take the disk version; newer edits are not part of that write.
 A local frame refuses an excerpt save if another dirty buffer in that frame visits
 the same file. A matching path on an SSH host is not a local alias. For an existing
 file, another program can still change its directory entry between the daemon's
@@ -327,6 +332,27 @@ Local saves stage regular single-link files beside the original before replacing
 or hard link is written in place, only after encoding succeeds. Desktop and daemon file visits
 refuse non-regular files and files larger than 32 MiB.
 
+When edwind saves an ordinary visited file, it checks the last accepted bytes, file identity,
+permissions visible to Node, and link count; if the file or its parent changed unexpectedly,
+it refuses the save. Linux also pins the parent directory. On other hosts edwind rechecks
+the canonical parent by name; this is **not** a pinned rename. No host locks out external
+writers between the last check and replacement.
+
+An explicit Unix save can still fill a previously visited **empty** file whose mode was
+narrowed to owner-write-only (`0200`). The daemon verifies the original empty-byte receipt,
+inode, single link, owner, group, size and modification time, and keeps `0200`. The same
+parent may have lost access bits but not gained any or changed its sticky/set-ID bits.
+It must still allow writing and searching. If edwind cannot get a handle to sync that
+directory, it refuses before changing the file. Autosave and export do not use this exception.
+
+On Unix, edwind keeps staged bytes owner-only and syncs the containing directory. If
+the file was written but its final state or durability cannot be confirmed, inspect the
+file and revert before saving again. On Windows, ordinary edwind saves inherit the target
+directory's ACL: use a private directory for sensitive files. Node cannot promise a private
+stage in a shared Windows directory, verify ACL changes, or sync directory entries there.
+These limits concern the Node daemon, not the native Windows editor's checked writer.
+Guarded excerpt saves and checked Babel exports through edwind still require Linux directory handles.
+
 On Linux the desktop editor and the SSH file backend preserve non-UTF-8 path bytes. The Node
 daemon skips names its filesystem authorization cannot represent and notes the omission in listings.
 Malformed subprocess output and clipboard text are decoded with replacement and a notice.
@@ -436,6 +462,10 @@ stale `.js`) and the nix packages all strip first. In a checkout:
 `host-node.cts` loads a `.js` only when it is at least as new as its `.ts`, and strips the `.ts` itself otherwise,
 so edwind and the suites need no step. `src/host-node.cts` is checked with the server (`tsc -p .`).
 
+Packaged edwind includes an exclusive-rename binding for a first save on filesystems without
+hard links. For the same capability in a source checkout, run `npm run --prefix server build:rename`
+with node-gyp's Python and C/C++ toolchain installed. Without the binding, first saves require hard links.
+
 The strip step also prepares the shared AI modules for native V8. Direct Cargo
 builds on Unix need the libcurl linker library; Windows uses system WinHTTP.
 
@@ -490,6 +520,7 @@ Studio x64 C++ build tools (including their redistributable files). From the rep
 
 ```powershell
 npm ci --prefix server --omit=dev --ignore-scripts --no-bin-links
+npm run --prefix server build:rename
 node tools/strip.mts --in-place src native/js
 cargo build --manifest-path native/Cargo.toml --locked --target x86_64-pc-windows-msvc --release --features gui
 ./tools/package-windows.ps1 -OutputDirectory ../edwin-windows

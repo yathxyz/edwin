@@ -4,7 +4,7 @@ interface EdFileFormat { encoding: EdFileEncoding; bom: boolean; eol: 'lf' | 'cr
 interface EdDecodedFile extends EdFileFormat { text: string }
 /* A writable entry's revision describes its identity and exact bytes, not its decoded text or polling stamp. */
 type EdDiskFileRevision = {
-  kind: 'file'; parent: string; location: string; identity: string; stamp: string; content: string; permissions: string; readOnly?: true;
+  kind: 'file'; parent: string; location: string; identity: string; links: number; stamp: string; content: string; permissions: string; readOnly?: true;
 };
 type EdDiskMissingRevision = { kind: 'missing'; parent: string };
 type EdWritableDiskRevision = EdDiskFileRevision | EdDiskMissingRevision;

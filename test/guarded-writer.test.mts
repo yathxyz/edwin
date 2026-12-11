@@ -97,3 +97,35 @@ test('a refused command consumes its number without creating a receipt or an und
   assert.equal(sb.ver, 0); assert.equal(sb.text, 'a');
   assert.equal(await buffers.seq.guardedEdit(a.c, command(4, 0)), 1);
 });
+
+for (const race of ['reopened subscription', 'peer edit'] as const) {
+  test(`queued save rechecks a ${race} before it publishes`, async t => {
+    const { buf, buffers, session } = await fixture(t, 'overlapping-save.md'), a = session(), b = session();
+    for (const { c } of [a, b]) await c.onOpen({ t: 'open', buf });
+    await a.c.onEdit({ t: 'edit', buf, base: 0, seq: 1, ops: [[1, '', 'A']] });
+    const sb = buffers.get(buf), owner = sb.file!, admit = buffers.checkSourceWrite.bind(buffers);
+    // A second protocol command becomes runnable just after the first save was
+    // admitted. In particular a reopen grants the *same* client a new subscription.
+    let interleave: Promise<void> | undefined;
+    buffers.checkSourceWrite = (...args) => {
+      admit(...args);
+      if (args[3] !== 'save' || interleave) return;
+      interleave = Promise.resolve().then(async () => {
+        if (race === 'peer edit') await b.c.onEdit({ t: 'edit', buf, base: 1, seq: 1, ops: [[2, '', 'B']] });
+        else {
+          a.c.dispatch({ t: 'close', buf });
+          await a.c.onOpen({ t: 'open', buf });
+        }
+      });
+    };
+    const attempt = a.c.onFileOperation({ t: 'save', buf, rid: 'original' });
+    await assert.rejects(attempt, /changed|stale|subscribed|unsequenced|advanced/i);
+    await interleave;
+    assert.equal(fs.readFileSync(owner, 'utf8'), 'a');
+    assert.equal(sb.savedVer, 0);
+    assert.equal(sb.modified, true);
+    await a.c.onFileOperation({ t: 'save', buf, rid: 'retry' });
+    assert.equal(fs.readFileSync(owner, 'utf8'), race === 'peer edit' ? 'aAB' : 'aA');
+    assert.equal(sb.modified, false);
+  });
+}

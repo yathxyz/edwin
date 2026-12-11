@@ -37,6 +37,13 @@
   unsaved and can be undone back to the written version without losing earlier
   undo history, even if the hook failed. An uncertain shared write can leave
   the affected buffer read-only with a recovery message.
+- **Confirmations and conflicts.** Save, list-save, overwrite and export prompts
+  accept only an answer typed in the prompting frame after the prompt appears;
+  a keyboard macro, typeahead or replayed key cannot answer them. A save that
+  meets a change on disk offers diff, revert or overwrite of the version you
+  reviewed. Tangle export in a served or attached frame lists its targets and
+  asks first. A save whose bookkeeping failed after the file was written says
+  "written; reconciliation required" instead of reporting success.
 - **Search and replace.** `M-%` runs `query-replace`; it and `replace-string` honor
   an active region. Query replace uses `y n ! . q ^`; Vim `:s///c` uses `y n a l q`.
   `q` keeps choices made so far; `C-g` drops them. Replacements undo together.

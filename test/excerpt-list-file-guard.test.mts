@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 import { fakeProc } from './fake-proc.mts';
@@ -40,6 +40,16 @@ async function declineConflict(listed: boolean) {
     await ed.keys('n');
   }
 }
+
+test('ordinary save refuses a new hard link before offering an overwrite', async () => {
+  const b = open('link-count', 'original\n'), alias = path('new-link');
+  view(b, false); modify(b); linkSync(b.file, alias);
+  await save(false);
+  try {
+    assert.equal(readFileSync(b.file, 'utf8'), 'original\n'); assert.equal(readFileSync(alias, 'utf8'), 'original\n');
+    assert.equal(E.prompt, null); assert.match(E.echo, /link.*changed/i); assert.ok(b.modified);
+  } finally { if (E.prompt) await ed.keys('C-g'); }
+});
 
 for (const listed of [false, true]) {
   const kind = listed ? 'list' : 'ordinary';

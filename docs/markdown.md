@@ -48,11 +48,51 @@ destinations and unverifiable aliases are refused. The Scheme procedure
 target format in hex, including any BOM and CRLF, without changing cursor or
 origin offsets. A fileless note can preview logical text but has no export
 destination or byte guarantee. Unknown identity or format is not treated as
-UTF-8. Explicit export also refuses home, variable, glob and remote target
-spellings, and checks for duplicate destinations before writing any output.
+UTF-8. Preview can refuse conflicting spellings among known visits; it cannot
+rule out an unvisited case variant on disk.
 Each preview uses the same page limits as excerpt lists: 256 writable occurrences,
 1,024 pieces and 65,536 UTF-16 units of generated text. An over-limit plan is
 refused, not truncated.
+
+**Explicit export.** `babel-tangle` writes **all** named outputs from the
+current note, including unsaved edits and named text included by noweb. Widen
+a narrowed note first: export neither omits hidden contributors nor silently
+includes text outside the restriction. It doesn't run blocks. Output uses the
+target's text encoding, BOM and line endings; a character that cannot be
+represented is an error. On the desktop, in an attached editor, and on a served
+page, review the canonical output paths and answer with a fresh `y` or `n` in
+the requesting frame. Typeahead and keyboard macros cannot approve the write.
+
+`edwinclient -e` cannot display this review; run `babel-tangle` in an editor
+frame instead. A headless edit-protocol client that implements review may
+opt in with `kind: "cli"` and `caps.tangleReview: true` in `hello`. Check for
+`caps.tangleReview: true` in `welcome` **before sending** an export command
+or Scheme form: old daemons run their own unreviewed implementation. The call
+receives an `ask` of kind `tangle-review`; compare the entire `table` of
+canonical paths with the intended outputs. On the same connection, answer
+that `rid` with `value: false` to decline, or with
+`value: {ticket: ask.init.ticket, targets: reviewedPaths}` to commit.
+Approval is single-use, expires after two minutes, and cannot be carried
+over to another export, connection or editor frame.
+
+Use literal local filenames: no home, variable, glob or remote spellings.
+Unlike an ordinary file visit, export refuses linked leaves, multiply linked
+targets, ambiguous case variants (including a neighbor of a missing file),
+and modified target visitors. On Unix, exports also refuse set-ID and
+world-writable targets. Save or revert a competing edit and rerun the
+command. edwind checks write authority before reading an output, even to
+determine its format. A source or target visitor that changes or is reopened
+while the prompt is displayed needs a new confirmation.
+
+All destinations are checked before the first output is written. Each file
+is then checked and written separately: a conflict at a later file does not
+roll back earlier writes. Desktop export and exports within edwind's notes
+directory can create missing directories after confirmation. The first
+missing component is rechecked before directory creation and the target
+checked afterward, but creating directories is not
+atomic with those checks. If another process moves or links a parent during
+creation, directories can be left behind. Pre-create the directories when
+their location must be fixed in advance.
 
 At the start of a heading, `M-RET` inserts a sibling before it; at its physical
 line end it inserts after the entry. In between, it splits the title. Narrowing

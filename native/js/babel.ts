@@ -24,8 +24,12 @@ function noReplay() {
   const globals: typeof globalThis & { EdCursors?: { replaying(): boolean } } = globalThis;
   if (Ed.proc.replaying() || globals.EdCursors?.replaying()) signal('user-error', 'Babel cannot run code or write files during replay');
 }
-function blocking(name: string, args: string, doc: string, gen: (args: SchemeValue[]) => SchemeGen) {
-  L.D<SchemeProcedure>(name, args, doc, () => signal('cannot-block', `${name}: use an interactive command or the Scheme REPL`)).gen = gen;
+function blocking(name: string, args: string, doc: string, gen: (args: SchemeValue[]) => SchemeGen, guard?: () => void) {
+  const proc = L.D<SchemeProcedure>(name, args, doc, () => {
+    guard?.();
+    return signal('cannot-block', `${name}: use an interactive command or the Scheme REPL`);
+  });
+  proc.gen = guard ? function* (args) { guard(); return yield* gen(args); } : gen;
 }
 
 /* Keep the Scheme engine callable as an ordinary procedure, including inside a live Scheme evaluation.
@@ -49,7 +53,7 @@ L.D('%babel-local-prepare', 'silent', 'Check that a local block may run and stor
   if (!L.truthy(silent)) Ed.checkRO(b);
   return S.UNSPEC;
 });
-function* confirm(prompt: string, b: EdBuffer): SchemeGen<boolean> {
+function* confirm(prompt: string, b: EdBuffer, freshInputOnly = false): SchemeGen<boolean> {
   noReplay();
   const version = b.ver, frame = E.frame;
   // Do not open a prompt when called from a synchronous Scheme evaluation that cannot wait.
@@ -58,7 +62,7 @@ function* confirm(prompt: string, b: EdBuffer): SchemeGen<boolean> {
   const ask = async () => {
     if (E.frame !== frame) signal('user-error', 'The Babel confirmation belongs to another frame');
     for (;;) {
-      const key = L.chr(await Ed.readChar(`${prompt} (y or n) `, cancel))!.toLowerCase();
+      const key = L.chr(await Ed.readChar(`${prompt} (y or n) `, cancel, undefined, undefined, freshInputOnly))!.toLowerCase();
       if (key === 'y' || key === 'n') return key === 'y';
       Ed.ding();
     }
@@ -97,49 +101,94 @@ blocking('%babel-note-buffer', 'file', 'Open a local note for babel-run, without
   return b || signal('file-error', `Cannot open local note: ${p}`);
 });
 
-const sameFile = (a: string, b: string) => files.truename(a) === files.truename(b) || !!files.sameFile?.(a, b);
-function tangleTarget(source: string, named: string, readFormat: boolean) {
+const errorMessage = (e: unknown) => e instanceof Error ? e.message : Ed.errorText(e);
+const io = <T>(fn: () => T): T => {
+  try { return fn(); } catch (e) { return signal('file-error', errorMessage(e)); }
+};
+interface Target {
+  target: string; canonical: string; probe: string; revision: EdWritableDiskRevision;
+  b?: EdBuffer; version?: number; disk?: EdBuffer['disk']; format?: EdFileFormat;
+}
+function tangleTarget(source: string, named: string, output: string, readFormat: boolean, reviewed?: EdDiskFileRevision): Target {
   const target = localPath(named, H.dirname(source));
-  if (sameFile(source, target)) signal('file-error', `${target}: a note cannot tangle onto itself`);
-  const b = Ed.findLocalFile(target) ?? E.buffers.find(b => b.file && !b.shared && !Ed.hooks.remoteFiles?.isPath(b.file) && sameFile(b.file, target));
-  if (b?.modified) signal('file-error', `${target}: save or revert the modified buffer before tangling`);
-  if (b) Ed.checkRO(b);
-  if (b && b.file !== target) signal('file-error', `${target}: use the target's visited spelling`);
-  // truename falls back to the lexical spelling of a missing path. Resolve the
-  // nearest existing ancestor instead, including for a not-yet-created subdirectory.
-  let ancestor = target;
-  while (!files.exists(ancestor)) {
-    const parent = H.dirname(ancestor);
-    if (parent === ancestor) return signal('file-error', `Cannot resolve tangle target ${target}`);
-    ancestor = parent;
+  if (target === source || target === files.truename(source)) return signal('file-error', `${target}: a note cannot tangle onto itself`);
+  // Only inspect direct target entries. In particular, never canonicalize an
+  // unvisited target leaf through a link in order to discover a visitor.
+  const b = E.buffers.find(b => b.file === target && !b.shared);
+  if (b?.modified || b?.fileCodingVersion !== undefined || b?.disk?.conflict || b?.disk?.gone)
+    return signal('file-error', `${target}: save or revert the modified target before tangling`);
+  if (b) {
+    Ed.checkRO(b);
+    if (b.textProperties?.has('read-only') && b.text !== output && Ed.planHitsReadOnlyText(b, [[0, b.text, output]]))
+      return signal('file-error', `${target}: target has read-only text`);
   }
-  const canonical = files.truename(ancestor) + target.slice(ancestor.length);
-  let revision: EdWritableDiskRevision | null = null, format = b?.fileFormat;
-  if (files.exists(H.dirname(target))) {
-    if (readFormat && !b) {
-      const read = files.readWithRevision!(target);
-      revision = read.diskRevision;
-      if ('text' in read) format = { encoding: read.encoding, bom: read.bom, eol: read.eol, binary: read.binary };
-    } else {
-      const now = files.diskState!(target);
-      if (now.kind === 'other') return signal('file-error', `${target}: not a regular file`);
-      revision = now;
-    }
+  // Even when the destination's directory does not exist yet, bind the first
+  // missing component to its existing parent, not just its predicted spelling.
+  let probe = target;
+  while (!files.exists(H.dirname(probe))) {
+    const parent = H.dirname(probe);
+    if (parent === probe) return signal('file-error', `Cannot resolve tangle target ${target}`);
+    probe = parent;
   }
-  if (format?.binary || revision?.kind === 'file' && revision.readOnly)
+  let format = b?.fileFormat, revision: EdWritableDiskRevision;
+  if (readFormat && probe === target) {
+    const read = io(() => files.readWithRevision!(target, format?.encoding, undefined, true));
+    revision = read.diskRevision;
+    if ('text' in read) {
+      format ??= { encoding: read.encoding, bom: read.bom, eol: read.eol, binary: read.binary };
+      if (b && b.text !== read.text) return signal('file-error', `${target}: visited target differs from disk`);
+    } else if (b?.text) return signal('file-error', `${target}: missing target has buffer text`);
+  } else {
+    const now = io(() => files.diskState!(probe, true, probe === target ? reviewed : undefined));
+    if (now.kind === 'other' || probe !== target && now.kind !== 'missing')
+      return signal('file-error', `${probe}: not a direct tangle destination`);
+    revision = now;
+  }
+  if (format?.binary || revision.kind === 'file' && revision.readOnly)
     return signal('file-error', `${target}: binary or read-only tangle target`);
-  if (b && !sameRevision(revision, b.disk?.revision ?? null))
+  if (b && (probe !== target || !sameRevision(revision, b.disk?.revision ?? null)))
     return signal('file-error', `${target}: visited target changed on disk; revert it before tangling`);
-  return { target, canonical, b, format, revision };
+  const parent = H.dirname(probe);
+  const canonical = files.resolve(H.join(files.truename(parent), target.slice(parent.length).replace(/^\/+/, '')));
+  return { target, canonical, probe, revision, b, version: b?.ver, disk: b?.disk, format };
 }
 function sameRevision(a: EdWritableDiskRevision | null, b: EdWritableDiskRevision | null) {
   if (!a || !b) return a === b;
   return a.kind === b.kind && a.parent === b.parent && (a.kind === 'missing' || b.kind === 'file' &&
-    a.location === b.location && a.identity === b.identity && a.content === b.content && a.permissions === b.permissions);
+    a.location === b.location && a.identity === b.identity && a.stamp === b.stamp && a.links === b.links &&
+    a.content === b.content && a.permissions === b.permissions);
+}
+function checkVisitors(targets: readonly Target[]) {
+  const paths = new Map<string, Target>(), objects = new Map<string, Target>();
+  for (const t of targets) {
+    paths.set(EdBabelCore.missingTangleKey(t.canonical), t);
+    objects.set(t.revision.kind === 'file' ? t.revision.identity : t.revision.parent, t);
+  }
+  for (const b of E.buffers) {
+    if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) continue;
+    const disk = b.disk?.revision;
+    let alias = paths.get(EdBabelCore.missingTangleKey(b.file));
+    if (!alias && (b.modified || b.fileCodingVersion !== undefined || disk && objects.has(disk.kind === 'file' ? disk.identity : disk.parent))) {
+      // A cached match may have moved elsewhere (or its inode been reused),
+      // and a dirty visit may have acquired a target since its last receipt.
+      // Resolve the direct entry without opening or following its leaf.
+      const identity = io(() => files.entryIdentity!(b.file!));
+      if (identity) alias = objects.get(identity);
+      else {
+        const parent = H.dirname(b.file);
+        const entry = H.join(files.truename(parent), b.file.slice(parent.length).replace(/^\/+/, ''));
+        alias = paths.get(EdBabelCore.missingTangleKey(entry));
+      }
+    }
+    if (alias && alias.b !== b) signal('file-error', `${alias.target}: ambiguous target visitor ${b.name}`);
+  }
 }
 blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tangled files on the desktop. Return the written paths.', function* ([text, base, _dir, note]) {
   const b = localBuffer(), source = localPath(S.str(note));
   noReplay();
+  if (source !== b.file) return signal('file-error', 'Tangle the note from its own file buffer');
+  if (b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
+  const version = b.ver;
   const plan = EdBabelCore.babelTanglePlan({ text: S.str(text), base: S.str(base), sourceName: source });
   if ('error' in plan) return signal('user-error', `babel-tangle: ${plan.error}`);
   if (!plan.files.length) return signal('user-error', 'No block of this note has tangle=');
@@ -147,45 +196,73 @@ blocking('%babel-tangle', 'text base directory note', 'Confirm and write the tan
     return signal('file-error', `${name}: tangle target must be a literal local file name`);
   const seen = new Set<string>();
   const targets = plan.files.map(([name, output]) => {
-    const item = tangleTarget(source, name, true), { revision, canonical } = item;
+    const item = tangleTarget(source, name, output, true), { revision, canonical } = item;
     const error = EdFileCodec.encodingError(output, item.format?.encoding ?? 'utf-8');
     if (error) return signal('file-error', `${name}: ${error}`);
-    const key = revision?.kind === 'file' ? 'file:' + revision.identity : EdBabelCore.missingTangleKey(canonical);
-    if (seen.has(key) || revision?.kind === 'missing' && seen.has(revision.parent)) return signal('file-error', `${name}: duplicate tangle destination`);
-    seen.add(key);
-    if (revision?.kind === 'missing') seen.add(revision.parent);
+    const key = EdBabelCore.missingTangleKey(canonical);
+    const slot = revision.kind === 'file' ? revision.identity : revision.parent + '\0' + EdBabelCore.missingTangleKey(item.target.slice(item.probe.length));
+    if (seen.has(key) || seen.has(slot)) return signal('file-error', `${name}: duplicate tangle destination`);
+    seen.add(key); seen.add(slot);
     return { ...item, name, output };
   });
-  if (!(yield* confirm(`Tangle into ${targets.map(t => S.write(t.canonical)).join(', ')}? This may overwrite those files.`, b))) return false;
-  if (b.file !== source) return signal('file-error', 'The tangle source moved during confirmation');
-  for (const t of targets) {
-    const now = tangleTarget(source, t.name, false);
-    if (now.canonical !== t.canonical || now.b !== t.b || (t.b && now.format !== t.format) || !sameRevision(now.revision, t.revision))
+  checkVisitors(targets);
+  if (!(yield* confirm(`Tangle into ${targets.map(t => S.write(t.canonical)).join(', ')}? This may overwrite those files.`, b, true))) return false;
+  const recheck = (t: typeof targets[number], reviewed?: EdDiskFileRevision) => {
+    if (!E.buffers.includes(b) || b.file !== source || b.ver !== version || b.restriction) return signal('file-error', 'The tangle source changed');
+    const now = tangleTarget(source, t.name, t.output, false, reviewed);
+    if (now.canonical !== t.canonical || now.probe !== t.probe || now.b !== t.b || now.version !== t.version ||
+        now.disk !== t.disk || (t.b && now.format !== t.format) || !sameRevision(now.revision, t.revision))
       return signal('file-error', `${t.target}: tangle target changed during confirmation`);
-  }
+  };
+  // The writer checks the first file before publishing anything. Probe ownership
+  // for later replacements now, after consent, before an earlier output can land.
+  for (const t of targets) recheck(t, t !== targets[0] && t.revision.kind === 'file' ? t.revision : undefined);
+  checkVisitors(targets);
   for (const t of targets) {
-    if (t.revision) continue;
-    files.tree!.mkdir(H.dirname(t.target));
-    const now = tangleTarget(source, t.name, false);
-    if (now.canonical !== t.canonical || now.revision?.kind !== 'missing') return signal('file-error', `${t.target}: tangle target changed`);
-    t.revision = now.revision;
+    if (t.probe === t.target) continue;
+    io(() => files.tree!.mkdir(H.dirname(t.target)));
+    const now = tangleTarget(source, t.name, t.output, false);
+    if (now.canonical !== t.canonical || now.probe !== t.target || now.revision.kind !== 'missing' || now.b !== t.b)
+      return signal('file-error', `${t.target}: tangle target changed`);
+    t.probe = now.probe; t.revision = now.revision;
   }
-  for (const { target, b, format, output, revision } of targets) {
+  let adopted = false;
+  for (const t of targets) {
+    // Installing a previous result into its visitor can run editor callbacks.
+    if (adopted) { recheck(t); checkVisitors([t]); }
+    const { target, b, format, output, revision } = t;
     let receipt: EdDiskFileRevision;
     try {
-      receipt = files.writeChecked!(target, output, format, revision!);
-    } catch (e) { signal('file-error', `Cannot tangle ${target}: ${Ed.errorText(e)}`); }
-    if (!b) continue;
-    if (b.text !== output) {
-      Ed.flushPendingUndo(b);
-      const before = Ed.snap(b), pin = b.pin;
-      b.pin = Math.min(pin, before.ver);
-      try { Ed.applyLineDiff(b, output, 'disk'); b.modified = true; Ed.recordUndo(b, before, false); }
-      finally { b.pin = pin; }
+      receipt = files.writeChecked!(target, output, format, revision, false, true);
+    } catch (e) {
+      const published = e && typeof e === 'object' && 'published' in e && e.published;
+      return signal('file-error', `${target}: ${published ? 'written; reconcile the file before retrying' : 'cannot tangle'}: ${errorMessage(e)}`);
     }
-    Ed.markSaved(b);
-    Ed.noteDisk(b, undefined, receipt!);
+    if (!b) continue;
+    adopted = true;
+    try {
+      let expected = t.version!;
+      if (b.ver !== expected) throw new Error('target visitor changed');
+      if (b.text !== output) {
+        Ed.flushPendingUndo(b);
+        const before = Ed.snap(b), pin = b.pin;
+        b.pin = Math.min(pin, before.ver);
+        try {
+          expected += Ed.applyLineDiff(b, output, 'disk').length;
+          b.modified = true;
+          if (b.ver !== expected) throw new Error('target visitor edited during adoption');
+          Ed.recordUndo(b, before, false);
+        }
+        finally { b.pin = pin; }
+      }
+      if (b.ver !== expected || !E.buffers.includes(b) || b.file !== target || b.disk !== t.disk ||
+          b.fileFormat !== format || b.text !== output) throw new Error('target visitor changed');
+      Ed.markSaved(b);
+      Ed.noteDisk(b, undefined, receipt);
+    } catch (e) {
+      return signal('file-error', `${target}: written but visitor update failed; reconcile before retrying: ${errorMessage(e)}`);
+    }
   }
   return S.listOf(targets.map(({ target }) => target));
-});
+}, Ed.checkSaveContext);
 })();

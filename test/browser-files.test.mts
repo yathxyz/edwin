@@ -74,6 +74,65 @@ async function editor(t: TestContext, fallback = false, front?: { url: string; s
   return { ...b, buffer, echo, ex, find, findPath, mx, prompt, reload, text };
 }
 
+test('only an IME commit begun in this overwrite prompt grants confirmation', { timeout: 30000, skip: !web }, async t => {
+  const { call, evaluate, until } = await editor(t);
+  const input = 'Ed.E.frame.el("input")';
+  await evaluate(`L.evalText('(evil-emacs-state)'); ${input}.focus()`);
+  const ask = async () => {
+    await evaluate(`window.answer = null; Ed.deferCommand(async () => {
+      try { window.answer = await Ed.yesOrNo('Overwrite?', undefined, true); } catch { window.answer = false; }
+    });`);
+    await until(() => evaluate('Ed.E.prompt?.startsWith("Overwrite?")'), 'overwrite prompt');
+  };
+  const answered = async () => {
+    await until(() => evaluate('window.answer !== null'), 'confirmation finished');
+    return evaluate('window.answer');
+  };
+  const start = () => call('Input.imeSetComposition', { text: 'y', selectionStart: 1, selectionEnd: 1 });
+  const commit = (text: string) => call('Input.insertText', { text });
+  const synthetic = (type: string) => evaluate(`${input}.dispatchEvent(new CompositionEvent(${JSON.stringify(type)}, {data:'y'}))`);
+
+  await ask(); await synthetic('compositionstart'); await synthetic('compositionend');
+  assert.equal(await answered(), false, 'DOM-dispatched composition');
+  await start(); await ask(); await commit('y');
+  assert.equal(await answered(), false, 'composition begun before the prompt');
+  await ask(); await start(); await evaluate(`Ed.feedKey('C-g')`); assert.equal(await answered(), false);
+  await ask(); await commit('y');
+  assert.equal(await answered(), false, 'composition begun in an earlier prompt in the same frame');
+  await ask(); await start(); await commit('yy');
+  assert.equal(await answered(), false, 'multi-character commit');
+  // Chromium's textarea IME may mark the CDP-generated end untrusted even
+  // though its provisional updates are trusted. They cannot attest a commit.
+  await evaluate(`window.imeEvents = []; for (const type of ['compositionstart', 'compositionend']) {
+    ${input}.addEventListener(type, e => imeEvents.push([type, e.isTrusted, e.data]), true);
+  }`);
+  await ask(); await start(); await commit('y');
+  const result = await answered(), [begin, end] = await evaluate('imeEvents');
+  assert.deepEqual(begin, ['compositionstart', true, '']);
+  assert.equal(end[0], 'compositionend'); assert.equal(end[2], 'y');
+  assert.equal(result, end[1], 'only an attested commit may answer');
+});
+
+test('XIM Compose commits text, not its NUL placeholder keydown', { timeout: 30000, skip: !web }, async t => {
+  const { call, evaluate, until } = await editor(t);
+  await evaluate(`Ed.E.frame.el('input').focus()`);
+  // X11 Chromium exposes the Compose release, but no compositionstart/end.
+  // Its final keydown has neither a key name nor a physical code; handling it
+  // as a shortcut prevents the real insertText event from ever arriving.
+  const begin = () => call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Compose', code: 'AltRight' });
+  for (const prior of [false, true]) {
+    if (prior) await begin();
+    await evaluate(`window.answer = null; Ed.deferCommand(async () => {
+      try { window.answer = await Ed.yesOrNo('Overwrite?', undefined, true); } catch { window.answer = false; }
+    });`);
+    await until(() => evaluate('Ed.E.prompt?.startsWith("Overwrite?")'), 'overwrite prompt');
+    if (!prior) await begin();
+    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: '\0', code: '', text: 'y' });
+    await evaluate('Ed.whenIdle()');
+    assert.equal(await evaluate('window.answer'), !prior);
+  }
+});
+
 for (const fallback of [false, true]) test(`daemon-free static files (${fallback ? 'IndexedDB' : 'OPFS'})`, { timeout: 30000, skip: !web }, async t => {
   const b = await editor(t, fallback), { evaluate, until, tap, key, text, ex, find, prompt, echo, buffer, reload } = b;
   const contents = 'Reliable — café 🐈\n';
@@ -213,12 +272,25 @@ test('touch pickers visit and write through granted browser handles', { timeout:
   await tap(button('save-buffer'));
   await echo(/Wrote picked\.txt \[Device\]/);
   assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit');
+
+  // Another writer replaced these bytes. A scripted button activation must
+  // not grant overwrite; the same button pressed by the user must still work.
+  await evaluate(`(async () => { const w = await fixture.createWritable(); await w.write('External version'); await w.close(); })()`);
+  await key('A', 'KeyA', 65, 8, 'A'); await text(' again'); await key('Escape', 'Escape', 27);
+  await tap(button('save-buffer')); await echo(/Overwrite it/);
+  await evaluate(`document.querySelector(${JSON.stringify(yes)}).click()`);
+  await until(() => evaluate('Ed.E.prompt === null && Ed.E.running === 0'), 'overwrite command finished');
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'External version');
+  assert.equal(await evaluate('Ed.E.current.modified'), true);
+  await tap(button('save-buffer')); await echo(/Overwrite it/); await tap(yes);
+  await echo(/Wrote picked\.txt \[Device\]/);
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit again');
   await tap(button('open-device-folder'));
   await until(() => evaluate('Ed.E.current.mode === "dired-mode" && Ed.E.current.text.includes("picked.txt")'), 'Device folder listing');
   assert.equal(await evaluate('document.querySelector(".ml-sync").textContent'), 'Device');
   await key('Enter', 'Enter', 13);
   await until(() => evaluate('Ed.E.current.file?.endsWith("/picked.txt")'), 'file opened from the granted folder');
-  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit again');
 });
 
 test('attached console uses real edwind files and keeps browser files separate', { timeout: 30000, skip: !web }, async t => {

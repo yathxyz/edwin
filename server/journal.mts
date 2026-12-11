@@ -8,10 +8,11 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { writeAtomic, sha256 } from './files.mts';
+import { textBlocks } from './save-blocks.mts';
 import type { By, Op, Undo } from './proto.mts';
 import type { HistoryStamp } from './buffer-history.mts';
 import type { CompactPrefix, StagedPrefix } from './journal-compact-worker.mts';
-import type { FileState } from './files.mts';
+import type { FileState, SaveRevision } from './files.mts';
 
 export const FORMAT = 1;
 export const GROUP_COMMIT_MS = 2;
@@ -21,7 +22,7 @@ export const COMPACT_LINES = 20000;
 /* ---------- the journal format (R8.1) ---------- */
 export interface JournalHeader { t: 'hdr'; format?: number; jid: string; id: string; name: string; file: string | null; mode: string; fileState?: FileState; lastGuardedSaveVersion?: number; base: { ver: number; sha256: string } & Partial<HistoryStamp> }
 /* One sequenced batch. Startup records a mixed-EOL migration and its new format in the same durable line. */
-export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState; guarded?: true }
+export interface BatchLine { t: 'b'; ver: number; cid: string | null; seq: number | null; by: By; ops: Op[]; undo?: Undo; at: number; mixedEol?: FileState; guarded?: true; explicitSave?: true }
 /* A rename of the buffer (R6.1). */
 export interface MvLine { t: 'mv'; id: string; file: string | null; name: string; at: number }
 /* The shared anchors as of version ver (anchors.mts). */
@@ -206,21 +207,8 @@ export class Journal {
 }
 
 /* Snapshot writes yield between bounded chunks, without flattening the rope or splitting a UTF-16 pair. */
-const COMPACT_CHUNK = 64 * 1024;
-function* snapshotBlocks(chunks: readonly string[]): Generator<string> {
-  let block = '';
-  for (const chunk of chunks) {
-    block += chunk;
-    if (block.length < COMPACT_CHUNK) continue;
-    const last = block.charCodeAt(block.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) { yield block.slice(0, -1); block = block.slice(-1); }
-    else { yield block; block = ''; }
-  }
-  if (block) yield block;
-}
-
 export async function stageCompaction(job: CompactPrefix, chunks: readonly string[]): Promise<StagedPrefix> {
-  await fs.promises.writeFile(job.snapshot, snapshotBlocks(chunks), { mode: 0o600, flush: true });
+  await fs.promises.writeFile(job.snapshot, textBlocks(chunks), { mode: 0o600, flush: true });
   return new Promise<StagedPrefix>((resolve, reject) => {
     const worker = new Worker(new URL('./journal-compact-worker.mts', import.meta.url), { workerData: job });
     let result: StagedPrefix | undefined, failure: Error | undefined;
@@ -239,7 +227,7 @@ export async function appendCompactionTail(source: string, staged: string, from:
   try {
     const output = await fs.promises.open(staged, fs.constants.O_WRONLY | fs.constants.O_APPEND);
     try {
-      const data = Buffer.allocUnsafe(Math.min(COMPACT_CHUNK, through - from));
+      const data = Buffer.allocUnsafe(Math.min(64 * 1024, through - from));
       while (from < through) {
         const { bytesRead } = await input.read(data, 0, Math.min(data.length, through - from), from);
         if (!bytesRead) throw new Error('incomplete journal compaction tail');
@@ -312,7 +300,7 @@ export const header = ({ jid, id, name, file, mode, fileState, baseVer, baseText
 /* The buffers by jid, and the moved records of renames (R6.1, §7: old id → {to, at, dir}). The moved records live
    here rather than in the journals so they outlive a kill of the buffer and a restart; the caller prunes them. */
 /* An index entry (SBuf.indexEntry) and a moved record. */
-export interface IndexEntry { jid: string; id: string; name: string; file: string | null; mode: string; ver: number; modified: boolean; lastOpen: number }
+export interface IndexEntry { jid: string; id: string; name: string; file: string | null; mode: string; ver: number; modified: boolean; lastOpen: number; pendingMove?: { from: SaveRevision; to: SaveRevision } }
 export interface MovedRecord { to: string; at: number; dir: boolean }
 export class Index {
   declare file: string;

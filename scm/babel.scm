@@ -447,7 +447,7 @@ the first that fails (C-c C-v b)."
 (set-command-cooperative! 'babel-tangle-preview)
 
 (define-command (babel-tangle)
-  "Write tangled blocks to files relative to the Markdown or Org note (C-c C-v t). Return their paths."
+  "Review every output path, then write the tangled blocks from this Markdown or Org note (C-c C-v t). Return their paths."
   (interactive) (:where 'server)
   (babel--check)
   (unless (or (babel--org-source?) (derived-mode-p 'markdown-mode))

@@ -33,6 +33,10 @@ jobs:
         if: matrix.suite == 'node'
         working-directory: server
         run: npm ci --ignore-scripts
+      - name: Build exclusive file rename binding
+        if: matrix.suite == 'node'
+        working-directory: server
+        run: npm run build:rename
       - name: Install tools dependencies
         if: matrix.suite == 'node'
         working-directory: tools
@@ -62,6 +66,8 @@ jobs:
           test/ot.test.mts
           test/conformance.test.mts
           test/disk.test.mts
+          test/guarded-portable-save.test.mts
+          test/guarded-save-capabilities.test.mts
 
       - name: Install stable Rust (MSVC)
         if: matrix.suite == 'native'

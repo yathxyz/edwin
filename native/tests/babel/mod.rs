@@ -154,7 +154,7 @@ fn standalone_babel_tangle_refuses_an_alias_of_its_input() {
     std::os::unix::fs::symlink("fixture.md", d.join("alias.md")).unwrap();
     let mut t = Pty::spawn(&d, &["fixture.md"], &[]);
     t.ready().resize(128, 28);
-    t.keys_until("\x1bxbabel-tangle\r", b"a note cannot tangle onto itself");
+    t.keys_until("\x1bxbabel-tangle\r", b"export target is a symbolic link");
     t.keys(":q\r");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&note), text);

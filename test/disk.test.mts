@@ -127,20 +127,36 @@ test('R8.13 overlapping hunks are not merged: diskChanged = conflict; revert tak
   a.close();
 });
 
-test('R8.14 a deleted file keeps its buffer, marks deleted, and a save recreates it', async () => {
+test('R8.14 a deleted file keeps its buffer; only a reviewed recreation writes it', async t => {
   const { p, id } = file('d.md', 'keep\n');
-  const a = await client();
+  const a = new EditClient(dir.cfg.socket, { kind: 'frame' });
+  t.after(() => a.close()); await a.connect(); await a.hello({ caps: { reviewedSave: true } });
   await a.open(id);
   fs.unlinkSync(p);
   const meta = await a.next(m => m.t === 'meta' && m.buf === id && m.diskChanged === 'deleted');
   assert.equal(meta.diskChanged, 'deleted');
   assert.equal((await a.open(id)).text, 'keep\n');
-  assert.equal((await a.request({ t: 'save', buf: id })).value.saved, true);
+  assert.match((await a.request({ t: 'save', buf: id })).msg, /deleted.*revert.*diff.*overwrite/i);
+  assert.equal(fs.existsSync(p), false);
+  const review = { t: 'review-save', frame: 1, buf: id, base: 0 };
+  const { permit, deleted } = (await a.request(review)).value;
+  assert.equal(deleted, true);
+  const approval = { ...review, permit, action: 'overwrite' };
+  assert.equal((await a.request({ ...approval, frame: 2 })).t, 'error');
+  const other = file('other-deleted.md', 'other\n');
+  await a.open(other.id); fs.unlinkSync(other.p);
+  await a.next(m => m.t === 'meta' && m.buf === other.id && m.diskChanged === 'deleted');
+  assert.equal((await a.request({ ...approval, buf: other.id })).t, 'error');
+  assert.equal(fs.existsSync(other.p), false);
+  a.send({ t: 'close', buf: id }); await a.open(id);
+  assert.equal((await a.request(approval)).t, 'error', 'closing the subscription invalidates its approvals');
+  assert.equal(fs.existsSync(p), false);
+  const fresh = (await a.request(review)).value.permit;
+  assert.equal((await a.request({ ...approval, permit: fresh })).value.saved, true);
   assert.equal(fs.readFileSync(p, 'utf8'), 'keep\n');
   if (!windows) assert.equal(fs.statSync(p).mode & 0o777, 0o600, 'a new file is 0600 on Unix');
   const after = await a.next(m => m.t === 'meta' && m.buf === id && m.diskChanged === null);
   assert.equal(after.modified, false);
-  a.close();
 });
 
 test('R8.9 CRLF round trip: LF inside, eol crlf in meta, CRLF written back; the trailing newline policy follows the file', async () => {

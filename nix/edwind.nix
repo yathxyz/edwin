@@ -20,7 +20,10 @@ let
       ../scm
       ../modules/notmuch/1.0.0/notmuch.scm
       ../modules/notmuch/1.0.0/LICENSE
-      (lib.fileset.difference ../server (lib.fileset.maybeMissing ../server/node_modules))
+      (lib.fileset.difference ../server (lib.fileset.unions [
+        (lib.fileset.maybeMissing ../server/node_modules)
+        (lib.fileset.maybeMissing ../server/build)
+      ]))
     ];
   };
 in
@@ -37,6 +40,8 @@ stdenv.mkDerivation {
     mkdir -p $out/share/edwin $out/bin
     cp -r src scm server modules $out/share/edwin/
     ln -s ${deps}/node_modules $out/share/edwin/server/node_modules
+    mkdir -p $out/share/edwin/server/build/Release
+    ln -s ${deps}/rename_noreplace.node $out/share/edwin/server/build/Release/
     # The core runs as classic scripts through vm, which cannot strip types: each .ts gets its .js beside it.
     chmod -R u+w $out/share/edwin/src
     ${nodejs}/bin/node ${../tools/strip.mts} --in-place $out/share/edwin/src

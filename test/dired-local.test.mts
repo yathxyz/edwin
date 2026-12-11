@@ -102,7 +102,7 @@ ev('(set! auto-revert-interval 3600)');
 const frame = Ed.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 100, rows: 30 }), draw: () => {} } });
 frame.focused = true;
 
-const feed = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k); await Ed.whenIdle(); };
+const feed = async (ks: string[]) => { for (const k of ks) Ed.feedKey(k, true); await Ed.whenIdle(); };
 const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const messages = (): string => Ed.getBuffer('*Messages*').text;

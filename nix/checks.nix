@@ -26,6 +26,7 @@ let
       (lib.fileset.maybeMissing ../native/target)
       (lib.fileset.maybeMissing ../native/js/ai-modules.rs)
       (lib.fileset.maybeMissing ../server/node_modules)
+      (lib.fileset.maybeMissing ../server/build)
       (lib.fileset.fileFilter (f: f.hasExt "js") ../src)
       (lib.fileset.fileFilter (f: f.hasExt "js") ../native/js)
     ]
@@ -44,6 +45,8 @@ let
     } $out/edwin && chmod -R u+w $out
     node ${../tools/strip.mts} --in-place $out/edwin/src $out/edwin/native/js
     ln -s ${edwindDeps}/node_modules $out/edwin/server/node_modules
+    mkdir -p $out/edwin/server/build/Release
+    ln -s ${edwindDeps}/rename_noreplace.node $out/edwin/server/build/Release/
   '';
   # pi-ai for the model layer, as edwind's package links it (nix/edwind-deps.nix).
   edwindDeps = pkgs.callPackage ./edwind-deps.nix { };

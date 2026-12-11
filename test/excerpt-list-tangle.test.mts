@@ -12,7 +12,7 @@ const input = ['prose', '~~~scheme {#part}', '(error "never execute")', '~~~',
 const expected = 'before\n(error "never execute")\n(error "never execute")\n\nafter\n';
 
 test('two served previews agree with explicit tangle; only a literal submits a source command', async t => {
-  const { author, peer, oracle, dir, note, stop } = await sharedFrames({ ssh: true }); t.after(stop);
+  const { author, peer, dir, note, stop } = await sharedFrames({ ssh: true }); t.after(stop);
   const id = 't.md', pathA = join(dir.dirs.notes, 'a.scm'), pathB = join(dir.dirs.notes, 'b.sh');
   note(id, input);
   const a = await author.sync.open(id), b = await peer.sync.open(id);
@@ -25,7 +25,16 @@ test('two served previews agree with explicit tangle; only a literal submits a s
   const originalDisk = readFileSync(join(dir.dirs.notes, id), 'utf8');
   author.show(view, expected.indexOf('never') + 1);
   const guards: unknown[] = [];
-  author.wire.outgoing = (m, send) => { if (m.t === 'guarded-edit') guards.push(m); send(); };
+  let tangleRid: string | undefined, tangleResult: string | undefined;
+  author.wire.outgoing = (m, send) => {
+    if (m.t === 'guarded-edit') guards.push(m);
+    if (m.t === 'call' && m.cmd === 'babel-tangle') tangleRid = m.rid;
+    send();
+  };
+  author.wire.incoming = (m, deliver) => {
+    if (m.t === 'result' && m.rid === tangleRid) tangleResult = m.error?.report ?? 'ok';
+    deliver();
+  };
   await author.key('X');
   assert.equal(a.text, input); assert.equal(guards.length, 0);
   await author.command('tangle-preview-go-to-origin');
@@ -35,8 +44,15 @@ test('two served previews agree with explicit tangle; only a literal submits a s
   assert.equal(guards.length, 1); assert.equal(a.text, input.replace('  before', '  beXfore')); assert.equal(b.text, a.text);
   assert.equal(view.text, expected.replace('before', 'beXfore')); assert.equal(other.text, 'echo done\n');
   const run = async () => {
-    const reply = await oracle.request({ t: 'call', buf: id, cmd: 'babel-tangle', args: [] });
-    assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+    tangleResult = undefined;
+    author.show(a);
+    author.Ed.feedKey('<cmd:babel-tangle>', true);
+    await until(() => author.Ed.E.prompt || tangleResult, 'attached frame shows the export review');
+    assert.ok(author.Ed.E.prompt, tangleResult);
+    for (const p of [pathA, pathB]) assert.ok(author.Ed.E.prompt.includes(JSON.stringify(p)));
+    await author.key('y');
+    await until(() => tangleResult, 'approved export');
+    assert.equal(tangleResult, 'ok');
     assert.equal(readFileSync(pathA, 'utf8'), view.text); assert.equal(readFileSync(pathB, 'utf8'), other.text);
   };
   await run();

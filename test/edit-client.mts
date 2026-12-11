@@ -1,5 +1,6 @@
 // A test client for the edit protocol and a launcher for edwind in a temp directory, shared by the
 // conformance, crash and disk suites.
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
@@ -38,6 +39,7 @@ export interface ClientOptions { kind?: string; cid?: string; device?: string; r
 export interface Waiter { pred: (m: Msg) => boolean; resolve: (m: Msg) => void; reject: (e: Error) => void }
 /* What open collects. */
 export interface OpenResult {
+  buf?: string; // canonical shared ID from opened, not necessarily the requested filename
   text: string | null; ver: number | null; meta: Msg | null;
   edits: Msg[]; acks: Msg[]; error: Msg | null; moved: string | null;
 }
@@ -130,7 +132,7 @@ export class EditClient {
   declare queue: Msg[];
   declare waiters: Waiter[]; declare buf: string; declare closed: boolean; declare rid: number;
   declare sock: net.Socket;
-  /* The welcome, for a suite that keeps it on the client. */
+  /* The capabilities negotiated on this connection. */
   declare welcome?: Msg;
   resume?: string;
   private guardHigh = 0;
@@ -173,7 +175,7 @@ export class EditClient {
     this.send({ t: 'hello', proto: 1, cid: this.cid, kind: this.kind, device: this.device,
       ...(this.resume ? { writer: this.cid, resume: this.resume } : {}), ...extra, caps: { writerIdentity: true, ...extra.caps } });
     const w = await this.next(m => m.t === 'welcome' || m.t === 'error');
-    if (w.t === 'welcome') { this.cid = w.writer; this.resume = w.resume; }
+    if (w.t === 'welcome') { this.welcome = w; this.cid = w.writer; this.resume = w.resume; }
     return w;
   }
   newRid(): string { return 'r' + (++this.rid); }
@@ -181,6 +183,21 @@ export class EditClient {
   async request(msg: Msg): Promise<Msg> {
     const rid = msg.t === 'guarded-edit' ? msg.rid ?? String(this.guardHigh + 1) : this.newRid();
     this.send({ ...msg, rid }); return this.next(m => m.rid === rid && (m.t === 'result' || m.t === 'error'));
+  }
+  /** Exercise both sides of explicit export. Never approve a destination supplied only by the daemon. */
+  async reviewedTangle(msg: Msg, targets: string[]): Promise<Msg> {
+    assert.equal(this.welcome?.caps?.tangleReview, true, 'do not dispatch an export to an old daemon');
+    const rid = this.newRid();
+    this.send({ t: 'call', ...msg, rid });
+    const review = await this.next(m => m.rid === rid && ['ask', 'result', 'error'].includes(m.t));
+    if (review.t !== 'ask') {
+      assert.ok(review.error || review.t === 'error', 'export completed without a reviewed plan');
+      return review;
+    }
+    assert.equal(review.kind, 'tangle-review');
+    assert.deepEqual(review.table, targets);
+    this.send({ t: 'answer', rid, value: { ticket: review.init.ticket, targets } });
+    return this.next(m => m.rid === rid && (m.t === 'result' || m.t === 'error'));
   }
   /* open: collects snap/chunk/edits/acks until opened; returns {text, ver, meta, edits, acks, error}. */
   async open(buf: string, { since, create }: { since?: number; create?: boolean } = {}): Promise<OpenResult> {
@@ -196,7 +213,7 @@ export class EditClient {
       else if (m.t === 'ack') out.acks.push(m);
       else if (m.t === 'moved') { out.moved = m.to; return out; }
       else if (m.t === 'meta') out.meta = m;
-      else if (m.t === 'opened') { out.ver = m.ver; return out; }
+      else if (m.t === 'opened') { out.buf = m.buf; out.ver = m.ver; return out; }
     }
   }
   seqs = new Map<string, number>();

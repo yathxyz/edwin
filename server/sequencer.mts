@@ -339,11 +339,15 @@ export class Sequencer {
   }
 
   /* Journal ENTRY, wait for the sync, then ack SENDER (if any) and send edits to the others. */
-  async commit(sb: SBuf, entry: HistEntry, sender: Client | null): Promise<void> {
+  async commit(sb: SBuf, entry: HistEntry, sender: Client | null, explicitSave?: true): Promise<void> {
     const h = this.hashIf(sb);
     const recipients = entry.recipients!; delete entry.recipients;
     if (sb.journal) {
-      try { entry.pending = sb.journal.append(batchLine(entry)); await entry.pending; delete entry.pending; }
+      try {
+        const line = batchLine(entry);
+        if (explicitSave) line.explicitSave = true;
+        entry.pending = sb.journal.append(line); await entry.pending; delete entry.pending;
+      }
       catch (e) {
         delete entry.pending;
         /* Restore the last proved in-memory prefix. An uncertain on-disk suffix is quarantined. */
@@ -351,6 +355,7 @@ export class Sequencer {
         throw this.journalFailure(sb, entry, e);
       }
     }
+    if (explicitSave) sb.lastGuardedSaveVersion = Math.max(sb.lastGuardedSaveVersion, entry.ver);
     this.finishCommit(sb, entry, sender, recipients, h);
   }
 

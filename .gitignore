@@ -2,6 +2,7 @@
 /result-*
 /tools/node_modules
 /server/node_modules
+/server/build/
 /native/target/
 # JavaScript stripped for the browser, daemon and desktop (tools/strip.mts --in-place).
 /src/*.js
