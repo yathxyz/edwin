@@ -382,6 +382,15 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<
     Ok(())
 }
 
+// /etc/timezone is only a hint: the copied TZif file is what libc uses.
+fn copied_zone(localtime: &Path, hint: &Path, zoneinfo: &Path) -> Option<String> {
+    let name = std::fs::read_to_string(hint).ok()?;
+    let name = name.trim();
+    if name.split('/').any(|part| matches!(part, "" | "." | "..")) { return None; }
+    let rules = std::fs::read(zoneinfo.join(name)).ok()?;
+    (std::fs::read(localtime).ok()? == rules).then(|| name.to_owned())
+}
+
 /// Named zone used by libc's local calendar. Never substitute today's offset:
 /// the same offset can describe different days across a DST transition.
 pub fn local_time_zone() -> Option<String> {
@@ -402,9 +411,7 @@ pub fn local_time_zone() -> Option<String> {
             }
             // Some distributions copy the zone file rather than symlinking it.
             if path != Path::new("/etc/localtime") { return None; }
-            let zone = std::fs::read_to_string("/etc/timezone").ok()?;
-            let zone = zone.trim();
-            (!zone.is_empty()).then(|| zone.to_owned())
+            copied_zone(&real, Path::new("/etc/timezone"), Path::new("/usr/share/zoneinfo"))
         }
         Err(e) if path == Path::new("/etc/localtime") && e.kind() == std::io::ErrorKind::NotFound => Some("UTC".into()),
         Err(_) => None,
@@ -1179,6 +1186,24 @@ pub fn wait(timeout: i32) -> Ready {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn copied_localtime_must_match_the_named_zone() {
+        let root = std::env::temp_dir().join(format!("edwin-copied-zone-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let zoneinfo = root.join("zoneinfo");
+        std::fs::create_dir_all(zoneinfo.join("Test")).unwrap();
+        let localtime = root.join("localtime");
+        let hint = root.join("timezone");
+        std::fs::write(&localtime, b"synthetic west rules").unwrap();
+        std::fs::write(zoneinfo.join("Test/West"), b"synthetic west rules").unwrap();
+        std::fs::write(zoneinfo.join("Test/East"), b"synthetic east rules").unwrap();
+        for (name, expected) in [("Test/East", None), ("../localtime", None), ("Test/West", Some("Test/West"))] {
+            std::fs::write(&hint, format!("{name}\n")).unwrap();
+            assert_eq!(copied_zone(&localtime, &hint, &zoneinfo).as_deref(), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_peer_that_stops_reading_never_blocks_a_send() {

@@ -227,9 +227,8 @@ fn standalone_journal_checks_clearance_and_writes_private_text_only_on_stdin() {
         action(&mut t, "\x18V", b"not cleared");
         assert!(!read(dir.join("calls")).contains(r#""journal","add""#));
         fs::write(dir.join("journal-cleared"), "").unwrap();
-        t.keys("\x18\x13");
-        t.wait_until("journal stored", |_| fs::read_to_string(dir.join("nodes.json")).ok()
-            .filter(|s| s.contains(r#"- Private café\nSecond line.\n"#)));
+        action(&mut t, "\x18\x13", b"Saved Brain journal: 1969-12-31");
+        assert!(read(dir.join("nodes.json")).contains(r#"- Private café\nSecond line.\n"#));
         let log = read(dir.join("calls"));
         assert!(!log.contains("Private café"), "journal text must not appear on the command line");
         argv(&dir, r#"["--json","journal","add","--tz=America/Los_Angeles","--tag=journal","--tag=prv","--body-file=-","--","1969-12-31"]"#);

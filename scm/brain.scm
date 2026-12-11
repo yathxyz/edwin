@@ -125,7 +125,7 @@
             ((brain-note-add)
              (unless (and (list? brain-note-tags) (every string? brain-note-tags))
                (user-error "Set brain-note-tags to a list of tag strings"))
-             (append '("add") (%brain-tags "tag" brain-note-tags) body-args
+             (append '("add") (%brain-tags "tag" (delete-duplicates (append brain-note-tags (or (assoc-ref fields "tags") '())))) body-args
                      (list "--" "note" (assoc-ref fields "title"))))
             ((brain-note-set)
              (append '("edit") (%brain-options fields '("expect-revision")) body-args (list "--" ref)))
@@ -166,15 +166,14 @@
 (define brain--journal-tag-rx
   (regexp "^[^\\s\\x00-\\x1f\\x7f\"(),:+.\\-][^\\s\\x00-\\x1f\\x7f\"(),:]{0,63}$" "u"))
 
-(define (%brain-journal-hiding-tag)
-  (unless (or (eq? journal-hiding-tag #f)
-              (and (string? journal-hiding-tag) (regexp-match brain--journal-tag-rx journal-hiding-tag)))
+(define (%brain-journal-hiding-tag choice)
+  (unless (or (eq? choice #f) (and (string? choice) (regexp-match brain--journal-tag-rx choice)))
     (user-error "Set journal-hiding-tag to a Brain hiding tag, or explicitly to #f for open entries"))
-  journal-hiding-tag)
+  choice)
 
 (define (%brain-journal-check-clearance tag hiding)
   (unless (or (eq? tag #f) (assoc tag hiding))
-    (user-error "This Brain token is not cleared for the journal hiding tag ~s" tag))
+    (user-error "This Brain token is not cleared for the journal hiding tag"))
   tag)
 
 (define (%brain-journal-range date direction)
@@ -185,30 +184,29 @@
     (else (user-error "Unknown journal direction: ~s" direction))))
 
 (define (%brain-journal-select date direction best entries)
-  ;; Rows arrive in instant, then UUID order across pages. Keep the first
-  ;; row on a tied stored date, even if it's from an earlier page.
-  (if (eq? direction 'day)
-      (or best (find (lambda (row) (equal? date (assoc-ref row "date"))) entries))
-      (let ((closer? (case direction
-                       ((previous) string>?)
-                       ((next) string<?)
-                       (else (user-error "Unknown journal direction: ~s" direction)))))
-        (let loop ((rows entries) (best best) (best-date (and best (assoc-ref best "date"))))
-          (if (null? rows) best
-              (let* ((row (car rows)) (day (assoc-ref row "date")))
-                (if (and (closer? date day) (or (not best) (closer? day best-date)))
-                    (loop (cdr rows) row day)
-                    (loop (cdr rows) best best-date))))))))
-
-(define brain--journal-day-rx (regexp "^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+  ;; Pages are ordered by instant, then UUID, not by authored day. A tie
+  ;; marks the earliest row as multiple; a closer day starts a fresh count.
+  (let ((closer? (case direction
+                   ((day) string=?)
+                   ((previous) string>?)
+                   ((next) string<?)
+                   (else (user-error "Unknown journal direction: ~s" direction)))))
+    (let loop ((rows entries) (best best) (best-date (and best (assoc-ref best "date"))))
+      (if (null? rows) best
+          (let* ((row (car rows)) (day (assoc-ref row "date")))
+            (cond ((not (closer? date day)) (loop (cdr rows) best best-date))
+                  ((equal? day best-date)
+                   (loop (cdr rows)
+                         (if (or (assoc-ref best "multiple") (equal? (assoc-ref row "id") (assoc-ref best "id"))) best
+                             (cons (cons "multiple" #t) best))
+                         best-date))
+                  ((or (not best) (closer? day best-date)) (loop (cdr rows) row day))
+                  (else (loop (cdr rows) best best-date))))))))
 
 (define-command (dailies-goto-date input)
   "Open the earliest visible Brain journal entry for a local calendar date, or start an unsaved entry."
-  (interactive (list (call-with-editor-io notes-read-date "Journal date (default today): ")))
-  (let ((day (and (string? input) (notes-parse-date input))))
-    (unless (and day (regexp-match brain--journal-day-rx day))
-      (user-error "Not a journal date: ~s" input))
-    (%brain-journal-visit day 'day)))
+  (interactive (list (read-minibuffer-string "Journal date (default today): " #f #f "notes-date")))
+  (%brain-journal-visit input 'day))
 (set-command-cooperative! 'dailies-goto-date)
 
 (define-command (dailies-goto-today)

@@ -231,7 +231,7 @@ function install() {
     let cleared: Set<string> | undefined;
     return async (op, args) => {
       let route: string, body: string | undefined;
-      let payload: { body: string; [key: string]: unknown } | undefined;
+      let payload: Record<string, unknown> | undefined;
       try {
         switch (op) {
           case 'brain-journal-list': {
@@ -255,6 +255,10 @@ function install() {
             }
             break;
           }
+          case 'brain-titles':
+            if (!object(args) || typeof args.q !== 'string' || !Number.isInteger(args.limit) || Number(args.limit) < 1 || Number(args.limit) > 200) return invalid();
+            route = `titles?q=${encodeURIComponent(args.q)}&limit=${args.limit}`; break;
+          case 'brain-node':
           case 'brain-journal-node':
             if (typeof args !== 'string' || !args.trim() || args.length > 300 || controls.test(args) || args === '.' || args === '..') return invalid();
             route = `nodes/${encodeURIComponent(args)}`; break;
@@ -270,6 +274,23 @@ function install() {
             payload = { date: args.date, tz: args.tz, body: args.body, tags: tag === false || tag === 'journal' ? ['journal'] : ['journal', tag] };
             route = 'journal'; break;
           }
+          case 'brain-journal-copy': {
+            if (!object(args) || (args.kind !== 'note' && args.kind !== 'task') || !object(args.fields)) return invalid();
+            const fields = args.fields, note = args.kind === 'note', tags = fields.tags;
+            const allowed = note ? ['title', 'body', 'tags'] : ['title', 'body', 'tags', 'state', 'priority', 'due', 'scheduled', 'recur', 'waiting_on'];
+            if (!Object.keys(fields).every(k => allowed.includes(k)) || typeof fields.title !== 'string' || !fields.title.trim()
+              || (note || fields.body !== undefined) && typeof fields.body !== 'string'
+              || !Array.isArray(tags) || !tags.every(t => typeof t === 'string')
+              || !Array.isArray(args.required_tags) || !args.required_tags.every(t => typeof t === 'string' && TAG.test(t) && tags.includes(t) && cleared?.has(t)))
+              return invalid();
+            cleared = undefined;
+            if (note) {
+              const defaults = L.S.arr(L.get('brain-note-tags'));
+              if (!defaults.every(t => typeof t === 'string')) return invalid();
+              payload = { ...fields, kind: 'note', tags: [...new Set([...defaults, ...tags])] };
+            } else payload = fields;
+            route = note ? 'nodes' : 'tasks'; break;
+          }
           case 'brain-note-set':
             if (!object(args) || Object.hasOwn(args, 'scope') || typeof args.id !== 'string' ||
                 !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(args.id) || !Number.isSafeInteger(args.expect_revision) ||
@@ -279,7 +300,7 @@ function install() {
           default: return invalid();
         }
         if (payload) {
-          if (payload.body.length > 4 * 1024 * 1024) return error('Brain journal request exceeds 4 MiB.');
+          if (typeof payload.body === 'string' && payload.body.length > 4 * 1024 * 1024) return error('Brain journal request exceeds 4 MiB.');
           body = JSON.stringify(payload);
           if (byteLength(body) > 4 * 1024 * 1024) return error('Brain journal request exceeds 4 MiB.');
         }

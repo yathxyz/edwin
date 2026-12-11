@@ -557,7 +557,8 @@ the active identity and clearance and `M-x brain-logout` to sign out. These comm
 Brain client that supports the respective subcommand. Edwin does not store a copy of the token.
 
 Edwin cancels a CLI search when its input is superseded. JSON replies with truncated or invalid
-UTF-8 stdout are refused. A non-authentication timeout includes a short stderr excerpt, if any.
+UTF-8 stdout are refused. Ordinary CLI timeouts may include a short stderr
+excerpt; journal diagnostics do not quote the service response.
 
 The visible agenda refreshes automatically. With the standard CLI, standalone open tasks
 use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTTP) and

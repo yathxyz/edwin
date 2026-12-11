@@ -1429,7 +1429,7 @@ function mouse(f: EdFrame, ev: DispMouseEvent, take: () => void) {
     if (clipboard && button !== 0) return;
     if (!ev.cancel && clipboard?.primary && st.dragged && st.win === f.sel && E.frame === f && !E.mini) {
       const b = st.win!.buffer;
-      if (b.markActive && b.mark !== null) {
+      if (b.markActive && b.mark !== null && Ed.yankState(b) === E) {
         const lo = Math.min(b.mark, b.pt), hi = Math.max(b.mark, b.pt);
         const text = b.rope.slice(lo, b.visual === 'char' ? hi + 1 : hi);
         if (text) clipboard.write('primary', text);

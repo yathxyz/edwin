@@ -9,6 +9,7 @@ interface NotesApi {
   readDate(prompt: string, def?: string): Promise<NotesDate>;
   keyOf(prompt: string, keys: string[]): Promise<string>;
   addDays(date: Date, days: number): Date;
+  journalSource(buffer: EdBuffer): BrainJournalDraft | undefined;
   createNote(title: string): Promise<{ id: string; file: string; cursor: number }>;
   visitNote(file: string, display?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
   findId(id: string, local?: boolean): Promise<NotesLocation | null>;
@@ -45,7 +46,17 @@ const ymd = (d: Date) => `${String(d.getFullYear()).padStart(4, '0')}-${p2(d.get
 const hm = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
 const localDate = (y: number, m: number, day: number) => { const d = new Date(0); d.setHours(0, 0, 0, 0); d.setFullYear(y, m, day); return d; };
 const addDays = (d: Date, n: number) => localDate(d.getFullYear(), d.getMonth(), d.getDate() + n);
-const exactDate = (y: number, m: number, day: number) => { const d = localDate(y, m, day); return d.getMonth() === m && d.getDate() === day ? d : null; };
+const exactDate = (y: number, m: number, day: number) => {
+  const d = localDate(y, m, day);
+  return d.getFullYear() === y && d.getMonth() === m && d.getDate() === day ? d : null;
+};
+// Normalize calendar arithmetic independently of local offset transitions,
+// then require that the resulting calendar label actually exists locally.
+function relativeDate(y: number, m: number, day: number) {
+  const label = new Date(0);
+  label.setUTCFullYear(y, m, day);
+  return exactDate(label.getUTCFullYear(), label.getUTCMonth(), label.getUTCDate());
+}
 
 function strftime(f: string, d: Date) {
   return f.replace(/%([YmdHMSFTzaAbBeIpjuwy%])/g, (_, c) => {
@@ -76,36 +87,45 @@ function parseDate(input: string, base = Notes.now()): NotesDate | null {
     time = `${p2(hour % 24)}:${tm[2]}`; s = s.slice(0, tm.index).trim();
   }
   const y = base.getFullYear(), month = base.getMonth(), day = base.getDate();
-  let d: Date | null = localDate(y, month, day), m: RegExpExecArray | null;
-  if (s === '' || s === 'today' || s === '.') { /* today */ }
-  else if (s === 'tomorrow' || s === 'tom') d = addDays(d, 1);
-  else if (s === 'yesterday') d = addDays(d, -1);
+  let d: Date | null, m: RegExpExecArray | null;
+  if (s === '' || s === 'today' || s === '.') d = localDate(y, month, day);
+  else if (s === 'tomorrow' || s === 'tom') d = relativeDate(y, month, day + 1);
+  else if (s === 'yesterday') d = relativeDate(y, month, day - 1);
   else if ((m = /^([+-])(\d+)([dwmy])?$/.exec(s))) {
     const n = Number(m[1] + m[2]);
-    if (m[3] === 'm') d = localDate(y, month + n, day);
-    else if (m[3] === 'y') d = localDate(y + n, month, day);
-    else d = addDays(d, m[3] === 'w' ? 7 * n : n);
+    if (m[3] === 'm') d = relativeDate(y, month + n, day);
+    else if (m[3] === 'y') d = relativeDate(y + n, month, day);
+    else d = relativeDate(y, month, day + (m[3] === 'w' ? 7 * n : n));
   } else if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s))) d = exactDate(+m[1], +m[2] - 1, +m[3]);
   else if ((m = /^(\d{1,2})[-/](\d{1,2})$/.exec(s))) {
     const nextYear = +m[1] - 1 < month || (+m[1] - 1 === month && +m[2] < day);
     d = exactDate(y + Number(nextYear), +m[1] - 1, +m[2]);
   } else if ((m = /^(\d{1,2})$/.exec(s))) {
-    const next = +m[1] < day, candidate = addDays(localDate(y, month + Number(next), 1), +m[1] - 1);
-    d = candidate.getDate() === +m[1] ? candidate : null;
+    const target = month + Number(+m[1] < day);
+    d = exactDate(y + Math.floor(target / 12), target % 12, +m[1]);
   } else {
     const want = DAY.findIndex((name, i) => s === name.toLowerCase() || s === DAY_LONG[i].toLowerCase());
     if (want < 0) return null;
-    d = addDays(d, (want - d.getDay() + 7) % 7 || 7);
+    d = relativeDate(y, month, day + ((want - base.getDay() + 7) % 7 || 7));
   }
   if (!d || !Number.isFinite(+d)) return null;
-  if (tm) d.setHours(+tm[1], +tm[2]);
+  if (tm) {
+    if (+tm[1] === 24) {
+      d = relativeDate(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+      if (!d) return null;
+    }
+    d.setHours(+tm[1] % 24, +tm[2]);
+  }
   return { date: d, time };
 }
 
+/* The journal fences follow text into comparison and task capture buffers. */
+const journalSource = (b: EdBuffer) => b.brainNote?.journal ?? b.brainJournalComparison ?? b.capture?.journal;
 const dateHistory: string[] = [];
 async function readDate(prompt: string, def?: string) {
-  const s = await Ed.readMini(prompt, '', null, { kind: 'notes-date', history: dateHistory });
-  return parseDate(s === '' && def !== undefined ? def : s) ?? signal('user-error', `Not a date: ${s}`);
+  const journal = journalSource(Ed.E.current);
+  const s = await Ed.readMini(prompt, '', null, { kind: 'notes-date', history: journal ? [] : dateHistory });
+  return parseDate(s === '' && def !== undefined ? def : s) ?? signal('user-error', journal ? `Journal ${journal.date}: invalid date` : `Not a date: ${s}`);
 }
 async function keyOf(prompt: string, keys: string[]) {
   const c = await Ed.readChar(prompt), k = L.chr(c) ?? String(c);
@@ -296,6 +316,7 @@ async function capture(tpl: NoteTemplate, title: string, when: Date) {
 }
 
 async function createNote(title: string) {
+  if (journalSource(Ed.E.current)) return signal('user-error', 'Journal text cannot be captured in a Markdown file; use a held Brain note.');
   const ts = templates();
   const key = ts.length === 1 ? ts[0].key : await keyOf('Capture template: ' + ts.map(t => `[${t.key}] ${t.desc}`).join('  ') + ' ', ts.map(t => t.key));
   const tpl = ts.find(t => t.key === key)!;
@@ -305,6 +326,6 @@ async function createNote(title: string) {
 }
 L.put(intern('note-id-get-create'), 'evil-repeat', intern('abort'));
 
-const Notes: NotesApi = { now: () => new Date(), strftime, parseDate, readDate, keyOf, addDays, createNote, visitNote, findId, idAtPoint, gotoId };
+const Notes: NotesApi = { now: () => new Date(), strftime, parseDate, readDate, keyOf, addDays, journalSource, createNote, visitNote, findId, idAtPoint, gotoId };
 globalThis.Notes = Notes;
 })();
