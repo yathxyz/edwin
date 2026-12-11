@@ -293,7 +293,7 @@ export class Server {
       this.L = (globalThis as any).L; // any: the core sets globalThis.L
       this.Ed.boot({ host, deferUserInit: true });
       await this.Ed.whenIdle();
-      this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log });
+      this.buffers = new Buffers({ Ed: this.Ed, auth: this.auth, stateDir: this.cfg.stateDir, log: this.log, inspect: mode === 'metadata' });
       if (agent && !agent.promptStore) await this.buffers.reload(e => isPromptDraft(agent.promptDir, e));
       else await this.buffers.reload();
       for (const m of MODULES) { await m.install(this); this.modules.push(m); }
@@ -539,7 +539,7 @@ export function check(cfg: Config, out = (s: string): unknown => process.stdout.
     n++;
     const jid = f.slice(0, -6);
     try {
-      const { header, batches, mv, fileState, torn, recovery } = readJournal(path.join(dir, f));
+      const { header, batches, mv, fileState, torn, recovery } = readJournal(path.join(dir, f), true);
       if (recovery) throw recovery;
       let base = null;
       for (const ext of ['.snap', SNAP_NEW, '.saved']) { const p = jidPath(cfg.stateDir, jid, ext); if (fs.existsSync(p)) { const t = fs.readFileSync(p, 'utf8'); if (sha256(t) === header.base.sha256) { base = t; break; } } }

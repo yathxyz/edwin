@@ -125,3 +125,36 @@ for (const suffix of ['', '{"t":"b"', JSON.stringify({ t: 'b', ver: 2, by: { kin
     assert.deepEqual(fs.readFileSync(file), committed);
     assert.equal(fs.existsSync(file + '.pending'), false);
   });
+
+for (const commit of ['before marker open', 'after marker open', 'after inspection'] as const)
+  test(`live recovery never rolls back the writer's draft: commit ${commit}`, async t => {
+    const { sb, buffers, restart } = await fixture(t);
+    const writer = sb.journal!, marker = writer.file + '.pending';
+    const reader = new Buffers({ Ed, auth: buffers.auth, stateDir: buffers.stateDir, log: buffers.log, inspect: true });
+    const read = fs.readFileSync, unlink = fs.unlinkSync;
+    assert.throws(() => new Buffers({ Ed, auth: buffers.auth, stateDir: buffers.stateDir, log: buffers.log }), /already have a writer/);
+    let inspection: Promise<void> | undefined, inspecting = false, cleared = false;
+    // Pause the real append after fdatasync. reload enters its first journal synchronously.
+    // Move the writer's unlink to either side of the reader's open, or leave it until after replay.
+    const remove = t.mock.method(fs, 'unlinkSync', (file: fs.PathLike) => {
+      if (file !== marker || inspecting) return unlink(file);
+      inspecting = true;
+      if (commit === 'before marker open') { unlink(file); cleared = true; }
+      const capture = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof read>) => {
+        const bytes = read(...args);
+        if (args[0] === marker && commit === 'after marker open' && !cleared) { unlink(file); cleared = true; }
+        return bytes;
+      });
+      try { inspection = reader.reload(); } finally { capture.mock.restore(); }
+      if (!cleared) unlink(file);
+    });
+    let observed: string;
+    try {
+      writer.appendSynced({ t: 'b', ver: 1, cid: null, seq: null, by: { kind: 'server' }, ops: [[0, '', 'draft: ']], at: 1 });
+      assert.ok(inspection); await inspection;
+      observed = reader.get(sb.id).text;
+    } finally { remove.mock.restore(); await reader.shutdown(); }
+    const recovered = await restart();
+    assert.deepEqual([recovered.text, recovered.ver, recovered.readOnly], ['draft: abc\n', 1, false]);
+    assert.equal(observed, commit === 'after inspection' ? 'abc\n' : 'draft: abc\n');
+  });

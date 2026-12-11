@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { fsyncDir } from './files.mts';
 import { ProtoError, type ClientKind } from './proto.mts';
 
@@ -8,12 +9,27 @@ import { ProtoError, type ClientKind } from './proto.mts';
 // public MAC. Neither copied labels nor even a copy of the issuer key can invert that MAC.
 export const writerKeyDir = (state: string) => path.join(state, 'writer-issuer');
 
-function issuerKey(dir: string): Buffer {
+const privateEntry = (s: fs.Stats) => !process.getuid || (s.uid === process.getuid() && !(s.mode & 0o077));
+function ensurePrivateDir(dir: string): void {
   try { fs.mkdirSync(dir, { mode: 0o700 }); fsyncDir(path.dirname(dir)); }
   catch (e) { if (e.code !== 'EEXIST') throw e; }
-  const privateEntry = (s: fs.Stats) => !process.getuid || (s.uid === process.getuid() && !(s.mode & 0o077));
   const ds = fs.lstatSync(dir);
   if (!ds.isDirectory() || !privateEntry(ds)) throw new Error('writer issuer directory is not private');
+}
+
+/* A reserved SQLite file lock identifies the process allowed to repair journals. No tables
+   or transactions per edit. Keep the inode in the daemon's refused directory: on POSIX
+   closing an unrelated fd on the locked inode in this process could release the lock. */
+export function claimJournalWriter(state: string): DatabaseSync | undefined {
+  const dir = writerKeyDir(state);
+  ensurePrivateDir(dir);
+  const db = new DatabaseSync(path.join(dir, 'journal-owner.sqlite'));
+  try { db.exec('BEGIN IMMEDIATE'); return db; }
+  catch (e) { db.close(); if (e.errcode === 5 /* SQLITE_BUSY */) return; throw e; }
+}
+
+function issuerKey(dir: string): Buffer {
+  ensurePrivateDir(dir);
   const file = path.join(dir, 'key');
   const load = () => {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
