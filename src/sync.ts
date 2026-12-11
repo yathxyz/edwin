@@ -464,7 +464,7 @@ function open(id: string, { create, boundedBytes, register }: { create?: boolean
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
   b.sync = { sverText: '', gCount: 0, tree: sharedTree(), histUnits: 0, pendingGroups: new Map(), historyEpoch: 0, create: !!create, boundedBytes, opening: null, waiters: [], anchorsServer: [], lastSel: null, selTimer: null };
-  E.buffers.push(b); sync.buffers.set(id, b);
+  Ed.registerBuffer(b); sync.buffers.set(id, b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   const p = openPromise(b, register);
   if (sync.state === 'online') sendOpen(b);
@@ -493,7 +493,7 @@ function failOpen(b: SyncBuffer, error: Error) {
   sync.buffers.delete(b.id);
   b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source could not be reopened');
-  E.buffers = E.buffers.filter(x => x !== b);
+  Ed.unregisterBuffer(b);
   Ed.releaseBufferReferences(b);
   settleOpen(b, error);
 }
@@ -602,6 +602,7 @@ function onOpened(msg: SyncOpenedMsg) {
   }
   s.incarnation = msg.incarnation;
   s.openedOn = sync.sock ?? undefined;
+  s.owner = sync.sock?.owner;
   s.opening = null;
   // Once safely opened, the replica reconnects like any other live buffer.
   s.boundedBytes = undefined;

@@ -82,7 +82,7 @@ function save(args: SchemeValue[]) {
   let windows = 0, chars = 0;
   const ref = (b: EdBuffer): BufferRef => {
     const r: BufferRef = b.excerpt || b.excerptList ? { kind: 'excerpt', name: b.name } :
-      b.shared ? { kind: 'shared', name: String(b.id), source: source ?? null } :
+      b.shared ? { kind: 'shared', name: String(b.id), source: b.sync?.owner ?? null } :
       b.file ? { kind: 'file', name: b.file } : { kind: 'buffer', name: b.name, ...(typeof b.id === 'number' ? { id: b.id } : {}) };
     chars += r.name.length + (r.kind === 'shared' ? r.source?.length ?? 0 : 0);
     if (chars > MAX_LAYOUT) bad();
@@ -118,6 +118,7 @@ function save(args: SchemeValue[]) {
   const layout: Layout = { version: 2, source, runtime, selected: active, tabs };
   validate(layout);
   put(key, layout);
+  if (name !== false) layoutChanged();
   return false;
 }
 
@@ -171,45 +172,87 @@ function validate(layout: unknown): Layout {
   return layout as unknown as Layout;
 }
 
+// Legacy names have no durable identity. Pin associations only for the lifetime of a restore picker.
+const picked = new WeakMap<EdLayoutTarget, WeakMap<EdBuffer, string>>();
+D('%saved-layout-pin-names!', 'TOKEN', 'Remember live private names before asking which layout to restore.', (args: SchemeValue[]) => {
+  arity(args, 1, '%saved-layout-pin-names!');
+  const pin = Ed.frameLayouts.target(args[0]);
+  if (!picked.has(pin)) {
+    const names = new WeakMap<EdBuffer, string>();
+    for (const b of E.buffers) if (!b.shared && !b.file && !b.excerpt && !b.excerptList) names.set(b, b.name);
+    picked.set(pin, names);
+  }
+  return false;
+});
+
+function identifies(r: BufferRef, b: EdBuffer) {
+  if (b.excerpt || b.excerptList) return false;
+  if (r.kind === 'shared') return b.shared && r.source !== null && b.sync?.owner === r.source &&
+    b.id === r.name && (b.sver ?? -1) >= 0 && Ed.sync.buffers.get(r.name) === b;
+  return !b.shared && (r.kind === 'file' ? b.file === r.name :
+    r.kind === 'buffer' && !b.file && (r.id !== undefined ? b.id === r.id : b.name === r.name));
+}
+class SavedRefs {
+  __print() { return '#<saved-layout-references>'; }
+  token: SchemeValue;
+  constructor(token: SchemeValue) { this.token = token; }
+  slots = new WeakMap<SchemeValue[], [EdBuffer, BufferRef][]>();
+  check: EdSavedRefCheck = (slots, i, b, live) => {
+    const fact = this.slots.get(slots)?.[i];
+    if (!fact || fact[0] !== b) return invalid();
+    if (!live || !identifies(fact[1], fact[0])) signal('stale-layout', `Saved buffer identity changed: ${fact[1].name}`);
+  };
+}
+function verifier(receipt: SchemeValue, token: SchemeValue) {
+  if (!(receipt instanceof SavedRefs)) return undefined;
+  if (receipt.token !== token) return invalid();
+  return receipt.check;
+}
+
 // Return candidate facts, not a plan to install. Index the live editor once. In particular,
 // basename equality, a disk entry, or a stale/disconnected owner's id is not a buffer identity.
 function load(args: SchemeValue[]) {
   arity(args, 2, '%saved-layout-read');
   const [name, token] = args, key = nameKey(name);
   const pin = Ed.frameLayouts.target(token);
-  const text = get(key) ?? (name === false && session?.source ? get('session-edwind') : null);
+  const primary = get(key), text = primary ?? (name === false && session?.source ? get('session-edwind') : null);
   if (text === null) return name === false ? false : signal('user-error', `No layout named ${name}`);
   if (text.length > MAX_LAYOUT || byteLength(text, MAX_LAYOUT) > MAX_LAYOUT) return bad();
   let json: unknown;
   try { json = JSON.parse(text); } catch { return bad(); }
   const layout = validate(json), source = connection();
-  if (name === false && layout.source !== source) return false;
+  if (name === false && layout.source !== source) return primary === null ? false : signal('file-error', 'Saved session belongs to a different owner');
   const sameRuntime = runtime !== undefined && layout.runtime === runtime;
-  const privateBuffers = new Map<number | string, EdBuffer>(), files = new Map<string, EdBuffer>(), replicas = new Map<string, EdBuffer>();
+  const privateBuffers = new Map<number | string, EdBuffer>(), files = new Map<string, EdBuffer>(), names = picked.get(pin);
   for (const b of E.buffers) {
-    if (b.excerpt || b.excerptList) continue;
-    if (b.shared) {
-      const id = String(b.id);
-      if ((b.sver ?? -1) >= 0 && Ed.sync.buffers.get(id) === b) replicas.set(id, b);
-    } else if (b.file) files.set(b.file, b);
-    else if (typeof b.id !== 'number' || b.id <= pin.bufferCeiling) {
-      privateBuffers.set(b.name, b);
+    if (b.excerpt || b.excerptList || b.shared) continue;
+    if (b.file) files.set(b.file, b);
+    else {
+      if (!names || names.get(b) === b.name) privateBuffers.set(b.name, b);
       if (sameRuntime && typeof b.id === 'number') privateBuffers.set(b.id, b);
     }
   }
-  const resolve = (r: BufferRef) => r.kind === 'buffer' ? privateBuffers.get(sameRuntime && r.id !== undefined ? r.id : r.name) :
-    r.kind === 'file' ? files.get(r.name) : r.kind === 'shared' && r.source === source ? replicas.get(r.name) : undefined;
+  const receipt = new SavedRefs(token);
+  const resolve = (r: BufferRef) => {
+    if (r.kind === 'buffer') return privateBuffers.get(r.id ?? r.name);
+    if (r.kind === 'file') return files.get(r.name);
+    const b = r.kind === 'shared' && Ed.sync.buffers.get(r.name);
+    return b && Ed.bufferLive(b) && identifies(r, b) ? b : undefined;
+  };
   const missingHistory = new Set<string>();
   const history = (refs: BufferRef[]) => {
-    const buffers: EdBuffer[] = [];
+    if (!refs.length) return [];
+    const buffers: EdBuffer[] = [], facts: [EdBuffer, BufferRef][] = [];
     for (const ref of refs) {
       const b = resolve(ref);
-      if (b) buffers.push(b); else missingHistory.add(ref.name);
+      if (b) { buffers.push(b); facts.push([b, ref]); } else missingHistory.add(ref.name);
     }
+    if (facts.length) receipt.slots.set(buffers, facts);
     return buffers;
   };
   let missingLeaves = false;
-  const tabs = layout.tabs.map(t => {
+  const leaves: SchemeValue[][] = [];
+  const tabs = layout.tabs.map((t): SchemeValue[] => {
     let i = 0, selected: SchemeValue = false;
     function node(n: Node): SchemeValue[] {
       if ('split' in n) return [n.split, n.children.map(node)];
@@ -217,13 +260,22 @@ function load(args: SchemeValue[]) {
       if (!b) missingLeaves = true;
       const leaf = [n.buffer.name, b || false, b ? 1 + Ed.clampPoint(b, n.point) : 1,
         b ? 1 + Ed.clampPoint(b, n.start) : 1, n.popup ?? false, [n.hscroll, history(n.previous)]];
+      leaves.push(leaf);
+      if (b) receipt.slots.set(leaf, [[b, n.buffer]]);
       if (i++ === t.selected) selected = leaf;
       return leaf;
     }
     const root = node(t.root);
     return [false, selected, root, [t.name || false, t.project || false, history(t.history)]];
   });
-  return [layout.selected, tabs, Array.from(missingHistory), missingLeaves];
+  // The checked decoder already holds the entire candidate. When every pane
+  // resolves and fits, Scheme can publish it without walking it a second time.
+  const intact = !missingLeaves && Ed.frameLayouts.allFit(token, tabs);
+  if (intact) {
+    for (const leaf of leaves) leaf[0] = false;
+    tabs.forEach((tab, i) => { tab[1] = layout.tabs[i].selected; });
+  }
+  return [layout.selected, tabs, Array.from(missingHistory), missingLeaves, receipt, intact];
 }
 D('%saved-layout-names', '', 'Names of stored layouts.', (args: SchemeValue[]) => { arity(args, 0, '%saved-layout-names'); return names(); });
 D('%saved-layout-read', 'NAME TOKEN', 'Decode metadata and resolve live buffer identities in bulk. #f requests the current session.', load);
@@ -236,6 +288,7 @@ function sessionKey(source?: string) {
   for (const byte of new TextEncoder().encode(source)) hex += byte.toString(16).padStart(2, '0');
   return `sessions/${hex.match(/.{1,96}/g)!.join('/')}/session`;
 }
+function layoutChanged() { if (session) session.ready = true; }
 async function start(source?: string, restore = true) {
   const active = { source, key: sessionKey(source), ready: false };
   if (!session) host.onSuspend(() => {
@@ -249,11 +302,17 @@ async function start(source?: string, restore = true) {
   try {
     if (restore && truthy(L.get('layout-restore-last-session'))) {
       L.resetOps();
-      return truthy(L.call('saved-layout--restore', [false]));
+      const restored = truthy(L.call('saved-layout--restore', [false]));
+      active.ready = true; // Includes "no saved session".
+      return restored;
     }
-  } catch (e) { Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender(); }
-  finally { active.ready = true; }
+    active.ready = true;
+  } catch (e) {
+    // Keep existing state until a user layout change or an explicit save supersedes it.
+    active.ready = false;
+    Ed.message(`Cannot restore last session: ${Ed.errorText(e)}`); Ed.scheduleRender();
+  }
   return false;
 }
-Ed.layouts = { start };
+Ed.layouts = { start, changed: layoutChanged, verifier };
 })();

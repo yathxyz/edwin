@@ -353,9 +353,11 @@ async function open(inputs: SideDiffInput[], options: { focus?: number } = {}, c
     if ('buffer' in input && !E.buffers.includes(input.buffer)) fail('Cannot compare a killed buffer');
     if ('text' in input) validateText(input.text, input.name);
   }
+  const releases: ((failed: boolean) => void)[] = [];
   const buffers = inputs.map(input => {
     if ('buffer' in input) return input.buffer;
-    const b = Ed.tabs.newGenerated(`*${input.name}*`, input.text);
+    const { buffer: b, release } = Ed.tabs.newGenerated(`*${input.name}*`, input.text);
+    releases.push(release);
     b.readOnly = true;
     return b;
   });
@@ -384,7 +386,8 @@ async function open(inputs: SideDiffInput[], options: { focus?: number } = {}, c
     tabs.set(s.tab, s);
     Ed.message(s.projection!.hunks.length ? 'Diff: ]c / [c change · C-c C-q close' : 'No differences');
     return buffers;
-  } catch (e) { dispose(s); Ed.tabs.collectGenerated(); throw e; }
+  } catch (e) { dispose(s); throw e; }
+  finally { for (const release of releases) release(!s.tab); }
 }
 // Conflict parsing is purely text-based: ours and theirs retain every edit outside a marker
 // block, and each replacement records the offsets of that entire block in the live result.

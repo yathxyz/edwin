@@ -13,7 +13,8 @@ interface EdFrameState {
   closedTabs: { tab: EdTab; index: number }[];
   readonly tab: EdTab;
 }
-interface EdLayoutTarget { frame: EdFrameState; limit: number; available: number; bufferCeiling: number; windows: ReadonlyMap<EdWindow, EdTab> }
+interface EdLayoutTarget { frame: EdFrameState; limit: number; available: number; windows: ReadonlyMap<EdWindow, EdTab> }
+type EdSavedRefCheck = (slots: SchemeValue[], index: number, b: SchemeValue, live: boolean) => void;
 interface EdTabItem { tab: EdTab; label: string; selected: boolean; modified: boolean }
 interface EdHooks {
   servedFileId?: (path: string) => string | null;
@@ -25,6 +26,7 @@ interface EdApi {
   frameLayouts: {
     target(token: SchemeValue, allowMini?: boolean): EdLayoutTarget;
     checked(token: SchemeValue, allowMini?: boolean): EdLayoutTarget;
+    allFit(token: SchemeValue, tabs: SchemeValue[][]): boolean;
   };
   notifyLayoutChange(): void;
   requireWindow(w: EdWindow): void;
@@ -37,15 +39,19 @@ interface EdApi {
     click(tab: EdTab, button: number): void;
     switchProject(root: string | null): boolean;
     frameSelected(old: EdFrameState, next: EdFrameState): void;
-    finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null): void;
+    finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null, replacing: boolean): void;
     requireIdle(f: EdFrameState): void;
-    historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue): () => void;
-    newGenerated(name: string, text?: string): EdBuffer;
+    historyCommit(receipt: SchemeValue, token: SchemeValue, frame: EdFrameState, activeTabPlan: SchemeValue): () => void;
+    newGenerated(name: string, text?: string): { buffer: EdBuffer; release(failed?: boolean): void };
     updateGenerated(b: EdBuffer, text: string): void;
     collectGenerated(): void;
     openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void): EdTab;
     isTransient(tab: EdTab): boolean;
     close(index: number): void;
   };
-  layouts: { start(source?: string, restore?: boolean): Promise<boolean> };
+  layouts: {
+    start(source?: string, restore?: boolean): Promise<boolean>;
+    changed(): void;
+    verifier(receipt: SchemeValue, token: SchemeValue): EdSavedRefCheck | undefined;
+  };
 }

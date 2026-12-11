@@ -21,14 +21,14 @@ class Token { __print() { return '#<frame-layout-token>'; } }
 interface Capture {
   frame: EdFrameState; limit: number; available: number; generation: number;
   stamp: unknown[]; windows: Map<EdWindow, EdTab>;
-  remaining: number; bufferCeiling: number; closed?: { entry: EdFrameState['closedTabs'][number]; stamp: unknown[] };
+  remaining: number; closed?: { entry: EdFrameState['closedTabs'][number]; stamp: unknown[] };
   room?: { tabs: number; cols: number; rows: number };
 }
 const captures = new WeakMap<Token, Capture>();
 function target(value: SchemeValue, allowMini = false) {
   if (!(value instanceof Token)) return L.signal('wrong-type-argument', 'Expected a frame layout token');
   const pin = captures.get(value);
-  if (!pin || pin.frame !== frame() || pin.generation !== Ed.inputGeneration()) return stale();
+  if (!pin || pin.frame !== frame() || pin.frame !== Ed.frameContext() || pin.generation !== Ed.inputGeneration()) return stale();
   if (!allowMini) Ed.tabs.requireIdle(pin.frame);
   return pin;
 }
@@ -47,7 +47,7 @@ function visitTab(tab: EdTab, focus: EdWindow | null | false, record: (v: unknow
     record(n);
     if (n instanceof Ed.Window) {
       record(n.buffer); record(n.buffer.ver); record(n === focus ? n.buffer.pt : n.pt);
-      record(n.start); record(Ed.viewStart(n)); record(n.popup); record(n.dedicated);
+      record(Ed.viewStart(n)); record(n.popup); record(n.dedicated);
     } else {
       record(n.dir); record(n.children.length);
       for (const child of n.children) walk(child);
@@ -96,8 +96,7 @@ function capture(args: SchemeValue[]) {
   const focus = f === frame() && f.sel;
   const tabs = f.tabs.map((tab, origin) => encodeTab(tab, origin, focus, windows));
   visitState(f, v => stamp.push(v));
-  captures.set(token, { frame: f, limit, remaining, available: remaining + activeSize, generation: Ed.inputGeneration(),
-    bufferCeiling: Ed.Buffer.count ?? 0, stamp, windows });
+  captures.set(token, { frame: f, limit, remaining, available: remaining + activeSize, generation: Ed.inputGeneration(), stamp, windows });
   return [token, [1, f.tabIndex, tabs, false]];
 }
 
@@ -122,6 +121,31 @@ L.D('%layout-tab-id', 'TOKEN ORIGIN', 'Opaque identity of a tab, stable across m
   if (!id) tabIds.set(tab, id = new TabId());
   return id;
 });
+// The tab ID identifies its frame too. A temporary view owns neither the window
+// (and its DOM) nor its buffer after kill; resolving it never searches by name.
+class SavedView {
+  readonly window: WeakRef<EdWindow>; readonly buffer: EdBufferHandle;
+  readonly point: number; readonly start: number; readonly popup: boolean;
+  constructor(w: EdWindow, selected: boolean) {
+    this.window = new WeakRef(w); this.buffer = Ed.bufferHandle(w.buffer);
+    this.point = Ed.clampPoint(w.buffer, selected ? w.buffer.pt : w.pt); this.start = Ed.viewStart(w); this.popup = w.popup;
+  }
+  __print() { return '#<saved-window-view>'; }
+}
+L.D('%layout-save-view', 'TOKEN WINDOW', 'Remember a window in the active tab without owning its lifetime.', (args: SchemeValue[]) => {
+  arity(args, '%layout-save-view');
+  const { frame: f, windows } = target(args[0]), w = args[1];
+  if (!(w instanceof Ed.Window) || windows.get(w) !== f.tab || !Ed.bufferLive(w.buffer)) return invalid('Expected a live view');
+  return new SavedView(w, w === f.sel);
+});
+L.D('%layout-resolve-view', 'TOKEN VIEW', 'Resolve a saved view against the active tab and current buffer bounds.', (args: SchemeValue[]) => {
+  arity(args, '%layout-resolve-view');
+  const { frame: f, windows } = target(args[0]), view = args[1];
+  if (!(view instanceof SavedView)) return invalid('Expected a saved view');
+  const w = view.window.deref(), b = view.buffer.source;
+  if (!b || !Ed.bufferLive(b)) return invalid('Saved buffer is no longer live');
+  return [w && windows.get(w) === f.tab ? w : false, b, 1 + Ed.clampPoint(b, view.point), 1 + Ed.clampPoint(b, view.start), view.popup];
+});
 function room(f: EdFrameState, tabs: number): [number, number] | false {
   if (!(f instanceof Ed.Frame)) return false;
   const bar = tabs > 1 || L.truthy(L.get('tab-bar-show-always'));
@@ -130,17 +154,34 @@ function room(f: EdFrameState, tabs: number): [number, number] | false {
     return size && [size.cols, Math.max(0, size.rows - 1 - Number(size.rows >= 4 && bar))] || false;
   }
   const el = f.el('windows'), w = f.sel;
-  if (!el?.clientWidth || !el.clientHeight || !w?.view) return false;
+  if (!el) return false;
+  if (!el.clientWidth || !el.clientHeight) return [0, 0];
+  if (!w?.view) return false;
   const m = Ed.metrics(w), shown = f.tabs.length > 1 || L.truthy(L.get('tab-bar-show-always'));
   return [Math.floor(el.clientWidth / m.ch), Math.max(0, Math.floor(el.clientHeight / m.lh) + Number(shown) - Number(bar))];
+}
+// Match the integer divider edges used by redisplay. Only authenticated restores
+// need this all-or-nothing check; ordinary tab edits need not measure the frame.
+function fits(n: Tree, cols: number, rows: number): boolean {
+  if (cols < 1 || rows < 2) return false;
+  if (n.length !== 2) return true; // Decoder leaves can still have a diagnostic name in slot zero.
+  const horizontal = n[0] === 'h', kids = n[1], len = kids.length, space = horizontal ? cols - len + 1 : rows;
+  if (space < len * (horizontal ? 1 : 2)) return false;
+  return kids.every((kid, i) => {
+    const span = Math.floor(space * (i + 1) / len) - Math.floor(space * i / len);
+    return fits(kid, horizontal ? span : cols, horizontal ? rows : span);
+  });
+}
+function measureRoom(pin: Capture, tabs: number) {
+  const size = room(pin.frame, tabs);
+  if (size) pin.room = { tabs, cols: size[0], rows: size[1] };
+  return size;
 }
 L.D('%layout-room', 'TOKEN TAB-COUNT', 'Room for panes in cells, or #f without a measured surface.', (args: SchemeValue[]) => {
   arity(args, '%layout-room');
   const pin = target(args[0]), tabs = args[1];
   if (!index(tabs, pin.limit + 1) || !tabs) return invalid('Invalid tab count');
-  const size = room(pin.frame, tabs);
-  if (size) pin.room = { tabs, cols: size[0], rows: size[1] };
-  return size;
+  return measureRoom(pin, tabs);
 });
 
 function apply(args: SchemeValue[]) {
@@ -155,10 +196,16 @@ function apply(args: SchemeValue[]) {
   if (!Array.isArray(tabs) || !index(active, tabs.length)) return invalid('Invalid active tab');
   let remaining = pin.limit - tabs.length;
   if (remaining < tabs.length) return large(); // Each tab needs at least one leaf.
-  const live = new Set(E.buffers), kept = new Set<EdWindow>(), origins = new Set<EdTab>();
+  const kept = new Set<EdWindow>(), origins = new Set<EdTab>();
+  const verify = Ed.layouts?.verifier(receipt, token); // Embedded frames omit persistent layouts.
+  const liveSlot = (slots: SchemeValue[], i: number, b: SchemeValue): b is EdBuffer => {
+    const live = b instanceof Ed.Buffer && Ed.bufferLive(b);
+    verify?.(slots, i, b, live);
+    return live;
+  };
   const bufferList = (v: SchemeValue) => {
     if (!Array.isArray(v) || v.length > 20) return false;
-    for (const b of v) if (!(b instanceof Ed.Buffer) || !live.has(b)) return false;
+    for (let i = 0; i < v.length; i++) if (!liveSlot(v, i, v[i])) return false;
     return true;
   };
   const label = (v: SchemeValue) => v === false || typeof v === 'string' && v.length <= 4096 && v.isWellFormed() && !/[\x00-\x1f\x7f-\x9f]/.test(v);
@@ -203,7 +250,7 @@ function apply(args: SchemeValue[]) {
       const [w, b, point, start, popup, view] = v;
       if (v.length === 6 && (w !== false || !Array.isArray(view) || view.length !== 2 ||
           !index(view[0], 0x40000001) || !bufferList(view[1]))) return invalid('Invalid new window metadata');
-      if (!(b instanceof Ed.Buffer) || !live.has(b)) return invalid('Expected a live buffer handle');
+      if (!liveSlot(v, 0, b)) return invalid('Expected a live buffer handle');
       if (w !== false) {
         if (!(w instanceof Ed.Window) || (origin === CLOSED ? w !== old : pin.windows.get(w) !== tab) || kept.has(w)) return invalid('Invalid or repeated window handle');
         if (w.dedicated && w.buffer !== b) return L.signal('dedicated-window', 'Cannot rebind a dedicated window');
@@ -212,21 +259,26 @@ function apply(args: SchemeValue[]) {
       if (fixed && (old !== w || w === false || w.buffer !== b)) return invalid('Cannot replace linked panes');
       if (origin === CLOSED && w instanceof Ed.Window && (point !== Ed.clampPoint(b, w.pt) + 1 || start !== Ed.viewStart(w) + 1 ||
           popup !== w.popup || (leaves - 1 === selected) !== (w === tab!.sel))) return invalid('Closed window changed');
-      const gap = (p: SchemeValue) => typeof p === 'number' && Number.isSafeInteger(p) && p >= 1 && Ed.clampPoint(b, p - 1) === p - 1;
+      const gap = (p: SchemeValue): p is number => typeof p === 'number' && Number.isSafeInteger(p) && p >= 1 && Ed.clampPoint(b, p - 1) === p - 1;
       if (!gap(point) || !gap(start) || typeof popup !== 'boolean') return invalid('Invalid window position or popup flag');
+      Ed.wholeGap(b, start - 1);
     };
     check(root, tab?.wroot ?? null, 0);
     if (!index(selected, leaves)) return invalid('Invalid selected window');
+    if (origin === CLOSED || spec === tabs[active] && Array.isArray(receipt)) {
+      const size = room(f, tabs.length);
+      if (size && !fits(root as Tree, ...size)) return L.signal('user-error', 'Not enough room to restore all panes');
+    }
   }
   for (const w of pin.windows.keys()) if (w.dedicated && !kept.has(w)) return L.signal('dedicated-window', 'Cannot remove a dedicated window');
-  const removed = f.tabs.filter(t => !origins.has(t)), closing = receipt === CLOSE, replacing = receipt === REPLACE;
+  const removed = f.tabs.filter(t => !origins.has(t)), closing = receipt === CLOSE, replacing = receipt === REPLACE || !!verify;
   if (closing && (removed.length !== 1 || origins.size !== tabs.length) || replacing && origins.size)
     return invalid('Invalid tab history operation');
   if (!closing && !replacing && removed.some(t => Ed.tabs.isTransient(t))) return invalid('Close linked panes with their owning command');
   if ((tabs as Tab[]).every(([i]) => i !== false && Ed.tabs.isTransient(originTab(i)!))) return invalid('Cannot remove the last normal tab');
   const parked = closing && !Ed.tabs.isTransient(removed[0]) ? removed[0] : null;
   const closeIndex = closing ? f.tabs.indexOf(removed[0]) : null;
-  const commitHistory = receipt === false || closing || replacing ? null : Ed.tabs.historyCommit(receipt, token, tabs[active]);
+  const commitHistory = receipt === false || closing || replacing ? null : Ed.tabs.historyCommit(receipt, token, f, tabs[active]);
 
   // All Scheme data and the history precondition have now been checked. Construct detached trees;
   // Split's constructor sets parent pointers, so give it no live children until the commit.
@@ -258,7 +310,7 @@ function apply(args: SchemeValue[]) {
   if (projects) { const root = L.get('project-root'); previous.project = typeof root === 'string' && root ? root : null; }
   if (parked === previous && oldWindow) oldWindow.pt = oldWindow.buffer.pt;
   if (oldWindow !== next.sel && oldWindow && (kept.has(oldWindow) || parked === previous)) globalThis.EdCursors?.park(oldWindow);
-  for (const [w, owner] of pin.windows) if (!kept.has(w) && (!(closing || replacing) || origins.has(owner))) Ed.discardWindowState(w);
+  for (const [w, owner] of pin.windows) if (!kept.has(w) && origins.has(owner)) Ed.discardWindowState(w);
   for (const [w, [, b, point, start, popup, view]] of updates) {
     if (w.buffer !== b) {
       Ed.discardWindowState(w);
@@ -282,13 +334,16 @@ function apply(args: SchemeValue[]) {
   next.sel.buffer.pt = next.sel.pt;
   commitHistory?.(); captures.delete(token as Token);
   if (reopened) f.closedTabs.pop();
-  if (closing || replacing) Ed.tabs.finishRemoval(f, removed, closeIndex);
+  if (removed.length) Ed.tabs.finishRemoval(f, removed, closeIndex, replacing);
   Ed.invalidateInputTarget();
   if (E.frame) Ed.frameEvent('point', E.frame, next.sel.buffer);
   Ed.scheduleRender(); Ed.notifyLayoutChange();
   return false;
 }
-Ed.frameLayouts = { target, checked };
+Ed.frameLayouts = { target, checked, allFit(token, tabs) {
+  const size = measureRoom(target(token), tabs.length);
+  return !size || tabs.every(tab => fits(tab[2] as Tree, ...size));
+} };
 L.D('frame-layout', 'FRAME LIMIT', 'Read a bounded frame as #(TOKEN PLAN). LIMIT counts tabs and leaf windows.', capture);
 L.D('frame-layout-apply!', 'TOKEN PLAN', 'Validate and publish a live layout in the owning frame. Never visits files.', apply);
 })();

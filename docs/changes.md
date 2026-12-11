@@ -80,6 +80,11 @@
 - **Saved layouts and sessions.** Restore never opens a file. It restores panes
   for buffers that are already open, names the panes it skipped (missing buffers
   or insufficient room), and keeps your current layout if nothing fits.
+  Quitting after a failed session restore preserves the saved session. Winner
+  and tab undo refuse layouts that no longer fit without consuming history.
+- **Brain and agent drafts.** A late reply cannot take over another pane.
+  Retrying window cleanup does not resend a submitted draft. Quitting an
+  agenda popup leaves subsequent edits to the other panes alone.
 - The served browser editor includes kill, yank, and the quick calculator.
 - **Personal init.** On standalone desktop and terminal starts, Jujutsu and
   side-by-side diff commands are available before your init runs. If you bound

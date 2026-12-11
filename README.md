@@ -202,6 +202,8 @@ Restore names panes it skipped because their buffers are missing or their splits
 It collapses empty splits and drops empty tabs; if nothing can be restored, your current layout
 and history stay unchanged. A later resize can still make a small terminal show just the
 selected pane. The tab strip hides below four rows.
+A failed session restore keeps the saved session until you explicitly save a layout
+or change the layout. Winner and tab undo require the whole saved split to fit.
 
 All three settings default to `#f`. Enable any of them in `init.scm`:
 

@@ -11,7 +11,7 @@ function setProject(tab: EdTab) { L.set('project-root', tab.project || false); }
 L.defvar('tab-bar-show-always', false, 'Show the tab bar even when the frame has only one tab.');
 L.defvar('project-switch-use-tabs', false, 'Switch projects in their own tabs, preserving each project’s windows.');
 
-const generated = new WeakMap<EdBuffer, { name: string; ver: number }>();
+const generated = new WeakMap<EdBuffer, { name: string; ver: number; held: boolean }>();
 function updateGenerated(b: EdBuffer, text: string) {
   const stamp = generated.get(b);
   const pristine = stamp && stamp.name === b.name && stamp.ver === b.ver && !b.modified && !b.file;
@@ -21,17 +21,20 @@ function updateGenerated(b: EdBuffer, text: string) {
   if (pristine) stamp.ver = b.ver;
 }
 function newGenerated(name: string, text?: string) {
-  const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
-  generated.set(b, { name: b.name, ver: b.ver });
+  let unique = name;
+  for (let k = 2; Ed.getBuffer(unique); k++) unique = `${name}<${k}>`;
+  const b = new Ed.Buffer(unique), stamp = { name: unique, ver: b.ver, held: true };
+  generated.set(b, stamp);
   if (text !== undefined) { updateGenerated(b, text); b.pt = 0; }
-  return b;
+  Ed.registerBuffer(b);
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+  return { buffer: b, release(failed = false) { stamp.held = false; if (failed) collectGenerated(b); } };
 }
 function collectGenerated(only?: EdBuffer) {
   const candidates = new Set<EdBuffer>();
-  for (const b of E.buffers) {
-    if (only && b !== only) continue;
+  for (const b of only ? [only] : E.buffers) {
     const stamp = generated.get(b);
-    if (stamp && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
+    if (stamp && !stamp.held && Ed.bufferLive(b) && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
   }
   if (!candidates.size) return;
   const keepConfig = (config: EdWinConfig) => {
@@ -51,7 +54,11 @@ function collectGenerated(only?: EdBuffer) {
     for (const tab of f.tabs) keepTab(tab);
     for (const { tab } of f.closedTabs) keepTab(tab);
   }
+  let ranHooks = false;
   for (const b of candidates) {
+    // Killing one buffer can run hooks that edit or display another candidate.
+    if (ranHooks) { collectGenerated(b); continue; }
+    ranHooks = true;
     try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); }
   }
 }
@@ -126,6 +133,7 @@ function activate(f: EdFrameState, index: number) {
     if (useProjects()) setProject(f.tab);
     if (E.frame) Ed.frameEvent('point', E.frame, b);
   }
+  Ed.layouts?.changed();
   Ed.scheduleRender();
 }
 function select(index: number, f = frame()) {
@@ -135,12 +143,13 @@ function select(index: number, f = frame()) {
   rememberProject(f.tab);
   activate(f, index);
 }
+let sweepQueued = false;
 // The layout primitive has already published the new tree. Never discard parked editing state
 // for a normal close: those exact windows may be reopened, with their cursors and jumps.
-function finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null) {
+function finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null, replacing: boolean) {
   const discard = (tab: EdTab) => { for (const w of Ed.leaves(tab.wroot)) Ed.discardWindowState(w); };
   let collect = closeIndex === null;
-  if (closeIndex === null) {
+  if (replacing) {
     for (const { tab } of f.closedTabs) discard(tab);
     f.closedTabs.length = 0;
   }
@@ -160,9 +169,13 @@ function finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | n
       f.closedTabs.push({ tab, index: closeIndex });
       if (f.closedTabs.length > 20) { discard(f.closedTabs.shift()!.tab); collect = true; }
     }
-    cancelClosedProject(tab.project);
+    const project = tab.project;
+    if (project) queueMicrotask(() => cancelClosedProject(project));
   }
-  if (collect) collectGenerated();
+  if (collect && !sweepQueued) {
+    sweepQueued = true;
+    queueMicrotask(() => { sweepQueued = false; collectGenerated(); });
+  }
 }
 function switchProject(root: string | null) {
   const f = frame();
@@ -194,6 +207,7 @@ function move(index: number) {
   if (index === from) return;
   f.tabs.splice(index, 0, f.tabs.splice(from, 1)[0]);
   f.tabIndex = index;
+  Ed.layouts?.changed();
   Ed.scheduleRender();
 }
 function tabIndex(n: SchemeValue): number {
@@ -215,7 +229,9 @@ L.D('%set-selected-tab-name!', 'NAME', 'Set the selected tab label to NAME, or c
   if (typeof name !== 'string' && name !== false) return signal('wrong-type-argument', 'expected a string or #f', name);
   const f = frame();
   requireIdle(f);
-  f.tab.name = typeof name === 'string' ? name : undefined;
+  const label = typeof name === 'string' ? name : undefined;
+  if (f.tab.name !== label) Ed.layouts?.changed();
+  f.tab.name = label;
   Ed.scheduleRender();
   return false;
 });
@@ -225,10 +241,13 @@ L.D('%call-with-tab-buffer', 'TOKEN FILE THEN', 'Call THEN with a generated buff
   if (f.tabs.length + windows.size + 2 > limit) return signal('layout-limit', 'No room for another tab');
   const then = L.toFn(proc);
   if (file === false) {
-    const b = newGenerated('*untitled*');
-    // Buffer creation runs user hooks. A hook may invalidate the capture; collect only
-    // this allocation and only if it is still pristine and unreferenced.
-    try { return L.apply(then, [b]); } catch (e) { collectGenerated(b); throw e; }
+    const { buffer, release } = newGenerated('*untitled*');
+    const failed = (e: unknown): never => { release(true); throw e; };
+    try {
+      const result = L.apply(then, [buffer]);
+      if (result instanceof Promise) return result.then(v => { release(); return v; }, failed);
+      release(); return result;
+    } catch (e) { return failed(e); }
   }
   if (typeof file !== 'string') return signal('wrong-type-argument', 'Expected a file name or #f', file);
   const opened = Ed.visit(file, false);
@@ -295,6 +314,13 @@ interface HistoryReceipt {
   token: SchemeValue; tab: EdTab; entry: EdWinConfig; undo: boolean; selected: number; survivors: Map<number, EdWindow>;
 }
 const historyReceipts = new WeakMap<SchemeValue[], HistoryReceipt>();
+function historyBuffer(n: Extract<EdWinConfig, { windowId: number }>, w: EdWindow | undefined, tab: EdTab) {
+  const saved = n.ref.source;
+  if (saved && Ed.bufferLive(saved)) return saved;
+  if (w && Ed.bufferLive(w.buffer)) return w.buffer;
+  const fallback = tab.sel!.buffer;
+  return Ed.bufferLive(fallback) ? fallback : signal('invalid-layout', `Cannot restore killed buffer ${n.name}`);
+}
 function historyEntry(token: SchemeValue, direction: SchemeValue) {
   const { frame: f, available, windows } = Ed.frameLayouts.target(token);
   if (f !== frame()) return signal('stale-layout', 'Window history belongs to the active frame');
@@ -323,9 +349,7 @@ function historyEntry(token: SchemeValue, direction: SchemeValue) {
   function encode(n: EdWinConfig): SchemeValue[] {
     if (n.dir) return [n.dir, n.children.map(encode)];
     const w = survivors.get(n.windowId);
-    // Killing a buffer detaches its history handle. Reuse an existing view's
-    // buffer rather than looking up its name, creating a buffer, or visiting a file.
-    const b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
+    const b = historyBuffer(n, w, tab);
     return [w ?? false, b, Ed.clampPoint(b, n.pt) + 1, Ed.clampPoint(b, n.start) + 1, n.popup];
   }
   const root = encode(entry), receipt: SchemeValue[] = [];
@@ -336,29 +360,32 @@ L.D('%layout-history-entry', 'TOKEN DIRECTION', 'Peek at the active tab’s undo
   if (args.length !== 2) return signal('wrong-number-of-arguments', '%layout-history-entry expects TOKEN and DIRECTION');
   return historyEntry(args[0], args[1]);
 });
-function historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue) {
+function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState, activeTabPlan: SchemeValue) {
   const r = Array.isArray(receipt) && historyReceipts.get(receipt);
   if (!r || r.token !== token) return signal('invalid-layout', 'Invalid window history receipt');
   const { survivors } = r;
-  const f = frame(), tab = r.tab, from = r.undo ? tab.winHistory : tab.winFuture, into = r.undo ? tab.winFuture : tab.winHistory;
+  const tab = r.tab, from = r.undo ? tab.winHistory : tab.winFuture, into = r.undo ? tab.winFuture : tab.winHistory;
   if (tab !== f.tab || from.at(-1) !== r.entry) return signal('stale-layout', 'Window history changed');
   // The caller has validated the plan's shape and bounds. Compare its *values*
   // against the private entry, not against the mutable vector handed to Scheme.
+  let skipped: Set<string> | undefined;
   function matches(n: EdWinConfig, node: SchemeValue): boolean {
     if (!Array.isArray(node)) return false;
     if (n.dir) {
       const kids = node[1];
-      return node[0] === n.dir && Array.isArray(kids) && kids.length === n.children.length &&
+      return node.length === 2 && node[0] === n.dir && Array.isArray(kids) && kids.length === n.children.length &&
         n.children.every((child, i) => matches(child, kids[i]));
     }
-    const w = survivors.get(n.windowId), b = n.ref.source ?? w?.buffer ?? tab.sel!.buffer;
-    return node[0] === (w ?? false) && node[1] === b && node[2] === Ed.clampPoint(b, n.pt) + 1 &&
+    const w = survivors.get(n.windowId), b = historyBuffer(n, w, tab);
+    if (b !== n.ref.source) (skipped ??= new Set()).add(n.name);
+    return node.length === 5 && node[0] === (w ?? false) && node[1] === b && node[2] === Ed.clampPoint(b, n.pt) + 1 &&
       node[3] === Ed.clampPoint(b, n.start) + 1 && node[4] === n.popup;
   }
-  if (!Array.isArray(activeTabPlan) || activeTabPlan[0] !== f.tabIndex || activeTabPlan[1] !== r.selected ||
+  if (!Array.isArray(activeTabPlan) || activeTabPlan.length !== 3 || activeTabPlan[0] !== f.tabIndex || activeTabPlan[1] !== r.selected ||
       !matches(r.entry, activeTabPlan[2])) return signal('invalid-layout', 'Plan does not restore the specified window history entry');
-  const inverse = Ed.winConfig();
-  return () => { into.push(inverse); from.pop(); };
+  const inverse = Ed.winConfig(f);
+  const notice = skipped && `Skipped killed buffer(s): ${[...skipped].join(', ')}`;
+  return () => { into.push(inverse); from.pop(); if (notice) f.echo = notice; };
 }
 
 Ed.tabs = { items, dom, click, switchProject, frameSelected, finishRemoval, requireIdle, newGenerated, updateGenerated, collectGenerated,

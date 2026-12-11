@@ -740,7 +740,8 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const hasImages = !diff && gui && Ed.inlineImages.active(f, b);
   const pictures = globalThis.EdDrawing;
   const drawing = !diff && !b.fileFormat?.binary && pictures?.active(b) ? pictures : undefined;
-  const widgets = !diff && !w.previewOnly && !b.fileFormat?.binary && !opts.avy ? globalThis.EdWidgets : undefined;
+  const controls = globalThis.EdWidgets;
+  const widgets = !diff && !w.previewOnly && !opts.avy && controls?.active(b) ? controls : undefined;
   const gesture = widgets && gestures.get(f);
   const drag = gesture?.rect.win === w && gesture.tab === f.tab && gesture.root === f.wroot &&
     gesture.rect.b === b && gesture.rect.version === b.ver && gesture.rect.folds === b._foldVer ? gesture : undefined;
@@ -1123,7 +1124,18 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const drawings: EdDrawingPlacement[] = [];
   const selectedRect = rects.find(r => r.win === sel);
   if (selectedRect) globalThis.EdSideDiff?.prepare(sel, selectedState.pt, Math.max(1, selectedRect.h - 1));
+  // Recreated panes can reuse the previous draw's content-keyed row runs;
+  // do not retain discarded windows or keep a second persistent render cache.
+  const prior = f._layout as DispLayout | undefined;
+  let runs: Map<EdBuffer, EdWindow['_mcache']> | undefined;
   for (const r of rects) {
+    if (!r.win._mcache && prior && prior.root !== root) {
+      if (!runs) {
+        runs = new Map();
+        for (const old of prior.rects) if (old.win._mcache) runs.set(old.b, old.win._mcache);
+      }
+      r.win._mcache = runs.get(r.b);
+    }
     const st = r.win === sel ? selectedState : Ed.windowState(r.win), jobs = Ed.jobActivity?.forWindow(f, r.win);
     const c = drawWindow(g, r, st, gui, f, images, drawings, jobs);
     if (!c) continue;

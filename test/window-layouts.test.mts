@@ -423,7 +423,7 @@ test('invalid node shapes, indices and resource limits fail before opening any b
     tab({ ...root, split: 'v', children: [root, root] }),
     { ...tab(root), selected: 1 },
     tab(nested),
-    tab({ split: 'v', children: Array(1025).fill(root) }),
+    tab({ split: 'v', children: Array(512).fill(root) }), // Legal split; the first tab adds the 513th leaf.
     tab(root, Array(21).fill(fileRef('too-many-history.txt'))),
   ];
   for (const invalid of bad) {

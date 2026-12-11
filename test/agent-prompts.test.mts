@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { FakeAgentHub } from './fake-agent-hub.mts';
 import { makeDir, startEdwind as launchEdwind, stopEdwind, EditClient, transport } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 type Core = any; // any: classic-script frame runtime and extensible ACP JSON
 const require = createRequire(import.meta.url);
@@ -112,6 +113,58 @@ test('prompt minor keys outrank Markdown/Evil, drain local edits and send exactl
   const mark = hub.calls.length; await keys('C-c C-k');
   assert.equal(hub.calls.slice(mark).filter(c => c.path.endsWith('/prompt')).length, 0);
   assert.equal((await value('agent-prompt-preview', [abandoned.id])).blocks[0].text, 'retained unsent');
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`draft reply ownership (${mode})`, async t => {
+  const { Ed: ed, L: l } = freshFrame(mode);
+  await ed.bootServed({ device: `draft-${mode}`, transport: transport(dir.cfg.socket) });
+  t.after(() => ed.sync.shutdown());
+  const call = (action: string, arg?: string) => l.call('agent-prompt-' + action, arg ? [arg] : []);
+  function frame(name: string) {
+    const f = ed.makeFrame(null, { buffer: ed.getBufferCreate(name), backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    ed.selectFrame(f); t.after(() => f.destroy()); return f;
+  }
+  // Deliver the real hub/buffer reply after moving keyboard focus.
+  const late = (obj: Core, method: string, move: (cmd: string) => void) => {
+    const original = obj[method];
+    return t.mock.method(obj, method, async (...args: string[]) => {
+      const result = await original(...args); move(args[0]); return result;
+    });
+  };
+  const stale = (e: Core) => assert.equal(e.kind, 'stale-layout');
+  for (const action of ['compose', 'open']) await t.test(`late ${action} never replaces the new selection`, async () => {
+    const id = await value('agent-prompt-create', [target('alpha')]);
+    const other = frame('other draft frame'), a = frame('draft opener'), left = a.sel, right = ed.splitWindow(left, 'right');
+    const hook = action === 'compose'
+      ? late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-create') ed.selectFrame(other); })
+      : late(ed.sync, 'open', () => ed.selectWindow(right));
+    try { await call(action, action === 'compose' ? 'alpha' : id).catch(stale); } finally { hook.mock.restore(); }
+    assert.equal(ed.E.sel, action === 'compose' ? other.sel : right);
+    assert.equal(left.buffer.name, 'draft opener');
+    assert.equal(ed.E.current.name, action === 'compose' ? 'other draft frame' : 'draft opener');
+  });
+  for (const action of ['abandon', 'send']) await t.test(`late ${action} leaves both return entries intact`, async () => {
+    const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'frame-owned reply' }]);
+    const a = frame(`from A ${action}`); await call('open', id);
+    const b = frame(`from B ${action}`); await call('open', id); ed.selectFrame(a);
+    const hook = late(ed.agentSessions, 'rpc', cmd => { if (cmd === 'agent-prompt-' + action) ed.selectFrame(b); });
+    try { await call(action).catch(stale); } finally { hook.mock.restore(); }
+    assert.equal(ed.E.frame, b); assert.equal(ed.E.current.id, id);
+    await call('abandon'); assert.equal(ed.E.current.name, `from B ${action}`);
+    ed.selectFrame(a); await call(action); assert.equal(ed.E.current.name, `from A ${action}`);
+  });
+  await t.test('retry after a refused return only retries the return', async () => {
+    const id = await value('agent-prompt-create', [{ ...target('alpha'), text: 'send only once' }]);
+    const a = frame('draft cleanup'); await call('open', id); a.sel.dedicated = true;
+    const hook = t.mock.method(ed.agentSessions, 'rpc');
+    try {
+      await assert.rejects(call('send'), { kind: 'dedicated-window' });
+      assert.deepEqual((await value('agent-prompt-preview', [id])).targets, []);
+      a.sel.dedicated = false; await call('send');
+      assert.equal(hook.mock.calls.filter((c: Core) => c.arguments[0] === 'agent-prompt-send').length, 1);
+      assert.equal(ed.E.current.name, 'draft cleanup');
+    } finally { hook.mock.restore(); }
+  });
 });
 
 

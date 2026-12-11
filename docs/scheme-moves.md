@@ -37,3 +37,7 @@ The frame interface follows the field and screen-row interfaces.
 | Multiple cursors | Match, skip and region-line commands. | Atomic cursor sets, mouse placement, replay, per-caret state and undo (`multiple-cursors.ts`). A refused visit must not publish the other carets’ edits or goals. |
 | Live excerpts | Search/list collection, literal-result paging and tangle-preview commands. | Occurrence mapping, shared edit authorization, source undo/save and projection rendering. Edits cannot reach beyond the live occurrence. |
 | Core host | Scheme selects commands and plans edits. | Evaluator, rendering, completion ranking, rope/buffer facade, undo/OT, RPC, file codecs, storage and I/O. Keep these shared mechanisms and authority checks in the host. |
+
+Temporary window configurations retain a tab identity and detachable view
+handles, not a frame or its DOM. Scheme chooses which panes to keep in the
+available room. Winner and tab undo instead require the entire tree to fit.

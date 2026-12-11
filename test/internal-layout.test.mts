@@ -52,6 +52,35 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     assert.equal(f.tabIndex, 1); assert.equal(other.sel.buffer.name, 'second frame');
   });
 
+  await t.test('saved gaps are clamped after shortening and narrowing the original buffer', t => {
+    frame(t, 'edited during temporary view');
+    const w = E.sel, b = w.buffer, temp = Ed.getBufferCreate('temporary view');
+    b.pt = 21; w.start = 13;
+    const saved = save();
+    Ed.setWindowBuffer(temp); b.text = 'abcdef';
+    restore(saved);
+    assert.equal(b.pt, 6); assert.equal(Ed.viewStart(w), 6);
+    Ed.restoreViewStart(w, 0);
+    const beforeNarrow = save();
+    Ed.setWindowBuffer(temp); Ed.restrictBuffer(b, 2, 4);
+    restore(beforeNarrow);
+    assert.equal(b.pt, 4); assert.equal(Ed.viewStart(w), 2);
+  });
+
+  await t.test('holding a saved configuration does not own discarded frames, windows or buffers', async t => {
+    const f = frame(t, 'discarded saved view'), w = f.sel, b = w.buffer, saved = save();
+    frame(t, 'remaining frame'); f.destroy(); await call('kill-buffer', b);
+    // Inspect the retained value after disposal, without relying on GC scheduling.
+    const value = call('hash-table-ref/default', L.get('window--configurations'), saved, false);
+    const seen = new Set<object>();
+    function inspect(x: Edwin) {
+      if (!x || typeof x !== 'object' || seen.has(x)) return;
+      assert.ok(x !== f && x !== w && x !== b, 'configuration retains a discarded object');
+      seen.add(x); Object.values(x).forEach(inspect);
+    }
+    assert.ok(value); inspect(value);
+  });
+
   await t.test('a buffer killed during a prompt is not replaced by a new buffer of the same name', async t => {
     frame(t, 'selected at save');
     const dead = E.current, saved = save();
@@ -79,6 +108,66 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     extra.dedicated = true; refuses(() => restore(saved), { kind: 'dedicated-window' });
     extra.dedicated = false; Ed.setWindowBuffer(Ed.getBufferCreate('dedicated replacement'), kept);
     kept.dedicated = true; refuses(() => restore(saved), { kind: 'dedicated-window' });
+  });
+
+  const agenda = () => call('brain-agenda', 'a'), quit = () => call('brain-agenda-quit');
+  const finish = () => call('brain-capture-finalize');
+  function brain(t: TestContext, delay?: Promise<void>, reading?: () => void) {
+    let writes = 0;
+    t.mock.method(Ed.sync, 'call', async ({ cmd }: { cmd: string }) => {
+      if (cmd === 'brain-tasks-follow') return { value: true };
+      if (cmd === 'brain-task-add') { writes++; await delay; return { value: { id: 'one', revision: 1, title: 'Once' } }; }
+      assert.equal(cmd, 'brain-agenda'); reading?.(); await delay;
+      return { value: { overdue: [], dated: [], next: [] } };
+    });
+    t.after(() => { const b = Ed.getBuffer('*Task*'); if (b) call('kill-buffer', b); });
+    return () => writes;
+  }
+  function draft() { call('brain-task-capture'); E.current.text = '---\ntitle: Once\n---\n'; return E.current; }
+
+  await t.test('a successful task is not added twice when its saved view is dead', async t => {
+    frame(t, 'dead return'); const writes = brain(t), dead = E.current;
+    draft(); await call('kill-buffer', dead);
+    const errors = [];
+    for (let i = 0; i < 2 && Ed.getBuffer('*Task*'); i++) try { await finish(); } catch (e) { errors.push(String(e)); }
+    assert.equal(writes(), 1); assert.deepEqual(errors, []);
+    assert.match(Ed.getBuffer('*Messages*').text, /task added/);
+  });
+  await t.test('a task cannot be submitted from a different frame', async t => {
+    frame(t, 'capture owner'); const writes = brain(t);
+    draft(); frame(t, 'not owner');
+    await assert.rejects(finish(), /frame or tab/i); assert.equal(writes(), 0);
+  });
+  await t.test('a late successful write waits for a new finalize to leave the draft', async t => {
+    const gate = Promise.withResolvers<void>(), writes = brain(t, gate.promise);
+    const owner = frame(t, 'write in flight'), b = draft(), pending = finish();
+    frame(t, 'visited during write'); Ed.selectFrame(owner);
+    gate.resolve(); await pending;
+    assert.ok(E.current === b, 'returning to the owner did not revive the stale completion');
+    await finish(); assert.equal(writes(), 1); assert.equal(E.current.name, 'write in flight');
+  });
+  await t.test('a late agenda does not select a different pane', async t => {
+    frame(t, 'agenda request'); const other = Ed.splitWindow(E.sel, 'right');
+    const gate = Promise.withResolvers<void>(), reading = Promise.withResolvers<void>(); brain(t, gate.promise, reading.resolve);
+    const pending = agenda(); await reading.promise; Ed.selectWindow(other); gate.resolve(); await pending;
+    assert.ok(E.sel === other); assert.equal(E.current.name, 'agenda request');
+  });
+  await t.test('quitting an owned agenda popup preserves subsequent splits and point', async t => {
+    frame(t, 'edited'); brain(t); const editor = E.sel;
+    await agenda(); const popup = E.sel;
+    Ed.selectWindow(editor); const split = Ed.splitWindow(editor, 'right'); E.current.pt = 7;
+    Ed.selectWindow(popup); quit();
+    assert.ok(Ed.windowList().includes(split)); assert.ok(E.sel === editor); assert.equal(E.current.pt, 7);
+  });
+  await t.test('a manually dismissed agenda does not lend a reopened view its return entry', async t => {
+    frame(t, 'displaced'); brain(t); const editor = E.sel, side = Ed.splitWindow(editor, 'right');
+    await agenda(); const b = E.current;
+    Ed.setWindowBuffer(b, editor); Ed.selectWindow(editor); quit();
+    assert.ok(side.buffer === b && editor.buffer !== b, 'a manual agenda quits independently');
+    Ed.selectWindow(side);
+    Ed.setWindowBuffer(Ed.getBufferCreate('replacement'), side);
+    Ed.setWindowBuffer(b, side); quit();
+    assert.ok(E.sel === side); assert.equal(E.current.name, 'replacement');
   });
 
   await t.test('Brain capture keeps the editable draft on refusal and drops it only after returning to the owner', async t => {

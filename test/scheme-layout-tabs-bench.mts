@@ -11,7 +11,7 @@ ev(`(set! display-line-numbers #f) (set! truncate-lines #t) (set! layout-restore
 const command = async (name: string) => { Ed.feedKey(`<cmd:${name}>`, true); await Ed.whenIdle(); };
 const call = (name: string, ...args: unknown[]) => { L.resetOps(); return L.call(name, args); };
 for (const n of [2, 20, 200]) {
-  const buffers = Array.from({ length: n }, (_, i) => { const b = Ed.getBufferCreate(`bench-${i}`); b.text = 'ab\n'.repeat(12); return b; });
+  const buffers = Array.from({ length: n }, (_, i) => { const b = Ed.getBufferCreate(`bench-${i}`); b.text = 'abcde\n'.repeat(12); return b; });
   const f = Ed.makeFrame(null, { buffer: buffers[0], backend: { size: () => ({ cols: 120, rows: 40 }), draw() {} } });
   f.focused = true;
   try {
@@ -22,9 +22,15 @@ for (const n of [2, 20, 200]) {
       build(w, half, !horizontal); build(other, count - half, !horizontal);
     }
     build(f.sel, n, true); Ed.selectWindow(Ed.windowList()[n - 1]); Ed.render();
+    let expectedPoint = (n - 1) % 15;
+    const point = (p: number) => { E.current.pt = p; Ed.render(); }; // Settle scrolling before opening a picker.
+    const markSave = () => {
+      if (E.current.text[++expectedPoint] === '\n') ++expectedPoint; // Normal state cannot stay on a newline.
+      point(expectedPoint);
+    };
     const check = () => {
       const leaves = Ed.windowList(); assert.deepEqual(leaves.map((w: Edwin) => w.buffer.name), buffers.map(b => b.name));
-      assert.equal(E.current, buffers[n - 1]); assert.equal(E.current.pt, (n - 1) % 15);
+      assert.equal(E.current, buffers[n - 1]); assert.equal(E.current.pt, expectedPoint);
       assert.deepEqual(f.lastModel.windows.map((w: Edwin) => w.id), leaves.map((w: Edwin) => w.id));
     };
     check(); await Ed.layouts.start(undefined, false); call('layout-save', 'bench');
@@ -39,13 +45,17 @@ for (const n of [2, 20, 200]) {
       await time('tab-close', () => command('tab-close')); assert.equal(f.tabs.length, 1); assert.notEqual(E.current, buffers[n - 1]);
       await time('tab-undo', () => command('tab-undo')); assert.equal(f.tabs.length, 2); check();
       call('tab-close', 2); await Ed.whenIdle();
+      markSave();
       await command('layout-save'); await type('bench');
       await time('layout-save', () => keys('RET')); assert.match(E.echo, /Saved layout/);
+      point(0);
       await time('layout-select', () => command('layout-restore')); assert.match(E.mini.prompt, /Restore layout/); await type('bench');
       const old = f.tab; await time('layout-restore', () => keys('RET')); assert.notEqual(f.tab, old); check();
+      markSave();
       await time('session-save', () => host.suspend()); const before = f.tab;
+      point(0);
       await time('session-restore', async () => { assert.equal(await Ed.layouts.start(), true); }); assert.notEqual(f.tab, before); check();
-      await time('configuration-save', () => command('bench-config-save')); E.current.pt = 0;
+      await time('configuration-save', () => command('bench-config-save')); point(0);
       await time('configuration-restore', () => command('bench-config-restore')); check();
     }
     for (const [command, xs] of timings) console.log(`${mode} ${n} ${command} ${xs.sort((a, b) => a - b)[19].toFixed(3)}`);

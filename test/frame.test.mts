@@ -414,23 +414,23 @@ test('a disconnected restore keeps the unsaved replica of the same daemon and ID
   assert.equal(b.modified, true);
 });
 
-test('a live shared replica with the right ID but the wrong saved owner cannot be selected', async t => {
-  const id = note('layout-same-name.md', 'only the original daemon is permitted\n');
-  const { Ed: core, L: l } = freshFrame();
-  await core.bootServed({ transport: transport(dir.cfg.socket) });
-  t.after(() => core.sync.shutdown());
-  await core.layouts.start('/tmp/first-edwind.sock', false);
-  const b = await core.visit(id);
-  await l.call('layout-save', ['from A']);
-  const scratch = core.getBuffer('*scratch*'); core.setWindowBuffer(scratch);
-  await core.layouts.start('/tmp/second-edwind.sock', false);
-  const win = core.E.sel, before = core.E.buffers.slice();
-  await assert.rejects(async () => l.call('layout-restore', ['from A']), /layout-same-name\.md/);
-  assert.equal(core.E.sel, win); assert.equal(core.E.current, scratch);
-  assert.deepEqual(core.E.buffers, before);
-  await core.layouts.start('/tmp/first-edwind.sock', false);
-  await l.call('layout-restore', ['from A']);
-  assert.equal(core.E.current, b);
+for (const mode of ['direct', 'gen'] as const) test(`${mode}: a changed session label cannot give daemon B a layout from replica A`, async t => {
+  const id = note('layout-same-name.md', 'original\n'), fixture = makeDir(), daemon = await startEdwind(fixture);
+  const a = freshFrame(mode), b = freshFrame(mode);
+  t.after(async () => { a.Ed.sync.shutdown(); b.Ed.sync.shutdown(); await stopEdwind(daemon); fs.rmSync(fixture.root, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(fixture.dirs.notes, id), 'unrelated\n');
+  await a.Ed.bootServed({ transport: transport(dir.cfg.socket) });
+  await a.Ed.layouts.start(dir.cfg.socket, false); const original = await a.Ed.visit(id);
+  await a.Ed.layouts.start(fixture.cfg.socket, false); await a.L.call('layout-save', ['retained']);
+  await b.Ed.bootServed({ transport: transport(fixture.cfg.socket) });
+  await b.Ed.layouts.start(fixture.cfg.socket, false); const impostor = await b.Ed.visit(id);
+  const key = 'edwin:layout:layout-retained', scratch = b.Ed.getBuffer('*scratch*');
+  b.Ed.host.storage.set(key, a.Ed.host.storage.get(key)); b.Ed.setWindowBuffer(scratch);
+  assert.equal(impostor.text, 'unrelated\n');
+  await assert.rejects(async () => b.L.call('layout-restore', ['retained']), /layout-same-name\.md/);
+  assert.equal(b.Ed.E.current, scratch);
+  a.Ed.setWindowBuffer(a.Ed.getBuffer('*scratch*')); await a.L.call('layout-restore', ['retained']);
+  assert.equal(a.Ed.E.current, original);
 });
 
 test('a saved shared FIFO is never opened, and edwind stays responsive', { skip: process.platform === 'win32', timeout: 8000 }, async t => {

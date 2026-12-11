@@ -4,7 +4,7 @@ import { freshFrame } from './frame-runtime.mts';
 import type { Edwin } from './headless.mts';
 
 for (const mode of ['direct', 'gen'] as const) test(`tab layout commands (${mode})`, async t => {
-  const { Ed, L, EdHost } = freshFrame(mode), E = Ed.E;
+  const { Ed, L, EdHost, EdSideDiff } = freshFrame(mode), E = Ed.E;
   Ed.boot({ host: EdHost }); await Ed.whenIdle();
   const ev = (src: string) => { L.resetOps(); return L.evalText(src); };
   const call = (name: string, ...args: unknown[]) => { L.resetOps(); return L.call(name, args); };
@@ -29,7 +29,7 @@ for (const mode of ['direct', 'gen'] as const) test(`tab layout commands (${mode
     assert.equal(changes(), before + 2); assert.equal(f.tab, empty);
     ev('(tab-undo)'); assert.equal(changes(), before + 3);
     assert.deepEqual(Array.from(f.tabs), [original, empty]); assert.equal(E.sel, right);
-    assert.equal(right.start, 7); assert.equal(left.start, 2);
+    assert.equal(Ed.viewStart(right), 7); assert.equal(Ed.viewStart(left), 2);
     assert.deepEqual(cursors(), [13, 19]); Ed.selectWindow(left);
     assert.deepEqual(cursors(), [4, 6]); assert.equal(original.winHistory.at(-1), history);
     ev('(tab-close) (tab-undo)'); // Closing the active tab must park its selected point and cursors too.
@@ -104,6 +104,92 @@ for (const mode of ['direct', 'gen'] as const) test(`tab layout commands (${mode
     assert.throws(() => ev('(tab-new)'), { kind: 'stale-layout' });
     assert.deepEqual(Array.from(f.tabs), [original]); assert.equal(Ed.windowList().length, 2);
     assert.deepEqual(Array.from(E.buffers), buffers);
+  });
+
+  await t.test('a plain plan dropping a tab reclaims its buffer and last-project jobs, not the closed stack', async t => {
+    const f = frame(t); ev('(tab-new)'); const parked = f.tab; ev('(tab-close) (tab-new)');
+    const orphan = E.current, project = '/forgotten-layout/'; f.tab.project = project;
+    const gate = Promise.withResolvers<void>(), job = Ed.jobs.start({ name: 'indexing', owner: project }, () => gate.promise);
+    t.after(() => gate.resolve());
+    const [token, p] = call('frame-layout', f, 4);
+    call('frame-layout-apply!', token, [1, 0, [p[2][0]], false]);
+    await Promise.resolve();
+    assert.deepEqual([Ed.getBuffer(orphan.name) === null, job.state], [true, 'cancelled']);
+    ev('(tab-undo)'); assert.equal(f.tab, parked);
+  });
+
+  await t.test('a one-pane apply never visits unrelated live buffers', t => {
+    const f = frame(t), unrelated = Ed.getBufferCreate('unrelated list tail'), destination = Ed.getBufferCreate('later destination');
+    const [token, p] = call('frame-layout', f, 2), i = E.buffers.indexOf(unrelated);
+    p[2][0][2] = [f.sel, destination, 1, 1, false];
+    let reads = 0;
+    const entry = Object.getOwnPropertyDescriptor(E.buffers, i)!;
+    Object.defineProperty(E.buffers, i, { configurable: true, get() { reads++; return unrelated; } });
+    try { call('frame-layout-apply!', token, p); } finally { Object.defineProperty(E.buffers, i, entry); }
+    assert.equal(reads, 0);
+  });
+
+  await t.test('replacement defers inspecting other Winner trees until after publication', async t => {
+    const other = frame(t); Ed.splitWindow(null, 'right');
+    const f = frame(t); Ed.selectFrame(f);
+    const b = E.current; ev('(tab-new)'); const orphan = E.current;
+    const history = other.tab.winHistory, [token] = call('frame-layout', f, 4);
+    let reads = 0;
+    other.tab.winHistory = new Proxy(history, { get(target, key, receiver) {
+      if (key === '0') reads++; return Reflect.get(target, key, receiver);
+    } });
+    try { call('frame-layout-apply!', token, [1, 0, [[false, 0, [false, b, 1, 1, false]]], L.intern('replace')]); }
+    finally { other.tab.winHistory = history; }
+    assert.equal(reads, 0); await Promise.resolve();
+    assert.equal(Ed.getBuffer(orphan.name), null);
+  });
+
+  await t.test('a cleanup hook can adopt the next orphan before it is killed', async t => {
+    const f = frame(t), b = E.current; ev('(tab-new)'); const first = E.current;
+    ev('(tab-new)'); const adopted = E.current;
+    L.set('first-orphan', first); L.set('adopted-orphan', adopted);
+    ev(`(define (adopt-next)
+          (when (eq? (current-buffer) first-orphan)
+            (remove-hook! 'kill-buffer-hook adopt-next)
+            (set-window-buffer (selected-window) adopted-orphan)))
+        (add-hook! 'kill-buffer-hook adopt-next)`);
+    t.after(() => ev("(remove-hook! 'kill-buffer-hook adopt-next)"));
+    const [token] = call('frame-layout', f, 6);
+    call('frame-layout-apply!', token, [1, 0, [[false, 0, [false, b, 1, 1, false]]], L.intern('replace')]);
+    await Promise.resolve();
+    assert.equal(Ed.getBuffer(first.name), null); assert.equal(E.sel.buffer === adopted, true);
+  });
+
+  await t.test('a comparison preparing its panes owns its snapshot across another frame’s destruction', async t => {
+    frame(t); const other = frame(t);
+    const opening = EdSideDiff.open([{ buffer: E.current }, { name: 'preparing', text: 'snapshot\n' }]);
+    other.destroy();
+    const [, snapshot] = await opening; assert.equal(snapshot.text, 'snapshot\n');
+  });
+
+  await t.test('failed tab creation cannot evict an existing buffer named by Scheme', t => {
+    const f = frame(t), privateBuffer = Ed.getBufferCreate('private user buffer');
+    const generate = L.get('generate-new-buffer-name');
+    ev('(set! generate-new-buffer-name (lambda (name) "private user buffer"))');
+    t.after(() => L.set('generate-new-buffer-name', generate));
+    const [token] = call('frame-layout', f, 4);
+    assert.throws(() => call('%call-with-tab-buffer', token, false, ev('(lambda (b) (error "abort new tab"))')), /abort new tab/);
+    assert.equal(Ed.getBuffer('private user buffer') === privateBuffer, true);
+  });
+
+  for (const change of ['rename', 'edit']) await t.test(`a creation hook can ${change} a failed tab’s buffer without losing it`, t => {
+    frame(t);
+    ev(`(define tab-test-adopted #f)
+        (define (tab-test-adopt-buffer)
+          (remove-hook! 'buffer-list-update-hook tab-test-adopt-buffer)
+          (set! tab-test-adopted (car (reverse (buffer-list))))
+          (with-current-buffer tab-test-adopted
+            ${change === 'rename' ? '(rename-buffer "adopted by hook")' : '(insert "owned text") (set-buffer-modified-p #f)'})
+          (split-window-right))
+        (add-hook! 'buffer-list-update-hook tab-test-adopt-buffer)`);
+    assert.throws(() => ev('(tab-new)'), { kind: 'stale-layout' });
+    const b = L.get('tab-test-adopted');
+    assert.equal(Ed.getBuffer(b.name) === b, true);
   });
 
   await t.test('nested comparison close follows the repaired predecessor, not an adjacent tab or the closed stack', async t => {

@@ -26,7 +26,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const before = new Set(E.buffers);
     call('layout-restore', 'mixed');
     assert.equal(f.tabs.length, 1); assert.equal(f.tab.name, 'restored'); assert.equal(E.current, b);
-    assert.equal(f.sel, Ed.windowList()[1]); assert.equal(b.pt, 5); assert.equal(f.sel.start, 1); assert.equal(f.sel._hs, 2);
+    assert.equal(f.sel, Ed.windowList()[1]); assert.equal(b.pt, 5); assert.equal(Ed.viewStart(f.sel), 1); assert.equal(f.sel._hs, 2);
     assert.deepEqual(Array.from(Ed.windowList(), (w: Edwin) => w.buffer), [other, b]);
     assert.equal(f.wroot.dir, 'h'); assert.equal(f.wroot.children[1], f.sel);
     for (const name of [missing, oldPath, excluded]) assert.ok(E.echo.includes(name), E.echo);
@@ -58,7 +58,7 @@ for (const mode of ['direct', 'gen'] as const) {
     call('layout-restore', 'metadata');
     assert.equal(f.tab.name, 'writing'); assert.equal(f.tab.project, '/work');
     const [a, z] = Ed.windowList(); assert.equal(f.sel, z); assert.equal(z.buffer, b); assert.equal(a.buffer, b);
-    assert.equal(a.pt, 2); assert.equal(a.start, 1); assert.equal(a._hs, 3); assert.equal(b.pt, 4); assert.equal(z.popup, true);
+    assert.equal(a.pt, 2); assert.equal(Ed.viewStart(a), 1); assert.equal(a._hs, 3); assert.equal(b.pt, 4); assert.equal(z.popup, true);
     assert.deepEqual(Array.from(a.prev), [prior]); assert.deepEqual(Array.from(f.tab.buffers), [b, prior]);
   });
   test(`${mode}: restore accepts bounded legacy data with 200 panes`, t => {
@@ -77,6 +77,18 @@ for (const mode of ['direct', 'gen'] as const) {
       assert.throws(() => call(prim, ...args)); assert.equal(EdHost.storage.get(key), before);
     }
   });
+  test(`${mode}: saving refuses oversized and reordered caller snapshots without walking their trees`, async t => {
+    const { f, b } = setup(t), other = Ed.getBufferCreate('comparison target'); other.text = 'compare';
+    await call('diff-buffers', b, other);
+    const [token, p] = call('frame-layout', f, 8);
+    const huge = Array(1025).fill(p[2][0]);
+    Object.defineProperty(huge, 1, { get() { assert.fail('visited oversized caller vector'); } });
+    for (const tabs of [huge, [...p[2]].reverse()]) {
+      assert.throws(() => call('layout-save', 'forged', [token, [1, 0, tabs, false]]),
+        (e: Edwin) => ['invalid-layout', 'wrong-type-argument', 'layout-limit'].includes(e.kind));
+      assert.equal(EdHost.storage.get('edwin:layout:layout-forged'), null);
+    }
+  });
   test(`${mode}: revisiting the original frame does not authorize an earlier layout picker`, async t => {
     const { f, b } = setup(t), other = Ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 40, rows: 20 }), draw() {} } });
     t.after(() => other.destroy()); Ed.selectFrame(f);
@@ -88,16 +100,43 @@ for (const mode of ['direct', 'gen'] as const) {
     await key('RET'); assert.equal(E.mini, null); assert.equal(f.wroot, root);
     assert.match(E.echo, /changed|stale/i);
   });
-  test(`${mode}: a selected legacy target killed and recreated during the picker cannot be installed`, async t => {
+  for (const existing of [false, true]) test(`${mode}: a selected legacy target replaced during the picker (${existing ? 'renamed' : 'created'}) cannot be installed`, async t => {
     const { f, b } = setup(t), gone = Ed.getBufferCreate('picker-doomed-' + mode), root = f.wroot;
+    const alternate = existing && Ed.getBufferCreate('alternate');
     raw('doomed', [tab(leaf(gone.name))]); b.pt = 3;
     const key = async (k: string) => { Ed.feedKey(k, true); await Ed.whenIdle(); };
     await key('<cmd:layout-restore>'); assert.match(E.mini.prompt, /Restore layout/);
     for (const k of 'doomed') await key(k);
-    call('kill-buffer', gone); const impostor = Ed.getBufferCreate(gone.name); await key('RET');
-    assert.equal(f.wroot, root); assert.equal(E.current, b); assert.equal(b.pt, 3);
+    call('kill-buffer', gone);
+    if (alternate) L.evalText(`(with-current-buffer "alternate" (rename-buffer ${JSON.stringify(gone.name)}))`);
+    const impostor = alternate || Ed.getBufferCreate(gone.name);
+    assert.equal(Ed.getBuffer(gone.name), impostor); await key('RET');
+    assert.ok(f.wroot === root, 'picker installed the replacement buffer'); assert.equal(E.current, b); assert.equal(b.pt, 3);
     assert.notEqual(f.sel.buffer, impostor);
     assert.ok(!E.buffers.includes(gone)); assert.ok(E.echo.includes(gone.name), E.echo);
+  });
+  test(`${mode}: a different runtime cannot resolve a private draft even with identical name and numeric ID`, async () => {
+    const [a, b] = [freshFrame(mode), freshFrame(mode)], key = 'edwin:layout:layout-foreign';
+    const drafts = [];
+    for (const ctx of [a, b]) {
+      ctx.Ed.boot({ host: ctx.EdHost }); await ctx.Ed.whenIdle();
+      const draft = ctx.Ed.getBufferCreate('foreign draft'); drafts.push(draft);
+      ctx.Ed.setWindowBuffer(draft); ctx.L.call('layout-save', ['foreign']);
+    }
+    assert.equal(drafts[0].id, drafts[1].id);
+    b.EdHost.storage.set(key, a.EdHost.storage.get(key)); const scratch = b.Ed.getBuffer('*scratch*'); b.Ed.setWindowBuffer(scratch);
+    assert.throws(() => b.L.call('layout-restore', ['foreign']), /foreign draft/);
+    assert.equal(b.Ed.E.current, scratch);
+  });
+  for (const where of ['pane', 'previous', 'history']) test(`${mode}: restore refuses a retargeted file in ${where} before publication`, t => {
+    const { f, b } = setup(t), file = Ed.getBufferCreate('retarget-' + where + mode), path = '/original/' + file.name;
+    Ed.retargetLocalFile(file, path);
+    const ref = { kind: 'file', name: path }, root = where === 'pane' ? leaf(path, 'file') : leaf(b.name);
+    raw('retarget', [{ ...tab({ ...root, previous: where === 'previous' ? [ref] : [] }), history: where === 'history' ? [ref] : [] }]);
+    const [token] = call('saved-layout--capture'), data = call('%saved-layout-read', 'retarget', token), tree = f.wroot;
+    Ed.retargetLocalFile(file, '/changed');
+    assert.throws(() => call('saved-layout--install', token, data), /original\//);
+    assert.equal(f.wroot, tree); assert.equal(E.current, b);
   });
   test(`${mode}: a current-process save keeps the identity of a private draft, not its reused name`, t => {
     const { f, b } = setup(t), gone = Ed.getBufferCreate('reused private name-' + mode), name = gone.name;
@@ -107,6 +146,26 @@ for (const mode of ['direct', 'gen'] as const) {
     const selected = f.sel;
     assert.throws(() => call('layout-restore', 'saved-draft'), /reused private name/);
     assert.equal(f.sel, selected); assert.equal(E.current, b);
+  });
+  for (const action of ['split', 'save']) test(`${mode}: refused session survives idle suspend until a user ${action}`, async t => {
+    setup(t); const key = 'edwin:layout:session-local', original = JSON.stringify({ version: 1, selected: 0, tabs: [tab(leaf('/missing', 'file'))] });
+    L.set('layout-restore-last-session', true); t.after(() => L.set('layout-restore-last-session', false));
+    EdHost.storage.set(key, original); assert.equal(await Ed.layouts.start(), false);
+    Ed.feedKey('<cmd:forward-char>', true); await Ed.whenIdle();
+    EdHost.suspend(); assert.equal(EdHost.storage.get(key), original);
+    if (action === 'save') call('layout-save', 'keep-this');
+    else { Ed.feedKey('<cmd:split-window-right>', true); await Ed.whenIdle(); }
+    EdHost.suspend();
+    const saved = JSON.parse(EdHost.storage.get(key));
+    assert.equal(saved.tabs[0].root.split ?? null, action === 'split' ? 'h' : null);
+    assert.equal(saved.version, 2);
+  });
+  test(`${mode}: a primary session labeled for a different source isn't overwritten on exit`, async t => {
+    setup(t); const key = 'edwin:layout:session-local';
+    const text = JSON.stringify({ version: 1, source: 'other', selected: 0, tabs: [tab(leaf('*scratch*'))] });
+    EdHost.storage.set(key, text); L.set('layout-restore-last-session', true);
+    t.after(() => L.set('layout-restore-last-session', false));
+    assert.equal(await Ed.layouts.start(), false); EdHost.suspend(); assert.equal(EdHost.storage.get(key), text);
   });
   test(`${mode}: suspend and synchronous session restore isolate owners and prune unavailable buffers`, async t => {
     const { f, b } = setup(t), vanished = Ed.getBufferCreate('lost session-' + mode), right = Ed.splitWindow(f.sel, 'right');
