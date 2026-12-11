@@ -16,7 +16,8 @@ import type { FakeProc } from './fake-proc.mts';
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: { truename: (p: string) => string; [k: string]: unknown } };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const Ed: Edwin = loadEdwin(host, { mode });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -60,6 +61,8 @@ beforeEach(async () => {
 });
 
 const realTimeout = setTimeout;
+// Mock only product deadlines and debounce, not the backend input turns used by every page.
+host.idle = f => realTimeout(f, 0);
 const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await until(() => E.running === 0, 'the command to end'); await Ed.whenIdle(); };
@@ -117,14 +120,13 @@ process.stdin.on('end', () => process.exit(1));
 const script = path.join(tmp, 'fake-server.cjs');
 fs.writeFileSync(script, FAKE);
 let logs = 0;
-function fake(caps: Record<string, unknown> = { documentSymbolProvider: true, workspaceSymbolProvider: true }) {
+function fake(caps: Record<string, unknown> = { documentSymbolProvider: true, workspaceSymbolProvider: true }, modes = 'fake-mode') {
   const log = path.join(tmp, `log-${++logs}`), answers = path.join(tmp, `answers-${logs}.json`);
   fs.writeFileSync(log, ''); fs.writeFileSync(answers, '{}');
   const argv = [process.execPath, script, log, answers, JSON.stringify(caps)];
-  L.evalText(`(define-language-server 'fake :modes '(fake-mode) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')}))`);
   const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => { const k = l.indexOf(' '); return { method: l.slice(0, k), rest: l.slice(k + 1) }; });
   const of = (method: string) => lines().filter(l => l.method === method).map(l => JSON.parse(l.rest));
-  /* written whole, then renamed: the stand-in may read it while the suite writes */
+  L.evalText(`(define-language-server 'fake :modes '(${modes}) :command (list ${argv.map(a => JSON.stringify(a)).join(' ')}))`);
   const answer = (a: Record<string, unknown>) => { fs.writeFileSync(answers + '.new', JSON.stringify(a)); fs.renameSync(answers + '.new', answers); };
   const conn = () => Ed.lsp.sessions().find((s: Edwin) => s.argv[2] === log).conn;
   const release = () => conn().notify('test/release');
@@ -229,7 +231,7 @@ test("SymbolInformation: those of this file, named under their container; anothe
   assert.equal(a.pt, 0);
 });
 
-test("consult-imenu falls back to the buffer's own definitions: no server, no capability (not asked), a server not yet running (not asked), an error, no answer in time, no symbol of this file, the text changed while asked", { timeout: 30_000 }, async t => {
+test("consult-imenu falls back for absent/starting servers, absent capability, errors, timeouts and empty answers; an edit while asked drops the command", { timeout: 30_000 }, async t => {
   const own = async (what: string) => {
     const { cands } = await picker('Go to definition: ');
     assert.deepEqual(cands, ['Alpha', 'Beta'], what);
@@ -288,8 +290,12 @@ test("consult-imenu falls back to the buffer's own definitions: no server, no ca
   mx('consult-imenu');
   await until(() => f.of('textDocument/documentSymbol').length === n + 1, 'the request');
   a.pt = 0; Ed.insertText(a, 'y');
+  Ed.message('Newer editor status');
   f.release();
-  await own('changed');
+  await done();
+  assert.equal(E.mini, null, 'neither server places nor local fallback after an edit');
+  assert.equal(a.pt, 1);
+  assert.equal(E.echo, 'Newer editor status');
   /* unchanged, the server's */
   f.answer({ 'textDocument/documentSymbol': { result } });
   mx('consult-imenu');
@@ -346,6 +352,16 @@ test('consult-imenu: at most 5000 symbols, children followed 32 levels down', as
   assert.equal(cands[4999], 's4999');
   Ed.feedKey('C-g'); await done();
   assert.equal(a.pt, 0);
+});
+
+test('document symbols from interleaved pages form one text-ordered searchable picker', async () => {
+  const f = fake(), a = await open(project('interleaved', { 'a.fake': 'row\n'.repeat(32) })['a.fake']);
+  const order = Array.from({ length: 32 }, (_, i) => (15 - i % 16) * 2 + (i < 16 ? 1 : 0));
+  f.answer({ 'textDocument/documentSymbol': { result: order.map(i => docSym(`row${i}`, 12, i, 1)) } });
+  mx('consult-imenu');
+  assert.deepEqual((await picker('Go to symbol: ')).cands, Array.from({ length: 32 }, (_, i) => `row${i}`));
+  type('row28'); Ed.feedKey('RET'); await done();
+  assert.equal(a.pt, 28 * 4 + 1);
 });
 
 test('names cut at 200 characters, containers at 80, a name under others past 200 keeping its end', async () => {
@@ -564,6 +580,118 @@ test('consult-eglot-symbols: no server, a server with no workspaceSymbolProvider
   assert.equal(current(), a);
   await keys('M-,');
   assert.equal(E.echo, 'At the start of the xref history', 'no place recorded for a visit that failed');
+});
+
+test('a document symbol cursor counts malformed nested wire nodes against each page, without losing the next sibling', async () => {
+  const f = fake();
+  await open(project('symbol-pages', { 'a.fake': 'abc\n' })['a.fake']);
+  const children = [...Array(30).fill(null), docSym('last', 12, 0, 1)];
+  f.answer({ 'textDocument/documentSymbol': { result: [docSym('root', 5, 0, 0, children), docSym('sibling', 5, 0, 2)] } });
+  const doc = L.call('document-ref', [current()]);
+  const request = (kind: string, arg: unknown) => Ed.callWithEditorIO(L.intern('language-request'), [doc, L.intern(kind), arg]);
+  const page = await request('documentSymbol', []);
+  assert.deepEqual(page[1].map((r: string[]) => r[0]), ['root']);
+  const middle = await request('next', page[2]);
+  assert.deepEqual(middle[1].map((r: string[]) => r[0]), ['root.last']);
+  const last = await request('next', middle[2]);
+  assert.deepEqual(last[1].map((r: string[]) => r[0]), ['sibling']);
+  assert.equal(last[2], false);
+  assert.equal(f.of('textDocument/documentSymbol').length, 1);
+});
+
+for (const workspace of [false, true]) {
+  test(`RET cannot use a ${workspace ? 'workspace' : 'document'} symbol after closing and reopening the same URI`, async () => {
+    const f = fake(), pr = project('stale-symbol-' + workspace, { 'a.fake': OWN, 'keep.fake': 'sibling\n' });
+    await open(pr['keep.fake']);
+    const a = await open(pr['a.fake']), window = E.sel;
+    f.answer({ 'workspace/symbol': { result: [symInfo('alpha', 12, uri(pr['keep.fake']), 0, 0)] },
+      'textDocument/documentSymbol': { result: [docSym('alpha', 12, 2, 0)] } });
+    mx(workspace ? 'consult-eglot-symbols' : 'consult-imenu');
+    await picker(workspace ? 'Workspace symbol: ' : 'Go to symbol: ');
+    if (workspace) { type('a'); await until(() => Ed.miniCandidates(true).includes('alpha'), 'workspace row'); }
+    L.evalText(`(with-current-buffer (get-buffer ${JSON.stringify(a.name)}) (eglot-mode 0) (eglot-mode 1))`);
+    await until(() => f.of('textDocument/didOpen').filter(d => d.textDocument.uri === uri(pr['a.fake'])).length === 2, 'same URI reopened');
+    a.pt = 1;
+    Ed.feedKey('RET'); await done();
+    assert.equal(current(), a); assert.equal(E.sel, window); assert.equal(a.pt, 1);
+    assert.equal(a.text, OWN); assert.equal(a.modified, false);
+  });
+}
+
+test('a workspace row refuses a changed open destination without switching windows or recording a jump', async () => {
+  const f = fake(), pr = project('changed-row', { 'a.fake': 'origin\n', 'b.fake': 'destination\n' });
+  const b = await open(pr['b.fake']), a = await open(pr['a.fake']), window = E.sel;
+  f.answer({ 'workspace/symbol': { result: [symInfo('target', 12, uri(pr['b.fake']), 0, 0)] } });
+  mx('consult-eglot-symbols'); await picker('Workspace symbol: '); type('t');
+  await until(() => Ed.miniCandidates(true).includes('target'), 'target shown');
+  Ed.applyOps(b, [[0, 0, 'old ']]); const pt = a.pt, history = L.get('xref--history');
+  Ed.feedKey('RET'); await done();
+  assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(a.pt, pt);
+  assert.equal(L.get('xref--history'), history); assert.equal(fs.readFileSync(pr['b.fake'], 'utf8'), 'destination\n');
+});
+
+test('document symbols in a fence validate both endpoints of the selection and enclosing range; stale preview cannot move point', async () => {
+  const f = fake(undefined, 'typescript-mode markdown-mode'), pr = project('fence-symbol', { 'note.md': 'note\n  ```typescript\n  ab\n  cd\n  ```\n' });
+  const a = await open(pr['note.md']); a.pt = a.text.indexOf('cd');
+  L.call('eglot-mode', [1]);
+  await until(() => f.of('textDocument/didOpen').some(d => d.textDocument.languageId === 'typescript'), 'fence opened');
+  const result = [
+    { name: 'good', kind: 12, range: range(0, 0, 1, 2), selectionRange: range(0, 1, 0, 2) },
+    { name: 'leaks', kind: 12, range: range(0, 0, 8, 0), selectionRange: range(0, 1, 0, 2) },
+    { name: 'not enclosed', kind: 12, range: range(1, 0, 1, 2), selectionRange: range(0, 1, 0, 2) },
+  ];
+  f.answer({ 'textDocument/documentSymbol': { result } });
+  mx('consult-imenu');
+  assert.deepEqual((await picker('Go to symbol: ')).cands, ['good']);
+  const close = a.text.lastIndexOf('```'); Ed.applyOps(a, [[close, 3, '~~~']]);
+  a.pt = 1;
+  Ed.feedKey('C-g'); await done();
+  assert.equal(a.pt, 1, 'no preview restoration to a retired fence');
+});
+
+// EDWIN_TEST_MODE=direct|gen SYMBOL_BENCH=1 node --test --test-name-pattern='symbol picker p95' test/lsp-symbols.test.mts
+test('symbol picker p95', { skip: !process.env.SYMBOL_BENCH }, async () => {
+  const f = fake(), pr = project('bench-symbol', { 'a.fake': 'alpha\n'.repeat(10_000) });
+  await open(pr['a.fake']);
+  Ed.lsp.timing.symbols = 0; // include one debounce turn but not the user's configured pause
+  const names = Array.from({ length: 16 }, (_, i) => `alpha${i}`);
+  f.answer({ 'textDocument/documentSymbol': { result: names.map((name, i) => docSym(name, 12, 600 * i, 0)) },
+    'workspace/symbol': { result: names.map((name, i) => symInfo(name, 12, uri(pr['a.fake']), 600 * i, 0)) } });
+  let published: ((t: number) => void) | null = null, pageStart = 0;
+  const original = [Ed.lsp.documentAt, Ed.lsp.documentIfReady];
+  for (const [i, key] of ['documentAt', 'documentIfReady'].entries()) Ed.lsp[key] = (...args: unknown[]) => {
+    const pin = original[i](...args), request = pin.request;
+    pin.request = async (...params: unknown[]) => {
+      const pages = await request.apply(pin, params), pull = pages.pull;
+      pages.pull = (budget: number) => { pageStart = performance.now(); return pull.call(pages, budget); };
+      return pages;
+    };
+    return pin;
+  };
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 40 }), draw() {
+    if (published && E.mini?.cache?.includes(names[15])) { published(performance.now()); published = null; }
+  } } });
+  frame.focused = true;
+  try {
+    const b = L.call('find-file', [pr['a.fake']]); b.pt = 1;
+    for (const workspace of [false, true]) {
+      const name = workspace ? 'consult-eglot-symbols' : 'consult-imenu', times: number[][] = [];
+      for (let n = -4; n < 21; n++) {
+        if (workspace) { mx(name); await Ed.whenIdle(); assert.equal(E.mini?.prompt, 'Workspace symbol: '); }
+        const drawn = new Promise<number>(resolve => { published = resolve; }), start = performance.now();
+        if (workspace) type('a'); else mx(name);
+        const dispatch = new Promise<number>(resolve => process.nextTick(() => resolve(performance.now())));
+        const end = await drawn;
+        const turn = await dispatch;
+        assert.ok(pageStart > start && pageStart < end);
+        if (n >= 0) times.push([Math.min(end, turn) - start, end - pageStart, end - start]);
+        assert.deepEqual(Ed.miniCandidates(true), names);
+        Ed.feedKey('C-g'); await Ed.whenIdle(); assert.equal(b.pt, 1);
+      }
+      console.log(`${mode} ${name} dispatch / page-to-model / key-to-model p95 ms:`,
+        times[0].map((_, i) => times.map(row => row[i]).sort((a, b) => a - b)[19].toFixed(3)).join(' / '));
+    }
+  } finally { [Ed.lsp.documentAt, Ed.lsp.documentIfReady] = original; frame.destroy(); }
 });
 
 test('SPC p s is consult-eglot-symbols, and the desktop-only stub is gone', async () => {

@@ -1998,7 +1998,7 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
-  callWithEditorIO(proc: SchemeValue, args: SchemeValue[]): Promise<SchemeValue>;
+  callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'background'): Promise<SchemeValue>;
   blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): SchemeProcedure;
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
@@ -2128,6 +2128,7 @@ interface EdApi {
   syntax: EdSyntaxApi;
   /* set by lsp.ts */
   lsp: EdLspApi;
+  languageDocument(pin: EdLanguageDocument): SchemeValue;
 }
 
 /* ---------- editor: compile (compile.ts) ---------- */
@@ -3149,13 +3150,19 @@ interface LspSession {
   /* the server's settings for this root (null: none) */
   readonly settings: unknown;
 }
+interface EdLanguageChunk { rows: SchemeValue[]; more: boolean; extra?: SchemeValue[] }
+interface EdLanguagePages { pull(budget: number): EdLanguageChunk | false }
+type EdLanguageWait = <T>(work: Promise<T>, cancel?: () => void) => Promise<T>;
 interface EdLanguageDocument {
   current(): boolean;
-  request(kind: string): Promise<unknown>;
-  decode(kind: string, raw: unknown[], start: number, end: number, seen: Set<string>, cursor: SchemeValue): SchemeValue;
+  atPoint(): boolean;
+  supports(kind: string, required?: boolean): boolean;
+  request(kind: string, args: SchemeValue[], wait: EdLanguageWait): Promise<EdLanguagePages | undefined>;
+  bind(page: SchemeValue[]): void;
 }
 interface EdLspApi {
   documentAt(b: EdBuffer, offset: number): EdLanguageDocument;
+  documentIfReady(b: EdBuffer): EdLanguageDocument | false;
   prepareDocument(turn: () => Promise<void>): Promise<(() => boolean) | false>;
   /* the bounds in ms (and restartMax, a count); the suites shorten them */
   timing: { connect: number; shutdown: number; exitWait: number; killWait: number; restartDelay: number; restartMax: number; healthy: number; idle: number; change: number; request: number; eldoc: number; diagnostics: number; completion: number; symbols: number };

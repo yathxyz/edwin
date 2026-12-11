@@ -17,7 +17,8 @@ import type { FakeProc } from './fake-proc.mts';
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
+const Ed: Edwin = loadEdwin(host, { mode });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -49,6 +50,7 @@ beforeEach(async () => {
 });
 
 const realTimeout = setTimeout;
+host.idle = f => realTimeout(f, 0); // Keep real editor turns while the tests advance debounce and RPC deadlines.
 const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async (cond: () => unknown, what: string, ms = 8000) => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 /* KEYS typed, then the command loop idle again (K waiting on its server holds it until it ends). */
@@ -205,10 +207,15 @@ test('K: the hover at point in the echo area, at a UTF-16 position after the pen
 test('K where the server gives no hover says so and asks nothing; K with no server is evil-lookup', async () => {
   const f = fake({ signatureHelpProvider: {} });
   const pr = project('nohover', { 'a.fake': 'x\n' });
-  await open(pr['a.fake']);
+  const b = await open(pr['a.fake']);
+  const windows = Ed.windowList().slice(), version = b.ver, point = b.pt;
   await keys('K');
   assert.equal(E.echo, 'fake gives no hover documentation');
   assert.equal(f.of('textDocument/hover').length, 0);
+  assert.equal(b.ver, version); assert.equal(b.pt, point);
+  assert.equal(E.current, b); assert.deepEqual(Ed.windowList(), windows);
+  assert.equal(fs.readFileSync(pr['a.fake'], 'utf8'), 'x\n');
+  assert.equal(f.of('textDocument/didSave').length, 0);
   const t = L.call('find-file', [path.join(pr.dir, 'plain.txt')]) as Buf;
   Ed.insertText(t, 'zzqq');
   t.pt = 1;
@@ -240,6 +247,41 @@ test('K on a server that does not answer: C-g quits and cancels the request; pas
   await until(() => f.cancels().length === 2, 'the timed-out request cancelled');
   await keys('l');
   assert.equal(a.pt, 1, 'keys work again');
+});
+
+for (const change of ['edit', 'reopen']) {
+  test(`K discards a late hover after ${change}, even with identical bytes and point`, async () => {
+    const f = fake(), p = project(`late-${change}`, { 'a.fake': 'same text\n' })['a.fake'];
+    let b = await open(p);
+    f.answer({ 'textDocument/hover': 'hang' });
+    Ed.feedKey('K');
+    await until(() => f.ids('textDocument/hover').length, 'held hover');
+    if (change === 'edit') {
+      Ed.applyOps(b, [[0, 0, 'x']]); Ed.applyOps(b, [[0, 1, '']]);
+    } else {
+      L.call('kill-buffer', [b]);
+      const reopened = L.call('find-file', [p]);
+      assert.notEqual(reopened, b);
+      b = reopened;
+      await Ed.lsp.ready(Ed.lsp.sessionOf(b));
+    }
+    b.pt = 0;
+    Ed.message('New owner of the echo area');
+    const logged = messages(), windows = Ed.windowList().slice(), ver = b.ver;
+    await f.reply(f.ids('textDocument/hover')[0], { contents: 'old answer' });
+    await Ed.whenIdle();
+    assert.equal(E.echo, 'New owner of the echo area'); assert.equal(messages(), logged);
+    assert.deepEqual(Ed.windowList(), windows); assert.equal(E.current, b);
+    assert.equal(b.ver, ver); assert.equal(b.pt, 0);
+    assert.equal(b.text, fs.readFileSync(p, 'utf8')); assert.equal(f.of('textDocument/didSave').length, 0);
+  });
+}
+
+test('one echo can consume hover parts on later pages, stopping at its display bound', async () => {
+  const f = fake(); await open(project('pages', { 'a.fake': 'x' })['a.fake']);
+  f.answer(hover([...Array(32).fill({ value: 7 }), 'next page', 'x'.repeat(5000), 'never shown']));
+  await keys('K');
+  assert.equal(E.echo, 'next page\n\n' + 'x'.repeat(4096 - 11) + '…');
 });
 
 test('typing: one signature request once the keys stop, shown with its active parameter, not logged; shown again after each key until the next answer', { timeout: 30_000 }, async t => {
@@ -341,6 +383,42 @@ test('requests cancelled on movement: point moved while the answer is on its way
   assert.deepEqual(f.cancels(), f.ids('textDocument/signatureHelp'));
 });
 
+test('C-g still reaches the command loop while an idle RPC is held, and leaves no signature pending', async t => {
+  const f = fake(), method = 'textDocument/signatureHelp';
+  const b = await open(project('idle-quit', { 'a.fake': 'abc\n' })['a.fake']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.answer({ [method]: 'hang' });
+  await keys('A');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
+  await until(() => f.ids(method).length === 1, 'held idle RPC');
+  const version = b.ver, point = b.pt;
+  await keys('C-g');
+  assert.equal(E.echo, 'Quit');
+  await until(() => f.cancels().includes(f.ids(method)[0]), 'the idle owner cancelled');
+  t.mock.timers.tick(Ed.lsp.timing.eldoc);
+  await f.reply(f.ids(method)[0], SIG);
+  assert.equal(E.echo, 'Quit'); assert.equal(f.ids(method).length, 1);
+  assert.equal(b.ver, version); assert.equal(b.pt, point);
+});
+
+test('an active signature takes the diagnostic echo; an empty fresh signature gives it back', async () => {
+  const f = fake(), method = 'textDocument/signatureHelp';
+  const b = await open(project('priority', { 'a.fake': 'abc\n' })['a.fake']);
+  Ed.lsp.timing.diagnostics = 0;
+  const conn = Ed.lsp.sessionOf(b).conn;
+  conn.notify('test/send', { jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: {
+    uri: Ed.lsp.uri(b.file), diagnostics: [{ range: { start: { line: 0, character: 0 },
+      end: { line: 0, character: 3 } }, message: 'problem', severity: 1 }],
+  } });
+  f.answer({ [method]: { result: SIG } });
+  await keys('i');
+  await until(() => E.echo === 'error: problem', 'diagnostic pending signature');
+  await until(() => E.echo === 'add(a: int, ‹b: int›) -> int', 'signature above diagnostic');
+  f.answer({ [method]: { result: null } });
+  await keys('<right>');
+  await until(() => E.echo === 'error: problem', 'diagnostic restored without another key');
+});
+
 test('a request waiting while the minibuffer is open or a message shows: its answer leaves them', { timeout: 30_000 }, async t => {
   const f = fake();
   await open(project('mini', { 'a.fake': 'abc\n' })['a.fake']);
@@ -387,6 +465,43 @@ test('no signature help: typing asks nothing; the session shut down while a requ
   assert.equal(g.ids('textDocument/signatureHelp').length, 1);
   assert.equal(E.echo, '');
   assert.equal(proc.running().length, 1, 'only the first project\'s server runs');
+});
+
+// EDWIN_ELDOC_BENCH=1 EDWIN_TEST_MODE=gen node --test --test-name-pattern='eldoc latency' test/lsp-eldoc.test.mts
+test('eldoc latency (stdio child, idle signature debounce at zero)', { skip: !process.env.EDWIN_ELDOC_BENCH }, async t => {
+  const f = fake();
+  let expect = '', published = 0;
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 40 }), draw(model: Edwin) {
+    if (!published && expect && E.echo === expect && model.lines.at(-1).some((cell: { text: string }) => cell.text.includes(expect)))
+      published = performance.now();
+  } } });
+  frame.focused = true;
+  t.after(() => frame.destroy());
+  await open(project('bench', { 'a.fake': 'fun(a,b)\n' })['a.fake']);
+  Ed.lsp.timing.eldoc = 0;
+  const hoverKeyMs: number[] = [], hoverMs: number[] = [], keyMs: number[] = [], publicationMs: number[] = [];
+  for (let i = -4; i < 31; i++) {
+    expect = `doc${i}`; published = 0;
+    f.answer(hover(expect));
+    const start = performance.now(); Ed.feedKey('K', true);
+    // Sample after dispatch microtasks, before the next timer or child-pipe callback.
+    const turn = new Promise<number>(resolve => process.nextTick(() => resolve(performance.now())));
+    await Ed.whenIdle();
+    assert.ok(published >= start, `hover not drawn: ${E.echo}`);
+    if (i >= 0) { hoverKeyMs.push((await turn) - start); hoverMs.push(published - start); }
+  }
+  await keys('A');
+  for (let i = -4; i < 31; i++) {
+    const label = `call${i}(x)`;
+    expect = label; published = 0;
+    f.answer({ 'textDocument/signatureHelp': { result: { signatures: [{ label }] } } });
+    const start = performance.now(); Ed.feedKey('x', true); await Ed.whenIdle();
+    const keyEnd = performance.now();
+    await until(() => published >= start, `signature ${label} drawn`);
+    if (i >= 0) { keyMs.push(keyEnd - start); publicationMs.push(published - start); }
+  }
+  const p95 = (xs: number[]) => xs.sort((a, b) => a - b)[Math.ceil(.95 * xs.length) - 1].toFixed(3);
+  console.log(`${mode} p95 ms (31 samples): hover dispatch ${p95(hoverKeyMs)}, key-to-hover ${p95(hoverMs)}, insert ${p95(keyMs)}, key-to-signature ${p95(publicationMs)}`);
 });
 
 test('nil: K on a builtin shows its documentation', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL names no nil' }, async () => {

@@ -4560,7 +4560,7 @@ const listDisplayCommands = new Set(`excerpt-list-go-to-origin excerpt-list-load
   query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
   eglot-mode eglot-stderr-buffer eglot-shutdown-all eglot-rename eglot-code-actions eglot-code-action-quickfix
   eglot-code-action-organize-imports eglot-format-buffer eglot-format-region flymake-show-buffer-diagnostics
-  flymake-show-project-diagnostics consult-eglot-symbols consult-imenu format-buffer
+  flymake-show-project-diagnostics flymake-goto-next-error flymake-goto-prev-error consult-eglot-symbols consult-imenu format-buffer
   eglot-find-implementation eglot-find-typeDefinition eglot-find-declaration evil-lookup
   evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state evil-normal-state evil-emacs-state
   evil-visual-insert evil-visual-append evil-yank evil-yank-line evil-yank-whole-lines
@@ -5432,17 +5432,19 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
   threads.add(thread);
   try { return L.callProc(f, args); } finally { threads.delete(thread); }
 }
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean): Promise<SchemeValue> {
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background'): Promise<SchemeValue> {
   const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
   state.canSuspend = canWait;
   state.slicesOnly = !canWait;
   let value: unknown, rejected = false;
   // Avoid a timer turn in ordinary commands. Once a command is long enough to
   // notice, check for keyboard input frequently until it returns.
-  if (S.mode === 'gen') state.sliceEnd = performance.now() + 64;
-  const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
-  const check = pendingFenceInput(), input = commandInput;
-  const replay = inBufferEditPlan() ? editReplay : undefined;
+  if (S.mode === 'gen') state.sliceEnd = performance.now() + (owner ? 8 : 64);
+  // An idle read owns its document lease, not the command that happened to be
+  // waiting when its timer fired. Never lend it that command's replay authority.
+  const target = !owner && inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
+  const check = owner ? null : pendingFenceInput(), input = owner ? undefined : commandInput;
+  const replay = !owner && inBufferEditPlan() ? editReplay : undefined;
   replay?.threads.add(state);
   let resumed = false, inputFailure: unknown;
   for (;;) {
@@ -5474,25 +5476,25 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     }
     if (step.value === S.PREEMPT) {
       await yieldCommand();
-      value = inputFailure || (input && !input()) ? undefined : takeCommandInterrupt(state);
+      value = owner || inputFailure || (input && !input()) ? undefined : takeCommandInterrupt(state);
       rejected = value !== undefined;
       // Another input opportunity within two 60 Hz frames, without paying a
       // host timer turn every 8 ms for the rest of a long calculation.
-      state.sliceEnd = performance.now() + 32;
+      state.sliceEnd = performance.now() + (owner ? 8 : 32);
     } else if (step.value instanceof S.Block) {
       if (!canWait) {
         value = new SchemeError('cannot-block', `Cannot wait here for ${step.value.what ?? 'this operation'}`, []);
         rejected = true;
         continue;
       }
-      try { value = await waitForCommand(step.value.promise, state, input); rejected = false; }
+      try { value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false; }
       catch (error) { value = error; rejected = true; }
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
 /* Only a host that owns the wait starts a new thread. */
-function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
-  return runCooperativeCommand(L.toFn(proc), args, true);
+function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'background') {
+  return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
 async function callInteractively(cmd: SchemeValue) {

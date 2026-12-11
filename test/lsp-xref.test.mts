@@ -770,6 +770,31 @@ test('document-ref validates whole accessible one-based gaps and pins the suppli
   assert.deepEqual([a.pt, a.ver, a.text], [0, before, 'ab😀\r\nend']);
 });
 
+test('cancelling an owned language read cancels its RPC without taking the foreground quit or editing its document', async () => {
+  const f = fake(), p = project('owned-read', { 'owned.fake': 'before\n' });
+  const b = await open(p['owned.fake']), point = b.pt, version = b.ver;
+  f.answer({ [REFERENCES]: 'hang', [DEFINITION]: 'hang' });
+  L.evalText(`(define owned-task (%language-task))
+              (define owned-doc (document-ref (current-buffer)))
+              (define (owned-read) (language-request owned-doc 'references (vector owned-task)))`);
+  const answer = Ed.callWithEditorIO(L.get('owned-read'), [], 'background');
+  await until(() => f.of(REFERENCES).length === 1, 'owned read sent');
+  feed('g d');
+  await until(() => f.of(DEFINITION).length === 1, 'foreground read sent');
+  Ed.feedKey('C-g', true);
+  await done();
+  await until(() => f.of('$/cancelRequest').length === 1, 'foreground RPC cancelled');
+  L.evalText('(%language-cancel! owned-task)');
+  assert.equal(await answer, false);
+  await until(() => f.of('$/cancelRequest').length === 2, 'owned RPC cancelled');
+  const [foreground, background] = f.of('$/cancelRequest');
+  assert.ok(foreground.id > background.id, 'C-g belonged to the later foreground call, not the idle read');
+  assert.equal(E.current, b);
+  assert.deepEqual([b.ver, b.pt, b.text], [version, point, 'before\n']);
+  assert.equal(await Ed.callWithEditorIO(L.get('owned-read'), [], 'background'), false);
+  assert.equal(f.of(REFERENCES).length, 1, 'a retired task cannot start another RPC');
+});
+
 test('5,000 references over 10,000 lines: bounded first and next pages; a stale continuation publishes nothing', async () => {
   const text = Array.from({ length: 10_000 }, (_, i) => `here ${i}`).join('\n');
   const f = fake(), p = project('paged-references', { 'big.fake': text });

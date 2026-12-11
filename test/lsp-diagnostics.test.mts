@@ -34,7 +34,8 @@ host.files = {
   },
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],
+  list: () => [] as string[], truename: (p: string) => fs.existsSync(p) ? fs.realpathSync(p) : p,
+  label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 after(async () => {
@@ -323,6 +324,79 @@ test('flymake-show-project-diagnostics lists every file the server published for
   assert.match(E.echo, /\(2 of 2\) error: in b/);
 });
 
+test('a listed symlink cannot authorize a different in-project destination, even by RET; stepping refuses transactionally', async () => {
+  const f = fake(), pr = project('retarget', { 'a.fake': 'origin\n', 'b.fake': 'first\n', 'c.fake': 'second\n' });
+  const alias = path.join(pr.dir, 'alias.fake');
+  fs.symlinkSync(pr['b.fake'], alias);
+  f.publish([{ uri: Ed.lsp.uri(alias), diagnostics: [diag(0, 0, 0, 1, 'first target')] }]);
+  const b = await open(pr['a.fake']);
+  await Ed.lsp.sessionOf(b).conn.request('test/barrier');
+  await mx('flymake-show-project-diagnostics');
+  const list = E.current, window = E.sel, pt = list.pt, windows = Ed.windowList().length;
+  assert.match(list.text, /first target/);
+  fs.unlinkSync(alias); fs.symlinkSync(pr['c.fake'], alias);
+  for (const k of ['o', 'RET', 'M-g n', 'M-g n']) {
+    await keys(k);
+    assert.match(E.echo, /target changed/);
+    assert.equal(E.current, list); assert.equal(E.sel, window); assert.equal(list.pt, pt);
+    assert.equal(Ed.windowList().length, windows);
+    assert.equal(L.evalText('next-error--index'), false);
+    assert.ok(!E.buffers.some((b: Buf) => b.file === alias || b.file === pr['c.fake']));
+  }
+});
+
+test('source next/previous seek past a page without first showing a list, and refuse at its ends', async () => {
+  const f = fake(), pr = project('source-steps', { 'a.fake': 'abc\n'.repeat(43) });
+  f.publish([{ diagnostics: Array.from({ length: 40 }, (_, i) => diag(i, 1, i, 2, `problem ${i}`)) }]);
+  const b = await open(pr['a.fake']);
+  await until(() => Ed.lsp.diagnostics(b).length === 40, 'step diagnostics');
+  b.pt = 4 * 31 + 1;
+  const window = E.sel, buffers = E.buffers.length;
+  await mx('flymake-goto-next-error'); assert.equal(b.pt, 4 * 32 + 1, E.echo);
+  await mx('flymake-goto-prev-error'); assert.equal(b.pt, 4 * 31 + 1, E.echo);
+  b.pt = 1;
+  await mx('flymake-goto-prev-error'); assert.equal(b.pt, 1); assert.match(E.echo, /No previous diagnostic/);
+  b.pt = 4 * 39 + 1;
+  await mx('flymake-goto-next-error'); assert.equal(b.pt, 4 * 39 + 1); assert.match(E.echo, /No next diagnostic/);
+  assert.equal(E.current, b); assert.equal(E.sel, window); assert.equal(E.buffers.length, buffers);
+  const display = Ed.makeExcerptList('diagnostic occurrence', ['here: ', { source: b, start: 8, end: 15 }, ' | ', { source: b, start: 0, end: 8 }]);
+  Ed.setWindowBuffer(display); display.pt = 6;
+  await mx('flymake-goto-next-error'); assert.equal(E.current, display, E.echo); assert.equal(display.pt, 7, E.echo);
+  await mx('flymake-goto-next-error'); assert.equal(display.pt, 11, E.echo);
+  await mx('flymake-goto-next-error'); assert.equal(display.pt, 11, 'cannot cross into a different occurrence');
+  await mx('flymake-show-buffer-diagnostics');
+  assert.equal(E.current.name, `*Flymake diagnostics for ${b.name}*`, E.echo);
+});
+
+test('quit and close/reopen while a diagnostic page waits cannot replace a list or move point', async () => {
+  const f = fake(), pr = project('pending', { 'a.fake': 'abcdefgh\n' });
+  f.publish([{ diagnostics: [diag(0, 3, 0, 4, 'pending')] }]);
+  const b = await open(pr['a.fake']);
+  await until(() => Ed.lsp.diagnostics(b).length, 'pending publication');
+  const idle = Ed.host.idle;
+  for (const quit of [true, false]) {
+    let release: (() => void) | undefined;
+    Ed.host.idle = (fn: () => void) => {
+      if (fn.name === 'servePage') release = fn; else idle(fn);
+    };
+    try {
+      Ed.feedKey(`<cmd:${quit ? 'flymake-show-buffer-diagnostics' : 'flymake-goto-next-error'}>`);
+      await until(() => release, 'pending diagnostic page');
+      if (quit) {
+        Ed.feedKey('C-g');
+        await until(() => !E.running, 'quit without waiting for the page');
+        assert.equal(E.echo, 'Quit'); assert.equal(E.current, b);
+      } else {
+        L.call('eglot-mode', [-1]); L.call('eglot-mode', [1]);
+        await Ed.lsp.ready(Ed.lsp.sessionOf(b));
+      }
+    } finally { Ed.host.idle = idle; release?.(); }
+    await Ed.whenIdle();
+    assert.equal(b.pt, 0); assert.equal(E.current, b);
+    assert.ok(!E.buffers.some((x: Buf) => x.name.startsWith('*Flymake')));
+  }
+});
+
 test('cleared when the server is shut down, ends or the buffer stops using it; bounds on a publish', async () => {
   const f = fake();
   f.publish([{ diagnostics: [diag(0, 0, 0, 1, 'x', 1)] }]);
@@ -365,7 +439,7 @@ test('cleared when the server is shut down, ends or the buffer stops using it; b
   assert.equal(extra(), 'W1000');
 });
 
-test('B9: diagnostic retention is bounded across publishes and the project list caps its rows', async () => {
+test('diagnostic retention is bounded and the project list advances one bounded page at a time', async () => {
   const f = fake();
   const pr = project('diag-budget', { 'a.fake': 'x\n' });
   const b = await open(pr['a.fake']), s = Ed.lsp.sessionOf(b);
@@ -389,8 +463,62 @@ test('B9: diagnostic retention is bounded across publishes and the project list 
     diagnostics: Array.from({ length: 600 }, (_, k) => diag(0, 0, 0, 1, `entry ${k}`, 2)),
   })));
   await mx('flymake-show-project-diagnostics');
-  assert.match(listText(), /Additional diagnostics not shown \(limit 1000\)/);
-  assert.equal((listText().match(/warning +entry/g) ?? []).length, 1000);
+  assert.equal((listText().match(/warning +entry/g) ?? []).length, 16);
+  assert.match(listText(), /warning +entry 15\n$/);
+  await mx('flymake-next-page');
+  assert.equal((listText().match(/warning +entry/g) ?? []).length, 16);
+  assert.match(listText(), /warning +entry 16\n/);
+  await publish([{ uri: Ed.lsp.uri(path.join(pr.dir, 'many-0.fake')),
+    diagnostics: Array.from({ length: 60 }, (_, k) => diag(0, 0, 0, 1, `new ${k}`, 2)) }]);
+  await until(() => /warning +new 16\n/.test(listText()), 'the second page refreshed without rewinding');
+  await mx('flymake-next-page');
+  assert.match(listText(), /warning +new 32\n/, 'a foreground key can advance the refreshed page');
+  const page = listText();
+  Ed.insertText(b, 'edit');
+  await mx('flymake-next-page');
+  assert.equal(listText(), page, 'an edited source cannot resume the cursor against a new revision');
+});
+
+// EDWIN_FLYMAKE_BENCH=1 EDWIN_TEST_MODE=direct|gen node --test --test-name-pattern='Flymake p95' test/lsp-diagnostics.test.mts
+test('Flymake p95: final input to published frame', { skip: !process.env.EDWIN_FLYMAKE_BENCH }, async () => {
+  const f = fake(), pr = project('measured', { 'a.fake': 'line\n'.repeat(1000) });
+  f.publish([{ diagnostics: Array.from({ length: 1000 }, (_, i) => diag(i, 0, i, 1, `line ${i}`)) }]);
+  const b = await open(pr['a.fake']);
+  await until(() => Ed.lsp.diagnostics(b).length === 1000, 'benchmark publication');
+  let draw = 0;
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 40 }), draw() { draw = performance.now(); } } });
+  frame.focused = true;
+  const times = new Map<string, number[]>();
+  const key = async (command: string, rep: number) => {
+    const start = performance.now(); draw = 0;
+    Ed.feedKey(`<cmd:${command}>`, true); await Ed.whenIdle();
+    assert.ok(draw >= start, `no frame: ${command}`); assert.equal(E.running, 0);
+    if (rep >= 0) { const sample = times.get(command) ?? []; sample.push(draw - start); times.set(command, sample); }
+  };
+  try {
+    for (let rep = -4; rep < 21; rep++) {
+      Ed.setWindowBuffer(b); b.pt = 0;
+      await key('flymake-goto-next-error', rep); assert.equal(b.pt, 5, E.echo);
+      await key('flymake-goto-prev-error', rep); assert.equal(b.pt, 0, E.echo);
+      await key('flymake-show-buffer-diagnostics', rep);
+      assert.match(E.current.text, /error +line 15\n$/);
+      await key('flymake-next-page', rep);
+      const list = E.current;
+      assert.match(list.text, /error +line 31\n$/);
+      await key('flymake-show-diagnostic', rep);
+      assert.equal(E.current, list, E.echo); assert.equal(b.pt, 16 * 5);
+      await key('flymake-goto-diagnostic', rep);
+      assert.equal(E.current, b, E.echo);
+      await key('flymake-show-project-diagnostics', rep);
+      await key('next-error', rep); assert.equal(E.current, b); assert.equal(b.pt, 0);
+      await key('next-error', -1); assert.equal(b.pt, 5);
+      await key('previous-error', rep); assert.equal(b.pt, 0);
+    }
+    for (const [command, sample] of times) {
+      assert.equal(sample.length, 21);
+      console.log(`${process.env.EDWIN_TEST_MODE ?? 'direct'} ${command} p95 ${sample.sort((a, b) => a - b)[19].toFixed(3)} ms`);
+    }
+  } finally { frame.destroy(); }
 });
 
 test('nil: an undefined name is an error at its place', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL names no nil' }, async () => {

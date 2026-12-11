@@ -161,22 +161,40 @@ Interactive xref prepares the target asynchronously on first use of a
 fence. Lookup returns `#f` if the prepared attachment expired in the
 meantime. A bare lookup does not attach a fence.
 
-`(language-request DOCUMENT KIND #())` accepts `definition`, `references`,
-`implementation`, `typeDefinition` or `declaration`. Call on a suspending
-thread. The client checks the capability, synchronizes before sending and
-uses the sent UTF-16 line index (including lone CR). `C-g` cancels the RPC
-or initialization wait. It does not shut down a shared server.
+`(language-request DOCUMENT KIND ARGS)` runs on a suspending thread. For a
+server request the client checks the advertised capability before synchronizing
+and sending. `C-g` cancels a foreground wait or its RPC, not the shared server.
+`(language-capable? DOCUMENT KIND [REQUIRED?])` tests availability without a
+request. `#t` signals a missing capability on a live server; a stale pin returns `#f`.
+`(document-live? DOCUMENT)` checks the document lease; `(document-at-point?
+DOCUMENT)` also checks its original caret, window and focus generation.
 
-A reply is `#(kind rows cursor foreign rejected)`, or `#f` if stale.
-Rows are `#(path line column label access preview)`; line and column start
+| Kind | Arguments | Rows |
+|---|---|---|
+| `definition`, `references`, `implementation`, `typeDefinition`, `declaration` | `#()` | `#(path line column label access preview)` |
+| `documentSymbol` | `#()` | `#(qualified-name kind position)` in the pinned projection |
+| `workspaceSymbol` | `#(query)` | `#(name kind container display-path line column)` |
+| `hover` | `#()` | Bounded, sanitized text parts |
+| `signatureHelp` | `#()` | `#(index fact)` for the default and active signatures; reply also carries the active index. A fact is `#(label local-parameter-advertised? local-parameter global-parameter)` or `#f`. Parameters are bounded labels, UTF-16 spans or `#f`. |
+| `diagnostics`, `projectDiagnostics` | `#()` or `#(scope [checkpoint])`; the buffer kind also accepts `#(scope before)` and `#(scope after)` | `#(path line column heading access severity message source offset-or-#f)` from local publications; no RPC. Directional rows are one indexed neighbor per publication batch. |
+
+A reply is `#(kind rows cursor)` or `#f` if stale. Xref pages append the
+counts of foreign and rejected locations. Displayed lines and columns start
 at one, and access is `project`, `external` or `body`. A row's writable
 fields are not authority to visit a different location. Each page inspects
 at most 16 wire locations, counting malformed and duplicate entries against
 that budget. `(language-request DOCUMENT 'next cursor)` continues the same
 reply on a fresh input turn, never by re-querying the server. Cursors are
-single-use and bound to that document. More than 5,000 wire locations are
-refused. Closing, reattaching, restarting the server or editing the source
+single-use and bound to that document. Xref refuses more than 5,000 wire
+locations. Closing, reattaching, restarting the server or editing the source
 invalidates the pin, even when the path or text is unchanged.
+
+The optional final argument in `ARGS` is an opaque `(%language-task)` for a
+prompt or idle display. `(%language-cancel! task)` cancels that owner's RPC
+or queued page; it neither installs a foreground quit handler nor retires
+other tasks on the same connection. Resume with `#(cursor task)`. A foreground
+reader can take over a cursor from its still-live background owner. Display
+code checks its own input/echo ownership before publishing a late page.
 
 ## Running the contract
 

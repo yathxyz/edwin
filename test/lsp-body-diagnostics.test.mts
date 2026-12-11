@@ -104,6 +104,14 @@ test('body diagnostics map both endpoints into a note and every view of that occ
     assert.equal(E.echo, 'error: across rows');
   }
   focus(note, 0); // The note's Flymake command works even outside any body.
+  await command('flymake-goto-next-error');
+  assert.equal(E.current, note); assert.equal(note.pt, note.text.indexOf('bad'));
+  await command('flymake-goto-next-error');
+  assert.equal(note.pt, note.text.indexOf('warn'));
+  await command('flymake-goto-prev-error');
+  assert.equal(note.pt, note.text.indexOf('bad'));
+  assert.equal(sent('textDocument/didOpen').length, 1, 'source stepping never attaches the note');
+  focus(note, 0);
   await command('flymake-show-buffer-diagnostics');
   const list = E.current;
   assert.match(list.text, /^mapping\.md\n +4:6 +error +across rows\n +5:4 +warning +second row\n$/);
@@ -114,10 +122,13 @@ test('body diagnostics map both endpoints into a note and every view of that occ
   assert.deepEqual(placed(note), sourceExpected());
   assert.deepEqual(placed(view), logical);
   assert.equal(sent('textDocument/didChange', doc.uri).length, 0);
+  assert.throws(() => L.call('next-error', [1]), /code body location is no longer available/,
+    'an old rendered row cannot navigate after the source changed');
+  assert.equal(E.current, list);
+  await until(() => /5:4 +error/.test(list.text), 'relocated diagnostics list');
   await command('next-error');
   assert.equal(E.current, note);
   assert.equal(note.pt, note.text.indexOf('bad'), 'next-error resolves the live source position');
-  await until(() => /5:4 +error/.test(list.text), 'relocated diagnostics list');
 
   focus(twin, 2);
   await command('flymake-show-buffer-diagnostics');

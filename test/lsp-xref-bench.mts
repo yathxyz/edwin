@@ -21,17 +21,21 @@ const targets = [
 
 // Observe the real child pipe and the real model handed to the backend; neither is replaced by a simulated reply.
 const clock = () => performance.now();
-const fresh = () => ({ method: '', sent: 0, requests: 0, first: 0, last: 0, page: 0, draw: 0 });
+const fresh = () => ({ method: '', sent: 0, requests: 0, first: 0, last: 0, parsed: 0, page: 0, draw: 0 });
 let active: ReturnType<typeof fresh> | undefined;
 // Bracket the start of actual page conversion. Wall time from the final pipe chunk
 // also includes JSON-RPC parsing and yielding to input before converting any rows.
 const documentAt = Ed.lsp.documentAt;
 Ed.lsp.documentAt = (buffer: unknown, offset: number) => {
   const pin = documentAt(buffer, offset);
-  const decode = pin.decode;
-  pin.decode = function (...args: unknown[]) {
-    if (active) active.page = clock();
-    return decode.apply(this, args);
+  const request = pin.request;
+  pin.request = async function (...args: unknown[]) {
+    const stream = await request.apply(this, args);
+    if (stream) {
+      const pull = stream.pull;
+      stream.pull = (budget: number) => { if (active) active.page = clock(); return pull.call(stream, budget); };
+    }
+    return stream;
   };
   return pin;
 };
@@ -39,6 +43,7 @@ const hostProc: FakeProc = Ed.host.proc, spawn = hostProc.spawn;
 hostProc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
   if (kind === 'out' && active?.sent) { active.last = clock(); active.first ||= active.last; }
   on(kind, data);
+  if (kind === 'out' && active?.sent) active.parsed = clock();
 });
 trace.onSend = m => {
   if (active && 'id' in m && m.method) { active.sent = clock(); active.method = m.method; active.requests++; }
@@ -67,7 +72,7 @@ async function sample(name: string, k: string, record: boolean, method?: string)
   if (record) {
     let rows = series.get(name);
     if (!rows) series.set(name, rows = []);
-    rows.push([dispatch, ...(method ? [s.sent - begin, s.first - s.sent, s.last - s.first, s.draw - s.last] : []),
+    rows.push([dispatch, ...(method ? [s.sent - begin, s.first - s.sent, s.last - s.first, s.parsed - s.last, s.page - s.parsed] : []),
       s.draw - (s.page || begin), s.draw - begin]);
   }
 }
@@ -133,11 +138,17 @@ try {
     await key('C-t'); landed(origin);
   }
   console.log(`${mode} p95 ms, ${samples} samples after ${warmup} warmups; 10,000 lines / 5,000 refs / ${page} per page`);
-  console.log('command                         dispatch  key-write  write-first  first-last  last-draw  page/local-draw  key-draw');
+  console.log('command                         dispatch  key-write  write-first  first-last  last-parse  parse-page  page/local-draw  key-draw');
   for (const [name, values] of series) {
     assert.equal(values.length, samples);
     const p = values[0].map((_, j) => values.map(v => v[j]).sort((a, b) => a - b)[Math.ceil(.95 * samples) - 1].toFixed(3));
-    if (p.length === 3) p.splice(1, 0, '-', '-', '-', '-');
+    if (p.length === 3) p.splice(1, 0, '-', '-', '-', '-', '-');
     console.log(`${name.padEnd(30)} ${p.map(v => v.padStart(9)).join(' ')}`);
+    if (name === 'xref-find-references') {
+      // Unlike independent percentile columns these phases add to the measured p95 wall time.
+      const ranked = values.slice().sort((a, b) => a.at(-1)! - b.at(-1)!);
+      const sample = ranked[Math.ceil(.95 * samples) - 1];
+      console.log('  phases of p95 wall sample: ' + sample.slice(1).map(n => n.toFixed(3)).join(' '));
+    }
   }
 } finally { active = undefined; await f.close(); frame.destroy(); }

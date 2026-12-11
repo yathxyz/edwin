@@ -1101,14 +1101,20 @@ const NAV_FILE_MAX = 16 * 1024 * 1024, ROW_MAX = 200;
 interface XrefDestination { b: EdBuffer; pt: number }
 interface Xref { path: string; line: number; character: number; virtual?: () => XrefDestination | null }
 /* The transport accepts only these operations and their advertised capabilities. */
-interface XrefKind { method: string; cap: string; what: string }
-const XREF_KINDS: Record<string, XrefKind> = {
+interface LanguageReadFamily {
+  what: string; cap?: string; method?: string; focus?: boolean;
+  args?(args: SchemeValue[]): boolean;
+  params?(pin: LanguagePin, args: SchemeValue[]): Record<string, unknown>;
+  pages(pin: LanguagePin, raw: unknown, args: SchemeValue[]): EdLanguagePages;
+}
+const readFamilies = new Map<string, LanguageReadFamily>();
+for (const [kind, spec] of Object.entries({
   definition: { method: 'textDocument/definition', cap: 'definitionProvider', what: 'definitions' },
   references: { method: 'textDocument/references', cap: 'referencesProvider', what: 'references' },
   implementation: { method: 'textDocument/implementation', cap: 'implementationProvider', what: 'implementations' },
   typeDefinition: { method: 'textDocument/typeDefinition', cap: 'typeDefinitionProvider', what: 'type definitions' },
   declaration: { method: 'textDocument/declaration', cap: 'declarationProvider', what: 'declarations' },
-};
+})) readFamilies.set(kind, { ...spec, pages: locationPages });
 /* Vectors are public, mutable facts, never path or source authority. Row bindings don't retain
    the source pin: a rendered final page must not keep the retired document or its text alive. */
 const rowLocations = new WeakMap<SchemeValue[], { x: Xref; root: string }>();
@@ -1231,9 +1237,20 @@ function bindXref(a: XrefAnchor, start: number, end = start, enclosing?: [number
   };
 }
 
+function locationPages(pin: LanguagePin, raw: unknown): EdLanguagePages {
+  const rows = raw == null ? [] : Array.isArray(raw) ? raw : [raw];
+  if (rows.length > 5000) return signal('user-error', 'Language server returned more than 5000 locations');
+  const seen = new Set<string>();
+  let start = 0;
+  return { pull(budget) {
+    const end = Math.min(rows.length, start + budget), page = decodeLocationPage(pin, rows, start, end, seen);
+    start = end;
+    return page;
+  } };
+}
 /* Deduplicate by position, preserving response order. Real targets keep their usual navigation rules;
    both endpoints of every virtual range (including a link's enclosing range) must map exactly. */
-function decodeLocationPage(pin: LanguagePin, kind: string, raw: unknown[], start: number, end: number, seen: Set<string>, cursor: SchemeValue): SchemeValue {
+function decodeLocationPage(pin: LanguagePin, raw: unknown[], start: number, end: number, seen: Set<string>): EdLanguageChunk | false {
   const { target, display, doc, s } = pin, body = target.body && xrefBody(target.body, target.list?.item.source ?? display);
   if (target.body && !body) return false;
   const rows: SchemeValue[][] = [], f = Ed.host.files!;
@@ -1289,9 +1306,7 @@ function decodeLocationPage(pin: LanguagePin, kind: string, raw: unknown[], star
     rowLocations.set(row, { x, root: s.root });
     rows.push(row);
   }
-  const page = [intern(kind), rows, cursor, foreign, rejected];
-  pageOrigins.set(page, pin);
-  return page;
+  return { rows, more: end < raw.length, extra: [foreign, rejected] };
 }
 
 /* P, which C-g quits (cancelling it when it can be), as the command loop holds every key while a command waits. */
@@ -1367,25 +1382,6 @@ function readTarget(b: EdBuffer, create = true): ReadTarget {
     (body?.view ?? b).ver === ver && s?.gen === gen && !!s && ofBuffer.get(body?.view ?? b) === s && (!checkPoint || point() === pt) &&
     (!body || !!Ed.excerptBounds(body.view) && (!surface.excerpt || !!Ed.excerptBounds(surface)) && bodyHandles.get(body.path) === body) };
 }
-async function askRead(t: ReadTarget, method: string, cap: string, what: string, params: Record<string, unknown> = {}, wait = quittable) {
-  const b = documentBuffer(t);
-  let s: Session;
-  try { s = await readyFor(b, cap, what, wait); }
-  catch (e) { if ((t.body || t.list) && !t.valid() && ofBuffer.has(b)) return undefined; throw e; }
-  if (!t.valid()) return undefined;
-  flush(b);
-  const d = docs.get(b);
-  if (t.body && (!d || !bodyCurrent(t.body, d))) return signal('user-error', 'The server cannot sync this unsaved fence document');
-  if (!t.body) checkSentText(b, d);
-  const text = d ? d.text : b.text, p = t.pt;
-  if ((t.body || t.list) && !textGap(text, p)) return signal('user-error', 'Point is not an LSP text boundary');
-  const sent = d?.sent;
-  try {
-    const res = await wait(s.conn!.request(method, { textDocument: { uri: d?.uri ?? fileUri(b) }, position: position(text, p), ...params }, { timeout: timing.request }));
-    return t.valid() && docs.get(b) === d && d?.sent === sent && (!t.body || bodyCurrent(t.body, d!)) ? res : undefined;
-  } catch (e) { if (!t.valid()) return undefined; throw e; }
-}
-
 /* A document read never authorizes a file open or an edit. Capture only the active occurrence's
    projection and exact source incarnation. In particular a URI, current buffer name or sent text
    alone is not evidence that a buffer was not closed and reopened. */
@@ -1409,6 +1405,16 @@ function languageSite(b: EdBuffer, p: number) {
   if (pt === null) return signal('user-error', 'Point is outside the logical fence body');
   return { source, physical, body, reader, pt, list };
 }
+// The post-command signature and imenu probes cannot attach or parse. Most buffers
+// have no session; avoid creating either a pin or an exception on that path.
+function documentIfReady(b: EdBuffer) {
+  if (!ofBuffer.has(b) && !b.excerpt && !b.excerptList && !ownerReaders.has(b)) return false;
+  try { return documentAt(b, b.pt); }
+  catch (e) {
+    if (e instanceof L.SchemeError && (e.kind === 'user-error' || e.kind === 'args-out-of-range')) return false;
+    throw e;
+  }
+}
 function documentAt(b: EdBuffer, offset: number): LanguagePin {
   const { source, body, reader, pt, list, physical } = languageSite(b, offset);
   const doc = docs.get(reader), s = ofBuffer.get(reader), window = E.sel;
@@ -1429,33 +1435,42 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
     (!list || map?.occurrence(list.item.id)?.source === source) &&
     (!display.excerpt || !!Ed.excerptBounds(display)) &&
     (!body || bodyHandles.get(body.path) === body && Ed.excerptSourcePoint(reader, pt) === physical);
-  const focused = () => E.sel === window && E.frame === frame && generation === Ed.inputGeneration() &&
-    window.buffer === display && display.pt === caret;
-  const valid = () => current() && focused();
+  const focused = (checkPoint = true) => E.sel === window && E.frame === frame && generation === Ed.inputGeneration() &&
+    window.buffer === display && (!checkPoint || display.pt === caret);
+  const valid = (checkPoint = true) => current() && focused(checkPoint);
   const target: ReadTarget = { b, body, pt, list: list ?? undefined, valid };
   const atOrigin = window.buffer === display;
-  return { target, display, window, s, doc, current,
-    async request(name) {
-      if (!Object.hasOwn(XREF_KINDS, name)) return signal('user-error', 'Unknown location request kind');
-      const { method, cap, what } = XREF_KINDS[name];
-      if (!current() || atOrigin && !focused()) return undefined;
-      if (!s.capabilities?.[cap]) return signal('user-error', `${s.name} gives no ${what}`);
+  return { target, display, window, s, doc, current, atPoint: valid,
+    bind(page) { pageOrigins.set(page, this); },
+    supports(name, required = false) {
+      if (!current()) return false;
+      const family = readFamilies.get(name);
+      if (family && (!family.cap || s.capabilities?.[family.cap])) return true;
+      if (required) return signal('user-error', family ? `${s.name} gives no ${family.what}` : 'Unknown language request kind');
+      return false;
+    },
+    async request(name, args, wait) {
+      const family = readFamilies.get(name);
+      if (!family) return signal('user-error', 'Unknown language request kind');
+      if (!(family.args ? family.args(args) : !args.length))
+        return signal('wrong-type-argument', `Invalid ${name} request arguments`);
+      const fresh = () => current() && (family.focus === false || !atOrigin || focused());
+      if (!fresh()) return undefined;
+      if (!family.cap) return family.pages(this, null, args);
+      if (!s.capabilities?.[family.cap]) return signal('user-error', `${s.name} gives no ${family.what}`);
       if (!body && bodyBounds(source, physical)) return signal('user-error', 'This fence has no attached language document');
       flush(reader);
       if (!current()) return undefined;
       checkSentText(reader, doc);
       const sent = doc.sent;
       if (doc.checked !== ver || !textGap(doc.text, pt)) return signal('user-error', 'Not a synchronized document position');
-      const params = { textDocument: { uri: doc.uri }, position: sentIndex(doc).position(pt),
+      const params = family.params ? family.params(this, args) : { textDocument: { uri: doc.uri }, position: sentIndex(doc).position(pt),
         context: name === 'references' ? { includeDeclaration: true } : undefined };
-      const fresh = () => current() && (!atOrigin || focused()) && doc.sent === sent;
+      const rpc = s.conn!.request(family.method ?? `textDocument/${name}`, params, { timeout: timing.request });
       try {
-        const answer = await quittable(s.conn!.request(method, params, { timeout: timing.request }));
-        return fresh() ? answer : undefined;
+        const answer = await wait(rpc, () => rpc.cancel());
+        return fresh() && doc.sent === sent ? family.pages(this, answer, args) : undefined;
       } catch (e) { if (!fresh() && !L.isQuit(e)) return undefined; throw e; }
-    },
-    decode(kind, rows, start, end, seen, cursor) {
-      return decodeLocationPage(this, kind, rows, start, end, seen, cursor);
     },
   };
 }
@@ -1465,6 +1480,11 @@ async function prepareDocument(turn: () => Promise<void>) {
   const token = Ed.excerptSourceToken(source), id = attachmentIds.get(reader), old = docs.get(reader);
   const original = () => cur() === b && b.pt === offset && Ed.inputGeneration() === generation &&
     Ed.excerptSourceToken(source) === token;
+  // An attached document (and an already indexed fence) needs no parse or
+  // initialization. The request itself still yields before sync and send.
+  if (old && live(old) && (body || !globalThis.Markdown?.isMarkdown(source)))
+    return () => original() && attachmentIds.get(reader) === id && docs.get(reader) === old &&
+      (!body || bodyHandles.get(body.path) === body);
   await turn();
   if (!original() || attachmentIds.get(reader) !== id || old && docs.get(reader) !== old ||
       body && bodyHandles.get(body.path) !== body) return false;
@@ -1497,18 +1517,14 @@ function inProject(f: EdHostFiles, path: string, root: string): boolean {
 function exactDestination(resolve: NonNullable<Xref['virtual']>): XrefDestination {
   return resolve() ?? signal('user-error', 'The code body location is no longer available');
 }
-function visitDestination({ b, pt }: XrefDestination) {
-  Ed.setWindowBuffer(b);
-  b.pt = pt;
-  return b;
-}
-
-function resolveXref(x: Xref, root: string, chosen: boolean): XrefDestination {
+function resolveXref(x: Xref, root: string, chosen: boolean, publishedPath?: string): XrefDestination {
   if (x.virtual) return exactDestination(x.virtual);
   const f = Ed.host.files!, where = oneLine(abbr(x.path), 200);
   if (!f.truename || (!f.readRegularDisk && !f.readRegular) || (Ed.sync?.started && H.servedPath?.(x.path)))
     return signal('user-error', `${where}: no verified local file to visit`);
   const canonical = f.truename(x.path);
+  if (publishedPath !== undefined && canonical !== publishedPath)
+    return signal('user-error', `${where}: the diagnostic target changed`);
   if (reservedBodyPath(x.path) || reservedBodyPath(canonical))
     return signal('user-error', 'A virtual code body URI is not a file to visit');
   const inside = inProject(f, x.path, root);
@@ -1531,28 +1547,12 @@ function resolveXref(x: Xref, root: string, chosen: boolean): XrefDestination {
     });
   } finally { navigating = saved; }
   if (!b) return signal('user-error', `${where}: no such file`);
-  if (inside && b.file && f.truename(b.file) === canonical && inProject(f, x.path, root) && inProject(f, b.file, root))
+  if (publishedPath === undefined && inside && b.file && f.truename(b.file) === canonical && inProject(f, x.path, root) && inProject(f, b.file, root))
     ensure(b, false);
   else if (!ofBuffer.has(b))
     navigationOnly.add(b);
   return { b, pt: locationIndex(b).at(x.line, x.character) };
 }
-function visitXref(x: Xref, root: string, chosen: boolean) {
-  return visitDestination(resolveXref(x, root, chosen));
-}
-/* M-g n must never silently open a retargeted or external path. */
-function nextVisitor(root: string, resolve?: (path: string, line: number, character: number) => Xref | undefined): SchemeProcedure {
-  return ([file, line, column]) => {
-    const path = file as string, l = Number(line) - 1, c = Number(column) - 1;
-    return visitXref(resolve?.(path, l, c) ?? { path, line: l, character: c }, root, false);
-  };
-}
-function errorList(items: SchemeValue[]) {
-  let r: SchemeValue = L.S.NIL;
-  for (let i = items.length - 1; i >= 0; i--) r = L.cons(items[i], r);
-  return r;
-}
-
 /* Reading a row may open a bounded regular file, but does not touch the window or history.
    The mutable vector cannot redirect the visit. Only the explicit row selection in the
    listing may cross a project boundary. */
@@ -1587,30 +1587,12 @@ D('%xref-origin', 'PAGE', 'Prepare a jump from the checked source of PAGE, or #f
   return () => { push(); return resolve ?? display.marker(pt); };
 });
 
-/* Row at point in the (still native) diagnostics list. */
-function rowHere() {
-  const b = cur(), x = diagRows.get(b)?.get(Ed.lineNoB(b, b.pt)), root = diagLists.get(b)?.s.root;
-  if (!x || !root) return signal('user-error', 'No diagnostic here');
-  return { x, root, here: E.sel! };
-}
-/* Visit the place of the row at point in another window, selecting it; with STAY the list's window stays selected. */
-function visitRow(stay: boolean) {
-  const { x, root, here } = rowHere();
-  const place = x.virtual ? exactDestination(x.virtual) : null;
-  const others = Ed.windowList().filter(w => w !== here && w.buffer !== here.buffer);
-  const there = others.find(w => !w.popup) || others[0] || Ed.splitWindow(here, 'above');
-  Ed.selectWindow(there);
-  try { if (place) visitDestination(place); else visitXref(x, root, true); }
-  finally { if (stay && Ed.windowList().includes(here)) Ed.selectWindow(here); }
-  return false;
-}
 /* xref-mode's own keys, outside Evil and in Emacs state (scm/emacs.scm binds RET and o there). */
 L.set('xref-mode-map', new Ed.Keymap('xref-mode-map'));
 
 /* ---- hover and signature help ---- */
 
-/* A hover's text is cut at HOVER_MAX characters and a signature's at SIGNATURE_MAX, '…' marking the cut. */
-const HOVER_MAX = 4096, SIGNATURE_MAX = 500;
+const HOVER_MAX = 4096;
 const cut = (t: string, n: number) => {
   if (t.length <= n) return t;
   const k = isHigh(t.charCodeAt(n - 1)) ? n - 1 : n;
@@ -1619,42 +1601,69 @@ const cut = (t: string, n: number) => {
 /* A server's text made fit for the echo area: line ends as \n, every other control character (ESC above all: a
    terminal frame draws the echo area) a blank. */
 const clean = (t: string) => t.replace(/\r\n?/g, '\n').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' ');
-/* The text of a hover's contents: a MarkupContent or a MarkedString ({language, value} or a string), or a list
-   of MarkedStrings. */
-function markupText(c: unknown): string {
-  if (typeof c === 'string') return c;
-  if (Array.isArray(c)) return c.map(markupText).filter(Boolean).join('\n\n');
-  const v = c && typeof c === 'object' ? (c as { value?: unknown }).value : undefined;
-  return typeof v === 'string' ? v : '';
-}
-/* What the echo area shows of a hover answer: its text cut, Markdown's code fences left out, a run of blank lines
-   one; '' for none. */
-function hoverText(res: unknown): string {
-  const c = res && typeof res === 'object' ? (res as { contents?: unknown }).contents : undefined;
-  const lines = clean(cut(markupText(c), HOVER_MAX)).split('\n').filter(l => !/^\s*(```|~~~)/.test(l)).map(l => l.trimEnd());
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-/* What the echo area shows of a signature help answer: the active signature's label on one line, its active
-   parameter between ‹ and ›; '' for none. A parameter's label is its [start, end) in the signature's label (UTF-16
-   units), or its text, found after the label's first '('. */
-function signatureText(res: unknown): string {
-  const h = res && typeof res === 'object' ? res as { signatures?: unknown; activeSignature?: unknown; activeParameter?: unknown } : null;
-  if (!h || !Array.isArray(h.signatures) || !h.signatures.length) return '';
-  const k = isCount(h.activeSignature) && h.activeSignature < h.signatures.length ? h.activeSignature : 0;
-  const sig = h.signatures[k] as { label?: unknown; parameters?: unknown; activeParameter?: unknown } | null;
-  if (!sig || typeof sig !== 'object' || typeof sig.label !== 'string') return '';
-  const lab = sig.label, ps = Array.isArray(sig.parameters) ? sig.parameters : [];
-  const ap = sig.activeParameter !== undefined ? sig.activeParameter : h.activeParameter;
-  let span: [number, number] | null = null;
-  const pl = isCount(ap) && ap < ps.length && ps[ap] && typeof ps[ap] === 'object' ? (ps[ap] as { label?: unknown }).label : undefined;
-  if (Array.isArray(pl) && isCount(pl[0]) && isCount(pl[1]) && pl[0] <= pl[1] && pl[1] <= lab.length) span = [pl[0], pl[1]];
-  else if (typeof pl === 'string' && pl) {
-    const i = lab.indexOf(pl, Math.max(0, lab.indexOf('(')));
-    if (i >= 0) span = [i, i + pl.length];
+/* Hover ranges in projections must fit the accessible occurrence, not merely the
+   language document. Validate against the same sent index as the request. */
+function hoverRange(pin: LanguagePin, wire: unknown) {
+  const { target: { body, list }, doc, display } = pin;
+  if ((!body && !list && !display.restriction) || wire === undefined) return true;
+  const r = rangeOf(wire);
+  if (!r) return false;
+  const { at } = sentIndex(doc), a = at(r.start.line, r.start.character, true), z = at(r.end.line, r.end.character, true);
+  if (a < 0 || z < a) return false;
+  if (list) {
+    const lo = body ? Ed.excerptSourcePoint(body.view, a) : a, hi = body ? Ed.excerptSourcePoint(body.view, z) : z;
+    return lo !== null && hi !== null && lo >= list.item.lo && hi <= list.item.hi;
   }
-  const text = span ? `${lab.slice(0, span[0])}‹${lab.slice(span[0], span[1])}›${lab.slice(span[1])}` : lab;
-  return cut(clean(text).replace(/\s+/g, ' ').trim(), SIGNATURE_MAX);
+  if (body) return xrefBodyRange(body, display, a, z) !== null;
+  return a >= display.restriction!.s && z <= display.restriction!.e;
 }
+readFamilies.set('hover', {
+  cap: 'hoverProvider', what: 'hover documentation',
+  pages(pin, raw) {
+    const hover = raw as { contents?: unknown; range?: unknown } | null, c = hover?.contents;
+    const parts = Array.isArray(c) ? c : [c];
+    let i = 0;
+    return { pull(budget) {
+      if (!hoverRange(pin, hover?.range)) return false;
+      const end = Math.min(i + budget, parts.length), rows: string[] = [];
+      for (; i < end; i++) {
+        const part = parts[i], text = typeof part === 'string' ? part : part?.value;
+        if (typeof text === 'string' && text) rows.push(clean(cut(text, HOVER_MAX)));
+      }
+      return { rows, more: i < parts.length };
+    } };
+  },
+});
+/* Only the default and the explicitly indexed signature can be displayed. No
+   traversal of overloads or parameters, regardless of the size of the reply.
+   Strip controls one UTF-16 unit for one, so checked label offsets stay exact. */
+function signatureFact(raw: unknown, globalParameter: unknown) {
+  const s = raw as { label?: unknown; parameters?: unknown; activeParameter?: unknown } | null;
+  if (typeof s?.label !== 'string') return false;
+  const rawLabel = s.label, label = cut(rawLabel, HOVER_MAX);
+  const rawLength = rawLabel.length > HOVER_MAX ? label.length - 1 : label.length;
+  const sanitize = (t: string) => t.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+  const parameter = (k: unknown) => {
+    const v = isCount(k) && Array.isArray(s.parameters) ? s.parameters[k]?.label : null;
+    if (typeof v === 'string') return v && v.length <= rawLength ? sanitize(v) : false;
+    if (!Array.isArray(v)) return false;
+    const [a, z] = v;
+    return isCount(a) && isCount(z) && z >= a && z <= rawLength && textGap(rawLabel, a) && textGap(rawLabel, z) ? [a, z] : false;
+  };
+  return [sanitize(label), s.activeParameter !== undefined, parameter(s.activeParameter), parameter(globalParameter)];
+}
+readFamilies.set('signatureHelp', {
+  cap: 'signatureHelpProvider', what: 'signature help',
+  pages(_pin, raw) {
+    return { pull() {
+      const h = raw as { signatures?: unknown; activeSignature?: unknown; activeParameter?: unknown } | null;
+      if (!Array.isArray(h?.signatures) || !h.signatures.length) return { rows: [], more: false };
+      const k = h.activeSignature, rows = [[0, signatureFact(h.signatures[0], h.activeParameter)]];
+      if (isCount(k) && k > 0 && k < h.signatures.length) rows.push([k, signatureFact(h.signatures[k], h.activeParameter)]);
+      return { rows, more: false, extra: [isCount(k) ? k : false] };
+    } };
+  },
+});
 
 interface InteractiveRead {
   timer: ReturnType<typeof setTimeout> | null;
@@ -1666,12 +1675,9 @@ const trackRead = (a: InteractiveRead): typeof quittable => p => {
   if (p.cancel) a.cancel = () => p.cancel!();
   return p;
 };
-/* Keep the last ordinary-file signature between keystrokes, but never replay
-   a body's signature at a different occurrence, caret or logical revision. */
-let shown: { b: EdBuffer; body: BodyHandle | null; valid: () => boolean; text: string } | null = null;
-interface SigAsk extends InteractiveRead { target: ReadTarget }
-let sig: SigAsk | null = null;
-let asked: ReadTarget | null = null;
+/* Native echo ownership is shared with the diagnostics hook. Scheme decides
+   when to claim, replay or release; a release can't clear anyone else's text. */
+let shown: { b: EdBuffer; text: string } | null = null;
 
 /* Whether B is being typed in: Insert, Replace or Emacs state (any, without Evil). */
 const typing = (b: EdBuffer) => !E.evil || b.evilState === 'insert' || b.evilState === 'replace' || b.evilState === 'emacs';
@@ -1680,87 +1686,64 @@ const typing = (b: EdBuffer) => !E.evil || b.evilState === 'insert' || b.evilSta
 const STATE_ECHO = /^-- [A-Za-z() ]+ --$/;
 const echoFree = () => !E.mini && !E.isearch && (E.prompt === null || E.prompt === undefined) &&
   (E.echo === '' || STATE_ECHO.test(E.echo) || (!!shown && E.echo === shown.text) || (!!diagShown && E.echo === diagShown.text));
-function cancelSig() {
-  const a = sig;
-  sig = null;
-  if (!a) return;
-  if (a.timer) clearTimeout(a.timer);
-  a.cancel?.();
-}
-/* B no longer uses its server: nothing more asked or shown of it. */
-function forgetEldoc(b: EdBuffer) {
-  if (sig && (sig.target.b === b || sig.target.body?.view === b)) cancelSig();
-  if (asked && (asked.b === b || asked.body?.view === b)) asked = null;
-  if (shown && (shown.b === b || shown.body?.view === b)) {
-    if (shown.body && E.echo === shown.text) { E.echo = ''; Ed.scheduleRender(); }
+D('%eldoc-typing?', '', 'Whether the selected editor is accepting text, outside a prompt.', () =>
+  !E.mini && !E.isearch && E.prompt == null && !cur().minibuf && typing(cur()));
+D('%eldoc-same-file?', 'PAGE', 'Whether PAGE came from this still-open ordinary file, outside any projection.', ([page]: SchemeValue[]) => {
+  const pin = Array.isArray(page) && pageOrigins.get(page), b = cur();
+  return !!pin && !pin.target.body && !pin.target.list && pin.display === b && docs.get(b) === pin.doc && !inFenceBody(b);
+});
+D('%eldoc-echo!', 'ACTION [TEXT PAGE]', 'Publish hover, signature, or diagnostics for a current page, restore an owned signature in an empty echo, or release it.', ([action, text, page]: SchemeValue[]) => {
+  if (action === intern('release')) {
+    if (shown && E.echo === shown.text) { E.echo = ''; Ed.scheduleRender(); }
     shown = null;
-  }
-}
-/* The debounce of A ran out: ask for the signature at point, when point is still where A was scheduled. */
-function askSignature(a: SigAsk) {
-  a.timer = null;
-  const { target } = a;
-  if (sig !== a) return;
-  const valid = () => target.valid() && typing(cur()) && !E.mini;
-  if (!valid()) { sig = null; return; }
-  asked = target;
-  const method = 'textDocument/signatureHelp';
-  askRead({ ...target, valid: () => sig === a && valid() }, method, 'signatureHelpProvider', 'signature help', {}, trackRead(a)).then(res => {
-    if (sig !== a) return;
-    sig = null;
-    if (res === undefined || !valid() || !echoFree()) return;
-    const text = signatureText(res);
-    if (text) { E.echo = text; shown = { b: target.b, body: target.body, valid: target.valid, text }; }
-    else if (shown) { E.echo = ''; shown = null; }
-    else return;
+  } else if (action === intern('restore')) {
+    if (shown && E.echo === '' && echoFree()) E.echo = shown.text;
+  } else {
+    const pin = Array.isArray(page) && pageOrigins.get(page);
+    if (!pin || !pin.atPoint()) return false;
+    if (action === intern('diagnostic')) {
+      const before = E.echo;
+      if (shown && E.echo === shown.text) E.echo = '';
+      shown = null;
+      showDiagAt(cur());
+      if (E.echo !== before) Ed.scheduleRender();
+      return true;
+    }
+    if (typeof text !== 'string' || (action !== intern('hover') && action !== intern('signature')))
+      return signal('wrong-type-argument', 'Expected an echo action and text');
+    if (action === intern('signature') && !echoFree()) return false;
+    E.echo = text;
+    shown = action === intern('signature') ? { b: cur(), text } : null;
     Ed.scheduleRender();
-  }, () => { if (sig === a) sig = null; });   // cancelled, timed out, an error answer, the session lost: nothing shown
+  }
+  return true;
+});
+let eldocTimer: number | undefined;
+D('%eldoc-timer!', 'PROC-OR-FALSE', 'Replace the idle callback, or disarm it. Its Scheme read runs without owning foreground input.', ([proc]: SchemeValue[]) => {
+  clearTimeout(eldocTimer);
+  eldocTimer = proc === false ? undefined : setTimeout(() => {
+    eldocTimer = undefined;
+    void Ed.callWithEditorIO(proc, [], 'background').catch(Ed.reportError);
+  }, timing.eldoc);
+  return false;
+});
+function forgetEldoc(_b: EdBuffer) {
+  const hook = L.get('eldoc--retired!');
+  if (typeof hook === 'function') L.callProc(hook, []);
 }
-/* After each command: a request that point moved away from (or out of the buffer, or out of typing) is cancelled;
-   while typing in a buffer whose server gives signature help, point's place, once it changed, is asked about
-   after timing.eldoc with no further command, one request at a time. */
 const prevPostEldoc = H.postCommand;
 H.postCommand = (def, b0, failed) => {
   if (prevPostEldoc) prevPostEldoc(def, b0, failed);
-  if (E.depth > 0) return;
-  const b = cur(), active = !E.mini && !b.minibuf && typing(b);
-  const origin = active && b.excerptList ? listOrigin(b) : null;
-  const h = active ? origin ? existingBody(origin.item.source, origin.point) : existingBody(b) : null;
-  const real = active ? ofBuffer.get(b) : null;
-  const s = origin ? listSession(origin) : h?.s ?? (real && !inFenceBody(b) ? real : null);
-  const want = s?.state === 'running' && !!s.capabilities?.signatureHelpProvider;
-  if (shown && (!want || (shown.body || b.excerptList ? shown.body !== h || !shown.valid() : shown.b !== b))) shown = null;
-  else if (shown && E.echo === '') E.echo = shown.text;
-  if (sig && (!want || !sig.target.valid())) cancelSig();
-  if (!want) { asked = null; return; }
-  if (sig || asked?.valid()) return;
-  const a: SigAsk = { target: readTarget(b, false), timer: null };
-  a.timer = setTimeout(() => askSignature(a), timing.eldoc);
-  sig = a;
+  if (E.depth > 0 || !sessions.size) return;
+  const hook = L.get('eldoc--after-command');
+  if (typeof hook === 'function') L.callProc(hook, [failed || def === intern('keyboard-quit')]);
 };
-CMD('eldoc', '', '', "Show the documentation of the identifier at point in the echo area (K where eglot-mode is on), from this buffer's language server (its hover).", async () => {
-  const target = readTarget(cur());
-  const res = await askRead(target, 'textDocument/hover', 'hoverProvider', 'hover documentation');
-  if (res === undefined || !target.valid()) return false;
-  const h = target.body, r = res && typeof res === 'object' && 'range' in res ? res.range : undefined;
-  if ((h || target.list) && r !== undefined) {
-    const d = docs.get(documentBuffer(target)), range = rangeOf(r);
-    if (!d || (h && !bodyCurrent(h, d)) || !range) return false;
-    const { at } = offsetsIn(d.text);
-    const a = at(range.start.line, range.start.character, true), z = at(range.end.line, range.end.character, true);
-    if (a < 0 || z < a || (h && (Ed.excerptSourcePoint(h.view, a) === null || Ed.excerptSourcePoint(h.view, z) === null))) return false;
-  }
-  const text = hoverText(res);
-  if (!text) return signal('user-error', 'No documentation here');
-  E.echo = text;
-  return false;
-});
 
 /* ---- diagnostics ---- */
 
 /* Bound retained strings and JSON structure across publishes, not just each frame. */
 const DIAG_FILE_MAX = 1000, DIAG_FILES_MAX = 2000, DIAG_MESSAGE_MAX = 2000, DIAG_SOURCE_MAX = 100, DIAG_ROW_MAX = 500;
-const DIAG_SESSION_UNITS = 2 * 1024 * 1024, DIAG_DATA_UNITS = 2048, DIAG_ROWS_MAX = 1000;
+const DIAG_SESSION_UNITS = 2 * 1024 * 1024, DIAG_DATA_UNITS = 2048;
 /* LSP's severities 1 to 4 as flymake names them: an information and a hint are both notes. */
 const SEVERITY = ['', 'error', 'warning', 'note', 'note'];
 /* RAW is the bounded diagnostic sent back in a code action context. */
@@ -1777,14 +1760,8 @@ interface BodyDiags {
   h: BodyHandle; doc: Doc; sent: number; revision: number;
   items: readonly BodyDiag[]; counts: DiagCounts; maxEnds: number[];
 }
-interface DiagBatch { items: readonly Diag[]; units: number; body?: BodyDiags }
+interface DiagBatch { items: readonly Diag[]; units: number; body?: BodyDiags; canonical?: string }
 const bodyDiagsByOwner = new WeakMap<EdBuffer, { sets: Set<BodyDiags>; counts: DiagCounts }>();
-/* B is the buffer listed, or null for a project. S supplies the project's scope and navigation policy. */
-interface DiagList { s: Session; b: WeakRef<EdBuffer> | null; owner: string }
-const diagLists = new Map<EdBuffer, DiagList>();
-/* The places of a list's rows, by line (from 1). */
-const diagRows = new WeakMap<EdBuffer, Map<number, Xref>>();
-const diagNextRows = new WeakMap<EdBuffer, Map<string, Xref>>();
 /* The diagnostics at point in the echo area (and the buffer they are of). */
 let diagShown: { b: EdBuffer; text: string } | null = null;
 
@@ -1880,8 +1857,22 @@ function indexBodyDiags(body: BodyDiags, add: boolean) {
     else for (let i = 0; i < 3; i++) all.counts[i] -= body.counts[i];
   }
 }
+// Index file names on publication. Refreshing a later page can seek to its old first batch
+// without scanning all earlier files (including files whose diagnostics were cleared).
+const diagnosticPaths = new WeakMap<Session, string[]>();
+function firstIndex(n: number, before: (i: number) => boolean) {
+  let lo = 0, hi = n;
+  while (lo < hi) { const mid = (lo + hi) >>> 1; if (before(mid)) lo = mid + 1; else hi = mid; }
+  return lo;
+}
 function keepDiags(s: Session, path: string, next: DiagBatch | null) {
   const prev = s.diags.get(path);
+  if (!!prev !== !!next) {
+    let paths = diagnosticPaths.get(s);
+    if (!paths) diagnosticPaths.set(s, paths = []);
+    const at = firstIndex(paths.length, i => paths![i] < path);
+    if (next) paths.splice(at, 0, path); else paths.splice(at, 1);
+  }
   if (prev?.body) indexBodyDiags(prev.body, false);
   if (next) {
     s.diags.set(path, next);
@@ -1934,9 +1925,9 @@ function published(s: Session, params: unknown) {
   const b = bufferAt(s, path), d = b ? docs.get(b) : undefined;
   if (d && isCount(version) && version < d.sent) return;
   const next = collectDiags(path, base, diagnostics, diagOf);
-  keepDiags(s, next ? ownText(path) : path, next);
+  keepDiags(s, next ? ownText(path) : path, next && { ...next, canonical: Ed.host.files?.truename?.(path) });
   if (b) place(s, b);
-  diagsChanged(s);
+  diagsChanged(s, b ?? undefined);
 }
 /* The offsets in T of LSP positions, as offsetOf finds them, over an index of T's line starts made once. */
 interface SentLineIndex {
@@ -2047,8 +2038,10 @@ function dropDiags(s: Session) {
   for (const { body } of s.diags.values()) if (body) {
     indexBodyDiags(body, false);
     diagDirtyOwners.add(body.h.owner);
+    diagRevision.set(body.h.owner, ++diagSerial);
   }
   s.diags.clear();
+  diagnosticPaths.delete(s);
   s.diagUnits = 0;
   for (const b of s.buffers) if (placed.get(b)?.s === s) unplace(b);
   diagsChanged(s);
@@ -2167,115 +2160,239 @@ function diagnosticsOf(b: EdBuffer) {
   return out;
 }
 
-interface DiagRow { x: Xref; d: Diag }
-/* The rows of PATH's real-file diagnostics, following markers in an attached visitor. */
-function realDiagRows(s: Session, path: string, batch: DiagBatch, out: DiagRow[]) {
-  const b = bufferAt(s, path), p = b && placed.get(b);
-  if (b && p && p.s === s && p.path === path) {
-    for (const it of p.items) {
-      const pos = Math.min(it.start.pos, b.rope.length), n = Ed.lineNoB(b, pos);
-      out.push({ x: { path, line: n - 1, character: pos - Ed.lineStartB(b, n) }, d: it.d });
-    }
-  } else for (const d of batch.items) out.push({ x: { path, line: d.line, character: d.character }, d });
-}
-function bodyDiagRows(body: BodyDiags, b: EdBuffer, out: DiagRow[]) {
-  const { h } = body;
-  const bounds = Ed.excerptBounds(h.view);
-  if (!bounds || !liveBodyDiags(body) || b.excerpt && bodyFor(b, false) !== h) return;
-  const snapshot = new WeakRef(body), target = new WeakRef(b), { path } = h;
-  for (const d of body.items) {
-    // Identify an adjacent empty occurrence by its opener in the source list,
-    // but never use that label (or its closer) as the destination.
-    const { start } = d, pos = b.excerpt ? start : bounds.start === bounds.close
-      ? bounds.openToken : Ed.excerptSourcePoint(h.view, start);
-    if (pos === null) continue;
-    const line = Ed.lineNoB(b, pos);
-    const virtual = () => {
-      const snap = snapshot.deref();
-      let b = target.deref();
-      if (!snap || !b) return null;
-      const { h, doc } = snap;
-      if (h.s.diags.get(path)?.body !== snap || !bodyCurrent(h, doc) || !E.buffers.includes(b) ||
-          b.excerpt && bodyFor(b, false) !== h) return null;
-      const f = Ed.excerptBounds(h.view)!;
-      if (!b.excerpt && f.start === f.close) {
-        b = E.buffers.find(view => view.excerpt?.source === h.owner && Ed.excerptBounds(view)?.open === f.open);
-        if (!b) return null;
-      }
-      const pt = b.excerpt ? start : Ed.excerptSourcePoint(h.view, start), q = b.restriction;
-      return pt !== null && (!q || pt >= q.s && pt <= q.e) ? { b, pt } : null;
-    };
-    out.push({ x: { path, line: line - 1, character: pos - Ed.lineStartB(b, line), virtual }, d });
+/* A refresh can read a new publication/revision, but only from the same attachment and display
+   occurrence. Keep weak bindings: a list in a long-lived frame must not retain a killed note. */
+class DiagScope {
+  readonly buffer: WeakRef<EdBuffer>;
+  readonly reader: WeakRef<EdBuffer>;
+  readonly doc: WeakRef<Doc>;
+  readonly display: WeakRef<EdBuffer>;
+  readonly occurrence?: number;
+  constructor(b: EdBuffer, reader: EdBuffer, d: Doc, display: EdBuffer, occurrence?: number) {
+    this.buffer = new WeakRef(b); this.reader = new WeakRef(reader); this.doc = new WeakRef(d);
+    this.display = new WeakRef(display);
+    this.occurrence = occurrence;
   }
+  live() {
+    const b = this.buffer.deref(), reader = this.reader.deref(), d = this.doc.deref(), display = this.display.deref();
+    return !!(b && reader && d && display && E.buffers.includes(display) && E.buffers.includes(b) &&
+      docs.get(reader) === d && live(d) && (this.occurrence === undefined ||
+        display.excerptList?.occurrence(this.occurrence)?.source === b));
+  }
+  pin() {
+    if (!this.live()) return false;
+    const reader = this.reader.deref()!, d = this.doc.deref();
+    const pin = documentAt(reader, reader.restriction?.s ?? 0);
+    return pin.doc === d && pin;
+  }
+  // Unlike keeping pin.current, these row leases do not keep a killed source, its undo or
+  // its old sent text alive. A fresh publication may acquire a new lease on this same Doc.
+  lease() {
+    const reader = this.reader.deref()!, owner = reader.excerpt?.source ?? reader;
+    const versions = [...new Set([reader, owner, this.buffer.deref()!, this.display.deref()!])].map(b => {
+      const ref = new WeakRef(b), token = Ed.excerptSourceToken(b), q = b.restriction, lo = q?.s, hi = q?.e, mode = b.mode, file = b.file;
+      return () => { const live = ref.deref(); return !!live && Ed.excerptSourceToken(live) === token && live.mode === mode &&
+        live.file === file && !live.shared && live.restriction === q && q?.s === lo && q?.e === hi; };
+    });
+    return () => this.live() && versions.every(check => check());
+  }
+  __print() { return '#<diagnostic-scope>'; }
 }
-/* Group by displayed file, not analysis URI. Multiple occurrences in a note share the same heading. */
-function diagGroups(dl: DiagList, b: EdBuffer | null) {
-  const f = Ed.host.files!, { s } = dl;
-  const groups = new Map<string, { real?: DiagBatch; bodies?: BodyDiags[] }>();
-  const groupOf = (path: string) => {
-    let g = groups.get(path);
-    if (!g) groups.set(path, g = {});
-    return g;
-  };
-  const addBody = (body: BodyDiags) => {
-    if (!liveBodyDiags(body)) return;
-    const g = groupOf(f.resolve(body.h.owner.file!));
-    (g.bodies ??= []).push(body);
-  };
-  const addReal = (path: string, batch: DiagBatch) => {
-    if (!reservedBodyPath(path)) groupOf(path).real = batch;
-  };
-  if (!dl.b) {
-    for (const [path, batch] of s.diags) {
-      if (batch.body) addBody(batch.body);
-      else addReal(path, batch);
+D('%flymake-source', 'PROJECT?', 'Capture an existing attachment for diagnostics; never create a reader, start or synchronize.', ([project]: SchemeValue[]) => {
+  const display = E.sel?.buffer ?? cur(), list = display.excerptList ? listOrigin(display) : null;
+  if (display.excerptList && !list) return signal('user-error', 'Point is not in an accessible excerpt');
+  const b = list?.item.source ?? display, here = existingBody(b, list?.point ?? b.pt);
+  let reader = here?.view ?? (ofBuffer.has(b) ? b : undefined);
+  if (!reader && !b.excerpt) {
+    const bodies = ownerReaders.get(b);
+    if (bodies?.length) {
+      if (project && bodies.some(h => h.s !== bodies[0].s))
+        return signal('user-error', 'Move point into a fence to choose its language server');
+      reader = bodies[0].view;
     }
-  } else if (b?.excerpt) {
+  }
+  const d = reader && docs.get(reader);
+  if (!reader || !d || !live(d)) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
+  const scope = new DiagScope(b, reader, d, display, list?.item.id), pin = scope.pin();
+  return pin && [scope, Ed.languageDocument(pin), b.name, abbr(d.s.root)];
+});
+D('%flymake-document', 'SCOPE', 'A fresh diagnostic read lease for this same source attachment, or #f.', ([scope]: SchemeValue[]) => {
+  const pin = scope instanceof DiagScope && scope.pin();
+  return pin && Ed.languageDocument(pin);
+});
+const diagRevision = new WeakMap<object, number>();
+let diagSerial = 0;
+const diagStamp = (s: Session, b: EdBuffer) => Math.max(diagRevision.get(s) ?? 0, diagRevision.get(b.excerpt?.source ?? b) ?? 0);
+const diagLists = new Map<EdBuffer, { scope: DiagScope; session: WeakRef<Session>; stamp: number }>();
+D('%flymake-watch!', 'BUFFER SCOPE', 'Subscribe this live list to later diagnostic publications.', ([lb, scope]: SchemeValue[]) => {
+  const d = scope instanceof DiagScope && scope.doc.deref(), b = scope instanceof DiagScope && scope.buffer.deref();
+  if (!(lb instanceof Ed.Buffer) || !b || !d || !(scope instanceof DiagScope)) return signal('wrong-type-argument', 'Expected a buffer and diagnostic scope');
+  diagLists.set(lb, { scope, session: new WeakRef(d.s), stamp: diagStamp(d.s, b) });
+  return false;
+});
+
+// A checkpoint is a seek hint in a *fresh* read of the same scope, not a cursor or a location.
+class DiagCheckpoint {
+  readonly scope: DiagScope;
+  readonly path: string;
+  readonly offset: number;
+  constructor(scope: DiagScope, path: string, offset: number) {
+    this.scope = scope; this.path = path; this.offset = offset;
+  }
+  __print() { return '#<diagnostic-page-start>'; }
+}
+function* diagnosticBatches(s: Session, b: EdBuffer, project: boolean, start: string): Generator<[string, DiagBatch]> {
+  if (project) {
+    const paths = diagnosticPaths.get(s);
+    if (paths) for (let i = Math.min(paths.length - 1, start ? firstIndex(paths.length, i => paths[i] < start) : 0); i >= 0 && i < paths.length; i++) {
+      const path = paths[i]; yield [path, s.diags.get(path)!];
+    }
+    return;
+  }
+  if (b.excerpt) {
     const body = diagnosticsAtBody(b);
-    if (body) addBody(body);
-  } else if (b) {
-    if (b.file && ofBuffer.get(b) === s) {
-      const path = f.resolve(b.file), batch = s.diags.get(path);
-      if (batch && !batch.body) addReal(path, batch);
+    if (body) yield [body.h.path, body.h.s.diags.get(body.h.path)!];
+  } else {
+    if (b.file) {
+      const path = Ed.host.files!.resolve(b.file), batch = ofBuffer.get(b)?.diags.get(path);
+      if (batch && !batch.body) yield [path, batch];
     }
-    for (const body of bodyDiagsByOwner.get(b)?.sets ?? []) addBody(body);
+    for (const body of bodyDiagsByOwner.get(b)?.sets ?? []) yield [body.h.path, body.h.s.diags.get(body.h.path)!];
   }
-  return groups;
 }
-/* Draw LB one line per diagnostic; also prepare its safe next-error visits. */
-function drawDiags(lb: EdBuffer, dl: DiagList, b: EdBuffer | null) {
-  const { s } = dl, f = Ed.host.files!, groups = diagGroups(dl, b);
-  const out: string[] = [], rows = new Map<number, Xref>(), nextRows = new Map<string, Xref>(), errors: SchemeValue[] = [];
-  all: for (const path of [...groups.keys()].sort()) {
-    const g = groups.get(path)!, rs: DiagRow[] = [];
-    if (g.real) realDiagRows(s, path, g.real, rs);
-    for (const body of g.bodies ?? []) bodyDiagRows(body, b ?? body.h.owner, rs);
-    if (!rs.length) continue;
-    rs.sort((a, c) => byPlace(a.x, c.x) || a.d.severity - c.d.severity);
-    const inside = inProject(f, path, s.root);
-    out.push(oneLine(b?.excerpt ? b.name : inside ? under(path, s.root)! : abbr(path) + ' [outside project]', 300));
-    const w = Math.max(...rs.map(r => `${r.x.line + 1}:${r.x.character + 1}`.length));
-    for (const { x, d } of rs) {
-      if (rows.size >= DIAG_ROWS_MAX) { out.push(`Additional diagnostics not shown (limit ${DIAG_ROWS_MAX})`); break all; }
-      const msg = cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), sev = SEVERITY[d.severity];
-      out.push(`  ${`${x.line + 1}:${x.character + 1}`.padEnd(w)}  ${sev.padEnd(7)}  ${msg}${d.source ? `  (${d.source})` : ''}`);
-      rows.set(out.length, x);
-      if (x.virtual) {
-        /* These positions are stable under relocation; the visitor uses the live map, never the URI as a file. */
-        nextRows.set(xrefKey(x.path, d.line, d.character), x);
-        errors.push(L.list(x.path, d.line + 1, d.character + 1, `${sev}: ${msg}`, intern('utf-16')));
-      } else if (inside) errors.push(L.list(x.path, x.line + 1, x.character + 1, `${sev}: ${msg}`, intern('utf-16')));
-    }
+type DiagReader = (chosen: boolean, local?: boolean) => XrefDestination;
+const diagLocations = new WeakMap<SchemeValue[], DiagReader>();
+D('%flymake-location', 'ROW CHOSEN?', 'Resolve the bound diagnostic, not its public path or offsets. Selection never starts a server.', ([row, chosen]: SchemeValue[]) => {
+  const read = Array.isArray(row) && diagLocations.get(row);
+  if (!read || typeof chosen !== 'boolean') return signal('wrong-type-argument', 'Expected a diagnostic row and selection flag');
+  if (chosen) {
+    const b = cur(), slots = Ed.localValue(b, 'flymake--slots');
+    if (b.mode !== 'flymake-diagnostics-buffer-mode' || !Array.isArray(slots) || slots[Ed.lineNoB(b, b.pt) - 1] !== row)
+      return signal('user-error', 'Choose the diagnostic in its list');
   }
-  if (!rows.size) out.push(s.state === 'stopping' || s.state === 'stopped' ? `No diagnostics: ${label(s)} was shut down` : 'No diagnostics');
-  const line = Ed.lineNoB(lb, lb.pt);
-  lb.readOnly = false; lb.text = out.join('\n') + '\n'; lb.readOnly = true; lb.modified = false;
-  lb.mode = 'flymake-diagnostics-buffer-mode'; lb.evilState = 'motion'; Ed.clearUndo(lb); Ed.clearEditLog(lb);
-  lb.pt = Ed.lineStartB(lb, Math.min(line, Ed.lineCountB(lb)));
-  for (const w of Ed.windowList()) if (w.buffer === lb && w !== E.sel) w.pt = lb.pt;
-  diagRows.set(lb, rows);
-  diagNextRows.set(lb, nextRows);
-  return { errors: errorList(errors), count: rows.size };
+  const { b, pt } = read(chosen);
+  return L.cons(b, pt + 1);
+});
+D('%flymake-source-point', 'ROW', 'Resolve a diagnostic to a gap in the current accessible source occurrence, without visiting a file.', ([row]: SchemeValue[]) => {
+  const read = Array.isArray(row) && diagLocations.get(row);
+  if (!read) return signal('wrong-type-argument', 'Expected a diagnostic row');
+  const { b, pt } = read(false, true), display = E.sel?.buffer ?? cur();
+  const list = display.excerptList && listOrigin(display), source = list ? list.item.source : display;
+  const p = list ? list.item.base + pt - list.item.start : pt, q = display.restriction;
+  if (b !== source || list && (pt < list.item.lo || pt > list.item.hi) || q && (p < q.s || p > q.e))
+    return signal('user-error', 'The diagnostic is not in this occurrence');
+  return p + 1;
+});
+
+/* Prepare one batch only when reached. Verify both the publication and the actual destination
+   again on selection. A projected diagnostic never passes through a file-name visitor. */
+function bindDiagnostic(s: Session, path: string, batch: DiagBatch, dest: EdBuffer | null | undefined, inside: boolean, current: () => boolean) {
+  const f = Ed.host.files!, { canonical } = batch, root = s.root, bound = new WeakRef(batch), session = new WeakRef(s);
+  const snapshot = batch.body && new WeakRef(batch.body), ownerToken = batch.body && Ed.excerptSourceToken(batch.body.h.owner);
+  let target = dest && new WeakRef(dest), destVersion = dest?.ver, attachment = dest && attachmentIds.get(dest);
+  return (logical: number | undefined, p: number | undefined, line: number, col: number): DiagReader => (chosen, local) => {
+    const snap = snapshot?.deref(), active = session.deref()?.diags.get(path), boundTarget = target?.deref();
+    if (!current() || !active || active !== bound.deref() || target && (!boundTarget ||
+        !E.buffers.includes(boundTarget) || boundTarget.ver !== destVersion || attachmentIds.get(boundTarget) !== attachment))
+      return signal('user-error', snapshot ? 'The code body location is no longer available' : 'The diagnostic is no longer available');
+    if (snapshot) {
+      if (!snap || !boundTarget || !liveBodyDiags(snap) || !bodyCurrent(snap.h, snap.doc) || Ed.excerptSourceToken(snap.h.owner) !== ownerToken)
+        return signal('user-error', 'The code body location is no longer available');
+      const { h } = snap, bounds = Ed.excerptBounds(h.view)!;
+      const view = !boundTarget.excerpt && bounds.start === bounds.close ?
+        E.buffers.find(v => v.excerpt?.source === h.owner && Ed.excerptBounds(v)?.open === bounds.open) : boundTarget;
+      const pt = view?.excerpt ? logical! : Ed.excerptSourcePoint(h.view, logical!), q = view?.restriction;
+      if (!view || pt === null || q && (pt < q.s || pt > q.e)) return signal('user-error', 'The code body location is no longer available');
+      return { b: view, pt };
+    }
+    if (!canonical || f.truename?.(path) !== canonical || !f.exists(path) || inProject(f, path, root) !== inside ||
+        (Ed.findLocalFile(path) ?? undefined) !== boundTarget)
+      return signal('user-error', 'The diagnostic target changed; request the diagnostics again');
+    if (!inside && !chosen) return signal('user-error', 'Choose this external diagnostic in the list');
+    if (boundTarget) {
+      if (!boundTarget.file || f.truename(boundTarget.file) !== canonical) return signal('user-error', 'The diagnostic target changed');
+      const pt = p ?? locationIndex(boundTarget).at(line - 1, col - 1), q = boundTarget.restriction;
+      if (q && (pt < q.s || pt > q.e)) return signal('user-error', 'The diagnostic is outside the accessible source');
+      return { b: boundTarget, pt };
+    }
+    if (local) return signal('user-error', 'No open diagnostic source');
+    const place = resolveXref({ path, line: line - 1, character: col - 1 }, root, chosen, canonical);
+    target = new WeakRef(place.b); destVersion = place.b.ver; attachment = attachmentIds.get(place.b);
+    return place;
+  };
+}
+function diagnosticRows(s: Session, path: string, batch: DiagBatch, b: EdBuffer, project: boolean, current: () => boolean) {
+  const f = Ed.host.files!, { body } = batch, root = s.root;
+  const dest = body ? project ? body.h.owner : b : Ed.findLocalFile(path);
+  const group = body ? f.resolve(body.h.owner.file!) : path;
+  const inside = inProject(f, group, root), access = intern(body ? 'body' : inside ? 'project' : 'external');
+  const heading = oneLine(body && dest?.excerpt ? dest.name : inside ? under(group, root)! : abbr(group), 300);
+  const bind = bindDiagnostic(s, path, batch, dest, inside, current);
+  const bounds = body && Ed.excerptBounds(body.h.view);
+  const markers = !body && dest && placed.get(dest)?.s === s ? placed.get(dest)!.items : undefined;
+  return (i: number) => {
+    const d = batch.items[i], logical = body?.items[i].start;
+    if (body && (!bounds || !dest || !liveBodyDiags(body))) return false;
+    const p = logical === undefined ? markers?.[i].start.pos : dest!.excerpt ? logical : bounds!.start === bounds!.close
+      ? bounds!.openToken : Ed.excerptSourcePoint(body!.h.view, logical);
+    if (p === null) return false;
+    const line = p === undefined ? d.line + 1 : Ed.lineNoB(dest!, p);
+    const col = p === undefined ? d.character + 1 : p - Ed.lineStartB(dest!, line) + 1;
+    const row = [group, line, col, heading, access, d.severity, cut(d.message.replace(/\s*\n\s*/g, ' '), DIAG_ROW_MAX), d.source, p ?? false];
+    diagLocations.set(row, bind(logical, p, line, col));
+    return row;
+  };
+}
+for (const [kind, project] of [['diagnostics', false], ['projectDiagnostics', true]] as const) {
+  readFamilies.set(kind, { what: 'diagnostics', focus: false, args: a => !a.length || a[0] instanceof DiagScope &&
+    (a.length === 1 || a.length === 2 && (a[1] instanceof DiagCheckpoint && a[1].scope === a[0] ||
+      !project && (a[1] === intern('after') || a[1] === intern('before')))),
+    pages(pin, _, args) {
+      const origin = args[0] as DiagScope | undefined, b = origin ? origin.buffer.deref() : pin.target.list?.item.source ?? pin.display;
+      if (!b || origin && (!origin.live() || origin.doc.deref() !== pin.doc)) return { pull: () => false };
+      const scope = origin ?? new DiagScope(b, documentBuffer(pin.target), pin.doc, pin.display, pin.target.list?.item.id);
+      const current = scope.lease();
+      const seek = args[1], start = seek instanceof DiagCheckpoint ? seek.path : '';
+      const direction = seek === intern('after') ? 1 : seek === intern('before') ? -1 : 0;
+      const display = scope.display.deref(), list = display?.excerptList ? listOrigin(display) : null;
+      const point = list?.point ?? b.pt, lo = list?.item.lo ?? b.restriction?.s ?? 0, hi = list?.item.hi ?? b.restriction?.e ?? b.rope.length;
+      const stamp = diagStamp(pin.s, b);
+      let batches = diagnosticBatches(pin.s, b, project, start), next = batches.next(), first = !start;
+      if (start && !project) {
+        // A buffer has at most one real batch and BODY_LIMIT attached occurrences.
+        while (!next.done && next.value[0] !== start) next = batches.next();
+        if (next.done) { batches = diagnosticBatches(pin.s, b, false, ''); next = batches.next(); first = true; }
+      }
+      let i = seek instanceof DiagCheckpoint && !next.done && next.value[0] === start ? Math.min(seek.offset, next.value[1].items.length - 1) : 0;
+      let row: ((i: number) => SchemeValue[] | false) | undefined;
+      return { pull(budget) {
+        if (!current() || stamp !== diagStamp(pin.s, b)) return false;
+        const extra = [first || next.done ? false : new DiagCheckpoint(scope, next.value[0], i)];
+        first = false;
+        const rows: SchemeValue[] = [];
+        while (!next.done && budget-- > 0) {
+          const [path, batch] = next.value, { body } = batch;
+          if (direction) {
+            // Each batch is already position-indexed at publish time. Seek to one neighbor per
+            // batch; Scheme chooses among the candidates for the real file and its fences.
+            const markers = !body && placed.get(b)?.items;
+            const pos = (j: number) => body ? b.excerpt ? body.items[j].start : Ed.excerptSourcePoint(body.h.view, body.items[j].start) :
+              markers ? markers[j].start.pos : null;
+            const k = firstIndex(batch.items.length, j => direction > 0 ? (pos(j) ?? -1) <= point : (pos(j) ?? -1) < point);
+            i = direction > 0 ? k : k - 1;
+            const p = i >= 0 && i < batch.items.length ? pos(i) : null;
+            if (p === null || p < lo || p > hi || body && !b.excerpt && Ed.excerptBounds(body.h.view)?.start === Ed.excerptBounds(body.h.view)?.close) {
+              next = batches.next(); i = 0; continue;
+            }
+          }
+          row ??= diagnosticRows(body?.h.s ?? (!project ? ofBuffer.get(b) : undefined) ?? pin.s, path, batch, b, project, current);
+          const value = row(i++);
+          if (value) rows.push(value);
+          if (direction || i === batch.items.length) { i = 0; row = undefined; next = batches.next(); }
+        }
+        return { rows, more: !next.done, extra };
+      } };
+    } });
 }
 /* The sessions whose diagnostics changed since the lists were last drawn, and the timer that draws them. */
 const diagDirty = new Set<Session>();
@@ -2284,6 +2401,8 @@ let diagTimer: ReturnType<typeof setTimeout> | null = null;
 /* S's diagnostics changed: the mode line drawn again, the echo area's diagnostics at point, and S's lists after
    timing.diagnostics, each list's error list replaced when it is still the list's (the place kept). */
 function diagsChanged(s: Session, owner?: EdBuffer) {
+  diagRevision.set(s, ++diagSerial);
+  if (owner) diagRevision.set(owner, diagSerial);
   Ed.scheduleRender();
   if (owner) diagDirtyOwners.add(owner);
   const b = cur();
@@ -2296,46 +2415,17 @@ function diagsChanged(s: Session, owner?: EdBuffer) {
     diagTimer = null;
     const dirty = new Set(diagDirty), owners = new Set(diagDirtyOwners);
     diagDirty.clear(); diagDirtyOwners.clear();
-    for (const [lb, dl] of diagLists) {
-      if (!E.buffers.includes(lb) || lb.mode !== 'flymake-diagnostics-buffer-mode') { diagLists.delete(lb); continue; }
-      const b = dl.b?.deref();
-      if (!dirty.has(dl.s) && (!b || !owners.has(b.excerpt?.source ?? b))) continue;
-      const errors = drawDiags(lb, dl, b && E.buffers.includes(b) ? b : null);
-      try { L.call('next-error-replace-list!', [dl.owner, errors.errors]); } catch (e) { Ed.reportError(e); }
+    for (const [lb, { scope, session, stamp }] of diagLists) {
+      const b = scope.buffer.deref(), s = session.deref();
+      if (lb.mode !== 'flymake-diagnostics-buffer-mode' || !b || !s) { diagLists.delete(lb); continue; }
+      if ((!dirty.has(s) && !owners.has(b.excerpt?.source ?? b)) || stamp === diagStamp(s, b)) continue;
+      const stopped = s.state === 'stopped' || s.state === 'stopping';
+      if (stopped) diagLists.delete(lb);
+      void Ed.callWithEditorIO(intern('flymake--changed'), [lb, scope, stopped ? label(s) : false], 'background')
+        .then(() => Ed.scheduleRender(), e => Ed.reportError(e));
     }
-    Ed.scheduleRender();
   }, timing.diagnostics);
 }
-/* List the current buffer's diagnostics (of its file, or with PROJECT of every file its server published for)
-   in a buffer of their own, shown and selected in another window, point on the first row; the rows become the
-   error list. */
-function showDiags(project: boolean) {
-  const surface = E.sel?.buffer ?? cur(), origin = surface.excerptList ? listOrigin(surface) : null;
-  const b = origin?.item.source ?? surface, real = ofBuffer.get(b), here = bodyFor(b, false)?.s;
-  let s = origin ? listSession(origin) : project ? here ?? real : real ?? here;
-  if (!s && !b.excerpt) for (const h of bodyHandles.values()) if (h.owner === b) {
-    if (project && s && h.s !== s) return signal('user-error', 'Move point into a fence to choose its language server');
-    s = h.s;
-    if (!project) break;
-  }
-  if (!s) return signal('user-error', 'No language server for this buffer (M-x eglot starts one)');
-  const name = project ? `*Flymake diagnostics for project ${abbr(s.root)}*` : `*Flymake diagnostics for ${b.name}*`;
-  const lb = Ed.getBufferCreate(name), dl: DiagList = { s, b: project ? null : new WeakRef(b), owner: name };
-  diagLists.set(lb, dl);
-  lb.pt = 0;
-  const { errors, count } = drawDiags(lb, dl, project ? null : b);
-  L.call('next-error-set-list!', [errors, dl.owner, nextVisitor(s.root, (path, line, col) => diagNextRows.get(lb)?.get(xrefKey(path, line, col)))]);
-  const w = Ed.popToBuffer(lb, true);
-  lb.pt = count ? Ed.lineStartB(lb, 2) : 0; w.start = 0;
-  Ed.message(`${count} diagnostic${count === 1 ? '' : 's'}`);
-  return false;
-}
-CMD('flymake-show-buffer-diagnostics', '', '', "List this buffer's diagnostics from its language server in *Flymake diagnostics for NAME*, kept up to date as the server publishes: RET visits one, o shows it, M-g n and M-g p step through them.", () => showDiags(false));
-CMD('flymake-show-project-diagnostics', '', '', "List the diagnostics of every file this buffer's language server published for, by file, kept up to date: RET visits one, o shows it, M-g n and M-g p step through them.", () => showDiags(true));
-CMD('flymake-goto-diagnostic', '', '', 'Visit the place of the diagnostic on the row at point in another window and select it (RET).', () => visitRow(false));
-CMD('flymake-show-diagnostic', '', '', 'Show the place of the diagnostic on the row at point in another window, staying in the list (o).', () => visitRow(true));
-Ed.MODE_NAMES['flymake-diagnostics-buffer-mode'] = 'Flymake diagnostics';
-Ed.modeParents.set('flymake-diagnostics-buffer-mode', 'special-mode');
 L.set('flymake-diagnostics-buffer-mode-map', new Ed.Keymap('flymake-diagnostics-buffer-mode-map'));
 
 /* ---- workspace edits and rename ---- */
@@ -3073,161 +3163,151 @@ function startOf(r: unknown): LspPos | null {
   const o = st && typeof st === 'object' ? st as { line?: unknown; character?: unknown } : null;
   return o && isCount(o.line) && isCount(o.character) ? { line: o.line, character: o.character } : null;
 }
-/* A symbol as kept: its name (under its parents', `outer.inner`, or its container's), its kind and where it is. */
-interface LspSymbol { name: string; kind: string; container: string; x: Xref }
 type SymbolItem = { name?: unknown; kind?: unknown; containerName?: unknown; location?: unknown; range?: unknown; selectionRange?: unknown; children?: unknown };
-/* The symbols of a textDocument/documentSymbol or workspace/symbol answer, in its order, at most SYMBOL_MAX:
-   DocumentSymbols, each at its selectionRange's start (else its range's), followed into their children, named
-   under their parent; SymbolInformation and WorkspaceSymbols at their location's range's start. Left out: an item
-   that is no object or has no name or a blank one (its children with it), one with no place (a WorkspaceSymbol
-   whose location has no range, to be resolved, which initialize does not offer), one in no file (another URI
-   scheme). A DocumentSymbol's path is IN. */
-function symbolsOf(res: unknown, inPath: string | null): LspSymbol[] {
-  const out: LspSymbol[] = [];
-  const walk = (items: unknown, parent: string, depth: number) => {
-    if (!Array.isArray(items) || depth > SYMBOL_DEPTH) return;
-    for (const it of items) {
-      if (out.length >= SYMBOL_MAX) return;
-      /* anything but an object has no name */
-      const o = (it || {}) as SymbolItem;
-      const name = typeof o.name === 'string' ? oneLine(o.name, LABEL_MAX) : '';
-      if (!name) continue;
-      const kind = symbolKind(o.kind);
-      if (o.location !== undefined) {
-        const loc = o.location && typeof o.location === 'object' ? o.location as { uri?: unknown; range?: unknown } : {};
-        const path = typeof loc.uri === 'string' ? pathOf(loc.uri) : null, at = startOf(loc.range);
-        const container = typeof o.containerName === 'string' ? oneLine(o.containerName, ANN_MAX) : '';
-      if (path && at && (path === inPath || !reservedBodyPath(path))) out.push({ name, kind, container, x: { path, ...at } });
-        continue;
-      }
-      const at = startOf(o.selectionRange) || startOf(o.range);
-      if (!at || inPath === null) continue;
-      const full = parent ? cutStart(`${parent}.${name}`) : name;
-      out.push({ name: full, kind, container: '', x: { path: inPath, ...at } });
-      walk(o.children, full, depth + 1);
-    }
+interface SymbolFileStamp { canonical?: string; b?: WeakRef<EdBuffer>; ver?: number; attachment?: number; doc?: WeakRef<Doc> }
+type SymbolPlace = { origin: WeakRef<LanguagePin> } & ({ point: number } | { x: Xref; stamp: SymbolFileStamp });
+const symbolPlaces = new WeakMap<SchemeValue[], SymbolPlace>(), chosenSymbols = new WeakSet<SchemeValue[]>();
+
+/* Convert both ranges, not just the first gap, before allowing a symbol into a projection.
+   The ordinary-file picker retains its UTF-16 clamping behavior. */
+function symbolPoint(pin: LanguagePin, selection: unknown, enclosing: unknown): number | null {
+  const { target: { list, body }, display, doc } = pin, item = list?.item;
+  const sourceRange = (body?.owner ?? item?.source ?? display.excerpt?.source)?.restriction;
+  const strict = !!(list || body || display.restriction || display.excerpt), index = sentIndex(doc);
+  const project = (p: number) => {
+    if (p < 0) return null;
+    const physical = body ? Ed.excerptSourcePoint(body.view, p) : p;
+    if (physical === null || item && (physical < item.lo || physical > item.hi) ||
+        sourceRange && (physical < sourceRange.s || physical > sourceRange.e)) return null;
+    const pt = item ? physical - item.start + item.base : display.excerpt ? Ed.excerptPoint(display, physical) : physical;
+    const q = display.restriction;
+    return pt === null || q && (pt < q.s || pt > q.e) ? null : pt;
   };
-  walk(res, '', 0);
-  return out;
-}
-
-/* B's symbols from its server (name, kind, one-based position), in the order of the text; #f, for the
-   buffer's own definitions, when the server is not asked (B has no session, or its server gives no
-   documentSymbolProvider, as one still starting gives none) or its answer is not used (an error answer, none in
-   timing.request, no symbol of B in it, or B changed while it was asked). The pending change is sent first; C-g
-   quits the wait. The answer to a buffer killed or no longer current meanwhile is dropped with a user-error. */
-Ed.blockingEditorPrimitive('%lsp-document-symbols', '',
-  'Vector of #(NAME KIND POSITION) document symbols from the current buffer’s language server, or #f to use local definitions. C-g cancels the request.', async () => {
-    const display = cur();
-    if (display.excerptList) {
-      const origin = listOrigin(display), s = origin && listSession(origin);
-      if (!s?.capabilities?.documentSymbolProvider) return false;
-      const target = readListTarget(origin!, false), b = documentBuffer(target);
-      const res = await askRead(target, 'textDocument/documentSymbol', 'documentSymbolProvider', 'document symbols', { position: undefined });
-      const d = docs.get(b);
-      if (res === undefined || !d) return false;
-      const { item: { start, base, lo, hi } } = origin!, { at } = offsetsIn(d.text), items: [string, string, number][] = [];
-      for (const y of symbolsOf(res, d.path)) {
-        if (y.x.path !== d.path) continue;
-        const p = at(y.x.line, y.x.character, true);
-        const physical = target.body ? Ed.excerptSourcePoint(b, p) : p;
-        if (physical === null || physical < lo || physical > hi) continue;
-        items.push([y.container ? cutStart(`${y.container}.${y.name}`) : y.name, y.kind, physical - start + base + 1]);
-      }
-      items.sort((a, c) => a[2] - c[2]);
-      return items.length ? items : false;
-    }
-    const b = cur(), s = ofBuffer.get(b);
-    /* a server has capabilities (and a connection) only while it runs */
-    if (!s || !(s.capabilities || {}).documentSymbolProvider) return false;
-    flush(b);
-    const conn = s.conn!, d = docs.get(b), u = d ? d.uri : fileUri(b), ver = b.ver;
-    /* an error answer, or none in time: no symbol */
-    let res: unknown = null;
-    try { res = await quittable(conn.request('textDocument/documentSymbol', { textDocument: { uri: u } }, { timeout: timing.request })); }
-    catch (e) { if (L.isQuit(e)) throw e; }
-    /* a killed buffer is in no window, so never the current one */
-    if (cur() !== b) return signal('user-error', `Symbols dropped: ${cut(clean(b.name), 200)} is no longer the current buffer`);
-    if (b.ver !== ver) return false;
-    const path = pathOf(u), t = b.text, items: [string, string, number][] = [];
-    for (const y of symbolsOf(res, path)) if (y.x.path === path)
-      items.push([y.container ? cutStart(`${y.container}.${y.name}`) : y.name, y.kind, offsetOf(t, y.x) + 1]);
-    /* in the order of the text, symbols at one place in the answer's */
-    items.sort((a, c) => a[2] - c[2]);
-    return items.length ? items : false;
-  });
-
-/* The labels of SYMS for the minibuffer: each its name, numbered when given before (`name (2)`), past a label
-   taken. NEXT keeps each name's next number, so many symbols of one name are labelled in linear time. */
-function labelSymbols(syms: LspSymbol[]) {
-  const labels: string[] = [], by = new Map<string, LspSymbol>(), next = new Map<string, number>();
-  for (const y of syms) {
-    let l = y.name, n = next.get(y.name) || 2;
-    while (by.has(l)) l = `${y.name} (${n++})`;
-    next.set(y.name, n);
-    by.set(l, y); labels.push(l);
+  const start = startOf(selection);
+  if (!start) return null;
+  const a = index.at(start.line, start.character, strict), pt = project(a);
+  if (!strict || pt === null) return pt;
+  const end = (r: unknown) => {
+    const p = r && typeof r === 'object' && 'end' in r ? startOf({ start: r.end }) : null;
+    return p ? index.at(p.line, p.character, true) : -1;
+  };
+  const z = end(selection);
+  if (z < a || project(z) === null) return null;
+  if (enclosing !== undefined && enclosing !== selection) {
+    const outer = startOf(enclosing), lo = outer ? index.at(outer.line, outer.character, true) : -1, hi = end(enclosing);
+    if (lo > a || hi < z || project(lo) === null || project(hi) === null) return null;
   }
-  return { labels, by };
+  return pt;
 }
-/* consult-eglot-symbols: the workspace's symbols from the current buffer's server, asked for (workspace/symbol)
-   timing.symbols after the input last changed, one request at a time (the one before cancelled), none for a blank
-   input. The candidates are those of the last answer: while it is the answer for the input shown, in the server's
-   order as it matched them, else filtered by the minibuffer. An answer for an input no longer shown is dropped; an
-   error answer is flashed after the input. The one chosen is visited as a definition is (its place recorded for
-   xref-go-back and C-o). Leaving the minibuffer cancels what is pending. */
-async function workspaceSymbols() {
-  const b = cur(), window = E.sel!, target = b.excerptList ? readTarget(b) : null;
-  const s = await readyFor(target ? documentBuffer(target) : b, 'workspaceSymbolProvider', 'workspace symbols');
-  if (target && !target.valid()) return false;
-  const top = s.root.replace(/\/+$/, '') + '/';
-  let shown = labelSymbols([]), answered = '', timer: ReturnType<typeof setTimeout> | null = null, req: LspRpcRequest | null = null;
-  const stop = () => { if (timer) clearTimeout(timer); timer = null; if (req) req.cancel(); req = null; };
-  const annotate = (l: string) => {
-    const y = shown.by.get(l);
-    if (!y) return '';
-    const where = (y.x.path.startsWith(top) ? y.x.path.slice(top.length) : abbr(y.x.path)) + ':' + (y.x.line + 1);
-    return [y.kind, y.container && `in ${y.container}`, where].filter(Boolean).join('  ');
-  };
-  const take = (m: EdMini, text: string, syms: LspSymbol[]) => {
-    shown = labelSymbols(syms); answered = text;
-    /* new candidates for the same input: the minibuffer's cache dropped, the first highlighted */
-    m.cache = null; m.scroll = 0; m.index = 0;
-    Ed.scheduleRender();
-  };
-  /* called by the minibuffer after each change of its input, so a request or an answer outlives no input */
-  const onChange = (text: string) => {
-    const m = E.mini!;
-    stop();
-    if (text === answered) return;
-    if (!text.trim()) { take(m, text, []); return; }
-    timer = setTimeout(() => {
-      timer = null;
-      if (s.state !== 'running') return;
-      const r = req = s.conn!.request('workspace/symbol', { query: text }, { timeout: timing.request });
-      /* a request is cancelled whenever the input changes: an answer is for the input shown */
-      r.then(res => {
-        if (req !== r || E.mini !== m) return;
-        req = null;
-        take(m, text, symbolsOf(res, null));
-      }, e => {
-        if (req !== r) return;   // cancelled
-        req = null;
-        E.miniFlash = ` [${Ed.errorText(e)}]`; Ed.scheduleRender();
-      });
-    }, timing.symbols);
-  };
-  let label: string;
-  try { label = await Ed.readMini('Workspace symbol: ', '', () => shown.labels, { kind: 'eglot-symbol', require: true, keepOrder: true, query: text => text === answered ? '' : text, annotate, onChange }); }
-  finally { stop(); }
-  if (target && !target.valid()) return false;
-  const y = shown.by.get(label)!;   // require: one of them
-  const pt = b.pt, pushJump = EvilCore.prepareJump(window, b, pt);
-  visitXref(y.x, s.root, true);
-  L.call('xref--push!', [b.marker(pt)]);
-  pushJump();
-  return false;
+
+function symbolPages(pin: LanguagePin, raw: unknown, workspace: boolean): EdLanguagePages {
+  const { doc, s } = pin, stack = [{ items: Array.isArray(raw) ? raw : [], i: 0, parent: '' }];
+  const files = Ed.host.files!, destinations = new Map<string, SymbolFileStamp>(), origin = new WeakRef(pin);
+  const opened = new Map<string, EdBuffer>();
+  if (workspace) for (const b of E.buffers) if (b.file && !b.shared && !b.excerpt && !b.excerptList)
+    opened.set(files.resolve(b.file), b);
+  function stamp(path: string) {
+    let value = destinations.get(path);
+    if (!value) {
+      const b = opened.get(path), d = b && docs.get(b);
+      value = { canonical: files.truename?.(path), b: b && new WeakRef(b), ver: b?.ver,
+        attachment: b && attachmentIds.get(b), doc: d && new WeakRef(d) };
+      destinations.set(path, value);
+    }
+    return value;
+  }
+  let visited = 0;
+  return { pull(budget) {
+    const rows: SchemeValue[][] = [];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.i >= frame.items.length) { stack.pop(); continue; }
+      if (budget <= 0 || visited >= SYMBOL_MAX) break;
+      budget--; visited++;
+      const o = frame.items[frame.i++] as SymbolItem | null;
+      if (typeof o?.name !== 'string') continue;
+      const name = oneLine(o.name.slice(0, COMPLETION_TEXT_MAX), LABEL_MAX);
+      if (!name) continue;
+      const kind = symbolKind(o.kind), info = o.location !== undefined;
+      const loc = info && o.location && typeof o.location === 'object' ? o.location as { uri?: unknown; range?: unknown } : null;
+      const path = info ? (typeof loc?.uri === 'string' ? pathOf(loc.uri) : null) : workspace ? null : doc.path;
+      const selection = info ? loc?.range : o.selectionRange ?? o.range, at = startOf(selection);
+      if (!path || !at || path !== doc.path && (!workspace || reservedBodyPath(path))) continue;
+      const container = typeof o.containerName === 'string' ? oneLine(o.containerName.slice(0, COMPLETION_TEXT_MAX), ANN_MAX) : '';
+      const parent = info ? container : frame.parent, full = parent ? cutStart(`${parent}.${name}`) : name;
+      const point = path === doc.path ? symbolPoint(pin, selection, info ? undefined : o.range ?? null) : null;
+      if (!info && Array.isArray(o.children) && o.children.length && stack.length <= SYMBOL_DEPTH)
+        stack.push({ items: o.children, i: 0, parent: full });
+      if (path === doc.path && point === null) continue;
+      const row = workspace ? [name, kind, container, oneLine(under(path, s.root) ?? abbr(path), 300), at.line + 1, at.character + 1]
+        : [full, kind, point! + 1];
+      symbolPlaces.set(row, point !== null ? { origin, point } : { origin, x: { path, ...at }, stamp: stamp(path) });
+      rows.push(row);
+    }
+    return { rows, more: !!stack.length && visited < SYMBOL_MAX };
+  } };
 }
-CMD('consult-eglot-symbols', '', '', "Visit a symbol of the workspace, chosen from those this buffer's language server finds for what is typed (SPC p s), asked again as it changes; point's place is recorded first, for xref-go-back (M-,).", () => workspaceSymbols());
+readFamilies.set('documentSymbol', { what: 'document symbols', cap: 'documentSymbolProvider',
+  params: pin => ({ textDocument: { uri: pin.doc.uri } }), pages: (pin, raw) => symbolPages(pin, raw, false) });
+readFamilies.set('workspaceSymbol', { what: 'workspace symbols', cap: 'workspaceSymbolProvider', method: 'workspace/symbol', focus: false,
+  args: a => a.length === 1 && typeof a[0] === 'string' && a[0].length <= 4096 && /\S/.test(a[0]),
+  params: (_pin, [query]) => ({ query }),
+  pages: (pin, raw) => symbolPages(pin, raw, true) });
+
+D('%symbol-position', 'ROW', 'Checked position in the original window for an imenu preview, or #f after that view changed.', ([row]: SchemeValue[]) => {
+  const p = Array.isArray(row) && symbolPlaces.get(row);
+  return p && 'point' in p && p.origin.deref()?.target.valid(false) ? p.point + 1 : false;
+});
+D('%symbol-location', 'ROW', 'Resolve the explicitly chosen workspace row against its original document and destination.', ([row]: SchemeValue[]) => {
+  const p = Array.isArray(row) && chosenSymbols.delete(row) && symbolPlaces.get(row);
+  const pin = p && p.origin.deref();
+  if (!p || !pin || !pin.target.valid()) return false;
+  if ('point' in p) return L.cons(pin.display, p.point + 1);
+  const { x, stamp } = p, files = Ed.host.files!;
+  const b = E.buffers.find(b => b.file && !b.shared && !b.excerpt && !b.excerptList && files.resolve(b.file) === x.path);
+  if (files.truename?.(x.path) !== stamp.canonical || !!b !== !!stamp.b || b !== stamp.b?.deref() ||
+      b && (b.ver !== stamp.ver || attachmentIds.get(b) !== stamp.attachment ||
+            docs.has(b) !== !!stamp.doc || docs.get(b) !== stamp.doc?.deref())) return false;
+  const dest = resolveXref(x, pin.s.root, true);
+  return L.cons(dest.b, dest.pt + 1);
+});
+D('%symbol-debounce', 'CALLBACK', 'Schedule a background editor-I/O callback after the symbol input delay; return its timer cancellation thunk.', ([callback]: SchemeValue[]) => {
+  const timer = setTimeout(() => { void Ed.callWithEditorIO(callback, [], 'background').catch(e => Ed.message(Ed.errorText(e))); }, timing.symbols);
+  return () => { clearTimeout(timer); return false; };
+});
+
+/* The recursive reader lends publish/flash only to its own input callbacks. Scheme owns
+   query, naming, annotation, timer and task. Snapshot the binding when shown, not via a lookup after RET. */
+Ed.blockingEditorPrimitive('%symbol-completing-read', 'PROMPT HISTORY QUERY ANNOTATE CHANGE EXIT', 'Read a live symbol choice, returning the selected row. CHANGE receives the input and page publication and status procedures.', async ([prompt, history, query, annotate, change, exit]) => {
+  const owner = E.frame, shown = new Map<string, SchemeValue[]>();
+  let labels: string[] = [];
+  const mini = () => E.frame === owner && E.mini?.opts === opts && !E.mini.done ? E.mini : null;
+  const publish = ([batch, rows, replace]: SchemeValue[]) => {
+    const m = mini();
+    if (!m) return false;
+    if (!Array.isArray(batch) || !Array.isArray(rows) || rows.length !== batch.length || rows.length > 16)
+      return signal('wrong-type-argument', 'Expected one page of symbol labels and rows');
+    if (replace) { labels = []; shown.clear(); m.index = m.scroll = 0; }
+    for (let i = 0; i < batch.length; i++) {
+      const key = batch[i], row = rows[i];
+      if (typeof key !== 'string' || !Array.isArray(row) || !symbolPlaces.has(row))
+        return signal('wrong-type-argument', 'Expected a label and decoded symbol');
+      labels.push(key); shown.set(key, row);
+    }
+    m.cache = null; m.rankKeys = null;
+    Ed.scheduleRender(); return false;
+  };
+  const flash = ([text]: SchemeValue[]) => {
+    if (mini()) { E.miniFlash = ` [${String(text)}]`; Ed.scheduleRender(); }
+    return false;
+  };
+  const opts: EdMiniOpts = { require: true, kind: String(history), keepOrder: true, incrementalRank: true,
+    query: text => String(L.apply(query, [text])), annotate: key => String(L.apply(annotate, [shown.get(key)!])),
+    onChange: text => { L.apply(change, [text, publish, flash]); }, onExit: () => { L.apply(exit, []); } };
+  const label = await Ed.readMini(String(prompt), '', () => labels, opts), row = shown.get(label);
+  if (row) chosenSymbols.add(row);
+  return row ?? false;
+});
 
 /* ---- completion ---- */
 
@@ -3982,7 +4062,9 @@ D('%lsp-declare', 'NAME MODES COMMAND [SETTINGS]', 'Declare the language server 
       : settingsJson(String(name), st);
     return define(name as string, modes as string[], (listItems(c) || []) as string[], settings) ? n : false;
   });
-D('lsp--kill-buffer', '', 'kill-buffer-hook: the current buffer no longer uses its language server (didClose).', () => { detach(cur()); return false; });
+D('lsp--kill-buffer', '', 'kill-buffer-hook: the current buffer no longer uses its language server (didClose).', () => {
+  const b = cur(); diagLists.delete(b); detach(b); return false;
+});
 L.addHook('kill-buffer-hook', intern('lsp--kill-buffer'));
 D('lsp--ensure', '', "find-file-hook and after-change-major-mode-hook: turn eglot-mode on in the current buffer when a language server is declared for its mode, starting the server for its project when none runs there; off when none is.", () => { ensure(cur()); return false; });
 L.addHook('find-file-hook', intern('lsp--ensure'));
@@ -4050,7 +4132,7 @@ CMD('eglot-stderr-buffer', '', '', "Show the last of what this buffer's language
 
 Ed.lsp = {
   timing, uri, define, serverFor, rootOf, ready, shutdown, shutdownAll, reconnect, languageId,
-  documentAt, prepareDocument,
+  documentAt, documentIfReady, prepareDocument,
   start: b => startHere(b),
   flush: b => {
     flush(b);

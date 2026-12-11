@@ -6,6 +6,13 @@
   page in `*xref*`; `C-c C-l` shows the next, `RET` visits a result, and
   `M-,` returns to the origin. Definition and reference replies are discarded
   if their source changes or a code fence is closed and reopened.
+- **Language-server lists follow the document you asked about.** `consult-imenu`
+  and `consult-eglot-symbols` read symbols in bounded pages. An old hover or
+  signature cannot replace the echo after its source is edited or reopened.
+  Flymake buffer and project lists show one page at a time (`C-c C-l` for
+  more). From the source, `flymake-goto-next-error` and `flymake-goto-prev-error`
+  step between diagnostics without opening a list.
+
 
 ## 0.9.0
 
