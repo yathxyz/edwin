@@ -54,6 +54,7 @@ pub const JS: &[(&str, &str)] = &[
     ("editorconfig", include_str!("../../src/editorconfig.js")),
     ("format", include_str!("../../src/format.js")),
     ("lsp", include_str!("../../src/lsp.js")),
+    ("language-documents", include_str!("../../src/language-documents.js")),
     ("ot", include_str!("../../src/ot.js")),
     ("sync", include_str!("../../src/sync.js")),
     ("scheme-dev", include_str!("../../src/scheme-dev.js")),

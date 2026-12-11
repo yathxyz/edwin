@@ -13,6 +13,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { FAKE } from './lsp-xref-server.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -61,6 +62,7 @@ beforeEach(async () => {
 });
 
 const realTimeout = setTimeout;
+host.idle = f => realTimeout(f, 0); // Fake LSP deadlines without freezing the editor's dispatch queue.
 const sleep = (ms: number) => new Promise(r => realTimeout(r, ms));
 const until = async <T,>(cond: () => T | false | null | undefined, what: string, ms = 8000): Promise<T> => { const end = Date.now() + ms; for (;;) { const v = cond(); if (v) return v; if (Date.now() > end) throw new Error('timeout waiting for ' + what); await sleep(10); } };
 /* KEYS typed, then the command loop idle again (a find that waits on its server holds it until it ends). */
@@ -72,61 +74,6 @@ const mx = async (command: string) => { await keys('M-x'); for (const ch of comm
 /* P as the client shows a path out of the project: under the home directory as ~/... */
 const shown = (p: string) => { const home = Ed.host.dirs ? Ed.host.dirs.home.replace(/\/$/, '') : ''; return home && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p; };
 
-/* The stand-in: node SCRIPT LOG ANSWERS CAPS. ANSWERS is a JSON file read at each request: by method, the result
-   ({"result": R}), an error ({"error": {...}}) or "hang" (no answer). CAPS is the capabilities it answers
-   initialize with (whole-text sync always). Each message is logged as "METHOD PARAMS"; a request's position is
-   also logged as "at METHOD TEXT", TEXT what the document holds from that position to its line's end. */
-const FAKE = `
-const fs = require('fs');
-const [log, answers, capsArg] = process.argv.slice(2);
-const note = s => fs.appendFileSync(log, s + '\\n');
-const send = m => { const b = Buffer.from(JSON.stringify(m)); process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n'); process.stdout.write(b); };
-const docs = new Map();
-let initialize = null;
-const readAnswer = method => JSON.parse(fs.readFileSync(answers, 'utf8'))[method];
-function rest(t, pos) {
-  const lines = t.split(/\\r\\n|\\r|\\n/);
-  const l = lines[pos.line];
-  return l === undefined ? null : l.slice(pos.character);
-}
-let buf = Buffer.alloc(0);
-process.stdin.on('data', d => {
-  buf = Buffer.concat([buf, d]);
-  for (;;) {
-    const end = buf.indexOf('\\r\\n\\r\\n');
-    if (end < 0) return;
-    const n = Number(/Content-Length: (\\d+)/i.exec(buf.subarray(0, end).toString('latin1'))[1]);
-    if (buf.length < end + 4 + n) return;
-    const m = JSON.parse(buf.subarray(end + 4, end + 4 + n).toString('utf8'));
-    buf = buf.subarray(end + 4 + n);
-    note((m.method || 'answer') + ' ' + JSON.stringify(m.params === undefined ? null : m.params));
-    const p = m.params || {};
-    if (m.method === 'initialize') {
-      const respond = () => send({ jsonrpc: '2.0', id: m.id, result: { capabilities: Object.assign({ textDocumentSync: 1 }, JSON.parse(capsArg)) } });
-      if (readAnswer('initialize') === 'hold') initialize = respond; else respond();
-    }
-    else if (m.method === 'test/releaseInitialize') { initialize(); initialize = null; }
-    else if (m.method === 'shutdown') send({ jsonrpc: '2.0', id: m.id, result: null });
-    else if (m.method === 'exit') process.exit(0);
-    else if (m.method === 'textDocument/didOpen') docs.set(p.textDocument.uri, p.textDocument.text);
-    else if (m.method === 'textDocument/didChange') docs.set(p.textDocument.uri, p.contentChanges[p.contentChanges.length - 1].text);
-    else if (m.id !== undefined && m.method) {
-      const t = docs.get(p.textDocument && p.textDocument.uri);
-      if (p.position) note('at ' + m.method + ' ' + JSON.stringify(t === undefined ? null : rest(t, p.position)));
-      const answer = a => send(a && a.error ? { jsonrpc: '2.0', id: m.id, error: a.error } : { jsonrpc: '2.0', id: m.id, result: a ? a.result : null });
-      const a = readAnswer(m.method);
-      if (a === 'hang') continue;
-      if (a === 'defer') {
-        const timer = setInterval(() => {
-          const next = readAnswer(m.method);
-          if (next !== 'defer') { clearInterval(timer); answer(next); }
-        }, 5);
-      } else answer(a);
-    }
-  }
-});
-process.stdin.on('end', () => process.exit(1));
-`;
 const script = path.join(tmp, 'fake-server.cjs');
 fs.writeFileSync(script, FAKE);
 const ALL = { definitionProvider: true, referencesProvider: true, implementationProvider: {}, typeDefinitionProvider: true, declarationProvider: true };
@@ -391,6 +338,7 @@ test('nothing found, places in no file, an error answer, no capability and no se
   const pr = project('none', { 'a.fake': 'abc\n' });
   const a = await open(pr['a.fake']);
   a.pt = 1;
+  const window = E.sel, revision = a.ver;
   f.answer({ 'textDocument/definition': { result: null } });
   await keys('g d');
   assert.equal(E.echo, 'No definitions found');
@@ -413,6 +361,7 @@ test('nothing found, places in no file, an error answer, no capability and no se
   assert.equal(E.echo, 'fake gives no implementations');
   assert.equal(f.of('textDocument/implementation').length, 0, 'not asked');
   assert.equal(E.current, a); assert.equal(a.pt, 1);
+  assert.equal(E.sel, window); assert.deepEqual([a.text, a.ver], ['abc\n', revision]);
   assert.equal(Ed.windowList().length, 1);
   await keys('C-t');
   assert.match(E.echo, /At the start of the xref history/, 'nothing was recorded');
@@ -444,6 +393,7 @@ test('a server that does not answer: C-g quits and cancels the request; past tim
   const f = fake();
   const pr = project('hang', { 'a.fake': 'abc\n' });
   const a = await open(pr['a.fake']);
+  const conn = Ed.lsp.sessionOf(a).conn, window = E.sel, revision = a.ver;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const expire = async () => {
     t.mock.timers.tick(199);
@@ -460,6 +410,10 @@ test('a server that does not answer: C-g quits and cancels the request; past tim
   await until(() => E.running === 0, 'the command over');
   assert.equal(E.echo, 'Quit');
   await until(() => f.lines().some(l => l.method === '$/cancelRequest'), 'the cancel sent');
+  assert.equal(conn.pending(), 0, 'quitting removed the request, without waiting for its deadline');
+  assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(a.pt, 0); assert.equal(a.ver, revision);
+  assert.equal(Ed.windowList().length, 1);
+  await keys('C-t'); assert.match(E.echo, /start of the xref history/);
   Ed.lsp.timing.request = 200;
   Ed.feedKey('g'); Ed.feedKey('d');
   await until(() => f.of('textDocument/definition').length === 2, 'the request waiting for its deadline');
@@ -550,15 +504,16 @@ const visitNote = (p: string) => {
 };
 interface BodyRequest { textDocument: { uri: string }; position: { line: number; character: number } }
 async function askBody(f: ReturnType<typeof fake>, key: string, method: string) {
+  const n = f.of(method).length;
   f.answer({ [method]: 'defer' });
   feed(key);
   await new Promise<void>(r => setImmediate(r));
-  const got = await until<BodyRequest | string>(() => f.of(method).at(-1) || (E.running === 0 && E.echo), `${method} from the code body`);
+  const got = await until<BodyRequest | string>(() => f.of(method)[n] || (E.running === 0 && E.echo), `${method} from the code body`);
   assert.ok(typeof got !== 'string', E.echo);
   return got;
 }
 
-test('inline definition jumps within the original note after unchanged relocation, and goes back to the relocated caret', async () => {
+test('a late inline definition is dropped after the owner is edited, even when the unchanged body relocates', async () => {
   const f = fake();
   const pr = project('body-definition', { 'note.md': noteText });
   const note = visitNote(pr['note.md']);
@@ -575,10 +530,12 @@ test('inline definition jumps within the original note after unchanged relocatio
   }] } });
   await done();
   assert.equal(E.current, note);
-  assert.equal(note.pt, note.text.indexOf('def'), E.echo);
+  assert.equal(note.pt, note.text.indexOf('use'), E.echo);
+  assert.equal(Ed.windowList().length, 1);
   assert.ok(!f.of('textDocument/didChange').some(msg => msg.textDocument.uri === u));
   assert.deepEqual(bounds, []);
   await keys('C-t');
+  assert.match(E.echo, /start of the xref history/);
   assert.equal(E.current, note);
   assert.equal(note.pt, note.text.indexOf('use'), E.echo);
 });
@@ -731,6 +688,112 @@ test('live other occurrences, stale xref rows, and tombstoned URIs never fall ba
   assert.match(E.echo, /virtual code body URI is not a file/);
   assert.ok(!E.buffers.some((b: Buf) => b.file === p || b.file === alias));
   assert.deepEqual(bounds, []);
+});
+
+for (const change of ['edit and undo', 'close', 'close and reopen'] as const) {
+  test(`a pending definition cannot navigate after ${change} of its ordinary document`, async () => {
+    const f = fake(), p = project('ordinary-' + change, { 'a.fake': 'origin\nnext\n', 'keep.fake': 'sibling\n' });
+    await open(p['keep.fake']); // same session stays live even when a.fake is detached
+    const a = await open(p['a.fake']), session = Ed.lsp.sessionOf(a), window = E.sel;
+    a.pt = 1;
+    f.answer({ [DEFINITION]: 'defer' });
+    feed('g d');
+    await until(() => f.of(DEFINITION).length === 1, 'definition pending at the server');
+    if (change === 'edit and undo') {
+      Ed.applyOps(a, [[a.text.length, 0, '!']]);
+      Ed.applyOps(a, [[a.text.length - 1, 1, '']]);
+    } else {
+      L.call('eglot-mode', [0]);
+      await until(() => f.of('textDocument/didClose').some(m => m.textDocument.uri === uri(p['a.fake'])), 'original document closed');
+      if (change === 'close and reopen') {
+        L.call('eglot-mode', [1]);
+        assert.equal(Ed.lsp.sessionOf(a), session);
+        await until(() => f.of('textDocument/didOpen').filter(m => m.textDocument.uri === uri(p['a.fake'])).length === 2, 'same URI reopened');
+      }
+    }
+    const revision = a.ver;
+    f.answer({ [DEFINITION]: { result: loc(p['a.fake'], 1, 2) } });
+    await done();
+    assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 1);
+    assert.deepEqual([a.text, a.ver, a.pt], ['origin\nnext\n', revision, 1]);
+    await keys('C-t'); assert.match(E.echo, /start of the xref history/);
+  });
+}
+
+test('release and reopen an identical fence: ignore its pending reply and address a new request to the new URI', async () => {
+  const f = fake(), p = project('body-incarnation', { 'note.md': noteText, 'target.fake': 'not reached\n' });
+  const note = visitNote(p['note.md']), window = E.sel, revision = note.ver;
+  const first = await askBody(f, 'M-.', DEFINITION), old = first.textDocument.uri, session = Ed.lsp.sessionOf(note);
+  L.call('eglot-mode', [0]);
+  L.call('eglot-mode', [1]);
+  const reopened = await until(() => f.of('textDocument/didOpen').find(m =>
+    m.textDocument.uri !== old && m.textDocument.text === '😀def\r\nuse'), 'new fence document opened');
+  assert.equal(Ed.lsp.sessionOf(note), session);
+  assert.ok(f.of('textDocument/didClose').some(m => m.textDocument.uri === old));
+  // An ordinary target makes even a bug that rejects tombstoned destination URIs observable here.
+  f.answer({ [DEFINITION]: { result: loc(p['target.fake'], 0, 0) } });
+  await done();
+  assert.equal(E.current, note); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 1);
+  assert.deepEqual([note.ver, note.pt], [revision, note.text.indexOf('use')]);
+  assert.ok(!E.buffers.some((b: Buf) => b.file === p['target.fake']));
+  await keys('C-t'); assert.match(E.echo, /start of the xref history/);
+  const { textDocument: { uri: fresh } } = await askBody(f, 'M-.', DEFINITION);
+  assert.equal(fresh, reopened.textDocument.uri);
+  f.answer({ [DEFINITION]: { result: { uri: fresh, range: range(0, 2, 0, 5) } } });
+  await done(); assert.equal(E.current, note); assert.equal(note.pt, note.text.indexOf('def'), E.echo);
+});
+
+test('document-ref validates whole accessible one-based gaps and pins the supplied marker, not current point', async () => {
+  const f = fake(), p = project('document-gaps', { 'other.fake': 'foreign\n', 'a.fake': 'ab😀\r\nend' });
+  await open(p['other.fake']);
+  const foreign = L.evalText('(copy-marker 2)'), a = await open(p['a.fake']), window = E.sel, before = a.ver;
+  const ref = (...args: unknown[]) => L.call('document-ref', args);
+  for (const pos of [0, a.text.length + 2, 1.5, 4, 6, foreign, L.evalText('(make-marker)')])
+    assert.throws(() => ref(a, pos));
+  assert.throws(() => ref()); assert.throws(() => ref(a, 1, 1));
+  assert.throws(() => ref('a.fake', 1));
+  Ed.restrictBuffer(a, 2, 6);
+  assert.throws(() => ref(a, 2)); assert.throws(() => ref(a, 8));
+  Ed.restrictBuffer(a); a.pt = 0;
+  L.evalText(`(define xref-test-doc (document-ref (current-buffer) (copy-marker 8)))
+              (define xref-test-page #f)
+              (define-command (xref-test-marker-request) (interactive)
+                (set! xref-test-page (language-request xref-test-doc 'references #())))
+              (set-command-cooperative! 'xref-test-marker-request)`);
+  f.answer({ [REFERENCES]: { result: [loc(p['a.fake'], 0, 0)] } });
+  await keys('<cmd:xref-test-marker-request>');
+  assert.deepEqual(f.at(REFERENCES), ['nd'], E.echo);
+  assert.equal(L.evalText(`(and (eq? 'references (vector-ref xref-test-page 0))
+                               (= 1 (vector-length (vector-ref xref-test-page 1)))
+                               (not (vector-ref xref-test-page 2)))`), true);
+  assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 1);
+  assert.deepEqual([a.pt, a.ver, a.text], [0, before, 'ab😀\r\nend']);
+});
+
+test('5,000 references over 10,000 lines: bounded first and next pages; a stale continuation publishes nothing', async () => {
+  const text = Array.from({ length: 10_000 }, (_, i) => `here ${i}`).join('\n');
+  const f = fake(), p = project('paged-references', { 'big.fake': text });
+  const file = p['big.fake'], a = await open(file);
+  f.answer({ [REFERENCES]: { result: Array.from({ length: 5000 }, (_, i) => loc(file, i * 2, 0)) } });
+  await keys('g r');
+  const list = E.current, window = E.sel;
+  assert.equal(list.name, '*xref*', E.echo);
+  const rows = (): number[] => [...list.text.matchAll(/^ +(\d+): here (\d+)$/gm)].map(([, line, i]) => {
+    assert.equal(Number(line), Number(i) + 1); return Number(i);
+  });
+  const first = rows();
+  assert.ok(first.length > 0 && first.length <= 64, 'only a bounded page is visible');
+  const page = (start: number) => Array.from({ length: first.length }, (_, i) => (start + i) * 2);
+  assert.deepEqual(first, page(0));
+  await keys('<cmd:xref-next-page>');
+  assert.equal(E.current, list); assert.equal(E.sel, window);
+  assert.deepEqual(rows(), page(first.length));
+  Ed.applyOps(a, [[a.text.length, 0, '!']]);
+  const last = list.text, point = list.pt, revision = a.ver;
+  await keys('<cmd:xref-next-page>');
+  assert.equal(E.current, list); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 2);
+  assert.equal(list.text, last); assert.equal(list.pt, point); assert.equal(a.ver, revision);
+  assert.equal(f.of(REFERENCES).length, 1, 'resuming never re-queries the server or acquires a fresh source');
 });
 
 test('nil: g d from a use to its binding, g r lists both', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL names no nil' }, async () => {
