@@ -183,6 +183,26 @@ rename, start from an actual code file instead.
 
 Use `[label](file.md#heading-slug)`, `[label](#heading-slug)` or a URL. Use `[label](brain:UUID)` for a brain record and `[label](brain:markdown-id:ID)` for a stable note ID from front matter or an explicit `{#ID}` heading anchor.
 
-`SPC n r d t` / `dailies-goto-today` opens today’s Markdown daily. `SPC o` / `brain-task-capture` opens a Markdown draft; `C-c C-c` submits it to `brain`, `C-c C-k` cancels it. `SPC m a a` / `brain-agenda` views brain tasks. Markdown checkboxes and board markers do not create or update brain tasks.
+| Brain journal key | Opens |
+|---|---|
+| `SPC n r d t` | Today, in the machine’s local time zone |
+| `SPC n r d d` | A date from the minibuffer |
+| `SPC n r d y` / `SPC n r d m` | Yesterday / tomorrow |
+| `[ d` / `] d` | Previous / next day with a visible entry (Normal state in a journal buffer) |
+
+Edwin opens the earliest visible entry on the chosen day, with point at the
+end. The mode line shows the date and whether the entry is private or open.
+On an empty day you get a fileless Markdown draft. `C-x C-s` creates the
+entry on the first nonblank save; subsequent saves check the note’s revision.
+A conflict leaves your edits intact and shows Brain’s current text separately.
+
+New entries carry the label `journal` and the hiding tag `prv`. To use
+another configured hiding tag, set `(set! journal-hiding-tag "diary")`
+before opening the draft. If your Brain identity lacks clearance, the draft
+stays unsaved. Only `(set! journal-hiding-tag #f)` opts into writing open
+entries; changing the setting does not downgrade a private draft.
+`SPC n j j` (`journal-today`) still visits `journal/YYYY-MM-DD.md` on disk.
+
+`SPC o` / `brain-task-capture` opens a Markdown task draft; `C-c C-c` submits it to Brain, `C-c C-k` cancels it. `SPC m a a` / `brain-agenda` views Brain tasks. Markdown checkboxes and board markers do not create or update Brain tasks.
 
 GPTel and pi chat notes and `ai-chat-export` use Markdown. The chat send key is `C-c RET` in a chat note.

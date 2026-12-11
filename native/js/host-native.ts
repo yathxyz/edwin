@@ -536,6 +536,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   const tryRead = (p: string) => { try { return read(p); } catch (e) { return null; } };
   const host: EdHost = {
     kind: 'native', headless: true,
+    localTimeZone: N.localTimeZone,
     storage, files,
     ...(localPrograms && N.procSpawn ? { proc } : {}),
     ...(N.synParse ? { syntax } : {}),

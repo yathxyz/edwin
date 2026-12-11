@@ -149,6 +149,15 @@ accessible range. A detached buffer refuses restoration. Persistent restores
 instead recheck file paths and replica owners for every surviving reference,
 including history, before publication.
 
+### Brain journal
+
+`(%brain-journal-visit DATE 'day)` accepts a valid `YYYY-MM-DD` calendar
+date. With `#f` and `'previous` or `'next`, it navigates from the current
+journal entry. The request uses the configured Brain identity, reads at most
+200 rows per page, and never creates an entry. It checks the originating
+frame, tab, window and buffer before showing the result. An unsupported
+journal or unavailable identity signals `user-error` without visiting a file.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.

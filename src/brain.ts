@@ -28,6 +28,8 @@ interface BrainTask {
   body?: unknown; created_by_title?: unknown; why?: string; day?: string;
 }
 
+interface BrainJournalDraft { date: string; tz: string; route: string; tag: string | false; tags: string[] }
+
 class BrainWriteError extends Error {
   constructor(report: string, unknownOutcome: boolean, currentBody?: string) {
     super(report); this.unknownOutcome = unknownOutcome; this.currentBody = currentBody;
@@ -171,22 +173,22 @@ const noteConflict = (report: string, n: unknown): BrainReply =>
   ({ error: { condition: 'brain-note-conflict', report, ...(heldNote(n) ? { currentBody: typeof n.body === 'string' ? n.body : '' } : {}) } });
 
 /* Never edit a projected note. A stale revision opens the current body without replacing the draft. */
-async function setCliNote(id: unknown, fields: unknown): Promise<BrainReply> {
-  const current = await cliReply('brain-node', id, null);
+async function setHeldNote(id: unknown, fields: unknown, send = cliReply): Promise<BrainReply> {
+  const current = await send('brain-node', id, null);
   if (current.error) return { error: { ...current.error, unknownOutcome: false } };
   if (!heldNote(current.value)) return { error: { condition: 'brain-refused', report: 'Only notes held in Brain can be saved here.' } };
   if (!isObj(fields) || current.value.revision !== fields.expect_revision)
     return noteConflict('Brain note changed since it was opened.', current.value);
-  const saved = await cliReply('brain-note-set', id, fields);
-  if (saved.error?.condition === 'brain-refused' && /\bHTTP 409\b/.test(saved.error.report))
-    return noteConflict(saved.error.report, (await cliReply('brain-node', id, null)).value);
+  const saved = await send('brain-note-set', id, fields);
+  if (saved.error?.condition === 'brain-note-conflict' || saved.error?.condition === 'brain-refused' && /\bHTTP 409\b/.test(saved.error.report))
+    return noteConflict(saved.error.report, (await send('brain-node', id, null)).value);
   return saved;
 }
 
 async function request(cmd: string, args: unknown[], onCancel?: (cancel: () => void) => void, active?: () => boolean): Promise<BrainReply> {
   if (!useCli()) return legacyReply(cmd, ...args);
   const hasRef = cmd === 'brain-node' || cmd === 'brain-task-set' || cmd === 'brain-note-set';
-  const r = cmd === 'brain-note-set' ? await setCliNote(args[0], args[1])
+  const r = cmd === 'brain-note-set' ? await setHeldNote(args[0], args[1])
     : await cliReply(cmd, hasRef ? args[0] : null, args[hasRef ? 1 : 0], onCancel);
   /* Only the default executable failing to start can select legacy credentials automatically. Never fall
      back on an auth error, a refusal, a timeout or any other result from a running client. */
@@ -351,6 +353,185 @@ function recordText(n: BrainNode) {
   if (typeof n.body === 'string' && n.body.trim()) lines.push(n.body.trimEnd(), '');
   return [...lines, ...linkLines(n.links)].join('\n').replace(/\n+$/, '') + '\n';
 }
+/* One route per visit or save. Never switch credential after reading clearance,
+   or keep a native HTTP closure (and its bearer) in a parked draft. */
+type JournalOp = 'brain-journal-list' | 'brain-journal-node' | 'brain-journal-whoami' | 'brain-journal-add';
+type JournalArgs = Record<string, unknown> | string;
+interface JournalClient {
+  readonly key: string;
+  call(op: JournalOp, args?: JournalArgs): Promise<unknown>;
+  set(id: string, fields: { body: string; expect_revision: number }): Promise<BrainReply>;
+}
+function journalClient(previous?: string): JournalClient {
+  requireBrain();
+  if (Ed.proc.replaying()) signal('user-error', 'Cannot access the Brain journal while replaying the daemon image');
+  const program = L.get('brain-program'), cli = useCli();
+  const prefix = () => program === false ? ['brain'] : typeof program === 'string' ? [program] : L.arr(program);
+  const config = cli ? JSON.stringify(prefix()) : '';
+  const check = () => {
+    if (cli !== useCli() || cli && (program !== L.get('brain-program') || config !== JSON.stringify(prefix())))
+      signal('user-error', 'The Brain journal connection changed; reopen the entry');
+  };
+  const direct = cli ? H.brainJournal?.(prefix()) : undefined;
+  const legacy = !cli || previous === 'daemon' && attached() && program === 'brain' && !direct;
+  let key = legacy ? 'daemon' : (direct ? 'http:' : 'cli:') + config;
+  if (previous !== undefined && key !== previous) signal('user-error', 'The Brain journal connection changed; reopen the entry');
+  async function call(op: JournalOp, args: JournalArgs = {}): Promise<unknown> {
+    check();
+    let r: BrainReply;
+    if (key === 'daemon') r = op === 'brain-journal-whoami' ? await legacyReply(op) : await legacyReply(op, args);
+    else if (direct) r = await direct(op, args);
+    else {
+      r = await cliReply(op, typeof args === 'string' ? args : null, args);
+      check();
+      if (!previous && op === 'brain-journal-list' && program === 'brain' && attached() && r.error?.condition === 'brain-program-missing') {
+        key = 'daemon';
+        r = await legacyReply(op, args);
+      } else if (r.error) {
+        const { report } = r.error;
+        if ((op === 'brain-journal-list' || op === 'brain-journal-add') && /\bHTTP\s+404\b/i.test(report))
+          signal('user-error', 'This Brain has no journal yet');
+        if (op === 'brain-journal-add') signal('user-error', /--body-file/.test(report)
+          ? 'The Brain CLI must support journal bodies on stdin; upgrade it or use edwind'
+          : 'Brain journal create was not confirmed; check the journal before retrying');
+      }
+    }
+    check();
+    return replyValue(r);
+  }
+  return { call, get key() { return key; }, set(id, fields) {
+    check();
+    if (key === 'daemon') return legacyReply('brain-note-set', id, fields);
+    return setHeldNote(id, fields, (cmd, ref, f) => {
+      check();
+      if (!direct) return cliReply(cmd, ref, f);
+      return cmd === 'brain-node' ? direct('brain-journal-node', id) : direct('brain-note-set', { id, ...fields });
+    });
+  } };
+}
+function journalDay(s: unknown): s is string {
+  if (typeof s !== 'string' || !/^(?!0000)\d{4}-\d\d-\d\d$/.test(s)) return false;
+  const t = Date.parse(s);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s;
+}
+const journalTag = () => L.call('%brain-journal-hiding-tag') as string | false;
+async function journalHiding(client: JournalClient) {
+  const who = await client.call('brain-journal-whoami');
+  if (!isObj(who) || !isObj(who.hiding)) return signal('user-error', 'Brain did not report the journal token’s hiding tags');
+  return who.hiding;
+}
+const alist = (pairs: [string, SchemeValue][]) => L.listOf(pairs.map(([k, v]) => L.cons(k, v)));
+
+// Keep only the best authored date between pages. Brain orders by instant,
+// which need not order the authored dates of entries in different zones.
+async function journalRow(client: JournalClient, day: string, dir: SchemeSym, active: () => boolean) {
+  const [from, to] = L.arr(L.call('%brain-journal-range', [day, dir]));
+  if (!journalDay(from) || !(to === false || journalDay(to))) return signal('user-error', 'Invalid journal date range');
+  const exact = dir.name === 'day', seen = new Set<string>();
+  let best: SchemeValue = false, after: string | undefined;
+  do {
+    const page = await client.call('brain-journal-list', { date: from, ...(to ? { to } : {}), limit: exact ? 1 : 200, ...(after ? { after } : {}) });
+    if (!active()) return null;
+    if (!isObj(page) || !Array.isArray(page.entries) || page.entries.length > (exact ? 1 : 200))
+      return signal('user-error', 'Brain returned an invalid journal page');
+    const rows = page.entries.map((row: unknown) => {
+      if (!isObj(row) || !journalDay(row.date) || row.date < from || row.date > (to || from) ||
+          typeof row.id !== 'string' || !row.id || row.id.length > 300)
+        return signal('user-error', 'Brain returned an invalid journal entry');
+      return alist([['id', row.id], ['date', row.date]]);
+    });
+    best = L.call('%brain-journal-select', [day, dir, best, L.listOf(rows)]);
+    if (exact && best || page.next_cursor === null) break;
+    if (typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor.length > 4096 ||
+        seen.has(page.next_cursor) || seen.size >= 4096) return signal('user-error', 'Invalid or excessive Brain journal pagination');
+    seen.add(after = page.next_cursor);
+  } while (true);
+  return best === false ? null : { id: L.call('assoc-ref', [best, 'id']) as string, date: L.call('assoc-ref', [best, 'date']) as string };
+}
+
+async function visitJournal(args: SchemeValue[]) {
+  const [date, direction] = args;
+  if (args.length !== 2 || !['day', 'next', 'previous'].some(s => direction === intern(s)) ||
+      !(direction === intern('day') ? journalDay(date) : date === false))
+    return signal('wrong-type-argument', 'Expected a calendar date and day, or #f and previous/next');
+  const inside = cur().brainNote?.journal, exact = direction === intern('day');
+  const day = exact ? date as string : inside?.date;
+  if (!day) return signal('user-error', 'Visit a Brain journal entry first');
+  const { active } = brainTarget(), client = journalClient(exact ? undefined : inside?.route), tag = journalTag();
+  const row = await journalRow(client, day, direction as SchemeSym, active);
+  if (!active()) return false;
+  if (!row && !exact) return signal('user-error', `No ${direction === intern('next') ? 'next' : 'previous'} Brain journal entry`);
+  const dateShown = row?.date ?? day;
+  let b: EdBuffer, tz: string, hidden: boolean, tags: string[];
+  if (row) {
+    const n = await client.call('brain-journal-node', row.id);
+    if (!active()) return false;
+    if (!heldNote(n) || n.id !== row.id || !isObj(n.props) || !isObj(n.props.journal) || n.props.journal.date !== dateShown ||
+        typeof n.props.journal.tz !== 'string' || typeof n.title !== 'string' || typeof n.body !== 'string' ||
+        !Number.isSafeInteger(n.revision) || !Array.isArray(n.tags) || !n.tags.every(t => typeof t === 'string'))
+      return signal('user-error', 'Brain did not return the held journal entry requested');
+    const hiding = await journalHiding(client);
+    if (!active()) return false;
+    tags = n.tags;
+    hidden = tags.some(t => Object.hasOwn(hiding, t));
+    const other = draft(row.id)?.brainNote?.journal;
+    if (other && other.route !== client.key) return signal('user-error', 'This journal note is open from another Brain connection');
+    tz = n.props.journal.tz;
+    b = openNoteDraft(n as unknown as BrainNode);
+  } else {
+    tz = Ed.host.localTimeZone ? Ed.host.localTimeZone() ?? '' : Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!tz) return signal('user-error', 'Cannot determine the local time zone for this journal entry');
+    const cached = E.buffers.find(b => b.brainNote?.id === null && b.brainNote.journal?.date === day && b.brainNote.journal.route === client.key);
+    if (cached?.modified && cached.brainNote?.journal?.tag !== tag)
+      return signal('user-error', 'The unsaved journal draft has a different hiding tag');
+    b = cached ?? noteBuffer(day, '', null, 0);
+    if (cached) Ed.setWindowBuffer(b); else b.modified = false;
+    hidden = tag !== false;
+    tags = tag === false ? ['journal'] : ['journal', tag];
+  }
+  b.brainNote!.journal = { date: dateShown, tz, route: client.key, tag, tags };
+  b.readOnly = !!row && !hidden && tag !== false;
+  delete b.brainBody; // The dashboard's body writer must not supersede journal save policy.
+  const name = `*Journal ${dateShown} (${hidden ? 'private' : 'open'})*`;
+  if (b.name !== name) b.name = L.call('generate-new-buffer-name', [name]) as string;
+  L.call('brain-journal-mode', [1]);
+  b.pt = b.rope.length;
+  if (b.readOnly) {
+    if (E.evil) EC.setState(b, 'motion');
+    Ed.message('Open journal entry: read-only unless journal-hiding-tag is explicitly #f');
+  } else if (E.evil && EC.stateOf(b) !== 'insert' && EC.stateOf(b) !== 'emacs') EC.enterInsert(b, 1, false);
+  return false;
+}
+const visitJournalProc = L.D<SchemeProcedure>('%brain-journal-visit', 'DATE DIRECTION',
+  'Visit a held journal entry using the configured Brain (internal).', visitJournal);
+visitJournalProc.gen = function* (args) {
+  if (!L.S.canSuspendHere()) return visitJournal(args) as unknown as SchemeValue; // tail result awaited by the command loop
+  return (yield new L.S.Block(visitJournal(args), 'the Brain journal')) as SchemeValue;
+};
+
+async function saveJournal(b: EdBuffer, j: BrainJournalDraft, body: string): Promise<BrainReply> {
+  const note = b.brainNote!, client = journalClient(j.route), tag = journalTag();
+  if (note.id) {
+    if (tag !== false || j.tag !== false) {
+      const hiding = await journalHiding(client);
+      if (!j.tags.some(t => Object.hasOwn(hiding, t))) return signal('user-error', 'This journal entry is open; no changes were sent');
+    }
+    return client.set(note.id, { body, expect_revision: note.revision });
+  }
+  if (!body.trim()) return signal('user-error', 'Write some text before saving a journal entry');
+  if (tag !== j.tag) return signal('user-error', 'The journal hiding tag changed; restore the draft’s original setting before saving');
+  // POST creates unconditionally. Re-read before creating, including after a
+  // lost reply; never overwrite another writer or retry a POST automatically.
+  if (client.key !== 'daemon' && await journalRow(client, j.date, intern('day'), () => true))
+    return signal('user-error', 'A journal entry now exists for this day; reopen it and merge your draft');
+  if (tag !== false && client.key !== 'daemon') {
+    const hiding = await journalHiding(client);
+    L.call('%brain-journal-check-clearance', [tag, alist(Object.keys(hiding).map(k => [k, true]))]);
+  }
+  if (journalTag() !== tag) return signal('user-error', 'The journal hiding tag changed during save');
+  return { value: await client.call('brain-journal-add', { date: j.date, tz: j.tz, body, hiding_tag: tag }) };
+}
+
 /* Use a private, fileless Markdown buffer, identified by node id, not title. Reopening one must not
    replace its text or advance its revision behind the user's edits. */
 function noteBuffer(title: string, text: string, id: string | null, revision: number) {
@@ -369,7 +550,8 @@ async function saveNote(b: EdBuffer): Promise<false> {
   const body = b.text;
   b.saving = true;
   try {
-    const r = note.id
+    const j = note.journal;
+    const r = j ? await saveJournal(b, j, body) : note.id
       ? await reply('brain-note-set', note.id, { body, expect_revision: note.revision })
       : await reply('brain-note-add', { title: note.title, body });
     if (r.error) {
@@ -1299,7 +1481,7 @@ globalThis.Brain = {
       return replyValue(await cliReply(cmd, ref, fields));
     },
     async write(cmd, fields, ref) {
-      const r = cmd === 'brain-note-set' ? await setCliNote(ref, fields) : await cliReply(cmd, ref, fields);
+      const r = cmd === 'brain-note-set' ? await setHeldNote(ref, fields) : await cliReply(cmd, ref, fields);
       if (r.error) throw new BrainWriteError(r.error.report, r.error.unknownOutcome === true, r.error.currentBody);
       return r.value;
     },

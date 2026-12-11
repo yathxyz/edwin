@@ -208,6 +208,39 @@ fn standalone_capture_and_minibuffer_add_use_brain_on_path() {
 }
 
 #[test]
+fn standalone_journal_checks_clearance_and_writes_private_text_only_on_stdin() {
+    let dir = setup("brain-journal-stdin");
+    let init = dir.join("config/edwin/init.scm");
+    fs::write(&init, read(&init) + r#"
+(define-command (fixture-open-journal) (dailies-goto-date (journal-day-string 0)))
+(define-command (fixture-write-journal)
+  (insert "- Private café\nSecond line.\n")
+  (save-buffer))
+(define-key global-map "C-x U" 'fixture-open-journal)
+(define-key global-map "C-x V" 'fixture-write-journal)
+"#).unwrap();
+    let tzdir = std::env::var("TZDIR").unwrap_or_default();
+    let calendar = [("TZ", "America/Los_Angeles"), ("TZDIR", tzdir.as_str())];
+    {
+        let mut t = Pty::spawn(&dir, &["-nw"], &calendar);
+        t.ready().keys_until("\x18U", b"1969-12-31");
+        action(&mut t, "\x18V", b"not cleared");
+        assert!(!read(dir.join("calls")).contains(r#""journal","add""#));
+        fs::write(dir.join("journal-cleared"), "").unwrap();
+        t.keys("\x18\x13");
+        t.wait_until("journal stored", |_| fs::read_to_string(dir.join("nodes.json")).ok()
+            .filter(|s| s.contains(r#"- Private café\nSecond line.\n"#)));
+        let log = read(dir.join("calls"));
+        assert!(!log.contains("Private café"), "journal text must not appear on the command line");
+        argv(&dir, r#"["--json","journal","add","--tz=America/Los_Angeles","--tag=journal","--tag=prv","--body-file=-","--","1969-12-31"]"#);
+    }
+    // A fresh frame must open the full held note via show, not the list snippet.
+    let mut t = Pty::spawn(&dir, &["-nw"], &calendar);
+    t.ready().keys_until("\x18U", b"Second line.");
+    argv(&dir, r#"["--json","show","--","00000000-0000-4000-8000-000000000033"]"#);
+}
+
+#[test]
 fn actions_confirm_argv_and_rollback_without_blocking_terminal_input() {
     let (dir, mut t) = fixture("brain-status-actions");
     go(&mut t, "Alpha next task");

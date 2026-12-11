@@ -9,6 +9,8 @@
   "Tags for notes created by the CLI. No tags by default; set hiding tags before saving private notes.")
 (defvar brain-task-tags ""
   "Space-separated tags initially assigned to a task created by brain-task-add or brain-task-capture.")
+(defvar journal-hiding-tag "prv"
+  "Hiding tag required on new Brain journal entries, in addition to the journal label. Set to #f only to deliberately write open entries.")
 
 (define-derived-mode brain-mode markdown-mode "Brain"
   "Read a Brain record or backlinks."
@@ -94,7 +96,22 @@
              (let ((q (assoc-ref fields "q")) (opts (%brain-options fields '("limit" "kind"))))
                (if (string-null? (string-trim q)) (cons "recent" opts)
                    (append '("search") opts (list "--" q)))))
-            ((brain-node) (list "show" "--" ref))
+            ((brain-node brain-journal-node) (list "show" "--" ref))
+            ((brain-journal-whoami) '("whoami"))
+            ((brain-journal-list)
+             (append '("journal" "list") (%brain-options fields '("to" "after" "limit"))
+                     (list "--" (assoc-ref fields "date"))))
+            ((brain-journal-add)
+             (let* ((choice (assoc "hiding-tag" fields))
+                    (tag (and choice (cdr choice))))
+               (unless (and choice (or (eq? tag #f) (and (string? tag) (not (string-null? (string-trim tag))))))
+                 (user-error "A journal create needs an explicit hiding tag or #f"))
+               (unless (and body (string? (cdr body)) (not (string-null? (string-trim (cdr body)))))
+                 (user-error "A journal entry needs a nonblank Markdown body"))
+               ;; The writer was checked before dispatch. Never put the journal text on argv.
+               (append '("journal" "add") (%brain-options fields '("tz"))
+                       (%brain-tags "tag" (if (or (not tag) (string=? tag "journal")) '("journal") (list "journal" tag)))
+                       body-args (list "--" (assoc-ref fields "date")))))
             ((brain-agenda) (cons "agenda" (%brain-options fields '("from" "days"))))
             ((brain-tasks)
              (append '("tasks") (%brain-options fields '("state" "limit"))
@@ -141,6 +158,91 @@
                  ((string-null? text)
                   (list 'brain-unavailable (if code (format "Brain exited with status ~a." code) "Brain exited without a status.")))
                  (else (list 'brain-refused text))))))))
+
+;;;; Daily journal
+
+;; The Brain tag grammar (also used for edwind's configured note tags). Don't
+;; trim, split or coerce a typo into another privacy choice.
+(define brain--journal-tag-rx
+  (regexp "^[^\\s\\x00-\\x1f\\x7f\"(),:+.\\-][^\\s\\x00-\\x1f\\x7f\"(),:]{0,63}$" "u"))
+
+(define (%brain-journal-hiding-tag)
+  (unless (or (eq? journal-hiding-tag #f)
+              (and (string? journal-hiding-tag) (regexp-match brain--journal-tag-rx journal-hiding-tag)))
+    (user-error "Set journal-hiding-tag to a Brain hiding tag, or explicitly to #f for open entries"))
+  journal-hiding-tag)
+
+(define (%brain-journal-check-clearance tag hiding)
+  (unless (or (eq? tag #f) (assoc tag hiding))
+    (user-error "This Brain token is not cleared for the journal hiding tag ~s" tag))
+  tag)
+
+(define (%brain-journal-range date direction)
+  (case direction
+    ((day) (list date #f))
+    ((previous) (list "0001-01-01" date))
+    ((next) (list date "9999-12-31"))
+    (else (user-error "Unknown journal direction: ~s" direction))))
+
+(define (%brain-journal-select date direction best entries)
+  ;; Rows arrive in instant, then UUID order across pages. Keep the first
+  ;; row on a tied stored date, even if it's from an earlier page.
+  (if (eq? direction 'day)
+      (or best (find (lambda (row) (equal? date (assoc-ref row "date"))) entries))
+      (let ((closer? (case direction
+                       ((previous) string>?)
+                       ((next) string<?)
+                       (else (user-error "Unknown journal direction: ~s" direction)))))
+        (let loop ((rows entries) (best best) (best-date (and best (assoc-ref best "date"))))
+          (if (null? rows) best
+              (let* ((row (car rows)) (day (assoc-ref row "date")))
+                (if (and (closer? date day) (or (not best) (closer? day best-date)))
+                    (loop (cdr rows) row day)
+                    (loop (cdr rows) best best-date))))))))
+
+(define brain--journal-day-rx (regexp "^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+
+(define-command (dailies-goto-date input)
+  "Open the earliest visible Brain journal entry for a local calendar date, or start an unsaved entry."
+  (interactive (list (call-with-editor-io notes-read-date "Journal date (default today): ")))
+  (let ((day (and (string? input) (notes-parse-date input))))
+    (unless (and day (regexp-match brain--journal-day-rx day))
+      (user-error "Not a journal date: ~s" input))
+    (%brain-journal-visit day 'day)))
+(set-command-cooperative! 'dailies-goto-date)
+
+(define-command (dailies-goto-today)
+  "Open today's Brain journal entry. A new entry is created only on save."
+  (interactive)
+  (dailies-goto-date "today"))
+
+(define-command (dailies-goto-yesterday)
+  "Open yesterday's Brain journal entry, or start an unsaved entry."
+  (interactive)
+  (dailies-goto-date "yesterday"))
+
+(define-command (dailies-goto-tomorrow)
+  "Open tomorrow's Brain journal entry, or start an unsaved entry."
+  (interactive)
+  (dailies-goto-date "tomorrow"))
+
+(define-command (dailies-goto-previous)
+  "From a journal entry, open the preceding stored journal day."
+  (interactive)
+  (%brain-journal-visit #f 'previous))
+
+(define-command (dailies-goto-next)
+  "From a journal entry, open the following stored journal day."
+  (interactive)
+  (%brain-journal-visit #f 'next))
+
+(define-minor-mode brain-journal-mode
+  "Navigate the daily journal from this Brain Markdown buffer.")
+(evil-define-key '(normal motion) 'brain-journal-mode
+  "[ d" 'dailies-goto-previous
+  "] d" 'dailies-goto-next)
+(for-each (lambda (cmd) (put cmd 'evil-repeat 'abort))
+          '(dailies-goto-date dailies-goto-today dailies-goto-yesterday dailies-goto-tomorrow dailies-goto-previous dailies-goto-next))
 
 ;; Do not add desktop-only commands to a browser frame or to the daemon registry.
 (when (bound? '%brain-auth)

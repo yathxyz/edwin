@@ -2,8 +2,8 @@
 // loopback stand-in for brain: edwind sends the read token and logs neither it nor what was asked; brain's
 // refusal and an edwind with no brain to read are told apart; brain-node-find names nodes as they are typed and
 // opens a note as its file and anything else as a Markdown record. brain-node-insert links to Brain IDs and
-// creates Markdown notes; backlinks follow point and Markdown ID links prefer indexed notes. A daily is
-// made on disk through edwind. Tasks: edwind reads with the read token and
+// creates Markdown notes; backlinks follow point and Markdown ID links prefer indexed notes. Dailies are
+// private held journal notes; browsing a missing day makes no record. Tasks: edwind reads with the read token and
 // writes with the task token, a task's fields only; the agenda shows the week and every open task; its keys
 // change the task at point against the revision shown, say what brain replaced and what it refused;
 // a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
@@ -19,6 +19,7 @@ import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
+import { freshFrame } from './frame-runtime.mts';
 import { TaskFeed } from '../server/brain.mts';
 import { Credential } from '../server/models.mts';
 import type { Client } from '../server/session.mts';
@@ -55,7 +56,9 @@ const TOMBSTONE: Node = { id: id(9, 'a3'), kind: 'note', title: 'Tombstone', tag
 const NODES = [ALPHA, SECTION, BETA, DEEP, TASK, MEET_NOTE, MEET_TASK, STAND_1, STAND_2, EXACT, WIP, FAR, VANISHED, MISLAID, HELD, STALE, TOMBSTONE];
 ALPHA.links = [['linked from', BETA.id], ['linked from', TASK.id], ['links_to', SECTION.id]];
 TASK.links = [['about', ALPHA.id]];
-const byId = (i: string) => NODES.find(n => n.id === i)!;
+type JournalNode = Node & { body: string; revision: number; props: { journal: { date: string; tz: string } }; occurred_at: string };
+const journal: JournalNode[] = [];
+const byId = (i: string) => NODES.find(n => n.id === i) ?? journal.find(n => n.id === i)!;
 const row = (n: Node, alias: string | null = null) => ({ id: n.id, kind: n.kind, title: n.title, alias, tags: n.tags, path: n.path ?? null, updated_at: '2026-11-10T10:00:00Z' });
 /* brain's GET /v1/titles: the nodes whose title or an alias holds q; with no q the two changed last. The query
    "al" is answered late and wrongly, as an answer that the next letters overtake. */
@@ -68,10 +71,11 @@ function titles(q: string, kind: string | null) {
   return rows.filter(r => !kind || r.kind === kind);
 }
 function nodeOf(ref: string) {
-  const n = NODES.find(x => x.id === ref || (x.noteId && 'markdown-id:' + x.noteId === ref)), t = taskByRef(ref);
+  const n = byId(ref) ?? NODES.find(x => x.noteId && 'markdown-id:' + x.noteId === ref), t = taskByRef(ref);
   if (t) return { ...taskView(t), identifiers: [], links: [] };
   if (!n) return null;
   return { id: n.id, kind: n.kind, title: n.title, body: n.body ?? null, props: n.path ? { sources: [n.path] } : n.props ?? {}, tags: n.tags, trust: 'owner', revision: n.revision ?? 1, updated_at: '2026-11-10T10:00:00Z',
+    ...('occurred_at' in n ? { occurred_at: n.occurred_at } : {}),
     identifiers: n.noteId ? [{ scheme: 'markdown-id', value: n.noteId }] : [],
     links: (n.links || []).map(([rel, to], i) => ({ rel, forward: rel !== 'linked from', edge_id: `e${i}`, id: to, kind: byId(to).kind, title: byId(to).title, tags: byId(to).tags })) };
 }
@@ -188,6 +192,56 @@ function writeNode(method: string, u: URL, auth: string | undefined, session: un
   n.revision = n.revision! + 1;
   return send(200, nodeOf(n.id));
 }
+
+/* The read token sees open entries. Only the notes token also sees prv and diary; nobody here sees sealed.
+   An ordinary label (including a misspelled hiding tag) does not hide a record in Brain. */
+const journalHiding: Record<string, string> = { prv: 'the owner', diary: 'the owner and diarist' };
+const visibleJournal = (tags: string[], auth: string | undefined) => tags.every(tag => tag !== 'sealed' && (!Object.hasOwn(journalHiding, tag) || auth === `Bearer ${NOTES_TOKEN}`));
+let journalSerial = 0, journal404: 'GET' | 'POST' | undefined;
+function entry(date: string, tz: string, instant: string, body: string, tags = ['prv', 'journal'], title = 'A held entry'): JournalNode {
+  const n = { id: id(9, `d${++journalSerial}`), kind: 'note', title, body, tags, revision: 1,
+    props: { journal: { date, tz } }, occurred_at: new Date(instant).toISOString() };
+  journal.push(n);
+  return n;
+}
+/* At which instant does this authored date start? The fixture's days can be on either side of UTC. */
+function dayStart(date: string, tz: string) {
+  const day = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const midnight = Date.parse(date + 'T00:00:00Z');
+  let lo = midnight - 86400000, hi = midnight + 86400000;
+  while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (day.format(mid) < date) lo = mid + 1; else hi = mid; }
+  if (day.format(lo) !== date) throw new RangeError('not a local date');
+  return new Date(lo).toISOString();
+}
+function journalRoute(method: string, u: URL, auth: string | undefined, session: unknown, body: Record<string, unknown>, send: Send) {
+  const notes = auth === `Bearer ${NOTES_TOKEN}`;
+  if (!notes && auth !== `Bearer ${TOKEN}`) return send(403, { error: 'unknown journal reader' });
+  if (method !== 'GET' && (method !== 'POST' || u.pathname !== '/v1/journal')) return send(405, { error: 'method not allowed' });
+  if (u.pathname === '/v1/whoami') return send(200, { actor: notes ? 'diarist' : 'reader', hiding: notes ? journalHiding : {}, clearance: notes ? Object.keys(journalHiding) : [] });
+  if (method === 'POST') written.push({ method, path: u.pathname, auth, session, body });
+  if (journal404 === method) return send(404, { error: 'no such route' });
+  const day = /^\d{4}-\d\d-\d\d$/;
+  if (method === 'POST') {
+    if (!notes) return send(403, { error: 'this token does not write notes' });
+    const { date, tz = 'UTC', tags, body: text } = body;
+    if (typeof date !== 'string' || !day.test(date) || typeof tz !== 'string' || !Array.isArray(tags) ||
+        !tags.every(t => typeof t === 'string') || typeof text !== 'string' || !text.trim() || 'scope' in body) return send(400, { error: 'invalid journal entry' });
+    if (!visibleJournal(tags, auth)) return send(403, { error: 'outside your clearance' });
+    let instant: string; try { instant = dayStart(date, tz); } catch { return send(400, { error: 'invalid date or time zone' }); }
+    const n = entry(date, tz, instant, text, tagList(tags), String(body.title ?? date));
+    return send(201, { id: n.id, revision: n.revision });
+  }
+  const q = u.searchParams, date = q.get('date') ?? '', to = q.get('to') ?? date, limit = Number(q.get('limit') ?? 20);
+  if (!day.test(date) || !day.test(to) || to < date || !Number.isInteger(limit) || limit < 1 || limit > 200) return send(400, { error: 'invalid range or page size' });
+  const rows = journal.filter(n => n.props.journal.date >= date && n.props.journal.date <= to && visibleJournal(n.tags, auth))
+    .sort((a, b) => a.occurred_at.localeCompare(b.occurred_at) || a.id.localeCompare(b.id));
+  const cursor = (n: JournalNode) => `j/${n.id}+=`, after = q.get('after');
+  const start = after === null ? 0 : rows.findIndex(n => cursor(n) === after) + 1;
+  if (after !== null && !start) return send(400, { error: 'invalid journal cursor' });
+  const page = rows.slice(start, start + limit);
+  return send(200, { entries: page.map(n => ({ ...n.props.journal, id: n.id, title: n.title, occurred_at: n.occurred_at, tags: n.tags, revision: n.revision, snippet: n.body.slice(0, 240) })),
+    next_cursor: start + limit < rows.length ? cursor(page[page.length - 1]) : null });
+}
 const asked: { url: string; auth: string | undefined }[] = [];
 /* While set, brain answers no question about tasks: a write is taken and the view after it is not given. */
 let readsFail = false;
@@ -225,6 +279,7 @@ const brain = http.createServer((req, res) => {
     if (u.pathname === '/v1/changes') { fed.push({ url: req.url!, auth: req.headers.authorization, before: asked.length }); return feedRoute(u, req.headers.authorization, res, send); }
     asked.push({ url: req.url!, auth: req.headers.authorization });
     if (readsFail && req.method === 'GET' && (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks')) return send(503, { error: 'brain is away' });
+    if (u.pathname === '/v1/journal' || u.pathname === '/v1/whoami') return journalRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) return writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send);
     if (req.method !== 'GET') return send(404, { error: 'no such route' });
@@ -235,6 +290,7 @@ const brain = http.createServer((req, res) => {
       return;
     }
     const n = u.pathname.startsWith('/v1/nodes/') ? nodeOf(decodeURIComponent(u.pathname.slice('/v1/nodes/'.length))) : null;
+    if (n && Object.hasOwn(n.props, 'journal') && !visibleJournal(n.tags, req.headers.authorization)) return send(404, { error: 'no such node' });
     return n ? send(200, n) : send(404, { error: 'no such node' });
   });
 });
@@ -798,29 +854,198 @@ test('a note whose file is gone is not made again, empty: opening it says the fi
   assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), 'nor its directory');
 });
 
-test('a daily is made on disk through edwind and visited; a second visit makes nothing', async t => {
-  await visit('host.md');
-  t.mock.method(runtime.Notes, 'now', () => new Date(2026, 0, 1, 9, 30));
-  const day = '2026-01-01', file = `daily/${day}.md`;
-  assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'daily')), 'the daily directory does not exist yet');
-  assert.equal(onDisk(file), null);
+/* Use different days in each case so no surviving editor buffer can supply another case's draft.
+   Freeze the frame's clock, not the daemon's. In Los Angeles 04:30Z still belongs to yesterday. */
+const WEST = 'America/Los_Angeles';
+async function journalCase(t: TestContext, utcDay: string) {
+  const zone = process.env.TZ, tag = L.get('journal-hiding-tag'), start = asked.length;
+  process.env.TZ = WEST;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(utcDay + 'T04:30:00Z') });
+  t.after(() => {
+    journal.length = 0; journal404 = undefined; L.set('journal-hiding-tag', tag);
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+    for (const q of asked.slice(start).filter(q => /^\/v1\/(journal|whoami|nodes\/)/.test(q.url)))
+      assert.equal(q.auth, `Bearer ${NOTES_TOKEN}`, `${q.url.split('?')[0]} uses the notes identity`);
+  });
+  return visit('host.md');
+}
+const journalStatus = (): string => Object.values(Ed.modelineFields(E.sel, Ed.windowState(E.sel), Ed.lineNoB(cur(), cur().pt))).join(' ');
+async function showingDay(date: string) {
+  await until(() => cur().file === null && journalStatus().includes(date), `journal for ${date}`);
+  assert.equal(cur().mode, 'markdown-mode');
+  return cur();
+}
+async function gotoDate(date: string) {
+  await keys('SPC n r d d'); await until(() => E.mini, 'the journal date prompt');
+  await clear(); await type(date + '\n');
+  return showingDay(date);
+}
+const journalWrites = () => written.filter(w => w.method === 'POST' && w.path === '/v1/journal');
+function assertCreated(date: string, body: string, tags: string[]) {
+  const post = lastWrite();
+  assert.equal(post.method, 'POST'); assert.equal(post.path, '/v1/journal');
+  assert.equal(post.body.date, date); assert.equal(post.body.tz, WEST); assert.equal(post.body.body, body);
+  assert.deepEqual([...(post.body.tags as string[])].sort(), [...tags].sort());
+  assert.equal(post.auth, `Bearer ${NOTES_TOKEN}`);
+  assert.equal(journal.at(-1)?.props.journal.date, date);
+}
+
+test('today is a local, fileless draft: browsing and blank saves create nothing; the first real save creates a private entry and the next patches it', async t => {
+  await journalCase(t, '2026-03-01');
+  const day = '2026-02-28', writes = written.length, posts = journalWrites().length, start = asked.length;
   await keys('SPC n r d t');
-  await until(() => cur().id === file, 'the daily');
-  assert.match(cur().text, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "${day}T[^"]+"\\ntags: \\[\\]\\n---\\n\\n## 09:30\\n\\n$`));
-  assert.equal(cur().pt, cur().text.length - 1, 'point is on the final blank line after the entry the template made');
-  await until(() => onDisk(file) === cur().text, 'the daily is saved');
-  const text = cur().text;
-  await visit('host.md'); await keys('SPC n r d t');
-  await until(() => cur().id === file, 'the daily again');
-  assert.equal(cur().text, text);
-  await L.call('dailies-goto-date', ['2026-01-02']);
-  assert.equal(cur().id, 'daily/2026-01-02.md');
-  await until(() => (onDisk('daily/2026-01-02.md') || '').includes('title: "2026-01-02"\n'), 'the daily of the date is saved');
-  note('daily/2026-01-03.md', '');
-  await L.call('dailies-goto-date', ['2026-01-03']);
-  assert.equal(cur().id, 'daily/2026-01-03.md');
-  assert.equal(cur().text, '', 'an existing empty daily is not filled from the template');
-  assert.equal(onDisk(cur().id), '');
+  const b = await showingDay(day);
+  assert.equal(b.text, ''); assert.equal(b.modified, false); assert.equal(b.readOnly, false);
+  assert.equal(evilState(b), 'insert'); assert.match(journalStatus(), /private/i);
+  await keys('C-x C-s'); await type('  '); await keys('C-x C-s');
+  assert.equal(cur(), b); assert.equal(b.text, '  ');
+  await keys('ESC SPC n r d m'); assert.equal((await showingDay('2026-03-01')).text, '');
+  await keys('ESC SPC n r d y'); assert.equal((await showingDay('2026-02-27')).text, '');
+  await keys('ESC'); assert.equal(await gotoDate(day), b);
+  assert.equal(b.text, '  ', 'browsing away did not discard the unfinished draft');
+  assert.equal(written.length, writes); assert.equal(journal.length, 0);
+  await type('Evening thoughts.'); await keys('C-x C-s');
+  await until(() => journal.length === 1 && !b.modified, 'the first nonblank save');
+  assertCreated(day, '  Evening thoughts.', ['prv', 'journal']);
+  const create = asked.findLastIndex(q => q.url === '/v1/journal');
+  assert.ok(asked.slice(start, create).some(q => q.url === '/v1/whoami'), 'the token’s hiding tags were checked before the first POST');
+  assert.equal(onDisk(`daily/${day}.md`), null); assert.equal(onDisk(`journal/${day}.md`), null);
+  await keys('ESC A'); await type(' More.'); await keys('C-x C-s');
+  await until(() => journal[0].revision === 2, 'saving the created entry as a held note');
+  assert.equal(journalWrites().length, posts + 1); assert.equal(lastWrite().path, `/v1/nodes/${journal[0].id}`);
+  assert.deepEqual(lastWrite().body, { body: '  Evening thoughts. More.', expect_revision: 1 });
+});
+
+test('today opens the earliest visible entry in full at end; a stale save keeps the draft and reads the current private note separately', async t => {
+  await journalCase(t, '2026-04-04');
+  const day = '2026-04-03', body = '# A long journal\n\n' + 'Longer than a list snippet. '.repeat(11);
+  entry(day, WEST, '2026-04-03T23:59:00-07:00', 'A later visible entry');
+  entry(day, WEST, '2026-04-03T00:00:00-07:00', 'Hidden even from the notes token', ['sealed', 'journal']);
+  const first = entry(day, WEST, '2026-04-03T21:00:00-07:00', body, ['diary', 'journal']); first.revision = 8;
+  const posts = journalWrites().length, start = asked.length;
+  await keys('SPC n r d t'); const b = await showingDay(day);
+  assert.equal(b.text, body); assert.equal(b.pt, body.length); assert.equal(b.modified, false);
+  assert.match(journalStatus(), /private/i);
+  assert.ok(asked.slice(start).some(q => q.url === `/v1/nodes/${first.id}`), 'the list snippet is not the held note');
+  await type('My addition.');
+  first.body = 'New private text elsewhere'; first.revision++;
+  await keys('ESC SPC n r d t'); await showingDay(day);
+  await saying('stale revision', () => keys('C-x C-s'));
+  assert.equal(cur(), b); assert.equal(b.modified, true); assert.equal(b.text, body + 'My addition.');
+  assert.deepEqual(lastWrite().body, { body: b.text, expect_revision: 8 });
+  assert.equal(lastWrite().path, `/v1/nodes/${first.id}`); assert.equal(journalWrites().length, posts);
+  await until(() => Ed.windowList().some((w: EdwinCore) => w.buffer !== b && w.buffer.readOnly && w.buffer.text === first.body), 'the current private Markdown after the conflict');
+});
+
+test('two first saves for one day through edwind never create two entries or overwrite the winner', async t => {
+  await journalCase(t, '2026-04-10');
+  const create = (body: string) => sync.call({ cmd: 'brain-journal-add', args: [{ date: '2026-04-09', tz: WEST, body, hiding_tag: 'prv' }] });
+  const before = journalWrites().length;
+  const replies = await Promise.all([create('One draft'), create('Another draft')]);
+  assert.equal(replies.filter(r => !r.error).length, 1);
+  assert.ok((await create('Late retry')).error);
+  assert.equal(journalWrites().length, before + 1);
+  assert.equal(journal[0].revision, 1);
+  assert.ok(['One draft', 'Another draft'].includes(journal[0].body));
+});
+
+test('removing a hiding tag from Brain configuration cannot publish a private draft, even at the same revision', async t => {
+  await journalCase(t, '2026-04-15');
+  const n = entry('2026-04-14', WEST, '2026-04-14T12:00Z', 'Original', ['diary', 'journal']);
+  await keys('SPC n r d t'); const b = await showingDay('2026-04-14');
+  await type(' private addition'); const writes = written.length, cleared = journalHiding.diary;
+  delete journalHiding.diary;
+  try {
+    await saying('open', () => keys('C-x C-s'));
+    assert.equal(written.length, writes); assert.equal(n.body, 'Original'); assert.equal(n.revision, 1);
+    assert.equal(b.text, 'Original private addition'); assert.equal(b.modified, true);
+  } finally { journalHiding.diary = cleared; }
+});
+
+test('[ d and ] d navigate visible stored dates across gaps and opaque list pages, not adjacent instants', async t => {
+  await journalCase(t, '2026-05-16');
+  const here = entry('2026-05-15', 'UTC', '2026-05-15T12:00Z', 'Starting point');
+  // More than even the largest page. The closest earlier authored day is not the last instant.
+  for (let i = 0; i < 200; i++) entry('2026-05-10', 'UTC', '2026-05-10T12:00Z', 'Older page');
+  const previous = entry('2026-05-12', 'Pacific/Kiritimati', '2026-05-12T00:01+14:00', 'Closest earlier day');
+  entry('2026-05-11', 'Pacific/Honolulu', '2026-05-11T23:59-10:00', 'Newest earlier instant');
+  entry('2026-05-14', 'UTC', '2026-05-14T12:00Z', 'Not visible', ['sealed']);
+  const next = entry('2026-05-17', 'Pacific/Honolulu', '2026-05-17T23:59-10:00', 'Closest later day');
+  entry('2026-05-18', 'Pacific/Kiritimati', '2026-05-18T00:01+14:00', 'Earliest later instant');
+  const start = asked.length, writes = written.length;
+  await keys('SPC n r d t');
+  for (const [command, target] of [['[ d', previous], ['] d', here], ['] d', next]] as const) {
+    await keys('ESC'); await keys(command);
+    assert.equal((await showingDay(target.props.journal.date)).text, target.body);
+  }
+  assert.ok(asked.slice(start).some(q => new URL(q.url, 'http://brain').searchParams.has('after')), 'a continuation page supplied a nearer day');
+  assert.equal(written.length, writes);
+});
+
+test('a configured hiding tag must be in whoami; only an explicit #f opens an entry for writing', async t => {
+  const host = await journalCase(t, '2026-06-02'), writes = written.length;
+  for (const fields of [{}, { hiding_tag: null }, { hiding_tag: '' }]) {
+    const r = await sync.call({ cmd: 'brain-journal-add', args: [{ date: '2026-06-01', tz: WEST, body: 'Never open by accident', ...fields }] });
+    assert.ok(r.error, 'missing, null and blank tags are not an explicit open choice');
+  }
+  L.set('journal-hiding-tag', 'sealed');
+  await keys('SPC n r d t'); const blocked = await showingDay('2026-06-01');
+  await type('Must not leak'); const mark = messages().length;
+  await keys('C-x C-s'); await until(() => messages().slice(mark).includes('sealed'), 'clearance refusal naming the hiding tag');
+  assert.match(messages().slice(mark), /clear|not.*hid|cannot.*hid/i);
+  assert.equal(cur(), blocked); assert.equal(blocked.text, 'Must not leak'); assert.equal(blocked.modified, true);
+  assert.equal(written.length, writes, 'not even a rejected POST');
+  L.set('journal-hiding-tag', false);
+  await keys('C-x C-s'); assert.equal(written.length, writes, 'changing the setting cannot quietly downgrade an existing private draft');
+  L.set('journal-hiding-tag', 'diary'); await visit('host.md');
+  const custom = await gotoDate('2026-06-03'); await type('Just for us'); await keys('C-x C-s');
+  await until(() => !custom.modified, 'the custom private draft is saved');
+  assertCreated('2026-06-03', 'Just for us', ['diary', 'journal']);
+  L.set('journal-hiding-tag', false); await visit('host.md'); const open = await gotoDate('2026-06-04');
+  await type('Deliberately open'); await keys('C-x C-s');
+  await until(() => !open.modified, 'the explicitly open draft is saved');
+  assertCreated('2026-06-04', 'Deliberately open', ['journal']);
+  assert.doesNotMatch(journalStatus(), /private/i);
+  const existing = entry('2026-06-05', 'UTC', '2026-06-05T05:30Z', 'An existing open entry', ['journal']);
+  L.set('journal-hiding-tag', 'prv'); await visit('host.md'); const beforeOpen = messages().length;
+  await keys('SPC n r d d'); await until(() => E.mini, 'the date prompt'); await clear(); await type('2026-06-05\n');
+  await until(() => cur() !== host || /open|privat|hid/i.test(messages().slice(beforeOpen)), 'the open-entry privacy decision');
+  assert.ok(cur() === host || cur().readOnly, 'an already open record must not become an editable private journal');
+  assert.equal(existing.body, 'An existing open entry');
+  L.set('journal-hiding-tag', false); await visit('host.md');
+  assert.equal((await gotoDate('2026-06-05')).text, existing.body); assert.equal(cur().readOnly, false);
+});
+
+test('journal list and create 404s report the missing journal without changing the window or discarding a draft; the file journal still opens', async t => {
+  const host = await journalCase(t, '2026-07-04'), day = '2026-07-03';
+  const unsupported = async (command: string) => {
+    const from = messages().length; await keys(command);
+    await until(() => messages().slice(from).split('\n').includes('This Brain has no journal yet'), 'the unsupported journal message');
+  };
+  journal404 = 'GET'; host.pt = 3; const writes = written.length;
+  await unsupported('SPC n r d t'); assert.equal(cur(), host); assert.equal(host.pt, 3); assert.equal(written.length, writes);
+  journal404 = 'POST'; await keys('SPC n r d t'); const b = await showingDay(day);
+  await type('Preserve this private draft'); const pt = b.pt;
+  await unsupported('C-x C-s'); assert.equal(cur(), b); assert.equal(b.modified, true);
+  assert.equal(b.pt, pt); assert.equal(b.text, 'Preserve this private draft'); assert.equal(journal.length, 0);
+  assert.equal(written.length, writes + 1, 'no fallback to ordinary note creation');
+  await visit('host.md'); const start = asked.length, file = `journal/${day}.md`; note(file, 'Existing file journal\n');
+  await keys('SPC n j j'); await until(() => cur().id === file, 'the independent file journal');
+  assert.equal(cur().text, onDisk(file)); assert.equal(asked.length, start);
+});
+
+test('the shipping generator frame can choose a journal date from its keys, type and save', async t => {
+  const { Ed: frame } = freshFrame('gen');
+  const session = await frame.bootServed({ device: 'journal-gen', transport: transport(dir.cfg.socket) });
+  t.after(() => { session.shutdown(); journal.length = 0; });
+  await frame.visit('host.md');
+  const send = async (ks: string[]) => { for (const k of ks) frame.feedKey(k); await frame.whenIdle(); };
+  await send(frame.kbd('SPC n r d d').split(' ')); await until(() => frame.E.mini, 'the date prompt in the shipping frame');
+  await send([...frame.E.minibuf.text].map(() => 'DEL')); await send([...'2026-08-11', 'RET']);
+  await until(() => frame.E.current.file === null && frame.E.current.mode === 'markdown-mode', 'its held Markdown draft');
+  await send([...'Thoughts']); await send(frame.kbd('C-x C-s').split(' '));
+  await until(() => journal.some(n => n.body === 'Thoughts'), 'the generator frame’s first save');
+  assert.equal(lastWrite().body.date, '2026-08-11'); assert.deepEqual(tagList(lastWrite().body.tags), ['journal', 'prv']);
 });
 
 test('Markdown identifiers live in front matter; requesting an ID twice keeps it', async () => {

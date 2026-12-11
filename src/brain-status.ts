@@ -487,7 +487,7 @@ function selectedFrom(s: Status) {
 }
 
 function enableBodySave(b: EdBuffer, opened: Item) {
-  if (b.brainBody) return;
+  if (b.brainBody || b.brainNote?.journal) return;
   let baseline = opened;
   b.brainBody = { id: opened.id, save() {
     if (b.saving) return signal('user-error', 'Brain save in progress');

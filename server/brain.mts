@@ -13,6 +13,11 @@
 //   brain-task-set REF FIELDS          -> brain's PATCH /v1/tasks/REF answer: the task, and `clashes`
 //   brain-note-add FIELDS              -> brain's POST /v1/nodes answer: the new held note
 //   brain-note-set ID FIELDS           -> brain's PATCH /v1/nodes/ID answer: the updated held note
+//   brain-journal-list {date, to?, after?, limit} -> GET /v1/journal: {entries, next_cursor}
+//   brain-journal-node REF            -> GET /v1/nodes/REF, a held journal note
+//   brain-journal-whoami              -> GET /v1/whoami, returning only {hiding}
+//   brain-journal-add {date, tz, body, hiding_tag} -> POST /v1/journal: {id, revision}
+// Journal reads use the notes writer if configured, otherwise the read token. A private create checks the writer's hiding map.
 //   brain-tasks-follow ON              -> with ON true, the client is told {t: 'tasks'} whenever a task changed
 //                                         in brain, until it asks with another ON or disconnects (TaskFeed);
 //                                         the value is whether edwind has its place in brain's feed of changes
@@ -35,6 +40,7 @@ import type { Client } from './session.mts';
 import type { CallResult } from './proto.mts';
 import { MEMORY_CREATED, MEMORY_SEARCH_LIMIT, memoryNote, memoryQuery, memoryTitles } from './ai-brain-memory.mts';
 import type { BrainMemoryOperation, BrainMemoryPlan, BrainMemorySignal } from './ai-brain-memory.mts';
+import { TAG } from '../src/note-projector.mts';
 
 export interface BrainAnswer { status: number; text: string; cut: boolean }
 export interface BrainRequest {
@@ -44,6 +50,8 @@ export interface BrainRequest {
   /* How much of the answer is kept; `cut` says there was more. */
   maxBytes: number;
   redactCredential?: boolean;
+  /* Do not send if the credential has rotated since this writer's clearance check. */
+  expectedToken?: string;
   /* Told the request while it is in flight and null when it is over, so its owner can abandon it. */
   track?: (req: http.ClientRequest | null) => void;
 }
@@ -56,6 +64,7 @@ export function brainRequest(u: URL, credential: Credential, o: BrainRequest): P
     if (local && !net.isIP(host)) { reject(new Error(`plain http only to this host: ${host} must be one of its addresses, as a number`)); return; }
     const token = readSecret(credential);
     if (!token) { reject(new Error(`the credential ${credential.name} is not readable`)); return; }
+    if (o.expectedToken !== undefined && o.expectedToken !== token) { reject(new Error('Brain credential changed; try again')); return; }
     const track = o.track || (() => {});
     const headers: Record<string, string | number> = { authorization: `Bearer ${token}` };
     if (o.body) { headers['content-type'] = 'application/json'; headers['content-length'] = o.body.length; }
@@ -101,6 +110,18 @@ const heldNote = (n: unknown): n is Record<string, unknown> =>
   isObj(n) && n.kind === 'note' && !(isObj(n.props) && Object.hasOwn(n.props, 'sources'));
 const within = (x: unknown, lo: number, hi: number): number | null => (Number.isInteger(x) ? Math.max(lo, Math.min(hi, x as number)) : null);
 const only = (a: Record<string, unknown>, names: string[]) => { const o: Record<string, unknown> = {}; for (const k of names) if (Object.hasOwn(a, k)) o[k] = a[k]; return o; };
+const controls = /[\x00-\x1f\x7f]/;
+const journalDay = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length !== 10 || !DAY.test(v) || v.startsWith('0000')) return false;
+  const d = new Date(v + 'T00:00:00Z');
+  return Number.isFinite(d.getTime()) && d.toISOString().startsWith(v);
+};
+const journalZone = (v: unknown): v is string => {
+  if (typeof v !== 'string' || !/^[A-Za-z][A-Za-z0-9._+/-]*$/.test(v) || v.length > 255) return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: v }); return true; } catch { return false; }
+};
+const journalFields = (v: unknown, allowed: readonly string[]): v is Record<string, unknown> =>
+  isObj(v) && Object.keys(v).every(k => allowed.includes(k));
 
 /* brain's feed of changes (GET /v1/changes), followed for the clients that asked (brain-tasks-follow): one
    follower for all of them, which runs from the first to ask until the last one stops or disconnects. It takes
@@ -193,6 +214,7 @@ export class BrainClient {
   declare log: Log; declare base: URL; declare read: Credential | null; declare write: Credential | null;
   declare notes: Credential | null; declare noteTags: string[];
   declare open: Set<http.ClientRequest>;
+  private readonly creatingJournalDays = new Set<string>();
   declare feed: TaskFeed | null;
   constructor(server: Server) {
     const cfg = server.cfg.brain;
@@ -207,26 +229,36 @@ export class BrainClient {
   /* One request to brain and its answer as a command's result. WHAT names it in the log, which holds neither
      the route's query nor the body. */
   async ask(what: string, credential: Credential, method: 'GET' | 'POST' | 'PATCH', route: string, query: Record<string, string>,
-    body?: Record<string, unknown>, signal?: BrainMemorySignal): Promise<CallResult> {
+    body?: Record<string, unknown>, signal?: BrainMemorySignal, expectedToken?: string): Promise<CallResult> {
     signal?.throwIfAborted();
     const u = new URL(route, this.base);
     for (const [k, v] of Object.entries(query)) u.searchParams.set(k, v);
     const event = method === 'GET' ? 'brain-read' : 'brain-write', t = Date.now();
     let mine: http.ClientRequest | null = null;
+    const journal = what.startsWith('journal-');
     const abort = () => mine?.destroy();
     signal?.addEventListener('abort', abort, { once: true });
     let a: BrainAnswer;
     try {
       a = await brainRequest(u, credential, { method, timeoutMs: TIMEOUT_MS, maxBytes: ANSWER_BYTES,
-        redactCredential: signal !== undefined,
+        redactCredential: signal !== undefined, expectedToken,
         ...(body ? { body: Buffer.from(JSON.stringify(body)), session: SESSION } : {}),
         track: r => { if (r) { mine = r; this.open.add(r); } else if (mine) this.open.delete(mine); } });
     } catch (e) {
+      if (journal) {
+        this.log.warn(event, { what });
+        return failed('brain-unavailable', 'Could not complete the Brain journal request. Check the connection and journal credential.');
+      }
       this.log.warn(event, { what, error: String((e as Error).message || e) });
       return failed('brain-unavailable', `brain cannot be reached: ${(e as Error).message || e}`);
     }
     finally { signal?.removeEventListener('abort', abort); }
     this.log.debug(event, { what, status: a.status, ms: Date.now() - t });
+    if (a.status === 404 && (what === 'journal-list' || what === 'journal-add'))
+      return failed('brain-refused', 'This Brain has no journal yet');
+    // Error pages can quote the submitted body. Do not copy them to the frame's message history.
+    if (journal && a.status >= 400 && a.status < 500)
+      return failed('brain-refused', `Brain refused the journal request (HTTP ${a.status}).`);
     let answer: unknown = null;
     if (!a.cut) try { answer = JSON.parse(a.text); } catch (e) { /* not brain's JSON */ }
     if (a.status >= 200 && a.status < 300 && answer && typeof answer === 'object') return { value: answer };
@@ -303,6 +335,74 @@ export class BrainClient {
     }
     return saved;
   }
+  async journalList(a: unknown): Promise<CallResult> {
+    const reader = this.notes ?? this.read;
+    if (!reader) return failed('brain-unavailable', NO_READ);
+    if (!journalFields(a, ['date', 'to', 'after', 'limit']) || !journalDay(a.date)
+      || (a.to !== undefined && (!journalDay(a.to) || a.to < a.date))
+      || (a.after !== undefined && (typeof a.after !== 'string' || !a.after.trim() || a.after.length > 8192 || controls.test(a.after)))
+      || typeof a.limit !== 'number' || !Number.isInteger(a.limit) || a.limit < 1 || a.limit > 200)
+      return failed('wrong-type-argument', 'brain-journal-list: a date, optional inclusive end date and cursor, and a limit of 1–200');
+    const query: Record<string, string> = { date: a.date, limit: String(a.limit) };
+    if (a.to !== undefined) query.to = a.to;
+    if (a.after !== undefined) query.after = a.after;
+    return this.ask('journal-list', reader, 'GET', 'v1/journal', query);
+  }
+  async journalNode(ref: unknown): Promise<CallResult> {
+    const reader = this.notes ?? this.read;
+    if (!reader) return failed('brain-unavailable', NO_READ);
+    if (typeof ref !== 'string' || !ref.trim() || ref.length > 300 || !ref.isWellFormed() || controls.test(ref)
+      || ref === '.' || ref === '..')
+      return failed('wrong-type-argument', 'brain-journal-node: a node id or scheme:value');
+    const r = await this.ask('journal-node', reader, 'GET', 'v1/nodes/' + encodeURIComponent(ref), {});
+    if (r.error) return r;
+    const n = r.value;
+    return heldNote(n) && isObj(n.props) && isObj(n.props.journal) ? r
+      : failed('brain-refused', 'Only held journal notes can be opened here');
+  }
+  async journalWhoami(expectedToken?: string): Promise<CallResult> {
+    const reader = this.notes ?? this.read;
+    if (!reader) return failed('brain-unavailable', NO_READ);
+    const r = await this.ask('journal-whoami', reader, 'GET', 'v1/whoami', {}, undefined, undefined, expectedToken);
+    if (r.error) return r;
+    if (!isObj(r.value) || !isObj(r.value.hiding) || !Object.values(r.value.hiding).every(v => typeof v === 'string'))
+      return failed('brain-refused', 'Brain did not report this journal writer’s hiding tags');
+    return { value: { hiding: r.value.hiding } };
+  }
+  async journalAdd(a: unknown): Promise<CallResult> {
+    const notes = this.notes;
+    if (!notes) return failed('brain-unavailable', NO_NOTES);
+    if (!journalFields(a, ['date', 'tz', 'body', 'hiding_tag']) || !journalDay(a.date) || !journalZone(a.tz)
+      || typeof a.body !== 'string' || !a.body.trim() || a.body.includes('\0')
+      || (a.hiding_tag !== false && (typeof a.hiding_tag !== 'string' || !TAG.test(a.hiding_tag) || controls.test(a.hiding_tag))))
+      return failed('wrong-type-argument', 'brain-journal-add: a date, IANA time zone, nonblank Markdown body, and explicit hiding tag or false');
+    const { date, tz, body, hiding_tag: tag } = a;
+    // Both frames may have visited the day while it was empty. Serialize the
+    // existence check and POST here, where all this daemon's writers meet.
+    if (this.creatingJournalDays.has(date)) return failed('brain-refused', 'Another frame is saving this journal day');
+    this.creatingJournalDays.add(date);
+    try {
+      const expectedToken = readSecret(notes);
+      if (!expectedToken) return failed('brain-unavailable', 'The Brain journal credential is not readable');
+      const page = await this.ask('journal-list', notes, 'GET', 'v1/journal', { date, limit: '1' }, undefined, undefined, expectedToken);
+      if (page.error) return page;
+      if (!isObj(page.value) || !Array.isArray(page.value.entries)) return failed('brain-unavailable', 'Brain returned an invalid journal page');
+      if (page.value.entries.length || page.value.next_cursor !== null)
+        return failed('brain-refused', 'A journal entry now exists for this day; reopen it and merge your draft');
+      if (tag !== false) {
+        const identity = await this.journalWhoami(expectedToken);
+        if (identity.error) return identity;
+        if (!isObj(identity.value) || !isObj(identity.value.hiding) || !Object.hasOwn(identity.value.hiding, tag))
+          return failed('brain-refused', `The journal writer is not cleared for hiding tag "${tag}". No entry was created.`);
+      }
+      const tags = tag === false || tag === 'journal' ? ['journal'] : ['journal', tag];
+      const r = await this.ask('journal-add', notes, 'POST', 'v1/journal', {}, { date, tz, body, tags }, undefined, expectedToken);
+      if (r.error) return r;
+      if (!isObj(r.value) || typeof r.value.id !== 'string' || !r.value.id || !Number.isSafeInteger(r.value.revision))
+        return failed('brain-unavailable', 'Brain did not return the journal entry id and revision. Reopen the day before saving again.');
+      return { value: { id: r.value.id, revision: r.value.revision } };
+    } finally { this.creatingJournalDays.delete(date); }
+  }
   async follow(client: Client, on: unknown): Promise<CallResult> {
     if (on !== true) { if (this.feed) this.feed.leave(client); return { value: false }; }
     if (!this.feed) return failed('brain-unavailable', NO_READ);
@@ -354,6 +454,11 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('brain-task-set', (_client, args) => c.taskSet(args[0], args[1]));
   server.defineCommand('brain-note-add', (_client, args) => c.noteAdd(args[0]));
   server.defineCommand('brain-note-set', (_client, args) => c.noteSet(args[0], args[1]));
+  const arity = (name: string) => failed('wrong-number-of-arguments', `${name}: unexpected number of arguments`);
+  server.defineCommand('brain-journal-list', (_client, args) => args.length === 1 ? c.journalList(args[0]) : arity('brain-journal-list'));
+  server.defineCommand('brain-journal-node', (_client, args) => args.length === 1 ? c.journalNode(args[0]) : arity('brain-journal-node'));
+  server.defineCommand('brain-journal-whoami', (_client, args) => args.length === 0 ? c.journalWhoami() : arity('brain-journal-whoami'));
+  server.defineCommand('brain-journal-add', (_client, args) => args.length === 1 ? c.journalAdd(args[0]) : arity('brain-journal-add'));
   server.defineCommand('brain-tasks-follow', (cl, args) => c.follow(cl, args[0]));
   server.onDisconnect(cl => { if (c.feed) c.feed.leave(cl); });
 }

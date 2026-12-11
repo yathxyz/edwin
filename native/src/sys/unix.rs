@@ -382,6 +382,35 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<
     Ok(())
 }
 
+/// Named zone used by libc's local calendar. Never substitute today's offset:
+/// the same offset can describe different days across a DST transition.
+pub fn local_time_zone() -> Option<String> {
+    let path = match std::env::var("TZ") {
+        Ok(tz) => {
+            let tz = tz.strip_prefix(':').unwrap_or(&tz);
+            if tz.is_empty() { return Some("UTC".into()); }
+            if !tz.starts_with('/') { return Some(tz.to_owned()); }
+            PathBuf::from(tz)
+        }
+        Err(std::env::VarError::NotPresent) => PathBuf::from("/etc/localtime"),
+        Err(_) => return None,
+    };
+    match path.canonicalize() {
+        Ok(real) => {
+            if let Some((_, zone)) = real.to_str()?.rsplit_once("/zoneinfo/") {
+                return Some(zone.strip_prefix("posix/").or_else(|| zone.strip_prefix("right/")).unwrap_or(zone).into());
+            }
+            // Some distributions copy the zone file rather than symlinking it.
+            if path != Path::new("/etc/localtime") { return None; }
+            let zone = std::fs::read_to_string("/etc/timezone").ok()?;
+            let zone = zone.trim();
+            (!zone.is_empty()).then(|| zone.to_owned())
+        }
+        Err(e) if path == Path::new("/etc/localtime") && e.kind() == std::io::ErrorKind::NotFound => Some("UTC".into()),
+        Err(_) => None,
+    }
+}
+
 pub fn mtime_ms(m: &std::fs::Metadata) -> f64 {
     m.mtime() as f64 * 1000.0 + (m.mtime_nsec() / 1_000_000) as f64
 }

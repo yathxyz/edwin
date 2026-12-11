@@ -1,4 +1,4 @@
-/* Local Markdown notes, daily templates and calendar input shared by Brain commands. */
+/* Local Markdown notes and calendar input shared by Brain commands. */
 interface NotesDate { date: Date; time: string | null }
 type NotesLocation = { buffer: EdBuffer; pos: number } | { path: string; line: number };
 interface NoteTemplate { key: string; desc: string; file: string; body: string; tags: string[] }
@@ -226,18 +226,13 @@ D('note-id-get', '', 'The front matter ID of the current Markdown note, or #f.',
 
 const slugOf = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '').toLowerCase();
 const filename = '%<%Y%m%d%H%M%S>-${slug}.md';
-const dailyFile = '%<%Y-%m-%d>.md';
 L.defvar('note-directory', '', 'Note directory relative to the notes root.');
-L.defvar('dailies-directory', 'daily/', 'Daily note directory relative to the notes root.');
 L.defvar('note-capture-templates', listOf([
   listOf(['n', 'note', filename, '%?', L.NIL]),
   listOf(['c', 'concept', filename, '## Claim\n%?\n\n## Context\n\n## Links\n', listOf(['concept'])]),
   listOf(['p', 'project', '%<%Y%m%d%H%M%S>-project-${slug}.md', '## Outcome\n%?\n\n## Notes\n\n## Links\n', listOf(['project'])]),
   listOf(['s', 'source', `references/${filename}`, '## Summary\n%?\n\n## Notes\n\n## Links\n', listOf(['source'])]),
 ]), 'Markdown templates as (KEY DESCRIPTION FILE BODY TAGS), with automatic YAML front matter.');
-L.defvar('dailies-capture-templates', listOf([
-  listOf(['d', 'daily', dailyFile, '## %<%H:%M>\n\n%?', L.NIL]),
-]), 'Daily Markdown templates as (KEY DESCRIPTION FILE BODY TAGS); the first entry defines the daily note.');
 const dirOf = (name: string) => { const d = String(L.get(name) || ''); return d && d.replace(/\/?$/, '/'); };
 
 D('journal-file-name', 'DAY', 'The Markdown journal page of DAY (YYYY-MM-DD) under notes-directory.',
@@ -246,12 +241,12 @@ CMD('journal-today', '', '', 'Open today’s journal page, journal/YYYY-MM-DD.md
   () => L.call('find-file', [L.call('journal-file-name', [L.call('journal-day-string')])]));
 L.put(intern('journal-today'), 'evil-repeat', intern('abort'));
 
-function templates(name: string): NoteTemplate[] {
-  const ts = arr(L.get(name) ?? L.NIL).map(row => {
+function templates(): NoteTemplate[] {
+  const ts = arr(L.get('note-capture-templates') ?? L.NIL).map(row => {
     const [key, desc, file, body, tags] = arr(row);
     return { key: L.S.str(key), desc: L.S.str(desc), file: L.S.str(file), body: L.S.str(body), tags: arr(tags ?? L.NIL).map(t => L.S.str(t)) };
   });
-  return ts.length ? ts : signal('user-error', `No ${name}`);
+  return ts.length ? ts : signal('user-error', 'No note-capture-templates');
 }
 
 async function makeFile(file: string, text: string) {
@@ -281,9 +276,9 @@ async function makeFile(file: string, text: string) {
   return true;
 }
 
-async function capture(dir: string, tpl: NoteTemplate, title: string, when: Date) {
+async function capture(tpl: NoteTemplate, title: string, when: Date) {
   const id = crypto.randomUUID(), fields: Record<string, string> = { title: title.replace(/[\r\n]+/g, ' '), slug: slugOf(title), id };
-  const file = dirOf(dir) + tpl.file.replace(/%<([^>]+)>|\$\{(\w+)\}/g, (_, f, k) => f ? strftime(f, when) : fields[k] ?? '');
+  const file = dirOf('note-directory') + tpl.file.replace(/%<([^>]+)>|\$\{(\w+)\}/g, (_, f, k) => f ? strftime(f, when) : fields[k] ?? '');
   if (!markdownFile(file)) return signal('user-error', 'A note template must target a Markdown file');
   const cursorMarker = /%<([^>]+)>|\$\{(\w+)\}|%\?/g;
   const head = `---\nid: ${id}\ntitle: ${JSON.stringify(fields.title)}\ncreated: ${JSON.stringify(strftime('%FT%T%z', when))}\ntags: ${JSON.stringify(tpl.tags)}\n---\n\n`;
@@ -301,27 +296,14 @@ async function capture(dir: string, tpl: NoteTemplate, title: string, when: Date
 }
 
 async function createNote(title: string) {
-  const ts = templates('note-capture-templates');
+  const ts = templates();
   const key = ts.length === 1 ? ts[0].key : await keyOf('Capture template: ' + ts.map(t => `[${t.key}] ${t.desc}`).join('  ') + ' ', ts.map(t => t.key));
   const tpl = ts.find(t => t.key === key)!;
-  const note = await capture('note-directory', tpl, title, Notes.now());
+  const note = await capture(tpl, title, Notes.now());
   if (!note.made) return signal('user-error', `${note.file} already exists`);
   return note;
 }
-async function gotoDaily(d: Date) {
-  const now = Notes.now(), when = addDays(d, 0);
-  when.setHours(now.getHours(), now.getMinutes(), now.getSeconds());
-  const made = await capture('dailies-directory', templates('dailies-capture-templates')[0], ymd(d), when);
-  const b = await visitNote(made.file);
-  if (made.made && b instanceof Ed.Buffer) b.pt = Math.min(made.cursor, b.rope.length);
-  return false;
-}
-CMD('dailies-goto-today', '', '', 'Visit today’s Markdown daily note, creating it if needed.', () => gotoDaily(Notes.now()));
-CMD('dailies-goto-date', async () => [ymd((await readDate('Daily for date (default today): ')).date)], 'DATE', 'Visit the Markdown daily note for DATE.', ([s]: SchemeValue[]) => {
-  const d = parseDate(L.S.str(s));
-  return d ? gotoDaily(d.date) : signal('user-error', `Not a date: ${s}`);
-});
-for (const name of ['dailies-goto-today', 'dailies-goto-date', 'note-id-get-create']) L.put(intern(name), 'evil-repeat', intern('abort'));
+L.put(intern('note-id-get-create'), 'evil-repeat', intern('abort'));
 
 const Notes: NotesApi = { now: () => new Date(), strftime, parseDate, readDate, keyOf, addDays, createNote, visitNote, findId, idAtPoint, gotoId };
 globalThis.Notes = Notes;

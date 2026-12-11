@@ -568,6 +568,10 @@ use Brain's paginated HTTP API directly, with `BRAIN_URL` (HTTPS or loopback HTT
 The Node prompt also accepts Brain task references such as `task:20261201-151207`
 and legacy references such as `task:45`.
 `M-x brain-new-note` opens a fileless Markdown draft; saving creates or updates the held note.
+`SPC n r d t` opens today's [Brain journal](docs/markdown.md#links-notes-and-tasks)
+for writing; the first nonblank save requires clearance for `journal-hiding-tag`
+(default `"prv"`). The standard native Brain connection can use HTTP directly;
+custom CLI adapters must accept journal Markdown on stdin (`--body-file=-`).
 `SPC m a` opens the agenda or open tasks, `SPC o` captures a task, and `M-x brain-task-add` adds
 one directly. All three work in standalone `edwin` and in attached frames; `C-c C-c` submits
 the capture and `C-c C-k` discards it. CLI note creation uses `brain-note-tags`:

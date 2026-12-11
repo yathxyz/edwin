@@ -1045,7 +1045,7 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number; body: string };
+  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft };
   brainBody?: { id: string; save: () => false };
   agenda?: unknown;
   _balx?: unknown;
@@ -1622,6 +1622,9 @@ interface EdHooks {
   resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
+  /* The caller holds this identity only for one journal visit or save. */
+  brainJournal?: (program: SchemeValue[]) => ((op: 'brain-journal-list' | 'brain-journal-node' | 'brain-journal-whoami' | 'brain-journal-add' | 'brain-note-set',
+    args: Record<string, unknown> | string) => Promise<BrainReply>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAgentSessions?: {
     call(cmd: string, args: unknown[]): Promise<unknown>;
@@ -2518,6 +2521,7 @@ interface EdHostModules {
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
   headless: boolean;
+  localTimeZone?(): string | null;
   storage: EdHostStorage;
   /* browser: the page's own storage, kept when sync.ts moves storage into memory */
   pageStorage?: EdHostStorage;
@@ -3266,6 +3270,7 @@ interface EdNatives extends EdNativeFileDecoder {
   eprint(s: string): void;
   env(name: string): string | undefined;
   cwd(): string;
+  localTimeZone(): string | null;
   now(): number;
   readFile(path: string): string | null;
   readFileBytes(path: string): Uint8Array | null;
