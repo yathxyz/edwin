@@ -263,6 +263,12 @@ fn cwd(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv
         .or_else(|| std::env::current_dir().ok());
     ret_os(scope, &mut rv, path.as_deref().unwrap_or_else(|| Path::new("/")).as_os_str());
 }
+fn local_time_zone(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    match sys::local_time_zone() {
+        Some(zone) => ret_str(scope, &mut rv, &zone),
+        None => rv.set_null(),
+    }
+}
 fn now(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let ms = CLOCK.with(|c| {
         c.get()
@@ -3082,7 +3088,7 @@ macro_rules! natives {
             "loadAi" load_ai, "installedDataDir" installed_data_dir,
             "aiHttpStart" http_start, "aiHttpPoll" http_poll, "aiHttpCancel" http_cancel, "aiHttpUrl" http_url,
             "args" args, "print" print,
-            "eprint" eprint, "env" env, "cwd" cwd, "now" now,
+            "eprint" eprint, "env" env, "cwd" cwd, "now" now, "localTimeZone" local_time_zone,
             "readFile" read_file, "writeFile" write_file, "appendFile" append_file, "stat" stat,
             "writePrivateState" write_private_state,
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,

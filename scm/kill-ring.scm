@@ -98,7 +98,7 @@
   (interactive "*P")
   (set! this-command #f) ; A canceled or refused read did not yank anything.
   (let* ((target (capture-buffer-edit-target))
-         (text (and (not arg) (not (replaying-cursors?)) (read-clipboard 'clipboard))))
+         (text (and (not arg) (not (replaying-cursors?)) (read-clipboard 'clipboard 'yank))))
     (if text (emacs--yank-clipboard-text text target)
         (let ((index (if (number? arg) (- (truncate arg) 1) 0)))
           (emacs--insert-yank (current-kill index) target

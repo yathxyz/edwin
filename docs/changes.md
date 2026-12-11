@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Brain daily journal.** `SPC n r d t` opens today's private Markdown entry,
+  ready to type. Browsing an empty day creates nothing until you save text.
+  Notes and tasks made from private journal selections inherit their hiding
+  tags. If a day has multiple visible entries, the mode line says so.
+  `SPC n j j` still opens the separate file journal.
+
 ## 0.9.0
 
 - **Edit live excerpt lists.** Grep hits and reading lists are editable, including

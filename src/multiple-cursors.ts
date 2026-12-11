@@ -325,11 +325,13 @@ function read() {
   return pass.keys[pass.index++];
 }
 function local(b: EdBuffer): Local {
-  return { killRing: E.killRing, killIdx: E.killIdx, registers: E.registers, ins: E.ins,
+  const { killRing, killIdx, registers } = Ed.yankState(b);
+  return { killRing, killIdx, registers, ins: E.ins,
     cursorGoal: E.cursorGoal, lastVisual: b.lastVisual };
 }
 function use(b: EdBuffer, d: Local) {
-  E.killRing = d.killRing; E.killIdx = d.killIdx; E.registers = d.registers; E.ins = d.ins;
+  const state = Ed.yankState(b);
+  state.killRing = d.killRing; state.killIdx = d.killIdx; state.registers = d.registers; E.ins = d.ins;
   E.cursorGoal = d.cursorGoal; b.lastVisual = d.lastVisual;
 }
 function copyLocal(d: Local, newCursor = false): Local {

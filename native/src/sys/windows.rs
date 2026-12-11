@@ -289,6 +289,17 @@ pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> io::Result<()> {
     file.write_all(text)
 }
 
+pub fn local_time_zone() -> Option<String> {
+    // Windows ICU maps the Control Panel zone to an IANA ID. The small ICU
+    // data set embedded in V8 is for Unicode properties, not timezone names.
+    let mut name = [0u16; 256];
+    let mut status = 0;
+    // SAFETY: name has the given capacity in UTF-16 units; status is writable.
+    let n = unsafe { windows_sys::Win32::Globalization::ucal_getDefaultTimeZone(name.as_mut_ptr(), name.len() as i32, &mut status) };
+    if status > 0 || n <= 0 { return None; }
+    String::from_utf16(name.get(..n as usize)?).ok().filter(|z| z != "Etc/Unknown")
+}
+
 pub fn mtime_ms(m: &Metadata) -> f64 {
     // FILETIME counts 100 ns ticks since 1601-01-01.
     (m.last_write_time() / 10_000) as f64 - 11_644_473_600_000.0

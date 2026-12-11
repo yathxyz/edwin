@@ -95,12 +95,16 @@ def main():
     credential = "synthetic-edwin-fixture"
     brain_credential = "synthetic-brain-fixture"
     brain_trace = home / "brain-requests.jsonl"
+    journal_id = "1bf02e67-e873-4344-b50b-5cb647ab2f18"
+    journal_route = "/v1/nodes/" + journal_id
+    journal_entry = None
     count = 0
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def brain(self, path, body=None, query=None):
+            nonlocal journal_entry
             if self.headers.get("Authorization") != "Bearer " + brain_credential:
                 self.send_error(401, "Missing Brain fixture authorization")
                 return
@@ -109,8 +113,32 @@ def main():
             if path == "/v1/whoami":
                 actor = (home / "brain-actor").read_text(encoding="ascii").strip()
                 answer = {"actor": actor, "actor_name": "Brain fixture actor", "trust": "agent",
-                          "token": "fixture label", "clearance": ["fixture-private"], "hiding": {},
+                          "token": "fixture label", "clearance": ["fixture-private"], "hiding": {"fixture-private": "Fixture actor only"},
                           "extra": "unsent-whoami-field"}
+                # The checked credential still works on the server, but a second
+                # read of the token file now identifies a different caller.
+                if (home / "rotate-journal-token").exists():
+                    (home / "brain-token").write_text("different-fixture-token\n", encoding="ascii")
+            elif path == "/v1/journal":
+                if body is None:
+                    rows = []
+                    if journal_entry and query["date"] == [journal_entry["title"]]:
+                        rows.append({"id": journal_id, "date": journal_entry["title"]})
+                    answer = {"entries": rows, "next_cursor": None}
+                else:
+                    journal_entry = {"id": journal_id, "kind": "note", "title": body["date"], "body": body["body"],
+                                     "tags": body["tags"], "revision": 1, "props": {"journal": {"date": body["date"], "tz": body["tz"]}}}
+                    answer = {"id": journal_id, "revision": 1}
+            elif path == journal_route:
+                if journal_entry is None:
+                    self.send_error(404)
+                    return
+                if body is not None:
+                    if body.get("expect_revision") != journal_entry["revision"]:
+                        self.send_error(409)
+                        return
+                    journal_entry.update(body=body["body"], revision=journal_entry["revision"] + 1)
+                answer = journal_entry
             elif path == "/v1/search":
                 if query.get("q") == ["wait-fixture"]:
                     self.connection.settimeout(10)
@@ -142,13 +170,18 @@ def main():
 
         def do_GET(self):
             url = urlsplit(self.path)
-            if url.path in ("/v1/whoami", "/v1/search"):
+            if url.path in ("/v1/whoami", "/v1/search", "/v1/journal", journal_route):
                 return self.brain(url.path, query=parse_qs(url.query))
+            self.send_error(404)
+
+        def do_PATCH(self):
+            if self.path == journal_route:
+                return self.brain(self.path, body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             self.send_error(404)
 
         def do_POST(self):
             nonlocal count
-            if self.path == "/v1/nodes":
+            if self.path in ("/v1/nodes", "/v1/journal"):
                 return self.brain(self.path, body=json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             if self.path not in ("/v1/chat/completions", "/infill"):
                 self.send_error(404)

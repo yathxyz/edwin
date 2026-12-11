@@ -193,6 +193,13 @@ const E = {
   isearch: null, cursorGoal: null, cmdSeq: 0,
   inhibitRO: false, pasteText: '', timers: new Map(), suppressUndo: false, noUndo: false, running: 0,
 } as Partial<EdState> as EdState;
+
+// Only the shared ring belongs to savehist or the desktop clipboard.
+const privateYanks = new WeakMap<EdBuffer, EdYankState>();
+function isolateYanks(b: EdBuffer) {
+  if (!privateYanks.has(b)) privateYanks.set(b, { killRing: [], killIdx: 0, registers: {} });
+}
+function yankState(b = E.current): EdYankState { return privateYanks.get(b) ?? E; }
 /* The minibuffer, the echo area and the window tree are per frame (R9.2): E.minibuf, E.mini, E.echo,
    E.root, E.sel and the rest are accessors onto the selected frame (below, after Window). */
 
@@ -540,6 +547,8 @@ function createFenceFacade(source: EdBuffer, bounds: EdFenceBody, name: string, 
   if (!privateView) for (let i = 2; getBuffer(unique); i++) unique = `${name}<${i}>`;
   const b = new Buffer(unique, false);
   const owner = b.excerpt = bufferHandle(source);
+  const yanks = privateYanks.get(source);
+  if (yanks) privateYanks.set(b, yanks);
   b.mode = 'fundamental-mode';
   Object.defineProperty(b, 'modified', { get: () => !!owner.source?.modified, set() {} });
   let localReadOnly = false;
@@ -2785,18 +2794,20 @@ function openEditPlan(handler = false) {
     d.handler = { occurrence, offset: occurrence?.base ?? 0 };
     d.outer = outer;
   }
-  const saved = [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
+  const yanks = yankState(b);
+  if (yanks !== E) privateYanks.set(draft, yanks);
+  const saved = [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
     E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] as const;
   const event = L.get('last-command-event');
-  E.registers = { ...E.registers };
-  E.killRing = E.killRing.slice(); E.ins = null;
+  yanks.registers = { ...yanks.registers };
+  yanks.killRing = yanks.killRing.slice(); E.ins = null;
   E.register = null; E.countStr = ''; E.prefixArg = null; E.uArg = false; E.uDigits = null; E.dotCand = null;
   editReplay = d; E.current = draft;
   const close = () => {
     if (editReplay !== d) return;
     editReplay = outer;
     if (E.current === draft) E.current = b;
-    [E.registers, E.killRing, E.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
+    [yanks.registers, yanks.killRing, yanks.killIdx, E.ins, E.thisCommand, E.lastCommand, E.thisKeys,
       E.register, E.countStr, E.prefixArg, E.keepPrefix, E.uArg, E.uDigits, E.dotCand] = saved;
     L.set('last-command-event', event);
   };
@@ -2805,7 +2816,7 @@ function openEditPlan(handler = false) {
     commit(check?: (source: EdBuffer, draft: EdBuffer, edits: EdCursorPatch[]) => void) {
       pin.validate();
       if (d.failed) return signal('user-error', 'A nested edit was refused; nothing was applied');
-      const registers = E.registers, kills = E.killRing, killIdx = E.killIdx;
+      const registers = yanks.registers, kills = yanks.killRing, killIdx = yanks.killIdx;
       const edits: EdCursorPatch[] = [];
       for (const { start, end, oldStart, oldEnd } of textChanges(d.ops)) {
         const ins = draft.rope.slice(start, end);
@@ -2821,7 +2832,7 @@ function openEditPlan(handler = false) {
             if (pos === undefined) delete b.marks[name];
             else b.marks[name] = clampPoint(b, pos);
           }
-          E.registers = registers; E.killRing = kills; E.killIdx = killIdx;
+          yanks.registers = registers; yanks.killRing = kills; yanks.killIdx = killIdx;
           for (const effect of d.effects) effect();
           for (const text of d.messages) message(text);
         });
@@ -4706,9 +4717,27 @@ function errorText(e: unknown) {
 }
 const QUIET = L.QUIET;
 function quietQuit(): never { L.quit(true); }
+// Keep a normal, catchable Scheme condition. If it reaches the command loop
+// after focus has moved, only the initiating frame should announce it.
+const errorFrames = new WeakMap<object, EdFrameState>();
+function userErrorInFrame(frame: EdFrameState, text: string): never {
+  const error = new SchemeError('user-error', text, []);
+  errorFrames.set(error, frame); throw error;
+}
 function reportError(e: unknown) {
   if (L.isQuit(e)) { if (!L.isQuietQuit(e)) { E.echo = 'Quit'; ding(); } return; }
   if (globalThis.Ed.jobs?.reported(e)) return;
+  if (e instanceof SchemeError) {
+    const frame = errorFrames.get(e);
+    if (frame) {
+      if (frame === E.implicit || E.frames.some(f => f === frame)) {
+        withFrame(frame, () => message(e.message));
+        if (frame === (E.frame ?? E.implicit)) ding();
+        scheduleRender();
+      }
+      return;
+    }
+  }
   message(errorText(e)); ding();
 }
 
@@ -8143,6 +8172,7 @@ ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   clampPoint, restrictBuffer, bufferHandle, frameContext: FS,
+  isolateYanks, yankState,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
@@ -8173,7 +8203,7 @@ globalThis.Ed = {
   scanSyntax,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
-  reportError, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
+  reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,

@@ -2,8 +2,8 @@
 // loopback stand-in for brain: edwind sends the read token and logs neither it nor what was asked; brain's
 // refusal and an edwind with no brain to read are told apart; brain-node-find names nodes as they are typed and
 // opens a note as its file and anything else as a Markdown record. brain-node-insert links to Brain IDs and
-// creates Markdown notes; backlinks follow point and Markdown ID links prefer indexed notes. A daily is
-// made on disk through edwind. Tasks: edwind reads with the read token and
+// creates Markdown notes; backlinks follow point and Markdown ID links prefer indexed notes. Dailies are
+// private held journal notes; browsing a missing day makes no record. Tasks: edwind reads with the read token and
 // writes with the task token, a task's fields only; the agenda shows the week and every open task; its keys
 // change the task at point against the revision shown, say what brain replaced and what it refused;
 // a task is written in a buffer of its own, its fields in the front matter, from a selection and the note's id.
@@ -19,6 +19,7 @@ import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { makeDir, startEdwind, stopEdwind, EditClient } from './edit-client.mts';
 import type { TestDir, EdwindChild, Msg } from './edit-client.mts';
+import { freshFrame } from './frame-runtime.mts';
 import { TaskFeed } from '../server/brain.mts';
 import { Credential } from '../server/models.mts';
 import type { Client } from '../server/session.mts';
@@ -55,7 +56,9 @@ const TOMBSTONE: Node = { id: id(9, 'a3'), kind: 'note', title: 'Tombstone', tag
 const NODES = [ALPHA, SECTION, BETA, DEEP, TASK, MEET_NOTE, MEET_TASK, STAND_1, STAND_2, EXACT, WIP, FAR, VANISHED, MISLAID, HELD, STALE, TOMBSTONE];
 ALPHA.links = [['linked from', BETA.id], ['linked from', TASK.id], ['links_to', SECTION.id]];
 TASK.links = [['about', ALPHA.id]];
-const byId = (i: string) => NODES.find(n => n.id === i)!;
+type JournalNode = Node & { body: string; revision: number; props: { journal: { date: string; tz: string } }; occurred_at: string };
+const journal: JournalNode[] = [];
+const byId = (i: string) => NODES.find(n => n.id === i) ?? journal.find(n => n.id === i)!;
 const row = (n: Node, alias: string | null = null) => ({ id: n.id, kind: n.kind, title: n.title, alias, tags: n.tags, path: n.path ?? null, updated_at: '2026-11-10T10:00:00Z' });
 /* brain's GET /v1/titles: the nodes whose title or an alias holds q; with no q the two changed last. The query
    "al" is answered late and wrongly, as an answer that the next letters overtake. */
@@ -68,10 +71,11 @@ function titles(q: string, kind: string | null) {
   return rows.filter(r => !kind || r.kind === kind);
 }
 function nodeOf(ref: string) {
-  const n = NODES.find(x => x.id === ref || (x.noteId && 'markdown-id:' + x.noteId === ref)), t = taskByRef(ref);
+  const n = byId(ref) ?? NODES.find(x => x.noteId && 'markdown-id:' + x.noteId === ref), t = taskByRef(ref);
   if (t) return { ...taskView(t), identifiers: [], links: [] };
   if (!n) return null;
   return { id: n.id, kind: n.kind, title: n.title, body: n.body ?? null, props: n.path ? { sources: [n.path] } : n.props ?? {}, tags: n.tags, trust: 'owner', revision: n.revision ?? 1, updated_at: '2026-11-10T10:00:00Z',
+    ...('occurred_at' in n ? { occurred_at: n.occurred_at } : {}),
     identifiers: n.noteId ? [{ scheme: 'markdown-id', value: n.noteId }] : [],
     links: (n.links || []).map(([rel, to], i) => ({ rel, forward: rel !== 'linked from', edge_id: `e${i}`, id: to, kind: byId(to).kind, title: byId(to).title, tags: byId(to).tags })) };
 }
@@ -168,6 +172,8 @@ function tasksRoute(method: string, u: URL, auth: string | undefined, session: u
   return send(200, { ...taskView(t), clashes });
 }
 
+let compactCopyReceipt = false;
+let nodeUpdateReceipt: ((n: Node) => unknown) | undefined;
 function writeNode(method: string, u: URL, auth: string | undefined, session: unknown, body: Record<string, unknown>, send: Send) {
   written.push({ method, path: u.pathname, auth, session, body });
   if (auth !== `Bearer ${NOTES_TOKEN}`) return send(403, { error: 'this token does not write notes' });
@@ -176,9 +182,10 @@ function writeNode(method: string, u: URL, auth: string | undefined, session: un
   if (method === 'POST' && u.pathname === '/v1/nodes') {
     const n: Node = { id: id(9, String(NODES.length)), kind: String(body.kind), title: String(body.title), body: String(body.body), tags: tagList(body.tags), revision: 1 };
     NODES.push(n);
-    return send(201, nodeOf(n.id));
+    return send(201, compactCopyReceipt ? { id: n.id, revision: n.revision } : nodeOf(n.id));
   }
   const n = method === 'PATCH' ? byId(u.pathname.slice('/v1/nodes/'.length)) : null;
+  if (n && n.id === echoJournalRejection) return send(422, { error: `Rejected ${body.body} / ${n.title}` });
   if (!n) return send(404, { error: 'no such node' });
   if (n.kind !== 'note' || n.path || Object.hasOwn(n.props ?? {}, 'sources')) return send(403, { error: 'not a held note' });
   if (body.expect_revision !== n.revision) return send(409, { error: `stale revision: current revision is ${n.revision}` });
@@ -186,7 +193,65 @@ function writeNode(method: string, u: URL, auth: string | undefined, session: un
   if (typeof body.body === 'string') n.body = body.body;
   if (Array.isArray(body.tags)) n.tags = tagList(body.tags);
   n.revision = n.revision! + 1;
-  return send(200, nodeOf(n.id));
+  return send(200, nodeUpdateReceipt ? nodeUpdateReceipt(n) : nodeOf(n.id));
+}
+
+let echoJournalRejection: string | undefined;
+/* The read token sees open entries. Only the notes token also sees prv and diary; nobody here sees sealed.
+   An ordinary label (including a misspelled hiding tag) does not hide a record in Brain. */
+const journalHiding: Record<string, string> = { prv: 'the owner', diary: 'the owner and diarist' };
+const taskHiding: Record<string, string> = { ...journalHiding };
+const visibleJournal = (tags: string[], auth: string | undefined) => tags.every(tag => tag !== 'sealed' && (!Object.hasOwn(journalHiding, tag) || auth === `Bearer ${NOTES_TOKEN}`));
+let journalSerial = 0, journal404: 'GET' | 'POST' | undefined;
+let afterJournalCreate: ((n: JournalNode) => void) | undefined;
+// Two independent writers can both finish their empty-day checks before Brain commits either POST.
+let journalCommitBarrier: (() => Promise<void>) | undefined;
+let journalPageSize = 200;
+function entry(date: string, tz: string, instant: string, body: string, tags = ['prv', 'journal'], title = 'A held entry'): JournalNode {
+  const n = { id: id(9, `d${++journalSerial}`), kind: 'note', title, body, tags, revision: 1,
+    props: { journal: { date, tz } }, occurred_at: new Date(instant).toISOString() };
+  journal.push(n);
+  return n;
+}
+/* At which instant does this authored date start? The fixture's days can be on either side of UTC. */
+function dayStart(date: string, tz: string) {
+  const day = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const midnight = Date.parse(date + 'T00:00:00Z');
+  let lo = midnight - 86400000, hi = midnight + 86400000;
+  while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (day.format(mid) < date) lo = mid + 1; else hi = mid; }
+  if (day.format(lo) !== date) throw new RangeError('not a local date');
+  return new Date(lo).toISOString();
+}
+async function journalRoute(method: string, u: URL, auth: string | undefined, session: unknown, body: Record<string, unknown>, send: Send) {
+  const notes = auth === `Bearer ${NOTES_TOKEN}`;
+  if (!notes && auth !== `Bearer ${TOKEN}`) return send(403, { error: 'unknown journal reader' });
+  if (method !== 'GET' && (method !== 'POST' || u.pathname !== '/v1/journal')) return send(405, { error: 'method not allowed' });
+  if (u.pathname === '/v1/whoami') return send(200, { actor: notes ? 'diarist' : 'reader', hiding: notes ? journalHiding : {}, clearance: notes ? Object.keys(journalHiding) : [] });
+  if (method === 'POST') written.push({ method, path: u.pathname, auth, session, body });
+  if (journal404 === method) return send(404, { error: 'no such route' });
+  const day = /^\d{4}-\d\d-\d\d$/;
+  if (method === 'POST') {
+    if (!notes) return send(403, { error: 'this token does not write notes' });
+    const { date, tz = 'UTC', tags, body: text } = body;
+    if (typeof date !== 'string' || !day.test(date) || typeof tz !== 'string' || !Array.isArray(tags) ||
+        !tags.every(t => typeof t === 'string') || typeof text !== 'string' || !text.trim() || 'scope' in body) return send(400, { error: 'invalid journal entry' });
+    if (!visibleJournal(tags, auth)) return send(403, { error: 'outside your clearance' });
+    if (journalCommitBarrier) await journalCommitBarrier();
+    let instant: string; try { instant = dayStart(date, tz); } catch { return send(400, { error: 'invalid date or time zone' }); }
+    const n = entry(date, tz, instant, text, tagList(tags), String(body.title ?? date));
+    afterJournalCreate?.(n);
+    return send(201, { id: n.id, revision: n.revision });
+  }
+  const q = u.searchParams, date = q.get('date') ?? '', to = q.get('to') ?? date, limit = Number(q.get('limit') ?? 20);
+  if (!day.test(date) || !day.test(to) || to < date || !Number.isInteger(limit) || limit < 1 || limit > 200) return send(400, { error: 'invalid range or page size' });
+  const rows = journal.filter(n => n.props.journal.date >= date && n.props.journal.date <= to && visibleJournal(n.tags, auth))
+    .sort((a, b) => a.occurred_at.localeCompare(b.occurred_at) || a.id.localeCompare(b.id));
+  const cursor = (n: JournalNode) => `j/${n.id}+=`, after = q.get('after');
+  const start = after === null ? 0 : rows.findIndex(n => cursor(n) === after) + 1;
+  if (after !== null && !start) return send(400, { error: 'invalid journal cursor' });
+  const page = rows.slice(start, start + Math.min(limit, journalPageSize));
+  return send(200, { entries: page.map(n => ({ ...n.props.journal, id: n.id, title: n.title, occurred_at: n.occurred_at, tags: n.tags, revision: n.revision, snippet: n.body.slice(0, 240) })),
+    next_cursor: start + page.length < rows.length ? cursor(page[page.length - 1]) : null });
 }
 const asked: { url: string; auth: string | undefined }[] = [];
 /* While set, brain answers no question about tasks: a write is taken and the view after it is not given. */
@@ -225,6 +290,9 @@ const brain = http.createServer((req, res) => {
     if (u.pathname === '/v1/changes') { fed.push({ url: req.url!, auth: req.headers.authorization, before: asked.length }); return feedRoute(u, req.headers.authorization, res, send); }
     asked.push({ url: req.url!, auth: req.headers.authorization });
     if (readsFail && req.method === 'GET' && (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks')) return send(503, { error: 'brain is away' });
+    if (u.pathname === '/v1/whoami' && req.headers.authorization === `Bearer ${TASK_TOKEN}`)
+      return send(200, { actor: 'task writer', hiding: taskHiding });
+    if (u.pathname === '/v1/journal' || u.pathname === '/v1/whoami') return journalRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (u.pathname === '/v1/agenda' || u.pathname === '/v1/tasks' || u.pathname.startsWith('/v1/tasks/')) return tasksRoute(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], sent ? JSON.parse(sent) : {}, send);
     if (req.method !== 'GET' && (u.pathname === '/v1/nodes' || u.pathname.startsWith('/v1/nodes/'))) return writeNode(req.method!, u, req.headers.authorization, req.headers['x-brain-session'], JSON.parse(sent), send);
     if (req.method !== 'GET') return send(404, { error: 'no such route' });
@@ -235,6 +303,7 @@ const brain = http.createServer((req, res) => {
       return;
     }
     const n = u.pathname.startsWith('/v1/nodes/') ? nodeOf(decodeURIComponent(u.pathname.slice('/v1/nodes/'.length))) : null;
+    if (n && Object.hasOwn(n.props, 'journal') && !visibleJournal(n.tags, req.headers.authorization)) return send(404, { error: 'no such node' });
     return n ? send(200, n) : send(404, { error: 'no such node' });
   });
 });
@@ -798,29 +867,568 @@ test('a note whose file is gone is not made again, empty: opening it says the fi
   assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'nowhere')), 'nor its directory');
 });
 
-test('a daily is made on disk through edwind and visited; a second visit makes nothing', async t => {
-  await visit('host.md');
-  t.mock.method(runtime.Notes, 'now', () => new Date(2026, 0, 1, 9, 30));
-  const day = '2026-01-01', file = `daily/${day}.md`;
-  assert.ok(!fs.existsSync(path.join(dir.dirs.notes, 'daily')), 'the daily directory does not exist yet');
-  assert.equal(onDisk(file), null);
+/* Use different days in each case so no surviving editor buffer can supply another case's draft.
+   Freeze the frame's clock, not the daemon's. In Los Angeles 04:30Z still belongs to yesterday. */
+const WEST = 'America/Los_Angeles';
+async function journalCase(t: TestContext, utcDay: string) {
+  const zone = process.env.TZ, tag = L.get('journal-hiding-tag'), start = asked.length;
+  process.env.TZ = WEST;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(utcDay + 'T04:30:00Z') });
+  t.after(() => {
+    journal.length = 0; journal404 = undefined; L.set('journal-hiding-tag', tag);
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+    for (const q of asked.slice(start).filter(q => /^\/v1\/(journal|whoami|nodes\/)/.test(q.url)))
+      assert.equal(q.auth, `Bearer ${NOTES_TOKEN}`, `${q.url.split('?')[0]} uses the notes identity`);
+  });
+  return visit('host.md');
+}
+const journalStatus = (): string => Object.values(Ed.modelineFields(E.sel, Ed.windowState(E.sel), Ed.lineNoB(cur(), cur().pt))).join(' ');
+async function showingDay(date: string) {
+  await until(() => cur().file === null && journalStatus().includes(date), `journal for ${date}`);
+  assert.equal(cur().mode, 'markdown-mode');
+  return cur();
+}
+async function gotoDate(date: string) {
+  await keys('SPC n r d d'); await until(() => E.mini, 'the journal date prompt');
+  await clear(); await type(date + '\n');
+  return showingDay(date);
+}
+test('journal kills and named registers stay usable locally without publishing to the clipboard or savehist', async t => {
+  const host = await journalCase(t, '2026-03-26');
+  const publicKill = 'Ordinary kill for the fixture', privateKill = 'Private journal kill for the fixture';
+  L.call('kill-new', [publicKill]);
+  L.call('evil-set-register', ['a', publicKill]);
+  const entry = await gotoDate('2026-03-25');
+  Ed.insertText(entry, privateKill);
+  L.call('kill-ring-save', [1, privateKill.length + 1]);
+  L.call('evil-set-register', ['a', privateKill]);
+  assert.equal(L.call('current-kill', [0]), privateKill);
+  assert.equal(L.call('evil-get-register', ['a']), privateKill);
+  Ed.host.suspend();
+  const saved = JSON.parse(Ed.host.storage.get('edwin:savehist'));
+  assert.ok(saved.kills.includes(publicKill));
+  assert.ok(!saved.kills.includes(privateKill), 'suspending inside the journal must not persist its kills');
+  assert.equal(Ed.host.clipboard, publicKill);
+  Ed.setWindowBuffer(host);
+  assert.equal(L.call('current-kill', [0]), publicKill);
+  assert.equal(L.call('evil-get-register', ['a']), publicKill);
+});
+
+const journalWrites = () => written.filter(w => w.method === 'POST' && w.path === '/v1/journal');
+function assertCreated(date: string, body: string, tags: string[]) {
+  const post = lastWrite();
+  assert.equal(post.method, 'POST'); assert.equal(post.path, '/v1/journal');
+  assert.equal(post.body.date, date); assert.equal(post.body.tz, WEST); assert.equal(post.body.body, body);
+  assert.deepEqual([...(post.body.tags as string[])].sort(), [...tags].sort());
+  assert.equal(post.auth, `Bearer ${NOTES_TOKEN}`);
+  assert.equal(journal.at(-1)?.props.journal.date, date);
+}
+
+test('calendar: today snapshots the frame zone before the first journal read', async t => {
+  await journalCase(t, '2026-03-17');
+  const day = '2026-03-16', call = sync.call.bind(sync);
+  t.mock.method(sync, 'call', (msg: Msg) => {
+    if (msg.cmd === 'brain-journal-list') process.env.TZ = 'Asia/Tokyo';
+    return call(msg);
+  });
+  await keys('SPC n r d t'); const b = await showingDay(day);
+  await type('Synthetic zone snapshot'); await keys('C-x C-s');
+  await until(() => !b.modified, 'save after changing zone during lookup');
+  assertCreated(day, 'Synthetic zone snapshot', ['journal', 'prv']);
+});
+
+test('calendar: revisiting a parked draft keeps its authoring zone', async t => {
+  await journalCase(t, '2026-03-18');
+  const day = '2026-03-17', b = await gotoDate(day);
+  await type('Synthetic parked draft'); await visit('host.md');
+  process.env.TZ = 'Asia/Tokyo';
+  assert.equal(await gotoDate(day), b);
+  await keys('C-x C-s'); await until(() => !b.modified, 'saving the parked entry');
+  assertCreated(day, 'Synthetic parked draft', ['journal', 'prv']);
+});
+
+test('calendar: yesterday cannot open today when the preceding Apia date did not exist', async t => {
+  const host = await journalCase(t, '2011-12-31');
+  process.env.TZ = 'Pacific/Apia';
+  const queries = asked.length, messagesFrom = messages().length;
+  for (const [command, args] of [['dailies-goto-yesterday', []], ['dailies-goto-date', ['2011-12-30']]] as const) {
+    await assert.rejects(async () => L.call(command, [...args]), /not a .*date|date .*not exist/i);
+    assert.equal(cur(), host);
+  }
+  assert.ok(!asked.slice(queries).some(q => q.url.startsWith('/v1/journal')), 'no journal lookup for the nonexistent day');
+  await keys('SPC n r d y');
+  await until(() => /not a .*date|date .*not exist/i.test(messages().slice(messagesFrom)), 'visible date refusal');
+  assert.equal(cur(), host);
+});
+
+test('calendar: independent writers can duplicate a day; the modeline warns while showing the earliest visible entry', async t => {
+  await journalCase(t, '2026-03-19');
+  const day = '2026-03-18', gate = Promise.withResolvers<void>();
+  const d = makeDir({ brain: dir.cfg.brain });
+  const other = await startEdwind(d, { env: { CREDENTIALS_DIRECTORY: makeCreds(d) } });
+  const cl = new EditClient(d.cfg.socket, { kind: 'frame' });
+  let arrived = 0;
+  try {
+    await cl.connect(); assert.equal((await cl.hello()).t, 'welcome');
+    const request = (body: string) => [{ date: day, tz: WEST, body, hiding_tag: 'prv' }];
+    journalCommitBarrier = () => { if (++arrived === 2) gate.resolve(); return gate.promise; };
+    await Promise.all([sync.call({ cmd: 'brain-journal-add', args: request('First writer') }),
+      cl.call('brain-journal-add', request('Second writer'))].map(async reply => assert.equal((await reply).error, undefined)));
+    assert.equal(arrived, 2);
+    assert.deepEqual(journal.map(n => n.body).sort(), ['First writer', 'Second writer']);
+    const first = [...journal].sort((a, b) => a.id.localeCompare(b.id))[0]; // equal instants: use UUID
+    journalPageSize = 1; // The service's visible duplicates straddle a cursor.
+    const b = await gotoDate(day);
+    assert.equal(b.brainNote.id, first.id); assert.equal(b.text, first.body);
+    assert.match(journalStatus(), /multiple/i);
+  } finally {
+    journalPageSize = 200;
+    gate.resolve(); journalCommitBarrier = undefined; cl.close();
+    await stopEdwind(other); fs.rmSync(d.root, { recursive: true, force: true });
+  }
+});
+
+test('calendar: previous and next select the earliest visible duplicate and flag its stored day', async t => {
+  await journalCase(t, '2026-03-23');
+  journalPageSize = 1; t.after(() => { journalPageSize = 200; });
+  const day = '2026-03-22';
+  const earlier = entry(day, WEST, day + 'T09:00Z', 'Synthetic earliest');
+  entry(day, WEST, day + 'T12:00Z', 'Synthetic later');
+  for (const [adjacent, command] of [['2026-03-23', '[ d'], ['2026-03-21', '] d']]) {
+    entry(adjacent, 'UTC', adjacent + 'T12:00Z', 'Synthetic adjacent');
+    // An invisible second record must not affect the modeline.
+    entry(adjacent, 'UTC', adjacent + 'T01:00Z', 'Invisible', ['sealed']);
+    await visit('host.md'); await gotoDate(adjacent);
+    assert.doesNotMatch(journalStatus(), /multiple/i);
+    await keys('ESC'); await keys(command);
+    const b = await showingDay(day);
+    assert.equal(b.brainNote.id, earlier.id); assert.equal(b.text, earlier.body);
+    assert.match(journalStatus(), /multiple/i);
+  }
+});
+
+test('today is a local, fileless draft: browsing and blank saves create nothing; the first real save creates a private entry and the next patches it', async t => {
+  await journalCase(t, '2026-03-01');
+  const day = '2026-02-28', writes = written.length, posts = journalWrites().length, start = asked.length;
   await keys('SPC n r d t');
-  await until(() => cur().id === file, 'the daily');
-  assert.match(cur().text, new RegExp(`^---\\nid: [0-9a-f-]{36}\\ntitle: "${day}"\\ncreated: "${day}T[^"]+"\\ntags: \\[\\]\\n---\\n\\n## 09:30\\n\\n$`));
-  assert.equal(cur().pt, cur().text.length - 1, 'point is on the final blank line after the entry the template made');
-  await until(() => onDisk(file) === cur().text, 'the daily is saved');
-  const text = cur().text;
-  await visit('host.md'); await keys('SPC n r d t');
-  await until(() => cur().id === file, 'the daily again');
-  assert.equal(cur().text, text);
-  await L.call('dailies-goto-date', ['2026-01-02']);
-  assert.equal(cur().id, 'daily/2026-01-02.md');
-  await until(() => (onDisk('daily/2026-01-02.md') || '').includes('title: "2026-01-02"\n'), 'the daily of the date is saved');
-  note('daily/2026-01-03.md', '');
-  await L.call('dailies-goto-date', ['2026-01-03']);
-  assert.equal(cur().id, 'daily/2026-01-03.md');
-  assert.equal(cur().text, '', 'an existing empty daily is not filled from the template');
-  assert.equal(onDisk(cur().id), '');
+  const b = await showingDay(day);
+  assert.equal(b.text, ''); assert.equal(b.modified, false); assert.equal(b.readOnly, false);
+  assert.equal(evilState(b), 'insert'); assert.match(journalStatus(), /private/i);
+  await keys('C-x C-s'); await type('  '); await keys('C-x C-s');
+  assert.equal(cur(), b); assert.equal(b.text, '  ');
+  await keys('ESC SPC n r d m'); assert.equal((await showingDay('2026-03-01')).text, '');
+  await keys('ESC SPC n r d y'); assert.equal((await showingDay('2026-02-27')).text, '');
+  await keys('ESC'); assert.equal(await gotoDate(day), b);
+  assert.equal(b.text, '  ', 'browsing away did not discard the unfinished draft');
+  assert.equal(written.length, writes); assert.equal(journal.length, 0);
+  await type('Evening thoughts.'); await keys('C-x C-s');
+  await until(() => journal.length === 1 && !b.modified, 'the first nonblank save');
+  assertCreated(day, '  Evening thoughts.', ['prv', 'journal']);
+  const create = asked.findLastIndex(q => q.url === '/v1/journal');
+  assert.ok(asked.slice(start, create).some(q => q.url === '/v1/whoami'), 'the token’s hiding tags were checked before the first POST');
+  assert.equal(onDisk(`daily/${day}.md`), null); assert.equal(onDisk(`journal/${day}.md`), null);
+  await keys('ESC A'); await type(' More.'); await keys('C-x C-s');
+  await until(() => journal[0].revision === 2, 'saving the created entry as a held note');
+  assert.equal(journalWrites().length, posts + 1); assert.equal(lastWrite().path, `/v1/nodes/${journal[0].id}`);
+  assert.deepEqual(lastWrite().body, { body: '  Evening thoughts. More.', expect_revision: 1 });
+});
+
+test('today opens the earliest visible entry in full at end; a stale save keeps the draft and reads the current private note separately', async t => {
+  await journalCase(t, '2026-04-04');
+  const day = '2026-04-03', body = '# A long journal\n\n' + 'Longer than a list snippet. '.repeat(11);
+  entry(day, WEST, '2026-04-03T23:59:00-07:00', 'A later visible entry');
+  entry(day, WEST, '2026-04-03T00:00:00-07:00', 'Hidden even from the notes token', ['sealed', 'journal']);
+  const first = entry(day, WEST, '2026-04-03T21:00:00-07:00', body, ['diary', 'journal']); first.revision = 8;
+  const posts = journalWrites().length, start = asked.length;
+  await keys('SPC n r d t'); const b = await showingDay(day);
+  assert.equal(b.text, body); assert.equal(b.pt, body.length); assert.equal(b.modified, false);
+  assert.match(journalStatus(), /private/i);
+  assert.ok(asked.slice(start).some(q => q.url === `/v1/nodes/${first.id}`), 'the list snippet is not the held note');
+  await type('My addition.');
+  first.body = 'New private text elsewhere'; first.revision++;
+  await keys('ESC SPC n r d t'); await showingDay(day);
+  await saying('stale revision', () => keys('C-x C-s'));
+  assert.equal(cur(), b); assert.equal(b.modified, true); assert.equal(b.text, body + 'My addition.');
+  assert.deepEqual(lastWrite().body, { body: b.text, expect_revision: 8 });
+  assert.equal(lastWrite().path, `/v1/nodes/${first.id}`); assert.equal(journalWrites().length, posts);
+  await until(() => Ed.windowList().some((w: EdwinCore) => w.buffer !== b && w.buffer.readOnly && w.buffer.text === first.body), 'the current private Markdown after the conflict');
+});
+
+test('two first saves for one day through edwind never create two entries or overwrite the winner', async t => {
+  await journalCase(t, '2026-04-10');
+  const create = (body: string) => sync.call({ cmd: 'brain-journal-add', args: [{ date: '2026-04-09', tz: WEST, body, hiding_tag: 'prv' }] });
+  const before = journalWrites().length;
+  const replies = await Promise.all([create('One draft'), create('Another draft')]);
+  assert.equal(replies.filter(r => !r.error).length, 1);
+  assert.ok((await create('Late retry')).error);
+  assert.equal(journalWrites().length, before + 1);
+  assert.equal(journal[0].revision, 1);
+  assert.ok(['One draft', 'Another draft'].includes(journal[0].body));
+});
+
+for (const fault of ['clearance changed', 'tag missing', 'different date', 'not readable', 'credential rotated'] as const)
+  test(`daemon journal create reports a possibly open entry on failed postflight: ${fault}`, async t => {
+    await journalCase(t, '2034-02-02');
+    const tag = 'fixture-private';
+    journalHiding[tag] = 'Fixture diarist';
+    afterJournalCreate = n => {
+      if (fault === 'clearance changed') delete journalHiding[tag];
+      else if (fault === 'tag missing') n.tags = ['journal'];
+      else if (fault === 'different date') n.props.journal.date = '2034-01-31';
+      else if (fault === 'not readable') n.tags.push('sealed');
+      else {
+        const file = path.join(creds, 'brain-notes-token');
+        fs.chmodSync(file, 0o600); fs.writeFileSync(file, TOKEN + '\n');
+        t.after(() => { fs.writeFileSync(file, NOTES_TOKEN + '\n'); fs.chmodSync(file, 0o400); });
+      }
+    };
+    t.after(() => { delete journalHiding[tag]; afterJournalCreate = undefined; });
+    const posts = journalWrites().length;
+    const r = await sync.call({ cmd: 'brain-journal-add', args: [{ date: '2034-02-01', tz: WEST, body: 'Synthetic entry', hiding_tag: tag }] });
+    assert.equal(journalWrites().length, posts + 1);
+    assert.match(r.error?.report ?? 'success', /entry may be open/i);
+  });
+
+test('a writable open entry is not updated once journal support disappears', async t => {
+  await journalCase(t, '2034-03-02');
+  L.set('journal-hiding-tag', false);
+  const date = '2034-03-01', n = entry(date, 'UTC', date + 'T12:00Z', 'Original fixture', ['journal']);
+  const b = await gotoDate(date);
+  assert.equal(b.brainNote.id, n.id); assert.equal(b.readOnly, false);
+  await type(' addition'); const writes = written.length, from = messages().length;
+  journal404 = 'GET';
+  await keys('C-x C-s'); await until(() => !b.saving && (!b.modified || messages().length > from), 'save result');
+  assert.equal(written.length, writes); assert.equal(n.body, 'Original fixture'); assert.equal(b.modified, true);
+  assert.match(messages().slice(from), /no journal/i);
+});
+
+test('removing a hiding tag from Brain configuration cannot publish a private draft, even at the same revision', async t => {
+  await journalCase(t, '2026-04-15');
+  const n = entry('2026-04-14', WEST, '2026-04-14T12:00Z', 'Original', ['prv', 'diary', 'journal']);
+  await keys('SPC n r d t'); const b = await showingDay('2026-04-14');
+  await type(' private addition'); const writes = written.length, cleared = journalHiding.diary;
+  delete journalHiding.diary;
+  try {
+    L.set('journal-hiding-tag', false);
+    await visit('host.md');
+    assert.equal(await gotoDate('2026-04-14'), b);
+    await assert.rejects(async () => L.call('save-buffer', []));
+    assert.equal(written.length, writes); assert.equal(n.body, 'Original'); assert.equal(n.revision, 1);
+    assert.equal(b.text, 'Original private addition'); assert.equal(b.modified, true);
+  } finally { journalHiding.diary = cleared; }
+});
+
+test('a clean journal revisit refreshes the editor body and the next save revision', async t => {
+  await journalCase(t, '2026-04-20');
+  const day = '2026-04-19', n = entry(day, WEST, `${day}T12:00Z`, 'Earlier text');
+  const b = await gotoDate(day);
+  n.body = 'Newer text'; n.revision++;
+  await visit('host.md');
+  assert.equal(await gotoDate(day), b);
+  assert.equal(b.text, 'Newer text'); assert.equal(b.modified, false);
+  await type(' and my edit'); await L.call('save-buffer', []);
+  assert.equal(n.body, 'Newer text and my edit'); assert.equal(n.revision, 3);
+  assert.equal(lastWrite().body.expect_revision, 2);
+});
+
+test('a journal revisit during save preserves an edit the writer has already undone', async t => {
+  await journalCase(t, '2026-04-28');
+  const day = '2026-04-27', n = entry(day, WEST, `${day}T12:00Z`, 'Before');
+  const b = await gotoDate(day); await type(' after'); await keys('ESC');
+  const call = sync.call.bind(sync), gate = Promise.withResolvers<void>();
+  let received = false;
+  t.mock.method(sync, 'call', async (opts: Msg) => {
+    const r = await call(opts);
+    if (opts.cmd === 'brain-journal-set') { received = true; await gate.promise; }
+    return r;
+  });
+  const saving = L.call('save-buffer', []);
+  try {
+    await until(() => received, 'the committed edit awaiting acknowledgement');
+    await keys('u'); assert.equal(b.text, 'Before'); assert.equal(b.modified, false);
+    await L.call('dailies-goto-date', [day]);
+    assert.equal(cur(), b); assert.equal(b.text, 'Before', 'do not replace the undone edit with the committed body');
+    assert.equal(b.brainNote.revision, 1, 'only the outstanding save can advance this baseline');
+  } finally { gate.resolve(); await saving; }
+  assert.equal(n.body, 'Before after'); assert.equal(b.modified, true);
+});
+
+test('a parked unsaved entry keeps its original hiding tag when a different day is deliberately open', async t => {
+  await journalCase(t, '2026-04-25');
+  const day = '2026-04-24';
+  L.set('journal-hiding-tag', 'diary');
+  const b = await gotoDate(day); await type('Private first draft');
+  L.set('journal-hiding-tag', false);
+  await visit('host.md');
+  const other = await gotoDate('2026-04-25');
+  assert.notEqual(other, b); assert.doesNotMatch(journalStatus(), /private/i);
+  await L.call('dailies-goto-date', [day]);
+  assert.equal(cur(), b); assert.equal(b.text, 'Private first draft'); assert.equal(b.modified, true);
+  // Even an invalid preference for future drafts must not make this one inaccessible.
+  L.set('journal-hiding-tag', true);
+  await assert.rejects(async () => L.call('dailies-goto-date', ['2026-04-26']));
+  await L.call('dailies-goto-date', [day]); assert.equal(cur(), b);
+  await L.call('save-buffer', []);
+  assertCreated(day, b.text, ['journal', 'diary']);
+});
+
+test('generic note RPCs cannot retag or write a journal outside its guarded save path', async t => {
+  await journalCase(t, '2026-04-21');
+  const n = entry('2026-04-20', WEST, '2026-04-20T12:00Z', 'Original');
+  const writes = written.length;
+  for (const fields of [{ tags: [] }, { tags: ['different'] }, {}]) {
+    const r = await sync.call({ cmd: 'brain-note-set', args: [n.id, { body: 'Generic write', expect_revision: 1, ...fields }] });
+    assert.equal(r.error?.condition, 'brain-refused');
+    assert.equal(written.length, writes); assert.equal(n.body, 'Original');
+    assert.deepEqual(n.tags, ['prv', 'journal']);
+  }
+});
+
+test('a generic note RPC refuses a receipt for a different record or a revision that did not advance', async t => {
+  const n: Node = { id: id(9, 'dda'), kind: 'note', title: 'Synthetic receipt', body: 'Initial', tags: [], revision: 1 };
+  NODES.push(n);
+  t.after(() => { nodeUpdateReceipt = undefined; NODES.splice(NODES.indexOf(n), 1); });
+  for (const bad of [{ id: HELD.id }, { revision: 2 }]) {
+    nodeUpdateReceipt = saved => ({ ...nodeOf(saved.id), ...bad });
+    const r = await sync.call({ cmd: 'brain-note-set', args: [n.id, { body: 'Edited', expect_revision: n.revision }] });
+    assert.ok(r.error, 'a successful HTTP status is not a valid update receipt');
+    assert.equal(r.value, undefined);
+  }
+});
+
+test('opening a journal by node ID before a daily visit enforces the open-entry save policy', async t => {
+  await visit('host.md');
+  const n = entry('2026-04-21', WEST, '2026-04-21T12:00Z', 'Open note', ['journal']);
+  t.after(() => { journal.length = 0; });
+  const writes = written.length;
+  await L.call('brain-node-find', [n.id]);
+  const b = cur();
+  assert.equal(b.brainNote.id, n.id); assert.equal(b.text, n.body);
+  assert.equal(b.readOnly, true);
+  L.call('set-buffer-read-only!', [false]); Ed.insertText(b, 'Not for publication');
+  await assert.rejects(async () => L.call('save-buffer', []));
+  assert.equal(written.length, writes); assert.equal(n.body, 'Open note');
+});
+
+test('the dashboard body command opens a first-seen journal under journal policy, not its generic CLI writer', async () => {
+  const ctx = freshFrame(), { Ed: ed, L: l, EdHost: host, Brain: brain } = ctx;
+  const n = { id: id(9, 'dd1'), kind: 'note', title: 'Synthetic dashboard row', body: 'Open record', tags: ['journal'],
+    revision: 1, props: { journal: { date: '2026-04-22', tz: WEST } } };
+  host.runProgram = () => { throw new Error('Expected the fixture Brain program'); };
+  ed.boot({ host });
+  const commands: string[] = [];
+  l.D('%brain-run', 'ARGS INPUT OUTPUT CANCEL &optional MAX-MS', '', ([args]: EdwinCore[]) => {
+    const [, op] = l.arr(args); commands.push(op);
+    const values: Record<string, unknown> = {
+      recent: { results: [n] }, agenda: { overdue: [], dated: [] }, tasks: { tasks: [] },
+      show: n, whoami: { actor_name: 'Fixture', hiding: { prv: 'owner' } },
+      edit: { ...n, revision: 2 },
+    };
+    assert.ok(Object.hasOwn(values, op), `unexpected fixture CLI command: ${op}`);
+    return [l.intern('exited'), 0, JSON.stringify(values[op]), '', '', false];
+  });
+  const { coreSource } = require('../src/host-node.cts');
+  const { text, filename } = coreSource('brain-status');
+  (await import('node:vm')).runInContext(text, ctx, { filename });
+  l.call('brain-status', []);
+  await until(() => ed.E.current.text.includes(n.title), 'the dashboard note row');
+  ed.E.current.pt = ed.E.current.text.indexOf(n.title);
+  l.call('brain-status-body', []);
+  await until(() => ed.E.current.brainNote?.id === n.id, 'the selected dashboard note');
+  const b = ed.E.current;
+  assert.equal(b.text, n.body); assert.equal(b.readOnly, true);
+  l.call('set-buffer-read-only!', [false]); ed.insertText(b, 'Local addition');
+  await assert.rejects(async () => l.call('save-buffer', []));
+  await assert.rejects(() => brain.status.write('brain-note-set', { tags: [], body: b.text, expect_revision: 1 }, n.id));
+  assert.ok(!commands.includes('edit'), 'no generic CLI edit of this journal');
+});
+
+test('[ d and ] d navigate visible stored dates across gaps and opaque list pages, not adjacent instants', async t => {
+  await journalCase(t, '2026-05-16');
+  const here = entry('2026-05-15', 'UTC', '2026-05-15T12:00Z', 'Starting point');
+  // More than even the largest page. The closest earlier authored day is not the last instant.
+  for (let i = 0; i < 200; i++) entry('2026-05-10', 'UTC', '2026-05-10T12:00Z', 'Older page');
+  const previous = entry('2026-05-12', 'Pacific/Kiritimati', '2026-05-12T00:01+14:00', 'Closest earlier day');
+  entry('2026-05-11', 'Pacific/Honolulu', '2026-05-11T23:59-10:00', 'Newest earlier instant');
+  entry('2026-05-14', 'UTC', '2026-05-14T12:00Z', 'Not visible', ['sealed']);
+  const next = entry('2026-05-17', 'Pacific/Honolulu', '2026-05-17T23:59-10:00', 'Closest later day');
+  entry('2026-05-18', 'Pacific/Kiritimati', '2026-05-18T00:01+14:00', 'Earliest later instant');
+  const start = asked.length, writes = written.length;
+  await keys('SPC n r d t');
+  for (const [command, target] of [['[ d', previous], ['] d', here], ['] d', next]] as const) {
+    await keys('ESC'); await keys(command);
+    assert.equal((await showingDay(target.props.journal.date)).text, target.body);
+  }
+  assert.ok(asked.slice(start).some(q => new URL(q.url, 'http://brain').searchParams.has('after')), 'a continuation page supplied a nearer day');
+  assert.equal(written.length, writes);
+});
+
+test('a configured hiding tag must be in whoami; only an explicit #f opens an entry for writing', async t => {
+  await journalCase(t, '2026-06-02'); const writes = written.length;
+  for (const fields of [{}, { hiding_tag: null }, { hiding_tag: '' }]) {
+    const r = await sync.call({ cmd: 'brain-journal-add', args: [{ date: '2026-06-01', tz: WEST, body: 'Never open by accident', ...fields }] });
+    assert.ok(r.error, 'missing, null and blank tags are not an explicit open choice');
+  }
+  L.set('journal-hiding-tag', 'sealed');
+  await keys('SPC n r d t'); const blocked = await showingDay('2026-06-01');
+  await type('Must not leak'); const mark = messages().length;
+  await keys('C-x C-s'); await until(() => messages().slice(mark).includes('2026-06-01'), 'clearance refusal identifying the day');
+  assert.ok(!messages().slice(mark).includes('sealed'), 'the refusal does not log the hiding tag');
+  assert.match(messages().slice(mark), /clear|not.*hid|cannot.*hid/i);
+  assert.equal(cur(), blocked); assert.equal(blocked.text, 'Must not leak'); assert.equal(blocked.modified, true);
+  assert.equal(written.length, writes, 'not even a rejected POST');
+  L.set('journal-hiding-tag', false);
+  await keys('C-x C-s'); assert.equal(written.length, writes, 'changing the setting cannot quietly downgrade an existing private draft');
+  L.set('journal-hiding-tag', 'diary'); await visit('host.md');
+  const custom = await gotoDate('2026-06-03'); await type('Just for us'); await keys('C-x C-s');
+  await until(() => !custom.modified, 'the custom private draft is saved');
+  assertCreated('2026-06-03', 'Just for us', ['diary', 'journal']);
+  L.set('journal-hiding-tag', false); await visit('host.md'); const open = await gotoDate('2026-06-04');
+  await type('Deliberately open'); await keys('C-x C-s');
+  await until(() => !open.modified, 'the explicitly open draft is saved');
+  assertCreated('2026-06-04', 'Deliberately open', ['journal']);
+  assert.doesNotMatch(journalStatus(), /private/i);
+});
+
+test('a daily visit must display the requested open entry and refuse a save under the private setting', async t => {
+  await journalCase(t, '2026-06-06');
+  const day = '2026-06-05', n = entry(day, 'UTC', `${day}T05:30Z`, 'An existing open entry', ['journal']);
+  const writes = written.length;
+  await L.call('dailies-goto-date', [day]);
+  const b = cur();
+  assert.equal(b.brainNote?.id, n.id); assert.equal(b.text, n.body); assert.equal(b.readOnly, true);
+  // Read-only is a presentation choice, not authorization: try the actual save after overriding it.
+  L.call('set-buffer-read-only!', [false]); Ed.insertText(b, 'Local addition');
+  await assert.rejects(async () => L.call('save-buffer', []));
+  assert.equal(written.length, writes); assert.equal(n.revision, 1); assert.equal(n.body, 'An existing open entry');
+});
+
+test('a fresh open-entry buffer permits a deliberate #f body edit without changing any tags', async t => {
+  await journalCase(t, '2026-06-07');
+  const day = '2026-06-06', n = entry(day, 'UTC', `${day}T05:30Z`, 'Open', ['journal', 'label']);
+  const locked = await gotoDate(day);
+  assert.equal(locked.brainNote?.id, n.id); assert.equal(locked.readOnly, true);
+  L.call('kill-buffer', [locked]); await visit('host.md');
+  L.set('journal-hiding-tag', false);
+  const b = await gotoDate(day);
+  assert.equal(b.brainNote?.id, n.id); assert.equal(b.text, n.body); assert.equal(b.readOnly, false);
+  await type(' entry');
+  L.set('journal-hiding-tag', 'prv');
+  await visit('host.md'); assert.equal(await gotoDate(day), b);
+  assert.equal(b.readOnly, false, 'the buffer retains its original explicit consent');
+  await L.call('save-buffer', []);
+  assert.equal(n.body, 'Open entry'); assert.deepEqual(n.tags, ['journal', 'label']);
+});
+
+test('journal list and create 404s report the missing journal without changing the window or discarding a draft; the file journal still opens', async t => {
+  const host = await journalCase(t, '2026-07-04'), day = '2026-07-03';
+  const unsupported = async (command: string) => {
+    const from = messages().length; await keys(command);
+    await until(() => messages().slice(from).includes('This Brain has no journal yet'), 'the unsupported journal message');
+  };
+  journal404 = 'GET'; host.pt = 3; const writes = written.length;
+  await unsupported('SPC n r d t'); assert.equal(cur(), host); assert.equal(host.pt, 3); assert.equal(written.length, writes);
+  journal404 = 'POST'; await keys('SPC n r d t'); const b = await showingDay(day);
+  await type('Preserve this private draft'); const pt = b.pt;
+  await unsupported('C-x C-s'); assert.equal(cur(), b); assert.equal(b.modified, true);
+  assert.equal(b.pt, pt); assert.equal(b.text, 'Preserve this private draft'); assert.equal(journal.length, 0);
+  assert.equal(written.length, writes + 1, 'no fallback to ordinary note creation');
+  await visit('host.md'); const start = asked.length, file = `journal/${day}.md`; note(file, 'Existing file journal\n');
+  await keys('SPC n j j'); await until(() => cur().id === file, 'the independent file journal');
+  assert.equal(cur().text, onDisk(file)); assert.equal(asked.length, start);
+});
+
+test('the shipping generator frame can choose a journal date from its keys, type and save', async t => {
+  const { Ed: frame } = freshFrame('gen');
+  const session = await frame.bootServed({ device: 'journal-gen', transport: transport(dir.cfg.socket) });
+  t.after(() => { session.shutdown(); journal.length = 0; });
+  await frame.visit('host.md');
+  const send = async (ks: string[]) => { for (const k of ks) frame.feedKey(k); await frame.whenIdle(); };
+  await send(frame.kbd('SPC n r d d').split(' ')); await until(() => frame.E.mini, 'the date prompt in the shipping frame');
+  await send([...frame.E.minibuf.text].map(() => 'DEL')); await send([...'2026-08-11', 'RET']);
+  await until(() => frame.E.current.file === null && frame.E.current.mode === 'markdown-mode', 'its held Markdown draft');
+  await send([...'Thoughts']); await send(frame.kbd('C-x C-s').split(' '));
+  await until(() => journal.some(n => n.body === 'Thoughts'), 'the generator frame’s first save');
+  assert.equal(lastWrite().body.date, '2026-08-11'); assert.deepEqual(tagList(lastWrite().body.tags), ['journal', 'prv']);
+});
+
+for (const outcome of ['success', 'refusal', 'conflict'] as const) test(`journal save presentation: late ${outcome} stays in the initiating frame`, async t => {
+  const host = await journalCase(t, '2030-03-19'), day = '2030-03-18';
+  const n = entry(day, WEST, day + 'T12:00Z', 'Original fixture', ['journal', 'prv'], 'Synthetic confidential title');
+  await keys('SPC n r d t'); const b = await showingDay(day);
+  const frame = (buf: EdwinCore) => Ed.makeFrame(null, { buffer: buf, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  const a = frame(b), other = frame(host), messagesBefore = messages().length;
+  const release = Promise.withResolvers<void>(), received = Promise.withResolvers<void>();
+  try {
+    Ed.selectFrame(a);
+    await type(' synthetic unlogged prose');
+    if (outcome === 'conflict') { n.revision++; n.body = 'Synthetic comparison'; }
+    if (outcome === 'refusal') echoJournalRejection = n.id;
+    holdMessage = msg => { if (msg.t === 'result' && msg.rid) { received.resolve(); return release.promise; } };
+    const finished = keys('C-x C-s'); await received.promise;
+    Ed.selectFrame(other); other.echo = 'unrelated echo';
+    release.resolve(); await finished; await until(() => !b.saving, 'journal save settled'); await ioTurn();
+    const windows = (f: EdwinCore) => Ed.withFrame(f, () => Ed.windowList().map((w: EdwinCore) => w.buffer));
+    assert.deepEqual(windows(other).map((w: EdwinCore) => w.name), [host.name]);
+    assert.equal(other.echo, 'unrelated echo'); assert.equal(E.current, host); assert.equal(E.frame, other);
+    assert.match(a.echo, /2030-03-18/); assert.equal(b.modified, outcome !== 'success');
+    if (outcome === 'conflict') assert.ok(windows(a).some((w: EdwinCore) => w !== b && w.text === n.body));
+    for (const output of [messages().slice(messagesBefore), child.logs])
+      assert.doesNotMatch(output, /Synthetic confidential title|synthetic unlogged prose|Synthetic comparison/);
+  } finally { holdMessage = undefined; release.resolve(); echoJournalRejection = undefined; other.destroy(); a.destroy(); }
+});
+
+for (const outcome of ['success', 'refusal'] as const) test(`journal save diagnostics: ${outcome} does not log the title or body`, async t => {
+  await journalCase(t, '2030-07-03');
+  const day = '2030-07-02', n = entry(day, WEST, day + 'T12:00Z', '', ['journal', 'prv'], 'Synthetic unique note title');
+  await keys('SPC n r d t'); const b = await showingDay(day);
+  await type('Synthetic private rejection data');
+  if (outcome === 'refusal') echoJournalRejection = n.id;
+  const before = messages().length;
+  try {
+    await keys('C-x C-s'); await until(() => !b.saving && messages().length > before, 'journal diagnostic');
+    assert.doesNotMatch(messages().slice(before) + child.logs, /Synthetic unique note title|Synthetic private rejection data/);
+    assert.match(messages().slice(before), /2030-07-02/); assert.equal(b.modified, outcome !== 'success');
+  } finally { echoJournalRejection = undefined; }
+});
+
+test('edwind autosaves other notes without journaling a fileless Brain draft', async t => {
+  await journalCase(t, '2030-09-10');
+  await keys('SPC n r d t'); const draft = await showingDay('2030-09-09');
+  const marker = 'Synthetic fileless autosave sentinel';
+  await type(marker);
+  const file = 'autosave-control.md';
+  const control = await sync.call({ cmd: 'notes-append', args: [{ path: file, text: 'ordinary autosave control' }] });
+  assert.ok(!control.error); await until(() => onDisk(file)?.includes('ordinary autosave control'), 'ordinary daemon checkpoint');
+  assert.equal(draft.text, marker); assert.ok(draft.modified);
+  for (const root of [dir.dirs.notes, dir.dirs.state]) {
+    for (const f of fs.readdirSync(root, { recursive: true, withFileTypes: true }))
+      if (f.isFile()) assert.ok(!fs.readFileSync(path.join(f.parentPath, f.name)).includes(marker), `${f.name} must exclude the draft`);
+  }
+  assert.ok(!child.logs.includes(marker)); assert.equal(journal.length, 0);
+});
+
+for (const owner of ['dirty', 'unrelated'] as const) test(`journal conflict comparison: ${owner} buffer is not replaced`, async t => {
+  await journalCase(t, '2030-08-03');
+  const day = '2030-08-02', n = entry(day, WEST, day + 'T12:00Z', 'Original');
+  await keys('SPC n r d t'); const source = await showingDay(day);
+  await type(' draft');
+  n.revision++; n.body = 'Concurrent update';
+  await keys('C-x C-s'); await until(() => !source.saving, 'first stale save');
+  let protectedBuffer = Ed.windowList().find((w: EdwinCore) => w.buffer.text === n.body).buffer;
+  if (owner === 'dirty') {
+    protectedBuffer.readOnly = false; Ed.insertText(protectedBuffer, 'Typed merge notes. ');
+  } else {
+    const name = protectedBuffer.name;
+    L.call('kill-buffer', [protectedBuffer]); // A different buffer takes the released name.
+    protectedBuffer = Ed.getBufferCreate(name); protectedBuffer.text = 'Another user-owned buffer'; protectedBuffer.modified = false;
+  }
+  const keep = protectedBuffer.text;
+  n.revision++; n.body = 'Most recent update';
+  await keys('C-x C-s'); await until(() => !source.saving, 'repeated stale save');
+  assert.equal(protectedBuffer.text, keep); assert.equal(protectedBuffer.modified, owner === 'dirty');
+  assert.ok(Ed.windowList().some((w: EdwinCore) => w.buffer !== protectedBuffer && w.buffer.readOnly && w.buffer.text === n.body));
+  assert.equal(source.text, 'Original draft'); assert.equal(source.modified, true);
 });
 
 test('Markdown identifiers live in front matter; requesting an ID twice keeps it', async () => {
@@ -1254,6 +1862,190 @@ test('q closes a window made for the agenda, and gives a window the agenda took 
   assert.deepEqual(Ed.windowList().map((w: EdwinCore) => [w.buffer.id, w.popup]), [['host.md', false], ['alpha.md', true]], 'the window is not closed, and shows what it did');
   assert.equal(cur().id, 'host.md');
   Ed.deleteOtherWindows();
+});
+
+/* Related-record commands must carry the journal's original clearance even after a
+   task's editable front matter or the global journal preference changes. */
+const journalSentence = 'Synthetic orchid sentence';
+async function selectionJournal(t: TestContext, day: string) {
+  const h = L.get('journal-hiding-tag'), tags = L.get('brain-task-tags'), templates = L.get('note-capture-templates');
+  const baselineNodes = NODES.length;
+  t.after(async () => {
+    if (E.mini) await keys('C-g');
+    const pending = Ed.getBuffer('*Task*'); if (pending?.capture) await L.call('brain-capture-kill');
+    L.set('journal-hiding-tag', h); L.set('brain-task-tags', tags); L.set('note-capture-templates', templates);
+    NODES.length = baselineNodes;
+    journal.length = 0;
+  });
+  resetTasks(); await visit('host.md');
+  L.set('brain-task-tags', 'work');
+  L.set('note-capture-templates', L.listOf([L.arr(templates)[0]]));
+  entry(day, 'UTC', day + 'T12:00Z', journalSentence, ['journal', 'prv', 'diary', 'ordinary']);
+  const b = await gotoDate(day); L.set('journal-hiding-tag', false);
+  await keys('ESC'); b.pt = 0; await keys('v $');
+  return b;
+}
+test('journal related task prompt names the copy and inherited hiding tags; quit sends nothing', async t => {
+  await selectionJournal(t, '2027-01-01');
+  const start = asked.length;
+  await keys('<cmd:brain-task-add>'); await until(() => E.mini, 'task title');
+  const prompt = E.mini.prompt, history = E.mini.history;
+  await keys('C-g');
+  assert.equal(asked.length, start); assert.match(prompt, /selection/i);
+  assert.match(prompt, /diary/); assert.match(prompt, /prv/); assert.notEqual(history, E.history);
+});
+test('journal related direct task submit includes every required tag, but not ordinary journal labels', async t => {
+  await selectionJournal(t, '2027-01-02');
+  await L.call('brain-task-add', ['Separate title', journalSentence]);
+  assert.deepEqual(lastWrite().body.body, journalSentence);
+  assert.deepEqual(tagList(lastWrite().body.tags), ['diary', 'prv', 'work']);
+});
+test('journal related capture cannot publish private text by editing away the tags', async t => {
+  await selectionJournal(t, '2027-01-03');
+  const start = asked.length;
+  const b = await capture();
+  const instruction = E.echo, initial = b.text;
+  b.text = b.text.replace(/^title:.*$/m, 'title: Separate title').replace(/^tags:.*$/m, 'tags: edited');
+  assert.equal(asked.length, start); await L.call('brain-capture-finalize');
+  assert.ok(lastWrite().body.body?.toString().includes(journalSentence));
+  assert.deepEqual(tagList(lastWrite().body.tags), ['diary', 'edited', 'prv']);
+  assert.match(initial, /^tags:.*diary/m); assert.match(instruction, /diary/); assert.match(instruction, /prv/);
+});
+test('journal related node prompt does not search before RET and cancellation sends nothing', async t => {
+  await selectionJournal(t, '2027-01-04');
+  const start = asked.length;
+  await keys('<cmd:brain-node-insert>'); await until(() => E.mini, 'node title');
+  const prompt = E.mini.prompt, history = E.mini.history;
+  await keys('C-g');
+  assert.deepEqual(asked.slice(start), []);
+  assert.match(prompt, /search/i); assert.match(prompt, /diary/); assert.match(prompt, /prv/);
+  assert.notEqual(history, E.history);
+});
+test('journal related new link creates a hidden held note, never a projected filename', async t => {
+  const b = await selectionJournal(t, '2027-01-05'), files = fs.readdirSync(dir.dirs.notes), start = written.length;
+  await L.call('brain-node-insert', [false, journalSentence, 1, journalSentence.length + 1, journalSentence]);
+  assert.deepEqual(fs.readdirSync(dir.dirs.notes), files);
+  const [created] = written.slice(start);
+  assert.equal(created?.path, '/v1/nodes'); assert.deepEqual(tagList(created.body.tags), ['diary', 'prv']);
+  assert.equal(created.body.title, journalSentence); assert.equal(created.body.body, journalSentence);
+  assert.ok(b.text.includes(`(brain:${NODES.at(-1)!.id})`));
+});
+test('journal related local note fallback refuses to turn journal prose into a filename', async t => {
+  await selectionJournal(t, '2027-01-06');
+  const files = fs.readdirSync(dir.dirs.notes);
+  await assert.rejects(runtime.Notes.createNote('Unfiled ' + journalSentence), /journal/i);
+  assert.deepEqual(fs.readdirSync(dir.dirs.notes), files);
+});
+test('journal related creation verifies current hiding clearance before sending the title or body', async t => {
+  await selectionJournal(t, '2027-01-07');
+  const before = written.length, old = taskHiding.diary;
+  delete taskHiding.diary; // The source's notes token is still cleared.
+  try { await assert.rejects(L.call('brain-task-add', [journalSentence, journalSentence]), /journal/i); }
+  finally { taskHiding.diary = old; }
+  assert.equal(written.length, before);
+});
+test('journal related capture diagnostics do not quote private field text', async t => {
+  await selectionJournal(t, '2027-01-08');
+  const b = await capture(); b.text = `---\ntitle: T\npriority: ${journalSentence}\n---\n\n${journalSentence}`;
+  const mark = messages().length;
+  await keys('C-c C-c');
+  assert.doesNotMatch(messages().slice(mark), /Synthetic orchid/);
+  assert.equal(Ed.getBuffer('*Task*'), b); assert.equal(TASKS.length, 7);
+});
+
+test('journal related confirmed link copies the selection, not the query, as the held note body', async t => {
+  const b = await selectionJournal(t, '2027-01-09'), start = asked.length;
+  await keys('<cmd:brain-node-insert>'); await until(() => E.mini, 'node title');
+  await clear(); await type('Independent node title\n');
+  await until(() => b.text.includes('](brain:'), 'link inserted');
+  assert.equal(lastWrite().body.title, 'Independent node title'); assert.equal(lastWrite().body.body, journalSentence);
+  assert.deepEqual(tagList(lastWrite().body.tags), ['diary', 'prv']);
+  const queries = asked.slice(start).flatMap(a => new URL(a.url, 'http://fixture').searchParams.getAll('q'));
+  assert.ok(queries.includes('Independent node title')); assert.ok(!queries.includes(journalSentence));
+  assert.ok(!E.history.includes('Independent node title'));
+});
+test('journal related task rejection never puts echoed private text in messages or title history', async t => {
+  await selectionJournal(t, '2027-01-10');
+  const mark = messages().length, raw = sync.call.bind(sync);
+  t.mock.method(sync, 'call', (opts: { cmd: string }) =>
+    opts.cmd === 'brain-task-add' || opts.cmd === 'brain-journal-copy'
+      ? Promise.resolve({ error: { condition: 'brain-refused', report: 'Rejected body: ' + journalSentence } }) : raw(opts));
+  await keys('<cmd:brain-task-add>'); await until(() => E.mini, 'task title');
+  await type(journalSentence + '\n');
+  await until(() => messages().length > mark, 'a refusal');
+  assert.doesNotMatch(messages().slice(mark), /Synthetic orchid/);
+  assert.ok(!E.history.includes(journalSentence)); assert.equal(TASKS.length, 7);
+});
+
+test('journal related creation from a read-only open entry keeps the original private preference', async t => {
+  const tag = L.get('journal-hiding-tag');
+  t.after(() => { L.set('journal-hiding-tag', tag); journal.length = 0; });
+  resetTasks(); await visit('host.md');
+  L.set('journal-hiding-tag', 'diary');
+  entry('2027-01-11', 'UTC', '2027-01-11T12:00Z', journalSentence, ['journal']);
+  const b = await gotoDate('2027-01-11'); assert.equal(b.readOnly, true);
+  L.set('journal-hiding-tag', false);
+  await L.call('brain-task-add', ['Separate title', journalSentence]);
+  assert.ok(tagList(lastWrite().body.tags).includes('diary'));
+});
+
+for (const [command, day] of [['brain-task-add', '2027-01-12'], ['brain-node-insert', '2027-01-13']]) {
+  test(`journal related suspended ${command} cannot export to the newly selected buffer`, async t => {
+    await selectionJournal(t, day);
+    const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<string>();
+    t.mock.method(Ed, 'readMini', () => { entered.resolve(); return finish.promise; });
+    const files = fs.readdirSync(dir.dirs.notes), clean = Ed.getBuffer('host.md');
+    const run = Ed.callInteractively(L.intern(command)).catch(() => false);
+    await entered.promise;
+    Ed.setWindowBuffer(clean); finish.resolve('Changed origin'); await run;
+    assert.equal(written.length, 0); assert.deepEqual(fs.readdirSync(dir.dirs.notes), files);
+    assert.ok(!clean.text.includes(journalSentence));
+  });
+}
+test('journal related compact note receipt is verified using the notes writer', async t => {
+  const b = await selectionJournal(t, '2027-01-14'), start = asked.length;
+  compactCopyReceipt = true;
+  try { await L.call('brain-node-insert', [false, 'Compact receipt', 1, journalSentence.length + 1, journalSentence]); }
+  finally { compactCopyReceipt = false; }
+  const node = NODES.at(-1)!;
+  assert.ok(b.text.includes(`(brain:${node.id})`)); assert.deepEqual(tagList(node.tags), ['diary', 'prv']);
+  const readback = asked.slice(start).find(a => a.url === `/v1/nodes/${node.id}`);
+  assert.equal(readback?.auth, `Bearer ${NOTES_TOKEN}`);
+});
+test('journal related HTTP-only task stays on the native journal connection for a compact receipt', async () => {
+  const { Ed: ed, EdHost: host, L: l } = freshFrame(), date = '2027-01-15', dest = id(8, 'dd5');
+  host.runProgram = () => { throw new Error('No Brain executable'); };
+  ed.boot({ host });
+  let writers = 0, checked = 0;
+  const fields: Record<string, unknown> = {};
+  ed.hooks.brainJournal = () => {
+    let cleared = false;
+    return async (op: string, a: EdwinCore) => {
+      if (op === 'brain-journal-list') return { value: { entries: [], next_cursor: null } };
+      if (op === 'brain-journal-whoami') { cleared = true; return { value: { hiding: { prv: 'fixture' } } }; }
+      if (op === 'brain-journal-copy') {
+        assert.ok(cleared); assert.equal(a.kind, 'task'); Object.assign(fields, a.fields); writers++;
+        return { value: { id: dest, revision: 1 } };
+      }
+      assert.equal(op, 'brain-node'); assert.equal(a, dest); checked++;
+      return { value: { ...fields, kind: 'task', id: dest, revision: 1 } };
+    };
+  };
+  await l.call('dailies-goto-date', [date]); await l.call('brain-task-add', ['Separate title', journalSentence]);
+  assert.equal(writers, 1); assert.equal(checked, 1); assert.equal(fields.body, journalSentence);
+  assert.deepEqual(tagList(fields.tags), ['prv']);
+});
+
+test('journal related CLI note creation sends the required tags as well as configured note tags', async () => {
+  const { Ed: ed, EdHost: host, L: l } = freshFrame();
+  ed.boot({ host });
+  let argv: string[] = [];
+  l.D('%brain-run', 'ARGS INPUT OUTPUT CANCEL &optional MAX-MS', '', ([args]: EdwinCore[]) => {
+    argv = Array.from(l.arr(args)); return [l.intern('exited'), 0, '{}', '', '', false];
+  });
+  l.evalText(`(set! brain-note-tags '("configured"))
+    (%brain-request 'brain-note-add #f '(("title" . "Private title") ("body" . "") ("tags" "diary" "prv")) #f)`);
+  assert.deepEqual(argv.filter(a => a.startsWith('--tag=')).sort(), ['--tag=configured', '--tag=diary', '--tag=prv']);
 });
 
 /* The buffer a task is written in, shown by KEY. */

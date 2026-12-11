@@ -152,6 +152,8 @@
   "SPC n r b" 'brain-backlinks
   "SPC n r d t" 'dailies-goto-today
   "SPC n r d d" 'dailies-goto-date
+  "SPC n r d y" 'dailies-goto-yesterday
+  "SPC n r d m" 'dailies-goto-tomorrow
   "SPC n j j" 'journal-today
   "SPC m I" 'note-id-get-create
   "SPC m a" 'brain-agenda

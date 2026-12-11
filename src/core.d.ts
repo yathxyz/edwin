@@ -1045,12 +1045,13 @@ interface EdBuffer extends SchemeForeign {
   _jobs?: Map<number | symbol, number>;
   /* brain.ts: what a brain buffer shows, and the agenda's lines and their classes */
   brain?: unknown;
-  brainNote?: { id: string | null; title: string; revision: number; body: string };
+  brainNote?: { id: string | null; title: string; revision: number; body: string; journal?: BrainJournalDraft };
+  brainJournalComparison?: BrainJournalDraft;
   brainBody?: { id: string; save: () => false };
   agenda?: unknown;
   _balx?: unknown;
   /* brain.ts: the task being written in the buffer (brain-task-capture) */
-  capture?: unknown;
+  capture?: { journal?: BrainJournalDraft };
   /* ai.ts */
   _avail?: unknown;
   gptel?: unknown;
@@ -1622,6 +1623,9 @@ interface EdHooks {
   resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
   /* If the standard Brain CLI identity is configured, pin it for one paginated task read. */
   brainTaskPages?: (program: SchemeValue[]) => ((limit: number, offset: number) => Promise<unknown>) | undefined;
+  /* The caller holds this identity only for one journal visit, save, or related-record copy. */
+  brainJournal?: (program: SchemeValue[]) => ((op: JournalOp | 'brain-journal-copy' | 'brain-note-set',
+    args: Record<string, unknown> | string) => Promise<BrainReply>) | undefined;
   localBoard?: (command: string, args: unknown[]) => Promise<EdServerReply> | undefined;
   localAgentSessions?: {
     call(cmd: string, args: unknown[]): Promise<unknown>;
@@ -1720,10 +1724,13 @@ type EdListLineRangeResolver = (text: Rope, sourceOffset: number, owner: EdBuffe
 
 /* ---------- editor: Ed, the editor's API (editor-core.ts) ----------
    editor-core.ts makes the object; the members marked "set by" are added by the file named, when it loads. */
+type EdYankState = Pick<EdState, 'killRing' | 'killIdx' | 'registers'>;
 interface EdApi {
   E: EdState;
   hooks: EdHooks;
   host: EdHost;
+  isolateYanks(buffer: EdBuffer): void;
+  yankState(buffer?: EdBuffer): EdYankState;
   inlineImages: {
     active(frame: EdFrame, buffer: EdBuffer): boolean;
     at(frame: EdFrame, buffer: EdBuffer, line: number): readonly EdInlineImageView[] | undefined;
@@ -1952,6 +1959,7 @@ interface EdApi {
   message(s: string): void;
   ding(): void;
   reportError(e: unknown): void;
+  userErrorInFrame(frame: EdFrameState, message: string): never;
   errorText(e: unknown): string;
   quietQuit(): never;
   QUIET: SchemeSym;
@@ -2518,6 +2526,7 @@ interface EdHostModules {
 interface EdHost {
   kind: 'browser' | 'node' | 'native';
   headless: boolean;
+  localTimeZone?(): string | null;
   storage: EdHostStorage;
   /* browser: the page's own storage, kept when sync.ts moves storage into memory */
   pageStorage?: EdHostStorage;
@@ -3266,6 +3275,7 @@ interface EdNatives extends EdNativeFileDecoder {
   eprint(s: string): void;
   env(name: string): string | undefined;
   cwd(): string;
+  localTimeZone(): string | null;
   now(): number;
   readFile(path: string): string | null;
   readFileBytes(path: string): Uint8Array | null;

@@ -7,7 +7,9 @@ use crate::natives;
 /// snapshot must use the same flags.
 pub fn init_v8(icu: &'static [u8]) {
     let _ = v8::icu::set_common_data_74(icu);
-    v8::V8::set_flags_from_string("--stack-size=65536");
+    // Embedded ICU has Unicode properties but no zone database. Use the OS
+    // for Date's civil calendar, matching the zone reported by the host.
+    v8::V8::set_flags_from_string("--stack-size=65536 --no-icu-timezone-data");
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();

@@ -193,30 +193,31 @@ D('evil-global-set-key', 'STATE KEY DEF', 'Bind KEY to DEF in the global keymap 
 D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue[]) => stateTargets(s, false)[0]);
 
 /* ---------- registers ---------- */
-function publishRegister(selection: EdClipboardSelection, entry: EdRegister) {
+function publishRegister(b: EdBuffer, selection: EdClipboardSelection, entry: EdRegister) {
+  if (Ed.yankState(b) !== E) return;
   const clipboard = E.frame?.backend?.clipboard, primary = !globalThis.EdCursors?.secondary();
   if (selection === 'primary' && clipboard?.primary) {
     E.registers['*'] = entry;
-    if (primary) Ed.afterTextPublication(E.current, () => { clipboard.write('primary', entry.text); });
+    if (primary) Ed.afterTextPublication(b, () => { clipboard.write('primary', entry.text); });
     return;
   }
   if (clipboard) E.registers['+'] = entry;
-  if (primary) Ed.afterTextPublication(E.current, () => Ed.host.setClipboard(entry.text));
+  if (primary) Ed.afterTextPublication(b, () => Ed.host.setClipboard(entry.text));
 }
 function regKey(r: SchemeValue) { return r === null || L.absent(r) ? '"' : (chr(r) ?? String(r)); }
 function clipboardRegister(c: string) {
   return c === '*' && !E.frame?.backend?.clipboard?.primary ? '+' : c;
 }
 function regGet(r?: SchemeValue): EdRegister | null {
-  const c = regKey(r), b = cur();
+  const c = regKey(r), b = cur(), { registers, killRing } = Ed.yankState(b);
   switch (c) {
-    case '"': return E.registers['"'] || (E.killRing[0] ? { text: E.killRing[0], type: 'char' } : null);
+    case '"': return registers['"'] || (killRing[0] ? { text: killRing[0], type: 'char' } : null);
     case '_': return { text: '', type: 'char' };
     case '/': return E.search.pattern ? { text: E.search.pattern, type: 'char' } : null;
     case ':': return E.lastEx ? { text: E.lastEx, type: 'char' } : null;
     case '%': return { text: (E.win || b).file || (E.win || b).name, type: 'char' };
-    case '*': case '+': return E.frame?.backend?.clipboard ? E.registers[clipboardRegister(c)] || null : E.registers['+'] || E.registers['"'] || null;
-    default: return E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] || null;
+    case '*': case '+': return E.frame?.backend?.clipboard ? registers[clipboardRegister(c)] || null : registers['+'] || registers['"'] || null;
+    default: return registers[/[A-Z]/.test(c) ? c.toLowerCase() : c] || null;
   }
 }
 function checkYankRegister(c: string) {
@@ -230,37 +231,38 @@ D('evil--prepare-delete-yank', 'TEXT TYPE REGISTER', 'Capture a delete yank. Cal
   const b = cur(), value = str(text), kind = yankKind(type), key = regKey(r);
   checkYankRegister(key);
   return () => {
-    if (key !== '_') publishYank(b, () => storeYank(value, kind, key, true));
+    if (key !== '_') publishYank(b, () => storeYank(b, value, kind, key, true));
     return false;
   };
 });
-function storeYank(text: string, type: EdRegister['type'], c: string, isDelete: boolean) {
+function storeYank(b: EdBuffer, text: string, type: EdRegister['type'], c: string, isDelete: boolean) {
+  const { registers } = Ed.yankState(b);
   if (type === 'line' && !text.endsWith('\n')) text += '\n';
   const entry: EdRegister = { text, type };
   if (c !== '"') {
     if (/[A-Z]/.test(c)) {
-      const lc = c.toLowerCase(), old = E.registers[lc];
+      const lc = c.toLowerCase(), old = registers[lc];
       if (old) {
         const lineish = old.type === 'line' || type === 'line';
         entry.text = lineish ? (old.text.endsWith('\n') ? old.text : old.text + '\n') + text : old.text + text;
         entry.type = lineish ? 'line' : old.type;
       }
-      E.registers[lc] = entry;
-    } else E.registers[clipboardRegister(c)] = entry;
-    if (c === '+' || c === '*') publishRegister(c === '+' ? 'clipboard' : 'primary', entry);
+      registers[lc] = entry;
+    } else registers[clipboardRegister(c)] = entry;
+    if (c === '+' || c === '*') publishRegister(b, c === '+' ? 'clipboard' : 'primary', entry);
   } else if (isDelete) {
-    if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (E.registers[String(k - 1)]) E.registers[String(k)] = E.registers[String(k - 1)]; E.registers['1'] = entry; }
-    else E.registers['-'] = entry;
-  } else E.registers['0'] = entry;
-  E.registers['"'] = entry;
-  Ed.pushKill(entry.text);
-  if (c === '"') publishRegister('clipboard', entry);
+    if (type === 'line' || text.includes('\n')) { for (let k = 9; k > 1; k--) if (registers[String(k - 1)]) registers[String(k)] = registers[String(k - 1)]; registers['1'] = entry; }
+    else registers['-'] = entry;
+  } else registers['0'] = entry;
+  registers['"'] = entry;
+  Ed.pushKill(entry.text, b);
+  if (c === '"') publishRegister(b, 'clipboard', entry);
 }
 D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.', ([r, t, ty]: SchemeValue[]) => {
   const c = regKey(r); const e = { text: str(t), type: ty instanceof Sym ? ty.name : 'char' };
-  E.registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
+  Ed.yankState().registers[/[A-Z]/.test(c) ? c.toLowerCase() : clipboardRegister(c)] = e;
   if (c === '"') Ed.pushKill(e.text);
-  else if ((c === '+' || c === '*') && E.frame?.backend?.clipboard) publishRegister(c === '+' ? 'clipboard' : 'primary', e);
+  else if ((c === '+' || c === '*') && E.frame?.backend?.clipboard) publishRegister(cur(), c === '+' ? 'clipboard' : 'primary', e);
   return t;
 });
 /* Emacs kills feed the unnamed register, so p pastes what C-k killed. */
@@ -270,9 +272,10 @@ D('evil-set-register', 'REGISTER TEXT &optional TYPE', 'Store TEXT in REGISTER.'
     D(name, kill.params!, kill.doc!, (a: SchemeValue[]) => {
       const b = cur(), r = kill(a);
       publishYank(b, () => {
-        const entry = { text: E.killRing[0], type: 'char' };
-        E.registers['"'] = entry;
-        if (E.frame?.backend?.clipboard) E.registers['+'] = entry;
+        const { killRing, registers } = Ed.yankState(b);
+        const entry = { text: killRing[0], type: 'char' };
+        registers['"'] = entry;
+        if (E.frame?.backend?.clipboard) registers['+'] = entry;
       });
       return r;
     });
@@ -286,7 +289,7 @@ function putRegisterData(r: SchemeValue, readDefault: SchemeValue, suspend: bool
   const row = (entry: EdRegister | null): SchemeValue => entry ? [entry.text, intern(entry.type)] : false;
   const stored = readDefault === intern('stored'), implicit = !stored && truthy(readDefault) && L.absent(r);
   const clipboard = E.frame?.backend?.clipboard;
-  if (stored || (implicit && globalThis.EdCursors?.replaying()) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
+  if (stored || (implicit && (globalThis.EdCursors?.replaying() || Ed.yankState() !== E)) || !clipboard || (!implicit && c !== '+' && c !== '*')) return row(local);
   if (!suspend) return signal('cannot-block', 'Reading a desktop register requires a cooperative command');
   return Ed.display.readClipboard(c === '*' && clipboard.primary ? 'primary' : 'clipboard', text => {
     if (!text || (implicit && text === Ed.host.clipboard)) return row(implicit ? local : null);
@@ -308,7 +311,8 @@ D('evil-store-yank!', 'TEXT TYPE REGISTER [DELETE]', 'Store typed TEXT in REGIST
   const value = str(text), kind = yankKind(type), key = regKey(r), deleted = truthy(del);
   checkYankRegister(key);
   if (key === '_') return false;
-  publishYank(cur(), () => storeYank(value, kind, key, deleted));
+  const b = cur();
+  publishYank(b, () => storeYank(b, value, kind, key, deleted));
   return false;
 });
 
@@ -791,7 +795,7 @@ function leaveInsert(b: EdBuffer) {
   } finally {
     const point = b.pt;
     b.marks['^'] = point;
-    if (ins) E.registers['.'] = { text: keysToText(ins.keys.filter(k => [...k].length === 1 || k === 'SPC' || k === 'RET')), type: 'char' };
+    if (ins) Ed.yankState(ins.buffer).registers['.'] = { text: keysToText(ins.keys.filter(k => [...k].length === 1 || k === 'SPC' || k === 'RET')), type: 'char' };
     setState(b, 'normal');
     if (keepPoint) b.pt = point;
     else if (b.pt > bol(b.rope, b.pt)) b.pt = Ed.clampPoint(b, graphemeEdge(b, b.pt - 1, false));
@@ -1041,8 +1045,9 @@ CMD('evil-record-macro', async () => E.macro ? [false] : [await Ed.readChar('')]
     const n = E.thisKeys ? E.thisKeys.split(' ').length : 0;
     const keys = m.keys.slice(0, Math.max(0, m.keys.length - n));
     const entry: EdRegister = { text: keysToText(keys), type: 'char', keys };
-    if (/[A-Z]/.test(m.reg)) { const old = E.registers[m.reg.toLowerCase()]; const ok = old ? (old.keys || textToKeys(old.text)) : []; entry.keys = ok.concat(keys); entry.text = keysToText(entry.keys); E.registers[m.reg.toLowerCase()] = entry; }
-    else E.registers[m.reg] = entry;
+    const { registers } = Ed.yankState();
+    if (/[A-Z]/.test(m.reg)) { const old = registers[m.reg.toLowerCase()]; const ok = old ? (old.keys || textToKeys(old.text)) : []; entry.keys = ok.concat(keys); entry.text = keysToText(entry.keys); registers[m.reg.toLowerCase()] = entry; }
+    else registers[m.reg] = entry;
     E.echo = ''; return false;
   }
   const c = chr(r);
