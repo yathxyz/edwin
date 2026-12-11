@@ -216,7 +216,11 @@ in
       hash = "sha256-lwO2JX/d9O2vx+MCaQocXa+164FkX8wjlfIWpLR/YYk=";
     };
   } ''
-    node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts
+    node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts --commands
+    # A thread can migrate between performance and efficiency cores between (or within)
+    # observations. Use the first allowed CPU, chosen independently of any timing.
+    allowed=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
+    ${pkgs.util-linux}/bin/taskset -c "''${allowed%%[,-]*}" node --stack-size=6900 ${edwin}/edwin/test/scheme-bench.mts --evaluators
     touch $out
   '';
 

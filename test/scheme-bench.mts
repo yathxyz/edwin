@@ -7,8 +7,8 @@
 // The evaluator limits are +10% for the shadow stack and 3x direct time for generator mode
 // (geometric means across workloads). Each editor workload/path/mode has its own +10%
 // CPU and elapsed limits against Edwin 0.5.5 (git archive, or EDWIN_SCHEME_BASELINE).
-// Report the typical paired ratio. Gate on the lowest of five independent layout estimates:
-// a budget fails only when every layout exceeds it, not because of one slow heap or sample.
+// Gate the shadow stack on the median full-suite estimate, not the most favourable layout.
+// The generator and editor/version comparisons retain their independent layout-min budgets.
 import { stripTypeScriptTypes } from 'node:module';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -17,7 +17,6 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import v8 from 'node:v8';
 import vm from 'node:vm';
 import { ROOT, SCHEME_SOURCE } from './scheme-load.mts';
 import type { Scheme } from './scheme-load.mts';
@@ -231,37 +230,43 @@ function evaluator(variant: string, commit?: string): Scheme {
   return S;
 }
 
-// Each pair takes the same fixed amount of work in both orders (AB ... BA).
-// Average its two observations before dividing, so a frequency ramp does not
-// consistently favour either variant. Thread CPU excludes time descheduled.
+// AB…BA, with equal weight for each direction in log-ratio space. Time the evaluator
+// thread, including natural GC on that thread; do not time the collector's helper pool
+// or force collections that discard the JIT's weak feedback between observations.
 function evaluatorLayout(layout: number, base?: string): Trial[][] {
-  v8.setFlagsFromString('--expose-gc');
-  const gc = vm.runInNewContext('gc') as () => void;
   const variants = ['on', 'off', 'gen', ...(base ? ['original'] : [])];
   const forward = variants.map((_, i) => i), reverse = [...forward].reverse();
   const engines: Scheme[] = [];
   for (const i of layout % 2 ? reverse : forward) engines[i] = evaluator(variants[i], i === 3 ? base : undefined);
-  return BENCHES.map(([, setup, expr]) => {
-    const forms = engines.map(S => {
-      if (setup) S.evalString(setup);
-      return S.readAll(expr)[0];
-    });
+  const workloads = BENCHES.map(([, setup, expr], j) => engines.map(S => {
+    if (setup) S.evalString(setup);
+    // Keep the compiled workload reachable and use the same evaluator entry in all modes.
+    S.evalString(`(define (bench-sample-${j}) ${expr})`);
+    return S.readAll(`(bench-sample-${j})`)[0];
+  }));
+  // Warm the entire mix, not just the first program to specialize a shared call site.
+  for (let r = 0; r < 2 * WARMUP; r++) for (const forms of workloads) {
+    for (const i of (r + layout) % 2 ? reverse : forward) {
+      engines[i].watchdog.reset();
+      engines[i].evalForm(forms[i]);
+    }
+  }
+  return workloads.map((forms, j) => {
     const trials: Trial[] = [];
-    for (let rep = -WARMUP; rep < REPS; rep++) {
+    for (let rep = 0; rep < REPS; rep++) {
       const trial: Trial = [];
-      for (let pass = 0; pass < 2; pass++) for (const i of (layout + rep + WARMUP + pass) % 2 ? reverse : forward) {
+      for (let pass = 0; pass < 2; pass++) for (const i of (layout + rep + pass) % 2 ? reverse : forward) {
         const S = engines[i];
-        gc();
         S.watchdog.reset();
         const start = process.threadCpuUsage(), t = performance.now();
         const value = S.evalForm(forms[i]);
         const wall = performance.now() - t, cpu = process.threadCpuUsage(start);
         const ms = (cpu.user + cpu.system) / 1000, result = String(value), prev = trial[i];
         if (prev) assert.equal(result, prev[2]);
-        trial[i] = prev ? [(prev[0] + ms) / 2, (prev[1] + wall) / 2, result] : [ms, wall, result];
+        trial[i] = prev ? [Math.sqrt(prev[0] * ms), Math.sqrt(prev[1] * wall), result] : [ms, wall, result];
       }
-      assert.ok(trial.every(s => s[2] === trial[0][2]), `evaluators disagree on ${expr}`);
-      if (rep >= 0) trials.push(trial);
+      assert.ok(trial.every(s => s[2] === trial[0][2]), `evaluators disagree on ${BENCHES[j][0]}`);
+      trials.push(trial);
     }
     return trials;
   });
@@ -296,7 +301,7 @@ const variants = ['shadow on', 'shadow off', 'generator mode'];
 if (base) variants.push(`original ${base.slice(0, 8)}`);
 const cells: Cell[] = BENCHES.map(() => []);
 for (let i = 0; i < LAYOUTS; i++) {
-  const argv = [...process.execArgv, `--random-seed=${i + 1}`, '--no-concurrent-recompilation',
+  const argv = [...process.execArgv, `--random-seed=${i + 1}`, '--no-concurrent-recompilation', '--single-threaded-gc',
     import.meta.filename, String(REPS), '--evaluator-layout', String(i), ...(base ? [base] : [])];
   const layout: Trial[][] = JSON.parse(execFileSync(process.execPath, argv, { encoding: 'utf8' }));
   layout.forEach((trials, j) => cells[j].push(trials));
@@ -325,11 +330,11 @@ function layoutMeans(workloads: number[][]): number[] {
   return Array.from({ length: LAYOUTS }, (_, i) => geomean(workloads.map(w => w[i])));
 }
 const shadowMeans = layoutMeans(ratios), genMeans = layoutMeans(genRatios);
-const shadowMin = Math.min(...shadowMeans), genMin = Math.min(...genMeans);
-console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${pct(median(shadowMeans)).trim()}  (layout min ${pct(shadowMin).trim()}, limit ${LIMIT * 100}%)`);
+const shadow = median(shadowMeans), genMin = Math.min(...genMeans);
+console.log(`\nshadow stack overhead (geometric mean of ${ratios.length} benchmarks): ${pct(shadow).trim()}  (median of ${LAYOUTS} layouts, limit ${LIMIT * 100}%)`);
 console.log(`generator mode / direct mode (geometric mean): ${median(genMeans).toFixed(2)}x  (layout min ${genMin.toFixed(2)}x, limit ${GEN_LIMIT}x)`);
 let failed = !commandsOk;
-if (shadowMin > 1 + LIMIT) { console.log('FAIL: the shadow stack costs more than the limit in every layout'); failed = true; }
+if (shadow > 1 + LIMIT) { console.log('FAIL: median shadow-stack overhead exceeds the limit'); failed = true; }
 if (genMin > GEN_LIMIT) { console.log('FAIL: generator mode is slower than the limit in every layout'); failed = true; }
 if (failed) process.exit(1);
 console.log('ok');
