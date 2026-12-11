@@ -9,7 +9,9 @@ use std::path::Path;
 #[cfg_attr(unix, path = "checked_unix.rs")]
 #[cfg_attr(windows, path = "checked_windows.rs")]
 mod platform;
-use platform::{Dir, finish_write, metadata, prepare_stage};
+use platform::{Dir, finish_write, metadata};
+#[cfg(unix)]
+use platform::prepare_stage;
 
 /// After a namespace commit, failures cannot be treated as permission to retry the write.
 #[derive(Debug)]
@@ -236,8 +238,14 @@ impl<'a> Target<'a> {
         }
     }
 
+    #[cfg(unix)]
     fn create_stage(&self, mode: u32, random: impl FnMut() -> io::Result<u64>) -> io::Result<(platform::Stage, File)> {
         self.stage_candidate(random, |name| self.dir.create_stage(name, mode))
+    }
+
+    #[cfg(windows)]
+    fn create_stage(&self, random: impl FnMut() -> io::Result<u64>) -> io::Result<File> {
+        self.stage_candidate(random, |name| self.dir.create_stage(name))
     }
 
     fn check_export_metadata(&self, _original: &File, meta: &Meta) -> io::Result<()> {
@@ -253,27 +261,32 @@ impl<'a> Target<'a> {
             result
         }
         #[cfg(windows)]
-        self.stage_candidate(random_stage_name, |name| self.dir.check_export_owner(name, _original))
+        self.stage_candidate(random_stage_name, |name| self.dir.check_export_security(name, _original))
     }
 
     fn stage(&self, bytes: &[u8], original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<File> {
         let replacing = original.is_some();
+        #[cfg(unix)]
         let mode = if replacing { 0o600 } else if self.for_export { 0o644 } else { 0o666 };
         #[cfg(unix)]
         let sync_dir = self.dir.prepare_sync()?;
+        #[cfg(unix)]
         let (stage, mut file) = self.create_stage(mode, random_stage_name)?;
         #[cfg(windows)]
-        let mut stage = stage;
+        let mut file = self.create_stage(random_stage_name)?;
         let result = (|| {
             #[cfg(windows)]
             if self.for_export && replacing {
-                stage.preserve_dacl(&self.dir.open_file(self.name, Access::Read, false)?)?;
+                // Publish with the sibling's inherited ACL, not a rewritten descriptor.
+                // Refuse an explicit export if that would change the original's access.
+                platform::check_stage_security(&file, &self.dir.open_file(self.name, Access::Metadata, false)?)?;
             }
             // Unix creates the inode inside a pinned private directory, allowing the kernel to
             // apply the creation mode, ACL and umask without changing the process-wide mask.
             #[cfg(unix)]
             let intended_mode = match original { Some(m) => m.mode, None => metadata(&file)?.mode };
             file.write_all(bytes)?;
+            #[cfg(unix)]
             if let Some(original) = original { prepare_stage(&file, original, self.for_export)?; }
             file.sync_all()?;
             let staged = metadata(&file)?;
@@ -296,13 +309,24 @@ impl<'a> Target<'a> {
             if final_stage.links != 1 || !staged.same_version(&final_stage) { return Err(changed()) }
             // No portable replace-if-same-inode rename; the last existing-entry check is
             // optimistic. Creation never replaces another entry.
-            stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)
+            #[cfg(unix)]
+            let publication = stage.publish(&self.dir, &file, self.name, replacing);
+            #[cfg(windows)]
+            let publication = self.dir.publish(&file, self.name, replacing);
+            publication.map_err(missing_or_switched)
         })();
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
-        if let Err(e) = result { stage.discard(&self.dir, file)?; return Err(e) }
+        if let Err(e) = result {
+            #[cfg(unix)]
+            stage.discard(&self.dir, file)?;
+            #[cfg(windows)]
+            platform::discard_stage(&file)?;
+            return Err(e);
+        }
+        #[cfg(unix)]
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
         #[cfg(unix)]
@@ -640,9 +664,18 @@ mod tests {
         fs::write(&occupied, "keep").unwrap();
         let target = Target::pin(&path, false).unwrap();
         let mut candidates = [1, 2, 3].into_iter();
+        #[cfg(unix)]
         let (stage, file) = target.create_stage(0o600, || Ok(candidates.next().unwrap())).unwrap();
+        #[cfg(windows)]
+        let file = target.create_stage(|| Ok(candidates.next().unwrap())).unwrap();
         assert!(!path.exists(), "staging must never reserve the target itself");
+        #[cfg(unix)]
         stage.discard(&target.dir, file).unwrap();
+        #[cfg(windows)]
+        {
+            platform::discard_stage(&file).unwrap();
+            drop(file);
+        }
         assert_eq!(fs::read(&occupied).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -748,9 +781,9 @@ mod tests {
         AFTER_COMMIT.set(Some(Box::new(hook)));
     }
 
+    #[cfg(unix)]
     thread_local! {
         pub(super) static AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-        #[cfg(unix)]
         pub(super) static LINK_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 

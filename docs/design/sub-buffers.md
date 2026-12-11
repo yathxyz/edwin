@@ -87,6 +87,7 @@ Neither temporary files nor a pair of writable child/parent ropes synchronized b
 - **Browser Save As:** choosing an existing destination can replace it without an overwrite prompt; a browser conflict answer is not an atomic check against the version written.
 - **Access controls:** replacing a file does not reliably preserve ACLs or extended attributes. On Unix, copying an ACL mask as group mode bits can broaden access; native replacement can also change ownership.
 - **Windows daemon staging:** a temporary file inherits the containing directory's ACL. Save private data only in a directory with appropriate access controls.
+- **Windows native staging:** a temporary sibling inherits the destination directory's ACL and can remain after an interruption. Save private data only in a directory with appropriate access controls.
 - **Native linked files:** preserving a visited link requires an in-place write. If the disk fills midway, every link can show a mixture of old and new bytes.
 - **Overlapping export paths:** do not name a file and one of its descendants as outputs of the same export. Directory creation can conflict with the file after earlier outputs have been written.
 - **Inspecting denied export targets:** rejection does not guarantee no read handle was opened. The native exporter can read a readable but unwritable target while determining its format.
