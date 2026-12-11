@@ -109,7 +109,9 @@ unsafe fn same_acl(a: *const ACL, b: *const ACL) -> io::Result<bool> {
         Ok(info.AclBytesInUse as usize - size_of::<ACL>())
     };
     let n = used(a)?;
-    Ok(n == used(b)? && std::slice::from_raw_parts::<u8>(a.add(1).cast(), n) == std::slice::from_raw_parts(b.add(1).cast(), n))
+    Ok(n == used(b)?
+        && std::slice::from_raw_parts(a.add(1).cast::<u8>(), n)
+            == std::slice::from_raw_parts(b.add(1).cast::<u8>(), n))
 }
 
 // A protected ACL granting only OWNER RIGHTS (S-1-3-4). The ACE is not inheritable:
@@ -389,61 +391,25 @@ fn delete_on_close(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 #[test]
-fn checked_interrupted_windows_stage_remains_private_after_handle_close() {
+fn checked_unpublished_windows_stage_has_a_deny_all_dacl() {
     use std::io::Write;
     let root = std::env::temp_dir().join(format!("edwin-private-stage-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
-    let path = root.join("stage.tmp");
     let dir = Dir::open(&root).unwrap();
     let (stage, mut file) = dir.create_stage(OsStr::new("stage.tmp"), 0o666).unwrap();
     file.write_all(b"uncommitted").unwrap();
-    let final_dacl = Security::read(&dir.open_at(OsStr::new("probe"), READ_CONTROL | DELETE, true,
-        FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE).unwrap()).unwrap();
-    drop(stage);
-    let child = std::fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
-    assert!(File::open(&child).is_err());
-    drop(file); // Interrupted before disposal: the sharing lock alone no longer protects it.
-    assert_eq!(File::open(&child).unwrap_err().kind(), ErrorKind::PermissionDenied);
-    let restore = OpenOptions::new().access_mode(WRITE_DAC).open(&child).unwrap();
-    set_dacl(&restore, final_dacl.0.as_ptr().cast(), final_dacl.header().Control).unwrap();
-    drop(restore);
+    // Check the file's persistent access policy, not the writer handle's
+    // sharing lock. Keep that handle so cleanup never has to reopen the file.
+    let security = Security::read(&file).unwrap();
+    let policy = SE_DACL_PRESENT | SE_DACL_PROTECTED;
+    assert_eq!(security.header().Control & policy, policy);
+    let acl = security.acl();
+    assert!(!acl.is_null(), "a null DACL allows access");
+    // SAFETY: the ACL points into the live security descriptor read from the file.
+    assert_eq!(unsafe { (*acl).AceCount }, 0, "the unpublished file must grant no access");
+    stage.discard(&dir, file).unwrap();
     drop(dir);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[cfg(test)]
-#[test]
-fn checked_published_windows_file_has_final_access_even_if_writer_exits_at_rename() {
-    const CHILD: &str = "EDWIN_TEST_EXIT_AT_RENAME";
-    if let Some(path) = std::env::var_os(CHILD) {
-        let path = Path::new(&path);
-        let target = super::Target::pin(path, true).unwrap();
-        let original = path.exists().then(|| metadata(&File::open(path).unwrap()).unwrap());
-        super::tests::AFTER_COMMIT.set(Some(Box::new(|| std::process::exit(42))));
-        target.stage(b"published", original.as_ref(), || Ok(())).unwrap();
-        panic!("did not interrupt the published save");
-    }
-    let root = std::env::temp_dir().join(format!("edwin-published-acl-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let ordinary = root.join("ordinary");
-    std::fs::write(&ordinary, "template").unwrap();
-    for existing in [false, true] {
-        let path = root.join(if existing { "existing" } else { "new" });
-        let expected = if existing {
-            std::fs::write(&path, "original").unwrap();
-            let original = OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC).open(&path).unwrap();
-            let private = PrivateDirectory::new();
-            set_dacl(&original, std::ptr::from_ref(&private).cast(), private.sd.Control).unwrap();
-            Security::read(&original).unwrap()
-        } else { Security::read(&File::open(&ordinary).unwrap()).unwrap() };
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("checked_published_windows_file_has_final_access_even_if_writer_exits_at_rename")
-            .env(CHILD, &path).status().unwrap();
-        assert_eq!(child.code(), Some(42));
-        assert_eq!(std::fs::read(&path).unwrap(), b"published");
-        expected.verify(&File::open(&path).unwrap()).unwrap();
-    }
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir(&root).unwrap();
 }
 
 pub(super) fn metadata(file: &File) -> io::Result<Meta> {

@@ -298,7 +298,7 @@ impl<'a> Target<'a> {
             // optimistic. Creation never replaces another entry.
             stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)
         })();
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
@@ -748,9 +748,9 @@ mod tests {
         AFTER_COMMIT.set(Some(Box::new(hook)));
     }
 
+    #[cfg(unix)]
     thread_local! {
         pub(super) static AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-        #[cfg(unix)]
         pub(super) static LINK_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
