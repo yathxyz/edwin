@@ -109,7 +109,9 @@ unsafe fn same_acl(a: *const ACL, b: *const ACL) -> io::Result<bool> {
         Ok(info.AclBytesInUse as usize - size_of::<ACL>())
     };
     let n = used(a)?;
-    Ok(n == used(b)? && std::slice::from_raw_parts::<u8>(a.add(1).cast(), n) == std::slice::from_raw_parts(b.add(1).cast(), n))
+    Ok(n == used(b)?
+        && std::slice::from_raw_parts(a.add(1).cast::<u8>(), n)
+            == std::slice::from_raw_parts(b.add(1).cast::<u8>(), n))
 }
 
 // A protected ACL granting only OWNER RIGHTS (S-1-3-4). The ACE is not inheritable:
