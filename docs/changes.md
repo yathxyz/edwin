@@ -2,13 +2,79 @@
 
 ## Unreleased
 
-- `C-c C-v p` previews a Markdown tangle target without writing it. Edit a literal in the
-  preview to change its source; `RET` visits the note behind a generated span.
-- Grep and reading lists support live edits within a single local excerpt. Undo names the
-  source at point. `C-c C-s` saves that entire file; `C-x C-s` asks about each dirty source
-  separately in display order (`y` save, `n` skip, `!` save the rest, `q` stop).
-- Edits from `after-save-hook` remain unsaved. Undo returns to the written version without
-  discarding earlier undo history, even if the hook failed.
+- **Edit live excerpt lists.** Grep hits and reading lists are editable, including
+  eligible shared sources in an attached frame. Edit within one excerpt; repeated
+  hits update together. Copy and select across hits, but edits cannot cross a
+  separator or touch hidden source text. Undo and redo act on the source at point
+  and refuse a change that reaches hidden text. `RET` visits the source.
+- In an excerpt list, `C-c C-s` saves the whole source at point, including hidden
+  changes. `C-x C-s` asks about dirty sources in display order: `y` saves, `n` skips,
+  `!` saves the rest, and `q` stops. A conflict stops the remaining saves, not
+  earlier writes. Closing the list does not save. At a shared boundary,
+  `excerpt-list-focus-left` and `excerpt-list-focus-right` choose which hit to edit.
+- **Search a source as live excerpts.** `M-x search-open-live-excerpts` finds literal
+  text within the accessible part of the current source. `C-c C-l` advances to the
+  next page of up to 80 matches. If the source changes, rerun from the source.
+  Incremental search, `occur`, and `highlight-all` work in a displayed list.
+  Visit the source for bulk replacement, modifying `:global`/`:vglobal`, or
+  interactive Visual-block insert, append, or change.
+- **Preview tangles without running code or writing files.** Use `C-c C-v p` in
+  Markdown or `M-x babel-tangle-preview` for a literal Markdown or Org target.
+  Edit a unique literal to change the note; generated text and repeated
+  expansions are read-only. `RET` visits the origin. Visit all named targets
+  first for a file-backed note. Ambiguous destinations and oversized previews
+  are refused; tangle export refuses remote and shell-style target spellings.
+  See [Runnable blocks](markdown.md#runnable-blocks).
+- **Shared editing refuses stale targets.** A shared excerpt edit needs a
+  connected, up-to-date frame. It will not retry at another location, and queued
+  keys do not fall through to prose if an excerpt disappears. Copy refused text
+  from `*Refused shared input*`. `C-g` stops waiting; check the source before
+  retrying if you did not get a result. Visit the source to undo intervening
+  shared edits.
+- **Safer saves.** Local saves detect disk changes even if the file’s size and
+  timestamp match. A new dangling link is refused; a file that became read-only
+  needs fresh approval before replacement. Edits from `after-save-hook` remain
+  unsaved and can be undone back to the written version without losing earlier
+  undo history, even if the hook failed. An uncertain shared write can leave
+  the affected buffer read-only with a recovery message.
+- **Search and replace.** `M-%` runs `query-replace`; it and `replace-string` honor
+  an active region. Query replace uses `y n ! . q ^`; Vim `:s///c` uses `y n a l q`.
+  `q` keeps choices made so far; `C-g` drops them. Replacements undo together.
+  In incremental search, `M-r` toggles regexp, `M-c` toggles case sensitivity,
+  and `M-p`/`M-n` recall searches. `M-x occur` lists up to 1,000 matching lines;
+  `M-x highlight-all` marks up to 3,000 matches in this window (empty input
+  clears them). Complex regexps can time out, be refused over large ranges,
+  or have no live preview.
+- **Ex and Visual edits.** `:global` and `:vglobal` match within lines and apply
+  supported edits as one undo step; nested commands that cannot safely do so
+  refuse. Visual-block `$` reaches each row’s end. Block edits keep whole
+  characters; a refused delete or put leaves text, selection, and registers
+  alone and does not change the clipboard.
+- **Indent, fill, and transpose.** `M-x indent-rigidly` and `dedent-region` shift
+  margins; Evil `>` and `<` use the selected edge in a block. `=` refuses if it
+  cannot compute indentation. `fill-region`, `gq`, and `gw` reflow text without
+  merging list items or code and comments; `gw` keeps point. `fill-prefix`
+  supplies a repeated leader for fill and auto-fill. `M-t` transposes words;
+  `C-x C-t` transposes lines. Case changes use full Unicode mappings.
+- **Navigation.** Avy and screen-wide Snipe use visible, unfolded text in the
+  selected window. Waiting finds, jump labels, and operators cancel when their
+  target changes and do not steal the next key. Evil jump lists are per window.
+  Repeat `C-SPC` to deactivate the mark; `C-u C-SPC` pops the buffer’s mark ring.
+  `M-;` and `gc` refuse a toggle that would leave unmatched comment delimiters.
+- **Fields and wrapped rows.** `C-a`/`C-e` honor fields and visual-line mode.
+  A second `C-a` at a field edge reaches the line start. `C-n`/`C-p` and Evil
+  `j`/`k` keep a display column per window; `gj`/`gk` always use screen rows.
+  Under an operator, `j`/`k` stay linewise. `C-v`/`M-v` keep point if it is still
+  visible; a count on Evil `C-d`/`C-u` sets that window’s half-page amount.
+  Scrolling counts text rows, not individual rows inside an inline image.
+- The served browser editor includes kill, yank, and the quick calculator.
+- **Personal init.** On standalone desktop and terminal starts, Jujutsu and
+  side-by-side diff commands are available before your init runs. If you bound
+  `evil-next-visual-line` or `evil-previous-visual-line` yourself, those commands
+  now always use screen rows; use `evil-next-line` or `evil-previous-line` to
+  honor `evil-respect-visual-line-mode`. Remove copied definitions that call
+  `evil--visual-line-move`. Replace calls to `syntax-indent-region` with
+  `(indent-region beg end)` for the buffer’s indentation rules.
 
 ## 0.8.0
 
