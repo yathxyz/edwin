@@ -246,6 +246,6 @@ signals lsp-error. Skipped, with a message, while the image replays."
 
 (for-each set-command-cooperative!
           '(xref-find-definitions xref-find-references eglot-find-declaration
-            eglot-find-implementation eglot-find-typeDefinition xref-next-page))
+                                  eglot-find-implementation eglot-find-typeDefinition xref-next-page))
 
 (provide 'lsp)
