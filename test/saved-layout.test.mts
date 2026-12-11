@@ -147,17 +147,20 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.throws(() => call('layout-restore', 'saved-draft'), /reused private name/);
     assert.equal(f.sel, selected); assert.equal(E.current, b);
   });
-  for (const action of ['split', 'save']) test(`${mode}: refused session survives idle suspend until a user ${action}`, async t => {
-    setup(t); const key = 'edwin:layout:session-local', original = JSON.stringify({ version: 1, selected: 0, tabs: [tab(leaf('/missing', 'file'))] });
+  for (const action of ['split', 'select', 'save']) test(`${mode}: refused session survives idle suspend until a user ${action}`, async t => {
+    const { f } = setup(t), side = action === 'select' && Ed.splitWindow(f.sel, 'right');
+    const key = 'edwin:layout:session-local', original = JSON.stringify({ version: 1, selected: 0, tabs: [tab(leaf('/missing', 'file'))] });
     L.set('layout-restore-last-session', true); t.after(() => L.set('layout-restore-last-session', false));
     EdHost.storage.set(key, original); assert.equal(await Ed.layouts.start(), false);
     Ed.feedKey('<cmd:forward-char>', true); await Ed.whenIdle();
     EdHost.suspend(); assert.equal(EdHost.storage.get(key), original);
     if (action === 'save') call('layout-save', 'keep-this');
-    else { Ed.feedKey('<cmd:split-window-right>', true); await Ed.whenIdle(); }
+    else if (side) Ed.selectWindow(side); // A model pointer selection, outside command dispatch.
+    else call('split-window-right');
     EdHost.suspend();
     const saved = JSON.parse(EdHost.storage.get(key));
-    assert.equal(saved.tabs[0].root.split ?? null, action === 'split' ? 'h' : null);
+    assert.equal(saved.tabs[0].root.split ?? null, action === 'save' ? null : 'h');
+    assert.equal(saved.tabs[0].selected, action === 'select' ? 1 : 0);
     assert.equal(saved.version, 2);
   });
   test(`${mode}: a primary session labeled for a different source isn't overwritten on exit`, async t => {

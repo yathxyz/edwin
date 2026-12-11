@@ -815,6 +815,7 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   invalidateInputTarget();
   if (E.sel && E.sel.buffer) { E.sel.pt = E.sel.buffer.pt; globalThis.EdCursors?.park(E.sel); }
   E.sel = w;
+  Ed.layouts?.changed();
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
   globalThis.EdCursors?.activate(w);
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
@@ -875,6 +876,7 @@ function splitWindow(w: EdWindow | null, dir: string, size?: number) {
   const p = w.parent;
   if (p && p.dir === axis) { p.children.splice(p.children.indexOf(w) + 1, 0, nw); nw.parent = p; }
   else { const parent = w.parent; const sp = new Split(axis, [w, nw]); sp.parent = parent; if (!parent) E.root = sp; else parent.children[parent.children.indexOf(w)] = sp; }
+  Ed.layouts?.changed();
   return nw;
 }
 // Leave tombstones until traversal: a killed current slot still has an older
@@ -903,6 +905,7 @@ function deleteWindow(w: EdWindow | null, checkpoint = true) {
   if (p.children.length === 1) replaceNode(p, p.children[0]);
   if (w.el?.parentNode) { watchWindowDom(w.el, false); w.el.parentNode.removeChild(w.el); }
   if (E.sel === w) { const ws = windowList(); E.sel = null; selectWindow(ws[0]); }
+  Ed.layouts?.changed();
   return true;
 }
 function deleteOtherWindows(w: EdWindow | null) {
@@ -915,6 +918,7 @@ function deleteOtherWindows(w: EdWindow | null) {
     if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
   }
   w.parent = null; E.root = w; selectWindow(w);
+  Ed.layouts?.changed();
 }
 function viewStart(w: EdWindow) {
   const wrap = w._wrapStart;
@@ -6385,7 +6389,6 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   E.keepPrefix = false; E.keepMark = false; E.noUndo = false;
   if (E.depth === 0) L.S.resetStack();
   let layout = windowLayout(), failed = false;
-  const startingWindow = E.sel;
   let notice = layoutNotices.get(FS());
   let restoreRowGoal: (() => void) | undefined;
   let editedExcerptRevision: number | undefined;
@@ -6483,7 +6486,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (E.win?.restriction) E.win.pt = clampPoint(E.win, E.win.pt);
     try { L.resetOps(); L.runHook('post-command-hook'); } catch (e) { reportError(e); }
     const now = windowLayout(), published = layoutNotices.get(FS());
-    if (!failed && (now !== layout || startingWindow !== E.sel)) Ed.layouts?.changed();
+    if (!failed && now !== layout) Ed.layouts?.changed();
     if (now !== layout && (notice === published || now !== published?.layout))
       try { L.resetOps(); L.runHook('window-configuration-change-hook'); } catch (e) { reportError(e); }
     if (excerpt && excerpt.source.ver === editedExcerptRevision && excerpt.generation === selectionGeneration && E.current === b)
