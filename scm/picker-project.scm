@@ -1,6 +1,25 @@
 ;;; Project navigation and the combined command palette.
 ;;; A reader row is #(key label choice); a choice carries the kind and raw data.
 
+;;; The host owns the picker cursor and its raw path receipts. Present one raw
+;;; key per row in page order; the minibuffer escapes it only for display.
+(define (picker--path-names rows)
+  (vector-map (lambda (row)
+                (let* ((e (vector-ref row 2)) (name (vector-ref e 0)))
+                  (if (vector-ref e 2) (string-append name "/") name)))
+              rows))
+
+(define (picker--path-annotation e)
+  (if (vector-ref e 2) ""
+      (string-append (string-pad-left (file-size-display (vector-ref e 3)) 7)
+                     "  " (file-mtime-display (vector-ref e 5)))))
+
+;;; COMMON covers the query, not merely the visible page.
+(define (picker--path-tab field common sole? selected)
+  (cond (sole? common)
+        ((and (string-prefix? field common) (> (string-length common) (string-length field))) common)
+        (else selected)))
+
 (define (picker--visit-project-file file backend)
   (if (or (equal? backend "local") (equal? backend "served"))
       (%visit-listed-file file backend)

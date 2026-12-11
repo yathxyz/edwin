@@ -80,7 +80,7 @@
 
 (define-command (find-file filename #!optional background)
   "Visit FILENAME, or list it when it is a directory (dired). BACKGROUND leaves input available while opening the file."
-  (interactive (list (read-file-name "Find file: ") #t))
+  (interactive (list (read-file-name "Find file: " #t) #t))
   (let ((target (%resolve-visit-path filename background)))
     (if (pair? target)
         (%call-with-editor-io-or-defer

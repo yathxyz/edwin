@@ -200,7 +200,94 @@ fn filename(name: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
+pub(crate) fn dired_entry(path: &Path) -> io::Result<super::DiredRow> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let open = |flags| open_disk_file(path, OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags));
+    dired_row(open(FILE_FLAG_OPEN_REPARSE_POINT)?, || open(0))
+}
+
+fn dired_row(file: File, follow: impl FnOnce() -> io::Result<File>) -> io::Result<super::DiredRow> {
+    let m = file.metadata()?;
+    let kind = kind(&m);
+    let (target, referent) = if kind == "link" {
+        (link_target(&file), follow().and_then(|fd| file_info(&fd)).ok())
+    } else { (None, None) };
+    Ok(super::DiredRow { kind, revision: revision(&file_info(&file)?), size: m.len(),
+        mode: super::super::mode(&m), mtime: super::super::mtime_ms(&m), target,
+        dir: referent.as_ref().is_some_and(|r| r.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0),
+        referent: referent.as_ref().map(revision) })
+}
+
+fn kind(meta: &std::fs::Metadata) -> &'static str {
+    let ft = meta.file_type();
+    if ft.is_symlink() { "link" } else if ft.is_dir() { "dir" } else if ft.is_file() { "file" } else { "other" }
+}
+
+// Read the substitute name from the opened reparse point, not from its original
+// pathname (which may already refer to an unrelated directory). Both symlinks
+// and junctions store a counted UTF-16 name, relative to their PathBuffer.
+fn link_target(file: &File) -> Option<std::ffi::OsString> {
+    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_GET_REPARSE_POINT,
+        SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK}};
+    let mut buffer = [0u16; 8192]; // MAXIMUM_REPARSE_DATA_BUFFER_SIZE, in WCHARs
+    let mut bytes = 0;
+    if unsafe { DeviceIoControl(file.as_raw_handle(), FSCTL_GET_REPARSE_POINT, null(), 0, buffer.as_mut_ptr().cast(),
+        size_of_val(&buffer) as u32, &mut bytes, null_mut()) } == 0 { return None }
+    let data = buffer.get(..bytes as usize / 2)?;
+    let tag = u32::from(*data.first()?) | (u32::from(*data.get(1)?) << 16);
+    let base = match tag { IO_REPARSE_TAG_SYMLINK => 10, IO_REPARSE_TAG_MOUNT_POINT => 8, _ => return None };
+    let start = base + usize::from(*data.get(4)?) / 2;
+    let target = data.get(start..start + usize::from(*data.get(5)?) / 2)?;
+    let relative = tag == IO_REPARSE_TAG_SYMLINK && data.get(8)? & 1 != 0;
+    if !relative {
+        if let Some(dos) = target.strip_prefix(&[92, 63, 63, 92]) {
+            // Match read_link: remove the verbatim prefix only when normal Win32
+            // path resolution preserves the literal spelling of the target.
+            if target.len() < 260 {
+                let ordinary = match dos {
+                    [_, 58, 92, ..] => Some(std::ffi::OsString::from_wide(dos)),
+                    [85, 78, 67, 92, server @ ..] => {
+                        let mut unc = std::ffi::OsString::from(r"\\");
+                        unc.push(std::ffi::OsString::from_wide(server));
+                        Some(unc)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = ordinary {
+                    if std::path::absolute(&p).is_ok_and(|abs| abs.as_os_str() == p) { return Some(p) }
+                }
+            }
+            let mut path = std::ffi::OsString::from(r"\\?\");
+            path.push(std::ffi::OsString::from_wide(dos));
+            return Some(path);
+        }
+    }
+    Some(std::ffi::OsString::from_wide(target))
+}
+
 impl Dir {
+    pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(revision(&file_info(&self.file)?)) }
+    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+        Ok(revision(&file_info(&self.open_at(name, FILE_READ_ATTRIBUTES, false, FILE_OPEN_REPARSE_POINT)?)?))
+    }
+    pub(super) fn rename_listed(&self, name: &OsStr, expected: &str, dst: &Path) -> io::Result<()> {
+        let target = Dir::open(dst.parent().ok_or_else(super::changed)?)?;
+        let source = self.open_at(name, FILE_READ_ATTRIBUTES | DELETE, false, FILE_OPEN_REPARSE_POINT)?;
+        if revision(&file_info(&source)?) != expected { return Err(super::changed()) }
+        target.rename_handle(&source, dst.file_name().ok_or_else(super::changed)?, false)
+    }
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
+    }
+
+    pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+        let file = self.open_at(name, FILE_READ_ATTRIBUTES | FILE_TRAVERSE, false, FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE)?;
+        let info = file_info(&file)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return Err(Error::other("project directory changed")) }
+        Ok(Self { file, identity: file_id(&info) })
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let file = open_disk_file(path, OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
             .share_mode(SHARE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS))?;
@@ -252,11 +339,21 @@ impl Dir {
         }
     }
 
-    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn kind_at(&self, name: &OsStr, follow: bool) -> io::Result<&'static str> {
+        Ok(kind(&self.open_at(name, FILE_READ_ATTRIBUTES, false, if follow { 0 } else { FILE_OPEN_REPARSE_POINT })?.metadata()?))
+    }
+
+    pub(super) fn dired_row(&self, name: &OsStr) -> io::Result<super::DiredRow> {
+        let file = self.open_at(name, FILE_READ_ATTRIBUTES, false, FILE_OPEN_REPARSE_POINT)?;
+        dired_row(file, || self.open_at(name, FILE_READ_ATTRIBUTES, false, 0))
+    }
+
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr, Option<&'static str>) -> io::Result<bool>) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo};
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), FILE_LIST_DIRECTORY, SHARE, FILE_FLAG_BACKUP_SEMANTICS) };
-        if handle == INVALID_HANDLE_VALUE { return Err(Error::last_os_error()) }
-        let file = unsafe { File::from_raw_handle(handle) };
+        // ReOpenFile rejects directory handles even with FILE_FLAG_BACKUP_SEMANTICS.
+        // An empty NT name relative to the pin opens that same directory with its own
+        // enumeration cursor. Only callers that enumerate need FILE_LIST_DIRECTORY.
+        let file = self.open_at(OsStr::new(""), FILE_LIST_DIRECTORY, false, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)?;
         // Aligned storage for a page of variable-length directory entries.
         let mut page = [0u64; 2048];
         let mut class = FileIdBothDirectoryRestartInfo;
@@ -275,7 +372,11 @@ impl Dir {
                 let entry = unsafe { &*record.cast::<FILE_ID_BOTH_DIR_INFO>() };
                 let wide = unsafe { std::slice::from_raw_parts(
                     record.add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)).cast(), entry.FileNameLength as usize / 2) };
-                visit(&std::ffi::OsString::from_wide(wide))?;
+                let a = entry.FileAttributes;
+                let hint = if a & FILE_ATTRIBUTE_REPARSE_POINT != 0 { None }
+                    else if a & FILE_ATTRIBUTE_DIRECTORY != 0 { Some("dir") }
+                    else if a & FILE_ATTRIBUTE_DEVICE != 0 { Some("other") } else { Some("file") };
+                if !visit(&std::ffi::OsString::from_wide(wide), hint)? { return Ok(()) }
                 if entry.NextEntryOffset == 0 { break }
                 offset += entry.NextEntryOffset as usize;
             }
@@ -344,29 +445,34 @@ impl Stage {
     }
 
     pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+        // Never put a deny-all object at the public name, even for one syscall.
+        set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
+        self.final_dacl.verify(stage)?;
+        stage.sync_all()?;
+        parent.rename_handle(stage, dest, replacing)
+    }
+}
+
+impl Dir {
+    fn rename_handle(&self, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         let dest = filename(dest)?;
-        // FILE_RENAME_INFORMATION's trailing flexible array must fit the UTF-16 name, and the
-        // header still needs its normal alignment. NtSetInformationFile honors the root handle.
         let offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
         let length = (offset + size_of_val(dest.as_slice())).max(size_of::<FILE_RENAME_INFORMATION>());
         let mut buf = vec![0usize; length.div_ceil(size_of::<usize>())];
         let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         let mut status = IO_STATUS_BLOCK::default();
-        // Still exclusively open in the protected directory, with all bytes complete and
-        // approved. Never put a deny-all object at the public name, even for one syscall.
-        set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
-        self.final_dacl.verify(stage)?;
-        stage.sync_all()?;
         // SAFETY: the aligned buffer holds the struct and full counted name, both handles are live,
         // and the kernel borrows the buffers until this synchronous call returns.
         nt_result(unsafe {
             (*info).Anonymous.ReplaceIfExists = replacing;
-            (*info).RootDirectory = parent.file.as_raw_handle();
+            (*info).RootDirectory = self.file.as_raw_handle();
             (*info).FileNameLength = size_of_val(dest.as_slice()) as u32;
             std::ptr::copy_nonoverlapping(dest.as_ptr(), info.cast::<u8>().add(offset).cast(), dest.len());
             NtSetInformationFile(stage.as_raw_handle(), &mut status, info.cast(), length as u32, FileRenameInformation)
         })
     }
+}
+impl Stage {
 
     pub(super) fn discard(self, _parent: &Dir, stage: File) -> io::Result<()> {
         delete_on_close(&stage)?;

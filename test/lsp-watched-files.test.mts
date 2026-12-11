@@ -34,6 +34,13 @@ const directoryId = (d: string) => {
   if (!st.isDirectory()) throw new Error('Not a directory');
   return `${st.dev}:${st.ino}:${st.ctimeNs}`;
 };
+type Listed = { parentIdentity: string; entryRevision: string };
+const entryId = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.ctimeNs}`;
+function checkListedFile(p: string, guard: Listed) {
+  const st = fs.lstatSync(p, { bigint: true });
+  if (!st.isFile() || directoryId(path.dirname(p)) !== guard.parentIdentity || entryId(st) !== guard.entryRevision)
+    throw new Error('Listed file changed');
+}
 
 let exists = 0;
 const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(DIR, n));
@@ -50,9 +57,10 @@ host.files = {
   tree: {
     entry(p: string) {
       if (path.dirname(p) === BIG || path.dirname(p) === VAR) return { kind: 'file', size: 1, mtime: 0, mode: 0o644 };
-      let st: fs.Stats;
-      try { st = fs.lstatSync(p); } catch (e) { return null; }
-      return { kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777 };
+      let st: fs.BigIntStats;
+      try { st = fs.lstatSync(p, { bigint: true }); } catch (e) { return null; }
+      return { kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other', size: Number(st.size),
+        mtime: Number(st.mtimeMs), mode: Number(st.mode) & 0o7777, revision: entryId(st) };
     },
     /* BIG holds 10001 names that are not there, each read turning them by one: a listing cut at 10000 keeps
        another set of them every time */
@@ -60,8 +68,13 @@ host.files = {
     list(d: string) { return { names: this.names(d), identity: directoryId(d) }; },
     rename: (src: string, dst: string) => fs.renameSync(src, dst),
     copy: (src: string, dst: string) => fs.cpSync(src, dst, { recursive: true, force: false, errorOnExist: true }),
-    removeAt(dir: string, identity: string, name: string) {
-      if (directoryId(dir) !== identity) throw new Error('Listed directory changed');
+    preflight(op: string, p: string, dst: string | null, guard: Listed) {
+      if (op !== 'delete' || dst !== null) throw new Error('This watcher fixture supports only checked deletion');
+      checkListedFile(p, guard);
+    },
+    removeAt(dir: string, identity: string, name: string, _recursive: boolean, guard: Listed) {
+      if (identity !== guard.parentIdentity) throw new Error('Listed directory changed');
+      checkListedFile(path.join(dir, name), guard);
       fs.unlinkSync(path.join(dir, name));
       return { deleted: true, identity: directoryId(dir) };
     },

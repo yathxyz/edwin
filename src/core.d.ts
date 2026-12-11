@@ -1,4 +1,5 @@
 /// <reference path="./window-state.d.ts" />
+/// <reference path="./view-stream.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
 /// <reference path="./job-activity.d.ts" />
@@ -1295,10 +1296,13 @@ interface EdMiniOpts {
   /* the history list, or the kind whose history to use */
   history?: string[];
   kind?: string;
+  deferHistory?: boolean;
   /* no candidate selected at first */
   noIndex?: boolean;
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
+  /* A paged source can suspend an action on m.pending, or complete it itself. */
+  beforeAction?: (kind: EdMiniAction, candidates: string[]) => boolean | void;
   onExit?: () => void;
   /* Handle a key within this prompt, returning true to skip normal dispatch. */
   onKey?: (key: string) => boolean;
@@ -1670,13 +1674,17 @@ interface EdHooks {
   /* file-tree.ts: read a path with directory completion, or resolve a visit without starting it.
      The visit target is Dired's arguments, a backend-specific file opener or null for a normal visit. */
   readFileName?: EdFileNameReader | null;
+  cancelFileNameStart?: (frame: EdFrameState) => boolean;
   findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdFileTarget | Promise<EdFileTarget>) | null;
+  selectedFileTarget?: (selection: SchemeValue) => EdFileTarget | Promise<EdFileTarget>;
   /* The selected Dired directory, when it belongs to a browser store. */
   browserDirectory?: (b: EdBuffer) => string | undefined;
   remoteFiles?: EdRemoteFiles;
   /* edwinclient, the desktop program attached to edwind (native/js/main.ts): PATH is the notes directory or
-     under it, so its files are edwind's and not the program's own */
-  servedPath?: ((path: string) => boolean) | null;
+     under it, so its files are edwind's and not the program's own. CANONICAL is only for a
+     physical path already verified against its open descriptor; do not resolve it again. */
+  servedPath?: ((path: string, canonical?: true) => boolean) | null;
+  servedRoot?: string;
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
   recentVisits?: ((verify?: boolean) => string[]) | null;
@@ -1815,6 +1823,7 @@ interface EdApi {
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
   Store: {
+    revision(n: string): number;
     get(n: string): string | null;
     set(n: string, v: string, format?: EdFileFormat): boolean;
     del(n: string): void;
@@ -1985,7 +1994,6 @@ interface EdApi {
   refreshMini(): void;
   miniMove(d: number, cycle?: boolean): void;
   miniInsert(): void;
-  markUsed(m: EdMini, v: string): void;
   histories: Map<string, string[]>;
   historyFor(kind?: string): string[];
   prescient: EdPrescientState & { save: ((kind: string, key: string) => void) | null; bump(state: EdPrescientState, kind: string, key: string): void; limit: number };
@@ -2098,7 +2106,7 @@ interface EdApi {
   browserFilePath(name: string, buffer?: EdBuffer): string | null;
   fileStoreLabel(buffer: EdBuffer): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
-  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
+  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
@@ -2211,8 +2219,8 @@ interface EdProcApi {
   reviewedAiLaunchAvailable(): boolean;
   reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
-     stops the wait and direnv, unless QUIT is false */
-  envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
+     stops the wait and direnv, unless QUIT is false. CANCEL owns a private cancellable lookup. */
+  envFor(dir: string, opts?: EdEnvOptions): Promise<Record<string, string | null>>;
   projectTrusted(dir: string): boolean;
   requestProjectTrust(dir: string, command?: number): Promise<boolean>;
   toolFor(argv: string[], dir: string, opts?: { interactive?: boolean; quit?: boolean; requireTrust?: boolean }): Promise<{
@@ -2284,7 +2292,7 @@ interface EdSyncApi {
   buffers: Map<string, EdBuffer>;
   calls: Map<unknown, unknown>;
   start(opts?: { transport?: () => EdTransport; device?: string; cid?: string }): void;
-  open(id: string, opts?: { create?: boolean; boundedBytes?: number }): Promise<EdBuffer | null>;
+  open(id: string, opts?: { create?: boolean; boundedBytes?: number; incarnation?: string; register?: EdRegisterCancel }): Promise<EdBuffer | null>;
   visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
@@ -2337,18 +2345,35 @@ interface EdHostPage {
 /* A file system the user edits directly (native): NAME is a path, relative to the directory edwin started in. */
 /* What a name in a directory is, a final symbolic link not followed: target is a link's as written, and dir is
    set on a link that leads to a directory. mtime is in milliseconds, mode the permission bits. */
-interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean }
+interface EdFileEntry {
+  kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: boolean;
+  revision?: string; referent?: string; snapshot?: File; handle?: FileSystemHandle;
+}
+interface EdListedFile {
+  parentIdentity: string; entryRevision: string; referent?: string;
+  snapshot?: File;
+  handle?: FileSystemHandle; parentHandle?: FileSystemHandle; size?: number; mtime?: number;
+}
 interface EdDirectoryContext { dir: string; served: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdFileDeletion { deleted: boolean; identity: string }
-interface EdRemoteHit { name: string; line: number; col: number; text: string }
-type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
+type EdDiredOperation = 'copy' | 'rename' | 'delete';
+interface EdRemoteHit { name: string; line: number; col: number; text: string; revision: string }
+type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number; root?: string; rootIdentity?: string };
 type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
-type EdProjectPublish = (names: string[], count: number) => void;
+type EdProjectPublish = (names: string[], count: number, revisions?: string[]) => void;
+interface EdLocalReadGuard { revision: string; root?: string; rootIdentity?: string; listed?: { parent: string; entry: string } }
+interface EdListedRead {
+  snapshot?: File;
+  revision?: string; handle?: FileSystemHandle; parentIdentity?: string; parentHandle?: FileSystemHandle; size?: number; mtime?: number;
+  root?: { path: string; identity: string; handle?: FileSystemDirectoryHandle };
+}
 interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
+  pinDirectory(path: string): () => boolean;
   visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
+  visitListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, check: () => void): Promise<EdBuffer>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
   sameFile(a: string, b: string): Promise<boolean>;
@@ -2356,36 +2381,61 @@ interface EdRemoteFiles {
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
   writeRegion(path: string, b: EdBuffer, from: number, to: number): Promise<boolean>;
-  list(dir: string | null, background?: boolean, register?: (cancel: () => void) => void): Promise<{ dir: string; home: string; entries: EdRemoteEntry[]; truncated: boolean; identity: string }>;
+  list(dir: string | null, background?: boolean, register?: EdRegisterCancel, listed?: EdListedFile, query?: EdHostDirectoryQuery):
+    Promise<EdHostDirectoryListing & { index?: Pick<EdRemoteEntry, 'name' | 'kind' | 'dir'>[];
+      materialize?(names: string[], register?: EdRegisterCancel): Promise<EdRemoteEntry[]> }>;
+  probe?(dir: string, name: string, parent: boolean, register?: EdRegisterCancel): Promise<{ dir: string; identity: string; entry: EdRemoteEntry }>;
   projectFiles(dir: string, publish: EdProjectPublish, register: EdRegisterCancel): Promise<EdProjectInventory>;
   preview(path: string, register?: (cancel: () => void) => void): Promise<string | null>;
-  resolve(path: string): Promise<{ dir: boolean; name: string }>;
+  resolve(path: string, from?: string): Promise<{ dir: boolean; name: string }>;
+  preflight(op: EdDiredOperation, src: string, dst: string | null, listed: EdListedFile, register: EdRegisterCancel): Promise<void>;
   remove(path: string, recursive: boolean): Promise<boolean>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
-  rename(src: string, dst: string): Promise<unknown>;
-  copy(src: string, dst: string): Promise<unknown>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile, register?: EdRegisterCancel): Promise<EdFileDeletion>;
+  rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
+  copy(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
-  grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
+  grep(dir: string, pattern: string, publish: (rows: EdRemoteHit[]) => void, register: EdRegisterCancel): Promise<void>;
+  visitMatch(name: string, revision: string, register: EdRegisterCancel, check: () => void,
+    commit: (b: EdBuffer, notify: () => void) => void, root: string): Promise<EdBuffer>;
 }
+type EdFileTreeIndexEntry = Pick<EdRemoteEntry, 'name' | 'kind' | 'dir'>;
+interface EdTreeScanStatus { dir: string; identity: string; truncated: boolean }
+interface EdTreeScan extends EdTreeScanStatus {
+  index: EdFileTreeIndexEntry[]; version?: string;
+  materialize(names: string[], register?: EdRegisterCancel): Promise<EdRemoteEntry[]>;
+}
+interface EdTreeProbe { dir: string; identity: string; entry: EdFileEntry | null }
+type EdTreeReply<T, S> = (batch: T[] | null, status?: S, error?: string | null, truncated?: boolean) => void;
 /* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
    refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
 interface EdHostTree {
   windows?: boolean;
   entry(path: string): EdFileEntry | null;
-  names(dir: string): string[];
-  list(dir: string): { names: string[]; identity: string | null };
-  rename(src: string, dst: string): void;
-  copy(src: string, dst: string): void;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
+  scan?(dir: string, listed?: EdListedFile, spelling?: string, register?: EdRegisterCancel): Promise<EdTreeScan>;
+  probe?(dir: string, name: string, register?: EdRegisterCancel): Promise<EdTreeProbe>;
+  version?(dir: string, register?: EdRegisterCancel): Promise<string | undefined>;
+  mtime?(dir: string, register?: EdRegisterCancel): Promise<number | null>;
+  names(dir: string, limit?: number): string[];
+  list?(dir: string, listed?: EdListedFile, spelling?: string, limit?: number): { names: string[]; identity: string | null };
+  readListed?(path: string, expected: EdListedFile, register: EdRegisterCancel): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  preflight(op: EdDiredOperation, src: string, dst: string | null, listed: EdListedFile): void;
+  rename(src: string, dst: string, listed?: EdListedFile): void;
+  copy(src: string, dst: string, listed?: EdListedFile): void;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile): EdFileDeletion;
   mkdir(path: string): void;
 }
 type EdRegisterCancel = (cancel: () => void) => void;
 /* A child's events as its host delivers them: output and error text as they come, then its exit, once. */
 type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
+/* An open directory owned by this process backend, never a Scheme value. */
+interface EdCheckedCwd { path: string; id: number; valid(): boolean; close(): void }
+type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: never } |
+  { cancel: EdPromptCancel; checkedCwd: EdCheckedCwd; quit?: never };
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
   pinnedLaunches?: boolean;
+  openCwd?(path: string | null): EdCheckedCwd;
   environment?(key: string): string | null | undefined;
   executable?(path: string): string | null;
   spawn(argv: string[], opts: EdProcSpawnOptions, on: EdHostProcHandler): number;
@@ -2444,7 +2494,7 @@ type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string;
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
-  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
@@ -2463,7 +2513,7 @@ interface EdHostFiles {
   pathFromBytes?(bytes: Uint8Array): string | null;
   remove(name: string): void;
   list(): string[];
-  projectFiles?(root: string | null, publish: EdProjectPublish, register: EdRegisterCancel, discover?: boolean): Promise<EdProjectInventory | void>;
+  projectFiles?(root: string | null, publish: EdProjectPublish, register: EdRegisterCancel, discover?: boolean, checked?: boolean, excluded?: string): Promise<EdProjectInventory | void>;
   resolve(name: string): string;
   label(path: string): string;
   truename(name: string): string;
@@ -2478,25 +2528,37 @@ interface EdHostFiles {
   /* Directory operations; absent where the files are not a tree. */
   tree?: EdHostTree;
 }
+interface EdHostDirectoryQuery { order: 'dired' | 'picker'; limit: number }
+interface EdHostDirectoryPage {
+  count: number;
+  prefix: string;
+  names(offset: number, limit: number, register?: EdRegisterCancel): Promise<{ name: string; dir: boolean }[]>;
+  read(offset: number, limit: number, register?: EdRegisterCancel): Promise<EdRemoteEntry[]>;
+  offset(name: string, directory?: boolean): Promise<number>;
+}
 interface EdHostDirectoryListing {
   dir: string;
   home: string;
   entries: (EdFileEntry & { name: string })[];
   identity: string;
   truncated?: boolean;
+  page?: EdHostDirectoryPage;
 }
 /* The asynchronous file host: browser APIs acknowledge an actual disk write or transaction commit. */
 interface EdHostAsyncFiles {
   resolve(name: string): string;
+  checkTransferStore(src: string, dst: string): void;
   label(path: string): string;
-  read(path: string, maxBytes?: number): Promise<{ bytes: Uint8Array; revision: string } | null>;
+  read(path: string, maxBytes?: number, expected?: EdListedRead): Promise<{ bytes: Uint8Array; revision: string } | null>;
   write(path: string, bytes: Uint8Array): Promise<string>;
   entry(path: string): Promise<(EdFileEntry & { revision?: string }) | null>;
-  list(dir: string | null): Promise<EdHostDirectoryListing>;
+  list(dir: string | null, listed?: EdListedFile, snapshots?: boolean, query?: EdHostDirectoryQuery,
+    register?: EdRegisterCancel): Promise<EdHostDirectoryListing>;
   remove(path: string): Promise<void>;
-  removeAt(dir: string, identity: string, name: string, recursive: boolean): Promise<EdFileDeletion>;
-  rename(src: string, dst: string): Promise<void>;
-  copy(src: string, dst: string): Promise<void>;
+  preflight(op: EdDiredOperation, src: string, dst: string | null): Promise<void>;
+  removeAt(dir: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile): Promise<EdFileDeletion>;
+  rename(src: string, dst: string, listed?: EdListedFile): Promise<void>;
+  copy(src: string, dst: string, listed?: EdListedFile): Promise<void>;
   mkdir(path: string): Promise<void>;
   pick(kind: 'file' | 'directory'): Promise<string | null>;
   supportsPicker(kind: 'file' | 'directory'): boolean;
@@ -3305,8 +3367,8 @@ interface EdNatives extends EdNativeFileDecoder {
     [bytes: null, revision: null, error: string] |
     [bytes: null, revision: null, error: null, diskRevision: EdDiskMissingRevision] |
     [bytes: Uint8Array, revision: string, error: null, diskRevision: EdDiskFileRevision]
-  ) => void): number;
-  inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null) => void): number;
+  ) => void, revision?: string, root?: string, rootIdentity?: string, parent?: string, entry?: string): number;
+  inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null, revisions?: string[]) => void, checked?: boolean, excluded?: string): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
   withStorageLock(path: string, update: () => void): void;
@@ -3330,7 +3392,7 @@ interface EdNatives extends EdNativeFileDecoder {
   aiSha256(text: string): string;
   sameFile(a: string, b: string): boolean;
   realpath(path: string): string | null;
-  readDir(path: string): [name: string, dir: boolean][];
+  readDir(path: string, limit?: number): [name: string, dir: boolean][];
   remove(path: string): void;
   /* private (0700) unless MODE is given, which the umask narrows */
   mkdirs(path: string, mode?: number): void;
@@ -3338,10 +3400,16 @@ interface EdNatives extends EdNativeFileDecoder {
   lstat(path: string): EdFileEntry | null;
   /* True only on a definite not-found/not-a-directory error, without following a final link. */
   pathAbsent(path: string): boolean;
-  rename(src: string, dst: string): void;
-  copyTree(src: string, dst: string): void;
-  treeList(dir: string): { names: string[]; identity: string | null };
-  treeRemove(dir: string, identity: string, name: string, recursive: boolean): EdFileDeletion;
+  rename(src: string, dst: string, parent?: string, entry?: string): void;
+  copyTree(src: string, dst: string, parent?: string, entry?: string): void;
+  treeScan<T extends boolean>(dir: string, namesOnly: T, receive: EdTreeReply<T extends true ? string : EdFileTreeIndexEntry, EdTreeScanStatus>,
+    spelling?: string, parent?: string, entry?: string, referent?: string): number;
+  treeRows(dir: string, identity: string, names: string[], receive: EdTreeReply<EdRemoteEntry, null>,
+    spelling?: string, parent?: string, entry?: string, referent?: string): number;
+  treeProbe(dir: string, name: string, receive: EdTreeReply<never, EdTreeProbe>): number;
+  treeMtime(dir: string, receive: EdTreeReply<never, number | null>): number;
+  treePreflight(op: EdDiredOperation, src: string, dst: string | null, parent: string, entry: string): void;
+  treeRemove(dir: string, identity: string, name: string, recursive: boolean, entry?: string): EdFileDeletion;
   readStdin(): { text: string; invalidUtf8: boolean };
   programStart(program: string, args: string[], input: string | number | null, timeoutMs: number, sshGeneration?: number, outputFile?: string): number;
   programPoll(id: number, rawStdout?: boolean): (Omit<EdProgramResult, 'status'> & { status?: EdProgramResult['status']; stdoutBytes: number }) | null;
@@ -3384,6 +3452,9 @@ interface EdNatives extends EdNativeFileDecoder {
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
      process group (false when it is not running) */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
+  procOpenCwd?(path: string, canonical: string): number;
+  procCwdValid?(id: number): boolean;
+  procCloseCwd?(id: number): void;
   procPinsAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
@@ -3415,6 +3486,7 @@ interface EdNatives extends EdNativeFileDecoder {
 type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' | 'USR1' | 'USR2';
 interface EdProcSpawnOptions {
   cwd?: string;
+  cwdHandle?: number;
   pin?: { executable: string; cwd: string };
   env?: Record<string, string | null>;
   clearEnv?: boolean;
@@ -3638,7 +3710,9 @@ type EdFileTarget = EdDirectoryArgs | (() => EdBuffer | Promise<EdBuffer | false
 interface EdFileNameReader {
   (prompt: string, base?: string): Promise<string> | null;
   prepare(prompt: string, base?: string): {
-    initial?: Promise<EdFileTreeListing>;
-    read(first?: EdFileTreeListing): Promise<string>;
+    initial?: Promise<void>;
+    read(): Promise<string>;
+    selection?(): SchemeForeign | undefined;
+    close(): void;
   } | null;
 }

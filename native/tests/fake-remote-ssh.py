@@ -29,7 +29,7 @@ if dest == 'noagent':
 words = shlex.split(cmd)
 assert words[:5] == ['exec', 'python3', '-X', 'utf8', '-c'] and len(words) == 8
 request, op, path, *_ = json.loads(words[-2])
-assert Path(path).resolve().is_relative_to(root) or (op == 'list' and path == '/'), path
+assert Path(path).resolve().is_relative_to(root) or (op in ('list', 'list-index', 'list-rows') and path == '/'), path
 socket.touch(exist_ok=True)
 with (root / '.calls').open('a') as log:
     log.write(f'{op} {dest} {socket}\n')

@@ -2,7 +2,7 @@ use super::{Access, Entry, Meta};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
 use std::io::{self, Error, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -42,7 +42,64 @@ fn from_fd(fd: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn dired_row_at(fd: BorrowedFd<'_>, name: &OsStr) -> io::Result<super::DiredRow> {
+    use rustix::fs::{statat, readlinkat, AtFlags, FileType, Stat};
+    use std::os::unix::ffi::OsStringExt;
+    let name = c_name(name)?;
+    let st = statat(fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+    let ty = |st: &Stat| FileType::from_raw_mode(st.st_mode as _);
+    let kind = match ty(&st) {
+        FileType::Directory => "dir", FileType::RegularFile => "file", FileType::Symlink => "link", _ => "other",
+    };
+    let stamp = |st: &Stat| super::super::unix::listed_stamp_parts(
+        st.st_dev as u64, st.st_ino as u64, st.st_size as u64,
+        (st.st_mtime as i64, st.st_mtime_nsec as i64), (st.st_ctime as i64, st.st_ctime_nsec as i64), ty(st) == FileType::Directory);
+    let (target, referent) = if kind == "link" {
+        (readlinkat(fd, name.as_c_str(), Vec::new()).ok().map(|s| std::ffi::OsString::from_vec(s.into_bytes())),
+         statat(fd, name.as_c_str(), AtFlags::empty()).ok())
+    } else { (None, None) };
+    Ok(super::DiredRow { kind, revision: stamp(&st), size: st.st_size as u64, mode: (st.st_mode & 0o7777) as i32,
+        mtime: st.st_mtime as f64 * 1000.0 + (st.st_mtime_nsec / 1_000_000) as f64, target,
+        dir: referent.as_ref().is_some_and(|r| ty(r) == FileType::Directory), referent: referent.as_ref().map(stamp) })
+}
+
+pub(crate) fn dired_entry(path: &Path) -> io::Result<super::DiredRow> {
+    dired_row_at(rustix::fs::CWD, path.as_os_str())
+}
+
 impl Dir {
+    pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(super::super::dired_stamp(&self.file.metadata()?)) }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_EVTONLY | libc::O_SYMLINK;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+        let name = c_name(name)?;
+        // The metadata descriptor names the link itself, not its target.
+        let fd = from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
+        Ok(super::super::listed_revision(&fd.metadata()?))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn rename_listed(&self, name: &OsStr, _entry: &str, dst: &Path) -> io::Result<()> {
+        let (src, dst) = (c_name(name)?, c_name(dst.as_os_str())?);
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::renameatx_np(self.file.as_raw_fd(), src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_EXCL) } == 0 { return Ok(()) }
+        Err(Error::last_os_error())
+    }
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
+    }
+
+    pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let file = File::from(openat(&self.file, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let m = file.metadata()?;
+        Ok(Self { file, identity: format!("{}:{}", m.dev(), m.ino()) })
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let name = c_name(path.as_os_str())?;
         #[cfg(target_os = "linux")]
@@ -80,12 +137,32 @@ impl Dir {
         }
     }
 
-    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr) -> io::Result<()>) -> io::Result<()> {
+    fn kind(st: &libc::stat) -> &'static str {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => "dir", libc::S_IFLNK => "link", libc::S_IFREG => "file", _ => "other",
+        }
+    }
+
+    pub(super) fn kind_at(&self, name: &OsStr, follow: bool) -> io::Result<&'static str> {
+        Ok(Self::kind(&self.stat(&c_name(name)?, follow)?))
+    }
+
+    pub(super) fn dired_row(&self, name: &OsStr) -> io::Result<super::DiredRow> {
+        dired_row_at(self.file.as_fd(), name)
+    }
+
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr, Option<&'static str>) -> io::Result<bool>) -> io::Result<()> {
+        use rustix::fs::FileType;
         // Opening "." grants read access separately from the ordinary search-only parent pin.
         let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
             rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
         for entry in rustix::fs::Dir::new(fd)? {
-            visit(OsStr::from_bytes(entry?.file_name().to_bytes()))?;
+            let entry = entry?;
+            let kind = match entry.file_type() {
+                FileType::Directory => Some("dir"), FileType::Symlink => Some("link"), FileType::RegularFile => Some("file"),
+                FileType::Unknown => None, _ => Some("other"),
+            };
+            if !visit(OsStr::from_bytes(entry.file_name().to_bytes()), kind)? { break }
         }
         Ok(())
     }

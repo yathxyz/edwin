@@ -10,11 +10,17 @@ interface UndoNode<T> {
   edits: number;
 }
 interface UndoNodeInfo { id: number; parent: number | null; preferred: number | null; at: number }
+interface UndoMetadataCursor {
+  current: number;
+  next(): UndoNodeInfo | null;
+  valid(): boolean;
+}
 interface UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
   get(id: number): UndoNode<T>;
   nodes(): UndoNodeInfo[];
+  entries(attached: () => boolean): UndoMetadataCursor;
   append(data: T): UndoNode<T>;
   move(node: UndoNode<T>): void;
   path(to: UndoNode<T>): { up: UndoNode<T>[]; down: UndoNode<T>[] };
@@ -22,6 +28,7 @@ interface UndoTree<T> {
 }
 interface HistoryAccess {
   nodes(b: EdBuffer): UndoNodeInfo[];
+  entries(b: EdBuffer): UndoMetadataCursor;
   current(b: EdBuffer): number;
   text(b: EdBuffer, id: number): Promise<string>;
   checkout(b: EdBuffer, id: number, abort?: { readonly aborted: boolean }): void | Promise<void>;
@@ -35,6 +42,7 @@ declare var EdUndoTree: new <T>(data: T, forgetEdge: (data: T) => void) => UndoT
 'use strict';
 let next = 0;
 const STATES = 501, EDITS = 4096, UNITS = 4 * 1024 * 1024;
+const info = (n: UndoNode<unknown>): UndoNodeInfo => ({ id: n.id, parent: n.parent?.id ?? null, preferred: n.preferred?.id ?? null, at: n.at });
 class Tree<T> implements UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
@@ -52,7 +60,15 @@ class Tree<T> implements UndoTree<T> {
     return n;
   }
   get(id: number) { return this.index.get(id) ?? L.signal('user-error', 'Undo state is no longer available') as never; }
-  nodes() { return Array.from(this.index.values(), n => ({ id: n.id, parent: n.parent?.id ?? null, preferred: n.preferred?.id ?? null, at: n.at })); }
+  nodes() { return Array.from(this.index.values(), info); }
+  entries(attached: () => boolean): UndoMetadataCursor {
+    const it = this.index.values(), head = this.current;
+    return {
+      current: head.id,
+      valid: () => this.current === head && attached(),
+      next() { const n = it.next(); return n.done ? null : info(n.value); },
+    };
+  }
   append(data: T) {
     const n = this.make(this.current, data);
     this.current.children.push(n);

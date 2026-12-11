@@ -397,6 +397,61 @@ for (const mode of ['direct', 'gen'] as const) test(`saved layouts and chooser-t
   assert.equal(await serverText(id), contents);
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`view page cannot publish across a daemon disconnect (${mode})`, { timeout: 20000 }, async t => {
+  const contents = 'previous complete report\n', id = note(`stream-${mode}.txt`, contents);
+  const attach = async (device: string) => {
+    const { Ed: core, L: scheme } = freshFrame(mode);
+    await core.bootServed({ device, transport: transport(dir.cfg.socket) });
+    t.after(() => core.sync.shutdown());
+    const subject = await core.sync.open(id);
+    const f = core.makeFrame(null, { buffer: subject, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    t.after(() => f.destroy());
+    const stream = scheme.call('view-stream-open', [subject, [scheme.intern('history')]]);
+    return { core, scheme, subject, stream };
+  };
+  const a = await attach('stream-a'), b = await attach('stream-b');
+  assert.throws(() => b.scheme.call('view-stream-close!', [a.stream]));
+  const folder = path.join(dir.dirs.notes, `listing-${mode}`);
+  fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, 'before'), '');
+  const call = (name: string, ...args: unknown[]) => a.core.callWithEditorIO(a.scheme.intern(name), args);
+  await call('dired', folder.replace(/\\/g, '/'));
+  const listing = a.core.E.current, owner = a.core.E.frame;
+  assert.match(listing.text, /before/);
+  fs.writeFileSync(path.join(folder, 'after'), '');
+  // Hold a real directory page between the RPC reply and its Scheme renderer.
+  const factory = a.core.directoryView;
+  let gate = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+  a.core.directoryView = (...args: unknown[]) => {
+    const source = factory(...args), read = source.read.bind(source);
+    source.read = async (...args: unknown[]) => { const page = await read(...args); ready.resolve(); await gate.promise; return page; };
+    return source;
+  };
+  // Another local frame shares this daemon connection and command runtime.
+  const refresh = call('dired-revert');
+  await ready.promise;
+  const sibling = a.core.makeFrame(null, { buffer: a.subject, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => sibling.destroy());
+  a.core.selectFrame(sibling);
+  gate.resolve(); await refresh;
+  assert.match(listing.text, /after/);
+  assert.equal(a.core.E.frame, sibling); assert.equal(sibling.sel.buffer, a.subject);
+  a.core.selectFrame(owner);
+  const prior = [listing.text, listing.ver, listing.pt];
+  fs.writeFileSync(path.join(folder, 'not-published'), '');
+  gate = Promise.withResolvers<void>(); ready = Promise.withResolvers<void>();
+  const pending = call('dired-revert');
+  const refused = assert.rejects(pending);
+  await ready.promise; a.core.sync.shutdown();
+  try { await refused; } finally { gate.resolve(); }
+  await a.core.whenIdle();
+  assert.equal(a.core.E.current, listing); assert.deepEqual([listing.text, listing.ver, listing.pt], prior);
+  assert.equal(a.subject.text, contents); assert.equal(b.subject.text, contents);
+  const peer = await b.core.callWithEditorIO(b.scheme.get('view-stream-next'), [b.stream, 8, 2]);
+  assert.ok(peer[0].length > 0, 'the other client can still page the shared history');
+  b.scheme.call('view-stream-close!', [b.stream]);
+  assert.equal(await serverText(id), contents);
+});
+
 test('a disconnected restore keeps the unsaved replica of the same daemon and ID', async () => {
   const id = note('layout-offline.md', 'disk\n');
   const { Ed: core, L: l } = freshFrame();

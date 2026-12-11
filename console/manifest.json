@@ -63,6 +63,7 @@
   "src/history-view.js",
   "src/window-tabs.js",
   "src/frame-layout.js",
+  "src/view-stream.js",
   "src/window-layouts.js",
   "src/display.js",
   "src/side-diff-algorithm.js",

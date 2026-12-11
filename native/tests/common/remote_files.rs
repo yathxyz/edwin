@@ -444,6 +444,34 @@ fn ssh_layout_reuses_only_live_exact_paths_without_asking_or_reading() {
 }
 
 #[test]
+fn ssh_grep_revalidates_a_live_buffer_reused_by_layout_restore() {
+    let f = Fixture::new("ssh-layout-grep");
+    fs::write(f.file("local.txt"), "local tab\n").unwrap();
+    std::os::unix::fs::symlink("repo", f.0.join("alias")).unwrap();
+    let name = format!("/ssh:fake:{}/alias/result.txt", f.0.display());
+    fs::write(f.file("result.txt"), "original remote text\n").unwrap();
+    let mut t = f.start(&["repo/local.txt"]);
+    t.ready().wait_for(0, b"local tab");
+    ex(&mut t, &format!("tabnew {name}"), "original remote text");
+    t.keys(":(layout-save \"hits\")\r");
+    t.wait_until("saved layout", |_| fs::metadata(f.0.join("state/edwin/layouts/layout-hits.json")).ok());
+    ex(&mut t, "tabclose", "local tab");
+
+    fs::write(f.file("replacement"), "new grep needle\n").unwrap();
+    fs::rename(f.file("replacement"), f.file("result.txt")).unwrap();
+    let reads = f.calls("read ").len();
+    ex(&mut t, "(layout-restore \"hits\")", "original remote text");
+    assert_eq!(f.calls("read ").len(), reads, "layout restore must not consult SSH");
+
+    t.keys_until(" pg", b"Find regexp");
+    t.keys_until("needle\r", b"Match:");
+    t.keys_until("\r", b"Project match is stale");
+    assert_eq!(f.calls("read ").len(), reads + 1, "a grep visit must check the remote revision even for a live buffer");
+    ex(&mut t, &format!("(and (string=? (buffer-file-name) {name:?}) (string=? (buffer-string) \"original remote text\\n\"))"), "#t");
+    assert_eq!(t.keys(":q!\r").exit(), 0);
+}
+
+#[test]
 fn ssh_helper_fault_injections() {
     let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/remote-helper-test.py");
     let out = std::process::Command::new("python3").arg(test).output().unwrap();

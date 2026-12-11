@@ -58,6 +58,7 @@ test('local shell commands do not run from SSH buffers or pipe their text to a l
   const b = fresh('remote text\n'), remote = '/ssh:host:/project', n = proc.calls.length;
   Ed.hooks.remoteFiles = {
     isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote,
+    pinDirectory: () => () => true,
     list: async (dir: string) => ({ dir, home: '', entries: [] }),
   };
   const denied = (e: unknown) => isProcErr(e) && /SSH directory/.test(Ed.errorText(e));

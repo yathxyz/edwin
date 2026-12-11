@@ -58,6 +58,58 @@ class RemoteHelper(unittest.TestCase):
         self.assertTrue(all(0 < len(frame[2]) <= self.helper['SEARCH_BATCH'] for frame in frames))
         return [name for frame in frames for name in frame[2]], status
 
+    def test_directory_scan_counts_raw_entries_not_just_successful_stats(self):
+        # A disappearing entry still consumes enumeration work.
+        observed = []
+        def listing(_fd):
+            def entries():
+                for n in range(10003):
+                    observed.append(n)
+                    yield SimpleNamespace(name=str(n))
+            return nullcontext(entries())
+        self.helper.update(request_id='test', op='list', path=str(self.root), args=[],
+                           listed_entry=lambda *_: (_ for _ in ()).throw(FileNotFoundError()))
+        output = io.StringIO()
+        with patch.object(os, 'scandir', listing), redirect_stdout(output):
+            self.helper['main']()
+        self.assertTrue(json.loads(output.getvalue())[2]['truncated'])
+        self.assertEqual(len(observed), 10001)
+
+    def test_directory_stream_only_stats_the_requested_page(self):
+        for name in ('alpha', 'beta', 'gamma'):
+            (self.root / name).write_bytes(b'abc')
+        self.helper.update(request_id='test', path=str(self.root), supervise_search=lambda fn: fn())
+        def request(op, args):
+            output = io.StringIO()
+            self.helper.update(op=op, args=args)
+            with redirect_stdout(output):
+                self.helper['main']()
+            frames = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertTrue(all(f[:2] == ['test', op] for f in frames))
+            return [r for f in frames[:-1] for r in f[2]], frames[-1][2]
+        with patch.dict(self.helper, listed_entry=lambda *_: self.fail('materialized metadata past the page')):
+            keys, status = request('list-index', [])
+        self.assertEqual(sorted(k[0] for k in keys), ['alpha', 'beta', 'gamma'])
+        with patch.object(os, 'scandir', side_effect=AssertionError('re-enumerated directory to read one row')):
+            rows, final = request('list-rows', [status['identity'], ['beta']])
+        self.assertEqual([(r['name'], r['size']) for r in rows], [('beta', 3)])
+        self.assertEqual(status['identity'], final['identity'])
+        (self.root / 'new').touch()
+        with self.assertRaisesRegex(ValueError, 'directory changed'):
+            request('list-rows', [status['identity'], ['beta']])
+
+    def test_listed_read_refuses_other_referent_before_header(self):
+        self.path.write_bytes(b'fixture')
+        st = self.path.stat()
+        parent = self.root.stat()
+        guard = dict(parentIdentity=f'{parent.st_dev}:{parent.st_ino}:{parent.st_ctime_ns}',
+                     entryRevision=f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}', referent='other-object')
+        self.helper.update(request_id='test', op='read', path=str(self.path), args=[guard])
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(ValueError, 'Listed directory changed'):
+            self.helper['main']()
+        self.assertEqual(output.getvalue(), '')
+
     def test_staged_upload_waits_for_commit_and_rejects_extra_bytes(self):
         backup = self.root / 'data~'
         for marker in (b'', b'!extra', b'!'):
@@ -407,6 +459,47 @@ supervise_search(busy, 0.5)
             ('UTF-8 BOM', 2, 2, '🐈café'),
         ])
 
+    def test_grep_alias_receipt_checks_open_file_before_sending_bytes(self):
+        project = self.root / 'project'
+        project.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(project, target_is_directory=True)
+        item = project / 'item'
+        item.write_text('fixture needle')
+        def run(op, path, *args):
+            cmd = json.dumps(['test', op, str(path), *args])
+            # Run the worker directly: a subprocess owns its cwd; no SSH connection.
+            script = "__name__ = 'test'\n" + source + "\nsupervise_search = lambda fn: fn()\nmain_args()\nmain()\n"
+            return subprocess.run([sys.executable, '-c', script, cmd, '0'], capture_output=True)
+        search = run('grep', alias, 'needle')
+        self.assertEqual(search.returncode, 0, search.stderr)
+        hit, = json.loads(search.stdout.splitlines()[0])[2]
+        self.assertEqual(hit['name'], 'item')
+        args = (str(alias), hit['root'], hit['revision'])
+        visit = run('read', alias / hit['name'], *args)
+        self.assertEqual(visit.returncode, 0, visit.stderr)
+        self.assertEqual(visit.stdout.split(b'\n', 1)[1], b'fixture needle')
+        # Refuse synthetic obsolete root and file identities before sending any header or payload.
+        for key, token in [('obsolete', hit['revision']), (hit['root'], 'obsolete')]:
+            stale = run('read', alias / 'item', str(alias), key, token)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertEqual(stale.stdout, b'')
+
+    def test_inventory_identity_is_checked_before_search_reads(self):
+        self.path.write_bytes(b'fixture needle')
+        fstat = os.fstat
+        def opened_stat(fd):
+            st = fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return st
+            return SimpleNamespace(**{key: getattr(st, key) for key in dir(st) if key.startswith('st_') and key != 'st_ino'},
+                                   st_ino=st.st_ino + 1)
+        with patch.object(os, 'fstat', side_effect=opened_stat), self.path.open('rb', buffering=0) as f:
+            with patch.object(self.helper['Entry'], 'regular', lambda *a, **k: nullcontext(f)):
+                hits = list(self.helper['grep'](str(self.root), 'needle', {}))
+            self.assertEqual(f.tell(), 0, 'a different opened incarnation must not be read')
+            self.assertEqual(hits, [])
+
     def test_grep_limits_reads_even_when_a_file_grows(self):
         status = dict(truncated=False, skippedDirs=0)
         grep = self.helper['grep']
@@ -415,8 +508,8 @@ supervise_search(busy, 0.5)
         too_big.write_bytes(b'needle!\n' + b'a' * 100)
         os.mkfifo(self.root / 'pipe')
         with patch.dict(self.helper, GREP_FILE_BYTES=8):
-            self.assertEqual(list(grep(str(self.root), 'needle', status)),
-                             [dict(name=str(self.path), line=1, col=0, text='needle!')])
+            hit, = grep(str(self.root), 'needle', status)
+            self.assertEqual((hit['name'], hit['text'], hit['revision']), (self.path.name, 'needle!', self.version()))
             # Expose only a bounded extra byte if the file grows after fstat.
             too_big.write_bytes(b'needle!\n')
             real_fstat = os.fstat
@@ -428,10 +521,10 @@ supervise_search(busy, 0.5)
                             out.write(b'a' * 100)
                     return st
 
-                entry = SimpleNamespace(regular=lambda **_: nullcontext(f))
-                with patch.dict(self.helper, Entry=lambda *_: entry), \
-                        patch.object(os, 'fstat', side_effect=grow_after_stat):
-                    self.assertEqual(list(self.helper['grep_file'](None, too_big.name, str(too_big), re.compile('needle'))), [])
+                entry = SimpleNamespace(regular=lambda **_: nullcontext(f), token=lambda _: 'expected', info=lambda: None)
+                with patch.object(os, 'fstat', side_effect=grow_after_stat):
+                    self.assertEqual(list(self.helper['grep_file'](entry, too_big.name, re.compile('needle'),
+                                                                 'expected', 'root', nullcontext(entry))), [])
                 self.assertEqual(f.tell(), 9)
 
     def test_16_filesystem_without_extended_attributes_still_saves(self):

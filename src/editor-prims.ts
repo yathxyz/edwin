@@ -1416,7 +1416,7 @@ blockingEditorPrimitive('read-minibuffer-string', 'PROMPT [INITIAL [ON-CHANGE [H
     return origin ? result.then(text => origin.live() ? text : signal('search-stale', 'Search window or buffer changed')) : result;
   });
 blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [INITIAL [OPTIONS]]]]',
-  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), include-history (prepend accepted inputs for that kind), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
+  'Read a choice in the minibuffer. TABLE may be a list, vector, hash table, or thunk returning one. OPTIONS is an alist: kind (history and ranking), include-history (prepend accepted inputs for that kind), defer-history (record later with %record-completion!), default, label, annotate, order (ranked, source or unfiltered), incremental, on-select (key or #f, input), and on-exit (accepted input or #f if aborted). C-g quits.',
   ([prompt, table, predicate, require, initial, options]) => {
     const pred = L.absent(predicate) ? null : L.toFn(predicate);
     const snapshot = typeof table === 'function' ? L.apply(table, []) : table;
@@ -1435,6 +1435,7 @@ blockingEditorPrimitive('completing-read', 'PROMPT TABLE [PREDICATE [REQUIRE [IN
       switch (entry.car.name) {
         case 'kind': opts.kind = str(value); opts.history = undefined; break;
         case 'include-history': includeHistory = truthy(value); break;
+        case 'defer-history': opts.deferHistory = truthy(value); break;
         case 'default': opts.def = str(value); break;
         case 'label': { const fn = L.toFn(value); opts.label = key => str(L.apply(fn, [key])); break; }
         case 'annotate': { const fn = L.toFn(value); opts.annotate = key => str(L.apply(fn, [key])); break; }
@@ -1929,9 +1930,9 @@ Ed.beginFileVisit = (display, background) => {
   };
 };
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
-function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
+function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null;
 function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | Promise<EdBuffer> | null;
-function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | string | null, background = false, coding?: EdFileCoding, listed = false) {
+function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background = false, coding?: EdFileCoding, listed = false) {
   const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
   function useExisting(b: EdBuffer, show: boolean) {
     if (show) {
@@ -2012,11 +2013,11 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     });
     return null;
   }
-  let content: EdDecodedFile | EdLocalDiskRead | EdLocalMissingFileSnapshot | string | null, stamp: string | null | undefined;
+  let content: EdDecodedFile | EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFileSnapshot | string | null, stamp: string | null | undefined;
   try {
     if (!read && files?.readWithRevision) content = files.readWithRevision(file, coding);
     else {
-      stamp = diskStamp(file);
+      if (!listed) stamp = diskStamp(file);
       content = read ? read(file) : files?.readDisk ? files.readDisk(file, coding)
         : Ed.Store.get(file) ?? (files ? null : shippedConfig(name));
     }
@@ -2047,14 +2048,17 @@ const readStoredFileName = (prompt: string) => {
   return Ed.readMini(prompt, '', () => files, { kind: 'file', annotate: Ed.annotateFile, label: Stack.displayPath, listOrder: true });
 };
 const readFileName = (prompt: string) => Ed.hooks.readFileName?.(prompt) ?? readStoredFileName(prompt);
-const readFileNameProc = D<SchemeProcedure>('read-file-name', 'PROMPT', 'Read a path using the current file backend and its directory completion.', () => cannotBlock('read-file-name'));
-readFileNameProc.gen = function* ([arg]) {
+const readFileNameProc = D<SchemeProcedure>('read-file-name', 'PROMPT [FOR-VISIT?]', 'Read a path. For a visit, retain the authority of a selected entry.', () => cannotBlock('read-file-name'));
+readFileNameProc.gen = function* ([arg, forVisit]) {
   if (!L.S.canSuspendHere()) return cannotBlock('read-file-name');
   const prompt = str(arg), plan = Ed.hooks.readFileName?.prepare(prompt);
   if (!plan) return (yield new L.S.Block(readStoredFileName(prompt), 'read-file-name')) as string;
   // The pending listing must not install a recursive prompt after the wait was interrupted.
-  const first = plan.initial ? (yield new L.S.Block(plan.initial, 'read-file-name')) as EdFileTreeListing : undefined;
-  return (yield new L.S.Block(plan.read(first), 'read-file-name')) as string;
+  try {
+    if (plan.initial) yield new L.S.Block(plan.initial, 'read-file-name');
+    const text = (yield new L.S.Block(plan.read(), 'read-file-name')) as string;
+    return forVisit === true && plan.selection?.() || text;
+  } finally { plan.close(); }
 };
 function resolveVisitPath(name: string, background: boolean) {
   if (!name) return signal('user-error', 'No file name given');
@@ -2073,7 +2077,7 @@ function schemeVisitTarget(target: EdFileTarget | undefined): SchemeValue {
   return open;
 }
 D('%resolve-visit-path', 'PATH BACKGROUND', 'Resolve PATH on the current file backend. Return Dired arguments, an alternate visit procedure, #f, or (pending . PROMISE) of one of these.', ([name, background]) => {
-  const r = resolveVisitPath(str(name), truthy(background));
+  const r = typeof name === 'string' ? resolveVisitPath(name, truthy(background)) : Ed.hooks.selectedFileTarget?.(name);
   // A queued Scheme continuation might not be running when the lookup fails.
   if (r instanceof Promise) {
     const pending = r.then(schemeVisitTarget);

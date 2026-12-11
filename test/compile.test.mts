@@ -143,6 +143,7 @@ test('compile and local grep refuse SSH file, Dired, run and explicit directorie
   const b = E.current, remote = '/ssh:host:/project', n = proc.calls.length, accesses: string[] = [];
   Ed.hooks.remoteFiles = {
     isPath: (p: string | null) => p?.startsWith('/ssh:'), parent: () => remote,
+    pinDirectory: () => () => true,
     list: async (dir: string) => ({ dir, home: '', entries: [] }),
   };
   host.files = {

@@ -73,13 +73,19 @@ const writeToken = (meta: unknown): meta is { token: string } => !!meta && typeo
 
 const SSH_HEADER_LIMIT = 64 << 10;
 const SEARCH_FRAME = 16 << 10, SEARCH_BATCH = 64, SEARCH_LIMIT = 5000;
+const DIRECTORY_LIMIT = 10000;
+const directoryOp = (op: string) => op === 'list-index' || op === 'list-rows';
 const searchPath = (name: unknown): name is string =>
   typeof name === 'string' && name.startsWith('/') && !/[\0\ud800-\udc7f\udd00-\udfff]/u.test(name);
 
 function searchReader(id: string, op: string, receive: (rows: unknown[], count: number) => void, ctx: EdJobContext) {
-  let tail = '', count = 0, status: EdProjectInventory | undefined;
+  const limit = op === 'list-index' ? DIRECTORY_LIMIT : op === 'list-rows' ? SEARCH_BATCH : SEARCH_LIMIT;
+  let tail = '', count = 0, wire = 0, status: EdProjectInventory | undefined;
   return {
     push(text: string) {
+      // The helper ASCII-escapes JSON, so units here are wire bytes, even for
+      // non-ASCII names. Reserve one (separately bounded) final status frame.
+      if (directoryOp(op) && ((wire += text.length) > (8 << 20) + SEARCH_FRAME || /[^\x00-\x7f]/.test(text))) return false;
       for (let at = 0; at < text.length && !ctx.cancelled;) {
         const cut = text.indexOf('\n', at), end = cut < 0 ? text.length : cut;
         if (status || tail.length + end - at >= SEARCH_FRAME) return false;
@@ -89,13 +95,17 @@ function searchReader(id: string, op: string, receive: (rows: unknown[], count: 
         tail = '';
         at = cut + 1;
         if (Array.isArray(meta)) {
-          if (!meta.length || meta.length > SEARCH_BATCH || count + meta.length > SEARCH_LIMIT) return false;
+          if (!meta.length || meta.length > SEARCH_BATCH || count + meta.length > limit) return false;
           count += meta.length;
           receive(meta, count);
         } else if (meta && typeof meta === 'object' && 'truncated' in meta && typeof meta.truncated === 'boolean' &&
             'skippedNames' in meta && typeof meta.skippedNames === 'number' && Number.isSafeInteger(meta.skippedNames) && meta.skippedNames >= 0 &&
             'skippedDirs' in meta && typeof meta.skippedDirs === 'number' && Number.isSafeInteger(meta.skippedDirs) && meta.skippedDirs >= 0) {
           status = { truncated: meta.truncated, skippedNames: meta.skippedNames, skippedDirs: meta.skippedDirs };
+          if (directoryOp(op)) {
+            if (!('dir' in meta) || !('identity' in meta)) return false;
+            Object.assign(status, { dir: meta.dir, identity: meta.identity });
+          }
         } else return false;
       }
       return true;
@@ -107,14 +117,16 @@ function searchReader(id: string, op: string, receive: (rows: unknown[], count: 
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
 function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
-    retry = false, receive?: (rows: unknown[], count: number) => void): Promise<{ meta: T; data?: Uint8Array }> {
+    retry = false, receive?: (rows: unknown[], count: number) => void, check?: () => void): Promise<{ meta: T; data?: Uint8Array }> {
   const a = address(name), c = connection(a);
-  const supervised = op === 'grep' || op === 'project-files';
+  const supervised = op === 'grep' || op === 'project-files' || directoryOp(op);
   const raw = op === 'read' || op === 'preview';
   const stagedWrite = op === 'write' || op === 'auto-save';
+  const listedMutation = (op === 'copy' || op === 'rename') && args.length > 1 || op === 'remove-at' && args.length > 3;
   let stop: (() => void) | undefined, lastProgress = -Infinity, received = 0;
   const run = async () => {
     ctx.throwIfCancelled();
+    check?.(); // The previous request on this authority may have disconnected while this one waited.
     ctx.progress({ message: input === null ? 'Connecting over SSH' : 'Sending over SSH' });
     if (helper === undefined) {
       N.load('native/remote-helper');
@@ -172,10 +184,12 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       const failed = r.status !== 'exited' || r.code !== 0;
       const failure = failed ? r.stderr.trim() || r.error || (disconnected ? 'SSH disconnected' : r.status) : '';
       const invalid = () => {
+        if (listedMutation) return signal('file-outcome-unknown', `SSH ${op} was not acknowledged: ${failure || 'invalid or missing reply'}`);
         if (!r.sshCommitSent) return signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
         const msg = `SSH save outcome unknown for ${printable(name)}; verify the file before retrying (${failed ? failure : 'invalid or missing acknowledgement'})`;
         return signal('file-error', msg);
       };
+      if (listedMutation && (disconnected || r.status === 'timeout' || r.status === 'cancelled')) return invalid();
       if (!r.sshCommitSent) {
         ctx.throwIfCancelled();
         if (streamFailure) throw streamFailure.error;
@@ -188,8 +202,8 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
         if (r.status === 'timeout') return signal('file-error', `SSH ${a.dest} timed out`);
         if (failed) return signal('file-error', `SSH ${op} ${printable(name)}: ${failure}`);
       }
-      if (r.stdoutTruncated) return r.sshCommitSent ? invalid() : signal('file-error', 'Remote output exceeds 64 MiB');
-      if (r.stdoutInvalidUtf8) return r.sshCommitSent ? invalid() : signal('file-error', `SSH ${op} returned non-UTF-8 text`);
+      if (r.stdoutTruncated) return r.sshCommitSent || listedMutation ? invalid() : signal('file-error', 'Remote output exceeds 64 MiB');
+      if (r.stdoutInvalidUtf8) return r.sshCommitSent || listedMutation ? invalid() : signal('file-error', `SSH ${op} returned non-UTF-8 text`);
       if (search) return search.result === undefined ? invalid() : { meta: search.result as T };
       const chunks = r.stdoutChunks ?? [];
       const limit = op === 'list' ? 64 << 20 : SSH_HEADER_LIMIT;
@@ -254,8 +268,8 @@ function describe<T>(name: string, op: string, args: unknown[] = [], background 
 }
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
-async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State) {
-  const { meta, data } = await request<ReadHeader>(ctx, name, 'read');
+async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State, args?: unknown[], check?: () => void) {
+  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', args, null, false, undefined, check);
   coding ??= meta.token !== null && meta.token === known?.token ? known.readCoding : undefined;
   try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, coding }; }
   catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
@@ -298,25 +312,40 @@ function use(b: EdBuffer, name: string, { token, coding }: { token: Version; cod
   states.set(b, s);
   return s;
 }
-async function open(name: string, display: boolean, background: boolean) {
+async function open(name: string, display: boolean, background: boolean,
+    checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
+      { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void })) {
+  const match = checked && 'revision' in checked ? checked : undefined;
   const destination = Ed.beginFileVisit(display, background);
   const existing = () => E.buffers.find(b => b.file === name && states.has(b));
   const useExisting = (b: EdBuffer) => {
     if (destination.current()) { Ed.setWindowBuffer(b); const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
-    H.visited?.(b, name, false);
+    const notify = () => { H.visited?.(b, name, false); };
+    if (match) match.commit(b, notify); else notify();
     return b;
   };
   const before = existing();
-  if (before) return useExisting(before);
-  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name));
+  if (before && !checked) return useExisting(before);
+  const args = checked && ('listed' in checked ? [checked.listed] : [checked.root, checked.key, checked.revision]);
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name, undefined, undefined, args, checked?.check));
+  checked?.register(() => job.cancel());
   const r = await (background ? job.promise : Ed.jobs.wait(job));
   const opened = existing();
+  if (checked) {
+    checked.check();
+    if (match && r.token !== match.revision || opened && (opened.modified || states.get(opened)?.token !== r.token))
+      return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
+  }
   if (opened) return useExisting(opened);
   const show = destination.current();
   const label = printable(address(name).path.split('/').pop() || name);
   const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
   b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
   use(b, name, r);
+  if (match) {
+    match.commit(b, () => { H.visited?.(b, name, true); Ed.runFileVisitHooks(b); });
+    return b;
+  }
   H.visited?.(b, name, true);
   if (show) {
     Ed.setWindowBuffer(b);
@@ -467,9 +496,57 @@ function sameHost(src: string, dst: string) {
   if (a.authority !== b.authority) return signal('file-error', 'Dired cannot transfer between SSH destinations');
   return b.path;
 }
-function transfer(op: string, src: string, dst: string) { return describe(src, op, [sameHost(src, dst)]); }
+async function transfer(op: string, src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
+  const to = sameHost(src, dst);
+  const result = await describe(src, op, listed ? [to, listed, true] : [to], !!listed, register);
+  if (listed && result !== to) return signal('file-outcome-unknown', `SSH did not confirm the destination ${printable(dst)}`);
+  return result;
+}
+type DirectoryStatus = { dir: string; identity: string; truncated: boolean };
+type Key = Pick<EdRemoteEntry, 'name' | 'kind' | 'dir'>;
+const directoryText = (v: unknown, limit: number): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= limit && !/[\0\ud800-\udc7f\udd00-\udfff]/u.test(v);
+const component = (v: unknown): v is string => directoryText(v, 4096) && v !== '.' && v !== '..' && !v.includes('/');
+const entryKind = (k: unknown): k is EdRemoteEntry['kind'] => k === 'file' || k === 'dir' || k === 'link' || k === 'other';
+const invalidDirectory = (): never => signal('file-error', 'Invalid SSH directory listing');
+function validateDirectory(s: DirectoryStatus, path: string) {
+  if (!s || s.dir !== path || !directoryText(s.identity, 256) || typeof s.truncated !== 'boolean') invalidDirectory();
+}
+function validEntry(e: EdRemoteEntry) {
+  return e && typeof e === 'object' && !('handle' in e || 'snapshot' in e) && component(e.name) && entryKind(e.kind)
+    && Number.isSafeInteger(e.size) && e.size >= 0 && Number.isFinite(e.mtime) && Number.isInteger(e.mode) && e.mode >= 0 && e.mode <= 0o7777
+    && (e.referent === undefined || e.kind === 'link' && directoryText(e.referent, 256)) && directoryText(e.revision, 256)
+    && (e.kind === 'link' ? directoryText(e.target, 32768) && typeof e.dir === 'boolean' : e.target === undefined && e.dir === undefined);
+}
+function directoryFrames(dir: string, op: string, args: unknown[], receive: (rows: unknown[]) => void, register?: EdRegisterCancel,
+                         current = fs.pinDirectory(dir)) {
+  const job = remoteJob(`SSH ${op} ${printable(dir)}`, dir, false, async ctx =>
+    (await request<DirectoryStatus>(ctx, dir, op, args, null, false, receive, () => {
+      if (!current()) signal('file-error', 'SSH directory route changed');
+    })).meta);
+  register?.(() => job.cancel());
+  return job.promise;
+}
+async function directoryPage(dir: string, identity: string | null, names: string[], register?: EdRegisterCancel, current?: () => boolean) {
+  if (!names.length || names.length > SEARCH_BATCH || !names.every(component)) return invalidDirectory();
+  const entries: EdRemoteEntry[] = [], path = address(dir).path.replace(/\/+$/, '') || '/';
+  const status = await directoryFrames(dir, 'list-rows', [identity, names], rows => {
+    for (const raw of rows) {
+      const e = raw as EdRemoteEntry;
+      if (!validEntry(e) || e.name !== names[entries.length]) invalidDirectory();
+      entries.push(e);
+    }
+  }, register, current);
+  validateDirectory(status, path);
+  if (identity !== null && identity !== status.identity || status.truncated || names.length !== entries.length) return invalidDirectory();
+  return { entries, identity: status.identity };
+}
 const fs: EdRemoteFiles = {
   isPath, parent, save, revert,
+  pinDirectory(name) {
+    const c = connection(address(name)), epoch = c.generation;
+    return () => c.generation === epoch;
+  },
   visit(name, display = true, background = false) {
     const opened = open(name, display, background);
     if (!background) return opened;
@@ -478,18 +555,64 @@ const fs: EdRemoteFiles = {
     });
     return null;
   },
-  async list(dir, background, register) {
+  visitListed(name, listed, register, check) { return open(name, true, false, { listed, register, check }); },
+  visitMatch(name, revision, register, check, commit, root) {
+    const [epoch, key, token] = JSON.parse(revision) as [number, string, string], a = address(root), c = connection(a);
+    if (address(name).authority !== a.authority) return signal('file-error', 'SSH project route changed');
+    return open(name, false, true, { root: a.path, key, revision: token, register, commit, check() {
+      if (c.generation !== epoch) signal('file-error', 'SSH project route changed');
+      check();
+    } });
+  },
+  async list(dir, background, register, listed, query) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const { authority, path } = address(dir);
     const owner = authority + (path.replace(/\/+$/, '') || '/');
-    const listing = await describe<{ dir: string; entries: EdRemoteEntry[]; identity: string; truncated: boolean }>(dir, 'list', [], background, register, owner);
-    return { ...listing, dir: authority + listing.dir, home: '' };
+    if (query) {
+      const current = fs.pinDirectory(dir), index: Key[] = [], seen = new Set<string>();
+      const status = await directoryFrames(dir, 'list-index', listed ? [listed] : [], rows => {
+        for (const v of rows) {
+          if (!Array.isArray(v) || v.length !== 3) return invalidDirectory();
+          const [name, kind, dir] = v;
+          if (!component(name) || seen.has(name) || !entryKind(kind) || typeof dir !== 'boolean' ||
+              (kind !== 'link' && dir !== (kind === 'dir'))) return invalidDirectory();
+          seen.add(name); index.push({ name, kind, dir });
+        }
+      }, register, current);
+      seen.clear();
+      validateDirectory(status, owner.slice(authority.length));
+      return { dir: owner, home: '', entries: [], index, identity: status.identity, truncated: status.truncated,
+        materialize: async (names: string[], register?: EdRegisterCancel) => (await directoryPage(owner, status.identity, names, register, current)).entries };
+    }
+    const listing = await describe<{ dir: string; identity: string; truncated: boolean; entries: (EdRemoteEntry & { revision: string; referent?: string })[] }>(
+      dir, 'list', listed ? [listed] : [], background, register, owner);
+    validateDirectory(listing, owner.slice(authority.length));
+    if (!Array.isArray(listing.entries) || listing.entries.length > DIRECTORY_LIMIT) return invalidDirectory();
+    const names = new Set<string>();
+    for (const e of listing.entries) {
+      if (!validEntry(e) || names.has(e.name)) return invalidDirectory();
+      names.add(e.name);
+    }
+    return { dir: owner, entries: listing.entries, identity: listing.identity, truncated: listing.truncated, home: '' };
   },
-  async resolve(name) { return { dir: (await stat(name)).dir, name }; },
+  async probe(dir, name, _parent, register) {
+    const { entries, identity } = await directoryPage(dir, null, [name], register);
+    return { dir, entry: entries[0], identity };
+  },
+  async resolve(name, from) { if (from) sameHost(from, name); return { dir: (await stat(name)).dir, name }; },
+  async preflight(op, src, dst, listed, register) {
+    if (await describe(src, 'preflight', [op, dst === null ? null : sameHost(src, dst), listed], false, register) !== true)
+      signal('file-error', 'Invalid SSH preflight acknowledgement');
+  },
   remove: (name, recursive) => describe(name, 'remove', [recursive]),
-  removeAt: (dir, identity, name, recursive) => describe(dir, 'remove-at', [identity, name, recursive]),
-  rename: (src, dst) => transfer('rename', src, dst),
-  copy: (src, dst) => transfer('copy', src, dst),
+  async removeAt(dir, identity, name, recursive, listed, register) {
+    const r = await describe<EdFileDeletion>(dir, 'remove-at', listed ? [identity, name, recursive, listed] : [identity, name, recursive], !!listed, register);
+    if (!r || typeof r.deleted !== 'boolean' || !directoryText(r.identity, 256))
+      return signal('file-outcome-unknown', `SSH did not confirm removal of ${printable(name)}`);
+    return r;
+  },
+  rename: (src, dst, listed, register) => transfer('rename', src, dst, listed, register),
+  copy: (src, dst, listed, register) => transfer('copy', src, dst, listed, register),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },
   async sameFile(a, b) {
@@ -515,22 +638,29 @@ const fs: EdRemoteFiles = {
     if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
     const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
   },
-  grep(dir, pattern) {
-    const { authority } = address(dir), hits: EdRemoteHit[] = [];
-    const job = remoteJob(`SSH grep ${printable(dir)}`, dir, true, async ctx => {
+  async grep(dir, pattern, publish, register) {
+    const prefix = dir.replace(/\/+$/, '') + '/', c = connection(address(dir));
+    let root: string | undefined;
+    const job = remoteJob(`SSH grep ${printable(dir)}`, dir, false, async ctx => {
       await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, false, rows => {
         for (const row of rows) {
-          const hit = row as EdRemoteHit;
-          if (!hit || !searchPath(hit.name) || !Number.isSafeInteger(hit.line) || hit.line < 1 ||
-              !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string')
+          const hit = row as EdRemoteHit & { root: string };
+          if (!hit || typeof hit.name !== 'string' || prefix.length + hit.name.length > 4096 ||
+              /(?:^|\/)\.{0,2}(?:\/|$)|[\0\ud800-\udc7f\udd00-\udfff]/u.test(hit.name) ||
+              typeof hit.root !== 'string' || !/^\d{1,20}:\d{1,20}$/.test(hit.root) || root !== undefined && hit.root !== root ||
+              !Number.isSafeInteger(hit.line) || hit.line < 1 ||
+              !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string' ||
+              typeof hit.revision !== 'string' || !hit.revision || hit.revision.length > 4096)
             signal('file-error', 'Invalid SSH grep reply');
-          hit.name = authority + hit.name;
-          hits.push(hit);
+          root = hit.root;
+          hit.name = prefix + hit.name;
+          hit.revision = JSON.stringify([c.generation, root, hit.revision]);
         }
+        publish(rows as EdRemoteHit[]);
       });
-      return hits;
     });
-    return Ed.jobs.wait(job);
+    register(() => job.cancel());
+    await job.promise;
   },
   projectFiles(dir, publish, register) {
     const { authority } = address(dir);

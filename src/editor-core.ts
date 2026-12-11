@@ -42,17 +42,23 @@ const hooks: EdHooks = {};
    completion offers. While a language server watches files (hooks.filesChanged, lsp.ts), a write there is told
    as the file made or changed, and a removal of a file that was there as it deleted. */
 const PFX = 'lmacs:file:';
+const savedRevisions = new Map<string, number>();
+let nextSavedRevision = 0;
 const Store = {
+  revision(n: string) { return savedRevisions.get(n) ?? 0; },
   get(n: string) { return host.files ? host.files.read(n) : host.storage.get(PFX + n); },
   set(n: string, v: string, format?: EdFileFormat) {
-    if (!host.files) return host.storage.set(PFX + n, v) !== false;
+    if (!host.files) {
+      if (host.storage.set(PFX + n, v) === false) return false;
+      savedRevisions.set(n, ++nextSavedRevision); return true;
+    }
     const told = hooks.filesChanged, had = told ? host.files.exists(n) : true;
     host.files.write(n, v, format);
     if (told) told([{ path: host.files.resolve(n), type: had ? 2 : 1 }]);
     return true;
   },
   del(n: string) {
-    if (!host.files) { host.storage.remove(PFX + n); return; }
+    if (!host.files) { host.storage.remove(PFX + n); savedRevisions.delete(n); return; }
     const told = hooks.filesChanged, had = !!told && host.files.exists(n);
     host.files.remove(n);
     if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
@@ -611,6 +617,7 @@ function releaseExcerpt(b: EdBuffer) {
   else for (const view of sourceExcerpts.get(b) ?? []) retireExcerpt(view);
 }
 function releaseBufferReferences(b: EdBuffer) {
+  Ed.viewStreams?.retire(b);
   forgetBufferJumps(b);
   b.excerptList?.dispose();
   releaseExcerpt(b);
@@ -812,6 +819,25 @@ const selWin = () => (E.frame || E.implicit).sel;
 function allMinibufs() { return [E.implicit.minibuf, ...E.frames.map(f => f.minibuf)]; }
 /* Run FN with frame F as the one the accessors read (redisplay of a frame that is not selected). */
 function withFrame<T>(f: EdFrameState | null, fn: () => T): T { const save = rendering; rendering = f; try { return fn(); } finally { rendering = save; } }
+/* A stream command may resume while another frame has the keyboard. Swap only
+   the synchronous editor context: no focus, input generation, tab or blur event. */
+function withCommandFrame<T>(owner: EdFrameState, run: () => T): T {
+  const selected = E.frame, from = selected ?? E.implicit;
+  if (owner !== E.implicit && !frameLive(owner)) throw new SchemeError('stale-view-stream', 'View frame is no longer live', []);
+  if (owner === from) return run();
+  const buffer = E.current, w = from.sel;
+  if (w) w.pt = w.buffer.pt;
+  E.frame = owner === E.implicit ? null : owner as EdFrame;
+  if (owner.sel) owner.sel.buffer.pt = Math.min(owner.sel.pt, owner.sel.buffer.rope.length);
+  E.current = owner.mini ? owner.minibuf : owner.sel!.buffer;
+  try { return run(); }
+  finally {
+    if (owner.sel) owner.sel.pt = owner.sel.buffer.pt;
+    E.frame = selected;
+    if (w) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
+    E.current = buffer;
+  }
+}
 function requireWindow(w: EdWindow) {
   let n: EdWindowNode = w;
   while (n.parent && n.parent.children.includes(n)) n = n.parent;
@@ -4882,7 +4908,31 @@ const deferredCommands: (() => void | Promise<void>)[] = [];
 function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn); wakeUp(); }
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
-let interruptWait: (() => boolean) | undefined;
+interface ForegroundWait { quit(): boolean; thread: SchemeThreadState | null; runner: boolean }
+const foregroundWaits = new Map<EdFrameState, ForegroundWait[]>();
+function onForegroundQuit(quit: () => boolean, owner = FS(), thread = L.S.threadState, runner = false) {
+  let waits = foregroundWaits.get(owner);
+  if (!waits) foregroundWaits.set(owner, waits = []);
+  const waiter = { quit, thread, runner };
+  waits.push(waiter);
+  return () => {
+    const i = waits.indexOf(waiter);
+    if (i < 0) return;
+    waits.splice(i, 1);
+    if (!waits.length) foregroundWaits.delete(owner);
+  };
+}
+function interruptForeground(owner: EdFrameState) {
+  const waits = foregroundWaits.get(owner), last = waits?.at(-1);
+  if (!last) return false;
+  // A Scheme runner can wrap its own job wait. Give that job's cancellation
+  // hook first refusal, never one belonging to an older command.
+  if (last.runner) for (let i = waits!.length - 2; i >= 0; i--) {
+    const w = waits![i];
+    if (w.thread === last.thread && !w.runner) return w.quit();
+  }
+  return last.quit();
+}
 // The token identifies the prompt a device key was addressed to. It is
 // authority only while its frame and selection generation are still live.
 type Confirmation = { frame: EdFrame | null; generation: number; window: EdWindow | null; buffer?: EdBuffer; validate?: () => void };
@@ -4896,15 +4946,16 @@ function changedConfirmation(token: Confirmation): never {
 }
 function feedKey(k: string, deviceInput = false, frame = E.frame) {
   if (frame !== E.frame) return;
-  if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.())) return;
+  if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptForeground(frame ?? E.implicit)
+      || hooks.cancelFileNameStart?.(frame ?? E.implicit))) return;
   const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
   enqueueKey({ k, real: true, frame, confirmation: reader,
     pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined });
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
-function takeQueuedQuit() {
-  const at = queue.findIndex(key => key.real && key.k === 'C-g');
+function takeQueuedQuit(owner = FS()) {
+  const at = queue.findIndex(key => key.real && key.k === 'C-g' && (key.frame ?? E.implicit) === owner);
   if (at < 0) return false;
   queue.splice(at, 1);
   return true;
@@ -4922,26 +4973,27 @@ async function yieldCommand() {
 const commandInterrupted = () => new SchemeError('command-interrupted', 'Scheme command interrupted', []);
 // Consume the key only when the runner is about to throw it into the command.
 function takeCommandInterrupt(state: SchemeThreadState) {
-  return !state.inCommandQuitCleanup && takeQueuedQuit() ? commandInterrupted() : undefined;
+  return !state.inCommandQuitCleanup && takeQueuedQuit(state.viewFrame) ? commandInterrupted() : undefined;
 }
 async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState, input?: InputTarget) {
   if (state.inCommandQuitCleanup) return pending;
   const { promise, reject } = Promise.withResolvers<never>();
-  const previous = interruptWait;
-  const owner = E.frame || E.implicit;
+  const owner = state.viewFrame ?? FS();
   const acceptsQuit = () => !owner.mini && owner.prompt === null && (!input || input());
   let interrupted = false;
-  const quit = interruptWait = () => {
+  const quit = () => {
     // Recursive readers own input, including C-g, while their prompt is open.
     if (interrupted || !acceptsQuit()) return false;
     interrupted = true;
+    hooks.cancelFileNameStart?.(owner);
     reject(commandInterrupted());
     return true;
   };
+  const remove = onForegroundQuit(quit, owner, state, true);
   try {
-    if (acceptsQuit() && takeQueuedQuit()) quit();
+    if (acceptsQuit() && takeQueuedQuit(owner)) interruptForeground(owner);
     return await Promise.race([pending, promise]);
-  } finally { if (interruptWait === quit) interruptWait = previous; }
+  } finally { remove(); }
 }
 function feedClipboardCommand(command: EdQueuedClipboardCommand) {
   enqueueKey({ k: `<cmd:${command.name}>`, real: true, clipboard: command });
@@ -5055,8 +5107,10 @@ async function nextKey(opts?: KeyReadOpts) {
     }
     render();
     if (!awaitingInput) lastInputPin = undefined;
-    E.idle = true;
-    for (const r of idleWaiters.splice(0)) r();
+    if (!resume?.opts.beforeAction || !resume.action || !resume.pending) {
+      E.idle = true;
+      for (const r of idleWaiters.splice(0)) r();
+    }
     await new Promise<void>(r => { wake = r; });
     E.idle = false;
   }
@@ -5268,18 +5322,21 @@ function miniCandidates(): string[] {
 function requestMiniAction(kind: EdMiniAction) {
   const m = E.mini; if (!m || m.done) return;
   const c = kind !== 'literal' && m.completer ? miniCandidates() : [];
+  if (m.opts.beforeAction?.(kind, c)) { m.action = undefined; return; }
   if (kind !== 'literal' && m.pending) { m.action = { kind, input: E.minibuf.text }; return; }
   m.action = undefined;
   if (kind === 'accept' || kind === 'literal') acceptMini(m, c, kind === 'literal');
   else if (kind === 'insert' && m.index >= 0 && m.index < c.length) insertMiniCandidate(m, c[m.index]);
   else if (m.completer) completeMiniCandidates(m, c);
 }
-function markUsed(m: EdMini, v: string) {
-  if (m.opts.kind) {
-    prescientBump(prescient, m.opts.kind, v);
-    prescient.save?.(m.opts.kind, v);
-  }
+function recordChoice(v: string, history: string[], kind?: string) {
+  if (!v) return;
+  if (kind) { prescientBump(prescient, kind, v); prescient.save?.(kind, v); }
+  if (history[0] !== v) { history.unshift(v); if (history.length > 100) history.length = 100; }
 }
+L.D('%record-completion!', 'KIND KEY', 'Record a committed completion in the named history and ranking.', ([k, v]: SchemeValue[]) => {
+  const kind = L.S.str(k); recordChoice(L.S.str(v), historyFor(kind), kind); return false;
+});
 /* RET: take the highlighted candidate; with none highlighted, the input itself. */
 function exitMini(inputOnly?: boolean) { requestMiniAction(inputOnly ? 'literal' : 'accept'); }
 function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
@@ -5296,8 +5353,7 @@ function acceptMini(m: EdMini, c: string[], inputOnly: boolean) {
   }
   if (v === '' && m.opts.def !== undefined) v = m.opts.def;
   if (m.opts.require && m.completer && !selected && !has(v) && !(v === '' && m.opts.def !== undefined)) { E.miniFlash = ' [No match]'; return; }
-  if (m.completer && v) markUsed(m, v);
-  if (v && m.history[0] !== v) { m.history.unshift(v); if (m.history.length > 100) m.history.length = 100; }
+  if (!m.opts.deferHistory) recordChoice(v, m.history, m.completer ? m.opts.kind : undefined);
   m.done = { value: v };
 }
 function miniMove(d: number, cycle = true) {
@@ -5492,7 +5548,11 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     resumed = true;
     const previous = S.switchTo(state);
     let step: IteratorResult<unknown, SchemeValue>;
-    try { step = rejected ? gen.throw(value) : gen.next(value); }
+    try {
+      step = state.viewFrame && state.viewFrame !== (E.frame ?? E.implicit)
+        ? withCommandFrame(state.viewFrame, () => rejected ? gen.throw(value) : gen.next(value))
+        : rejected ? gen.throw(value) : gen.next(value);
+    }
     finally { S.switchTo(previous); }
     if (step.done) {
       if (inputFailure) throw inputFailure;
@@ -6244,6 +6304,11 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
 }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
+  entries(b) {
+    if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.entries(b);
+    const { h, tree } = localTree(b);
+    return tree.entries(() => !b.shared && (b as Buffer)._history === h);
+  },
   current: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.current(b) : localTree(b).tree.current.id),
   text: async (b, id) => {
     if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.text(b, id);
@@ -8179,7 +8244,7 @@ ${markDocstrings}
 ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
-  clampPoint, restrictBuffer, bufferHandle, frameContext: FS,
+  clampPoint, restrictBuffer, bufferHandle, frameContext: FS, withCommandFrame,
   isolateYanks, yankState,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,
@@ -8213,13 +8278,13 @@ globalThis.Ed = {
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
-  miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
+  miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
   specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
   posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
-  takeQueuedQuit, yieldCommand, takeCommandInterrupt,
+  onForegroundQuit, takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;
 })();

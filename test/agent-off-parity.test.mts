@@ -158,8 +158,11 @@ test('without agentHub ordinary daemon and frame behavior matches main', async t
     const loop = path.join(config, 'self-link'); fs.symlinkSync('self-link', loop);
     const st = fs.lstatSync(loop), entry = { name: 'self-link', kind: 'link', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777, target: 'self-link' };
     const ls = await client.call('fs-list', [{ dir: config }]);
-    assert.deepEqual(ls.value.entries.find((e: Msg) => e.name === 'self-link'), entry);
-    assert.deepEqual((await client.call('fs-stat', [{ path: loop }])).value, { path: loop, id: loop, entry });
+    const listed = ls.value.entries.find((e: Msg) => e.name === 'self-link');
+    const { revision, ...metadata } = listed;
+    assert.ok(typeof revision === 'string' && revision.length > 0);
+    assert.deepEqual(metadata, entry);
+    assert.deepEqual((await client.call('fs-stat', [{ path: loop }])).value, { path: loop, id: loop, entry: listed });
     const init = path.join(config, 'init.scm'); fs.mkdirSync(init);
     try {
       const reply = await client.call('user-init');

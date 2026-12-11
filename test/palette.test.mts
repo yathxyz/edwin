@@ -12,7 +12,7 @@ const { Ed, E, L, host, keys, type, eval: scheme } = await startEdwin({ workers:
 const { Rope } = globalThis as typeof globalThis & { Rope: new (text: string) => { toString(): string } };
 type GrepSnapshot = { rope: InstanceType<typeof Rope>; format: EdFileFormat; revision: string };
 type RegisterCancel = (cancel: () => void) => void;
-type ProjectPublish = (names: string[], count: number) => void;
+type ProjectPublish = (names: string[], count: number, revisions?: string[]) => void;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const candidates = () => Ed.miniCandidates() as string[];
 afterEach(async () => { if (E.mini) await keys('C-g'); });
@@ -609,10 +609,11 @@ test('native project grep takes async inventory batches and cancels only its bou
   Ed.host.files = {
     resolve: (name: string) => name,
     list: unexpected, read: unexpected, readDisk: unexpected, truename: unexpected, tree: { names: unexpected },
-    async projectFiles(path: string | null, publish: (batch: string[], count: number) => void) {
+    async projectFiles(path: string | null, publish: ProjectPublish) {
       inventoryStarted.resolve(path);
       await inventoryDone.promise;
-      publish(names.slice(0, 5), 5); publish(names.slice(5), names.length);
+      publish(names.slice(0, 5), 5, names.slice(0, 5)); publish(names.slice(5), names.length, names.slice(5));
+      return { root: dir, rootIdentity: 'directory' };
     },
     readForVisit(name: string, register: RegisterCancel) {
       const pending = Promise.withResolvers<GrepSnapshot | null>();
@@ -634,11 +635,8 @@ test('native project grep takes async inventory batches and cancels only its bou
     assert.ok(reads.size <= 4);
     assert.deepEqual([...reads.keys()], names.slice(0, reads.size));
     await keys('C-g');
-    assert.equal(job.state, 'running', 'C-g detaches only the command wait');
-    assert.deepEqual(cancelled, []);
-    assert.equal(E.win, origin);
-    job.cancel();
     await assert.rejects(job.promise, { kind: 'job-cancelled' });
+    assert.equal(E.win, origin);
     await flush();
     assert.deepEqual(cancelled, [...reads.keys()].reverse(), 'queued reads cancel before the active lane');
     assert.ok(reads.size <= 4, 'no reads started after cancellation');
@@ -665,7 +663,10 @@ test('native project grep previews decoded snapshots, drops old previews, and re
   Ed.hooks.visited = (_b: Edwin, name: string) => { visits.push(name); };
   Ed.host.files = {
     resolve: (name: string) => name, list: unexpected, read: unexpected, readDisk: unexpected, truename: unexpected,
-    async projectFiles(_path: string | null, publish: (batch: string[], count: number) => void) { publish([first, second], 2); },
+    async projectFiles(_path: string | null, publish: ProjectPublish) {
+      publish([first, second], 2, [first, second].map(name => (counts.get(name) ?? 0) > 1 ? 'new' : 'old'));
+      return { root: dir, rootIdentity: 'directory' };
+    },
     async readForVisit(name: string, register: RegisterCancel) {
       const count = (counts.get(name) ?? 0) + 1; counts.set(name, count);
       if (name === first && count === 2) {

@@ -1351,3 +1351,180 @@ end-to-end samples, request write through receipt and parse of the complete
 JSON-RPC response took 16.50 / 20.82 ms. A smaller render page cannot bring
 that round trip under 16 ms. Later pages use the indexed buffer/line lookups
 and neither reread file contents nor wait for another response.
+
+## Paged views: Dired, path completion and project grep
+
+The directory runs use 10,000 real files on Linux, headless Node 24.22.3 and
+edwind over a local edit-protocol socket. Each open/refresh includes the daemon
+scan worker's startup, real directory iteration, transport, client ordering,
+page metadata and Scheme rendering. No provider interval is subtracted. These
+are warm filesystem-cache timings, not remote-disk or key-to-paint measurements.
+Four warmups, then 21 samples. Each cell gives three **independent p95s (ms)**:
+end-to-end wall / time inside directory source reads (including waits) / worst
+editor event-loop delay within the action. The last measure samples a 1 ms timer
+and includes the last gap up to completion; it does not measure daemon loop
+delay or prove a worst-case bound. Source time need not account for all I/O:
+accepting a choice also validates its identity outside the page reader.
+
+| Action | Direct: wall / source / delay | Generator: wall / source / delay |
+|---|---:|---:|
+| Dired open | 128.70 / 127.09 / 7.22 | 137.40 / 135.84 / 6.26 |
+| Next page | 2.77 / 1.29 / 0.51 | 2.53 / 1.15 / 0.59 |
+| Previous page | 3.93 / 1.17 / 0.90 | 3.16 / 1.11 / 0.99 |
+| Refresh | 157.27 / 155.77 / 7.41 | 147.62 / 146.39 / 6.01 |
+| Type Dired filter | 1.73 / 0.00 / 0.73 | 1.31 / 0.00 / 0.31 |
+| Accept Dired filter | 6.19 / 4.43 / 3.17 | 5.93 / 3.43 / 2.06 |
+| Path picker open | 159.24 / 158.71 / 6.19 | 127.78 / 126.91 / 6.64 |
+| Move | 0.14 / 0.00 / 0.00 | 0.13 / 0.00 / 0.00 |
+| Next page | 5.22 / 1.91 / 1.82 | 5.04 / 2.41 / 1.01 |
+| Filter dispatch | 0.27 / 0.00 / 0.00 | 0.26 / 0.00 / 0.00 |
+| Filter through visible result | 3.22 / 1.78 / 0.78 | 5.35 / 3.94 / 1.92 |
+| TAB | 0.72 / 0.00 / 0.00 | 0.60 / 0.00 / 0.00 |
+| RET | 0.59 / 0.00 / 0.00 | 0.57 / 0.00 / 0.00 |
+
+**What a page costs depends on the store.** IndexedDB indexes the actual Dired
+and picker collation (directory status, folded and raw names, and the picker's
+dot-name grouping). Unfiltered pages read only their requested rows; counts
+live on the parent, and seeks and common-prefix extrema use indexes. The `/device` grant list
+is ordered in memory. A filter may need to inspect nonmatching names; fuzzy
+ranking needs all candidate keys because an unseen name could be the best match.
+This does not require fetching every candidate's metadata or file contents.
+IndexedDB limits its ordering and common-prefix indexes to retained members,
+so a completion prefix is based on the displayed inventory, not on excluded
+names beyond the cap. A one-time upgrade backfills the indexes from metadata.
+
+Native POSIX/Windows directories, edwind, SSH, OPFS and granted directories
+do not expose a cursor in Edwin's order. Opening one indexes **at most 10,000
+raw directory entries**, plus one name to distinguish exactly-full from
+truncated. Sorting an underlying OS page in isolation would put entries in the
+wrong place between pages. Names and directory status (including link-to-directory
+checks where applicable) are needed even for page one. Native follow checks use
+the same bounded inventory for names, never a partial inventory as a version.
+SSH also caps its key stream at 8 MiB, in 16 KiB frames; a wire-limited
+inventory is reported as truncated even below 10,000 names.
+Metadata for visible rows is fetched separately; a filtered-out file needn't
+be opened just to display a different row. These stores do **not** offer
+page-sized first-scan latency. The table above measured the edwind path, not
+the native worker, browser, or SSH transport.
+
+In a separate Chromium 155 x64 storage check (512 files, 16-row first page),
+provider-only median / maximum ms were 0.7 / 1.4 for IndexedDB, 10.5 / 13.8
+for OPFS and 1.6 / 2.6 for a granted directory. These are not 10,000-row editor
+latencies: the last two stores enumerate the keys before fetching row metadata.
+
+Project grep uses a separate 100,000-line diagnostic buffer with workers off.
+
+| Action (wall p95 ms) | Direct | Generator |
+|---|---:|---:|
+| Project grep open / first page / filter / more | 0.18 / 4.14 / 0.29 / 3.59 | 0.16 / 2.95 / 0.49 / 3.41 |
+| Project grep preview / TAB / RET | 0.39 / 0.30 / 0.97 | 0.29 / 0.42 / 1.02 |
+| Compilation stream: read a settled 64-row page | 1.46 | 1.48 |
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/dired-page-bench.mts direct`,
+then `gen`; substitute `path-picker-bench`, `project-grep-bench` and
+`compile-view-bench` for the other rows. The last row is a primitive measurement,
+not an interactive `compile` timing: a real child writes 100,000 lines; after
+exit, time 100 pulls after 10 warmups. It excludes process startup and pipe waits.
+
+## Native startup: process launch to the terminal start screen
+
+Loading five modules after snapshot restore instead of baking them into V8's heap
+cost **3.09 ms at the median and 2.95 ms at p95** in this comparison. Both
+are below the roughly 10 ms regression that would warrant trying a different
+module split. This is the default no-file start screen, not a GUI launch, a
+file visit, a daemon attachment, or a disk-cold boot.
+
+| Linux terminal build (64 fresh processes each) | Median wall ms | p95 wall ms |
+|---|---:|---:|
+| `c3d393f`, before moving the modules | 144.771 | 147.637 |
+| `f2bd54a`, after | 147.865 | 150.583 |
+
+Same locked Nix release build (`edwin-native-modules`, terminal only) and
+embedded snapshot enabled in both. The pre-change snapshot exceeds the
+size guard; neither build ran the Rust tests for this measurement, and neither
+source tree nor limit was modified. On Linux x86-64 (Core i5-13500), the
+driver and editor shared affinity to four distinct performance cores. Each
+launch got an empty private home, cwd and XDG state/config paths, but the OS
+file cache stayed warm. Two untimed ABBA blocks warmed both builds; the next
+32 ABBA blocks balanced run order. No samples discarded from those 32 blocks.
+The median averages the two middle samples; p95 is the 61st sorted sample.
+
+**Fence:** monotonic wall time from immediately before `forkpty` to the PTY
+master read containing the end of the completed start-screen draw. The driver
+answers the background-colour query (OSC 11) and device attributes (DA1) as
+in `native/tests/terminal.rs`, without sleeping for the terminal timeout.
+The alternate-screen entry and even the first synchronized draw can be too
+early: the editor can paint `*scratch*` before its no-file start screen.
+Require `RET opens a line;` followed by the synchronized-update terminator
+(`ESC [ ? 2026 l`). After timing, send `:q!` and require both alternate-screen
+exit and status zero. This includes fork/exec, snapshot restore, editor
+initialization and terminal output, not the physical display's refresh.
+
+<details>
+<summary>Reproduce from the repository root (NixOS, Python 3.11+)</summary>
+
+```sh
+set -e
+D=$(mktemp -d /tmp/edwin-first-draw.XXXXXXXX)
+expr='((builtins.getFlake ("path:" + builtins.getEnv "SRC")).checks.x86_64-linux.edwin-native-modules).overrideAttrs (_: { doCheck = false; })'
+for rev in c3d393f f2bd54a; do
+  git archive --prefix="$rev/" "$rev" | tar xf - -C "$D"
+  SRC="$D/$rev" nix build --impure --offline --max-jobs 1 --cores 4 \
+    --expr "$expr" -o "$D/bin-$rev"
+done
+
+cat >"$D/prompt.py" <<'PY'
+import math, os, signal, statistics, sys, tempfile, termios, time
+
+clock = time.monotonic_ns
+A, B = sys.argv[1:]
+end_draw = b'\x1b[?2026l'
+
+def sample(exe):
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(HOME=home, XDG_STATE_HOME=home+'/state', XDG_CONFIG_HOME=home+'/config',
+                   TERM='xterm-256color', PATH='/run/current-system/sw/bin')
+        replies = {b'\x1b]11;?': b'\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\', b'\x1b[c': b'\x1b[?62;22c'}
+        out = bytearray()
+        signal.alarm(20)
+        start = clock()
+        pid, fd = os.forkpty()
+        if not pid:
+            termios.tcsetwinsize(0, (24, 80))
+            os.chdir(home)
+            os.execve(exe, [exe, '-nw'], env)
+        while True:
+            data = os.read(fd, 65536)
+            stop = clock()
+            assert data
+            out.extend(data)
+            for query in tuple(replies):
+                if query in out:
+                    os.write(fd, replies.pop(query))
+            title = out.find(b'RET opens a line;')
+            if title >= 0 and out.find(end_draw, title) >= 0:
+                break
+        assert not replies
+        os.write(fd, b':q!\r')
+        while b'\x1b[?1049l' not in out:
+            out.extend(os.read(fd, 65536))
+        assert os.waitpid(pid, 0)[1] == 0
+        os.close(fd)
+        signal.alarm(0)
+        return (stop-start)/1e6
+
+rows = {A: [], B: []}
+for block in range(34):
+    for exe in (A, B, B, A):
+        ms = sample(exe)
+        if block >= 2:
+            rows[exe].append(ms)
+for exe, times in rows.items():
+    print(exe, 'ms in run order:', times)
+    print('n, median, p95:', len(times), statistics.median(times), sorted(times)[math.ceil(.95*len(times))-1])
+PY
+TMPDIR="$D" taskset -c 2,4,6,8 python3 "$D/prompt.py" \
+  "$D/bin-c3d393f/bin/edwin" "$D/bin-f2bd54a/bin/edwin" | tee "$D/timings.txt"
+```
+
+</details>

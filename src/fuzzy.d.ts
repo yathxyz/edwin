@@ -26,6 +26,7 @@ declare var EdFuzzy: {
   rank(list: FuzzyList, opts: FuzzyQuery): Int32Array;
   rankWithMarks(list: FuzzyList, opts: FuzzyQuery): FuzzyRanks;
   rankIncremental(list: FuzzyList, opts: FuzzyQuery, current: () => boolean): Promise<FuzzyRanks | null>;
+  sortedSteps<T>(rows: T[], compare: (a: T, b: T) => number): Generator<void, T[]>;
   listJob(args: { key: number; list: FuzzyList }, ctx: FuzzyJobCtx): boolean;
   unlistJob(args: { key: number }, ctx: FuzzyJobCtx): boolean;
   rankJob(args: FuzzyQuery & { key: number }, ctx: FuzzyJobCtx): FuzzyRanks;

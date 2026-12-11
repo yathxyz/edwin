@@ -94,6 +94,59 @@ test('a file under a second name (a symbolic link) is the buffer already open', 
   assert.equal(E.buffers.filter((x: Edwin) => x.file).length, 1);
 });
 
+test('SSH accepts only a bounded listing of single components for the requested directory', async () => {
+  const entry = { name: 'child', kind: 'file', size: 2, mtime: 0, mode: 0o600, revision: '1:2:3' };
+  const listing = { dir: '/tree', identity: '1:1:0', truncated: false, entries: [entry] };
+  let reply: unknown = listing;
+  const ctx = vm.createContext({ Ed: { ...Ed, hooks: {} }, L, __n: { load() {} }, edwinRemoteHelper: '',
+    performance, crypto: { randomUUID: () => 'id' }, EdNativeHost: { async runSsh() {
+      if (reply === null) return { status: 'exited', code: 255, stderr: 'disconnected' };
+      const text = JSON.stringify(['id', 'list', reply]) + '\n';
+      return { status: 'exited', code: 0, stdoutChunks: [text], stdoutBytes: text.length };
+    } } });
+  vm.runInContext(coreSource('remote-files', NATIVE_JS).text, ctx);
+  const list = () => ctx.Ed.hooks.remoteFiles.list('/ssh:test:/tree', true);
+  assert.equal((await list()).entries[0].name, 'child');
+  for (reply of [
+    { ...listing, dir: '/other' }, { ...listing, entries: [{ ...entry, name: 'two/components' }] },
+    { ...listing, entries: [{ ...entry, name: '.' }] }, { ...listing, entries: [{ ...entry, mode: 'bad' }] },
+    { ...listing, entries: [entry, entry] }, { ...listing, entries: Array(10001).fill(entry) },
+  ]) await assert.rejects(list(), /Invalid SSH directory listing/);
+  const remote = ctx.Ed.hooks.remoteFiles, current = remote.pinDirectory('/ssh:test:/tree'), other = remote.pinDirectory('/ssh:peer:/tree');
+  assert.throws(() => remote.pinDirectory('/ssh:bad#0:/tree'), /Invalid SSH file name/);
+  reply = null; await assert.rejects(list(), /disconnected/);
+  assert.equal(current(), false); assert.equal(other(), true);
+});
+
+test('SSH directory views request metadata only for the selected names and directory identity', async () => {
+  const status = { dir: '/tree', identity: '1:2:3', truncated: false, skippedNames: 0, skippedDirs: 0 };
+  const e = { name: 'b', kind: 'file', size: 2, mtime: 0, mode: 0o600, revision: '1:4:5' };
+  const calls: unknown[] = [];
+  let page = e, oversized = false;
+  const ctx = vm.createContext({ Ed: { ...Ed, hooks: {} }, L, __n: { load() {} }, edwinRemoteHelper: '',
+    performance, crypto: { randomUUID: () => 'id' }, EdNativeHost: {
+      async runSsh(_dest: string, _port: string, cmd: string, _input: null, _g: number, push: (s: string) => void) {
+        const [id, op, path, ...args] = JSON.parse(cmd.slice(cmd.lastIndexOf("'[") + 1, -1));
+        calls.push([op, path, ...args]);
+        if (oversized) {
+          for (let i = 0; i < 1024; i++) push(JSON.stringify([id, op, [[String(i), 'file', false]]]).padEnd(8300) + '\n');
+        }
+        const rows = op === 'list-index' ? [['a', 'dir', true], ['b', 'file', false]] : [page];
+        push(JSON.stringify([id, op, rows]) + '\n' + JSON.stringify([id, op, status]) + '\n');
+        return { status: 'exited', code: 0 };
+      },
+    } });
+  vm.runInContext(coreSource('remote-files', NATIVE_JS).text, ctx);
+  const listing = await ctx.Ed.hooks.remoteFiles.list('/ssh:test:/tree', true, undefined, undefined, { order: 'dired', limit: 1 });
+  assert.deepEqual(Array.from(listing.index, (k: Edwin) => k.name), ['a', 'b']);
+  assert.equal((await listing.materialize(['b']))[0].revision, e.revision);
+  assert.deepEqual(calls, [['list-index', '/tree'], ['list-rows', '/tree', status.identity, ['b']]]);
+  page = { ...e, name: 'a' };
+  await assert.rejects(listing.materialize(['b']), /Invalid SSH directory listing/);
+  oversized = true;
+  await assert.rejects(ctx.Ed.hooks.remoteFiles.list('/ssh:test:/tree', true, undefined, undefined, { order: 'dired', limit: 1 }), /Invalid SSH reply/);
+});
+
 test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home directory', () => {
   const src = coreSource('host-native', NATIVE_JS).text;
   const N = { windows: () => false, env: (k: string) => ({ HOME: '/home/u' } as Record<string, string>)[k], cwd: () => '/w', realpath: (p: string) => (p === '/w/l' ? '/w/t' : null) };
@@ -105,6 +158,20 @@ test('host-native.ts: foo, ./foo and bar/../foo are one path; ~ is the home dire
   assert.equal(H.resolve('/../x'), '/x');
   assert.equal(H.truename('./l'), '/w/t');
   assert.equal(H.truename('new.txt'), '/w/new.txt');
+});
+
+test('cancelling a desktop directory scan before its first reply revokes the worker request', async () => {
+  const cancelled: number[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
+    realpath: () => null, treeScan: () => 53, cancelFileIo: (id: number) => cancelled.push(id),
+  } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  let cancel!: () => void;
+  const scan = ctx.EdNativeHost.createHost().files.tree.scan('/work', undefined, undefined, (stop: () => void) => { cancel = stop; });
+  cancel();
+  await assert.rejects(scan, /cancelled/i);
+  assert.deepEqual(cancelled, [53]);
 });
 
 test('host-native.ts: repeated home separators do not select a root-relative module', () => {

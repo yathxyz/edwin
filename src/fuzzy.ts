@@ -154,6 +154,37 @@ function fuzzyPackRow(row: FuzzySpan[], spans: number[], multipleTerms: boolean)
   }
   spans.push(start, end);
 }
+// Stable runs keep both collation and merging interruptible on the input thread.
+// The common already-ordered case needs neither a scratch array nor a sort.
+function* sortedSteps<T>(rows: T[], compare: (a: T, b: T) => number): Generator<void, T[]> {
+  const n = rows.length, run = 128;
+  let deadline = performance.now() + 4, sorted = true;
+  for (let i = 1; i < n; i++) {
+    if (compare(rows[i - 1], rows[i]) > 0) { sorted = false; break; }
+    if (!(i & 127) && performance.now() >= deadline) { yield; deadline = performance.now() + 4; }
+  }
+  if (sorted) return rows;
+  if (n <= run) return rows.sort(compare);
+  let src = rows, dst = new Array<T>(n);
+  for (let start = 0; start < n; start += run) {
+    const batch = src.slice(start, start + run).sort(compare);
+    for (let i = 0; i < batch.length; i++) src[start + i] = batch[i];
+    if (performance.now() >= deadline) { yield; deadline = performance.now() + 4; }
+  }
+  for (let width = run; width < n; width *= 2) {
+    for (let start = 0; start < n; start += width * 2) {
+      const mid = Math.min(start + width, n), end = Math.min(mid + width, n);
+      let a = start, b = mid;
+      for (let i = start; i < end; i++) {
+        dst[i] = b >= end || a < mid && compare(src[a], src[b]) <= 0 ? src[a++] : src[b++];
+        if (!(i & 127) && performance.now() >= deadline) { yield; deadline = performance.now() + 4; }
+      }
+    }
+    [src, dst] = [dst, src];
+  }
+  return src;
+}
+
 function* fuzzyRankSteps(list: FuzzyList, opts: FuzzyQuery, cached: FuzzyWorkerList | undefined, highlight: boolean, slice = false): Generator<void, FuzzyRanks> {
   const { labels, keys = labels, groups, display } = list;
   const { query, usage, def, sourceOrder, exact } = opts;
@@ -194,9 +225,9 @@ function* fuzzyRankSteps(list: FuzzyList, opts: FuzzyQuery, cached: FuzzyWorkerL
     }
     out.push(i);
   }
-  out.sort((a, b) => (groups ? groups[a] - groups[b] : 0) || scores[b] - scores[a] || (sourceOrder ? 0
-    : (terms.length ? labels[a].length - labels[b].length : 0) || (labels[a] < labels[b] ? -1 : labels[a] > labels[b] ? 1 : 0)));
-  const indices = Int32Array.from(out);
+  const compare = (a: number, b: number) => (groups ? groups[a] - groups[b] : 0) || scores[b] - scores[a] || (sourceOrder ? 0
+    : (terms.length ? labels[a].length - labels[b].length : 0) || (labels[a] < labels[b] ? -1 : labels[a] > labels[b] ? 1 : 0));
+  const indices = Int32Array.from(slice ? yield* sortedSteps(out, compare) : out.sort(compare));
   if (!packed) return { indices };
   packed.offsets[labels.length] = packed.spans.length;
   const offsets = new Int32Array(indices.length + 1), spans = new Int32Array(packed.spans.length);
@@ -240,6 +271,6 @@ function fuzzyRankJob(args: FuzzyQuery & { key: number }, ctx: { state: Map<stri
   if (!cached) throw new Error('No candidate list for fuzzy rank');
   return fuzzyRankWithMarks(cached.list, args, cached);
 }
-globalThis.EdFuzzy = { rank: fuzzyRank, rankWithMarks: fuzzyRankWithMarks, rankIncremental: fuzzyRankIncremental, listJob: fuzzyListJob, unlistJob: fuzzyUnlistJob, rankJob: fuzzyRankJob,
-  deps: [fuzzyRankWithMarks, fuzzyRankSteps, fuzzyTerms, fuzzyFold, fuzzyBoundary, fuzzyBegin, fuzzyStep, fuzzyStart, fuzzyMark, fuzzyCapture, fuzzyTerm, fuzzyByStart, fuzzyPackRow] };
+globalThis.EdFuzzy = { rank: fuzzyRank, rankWithMarks: fuzzyRankWithMarks, rankIncremental: fuzzyRankIncremental, sortedSteps, listJob: fuzzyListJob, unlistJob: fuzzyUnlistJob, rankJob: fuzzyRankJob,
+  deps: [fuzzyRankWithMarks, fuzzyRankSteps, sortedSteps, fuzzyTerms, fuzzyFold, fuzzyBoundary, fuzzyBegin, fuzzyStep, fuzzyStart, fuzzyMark, fuzzyCapture, fuzzyTerm, fuzzyByStart, fuzzyPackRow] };
 })();

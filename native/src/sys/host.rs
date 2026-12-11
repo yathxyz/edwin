@@ -14,11 +14,75 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) use checked::{check_listed, transfer_listed};
+pub(crate) use checked::{dired_entry, DiredDirectory, DiredRow};
+
 #[path = "checked.rs"]
 mod checked;
 pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, PublishedError, digest_file, disk_digest, entry_identity, preflight_export_metadata, read_checked_disk, write_checked_disk};
+pub(crate) use checked::ProjectRoot;
 #[cfg(all(test, unix))]
 pub(crate) use checked::at_next_commit;
+
+/// Advisory checks for a Dired batch. The operation itself still checks the
+/// listed entry and claims its destination exclusively when it commits.
+pub(crate) fn preflight_listed(op: &str, src: &std::path::Path, dst: Option<&std::path::Path>, parent: &str, entry: &str) -> std::io::Result<()> {
+    use std::{fs, io::{Error, ErrorKind}};
+    check_listed(src, parent, entry)?;
+    let m = fs::symlink_metadata(src)?;
+    match (op, dst) {
+        ("delete", None) if !cfg!(target_os = "linux") => return Err(Error::other("Descriptor-relative deletion is not supported on this platform")),
+        ("copy", Some(_)) if !m.is_file() && !(cfg!(target_os = "linux") && (m.is_dir() || m.is_symlink())) =>
+            return Err(Error::other("This host cannot copy this kind of listed entry")),
+        ("copy" | "rename", Some(to)) => match fs::symlink_metadata(to) {
+            Ok(_) => return Err(Error::new(ErrorKind::AlreadyExists, "destination exists")),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        },
+        ("delete", None) => (),
+        _ => return Err(Error::other("Invalid batch operation")),
+    }
+    fn parent_of(p: &std::path::Path) -> std::io::Result<&std::path::Path> {
+        p.parent().ok_or_else(|| Error::other("Missing operand directory"))
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::MetadataExt}};
+        let access = |p: &std::path::Path, flags| {
+            let name = CString::new(p.as_os_str().as_bytes())?;
+            // SAFETY: name is NUL terminated; access is a read-only permission query.
+            if unsafe { libc::access(name.as_ptr(), flags) } == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+        };
+        let write_dir = libc::W_OK | libc::X_OK;
+        if op != "copy" {
+            let dir = parent_of(src)?;
+            access(dir, write_dir)?;
+            let p = fs::metadata(dir)?;
+            let uid = unsafe { libc::geteuid() };
+            if p.mode() & 0o1000 != 0 && uid != 0 && uid != p.uid() && uid != m.uid() { return Err(ErrorKind::PermissionDenied.into()) }
+        } else if !m.is_symlink() {
+            access(src, libc::R_OK | (if m.is_dir() { libc::X_OK } else { 0 }))?;
+        }
+        if let Some(to) = dst {
+            let dir = parent_of(to)?;
+            access(dir, write_dir)?;
+            if op == "rename" && fs::metadata(dir)?.dev() != m.dev() { return Err(Error::other("Cannot rename across filesystems")) }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(to) = dst {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+        let mut opts = fs::OpenOptions::new();
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        windows::open_disk_file(parent_of(to)?, opts.access_mode(if m.is_dir() { FILE_ADD_SUBDIRECTORY } else { FILE_ADD_FILE }))?;
+        if op == "rename" {
+            windows::open_disk_file(src, opts.access_mode(DELETE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT))?;
+        } else { windows::open_for_read(src, false)?; }
+    }
+    Ok(())
+}
 
 /// A remote edwind: `ssh://DEST/SOCKET`, where DEST is an ssh destination.
 pub const SSH_PREFIX: &str = "ssh://";

@@ -4,27 +4,24 @@
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 const { D, CMD, intern, signal } = L;
 const HISTORY_MS = 60_000, HISTORY_LIMIT = 32, OUTPUT_LIMIT = 64 << 10;
-const running = new Map<number, EdJob<unknown> & { readonly listed: boolean; workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
+const running = new Map<number, EdJob<unknown> & { workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
+// A public cursor must not reveal private work through skipped slots or page counts.
+const visibleRunning = new Set<EdJob<unknown>>();
 const listeners = new Set<() => void>(), cleaning = new Set<Promise<void>>();
 const mirrored = new Map<number, RemoteJob>();
 const announced = new WeakSet<object>();
-let lastID = 0, closing: Promise<void> | null = null;
+let lastID = 0, jobsRevision = 0, closing: Promise<void> | null = null;
 let expiry: (number & { unref?: () => void }) | undefined, expiryAt = Infinity;
 const objectError = (e: unknown): e is object => (typeof e === 'object' && e !== null) || typeof e === 'function';
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const cancelError = () => new L.SchemeError('job-cancelled', 'Job cancelled', []);
-const waiters = new Set<() => void>();
 function projectKey(path: string) {
   const file = Ed.hooks.remoteFiles?.isPath(path) ? path : Ed.host.files?.resolve(path) ?? path;
   return file.replace(/[/\\]+$/, '') || '/';
 }
-const feed = Ed.feedKey;
-Ed.feedKey = (k, deviceInput, frame) => {
-  if (k !== 'C-g' || !waiters.size) { feed(k, deviceInput, frame); return; }
-  for (const quit of waiters) quit();
-};
 const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
 function publish() {
+  jobsRevision++;
   for (const fn of listeners) try { fn(); } catch (e) { Ed.reportError(e); }
 }
 function prune(now: number) {
@@ -170,6 +167,7 @@ class Job<T> implements EdJob<T> {
     this.cancellation = [];
     running.delete(this.id);
     if (!this.listed) return;
+    visibleRunning.delete(this);
     finished.push(this);
     prune(this.finishedAt);
     publish();
@@ -209,6 +207,7 @@ class RemoteJob implements EdJob<undefined> {
     const o = this.row.owner;
     return typeof o === 'string' ? `project ${o} on edwind` : o ? `buffer ${o.name} on edwind` : 'edwind';
   }
+  get reportOwner() { return reportOwner(this.row.owner); }
   get placeholder(): EdJobPlaceholder | undefined {
     const p = this.row.placeholder, buffer = p && this.peer.buffer(p.buffer);
     if (!p || !buffer) return undefined;
@@ -272,17 +271,12 @@ const jobs: EdJobs = {
   start<T>(options: EdJobOptions, work: (ctx: EdJobContext) => T | PromiseLike<T>) {
     const job = new Job<T>(options);
     running.set(job.id, job);
+    if (job.listed) visibleRunning.add(job);
     if (closing) job.cancel();
     else { job.launch(work); if (job.listed) publish(); }
     return job;
   },
-  list() {
-    const listed: EdJob<unknown>[] = [];
-    for (const job of running.values()) if (job.listed) listed.push(job);
-    for (const job of mirrored.values()) listed.push(job);
-    for (let i = finished.length - 1; i >= 0; i--) listed.push(finished[i]);
-    return listed;
-  },
+  list() { return Array.from(candidates()); },
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   wait<T>(job: EdJob<T>) {
     const value = job.promise.catch(e => {
@@ -293,14 +287,16 @@ const jobs: EdJobs = {
   },
   waitFor<T>(value: Promise<T>, onQuit?: () => void) {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const owner = Ed.frameContext();
     const quit = () => {
-      waiters.delete(quit);
+      remove();
       try { onQuit?.(); } catch (e) { /* The request may have already settled. */ }
       reject(new L.SchemeError('quit', 'Quit', []));
+      return true;
     };
-    waiters.add(quit);
-    if (Ed.takeQueuedQuit()) quit();
-    void value.then(v => { waiters.delete(quit); resolve(v); }, e => { waiters.delete(quit); reject(e); });
+    const remove = Ed.onForegroundQuit(quit, owner);
+    if (Ed.takeQueuedQuit(owner)) quit();
+    void value.then(v => { remove(); resolve(v); }, e => { remove(); reject(e); });
     return promise;
   },
   syncPeer,
@@ -317,6 +313,7 @@ const jobs: EdJobs = {
     // Set the gate before invoking hooks: none may start new work during shutdown.
     const { promise, resolve } = Promise.withResolvers<void>();
     closing = promise;
+    Ed.viewStreams?.shutdown();
     const pending = [...running.values()];
     const work = pending.map(job => job.workFinished);
     for (const job of pending) job.cancel();
@@ -327,6 +324,43 @@ const jobs: EdJobs = {
   },
 };
 Ed.jobs = jobs;
+
+const reportLabel = (s: string) => singleLine(s.slice(0, 96).replace(/[\uD800-\uDBFF]$/, ''));
+function reportOwner(o: EdJobOwner | EdJobWire['owner']) {
+  return typeof o === 'string' ? ['project', reportLabel(o)] : o ? ['buffer', reportLabel(o.name)] : ['editor', false];
+}
+function* candidates() {
+  yield* visibleRunning;
+  yield* mirrored.values();
+  for (let i = finished.length - 1; i >= 0; i--) yield finished[i];
+}
+Ed.jobsView = (spec, owner) => {
+  if (spec.length !== 1 || spec[0] !== intern('jobs')) return signal('user-error', 'Expected #(jobs)');
+  const buffer = owner instanceof Ed.Buffer ? owner : null;
+  if (buffer ? buffer !== E.current : owner !== (E.frame || E.implicit)) return signal('user-error', 'Expected current buffer or selected frame');
+  const revision = jobsRevision, now = performance.now(), it = candidates();
+  return {
+    valid: () => jobsRevision === revision,
+    async read(limit, ms) {
+      const end = performance.now() + ms, rows: EdViewRow[] = [];
+      // 16 bounded labels/owner/progress tuples stay inside the byte cap even for wide text.
+      for (let i = 0; i < limit && rows.length < 16; i++) {
+        const n = it.next();
+        if (n.done) return { rows, done: true };
+        const j = n.value;
+        if (!buffer || j.owner === buffer) {
+          const p = j.progress, remote = j instanceof RemoteJob;
+          rows.push([j.id, revision, [reportLabel(j.name), j.state, j.kind, remote ? j.reportOwner : reportOwner(j.owner),
+            remote, j.foreground, Math.round((j.finishedAt ?? now) - j.startedAt),
+            p ? [p.fraction ?? false, p.count ?? false, p.total ?? false, p.message ? reportLabel(p.message) : false] : false]]);
+        }
+        if (performance.now() >= end) break;
+      }
+      return { rows, done: false };
+    },
+    close() { it.return(undefined); },
+  };
+};
 
 /* A Scheme job is a cancellable worker future with the editor lifetime and progress policy above. */
 function schemeJob(x: SchemeValue): Job<SchemeValue> | RemoteJob {

@@ -180,25 +180,25 @@ function direnvError(err: string, code: number | null): string {
 /* direnv started in DIR: what it exports there, or null for the plain environment (said in the echo area when
    direnv says why); STOP kills it, and then the result is a process-error, never the plain environment. Spawned
    before this returns, so a refusal (the image's replay) is thrown here, before any wait. */
-function askDirenv(dir: string, file: string | null): { result: Promise<Env | null>; stop: () => void } {
+function askDirenv(dir: string, file: string | null, quiet = false, checkedCwd?: EdCheckedCwd): { result: Promise<Env | null>; stop: () => void } {
   const out: string[] = [], err: string[] = [];
   let p: EdProc;
-  try { p = spawn(DIRENV_ARGV, { cwd: dir, timeout: DIRENV_TIMEOUT, maxBytes: RUN_MAX_BYTES, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } }); }
+  try { p = spawn(DIRENV_ARGV, { ...(checkedCwd ? { cwdHandle: checkedCwd.id } : { cwd: dir }), timeout: DIRENV_TIMEOUT, maxBytes: RUN_MAX_BYTES, onOut: s => { out.push(s); }, onErr: s => { err.push(s); } }); }
   catch (e) {
     /* direnv not on PATH, or DIR gone (the caller's own child then says so): the plain environment */
-    if (refusal()) throw e;
+    if (refusal() || (checkedCwd && !checkedCwd.valid())) throw e;
     return { result: Promise.resolve(null), stop: () => {} };
   }
   try { p.closeStdin(); } catch (e) { /* ended already: its exit says how */ }
   let stopped = false;
   const loading = `direnv: loading ${file || dir}`;
-  const slow = setTimeout(() => Ed.message(loading), DIRENV_SLOW);
+  const slow = quiet ? undefined : setTimeout(() => Ed.message(loading), DIRENV_SLOW);
   const result = p.exit.then(x => {
     clearTimeout(slow);
     /* the loading note goes once direnv is done, unless something was said after it */
-    if (Ed.E.echo === loading) Ed.message('');
+    if (!quiet && Ed.E.echo === loading) Ed.message('');
     if (stopped) signal('process-error', 'direnv was stopped');
-    const plain = (why: string) => { Ed.message(`${why}; the plain environment is used`); return null; };
+    const plain = (why: string) => { if (!quiet) Ed.message(`${why}; the plain environment is used`); return null; };
     if (x.timedOut) return plain(`direnv took longer than ${DIRENV_TIMEOUT / 1000} s for ${file || dir}`);
     /* A blocked .envrc ends with 1 and still prints direnv's own DIRENV_ variables: none of it is used. */
     if (x.code !== 0 || x.truncated || x.stdoutComplete === false || x.error) return plain(direnvError(err.join(''), x.code));
@@ -217,13 +217,24 @@ function askDirenv(dir: string, file: string | null): { result: Promise<Env | nu
    so the wait is interruptible: C-g kills direnv and quits, rather than the frame waiting up to the timeout
    for a slow nix-direnv. With QUIT false (a wait outside any command, which holds no key: a language server a
    visit starts) C-g neither stops direnv nor is taken from the command loop. */
-async function envFor(dir: string, opts: { quit?: boolean } = {}): Promise<Env> {
+async function envFor(dir: string, opts: EdEnvOptions = {}): Promise<Env> {
   allowed();
+  if (opts.cancel?.cancelled) signal('process-error', 'Environment lookup cancelled');
   if (typeof dir !== 'string' || !dir) signal('process-error', 'envFor needs a directory');
   const files = Ed.host.files;
-  if (files) dir = files.resolve(dir);
-  const at = envrcOf(dir);
+  /* With a pinned cwd, let direnv discover its own .envrc from the descriptor, not by probing
+     a mutable pathname. This lookup is always owned by one cancellable request. */
+  if (!opts.checkedCwd && files) dir = files.resolve(dir);
+  const at = opts.checkedCwd ? undefined : envrcOf(dir);
   if (at === null) return {};
+  /* A stream may be closed independently of the foreground command or another frame. Never stop
+     their shared lookup, or leave this stream's own lookup running after revocation. */
+  if (opts.cancel) {
+    const ask = askDirenv(dir, at?.file ?? null, true, opts.checkedCwd);
+    opts.cancel.onCancel = ask.stop;
+    try { return await ask.result ?? {}; }
+    finally { opts.cancel.onCancel = null; }
+  }
   /* Two asks for the same directory and .envrc at once run direnv once. */
   const key = at ? `${dir}\0${at.file}\0${at.stamp}` : dir;
   let ask = direnvAsked.get(key);

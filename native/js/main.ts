@@ -518,9 +518,9 @@ async function start() {
     const root = notesRoot = !dir ? '' : (remote ? dir : H.truename(dir)).replace(/\/+$/, '') || '/';
     const prefix = root.endsWith('/') ? root : root + '/';
     /* edwind on Node cannot address raw Unix names. A local frame can, and owns those files. */
-    const servedPath = (name: string) => {
+    const servedPath = (name: string, canonical = false) => {
       if (!root || (!remote && /[\udc80-\udcff]/u.test(name))) return null;
-      const abs = remote ? name : H.truename(name);
+      const abs = remote || canonical ? name : H.truename(name);
       return (remote || !/[\udc80-\udcff]/u.test(abs)) && (abs === root || abs.startsWith(prefix)) ? abs : null;
     };
     /* Notes go through edwind; every other file is this program's own. */
@@ -534,7 +534,8 @@ async function start() {
     };
     Ed.hooks.servedFileId = servedFileId;
     /* Dired likewise: the notes directory and what is under it are listed and changed by edwind. */
-    Ed.hooks.servedPath = p => servedPath(p) !== null;
+    Ed.hooks.servedRoot = root;
+    Ed.hooks.servedPath = (p, canonical) => servedPath(p, canonical) !== null;
   } else {
     screen?.bindScaleKeys();
     (N as typeof N & { loadAi(): void }).loadAi();
@@ -579,8 +580,10 @@ async function start() {
       const stat = ssh || note ? null : N.stat(H.resolve(path));
       // Do not send the spelling of an ordinary local argument to the daemon's directory API.
       // An attached file visit routes by true name, including relative paths and links into notes.
-      const directory = ssh || note || stat?.dir || path.endsWith('/')
-        ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
+      const mayBeDirectory = ssh || note || stat?.dir || path.endsWith('/');
+      // findDirectory itself pins a route to the selected frame.
+      if (mayBeDirectory && !frame) await makeFrame();
+      const directory = mayBeDirectory ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
       const b = Array.isArray(directory) ? await Ed.callWithEditorIO(L.intern('dired-show'), directory)
         : directory ? await directory() ?? false : await (localOnly ? Ed.openLocalFile(path, true) : Ed.visit(path));
       if (b instanceof Ed.Buffer) {

@@ -23,6 +23,20 @@
   tags. If a day has multiple visible entries, the mode line says so.
   `SPC n j j` still opens the separate file journal.
 
+- **Dired and project search.** In Dired, `]` shows the next page of names
+  and `[` goes back. `SPC p g` offers **More matches…** and **Previous matches…**
+  in its match picker. Refresh keeps the current Dired row and marks on unchanged
+  files. Filtering a listing excludes hidden flags from `x`. Refresh or search
+  again if a selected file was replaced.
+  Before a batch copy or rename, Dired checks all destinations. If a later
+  operation fails, it stops and names the changes already made. Switching
+  frames while a listing loads no longer cancels it or sends the reply to
+  the newly selected frame.
+  Dired refuses operations a backend cannot check. The macOS and Windows desktop
+  support checked visits, rename and regular-file copy, but not checked deletion or
+  recursive/link copy. Non-Linux edwind supports checked regular-file visits,
+  not directory-relative mutations.
+
 ## 0.9.0
 
 - **Edit live excerpt lists.** Grep hits and reading lists are editable, including

@@ -7,9 +7,9 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { MAX_LINE, ProtoError } from './proto.mts';
-import { PathError, absoluteFilePath, canonicalFilePath, checkPathName, decodePathName, directoryNames, expandHome, home, pathToId, realPath, relativeFileId, under, underConfigured, windowsOperand, windowsPathId } from './paths.mts';
+import { PathError, absoluteFilePath, canonicalFilePath, checkPathName, decodePathName, expandHome, home, pathToId, realPath, relativeFileId, under, underConfigured, windowsOperand, windowsPathId } from './paths.mts';
 import { REFUSED_DST, lexicalPath, osMessage, realEntry } from './buffers.mts';
-import { FileError, fsyncDir, readText } from './files.mts';
+import { FileError, fsyncDir, listedStamp, pinListed, readText } from './files.mts';
 import { ProtectedFileError, checkProtected } from './agent-files.mts';
 import { lockdown } from './lockdown.mts';
 import type { Server } from './main.mts';
@@ -59,18 +59,71 @@ async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: 
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
    when it leads to a directory); mode is the permission bits; mtime is in milliseconds. */
-export interface FsEntry { name: string; kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: true }
+export interface FsEntry { name: string; kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: true; revision: string; referent?: string }
 
+function entryMetadata(name: string, st: fs.BigIntStats): FsEntry {
+  return { name, kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other',
+    size: Number(st.size), mtime: Number(st.mtimeMs), mode: Number(st.mode & 0o7777n), revision: listedStamp(st) };
+}
 function entryOf(full: string, name: string): FsEntry | null {
-  let st: fs.Stats;
-  try { st = fs.lstatSync(full); } catch (e) { return null; }
-  const e: FsEntry = { name, kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777 };
+  let st: fs.BigIntStats;
+  try { st = fs.lstatSync(full, { bigint: true }); } catch (e) { return null; }
+  const e = entryMetadata(name, st);
   if (e.kind === 'link') {
     try {
       const target = decodePathName(fs.readlinkSync(full, { encoding: 'buffer' }));
       if (target === null) throw new PathError('refused_path', `${full}: link target is a non-UTF-8 path edwind cannot address`);
       e.target = target;
-      if (fs.statSync(canonicalFilePath(full)).isDirectory()) e.dir = true;
+      const referent = fs.statSync(canonicalFilePath(full), { bigint: true });
+      e.referent = listedStamp(referent);
+      if (referent.isDirectory()) e.dir = true;
+    } catch (err) { if (err instanceof PathError) throw err; /* dangling or removed link */ }
+  }
+  return e;
+}
+
+type DirectoryIndex = Pick<FsEntry, 'name' | 'kind' | 'dir'>[];
+interface DirectoryList { entries: FsEntry[]; index?: DirectoryIndex; truncated?: true; skippedNames?: number }
+interface DirectoryWork { source: string; index: boolean }
+// Dir.read's DT_UNKNOWN fallback and metadata on slow filesystems must not stall edwind.
+// The parent keeps the verified directory fd open until the worker has exited.
+function scanDirectory({ source, index }: DirectoryWork): DirectoryList {
+  const result: DirectoryList = { entries: [] };
+  if (index) result.index = [];
+  const d = fs.opendirSync(source, { encoding: (windows ? 'utf8' : 'buffer') as BufferEncoding, bufferSize: 1 });
+  let skipped = 0;
+  try {
+    for (let count = 0; ; count++) {
+      const item = d.readSync(); if (!item) break;
+      if (count === MAX_ENTRIES) { result.truncated = true; break; }
+      const name = decodePathName(item.name); if (name === null) { skipped++; continue; }
+      try {
+        if (result.index && !item.isSymbolicLink()) {
+          result.index.push({ name, kind: item.isDirectory() ? 'dir' : item.isFile() ? 'file' : 'other' });
+        } else {
+          const e = entryOf(path.join(source, name), name);
+          if (e && result.index) result.index.push({ name, kind: e.kind, dir: e.dir });
+          else if (e) result.entries.push(e);
+        }
+      } catch (e) { if (!(e instanceof PathError)) throw e; skipped++; }
+    }
+  } finally { d.closeSync(); }
+  if (skipped) result.skippedNames = skipped;
+  return result;
+}
+
+/** Only the rows requested by the client: no directory traversal, even on a deep seek. */
+async function pageEntry(source: string, name: string): Promise<FsEntry> {
+  const full = path.join(source, name), st = await fsp.lstat(full, { bigint: true });
+  const e = entryMetadata(name, st);
+  if (e.kind === 'link') {
+    const target = decodePathName(await fsp.readlink(full, { encoding: 'buffer' }));
+    if (target === null) throw staleListing();
+    e.target = target;
+    try {
+      const referent = await fsp.stat(await asyncRealpath(full), { bigint: true });
+      e.referent = listedStamp(referent);
+      if (referent.isDirectory()) e.dir = true;
     } catch (err) { if (err instanceof PathError) throw err; /* dangling or removed link */ }
   }
   return e;
@@ -78,6 +131,12 @@ function entryOf(full: string, name: string): FsEntry | null {
 
 const bad = (e: unknown): ProtoError => (e instanceof ProtoError ? e : e instanceof PathError ? new ProtoError(e.code, e.message) : new ProtoError('bad_request', osMessage(e as NodeJS.ErrnoException)));
 const arg = (args: unknown[]): Record<string, unknown> => (args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : {});
+
+if (parentPort && workerData?.directoryList) {
+  lockdown();
+  try { parentPort.postMessage(scanDirectory(workerData.directoryList)); }
+  catch (e) { const error = bad(e); parentPort.postMessage({ code: error.code, msg: error.message }); }
+}
 
 /* REAL may be written by a file operation: inside a write root and not refused (checkWrite), not one of
    edwind's directories or a write root or anything holding one, and not inside stateDir. */
@@ -422,6 +481,7 @@ export class Fs {
   declare server: Server;
   declare auth: Authority;
   private readonly projects = new Map<string, ProjectCursor>();
+  private readonly listings = new Set<{ client: Client; frame: EditorFrame | null; request: unknown; cancel(): void }>();
   constructor(server: Server) { this.server = server; this.auth = server.buffers.auth; }
 
   private expireProject(scan: ProjectCursor, error = projectExpired(), terminate = true): void {
@@ -496,48 +556,82 @@ export class Fs {
     return { canceled: !!scan };
   }
 
+  private listingRequest(client: Client, frame: EditorFrame | null, request: unknown) {
+    for (const scan of this.listings) if (scan.client === client && scan.frame === frame && scan.request === request) return scan;
+  }
+
   /* fs-list [{dir}]: the entries of DIR (the notes directory when absent), unsorted. DIR is resolved, so a
      symlink to a directory lists what it leads to and dir names where that is. */
-  list(dir: unknown): { dir: string; home: string; entries: FsEntry[]; identity?: string; truncated?: true; skippedNames?: number } {
+  async list(client: Client, frame: EditorFrame | null, a: Record<string, unknown>) {
+    const { dir, listed, names, index, request } = a;
+    if (names !== undefined && (!Array.isArray(names) || names.length > 64 || typeof a.identity !== 'string' ||
+        names.some(n => typeof n !== 'string' || !n || n === '.' || n === '..' || n.includes('\0') || path.basename(n) !== n)))
+      throw new ProtoError('bad_request', 'Expected a directory identity and at most 64 single component names');
+    if (request !== undefined && (!Number.isSafeInteger(request) || this.listingRequest(client, frame, request)))
+      throw new ProtoError('bad_request', 'Invalid or duplicate directory request');
     const auth = this.auth;
     let real: string;
     try { real = canonicalFilePath(dir === undefined || dir === null ? auth.notesDir : lexicalPath(auth, dir)); } catch (e) { throw bad(e); }
     if (auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
-    const r: ReturnType<Fs['list']> = { dir: pathToId(real), home: pathToId(home()), entries: [] };
+    let identity: string;
+    const pin = listed === undefined ? undefined : pinListed(realEntry(lexicalPath(auth, dir)), listed);
     let fd: number | undefined;
     try {
       let source = real;
       if (anchoredDirectories) {
         fd = fs.openSync(real, directoryFlags);
+        pin?.check(fd);
         source = anchorOf(fd);
         if (canonicalFilePath(source) !== real) throw staleListing();
-        r.identity = directoryStamp(fd);
+        identity = directoryStamp(fd);
+      } else identity = listedStamp(fs.statSync(real, { bigint: true }));
+      let result: DirectoryList;
+      if (Array.isArray(names)) {
+        if (identity !== a.identity) throw staleListing();
+        for (const n of names) { checkPathName(n); if (windows) windowsPathId(n); }
+        result = { entries: [] };
+        // A rejected lookup must not release the pinned fd under another in-flight lookup.
+        for (const n of names) result.entries.push(await pageEntry(source, n));
+      } else {
+        if (this.listings.size >= PROJECT_SCANS) throw new ProtoError('bad_request', 'Too many active directory scans');
+        const worker = new Worker(new URL(import.meta.url), { workerData: { directoryList: { source, index: index === true } } });
+        const scan = { client, frame, request, cancel() { void worker.terminate().catch(() => {}); } };
+        this.listings.add(scan);
+        const detach = frame?.onClose(scan.cancel), timer = setTimeout(scan.cancel, PROJECT_EXPIRY).unref();
+        try {
+          result = await new Promise<DirectoryList>((resolve, reject) => {
+            let reply: DirectoryList | { code: ProtoError['code']; msg: string } | undefined, failure: Error | undefined;
+            worker.once('message', data => reply = data);
+            worker.once('error', error => failure = error);
+            worker.once('exit', code => {
+              if (!reply || failure || code) reject(failure ?? new ProtoError('bad_request', 'Directory scan cancelled'));
+              else if ('code' in reply) reject(new ProtoError(reply.code, reply.msg));
+              else resolve(reply);
+            });
+          });
+        } finally { clearTimeout(timer); detach?.(); this.listings.delete(scan); }
       }
-      const names = directoryNames(source);
-      if (names.length > MAX_ENTRIES) { names.length = MAX_ENTRIES; r.truncated = true; }
-      let skippedNames = 0;
-      for (const raw of names) {
-        const name = decodePathName(raw);
-        if (name === null) { skippedNames++; continue; }
-        try { const e = entryOf(path.join(source, name), name); if (e) r.entries.push(e); }
-        catch (e) { if (!(e instanceof PathError)) throw e; skippedNames++; }
-      }
-      if (skippedNames) r.skippedNames = skippedNames;
-      return r;
+      if (fd !== undefined) pin?.check(fd);
+      if (canonicalFilePath(source) !== real || listedStamp(fs.statSync(real, { bigint: true })) !== identity) throw staleListing();
+      return { dir: pathToId(real), home: pathToId(home()), identity, canDelete: anchoredDirectories, ...result };
     } catch (e) { throw bad(e); }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
+    finally { if (fd !== undefined) fs.closeSync(fd); pin?.close(); }
   }
 
   /* fs-stat [{path}]: what PATH names. path is its real place, the last component left as written; entry is
      null when nothing is there; id is the buffer id a visit of it opens (a link and its target name one buffer,
      R6.1), also for a file yet to be made, and null for a directory. */
-  stat(p: unknown): { path: string; id: string | null; entry: FsEntry | null } {
+  stat(p: unknown, parent = false): { path: string; id: string | null; entry: FsEntry | null; identity?: string } {
     const abs = lexicalPath(this.auth, p), real = realEntry(abs);
     if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
     let entry: FsEntry | null;
     try { entry = entryOf(real, path.basename(real)); } catch (e) { throw bad(e); }
     let id: string | null = null;
     if (!entry || !(entry.kind === 'dir' || entry.dir)) { try { id = this.auth.idOf(realPath(abs).real); } catch (e) { /* nothing a buffer could visit */ } }
+    if (parent) {
+      const st = fs.statSync(path.dirname(real), { bigint: true });
+      return { path: real, id, entry, identity: `${directoryId(st)}:${st.ctimeNs}` };
+    }
     return { path: real, id, entry };
   }
 
@@ -602,7 +696,7 @@ export class Fs {
 
   /* Dired gives the spelling and the identity its listing showed, and a single name in that directory.
      Never reopen the operand by its original path after verifying the directory and its authority. */
-  async deleteListed(d: unknown, identity: unknown, name: unknown, recursive: boolean): Promise<{ deleted: boolean; path: string; identity: string; nonEmpty?: true }> {
+  async deleteListed(d: unknown, identity: unknown, name: unknown, recursive: boolean, listed?: unknown): Promise<{ deleted: boolean; path: string; identity: string; nonEmpty?: true }> {
     if (!anchoredDirectories) throw new ProtoError('refused_path', 'This filesystem backend cannot safely delete from a listing');
     if (typeof identity !== 'string' || !identity || typeof name !== 'string' || !name || name === '.' || name === '..' ||
         name.includes('\0') || path.basename(name) !== name) throw new ProtoError('bad_request', 'Expected a listed directory identity and one entry name');
@@ -618,6 +712,7 @@ export class Fs {
       const real = path.join(realDir, name);
       checkOperand(this.auth, real);
       const entry = path.join(anchor, name), st = fs.lstatSync(entry, { bigint: true });
+      if (listed !== undefined && listedStamp(st) !== (listed as { entryRevision?: unknown } | null)?.entryRevision) throw staleListing();
       if (!await removeAt(entry, st, recursive)) return { deleted: false, path: real, identity, nonEmpty: true };
       try { fs.fsyncSync(fd); } catch { /* some filesystems cannot sync directories */ }
       this.server.log.info('fs-delete', { path: real, dir: st.isDirectory(), recursive: st.isDirectory() && recursive });
@@ -628,11 +723,11 @@ export class Fs {
 
   /* fs-copy [{src, dst}]: copy a file, a symlink (as a link) or a whole directory. A DST that is a directory
      takes the copy under the source's name; a DST that exists is never overwritten. */
-  async copy(src: unknown, dst: unknown): Promise<{ ok: true; src: string; dst: string; dir: boolean }> {
+  private copyOperands(src: unknown, dst: unknown, exact: boolean) {
     const auth = this.auth;
     const srcAbs = lexicalPath(auth, src);
     let dstAbs = lexicalPath(auth, dst);
-    try { if (fs.statSync(dstAbs).isDirectory()) dstAbs = path.join(dstAbs, path.basename(srcAbs)); } catch (e) { /* a new name */ }
+    if (!exact && fs.statSync(dstAbs, { throwIfNoEntry: false })?.isDirectory()) dstAbs = path.join(dstAbs, path.basename(srcAbs));
     const srcReal = realEntry(srcAbs), dstReal = realEntry(dstAbs);
     let st: fs.Stats;
     try { st = fs.lstatSync(srcReal); } catch (e) { throw bad(e); }
@@ -645,10 +740,65 @@ export class Fs {
     let there = true;
     try { fs.lstatSync(dstReal); } catch (e) { if (e.code !== 'ENOENT') throw bad(e); there = false; }
     if (there || this.server.buffers.all().some(sb => sb.file && underConfigured(sb.file, dstReal))) throw new ProtoError('bad_request', 'destination exists');
-    try { await fs.promises.cp(srcReal, dstReal, { recursive: dir, force: false, errorOnExist: true, verbatimSymlinks: true }); } catch (e) { throw bad(e); }
+    return { srcReal, dstReal, st, dir };
+  }
+  async copy(src: unknown, dst: unknown, listed?: unknown, exact = false): Promise<{ ok: true; src: string; dst: string; dir: boolean }> {
+    const { srcReal, dstReal, st, dir } = this.copyOperands(src, dst, exact);
+    const pin = listed === undefined ? undefined : pinListed(srcReal, listed);
+    try {
+      if (pin && st.isSymbolicLink()) {
+        const link = fs.readlinkSync(pin.entry, { encoding: 'buffer' }); pin.recheck();
+        await fs.promises.symlink(link, dstReal);
+      } else if (pin) {
+        const fd = fs.openSync(pin.entry, dir ? directoryFlags : regularFlags);
+        try {
+          pin.check(fd, false);
+          if (dir) await fs.promises.cp(anchorOf(fd) + '/.', dstReal, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
+          else if (fs.fstatSync(fd).isFile()) await fs.promises.copyFile(anchorOf(fd), dstReal, fs.constants.COPYFILE_EXCL);
+          else throw new ProtoError('refused_path', 'Not a regular file');
+        } finally { fs.closeSync(fd); }
+      } else await fs.promises.cp(srcReal, dstReal, { recursive: dir, force: false, errorOnExist: true, verbatimSymlinks: true });
+    } catch (e) { throw bad(e); } finally { pin?.close(); }
     fsyncDir(path.dirname(dstReal));
     this.server.log.info('fs-copy', { src: srcReal, dst: dstReal, dir });
     return { ok: true, src: srcReal, dst: dstReal, dir };
+  }
+
+  /* Use the actual operation's authority rules, including unsaved destination
+     buffers. Checking access is advisory; the eventual mutation is still checked. */
+  preflight(op: unknown, src: unknown, dst: unknown, listed: unknown): true {
+    const writeDir = fs.constants.W_OK | fs.constants.X_OK;
+    const removable = (real: string, entry: fs.Stats) => {
+      const parent = path.dirname(real);
+      fs.accessSync(parent, writeDir);
+      const dir = fs.statSync(parent), uid = process.geteuid?.();
+      if (dir.mode & 0o1000 && uid !== undefined && uid !== 0 && uid !== dir.uid && uid !== entry.uid)
+        throw new ProtoError('refused_path', `${real}: sticky directory`);
+    };
+    try {
+      if (op === 'delete') {
+        const real = realEntry(lexicalPath(this.auth, src));
+        checkOperand(this.auth, real);
+        pinListed(real, listed).close();
+        removable(real, fs.lstatSync(real));
+      } else {
+        if (op !== 'rename' && op !== 'copy') throw new ProtoError('bad_request', 'Unknown batch operation');
+        const { srcReal, dstReal, st, dir } = op === 'rename'
+          ? this.server.buffers.renameOperands(src, dst, true) : this.copyOperands(src, dst, true);
+        pinListed(srcReal, listed).close();
+        const to = path.dirname(dstReal);
+        fs.accessSync(to, writeDir);
+        if (op === 'rename') {
+          if (fs.lstatSync(dstReal, { throwIfNoEntry: false })) throw new ProtoError('bad_request', 'destination exists');
+          removable(srcReal, st);
+          if (st.dev !== fs.statSync(to).dev) throw new ProtoError('bad_request', 'cannot rename across filesystems');
+        } else if (!st.isSymbolicLink()) {
+          if (!dir && !st.isFile()) throw new ProtoError('refused_path', 'Not a regular file');
+          fs.accessSync(srcReal, fs.constants.R_OK | (dir ? fs.constants.X_OK : 0));
+        }
+      }
+      return true;
+    } catch (e) { throw bad(e); }
   }
 
   /* fs-mkdir [{path}]: make a directory and the parents it lacks. */
@@ -676,7 +826,13 @@ export class Fs {
 
   install(): void {
     const D = (name: string, fn: (a: Record<string, unknown>) => unknown) => this.server.defineCommand(name, async (_client, args) => ({ value: await fn(arg(args)) }));
-    D('fs-list', a => this.list(a.dir));
+    this.server.defineCommand('fs-list', async (client, args, ctx) => ({ value: await this.list(client, ctx.editorFrame ?? null, arg(args)) }));
+    this.server.defineCommand('fs-list-cancel', (client, args, ctx) => {
+      const { request } = arg(args);
+      const scan = Number.isSafeInteger(request) && this.listingRequest(client, ctx.editorFrame ?? null, request);
+      if (scan) scan.cancel();
+      return { value: !!scan };
+    });
     // Cursors belong to their logical frame (when present) and are never reusable by another connection.
     this.server.defineCommand('fs-project-files', async (client, args, ctx) => {
       const { dir, cursor } = arg(args);
@@ -685,15 +841,28 @@ export class Fs {
     this.server.defineCommand('fs-project-files-cancel', (client, args, ctx) =>
       ({ value: this.cancelProject(client, ctx.editorFrame ?? null, arg(args).cursor) }));
     this.server.onDisconnect(client => {
+      for (const scan of this.listings) if (scan.client === client) scan.cancel();
       for (const scan of this.projects.values()) if (scan.client === client) this.expireProject(scan);
     });
-    D('fs-stat', a => this.stat(a.path));
+    D('fs-stat', a => this.stat(a.path, a.parent === true));
+    this.server.defineCommand('fs-visit-listed', (client, args) => {
+      const a = arg(args), real = realEntry(lexicalPath(this.auth, a.path));
+      if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
+      const pin = pinListed(real, a.listed, true);
+      try {
+        const id = this.auth.idOf(this.auth.checkRead(canonicalFilePath(pin.entry)));
+        this.server.debugger?.checkViewAccess(client, id);
+        const sb = this.server.buffers.listedBuffer(id, pin.check);
+        return { value: { id: sb.id, incarnation: sb.incarnation } };
+      } finally { pin.close(); }
+    });
     D('fs-preview', a => this.preview(a.path));
     D('fs-diff-text', a => this.diffText(a.path));
     D('fs-delete', a => a.dir !== undefined || a.identity !== undefined || a.name !== undefined
-      ? this.deleteListed(a.dir, a.identity, a.name, a.recursive === true)
+      ? this.deleteListed(a.dir, a.identity, a.name, a.recursive === true, a.listed)
       : this.delete(a.path, a.recursive === true));
-    D('fs-copy', a => this.copy(a.src, a.dst));
+    D('fs-preflight', a => this.preflight(a.op, a.src, a.dst, a.listed));
+    D('fs-copy', a => this.copy(a.src, a.dst, a.listed, a.exact === true));
     D('fs-mkdir', a => this.mkdir(a.path));
   }
 }

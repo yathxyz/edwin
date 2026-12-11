@@ -23,9 +23,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-#[cfg(target_os = "linux")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,7 @@ const PTY_EOF: &[u8] = b"\x04";
 pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: Option<OsString>,
+    pub cwd_handle: Option<u32>,
     /// Both are required for a reviewed launch; argv[0] and cwd are the paths to open and check.
     #[cfg(target_os = "linux")]
     pub pin: Option<PathStamps>,
@@ -144,6 +145,8 @@ struct Proc {
 struct State {
     procs: BTreeMap<u32, Proc>,
     next: u32,
+    cwds: BTreeMap<u32, CheckedCwd>,
+    next_cwd: u32,
 }
 
 thread_local! {
@@ -153,6 +156,81 @@ thread_local! {
 fn os_msg(e: &std::io::Error) -> String {
     let m = e.to_string();
     m.split(" (os error").next().unwrap_or(&m).to_string()
+}
+
+struct CheckedCwd {
+    file: std::fs::File,
+    spelling: PathBuf,
+    canonical: PathBuf,
+}
+
+impl CheckedCwd {
+    fn validate(&self) -> io::Result<()> {
+        // Get the physical location from the open object, not by resolving the spelling
+        // again (it may be an alias into a daemon-served directory).
+        #[cfg(target_os = "linux")]
+        let location = std::fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?;
+        #[cfg(target_os = "macos")]
+        let location = {
+            let mut buf = [0u8; libc::MAXPATHLEN as usize];
+            // SAFETY: F_GETPATH writes a NUL-terminated path into the MAXPATHLEN buffer.
+            if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let path = std::ffi::CStr::from_bytes_until_nul(&buf).map_err(io::Error::other)?;
+            PathBuf::from(OsStr::from_bytes(path.to_bytes()))
+        };
+        let actual = self.file.metadata()?;
+        let named = std::fs::metadata(&self.spelling)?;
+        if location != self.canonical || (actual.dev(), actual.ino()) != (named.dev(), named.ino()) {
+            return Err(io::Error::other("compile directory changed"));
+        }
+        Ok(())
+    }
+}
+
+pub fn open_cwd(path: &Path, canonical: &Path) -> io::Result<u32> {
+    if !path.is_absolute() || !canonical.is_absolute() {
+        return Err(io::Error::other("expected an absolute compile directory"));
+    }
+    ST.with_borrow_mut(|st| {
+        // There are at most 128 view cursors, including those being admitted.
+        if st.cwds.len() >= 128 { return Err(io::Error::other("too many pinned directories")) }
+        #[cfg(target_os = "linux")]
+        let search = libc::O_PATH;
+        #[cfg(target_os = "macos")]
+        let search = libc::O_SEARCH;
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(search | libc::O_DIRECTORY | libc::O_CLOEXEC).open(path)?;
+        let pin = CheckedCwd { file, spelling: path.to_owned(), canonical: canonical.to_owned() };
+        pin.validate()?;
+        let id = st.next_cwd.checked_add(1).ok_or_else(|| io::Error::other("directory handles exhausted"))?;
+        st.next_cwd = id;
+        st.cwds.insert(id, pin);
+        Ok(id)
+    })
+}
+
+pub fn cwd_valid(id: u32) -> bool {
+    ST.with_borrow(|st| st.cwds.get(&id).is_some_and(|pin| pin.validate().is_ok()))
+}
+
+pub fn close_cwd(id: u32) {
+    ST.with_borrow_mut(|st| { st.cwds.remove(&id); });
+}
+
+fn configure_cwd(cmd: &mut Command, id: u32) -> io::Result<()> {
+    let fd = ST.with_borrow(|st| -> io::Result<_> {
+        let pin = st.cwds.get(&id).ok_or_else(|| io::Error::other("closed compile directory"))?;
+        pin.validate()?;
+        // Keep above stdio even when the editor started with a closed standard descriptor.
+        Ok(rustix::io::fcntl_dupfd_cloexec(&pin.file, 3)?)
+    })?;
+    // SAFETY: the descriptor stays live across fork; fchdir is async-signal-safe.
+    unsafe { cmd.pre_exec(move || {
+        if libc::fchdir(fd.as_raw_fd()) < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }); }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -339,6 +417,10 @@ fn spawn_opened(
     let reviewed = false;
     // A reviewed hook always execs by descriptor or reports an error, never invokes the dummy program.
     let mut cmd = Command::new(if reviewed { OsStr::new("/") } else { program });
+    if let Some(id) = spec.cwd_handle {
+        if reviewed || spec.cwd.is_some() { return Err("conflicting process working directories".into()) }
+        configure_cwd(&mut cmd, id).map_err(|e| format!("cannot use checked directory: {}", os_msg(&e)))?;
+    }
     if !reviewed {
         cmd.args(&spec.argv[1..]);
         if let Some(d) = &spec.cwd {
@@ -1053,19 +1135,24 @@ mod tests {
     #[test]
     fn stdout_is_complete_only_after_eof_and_normal_exit_cleans_the_group() {
         let _g = serial();
+        let other = run(&["cat"], |s| s.timeout = Some(LONG));
         for (script, complete) in [
             ("sleep 10 & printf '%s\\n' \"$!\"", false),
             ("sleep 10 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"", true),
         ] {
             let id = run(&["sh", "-c", script], |_| {});
-            let leader = list()[0].1;
+            let leader = pid(id).unwrap();
             let (out, err, exit) = finish(id, Duration::from_secs(2));
             assert_eq!(err, "");
             assert_eq!(exit.code, Some(0));
             assert_eq!(exit.stdout_complete, complete);
             assert!(reaped(leader));
             assert_stopped(out.trim().parse().unwrap());
+            assert!(!kill(id, libc::SIGKILL), "an ended job owns no group");
         }
+        assert!(write(other, b"still running\n").unwrap());
+        close_stdin(other);
+        assert_eq!(finish(other, LONG).0, "still running\n");
     }
 
     #[test]
@@ -1093,10 +1180,8 @@ mod tests {
         assert_eq!(finish(id, LONG).0, "$HOME; touch x `id`\n");
     }
 
-    #[cfg(target_os = "linux")]
     struct PinTestDir(std::path::PathBuf);
 
-    #[cfg(target_os = "linux")]
     impl PinTestDir {
         fn new() -> Self {
             let path = std::env::temp_dir().join("edwin-proc-pin.XXXXXXXX");
@@ -1109,11 +1194,36 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl Drop for PinTestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn compile_directory_rejects_rebinding_and_child_uses_descriptor_after_preflight() {
+        let _g = serial();
+        let root = PinTestDir::new();
+        let dir = root.0.canonicalize().unwrap().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("marker"), "original").unwrap();
+        let id = open_cwd(&dir, &dir).unwrap();
+        let reader = || spawn(Spec {
+            argv: vec!["cat".into(), "marker".into()], cwd_handle: Some(id), ..Spec::default()
+        });
+        let (out, err, exit) = finish(reader().unwrap(), LONG);
+        assert_eq!(exit.code, Some(0), "{err}"); assert_eq!(out, "original");
+        let mut cmd = Command::new(test_shell());
+        cmd.args(["-c", "cat marker"]);
+        configure_cwd(&mut cmd, id).unwrap();
+        std::fs::rename(&dir, root.0.join("old")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("marker"), "replacement").unwrap();
+        assert!(reader().is_err());
+        close_cwd(id);
+        assert!(configure_cwd(&mut Command::new(test_shell()), id).is_err());
+        let result = cmd.output().unwrap();
+        assert!(result.status.success()); assert_eq!(result.stdout, b"original");
     }
 
     fn test_shell() -> std::path::PathBuf {

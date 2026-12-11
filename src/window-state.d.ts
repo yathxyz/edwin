@@ -32,7 +32,7 @@ interface EdApi {
   requireWindow(w: EdWindow): void;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding): EdBuffer | Promise<EdBuffer> | null;
-  findLocalFile(name: string): EdBuffer | null;
+  findLocalFile(name: string, listed?: boolean): EdBuffer | null;
   tabs: {
     items(f: EdFrameState): EdTabItem[];
     dom(f: EdFrame): boolean;
