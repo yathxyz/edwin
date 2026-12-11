@@ -1,6 +1,28 @@
 ;;; Project navigation and the combined command palette.
 ;;; A reader row is #(key label choice); a choice carries the kind and raw data.
 
+;;; Path completion keeps typed names raw. The stream orders directories before
+;;; files and dot names last, applying the query before it cuts a page.
+(define (picker--path-open owner route query)
+  (view-stream-open owner (vector 'directory route 'picker query)))
+
+(define (picker--path-names rows)
+  (vector-map (lambda (row)
+                (let* ((e (vector-ref row 2)) (name (vector-ref e 0)))
+                  (if (vector-ref e 2) (string-append name "/") name)))
+              rows))
+
+(define (picker--path-annotation e)
+  (if (vector-ref e 2) ""
+      (string-append (string-pad-left (file-size-display (vector-ref e 3)) 7)
+                     "  " (file-mtime-display (vector-ref e 5)))))
+
+;;; COMMON covers the query, not merely the visible page.
+(define (picker--path-tab field common sole? selected)
+  (cond (sole? common)
+        ((and (string-prefix? field common) (> (string-length common) (string-length field))) common)
+        (else selected)))
+
 (define (picker--visit-project-file file backend)
   (if (or (equal? backend "local") (equal? backend "served"))
       (%visit-listed-file file backend)

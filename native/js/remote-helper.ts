@@ -114,6 +114,7 @@ def listed_entry(ent, fd):
     st = ent.stat(follow_symlinks=False)
     mode = st.st_mode
     e = dict(name=ent.name, size=st.st_size, mtime=st.st_mtime * 1000, mode=mode & 0o7777)
+    e['revision'] = f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}'
     if stat.S_ISLNK(mode):
         e.update(kind='link', target=os.readlink(ent.name, dir_fd=fd), dir=ent.is_dir())
     else:
@@ -423,12 +424,17 @@ def search_text(data):
     return text
 
 def grep_file(fd, name, full, rx):
-    with Entry(fd, name).regular(buffering=0) as f:
-        size = os.fstat(f.fileno()).st_size
+    entry = Entry(fd, name)
+    with entry.regular(buffering=0) as f:
+        before = os.fstat(f.fileno())
+        size = before.st_size
         if size > GREP_FILE_BYTES:
             return
         data = f.read(size + 1)
         if data is None or len(data) != size:  # Skip unstable lengths rather than searching partial content.
+            return
+        revision = entry.token(before)
+        if revision != entry.token(os.fstat(f.fileno())):
             return
     text = search_text(data)
     del data
@@ -443,7 +449,7 @@ def grep_file(fd, name, full, rx):
         m = rx.search(excerpt)
         if m:
             col = m.start() if excerpt.isascii() else len(excerpt[:m.start()].encode('utf-16-le')) // 2
-            yield dict(name=full, line=line, col=col, text=excerpt[:200])
+            yield dict(name=full, line=line, col=col, text=excerpt[:200], revision=revision)
         start, line = end + 1, line + 1
 
 @contextmanager

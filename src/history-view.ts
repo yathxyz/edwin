@@ -57,6 +57,33 @@ const fail = (s: string): never => signal('user-error', s);
 const clock = (at: number | null) => at === null ? 'unknown time' : new Date(at).toISOString();
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : Ed.errorText(e);
 
+/* Metadata only: the replica tree is already local. Neither replay nor journal inspection
+   (which returns the entire text at a version) belongs on the page-read path. */
+Ed.historyView = (spec, b) => {
+  if (spec.length !== 1 || spec[0] !== intern('history')) return fail('Expected #(history)');
+  if (!(b instanceof Ed.Buffer) || b !== E.current || b.minibuf || b.excerpt || b.excerptList || b.restriction)
+    return fail('History requires the current, widened source buffer');
+  if (b.pendingUndo) return fail('Finish the pending edit before reading history');
+  const online = () => !b.shared || (!!b.sync && Ed.sync.state === 'online' && !!globalThis.EdSharedHistory);
+  if (!online()) return fail('Shared history is not connected');
+  const ver = b.ver;
+  let cursor: UndoMetadataCursor | null = EdHistory.entries(b);
+  const opening = cursor.current, revision = `${opening}:${ver}:${b.sync?.historyEpoch ?? 0}`;
+  return {
+    valid: () => !!cursor && ver === b.ver && !b.restriction && online() && cursor.valid(),
+    async read(limit, ms) {
+      const rows: EdViewRow[] = [], end = performance.now() + ms;
+      do {
+        const n = cursor?.next();
+        if (!n) return { rows, done: true };
+        rows.push([n.id, revision, [n.parent ?? false, n.preferred ?? false, n.at, n.id === opening]]);
+      } while (rows.length < limit && performance.now() < end);
+      return { rows, done: false };
+    },
+    close() { cursor = null; },
+  };
+};
+
 function alive(v: View) {
   if (!views.has(v) || !liveFrame(v.frame) || !E.buffers.includes(v.source)) return false;
   if (!v.frame.tabs.includes(v.tab)) return false;

@@ -1,4 +1,5 @@
 /// <reference path="./window-state.d.ts" />
+/// <reference path="./view-stream.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
 /// <reference path="./job-activity.d.ts" />
@@ -1299,6 +1300,8 @@ interface EdMiniOpts {
   noIndex?: boolean;
   onChange?: (text: string) => void;
   onSelect?: (cand: string | null, text: string) => void;
+  /* A paged source can suspend an action on m.pending, or complete it itself. */
+  beforeAction?: (kind: EdMiniAction, candidates: string[]) => boolean | void;
   onExit?: () => void;
   /* Handle a key within this prompt, returning true to skip normal dispatch. */
   onKey?: (key: string) => boolean;
@@ -1670,6 +1673,7 @@ interface EdHooks {
   /* file-tree.ts: read a path with directory completion, or resolve a visit without starting it.
      The visit target is Dired's arguments, a backend-specific file opener or null for a normal visit. */
   readFileName?: EdFileNameReader | null;
+  cancelFileNameStart?: (frame: EdFrameState) => boolean;
   findDirectory?: ((name: string, localOnly?: boolean, background?: boolean) => EdFileTarget | Promise<EdFileTarget>) | null;
   /* The selected Dired directory, when it belongs to a browser store. */
   browserDirectory?: (b: EdBuffer) => string | undefined;
@@ -1815,6 +1819,7 @@ interface EdApi {
   LEX_SOURCE: string;
   /* the file store: the host's files, or its storage */
   Store: {
+    readonly generation: number;
     get(n: string): string | null;
     set(n: string, v: string, format?: EdFileFormat): boolean;
     del(n: string): void;
@@ -2211,8 +2216,8 @@ interface EdProcApi {
   reviewedAiLaunchAvailable(): boolean;
   reviewedAiLaunch(launch: EdAiLaunch, stdin: string | null, alive: () => boolean, relay: boolean): EdReviewedAiLaunch;
   /* the environment changes a child run in DIR gets: what direnv exports for an allowed .envrc above it; C-g
-     stops the wait and direnv, unless QUIT is false */
-  envFor(dir: string, opts?: { quit?: boolean }): Promise<Record<string, string | null>>;
+     stops the wait and direnv, unless QUIT is false. CANCEL owns a private cancellable lookup. */
+  envFor(dir: string, opts?: { quit?: boolean; cancel?: EdPromptCancel }): Promise<Record<string, string | null>>;
   projectTrusted(dir: string): boolean;
   requestProjectTrust(dir: string, command?: number): Promise<boolean>;
   toolFor(argv: string[], dir: string, opts?: { interactive?: boolean; quit?: boolean; requireTrust?: boolean }): Promise<{
@@ -2341,7 +2346,7 @@ interface EdFileEntry { kind: 'dir' | 'file' | 'link' | 'other'; size: number; m
 interface EdDirectoryContext { dir: string; served: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdFileDeletion { deleted: boolean; identity: string }
-interface EdRemoteHit { name: string; line: number; col: number; text: string }
+interface EdRemoteHit { name: string; line: number; col: number; text: string; revision: string }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number };
 type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
 type EdProjectPublish = (names: string[], count: number) => void;
@@ -2365,7 +2370,8 @@ interface EdRemoteFiles {
   rename(src: string, dst: string): Promise<unknown>;
   copy(src: string, dst: string): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
-  grep(dir: string, pattern: string): Promise<EdRemoteHit[]>;
+  grep(dir: string, pattern: string, publish: (rows: EdRemoteHit[]) => void, register: EdRegisterCancel): Promise<void>;
+  visitMatch(name: string, revision: string, register: EdRegisterCancel, check: () => void): Promise<EdBuffer>;
 }
 /* A host's directories, on absolute paths. list supplies the directory's identity and revision; removeAt
    refuses a stale listing and returns the resulting identity, with deleted false for a nonempty directory. */
@@ -3638,7 +3644,8 @@ type EdFileTarget = EdDirectoryArgs | (() => EdBuffer | Promise<EdBuffer | false
 interface EdFileNameReader {
   (prompt: string, base?: string): Promise<string> | null;
   prepare(prompt: string, base?: string): {
-    initial?: Promise<EdFileTreeListing>;
-    read(first?: EdFileTreeListing): Promise<string>;
+    initial?: Promise<void>;
+    read(): Promise<string>;
+    close(): void;
   } | null;
 }

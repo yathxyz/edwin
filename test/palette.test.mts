@@ -634,11 +634,8 @@ test('native project grep takes async inventory batches and cancels only its bou
     assert.ok(reads.size <= 4);
     assert.deepEqual([...reads.keys()], names.slice(0, reads.size));
     await keys('C-g');
-    assert.equal(job.state, 'running', 'C-g detaches only the command wait');
-    assert.deepEqual(cancelled, []);
-    assert.equal(E.win, origin);
-    job.cancel();
     await assert.rejects(job.promise, { kind: 'job-cancelled' });
+    assert.equal(E.win, origin);
     await flush();
     assert.deepEqual(cancelled, [...reads.keys()].reverse(), 'queued reads cancel before the active lane');
     assert.ok(reads.size <= 4, 'no reads started after cancellation');

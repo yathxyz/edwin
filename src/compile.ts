@@ -643,15 +643,120 @@ function stop(kind: Kind, sig: EdProcSignal) {
   return true;
 }
 
+function commandEnv(where: string | null, cancel?: EdPromptCancel) {
+  checkLocalDirectory(where);
+  return Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!, cancel && { cancel });
+}
+function startChild(kind: Kind, command: string, where: string | null, env: Record<string, string | null>,
+                    rg: GrepCommand | null, onOut: (s: string) => void, onErr: (s: string) => void) {
+  /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
+  const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
+  return Ed.proc.spawn(argv, { cwd: where || undefined, env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut, onErr });
+}
+
+/* #(compile COMMAND): the same native shell route as (compile COMMAND), not access to a PID,
+   an argv, a caller-supplied cwd or the compile buffer. Opening validates the grant; the first pull
+   resolves the local project and starts its own child. Never claim or kill another run. */
+Ed.compileView = (spec, owner) => {
+  const command = spec[1], b = cur();
+  if (owner !== b) return signal('user-error', 'A compilation view needs its current source buffer');
+  if (spec.length !== 2 || typeof command !== 'string' || command.length > 16384 || !command.trim() || command.includes('\0'))
+    return signal('user-error', 'Expected #(compile COMMAND) with a nonempty shell command of at most 16384 characters');
+  const file = b.file, listing = b.directory?.dir, ran = b.compile?.dir, at = ran ?? listing ?? file;
+  const files = Ed.host.files, backend = Ed.host.proc, cwd = files?.cwd;
+  const served = H.servedPath, synced = Ed.sync?.started, remote = H.remoteFiles;
+  boundedDirectory(at); boundedDirectory(cwd ?? null);
+  const frame = E.frame ?? E.implicit;
+  const valid = () => Ed.host.proc === backend && Ed.proc.available() && Ed.host.files === files && files?.cwd === cwd &&
+    b.file === file && b.directory?.dir === listing && b.compile?.dir === ran && !b.shared && !b.directory?.served &&
+    remote === H.remoteFiles && !remote?.isPath(at ?? cwd ?? null) && H.servedPath === served && Ed.sync?.started === synced;
+  if (!valid()) return signal('process-error', Ed.proc.refusal() ?? 'No approved local route for this compile job');
+  const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+  let proc: EdProc | null = null, exit: EdProcExit | null = null, wake: (() => void) | null = null;
+  let chunks: string[] = [], head = 0, pos = 0, units = 0, partial = '', dropped = 0, id = 0;
+  const revision = ++gens, fragment = 2048;
+  const notify = () => { if (wake) { const fn = wake; wake = null; fn(); } };
+  /* Enqueue, don't scan the log on the producer callback. A slow reader receives an explicit gap.
+     Bound the number of unconsumed allocations as well as their combined text. */
+  const take = (s: string) => {
+    if (!s || cancel.cancelled || exit) return;
+    if (units + partial.length + s.length > MAX_CHARS || chunks.length - head >= 1024) {
+      let cut = Math.max(0, s.length - MAX_CHARS);
+      if (cut && isLow(s.charCodeAt(cut))) cut++;
+      dropped += units + partial.length + cut;
+      chunks = []; head = pos = units = 0; partial = ''; if (cut) s = s.slice(cut);
+    }
+    chunks.push(s); units += s.length; notify();
+  };
+  const requireRoute = (where: string | null) => {
+    if (cancel.cancelled || !valid() || (E.frame ?? E.implicit) !== frame) signal('stale-view-stream', 'Compile job route changed');
+    /* A daemon client may canonicalize through native realpath. Only do that on the I/O turn. */
+    if (synced && served && ((at && served(at)) || (where && where !== at && served(where))))
+      signal('process-error', 'No approved local route for this compile job');
+  };
+  return {
+    valid,
+    async read(limit, ms) {
+      if (!proc && !exit) {
+        const where = directoryFor(b, true);
+        requireRoute(where);
+        const env = await commandEnv(where, cancel);
+        requireRoute(where);
+        proc = startChild(COMPILATION, command, where, env, null, take, take);
+        proc.exit.then(x => { if (!cancel.cancelled) { exit = x; proc = null; notify(); } });
+        proc.closeStdin();
+      }
+      if (!units && !exit && !cancel.cancelled) {
+        const ready = Promise.withResolvers<void>();
+        wake = ready.resolve; await ready.promise;
+      }
+      if (cancel.cancelled) return signal('stale-view-stream', 'Compile job cancelled');
+      const end = performance.now() + ms, rows: EdViewRow[] = [];
+      const emit = (data: SchemeValue[]) => rows.push([id++, revision, data]);
+      const line = (newline: boolean) => { emit(['output', partial, newline]); partial = ''; };
+      if (dropped) { emit(['gap', dropped]); dropped = 0; }
+      while (units && rows.length < limit) {
+        const s = chunks[head];
+        let stop = Math.min(s.length, pos + fragment - partial.length);
+        if (stop < s.length && isLow(s.charCodeAt(stop))) stop--;
+        const span = s.slice(pos, stop), nl = span.indexOf('\n');
+        if (nl >= 0) { partial += span.slice(0, nl); line(true); pos += nl + 1; units -= nl + 1; }
+        else {
+          partial += span; pos = stop; units -= span.length;
+          if (stop < s.length || partial.length === fragment) line(false);
+        }
+        if (pos === s.length) {
+          chunks[head++] = ''; pos = 0;
+          if (head === chunks.length) { chunks.length = head = 0; }
+          else if (head >= 256) { chunks = chunks.slice(head); head = 0; }
+        }
+        if (performance.now() >= end) break;
+      }
+      if (exit && !units) {
+        if (partial && rows.length < limit) line(false);
+        if (rows.length < limit) {
+          emit(['exit', exit.code ?? false, exit.signal ?? false, exit.timedOut, exit.truncated, exit.stdoutComplete !== false, exit.error?.slice(0, fragment) ?? false]);
+          return { rows, done: true };
+        }
+      }
+      return { rows, done: false };
+    },
+    close() {
+      if (cancel.cancelled) return;
+      cancel.cancelled = true; chunks = []; partial = ''; notify();
+      cancel.onCancel?.(); proc?.kill('KILL'); proc = null;
+    },
+  };
+};
+
 /* Run COMMAND (a shell line) in DIR (absent: the project of the current buffer, for a grep its directory) into
    KIND's buffer, which is shown in another window. A run of the same kind still running is killed first. Gives
    the run once its child has started: its exit is a promise. */
 async function start(kind: Kind, command: string, dir?: string | null): Promise<EdCompilation> {
   if (typeof command !== 'string' || !command.trim()) signal('user-error', 'No command to run');
   const where = dir === undefined ? directoryFor(cur(), kind === COMPILATION) : dir;
-  checkLocalDirectory(where);
   /* Asked before the first wait, so that a replayed form is refused here (Ed.proc's gate, R16.15). */
-  const env = await Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!);
+  const env = await commandEnv(where);
   /* From here to the spawn nothing waits. */
   stop(kind, 'KILL');
   const b = outputBuffer(kind.buffer);
@@ -664,13 +769,11 @@ async function start(kind: Kind, command: string, dir?: string | null): Promise<
   const rg = kind === GREP_KIND ? structuredGrep(command) : null;
   const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), hits: [], hitCount: 0, carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
   const r: Run = { kind, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
-  /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
-  const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
   let settle: (x: EdProcExit) => void;
   const exit = new Promise<EdProcExit>(res => { settle = res; });
   let p: EdProc;
   try {
-    p = Ed.proc.spawn(argv, { cwd: where || undefined, env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut: s => take(r, s), onErr: s => take(r, s, true) });
+    p = startChild(kind, command, where, env, rg, s => take(r, s), s => take(r, s, true));
   } catch (e) {
     append(b, `\n${kind.label} failed to start at ${stamp(Date.now())}: ${Ed.errorText(e)}\n`);
     show(b);

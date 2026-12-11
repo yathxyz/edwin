@@ -144,6 +144,7 @@ in
   edwin-history = suite "history" [
     "undo-tree.test.mts"
     "history-view.test.mts"
+    "report-streams.test.mts"
     "journal-history.test.mts"
     "history-compaction-review.test.mts"
     "history-diff-review.test.mts"
@@ -384,6 +385,8 @@ in
     "inline-images.test.mts"
     "window-layouts.test.mts"
     "frame-layout.test.mts"
+    "project-grep-stream.test.mts"
+    "view-stream.test.mts"
     "winner-layout.test.mts"
     "layout-tabs.test.mts"
     "saved-layout.test.mts"
@@ -417,7 +420,7 @@ in
   # kill-compilation, the line cap, and no compilation in a web frame, with no host.proc or while the image replays;
   # the error places in each tool's log (test/fixtures/compile) fed to next-error as they come, and linear parse work;
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
-  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" ];
+  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" ];
 
   # Editing *grep* (src/compile.ts, grep-edit-mode) with a real rg over a throwaway tree: changed rows of three
   # files written back, a file changed since the search refused with nothing of it written, a drifted line, a
@@ -748,6 +751,7 @@ in
     "buffer-table.test.mts"
     "dired.test.mts"
     "dired-local.test.mts"
+    "path-picker.test.mts"
   ];
 
   # The note projector (server/projector.mts): the record of each note file as brain is sent it, saved text only,

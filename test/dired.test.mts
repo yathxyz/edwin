@@ -294,7 +294,7 @@ test('find-file lists the same pathname on the local machine or edwind according
       list: (p: string) => ({ names: fs.readdirSync(localPath(p)), identity: null }),
       entry: (p: string) => {
         const st = fs.statSync(localPath(p), { throwIfNoEntry: false });
-        return st ? { kind: st.isDirectory() ? 'dir' : 'file', size: st.size, mode: st.mode, mtime: st.mtimeMs } : null;
+        return st ? { kind: st.isDirectory() ? 'dir' : 'file', revision: `${st.dev}:${st.ino}:${st.ctimeMs}`, size: st.size, mode: st.mode, mtime: st.mtimeMs } : null;
       },
     },
   };

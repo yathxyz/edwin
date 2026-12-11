@@ -2033,6 +2033,17 @@ fn lstat(
     set(scope, o, "mtime", v);
     let v = v8::Integer::new(scope, sys::mode(&m)).into();
     set(scope, o, "mode", v);
+    #[cfg(unix)]
+    let revision = {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    };
+    #[cfg(windows)]
+    let revision = sys::ai_file_identity(Path::new(&p), t.is_dir());
+    if let Some(revision) = revision {
+        let v = v8::String::new(scope, &revision).unwrap().into();
+        set(scope, o, "revision", v);
+    }
     if t.is_symlink() {
         if let Ok(target) = std::fs::read_link(&p) {
             let Some(v) = os_string::to_js(scope, target.as_os_str()) else {

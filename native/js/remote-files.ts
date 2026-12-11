@@ -298,7 +298,8 @@ function use(b: EdBuffer, name: string, { token, coding }: { token: Version; cod
   states.set(b, s);
   return s;
 }
-async function open(name: string, display: boolean, background: boolean) {
+async function open(name: string, display: boolean, background: boolean,
+    match?: { revision: string; register: EdRegisterCancel; check(): void }) {
   const destination = Ed.beginFileVisit(display, background);
   const existing = () => E.buffers.find(b => b.file === name && states.has(b));
   const useExisting = (b: EdBuffer) => {
@@ -307,10 +308,16 @@ async function open(name: string, display: boolean, background: boolean) {
     return b;
   };
   const before = existing();
-  if (before) return useExisting(before);
+  if (before && !match) return useExisting(before);
   const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name));
+  match?.register(() => job.cancel());
   const r = await (background ? job.promise : Ed.jobs.wait(job));
   const opened = existing();
+  if (match) {
+    match.check();
+    if (r.token !== match.revision || opened && (opened.modified || states.get(opened)?.token !== r.token))
+      return signal('user-error', 'Project match is stale; run project search again');
+  }
   if (opened) return useExisting(opened);
   const show = destination.current();
   const label = printable(address(name).path.split('/').pop() || name);
@@ -325,7 +332,9 @@ async function open(name: string, display: boolean, background: boolean) {
   }
   const notice = Ed.fileNotice(b);
   if (show && notice) Ed.message(notice);
+  const version = b.ver;
   Ed.runFileVisitHooks(b);
+  if (match && b.ver !== version) return signal('user-error', 'Project match changed in a file visit hook');
   return b;
 }
 
@@ -478,6 +487,9 @@ const fs: EdRemoteFiles = {
     });
     return null;
   },
+  visitMatch(name, revision, register, check) {
+    return open(name, false, true, { revision, register, check });
+  },
   async list(dir, background, register) {
     if (dir === null) return signal('file-error', 'No SSH directory given');
     const { authority, path } = address(dir);
@@ -515,22 +527,23 @@ const fs: EdRemoteFiles = {
     if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
     const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
   },
-  grep(dir, pattern) {
-    const { authority } = address(dir), hits: EdRemoteHit[] = [];
-    const job = remoteJob(`SSH grep ${printable(dir)}`, dir, true, async ctx => {
+  async grep(dir, pattern, publish, register) {
+    const { authority } = address(dir);
+    const job = remoteJob(`SSH grep ${printable(dir)}`, dir, false, async ctx => {
       await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, false, rows => {
         for (const row of rows) {
           const hit = row as EdRemoteHit;
           if (!hit || !searchPath(hit.name) || !Number.isSafeInteger(hit.line) || hit.line < 1 ||
-              !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string')
+              !Number.isSafeInteger(hit.col) || hit.col < 0 || typeof hit.text !== 'string' ||
+              typeof hit.revision !== 'string' || !hit.revision || hit.revision.length > 4096)
             signal('file-error', 'Invalid SSH grep reply');
           hit.name = authority + hit.name;
-          hits.push(hit);
         }
+        publish(rows as EdRemoteHit[]);
       });
-      return hits;
     });
-    return Ed.jobs.wait(job);
+    register(() => job.cancel());
+    await job.promise;
   },
   projectFiles(dir, publish, register) {
     const { authority } = address(dir);

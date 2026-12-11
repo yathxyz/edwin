@@ -2053,8 +2053,10 @@ readFileNameProc.gen = function* ([arg]) {
   const prompt = str(arg), plan = Ed.hooks.readFileName?.prepare(prompt);
   if (!plan) return (yield new L.S.Block(readStoredFileName(prompt), 'read-file-name')) as string;
   // The pending listing must not install a recursive prompt after the wait was interrupted.
-  const first = plan.initial ? (yield new L.S.Block(plan.initial, 'read-file-name')) as EdFileTreeListing : undefined;
-  return (yield new L.S.Block(plan.read(first), 'read-file-name')) as string;
+  try {
+    if (plan.initial) yield new L.S.Block(plan.initial, 'read-file-name');
+    return (yield new L.S.Block(plan.read(), 'read-file-name')) as string;
+  } finally { plan.close(); }
 };
 function resolveVisitPath(name: string, background: boolean) {
   if (!name) return signal('user-error', 'No file name given');

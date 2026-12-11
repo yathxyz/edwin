@@ -579,8 +579,10 @@ async function start() {
       const stat = ssh || note ? null : N.stat(H.resolve(path));
       // Do not send the spelling of an ordinary local argument to the daemon's directory API.
       // An attached file visit routes by true name, including relative paths and links into notes.
-      const directory = ssh || note || stat?.dir || path.endsWith('/')
-        ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
+      const mayBeDirectory = ssh || note || stat?.dir || path.endsWith('/');
+      // findDirectory itself pins a route to the selected frame.
+      if (mayBeDirectory && !frame) await makeFrame();
+      const directory = mayBeDirectory ? await Ed.hooks.findDirectory?.(stat?.dir ? H.truename(path) : path, localOnly) : null;
       const b = Array.isArray(directory) ? await Ed.callWithEditorIO(L.intern('dired-show'), directory)
         : directory ? await directory() ?? false : await (localOnly ? Ed.openLocalFile(path, true) : Ed.visit(path));
       if (b instanceof Ed.Buffer) {

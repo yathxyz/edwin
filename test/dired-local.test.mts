@@ -244,6 +244,63 @@ test('a stale local listing does not delete an identically named file from a rep
   assert.equal(fs.readFileSync(at('stale/old/report.txt'), 'utf8'), 'shown\n');
 });
 
+test(`${mode}: a reused file name is not an authority to open its replacement`, async () => {
+  put('stale-file/report.txt', 'old');
+  await Ed.callWithEditorIO(L.intern('dired'), [at('stale-file')]);
+  const b = cur(), before = b.text, pt = b.pt;
+  const p = at('stale-file/report.txt'), stamp = fs.statSync(p);
+  fs.renameSync(p, at('stale-file/old'));
+  fs.writeFileSync(p, 'new'); fs.utimesSync(p, stamp.atime, stamp.mtime);
+  await assert.rejects(Ed.callWithEditorIO(L.intern('dired-find-file'), []), /changed|stale/i);
+  assert.equal(cur(), b); assert.equal(b.text, before); assert.equal(b.pt, pt);
+});
+
+test(`${mode}: a stale second mark refuses the batch without deleting the first`, async () => {
+  put('stale-marks/a'); put('stale-marks/b');
+  await Ed.callWithEditorIO(L.intern('dired'), [at('stale-marks')]);
+  goTo('a'); await keys('m m D');
+  put('stale-marks/b', 'external edit'); // The parent identity and first file are still valid.
+  await keys('y');
+  assert.match(messages(), /Listed directory changed/);
+  assert.equal(fs.readFileSync(at('stale-marks/a'), 'utf8'), 'x\n');
+});
+
+test(`${mode}: even an unchanged hard link in a substituted directory is not the listed route`, async () => {
+  put('swap/in/a'); fs.mkdirSync(at('swap/other')); fs.linkSync(at('swap/in/a'), at('swap/other/a'));
+  await Ed.callWithEditorIO(L.intern('dired'), [at('swap/in')]);
+  const b = cur(); fs.renameSync(at('swap/in'), at('swap/old')); fs.renameSync(at('swap/other'), at('swap/in'));
+  await assert.rejects(Ed.callWithEditorIO(L.intern('dired-find-file'), []), /Listed directory changed/);
+  assert.equal(cur(), b);
+});
+
+test(`${mode}: an unresolved route is refused before any filesystem work`, () => {
+  const reads = readdirs, stats = lstats, b = cur();
+  for (const route of [CWD, L.call('file-backend', [CWD]), [CWD]])
+    assert.throws(() => L.call('view-stream-open', [b, [L.intern('directory'), route, L.intern('dired'), '']]));
+  assert.equal(readdirs, reads); assert.equal(lstats, stats);
+});
+
+test(`${mode}: a second frame displaying the same buffer cannot reopen its directory route`, () => {
+  const b = cur(), route = L.call('resolve-directory-route', [b, CWD]);
+  const other = Ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  try {
+    other.focus(); assert.equal(cur(), b);
+    assert.throws(() => L.call('view-stream-open', [b, [L.intern('directory'), route, L.intern('dired'), '']]));
+  } finally { other.destroy(); frame.focus(); }
+});
+
+test(`${mode}: a failed refresh leaves the previous page, marks, and point usable`, async () => {
+  put('refresh-failure/a.txt'); put('refresh-failure/b.txt');
+  await Ed.callWithEditorIO(L.intern('dired'), [at('refresh-failure')]);
+  goTo('a.txt'); await keys('m');
+  const b = cur(), text = b.text, pt = b.pt, list = files.tree.list;
+  files.tree.list = function () { throw new Error('test readdir failure'); };
+  try { await assert.rejects(Ed.callWithEditorIO(L.intern('dired-revert'), []), /test readdir failure/); }
+  finally { files.tree.list = list; }
+  assert.equal(cur(), b); assert.equal(b.text, text); assert.equal(b.pt, pt);
+  await keys('Y'); assert.equal(ev('(current-kill 0)'), at('refresh-failure/a.txt'));
+});
+
 test('Windows native true names and Dired preserve drive and share roots; Unix backslashes stay raw', async () => {
   const source = coreSource('host-native', new URL('../native/js', import.meta.url).pathname).text;
   const mock = (windows: boolean, cwd: string, realpath: (p: string) => string) => {
@@ -255,7 +312,7 @@ test('Windows native true names and Dired preserve drive and share roots; Unix b
     };
     const ctx = vm.createContext({ __n: {
       windows: () => windows, cwd: () => cwd, env: (k: string) => k === 'USERPROFILE' ? String.raw`C:\Users\test` : null,
-      realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', mode: 0o755, size: 0, mtime: 0 } : null,
+      realpath, treeList, lstat: (p: string) => folders.has(p) ? { kind: 'dir', revision: p, mode: 0o755, size: 0, mtime: 0 } : null,
       moduleSuffix: () => null, edwind: () => null,
     } });
     vm.runInContext(source, ctx);
@@ -499,11 +556,15 @@ test('a listing of 10000 names follows its directory; one cut at 10000 is not fo
   const b = cur(), look = (): number => L.call('auto-revert-buffers', []);
   look();
   fs.writeFileSync(path.join(dir, 'f9999'), '');
-  const reads = readdirs, stats = lstats;
   assert.equal(look(), 1); await Ed.whenIdle();
-  assert.equal(readdirs - reads, 2, 'name check and one refreshed listing');
-  assert.equal(lstats - stats, 10001, 'one metadata lookup per name plus the directory time check');
-  assert.equal(names().length, 10000);
+  const first = names()[0];
+  assert.ok(names().includes('f0') && names().length <= 64);
+  await Ed.callWithEditorIO(L.intern('dired-next-page'), []);
+  assert.ok(names().length > 0 && !names().includes(first));
+  await Ed.callWithEditorIO(L.intern('dired-previous-page'), []);
+  assert.equal(names()[0], first);
+  await keys('f'); await type('f9999'); await keys('RET');
+  assert.deepEqual(names(), ['f9999'], 'the filter searches beyond the first page');
   fs.writeFileSync(path.join(dir, 'g'), '');
   assert.equal(look(), 1, 'the 10001st name is seen'); await Ed.whenIdle();
   assert.match(b.text, /the first 10000 names; the directory has more/);
@@ -539,7 +600,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
   const dir = '/ssh:display:/work\nspace';
   const aliases = ['name\n.txt', 'name?.txt', 'name\\n.txt'].map(name => [name, 'needle\tend']);
   const hits = [...aliases, ['colon', 'needle:2: needle again'], ['colon:2: needle', 'needle again']]
-    .map(([name, text]) => ({ name: `${dir}/${name}`, line: 2, col: 4, text }));
+    .map(([name, text], i) => ({ name: `${dir}/${name}`, line: 2, col: 4, text, revision: `token-${i}` }));
   const expected = hits.map(({ name, line, text }) => `${JSON.stringify(name)}:${line}: ${text.replace(/\t/g, '\\t')}`);
   const prev = cur(), origin = Ed.getBufferCreate('remote grep origin'), origRemote = Ed.hooks.remoteFiles;
   origin.file = `${dir}/origin`;
@@ -548,12 +609,13 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
     parent: (name: string) => name.slice(0, name.lastIndexOf('/')),
-    async grep(path: string, pattern: string) {
+    async grep(path: string, pattern: string, publish: (rows: typeof hits) => void) {
       assert.equal(path, dir);
       assert.equal(pattern, 'needle');
-      return hits;
+      publish(hits);
     },
-    async visit(name: string) {
+    async visitMatch(name: string, revision: string) {
+      assert.equal(revision, hits.find(hit => hit.name === name)!.revision);
       visits.push(name);
       const b = Ed.getBufferCreate(`remote grep result ${visits.length}`);
       b.file = name; b.text = 'first\n0123needle\n';
@@ -653,7 +715,7 @@ test('Dired starts on the first name, filters by typing and keeps raw paths for 
   assert.equal(cur().text.split('\n')[Ed.lineNoB(cur(), cur().pt) - 1].slice(NAME), 'filter ');
 });
 
-test('the palette and project grep use the selected Dired directory, not the working tree', async () => {
+test('the palette and project grep use the selected Dired directory, not the working tree', async t => {
   put('proj/outside-scope.txt', 'needle-project-scope\n');
   const dir = 'other/scope';
   const file = at(`${dir}/nested/inside-scope.txt`);
@@ -666,6 +728,15 @@ test('the palette and project grep use the selected Dired directory, not the wor
   projectListed = undefined;
   assert.deepEqual(Ed.miniCandidates(), [`f:~/other/scope/nested/inside-scope.txt`]);
   await keys('C-g');
+  const previous = Ed.host.files;
+  Ed.host.files = { ...previous, async readForVisit(name: string) {
+    const fd = await fs.promises.open(resolve(name), 'r');
+    try {
+      const stat = await fd.stat({ bigint: true }), rope = new (cur().rope.constructor)(await fd.readFile('utf8'));
+      return { rope, revision: directoryId(stat), format: { encoding: 'utf-8', eol: 'lf', bom: false, binary: false } };
+    } finally { await fd.close(); }
+  } };
+  t.after(() => { Ed.host.files = previous; });
   await keys('SPC p g'); await type('needle-project-scope'); await keys('RET');
   assert.deepEqual(Ed.miniCandidates(), [`${JSON.stringify(file)}:1: needle-project-scope`]);
   await keys('RET');

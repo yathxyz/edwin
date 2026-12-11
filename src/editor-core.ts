@@ -43,16 +43,20 @@ const hooks: EdHooks = {};
    as the file made or changed, and a removal of a file that was there as it deleted. */
 const PFX = 'lmacs:file:';
 const Store = {
+  generation: 0, // Conservative revision for this editor's value-only saved file table.
   get(n: string) { return host.files ? host.files.read(n) : host.storage.get(PFX + n); },
   set(n: string, v: string, format?: EdFileFormat) {
-    if (!host.files) return host.storage.set(PFX + n, v) !== false;
+    if (!host.files) {
+      if (host.storage.set(PFX + n, v) === false) return false;
+      Store.generation++; return true;
+    }
     const told = hooks.filesChanged, had = told ? host.files.exists(n) : true;
     host.files.write(n, v, format);
     if (told) told([{ path: host.files.resolve(n), type: had ? 2 : 1 }]);
     return true;
   },
   del(n: string) {
-    if (!host.files) { host.storage.remove(PFX + n); return; }
+    if (!host.files) { host.storage.remove(PFX + n); Store.generation++; return; }
     const told = hooks.filesChanged, had = !!told && host.files.exists(n);
     host.files.remove(n);
     if (told && had) told([{ path: host.files.resolve(n), type: 3 }]);
@@ -611,6 +615,7 @@ function releaseExcerpt(b: EdBuffer) {
   else for (const view of sourceExcerpts.get(b) ?? []) retireExcerpt(view);
 }
 function releaseBufferReferences(b: EdBuffer) {
+  Ed.viewStreams?.retire(b);
   forgetBufferJumps(b);
   b.excerptList?.dispose();
   releaseExcerpt(b);
@@ -4896,7 +4901,8 @@ function changedConfirmation(token: Confirmation): never {
 }
 function feedKey(k: string, deviceInput = false, frame = E.frame) {
   if (frame !== E.frame) return;
-  if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.())) return;
+  if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.()
+      || hooks.cancelFileNameStart?.(frame ?? E.implicit))) return;
   const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
   enqueueKey({ k, real: true, frame, confirmation: reader,
@@ -4935,6 +4941,7 @@ async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadStat
     // Recursive readers own input, including C-g, while their prompt is open.
     if (interrupted || !acceptsQuit()) return false;
     interrupted = true;
+    hooks.cancelFileNameStart?.(owner);
     reject(commandInterrupted());
     return true;
   };
@@ -5055,8 +5062,10 @@ async function nextKey(opts?: KeyReadOpts) {
     }
     render();
     if (!awaitingInput) lastInputPin = undefined;
-    E.idle = true;
-    for (const r of idleWaiters.splice(0)) r();
+    if (!resume?.opts.beforeAction || !resume.action || !resume.pending) {
+      E.idle = true;
+      for (const r of idleWaiters.splice(0)) r();
+    }
     await new Promise<void>(r => { wake = r; });
     E.idle = false;
   }
@@ -5268,6 +5277,7 @@ function miniCandidates(): string[] {
 function requestMiniAction(kind: EdMiniAction) {
   const m = E.mini; if (!m || m.done) return;
   const c = kind !== 'literal' && m.completer ? miniCandidates() : [];
+  if (m.opts.beforeAction?.(kind, c)) { m.action = undefined; return; }
   if (kind !== 'literal' && m.pending) { m.action = { kind, input: E.minibuf.text }; return; }
   m.action = undefined;
   if (kind === 'accept' || kind === 'literal') acceptMini(m, c, kind === 'literal');
@@ -6244,6 +6254,11 @@ function finishUndo(b: EdBuffer, before: EdSnap) {
 }
 globalThis.EdHistory = {
   nodes: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.nodes(b) : localTree(b).tree.nodes()),
+  entries(b) {
+    if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.entries(b);
+    const { h, tree } = localTree(b);
+    return tree.entries(() => !b.shared && (b as Buffer)._history === h);
+  },
   current: b => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.current(b) : localTree(b).tree.current.id),
   text: async (b, id) => {
     if (b.shared && globalThis.EdSharedHistory) return globalThis.EdSharedHistory.text(b, id);

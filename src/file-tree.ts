@@ -1,13 +1,16 @@
 /* File-tree backends and path completion. The desktop, edwind, SSH and the browser
    each own their paths. A listing keeps its backend, even when two stores have
    a directory with the very same name. The listing's presentation is Scheme. */
+interface EdFileEntry { revision?: string; handle?: FileSystemHandle }
 interface EdFileTreeListing {
   dir: string; home: string; entries: EdRemoteEntry[]; identity?: string | null;
+  parentHandle?: FileSystemHandle;
   truncated?: boolean; version?: string; skippedNames?: number;
 }
 interface EdFileTreePlace { dir: boolean; name: string }
 interface EdFileTree {
   list(dir: string | null, background?: boolean, register?: EdRegisterCancel): Promise<EdFileTreeListing>;
+  probe?(dir: string, name: string, parent: boolean): Promise<{ dir: string; entry?: EdFileEntry | null; identity?: string | null; parentHandle?: FileSystemHandle }>;
   version?(dir: string): string;
   mtime?(dir: string): number | null;
   resolve(path: string): EdFileTreePlace | Promise<EdFileTreePlace>;
@@ -62,6 +65,10 @@ async function rpc(cmd: string, a: Record<string, unknown>): Promise<unknown> {
 }
 const SERVED: EdFileTree = {
   list: dir => rpc('fs-list', dir === null ? {} : { dir }) as Promise<EdFileTreeListing>,
+  async probe(dir, name, parent) {
+    const r = await rpc('fs-stat', { path: join(dir, name), parent }) as { path: string; entry: EdFileEntry | null; identity?: string };
+    return { dir: parentOf(/^(?:[a-z]:\\|\\\\)/i.test(r.path) ? r.path.replace(/\\/g, '/') : r.path), entry: r.entry, identity: r.identity };
+  },
   resolve: p => (rpc('fs-stat', { path: p }) as Promise<{ id: string | null; entry: EdFileEntry | null }>).then(r => ({ dir: !!r.entry && isDirEntry(r.entry), name: r.id ?? p })),
   visit: (id, display, background) => Ed.sync.visit(id, display, background),
   removeAt: (dir, identity, name, recursive) => rpc('fs-delete', { dir, identity, name, recursive }) as Promise<EdFileDeletion>,
@@ -88,6 +95,11 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
   /* The names alone: a directory's time moves in the kernel's coarse ticks, so a name made in the tick of the
      listing would leave it as it was. */
   const version = (names: string[]) => names.sort().join('\0');
+  const entry = (d: string, name: string): EdRemoteEntry | null => {
+    const p = join(d, name), e = t.entry(p);
+    return e && { name, kind: e.kind, size: e.size, mtime: e.mtime, mode: e.mode, target: e.target, dir: e.dir,
+      revision: e.revision ?? (e.kind === 'file' && f.stamp ? f.stamp(p) ?? undefined : undefined) };
+  };
   return {
     async list(dir, _background, register) {
       const d = f.truename(dir === null ? f.cwd : dir);
@@ -95,20 +107,22 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
       const entries: EdRemoteEntry[] = [], count = Math.min(names.length, MAX_ENTRIES);
       let cancelled = false;
       register?.(() => { cancelled = true; });
-      let deadline = count > 128 ? performance.now() + 4 : 0;
+      let deadline = performance.now() + 4;
       for (let i = 0; i < count; i++) {
-        // Avoid a clock read per lstat. Only a slow metadata scan needs another event-loop turn.
-        if (i !== 0 && (i & 127) === 0 && performance.now() >= deadline) {
+        if (i !== 0 && (i & 15) === 0 && performance.now() >= deadline) {
           const { promise, resolve } = Promise.withResolvers<void>();
           setTimeout(resolve, 0);
           await promise;
           if (cancelled) throw new Error('Directory scan cancelled');
           deadline = performance.now() + 4;
         }
-        const name = names[i], e = t.entry(join(d, name));
-        if (e) entries.push({ name, ...e });
+        const e = entry(d, names[i]); if (e) entries.push(e);
       }
-      return { dir: d, home, entries, identity, truncated, version: version(names) };
+      return { dir: d, home, entries, identity, truncated, version: truncated ? undefined : version(names) };
+    },
+    async probe(dir, name, parent) {
+      const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
+      return { dir: f.truename(dir), entry: entry(dir, name), identity: parent ? t.entry(dir)?.revision ?? t.list(dir).identity : undefined };
     },
     version: dir => version(t.names(dir)),
     mtime: dir => { const e = t.entry(dir); return e ? e.mtime : null; },
@@ -155,6 +169,10 @@ function local() {
 const browser = Ed.host.asyncFiles;
 const BROWSER: EdFileTree | undefined = browser && {
   list: dir => browser.list(dir),
+  async probe(dir, name, parent) {
+    const at = parent ? await browser.entry(dir) : null;
+    return { dir, entry: await browser.entry(join(dir, name)), identity: at?.revision, parentHandle: at?.handle };
+  },
   async resolve(p) {
     const name = browser.resolve(p), e = await browser.entry(name);
     return { dir: !!e && isDirEntry(e), name };
@@ -236,6 +254,170 @@ const nullablePath = (x: SchemeValue) => x === false ? null : str(x);
 const optBackend = (x: SchemeValue) => L.absent(x) ? undefined : backend(x);
 const skipped = (n: number) => `Skipped ${n} ${n === 1 ? 'name' : 'names'} that edwind cannot address as UTF-8`;
 
+/* Resolve authority once. A route is bound to an owner, never reconstructed from
+   a display string. Most backends return one bounded snapshot, not a cursor.
+   Keep that snapshot native; only the requested page crosses into Scheme. */
+let servedEpoch = 0, observing = false;
+class DirectoryRoute implements SchemeForeign {
+  snapshot?: EdFileTreeListing;
+  order?: boolean;
+  readonly frame = E.frame ?? E.implicit;
+  readonly epoch = servedEpoch;
+  prefix?: string;
+  readonly issued = new Map<string, { revision: string; entry: EdRemoteEntry }>();
+  readonly owner: EdViewOwner; readonly fs: EdFileTree; readonly path: string | null; readonly background: boolean;
+  constructor(owner: EdViewOwner, fs: EdFileTree, path: string | null, background: boolean) {
+    this.owner = owner; this.fs = fs; this.path = path; this.background = background;
+  }
+  valid() {
+    return this.frame === (E.frame ?? E.implicit) && (this.fs === SERVED
+      ? this.epoch === servedEpoch && Ed.sync.state === 'online' : this.fs === BROWSER || this.fs === H.remoteFiles || this.fs === local());
+  }
+  __print() { return '#<directory-route>'; }
+}
+function directoryRoute(owner: EdViewOwner, fs: EdFileTree, path: string | null, background = false) {
+  if (path !== null && (path.length > 32768 || path.includes('\0'))) signal('user-error', 'Invalid directory path');
+  if (fs === BROWSER) path = Ed.browserFilePath(path ?? '.') ?? (path === null ? null : browser!.resolve(path));
+  else if (fs === LOCAL) path = Ed.host.files!.resolve(path ?? Ed.host.files!.cwd);
+  if (fs === SERVED && !observing) {
+    Ed.sync.on('state', state => { if (state === 'offline') servedEpoch++; });
+    observing = true;
+  }
+  return new DirectoryRoute(owner, fs, path, background);
+}
+const staleEntry = () => signal('stale-view', 'Listed directory changed; refresh Dired and try again');
+const receipts = new WeakMap<SchemeValue[], { entry: EdRemoteEntry; revision: string; fs: EdFileTree; dir: string }>();
+const rowRevision = (e: EdRemoteEntry, identity?: string | null) =>
+  `${e.name}\0${e.revision ?? identity ?? ''}\0${e.kind}:${e.size}:${e.mtime}:${e.mode}`;
+class DirectorySource implements EdViewSource {
+  private closed = false;
+  private cancel?: () => void;
+  private cursor = 0;
+  private ready = false;
+  private ranks?: Int32Array;
+  prefix = '';
+  buffer?: EdBuffer;
+  readonly route: DirectoryRoute; readonly picker: boolean; readonly query: string; readonly anchor?: string; readonly exact?: boolean;
+  constructor(route: DirectoryRoute, picker: boolean, query: string, anchor?: string, exact?: boolean) {
+    this.route = route; this.picker = picker; this.query = query; this.anchor = anchor; this.exact = exact;
+  }
+  close() { this.closed = true; this.cancel?.(); this.cancel = undefined; }
+  valid() { return !this.closed && this.route.valid(); }
+  private async prepare() {
+    const r = this.route;
+    if (!r.snapshot) {
+      if (!this.valid()) return staleEntry();
+      const snap = await r.fs.list(r.path, r.background, cancel => { this.cancel = cancel; });
+      this.cancel = undefined;
+      if (!this.valid()) return staleEntry();
+      r.snapshot = snap;
+    }
+    const es = r.snapshot.entries;
+    if (r.order !== this.picker) {
+      // Separate routes for distinct policies: never reorder another reader's live cursor.
+      if (r.order !== undefined) return signal('user-error', 'Directory route already has another ordering');
+      es.sort(this.picker ? (a, b) => +a.name.startsWith('.') - +b.name.startsWith('.') || byName(a, b) : byName);
+      r.order = this.picker;
+    }
+    if (this.picker && this.query) {
+      const first = this.query.trim()[0]?.toLowerCase();
+      const filter = es.length > 256 && first && /^[a-z0-9]$/.test(first) ? first : '';
+      // Narrow before constructing the ranker's tables. Display escapes can
+      // introduce letters/digits not present in the raw name; filter the label.
+      const keys: string[] = [], labels: string[] = [], indices: number[] = [];
+      for (let i = 0; i < es.length; i++) {
+        const e = es[i], name = e.name, label = shown(name);
+        if (filter && !label.includes(filter) && (!/[A-Z\u0080-\uffff]/.test(label) || !label.toLowerCase().includes(filter))) continue;
+        const dir = isDirEntry(e);
+        keys.push(dir ? name + '/' : name); labels.push(dir ? label + '/' : label); indices.push(i);
+      }
+      const result = await EdFuzzy.rankIncremental({ labels, keys },
+        { query: this.query, exact: this.query, sourceOrder: true }, () => this.valid());
+      if (!result) return staleEntry();
+      this.ranks = result.indices.map(i => indices[i]);
+    }
+    if (this.picker) {
+      if (!this.query && r.prefix !== undefined) this.prefix = r.prefix;
+      else {
+        const n = this.ranks?.length ?? es.length;
+        for (let i = 0; i < n; i++) {
+          const e = es[this.ranks ? this.ranks[i] : i], key = isDirEntry(e) ? e.name + '/' : e.name;
+          if (!i) this.prefix = key;
+          else if (!key.startsWith(this.prefix)) {
+            let j = 0; while (this.prefix.charCodeAt(j) === key.charCodeAt(j)) j++;
+            if (j && /[\uD800-\uDBFF]/.test(key[j - 1])) j--;
+            this.prefix = this.prefix.slice(0, j);
+            if (!j) break;
+          }
+        }
+        if (!this.query) r.prefix = this.prefix;
+      }
+    }
+    if (this.anchor) {
+      const i = es.findIndex(e => e.name === this.anchor);
+      if (i >= 0) this.cursor = this.exact ? i : i - i % 32;
+    }
+    this.ready = true;
+  }
+  async read(limit: number, ms: number) {
+    if (!this.ready) await this.prepare();
+    const { entries, identity } = this.route.snapshot!, n = this.ranks?.length ?? entries.length;
+    const rows: EdViewRow[] = [], deadline = performance.now() + ms;
+    do {
+      if (this.cursor >= n) break;
+      const i = this.cursor++, e = entries[this.ranks ? this.ranks[i] : i], name = e.name;
+      if (!this.picker && this.query && !name.toLowerCase().includes(this.query)
+          && !(this.query.includes('\\') && shown(name).toLowerCase().includes(this.query))) continue;
+      const rev = rowRevision(e, identity), data = [name, intern(e.kind), isDirEntry(e), e.size, e.mode, e.mtime, e.target ?? false];
+      this.route.issued.set(name, { revision: rev, entry: e });
+      if (!this.picker) receipts.set(data, { entry: e, revision: rev, fs: this.route.fs, dir: this.route.snapshot!.dir });
+      rows.push([name, rev, data]);
+    } while (rows.length < limit && performance.now() < deadline);
+    return { rows, done: this.cursor >= n };
+  }
+}
+Ed.directoryView = (spec, owner) => {
+  const [, route, kind, query, anchor, exact] = spec;
+  if (!(route instanceof DirectoryRoute) || route.owner !== owner || (kind !== intern('picker') && kind !== intern('dired'))
+      || typeof query !== 'string' || query.length > 4096 || spec.length < 4 || spec.length > 6
+      || spec.length > 4 && anchor !== false && typeof anchor !== 'string' || spec.length > 5 && typeof exact !== 'boolean')
+    return signal('wrong-type-argument', 'Expected a pinned directory query for this owner');
+  if (!route.valid()) return staleEntry();
+  const picker = kind === intern('picker');
+  if (route.order !== undefined && route.order !== picker) return signal('user-error', 'Directory route already has another ordering');
+  return new DirectorySource(route, picker, picker ? query : query.toLowerCase(), typeof anchor === 'string' ? anchor : undefined, exact === true);
+};
+function directorySource(stream: SchemeValue) {
+  const source = Ed.viewStreams.check(stream);
+  return source instanceof DirectorySource && source.route.snapshot ? source : signal('user-error', 'Expected a read directory stream');
+}
+const pickerPrefix = (stream: SchemeValue) => directorySource(stream).prefix;
+function directoryInfo(stream: SchemeValue): SchemeValue[] {
+  const { route } = directorySource(stream), l = route.snapshot!;
+  const info = [l.dir, l.home, l.entries.length, !!l.identity, !!l.truncated, l.skippedNames ?? 0, handle(route.fs)];
+  snapshots.set(info, { fs: route.fs, dir: l.dir, version: l.version, truncated: !!l.truncated });
+  return info;
+}
+async function directoryCheckRow(stream: SchemeValue, id: SchemeValue, revision: SchemeValue): Promise<string> {
+  const s = directorySource(stream), r = s.route, l = r.snapshot!, saved = r.issued.get(str(id));
+  if (!saved || saved.revision !== revision) return staleEntry();
+  const e = saved.entry, weak = !e.revision && !e.handle;
+  const parent = !!l.identity && !(r.fs === BROWSER && l.dir === '/device');
+  const current = r.fs.probe ? await r.fs.probe(l.dir, e.name, parent) : await r.fs.list(l.dir, true).then(fresh =>
+    ({ dir: fresh.dir, entry: fresh.entries.find(x => x.name === e.name), identity: fresh.identity, parentHandle: fresh.parentHandle }));
+  const next = current.entry;
+  // POSIX native, SSH and edwind directory stamps are dev:ino:change-time. With a
+  // strong entry revision, our own preceding rename may have changed just that time.
+  const object = parent && !weak && r.fs !== BROWSER && /^\d+:\d+:/.exec(l.identity!)?.[0];
+  if (!next || current.dir !== l.dir || weak && !parent
+      || (l.parentHandle ? !current.parentHandle || !await l.parentHandle.isSameEntry(current.parentHandle)
+          : parent && l.identity !== current.identity && !(object && current.identity?.startsWith(object)))
+      || e.revision !== next.revision || e.kind !== next.kind || e.mtime !== next.mtime || e.size !== next.size
+      || e.mode !== next.mode || e.target !== next.target || isDirEntry(e) !== isDirEntry(next)
+      || e.handle && !(next.handle && await e.handle.isSameEntry(next.handle))) return staleEntry();
+  Ed.viewStreams.check(stream); // A frame or owner may have gone away during the identity check.
+  return join(l.dir, e.name);
+}
 /* Directory polling needs only the backend's snapshot, never Scheme's displayed,
    sorted or filtered rows. Keep it tied to the listing that produced it. */
 interface Snapshot { fs: EdFileTree; dir: string; version?: string; truncated: boolean }
@@ -325,79 +507,180 @@ function effective(input: string, windows: boolean) {
   }
   return s;
 }
-/* Read a path in the minibuffer, starting in the directory BASE (null: the backend's own). The candidates are
-   the names of the directory typed so far (directories end in /); TAB takes one, so a tree is walked a name at
-   a time, and RET on a directory answers the directory. The answer is absolute; a directory may end in /. */
-const pathStart = (base: string | null, fs: EdFileTree) => fs !== H.remoteFiles
-  ? fs.list(fs === BROWSER && base === null ? Ed.browserFilePath('.') : base) : undefined;
-async function readPath(prompt: string, base: string | null, fs: EdFileTree, origin?: EdFileTree, originDir?: string) {
-  return readPathFrom(prompt, base, fs, origin, originDir, await pathStart(base, fs));
+/* A recursive prompt is not a second Scheme I/O thread. It calls synchronous
+   Scheme policy and pulls pages itself, only while this prompt owns the result. */
+interface PathTable {
+  stream: SchemeValue; query: string; keys: string[]; by: Map<string, EdViewRow>; more: boolean; small: boolean;
 }
-async function readPathFrom(prompt: string, base: string | null, fs: EdFileTree, origin: EdFileTree | undefined,
-                            originDir: string | undefined, first: EdFileTreeListing | undefined): Promise<string> {
-  const fromRemote = fs === H.remoteFiles;
-  if (fs === BROWSER) prompt = `[${first?.dir.startsWith('/device') ? 'Device' : 'Browser files'}] ${prompt}`;
-  else if (fs === SERVED && BROWSER) prompt = `[Server] ${prompt}`;
-  if (first?.skippedNames) prompt = `[${skipped(first.skippedNames)}] ${prompt}`;
-  const home = first?.home ?? '', root = first?.dir ?? base!;
-  const windows = !fromRemote && (!!Ed.host.files?.tree?.windows || !!volumeRoot(root));
-  const absolute = (s: string) => absolutePath(s) ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
-  const dirOfInput = (input: string) => { const full = absolute(effective(input, windows)); return full.slice(0, full.lastIndexOf('/') + 1); };
-  type Names = { names: string[]; by: Map<string, EdRemoteEntry> };
-  const cache = new Map<string, Names | null>();
-  const store = (dir: string, l: EdFileTreeListing | null) => {
-    const es = l ? l.entries.sort((a, b) => (a.name.startsWith('.') ? 1 : 0) - (b.name.startsWith('.') ? 1 : 0) || byName(a, b)) : [];
-    const by = new Map<string, EdRemoteEntry>();
-    for (const e of es) by.set(isDirEntry(e) ? e.name + '/' : e.name, e);
-    cache.set(dir, { names: [...by.keys()], by });
+function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: EdFileTree, originDir?: string) {
+  const views = Ed.viewStreams, owner = E.frame ?? false, frame = E.frame ?? E.implicit, source = cur();
+  const open = L.fnOrNull(intern('picker--path-open')), names = L.fnOrNull(intern('picker--path-names')),
+    note = L.fnOrNull(intern('picker--path-annotation')), tab = L.fnOrNull(intern('picker--path-tab'));
+  let route = resolvedDirectoryRoute(owner, base ?? false, handle(fs));
+  if (route.fs !== fs || origin && origin !== fs && origin !== source.directory?.fs)
+    return signal('user-error', 'Path reader backend does not own this directory');
+  let home = '', root = base ?? '/', dir = '', closed = false, skip = 0;
+  const samePrefix = (a: string, b: string) => {
+    let i = 0; while (i < a.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    if (i && i !== a.length && a.charCodeAt(i - 1) >= 0xd800 && a.charCodeAt(i - 1) <= 0xdbff) i--;
+    return i === a.length ? a : a.slice(0, i);
   };
-  if (first) store(join(root, ''), first);
-  let shownDir: Names | null = null;
-  let pending: { dir: string; cancel?: () => void } | null = null;
-  const NONE: string[] = [];
-  const completer = (input: string) => {
-    const dir = dirOfInput(input), m = E.mini;
-    if (pending && pending.dir !== dir) { pending.cancel?.(); cache.delete(pending.dir); pending = null; }
-    if (!cache.has(dir)) {
-      cache.set(dir, null);
-      // While the authority is being typed there may not be a path component yet.
-      if (H.remoteFiles?.isPath(dir) && !/^\/ssh:[^/]+:\//.test(dir)) return NONE;
-      const backend = pathBackend(dir, originDir === undefined || beneath(dir, originDir) ? origin : undefined) || fs;
-      const task: { dir: string; cancel?: () => void } = pending = { dir };
-      const finish = (l: EdFileTreeListing | null) => {
-        if (pending !== task) return;
-        pending = null; store(dir, l);
-        if (E.mini === m && m) {
-          if (l?.skippedNames) E.miniFlash = ` [${skipped(l.skippedNames)}]`;
-          m.cache = null; Ed.scheduleRender();
-        }
-      };
-      backend.list(stripSlash(dir), true, cancel => { task.cancel = cancel; }).then(finish, () => finish(null));
+  function cursor(query: string): PathTable {
+    const stream = open ? L.apply(open, [owner, route, query]) : views.open(owner, [intern('directory'), route, intern('picker'), query]);
+    views.tie(stream, source);
+    return { stream, query, keys: [], by: new Map(), more: true, small: false };
+  }
+  let table: PathTable | null = null, accepted: string | undefined;
+  const release = () => { if (table) views.release(table.stream); table = null; };
+  const close = () => { closed = true; release(); };
+  async function page(t: PathTable) {
+    const [rows, more] = await views.next(t.stream, 64, 4);
+    if (t !== table) return;
+    // Hooks also run in images without the picker Scheme library (e.g. during startup).
+    const keys = names ? L.apply(names, [rows]) as string[] : rows.map(r => String(r[0]) + ((r[2] as SchemeValue[])[2] ? '/' : ''));
+    t.small = !more && !t.keys.length;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      t.keys.push(key); t.by.set(key, rows[i]);
     }
-    shownDir = cache.get(dir) || null;
-    return shownDir ? shownDir.names : NONE;
+    t.more = !!more;
+  }
+  const initial = fs !== H.remoteFiles ? (async () => {
+    const t = table = cursor('');
+    await page(t);
+    if (closed) return;
+    const info = directoryInfo(t.stream);
+    root = str(info[0]); home = str(info[1]); skip = num(info[5]); dir = join(root, '');
+  })() : undefined;
+  const read = async () => {
+    if (closed || (E.frame ?? false) !== owner || !E.buffers.includes(source)) return L.quit(true);
+    if (table) views.check(table.stream);
+    const windows = fs !== H.remoteFiles && (!!Ed.host.files?.tree?.windows || !!volumeRoot(root));
+    const full = (text: string) => {
+      const s = effective(text, windows);
+      return absolutePath(s) ? s : s === '~' || s.startsWith('~/') ? expand(s, home) : join(root, s);
+    };
+    const boundary = (s: string) => Math.max(s.lastIndexOf('/'),
+      windows && !H.remoteFiles?.isPath(s) && !(H.remoteFiles && s.includes('//ssh:')) ? s.lastIndexOf('\\') : -1) + 1;
+    const field = (s: string) => s.slice(boundary(s));
+    let checked: { row: EdViewRow; path: string } | undefined, checking: Promise<void> | undefined;
+    const wait = (t: PathTable, task: Promise<void>, missing = false) => {
+      const m = frame.mini!;
+      const work = task.catch(error => {
+        if (m.pending !== work || t !== table || m.done || frame.mini !== m) return;
+        if (missing && !(error instanceof L.SchemeError && error.kind.startsWith('stale-'))) {
+          t.query = ''; t.small = true; t.more = false; return;
+        }
+        m.done = { error };
+      }).finally(() => {
+        if (m.pending !== work || t !== table || frame.mini !== m) return;
+        m.pending = null; m.cache = null;
+        Ed.scheduleRender(); Ed.wakeInput();
+      });
+      return m.pending = work;
+    };
+    function fetch(t: PathTable, newDir = false) {
+      wait(t, page(t).then(() => {
+        if (newDir && t === table) {
+          const n = num(directoryInfo(t.stream)[5]);
+          if (n) frame.miniFlash = ` [${skipped(n)}]`;
+        }
+      }), !route.snapshot);
+    }
+    const changed = (text: string) => {
+      checked = undefined;
+      if (checking && frame.mini!.pending === checking) frame.mini!.pending = null;
+      checking = undefined;
+      const p = full(text), d = p.slice(0, p.lastIndexOf('/') + 1), query = field(text);
+      const newDir = d !== dir;
+      if (!newDir && table && (table.query === query || table.small && query.startsWith(table.query))) return;
+      release(); frame.mini!.pending = null;
+      if (H.remoteFiles?.isPath(p) && !/^\/ssh:[^/]+:\//.test(p)) { dir = ''; return; }
+      if (newDir) {
+        dir = d;
+        const backend = pathBackend(d, originDir === undefined || beneath(d, originDir) ? origin : undefined) || fs;
+        route = directoryRoute(views.owner(owner), backend, stripSlash(d), true);
+      }
+      fetch(table = cursor(query), newDir);
+    };
+    const opts: EdMiniOpts = { kind: 'path', boundary, keepOrder: true, incrementalRank: true, label: shown,
+      query: text => table?.small ? field(text) : '', onChange: changed,
+      annotate: key => {
+        const e = table?.by.get(key)?.[2] as SchemeValue[] | undefined;
+        return !e || e[2] ? '' : note ? str(L.apply(note, [e])) : human(num(e[3])).padStart(7) + '  ' + stamp(num(e[5]));
+      },
+      onSelect: () => {
+        const m = frame.mini;
+        if (m && table?.more && !m.pending && m.index >= table.keys.length - 4 && table.keys.length) fetch(table);
+      },
+      beforeAction: (action, choices) => {
+        const t = table, m = frame.mini!;
+        if (action === 'literal' || action === 'accept' && m.index < 0) { m.pending = null; return; }
+        if (!t || m.pending || !choices.length) return;
+        const selected = choices[m.index], text = frame.minibuf.text, part = field(text);
+        let next: SchemeValue = selected;
+        if (action === 'complete') {
+          const prefix = t.small ? choices.reduce(samePrefix) : pickerPrefix(t.stream);
+          const sole = !t.more && choices.length === 1;
+          next = tab ? L.apply(tab, [part, prefix, sole, selected ?? false]) :
+            sole || prefix.startsWith(part) && prefix.length > part.length ? prefix : selected;
+        }
+        const row = typeof next === 'string' ? t.by.get(next) : undefined;
+        if (row && checked?.row !== row) {
+          // Check before accepting, recording history, or walking a selected directory.
+          checking = wait(t, Promise.resolve().then(async () => {
+            const path = await directoryCheckRow(t.stream, row[0], row[1]);
+            if (t === table && frame.minibuf.text === text) checked = { row, path };
+          }));
+          return;
+        }
+        if (action !== 'complete') {
+          if (action === 'accept' && row && checked) accepted = checked.path + (selected.endsWith('/') ? '/' : '');
+          checked = undefined; return;
+        }
+        checked = undefined;
+        if (typeof next === 'string') {
+          frame.minibuf.text = text.slice(0, boundary(text)) + next;
+          frame.minibuf.pt = frame.minibuf.rope.length; m.cache = null;
+          if (choices.length === 1) frame.miniFlash = ' [Sole completion]';
+        }
+        return true;
+      },
+    };
+    if (fs === BROWSER) prompt = `[${root.startsWith('/device') ? 'Device' : 'Browser files'}] ${prompt}`;
+    else if (fs === SERVED && BROWSER) prompt = `[Server] ${prompt}`;
+    if (skip) prompt = `[${skipped(skip)}] ${prompt}`;
+    const text = await Ed.readMini(prompt, join(abbr(root, home), ''), () => table?.keys ?? [], opts);
+    const path = accepted ?? full(text);
+    return fs === BROWSER ? browser!.resolve(path) + (path.endsWith('/') ? '/' : '') : path;
   };
-  const annotate = (c: string) => { const e = shownDir && shownDir.by.get(c); return e && !isDirEntry(e) ? human(e.size).padStart(7) + '  ' + stamp(e.mtime) : ''; };
-  let text: string;
-  try {
-    text = await Ed.readMini(prompt, join(abbr(root, home), ''), completer, {
-      kind: 'path', boundary: s => Math.max(s.lastIndexOf('/'),
-        windows && !H.remoteFiles?.isPath(s) && !(H.remoteFiles && s.includes('//ssh:')) ? s.lastIndexOf('\\') : -1) + 1,
-      listOrder: true, label: shown, annotate,
-    });
-  } finally { (pending as { cancel?: () => void } | null)?.cancel?.(); pending = null; }
-  const path = absolute(effective(text, windows));
-  return fs === BROWSER ? browser!.resolve(path) + (path.endsWith('/') ? '/' : '') : path;
+  return { initial, read, close };
 }
 function prepareFileName(prompt: string, start?: string) {
-  const d = cur().directory;
-  const base = start ?? directoryOf(cur()), origin = start === undefined ? d?.fs : undefined;
-  const fs = origin || fsFor(base);
-  return fs ? { initial: pathStart(base, fs), read: (first?: EdFileTreeListing) => readPathFrom(prompt, base, fs, origin, undefined, first) } : null;
+  const b = cur(), origin = start === undefined ? b.directory?.fs : undefined;
+  const base = start ?? directoryOf(b), fs = origin || fsFor(base);
+  return fs ? pathPlan(prompt, base, fs, origin) : null;
 }
+// Native callers may return this promise to a separate cooperative waiter.
+// Its interruption must revoke the first page before it can install readMini.
+const startingPaths = new WeakMap<EdFrameState, () => boolean>();
+H.cancelFileNameStart = frame => startingPaths.get(frame)?.() ?? false;
 H.readFileName = Object.assign((prompt: string, start?: string) => {
+  const frame = E.frame ?? E.implicit;
+  if (startingPaths.has(frame)) return signal('user-error', 'A path reader is already starting');
   const plan = prepareFileName(prompt, start);
-  return plan ? plan.initial ? plan.initial.then(plan.read) : plan.read() : null;
+  if (!plan) return null;
+  return (async () => {
+    let cancelled = false;
+    try {
+      if (plan.initial) {
+        startingPaths.set(frame, () => { cancelled = true; plan.close(); return true; });
+        try { await plan.initial; } finally { startingPaths.delete(frame); }
+      }
+      return await plan.read();
+    } catch (error) { if (cancelled) return L.quit(false); throw error; }
+    finally { plan.close(); }
+  })();
 }, { prepare: prepareFileName });
 /* Outside Dired a local file falls through to the normal visit hook. From Dired a file, like a
    directory, is opened by the same backend that supplied its completion candidates. */
@@ -406,7 +689,10 @@ H.findDirectory = (name, localOnly, background) => {
   const fs = localOnly && !H.remoteFiles?.isPath(name) ? BROWSER || local() : pathBackend(name, origin);
   if (!fs) return null;
   const path = fs === BROWSER ? Ed.browserFilePath(name) ?? browser!.resolve(name) : name;
-  const show = (name: string): EdDirectoryArgs => [handle(fs), name, false];
+  const show = (name: string): EdDirectoryArgs => {
+    const r = directoryRoute(Ed.viewStreams.owner(E.frame || false), fs, name);
+    return [r, r.path!, false];
+  };
   if (name.endsWith('/')) return show(stripSlash(path));
   if (!origin && E.buffers.some(b => b.file === path || b.shared && b.id === path)) return null;
   const finish = (r: EdFileTreePlace) => {
@@ -435,20 +721,82 @@ D('buffer-file-backend', 'BUFFER', 'Return the backend owning BUFFER’s listing
   });
 D('buffer-directory', 'BUFFER', 'Return the directory of BUFFER’s listing or visited file, or #f.',
   ([b]: SchemeValue[]) => directoryOf(buffer(b)) ?? false);
+function resolvedDirectoryRoute(owner: SchemeValue, path: SchemeValue, origin: SchemeValue = false) {
+  const scope = Ed.viewStreams.owner(owner), p = nullablePath(path);
+  if (origin instanceof DirectoryRoute) {
+    if (origin.owner !== scope || origin.path !== p && origin.snapshot?.dir !== p) return signal('user-error', 'Directory route does not match');
+    return origin;
+  }
+  const from = optBackend(origin), b = cur(), ordinary = fsFor(p);
+  const owned = b.directory?.fs ?? (b.shared ? SERVED : b.file ? H.remoteFiles?.isPath(b.file) ? H.remoteFiles : BROWSER || local() : null);
+  if (from && from !== ordinary && from !== owned) return signal('user-error', 'Directory backend does not own this route');
+  const fs = p === null ? from ?? ordinary : pathBackend(p, from);
+  return fs ? directoryRoute(scope, fs, p) : signal('user-error', 'No directory backend');
+}
+D('resolve-directory-route', 'OWNER PATH [ORIGIN]', 'Pin the already authorized directory route for OWNER without reading it.',
+  ([owner, path, origin]: SchemeValue[]) => resolvedDirectoryRoute(owner, path, origin));
+D('directory-view-info', 'STREAM', 'Directory, home, count, deletion support, truncation, skipped names and backend of a read directory stream.',
+  ([s]: SchemeValue[]) => directoryInfo(s));
+D('directory-view-tie!', 'STREAM BUFFER', 'Keep the directory stream only while its listing buffer lives.',
+  ([s, b]: SchemeValue[]) => {
+    const source = Ed.viewStreams.check(s), buf = buffer(b);
+    if (!(source instanceof DirectorySource) || source.picker || buf !== cur() || !E.buffers.includes(buf)
+        || source.buffer && source.buffer !== buf) return signal('user-error', 'Not the current directory view');
+    Ed.viewStreams.tie(s, buf); source.buffer = buf; return false;
+  });
+D('directory-keep-entry?', 'STREAM ENTRY', 'Whether a marked entry is still in the refreshed snapshot with its original revision.', ([s, row]: SchemeValue[]) => {
+  const { route } = directorySource(s), l = route.snapshot!, old = Array.isArray(row) && receipts.get(row);
+  if (!old || old.fs !== route.fs || old.dir !== l.dir) return false;
+  const issued = route.issued.get(old.entry.name);
+  if (issued) return issued.revision === old.revision && (!old.entry.handle || old.entry.handle === issued.entry.handle);
+  let lo = 0, hi = l.entries.length;
+  while (lo < hi) { const i = (lo + hi) >>> 1; if (byName(l.entries[i], old.entry) < 0) lo = i + 1; else hi = i; }
+  const e = l.entries[lo];
+  if (!e || old.entry.handle || rowRevision(e, l.identity) !== old.revision) return false;
+  route.issued.set(e.name, { entry: e, revision: old.revision }); return true;
+});
+block('directory-entry-action!', 'STREAM ENTRY OP [ARG]', 'Check the listed entry before opening, copying, renaming or deleting it on its original backend.',
+  async args => {
+    const [stream, row, op, arg] = args;
+    if (op === intern('visit') || op === intern('path')) {
+      if (args.length !== 3) return signal('wrong-number-of-arguments', 'Expected stream, entry and operation');
+    } else if (args.length !== 4 || (op === intern('delete') ? typeof arg !== 'boolean'
+               : !(op === intern('copy') || op === intern('rename')) || typeof arg !== 'string'))
+      return signal('wrong-type-argument', 'Invalid directory entry operation or argument');
+    const { route } = directorySource(stream), l = route.snapshot!, fs = route.fs;
+    const saved = Array.isArray(row) && receipts.get(row);
+    if (!saved || saved.fs !== fs || saved.dir !== l.dir || saved.entry.name !== (row as SchemeValue[])[0]) return staleEntry();
+    const id = saved.entry.name, path = await directoryCheckRow(stream, id, saved.revision);
+    if (op === intern('path')) return path;
+    if (op === intern('visit')) {
+      if (isDirEntry(saved.entry)) return path;
+      const place = await fs.resolve(path); Ed.viewStreams.check(stream);
+      return await fs.visit(place.name, true) || false;
+    }
+    if (op === intern('copy')) await fs.copy(path, str(arg));
+    else if (op === intern('rename')) await fs.rename(path, str(arg));
+    else {
+      if (!l.identity) return signal('user-error', 'This listing cannot safely delete files');
+      const r = await fs.removeAt(l.dir, l.identity, str(id), arg === true);
+      if (r.deleted) l.identity = r.identity;
+      return r.deleted;
+    }
+    return false;
+  });
 block('file-list-directory', 'FS PATH', 'List PATH (#f for the backend default). Return #(directory home entries identity truncated? skipped version); each entry is #(name kind directory? size mode mtime target).',
   ([fs, path]) => readDirectory(backend(fs), nullablePath(path)));
 D('set-buffer-directory!', 'BUFFER FS LISTING REFRESH', 'Associate BUFFER with LISTING from FS. Where polling is supported, call (REFRESH BUFFER) when its names change.',
   ([b, fs, listing, refresh]: SchemeValue[]) => setDirectory(buffer(b), backend(fs), listing, refresh));
-const directoryPath = block('read-directory-path', 'PROMPT BASE FS ORIGIN [ORIGIN-DIR]',
+const directoryPath = D<SchemeProcedure>('read-directory-path', 'PROMPT BASE FS ORIGIN [ORIGIN-DIR]',
   'Read a path with per-directory completion. Use #f for the backend default BASE or for no ORIGIN.',
-  ([prompt, base, fs, origin, dir]) => readPath(str(prompt), nullablePath(base), backend(fs), optBackend(origin),
-    L.absent(dir) ? undefined : str(dir)));
+  () => signal('cannot-block', 'read-directory-path requires a suspending caller'));
 directoryPath.gen = function* ([prompt, base, fs, origin, dir]) {
   if (!L.S.canSuspendHere()) return directoryPath([]) as SchemeValue;
-  const start = nullablePath(base), f = backend(fs), pending = pathStart(start, f);
-  const first = pending ? (yield new L.S.Block(pending, 'read-directory-path')) as EdFileTreeListing : undefined;
-  return (yield new L.S.Block(readPathFrom(str(prompt), start, f, optBackend(origin),
-    L.absent(dir) ? undefined : str(dir), first), 'read-directory-path')) as SchemeValue;
+  const plan = pathPlan(str(prompt), nullablePath(base), backend(fs), optBackend(origin), L.absent(dir) ? undefined : str(dir));
+  try {
+    if (plan.initial) yield new L.S.Block(plan.initial, 'read-directory-path');
+    return (yield new L.S.Block(plan.read(), 'read-directory-path')) as string;
+  } finally { plan.close(); }
 };
 block('file-visit', 'FS PATH', 'Visit PATH on FS and wait for its buffer.',
   async ([fs, path]) => {

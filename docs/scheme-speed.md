@@ -1351,3 +1351,27 @@ end-to-end samples, request write through receipt and parse of the complete
 JSON-RPC response took 16.50 / 20.82 ms. A smaller render page cannot bring
 that round trip under 16 ms. Later pages use the indexed buffer/line lookups
 and neither reread file contents nor wait for another response.
+
+## Paged views: Dired, path completion and project grep
+
+Wall time in milliseconds, p95. Node 24.22.3, Linux x64; four warmups and
+21 samples per command. The directory fixture supplies metadata for 10,000
+names in memory: these are not disk or network service times. Project grep
+searches a 100,000-line diagnostic buffer with workers off. Each sample checks
+the compiled page, rendered listing, minibuffer choices or visited position.
+
+| Action (in measurement order) | Direct | Generator |
+|---|---:|---:|
+| Dired open / next / previous / refresh | 5.42 / 3.08 / 2.52 / 5.41 | 6.57 / 1.92 / 2.56 / 5.47 |
+| Dired type filter / accept | 1.98 / 3.36 | 3.47 / 5.86 |
+| Path picker open / move / next page | 10.92 / 0.16 / 3.25 | 10.65 / 0.14 / 2.53 |
+| Path picker filter dispatch / visible / TAB / RET | 0.43 / 3.26 / 1.81 / 1.52 | 0.48 / 3.14 / 1.68 / 1.61 |
+| Project grep open / first page / filter / more | 0.18 / 4.14 / 0.29 / 3.59 | 0.16 / 2.95 / 0.49 / 3.41 |
+| Project grep preview / TAB / RET | 0.39 / 0.30 / 0.97 | 0.29 / 0.42 / 1.02 |
+| Compilation stream: read a settled 64-row page | 1.46 | 1.48 |
+
+Run `node --random-seed=1 --no-concurrent-recompilation test/dired-page-bench.mts direct`,
+then `gen`; substitute `path-picker-bench`, `project-grep-bench` and
+`compile-view-bench` for the other rows. The last row is a primitive measurement,
+not an interactive `compile` timing: a real child writes 100,000 lines; after
+exit, time 100 pulls after 10 warmups. It excludes process startup and pipe waits.

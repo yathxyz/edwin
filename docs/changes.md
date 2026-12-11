@@ -23,6 +23,11 @@
   tags. If a day has multiple visible entries, the mode line says so.
   `SPC n j j` still opens the separate file journal.
 
+- **Dired and project search.** In Dired, `]` shows the next page of names
+  and `[` goes back. `SPC p g` offers **More matches…** and **Previous matches…**
+  in its match picker. Refresh or search again if a selected file was replaced;
+  the old row does not authorize opening the replacement.
+
 ## 0.9.0
 
 - **Edit live excerpt lists.** Grep hits and reading lists are editable, including

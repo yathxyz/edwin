@@ -7,41 +7,85 @@
 (define (dired--dir) (vector-ref dired-listing 0))
 (define (dired--home) (vector-ref dired-listing 1))
 (define (dired--require-listing)
-  (unless dired-listing (user-error "Not a Dired buffer")))
+  (unless dired-listing (user-error "Not a Dired buffer"))
+  (unless (eq? dired--frame (selected-frame)) (user-error "This Dired page belongs to another frame")))
 (define (dired--entry-name)
   (let ((e (dired-current-entry))) (and e (vector-ref e 0))))
 
-(define (dired--install buf fs listing reset? at)
-  (with-current-buffer buf
-    (setq-local dired-backend fs)
-    (set-buffer-directory! buf fs listing dired-refresh-buffer)
-    (when reset? (goto-char 1))
-    (dired-install-listing! listing reset? at)))
+(define (dired--page stream)
+  (let loop ((page (view-stream-next stream 32 4)))
+    (if (and (zero? (vector-length (vector-ref page 0))) (vector-ref page 1))
+        (loop (view-stream-next stream 32 4)) page)))
 
-;; Never hold with-current-buffer across the filesystem wait.
+;; Read into a private page. In particular do not create/switch a buffer or
+;; clear its old contents while I/O is pending, or on a refused refresh.
+(define (dired--load origin path at target query previous exact?)
+  (let* ((frame (selected-frame))
+         (route (if target
+                    (with-current-buffer target (resolve-directory-route frame path origin))
+                    (resolve-directory-route frame path origin)))
+         (s (view-stream-open frame (vector 'directory route 'dired query (or at #f) exact?)))
+         (installed? #f))
+    (unwind-protect
+     (let* ((page (begin (when target (with-current-buffer target (directory-view-tie! s target)))
+                         (dired--page s)))
+            (meta (directory-view-info s))
+            (dir (vector-ref meta 0)) (fs (vector-ref meta 6))
+            (existing (or target (find (lambda (b)
+                                         (and (eq? fs (buffer-local-value 'dired-backend b))
+                                              (eq? frame (buffer-local-value 'dired--frame b))
+                                              (equal? dir (buffer-directory b))))
+                                       (buffer-list))))
+            (buf (or existing (get-buffer-create (generate-new-buffer-name
+                                                  (string-append (file-path-display (file-path-abbreviate dir (vector-ref meta 1)))
+                                                                 (if (string-suffix? "/" dir) "" "/")))))))
+       (with-current-buffer buf
+         (unless existing (dired-mode))
+         (directory-view-tie! s buf)
+         (unless dired--marks (set! dired--marks (make-hash-table)) (set! dired--marked-rows (make-hash-table)))
+         (unless (eq? route dired--route)
+           (for-each (lambda (name)
+                       (unless (directory-keep-entry? s (hash-ref dired--marked-rows name))
+                         (hash-table-delete! dired--marks name) (hash-table-delete! dired--marked-rows name)))
+                     (hash-table-keys dired--marks)))
+         (set-buffer-directory! buf fs meta dired-refresh-buffer)
+         (when dired--stream (view-stream-close! dired--stream))
+         (set! dired--stream s) (set! dired--frame frame) (set! dired--route route)
+         (set! dired-backend fs) (set! dired-listing meta) (set! dired--previous previous)
+         (set! dired--filter-text query)
+         (dired-install-page! page at)
+         (set! installed? #t))
+       (unless target
+         (switch-to-buffer buf)
+         (when (> (vector-ref meta 5) 0) (message "~a" (dired-skipped-message (vector-ref meta 5)))))
+       buf)
+     (unless installed? (view-stream-close! s)))))
+
 (define (dired-show fs path at)
-  (%call-with-editor-io-or-defer dired--show fs path at))
-(define (dired--show fs path at)
-  (let* ((listing (file-list-directory fs path))
-         (dir (vector-ref listing 0))
-         (existing (find (lambda (b)
-                           (and (eq? fs (buffer-local-value 'dired-backend b))
-                                (equal? dir (buffer-directory b))))
-                         (buffer-list)))
-         (name (string-append (file-path-display (file-path-abbreviate dir (vector-ref listing 1)))
-                              (if (string-suffix? "/" dir) "" "/")))
-         (buf (or existing (get-buffer-create (generate-new-buffer-name name)))))
-    (unless existing (with-current-buffer buf (dired-mode)))
-    (dired--install buf fs listing #t at)
-    (switch-to-buffer buf)
-    (when (> (vector-ref listing 5) 0) (message "~a" (dired-skipped-message (vector-ref listing 5))))
-    buf))
-
+  (%call-with-editor-io-or-defer dired--load fs path at #f "" '() #f))
 (define (dired-refresh-buffer buf #!optional at)
-  (let* ((fs (buffer-local-value 'dired-backend buf))
-         (listing (file-list-directory fs (buffer-directory buf))))
-    (dired--install buf fs listing #f (or at (with-current-buffer buf (dired--entry-name))))
-    #f))
+  (with-current-buffer buf (dired--require-listing))
+  (dired--load (buffer-local-value 'dired-backend buf) (buffer-directory buf)
+               (or at (with-current-buffer buf (dired--entry-name))) buf
+               (buffer-local-value 'dired--filter-text buf) '() #f)
+  #f)
+
+(define-command (dired-next-page)
+  "Show the next page of directory entries (])."
+  (dired--require-listing)
+  (unless dired--more (user-error "No next Dired page"))
+  (let ((page (dired--page dired--stream)))
+    (if (zero? (vector-length (vector-ref page 0)))
+        (begin (set! dired--more #f) (dired--draw! (dired--entry-name) 0))
+        (begin (set! dired--previous (cons (vector-ref (vector-ref dired--all 1) 0) dired--previous))
+               (dired-install-page! page #f)))))
+(define-command (dired-previous-page)
+  "Show the preceding page of directory entries ([)."
+  (dired--require-listing)
+  (unless (pair? dired--previous) (user-error "No previous Dired page"))
+  (dired--load dired--route (dired--dir) (car dired--previous) (current-buffer)
+               dired--filter-text (cdr dired--previous) #t)
+  #f)
 
 (define (dired--read-start)
   (let ((dir (buffer-directory (current-buffer))))
@@ -85,9 +129,8 @@
   "Visit the file at point, or enter the directory (RET)."
   (dired--require-listing)
   (let* ((e (or (dired-current-entry) (user-error "No file on this line")))
-         (p (file-path-join (dired--dir) (vector-ref e 0))))
-    (if (vector-ref e 2) (dired--enter p #f)
-        (file-visit dired-backend p))))
+         (result (directory-entry-action! dired--stream e 'visit)))
+    (if (string? result) (dired--enter result #f) result)))
 (define-command (dired-revert)
   "Read the directory again (g r)."
   (dired--require-listing)
@@ -96,26 +139,30 @@
 (define (dired--describe-targets es plural)
   (if (null? (cdr es)) (file-path-display (vector-ref (car es) 0))
       (format "~a ~a" (length es) plural)))
+;; Check the whole selected batch after the prompt and before its first effect.
+;; Each effect also checks again: recursive confirmation may suspend midway.
+(define (dired--check-batch s es)
+  (when (pair? (cdr es)) (for-each (lambda (e) (directory-entry-action! s e 'path)) es)))
 (define (dired--delete es)
-  (let ((buf (current-buffer)) (fs dired-backend) (dir (dired--dir))
-        (identity (vector-ref dired-listing 3)) (done 0) (finished? #f))
-    (unless identity (user-error "This listing cannot safely delete files"))
+  (let ((buf (current-buffer)) (s dired--stream) (done 0) (finished? #f))
+    (unless (vector-ref dired-listing 3) (user-error "This listing cannot safely delete files"))
     (if (not (y-or-n-p (format "Delete ~a?" (dired--describe-targets es "files"))))
         (message "Nothing deleted")
         (begin
+          (dired--check-batch s es)
           ;; A successful removal changes the directory identity. Don't obtain a new
           ;; one by pathname between files, or after asking the recursive question.
           (unwind-protect
            (begin
              (for-each
               (lambda (e)
-                (let* ((name (vector-ref e 0)) (r (file-remove-at! fs dir identity name #f)))
-                  (when (and (not (vector-ref r 0))
+                (let* ((name (vector-ref e 0)) (deleted? (directory-entry-action! s e 'delete #f)))
+                  (when (and (not deleted?)
                              (string=? "yes" (string-trim (read-minibuffer-string
                                                            (format "~a is not empty. Delete it and everything in it? (yes or no) " (file-path-display name))
                                                            "" #f #t))))
-                    (set! r (file-remove-at! fs dir identity name #t)))
-                  (when (vector-ref r 0) (set! identity (vector-ref r 1)) (set! done (+ done 1)))))
+                    (set! deleted? (directory-entry-action! s e 'delete #t)))
+                  (when deleted? (set! done (+ done 1)))))
               es)
              (set! finished? #t))
            (if finished? (dired-refresh-buffer buf)
@@ -142,17 +189,19 @@
       (user-error "Cannot transfer between local and SSH directories"))
     (unless (or single? (file-directory? fs dst))
       (user-error "~a is not a directory" (file-path-abbreviate dst home)))
-    (unwind-protect
-     (for-each (lambda (e) (operation fs (file-path-join dir (vector-ref e 0)) dst)) es)
-     (dired-refresh-buffer buf at))
+    (let ((changed? #f) (stream dired--stream))
+      (dired--check-batch stream es)
+      (unwind-protect
+       (for-each (lambda (e) (directory-entry-action! stream e operation dst) (set! changed? #t)) es)
+       (when changed? (dired-refresh-buffer buf at))))
     (message "~a ~a to ~a" past subject (file-path-abbreviate dst home))
     #f))
 (define-command (dired-do-rename)
   "Rename the file at point, or move the marked files into a directory (R). Buffers visiting them follow."
-  (dired--transfer "Rename" "Renamed" file-rename!))
+  (dired--transfer "Rename" "Renamed" 'rename))
 (define-command (dired-do-copy)
   "Copy the file at point, or the marked files into a directory (C). A directory is copied whole."
-  (dired--transfer "Copy" "Copied" file-copy!))
+  (dired--transfer "Copy" "Copied" 'copy))
 (define-command (dired-create-directory)
   "Make a directory, with the parents it lacks (+)."
   (dired--require-listing)
@@ -166,19 +215,21 @@
                                (car (string-split (substring p (string-length prefix) (string-length p)) #\/))))))
 (define-command (dired-copy-filename-as-kill)
   "Copy the paths of the marked files, or of the file at point (Y)."
-  (let ((paths (map (lambda (e) (file-path-join (dired--dir) (vector-ref e 0))) (dired-targets))))
+  (let ((paths (map (lambda (e) (directory-entry-action! dired--stream e 'path)) (dired-targets))))
     (kill-new (string-join paths "\n"))
     (if (null? (cdr paths)) (message "~a" (car paths)) (message "Copied ~a paths" (length paths)))
     #f))
 
 (for-each set-command-cooperative!
           '(dired dired-jump dired-find-file dired-up-directory dired-revert dired-filter
+                  dired-next-page dired-previous-page dired-copy-filename-as-kill
                   dired-do-delete dired-do-flagged-delete dired-do-rename dired-do-copy dired-create-directory))
 
 (unless (memq 'dired-mode evil-motion-state-modes)
   (set! evil-motion-state-modes (cons 'dired-mode evil-motion-state-modes)))
 (evil-define-key 'motion 'dired-mode
   "RET" 'dired-find-file "-" 'dired-up-directory "^" 'dired-up-directory
+  "]" 'dired-next-page "[" 'dired-previous-page
   "f" 'dired-filter "g r" 'dired-revert "q" 'quit-window
   "m" 'dired-mark "u" 'dired-unmark "U" 'dired-unmark-all-marks "t" 'dired-toggle-marks
   "d" 'dired-flag-file-deletion "x" 'dired-do-flagged-delete "D" 'dired-do-delete

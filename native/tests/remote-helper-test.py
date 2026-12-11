@@ -416,7 +416,7 @@ supervise_search(busy, 0.5)
         os.mkfifo(self.root / 'pipe')
         with patch.dict(self.helper, GREP_FILE_BYTES=8):
             self.assertEqual(list(grep(str(self.root), 'needle', status)),
-                             [dict(name=str(self.path), line=1, col=0, text='needle!')])
+                             [dict(name=str(self.path), line=1, col=0, text='needle!', revision=self.version())])
             # Expose only a bounded extra byte if the file grows after fstat.
             too_big.write_bytes(b'needle!\n')
             real_fstat = os.fstat

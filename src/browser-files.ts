@@ -5,7 +5,7 @@
 const BROWSER = '/browser', DEVICE = '/device', LIMIT = 10000;
 const LEGACY = 'lmacs:file:';
 type Entry = EdFileEntry & { revision?: string };
-type Listing = { entries: (EdFileEntry & { name: string })[]; identity: string; truncated?: boolean };
+type Listing = { entries: (EdFileEntry & { name: string })[]; identity: string; truncated?: boolean; parentHandle?: FileSystemHandle };
 type Read = { bytes: Uint8Array; revision: string };
 interface Backend {
   read(path: string, maxBytes?: number): Promise<Read | null>;
@@ -62,7 +62,7 @@ interface Row {
 }
 const row = (path: string, kind: Row['kind'], size = 0): Row => ({ path, parent: parent(path), id: token(), mtime: Date.now(), size, kind });
 function rowEntry(r: Row): Entry {
-  return r.kind === 'dir' ? dirEntry(r.mtime) : { ...fileEntry(r.size, r.mtime), revision: r.id };
+  return { ...(r.kind === 'dir' ? dirEntry(r.mtime) : fileEntry(r.size, r.mtime)), revision: r.id };
 }
 function request<T>(req: IDBRequest<T>): Promise<T> {
   const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -346,9 +346,9 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     async entry(path) {
       const h = await locate(path);
       if (!h) return null;
-      if (isDir(h)) return dirEntry();
+      if (isDir(h)) return { ...dirEntry(), handle: h };
       const f = await h.getFile();
-      return fileEntry(f.size, f.lastModified);
+      return { ...fileEntry(f.size, f.lastModified), handle: h };
     },
     async list(path) {
       const handle = await dir(path), old = dirs.get(path);
@@ -359,11 +359,11 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       for await (const [name, h] of directoryEntries(handle)) {
         if (!component(name)) continue;
         if (entries.length >= LIMIT) { truncated = true; break; }
-        if (isDir(h)) entries.push({ name, ...dirEntry() });
-        else try { const f = await h.getFile(); entries.push({ name, ...fileEntry(f.size, f.lastModified) }); }
+        if (isDir(h)) entries.push({ name, ...dirEntry(), handle: h });
+        else try { const f = await h.getFile(); entries.push({ name, ...fileEntry(f.size, f.lastModified), handle: h }); }
         catch (e) { if (!missing(e)) throw e; }
       }
-      return { entries, identity, truncated };
+      return { entries, identity, truncated, parentHandle: handle };
     },
     async remove(path) {
       const at = await locate(parent(path));

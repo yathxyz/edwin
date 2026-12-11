@@ -59,12 +59,13 @@ async function removeAt(target: string | Buffer, st: fs.BigIntStats, recursive: 
 
 /* One name of a directory. kind is the entry's own (a symlink is 'link', with its target as written and dir set
    when it leads to a directory); mode is the permission bits; mtime is in milliseconds. */
-export interface FsEntry { name: string; kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: true }
+export interface FsEntry { name: string; kind: 'dir' | 'file' | 'link' | 'other'; size: number; mtime: number; mode: number; target?: string; dir?: true; revision: string }
 
 function entryOf(full: string, name: string): FsEntry | null {
-  let st: fs.Stats;
-  try { st = fs.lstatSync(full); } catch (e) { return null; }
-  const e: FsEntry = { name, kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other', size: st.size, mtime: Math.floor(st.mtimeMs), mode: st.mode & 0o7777 };
+  let st: fs.BigIntStats;
+  try { st = fs.lstatSync(full, { bigint: true }); } catch (e) { return null; }
+  const e: FsEntry = { name, kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : st.isSymbolicLink() ? 'link' : 'other',
+    size: Number(st.size), mtime: Number(st.mtimeMs), mode: Number(st.mode & 0o7777n), revision: `${st.dev}:${st.ino}:${st.ctimeNs}` };
   if (e.kind === 'link') {
     try {
       const target = decodePathName(fs.readlinkSync(full, { encoding: 'buffer' }));
@@ -531,13 +532,17 @@ export class Fs {
   /* fs-stat [{path}]: what PATH names. path is its real place, the last component left as written; entry is
      null when nothing is there; id is the buffer id a visit of it opens (a link and its target name one buffer,
      R6.1), also for a file yet to be made, and null for a directory. */
-  stat(p: unknown): { path: string; id: string | null; entry: FsEntry | null } {
+  stat(p: unknown, parent = false): { path: string; id: string | null; entry: FsEntry | null; identity?: string } {
     const abs = lexicalPath(this.auth, p), real = realEntry(abs);
     if (this.auth.inRefused(real)) throw new ProtoError('refused_path', `${real}: refused`);
     let entry: FsEntry | null;
     try { entry = entryOf(real, path.basename(real)); } catch (e) { throw bad(e); }
     let id: string | null = null;
     if (!entry || !(entry.kind === 'dir' || entry.dir)) { try { id = this.auth.idOf(realPath(abs).real); } catch (e) { /* nothing a buffer could visit */ } }
+    if (parent) {
+      const st = fs.statSync(path.dirname(real), { bigint: true });
+      return { path: real, id, entry, identity: `${directoryId(st)}:${st.ctimeNs}` };
+    }
     return { path: real, id, entry };
   }
 
@@ -687,7 +692,7 @@ export class Fs {
     this.server.onDisconnect(client => {
       for (const scan of this.projects.values()) if (scan.client === client) this.expireProject(scan);
     });
-    D('fs-stat', a => this.stat(a.path));
+    D('fs-stat', a => this.stat(a.path, a.parent === true));
     D('fs-preview', a => this.preview(a.path));
     D('fs-diff-text', a => this.diffText(a.path));
     D('fs-delete', a => a.dir !== undefined || a.identity !== undefined || a.name !== undefined

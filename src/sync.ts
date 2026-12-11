@@ -1277,6 +1277,10 @@ H.undoShared = undoShared as (b: EdBuffer) => unknown;
 H.redoShared = redoShared as (b: EdBuffer, branch?: number) => unknown;
 globalThis.EdSharedHistory = {
   nodes: b => (b as SyncBuffer).sync.tree.nodes(),
+  entries(buffer) {
+    const b = buffer as SyncBuffer, { tree, historyEpoch } = b.sync;
+    return tree.entries(() => b.shared && b.sync.tree === tree && b.sync.historyEpoch === historyEpoch);
+  },
   current: b => (b as SyncBuffer).sync.tree.current.id,
   async text(buffer, id) {
     const b = buffer as SyncBuffer, moves = sharedMoves(b.sync.tree, id);

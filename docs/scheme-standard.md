@@ -217,6 +217,62 @@ navigates from the current journal entry. The request uses the configured Brain 
 frame, tab, window and buffer before showing the result. An unsupported
 journal or unavailable identity signals `user-error` without visiting a file.
 
+### Paged views
+
+`(view-stream-open owner spec)` captures a request in the selected frame.
+`owner` is `(selected-frame)` (`#f` in a frameless runtime) or the live
+`(current-buffer)`. The owner controls lifetime, not access: a spec must
+pass the same backend, scope and process checks as the command. Image and
+multiple-cursor replay cannot open a stream. At most 128 are open in one editor.
+
+`#(directory route ordering query [anchor [exact?]])` takes an opaque
+`resolve-directory-route` result for the same owner. `ordering` is `dired`
+or `picker`; `query` is at most 4,096 UTF-16 units. `anchor` is a raw
+entry name or `#f`; `exact?` starts the page at that name. A route pins its
+directory snapshot on first read. Picker filtering can reuse that snapshot;
+Dired refresh resolves a fresh one. The name is not an action capability.
+
+`#(project-grep pattern)` searches the current project; it cannot specify
+another search root. The nonblank pattern is at most 4,096 UTF-16 units.
+Use `%project-grep-visit!` with the stream and the issued id and revision;
+the editable display fields are not used to resolve the target.
+
+`#(compile command)` requires a local source buffer and the native compile
+backend. The command is nonblank, NUL-free and at most 16,384 UTF-16 units.
+The first request for rows starts the child, using the existing project and
+environment rules. It does not replace `*compilation*` or its error list.
+Output data is `#("output" text newline?)`; fragments can be shorter than
+a line. A slow reader receives `#("gap" discarded-UTF-16-units)` if the
+bounded queue overflows. The last row reports `"exit"`, code or `#f`, signal
+or `#f`, timeout, truncation, stdout completeness and error text or `#f`.
+
+The read-only `#(history)` request accepts the current widened source buffer.
+It reads retained **undo tree metadata**, not version text or the journal.
+Each node's data is `#(parent preferred-redo time current?)`, using `#f` for
+an absent edge. `#(jobs)` reads listed job metadata only, for the current
+buffer or the selected frame's public jobs. Its data is `#(name state kind
+owner remote? foreground? elapsed-ms progress)`; owner is a kind/name pair
+in a vector and progress is `#f` or `#(fraction count total message)`.
+Neither request supplies an action handle. Changes to the tree or job
+catalogue invalidate the corresponding read instead of silently shifting rows.
+
+`(view-stream-next stream limit ms)` waits on a cooperative editor thread.
+It returns `#(rows continuation)`; use the continuation as the next stream,
+or stop at `#f`. Each row is `#(id revision data)`. The id identifies the
+row within its source; the revision identifies what it described. A displayed
+filename or a mutable data vector is not a receipt for a visit or checkout.
+Only one read may be pending. Both budgets must be positive exact integers;
+the host clamps them to 64 rows and 4 ms of producer work per slice. The
+time budget is not an I/O timeout. A page may be empty before EOF.
+The host also caps the returned data at 32 KiB, conservatively charging three
+bytes per UTF-16 unit plus scalar/vector overhead. A single oversized row is
+refused rather than publishing a truncated name, id or revision.
+
+`(view-stream-close! stream)` releases the cursor, including after EOF, and
+is idempotent. Explicit close, owner death and transport loss discard pending
+pages and stop the source. A source error terminates that stream without
+returning a partial page. A different frame cannot read or close it.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.
