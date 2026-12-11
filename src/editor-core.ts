@@ -4821,17 +4821,23 @@ function deferCommand(fn: () => void | Promise<void>) { deferredCommands.push(fn
 function wakeUp() { if (wake) { const w = wake; wake = null; w(); } }
 let commandSlices = 0;
 let interruptWait: (() => boolean) | undefined;
-// A recording flag is not an answer to a prompt. Only device input arriving
-// while this particular reader is on screen carries its single-read token.
-type Confirmation = { frame: EdFrame | null; generation: number };
+// The token identifies the prompt a device key was addressed to. It is
+// authority only while its frame and selection generation are still live.
+type Confirmation = { frame: EdFrame | null; generation: number; window: EdWindow | null; buffer?: EdBuffer; validate?: () => void };
 let confirmation: Confirmation | undefined;
 function confirmationToken(frame: EdFrame | null) {
   return confirmation?.frame === frame && E.frame === frame && confirmation.generation === selectionGeneration ? confirmation : undefined;
 }
+function changedConfirmation(token: Confirmation): never {
+  token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
+  return signal('user-error', 'Confirmation target changed');
+}
 function feedKey(k: string, deviceInput = false, frame = E.frame) {
   if (frame !== E.frame) return;
   if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptWait?.())) return;
-  enqueueKey({ k, real: true, frame, confirmation: deviceInput ? confirmationToken(frame) : undefined,
+  const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
+    confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
+  enqueueKey({ k, real: true, frame, confirmation: reader,
     pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined });
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
@@ -4899,7 +4905,7 @@ function replayMacro(keys: string[], count: number) {
   wakeUp();
 }
 function flushReplay() { for (let i = queue.length - 1; i >= 0; i--) if (!queue[i].real && queue[i].k !== SENTINEL) queue.splice(i, 1); }
-type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: object };
+type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; cancel?: EdPromptCancel; commands?: boolean; input?: InputTarget; checkInput?: (key: string) => void; event?: EdQueuedKey; confirmation?: Confirmation };
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
@@ -4914,8 +4920,16 @@ async function nextKey(opts?: KeyReadOpts) {
   for (;;) {
     if (m?.done && 'error' in m.done) throw m.done.error;
     if (opts?.cancel?.cancelled) quietQuit();
-    if (!opts?.topLevel && frame !== E.frame) quietQuit();
-    if (opts?.confirmation && confirmationToken(frame) !== opts.confirmation) quietQuit();
+    // A model frame can keep a passive picker open while its ranking finishes.
+    // Unwind before consuming actual input for the newly selected frame.
+    if (!opts?.topLevel && frame !== E.frame && (!m || queue.length)) quietQuit();
+    if (opts?.confirmation && confirmationToken(frame) !== opts.confirmation) {
+      // The window can have been replaced and restored before this reader
+      // wakes. Discard its attempted answer, not the next window's typing.
+      const answer = queue[0];
+      if (answer?.confirmation === opts.confirmation && keyChar(answer.k) !== null) queue.shift();
+      changedConfirmation(opts.confirmation);
+    }
     if (dispatchingParkedInput && dispatchingParkedInput.resumed !== selectionGeneration) quietQuit();
     requireInputTarget(origin, m);
     requireInputTarget(input, m);
@@ -5278,7 +5292,8 @@ const charChoices = new WeakMap<object, readonly (readonly [string, string])[]>(
 async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: readonly (readonly [string, string])[], validate?: () => void, freshInputOnly = false) {
   if (cancel?.cancelled) quietQuit();
   const owner = FS(), saved = owner.prompt;
-  const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration } : undefined;
+  const prior = confirmation, token = freshInputOnly ? { frame: E.frame, generation: selectionGeneration,
+    window: owner.sel, buffer: owner.sel?.buffer, validate } : undefined;
   owner.prompt = prompt || '';
   if (choices) charChoices.set(owner, choices);
   if (cancel) cancel.onCancel = wakeUp;
@@ -5286,7 +5301,7 @@ async function readChar(prompt?: string, cancel?: EdPromptCancel, choices?: read
     const checkInput = validate && ((key: string) => { if (key !== 'C-g' && key !== 'ESC') validate(); });
     if (token) { render(); confirmation = token; }
     const k = await nextKey({ cancel, checkInput, confirmation: token });
-    if (token && confirmationToken(token.frame) !== token) signal('user-error', 'Confirmation target changed');
+    if (token && confirmationToken(token.frame) !== token) changedConfirmation(token);
     if (k === 'C-g' || k === 'ESC') quietQuit();
     const ch = keyChar(k);
     if (ch === null) signal('error', 'Non-character input event: ' + k);
