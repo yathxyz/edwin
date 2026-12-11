@@ -128,6 +128,17 @@ that tree commits the corresponding history change in the same swap. A fresh
 history read can substitute the selected window's live buffer for a killed one;
 a plan already naming the killed object cannot install it.
 
+`%layout-closed-tab` reads the last closure as `#(index tab)` without popping.
+Its `closed` origin refers only to the exact tree read with that token; undo
+pops it on publication. A `close` receipt removes one tab and parks it (or
+disposes a linked comparison); `replace` installs all-new tabs and clears the
+closed-tab stack. A new tab may append `#(name project recent-buffers)` and a
+new leaf `#(horizontal-scroll previous-buffers)`; names/projects may be `#f`,
+and history vectors hold at most 20 live buffer handles. No vector from the
+caller becomes mutable editor state. `%layout-tab-id` identifies a tab across
+reordering. `%layout-room` measures the target frame in cells for a proposed
+tab count; applying after the measured size changes signals `stale-layout`.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.

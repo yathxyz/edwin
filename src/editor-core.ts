@@ -899,7 +899,9 @@ function deleteOtherWindows(w: EdWindow | null) {
 }
 function viewStart(w: EdWindow) {
   const wrap = w._wrapStart;
-  return wrap?.version === w.buffer.ver && wrap.line === w.start ? wrap.gap : w.start;
+  // Redisplay stores a physical line start, which can precede a mid-line narrowing.
+  // A saved viewport describes the first accessible gap, not that renderer coordinate.
+  return clampPoint(w.buffer, wrap?.version === w.buffer.ver && wrap.line === w.start ? wrap.gap : w.start);
 }
 function restoreViewStart(w: EdWindow, gap: number) {
   if (gap === viewStart(w)) return;
@@ -912,21 +914,6 @@ function winConfig() {
   const snap = (n: EdWindowNode): EdWinConfig => n instanceof Window ? { windowId: n.id, ref: bufferHandle(n.buffer), pt: n === E.sel ? n.buffer.pt : n.pt, start: viewStart(n), sel: n === E.sel, popup: n.popup }
     : { dir: (n as EdSplit).dir, children: (n as EdSplit).children.map(snap) };
   return snap(E.root!);
-}
-function restoreWinConfig(cfg: EdWinConfig) {
-  for (const x of windowList()) {
-    discardWindowState(x);
-    if (x.el?.parentNode) { watchWindowDom(x.el, false); x.el.parentNode.removeChild(x.el); }
-  }
-  let sel: EdWindow | null = null;
-  const build = (c: EdWinConfig): EdWindowNode => {
-    if (c.dir) return new Split(c.dir, c.children.map(build));
-    const saved = c.ref.source;
-    const b = saved && E.buffers.includes(saved) ? saved : (E.buffers.find(x => !x.excerpt && !x.name.startsWith(' ')) || getBufferCreate('*scratch*'));
-    const w = new Window(b); w.pt = Math.min(c.pt, b.rope.length); restoreViewStart(w, Math.min(c.start || 0, b.rope.length)); w.popup = c.popup; if (c.sel) sel = w; return w;
-  };
-  E.root = build(cfg); E.root.parent = null;
-  E.sel = null; selectWindow(sel || windowList()[0]);
 }
 function saveWinConfig() { E.winHistory.push(winConfig()); if (E.winHistory.length > 50) E.winHistory.shift(); E.winFuture = []; }
 function windowFor(b: EdBuffer) { return windowList().find(w => w.buffer === b) || null; }
@@ -8160,7 +8147,7 @@ globalThis.Ed = {
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
-  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, restoreWinConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
+  posFromPoint, windowAt, lineHeight, whenIdle, frameRender, windowState, scrollStart, modelineFields, miniView, echoView, percent, foldsOf, publishClosedFolds, onScroll, scrollWindow, lineIndex, lineNoB, lineStartB, lineCountB, foldAt, vLineNo, vLineStart, vLineCount, windowRows, ensureWindowDom, Window, Split, windowList, selectWindow, splitWindow, deleteWindow, deleteOtherWindows, winConfig, saveWinConfig, windowFor, popToBuffer, leaves, get queueLength() { return queue.length; },
   setWindowPreview, displayRoot, requireWindow, runCallback, deferCommand, runTimer, get timerActive() { return timerActive; },
   takeQueuedQuit, yieldCommand, takeCommandInterrupt,
 } satisfies Partial<EdApi> as unknown as EdApi;

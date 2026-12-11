@@ -1212,3 +1212,29 @@ reversed buffer order and different selections. Timing includes drawing all
 panes on the 120×40 model frame, not OS presentation. Every sample checks the
 tree, buffers, points, starts, selection and drawn window IDs outside the
 clock. All twelve measured p95s were below 16 ms.
+
+## Tabs and saved layouts
+
+p95 milliseconds, **direct / generator**. Node 24.22.3, Linux x64; 21
+dispatches after four warmups. Run `node --random-seed=1 --no-concurrent-recompilation
+test/scheme-layout-tabs-bench.mts direct`, then `gen`.
+
+| Action | 2 windows | 20 windows | 200 windows |
+|---|---:|---:|---:|
+| Tab new | 0.850 / 0.935 | 0.697 / 0.632 | 0.916 / 1.001 |
+| Tab close | 0.683 / 0.553 | 0.284 / 0.476 | 0.857 / 1.241 |
+| Tab undo | 0.856 / 0.993 | 0.889 / 1.059 | 3.416 / 6.314 |
+| Named save, RET | 1.784 / 1.434 | 1.532 / 1.647 | 4.594 / 5.028 |
+| Open layout chooser | 1.551 / 1.366 | 4.895 / 5.568 | 2.046 / 1.824 |
+| Named restore, RET | 1.878 / 1.579 | 11.795 / 3.825 | 10.860 / 5.507 |
+| Session save | 0.163 / 0.249 | 0.299 / 0.436 | 2.680 / 2.785 |
+| Session restore | 0.959 / 1.051 | 2.708 / 1.838 | 7.213 / 6.800 |
+| Configuration save | 1.499 / 1.329 | 0.989 / 1.247 | 4.119 / 4.261 |
+| Configuration restore | 0.921 / 1.223 | 2.911 / 3.095 | 4.358 / 4.528 |
+
+The fixture has one distinct live buffer per pane in a balanced 120×40
+model frame. Tab new leaves that frame’s large tab; close parks the large tab;
+undo reopens it. Times include dispatch and model draw through idle. Session
+save/restore time the suspend/start hooks with in-memory metadata storage,
+not disk or network latency. Every restore checks the selected buffer, point,
+ordered buffers and drawn window IDs. Maximum measured p95: 11.795 ms.

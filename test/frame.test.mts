@@ -312,8 +312,8 @@ test('write-and-quit saves every queued edit before closing the attached frame',
   assert.equal(fs.readFileSync(path.join(dir.dirs.notes, id), 'utf8'), 'XYbase\n');
 });
 
-test('restoring a shared file opens a fresh replica through edwind', async t => {
-  const id = note('layout-shared.md', '# heading\ntext from edwind\n');
+test('a renamed live replica is not a match for the old saved shared ID', async t => {
+  const id = note('layout-shared.md', '# heading\ntext from edwind\n'), moved = 'layout-moved.md';
   const { Ed: core, L: l } = freshFrame();
   await core.bootServed({ transport: transport(dir.cfg.socket) });
   await core.layouts.start(dir.cfg.socket, false);
@@ -321,22 +321,22 @@ test('restoring a shared file opens a fresh replica through edwind', async t => 
   const b = await core.visit(id);
   b.pt = 10;
   await l.call('layout-save', ['notes']);
-  core.sync.close(id);
+  const writer = await client(); t.after(() => writer.close());
+  assert.equal((await writer.call('rename-file', [{ src: id, dst: moved }])).value.to, moved);
+  await until(() => b.id === moved && !b.sync.opening, 'the rename');
+  const win = core.E.sel, point = b.pt;
+  await assert.rejects(async () => l.call('layout-restore', ['notes']), /layout-shared\.md/);
+  assert.equal(core.E.sel, win); assert.equal(core.E.current, b); assert.equal(b.pt, point);
   assert.equal(core.sync.buffers.has(id), false);
-  await l.call('layout-restore', ['notes']);
-  const restored = core.E.current;
-  assert.notEqual(restored, b);
-  assert.equal(restored, core.sync.buffers.get(id));
-  assert.equal(restored.text, '# heading\ntext from edwind\n');
-  assert.equal(restored.pt, 10);
 });
 
-for (const mode of ['direct', 'gen'] as const) test(`layout transactions are local to the served frame, not the shared replica (${mode})`, async t => {
+for (const mode of ['direct', 'gen'] as const) test(`saved layouts and chooser-time kills stay local to their attached frame (${mode})`, async t => {
   const contents = 'left line\nright line\n', id = note(`layout-frames-${mode}.txt`, contents);
   const attach = async (device: string) => {
     const { Ed: core, L: scheme } = freshFrame(mode);
     await core.bootServed({ device, transport: transport(dir.cfg.socket) });
     t.after(() => core.sync.shutdown());
+    await core.layouts.start(dir.cfg.socket, false);
     await core.whenIdle();
     const b = await core.sync.open(id);
     const make = () => {
@@ -362,6 +362,38 @@ for (const mode of ['direct', 'gen'] as const) test(`layout transactions are loc
   const theirs = root(remote.capture(peer));
   assert.equal(theirs[0], peer.sel); assert.equal(theirs[1], remote.b); assert.equal(theirs[2], 16); assert.equal(theirs[3], 11);
   assert.equal(remote.core.E.frame, peer); assert.equal(remote.b.pt, 15);
+
+  // Save a selected tab, then retire its replica from another connection while the chooser is open.
+  a.core.selectFrame(first);
+  // The earlier synthetic starts were deliberately mid-line. Paint before the suspending
+  // visit so its token sees the actual (normalized) viewport rather than a pending redraw.
+  a.core.render(); await a.core.whenIdle();
+  const victim = note(`layout-killed-${mode}.txt`, 'do not reopen\n');
+  await a.scheme.call('tab-new', [victim]); await a.scheme.call('layout-save', ['before kill']);
+  await a.scheme.call('tab-close', []);
+  a.core.deleteOtherWindows();
+  const scratch = a.core.getBuffer('*scratch*'); a.core.setWindowBuffer(scratch);
+  const original = first.sel;
+  await remote.scheme.call('tab-rename', ['Peer view']);
+  const keysA = async (...keys: string[]) => { for (const k of keys) a.core.feedKey(k); await a.core.whenIdle(); };
+  await keysA('<cmd:layout-restore>');
+  assert.match(a.core.E.mini.prompt, /Restore layout/i);
+  const writer = await client(); t.after(() => writer.close());
+  await writer.form(`(kill-buffer (get-buffer ${JSON.stringify(victim)}))`);
+  await until(() => !a.core.sync.buffers.has(victim), 'selected replica killed during layout chooser');
+  await keysA(...'before', 'SPC', ...'kill', 'RET');
+  assert.equal(a.core.E.mini, null);
+  if (a.core.E.current === a.b) {
+    assert.ok(a.core.E.echo.includes(victim), a.core.E.echo);
+    assert.equal(first.tabs.length, 1); assert.equal(a.core.windowList().length, 2); assert.equal(a.b.pt, 7);
+  } else {
+    assert.match(a.core.E.echo, /changed|stale/i);
+    assert.equal(first.sel, original); assert.equal(a.core.E.current, scratch); assert.equal(a.core.windowList().length, 1);
+  }
+  assert.equal(a.core.sync.buffers.has(victim), false);
+  assert.equal(root(a.capture(parked))[2], 12);
+  assert.equal(peer.tab.name, 'Peer view'); assert.equal(peer.sel, theirs[0]);
+  assert.equal(remote.core.windowList().length, 1); assert.equal(remote.b.pt, 15);
   assert.equal(await serverText(id), contents);
 });
 
@@ -382,33 +414,27 @@ test('a disconnected restore keeps the unsaved replica of the same daemon and ID
   assert.equal(b.modified, true);
 });
 
-test('saving a wrong-daemon placeholder retains its original shared identity', async t => {
+test('a live shared replica with the right ID but the wrong saved owner cannot be selected', async t => {
   const id = note('layout-same-name.md', 'only the original daemon is permitted\n');
   const { Ed: core, L: l } = freshFrame();
   await core.bootServed({ transport: transport(dir.cfg.socket) });
   t.after(() => core.sync.shutdown());
   await core.layouts.start('/tmp/first-edwind.sock', false);
-  await core.visit(id);
+  const b = await core.visit(id);
   await l.call('layout-save', ['from A']);
-  core.sync.close(id);
+  const scratch = core.getBuffer('*scratch*'); core.setWindowBuffer(scratch);
   await core.layouts.start('/tmp/second-edwind.sock', false);
-  await l.call('layout-restore', ['from A']);
-  const unavailable = core.E.current;
-  assert.equal(unavailable.text, '');
-  assert.match(core.E.echo, /different edwind connection/);
-  await l.call('layout-save', ['copied on B']);
-  core.setWindowBuffer(core.getBuffer('*scratch*'));
-  await l.call('layout-restore', ['copied on B']);
-  assert.equal(core.E.current, unavailable);
-  assert.equal(core.sync.buffers.has(id), false);
+  const win = core.E.sel, before = core.E.buffers.slice();
+  await assert.rejects(async () => l.call('layout-restore', ['from A']), /layout-same-name\.md/);
+  assert.equal(core.E.sel, win); assert.equal(core.E.current, scratch);
+  assert.deepEqual(core.E.buffers, before);
   await core.layouts.start('/tmp/first-edwind.sock', false);
-  await l.call('layout-restore', ['copied on B']);
-  assert.equal(core.E.current, core.sync.buffers.get(id));
-  assert.equal(core.E.current.text, 'only the original daemon is permitted\n');
+  await l.call('layout-restore', ['from A']);
+  assert.equal(core.E.current, b);
 });
 
-test('layout reads through edwind refuse a FIFO without blocking the daemon', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
-  // Own the daemon: if the regular-file guard regresses, a blocked FIFO cannot wedge the suite cleanup.
+test('a saved shared FIFO is never opened, and edwind stays responsive', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+  // Isolate the FIFO: a regression must not wedge the suite's shared daemon.
   const fixture = makeDir(), daemon = await startEdwind(fixture);
   const { Ed: core, L: l } = freshFrame();
   t.after(async () => { core.sync.shutdown(); await stopEdwind(daemon, 'SIGKILL'); fs.rmSync(fixture.root, { recursive: true, force: true }); });
@@ -421,9 +447,10 @@ test('layout reads through edwind refuse a FIFO without blocking the daemon', { 
   core.host.storage.set('edwin:layout:layout-fifo', JSON.stringify({ version: 2, selected: 0, tabs: [{
     selected: 0, history: [], root: { buffer, point: 0, start: 0, hscroll: 0, previous: [] },
   }] }));
-  await l.call('layout-restore', ['fifo']);
-  assert.equal(core.E.current.text, '');
-  assert.match(core.E.echo, /not a regular file/);
+  const original = core.E.current;
+  await assert.rejects(async () => l.call('layout-restore', ['fifo']), /layout-fifo\.md/);
+  assert.equal(core.E.current, original);
+  assert.equal(core.sync.buffers.has(id), false);
   assert.ok(!(await core.sync.call({ cmd: 'status' })).error);
 });
 

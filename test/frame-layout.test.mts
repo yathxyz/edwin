@@ -131,6 +131,33 @@ for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (
       ['dedicated-window'], 'rebind hidden dedicated window');
   });
 
+  await t.test('layout metadata and stack operations validate before dropping the old tree', async t => {
+    const f = frame(t, 'metadata'), b = E.current;
+    await call('tab-new'); await call('tab-close');
+    const [token, p] = capture(f);
+    for (const [tabInfo, info] of [
+      [[42, false, []], [0, []]], [[false, true, []], [0, []]], [[false, false, [b.name]], [0, []]],
+      [[false, false, []], [-1, []]], [[false, false, []], [0, Array(21).fill(b)]],
+    ]) refuse('frame-layout-apply!', [token, [1, 0, [[false, 0, [...leaf(false, b), info], tabInfo]], L.intern('replace')]], invalid, 'bad metadata');
+    for (const intent of ['close', 'replace']) refuse('frame-layout-apply!', [token, [...p.slice(0, 3), L.intern(intent)]], invalid, 'no tabs removed');
+    const [, closedSpec] = call('%layout-closed-tab', token), [fresh] = capture(f);
+    refuse('frame-layout-apply!', [fresh, [1, 1, [...p[2], closedSpec], false]], invalid, 'closed tab not pinned on new token');
+    const old = f.closedTabs.at(-1).tab.sel;
+    old.pt++;
+    refuse('frame-layout-apply!', [token, [1, 1, [...p[2], closedSpec], false]], ['stale-layout'], 'closed point changed');
+    const [now] = capture(f), tabInfo = ['Work', '/project', [b]], info = [13, [b]];
+    apply(now, [1, 0, [[false, 0, [...leaf(false, b), info], tabInfo]], L.intern('replace')]);
+    assert.equal(f.tab.name, 'Work'); assert.equal(f.tab.project, '/project'); assert.equal(f.tab.buffers[0], b);
+    assert.equal(E.sel._hs, 13); assert.equal(E.sel.prev[0], b); assert.equal(f.closedTabs.length, 0);
+  });
+
+  await t.test('a resize between planning and restore refuses the stale dimensions', t => {
+    const f = frame(t, 'resize'), [token, p] = capture(f);
+    assert.deepEqual(Array.from(call('%layout-room', token, 1)), [80, 23]);
+    f.backend.size = () => ({ cols: 4, rows: 4 });
+    refuse('frame-layout-apply!', [token, p], ['stale-layout'], 'changed frame dimensions');
+  });
+
   await t.test('one swap reorders tabs, selects a new leaf, preserves other identities and notifies once before returning', async t => {
     const f = frame(t, 'first arrangement'), first = E.sel, b = E.current;
     await call('tab-rename', 'First'); b.pt = 3; first.start = 2;

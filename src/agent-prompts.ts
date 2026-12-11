@@ -12,7 +12,7 @@ const cur = () => E.current;
 const metadata = (b: EdBuffer): Json | null => { const m = b.meta?.locals?.agentPrompt; return object(m) ? m : null; };
 const sendWarning = (targets?: Target[]) => targets?.length ? ` Possibly sent to ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; will not resend.` : '';
 const receiptWarning = (targets?: Target[]) => targets?.length ? ` Unconfirmed: ${targets.map(t => `${t.sid}@${t.epoch}`).join(', ')}; send checks the hub receipt first.` : '';
-const windows = new Map<string, EdWinConfig>();
+const windows = new WeakMap<EdTab, Map<string, SchemeValue>>();
 async function sessions(): Promise<Target[]> {
   const v = await rpc('agent-session-list');
   const rows = Array.isArray(v) ? v : object(v) && Array.isArray(v.sessions) ? v.sessions : [];
@@ -73,8 +73,13 @@ async function synced(id: string): Promise<EdBuffer> {
   checks.add(check); check(); return promise;
 }
 async function showDraft(id: string) {
-  const previous = Ed.winConfig(), b = await api().show(id);
-  if (!windows.has(id)) windows.set(id, previous);
+  const tab = (E.frame ?? E.implicit).tab;
+  const b = H.localAgentSessions ? await H.localAgentSessions.open(id) : (await Ed.sync.open(id))!;
+  if ((E.frame ?? E.implicit).tab !== tab) return signal('stale-layout', 'Selected tab changed while opening the draft');
+  const views = windows.get(tab) ?? new Map<string, SchemeValue>();
+  const previous = views.get(id) ?? L.call('%window-configuration-save');
+  Ed.setWindowBuffer(b); Ed.scheduleRender();
+  views.set(id, previous); windows.set(tab, views);
   Ed.makeLocal(b, 'agent-prompt-enabled'); b.locals!.set('agent-prompt-enabled', true);
   if (E.evil) globalThis.EvilCore.enterInsert(b, 1, false);
   const send = L.isCommand(intern('agent-prompt-send')) ? 'C-c C-c sends; ' : '';
@@ -83,9 +88,13 @@ async function showDraft(id: string) {
   return b;
 }
 function leave(id: string) {
-  const saved = windows.get(id); windows.delete(id);
-  if (saved) { try { Ed.restoreWinConfig(saved); return; } catch (e) { /* a window was closed meanwhile */ } }
-  L.call('quit-window', []);
+  const views = windows.get((E.frame ?? E.implicit).tab), saved = views?.get(id);
+  if (!saved) {
+    if (metadata(cur())?.id === id) signal('user-error', 'No draft window configuration in this frame or tab');
+    return; // A durable draft can also be sent by ID without having opened a view.
+  }
+  L.call('%window-configuration-restore!', [saved]);
+  views!.delete(id);
 }
 function jsonView(name: string, value: unknown) {
   const b = Ed.getBufferCreate(name);
@@ -197,7 +206,7 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
     signal('user-error', 'Agent request changed; refresh pending requests');
   const captured = { req: request.req, epoch: request.epoch, requestKey: request.requestKey }, kind = request.kind;
   if (kind === 'permission') {
-    const previous = Ed.winConfig();
+    const previous = L.call('%window-configuration-save');
     try {
       jsonView('*Agent Permission Request*', { sid: chosen.sid, createdAt: chosen.epoch, req: chosen.req, request });
       const options = request.options || request.event?.options || [];
@@ -205,7 +214,7 @@ CMD('agent-session-answer', '', '', 'Answer the displayed permission or elicitat
       const selected = await Ed.readMini('Permission: ', '', () => [...choices, cancelled], { require: true });
       const outcome = selected === cancelled ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: options[choices.indexOf(selected)].optionId };
       await rpc('agent-session-permission', [chosen.sid, { ...captured, outcome }]);
-    } finally { Ed.restoreWinConfig(previous); }
+    } finally { L.call('%window-configuration-restore!', [previous]); }
   } else if (kind === 'elicitation') {
     const q = request.request || request.event?.request || request;
     if (q.url) {

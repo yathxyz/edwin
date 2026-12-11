@@ -9,13 +9,20 @@ const first = text.indexOf('same'), second = text.lastIndexOf('same');
 type PlaceKind = 'layout' | 'bookmark';
 const kinds: PlaceKind[] = ['layout', 'bookmark'];
 const save = (kind: PlaceKind, name: string) => L.call(kind === 'layout' ? 'layout-save' : 'bookmark-set', [name]);
-async function typeAtSavedPlace(kind: PlaceKind, name: string) {
-  if (kind === 'layout') await L.call('layout-restore', [name]);
-  else { await command('bookmark-jump'); await ed.type(name); await ed.keys('RET'); }
+async function typeAtBookmark(name: string) {
+  await command('bookmark-jump'); await ed.type(name); await ed.keys('RET');
   const message: string = E.echo;
   ev('(evil-emacs-state)');
   await ed.type('X');
   return message;
+}
+async function restoreWithoutExcerpt(name: string, owner: typeof E.current, skipped: string) {
+  const before = new Set(E.buffers);
+  await L.call('layout-restore', [name]);
+  assert.equal(E.current, owner, 'the source is the first surviving pane');
+  assert.equal(Ed.windowList().length, 1);
+  assert.ok(E.echo.includes(skipped), E.echo);
+  assert.deepEqual(new Set(E.buffers), before, 'restoring must not synthesize an unavailable landing');
 }
 
 for (const recreateSource of [false, true]) {
@@ -41,7 +48,8 @@ for (const recreateSource of [false, true]) {
       assert.equal(later.text, 'same');
       ev('(evil-emacs-state)');
 
-      const message = await typeAtSavedPlace(kind, place);
+      if (kind === 'layout') return restoreWithoutExcerpt(place, owner, view.name);
+      const message = await typeAtBookmark(place);
       assert.equal(owner.text, text, 'typing must not modify the same-named replacement fence');
       assert.match(message, /excerpt.*unavailable/i);
       assert.equal(E.current.text, '', 'the unavailable place cannot receive the edit');
@@ -60,7 +68,8 @@ for (const kind of kinds) {
     later.text = 'unrelated contents';
     Ed.setWindowBuffer(later);
     ev('(evil-emacs-state)');
-    const message = await typeAtSavedPlace(kind, place);
+    if (kind === 'layout') return restoreWithoutExcerpt(place, source, view.name);
+    const message = await typeAtBookmark(place);
     assert.equal(later.text, 'unrelated contents');
     assert.equal(source.text, text);
     assert.match(message, /excerpt.*unavailable/i);
@@ -78,10 +87,15 @@ for (const kind of kinds) {
       (Ed.host.pageStorage || Ed.host.storage).set(`edwin:layout:layout-${place}`, JSON.stringify({
         version: 2, selected: 0, tabs: [{ selected: 0, root, history: [buffer] }],
       }));
+      const selected = E.sel, point = view.pt;
+      await assert.rejects(async () => L.call('layout-restore', [place]), e => String(e).includes(view.name));
+      assert.equal(E.sel, selected); assert.equal(E.current, view); assert.equal(view.pt, point);
+      assert.equal(source.text, text);
+      return;
     } else {
       Ed.host.storage.set('edwin:bookmarks', JSON.stringify({ [place]: { buffer: view.name, file: null, pt: 2 } }));
     }
-    const message = await typeAtSavedPlace(kind, place);
+    const message = await typeAtBookmark(place);
     assert.equal(source.text, text, 'typing must not modify a fence found via a legacy plain name');
     assert.match(message, /excerpt.*unavailable/i);
     assert.equal(E.current.text, '');
@@ -101,14 +115,14 @@ test('bookmarking a retired excerpt or its unavailable landing never creates a b
   const replacement = Ed.getBufferCreate(view.name);
   replacement.text = 'not the original excerpt';
   Ed.setWindowBuffer(replacement);
-  assert.match(await typeAtSavedPlace('bookmark', 'retired-place'), /excerpt.*unavailable/i);
+  assert.match(await typeAtBookmark('retired-place'), /excerpt.*unavailable/i);
   assert.equal(replacement.text, 'not the original excerpt');
   const landing = E.current;
   await pick('bookmark-set', 'landing-place');
   L.call('kill-buffer', [landing]);
   const other = Ed.getBufferCreate(landing.name); other.text = 'not the unavailable landing';
   Ed.setWindowBuffer(other);
-  assert.match(await typeAtSavedPlace('bookmark', 'landing-place'), /excerpt.*unavailable/i);
+  assert.match(await typeAtBookmark('landing-place'), /excerpt.*unavailable/i);
   assert.equal(other.text, 'not the unavailable landing');
   await pick('bookmark-delete', 'landing-place');
   assert.equal(L.call('bookmark-records', ['landing-place']), false);
@@ -124,7 +138,7 @@ test('bookmark-set keeps the initiating excerpt while the name prompt is open', 
   replacement.text = 'ordinary replacement';
   Ed.setWindowBuffer(replacement, pane);
   await ed.keys('RET');
-  const message = await typeAtSavedPlace('bookmark', place);
+  const message = await typeAtBookmark(place);
   assert.equal(replacement.text, 'ordinary replacement');
   assert.equal(source.text, text);
   assert.match(message, /excerpt.*unavailable/i);

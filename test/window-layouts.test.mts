@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { startEdwin } from './headless.mts';
 import type { Edwin } from './headless.mts';
 
-const { Ed, E, L, host, keys, type, eval: ev } = await startEdwin({ workers: false });
+const { Ed, E, L, host, keys, type, eval: ev } = await startEdwin({ workers: false, mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const scratch = Ed.getBuffer('*scratch*');
 function modelFrame(cols = 80, rows = 20) {
   const size = { cols, rows };
@@ -114,7 +114,7 @@ test('project switch visits each project once and restores its selection and roo
   assert.equal(L.get('project-root'), 'project-b/');
 });
 
-test('named restore keeps topology, file points, scroll and selection; missing files and tiny screens recover', async t => {
+test('named restore keeps live leaves, points, scroll and selection, pruning missing or unrenderable panes', async t => {
   const { frame, size, draw } = modelFrame();
   t.after(() => frame.destroy());
   const path = 'layout-local.txt', gone = 'layout-gone.txt', content = 'line here\n'.repeat(40);
@@ -123,7 +123,9 @@ test('named restore keeps topology, file points, scroll and selection; missing f
   file.pt = 110; E.sel.start = 90;
   const right = Ed.splitWindow(null, 'right'); Ed.selectWindow(right);
   await Ed.visit(gone);
-  Ed.splitWindow(null, 'below');
+  const below = Ed.splitWindow(null, 'below'); Ed.selectWindow(below);
+  const tail = Ed.getBufferCreate('layout-tail'); Ed.setWindowBuffer(tail);
+  Ed.selectWindow(right);
   await call('tab-rename', 'Files');
   await call('tab-new');
   await Ed.visit(path); file.pt = 40; E.sel.start = 20;
@@ -131,30 +133,36 @@ test('named restore keeps topology, file points, scroll and selection; missing f
   await call('layout-save', 'work / notes');
   Ed.Store.del(gone);
   await call('kill-buffer', Ed.getBuffer(gone));
-  await call('kill-buffer', file);
   await call('tab-close');
   ev('(evil-emacs-state)');
   await keys('M-x'); await type('layout-restore'); await keys('RET');
   assert.match(E.mini.prompt, /Restore layout/);
   await type('work / notes'); await keys('RET');
-  assert.equal(E.current.text, content);
+  assert.equal(E.current, file);
   assert.equal(E.current.pt, 40);
   assert.equal(E.sel.start, 20);
-  assert.match(Ed.getBuffer('*Messages*').text, /layout-gone\.txt: file does not exist; opened an empty buffer/);
+  assert.match(E.echo, /layout-gone\.txt/);
+  assert.equal(Ed.getBuffer(gone), null);
   await call('tab-select', 1);
   const original = Ed.windowList();
-  assert.equal(original[0].pt, 110);
-  assert.equal(original[0].start, 90);
-  assert.equal(E.sel, original[1]);
-  assert.equal(E.current.text, '');
-  assert.equal(original[2].buffer, E.current);
-  size.cols = 4; size.rows = 3;
+  assert.deepEqual(original.map((w: Edwin) => w.buffer), [file, tail]);
+  assert.equal(E.sel, original[0], 'the selected leaf was missing; use the first survivor');
+  assert.equal(file.pt, 110);
+  assert.equal(E.sel.start, 90);
+  size.cols = 2; size.rows = 3;
   const tiny = draw();
   assert.equal(tiny.windows.length, 1);
   assert.equal(tiny.windows[0].id, E.sel.id);
   assert.deepEqual([tiny.windows[0].y, tiny.windows[0].h], [0, 2]);
   size.cols = 80; size.rows = 20;
   assert.deepEqual(draw().windows.map((w: { id: number }) => w.id), original.map((w: { id: number }) => w.id));
+  size.cols = 2; size.rows = 3; draw();
+  await call('layout-restore', 'work / notes');
+  assert.match(E.echo, /layout-tail/);
+  await call('tab-first');
+  size.cols = 80; size.rows = 20;
+  assert.equal(draw().windows.length, 1, 'a pane omitted during restore does not return on resize');
+  assert.equal(E.current, file);
 });
 
 test('a saved layout omits the selected disk diff and restores its previous editing tab', async t => {
@@ -199,6 +207,7 @@ test('layout selection follows nested comparison predecessors and falls back if 
   left.text = 'left\n'; right.text = 'right\n';
   await call('tab-rename', 'Fallback');
   await call('tab-new');
+  Ed.setWindowBuffer(left); // The editing tab must still resolve after its pristine generated buffer is collected.
   await call('tab-rename', 'Editing');
   await call('diff-buffers', left, right);
   await call('diff-buffers', left, right);
@@ -278,7 +287,7 @@ test('a file or grep minibuffer cannot switch tabs or replace its window tree', 
   ev('(evil-emacs-state)');
   await keys('C-x C-f');
   await keys('C-x t o');
-  await assert.rejects(call('layout-restore', 'prompt-tabs'), /Finish or cancel the minibuffer/);
+  await assert.rejects(async () => call('layout-restore', 'prompt-tabs'), /minibuffer/i);
   assert.equal(E.sel, win);
   assert.equal(E.current, E.minibuf);
   await keys('C-g'); await type('x');
@@ -384,28 +393,21 @@ const tab = (root: object, history: object[] = []) => ({ selected: 0, history, r
 const saved = (name: string, tabs: object[]) => {
   host.storage.set(`edwin:layout:layout-${name}`, JSON.stringify({ version: 2, selected: 0, tabs }));
 };
-test('preflights even hidden history and asks about canonical targets outside the workspace', async t => {
-  const { frame } = modelFrame(), original = E.sel;
-  const reads: string[] = [];
-  const pathOf = (name: string) => name.startsWith('/') ? name : `/work/${name}`;
-  const truename = (name: string) => {
-    const path = pathOf(name);
-    return path === '/work/link.txt' ? '/outside/secret.txt' : path;
-  };
-  Ed.host.files = { cwd: '/work', resolve: pathOf, truename, label: pathOf,
-    readRegular: (path: string) => { reads.push(path); return path.endsWith('/.editorconfig') ? null : 'fixture contents'; } };
-  t.after(() => { delete Ed.host.files; frame.destroy(); });
-  saved('hidden-path', [tab(leaf('/work/file.txt')), tab(leaf('/work/other.txt'), [fileRef('link.txt')])]);
-  const start = async () => { await keys('M-x'); await type('layout-restore'); await keys('RET'); await type('hidden-path'); await keys('RET'); };
-  await start();
-  assert.equal(E.mini.prompt, 'Layout requests "/outside/secret.txt". Open it? (yes or no) ');
-  assert.equal(reads.length, 0, 'all confirmations precede even the first tab’s read');
-  await type('no'); await keys('RET');
-  assert.equal(E.sel, original);
-  assert.equal(reads.length, 0);
-  await start(); await type('yes'); await keys('RET');
-  assert.deepEqual(reads.filter(path => !path.endsWith('/.editorconfig')), ['/work/file.txt', '/work/other.txt', '/outside/secret.txt']);
-  assert.equal(E.win.text, 'fixture contents');
+test('hidden histories cannot prompt, visit an external path or introduce a placeholder', async t => {
+  const { frame } = modelFrame(); t.after(() => frame.destroy());
+  const live = 'layout-keep.txt', external = '/outside/not-a-layout-buffer.txt';
+  Ed.Store.set(live, 'live'); Ed.Store.set(external, 'not visited');
+  const b = await Ed.visit(live), dead = fileRef(external);
+  saved('hidden-path', [tab({ ...leaf(live), previous: [dead] }, [dead])]);
+  Ed.setWindowBuffer(scratch);
+  const before = new Set(E.buffers);
+  await call('layout-restore', 'hidden-path');
+  assert.equal(E.current, b);
+  assert.equal(E.mini, null);
+  assert.match(E.echo, /not-a-layout-buffer\.txt/);
+  assert.deepEqual(new Set(E.buffers), before);
+  assert.deepEqual(E.sel.prev, []);
+  assert.ok(frame.tab.buffers.every((p: Edwin) => p === b));
 });
 
 test('invalid node shapes, indices and resource limits fail before opening any buffer', async t => {
@@ -421,16 +423,16 @@ test('invalid node shapes, indices and resource limits fail before opening any b
     tab({ ...root, split: 'v', children: [root, root] }),
     { ...tab(root), selected: 1 },
     tab(nested),
-    tab({ split: 'v', children: Array(128).fill(root) }),
+    tab({ split: 'v', children: Array(1025).fill(root) }),
     tab(root, Array(21).fill(fileRef('too-many-history.txt'))),
   ];
   for (const invalid of bad) {
     saved('bad-layout', [tab(leaf(first)), invalid]);
-    await assert.rejects(call('layout-restore', 'bad-layout'), /Invalid or oversized/);
+    await assert.rejects(async () => call('layout-restore', 'bad-layout'), /Invalid or oversized/);
   }
   const body = JSON.stringify({ version: 2, selected: 0, tabs: [tab(leaf(first))] });
   host.storage.set('edwin:layout:layout-bad-layout', body + ' '.repeat(256 * 1024));
-  await assert.rejects(call('layout-restore', 'bad-layout'), /Invalid or oversized/);
+  await assert.rejects(async () => call('layout-restore', 'bad-layout'), /Invalid or oversized/);
   assert.equal(Ed.getBuffer(first), null);
   assert.equal(E.sel, original);
 });
@@ -470,7 +472,7 @@ test('each daemon keeps its own last session, even when another client exits lat
   assert.equal(Ed.tabs.items(frame).find((item: Edwin) => item.selected).label, 'Daemon B');
 });
 
-test('generated buffers do not accumulate with file tabs, evicted empty tabs or repeated missing restores', async t => {
+test('evicting empty tabs collects only their generated buffers; an all-missing restore preserves state', async t => {
   const { frame } = modelFrame();
   t.after(() => frame.destroy());
   const file = 'churn-open.txt';
@@ -491,9 +493,11 @@ test('generated buffers do not accumulate with file tabs, evicted empty tabs or 
   assert.equal(E.buffers.includes(evicted), false);
   assert.equal(E.buffers.includes(dirty), true);
   saved('churn-missing', [tab(leaf('churn-does-not-exist.txt'))]);
-  await call('layout-restore', 'churn-missing');
-  const placeholder = E.current, count = E.buffers.length;
-  for (let i = 0; i < 22; i++) await call('layout-restore', 'churn-missing');
-  assert.equal(E.current, placeholder);
-  assert.equal(E.buffers.length, count);
+  const split = Ed.splitWindow(null, 'right'); Ed.selectWindow(split);
+  const live = E.buffers.slice(), current = E.current, point = current.pt;
+  await assert.rejects(async () => call('layout-restore', 'churn-missing'), /churn-does-not-exist\.txt/);
+  assert.equal(E.sel, split); assert.equal(E.current, current); assert.equal(current.pt, point);
+  assert.deepEqual(E.buffers, live);
+  await call('winner-undo'); assert.equal(Ed.windowList().length, 1);
+  await call('tab-undo'); assert.equal(frame.tabs.length, 2, 'the closed-tab history survived refusal');
 });

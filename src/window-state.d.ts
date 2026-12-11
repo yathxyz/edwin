@@ -13,6 +13,7 @@ interface EdFrameState {
   closedTabs: { tab: EdTab; index: number }[];
   readonly tab: EdTab;
 }
+interface EdLayoutTarget { frame: EdFrameState; limit: number; available: number; bufferCeiling: number; windows: ReadonlyMap<EdWindow, EdTab> }
 interface EdTabItem { tab: EdTab; label: string; selected: boolean; modified: boolean }
 interface EdHooks {
   servedFileId?: (path: string) => string | null;
@@ -21,7 +22,10 @@ interface EdHooks {
   startScreenBuffer?: (name: string) => EdBuffer | undefined;
 }
 interface EdApi {
-  frameLayouts: { target(token: SchemeValue): { frame: EdFrameState; limit: number; available: number; windows: ReadonlyMap<EdWindow, EdTab> } };
+  frameLayouts: {
+    target(token: SchemeValue, allowMini?: boolean): EdLayoutTarget;
+    checked(token: SchemeValue, allowMini?: boolean): EdLayoutTarget;
+  };
   notifyLayoutChange(): void;
   requireWindow(w: EdWindow): void;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
@@ -33,7 +37,7 @@ interface EdApi {
     click(tab: EdTab, button: number): void;
     switchProject(root: string | null): boolean;
     frameSelected(old: EdFrameState, next: EdFrameState): void;
-    replace(f: EdFrameState, tabs: EdTab[], selected: number): void;
+    finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null): void;
     requireIdle(f: EdFrameState): void;
     historyCommit(receipt: SchemeValue, token: SchemeValue, activeTabPlan: SchemeValue): () => void;
     newGenerated(name: string, text?: string): EdBuffer;
@@ -41,7 +45,6 @@ interface EdApi {
     collectGenerated(): void;
     openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void): EdTab;
     isTransient(tab: EdTab): boolean;
-    persistentPredecessor(tab: EdTab): EdTab;
     close(index: number): void;
   };
   layouts: { start(source?: string, restore?: boolean): Promise<boolean> };

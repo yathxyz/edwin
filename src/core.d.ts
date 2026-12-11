@@ -1361,7 +1361,7 @@ interface EdSearchPaint {
 
 /* ---------- editor: redisplay ---------- */
 
-/* Ed.winConfig: the window tree as it was, for restoreWinConfig */
+/* Native entries in a tab's winner history. */
 type EdWinConfig =
   | { dir?: undefined; windowId: number; ref: EdBufferHandle; pt: number; start: number; sel: boolean; popup: boolean }
   | { dir: 'h' | 'v'; children: EdWinConfig[] };
@@ -2057,7 +2057,6 @@ interface EdApi {
   viewStart(w: EdWindow): number;
   restoreViewStart(w: EdWindow, gap: number): void;
   winConfig(): EdWinConfig;
-  restoreWinConfig(cfg: EdWinConfig): void;
   saveWinConfig(): void;
   windowFor(b: EdBuffer): EdWindow | null;
   popToBuffer(b: EdBuffer, select?: boolean): EdWindow;
@@ -2328,7 +2327,6 @@ interface EdRemoteFiles {
   isPath(path: string | null): path is `/ssh:${string}`;
   parent(path: string): string;
   visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
-  openForLayout?(path: string, maxBytes: number): Promise<{ buffer: EdBuffer | null; bytes: number }>;
   save(b: EdBuffer, path: string): Promise<boolean>;
   revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
   sameFile(a: string, b: string): Promise<boolean>;

@@ -107,6 +107,7 @@
   "scm/lispy.scm",
   "scm/debug.scm",
   "scm/window-commands.scm",
+  "scm/saved-layouts.scm",
   "scm/cursor-commands.scm",
   "scm/evil-edit.scm",
   "modules/notmuch/1.0.0/notmuch.scm"

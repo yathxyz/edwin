@@ -581,10 +581,9 @@ CMD('brain-follow', '', '', 'Open the link at point, or the first link of the li
 /* A line of the agenda: its text, the spans of it that have a face (start, end, face) and the task it shows. */
 interface AgendaLine { text: string; spans: [number, number, number][]; task?: BrainTask }
 type AgendaView = 'week' | 'list';
-/* OWN: the window was made for the agenda, so q closes it. STALE: a task changed in brain and the view could
-   not be asked for again, so its lines are not what brain has. ASKED: which question to brain it answers,
-   counted in `fills`. */
-interface Agenda { view: AgendaView; lines: AgendaLine[]; win: EdWinConfig | null; own: boolean; stale: boolean; asked: number; legacy?: boolean }
+/* STALE: brain changed but the view could not be refreshed. ASKED identifies the query in `fills`. */
+interface Agenda { view: AgendaView; lines: AgendaLine[]; stale: boolean; asked: number; legacy?: boolean }
+const agendaWindows = new WeakMap<EdTab, SchemeValue>();
 interface AgendaRows { lines: AgendaLine[]; today: number; legacy?: boolean }
 let fills = 0, explicitFills = 0;
 interface AgendaLex { ver: number; from: number; to: number; cls: Uint8Array; names: string[] }
@@ -740,7 +739,7 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   if (b.mode !== 'brain-agenda-mode') Ed.switchMajorMode(b, 'brain-agenda-mode');
   b.readOnly = true; b.evilState = 'motion';
   b.text = built.lines.map(l => l.text).join('\n') + '\n';
-  b.agenda = { view, lines: built.lines, win: old ? old.win : null, own: old ? old.own : false, stale: false, asked: mine, legacy: built.legacy };
+  b.agenda = { view, lines: built.lines, stale: false, asked: mine, legacy: built.legacy };
   b.modified = false; Ed.clearUndo(b);
   let line = built.today >= 0 ? built.today : Math.max(0, built.lines.findIndex(l => l.task));
   if (was >= 0) {
@@ -755,21 +754,17 @@ async function fillAgenda(view: AgendaView, keep: boolean, polling?: { buffer: E
   b._balx = undefined;
   return b;
 }
-/* Show VIEW. The agenda takes a window of its own below, or one that is there: the popup window it is asked
-   for from, else another window. The window is its own when it was made for it, now or earlier (a record
-   opened from the agenda is shown in the agenda's window): q closes that one, and gives any other window back
-   what it showed. */
+/* Opening the agenda again in the same tab keeps its original return configuration. */
 async function showAgenda(view: AgendaView) {
   /* For an explicitly legacy frame, place the feed before the first query. Auto-fallback places it in
      postCommand and refreshes once to catch any intervening change. */
   if (!useCli()) await watch(true);
-  const b = await fillAgenda(view, false), ag = b.agenda as Agenda, shown = Ed.windowFor(b);
+  const b = await fillAgenda(view, false), shown = Ed.windowFor(b);
   if (shown) { Ed.selectWindow(shown); schedulePoll(); return; }
-  const sel = E.sel!, before = Ed.windowList().length;
-  ag.win = Ed.winConfig();
-  let w = sel;
-  if (sel.popup && before > 1) Ed.setWindowBuffer(b); else w = Ed.popToBuffer(b, true);
-  ag.own = Ed.windowList().length > before || w.prev.includes(b);
+  const sel = E.sel!, tab = (E.frame ?? E.implicit).tab;
+  const saved = agendaWindows.get(tab) ?? L.call('%window-configuration-save');
+  if (sel.popup && Ed.windowList().length > 1) Ed.setWindowBuffer(b); else Ed.popToBuffer(b, true);
+  agendaWindows.set(tab, saved);
   schedulePoll();
 }
 /* The agenda that is shown, asked for again. What was done is said either way: SAID alone, or with why the
@@ -938,12 +933,13 @@ CMD('brain-agenda', async () => [await Notes.keyOf('Agenda: [a] agenda  [t] all 
   'KEY', 'Show brain\'s tasks: with KEY "a" the agenda of the week from today (what is overdue, each day, the next actions), with "t" every open task by state (SPC m a).',
   async ([k]: SchemeValue[]) => { await showAgenda(String(k)[0] === 't' ? 'list' : 'week'); return false; });
 CMD('brain-agenda-redo', '', '', 'Ask brain again for what the agenda shows (r, g r).', async () => { await fillAgenda(agendaOf(cur()).view, true); return false; });
-CMD('brain-agenda-quit', '', '', 'Leave the agenda: close its window when it was opened for it, else bring back the windows as they were (q).', () => {
-  const b = cur(), ag = agendaOf(b), w = Ed.windowFor(b), win = ag.win;
-  ag.win = null;
-  if (w && ag.own && w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
-  if (win) { try { Ed.restoreWinConfig(win); return false; } catch (e) { /* the windows are not those any more */ } }
-  return L.call('quit-window', []);
+CMD('brain-agenda-quit', '', '', 'Leave the agenda and restore the windows as they were before it was shown (q).', () => {
+  agendaOf(cur());
+  const tab = (E.frame ?? E.implicit).tab, saved = agendaWindows.get(tab);
+  if (!saved) return L.call('quit-window'); // Shown by switching buffers, not by opening the agenda.
+  L.call('%window-configuration-restore!', [saved]);
+  agendaWindows.delete(tab);
+  return false;
 });
 CMD('brain-agenda-open', '', '', 'Open the record of the task at point, with its links and who wrote it (o).', async () => { await open(taskAt().id); return false; });
 /* TASK in the commands below is the id of a task the agenda shows, for the task at point when it is not given. */
@@ -1016,7 +1012,7 @@ CMD('brain-task-add', async () => {
    change it. TASK: the task being changed, with the fields (WAS) and the text (BODY) the buffer started with. */
 const CAPTURE = '*Task*';
 interface Edited { id: string; revision: number; ref: string; was: Record<string, string>; body: string }
-interface Capture { win: EdWinConfig; sending: boolean; task?: Edited }
+interface Capture { win: SchemeValue; sending: boolean; task?: Edited }
 interface Matter { lines: string[]; close: number; fields: Map<string, { value: string; line: number }> }
 /* The fields a buffer always lists, and after them those that have a line when they have a value. */
 const LISTED = ['title', 'state'], FIELDS = [...LISTED, 'priority', 'scheduled', 'due', 'tags', 'recur', 'waiting_on'];
@@ -1105,10 +1101,9 @@ function setField(key: string, value: string) {
 }
 /* Leave B: it is killed and the windows are as they were before it was shown. */
 function leaveCapture(b: EdBuffer) {
-  const win = (b.capture as Capture).win;
-  b.capture = undefined;
+  L.call('%window-configuration-restore!', [(b.capture as Capture).win]);
   L.call('kill-buffer', [b]);
-  try { Ed.restoreWinConfig(win); } catch (e) { /* the windows are not those any more */ }
+  b.capture = undefined;
 }
 /* Go back to the task being written, when there is one: one is written at a time. */
 function resumed() {
@@ -1123,7 +1118,7 @@ function resumed() {
    task in Insert state. TASK is the one being changed, when it is one brain has. A field that is not LISTED
    has a line when it has a value. */
 function writeTask(values: Record<string, string>, text: string, task?: Edited) {
-  const c: Capture = { win: Ed.winConfig(), sending: false, task }, b = Ed.getBufferCreate(CAPTURE), head = '---\ntitle: ';
+  const c: Capture = { win: L.call('%window-configuration-save'), sending: false, task }, b = Ed.getBufferCreate(CAPTURE), head = '---\ntitle: ';
   Ed.switchMajorMode(b, 'markdown-mode');
   b.text = `${head}${values.title || ''}\n${FIELDS.slice(1).filter(k => LISTED.includes(k) || values[k]).map(k => `${k}: ${values[k] || ''}`).join('\n')}\n---\n\n${text ? text + '\n' : ''}`;
   b.modified = false; Ed.clearUndo(b);

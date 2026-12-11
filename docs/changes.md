@@ -77,6 +77,9 @@
 - **Window history.** Winner undo and redo restore the selected window, point
   and wrapped scroll position together. If a dedicated pane or stale layout
   prevents the restore, neither direction of history advances.
+- **Saved layouts and sessions.** Restore never opens a file. It restores panes
+  for buffers that are already open, names the panes it skipped (missing buffers
+  or insufficient room), and keeps your current layout if nothing fits.
 - The served browser editor includes kill, yank, and the quick calculator.
 - **Personal init.** On standalone desktop and terminal starts, Jujutsu and
   side-by-side diff commands are available before your init runs. If you bound

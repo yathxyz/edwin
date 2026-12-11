@@ -70,6 +70,33 @@
   "Go forward again after winner-undo (C-c <right>)."
   (winner--restore 'redo))
 
+;; The key keeps only the bounded active-tab configuration, not the capture token
+;; (which expires as soon as the temporary view changes the selection).
+(define window--configurations (make-weak-hash-table))
+(define (%window-configuration-save)
+  (let* ((frame (selected-frame)) (snap (frame-layout frame 1024))
+         (plan (vector-ref snap 1)) (i (vector-ref plan 1)) (key (vector)))
+    (hash-table-set! window--configurations key
+                     (vector frame (%layout-tab-id (vector-ref snap 0) i) (vector-ref (vector-ref plan 2) i)))
+    key))
+
+(define (%window-configuration-restore! key)
+  (let* ((saved (hash-table-ref/default window--configurations key #f))
+         (frame (selected-frame)) (snap (frame-layout frame 1024))
+         (token (vector-ref snap 0)) (plan (vector-ref snap 1)) (i (vector-ref plan 1)))
+    (unless (and saved (eq? frame (vector-ref saved 0))
+                 (eq? (%layout-tab-id token i) (vector-ref saved 1)))
+      (user-error "Window configuration belongs to another frame or tab"))
+    (let ((tab (vector-ref saved 2)) (live (make-hash-table)))
+      (define (rebase node)
+        (cond ((= (vector-length node) 2)
+               (vector (vector-ref node 0) (vector-map rebase (vector-ref node 1))))
+              ((hash-table-contains? live (vector-ref node 0)) node)
+              (else (let ((fresh (vector-copy node))) (vector-set! fresh 0 #f) fresh))))
+      (for-each (lambda (w) (hash-table-set! live w #t)) (window-list))
+      (vector-set! (vector-ref plan 2) i (vector i (vector-ref tab 1) (rebase (vector-ref tab 2))))
+      (frame-layout-apply! token plan))))
+
 (define tab--decimal (regexp "^[+-]?[0-9]+$"))
 (define (tab--absent? arg) (or (not arg) (equal? arg "")))
 (define (tab--number arg)
@@ -112,11 +139,57 @@
         n
         (user-error "Tab number must be an integer from ~a to ~a" first last))))
 
+;; Insert SPEC at AT, or omit the old tab at AT if SPEC is #f. Reuse all other
+;; captured specs, including their leaf identities and independent points.
+(define (tab--publish snapshot at spec active receipt)
+  (let* ((tabs (vector-ref (vector-ref snapshot 1) 2))
+         (result (make-vector (+ (vector-length tabs) (if spec 1 -1)))))
+    (vector-copy! result 0 tabs 0 at)
+    (when spec (vector-set! result at spec))
+    (vector-copy! result (if spec (+ at 1) at) tabs (if spec at (+ at 1)))
+    (frame-layout-apply! (vector-ref snapshot 0) (vector 1 active result receipt))))
+
+(define (tab--new file project)
+  ;; Capture before an explicit visit: its file read can suspend, and its hooks can edit the frame.
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (at (+ 1 (vector-ref (vector-ref snapshot 1) 1))))
+    (%call-with-tab-buffer
+     (vector-ref snapshot 0) file
+     (lambda (buffer)
+       (let* ((leaf (with-current-buffer buffer (vector #f buffer (point) (point-min) #f)))
+              (spec (if project (vector #f 0 leaf (vector #f project (vector buffer))) (vector #f 0 leaf))))
+         (tab--publish snapshot at spec at #f)
+         (and file buffer))))))
+
+(define-command (tab-new #!optional file)
+  "Open an empty tab, or visit FILE in a new tab."
+  (tab--new (and (not (tab--absent? file)) file) #f))
+
 (define-command (tab-close #!optional number)
   "Close tab NUMBER (default: current), keeping its buffers open."
-  (%close-tab-at! (if (tab--absent? number)
-                      (tab-position)
-                      (tab--checked-position number 1 (tab-count)))))
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (token (vector-ref snapshot 0)) (plan (vector-ref snapshot 1))
+         (active (vector-ref plan 1)) (count (vector-length (vector-ref plan 2)))
+         (at (if (tab--absent? number) active (- (tab--checked-position number 1 count) 1)))
+         (previous (%layout-tab-predecessor token at)))
+    (when (= count 1) (user-error "Cannot close the sole tab"))
+    (unless (or previous
+                (let scan ((i 0))
+                  (and (< i count)
+                       (or (and (not (= i at)) (not (%layout-tab-predecessor token i))) (scan (+ i 1))))))
+      (user-error "Cannot close the last normal tab"))
+    (let* ((keep (if (= at active) previous active))
+           (next (if (and keep (>= keep 0)) (if (> keep at) (- keep 1) keep)
+                     (min at (- count 2)))))
+      (tab--publish snapshot at #f next 'close))))
+
+(define-command (tab-undo)
+  "Reopen the most recently closed tab."
+  (let* ((snapshot (frame-layout (selected-frame) 1024))
+         (entry (%layout-closed-tab (vector-ref snapshot 0))))
+    (unless entry (user-error "No closed tab"))
+    (let ((at (min (vector-ref entry 0) (vector-length (vector-ref (vector-ref snapshot 1) 2)))))
+      (tab--publish snapshot at (vector-ref entry 1) at #f))))
 
 (define-command (tab-move number)
   "Move the current tab to position NUMBER, starting at 1."

@@ -411,7 +411,7 @@ fn ssh_read_detaches_on_quit_and_idle_edits_leave_private_recovery() {
 }
 
 #[test]
-fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
+fn ssh_layout_reuses_only_live_exact_paths_without_asking_or_reading() {
     let f = Fixture::new("ssh-layout");
     fs::write(f.file("keep.txt"), "keep this tab\n").unwrap();
     let name = f.name("fake", "layout.txt");
@@ -426,46 +426,20 @@ fn ssh_layout_asks_before_opening_and_can_cancel_without_replacing_tabs() {
     t.keys(":tabclose\r");
     ex(&mut t, "(buffer-file-name)", "keep.txt");
 
-    let restore = |t: &mut Pty, name: &str| {
-        t.keys_until("\x1bxlayout-restore\r", b"Restore layout:");
-        t.keys_until(&format!("{name}\r"), b"Layout requests");
-    };
-    restore(&mut t, "remote");
-    assert_eq!(f.calls("read ").len(), 1, "preflight must not access SSH");
-    let from = t.out.len();
-    t.keys("no\r");
-    t.wait_for(from, b"Layout not restored");
-    ex(&mut t, "(buffer-file-name)", "keep.txt");
-
-    // Discard the live copy so affirmative restore has to reopen the SSH file.
+    ex(&mut t, "(layout-restore \"remote\")", "remote layout content");
+    ex(&mut t, &format!("(and (string=? (buffer-file-name) {name:?}) (buffer-name))"), "layout.txt");
+    assert_eq!(f.calls("read ").len(), 1, "restore must reuse the live SSH buffer");
+    t.keys(":tabclose\r");
     ex(&mut t, "(kill-buffer \"layout.txt\")", "#t");
-    restore(&mut t, "remote");
-    assert_eq!(f.calls("read ").len(), 1, "SSH read started before approval");
-    let from = t.out.len();
-    t.keys("yes\r");
-    t.wait_for(from, b"remote layout content");
-    assert_eq!(f.calls("read ").len(), 2);
-    ex(&mut t, "(buffer-file-name)", "layout.txt");
 
-    let write_variant = |variant: &str, file: &str| {
-        fs::write(layouts.join(format!("layout-{variant}.json")), saved.replace(&name, &f.name("fake", file))).unwrap();
-    };
-    write_variant("large", "large.txt");
-    fs::File::create(f.file("large.txt")).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
-    restore(&mut t, "large");
-    let from = t.out.len();
-    t.keys("yes\r");
-    t.wait_for(from, b"large.txt:");
-    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
-
-    write_variant("slow", "slow.txt");
-    restore(&mut t, "slow");
-    assert!(!f.0.join(".slow-pid").exists());
-    t.keys("yes\r");
-    let pid = ssh_pid(&mut t, &f.0.join(".slow-pid"));
-    t.keys_until("\x07", b"Quit");
-    check_detached_read_and_cancel(&mut t, pid);
-    ex(&mut t, "(buffer-name)", "large.txt [unavailable]");
+    // Same label and pathname, different SSH authority.
+    let other = f.name("some-user@fake#2222", "layout.txt");
+    ex(&mut t, &format!("tabnew {other}"), "remote layout content");
+    let reads = f.calls("read ");
+    assert_eq!(reads.len(), 2);
+    ex(&mut t, "(layout-restore \"remote\")", "keep this tab");
+    ex(&mut t, "(and (= (tab-count) 1) (buffer-file-name))", "keep.txt");
+    assert_eq!(f.calls("read "), reads, "the missing remote tab must not be revisited");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
 

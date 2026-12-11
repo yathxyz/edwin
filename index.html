@@ -263,7 +263,7 @@ const scmLoaded = (async () => {
     'evil-registers', 'evil-ex-local', 'help', 'evil', 'dired-view', 'dired', 'ai', 'init', 'notes-syntax', 'address',
     'markdown', 'markdown-edit', 'outline-headings', 'outline-folds', 'outline-edit', 'babel', 'strudel',
     'brain', 'pi', 'prog', 'syntax-motion', 'snippets', 'next-error', 'lsp', 'lispy', 'debug', 'window-commands',
-    'cursor-commands', 'evil-edit', 'kill-ring'
+    'saved-layouts', 'cursor-commands', 'evil-edit', 'kill-ring'
   ];
   const [texts, changes] = await Promise.all([
     Promise.all(SCM.map(async name => { const r = await fetch(`scm/${name}.scm`); if (!r.ok) throw new Error(`scm/${name}.scm: HTTP ${r.status}`); return r.text(); })),
