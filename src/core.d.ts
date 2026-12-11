@@ -680,9 +680,10 @@ interface Rope {
   lastIndexOf(needle: string, from?: number): number;
   /* the number of newlines */
   newlines(): number;
-  /* the line holding P, and the start of line N */
-  lineOf(p: number): number;
-  lineStart(n: number): number;
+  /* The line holding P, and the start of line N. Universal counts CR, LF and CRLF;
+     ordinary editor line numbers count LF only. */
+  lineOf(p: number, universal?: boolean): number;
+  lineStart(n: number, universal?: boolean): number;
   /* replace DEL units at POS by INS; gives back the removed text */
   splice(pos: number, del: number, ins: string): string;
   append(s: string): void;
@@ -2006,13 +2007,14 @@ interface EdApi {
   /* handlers for <code> items of an interactive spec */
   specCodes: Record<string, () => Promise<SchemeValue[]>>;
   callInteractively(cmd: SchemeValue): Promise<SchemeValue>;
-  callWithEditorIO(proc: SchemeValue, args: SchemeValue[]): Promise<SchemeValue>;
+  callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'background'): Promise<SchemeValue>;
   blockingEditorPrimitive(name: string, args: string, doc: string, run: (args: SchemeValue[]) => Promise<SchemeValue>): SchemeProcedure;
   /* Yield a foreground CPU slice to host input, then check for C-g immediately before resuming. */
   yieldCommand(): Promise<void>;
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
+  atSavedRevision(b: EdBuffer): boolean;
   invalidateSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
   clearEditLog(b: EdBuffer): void;
@@ -2136,6 +2138,7 @@ interface EdApi {
   syntax: EdSyntaxApi;
   /* set by lsp.ts */
   lsp: EdLspApi;
+  languageDocument(pin: EdLanguageDocument): SchemeValue;
 }
 
 /* ---------- editor: compile (compile.ts) ---------- */
@@ -3158,7 +3161,21 @@ interface LspSession {
   /* the server's settings for this root (null: none) */
   readonly settings: unknown;
 }
+interface EdLanguageChunk { rows: SchemeValue[]; more: boolean; extra?: SchemeValue[] }
+interface EdLanguagePages { pull(budget: number): EdLanguageChunk | false }
+type EdLanguageWait = <T>(work: Promise<T>, cancel?: () => void) => Promise<T>;
+interface EdLanguageDocument {
+  current(): boolean;
+  atPoint(): boolean;
+  supports(kind: string, required?: boolean): boolean;
+  request(kind: string, args: SchemeValue[], wait: EdLanguageWait): Promise<EdLanguagePages | undefined>;
+  bind(page: SchemeValue[], document: SchemeValue): void;
+  retainPages(pages: EdLanguagePages): () => EdLanguagePages | undefined;
+}
 interface EdLspApi {
+  documentAt(b: EdBuffer, offset: number): EdLanguageDocument;
+  documentIfReady(b: EdBuffer): EdLanguageDocument | false;
+  prepareDocument(turn: () => Promise<void>, accept: (valid: () => boolean) => boolean): Promise<boolean>;
   /* the bounds in ms (and restartMax, a count); the suites shorten them */
   timing: { connect: number; shutdown: number; exitWait: number; killWait: number; restartDelay: number; restartMax: number; healthy: number; idle: number; change: number; request: number; eldoc: number; diagnostics: number; completion: number; symbols: number };
   /* a file: URI for an absolute path */

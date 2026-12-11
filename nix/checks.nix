@@ -113,6 +113,7 @@ let
         export EDWIN_LSP_BODY_PYRIGHT=${lib.getExe' pkgs.pyright "pyright-langserver"}
         export EDWIN_LSP_BODY_TYPESCRIPT=${lib.getExe pkgs.typescript-language-server}
         node --test ${edwin}/edwin/test/lsp-body*.test.mts ${edwin}/edwin/test/lsp-xref.test.mts
+        node --test --test-concurrency=1 ${edwin}/edwin/test/lsp-{eldoc,symbols,diagnostics}.test.mts
         node --test --test-name-pattern='fenced' ${edwin}/edwin/test/lsp-docs.test.mts
         node --test --test-name-pattern='dynamic registration refuses' ${edwin}/edwin/test/lsp-watched-files.test.mts
         node --test --test-name-pattern='completion (inspects only|bounds server text)' ${edwin}/edwin/test/lsp-completion.test.mts

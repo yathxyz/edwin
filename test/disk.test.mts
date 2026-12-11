@@ -155,8 +155,9 @@ test('R8.14 a deleted file keeps its buffer; only a reviewed recreation writes i
   assert.equal((await a.request({ ...approval, permit: fresh })).value.saved, true);
   assert.equal(fs.readFileSync(p, 'utf8'), 'keep\n');
   if (!windows) assert.equal(fs.statSync(p).mode & 0o777, 0o600, 'a new file is 0600 on Unix');
-  const after = await a.next(m => m.t === 'meta' && m.buf === id && m.diskChanged === null);
-  assert.equal(after.modified, false);
+  // The watcher can clear 'deleted' as soon as the recreated file exists, while its save checkpoint
+  // still makes the buffer modified. Both notifications can be queued before the save reply.
+  await a.next(m => m.t === 'meta' && m.buf === id && m.diskChanged === null && m.modified === false);
 });
 
 test('R8.9 CRLF round trip: LF inside, eol crlf in meta, CRLF written back; the trailing newline policy follows the file', async () => {

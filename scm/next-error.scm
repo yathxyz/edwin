@@ -18,7 +18,7 @@ UNIT the unit COLUMN counts in (visit-location's), #f for characters.")
 (define next-error--owner #f
   "The OWNER next-error-set-list! was given with the list, #f for none.")
 (define next-error--visitor #f
-  "The optional producer-specific visitor taking FILE LINE COLUMN, or #f for ordinary file visits.")
+  "An optional visitor of FILE LINE COLUMN, or (prepare . PROC) where (PROC INDEX) resolves before any jump.")
 
 (define (next-error--entry e)
   "E, one of next-error-set-list!'s entries, as (FILE LINE COLUMN MESSAGE UNIT); an error naming E when it is not one."
@@ -47,10 +47,13 @@ characters, or in UNIT: screen (display columns, as gcc counts), utf-16 (as tsc 
 nix counts). FILE is opened as find-file opens it, so a relative name is taken from the current directory: a
 producer whose names are relative to somewhere else expands them first. The next M-g n goes to the first entry.
 OWNER, when given and not #f, lets that producer add to the list later (next-error-add-to-list!). A procedure
-after OWNER replaces the ordinary visit for this list; it receives FILE LINE COLUMN. All of ENTRIES is checked
-before the list is replaced, so a refused list leaves the old one."
-  (when (and (pair? owner) (pair? (cdr owner)) (not (procedure? (cadr owner))))
-    (error "next-error-set-list!: the visitor is not a procedure" (cadr owner)))
+after OWNER replaces the ordinary visit for this list; it receives FILE LINE COLUMN. Alternatively, pass
+(prepare . PROC): PROC takes the entry index and must resolve it to a visit thunk before any state is changed.
+All of ENTRIES is checked before the list is replaced, so a refused list leaves the old one."
+  (when (and (pair? owner) (pair? (cdr owner)))
+    (let ((v (cadr owner)))
+      (unless (or (procedure? v) (and (pair? v) (eq? (car v) 'prepare) (procedure? (cdr v))))
+        (error "next-error-set-list!: invalid visitor" v))))
   (unless (list? entries)
     (error "next-error-set-list!: not a list:" entries))
   (let ((v (list->vector (map next-error--entry entries))))
@@ -106,9 +109,12 @@ another's. All of ENTRIES is checked first."
 
 (define (next-error--go i)
   "Visit error I (from 0) of the list and save point in the window's jump list.
-It becomes the current error even when its file is gone, so the next step goes past it."
+For an ordinary visit a missing file still advances the index so the next step can go past it."
   (let* ((e (vector-ref next-error--errors i))
-         (file (car e)) (line (cadr e)) (col (caddr e)) (msg (cadddr e)) (unit (list-ref e 4)))
+         (file (car e)) (line (cadr e)) (col (caddr e)) (msg (cadddr e)) (unit (list-ref e 4))
+         (visit (and (pair? next-error--visitor) ((cdr next-error--visitor) i))))
+    (when (and (pair? next-error--visitor) (not (procedure? visit)))
+      (error "next-error: prepared visitor did not return a visit thunk"))
     (set! next-error--index i)
     ;; A note edwind opens is not asked (location-missing? gives #f): a gone one opens empty, as find-file opens it.
     (when (and (not next-error--visitor) (location-missing? file))
@@ -118,7 +124,9 @@ It becomes the current error even when its file is gone, so the next step goes p
     (message "(~a of ~a) ~a" (+ i 1) (vector-length next-error--errors)
              (or msg (string-append file ":" (number->string line))))
     ;; A promise when the visit waits for edwind; the command loop waits on it.
-    (if next-error--visitor (next-error--visitor file line col) (visit-location file line col unit))))
+    (cond (visit (visit))
+          (next-error--visitor (next-error--visitor file line col))
+          (else (visit-location file line col unit)))))
 
 (define (next-error--move n)
   "Go N errors on from the current one (back when N is negative); refuse to go past either end of the list."

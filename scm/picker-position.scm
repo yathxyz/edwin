@@ -22,11 +22,12 @@
          (position-picker--check-origin origin)
          origin)))
 
-(define (position-picker--read prompt choices position options origin)
+(define (position-picker--read prompt choices position options origin #!optional live?)
   (let ((preview (%point-preview)))
     (define (show key)
       ;; Even restoring an old preview must not scroll a window that was reused.
-      (when (or (not origin) (position-picker--excerpt-available? origin))
+      (when (and (or (not live?) (live?))
+                 (or (not origin) (position-picker--excerpt-available? origin)))
         (preview (and key (position key)))))
     (picker-read prompt choices #t
                  `((on-select . ,(lambda (key input) (when key (show key))))
@@ -89,7 +90,7 @@
                        title)))
         (hash-table-set! choices (position-picker--unique-name choices next name (+ i 1)) row)))))
 
-(define (position-picker--imenu-arguments rows prompt headings? origin)
+(define (position-picker--imenu-arguments rows prompt headings? origin live?)
   (let ((choices (make-string-hash-table))
         (count (vector-length rows)))
     (when (zero? count)
@@ -100,22 +101,21 @@
                         (lambda (key) (vector-ref (hash-table-ref choices key) 1)))))
       (list (position (position-picker--read prompt table position
                                              `((kind . "imenu") (annotate . ,annotate))
-                                             origin))
-            origin))))
+                                             origin live?))
+            origin #f live?))))
 
-(define (position-picker--read-definition)
-  (let* ((origin (position-picker--excerpt-origin))
-         (symbols (%lsp-document-symbols)))
-    (position-picker--check-origin origin)
-    (cond (symbols (position-picker--imenu-arguments symbols "Go to symbol: " #f origin))
-          ((derived-mode-p 'markdown-mode)
-           (position-picker--imenu-arguments (%markdown-heading-facts) "Go to heading: " #t origin))
-          (else (position-picker--imenu-arguments (%buffer-definitions) "Go to definition: " #f origin)))))
-
-(define-command (consult-imenu position #!optional origin)
-  "Jump to a definition or heading in this buffer, with live preview (SPC s i). Use document symbols when its language server provides them."
-  (interactive (position-picker--read-definition))
+(define (position-picker--local-definitions origin live?)
   (position-picker--check-origin origin)
+  (if (derived-mode-p 'markdown-mode)
+      (position-picker--imenu-arguments (%markdown-heading-facts) "Go to heading: " #t origin live?)
+      (position-picker--imenu-arguments (%buffer-definitions) "Go to definition: " #f origin live?)))
+
+(define-command (consult-imenu position #!optional origin resolve live?)
+  "Jump to a definition or heading in this buffer, with live preview (SPC s i). Use document symbols when its language server provides them."
+  (interactive (symbol--imenu-arguments (position-picker--excerpt-origin)))
+  (position-picker--check-origin origin)
+  (when (and live? (not (live?))) (user-error "Symbols dropped: the document changed"))
+  (when resolve (set! position (or (resolve) (user-error "Symbols dropped: the document changed"))))
   (evil-set-jump)
   (goto-char position)
   (evil-scroll-line-to-top))

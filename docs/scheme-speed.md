@@ -1241,3 +1241,113 @@ not disk or network latency. Every restore checks the selected buffer, point,
 ordered buffers and drawn window IDs. Each timed named and session save changes
 the persisted point; the matching restore must return that exact point. Maximum
 measured p95: 15.389 ms (named restore, generator, 200 windows).
+
+## Language documents: xref reads
+
+`node --random-seed=1 --no-concurrent-recompilation test/lsp-xref-bench.mts MODE`
+uses the Node frame and a child stdio server. 21 samples after four warm-ups,
+10,000 source lines, 5,000 references. Each cell is direct / generator p95
+in milliseconds. Dispatch ends when the key's turn yields; publish is measured
+from the start of page conversion to the rendered model (from key for local
+commands). Wall includes idle turns, pipe I/O and JSON-RPC parsing.
+
+| Command | Dispatch | Publish | Key to model |
+|---|---:|---:|---:|
+| Definition | 0.12 / 0.21 | 2.22 / 2.43 | 6.06 / 6.70 |
+| Declaration | 0.44 / 0.17 | 1.09 / 1.75 | 5.37 / 6.43 |
+| Implementation | 0.29 / 0.18 | 1.83 / 2.91 | 5.79 / 7.40 |
+| Type definition | 0.11 / 0.75 | 1.16 / 2.24 | 5.06 / 7.25 |
+| References, first page | 0.35 / 0.20 | 4.60 / 3.36 | 24.39 / 21.54 |
+| References, next page | 0.13 / 0.11 | 14.98 / 2.76 | 16.17 / 3.95 |
+| Preview (`o`) | 1.31 / 1.26 | 1.31 / 1.26 | 1.31 / 1.26 |
+| Visit (`RET`) | 1.41 / 1.33 | 1.40 / 1.33 | 1.40 / 1.33 |
+| Back | 1.12 / 1.25 | 1.11 / 1.25 | 1.11 / 1.25 |
+
+The references response is one RPC message, **not** JSON streaming. Framing
+and parsing take place on process delivery. Semantic decoding gets a separate
+input turn and visits at most 16 wire entries. The benchmark visits all 313
+pages and checks every displayed line, including the final eight entries.
+
+The follow-up benchmark timestamps the **same p95 wall sample** at every
+boundary (ms; 10,000 lines, 5,000 references, 16 per page). With Node's
+normal concurrent compilation, `taskset -c 4,5 node --random-seed=1
+test/lsp-xref-bench.mts MODE` gave:
+
+| First references page | Key → write | Write → first byte | First → last byte | Last → parsed | Parsed → page | Page → draw | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| direct | 6.734 | 10.989 | 6.019 | 4.471 | 2.465 | 2.222 | 32.900 |
+| generator | 2.841 | 9.559 | 8.076 | 5.446 | 12.350 | 4.794 | 43.067 |
+
+The server prepares and writes one complete JSON-RPC response. Write through
+parse alone took 21.479 / 23.081 ms, before Scheme could render even one
+row. Reducing the render page cannot bring that wait below 16 ms. Dispatch
+p95 was 0.247 / 0.420 ms; page-to-draw p95 was 2.890 / 5.754 ms. The next
+page needed no RPC: 8.585 / 8.970 ms end to end. With
+`--no-concurrent-recompilation`, first-page wall was 40.633 / 32.349 ms
+and next-page wall 34.172 / 8.125 ms. A reduced direct-mode trace showed
+V8 synchronously compiling evaluator and renderer functions during slow
+turns; these figures are not a worst-case frame-time guarantee.
+
+## Language documents: symbols, documentation and diagnostics
+
+These are p95 milliseconds, direct / generator, on a 120×40 Node model frame
+with a child stdio server. Dispatch measures the input turn, not the wait on
+the server. The end-to-end columns include that wait. Workspace and signature
+debounce are set to zero for timing; the interactive delays are unchanged.
+
+| Command | Dispatch or insert-to-idle | Key to model |
+|---|---:|---:|
+| `consult-imenu` | 0.368 / 0.343 | 17.969 / 13.403 |
+| `consult-eglot-symbols`, query key | 1.505 / 1.916 | 14.488 / 10.327 |
+| `eldoc` | 1.145 / 0.791 | 10.364 / 9.036 |
+| Idle signature after insertion | 2.322 / 2.279 | 9.635 / 10.751 |
+
+Use `EDWIN_TEST_MODE=direct` or `gen` and
+`node --random-seed=1 --no-concurrent-recompilation --test`.
+`SYMBOL_BENCH=1 test/lsp-symbols.test.mts` measures 21 warmed samples on
+10,000 lines and 16 symbols; page-to-model p95 was 10.936 / 10.392 ms for
+imenu and 8.296 / 3.329 ms for workspace symbols. Larger symbol replies are
+decoded 16 nodes at a time; imenu preserves a globally searchable list.
+`EDWIN_ELDOC_BENCH=1` enables the `eldoc latency` case in
+`test/lsp-eldoc.test.mts` (31 warmed samples).
+
+`EDWIN_FLYMAKE_BENCH=1` enables the `Flymake p95` case in
+`test/lsp-diagnostics.test.mts`: 1,000 published diagnostics, 16-row pages,
+four warm-ups and 21 samples. These commands do not make a server request.
+
+| Flymake command | Key to model, direct / generator (ms) |
+|---|---:|
+| Source next diagnostic | 7.90 / 9.46 |
+| Source previous diagnostic | 9.83 / 12.36 |
+| Buffer list | 10.09 / 8.58 |
+| Project list | 12.17 / 10.35 |
+| Next page | 9.39 / 5.10 |
+| Row preview | 2.26 / 2.26 |
+| Row visit | 2.44 / 3.52 |
+| List next error | 2.69 / 2.35 |
+| List previous error | 4.61 / 4.69 |
+
+### After the language-read review
+
+Linux Node frame, two CPUs, normal concurrent compilation, same fixtures and
+sample counts as above. Key to rendered model, p95 ms:
+
+| Command | Direct | Generator |
+|---|---:|---:|
+| Definition / declaration | 5.56 / 7.52 | 5.18 / 5.08 |
+| Implementation / type definition | 7.44 / 6.72 | 6.80 / 4.94 |
+| Back / preview / visit | 2.00 / 1.71 / 3.55 | 1.31 / 2.24 / 1.36 |
+| References: first / next page | 25.73 / 15.27 | 25.50 / 3.30 |
+| Document / workspace symbols | 5.90 / 8.15 | 5.35 / 7.46 |
+| Hover / signature after insert | 5.86 / 8.40 | 6.38 / 6.94 |
+| Next / previous diagnostic in source | 4.91 / 3.77 | 5.65 / 3.60 |
+| Buffer / project diagnostics | 5.80 / 6.23 | 4.51 / 5.05 |
+| Diagnostic list: page / preview / visit | 3.60 / 1.26 / 1.25 | 2.85 / 1.02 / 1.19 |
+| Diagnostic list: next / previous error | 1.54 / 1.51 | 1.31 / 1.22 |
+
+All 5,000 references were rendered over 313 pages. First-page dispatch p95
+was 0.20 / 0.17 ms; its page-to-draw p95 was 3.23 / 2.18 ms. On the p95
+end-to-end samples, request write through receipt and parse of the complete
+JSON-RPC response took 16.50 / 20.82 ms. A smaller render page cannot bring
+that round trip under 16 ms. Later pages use the indexed buffer/line lookups
+and neither reread file contents nor wait for another response.

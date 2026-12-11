@@ -162,9 +162,13 @@ for (const focused of [false, true]) {
     assert.equal(existsSync(fileURLToPath(uri)), false);
     Ed.applyOps(note, [[0, 0, 'Intro\n']]);
     place('arg');
+    Ed.message('New owner after relocation');
     await reply(HOVER, 0, { contents: 'relocated hover', range: range(1, position!.character, position!.character + 3) });
     await Ed.whenIdle();
-    assert.equal(E.echo, 'relocated hover');
+    assert.equal(E.echo, 'New owner after relocation', 'a response for the old projection is silent');
+    answer({ [HOVER]: { contents: 'fresh hover', range: range(1, position!.character, position!.character + 3) }, [SIG]: 'hold' });
+    await key('K');
+    assert.equal(E.echo, 'fresh hover');
     assert.equal(sent('textDocument/didChange', uri).length, 0);
 
     answer({ [HOVER]: { contents: 'invalid range', range: range(0, 'value = "'.length + 1, 'value = "😀'.length) }, [SIG]: 'hold' });
@@ -180,7 +184,7 @@ for (const focused of [false, true]) {
     await reply(SIG, 0, { signatures: [{ label: 'wrong old signature' }] });
     assert.doesNotMatch(E.echo, /wrong old signature/);
     await reply(SIG, 1, { signatures: [{ label: 'call(a, b)', parameters: [{ label: 'a' }, { label: 'b' }] }], activeParameter: 1 });
-    assert.match(E.echo, /^call\(a, ‹b›\)$/);
+    await until(() => E.echo === 'call(a, ‹b›)', 'the decoded signature page at the new caret');
     await key('ESC');
     assert.notEqual(note.file, fileURLToPath(uri));
     if (focused) assert.ok(!b.file);
@@ -515,6 +519,9 @@ for (const stage of ['debounce', 'request'] as const) {
     const here = E.sel, there = Ed.splitWindow(here, 'above');
     const n = sent(COMPLETE).length;
     answer({ [COMPLETE]: 'hold' });
+    // Advance the debounce clock, not the editor's input turns. Resetting the
+    // fake timeout clock would silently discard an unrelated scheduled page.
+    t.mock.method(Ed.host, 'idle', (f: () => void) => setImmediate(f));
     t.mock.timers.enable({ apis: ['setTimeout'] });
     L.evalText('(set! corfu-auto #t)');
     await key('i');
@@ -602,6 +609,7 @@ async function quotedNote(name: string) {
   Ed.deleteOtherWindows(E.sel);
   answer({ [HOVER]: { contents: 'code hover' }, [SIG]: { signatures: [{ label: 'call(arg)' }] } });
   Ed.lsp.timing.eldoc = 30;
+  Ed.lsp.define('fake-markdown', ['markdown-mode'], [process.execPath, script, answers]);
   Ed.lsp.define('fake-body', ['python-mode'], [process.execPath, script, answers]);
   return L.call('find-file', [put(name, 'Before\n\n> ```python\n> call(arg)\n> ```\n')]);
 }

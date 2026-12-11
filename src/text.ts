@@ -19,18 +19,25 @@ const TARGET = 2048, MAX = 4096, MIN = 256;
    keep all 10MB. Slicing a concatenation flattens it into a new string first. */
 function own(s: string) { return s.length < 13 ? s : (s + ' ').slice(0, -1); }
 function countNL(s: string) { let n = 0; for (let k = s.indexOf('\n'); k >= 0; k = s.indexOf('\n', k + 1)) n++; return n; }
+// A chunk's trailing CR counts as a break here. Prefix sums join a CRLF split across chunks.
+const endings = /\r\n?|\n/g;
+function addChunk(s: string, chunks: string[], nls: number[], crs: number[]) {
+  let lf = 0, cr = 0;
+  endings.lastIndex = 0;
+  while (endings.test(s)) { if (s.charCodeAt(endings.lastIndex - 1) === 10) lf++; else cr++; }
+  chunks.push(s); nls.push(lf); crs.push(cr);
+}
 function isHigh(c: number) { return c >= 0xD800 && c <= 0xDBFF; }
 /* Split S into chunks of about TARGET characters, never between the halves of a surrogate pair. */
-function chunkify(s: string, out: string[], nls: number[]) {
+function chunkify(s: string, out: string[], nls: number[], crs: number[]) {
   const n = s.length;
-  if (n <= MAX) { if (n) { out.push(s); nls.push(countNL(s)); } return; }
+  if (n <= MAX) { if (n) addChunk(s, out, nls, crs); return; }
   let k = 0;
   while (k < n) {
     let e = Math.min(n, k + TARGET);
     if (n - e < MIN) e = n;
     if (e < n && isHigh(s.charCodeAt(e - 1))) e++;
-    const piece = s.slice(k, e);
-    out.push(piece); nls.push(countNL(piece));
+    addChunk(s.slice(k, e), out, nls, crs);
     k = e;
   }
 }
@@ -38,6 +45,8 @@ function chunkify(s: string, out: string[], nls: number[]) {
 class Rope {
   declare ch: string[];
   declare nl: number[];
+  declare cr: number[];
+  declare universal: Int32Array;
   declare off: Int32Array;
   declare nlo: Int32Array;
   declare len: number;
@@ -51,16 +60,14 @@ class Rope {
   declare static changedLines: (a: string, b: string, limit?: number) => [number, number][];
   declare static lineHunks: RopeConstructor['lineHunks'];
   constructor(s?: string) {
-    this.ch = []; this.nl = [];
-    this.off = new Int32Array(16); this.nlo = new Int32Array(16);
-    this.len = 0; this.dirty = 0; this.flat = ''; this.ci = 0;
+    this.off = new Int32Array(16); this.nlo = new Int32Array(16); this.universal = new Int32Array(16);
     this.reset(s || '');
   }
   static from(s: string) { return new Rope(s); }
   /* Copy the index, not the immutable text chunks. */
   fork() {
     const fork = new Rope();
-    fork.ch = this.ch.slice(); fork.nl = this.nl.slice();
+    fork.ch = this.ch.slice(); fork.nl = this.nl.slice(); fork.cr = this.cr.slice();
     fork.len = this.len; fork.flat = this.flat;
     return fork;
   }
@@ -73,10 +80,9 @@ class Rope {
       for (let k = first; k <= last; k++) {
         const a = Math.max(start, off[k]), b = Math.min(end, off[k + 1]);
         if (a === off[k] && b === off[k + 1]) {
-          local.ch.push(ch[k]); local.nl.push(nl[k]);
+          local.ch.push(ch[k]); local.nl.push(nl[k]); local.cr.push(this.cr[k]);
         } else {
-          const part = ch[k].slice(a - off[k], b - off[k]);
-          local.ch.push(part); local.nl.push(countNL(part));
+          addChunk(ch[k].slice(a - off[k], b - off[k]), local.ch, local.nl, local.cr);
         }
       }
       local.len = end - start; local.flat = null;
@@ -85,16 +91,17 @@ class Rope {
   }
   /* Replace the whole text. */
   reset(s: string) {
-    this.ch = []; this.nl = [];
-    chunkify(s, this.ch, this.nl);
+    this.ch = []; this.nl = []; this.cr = [];
+    chunkify(s, this.ch, this.nl, this.cr);
     this.len = s.length; this.flat = s; this.dirty = 0; this.ci = 0;
   }
   /* Append a prepared stream chunk without looking up or flattening the existing text. */
   append(s: string) {
     if (!s) return;
-    if (this.dirty < 0) this.dirty = this.ch.length;
+    const previous = Math.max(0, this.ch.length - 1);
+    this.dirty = this.dirty < 0 ? previous : Math.min(this.dirty, previous);
     this.flat = null;
-    chunkify(s, this.ch, this.nl);
+    chunkify(s, this.ch, this.nl, this.cr);
     this.len += s.length;
   }
   get length() { return this.len; }
@@ -106,12 +113,19 @@ class Rope {
       const cap = Math.max(C + 1, this.off.length * 2);
       const o = new Int32Array(cap), n = new Int32Array(cap);
       o.set(this.off.subarray(0, Math.min(this.dirty + 1, this.off.length))); n.set(this.nlo.subarray(0, Math.min(this.dirty + 1, this.nlo.length)));
+      const u = new Int32Array(cap);
+      u.set(this.universal.subarray(0, this.dirty + 1)); this.universal = u;
       this.off = o; this.nlo = n;
     }
     const off = this.off, nlo = this.nlo, ch = this.ch, nl = this.nl;
     let k = this.dirty;
     if (k === 0) { off[0] = 0; nlo[0] = 0; }
-    for (; k < C; k++) { off[k + 1] = off[k] + ch[k].length; nlo[k + 1] = nlo[k] + nl[k]; }
+    const universal = this.universal;
+    for (; k < C; k++) {
+      off[k + 1] = off[k] + ch[k].length; nlo[k + 1] = nlo[k] + nl[k];
+      const split = this.cr[k] && ch[k].endsWith('\r') && ch[k + 1]?.startsWith('\n');
+      universal[k + 1] = universal[k] + nl[k] + this.cr[k] - (split ? 1 : 0);
+    }
     this.dirty = -1;
   }
   /* Index of the chunk holding position P (the last chunk for P = length). */
@@ -227,19 +241,25 @@ class Rope {
   /* Newlines in the whole text. */
   newlines() { this.fix(); const C = this.ch.length; return C ? this.nlo[C] : 0; }
   /* 1-based line number of position P: one more than the newlines before P. */
-  lineOf(p: number) {
+  lineOf(p: number, universal = false) {
     if (p <= 0 || this.len === 0) return 1;
-    if (p > this.len) p = this.len;
+    if (p >= this.len) { this.fix(); return (universal ? this.universal : this.nlo)[this.ch.length] + 1; }
     const i = this.find(p - 1), s = this.ch[i], rel = p - this.off[i];
-    let n = this.nlo[i];
+    const counts = universal ? this.universal : this.nlo;
+    let n = counts[i];
+    if (universal && counts[i + 1] - n !== this.nl[i]) {
+      endings.lastIndex = 0;
+      while (endings.test(s) && endings.lastIndex <= rel && n < counts[i + 1]) n++;
+      return n + 1;
+    }
     for (let k = s.indexOf('\n'); k >= 0 && k < rel; k = s.indexOf('\n', k + 1)) n++;
     return n + 1;
   }
   /* Start of line N (1-based); past the last line, the start of the last line. */
-  lineStart(n: number) {
+  lineStart(n: number, universal = false) {
     if (n <= 1 || this.len === 0) return 0;
     this.fix();
-    const C = this.ch.length, nlo = this.nlo;
+    const C = this.ch.length, nlo = universal ? this.universal : this.nlo;
     let target = n - 1;
     const total = nlo[C];
     if (target > total) target = total;
@@ -249,6 +269,11 @@ class Rope {
     while (lo < hi) { const m = (lo + hi) >> 1; if (nlo[m + 1] < target) lo = m + 1; else hi = m; }
     const s = this.ch[lo];
     let need = target - nlo[lo], k = -1;
+    if (universal && nlo[lo + 1] - nlo[lo] !== this.nl[lo]) {
+      endings.lastIndex = 0;
+      while (need-- > 0) endings.test(s);
+      return this.off[lo] + endings.lastIndex;
+    }
     while (need-- > 0) k = s.indexOf('\n', k + 1);
     return this.off[lo] + k + 1;
   }
@@ -261,7 +286,7 @@ class Rope {
     const removed = del ? this.slice(pos, pos + del) : '';
     this.flat = null;
     const ch = this.ch, nl = this.nl;
-    if (!ch.length) { chunkify(ins, ch, nl); this.len = ins.length; this.dirty = 0; return removed; }
+    if (!ch.length) { chunkify(ins, ch, nl, this.cr); this.len = ins.length; this.dirty = 0; return removed; }
     const end = pos + del;
     const i = this.find(pos);
     const j = del ? this.find(end - 1) : i;
@@ -277,17 +302,22 @@ class Rope {
     }
     if (mid.length && mid.length <= MAX) {
       let lines = countNL(ins) - countNL(removed);
-      for (let k = a; k <= b; k++) lines += nl[k];
-      if (a === b) { ch[a] = mid; nl[a] = lines; }
-      else { ch.splice(a, b - a + 1, mid); nl.splice(a, b - a + 1, lines); }
+      let checkCR = left.endsWith('\r') || ins.includes('\r');
+      for (let k = a; k <= b; k++) { lines += nl[k]; checkCR ||= this.cr[k] > 0; }
+      let cr = 0;
+      if (checkCR) for (let k = mid.indexOf('\r'); k >= 0; k = mid.indexOf('\r', k + 1)) if (mid.charCodeAt(k + 1) !== 10) cr++;
+      if (a === b) { ch[a] = mid; nl[a] = lines; this.cr[a] = cr; }
+      else { ch.splice(a, b - a + 1, mid); nl.splice(a, b - a + 1, lines); this.cr.splice(a, b - a + 1, cr); }
     } else {
-      const pieces: string[] = [], pnl: number[] = [];
-      chunkify(mid, pieces, pnl);
+      const pieces: string[] = [], pnl: number[] = [], pcr: number[] = [];
+      chunkify(mid, pieces, pnl, pcr);
       ch.splice(a, b - a + 1, ...pieces);
       nl.splice(a, b - a + 1, ...pnl);
+      this.cr.splice(a, b - a + 1, ...pcr);
     }
     this.len = n - del + ins.length;
-    this.dirty = this.dirty < 0 ? a : Math.min(this.dirty, a);
+    const previous = Math.max(0, a - 1);
+    this.dirty = this.dirty < 0 ? previous : Math.min(this.dirty, previous);
     this.ci = Math.min(a, Math.max(0, ch.length - 1));
     return removed;
   }
@@ -463,19 +493,37 @@ class RopeView {
     }
     return -1;
   }
-  lineOf(p: number) {
+  lineOf(p: number, universal = false) {
     const r = this.#read();
     p = Math.trunc(p) || 0;
     if (!r || p <= 0) return 1;
+    if (universal) {
+      const source = r.rope, base = 'local' in source ? source.offset : 0, rope = 'local' in source ? source.local : source;
+      const end = Math.min(p, viewLength(r)), at = viewSourcePoint(r, end) - base;
+      // The view may end between an owner's CR and LF, making its final CR a lone break.
+      const split = end > 0 && at === r.end - base && rope.charCodeAt(at - 1) === 13 && rope.charCodeAt(at) === 10;
+      return rope.lineOf(at, true) - rope.lineOf(r.start - base, true) + (split ? 2 : 1);
+    }
     if (r.projection) return r.projection.lineAt(Math.min(p, r.projection.length)) + 1;
     const first = r.firstLine ??= r.rope.lineOf(r.start);
     const line = p >= r.end - r.start ? r.lastLine ??= r.rope.lineOf(r.end) : r.rope.lineOf(r.start + p);
     return line - first + 1;
   }
   newlines() { return this.lineOf(Infinity) - 1; }
-  lineStart(n: number) {
+  lineStart(n: number, universal = false) {
     const r = this.#read();
     if (!r || n <= 1) return 0;
+    if (universal) {
+      const source = r.rope, base = 'local' in source ? source.offset : 0, rope = 'local' in source ? source.local : source;
+      const first = rope.lineOf(r.start - base, true), line = Math.min(n, this.lineOf(Infinity, true));
+      if (line <= 1) return 0;
+      const at = rope.lineStart(first + line - 1, true) + base - r.start;
+      if (at >= r.end - r.start) return viewLength(r);
+      const m = r.projection;
+      if (!m) return at;
+      const row = m.at(m.lineAt(at, 'start'));
+      return row.logical + Math.max(0, at - row.source);
+    }
     if (r.projection) return r.projection.at(Math.min(n, r.projection.count) - 1).logical;
     const first = r.firstLine ??= r.rope.lineOf(r.start), last = r.lastLine ??= r.rope.lineOf(r.end);
     return Math.max(0, r.rope.lineStart(Math.min(first + n - 1, last)) - r.start);

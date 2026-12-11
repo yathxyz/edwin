@@ -149,6 +149,64 @@ accessible range. A detached buffer refuses restoration. Persistent restores
 instead recheck file paths and replica owners for every surviving reference,
 including history, before publication.
 
+### Language documents
+
+`(document-ref TARGET [POSITION])` pins the attached read document at a
+one-based UTF-16 gap; the default is target point. `TARGET` is a buffer or
+a live `capture-buffer-edit-target`. A marker must belong to that buffer.
+Lookup uses the document table, active occurrence and sorted attached fences;
+it does not copy text, start a process or build a parser or line index.
+The gap must be accessible and cannot split a surrogate pair or CRLF.
+Interactive xref prepares the target asynchronously on first use of a
+fence. Lookup returns `#f` if the prepared attachment expired in the
+meantime. A bare lookup does not attach a fence.
+An explicit gap remains pinned across caret motion. An interactive consumer
+can separately require the original caret before publishing a reply. If the
+server omits open/close sync, a real file has a local attachment incarnation.
+Pinning does no disk I/O. Reads verify its saved revision, canonical path and
+accepted disk stamp; unverifiable or edited text and virtual fences cannot be
+sent as disk-backed documents.
+
+`(language-request DOCUMENT KIND ARGS)` runs on a suspending thread. For a
+server request the client checks the advertised capability before synchronizing
+and sending. `C-g` cancels a foreground wait or its RPC, not the shared server.
+`(language-capable? DOCUMENT KIND [REQUIRED?])` tests availability without a
+request. `#t` signals a missing capability on a live server; a stale pin returns `#f`.
+`(document-live? DOCUMENT)` checks the document lease; `(document-at-point?
+DOCUMENT)` also checks its original caret, window and focus generation.
+
+| Kind | Arguments | Rows |
+|---|---|---|
+| `definition`, `references`, `implementation`, `typeDefinition`, `declaration` | `#()` | `#(path line column label access preview)` |
+| `documentSymbol` | `#()` | `#(qualified-name kind position)` in the pinned projection |
+| `workspaceSymbol` | `#(query)` | `#(name kind container display-path line column)` |
+| `hover` | `#()` | Bounded, sanitized text parts |
+| `signatureHelp` | `#()` | `#(index fact)` for the default and active signatures; reply also carries the active index. A fact is `#(label local-parameter-advertised? local-parameter global-parameter)` or `#f`. Parameters are bounded labels, UTF-16 spans or `#f`. |
+| `diagnostics`, `projectDiagnostics` | `#()` or `#(scope [checkpoint])`; the buffer kind also accepts `#(scope before)` and `#(scope after)` | `#(path line column heading access severity message source offset-or-#f)` from local publications; no RPC. Directional rows are one indexed neighbor per publication batch. |
+
+A reply is `#(kind rows cursor)` or `#f` if stale. Xref pages append the
+counts of foreign and rejected locations. Displayed lines and columns start
+at one, and access is `project`, `external` or `body`. A row's writable
+fields are not authority to visit a different location. Each page inspects
+at most 16 wire locations, counting malformed and duplicate entries against
+that budget. `(language-request DOCUMENT 'next cursor)` continues the same
+reply on a fresh input turn, never by re-querying the server. Cursors are
+single-use and bound to that document. Xref refuses more than 5,000 wire
+locations. Closing, reattaching, restarting the server or editing the source
+invalidates the pin, even when the path or text is unchanged.
+Failed, cancelled and permanently stale resumptions consume their cursor; no
+partially decoded page can be retried. Empty pages are skipped on separate
+input turns. An xref answer with no usable row records no jump or error list.
+The host binds a report it created, its revision, and the identity under each
+displayed line at publication. Neither a major mode nor a Scheme variable
+grants permission to replace a buffer or to follow an external row.
+
+The optional final argument in `ARGS` is an opaque `(%language-task)` for a
+prompt or idle display. `(%language-cancel! task)` cancels that owner's RPC
+or queued page; it neither installs a foreground quit handler nor retires
+other tasks on the same connection. Resume with `#(cursor task)`. A foreground
+reader can take over a cursor from its still-live background owner. Display
+code checks its own input/echo ownership before publishing a late page.
 ### Brain journal
 
 `(%brain-journal-visit DATE 'day)` resolves the date expression (for example

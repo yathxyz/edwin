@@ -4571,7 +4571,7 @@ const listDisplayCommands = new Set(`excerpt-list-go-to-origin excerpt-list-load
   query-replace replace-string evil-ex-substitute evil-ex-repeat-substitute
   eglot-mode eglot-stderr-buffer eglot-shutdown-all eglot-rename eglot-code-actions eglot-code-action-quickfix
   eglot-code-action-organize-imports eglot-format-buffer eglot-format-region flymake-show-buffer-diagnostics
-  flymake-show-project-diagnostics consult-eglot-symbols consult-imenu format-buffer
+  flymake-show-project-diagnostics flymake-goto-next-error flymake-goto-prev-error consult-eglot-symbols consult-imenu format-buffer
   eglot-find-implementation eglot-find-typeDefinition eglot-find-declaration evil-lookup
   evil-insert evil-append evil-insert-line evil-append-line evil-enter-replace-state evil-normal-state evil-emacs-state
   evil-visual-insert evil-visual-append evil-yank evil-yank-line evil-yank-whole-lines
@@ -5461,17 +5461,19 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
   threads.add(thread);
   try { return L.callProc(f, args); } finally { threads.delete(thread); }
 }
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean): Promise<SchemeValue> {
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background'): Promise<SchemeValue> {
   const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
   state.canSuspend = canWait;
   state.slicesOnly = !canWait;
   let value: unknown, rejected = false;
   // Avoid a timer turn in ordinary commands. Once a command is long enough to
   // notice, check for keyboard input frequently until it returns.
-  if (S.mode === 'gen') state.sliceEnd = performance.now() + 64;
-  const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
-  const check = pendingFenceInput(), input = commandInput;
-  const replay = inBufferEditPlan() ? editReplay : undefined;
+  if (S.mode === 'gen') state.sliceEnd = performance.now() + (owner ? 8 : 64);
+  // An idle read owns its document lease, not the command that happened to be
+  // waiting when its timer fired. Never lend it that command's replay authority.
+  const target = !owner && inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
+  const check = owner ? null : pendingFenceInput(), input = owner ? undefined : commandInput;
+  const replay = !owner && inBufferEditPlan() ? editReplay : undefined;
   replay?.threads.add(state);
   let resumed = false, inputFailure: unknown;
   for (;;) {
@@ -5503,25 +5505,25 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
     }
     if (step.value === S.PREEMPT) {
       await yieldCommand();
-      value = inputFailure || (input && !input()) ? undefined : takeCommandInterrupt(state);
+      value = owner || inputFailure || (input && !input()) ? undefined : takeCommandInterrupt(state);
       rejected = value !== undefined;
       // Another input opportunity within two 60 Hz frames, without paying a
       // host timer turn every 8 ms for the rest of a long calculation.
-      state.sliceEnd = performance.now() + 32;
+      state.sliceEnd = performance.now() + (owner ? 8 : 32);
     } else if (step.value instanceof S.Block) {
       if (!canWait) {
         value = new SchemeError('cannot-block', `Cannot wait here for ${step.value.what ?? 'this operation'}`, []);
         rejected = true;
         continue;
       }
-      try { value = await waitForCommand(step.value.promise, state, input); rejected = false; }
+      try { value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false; }
       catch (error) { value = error; rejected = true; }
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
 /* Only a host that owns the wait starts a new thread. */
-function callWithEditorIO(proc: SchemeValue, args: SchemeValue[]) {
-  return runCooperativeCommand(L.toFn(proc), args, true);
+function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'background') {
+  return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
 async function callInteractively(cmd: SchemeValue) {
@@ -5597,6 +5599,7 @@ async function callInteractivelySafe(cmd: SchemeValue) { try { return await call
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
+  initialVersion?: number; // The original root can predate the first saved undo-node id.
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
 };
@@ -5615,7 +5618,7 @@ function historyAt(b: Buffer, base: EdSnap) {
   if (!h || h.ver !== base.ver) {
     h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
   }
-  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null }, e => {
+  h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined;
   });
   return h;
@@ -6192,6 +6195,11 @@ function markSaved(b: EdBuffer) {
   if (!h) return;
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+// Unlike the user-settable modified flag, these identities only match the accepted save point.
+function atSavedRevision(b: EdBuffer) {
+  const h = (b as Buffer)._history, node = h?.tree?.current;
+  return !!h && (h.savedVer === b.ver || h.ver === b.ver && !!node && (node.id === h.saved || node.data.initialVersion === h.savedVer));
 }
 /* The saved revision moved on disk while the buffer stayed dirty. No existing undo node is its save point. */
 function invalidateSaved(b: EdBuffer) {
@@ -8206,7 +8214,7 @@ globalThis.Ed = {
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, markUsed, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,
