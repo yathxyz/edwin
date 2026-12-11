@@ -3149,7 +3149,14 @@ interface LspSession {
   /* the server's settings for this root (null: none) */
   readonly settings: unknown;
 }
+interface EdLanguageDocument {
+  current(): boolean;
+  request(kind: string): Promise<unknown>;
+  decode(kind: string, raw: unknown[], start: number, end: number, seen: Set<string>, cursor: SchemeValue): SchemeValue;
+}
 interface EdLspApi {
+  documentAt(b: EdBuffer, offset: number): EdLanguageDocument;
+  prepareDocument(turn: () => Promise<void>): Promise<(() => boolean) | false>;
   /* the bounds in ms (and restartMax, a count); the suites shorten them */
   timing: { connect: number; shutdown: number; exitWait: number; killWait: number; restartDelay: number; restartMax: number; healthy: number; idle: number; change: number; request: number; eldoc: number; diagnostics: number; completion: number; symbols: number };
   /* a file: URI for an absolute path */

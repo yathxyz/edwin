@@ -3,7 +3,7 @@
 Shipped after 0.8.0. Row numbers are kept for references in
 the migration plans. This is a policy inventory, not a count of the host code
 used by each command. See [measurements](scheme-speed.md) for individual moves.
-The frame interface follows the field and screen-row interfaces.
+The language-document interface follows the checked frame layout interface.
 
 | Row / family | In Scheme | In TypeScript, and why |
 |---|---|---|
@@ -24,7 +24,7 @@ The frame interface follows the field and screen-row interfaces.
 | 15 — Search and Ex ranges | Incremental and Vim search, `occur`, `highlight-all`, replacements, Ex addresses, `:global`/`:vglobal` and print. | Regexp compilation/scanning, bounded revision-pinned matches, highlights, Ex dispatch and checked replay. Replaying a command must not escape its source or run unauthorized effects; [design](design/search-in-scheme.md). |
 | 16 — Buffers and file lifecycle | Buffer pickers/cycling, lists, read-only toggle and save-time trailing-blank policy. | Save/revert, rename/kill lifecycle, autorevert, recovery and browser/shared file handling. Need revision-checked lifecycle operations that preserve undo and surface conflicts. |
 | 17 — Processes and diagnostics | `next-error`/`previous-error`/`first-error` and their Evil counterparts. | Project grep, editable grep, compilation, shell and formatters (`stack.ts`, `compile.ts`, `proc.ts`, `format.ts`). Need cancellable job output with revisioned locations; writes across files additionally need checked transactions. |
-| 18 — Language servers | `consult-imenu` consumes document-symbol facts. | Eglot lifecycle, LSP navigation, diagnostics, workspace symbols, completion/actions and rename (`lsp.ts`, `lsp-rpc.ts`). Need typed requests and checked document edits across versions and projections. |
+| 18 — Language servers | Xref definition, references, declaration, implementation and type definition; result grouping, paging, row visits and back. `consult-imenu` consumes document-symbol facts. | The client owns processes, document and projection lifetimes, decoding and verified file access. Workspace/document-symbol requests, hover/signature policy and Flymake lists still use the old client. Completion, code actions, formatting and rename need checked edits; no write commands moved. |
 | 19 — Version control | Key bindings and entry points from the Scheme UI. | Git/Jujutsu status, diff, blame, logs, staging and comparisons (`vc*.ts`, `side-diff*.ts`). Need versioned worktree views and checked patches; process authority stays in the host. |
 | 20 — History and jobs | Commands use shared undo and job facilities. | Undo history/journal views, job list/activity, storage and execution (`history-view.ts`, `jobs.ts`, `job-activity.ts`). Views need revisioned snapshots and subscriptions tied to a frame. |
 | 21 — AI and agents | Model configuration, prompt/tool helpers and Scheme-side UI bindings. | AI chats, sessions/transcripts, prompt drafts and delivery (`ai.ts`, `agent-*.ts`). Need an owner-scoped cancellable event stream with authorization and draft state. |

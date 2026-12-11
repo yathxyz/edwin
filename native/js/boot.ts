@@ -14,14 +14,14 @@ declare var EdFinishNativeBoot: (() => void) | undefined;
 'use strict';
 const N = globalThis.__n;
 /* The core files, in load order: host-node.cts's FILES (a test keeps the two equal). */
-const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'excerpt-list', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
+const FILES = ['scheme', 'runtime', 'text', 'file-codec', 'fuzzy', 'undo-tree', 'editor-core', 'excerpt-list', 'multiple-cursors', 'editor-prims', 'evil-core', 'pool', 'jobs', 'job-activity', 'complete', 'extras', 'project-grep', 'stack', 'ai', 'evil-ex', 'search-matches', 'markdown', 'markdown-outline', 'notes', 'inline-images', 'babel-core', 'widgets-parser', 'widgets', 'drawing', 'file-tree', 'buffer-table', 'brain', 'palette', 'start-screen', 'agent-sessions', 'agent-transcript', 'agent-prompts', 'proc', 'vc', 'vc-diff', 'vc-git', 'vc-jj', 'compile', 'lsp-rpc', 'syntax', 'editorconfig', 'format', 'lsp', 'language-documents', 'ot', 'sync', 'scheme-dev', 'scheme-repl', 'history-view', 'window-tabs', 'frame-layout', 'window-layouts', 'display', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 
 const host = globalThis.EdNativeHost.createHost();
 globalThis.EdHost = host;
 globalThis.SCHEME_MODE = 'gen';
 /* Install these after shipped Scheme. Replication, history, layouts and
    rendering can wait until restore, before any frame or user init. */
-const AFTER_SNAPSHOT = ['sync', 'history-view', 'window-tabs', 'frame-layout', 'window-layouts',
+const AFTER_SNAPSHOT = ['language-documents', 'sync', 'history-view', 'window-tabs', 'frame-layout', 'window-layouts',
   'display', 'vc-jj', 'side-diff-algorithm', 'side-diff-alignment', 'side-diff', 'side-diff-vc'];
 const LATE = ['multiple-cursors', 'inline-images', 'palette', 'vc-diff', 'lsp-rpc', 'syntax', 'editorconfig', 'ot'];
 for (const f of FILES) {

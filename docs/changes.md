@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Page through language-server references.** `g r` and `M-?` show one
+  page in `*xref*`; `C-c C-l` shows the next, `RET` visits a result, and
+  `M-,` returns to the origin. Definition and reference replies are discarded
+  if their source changes or a code fence is closed and reopened.
 - **Edit live excerpt lists.** Grep hits and reading lists are editable, including
   eligible shared sources in an attached frame. Edit within one excerpt; repeated
   hits update together. Copy and select across hits, but edits cannot cross a

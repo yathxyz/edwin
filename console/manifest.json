@@ -55,6 +55,7 @@
   "src/editorconfig.js",
   "src/format.js",
   "src/lsp.js",
+  "src/language-documents.js",
   "src/ot.js",
   "src/sync.js",
   "src/scheme-dev.js",

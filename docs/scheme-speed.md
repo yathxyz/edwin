@@ -1241,3 +1241,29 @@ not disk or network latency. Every restore checks the selected buffer, point,
 ordered buffers and drawn window IDs. Each timed named and session save changes
 the persisted point; the matching restore must return that exact point. Maximum
 measured p95: 15.389 ms (named restore, generator, 200 windows).
+
+### Language documents: xref reads
+
+`node --random-seed=1 --no-concurrent-recompilation test/lsp-xref-bench.mts MODE`
+uses the Node frame and a child stdio server. 21 samples after four warm-ups,
+10,000 source lines, 5,000 references. Each cell is direct / generator p95
+in milliseconds. Dispatch ends when the key's turn yields; publish is measured
+from the start of page conversion to the rendered model (from key for local
+commands). Wall includes idle turns, pipe I/O and JSON-RPC parsing.
+
+| Command | Dispatch | Publish | Key to model |
+|---|---:|---:|---:|
+| Definition | 0.12 / 0.21 | 2.22 / 2.43 | 6.06 / 6.70 |
+| Declaration | 0.44 / 0.17 | 1.09 / 1.75 | 5.37 / 6.43 |
+| Implementation | 0.29 / 0.18 | 1.83 / 2.91 | 5.79 / 7.40 |
+| Type definition | 0.11 / 0.75 | 1.16 / 2.24 | 5.06 / 7.25 |
+| References, first page | 0.35 / 0.20 | 4.60 / 3.36 | 24.39 / 21.54 |
+| References, next page | 0.13 / 0.11 | 14.98 / 2.76 | 16.17 / 3.95 |
+| Preview (`o`) | 1.31 / 1.26 | 1.31 / 1.26 | 1.31 / 1.26 |
+| Visit (`RET`) | 1.41 / 1.33 | 1.40 / 1.33 | 1.40 / 1.33 |
+| Back | 1.12 / 1.25 | 1.11 / 1.25 | 1.11 / 1.25 |
+
+The references response is one RPC message, **not** JSON streaming. Framing
+and parsing take place on process delivery. Semantic decoding gets a separate
+input turn and visits at most 16 wire entries. The benchmark visits all 313
+pages and checks every displayed line, including the final eight entries.

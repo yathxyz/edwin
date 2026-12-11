@@ -149,6 +149,35 @@ accessible range. A detached buffer refuses restoration. Persistent restores
 instead recheck file paths and replica owners for every surviving reference,
 including history, before publication.
 
+### Language documents
+
+`(document-ref TARGET [POSITION])` pins the attached read document at a
+one-based UTF-16 gap; the default is target point. `TARGET` is a buffer or
+a live `capture-buffer-edit-target`. A marker must belong to that buffer.
+Lookup uses the document table, active occurrence and sorted attached fences;
+it does not copy text, start a process or build a parser or line index.
+The gap must be accessible and cannot split a surrogate pair or CRLF.
+Interactive xref prepares the target asynchronously on first use of a
+fence. Lookup returns `#f` if the prepared attachment expired in the
+meantime. A bare lookup does not attach a fence.
+
+`(language-request DOCUMENT KIND #())` accepts `definition`, `references`,
+`implementation`, `typeDefinition` or `declaration`. Call on a suspending
+thread. The client checks the capability, synchronizes before sending and
+uses the sent UTF-16 line index (including lone CR). `C-g` cancels the RPC
+or initialization wait. It does not shut down a shared server.
+
+A reply is `#(kind rows cursor foreign rejected)`, or `#f` if stale.
+Rows are `#(path line column label access preview)`; line and column start
+at one, and access is `project`, `external` or `body`. A row's writable
+fields are not authority to visit a different location. Each page inspects
+at most 16 wire locations, counting malformed and duplicate entries against
+that budget. `(language-request DOCUMENT 'next cursor)` continues the same
+reply on a fresh input turn, never by re-querying the server. Cursors are
+single-use and bound to that document. More than 5,000 wire locations are
+refused. Closing, reattaching, restarting the server or editing the source
+invalidates the pin, even when the path or text is unchanged.
+
 ## Running the contract
 
 `node --test test/scheme-conformance.test.mts` runs the [numbered Scheme files](../test/scheme-conformance/) in both modes. A wrong value or exception fails a normal `check`. A marked difference that starts returning the R7RS result fails as **unexpectedly conforms**: update the test and this contract together. The `scheme*.test.mts` and `pool.test.mts` suites also exercise Edwin extensions, including the mode-specific differences above.
