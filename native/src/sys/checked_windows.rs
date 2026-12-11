@@ -350,9 +350,10 @@ impl Dir {
 
     pub(super) fn each_name(&self, mut visit: impl FnMut(&OsStr, Option<&'static str>) -> io::Result<bool>) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo};
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), FILE_LIST_DIRECTORY, SHARE, FILE_FLAG_BACKUP_SEMANTICS) };
-        if handle == INVALID_HANDLE_VALUE { return Err(Error::last_os_error()) }
-        let file = unsafe { File::from_raw_handle(handle) };
+        // ReOpenFile rejects directory handles even with FILE_FLAG_BACKUP_SEMANTICS.
+        // An empty NT name relative to the pin opens that same directory with its own
+        // enumeration cursor. Only callers that enumerate need FILE_LIST_DIRECTORY.
+        let file = self.open_at(OsStr::new(""), FILE_LIST_DIRECTORY, false, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)?;
         // Aligned storage for a page of variable-length directory entries.
         let mut page = [0u64; 2048];
         let mut class = FileIdBothDirectoryRestartInfo;

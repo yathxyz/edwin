@@ -1425,3 +1425,106 @@ then `gen`; substitute `path-picker-bench`, `project-grep-bench` and
 `compile-view-bench` for the other rows. The last row is a primitive measurement,
 not an interactive `compile` timing: a real child writes 100,000 lines; after
 exit, time 100 pulls after 10 warmups. It excludes process startup and pipe waits.
+
+## Native startup: process launch to the terminal start screen
+
+Loading five modules after snapshot restore instead of baking them into V8's heap
+cost **3.09 ms at the median and 2.95 ms at p95** in this comparison. Both
+are below the roughly 10 ms regression that would warrant trying a different
+module split. This is the default no-file start screen, not a GUI launch, a
+file visit, a daemon attachment, or a disk-cold boot.
+
+| Linux terminal build (64 fresh processes each) | Median wall ms | p95 wall ms |
+|---|---:|---:|
+| `c3d393f`, before moving the modules | 144.771 | 147.637 |
+| `f2bd54a`, after | 147.865 | 150.583 |
+
+Same locked Nix release build (`edwin-native-modules`, terminal only) and
+embedded snapshot enabled in both. The pre-change snapshot exceeds the
+size guard; neither build ran the Rust tests for this measurement, and neither
+source tree nor limit was modified. On Linux x86-64 (Core i5-13500), the
+driver and editor shared affinity to four distinct performance cores. Each
+launch got an empty private home, cwd and XDG state/config paths, but the OS
+file cache stayed warm. Two untimed ABBA blocks warmed both builds; the next
+32 ABBA blocks balanced run order. No samples discarded from those 32 blocks.
+The median averages the two middle samples; p95 is the 61st sorted sample.
+
+**Fence:** monotonic wall time from immediately before `forkpty` to the PTY
+master read containing the end of the completed start-screen draw. The driver
+answers the background-colour query (OSC 11) and device attributes (DA1) as
+in `native/tests/terminal.rs`, without sleeping for the terminal timeout.
+The alternate-screen entry and even the first synchronized draw can be too
+early: the editor can paint `*scratch*` before its no-file start screen.
+Require `RET opens a line;` followed by the synchronized-update terminator
+(`ESC [ ? 2026 l`). After timing, send `:q!` and require both alternate-screen
+exit and status zero. This includes fork/exec, snapshot restore, editor
+initialization and terminal output, not the physical display's refresh.
+
+<details>
+<summary>Reproduce from the repository root (NixOS, Python 3.11+)</summary>
+
+```sh
+set -e
+D=$(mktemp -d /tmp/edwin-first-draw.XXXXXXXX)
+expr='((builtins.getFlake ("path:" + builtins.getEnv "SRC")).checks.x86_64-linux.edwin-native-modules).overrideAttrs (_: { doCheck = false; })'
+for rev in c3d393f f2bd54a; do
+  git archive --prefix="$rev/" "$rev" | tar xf - -C "$D"
+  SRC="$D/$rev" nix build --impure --offline --max-jobs 1 --cores 4 \
+    --expr "$expr" -o "$D/bin-$rev"
+done
+
+cat >"$D/prompt.py" <<'PY'
+import math, os, signal, statistics, sys, tempfile, termios, time
+
+clock = time.monotonic_ns
+A, B = sys.argv[1:]
+end_draw = b'\x1b[?2026l'
+
+def sample(exe):
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(HOME=home, XDG_STATE_HOME=home+'/state', XDG_CONFIG_HOME=home+'/config',
+                   TERM='xterm-256color', PATH='/run/current-system/sw/bin')
+        replies = {b'\x1b]11;?': b'\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\', b'\x1b[c': b'\x1b[?62;22c'}
+        out = bytearray()
+        signal.alarm(20)
+        start = clock()
+        pid, fd = os.forkpty()
+        if not pid:
+            termios.tcsetwinsize(0, (24, 80))
+            os.chdir(home)
+            os.execve(exe, [exe, '-nw'], env)
+        while True:
+            data = os.read(fd, 65536)
+            stop = clock()
+            assert data
+            out.extend(data)
+            for query in tuple(replies):
+                if query in out:
+                    os.write(fd, replies.pop(query))
+            title = out.find(b'RET opens a line;')
+            if title >= 0 and out.find(end_draw, title) >= 0:
+                break
+        assert not replies
+        os.write(fd, b':q!\r')
+        while b'\x1b[?1049l' not in out:
+            out.extend(os.read(fd, 65536))
+        assert os.waitpid(pid, 0)[1] == 0
+        os.close(fd)
+        signal.alarm(0)
+        return (stop-start)/1e6
+
+rows = {A: [], B: []}
+for block in range(34):
+    for exe in (A, B, B, A):
+        ms = sample(exe)
+        if block >= 2:
+            rows[exe].append(ms)
+for exe, times in rows.items():
+    print(exe, 'ms in run order:', times)
+    print('n, median, p95:', len(times), statistics.median(times), sorted(times)[math.ceil(.95*len(times))-1])
+PY
+TMPDIR="$D" taskset -c 2,4,6,8 python3 "$D/prompt.py" \
+  "$D/bin-c3d393f/bin/edwin" "$D/bin-f2bd54a/bin/edwin" | tee "$D/timings.txt"
+```
+
+</details>
