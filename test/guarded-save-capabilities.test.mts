@@ -45,7 +45,16 @@ test('unsupported exclusive rename falls back to publishing the staged inode by 
   const { dir, file, disk } = fixture(t, false);
   assert.ok(exclusiveRename, 'build the shipped rename binding');
   t.mock.method(exclusiveRename, 'rename', () => 'ENOSYS');
+  const link = fs.linkSync;
+  let staged: fs.BigIntStats | undefined;
+  t.mock.method(fs, 'linkSync', (from: string, to: string) => {
+    staged = fs.lstatSync(from, { bigint: true });
+    link(from, to);
+  });
   const saved = files.saveAtomic(file, 'first', disk.format, disk);
+  const published = fs.lstatSync(file, { bigint: true });
+  assert.ok(staged?.ino);
+  assert.deepEqual([published.dev, published.ino, published.nlink], [staged.dev, staged.ino, 1n]);
   assert.equal(fs.readFileSync(file, 'utf8'), 'first\n');
   assert.deepEqual(files.readText(file).disk.revision, saved.revision);
   assert.deepEqual(fs.readdirSync(dir), ['target']);
