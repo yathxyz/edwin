@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.0
+
 - Git status shows files in pages; `+` loads more. Status, log and blame
   refuse to replace a buffer created for another purpose. Refresh before
   acting on a file that has been replaced, or staging a hunk after another
