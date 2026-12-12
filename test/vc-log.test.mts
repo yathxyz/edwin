@@ -134,10 +134,10 @@ test('l l opens the log at once and reads its first page in the background: 256 
   assert.equal(lines()[1], `${head} (HEAD -> main, tag: v1) commit 1000  Test 2026-01-01`);
   assert.deepEqual(logHashes(), all.slice(0, PAGE));
   assert.equal(lines().filter(l => l).at(-1), `(more: + or RET here reads the next ${PAGE})`);
-  /* the page read: HEAD resolved once to its full hash, one commit more than the page */
+  /* The first bounded log read supplies its own tip; subsequent pages use its full hash. */
   const c = pageReads().at(-1)!;
   const tail = c.argv.slice(c.argv.indexOf('log'));
-  assert.deepEqual(tail.slice(-4), ['--skip=0', `--max-count=${PAGE + 1}`, git(big, 'rev-parse', 'HEAD').trim(), '--']);
+  assert.deepEqual(tail.slice(-4), ['--skip=0', `--max-count=${PAGE + 1}`, 'HEAD', '--']);
   assert.ok(!tail.includes('--graph') && !tail.includes('--topo-order'));
   assert.ok(c.argv.includes('core.hooksPath=/dev/null'), 'a read: the hooks off');
   /* faces: the hash, the refs, the author and date */
@@ -150,16 +150,18 @@ test('l l opens the log at once and reads its first page in the background: 256 
 
 test('the 1,000-commit log pages to its end: + and RET on the last line, each page in the background with bounded drawing work', { timeout: 30_000 }, async t => {
   const b = E.current, all = allHashes(big), log = b.gitView.log, commits = log.commits;
+  let prefix = 0;
   let visits = 0;
   log.commits = new Proxy(commits, {
     get(target, key, receiver) {
-      if (typeof key === 'string' && /^\d+$/.test(key)) visits++;
+      if (typeof key === 'string' && /^\d+$/.test(key) && +key < prefix) visits++;
       return Reflect.get(target, key, receiver);
     },
   });
   try {
     for (let page = 1; logHashes().length < all.length; page++) {
       const before = commits.length, after = Math.min(all.length, before + PAGE);
+      prefix = before;
       visits = 0;
       await withPageReadHeld(t.signal, async () => {
         if (page % 2) await keys('+');
@@ -167,7 +169,7 @@ test('the 1,000-commit log pages to its end: + and RET on the last line, each pa
         assert.equal(lines().filter(l => l).at(-1), `(reading the next ${PAGE}…)`, `page ${page} is read in the background`);
       });
       await settled();
-      assert.ok(visits <= before + after, `page ${page}: ${visits} commit visits; at most one pass for each of the loading and loaded views (${before} + ${after})`);
+      assert.equal(visits, 0, `page ${page} must not format commits already on screen`);
       assert.deepEqual(logHashes(), all.slice(0, after), `page ${page}`);
       assert.equal(E.current, b);
     }

@@ -4,9 +4,21 @@
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 const refuse = (why: string): never => L.signal('user-error', why);
+function displayLayout(): EdHistoryLayout {
+  const style = L.call('worktree--history-layout', []);
+  if (!Array.isArray(style)) return refuse('Invalid Git history layout');
+  const [hash, ref, dim, gap, tail, open, close, width] = style;
+  const face = (n: SchemeValue): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 8;
+  const separator = (s: SchemeValue): s is string => typeof s === 'string' && s.length <= 8 && !/[^ ()]/.test(s);
+  if (style.length !== 8 || !face(hash) || !face(ref) || !face(dim) || !separator(gap) || !separator(tail) ||
+      !separator(open) || !separator(close) || typeof width !== 'number' || !Number.isInteger(width) || width < 0 || width > 64)
+    return refuse('Invalid Git history layout');
+  return { hash, ref, dim, gap, tail, open, close, width };
+}
 Ed.gitHistoryPage = <T>(ctx: EdWorktreeContext, listing: EdHistoryListing<T>): EdWorktreeSource => {
   let at = 0, offset = 0, chunk: T[] = [], more = true, done = false, closed = false, published = false;
-  const kept: T[] | undefined = listing.install ? [] : undefined;
+  const style = listing.install && displayLayout();
+  let kept: T[] | undefined;
   return {
     requireExhausted: true,
     async read(limit) {
@@ -16,29 +28,28 @@ Ed.gitHistoryPage = <T>(ctx: EdWorktreeContext, listing: EdHistoryListing<T>): E
         const page = await listing.fetch(at, n);
         if (closed || page.items.length > n || page.more && !page.items.length) refuse('Invalid Git history page');
         chunk = page.items; offset = 0; more = page.more;
+        if (style) {
+          if (!kept) kept = chunk;
+          else for (const item of chunk) kept.push(item);
+        }
       }
       const rows: EdViewRow[] = [];
       while (offset < chunk.length && rows.length < limit) {
         const item = chunk[offset++];
-        rows.push(listing.row(item, at++)); kept?.push(item);
+        rows.push(listing.row(item, at++));
       }
       done = offset === chunk.length && (!more || at === listing.count);
+      if (done && listing.prepare && kept && style) await listing.prepare(kept, more, style);
       return { rows, done };
     },
     publish(...args) {
       ctx.check();
-      if (!listing.install || !kept || closed || published || !done || args.length !== 2 || args[0] !== at || !Array.isArray(args[1]))
+      if (!listing.install || !kept || !style || closed || published || !done || args.length !== 1 || args[0] !== at)
         return refuse('Not the completed history request for this display');
-      const style = args[1], [hash, ref, dim, gap, tail, open, close, width] = style;
-      const face = (n: SchemeValue): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 8;
-      const separator = (s: SchemeValue): s is string => typeof s === 'string' && s.length <= 8 && !/[^ ()]/.test(s);
-      if (style.length !== 8 || !face(hash) || !face(ref) || !face(dim) || !separator(gap) || !separator(tail) ||
-          !separator(open) || !separator(close) || typeof width !== 'number' || !Number.isInteger(width) || width < 0 || width > 64)
-        return refuse('Invalid Git history layout');
       published = true;
-      return listing.install(kept, more, { hash, ref, dim, gap, tail, open, close, width });
+      return listing.install(kept, more, style);
     },
-    close() { closed = true; chunk = []; },
+    close() { closed = true; chunk = []; kept = undefined; },
   };
 };
 // A refresh can use the disk after the source buffer is killed, but never a
@@ -52,12 +63,13 @@ Ed.gitBlameInput = (repo, file, src) => {
     return refuse('Blamed file is not in the work tree');
   const tree = host.tree, entry = tree.entry(file), version = src ? src.ver : false, modified = !!src?.modified;
   if (entry?.kind !== 'file' || host.truename(file) !== file) return refuse('Blame needs a regular file in the work tree');
-  const stamp = entry.revision, referent = entry.referent;
-  if (!stamp || !referent || !tree.probe || !tree.readListed) return refuse('Cannot pin the blamed file revision');
+  const stamp = entry.revision;
+  if (!stamp || !tree.probe || !tree.readListed) return refuse('Cannot pin the blamed file revision');
   const cap = 16 * 1024 * 1024;
   if (entry.size > cap || modified && src!.rope.length > (cap - 3) / 3) return refuse('Blamed file exceeds the byte limit');
   const check = () => {
-    if (Ed.host.files !== host || host.truename(file) !== file || tree.entry(file)?.revision !== stamp ||
+    const current = Ed.host.files === host && host.tree === tree && host.truename(file) === file ? tree.entry(file) : null;
+    if (current?.kind !== 'file' || current.revision !== stamp ||
         src && (!E.buffers.includes(src) || src.ver !== version || src.modified !== modified || !src.file || host.truename(src.file) !== file))
       refuse('Stale blamed file; refresh its blame');
   };
@@ -65,11 +77,12 @@ Ed.gitBlameInput = (repo, file, src) => {
     check();
     const split = path.lastIndexOf('/'), parent = split < 0 ? repo.root : prefix + path.slice(0, split);
     const probe = await tree.probe!(parent, path.slice(split + 1), onClose);
-    if (probe.dir !== parent || !probe.identity || probe.entry?.revision !== stamp || probe.entry.referent !== referent)
+    if (probe.dir !== parent || !probe.identity || probe.entry?.kind !== 'file' || probe.entry.revision !== stamp)
       return refuse('Stale blamed file; refresh its blame');
-    const snapshot = await tree.readListed!(file, { parentIdentity: probe.identity, entryRevision: stamp, referent }, onClose);
+    // A native regular entry has no link referent: its own revision identifies the opened file.
+    const snapshot = await tree.readListed!(file, { parentIdentity: probe.identity, entryRevision: stamp, referent: stamp }, onClose);
     check();
-    if (!snapshot || !('rope' in snapshot) || snapshot.revision !== referent)
+    if (!snapshot || !('rope' in snapshot) || snapshot.revision !== stamp)
       return refuse('Stale blamed file; refresh its blame');
     const visited = src?.disk?.revision, opened = snapshot.diskRevision;
     if (visited && (visited.kind !== 'file' || visited.identity !== opened?.identity || !modified && visited.content !== opened.content))

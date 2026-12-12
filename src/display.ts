@@ -36,8 +36,7 @@ type DispTheme = 'light' | 'dark';
 type DispRGBA = [number, number, number, number];
 /* A face spec in palette tokens (the comment above FACES). */
 type DispFaceSpec = { fg?: string | string[]; bg?: string | string[]; a?: number; w?: number; i?: number; u?: number; s?: number; box?: number; hide?: number; glyph?: string; p?: number };
-/* A glyph with the cell classes drawWindow caches on it (with the row's base classes). */
-type DispGlyph = EdGlyph & { end?: number; kd?: string; kc?: string; widget?: EdWidgetView; track?: number };
+type DispGlyph = EdGlyph & { end?: number; widget?: EdWidgetView; track?: number };
 /* The minibuffer's glyphs: a line break between its lines has no cur. */
 type DispEchoGlyph = Omit<EdGlyph, 'cur'> & { cur?: boolean };
 /* A text row: each cell's buffer position (-1: none, -p-2: preview at p) and the end of its text.
@@ -219,45 +218,75 @@ function parseColor(s: string | undefined): DispRGBA | null {
   }
   return null;
 }
+const toHex = (c: DispRGBA) => '#' + hex2(c[0]) + hex2(c[1]) + hex2(c[2]);
+/* Cache the concrete CSS value, not its token: a host override can change or disappear
+   between draws, including the first token of a fallback chain. Keep transient writer
+   colours bounded. parseColor itself still returns a caller-owned array. */
+interface DispColor { rgba: DispRGBA; hex: string }
+const colors = new Map<string, DispColor | null>();
+function colorValue(value: string) {
+  const hit = colors.get(value);
+  if (hit !== undefined) return hit;
+  const rgba = parseColor(value), result = rgba && { rgba, hex: toHex(rgba) };
+  if (colors.size >= 256) colors.clear();
+  colors.set(value, result);
+  return result;
+}
 /* The value of one token in THEME: a set-face-color! override (a page variable), else the palette's. */
-function tokenColor(tok: string, theme: DispTheme): DispRGBA | 'transparent' | null {
+function tokenColor(tok: string, theme: DispTheme): DispColor | 'transparent' | null {
   if (tok === 'transparent') return 'transparent';
-  if (tok[0] === '#' || tok.startsWith('rgb')) return parseColor(tok);
+  if (tok[0] === '#' || tok.startsWith('rgb')) return colorValue(tok);
   const o = host.page.getVar(tok);
-  if (o) { const c = parseColor(o); if (c) return c; }
+  if (o) { const c = colorValue(o); if (c) return c; }
   const v = PALETTE[theme][tok];
-  return v ? parseColor(v) : null;
+  return v ? colorValue(v) : null;
 }
 function chainColor(chain: string | string[], theme: DispTheme) {
-  for (const t of Array.isArray(chain) ? chain : [chain]) { const c = tokenColor(t, theme); if (c) return c; }
+  if (typeof chain === 'string') return tokenColor(chain, theme);
+  for (const t of chain) { const c = tokenColor(t, theme); if (c) return c; }
   return null;
 }
 const over = (top: DispRGBA, a: number, under: DispRGBA) => '#' + [0, 1, 2].map(i => hex2(top[i] * a + under[i] * (1 - a))).join('');
-const toHex = (c: DispRGBA) => '#' + hex2(c[0]) + hex2(c[1]) + hex2(c[2]);
-/* The face of a cell whose classes are KEY (space-separated), in THEME, as concrete colours. */
-function resolveFace(key: string, theme: DispTheme): EdFace {
-  const cls = key.split(' ').filter(Boolean), layers: DispFaceSpec[] = [];
+/* Resolve each CSS rule's tokens once per draw. Several combinations (current line,
+   selection, modeline, etc.) use the same rule with different lower layers. */
+interface DispLayer { spec: DispFaceSpec; fg?: DispColor | 'transparent' | null; bg?: DispColor | 'transparent' | null }
+function faceLayers(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, DispLayer>) {
+  const cls = key.split(' ').filter(Boolean), layers: DispLayer[] = [];
+  const add = (spec: DispFaceSpec) => {
+    let rule = rules?.get(spec);
+    if (!rule) {
+      rule = { spec, fg: spec.fg ? chainColor(spec.fg, theme) : null, bg: spec.bg ? chainColor(spec.bg, theme) : null };
+      rules?.set(spec, rule);
+    }
+    layers.push(rule);
+  };
   for (const c of cls) {
     const e = FACES[c] ?? CONTROL_FACES[c];
-    if (e) layers.push(e);
-    else if (c.startsWith('bg=')) layers.push({ bg: c.slice(3), p: 5 });
-    else if (c.startsWith('tint=')) layers.push({ bg: c.slice(5), a: 0.3, p: 5 });
+    if (e) add(e);
+    else if (c.startsWith('bg=')) add({ bg: c.slice(3), p: 5 });
+    else if (c.startsWith('tint=')) add({ bg: c.slice(5), a: 0.3, p: 5 });
   }
-  for (const c of cls) for (const d of cls) if (c !== d && FACES[c + '.' + d]) layers.push(FACES[c + '.' + d]);
-  layers.sort((x, y) => (x.p ?? 1) - (y.p ?? 1));
+  for (const c of cls) for (const d of cls) if (c !== d) { const e = FACES[c + '.' + d]; if (e) add(e); }
+  return layers.sort((x, y) => (x.spec.p ?? 1) - (y.spec.p ?? 1));
+}
+/* The face of a cell whose classes are KEY (space-separated), in THEME, as concrete colours. */
+function resolveFace(key: string, theme: DispTheme, rules?: Map<DispFaceSpec, DispLayer>): EdFace {
   const pal = PALETTE[theme];
-  let fg = parseColor(pal.fg)!, bg = parseColor(pal.bg)!, fgT = false;
+  let fg = colorValue(pal.fg)!.hex, bg = colorValue(pal.bg)!.hex, fgT = false;
   const out = { weight: 400, italic: false, underline: false, strike: false, box: false };
-  for (const e of layers) {
-    if (e.bg) { const c = chainColor(e.bg, theme); if (c && c !== 'transparent') bg = parseColor(over(c, (e.a ?? 1) * c[3], bg))!; }
-    if (e.fg) { const c = chainColor(e.fg, theme); if (c === 'transparent') fgT = true; else if (c) { fg = c; fgT = false; } }
+  for (const { spec: e, bg: back, fg: front } of faceLayers(key, theme, rules)) {
+    if (back && back !== 'transparent') {
+      const alpha = (e.a ?? 1) * back.rgba[3];
+      bg = alpha === 1 ? back.hex : over(back.rgba, alpha, colorValue(bg)!.rgba);
+    }
+    if (front === 'transparent') fgT = true; else if (front) { fg = front.hex; fgT = false; }
     if (e.w) out.weight = e.w;
     if (e.i) out.italic = true;
     if (e.u) out.underline = true;
     if (e.s) out.strike = true;
     if (e.box) out.box = true;
   }
-  return { fg: fgT ? toHex(bg) : toHex(fg), bg: toHex(bg), ...out, bold: out.weight >= 600 };
+  return { fg: fgT ? bg : fg, bg, ...out, bold: out.weight >= 600 };
 }
 /* The spec of the hiding and glyph classes of a cell or null. */
 const specials = new Map<string, DispFaceSpec | null>();
@@ -481,6 +510,7 @@ function wrap<G extends EdGlyph>(g: G[], cols: number, nowrap?: boolean) {
       if (x.t === ' ') space = end;
       w += x.w;
     }
+    if (first === 0 && end === g.length) return [g];
     if (end < g.length) end = wrapBreak(first, end, space);
     rows.push(g.slice(first, end));
     first = end;
@@ -616,7 +646,8 @@ function cursorColor(state: string | null, theme: DispTheme, job?: EdJobCursorLo
   const tok = state === 'normal' || state === 'motion' || state === 'operator' ? 'cursor-normal' : state ? 'cursor-' + state : 'cursor';
   const c = chainColor([tok, 'cursor'], theme), fg = state && state !== 'insert' && state !== 'replace' && state !== 'visual' ? '#ffffff' : null;
   const tone = job && chainColor(job.kind === 'writing' ? 'st' : 'fn', theme);
-  return { color: tone && tone !== 'transparent' ? over(tone, job!.mix, c as DispRGBA) : toHex(c as DispRGBA), fg: fg || toHex(chainColor('cursor-fg', theme) as DispRGBA) };
+  const cursor = c as DispColor;
+  return { color: tone && tone !== 'transparent' ? over(tone.rgba, job!.mix, cursor.rgba) : cursor.hex, fg: fg || (chainColor('cursor-fg', theme) as DispColor).hex };
 }
 
 function textWidth(width: number, st: EdWindowState) {
@@ -719,6 +750,77 @@ function pageTextLayout(w: EdWindow, b: EdBuffer, start: number, end: number): E
   } finally { if (!retained) probe.remove(); }
 }
 
+interface DispRowPaint {
+  x0: number; cols: number; hs: number;
+  visible?: EdVisibleSpan[][]; labels: Map<number, string> | null; coveredUntil: number;
+  jobs?: EdJobWindowActivity;
+}
+/* A text row is painted once into a fresh grid, from left to right. Unlike a popup
+   or a later decoration, these glyphs cannot overwrite half of an earlier glyph. */
+function paintTextRow(g: Grid, r: DispRect, x: DispLaid, rw: DispGlyph[], y: number, rowBase: string,
+                      last: boolean, previewPt: number | undefined, paint: DispRowPaint) {
+  const { x0, cols, hs, visible, labels, jobs } = paint, l = x.line;
+  const row = g.ch[y], classes = g.fc[y], pos = new Int32Array(r.w).fill(-1);
+  const spans: EdVisibleSpan[] | undefined = visible && [];
+  let hits: DispWidgetHit[] | undefined, endCell: number | undefined;
+  let cx = -hs, lastP = previewPt ?? l.o, cursorX = -1;
+  let prev = '', k = rowBase;
+  for (const gl of rw) {
+    const sx = x0 + cx, p = l.o + gl.p;
+    if ((spans || labels) && endCell === undefined && gl.p === l.text!.length && !gl.widget) endCell = cx;
+    if (gl.w && cx >= 0 && cx + gl.w <= cols) {
+      if (gl.k !== prev) { prev = gl.k; k = prev ? rowBase + ' ' + prev : rowBase; }
+      if (gl.end !== undefined && spans) Ed.appendVisibleSpan(spans, p, l.o + gl.end);
+      const label = labels && gl.end !== undefined && labels.get(p);
+      let text = gl.t, face = k;
+      if (label || p < paint.coveredUntil && gl.end !== undefined) {
+        const key = label ? String.fromCodePoint(label.codePointAt(0)!) : '';
+        if (label) paint.coveredUntil = p === r.b.rope.length ? p : EvilCore.graphemeEdge(r.b, p, true);
+        text = key + ' '.repeat(Math.max(0, gl.w - strWidth(key))); face = 'avy';
+      }
+      row[sx] = text; classes[sx] = face;
+      if (gl.w > 1) { row.fill('', sx + 1, sx + gl.w); classes.fill(face, sx + 1, sx + gl.w); }
+      if (gl.widget) {
+        hits ??= [];
+        let hit = hits[hits.length - 1];
+        if (hit?.widget === gl.widget && hit.to === sx) hit.to += gl.w;
+        else { hit = { widget: gl.widget, from: sx, to: sx + gl.w }; hits.push(hit); }
+        if (gl.track !== undefined) {
+          if (hit.track) hit.track.w += gl.w;
+          else hit.track = { x: sx, i: gl.track, w: gl.w };
+        }
+      } else {
+        const hit = previewPt !== undefined && gl.k === 'inline-ghost' ? -p - 2 : p, at = sx - r.x;
+        if (gl.w === 1) pos[at] = hit; else pos.fill(hit, at, at + gl.w);
+      }
+    }
+    if (gl.cur && cx >= 0 && cx < cols) cursorX = sx;
+    lastP = p;
+    cx += gl.w;
+  }
+  if ((spans || labels) && last && !x.gap) {
+    const end = l.o + l.text!.length;
+    const atEol = end === (r.b.restriction?.e ?? r.b.rope.length) || r.b.rope.charCodeAt(end) === 10;
+    // The gap is before any synthetic cursor, virtual text or fold indicator at EOL.
+    const gapX = endCell ?? cx;
+    if (atEol && gapX >= 0 && gapX < cols) {
+      if (spans) Ed.appendVisibleSpan(spans, end, end, true);
+      const label = labels?.get(end);
+      if (label) g.put(x0 + gapX, y, String.fromCodePoint(label.codePointAt(0)!), 1, 'avy', x0 + cols);
+    }
+  }
+  if (spans?.length) visible!.push(spans);
+  if (jobs?.placeholders.length) for (const mark of jobs.placeholders) {
+    let i = pos.indexOf(mark.pos);
+    if (i < 0 && last && mark.pos === l.o + l.text!.length && cx >= 0 && cx < cols) i = x0 - r.x + cx;
+    if (i >= 0) g.put(r.x + i, y, mark.glyph, 1, rowBase + ' job-mark', x0 + cols);
+  }
+  const endX = !last && previewPt !== undefined && (!rw.length || rw[rw.length - 1].k === 'inline-ghost')
+    ? -1 : Math.max(0, Math.min(r.w - 1, x0 - r.x + cx));
+  r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX, widgets: hits });
+  return cursorX;
+}
+
 /* Draw window R (a rectangle from layout) into G; ST is its windowState. Fills R.map (each text row's buffer
    positions, for posAt) and returns where its cursor went. */
 function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: EdFrame, images: EdInlineImagePlacement[],
@@ -803,8 +905,10 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
     });
     let row = 0; curRow = -1;
     for (const x of laid) {
-      const i = x.uniform?.cursor ?? x.rows.findIndex(rw => rw.some(y => y.cur));
-      if (i >= 0) { curRow = row + i; break; }
+      if (x.line.cl) {
+        const i = x.uniform?.cursor ?? x.rows.findIndex(rw => rw.some(y => y.cur));
+        if (i >= 0) { curRow = row + i; break; }
+      }
       row += x.height;
     }
     if (curRow < textRows || ptLine <= startLine) break;
@@ -816,7 +920,13 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   let hs = 0;
   if (nowrap) {
     hs = w._hs || 0;
-    for (const x of laid) { let c = 0; for (const y of x.gl) { if (y.cur) { if (c < hs || c >= hs + cols) hs = Math.max(0, c - Math.floor(cols / 2)); break; } c += y.w; } }
+    for (const x of laid) if (x.line.cl) {
+      let c = 0;
+      for (const gl of x.gl) {
+        if (gl.cur) { if (c < hs || c >= hs + cols) hs = Math.max(0, c - Math.floor(cols / 2)); break; }
+        c += gl.w;
+      }
+    }
     w._hs = hs;
   }
   /* A wrapped line taller than the window (or one the scroll loop could not bring up) keeps the cursor's row in
@@ -840,82 +950,26 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   if (keys && !diff) r.scroll = { bufferId: String(b.id), version: r.version, folds: r.folds ?? 0, textX: x0, textW: cols, horizontal: hs, keys };
   let imageHit = hasImages ? new Int32Array(r.w).fill(-1) : null;
   let y = r.y, shownLines = 0, cursor: { x: number; y: number } | null = null;
+  const paint: DispRowPaint = { x0, cols, hs, visible, labels, coveredUntil: -1, jobs };
   for (const x of laid) {
     if (y >= r.y + textRows) break;
     const l = x.line, cl = l.cl && selected, pl = l.pulse ? ' pulse' : '';
     const preview = ghost && l.cl;
     const rowBase = (x.tone ? 'default ' + x.tone : cl ? 'default cl' : 'default') + pl;
     if (!x.gap) shownLines++;
-    let coveredUntil = -1;
+    paint.coveredUntil = -1;
     const rowCount = x.uniform?.count ?? x.rows.length;
     for (let i = 0; i < rowCount && y < r.y + textRows; i++) {
       if (skip > 0) { const n = Math.min(rowCount - i, skip); skip -= n; i += n - 1; continue; }
       const rw = x.uniform?.row(i) ?? x.rows[i];
       if (!diff && !nowrap && !ghost && y === r.y && l.o === w.start && i && rw[0])
         w._wrapStart = { line: l.o, gap: l.o + rw[0].p, version: b.ver };
-      const spans: EdVisibleSpan[] | undefined = visible && [];
       keys?.push([l.o, i]);
-      g.fill(r.x, y, r.w, 'default');
       if (gw && i === 0 && l.n !== null && l.n !== undefined) g.text(r.x + gw - 1 - String(l.n).length, y, String(l.n), cl ? 'default ln cl' : 'default ln', r.x + gw);
-      g.fill(x0, y, Math.min(cols, r.x + r.w - x0), rowBase);
+      if (rowBase !== 'default') g.fc[y].fill(rowBase, x0, x0 + cols);
       if (x.message || x.gap && x.tone === 'diff-gap') g.text(x0, y, x.message ?? '·', rowBase, x0 + cols);
-      const pos = new Int32Array(r.w).fill(-1);
-      let hits: DispWidgetHit[] | undefined;
-      let cx = -hs, lastP = preview ? pt : l.o;
-      let endCell: number | undefined;
-      for (const gl of rw) {
-        const sx = x0 + cx;
-        const p = l.o + gl.p;
-        if ((spans || labels) && endCell === undefined && gl.p === l.text!.length && !gl.widget) endCell = cx;
-        if (gl.w && cx >= 0 && cx + gl.w <= cols) {
-          /* Cache classes on the two plain row bases, not on diff tones or a transient pulse. */
-          const k = !gl.k ? rowBase : x.tone || pl ? rowBase + ' ' + gl.k : cl ? gl.kc || (gl.kc = 'default cl ' + gl.k) : gl.kd || (gl.kd = 'default ' + gl.k);
-          if (gl.end !== undefined && spans) Ed.appendVisibleSpan(spans, p, l.o + gl.end);
-          const label = labels && gl.end !== undefined && labels.get(p);
-          if (label || p < coveredUntil && gl.end !== undefined) {
-            const key = label ? String.fromCodePoint(label.codePointAt(0)!) : '';
-            if (label) coveredUntil = p === b.rope.length ? p : EvilCore.graphemeEdge(b, p, true);
-            g.put(sx, y, key + ' '.repeat(Math.max(0, gl.w - strWidth(key))), gl.w, 'avy', x0 + cols);
-          } else g.put(sx, y, gl.t, gl.w, k, x0 + cols);
-          if (gl.widget) {
-            hits ??= [];
-            let hit = hits[hits.length - 1];
-            if (hit?.widget === gl.widget && hit.to === sx) hit.to += gl.w;
-            else { hit = { widget: gl.widget, from: sx, to: sx + gl.w }; hits.push(hit); }
-            if (gl.track !== undefined) {
-              if (hit.track) hit.track.w += gl.w;
-              else hit.track = { x: sx, i: gl.track, w: gl.w };
-            }
-          } else {
-            const hit = preview && gl.k === 'inline-ghost' ? -p - 2 : p;
-            for (let j = 0; j < gl.w; j++) pos[sx - r.x + j] = hit;
-          }
-        } else if (gl.w && cx < cols && cx + gl.w > 0) g.put(Math.max(x0, sx), y, ' ', 1, rowBase, x0 + cols);
-        if (gl.cur && cx >= 0 && cx < cols) cursor = { x: sx, y };
-        lastP = p;
-        cx += gl.w;
-      }
-      const last = i === rowCount - 1;
-      if ((spans || labels) && last && !x.gap) {
-        const end = l.o + l.text!.length;
-        const atEol = end === (b.restriction?.e ?? b.rope.length) || b.rope.charCodeAt(end) === 10;
-        // The gap is before any synthetic cursor, virtual text or fold indicator at EOL.
-        const gapX = endCell ?? cx;
-        if (atEol && gapX >= 0 && gapX < cols) {
-          if (spans) Ed.appendVisibleSpan(spans, end, end, true);
-          const label = labels?.get(end);
-          if (label) g.put(x0 + gapX, y, String.fromCodePoint(label.codePointAt(0)!), 1, 'avy', x0 + cols);
-        }
-      }
-      if (spans?.length) visible!.push(spans);
-      if (jobs?.placeholders.length) for (const mark of jobs.placeholders) {
-        let i = pos.indexOf(mark.pos);
-        if (i < 0 && last && mark.pos === l.o + l.text!.length && cx >= 0 && cx < cols) i = x0 - r.x + cx;
-        if (i >= 0) g.put(r.x + i, y, mark.glyph, 1, rowBase + ' job-mark', x0 + cols);
-      }
-      const endX = !last && preview && (!rw.length || rw[rw.length - 1].k === 'inline-ghost')
-        ? -1 : Math.max(0, Math.min(r.w - 1, x0 - r.x + cx));
-      r.map.push({ y, pos, end: last ? l.o + l.text!.length : lastP, endX, widgets: hits });
+      const cursorX = paintTextRow(g, r, x, rw, y, rowBase, i === rowCount - 1, preview ? pt : undefined, paint);
+      if (cursorX >= 0) cursor = { x: cursorX, y };
       y++;
     }
     if (x.drawing) {
@@ -952,7 +1006,6 @@ function drawWindow(g: Grid, r: DispRect, st: EdWindowState, gui: boolean, f: Ed
   const shown = Math.min(shownLines, lines.length);
   w.lastLine = shown > 0 ? Ed.lineNoB(b, lines[shown - 1].o) : startLine - 1; w.rows = Math.max(1, textRows);
   if (visible) w.onVisibleRows!(visible);
-  for (; y < r.y + textRows; y++) g.fill(r.x, y, r.w, 'default');
   /* The modeline */
   if (r.h >= 1) drawModeline(g, r, Ed.modelineFields(w, st, ptLine), selected, jobs);
   return cursor;
@@ -1166,18 +1219,19 @@ function frameModel(f: EdFrame): EdDisplayModel {
   const popup = drawCorfu(g, E.mini ? null : cursor, winY, echoY);
   /* Faces: each distinct set of classes resolves once; equal faces share an index. */
   const faces: EdFace[] = [], byJson = new Map<string, number>(), byKey = new Map<string, number>();
+  const rules = new Map<DispFaceSpec, DispLayer>();
   const face = (k: string) => {
     let i = byKey.get(k);
     if (i !== undefined) return i;
-    const fc = resolveFace(k, theme);
+    const fc = resolveFace(k, theme, rules);
     if (gui && k.includes(' rg')) {
       const rest = k.split(' ').filter(c => c !== 'rg').join(' ');
-      const base = resolveFace(rest, theme).bg;
+      const base = resolveFace(rest, theme, rules).bg;
       if (base !== fc.bg) fc.selectionBase = base;
     } else if (gui && (k === 'modeline' || k.startsWith('modeline '))) {
       const cls = k.split(' ');
       const other = cls.includes('inactive') ? cls.filter(c => c !== 'inactive') : [...cls, 'inactive'];
-      const bg = resolveFace(other.join(' '), theme).bg;
+      const bg = resolveFace(other.join(' '), theme, rules).bg;
       if (bg !== fc.bg) fc.focusOther = bg;
     }
     const j = JSON.stringify(fc);

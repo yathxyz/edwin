@@ -101,17 +101,31 @@ test('s stages a hunk and u unstages it: the index holds that hunk\'s change alo
   assert.equal(E.current.mode, 'git-status-mode');
   await unfold('modified   a.txt');
   goTo('+L2');
+  const hunkCalls = (start: number) => {
+    const calls = proc.calls.slice(start).map(c => c.argv);
+    assert.equal(calls.filter(a => a.includes('apply')).length, 1);
+    assert.ok(calls.every(a => !a.includes('log') && !a.includes('grep') && !a.includes('ls-files')), 'no history, TODO or untracked inventory');
+    const paths = calls.filter(a => a.includes('status') || a.includes('diff'));
+    // At most the two live preimage checks and the two new index/worktree
+    // patches of this path. Never read all files or even a second file.
+    assert.ok(paths.length <= 7);
+    for (const argv of paths) assert.deepEqual(argv.slice(argv.indexOf('--') + 1), [':(literal)a.txt']);
+  };
+  let start = proc.calls.length;
   await keys('s');
+  hunkCalls(start);
   assertIndex(work, 'a.txt', with_({ 2: 'L2' }));
   assert.equal(read(path.join(work, 'a.txt')), A, 'the work tree is left');
-  assert.match(E.current.text, /^Staged changes \(2\)$/m, 'read again');
+  assert.match(E.current.text, /^Staged changes \(2\)$/m, 'includes the existing staged rename');
   /* the staged hunk, under the staged a.txt */
   const at = lines().lastIndexOf('modified   a.txt…') + 1;
   assert.ok(at > lineOf('Staged changes (2)'));
   E.current.pt = Ed.lineStartB(E.current, at);
   await keys('TAB');
   goTo('@@ -1,5 +1,5 @@');
+  start = proc.calls.length;
   await keys('u');
+  hunkCalls(start);
   assertIndex(work, 'a.txt', text(N), 'unstaged: the index as HEAD');
   /* all a.txt's hunks were picked by apply: only git apply, with the whitespace settings neutral, wrote */
   const applies = proc.calls.filter(c => c.argv.includes('apply'));
@@ -460,6 +474,21 @@ test('a staged gitlink is not discarded by the ordinary status action', async ()
   assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
   assert.equal(git(repo, 'ls-files', '-s', '--', 'sub'), `160000 ${second} 0\tsub\n`);
   assert.equal(git(sub, 'rev-parse', 'HEAD').trim(), second);
+});
+
+test('unstaging a new file updates only its TODO and path rows on an unborn branch', async () => {
+  const repo = mkdir('unborn-hunk'), file = path.join(repo, 'added');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(file, 'TODO: selected\n'); write(path.join(repo, 'kept'), 'FIXME: retained\n');
+  git(repo, 'add', '.'); from(file); await keys('SPC g g');
+  assert.match(E.current.text, /^TODOs \(2\)$/m);
+  await unfold('new file   added'); goTo('+TODO: selected');
+  const n = proc.calls.length; await keys('u');
+  assert.deepEqual(inIndex(repo), ['kept']);
+  assert.match(E.current.text, /^added$/m); assert.match(E.current.text, /^TODOs \(1\)$/m);
+  assert.match(E.current.text, /^FIXME +kept:1 retained$/m);
+  for (const { argv } of proc.calls.slice(n).filter(c => c.argv.includes('grep')))
+    assert.deepEqual(argv.slice(argv.indexOf('--') + 1), [':(literal)added']);
 });
 
 test('a tracked UTF-8 path attaches its own full diff correctly', async () => {

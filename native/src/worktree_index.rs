@@ -1,9 +1,9 @@
 //! Git owns the index format. Hold its actual index.lock while it applies a bounded
 //! patch to a private copy. Only the final rename publishes; cancellation or
 //! a failed comparison drops the private index and the lock, not the live index.
-use crate::sys::digest_file;
+use crate::sys::{digest_copy, digest_file};
 use rustix::fs::{openat, mkdirat, renameat, statat, unlinkat, AtFlags, Mode, OFlags};
-use std::{cell::RefCell, collections::HashMap, fs::{File, Permissions}, io::{self, Error, Read, Seek}, os::unix::fs::{MetadataExt, PermissionsExt}, path::{Path, PathBuf}};
+use std::{cell::RefCell, collections::HashMap, fs::{File, Permissions}, io::{self, Error, Write}, os::unix::fs::{MetadataExt, PermissionsExt}, path::{Path, PathBuf}};
 use super::{arg_os, arg_str, queue_file, throw, FileWork};
 
 const MAX: u64 = 64 << 20;
@@ -23,23 +23,25 @@ fn fresh(dir: &File, name: &str) -> io::Result<File> {
 fn named(dir: &File, file: &File, name: &str) -> bool {
     file.metadata().is_ok_and(|m| statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| s.st_dev as u64 == m.dev() && s.st_ino as u64 == m.ino()))
 }
+fn file_revision(root: &std::fs::Metadata, file: &std::fs::Metadata, hash: &str) -> String {
+    format!("{}:{}:{}:{}:{}:{}:{hash}", root.dev(), root.ino(), file.dev(), file.ino(), file.ctime(), file.ctime_nsec())
+}
 fn revision(dir: &File, file: &File, base: &str) -> io::Result<String> {
+    revision_copy(dir, file, base, &mut io::sink())
+}
+fn revision_copy(dir: &File, file: &File, base: &str, copy: &mut impl Write) -> io::Result<String> {
     let before = file.metadata()?;
-    let hash = digest_file(file, MAX)?;
+    let hash = digest_copy(file, MAX, copy)?;
     let after = file.metadata()?;
     let root = dir.metadata()?;
     if !named(dir, file, "index") || (before.ctime(), before.ctime_nsec(), before.len()) != (after.ctime(), after.ctime_nsec(), after.len()) { return Err(stale()) }
-    let version = format!("{}:{}:{}:{}:{}:{}:{hash}", root.dev(), root.ino(), after.dev(), after.ino(), after.ctime(), after.ctime_nsec());
+    let version = file_revision(&root, &after, &hash);
     if base.is_empty() { return Ok(version) }
     if !base.strip_prefix("sharedindex.").is_some_and(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())) { return Err(stale()) }
     let shared = regular(dir, base)?;
     let digest = digest_file(&shared, MAX)?;
     if !named(dir, &shared, base) { return Err(stale()) }
     Ok(format!("{version}|{base}|{digest}"))
-}
-fn copy(src: &File, dst: &mut File) -> io::Result<()> {
-    if src.metadata()?.len() > MAX || io::copy(&mut src.take(MAX + 1), dst)? > MAX { return Err(Error::other("Git index exceeds 64 MiB")) }
-    Ok(())
 }
 pub(super) struct Transaction {
     path: PathBuf, dir: File, lock: File, stage: Option<(String, File)>, expected: String, installed: bool,
@@ -58,22 +60,23 @@ impl Transaction {
         let dir = directory(&path)?;
         let lock = fresh(&dir, LOCK)?; // Never wait or steal another writer's lock.
         let mut tx = Self { path, dir, lock, expected, stage: None, installed: false };
-        let mut src = regular(&tx.dir, "index")?;
-        if revision(&tx.dir, &src, tx.expected.split('|').nth(1).unwrap_or(""))? != tx.expected { return Err(stale()) }
+        let src = regular(&tx.dir, "index")?;
         let name = format!(".edwin-index-{:016x}", getrandom::u64().map_err(|_| Error::other("cannot name private index"))?);
         mkdirat(&tx.dir, name.as_str(), Mode::RWXU)?;
         let stage: File = openat(&tx.dir, name.as_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?.into();
         tx.stage = Some((name, stage));
-        src.rewind()?;
-        copy(&src, &mut fresh(&tx.stage.as_ref().unwrap().1, "index")?)?;
+        let mut candidate = fresh(&tx.stage.as_ref().unwrap().1, "index")?;
+        if revision_copy(&tx.dir, &src, tx.expected.split('|').nth(1).unwrap_or(""), &mut candidate)? != tx.expected { return Err(stale()) }
         tx.lock.set_permissions(Permissions::from_mode(src.metadata()?.mode() & 0o777))?;
         Ok(tx)
     }
     fn candidate(&self) -> PathBuf { self.path.join(&self.stage.as_ref().unwrap().0).join("index") }
-    fn install(mut self) -> io::Result<()> {
+    fn install(mut self) -> io::Result<String> {
         let (name, stage) = self.stage.as_ref().unwrap();
         let src = regular(stage, "index")?;
-        copy(&src, &mut self.lock)?;
+        // Certify the bytes we're installing, not whatever a subsequent writer
+        // might have already put at `index` by the time the editor sees success.
+        let installed_hash = digest_copy(&src, MAX, &mut self.lock)?;
         self.lock.sync_all()?;
         let dir = directory(&self.path)?.metadata()?;
         let pinned = self.dir.metadata()?;
@@ -82,7 +85,7 @@ impl Transaction {
             !named(&self.dir, &self.lock, LOCK) { return Err(stale()) }
         renameat(&self.dir, LOCK, &self.dir, "index")?;
         self.installed = true;
-        Ok(())
+        Ok(file_revision(&pinned, &self.lock.metadata()?, &installed_hash))
     }
 }
 thread_local! { static HELD: RefCell<HashMap<PathBuf, Transaction>> = RefCell::new(HashMap::new()); }
@@ -101,7 +104,8 @@ impl Work {
                 }
             }
             Self::Begin(path, expected) => Transaction::begin(path, expected).map(Reply::Begun),
-            Self::Finish(tx, commit) => { if commit { tx.install()? } Ok(Reply::Done) }
+            Self::Finish(tx, true) => tx.install().map(Reply::Revision),
+            Self::Finish(_, false) => Ok(Reply::Done),
         }
     }
 }
@@ -146,7 +150,8 @@ fn actual_lock_and_whole_index_guard_install() {
     std::fs::write(&index, b"an unrelated entry").unwrap(); // even a non-cooperating writer
     assert!(tx.install().is_err()); assert_eq!(std::fs::read(&index).unwrap(), b"an unrelated entry");
     let tx = Transaction::begin(dir.clone(), revision(&d, &regular(&d, "index").unwrap(), "").unwrap()).unwrap();
-    std::fs::write(tx.candidate(), b"approved").unwrap(); tx.install().unwrap();
+    std::fs::write(tx.candidate(), b"approved").unwrap();
+    assert_eq!(tx.install().unwrap(), revision(&d, &regular(&d, "index").unwrap(), "").unwrap());
     assert_eq!(std::fs::read(&index).unwrap(), b"approved"); assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

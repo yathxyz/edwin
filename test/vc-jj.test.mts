@@ -480,20 +480,27 @@ test('a jj log publishes only issued rows in order, never mutated fields or a co
       const [batch, again] = await call('view-stream-next', s, 1, 4);
       rows.push(...batch); if (!again) break;
     }
-    const plans = L('worktree--jj-plan', rows);
-    const publish = () => L('%worktree-publish!', origin, repo, s, plans);
-    const real = plans[0][0];
-    plans[0][0] = real.slice();
+    const pages: Edwin[] = [];
+    const publish = () => L('%worktree-publish!', origin, repo, s, pages);
+    const real = rows[0], was = real[2][13];
+    rows.reverse();
+    pages.push(L('worktree--jj-present-page', rows));
+    rows.reverse();
+    assert.throws(publish, /issued jj log row/, 'restoring receipt order cannot swap already rendered lines');
+    pages.pop();
+    real[2][13] = 'forged before formatting';
+    pages.push(L('worktree--jj-present-page', rows));
+    real[2][13] = was;
+    rows[0] = real.slice();
     assert.throws(publish, /issued jj log row/);
-    plans[0][0] = real;
-    const was = real[2][13];
+    rows[0] = real;
     real[2][13] = 'forged subject';
     assert.throws(publish, /issued jj log row/);
     real[2][13] = was;
-    plans.reverse();
+    rows.reverse();
     assert.throws(publish, /issued jj log row/);
     assert.equal(E.current, file);
-    plans.reverse();
+    rows.reverse();
     const b = publish();
     assert.notEqual(b, collision);
     assert.equal(collision.text, 'not a jj view');
@@ -505,6 +512,47 @@ test('a jj log publishes only issued rows in order, never mutated fields or a co
     assert.match(lastMessage(), /unchanged jj log|Stale version control display/);
     assert.equal(proc.calls.length, n, 'no preflight or write for an edited display');
   } finally { L('view-stream-close!', s); }
+});
+
+test('one raw jj row fetches only its prefix and lookahead; a changed bookmark invalidates continuation', async () => {
+  const dir = mkdir('raw-prefix');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'oldest');
+  jj(dir, 'new', '-m', 'newest');
+  from(path.join(dir, 'f'));
+  const backend = ed.L.intern('jj'), kind = ed.L.intern('log'), origin = L('%worktree-origin', backend, kind, false);
+  const call = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(ed.L.intern(name), args);
+  const repo = await call('worktree-open', origin, backend);
+  const stream = L('worktree-snapshot', repo, kind, false);
+  try {
+    const n = proc.calls.length;
+    const [rows, next] = await call('view-stream-next', stream, 1, 4);
+    assert.equal(rows[0][2][13], 'newest');
+    assert.equal(next, stream);
+    assert.deepEqual(sub(proc.calls[n].argv).slice(0, 4), ['log', '--no-graph', '--limit', '2']);
+    jj(dir, 'bookmark', 'create', 'moved-prefix');
+    await assert.rejects(call('view-stream-next', stream, 1, 4), /prefix changed/);
+    assert.deepEqual(sub(proc.calls[n + 1].argv).slice(0, 4), ['log', '--no-graph', '--limit', '3']);
+  } finally { L('view-stream-close!', stream); }
+});
+
+test('refresh moves @ and its face when jj edits an existing commit without rewriting either log entry', async () => {
+  const dir = mkdir('move-current');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'parent');
+  jj(dir, 'new', '-m', 'child');
+  jj(dir, 'bookmark', 'create', 'keep-child');
+  const child = ids(dir, '@'), parent = ids(dir, '@-');
+  from(path.join(dir, 'f')); await keys('SPC g J');
+  const b = E.current;
+  assert.ok(lines().some(l => l.startsWith(`@ ${child} keep-child `)));
+  jj(dir, 'edit', '@-');
+  await keys('g r');
+  for (const [prefix, face] of [[`○ ${child} keep-child `, 'git-dim'], [`@ ${parent} `, 'git-branch']]) {
+    const row = lines().find(l => l.startsWith(prefix));
+    assert.ok(row, `expected ${prefix} in ${b.text}`);
+    assert.equal(classes(b, lineOf(row))[0], face);
+  }
 });
 
 test('abandon refuses a rewrite of the selected change during confirmation', async () => {

@@ -487,6 +487,21 @@ async function repoOverrides(r: VcRepo): Promise<string[]> {
   return c;
 }
 
+// Reads issued together by one pinned source (e.g. the staged and unstaged diff)
+// take the same configuration snapshot. Evict before the next microtask, not
+// after the child exits: even a still-running probe is not a cache for a later
+// request. Distinct scopes never share a child, cancellation, or authority.
+const readBatch = new WeakMap<VcRepo, Promise<string[]>>();
+function readOverrides(r: VcRepo, pinned: boolean) {
+  if (!pinned) return repoOverrides(r);
+  const pending = readBatch.get(r);
+  if (pending) return pending;
+  const p = repoOverrides(r);
+  readBatch.set(r, p);
+  queueMicrotask(() => readBatch.delete(r));
+  return p;
+}
+
 /* The settings a command that reaches a remote runs with, so that no program the repository's own configuration
    (local and worktree scopes, the files they include) names for the transport runs (owner decision 12): its
    credential helpers dropped (`credential.helper=` empties the list, the user's own, by URL too, then named again
@@ -763,7 +778,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
       // POSIX Git has no escape for ':' in a discovery ceiling. Verify the worktree explicitly there.
       if (scope && parentOf(r.root).includes(':') && (await gitPlace(r)).gitDir !== scope.gitDir)
         signal('user-error', `Git's effective repository does not match ${r.root}; not read`);
-      pre.push('-c', 'protocol.allow=never', '-c', 'log.showSignature=false', ...await repoOverrides(r));
+      pre.push('-c', 'protocol.allow=never', '-c', 'log.showSignature=false', ...await readOverrides(r, !!scope));
     } else {
       const git = await gitPlace(r);
       if (git.root !== r.root) r = { vcs: 'git', root: git.root };

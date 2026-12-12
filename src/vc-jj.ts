@@ -102,105 +102,187 @@ const unreadable = (what: string) => signal('process-error', `${what} printed wh
 /* Read one bounded prefix, decode one stream slice at a time. Do not pipe an unbounded
    `jj log` into a cursor: jj could have printed the rest before the next key arrives. */
 const LOG_LABELS = [' ', '  ', '@', '×', '◆', '○', '??', 'root()', '(conflict)', '(empty)', '(no description set)'];
-interface IssuedChange { index: number; row: EdViewRow; commit: string; rev: string; data: SchemeValue[] }
-function logLine(c: IssuedChange, plan: SchemeValue): LogLine {
-  const invalid = (): never => signal('user-error', 'Expected the issued jj log row and its column plan');
-  if (!Array.isArray(plan) || plan.length !== 2 || plan[0] !== c.row) return invalid();
-  const [id, revision, data] = c.row, parts = plan[1];
-  if (c.row.length !== 3 || id !== c.rev || revision !== c.commit || !Array.isArray(data) ||
-      data.length !== c.data.length || c.data.some((x, i) => data[i] !== x) ||
-      !Array.isArray(parts) || parts.length > 64 || parts.length % 2) return invalid();
-  let text = '', fields = 0;
-  const spans: VcSpans = [];
+interface IssuedChange { index: number; row: EdViewRow; commit: string; rev: string; data: SchemeValue[]; mask: number }
+const issuedRows = new WeakMap<SchemeValue[], IssuedChange>();
+const invalidRow = (): never => signal('user-error', 'Expected the issued jj log row and its column plan');
+function logRecord(line: string): SchemeValue[] {
+  const f = fieldsOf(line, 'sssssssbbbbbbsss') as SchemeValue[] | null;
+  if (!f || !COMMIT.test(f[1] as string) || !CHANGE.test(f[0] as string) ||
+      f[4] !== (f[1] as string).slice(0, 8) || !(f[2] as string).length ||
+      !(f[0] as string).startsWith((f[2] as string) + (f[3] as string))) return unreadable('jj log');
+  return f;
+}
+type LogLayout = { cols: (number | string)[]; faces: number[] };
+function logLayout(c: IssuedChange, parts: SchemeValue): LogLayout {
+  if (!Array.isArray(parts) || parts.length > 64 || parts.length % 2) return invalidRow();
+  const cols: LogLayout['cols'] = [], faces: number[] = [];
+  let fields = 0;
   for (let k = 0; k < parts.length; k += 2) {
     const col = parts[k], face = parts[k + 1];
     if (typeof col === 'number') {
-      if (!Number.isInteger(col) || col < 0 || col >= c.data.length || fields & (1 << col)) return invalid();
+      if (!Number.isInteger(col) || col < 0 || col >= c.data.length || typeof c.data[col] !== 'string' || fields & (1 << col)) return invalidRow();
       fields |= 1 << col;
-    }
-    const s = typeof col === 'number' ? c.data[col] :
-      typeof col === 'string' && LOG_LABELS.includes(col) ? col : null;
-    if (typeof s !== 'string' || text.length + s.length > 32768 ||
-        !(face === false || face instanceof L.Sym && Object.hasOwn(F, face.name))) return invalid();
-    if (face !== false && s) spans.push([text.length, text.length + s.length, F[face.name as keyof typeof F]]);
-    text += s;
+    } else if (typeof col !== 'string' || !LOG_LABELS.includes(col)) return invalidRow();
+    if (!(face === false || face instanceof L.Sym && Object.hasOwn(F, face.name))) return invalidRow();
+    cols.push(col); faces.push(face === false ? 0 : F[face.name as keyof typeof F]);
   }
-  // Presentation chooses spacing and faces, never an identity. Require the issued
-  // node, change and commit at the beginning of the line before attaching a visit.
-  const d = c.data, node = d[5] ? '@' : d[8] ? '×' : d[9] ? '◆' : '○';
-  if (!text.startsWith(`${node} ${d[0]}${d[1]}${d[10] ? '??' : ''} ${d[2]} `)) return invalid();
+  // The visit prefix must contain the issued ID *columns*, not similar printed text.
+  const d = c.data, node = d[5] ? '@' : d[8] ? '×' : d[9] ? '◆' : '○', afterId = d[10] ? 5 : 4;
+  if (cols[0] !== node || cols[1] !== ' ' || cols[2] !== 0 || cols[3] !== 1 || d[10] && cols[4] !== '??' ||
+      cols[afterId] !== ' ' || cols[afterId + 1] !== 2 || cols[afterId + 2] !== ' ') return invalidRow();
+  return { cols, faces };
+}
+function logLine(c: IssuedChange, { cols, faces }: LogLayout): LogLine {
+  let text = '';
+  const spans: VcSpans = [];
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i], s = typeof col === 'number' ? c.data[col] as string : col, start = text.length;
+    text += s;
+    if (text.length > 32768) return invalidRow();
+    if (faces[i] && s) spans.push([start, text.length, faces[i]]);
+  }
   return { rev: c.rev, commit: c.commit, text, spans, data: c.data };
 }
+class PresentedPage {
+  readonly rows: SchemeValue[];
+  readonly lines: LogLine[];
+  constructor(rows: SchemeValue[], lines: LogLine[]) { this.rows = rows; this.lines = lines; }
+  __print() { return '#<jj-log-page>'; }
+}
+// Render inside the bounded read loop, not in the final synchronous publication.
+// Scheme chooses the layout from flags/presence; its decisions can be shared by
+// all rows with that shape. It never gets a reference to the private fields.
+L.D('%jj-log-present-page', 'ROWS LAYOUT', 'Present one issued jj log page using a synchronous Scheme layout per distinct field-presence vector.', ([rows, layout]: SchemeValue[]) => {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 64) return invalidRow();
+  const choose = L.toFn(layout), layouts = new Map<number, LogLayout>();
+  const n = rows.length, lines = new Array<LogLine>(n);
+  for (let i = 0; i < n; i++) {
+    const row = rows[i], c = Array.isArray(row) && issuedRows.get(row);
+    if (!c) return invalidRow();
+    let plan = layouts.get(c.mask);
+    if (!plan) {
+      plan = logLayout(c, L.callProc(choose, [c.data.map(Boolean)]));
+      layouts.set(c.mask, plan);
+    }
+    lines[i] = logLine(c, plan);
+  }
+  return new PresentedPage(rows, lines);
+});
 class LogReader {
   private text?: string;
   private offset = 0;
+  private queryLimit = 0;
+  private extend = false;
   private child?: EdProc;
   private closed = false;
   private readonly issued: IssuedChange[] = [];
   private count = 0;
   private readonly previous?: JjLog;
+  private readonly display: boolean;
   private more = false;
   readonly limit: number;
   readonly repo: VcRepo;
-  constructor(repo: VcRepo, limit: number, previous?: JjLog) {
-    this.repo = repo; this.previous = previous;
+  constructor(repo: VcRepo, limit: number, display: boolean, previous?: JjLog) {
+    this.repo = repo; this.previous = previous; this.display = display;
     this.limit = limit;
   }
   close() {
-    this.closed = true; this.child?.kill('KILL'); this.text = undefined; this.issued.length = 0;
+    this.closed = true; this.child?.kill('KILL'); this.text = undefined;
+    for (const c of this.issued) issuedRows.delete(c.row);
+    this.issued.length = 0;
   }
-  finish(plans: SchemeValue): JjLog {
-    if (!Array.isArray(plans) || plans.length !== this.issued.length)
+  finish(pages: SchemeValue): JjLog {
+    if (!Array.isArray(pages) || pages.length > this.issued.length)
       return signal('user-error', 'Expected all issued jj log rows');
     const lines = this.previous ? this.previous.lines.slice(0, this.count) : new Array<LogLine>(this.count);
-    for (let i = 0; i < plans.length; i++) {
-      const c = this.issued[i]; lines[c.index] = logLine(c, plans[i]);
+    let i = 0;
+    for (const page of pages) {
+      if (!(page instanceof PresentedPage) || page.rows.length !== page.lines.length ||
+          i + page.lines.length > this.issued.length) return invalidRow();
+      for (let j = 0; j < page.lines.length; j++, i++) {
+        const c = this.issued[i], row = c.row, data = row[2], line = page.lines[j];
+        // Check the private rendering and the mutable returned row independently.
+        if (line.data !== c.data || page.rows[j] !== row || row.length !== 3 || row[0] !== c.rev || row[1] !== c.commit) return invalidRow();
+        if (this.display) {
+          if (data !== c.mask) return invalidRow();
+        } else {
+          if (!Array.isArray(data) || data.length !== c.data.length) return invalidRow();
+          for (let k = 0; k < data.length; k++) if (data[k] !== c.data[k]) return invalidRow();
+        }
+        lines[c.index] = line;
+      }
     }
+    if (i !== this.issued.length) return invalidRow();
     return { lines, limit: this.limit, more: this.more };
   }
   async read(limit: number, ms: number) {
+    const buffered = this.readBuffered(limit, ms);
+    if (buffered) return buffered;
+    // Display commands explicitly request a complete prefix. A standalone
+    // cursor pays only for the rows requested by this pull plus one lookahead.
+    const cap = this.display ? this.limit : Math.min(this.limit, this.count + limit);
+    const out: string[] = [];
+    const p = await Vc.start(this.repo, ['log', '--no-graph', '--limit', String(cap + 1), '-T', LOG_TEMPLATE],
+      { ...READ, maxBytes: Math.min(MAX_BYTES, (cap + 1) * 32769), onOut: s => out.push(s) });
+    if (this.closed) { p.kill('KILL'); return signal('stale-view-stream', 'Closed jj log'); }
+    this.child = p;
+    try { p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
+    const x = await p.exit;
+    this.child = undefined;
     if (this.closed) return signal('stale-view-stream', 'Closed jj log');
-    if (this.text === undefined) {
-      const out: string[] = [];
-      const p = await Vc.start(this.repo, ['log', '--no-graph', '--limit', String(this.limit + 1), '-T', LOG_TEMPLATE],
-        { ...READ, maxBytes: Math.min(MAX_BYTES, (this.limit + 1) * 32769), onOut: s => out.push(s) });
-      if (this.closed) { p.kill('KILL'); return signal('stale-view-stream', 'Closed jj log'); }
-      this.child = p;
-      try { p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
-      const x = await p.exit;
-      this.child = undefined;
-      if (this.closed) return signal('stale-view-stream', 'Closed jj log');
-      if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
-      this.text = out.join('');
+    if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
+    const text = out.join('');
+    // jj has no topological offset. The structured records already consumed
+    // (including @, bookmarks and every other field) must be byte-for-byte
+    // equal before extending a raw cursor. Never compare the display text.
+    if (this.text !== undefined && !text.startsWith(this.text.slice(0, this.offset)))
+      return signal('stale-view-stream', 'The jj log prefix changed while reading');
+    this.text = text; this.queryLimit = cap; this.extend = false;
+    return this.readBuffered(limit, ms)!;
+  }
+  private issue(f: SchemeValue[]): EdViewRow | undefined {
+    const commit = f[1] as string, rev = revOf(f[0] as string, commit, f[12] as boolean);
+    const index = this.count++, previous = this.previous?.lines[index];
+    // A commit alone is insufficient: movable bookmarks and @ can change.
+    if (previous && previous.rev === rev && previous.commit === commit && previous.data.every((x, k) => f[k + 2] === x)) return;
+    const data = f.slice(2);
+    let mask = 0;
+    for (let k = 0; k < data.length; k++) {
+      if (data[k]) mask |= 1 << k;
+      if (k >= 3 && typeof data[k] === 'string') data[k] = shown(data[k] as string);
     }
-    const deadline = performance.now() + ms, rows: EdViewRow[] = [], text = this.text;
-    for (let n = 0; n < limit && this.offset < text.length; n++) {
-      const end = text.indexOf('\n', this.offset);
-      if (end < 0 || end - this.offset > 32768) return unreadable('jj log');
-      const f = fieldsOf(text.slice(this.offset, end), 'sssssssbbbbbbsss') as SchemeValue[] | null;
+    // Raw cursors expose the fields. UI rows need only their layout shape;
+    // both retain and check the same private IDs, fields and ordered row.
+    const row: EdViewRow = [rev, commit, this.display ? mask : data.slice()];
+    const c = { index, rev, commit, data, mask, row };
+    this.issued.push(c); issuedRows.set(row, c);
+    return row;
+  }
+  readBuffered(limit: number, ms: number) {
+    if (this.closed) return signal('stale-view-stream', 'Closed jj log');
+    const text = this.text;
+    if (text === undefined || this.extend) return undefined;
+    const deadline = performance.now() + ms, rows: EdViewRow[] = [];
+    let payload = 0;
+    while (this.offset < text.length && (rows.length < limit || this.count === this.queryLimit)) {
+      const end = text.indexOf('\n', this.offset), chars = end - this.offset;
+      if (end < 0 || chars > 32768) return unreadable('jj log');
+      // Compact receipts do not carry descriptions. Still bound the amount
+      // of private row text that one synchronous presentation can process.
+      if (this.count < this.queryLimit && rows.length && payload + chars > 32768) break;
+      const f = logRecord(text.slice(this.offset, end));
+      if (this.count === this.queryLimit) {
+        if (end + 1 !== text.length) return unreadable('jj log');
+        if (this.queryLimit < this.limit) this.extend = true; // Requery from zero; offset excludes the lookahead.
+        else { this.offset = end + 1; this.more = true; }
+        break;
+      }
       this.offset = end + 1;
-      if (!f || !COMMIT.test(f[1] as string) || !CHANGE.test(f[0] as string) ||
-          f[4] !== (f[1] as string).slice(0, 8) || !(f[2] as string).length ||
-          !(f[0] as string).startsWith((f[2] as string) + (f[3] as string))) return unreadable('jj log');
-      if (this.count === this.limit) {
-        if (this.offset !== text.length) return unreadable('jj log');
-        this.more = true; break;
-      }
-      const commit = f[1] as string, rev = revOf(f[0] as string, commit, f[12] as boolean);
-      const index = this.count++, previous = this.previous?.lines[index];
-      // jj cannot skip the prefix in its own topological ordering. An incremental
-      // request need not reformat or reissue any unchanged line in that prefix.
-      // A commit alone is insufficient: movable bookmarks and @ can change.
-      if (!previous || previous.rev !== rev || previous.commit !== commit || previous.data.some((x, k) => f[k + 2] !== x)) {
-        const data = f.slice(2);
-        for (let k = 0; k < data.length; k++) if (typeof data[k] === 'string') data[k] = shown(data[k] as string);
-        const row: EdViewRow = [rev, commit, data.slice()];
-        this.issued.push({ index, rev, commit, data, row });
-        rows.push(row);
-      }
+      const row = this.issue(f);
+      if (row) { rows.push(row); payload += chars; }
       if (performance.now() >= deadline) break;
     }
-    return { rows, done: this.offset === text.length };
+    return { rows, done: !this.extend && this.offset === text.length };
   }
 }
 
@@ -341,15 +423,13 @@ function logKind(): VcViewKind {
     name: 'jj-log', mode: 'jj-log-mode',
     draw: (m, r, d) => drawLog(m as JjLog, r, d),
     async read(repo, old) {
-      const previous = old as JjLog, reader = new LogReader(repo, previous.limit, previous);
+      const previous = old as JjLog, reader = new LogReader(repo, previous.limit, true, previous);
       try {
-        const plans: SchemeValue[] = [];
+        const pages: SchemeValue[] = [];
         for (;;) {
           const p = await reader.read(64, 4);
-          const chunk = L.call('worktree--jj-plan', [p.rows]);
-          if (!Array.isArray(chunk) || chunk.length !== p.rows.length) return unreadable('jj formatter');
-          plans.push(...chunk);
-          if (p.done) return reader.finish(plans);
+          if (p.rows.length) pages.push(L.call('worktree--jj-present-page', [p.rows]));
+          if (p.done) return reader.finish(pages);
           await Ed.yieldCommand();
         }
       } finally { reader.close(); }
@@ -383,26 +463,26 @@ async function showChange(r: VcRepo, rev: string, check?: () => void): Promise<f
   return false;
 }
 
-function logProvider(ctx: EdWorktreeContext, filter: SchemeValue): EdWorktreeSource {
+function logProvider(ctx: EdWorktreeContext, filter: SchemeValue, display = false): EdWorktreeSource {
   const { repo: r, frame: owner, origin } = ctx;
   const prior = openLogFor(r, owner);
-  if (origin.mode === 'jj-log-mode') checkedLog(origin, owner);
+  if (origin.mode === 'jj-log-mode' && prior?.buffer !== origin) checkedLog(origin, owner);
   if (prior) checkedLog(prior.buffer, owner);
   const version = prior?.version;
-  const delta = Array.isArray(filter) && filter.length === 2 && filter[0] === intern('since-display');
+  const delta = Array.isArray(filter) && filter.length === 2 && (display || filter[0] === intern('since-display'));
   if (delta && prior?.buffer !== origin) return signal('user-error', 'An incremental jj log needs its own issued display');
-  const requested = delta ? filter[1] : filter;
+  const requested = delta ? filter[1] : display ? false : filter;
   const limit = requested === false ? prior?.model.limit ?? PAGE :
     delta ? requested : Array.isArray(filter) && filter.length === 1 ? filter[0] : false;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CHANGES)
     return signal('user-error', `Expected a jj log row limit from 1 to ${MAX_CHANGES}`);
-  const reader = new LogReader(r, limit, delta ? prior!.model : undefined);
+  const reader = new LogReader(r, limit, display, delta ? prior!.model : undefined);
   return {
     requireExhausted: true,
     read: (n, ms) => reader.read(n, ms),
+    readBuffered: (n, ms) => reader.readBuffered(n, ms),
     close() { reader.close(); },
     publish(...args) {
-      ctx.check();
       if (args.length !== 1) return signal('user-error', 'Expected one jj log presentation');
       const m = reader.finish(args[0]);
       if (prior !== openLogFor(r, owner) || prior && checkedLog(prior.buffer, owner).version !== version)
@@ -416,7 +496,8 @@ function logProvider(ctx: EdWorktreeContext, filter: SchemeValue): EdWorktreeSou
     },
   };
 }
-(Ed.worktreeProviders ??= {})['jj:status'] = logProvider;
+(Ed.worktreeProviders ??= {})['jj:status'] = (ctx, filter) => logProvider(ctx, filter,
+  Array.isArray(filter) && filter[0] === intern('display') && (filter.length === 1 || filter.length === 2));
 Ed.worktreeProviders['jj:log'] = logProvider;
 L.D('%jj-log-page', '', 'The unchanged jj log’s row limit and the cap on its next page, or #f at the end.', () => {
   refused();

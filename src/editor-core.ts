@@ -7772,7 +7772,6 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
   const flags = computeFlags(b, o, from, to);
   if (cls && o.active) parenFlags(b, cls, flags, o.onChar, from, to);
   const depths = cls && b._ld && truthy(L.get('rainbow-delimiters-enabled')) ? b._ld as Uint8Array : null;
-  const key = (k: number) => ((ecls ? ecls[k - from] || 0 : cls && k < n ? cls[k] : 0) << 8) | flags[k - from] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
   const last = lastLineStart(r);
   let secondaryPoints: number[] | undefined;
   if (o.cursors) for (const c of o.cursors) if (c.pt !== pt && c.pt >= from && c.pt <= to) (secondaryPoints ??= []).push(c.pt);
@@ -7813,22 +7812,13 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
     const widgets = wantHtml && o.widgetFrame ? globalThis.EdWidgets?.at(b, ls) : undefined;
     if (widgets?.length) out.hasWidgets = true;
     let widget = 0;
-    /* The keys (class, flags, depth) of the line's characters and of its end, read once. */
-    const len = le - ls + 1;
-    let kb: Uint16Array | Uint32Array;
-    if (ecls && !cacheable && !(ecls instanceof Uint8Array || ecls instanceof Uint8ClampedArray)) {
-      if (wideKeys.length < len) wideKeys = new Uint32Array(len + (len >> 1) + 1024);
-      kb = wideKeys;
-    } else {
-      if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
-      kb = KBUF;
-    }
-    for (let k = ls; k <= le; k++) kb[k - ls] = key(k);
+    const len = le - ls + 1, kb = lineKeys(ls, len);
     let ck: string | null = null;
     if (next && len <= 8192 && !widgets?.length) {
       let secondaryKey = '';
       for (let i = cursorIndex; i < cursorEnd; i++) secondaryKey += ',' + (secondaryPoints![i] - ls);
-      ck = ckPre + (words ? words.join(',') : '') + '|' + (pt >= ls && pt <= le ? pt - ls : -1) + secondaryKey + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, kb.subarray(0, len) as unknown as number[]);
+      const chars = kb.length === len ? kb : kb.subarray(0, len);
+      ck = ckPre + (words ? words.join(',') : '') + '|' + (pt >= ls && pt <= le ? pt - ls : -1) + secondaryKey + '|' + (le < n ? 1 : 0) + (folds && foldEndingAt(folds, le) ? 'E' : '') + '|' + seg.slice(ls - from, le - from) + '\u0000' + String.fromCharCode.apply(null, chars as unknown as number[]);
       const hit = cache ? cache.get(ck) : undefined;
       if (hit !== undefined) { next.set(ck, hit); pushLine(hit, le); continue; }
     }
@@ -7894,6 +7884,25 @@ function renderText(b: EdBuffer, o: EcRenderOpts, excerpt?: EcExcerptRows) {
     const val: EcLineVal = !R ? html : wantHtml ? { html, runs: R } : R;
     if (ck !== null) next!.set(ck, val);
     pushLine(val, le);
+  }
+  /* Pack a single row for comparing adjacent spans and for the content-keyed cache.
+     With no lexer or property faces the flags already are the complete keys. */
+  function lineKeys(ls: number, len: number) {
+    const off = ls - from;
+    if (!ecls && !cls) return flags.subarray(off, off + len);
+    let kb: Uint16Array | Uint32Array;
+    if (ecls && !cacheable && !(ecls instanceof Uint8Array || ecls instanceof Uint8ClampedArray)) {
+      if (wideKeys.length < len) wideKeys = new Uint32Array(len + (len >> 1) + 1024);
+      kb = wideKeys;
+    } else {
+      if (KBUF.length < len) KBUF = new Uint16Array(len + (len >> 1) + 1024);
+      kb = KBUF;
+    }
+    for (let i = 0; i < len; i++) {
+      const k = ls + i, style = ecls ? ecls[off + i] || 0 : k < n ? cls![k] : 0;
+      kb[i] = (style << 8) | flags[off + i] | (depths && cls![k] === C.PAR ? (depths[k] + 1) << 5 : 0);
+    }
+    return kb;
   }
   function pushLine(val: EcLineVal, le: number) {
     const adornment = adornments?.get(le);

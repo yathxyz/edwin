@@ -43,6 +43,14 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
     go('+after'); return L.call('%worktree-apply-target', [L.intern(op)]);
   }
   const apply = (token: unknown, op: string, yes = true) => Ed.callWithEditorIO(L.intern('worktree-apply!'), [token, [L.intern(op)], yes]);
+  if (mode === 'gen') {
+    const shared = git('rev-parse', '--path-format=absolute', '--shared-index-path').trimEnd();
+    const key = await pick('stage'), bytes = fs.readFileSync(shared), altered = Buffer.from(bytes);
+    altered[altered.length - 1] ^= 1; fs.writeFileSync(shared, altered);
+    try { await assert.rejects(apply(key, 'stage'), /Git status changed/); }
+    finally { fs.writeFileSync(shared, bytes); }
+    assert.equal(git('show', ':a'), 'before\n', 'changing only the split base invalidated the selection');
+  }
   const status = await pick('stage');
   // The chosen path and every byte of its diff still match. Only a *different*
   // index entry has changed since the rows were issued.
@@ -90,4 +98,30 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   go('modified   a'); await assert.rejects(apply(restore, 'unstage')); assert.equal(git('show', ':a'), 'after\n');
   await apply(await pick('unstage'), 'unstage'); assert.equal(git('show', ':a'), 'before\n');
   assert.equal(fs.readFileSync(a, 'utf8'), 'after\n'); assert.equal(fs.existsSync(index + '.lock'), false);
+  // Successive edits to independent paths are allowed after our own exact
+  // install, without re-reading everybody's diffs between them.
+  await keys('g r');
+  await pick('stage'); await keys('s');
+  assert.equal(git('show', ':a'), 'after\n');
+  const unfoldOther = async () => {
+    if (!b.text.split('\n').includes('+three')) { go('modified   other…'); await keys('TAB'); }
+    go('+three');
+  };
+  await unfoldOther(); await keys('s');
+  assert.equal(git('show', ':other'), 'three\n');
+  // A third-party writer immediately after the final rename is not our
+  // successor receipt. The (unchanged) other row must still reject globally.
+  proc.gitIndex = async (...args: Parameters<typeof real>) => {
+    const receipt = await real(...args);
+    if (args[0] === 'install') { fs.writeFileSync(path.join(repo, 'third'), 'raced\n'); git('add', '--', 'third'); }
+    return receipt;
+  };
+  await pick('unstage'); await keys('u');
+  proc.gitIndex = real;
+  assert.equal(git('show', ':a'), 'before\n');
+  await unfoldOther();
+  const oldOther = L.call('%worktree-apply-target', [L.intern('unstage')]);
+  await assert.rejects(apply(oldOther, 'unstage'), /Git status changed/);
+  assert.equal(git('show', ':third'), 'raced\n');
+  assert.equal(git('show', ':other'), 'three\n');
 });

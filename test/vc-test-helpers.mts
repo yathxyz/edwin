@@ -37,7 +37,8 @@ export function installVcPathIdentities(files: Edwin, Ed: Edwin, language?: Edwi
   tree.entry = (p: string) => {
     const e = original(p); if (!e) return null;
     const s = fs.lstatSync(p, stats); if (!s) return null;
-    const target = s.isSymbolicLink() ? fs.statSync(p, stats) : s;
+    if (!s.isSymbolicLink()) return { ...e, revision: revision(s) };
+    const target = fs.statSync(p, stats);
     return { ...e, revision: revision(s), referent: target && revision(target) };
   };
   function withDir<T>(p: string, fn: (fd: number, dir: fs.BigIntStats) => T) {

@@ -4,7 +4,8 @@
 (function () {
 'use strict';
 const { Ed, Vc, L } = globalThis;
-interface Scope extends VcWorktreeScope { forks?: Set<() => void> }
+interface Directories { users: number; revoked?: boolean; valid(): boolean; release(): void }
+interface Scope extends VcWorktreeScope { dirs: Directories; forks?: Set<() => void> }
 const scopes = new WeakMap<VcRepo, Scope>();
 Vc.worktreeScopeOf = r => scopes.get(r);
 const join = (a: string, b: string) => b.startsWith('/') ? b : (a === '/' ? a : a + '/') + b;
@@ -16,10 +17,12 @@ Ed.worktreeGitDir = r => {
   return s.gitDir ?? L.signal('user-error', 'Not an opened Git worktree');
 };
 
-// Each request supervises only its own children. Closing the owner of the pinned directories
-// also stops every borrower before releasing those descriptors.
-function issue(r: VcRepo, cwd: EdCheckedCwd, gitDir: string | undefined, onClose: EdRegisterCancel,
-               parent?: Scope, valid?: () => boolean, release?: () => void) {
+// A request owns its processes, never the processes of a different opening.
+// Independent refreshes can retain the same checked descriptors. A cursor
+// fork, by contrast, must stop when its opening is closed.
+function issue(r: VcRepo, cwd: EdCheckedCwd, gitDir: string | undefined, dirs: Directories,
+               onClose: EdRegisterCancel, parent?: Scope) {
+  if (!parent) ++dirs.users;
   const children = new Set<EdProc>();
   let closed = false;
   const close = () => {
@@ -27,12 +30,13 @@ function issue(r: VcRepo, cwd: EdCheckedCwd, gitDir: string | undefined, onClose
     closed = true; parent?.forks?.delete(close);
     if (scope.forks) for (const stop of scope.forks) stop();
     for (const p of children) p.kill('KILL');
-    children.clear(); release?.();
+    children.clear();
+    if (!parent && !--dirs.users) dirs.release();
   };
-  const scope: Scope = { cwd, gitDir, children, get closed() { return closed; }, check() {
+  const scope: Scope = { cwd, gitDir, dirs, children, get closed() { return closed; }, check() {
     if (closed) return stale();
-    parent?.check();
-    if (valid && !valid()) { close(); stale(); }
+    if (parent) parent.check();
+    else if (dirs.revoked || !dirs.valid()) { dirs.revoked = true; close(); stale(); }
   } };
   scopes.set(r, scope);
   if (parent) (parent.forks ??= new Set()).add(close);
@@ -41,13 +45,15 @@ function issue(r: VcRepo, cwd: EdCheckedCwd, gitDir: string | undefined, onClose
 }
 Ed.forkWorktreeRepo = (r, onClose) => {
   const parent = issued(r); if (parent.closed) return stale();
-  return issue(Object.freeze({ vcs: r.vcs, root: r.root }), parent.cwd, parent.gitDir, onClose, parent);
+  return issue(Object.freeze({ vcs: r.vcs, root: r.root }), parent.cwd, parent.gitDir, parent.dirs, onClose, parent);
 };
 
-Ed.openWorktreeRepo = async (dir, backend, onClose) => {
+Ed.openWorktreeRepo = async (dir, backend, onClose, previous) => {
   const refused = Ed.proc.refusal(); if (refused) return L.signal('process-error', refused);
   const files = Ed.host.files, tree = files?.tree, proc = Ed.host.proc!;
   const remote = (p: string) => p.startsWith('/ssh:') || Ed.hooks.remoteFiles?.isPath(p);
+  const old = previous && issued(previous);
+  old?.check(); // Refuse the replaced origin before inspecting a directory under its spelling.
   // Use the ordinary discovery rule: requesting jj must not skip an intervening Git repo.
   const found = dir && dir.length <= 4096 && !remote(dir) && Vc.repo(dir, backend === 'git' ? 'git' : undefined);
   if (!found || backend === 'jj' && found.vcs !== 'jj') {
@@ -55,6 +61,8 @@ Ed.openWorktreeRepo = async (dir, backend, onClose) => {
     return L.signal('user-error', `Not in a ${kind}: ${dir || 'no directory'}`);
   }
   if (!files || !tree || !proc.openCwd) return L.signal('process-error', 'A checked worktree directory is required');
+  if (old && previous && found.root === previous.root && found.vcs === previous.vcs)
+    return issue(Object.freeze({ vcs: found.vcs, root: found.root }), old.cwd, old.gitDir, old.dirs, onClose);
   const pins: EdCheckedCwd[] = [], checks: (() => boolean)[] = [];
   const dirs = new Map<string, EdCheckedCwd>();
   const release = () => {
@@ -155,7 +163,7 @@ Ed.openWorktreeRepo = async (dir, backend, onClose) => {
         gitAdmin(git, git.slice(0, git.lastIndexOf('/')) || '/');
       } else absent(marker); // non-Git store
     }
-    return issue(r, cwd, gitDir, onClose, undefined, valid, release);
+    return issue(r, cwd, gitDir, { users: 0, valid, release }, onClose);
   } catch (e) { release(); throw e; }
 };
 })();

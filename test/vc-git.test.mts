@@ -486,26 +486,91 @@ test('a revision diff of many short lines is shown with a limit note instead of 
 });
 
 test('a later file page captures its own patch, and an incomplete heading never stages undisplayed files', async () => {
-  const dir = mkdir('file-pages'), files = Array.from({ length: 65 }, (_, i) => path.join(dir, `p${String(i).padStart(2, '0')}`));
+  const dir = mkdir('file-pages'), sub = path.join(dir, 'src'), files = Array.from({ length: 65 }, (_, i) => path.join(sub, `p${String(i).padStart(2, '0')}`));
   git(dir, 'init', '-q', '-b', 'main');
   for (const p of files) write(p, 'base\n');
   git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base');
   for (const p of files) write(p, 'pending\n');
-  from(files[0]); await keys('SPC g G');
-  assert.ok(lines().includes('modified   p63…'));
-  assert.ok(!lines().includes('modified   p64…'));
+  const tree = host.files.tree, entry = tree.entry, probes = new Map<string, number>();
+  const count = (p: string) => probes.get(p) ?? 0;
+  const begin = proc.calls.length;
+  from(files[0]);
+  tree.entry = (p: string) => { probes.set(p, count(p) + 1); return entry(p); };
+  try { await keys('SPC g G'); } finally { tree.entry = entry; }
+  assert.ok(lines().includes('modified   src/p63…'));
+  assert.ok(!lines().includes('modified   src/p64…'));
+  assert.equal(count(files[64]), 0, 'an unpublished file has no leaf probes');
+  assert.ok(count(sub) > 0 && count(sub) < 64, 'the shared ancestor is fenced per batch, not per file');
+  const open = proc.calls.slice(begin);
+  assert.equal(open.filter(c => c.argv.includes('diff')).length, 1, 'one diff regardless of how many layout chunks the first page took');
+  assert.ok(!open.some(c => c.argv.includes(':(literal)src/p64') || c.argv.includes('grep')));
   goTo('Unstaged changes (65)'); await keys('s');
   assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
   write(files[64], 'read on the next page\n');
+  const next = proc.calls.length;
   await keys('+');
-  goTo('modified   p64…'); await keys('TAB');
+  const later = proc.calls.slice(next);
+  assert.ok(!later.some(c => c.argv.includes('status')), 'next page does not reacquire the inventory');
+  assert.deepEqual(later.filter(c => c.argv.includes('diff')).map(c => c.argv.slice(c.argv.indexOf('--') + 1)), [[':(literal)src/p64']]);
+  goTo('modified   src/p64…'); await keys('TAB');
   assert.ok(lines().includes('+read on the next page'));
+  const refresh = proc.calls.length;
+  await keys('g r');
+  const diffs = proc.calls.slice(refresh).filter(c => c.argv.includes('diff'));
+  assert.equal(diffs.length, 1, 'a whole-display refresh batches both issued pages');
+  assert.equal(diffs[0].argv.filter(a => a.startsWith(':(literal)')).length, files.length);
   // Replacing a displayed file by byte-identical contents does not transfer its write witness.
-  goTo('modified   p64');
+  goTo('modified   src/p64');
   write(path.join(dir, 'replacement'), 'read on the next page\n'); fs.renameSync(path.join(dir, 'replacement'), files[64]);
   await keys('s');
   assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
   assert.match(lastMessage(), /changed|stale/i);
+});
+
+test('a replaced ancestor during the diff refuses publication even if the leaf and its parent survive', async () => {
+  const dir = mkdir('ancestor-race'), area = path.join(dir, 'area'), old = path.join(area, 'old'), next = path.join(area, 'next');
+  const p = path.join(old, 'inner', 'deep', 'file');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'before\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base'); write(p, 'after\n');
+  fs.mkdirSync(next);
+  const origin = from(p), spawn = proc.spawn;
+  proc.spawn = (args, opts, on) => spawn(args, opts, !args.includes('diff') ? on : (kind, data) => {
+    if (kind === 'exit') {
+      fs.renameSync(path.join(old, 'inner'), path.join(next, 'inner'));
+      fs.renameSync(old, path.join(area, 'away')); fs.renameSync(next, old);
+    }
+    on(kind, data);
+  });
+  try {
+    assert.match(await errorOf(Ed.callWithEditorIO(ed.L.get('git-status'), [])) ?? '', /changed|stale/i);
+    assert.equal(E.current, origin);
+    assert.equal(Ed.getBuffer('*git-status: ancestor-race*'), null);
+  } finally { proc.spawn = spawn; }
+});
+
+test('one status header needs no index or inventory, and a cursor cannot be upgraded to a display request', async () => {
+  const dir = mkdir('header-only'), p = path.join(dir, 'work');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'base\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'opening commit');
+  write(p, 'unstaged\n'); from(p);
+  const gitSym = ed.L.intern('git'), kind = ed.L.intern('status');
+  const o = ed.L.call('%worktree-origin', [gitSym, kind, false]);
+  const r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [o, gitSym]);
+  try {
+    assert.throws(() => ed.L.call('worktree-snapshot', [r, kind, [ed.L.intern('display')]]));
+    const stream = ed.L.call('worktree-snapshot', [r, kind, false]);
+    const n = proc.calls.length, index = proc.gitIndex; let probes = 0;
+    proc.gitIndex = (...args) => { probes++; return index(...args); };
+    try {
+      const [[row], continuation] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+      assert.equal(continuation, stream);
+      assert.deepEqual(row[2], [ed.L.intern('branch'), 'Head:', 'main', 'opening commit']);
+      assert.equal(probes, 0);
+      assert.ok(!proc.calls.slice(n).some(c => c.argv.some(a => ['status', 'grep', 'diff', 'ls-files', '--shared-index-path'].includes(a))));
+      git(dir, 'commit', '-qam', 'later');
+      await assert.rejects(Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]), /stale/i);
+    } finally { proc.gitIndex = index; }
+  } finally { ed.L.call('%worktree-release-origin!', [o]); }
 });
 
 test('a formatter cannot move a displayed action to a different file or reuse edited status text', async () => {

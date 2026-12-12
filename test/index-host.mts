@@ -60,9 +60,12 @@ export function gitIndexHost() {
     let installed = false;
     try {
       if (op === 'install') {
-        await tx.lock.writeFile((await read(tx.candidate)).bytes); await tx.lock.sync();
+        const candidate = await read(tx.candidate);
+        await tx.lock.writeFile(candidate.bytes); await tx.lock.sync();
         if ((await version(tx.index, tx.rev.split('|')[1] ?? '')).rev !== tx.rev || !await locked(tx)) throw stale();
         await rename(tx.index + '.lock', tx.index); installed = true;
+        const dir = await lstat(path.dirname(tx.index), { bigint: true }), st = await tx.lock.stat({ bigint: true });
+        return `${dir.dev}:${dir.ino}:${st.dev}:${st.ino}:${st.ctimeNs}:${candidate.rev.slice(candidate.rev.lastIndexOf(':') + 1)}`;
       }
       return null;
     } finally { await close(tx, installed); }

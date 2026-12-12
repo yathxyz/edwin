@@ -10,8 +10,11 @@ interface EdIndexPick {
   operation: EdIndexOperation; repo: VcRepo; origin: EdBuffer; frame: EdFrameState; win: EdWindow;
   path: string; revision: string; diffRevision: string; file: VcDiffFile; hunk?: number;
   check(): void; verify(repo?: VcRepo): Promise<void>; patch(): string | null;
+  installed?(fileRevision: string | null): void;
 }
 interface EdApi {
-  worktreeIndexRevision(repo: VcRepo): Promise<string | null>;
+  worktreeIndexFileRevision(repo: VcRepo): Promise<string | null>;
+  worktreeIndexRevision(repo: VcRepo, shared?: { before: string | null; path?: string }): Promise<string | null>;
+  worktreeIndexMatches(repo: VcRepo, expected: string | null): Promise<boolean>;
   issueWorktreeApply(pick: EdIndexPick): SchemeValue;
 }

@@ -12,13 +12,16 @@ interface EdWorktreeContext {
   cancel(): void;
 }
 interface EdWorktreeSource extends EdViewSource {
+  /** Synchronously decode private bytes from an already verified reply. No I/O,
+   * callbacks, or publication. Return undefined if the next page needs a source read. */
+  readBuffered?(limit: number, ms: number): { rows: EdViewRow[]; done: boolean } | undefined;
   /** Even rows split off by the host byte cap must have reached Scheme. */
   requireExhausted?: boolean;
   publish?(...args: SchemeValue[]): EdBuffer;
 }
 type EdWorktreeProvider = (ctx: EdWorktreeContext, filter: SchemeValue) => EdWorktreeSource;
 interface EdApi {
-  openWorktreeRepo(dir: string, backend: EdWorktreeBackend, onClose: EdRegisterCancel): Promise<VcRepo>;
+  openWorktreeRepo(dir: string, backend: EdWorktreeBackend, onClose: EdRegisterCancel, previous?: VcRepo): Promise<VcRepo>;
   forkWorktreeRepo(repo: VcRepo, onClose: EdRegisterCancel): VcRepo;
   checkWorktreeRepo(repo: VcRepo): void;
   worktreeGitDir(repo: VcRepo): string;

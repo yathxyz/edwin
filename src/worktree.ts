@@ -148,7 +148,6 @@ opening.gen = function* (args) {
   L.S.threadState!.viewFrame = o.frame;
   const admit = async () => {
     check(r);
-    if (o.from) Ed.checkWorktreeRepo(o.from);
     let dir = o.vcs?.root ?? o.from?.root ?? Ed.compile.directory(o.b);
     if (o.kind === 'blame' && !o.vcs && !o.from && o.file && !o.shared && o.files &&
         !Ed.hooks.remoteFiles?.isPath(o.file) && !o.file.startsWith('/ssh:')) {
@@ -157,7 +156,7 @@ opening.gen = function* (args) {
     }
     if (!dir) return fail(backend === 'jj' ? 'Not in a jj workspace: no directory' :
       `Not in a ${backend === 'auto' ? '' : 'git '}repository: no directory`);
-    const repo = await Ed.openWorktreeRepo(dir, backend, r.pins.add);
+    const repo = await Ed.openWorktreeRepo(dir, backend, r.pins.add, o.from);
     check(r);
     if (o.from) Ed.checkWorktreeRepo(o.from);
     if (o.path !== undefined && (Ed.hooks.remoteFiles?.isPath(o.path) || o.files!.truename(o.path) !== repo.root) ||
@@ -217,7 +216,12 @@ Ed.worktreeView = (spec, owner) => {
   const source = factory(ctx, t.filter);
   const wrapper: EdViewSource = {
     valid: () => !closed && current(r) && (!source.valid || source.valid()),
-    async read(limit, ms) { ctx.check(); const page = await source.read(limit, ms); ctx.check(); return page; },
+    async read(limit, ms) {
+      let page = source.readBuffered?.(limit, ms);
+      if (!page) { ctx.check(); page = await source.read(limit, ms); }
+      ctx.check(); // An immutable cached reply still needs a live repository to escape.
+      return page;
+    },
     close() { closed = true; try { source.close(); } finally { for (const f of stops) f(); stops.clear(); retire(r); } },
   };
   sources.set(wrapper, { r, source }); return wrapper;

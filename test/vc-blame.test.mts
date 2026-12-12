@@ -140,7 +140,7 @@ test('SPC g b blames the file beside it, in the background: a line for each of i
   assert.equal(lineNo(), 3);
   /* The checked file contents, never reopened by git; hooks, textconv and ignore-revs disabled. */
   const c = blames().at(-1)!;
-  assert.deepEqual(tail(c.argv), ['blame', '--no-textconv', '--no-ignore-revs-file', '--porcelain', '-L', '1,+257', '--contents', '-', '--', 'f.txt']);
+  assert.deepEqual(tail(c.argv), ['blame', '--no-textconv', '--no-ignore-revs-file', '--porcelain', '--contents', '-', '--', 'f.txt']);
   assert.ok(c.argv.includes('core.hooksPath=/dev/null'));
   /* faces: the hash, then the author and day dim, the text plain */
   const cls = classes(b, 2), head = `${s8(C2)} ${BART} 2026-02-03`;
@@ -433,6 +433,31 @@ test('a late blame reply cannot install rows for an earlier source revision', { 
     assert.match(lastMessage(), /Stale blamed file/);
     assert.equal(E.current.gitView.rows[0].show, undefined);
   } finally { stop(); proc.spawn = spawn; t.signal.removeEventListener('abort', stop); }
+});
+
+test('a multi-page display checks HEAD and the path’s index stages around one blame of the opened bytes', async () => {
+  const file = path.join(hist, 'pages.txt');
+  write(file, 'original\n'.repeat(384)); const oid = commitAs(hist, 'Test', '2026-07-03T00:00:00Z', 'many lines');
+  visit(file); const start = proc.calls.length;
+  await keys('SPC g b'); await settled();
+  const calls = proc.calls.slice(start).map(c => c.argv);
+  assert.equal(calls.filter(a => a.includes('blame')).length, 1);
+  assert.equal(E.current.gitView.rows.length, 384);
+  assert.ok(E.current.gitView.rows.every((row: { show: string }) => row.show === oid));
+  // Change only the staged bytes while Git is running; nothing from that snapshot may be published.
+  const spawn = proc.spawn;
+  proc.spawn = (args, opts, on) => {
+    if (args.includes('blame')) {
+      const staged = git(hist, 'hash-object', '-w', 'f.txt').trim();
+      git(hist, 'update-index', '--cacheinfo', '100644,' + staged + ',pages.txt');
+    }
+    return spawn(args, opts, on);
+  };
+  try {
+    await keys('g r'); await settled();
+    assert.match(lastMessage(), /HEAD or the index changed during blame/);
+    assert.match(lines().at(-1)!, /the blame could not be read/);
+  } finally { proc.spawn = spawn; }
 });
 
 test('a direct blame cursor bounds the Git line range and rejects later pages after the source changes', async () => {

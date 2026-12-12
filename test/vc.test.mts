@@ -325,6 +325,26 @@ test('forked worktree reads share the original pin, but cancelling one does not 
   } finally { closeA(); closeB(); closeRoot(); }
 });
 
+test('refresh reuses the issued directory identity but owns a separate process lifetime', async () => {
+  const dir = mkdir('scoped-refresh');
+  direct(dir, 'git', 'init', '-q');
+  const releases: (() => void)[] = [], hold = (f: () => void) => releases.push(f);
+  const r = await Ed.openWorktreeRepo(dir, 'git', hold);
+  try {
+    const refreshed = await Ed.openWorktreeRepo(dir, 'auto', hold, r);
+    assert.equal(Vc.worktreeScopeOf(refreshed).cwd, Vc.worktreeScopeOf(r).cwd);
+    const read = Vc.run(refreshed, ['status', '--porcelain'], T);
+    releases[0]();
+    assert.equal((await read).code, 0, 'closing the old view does not kill the new request');
+    // Same root, newly colocated jj workspace: ordinary auto discovery still wins.
+    direct(dir, 'jj', 'git', 'init', '--colocate');
+    assert.equal((await Ed.openWorktreeRepo(dir, 'auto', hold, refreshed)).vcs, 'jj');
+    fs.renameSync(path.join(dir, '.git'), path.join(dir, 'old-admin'));
+    direct(dir, 'git', 'init', '-q');
+    await assert.rejects(Ed.openWorktreeRepo(dir, 'git', hold, refreshed), (e: unknown) => /repository identity changed/.test(Ed.errorText(e)));
+  } finally { for (const close of releases) close(); }
+});
+
 test('a late successful Git result is refused after the repository that supplied it has been replaced', async () => {
   const dir = mkdir('scoped-late'), admin = path.join(dir, '.git');
   direct(dir, 'git', 'init', '-q');
@@ -416,6 +436,22 @@ test('only git and jj run, and nothing that undoes the hardening', async () => {
   /* after `--`, they are paths */
   const r = await Vc.run(g, ['log', '--format=%s', '--', '--ext-diff'], T);
   assert.equal(r.code, 0, r.err);
+});
+
+test('one pinned read batch checks Git configuration once; a later batch rechecks it', async () => {
+  const dir = mkdir('batched'), outside = mkdir('different-worktree');
+  direct(dir, 'git', 'init', '-q');
+  let release!: () => void;
+  const r = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { release = f; });
+  try {
+    const n = proc.calls.length;
+    const replies = await Promise.all([Vc.run(r, ['ls-files'], T), Vc.run(r, ['diff'], T)]);
+    assert.ok(replies.every(x => x.code === 0));
+    assert.equal(callsSince(n).filter(c => c.argv.includes('config')).length, 1);
+    direct(dir, 'git', 'config', 'core.worktree', outside);
+    await assert.rejects(Vc.run(r, ['ls-files'], T), (e: unknown) => /effective worktree does not match/.test(Ed.errorText(e)));
+    assert.equal(callsSince(n).filter(c => c.argv.includes('ls-files')).length, 1, 'no read of the substituted worktree');
+  } finally { release(); }
 });
 
 test('a repository whose own configuration names programs runs none of them through status, diff, log and show', async () => {

@@ -2,23 +2,18 @@
 ;;; bounded pulls run in the background. The final count describes the complete
 ;;; page, not a way to name a file, choose a commit, or manufacture a row.
 ;; Layout can set punctuation, column widths and faces, never row contents.
-(define (worktree--history-width kind rows width)
-  (if (eq? kind 'log) 0
-      (let loop ((i 0) (w width))
-        (if (or (= w 20) (= i (vector-length rows))) w
-            (loop (+ i 1) (max w (min 20 (string-length (vector-ref (vector-ref (vector-ref rows i) 2) 0)))))))))
-(define (worktree--history-layout width) (vector 5 3 2 " " "  " "(" ")" width))
+;; Blame shrinks the author column to the longest issued name, up to this width.
+(define (worktree--history-layout) (vector 5 3 2 " " "  " "(" ")" 20))
 (define (worktree--history-pull origin kind filter)
   (worktree--with-repo origin 'git
                        (lambda (repo)
                          (worktree--with-stream origin repo kind filter
                                                 (lambda (stream)
-                                                  (let loop ((count 0) (width 0))
+                                                  (let loop ((count 0))
                                                     (let* ((page (view-stream-next stream 64 4))
-                                                           (rows (vector-ref page 0)) (end (+ count (vector-length rows)))
-                                                           (w (worktree--history-width kind rows width)))
-                                                      (if (vector-ref page 1) (loop end w)
-                                                          (%worktree-publish! origin repo stream end (worktree--history-layout w))))))))))
+                                                           (end (+ count (vector-length (vector-ref page 0)))))
+                                                      (if (vector-ref page 1) (loop end)
+                                                          (%worktree-publish! origin repo stream end)))))))))
 (define (worktree--history-refresh)
   (%git-history-start! (if (eq? (major-mode) 'git-log-mode) 'log 'blame) 'refresh))
 (define (worktree--history-open request kind auto?)

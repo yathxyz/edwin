@@ -62,5 +62,16 @@ for (const mode of ['direct', 'gen'] as const) test(`worktree request, stream an
     assert.equal((await Ed.callWithEditorIO(L.intern('view-stream-next'), [two, 1, 4]))[0][0][2], 'issued');
     L.call('worktree-close!', [handle]); assert.equal(closed, 2); assert.equal(releases, 4);
     await assert.rejects(Ed.callWithEditorIO(L.intern('view-stream-next'), [two, 1, 4]));
+    Ed.worktreeProviders['git:status'] = () => {
+      let captured = false;
+      return { read: async () => { captured = true; return { rows: [['a', 1, 'source']], done: false }; },
+        readBuffered: () => captured ? { rows: [['b', 1, 'buffered']], done: false } : undefined,
+        close() {} };
+    };
+    const cached = await open(), pull = () => Ed.callWithEditorIO(L.intern('view-stream-next'), [cached.s, 1, 4]);
+    assert.equal((await pull())[0][0][2], 'source');
+    assert.equal((await pull())[0][0][2], 'buffered');
+    Ed.checkWorktreeRepo = () => { throw new Error('repository replaced'); };
+    await assert.rejects(pull(), /repository replaced/, 'a cached reply must not outlive repository revocation');
   } finally { finish.resolve(); b.destroy(); a.destroy(); }
 });

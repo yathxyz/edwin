@@ -366,6 +366,30 @@ fn restored_editor_publishes_checked_git_status() {
 }
 
 #[test]
+fn restored_editor_blames_the_opened_regular_file() {
+    let d = workdir("scheme-blame");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(&d)
+            .env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", &d)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=BlameAuthor", "-c", "user.email=blame@example.invalid"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    git(&["init", "-q"]);
+    std::fs::write(d.join("tracked.txt"), "a regular file\n").unwrap();
+    git(&["add", "--", "tracked.txt"]);
+    git(&["commit", "-qm", "Blamed revision"]);
+    let oid = git(&["rev-parse", "HEAD"]);
+    let mut t = Pty::spawn(&d, &["-nw", "tracked.txt"], &[]);
+    t.ready().keys_until(" gb", &oid[..8]);
+    t.wait_for(0, b"BlameAuthor");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn scheme_fold_hides_and_reveals_terminal_rows() {
     let d = workdir("scheme-fold");
     std::fs::write(d.join("view.txt"), "header\nsecret detail\nvisible\n").unwrap();

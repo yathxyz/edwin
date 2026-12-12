@@ -8,6 +8,8 @@ interface EdHistoryListing<T> {
   count: number;
   fetch(at: number, n: number): Promise<{ items: T[]; more: boolean }>;
   row(item: T, at: number): EdViewRow;
+  /** Build a private drawing before publication, yielding without exposing partial rows. */
+  prepare?(items: T[], more: boolean, style: EdHistoryLayout): Promise<void>;
   install?(items: T[], more: boolean, style: EdHistoryLayout): EdBuffer;
 }
 interface EdBlameInput {

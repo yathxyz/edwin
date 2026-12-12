@@ -131,6 +131,12 @@ fn hex_digest(digest: &[u8]) -> String {
 
 /// Stream comparisons so inspecting the current revision does not allocate another file-sized buffer.
 pub(crate) fn digest_file(file: &File, max_bytes: u64) -> io::Result<String> {
+    digest_copy(file, max_bytes, &mut io::sink())
+}
+
+/// When the caller also needs a private copy, authenticate exactly the bytes
+/// written without a second file-sized read or a file-sized allocation.
+pub(crate) fn digest_copy(file: &File, max_bytes: u64, copy: &mut impl Write) -> io::Result<String> {
     let too_large = || Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes"));
     if file.metadata()?.len() > max_bytes {
         return Err(too_large());
@@ -148,6 +154,7 @@ pub(crate) fn digest_file(file: &File, max_bytes: u64) -> io::Result<String> {
         if read.limit() == 0 {
             return Err(too_large());
         }
+        copy.write_all(&buf[..len])?;
         hash.update(&buf[..len]);
     }
     Ok(hex_digest(&hash.finalize()))

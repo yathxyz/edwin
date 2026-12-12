@@ -19,18 +19,32 @@ function current(s: Selection) {
   Ed.withCommandFrame(p.frame, p.check);
   Ed.worktreeGitDir(p.repo); // validate the held repository, not a fresh pathname lookup
 }
-Ed.worktreeIndexRevision = async repo => {
+async function probe(repo: VcRepo, base: string) {
   allowed(); const dir = Ed.worktreeGitDir(repo), io = Ed.host.proc?.gitIndex;
   if (!io) return null;
-  // The split index references a separate shared base. Git supplies its name;
-  // the native worker hashes that immutable base too, both now and under lock.
-  const x = await Vc.run(repo, ['rev-parse', '--path-format=absolute', '--shared-index-path'], { timeout: 5000, maxBytes: 8192 });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return null;
-  const shared = x.out.replace(/\n$/, '');
-  const base = shared.startsWith(dir + '/') ? shared.slice(dir.length + 1) : '';
-  if (shared && !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) return null;
-  // Refusing a special/oversize index must not prevent a read-only status.
+  // An unverifiable index may still be displayed, never used to approve a write.
   try { return await io('revision', dir, base); } catch { return null; }
+}
+Ed.worktreeIndexFileRevision = repo => probe(repo, '');
+Ed.worktreeIndexRevision = async (repo, observed) => {
+  allowed(); const dir = Ed.worktreeGitDir(repo), before = observed ? observed.before : await Ed.worktreeIndexFileRevision(repo);
+  if (!before) return null;
+  let shared = observed?.path;
+  if (shared === undefined) {
+    const x = await Vc.run(repo, ['rev-parse', '--path-format=absolute', '--shared-index-path'], { timeout: 5000, maxBytes: 8192 });
+    if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return null;
+    shared = x.out.replace(/\n$/, '');
+  }
+  const base = shared.startsWith(dir + '/') ? shared.slice(dir.length + 1) : '';
+  if (shared && (before === 'absent' || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base))) return null;
+  // Bind Git's split-base name to these exact index bytes. Later compares can
+  // hash the witnessed base directly, without rediscovering it with a child.
+  const after = await probe(repo, base);
+  return after && after.split('|', 1)[0] === before ? after : null;
+};
+Ed.worktreeIndexMatches = async (repo, expected) => {
+  if (!expected) return (await Ed.worktreeIndexRevision(repo)) === null;
+  return await probe(repo, expected.split('|')[1] ?? '') === expected;
 };
 Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, started: false, cancelled: false }); return key; };
 Ed.isWorktreeApplyTarget = v => { const s = v instanceof Pick && picks.get(v); return !!s && !s.cancelled; };
@@ -80,8 +94,10 @@ Ed.applyWorktree = async (value, operations, consent) => {
     catch (e) { return refuse(`Git index not installed: ${Ed.errorText(e)} (Git may have prepared objects)`); }
     const installing = candidate!; candidate = null; // install consumes the private transaction, even on failure
     s.dispatched = true;
-    try { await io('install', installing, ''); }
+    let installed: string | null;
+    try { installed = await io('install', installing, ''); }
     catch (e) { return refuse(`Git index installation not confirmed: ${Ed.errorText(e)}`); }
+    p.installed?.(installed);
     if (s.cancelled) Ed.message('Git index installation finished after the quit request');
     return true;
   } catch (e) {
@@ -105,7 +121,7 @@ Ed.applyWorktree = async (value, operations, consent) => {
     async read(limit, ms) {
       ctx.check(); current(s);
       if (first) {
-        await p.verify(ctx.repo); if (await Ed.worktreeIndexRevision(ctx.repo) !== p.revision) stale();
+        await p.verify(ctx.repo); if (!await Ed.worktreeIndexMatches(ctx.repo, p.revision)) stale();
         ctx.check(); current(s); first = false;
       }
       if (closed) return { rows: [], done: true };
