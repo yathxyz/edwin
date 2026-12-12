@@ -1,10 +1,16 @@
 type EdLifecycleOp = 'save' | 'revert' | 'rename' | 'close' | 'visit';
+type EdLifecycleReview = (prompt: string, check: () => void, cancel: EdPromptCancel) => Promise<boolean>;
+interface EdHooks {
+  /** Pin the calling frame once, including for follow-up questions after I/O. */
+  captureLifecycleReview?(): EdLifecycleReview;
+}
 interface EdLifecycleContext {
   readonly interactive: boolean;
   readonly command?: string;
   readonly origin: EdBuffer;
   readonly selectedPath?: string;
   readonly prefix: boolean;
+  readonly review?: EdLifecycleReview;
   forBuffer(buffer: EdBuffer): EdLifecycleContext;
   /** Validate the issued buffer, origin, backend, permission and dirty generation. */
   check(): void;

@@ -59,7 +59,8 @@ type SyncOut = { t: string; [k: string]: unknown };
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
 type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
 type TangleLease = (plan?: { source?: unknown; incarnation?: unknown; ver?: unknown }) => boolean;
-type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number; tangle?: TangleLease };
+type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number;
+  tangle?: TangleLease; lifecycleOrigin?: () => boolean };
 /* an undo group (R6.15), a batch queued and in flight, and a sequenced batch of b.hist */
 type SyncUndo = { g: string | number; of?: string | number; ofCid?: string | null };
 type SyncBatch = { ops: EdOTOp[]; undo: SyncUndo };
@@ -283,7 +284,7 @@ function connect() {
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true, saveAs: true,
-      tangleReview: true, historyReadCancel: true, historyRestoreCancel: true,
+      tangleReview: true, lifecycleReview: true, historyReadCancel: true, historyRestoreCancel: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -1578,10 +1579,12 @@ function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tang
   const bid = typeof buf === 'string' ? buf : buf?.shared ? buf.id : buf !== null && !live && E.current?.shared ? E.current.id : undefined;
   if (bid) m.buf = bid;
   if (!tangle && (cmd === 'babel-tangle' || form !== undefined)) tangle = pinTangle(frame);
+  const shown = E.sel?.buffer, ver = shown?.ver, currentWindow = shown && frame === E.frame ? Ed.captureListWindow(shown) : undefined;
+  const lifecycleOrigin = currentWindow && (() => currentWindow() && Ed.bufferLive(shown!) && shown!.ver === ver);
   return new Promise(resolve => {
     if (live) sync.liveRid = rid;
     const request = { resolve: cancel ? (reply: SyncReply) => { cancel.onCancel = null; resolve(reply); } : resolve,
-      frame, frameId, at: Date.now(), rid, live, inlineEpoch, tangle };
+      frame, frameId, at: Date.now(), rid, live, inlineEpoch, tangle, lifecycleOrigin };
     sync.calls.set(rid, request);
     if (cancel) cancel.onCancel = () => {
       if (sync.calls.get(rid) === request) send({ t: 'interrupt', rid, frame: frameId });
@@ -1959,9 +1962,10 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
     pumpAsks();
     return false;
   }
-  // An export is a review of the note/window the user actually invoked, not permission
-  // to switch back to another frame later and solicit a key there.
-  if (a.kind !== 'tangle-review' && a.frame && E.frame !== a.frame) Ed.selectFrame(a.frame);
+  // A review is bound to the invoking window. Do not select another frame
+  // later to solicit consent there.
+  const reviewing = a.kind === 'tangle-review' || a.kind === 'lifecycle-review';
+  if (!reviewing && a.frame && E.frame !== a.frame) Ed.selectFrame(a.frame);
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
   sync.activeAsk = { rid: a.rid, cancel };
   let value: unknown, quit = false;
@@ -1990,6 +1994,19 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
         }
         break;
       }
+      case 'lifecycle-review': {
+        const request = sync.calls.get(a.rid), receipt = a.init;
+        const check = () => {
+          if (sync.calls.get(a.rid) !== request || !request?.lifecycleOrigin?.())
+            signal('user-error', 'The lifecycle request or its original window changed');
+        };
+        check();
+        if (typeof receipt !== 'string' || !receipt) signal('user-error', 'No lifecycle review receipt');
+        const approved = await Ed.yesOrNo(a.prompt, check, true, cancel);
+        check();
+        value = { receipt, approved };
+        break;
+      }
       case 'ai-launch': value = a.launch ? await reviewAiLaunch(a.launch, cancel) : false; break;
       case 'ai-tool':
       case 'ai-disclosure':
@@ -2005,7 +2022,7 @@ L.CMD('%sync-ask', '', '', 'Answer the next ask from edwind in the calling frame
     }
   } catch (e) {
     if (!L.isQuit(e)) {
-      if (a.kind === 'tangle-review' && !cancel.cancelled) answerAsk(a.rid, { quit: true });
+      if (reviewing && !cancel.cancelled) answerAsk(a.rid, { quit: true });
       throw e;
     }
     quit = true;

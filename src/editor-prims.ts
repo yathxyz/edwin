@@ -1127,7 +1127,7 @@ function closeDirty(b: EdBuffer) {
   return !b.excerpt && !b.excerptList && b.rope.length > 0 &&
     (b.modified || b.dirtyGeneration > 0 && !Ed.atSavedRevision(b));
 }
-type CloseContext = Pick<EdLifecycleContext, 'check' | 'onCancel'> & { mode: 'regular' | 'keyboard-discard' };
+type CloseContext = Pick<EdLifecycleContext, 'check' | 'onCancel' | 'review'> & { mode: 'regular' | 'keyboard-discard' };
 function checkedFileClose<R>(b: EdBuffer, file: string, ctx: CloseContext, asks: boolean, dirty: boolean,
   baseline: R | undefined, read: (hint?: R) => R | Promise<R>, change: (before: R, after: R) => string | false) {
   const label = Stack.displayPath(file), question = closeQuestion(b, dirty);
@@ -1140,7 +1140,8 @@ function checkedFileClose<R>(b: EdBuffer, file: string, ctx: CloseContext, asks:
   const review = (why: string, expected: R) => {
     const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
     ctx.onCancel(() => { cancel.cancelled = true; cancel.onCancel?.(); });
-    return Ed.yesOrNo(changedQuestion(why), ctx.check, true, cancel).then(yes => {
+    const question = changedQuestion(why);
+    return (ctx.review ? ctx.review(question, ctx.check, cancel) : Ed.yesOrNo(question, ctx.check, true, cancel)).then(yes => {
       if (!yes) return false;
       return inspect(expected, now => {
         if (change(expected, now)) return signal('file-error', `${label}: backing file changed again; buffer kept`);

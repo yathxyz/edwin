@@ -30,6 +30,7 @@ HTML = "HTML-only café fallback proof."
 ATTACHMENT = "fixture-payload.bin"
 PAYLOAD = b"\x00\x01\xff\x7f\x80\x00\r\n\xfe\xff"
 OUTBOUND_BODY = "Confirmed synthetic reply from Edwin."
+DISCARD_DRAFT = "Kill buffer “*notmuch draft*” and discard its unsaved changes? (y or n)"
 TIMEOUT = 20
 
 
@@ -355,9 +356,9 @@ def exercise_addresses(term, env):
     term.expect("A header-looking body line remains body while narrowed", "not in an accessible To, Cc or Bcc")
     term.evaluate("(widen)")
     term.keys("C-c", "C-k")
-    term.expect("Discard address fixture draft", "Discard this draft buffer?")
-    term.enter("yes")
-    term.expect("Returned to Hello", "*notmuch-hello*", absent=("Discard this draft buffer?",))
+    term.expect("Discard address fixture draft", DISCARD_DRAFT)
+    term.keys("y")
+    term.expect("Returned to Hello", "*notmuch-hello*", absent=(DISCARD_DRAFT,))
 
     term.mx("notmuch-address-lookup")
     term.expect("Lookup is available outside compose", "Look up address:")
@@ -555,10 +556,15 @@ def exercise(term, env, outbound):
     if term.client:
         revoke_pending_transport(term, outbound)
     term.keys("C-c", "C-k")
-    term.expect("Discard confirmation", "Discard this draft buffer?", "type yes")
-    term.enter("yes")
+    term.expect("Discard confirmation", DISCARD_DRAFT)
+    term.keys("n")
+    term.expect("Declining discard keeps the draft", "To: Reply Desk <reply-desk@example.invalid>",
+                absent=(DISCARD_DRAFT,))
+    term.keys("C-c", "C-k")
+    term.expect("Discard needs a new answer", DISCARD_DRAFT)
+    term.keys("y")
     term.expect("Discard switched back to Show without sending", SHOW, PLAIN,
-                absent=("Discard this draft buffer?",))
+                absent=(DISCARD_DRAFT,))
     require(not outbound.exists(), "Discarding the draft ran sendmail")
 
     term.row("Renée")

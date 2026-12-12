@@ -248,6 +248,7 @@ export class Client {
     if (kind === 'frame' && this.caps.reviewedSave === true) caps.reviewedSave = true;
     if (this.guardedEdits && this.caps.saveAs === true) caps.saveAs = true;
     if (kind === 'frame' && this.caps.reviewedRevert === true) caps.reviewedRevert = true;
+    if (kind === 'frame' && this.caps.lifecycleReview === true) caps.lifecycleReview = true;
     if ((kind === 'frame' || kind === 'cli') && this.caps.tangleReview === true) caps.tangleReview = true;
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;

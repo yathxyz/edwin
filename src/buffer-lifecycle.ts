@@ -214,6 +214,7 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
   };
   const ctx: EdLifecycleContext = { interactive: !!issue, origin: issue?.origin ?? E.current, command: issue && L.cmdName(issue.def),
     selectedPath: issue?.path, prefix: issue?.prefix ?? false, checkBinding, check() { checkBinding(); content(); },
+    review: Ed.hooks.captureLifecycleReview?.(),
     forBuffer(target) {
       checkBinding();
       const owner = identity(target), dirty = revision(target);
@@ -243,7 +244,8 @@ primitive('%buffer-lifecycle-answer', 'PLAN QUESTION', 'Read a fresh physical de
     t.ctx.check(); t.asking = true;
     const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
     t.ctx.onCancel(() => { cancel.cancelled = true; cancel.onCancel?.(); });
-    if (!await Ed.yesOrNo(q, t.ctx.check, true, cancel)) { t.release(true); return fail(`${t.label} ${t.operation === 'save' ? 'not saved' : 'unchanged'}`); }
+    const yes = await (t.ctx.review ? t.ctx.review(q, t.ctx.check, cancel) : Ed.yesOrNo(q, t.ctx.check, true, cancel));
+    if (!yes) { t.release(true); return fail(`${t.label} ${t.operation === 'save' ? 'not saved' : 'unchanged'}`); }
     t.ctx.check(); return t.answer = new Answer();
   } catch (e) { t.release(true); throw e; }
 });

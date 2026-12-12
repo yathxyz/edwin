@@ -17,10 +17,11 @@
 // second thread editing a held buffer first flushes the holder's pending edits as a batch, so the
 // history stays in rope order; such a holder may then see its positions move (recorded choice).
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLIENT_QUEUE_CAP, ProtoError } from './proto.mts';
+import { CLIENT_QUEUE_CAP, isObj, ProtoError } from './proto.mts';
 import { DEADLINE_FRAME_MS, DEADLINE_CLI_MS } from './session.mts';
 import { Aborted, jsonToScheme } from './scheme-values.mts';
 export { Aborted, jsonToScheme } from './scheme-values.mts';
@@ -68,7 +69,7 @@ export interface ThreadOptions {
   debugOnError?: boolean;
   evaluation?: boolean;
 }
-export interface PendingAsk { resolve: (v: unknown) => void; reject: (e: unknown) => void; kind: string }
+export interface PendingAsk { resolve: (v: unknown) => void; reject: (e: unknown) => void; kind: string; receipt?: string }
 /* A wait queue entry of a mutex or mailbox (install's awaitTurn). */
 export interface Waiter { wake: ((v: true) => void) | null }
 export interface MutexLike { name: string | null; owner: Thread | null; waiters: Waiter[] }
@@ -86,7 +87,7 @@ export const SLICE_MS = 5;
 export const COMMAND_BREAK_MS = 20;
 export const HOLD_MS = 250;
 export const CMD_TIMEOUT_DEFAULT_MS = 60000;
-export const ASK_KINDS = ['string', 'completing', 'y-or-n', 'yes-or-no', 'number', 'char'];
+export const ASK_KINDS = ['string', 'completing', 'y-or-n', 'yes-or-no', 'number', 'char', 'lifecycle-review'];
 // Budget both the text (up to six escaped JSON bytes per UTF-16 code unit)
 // and a frame envelope (including the escaped 64-byte rid) per write.
 const LIVE_OUTPUT_BYTES = CLIENT_QUEUE_CAP / 2;
@@ -561,14 +562,44 @@ export class Scheduler {
     try { return yield new S.Block(p, 'an answer'); }
     finally { t.ask = null; }
   }
+  async lifecycleReview(t: Thread | null, prompt: string, check: () => void,
+      cancel: { cancelled: boolean; onCancel: (() => void) | null }): Promise<boolean> {
+    const S = this.S, client = t?.client, frame = t?.frame;
+    if (!t?.alive || t.ts.unwinding || t.rid === null || !client || client.closed || !frame || frame.closed ||
+        client.kind !== 'frame' || client.caps.lifecycleReview !== true)
+      throw new S.SchemeError('user-error', 'This operation needs an attached frame that supports lifecycle review', []);
+    if (t.ask) throw new S.SchemeError('error', 'Command attempted to use minibuffer while in minibuffer', []);
+    check();
+    if (cancel.cancelled) return false;
+    const receipt = randomUUID(), { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const ask: PendingAsk = { kind: 'lifecycle-review', receipt, resolve, reject };
+    t.ask = ask;
+    cancel.onCancel = () => resolve(false);
+    client.send({ t: 'ask', rid: t.rid, kind: ask.kind, prompt, init: receipt });
+    try {
+      const answer = await promise;
+      if (cancel.cancelled || !t.alive || frame.closed || client.closed) return false;
+      check();
+      return answer === true;
+    } finally {
+      cancel.onCancel = null;
+      if (t.ask === ask) t.ask = null;
+    }
+  }
   onAnswer(client: Client, msg: WireMessage): void {
     const S = this.S;
     const t = this.threadOfCall(client, msg.rid);
     if (!t || !t.ask || t.frame && (t.frame.closed || msg.frame !== t.frame.id)) return;
     if (msg.quit === true && t.evaluation && t.interrupt(new S.Interrupt())) return;
-    const a = t.ask; t.ask = null;
+    const a = t.ask, value = msg.value;
+    let answer = value;
+    if (a.receipt && msg.quit !== true) {
+      if (!isObj(value) || value.receipt !== a.receipt || typeof value.approved !== 'boolean') return;
+      answer = value.approved;
+    }
+    t.ask = null;
     if (msg.quit === true && !t.ts.unwinding) a.reject(new S.SchemeError('quit', 'Quit', []));
-    else a.resolve(msg.quit === true || msg.value === undefined ? false : msg.value);
+    else a.resolve(msg.quit === true || answer === undefined ? false : answer);
   }
   onInterrupt(client: Client, msg: WireMessage): void {
     const S = this.S;
@@ -762,6 +793,11 @@ export async function install(server: Server): Promise<void> {
   const secs = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!(n >= 0)) throw new S.SchemeError('range-error', `${who}: seconds must be non-negative`, [x]); return n; };
   const sleep = (ms: number) => new Promise(r => { const h = setTimeout(r, ms); h.unref(); });
   const cur = () => sched.current;
+  Ed.hooks.captureLifecycleReview = () => {
+    const issuing = cur();
+    return (prompt: string, check: () => void, cancel: { cancelled: boolean; onCancel: (() => void) | null }) =>
+      sched.lifecycleReview(issuing, prompt, check, cancel);
+  };
 
   D('get-shared-buffer-create', 'name', 'Get or create an ordinary journalled name: buffer on edwind.', ([value]) => {
     const name = S.str(value, 'get-shared-buffer-create');

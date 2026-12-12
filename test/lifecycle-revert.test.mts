@@ -8,6 +8,7 @@ import { freshFrame } from './frame-runtime.mts';
 import { checkedLocalFiles } from './checked-local-files.mts';
 import { installVcPathIdentities } from './vc-test-helpers.mts';
 import { sharedFrames, until } from './excerpt-list-shared-fixture.mts';
+import type { Msg } from './edit-client.mts';
 
 for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert and resolved visit (${mode})`, async t => {
   const { Ed, L, EdHost, EdFileCodec } = freshFrame(mode);
@@ -153,4 +154,64 @@ test('a daemon Scheme close distinguishes an unchanged visit from its vanished b
   const vanished = await oracle.form(close);
   assert.match(vanished.error?.report ?? '', /changed backing file.*interactively/);
   assert.equal((await oracle.open(id)).text, 'saved\n');
+});
+
+test('a daemon close needs physical input and a fresh receipt from its own frame for each question', { timeout: 9000 }, async t => {
+  const { author, oracle, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const { Ed, sync, wire } = author;
+  const id = 'daemon-reviewed-close.txt', path = join(dir.dirs.notes, id); note(id, 'saved\n');
+  const b = await sync.open(id); author.show(b);
+  await author.key('X'); await until(() => !b.inflight, 'edit acknowledgement');
+  const replies: { m: Msg; send: () => void }[] = [];
+  wire.outgoing = (m, send) => { if (m.t === 'answer' && !m.quit) replies.push({ m, send }); else send(); };
+  const raw = (m: Msg) => {
+    const intercept = wire.outgoing;
+    try { wire.outgoing = undefined; sync.sock.send(JSON.stringify(m)); }
+    finally { wire.outgoing = intercept; }
+  };
+  const close = () => sync.call({ form: '(kill-buffer (current-buffer) #t)', buf: b });
+  let closing = close();
+  await until(() => /discard.*unsaved changes/.test(Ed.E.prompt ?? ''), 'attached discard question');
+  Ed.feedKey('y', false); // The same queue used by Scheme and replayed keys.
+  await Ed.whenIdle();
+  assert.ok((await closing).error);
+  assert.equal(replies.length, 0);
+  assert.equal((await oracle.open(id)).text, 'Xsaved\n');
+  closing = close();
+  await until(() => /discard.*unsaved changes/.test(Ed.E.prompt ?? ''), 'fresh attached discard question');
+
+  unlinkSync(path);
+  await author.key('y');
+  await until(() => replies.length === 1, 'first physical answer');
+  const first = replies[0];
+  raw({ ...first.m, value: true });
+  raw({ ...first.m, frame: first.m.frame + 1 });
+  assert.ok(!(await sync.call({ form: '#t' })).error);
+  assert.equal((await oracle.open(id)).text, 'Xsaved\n');
+  first.send();
+  await until(() => /backing file|is now missing/i.test(Ed.E.prompt ?? ''), 'fresh question about the missing file');
+  await author.key('y');
+  await until(() => replies.length === 2, 'second physical answer');
+  raw(first.m);
+  assert.ok(!(await sync.call({ form: '#t' })).error);
+  assert.equal((await oracle.open(id)).text, 'Xsaved\n', 'replaying the first answer did not authorize the changed file');
+  replies[1].send();
+  assert.equal((await closing).value, '#t');
+  await until(() => !Ed.bufferLive(b), 'approved close');
+});
+
+test('a daemon lifecycle question cannot be answered after the issuing window changes', { timeout: 9000 }, async t => {
+  const { author, oracle, note, stop } = await sharedFrames();
+  t.after(stop);
+  const { Ed, sync } = author, id = 'daemon-close-changed-window.txt'; note(id, 'saved\n');
+  const b = await sync.open(id); author.show(b);
+  await author.key('X'); await until(() => !b.inflight, 'edit acknowledgement');
+  const closing = sync.call({ form: '(kill-buffer (current-buffer) #t)', buf: b });
+  await until(() => /discard.*unsaved changes/.test(Ed.E.prompt ?? ''), 'attached discard question');
+  const other = Ed.getBufferCreate('replacement window buffer'); Ed.setWindowBuffer(other);
+  await author.key('y');
+  assert.ok((await closing).error);
+  assert.equal(Ed.E.sel.buffer, other);
+  assert.ok(Ed.bufferLive(b)); assert.equal((await oracle.open(id)).text, 'Xsaved\n');
 });
