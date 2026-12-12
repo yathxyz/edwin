@@ -283,10 +283,11 @@ mod tests {
             receive(FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None), "revert read")
         else { panic!("no revert read receipt") };
         assert_eq!(data, b"revert to this");
+        let expected_content = disk.content.clone();
         let FileReply::Save(Ok(Receipt::State(sys::DiskRead::File { disk: verified, .. }))) =
-            receive(save_io(Op::State(Some(disk.clone()))), "revert recheck")
+            receive(save_io(Op::State(Some(disk))), "revert recheck")
         else { panic!("no revert recheck receipt") };
-        assert_eq!(disk.content, verified.content);
+        assert_eq!(verified.content, expected_content);
         fs::remove_dir_all(dir).unwrap();
     }
 

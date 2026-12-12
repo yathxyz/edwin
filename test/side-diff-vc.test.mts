@@ -7,6 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import '../src/file-codec.ts';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 import { installVcPathIdentities } from './vc-test-helpers.mts';
 import { fakeProc } from './fake-proc.mts';
 import { setTimeout } from 'node:timers/promises';
@@ -34,8 +35,10 @@ proc.spawn = (argv, opts, on) => spawn(argv, { ...opts, env: {
   HOME: temp, USERPROFILE: temp, XDG_CONFIG_HOME: temp, GIT_CONFIG_GLOBAL: path.join(temp, 'gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1', JJ_CONFIG: null, ...opts.env,
 } }, on);
+const { diskState, writeChecked, sameFile } = checkedLocalFiles(temp, globalThis.EdFileCodec);
 const host = Object.assign(createHost({ workers: false }), {
   files: {
+    diskState, writeChecked, sameFile,
     get cwd() { return cwd; }, resolve, label: (name: string) => path.relative(cwd, name),
     readDisk: (name: string) => readRegularDisk(name, 4 << 20),
     read: (name: string) => readRegularDisk(name, 4 << 20)?.text ?? null,
@@ -309,7 +312,12 @@ for (const action of ['diff-push-change', 'diff-take-change']) {
       assert.equal(snapshot.text, 'original\n');
       assert.equal(working.text, 'working\n');
       Ed.selectWindow(Ed.leaves(frame.wroot)[1]);
-      await call('write-file', file);
+      L.evalText('(define-command (test-restore-working-file) (interactive) (write-file "page"))');
+      Ed.feedKey('<cmd:test-restore-working-file>', true, frame);
+      for (let i = 0; i < 100 && !E.prompt?.includes(file); i++) await setTimeout(10);
+      assert.match(E.prompt, /already exists/i);
+      Ed.feedKey('y', true, frame);
+      await Ed.whenIdle();
       assert.equal(working.file, file);
       await assert.rejects(call('diff-changes'), /Comparison panes changed/);
     } finally { await keys('C-c C-q'); }

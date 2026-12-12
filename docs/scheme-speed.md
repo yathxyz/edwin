@@ -2174,6 +2174,18 @@ endpoint on separate shared-machine runs; neither was an eligibility timer.
 
 ## Saving a visited local file
 
+### Native terminal after the 0.11.0 merge
+
+Release `942e7f34` and the merged lifecycle build used the same terminal PTY
+and filesystem on CPU 10. The two editors alternated saves within each pair:
+24 trials, six warmups and 41 measured saves per trial (984 per build and
+size). Brackets give the range of trial p95s; the gate compares pooled p95s.
+
+| File | 0.11.0 p95 [range], ms | Merged p95 [range], ms | Change |
+|---|---:|---:|---:|
+| 1 MB | 42.34 [11.00–93.54] | 39.29 [11.58–101.17] | −7.2% |
+| 20 MB | 144.51 [81.63–165.12] | 115.39 [53.52–133.38] | −20.1% |
+
 ### Lifecycle review
 
 **All six final comparisons met the 10% limit.** Main `07138e9` and
