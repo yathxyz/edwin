@@ -458,7 +458,7 @@ function pinnedRoute(name: string) {
     if (H.remoteFiles !== fs || c.generation !== epoch) signal('file-error', `SSH route changed: ${printable(name)}`);
   };
 }
-function lifecycleJob<T>(label: string, b: EdBuffer, life: EdLifecycleContext, run: (ctx: EdJobContext) => Promise<T>) {
+function lifecycleJob<T>(label: string, b: EdBuffer, life: Pick<EdLifecycleContext, 'onCancel'>, run: (ctx: EdJobContext) => Promise<T>) {
   const job = remoteJob(label, b, true, run);
   life.onCancel(() => job.cancel());
   return Ed.jobs.wait(job);
@@ -612,6 +612,18 @@ async function directoryPage(dir: string, identity: string | null, names: string
 }
 const fs: EdRemoteFiles = {
   isPath, parent, prepareSave, prepareRevert,
+  closeBacking(b, life) {
+    const name = b.file!, visit = pinVisit(b, name);
+    const check = () => { life.check(); visit.check(); };
+    const receipt = (r: Receipt): EdCloseBackingReceipt => ({
+      revision: r.token,
+      binding: JSON.stringify([r.route, r.identity, r.digest, r.links, r.readOnly, r.permissionProof]),
+    });
+    return {
+      baseline: receipt(visit.old!.receipt),
+      read: () => lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, check)).then(receipt),
+    };
+  },
   pinDirectory(name) {
     const c = connection(address(name)), epoch = c.generation;
     return () => c.generation === epoch;

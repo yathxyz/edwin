@@ -19,7 +19,16 @@ interface EdHooks {
   localFileRenamed?(buffer: EdBuffer, path: string, revision: EdDiskFileRevision): void;
   beforeBufferKill?(buffer: EdBuffer): void;
   fileBufferDirty?(buffer: EdBuffer): boolean | undefined;
+  daemonCloseBacking?(buffer: EdBuffer): EdCloseBacking | undefined;
   publishTemporaryBuffer?(buffer: EdBuffer): void;
+}
+interface EdCloseBackingReceipt {
+  readonly revision: string | null;
+  readonly binding?: string;
+}
+interface EdCloseBacking {
+  readonly baseline?: EdCloseBackingReceipt;
+  read(): EdCloseBackingReceipt | Promise<EdCloseBackingReceipt>;
 }
 interface EdApi {
   closeServerBuffer(buffer: EdBuffer): void;

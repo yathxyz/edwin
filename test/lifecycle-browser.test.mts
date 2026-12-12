@@ -41,10 +41,45 @@ for (const mode of ['direct', 'gen'] as const) test(`a saved-store filename is n
   Ed.host.asyncFiles = { resolve: (p: string) => p, inspectLifecycle() { probes++; throw new Error('probed device by name'); } };
   const b = Ed.getBufferCreate('legacy local draft'); b.file = '/device/fixture/name'; b.text = 'private text';
   Ed.setWindowBuffer(b); b.modified = true;
-  for (const op of ['save', 'revert']) {
+  for (const op of ['save', 'revert', 'close']) {
     await assert.rejects(async () => Ed.callWithEditorIO(L.intern('buffer-lifecycle-prepare'), [b, L.intern(op), false]), /verify|authority|visit|binding|receipt/i);
     assert.equal(probes, 0); assert.equal(b.text, 'private text'); assert.equal(b.modified, true);
   }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a browser file that changes twice cannot be closed with either old answer (${mode})`, async () => {
+  const { Ed, EdHost, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 24 }), draw() {} } });
+  const path = '/browser/close.txt';
+  let revision: string | null = 'opened';
+  EdHost.asyncFiles = {
+    resolve: (p: string) => p,
+    label: (p: string) => p.slice('/browser/'.length),
+    async read() { return { bytes: new TextEncoder().encode('saved'), revision }; },
+    async inspectLifecycle() { return { revision, binding: 'parent' }; },
+  };
+  const asked = [Promise.withResolvers<string>(), Promise.withResolvers<string>()], yesOrNo = Ed.yesOrNo;
+  let prompts = 0;
+  Ed.yesOrNo = (question: string, ...args: unknown[]) => {
+    const answer = yesOrNo(question, ...args);
+    asked[prompts++]?.resolve(question);
+    return answer;
+  };
+  try {
+    const b = await Ed.visit(path); Ed.setWindowBuffer(b); Ed.insertText(b, 'mine');
+    const done = Ed.runCommand(L.intern('kill-current-buffer'));
+    assert.match(await Promise.race([asked[0].promise, done]), /discard its unsaved changes/);
+    revision = null;
+    Ed.feedKey('y', true);
+    assert.match(await Promise.race([asked[1].promise, done]), /close\.txt.*missing/);
+    revision = 'new incarnation';
+    Ed.feedKey('y', true); await done;
+    assert.equal(prompts, 2);
+    assert.match(Ed.E.echo ?? '', /changed again/);
+    assert.ok(Ed.bufferLive(b));
+    assert.equal(b.text, 'minesaved');
+  } finally { frame.destroy(); }
 });
 
 test('a listed OPFS snapshot does not inherit a later incarnation at the same locator', options, async t => {

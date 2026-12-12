@@ -359,6 +359,33 @@ export class Buffers {
     // their kill hooks. A user redefinition of kill-buffer cannot bypass journal checks.
     const before = Ed.hooks.beforeBufferKill, killed = Ed.hooks.bufferKilled;
     Ed.hooks.fileBufferDirty = (b: EdBuffer) => this.ofEd(b)?.modified;
+    Ed.hooks.daemonCloseBacking = (b: EdBuffer) => {
+      const sb = this.ofEd(b), file = sb?.file;
+      if (!file || !sb) return;
+      const { fileState, incarnation, ver, savedVer } = sb;
+      const accepted = fileState?.disk.revision;
+      const receipt = (r: NonNullable<DiskFormat['revision']>) => ({
+        binding: r.parent, revision: r.entry === null ? null : `${r.entry}:${r.content}`,
+      });
+      return {
+        baseline: accepted && receipt(accepted),
+        read: () => {
+          if (this.ofEd(b) !== sb || sb.file !== file || sb.incarnation !== incarnation || sb.fileState !== fileState ||
+              sb.ver !== ver || sb.savedVer !== savedVer)
+            throw new ProtoError('stale_base', `${file}: buffer or savepoint changed during close`);
+          let current: DiskFormat['revision'];
+          try { current = this.readVisited(file, undefined, fileState?.disk).disk.revision; }
+          catch (e) {
+            if (!(e instanceof FileError) || e.code !== 'no_buffer') throw e;
+            current = missingSaveRevision(file);
+            if (fs.lstatSync(file, { throwIfNoEntry: false }))
+              throw new ProtoError('stale_base', `${file}: backing file changed during close inspection`);
+          }
+          if (!current) throw new ProtoError('refused_path', `${file}: cannot verify the backing file before close`);
+          return receipt(current);
+        },
+      };
+    };
     Ed.hooks.publishTemporaryBuffer = (b: EdBuffer) => {
       this.checkWriter(); Ed.toBuffer(b); // Includes the calling thread's visibility check.
       const id = 'name:' + b.name;

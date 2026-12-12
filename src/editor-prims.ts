@@ -1008,11 +1008,12 @@ function checkClose(b: EdBuffer) {
   if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }
 const closing = new WeakSet<EdBuffer>();
-function closeBuffer(b: EdBuffer, check: () => void | boolean) {
-  if (b.minibuf) return false;
+function closeBuffer(b: EdBuffer, check: () => void | boolean, verify?: () => boolean | Promise<boolean>): SchemeValue | Promise<SchemeValue> {
+  if (b.minibuf || check() === false) return false;
   checkClose(b);
   if (closing.has(b)) return signal('user-error', `${b.name}: already running its kill hooks`);
   closing.add(b);
+  let deferred = false;
   try {
     const saved = E.current;
     E.current = b;
@@ -1024,10 +1025,20 @@ function closeBuffer(b: EdBuffer, check: () => void | boolean) {
       Ed.hooks.beforeBufferKill(b);
       if (check() === false) return false;
     }
-    const windows = Ed.windowList();
-    if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
-    Ed.unregisterBuffer(b);
-  } finally { closing.delete(b); }
+    const checked = verify?.();
+    if (checked instanceof Promise) {
+      deferred = true;
+      return checked.then(ok => ok && retireClosedBuffer(b, check)).finally(() => closing.delete(b));
+    }
+    return checked !== false && retireClosedBuffer(b, check);
+  } finally { if (!deferred) closing.delete(b); }
+}
+function retireClosedBuffer(b: EdBuffer, check: () => void | boolean): SchemeValue {
+  if (check() === false) return false;
+  checkClose(b);
+  const windows = Ed.windowList();
+  if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
+  Ed.unregisterBuffer(b);
   bareGoals.delete(b);
   Ed.releaseBufferReferences(b);
   Ed.jobs.cancelOwner(b);
@@ -1109,17 +1120,124 @@ Ed.lifecycleDirty = b => {
     ? b.meta?.modified !== false || !!b.inflight || !!b.queue?.length || b.sync?.replicaVer !== b.ver
     : !Ed.atSavedRevision(b));
 };
+function closeDirty(b: EdBuffer) {
+  if (b.file || b.shared || b.brainNote || b.brainBody) return Ed.lifecycleDirty(b);
+  // An ordinary unnamed draft has no backing receipt. Clearing its display
+  // flag is not an accepted savepoint, and changing mode does not adopt it.
+  return !b.excerpt && !b.excerptList && b.rope.length > 0 &&
+    (b.modified || b.dirtyGeneration > 0 && !Ed.atSavedRevision(b));
+}
+type CloseContext = Pick<EdLifecycleContext, 'check' | 'onCancel'> & { mode: 'regular' | 'keyboard-discard' };
+function checkedFileClose<R>(b: EdBuffer, file: string, ctx: CloseContext, asks: boolean, dirty: boolean,
+  baseline: R | undefined, read: (hint?: R) => R | Promise<R>, change: (before: R, after: R) => string | false) {
+  const label = Stack.displayPath(file), question = closeQuestion(b, dirty);
+  const changedQuestion = (why: string) => `Backing file “${label}” ${why}. ${question}`;
+  const inspect = <T>(hint: R | undefined, next: (now: R) => T): T | Promise<Awaited<T>> => {
+    ctx.check();
+    const result = read(hint), accept = (r: R) => { ctx.check(); return next(r); };
+    return result instanceof Promise ? result.then(accept) as Promise<Awaited<T>> : accept(result);
+  };
+  const review = (why: string, expected: R) => {
+    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+    ctx.onCancel(() => { cancel.cancelled = true; cancel.onCancel?.(); });
+    return Ed.yesOrNo(changedQuestion(why), ctx.check, true, cancel).then(yes => {
+      if (!yes) return false;
+      return inspect(expected, now => {
+        if (change(expected, now)) return signal('file-error', `${label}: backing file changed again; buffer kept`);
+        return true;
+      });
+    });
+  };
+  const commit = (expected: R, rereviewed = false) => {
+    const withReceipt = <T>(previous: R, next: (now: R) => T) => inspect(previous, now => {
+      const why = change(previous, now);
+      if (!why) return next(now);
+      if (rereviewed) return signal('file-error', `${label}: backing file changed again; buffer kept`);
+      rereviewed = true;
+      return review(why, now).then<T | false>(yes => yes ? next(now) : false);
+    });
+    return withReceipt(expected, now => closeBuffer(b, ctx.check, () => withReceipt(now, () => true)));
+  };
+  return inspect(baseline, now => {
+    const why = baseline === undefined ? 'has no previously verified revision' : change(baseline, now);
+    // The physical force marker only reviewed the originally visited backing file.
+    return ctx.mode === 'keyboard-discard' ? {
+      commit: () => baseline === undefined
+        ? signal('file-error', `${label}: cannot verify the original backing file; buffer kept`)
+        : why ? review(why, now).then(yes => yes ? commit(now, true) : false) : commit(now),
+    } : { question: why ? changedQuestion(why) : asks ? question : undefined, commit: () => commit(now) };
+  });
+}
+function closeQuestion(b: EdBuffer, dirty: boolean) {
+  const file = b.file;
+  return `Kill buffer “${Stack.displayPath(b.name)}”${file ? ` visiting “${Stack.displayPath(file)}”` : ''}${dirty ? ' and discard its unsaved changes' : ''}?`;
+}
+function closeDiskChange(before: EdDiskRevision, after: EdDiskRevision): string | false {
+  if (after.kind === 'other') return 'is no longer a verifiable regular file';
+  if (before.kind === 'other') return 'no longer names the same entry';
+  if (after.kind === 'missing' && before.kind !== 'missing') return 'is now missing';
+  if (after.kind === 'file' && before.kind === 'missing') return 'now exists';
+  if (!sameDiskLocation(before, after)) return 'has a different parent or link binding';
+  if (before.kind === 'file' && after.kind === 'file') {
+    if (before.identity !== after.identity || before.links !== after.links) return 'has been replaced or relinked';
+    if (before.content !== after.content || before.stamp !== after.stamp) return 'has changed on disk';
+    if (before.permissions !== after.permissions) return 'has changed permissions';
+  }
+  return false;
+}
+function closeBackingChange(before: EdCloseBackingReceipt, after: EdCloseBackingReceipt): string | false {
+  if (before.revision === after.revision && (before.binding === undefined || before.binding === after.binding)) return false;
+  return after.revision === null ? 'is now missing' : 'has changed on disk';
+}
+function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycleAction | Promise<EdLifecycleAction> {
+  checkClose(b);
+  const { file } = b, dirty = closeDirty(b);
+  const check = () => {
+    ctx.check();
+    if (closeDirty(b) !== dirty) signal('user-error', 'The reviewed savepoint changed');
+  };
+  const life = { ...ctx, check };
+  // Closing a replica only unsubscribes; it does not retire edwind's journal.
+  if (!file || b.shared || b.directory || b.excerpt || b.excerptList || b.brainNote || b.brainBody || b.saveLocalBuffer)
+    return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined, commit: () => closeBuffer(b, check) };
+  const backed = <R>(before: R | undefined, read: (hint?: R) => R | Promise<R>, change: (a: R, b: R) => string | false) =>
+    checkedFileClose(b, file, life, asks || dirty, dirty, before, read, change);
+  const unverifiable = () => signal('file-error', `${file}: backend cannot verify the visited file before close`);
+  const owned = Ed.hooks.daemonCloseBacking?.(b);
+  if (owned) return backed(owned.baseline, owned.read, closeBackingChange);
+  const remote = Ed.hooks.remoteFiles, browser = host.asyncFiles, files = host.files;
+  if (remote?.isPath(file)) {
+    if (!remote.closeBacking) return unverifiable();
+    const backing = remote.closeBacking(b, life);
+    return backed(backing.baseline, backing.read, closeBackingChange);
+  }
+  if (browser) {
+    if (b.browserRevision === undefined || !browserRoot.test(file) || browser.resolve(file) !== file) return unverifiable();
+    const device = file.startsWith('/device/');
+    if (!device && !browser.inspectLifecycle) return unverifiable();
+    return backed<EdCloseBackingReceipt>({ revision: b.browserRevision },
+      device ? () => Promise.resolve(browser.read(file)).then(snapshot => ({ revision: snapshot?.revision ?? null }))
+        : () => Promise.resolve(browser.inspectLifecycle!(file, false, { check, checkBinding: check })), closeBackingChange);
+  }
+  if (files) {
+    if (files.resolve(file) !== file || !files.diskStateAsync && !files.diskState && !files.readWithRevision) return unverifiable();
+    return backed<EdDiskRevision>(b.disk?.revision, hint => {
+      const known = hint?.kind === 'file' ? hint : undefined;
+      return files.diskStateAsync ? files.diskStateAsync(file, known, life.onCancel)
+        : files.diskState ? files.diskState(file, false, known) : files.readWithRevision!(file).diskRevision;
+    }, closeDiskChange);
+  }
+  const stored = storedFiles.get(b), storage = host.storage;
+  if (!stored || stored.file !== file || stored.storage !== storage) return unverifiable();
+  return backed(stored, () => ({ file, storage, revision: Ed.Store.revision(file), text: Ed.Store.get(file) }),
+    (a, r) => a.revision === r.revision && a.text === r.text ? false : r.text === null ? 'is now missing' : 'has changed in storage');
+}
 Ed.lifecycleOps.close = (b, options, ctx) => {
   if (options !== false) return signal('wrong-type-argument', 'close expects #f');
-  checkClose(b);
-  const file = b.file, dirty = !!file && Ed.lifecycleDirty(b);
-  const ask = dirty || ctx.interactive && b !== ctx.origin;
-  const question = ask ? `Kill buffer “${Stack.displayPath(b.name)}”${file ? ` visiting “${Stack.displayPath(file)}”` : ''}${dirty ? ' and discard its unsaved changes' : ''}?` : undefined;
-  return { question, commit: () => closeBuffer(b, () => {
-    ctx.check();
-    if (file && Ed.lifecycleDirty(b) !== dirty) signal('user-error', 'The reviewed savepoint changed');
-  }) };
+  return prepareClose(b, { ...ctx, mode: 'regular' }, ctx.interactive && b !== ctx.origin);
 };
+Ed.closeDiscardBuffer = (b, check, onCancel) =>
+  afterSaveStep(prepareClose(b, { check, onCancel, mode: 'keyboard-discard' }, false), action => action.commit()) as SchemeValue | Promise<SchemeValue>;
 Ed.lifecycleOps.rename = (b, options, ctx) => {
   const label = b.name;
   if ((ctx.command === 'rename-buffer' && typeof options !== 'string') ||
@@ -2360,7 +2478,8 @@ function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefin
     ctx.check();
     if (!snapshot || !('text' in snapshot || 'rope' in snapshot)) return signal('file-error', `No such file: ${name}`);
     const expected = snapshot.diskRevision;
-    if (!expected || !sameDiskLocation(previous, expected)) return staleRevert(name);
+    if (!expected || !sameDiskLocation(previous, expected) ||
+        previous.kind === 'file' && previous.identity !== expected.identity) return staleRevert(name);
     const install = (now: EdDiskRevision) => {
       ctx.check();
       if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||

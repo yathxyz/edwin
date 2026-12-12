@@ -120,6 +120,27 @@ for (const mode of ['direct', 'gen'] as const) {
   };
   const opt = { skip: process.platform === 'win32' };
 
+  test(`${mode}: SSH close cannot reuse consent after the backing file disappears`, opt, async t => {
+    const data = path.join(await dir(t), 'vanishing-file');
+    await writeFile(data, 'saved'); const b = await visit(data); Ed.insertText(b, 'mine');
+    const asked = [Promise.withResolvers<string>(), Promise.withResolvers<string>()], yesOrNo = Ed.yesOrNo;
+    let prompts = 0;
+    Ed.yesOrNo = (question: string, ...args: unknown[]) => {
+      const answer = yesOrNo(question, ...args);
+      asked[prompts++]?.resolve(question);
+      return answer;
+    };
+    try {
+      const done = Ed.runCommand(L.intern('kill-current-buffer'));
+      assert.match(await Promise.race([asked[0].promise, done]), /discard its unsaved changes/);
+      await rm(data); Ed.feedKey('y', true);
+      assert.match(await Promise.race([asked[1].promise, done]), /vanishing-file.*missing/);
+      Ed.feedKey('n', true); await done;
+      assert.ok(Ed.bufferLive(b));
+      assert.equal(b.text, 'minesaved');
+    } finally { Ed.yesOrNo = yesOrNo; }
+  });
+
   test(`${mode}: SSH lifecycle preserves a symlink, Latin-1 bytes, line endings and access mode`, opt, async t => {
     const root = await dir(t), data = path.join(root, 'data'), alias = path.join(root, 'link');
     const original = Buffer.from('caf\xe9\r\n', 'latin1');

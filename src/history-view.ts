@@ -200,7 +200,7 @@ function alive(v: View) {
 
 function discard(b: EdBuffer, ver: number) {
   if (!owned(b, ver)) return;
-  if (Ed.bufferLive(b)) L.call('kill-buffer', [b]);
+  Ed.retireOwnedBuffer(b, () => owned(b, ver));
   // Saved configurations may still hold the old object. Never wipe a buffer
   // which survived kill-buffer or was repurposed by its hooks.
   if (!Ed.bufferLive(b) && owned(b, ver)) { b.rope.reset(''); Ed.clearEditLog(b); Ed.clearUndo(b); }

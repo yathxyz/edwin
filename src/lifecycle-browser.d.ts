@@ -1,5 +1,6 @@
 interface EdBrowserLifecycleReceipt {
   readonly revision: string | null;
+  readonly binding: string;
   readonly bytes?: Uint8Array;
   /** Revalidate the captured target before installing its captured bytes. */
   verify(): Promise<void>;
@@ -7,5 +8,5 @@ interface EdBrowserLifecycleReceipt {
   write(bytes: Uint8Array, check: () => void): Promise<string>;
 }
 interface EdHostAsyncFiles {
-  inspectLifecycle?(path: string, read: boolean, ctx: EdLifecycleContext): Promise<EdBrowserLifecycleReceipt>;
+  inspectLifecycle?(path: string, read: boolean, ctx: Pick<EdLifecycleContext, 'check' | 'checkBinding'>): Promise<EdBrowserLifecycleReceipt>;
 }

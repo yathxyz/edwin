@@ -3117,6 +3117,7 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
+  abortMessage(buffer: EdBuffer): void;
   cleanMessage(text: string, comment: string): string;
   pathLabel(path: string): string;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;

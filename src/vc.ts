@@ -57,6 +57,20 @@ function settle(b: EdBuffer, msg: string | null) {
   delete b.vcMessage;
   p.done(msg);
 }
+const messageOwners = new WeakMap<EdBuffer, string>();
+function retireMessage(b: EdBuffer, name: string, ver: number, mode = 'vc-message-mode') {
+  const { dirtyGeneration, readOnly } = b;
+  Ed.retireOwnedBuffer(b, () => b.name === name && b.file === null && b.mode === mode &&
+    b.ver === ver && b.dirtyGeneration === dirtyGeneration && b.readOnly === readOnly &&
+    !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer && !b.vcMessage);
+}
+function abortMessage(b: EdBuffer) {
+  const name = messageOwners.get(b);
+  if (name === undefined || !b.vcMessage) return;
+  messageOwners.delete(b);
+  settle(b, null);
+  retireMessage(b, name, b.ver);
+}
 
 /* Open a buffer named NAME holding TEXT (point at its start) in the selected window, in vc-message-mode, its
    comment lines those that start with COMMENT. The promise gives the cleaned message (RAW: the text as it
@@ -67,16 +81,21 @@ function message(opts: VcMessageOptions): Promise<string | null> {
   if (typeof name !== 'string' || !name) signal('error', 'Vc.message needs a buffer name');
   if (typeof text !== 'string' || typeof comment !== 'string' || !comment) signal('error', 'Vc.message: TEXT is a string and COMMENT a non-empty one');
   if (Ed.getBuffer(name)) signal('user-error', `${name} is already open: finish (C-c C-c) or abort (C-c C-k) the message there first`);
-  const b = Ed.getBufferCreate(name);
-  b.text = text; b.pt = 0; b.modified = false; Ed.clearUndo(b);
-  /* A signal from the mode's hooks (a broken vc-message-mode-hook in init.scm) leaves no buffer behind: a
-     leftover one, with no message waiting, would refuse every later message under its name. */
-  try { Ed.switchMajorMode(b, 'vc-message-mode'); }
-  catch (e) { L.call('kill-buffer', [b]); throw e; }
-  return new Promise<string | null>(done => {
-    b.vcMessage = { comment, raw, beforeFinish, done };
-    Ed.setWindowBuffer(b); Ed.scheduleRender();
-  });
+  const b = new Ed.Buffer(name);
+  b.rope.reset(text);
+  const ver = b.ver;
+  Ed.registerBuffer(b);
+  try {
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+    if (!Ed.bufferLive(b) || b.file !== null || b.name !== name || b.ver !== ver)
+      signal('user-error', `${name}: new message buffer was already adopted`);
+    Ed.switchMajorMode(b, 'vc-message-mode');
+  } catch (e) { retireMessage(b, name, ver, b.mode); throw e; }
+  const { promise, resolve } = Promise.withResolvers<string | null>();
+  messageOwners.set(b, name);
+  b.vcMessage = { comment, raw, beforeFinish, done: resolve };
+  Ed.setWindowBuffer(b); Ed.scheduleRender();
+  return promise;
 }
 
 CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what waits for it, without its comment lines, and kill the buffer (C-c C-c). An empty message is refused.', async () => {
@@ -87,20 +106,26 @@ CMD('vc-message-finish', '', '', 'Give the commit message in this buffer to what
     if (cur() !== b || b.vcMessage !== p || b.text !== text)
       signal('user-error', 'The commit message changed while asking; nothing committed');
   }
+  const owner = messageOwners.get(b)!;
+  messageOwners.delete(b);
   settle(b, p.raw ? text : msg);
-  L.call('kill-buffer', [b]);
+  retireMessage(b, owner, b.ver);
   return false;
 });
 CMD('vc-message-abort', '', '', 'Abort the commit this buffer\'s message is for, and kill the buffer (C-c C-k).', () => {
   const b = cur();
   pendingOf(b);
+  const owner = messageOwners.get(b)!;
+  messageOwners.delete(b);
   settle(b, null);
-  L.call('kill-buffer', [b]);
+  retireMessage(b, owner, b.ver);
   Ed.message('Message aborted');
   return false;
 });
 /* A message buffer killed another way aborts its message. */
-L.D('vc--message-killed', '', 'kill-buffer-hook: a commit message buffer killed before C-c C-c aborts its commit.', () => { settle(cur(), null); return false; });
+L.D('vc--message-killed', '', 'kill-buffer-hook: a commit message buffer killed before C-c C-c aborts its commit.', () => {
+  const b = cur(); messageOwners.delete(b); settle(b, null); return false;
+});
 L.addHook('kill-buffer-hook', intern('vc--message-killed'));
 for (const n of ['vc-message-finish', 'vc-message-abort']) L.put(intern(n), 'evil-repeat', intern('abort'));
 
@@ -1241,5 +1266,5 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
-globalThis.Vc = { message, cleanMessage, repo, start, run, offerSave, conflicts, pathLabel };
+globalThis.Vc = { message, abortMessage, cleanMessage, repo, start, run, offerSave, conflicts, pathLabel };
 })();

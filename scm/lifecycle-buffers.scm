@@ -1,14 +1,15 @@
 ;;; Buffer lifecycle commands keep the selected object across argument prompts.
 (define (buffer-close--run buffer ask?)
   (if ask? (buffer-lifecycle--run buffer 'close #f)
-      (let ((plan (buffer-lifecycle-prepare buffer 'close #f)))
-        (when (%buffer-lifecycle-question plan)
-          (buffer-lifecycle-commit! plan 'cancel)
-          (user-error "~a: unsaved changes; close the buffer interactively" (buffer-name buffer)))
-        (buffer-lifecycle-commit! plan 'apply))))
+      (%buffer-lifecycle-then (buffer-lifecycle-prepare buffer 'close #f)
+        (lambda (plan)
+          (when (%buffer-lifecycle-question plan)
+            (buffer-lifecycle-commit! plan 'cancel)
+            (user-error "~a: unsaved changes or changed backing file; close the buffer interactively" (buffer-name buffer)))
+          (buffer-lifecycle-commit! plan 'apply)))))
 
 (define-command (kill-buffer #!optional buffer-or-name ask?)
-  "Kill BUFFER-OR-NAME (default: current buffer). Ask before discarding unsaved file edits."
+  "Kill BUFFER-OR-NAME (default: current buffer). Ask before discarding unsaved changes."
   (interactive
    (let* ((buffer (current-buffer)) (name (buffer-name buffer)) (rows (picker--buffer-table ""))
           (choice (completing-read (format #f "Kill buffer (default ~a): " name) rows #f #t #f
@@ -21,7 +22,7 @@
                      ask?))
 
 (define-command (kill-current-buffer #!optional ask?)
-  "Kill the current buffer, confirming before discarding unsaved file edits."
+  "Kill the current buffer, confirming before discarding unsaved changes."
   (interactive (list #t))
   (kill-buffer (current-buffer) ask?))
 

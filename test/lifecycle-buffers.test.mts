@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkedLocalFiles } from './checked-local-files.mts';
@@ -67,6 +67,37 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
     assert.equal(Ed.getBuffer(file), null); assert.equal(ev('(car killed)'), b); assert.equal(Ed.Store.get(file), 'original');
   });
 
+  await t.test('deleting a store-backed file during the discard question requires a new answer', async () => {
+    const file = 'vanishes-during-close.txt', b = dirtyFile(file);
+    await closing(file);
+    Ed.Store.del(file);
+    await keys('y');
+    assert.ok(Ed.bufferLive(b));
+    assert.equal(b.text, 'editoriginal');
+    assert.match(E.prompt ?? '', /vanishes-during-close\.txt.*(?:missing|no longer exists|disappeared|deleted)/i);
+    await keys('n');
+    assert.equal(Ed.getBuffer(file), b);
+    assert.equal(b.modified, true);
+  });
+
+  await t.test('replacing a disk file during the discard question requires fresh consent', async t => {
+    const root = mkdtempSync(join(tmpdir(), 'edwin-close-')), name = 'replaced-while-closing.txt', path = join(root, name);
+    const prev = EdHost.files; EdHost.files = checkedLocalFiles(root, EdFileCodec);
+    t.after(() => { EdHost.files = prev; rmSync(root, { force: true, recursive: true }); });
+    writeFileSync(path, 'saved');
+    const b = L.call('find-file', [path]); Ed.setWindowBuffer(b); Ed.insertText(b, 'mine');
+    await closing(name);
+    writeFileSync(path + '.new', 'different');
+    renameSync(path + '.new', path);
+    await keys('y');
+    assert.ok(Ed.bufferLive(b));
+    assert.equal(b.text, 'minesaved');
+    assert.match(E.prompt ?? '', /replaced-while-closing\.txt.*(?:replaced|changed)/i);
+    await keys('y');
+    assert.ok(!Ed.bufferLive(b));
+    assert.equal(readFileSync(path, 'utf8'), 'different');
+  });
+
   await t.test('clearing the display flag cannot authorize discarding edits', async () => {
     const file = 'not-a-savepoint.txt', b = dirtyFile(file);
     ev('(set-buffer-modified-p #f)');
@@ -95,12 +126,17 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
     assert.equal(Ed.getBuffer(file), b); assert.match(b.text, /late edit/); assert.equal(Ed.Store.get(file), 'original');
   });
 
-  await t.test('a fileless modified buffer closes synchronously without switching to its label', () => {
-    const original = E.current;
-    const notes = ev('(get-buffer-create "temporary output")');
-    ev('(with-current-buffer "temporary output" (insert "ready"))');
-    assert.equal(ev('(kill-buffer "temporary output")'), true);
-    assert.equal(E.current, original); assert.equal(ev('(car killed)'), notes);
+  await t.test('a typed unnamed draft needs a discard answer even with its modified flag cleared', async () => {
+    const name = 'unnamed draft', b = Ed.getBufferCreate(name); Ed.setWindowBuffer(b);
+    await keys('i', 'm', 'i', 'n', 'e', 'ESC');
+    assert.equal(b.text, 'mine');
+    assert.throws(() => ev('(kill-buffer)'), /unsaved changes/);
+    ev('(set-buffer-modified-p #f)');
+    assert.throws(() => ev('(kill-buffer)'), /unsaved changes/);
+    await closing(name); await keys('n');
+    assert.equal(Ed.getBuffer(name), b); assert.equal(b.text, 'mine');
+    await closing(name); await keys('y');
+    assert.equal(Ed.getBuffer(name), null);
   });
 
   await t.test('a first save needs no undo history; clearing history neither loses nor forges a savepoint', async () => {
@@ -146,6 +182,7 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
                            (set-buffer-modified-p #f) (set-buffer-read-only! #t))
                          b))`);
     assert.ok(Ed.bufferLive(adopted)); assert.equal(adopted.text, 'Personal Generated');
+    assert.throws(() => L.call('kill-buffer', [adopted]), /unsaved changes/);
   });
   await t.test('a checked file rename refuses an occupied path and moves to a free path without taking its buffer label', async t => {
     const root = mkdtempSync(join(tmpdir(), 'edwin-lifecycle-rename-'));

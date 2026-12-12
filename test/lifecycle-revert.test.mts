@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -35,16 +35,33 @@ for (const mode of ['direct', 'gen'] as const) test(`checked lifecycle revert an
     assert.equal(b.text, text); assert.equal(b.modified, true); assert.equal(b.ver, ver); assert.equal(b.disk, disk); assert.equal(b.marks, marks);
     const stale = await prompt(path);
     // Same pathname and bytes, but a different file from the one in the question.
+    renameSync(path, path + '.old');
     writeFileSync(path + '.new', 'first external version\n'); renameSync(path + '.new', path);
     Ed.feedKey('y', true); await stale.done;
     assert.equal(b.text, text); assert.equal(b.ver, ver); assert.equal(b.modified, true); assert.equal(b.disk, disk); assert.equal(b.marks, marks);
     assert.equal(readFileSync(path, 'utf8'), 'first external version\n');
+    renameSync(path + '.old', path);
     L.call('set-buffer-modified-p', [false]);
     const forged = L.call('buffer-lifecycle-prepare', [b, L.intern('revert'), false]);
     assert.throws(() => L.call('buffer-lifecycle-commit!', [forged, L.intern('apply')]));
     assert.equal(b.text, text); assert.equal(b.ver, ver);
     const yes = await prompt(path); Ed.feedKey('y', true); await yes.done;
     assert.equal(b.modified, false); assert.equal(b.text, 'first external version\n');
+  });
+  await t.test('refuses to review discarding edits into a replacement visited inode', async () => {
+    const path = join(root, 'replaced-before-revert.txt'); writeFileSync(path, 'saved');
+    const b = visit(path); Ed.insertText(b, 'mine');
+    writeFileSync(path + '.new', 'replacement'); renameSync(path + '.new', path);
+    const done = Ed.runCommand(L.intern('revert-buffer'));
+    for (let i = 0; i < 100 && !Ed.E.prompt && !/changed.*revert/.test(Ed.E.echo ?? ''); i++) await sleep(5);
+    const asked = Ed.E.prompt;
+    if (asked) Ed.feedKey('y', true);
+    await done;
+    assert.equal(b.text, 'minesaved');
+    assert.ok(b.modified);
+    assert.ok(!asked, asked);
+    assert.match(Ed.E.echo ?? '', /changed.*revert/);
+    assert.equal(readFileSync(path, 'utf8'), 'replacement');
   });
   await t.test('symlinked parent swapped for a directory containing the same inode', { skip: process.platform === 'win32' }, async () => {
     const left = join(root, 'left'), right = join(root, 'right'), dir = join(root, 'alias');
@@ -120,4 +137,20 @@ test('edwind rechecks the approved disk receipt when a frame dispatches a revert
   await until(() => /changed.*revert|revert target changed/.test(author.Ed.E.echo || ''), 'refused revert acknowledgement');
   assert.equal(b.text, 'Xsaved\n'); assert.equal(b.modified, true);
   assert.equal(readFileSync(path, 'utf8'), 'replacement\n');
+});
+
+test('a daemon Scheme close distinguishes an unchanged visit from its vanished backing file', async t => {
+  const { oracle, dir, note, stop } = await sharedFrames();
+  t.after(stop);
+  const id = 'daemon-scheme-close.txt', path = join(dir.dirs.notes, id); note(id, 'saved\n');
+  const opened = await oracle.open(id);
+  assert.equal(opened.text, 'saved\n');
+  const close = `(kill-buffer (car (filter (lambda (b) (equal? (buffer-file-name b) ${JSON.stringify(path)})) (buffer-list))))`;
+  const unchanged = await oracle.form(close);
+  assert.equal(unchanged.value, '#t', unchanged.error?.report);
+  assert.equal((await oracle.open(id)).text, 'saved\n');
+  unlinkSync(path);
+  const vanished = await oracle.form(close);
+  assert.match(vanished.error?.report ?? '', /changed backing file.*interactively/);
+  assert.equal((await oracle.open(id)).text, 'saved\n');
 });

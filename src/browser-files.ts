@@ -336,7 +336,7 @@ function indexedFiles(db: IDBDatabase): Backend {
       const data = read && file ? await request<Uint8Array | undefined>(bytes.get(path)) : undefined;
       if (read && file && !data) throw new Error('IndexedDB has metadata but no contents for this file');
       return {
-        revision, bytes: data,
+        revision, binding: id, bytes: data,
         verify: () => run(false, async s => {
           if ((await get(s, parent(path)))?.id !== id || ((await get(s, path))?.id ?? null) !== revision) throw targetChanged(path);
         }),
@@ -693,7 +693,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       if (!sameFile(file!, latest) || await digest(new Uint8Array(await latest.arrayBuffer())) !== hash) throw targetChanged(path);
     }
     return {
-      bytes: read ? bytes ?? undefined : undefined, revision, verify,
+      bytes: read ? bytes ?? undefined : undefined, revision, binding: epoch, verify,
       async write(data, check) {
         // A missing file needs verification before even creating its empty
         // entry. An existing file gets staged, then verified before close.
@@ -1063,7 +1063,7 @@ async function pick(kind: Kind) {
   });
 }
 
-async function inspectLifecycle(path: string, read: boolean, ctx: EdLifecycleContext): Promise<EdBrowserLifecycleReceipt> {
+async function inspectLifecycle(path: string, read: boolean, ctx: Pick<EdLifecycleContext, 'check' | 'checkBinding'>): Promise<EdBrowserLifecycleReceipt> {
   const host = globalThis.EdHost;
   const checkHost = () => {
     if (host !== globalThis.EdHost || host.asyncFiles !== files || host.private ||
@@ -1085,7 +1085,7 @@ async function inspectLifecycle(path: string, read: boolean, ctx: EdLifecycleCon
     const captured = await s.inspect(path, read);
     checkRoute(); ctx.check();
     return {
-      revision: captured.revision, bytes: captured.bytes,
+      revision: captured.revision, binding: captured.binding, bytes: captured.bytes,
       verify: () => serial(async () => {
         checkRoute(); ctx.check(); await captured.verify(); checkRoute(); ctx.check();
       }),
