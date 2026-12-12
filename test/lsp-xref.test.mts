@@ -30,26 +30,18 @@ const reads: { file: string; max?: number }[] = [];
 const visitLimit = 16 * 1024 * 1024;
 const readSource = host.readFile;
 host.readFile = p => { reads.push({ file: p }); return readSource(p); };
+const local = checkedLocalFiles(tmp, EdFileCodec);
 host.files = {
-  cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string) => {
-    reads.push({ file: p });
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
-  },
-  readRegularDisk: (p: string, max: number) => {
+  ...local,
+  stamp: undefined, // Opt in to disk polling only in the disk-backed reads test.
+  read(p: string) { reads.push({ file: p }); return local.read(p); },
+  readWithRevision(p: string, coding?: EdFileCoding) { reads.push({ file: p }); return local.readWithRevision(p, coding); },
+  readRegularDisk(p: string, max: number) {
     reads.push({ file: p, max });
-    if (!fs.existsSync(p)) return null;
-    const st = fs.lstatSync(p);
-    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
-    const bytes = fs.readFileSync(p);
-    return { ...EdFileCodec.decode(bytes), bytes: bytes.length };
+    const snapshot = local.boundedVisit(p, max, true);
+    if (!snapshot && local.exists(p)) throw new Error('Not a bounded regular file');
+    return snapshot;
   },
-  write: (p: string, v: string, format?: EdFileFormat) => {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, format ? EdFileCodec.encode(v, format) : v);
-  },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 after(async () => {
@@ -383,7 +375,7 @@ test('one reference is listed; selecting either an over-limit file or a director
     reads.length = 0;
     await keys('RET');
     assert.deepEqual(reads, [{ file, max: visitLimit }], 'the chosen row gets exactly one bounded read attempt');
-    assert.match(E.echo, /not a bounded regular file/);
+    assert.match(E.echo, /not a bounded regular file/i);
     assert.ok(E.current === list && E.sel === window, 'a refusal stays on the chosen row');
     const now = Ed.windowList();
     assert.equal(now.length, windows.length);
@@ -394,15 +386,11 @@ test('one reference is listed; selecting either an over-limit file or a director
   }
 });
 
-test('definition navigation preserves the encoding of a bounded file visit', async t => {
+test('definition navigation preserves the encoding of a bounded file visit', async () => {
   const f = fake();
   const pr = project('encoded-target', { 'a.fake': 'source\n', 'b.fake': '' });
   const target = pr['b.fake'], format = EdFileCodec.withCoding(undefined, 'utf-16le');
   fs.writeFileSync(target, EdFileCodec.encode('target é\n', format));
-  const old = host.files, { writeChecked, diskState, boundedVisit } = checkedLocalFiles(tmp, EdFileCodec);
-  host.files = { ...old as object, writeChecked, diskState,
-    readRegularDisk: (name: string, limit: number) => boundedVisit(name, limit, true) };
-  t.after(() => { host.files = old; });
   await open(pr['a.fake']);
   f.answer({ 'textDocument/definition': { result: loc(target, 0, 7) } });
   await keys('g d');
@@ -442,7 +430,8 @@ test('xref renders into its own live report despite a name collision and cleared
   L.call('rename-buffer', ['*renamed xref report*']);
   L.call('kill-all-local-variables', []);
   const user = L.call('get-buffer-create', ['*xref*']);
-  t.after(() => { for (const b of [report, user]) L.call('kill-buffer', [b]); });
+  // These exact fixtures include a repurposed report and a user draft.
+  t.after(() => { for (const b of [report, user]) Ed.closeServerBuffer(b); });
   Ed.setWindowBuffer(user, E.sel);
   user.text = 'my reference notes\n';
   L.call('xref-mode', []);
@@ -458,7 +447,7 @@ test('xref renders into its own live report despite a name collision and cleared
   await keys('g r');
   const replacement = E.current;
   assert.equal(replacement !== report && replacement !== user, true, 'the old report now belongs to the user');
-  t.after(() => L.call('kill-buffer', [replacement]));
+  t.after(() => Ed.closeServerBuffer(replacement));
   assert.equal(replacement.mode, 'xref-mode');
   assert.deepEqual([report.text, report.ver, report.mode], [original, revision, 'fundamental-mode']);
   assert.deepEqual([user.ver, user.text], [rev, 'my reference notes\n']);
@@ -484,6 +473,7 @@ test('xref refuses the choice on an edited report and preserves that buffer when
   f.answer({ 'textDocument/references': { result: [loc(p['b.fake'], 0, 0)] } });
   await keys('g r');
   const report = E.current, window = E.sel, pt = report.pt;
+  t.after(() => Ed.closeServerBuffer(report));
   assert.equal(report.mode, 'xref-mode', E.echo);
   // An ordinary note replacing the heading leaves point on the same numbered line.
   Ed.applyOps(report, [[0, 1, 'B']]);
@@ -498,7 +488,7 @@ test('xref refuses the choice on an edited report and preserves that buffer when
   await keys('g r');
   const replacement = E.current;
   assert.equal(replacement !== report, true);
-  t.after(() => L.call('kill-buffer', [replacement]));
+  t.after(() => Ed.closeServerBuffer(replacement));
   assert.equal(replacement.mode, 'xref-mode');
   assert.deepEqual([report.text, report.ver], [text, revision]);
 });
@@ -758,8 +748,7 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   let probes = 0;
   host.files = { ...files as object, stamp: (file: string) => {
     probes++;
-    const st = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
-    return st?.isFile() ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}` : null;
+    return local.stamp(file);
   } };
   t.after(() => { host.files = files; L.set('global-auto-revert-enabled', watching); });
   const f = fake({ ...ALL, textDocumentSync: { openClose: false, change: 0 } });
@@ -798,8 +787,6 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   assert.equal(await Ed.callWithEditorIO(request, [ref()], 'background'), false, 'a new pin does not authorize stale disk text');
   assert.deepEqual([E.current === a, E.sel === window, a.ver, a.text, a.pt], [true, true, revision, text, 0]);
   assert.equal(fs.readFileSync(file, 'utf8'), 'changed externally\n');
-  const { readWithRevision, diskState } = checkedLocalFiles(tmp, EdFileCodec);
-  Object.assign(host.files as object, { readWithRevision, diskState });
   const note = await open(p['note.md']);
   Ed.applyOps(note, [[0, 0, '!']]);
   await keys('M-.');

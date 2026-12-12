@@ -313,7 +313,7 @@ test('settings a procedure gets wrong: refused at the start, nothing spawned, no
     assert.match(messages(), why, settings);
     assert.throws(() => { Ed.setWindowBuffer(b); L.call('eglot', []); }, settings);
     assert.equal(proc.calls.length, calls, settings);
-    L.call('kill-buffer', [b]);
+    Ed.closeServerBuffer(b); // Retire this iteration's fixture so the next settings procedure runs on a fresh visit.
   }
 });
 
