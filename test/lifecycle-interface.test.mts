@@ -52,6 +52,25 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.name, 'cancelled origin');
   });
 
+  test(`${mode}: a caller outside the issuing command cannot consume its plan while it waits`, async () => {
+    const b = select('suspended owner'), parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<false>();
+    Ed.blockingEditorPrimitive('pause-issued-plan', '', '', () => { parked.resolve(); return resume.promise; });
+    ev(`(define private-command-plan #f)
+        (define-command (rename-buffer)
+          (interactive)
+          (set! private-command-plan (buffer-lifecycle-prepare (current-buffer) 'rename "owned label"))
+          (pause-issued-plan)
+          (buffer-lifecycle-commit! private-command-plan 'apply))
+        (set-command-cooperative! 'rename-buffer)`);
+    const done = Ed.runCommand(L.intern('rename-buffer'));
+    try {
+      await Promise.race([parked.promise, done]);
+      assert.throws(() => apply(ev('private-command-plan')), /different request/);
+      assert.equal(b.name, 'suspended owner');
+    } finally { resume.resolve(false); await done; }
+    assert.equal(b.name, 'owned label');
+  });
+
   test(`${mode}: a named command cannot apply an unrelated request or substitute a different operation`, async () => {
     const b = select('issued request origin');
     ev(`(define retained (buffer-lifecycle-prepare (current-buffer) 'rename "stolen label"))

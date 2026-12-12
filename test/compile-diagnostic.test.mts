@@ -47,11 +47,11 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     await report(file);
     L.evalText('(define diagnostic-buffer-name generate-new-buffer-name)');
     L.set('generate-new-buffer-name', () => victim.name);
-    try { await assert.rejects(visit(), /fresh buffer/); }
+    try { await visit(); }
     finally { L.evalText('(set! generate-new-buffer-name diagnostic-buffer-name)'); }
     assert.deepEqual([victim.text, victim.modified, victim.file], ['not saved', true, null]);
-    assert.equal(collision.file, null); assert.equal(Ed.E.current, origin); assert.equal(index(), false);
-    await visit(); assert.notEqual(Ed.E.current, victim); assert.notEqual(Ed.E.current, collision);
+    assert.equal(collision.file, null); assert.equal(index(), 0);
+    assert.notEqual(Ed.E.current, victim); assert.notEqual(Ed.E.current, collision);
     assert.equal(Ed.E.current.file, at(file)); assert.equal(Ed.E.current.text, 'diagnosed contents\n');
   });
 

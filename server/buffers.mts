@@ -356,6 +356,16 @@ export class Buffers {
     // their kill hooks. A user redefinition of kill-buffer cannot bypass journal checks.
     const before = Ed.hooks.beforeBufferKill, killed = Ed.hooks.bufferKilled;
     Ed.hooks.fileBufferDirty = (b: EdBuffer) => this.ofEd(b)?.modified;
+    Ed.hooks.publishTemporaryBuffer = (b: EdBuffer) => {
+      this.checkWriter(); Ed.toBuffer(b); // Includes the calling thread's visibility check.
+      const id = 'name:' + b.name;
+      this.auth.parseId(id);
+      if (this.byId.has(id) || this.movedTo(id) || Ed.E.buffers.some((other: EdBuffer) => other.name === b.name))
+        throw new ProtoError('bad_id', 'Temporary display name is already in use');
+      // This snapshot is immutable and ephemeral: nothing is journalled, and
+      // present-buffer / killed notifications use its own exact incarnation.
+      this.create({ id, jid: randomId(), name: b.name, file: null, text: b.text, special: true }, b);
+    };
     Ed.hooks.beforeBufferKill = (b: EdBuffer) => {
       before?.(b);
       const sb = this.ofEd(b);
@@ -607,10 +617,11 @@ export class Buffers {
 
   /* ---------- creation ---------- */
   /* Make the Edwin buffer and the wrapper; the text is set directly (no batch). */
-  create({ id, jid, name, file, text, fileState, special = false }: CreateInit): SBuf {
+  create({ id, jid, name, file, text, fileState, special = false }: CreateInit, temporary?: EdBuffer): SBuf {
     const Ed = this.Ed;
-    let ed = special ? Ed.getBuffer(name) : null;
-    const fresh = !ed;
+    let ed = temporary ?? (special ? Ed.getBuffer(name) : null);
+    const fresh = !!temporary || !ed;
+    if (temporary) Ed.registerBuffer(temporary);
     if (!ed) {
       ed = Ed.newFileBuffer(name);
       Ed.registerBuffer(ed);
@@ -625,6 +636,7 @@ export class Buffers {
       this.syncHandles.remember(file, sb.fileState?.disk.revision);
     }
     sb.special = special;
+    if (temporary) sb.readOnly = 'temporary display';
     if (this.moved.delete(id)) this.index.schedule();
     sb.savedText = text; sb.savedHash = sha256(text);
     this.byId.set(id, sb); this.byJid.set(jid, sb);

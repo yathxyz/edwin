@@ -16,8 +16,10 @@ interface EdNatives {
 interface EdHooks {
   beforeBufferKill?(buffer: EdBuffer): void;
   fileBufferDirty?(buffer: EdBuffer): boolean | undefined;
+  publishTemporaryBuffer?(buffer: EdBuffer): void;
 }
 interface EdApi {
   closeServerBuffer(buffer: EdBuffer): void;
+  retireOwnedBuffer(buffer: EdBuffer, stillOwned: () => boolean): void;
   lifecycleDirty(buffer: EdBuffer): boolean;
 }

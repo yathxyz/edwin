@@ -117,6 +117,36 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
     assert.equal(Ed.getBuffer(dirty.name), dirty);
   });
 
+  await t.test('cancelling notmuch send retires only its owned review and returns to the unsent draft', async () => {
+    ev(readFileSync(new URL('../modules/notmuch/1.0.0/notmuch.scm', import.meta.url), 'utf8'));
+    ev(`(set-command-where! 'notmuch-compose-send 'frame)
+        (set! notmuch-sendmail-command '("fixture-sendmail" "-t"))
+        (define fixture-transports 0)
+        (set! notmuch--process (lambda args (set! fixture-transports (+ fixture-transports 1))))`);
+    const name = '*notmuch send confirmation*', prior = Ed.getBufferCreate(name);
+    const draft = ev(`(notmuch--compose-open "author@example.org" '(("To" . "recipient@example.org")) #f #f)`);
+    const text = draft.text;
+    await keys('<cmd:notmuch-compose-send>');
+    const review = E.sel.buffer;
+    assert.match(E.mini?.prompt ?? '', /type yes to send/, E.echo);
+    assert.ok(review !== prior); assert.match(review.text, /recipient@example\.org/);
+    assert.match(review.text, /"fixture-sendmail" "-t"/);
+    await keys('C-g');
+    assert.equal(ev('fixture-transports'), 0); assert.equal(Ed.bufferLive(review), false);
+    assert.ok(Ed.bufferLive(prior)); assert.ok(E.sel.buffer === draft); assert.equal(draft.text, text);
+    assert.equal(ev("notmuch--compose-state"), L.intern('draft'));
+    await keys('<cmd:notmuch-compose-send>'); await keys('y', 'e', 's', 'RET');
+    assert.equal(ev('fixture-transports'), 1, E.echo); assert.equal(Ed.bufferLive(draft), false);
+    assert.ok(Ed.bufferLive(prior));
+  });
+  await t.test('adopting a scoped review protects its edits even if Scheme declares it clean again', () => {
+    const adopted = ev(`(call-with-temporary-buffer "*review*" "Generated" (lambda (b)
+                         (with-current-buffer b
+                           (set-buffer-read-only! #f) (insert "Personal ")
+                           (set-buffer-modified-p #f) (set-buffer-read-only! #t))
+                         b))`);
+    assert.ok(Ed.bufferLive(adopted)); assert.equal(adopted.text, 'Personal Generated');
+  });
   await t.test('a checked file rename refuses an occupied path and moves to a free path without taking its buffer label', async t => {
     const root = mkdtempSync(join(tmpdir(), 'edwin-lifecycle-rename-'));
     t.after(() => { delete EdHost.files; rmSync(root, { recursive: true, force: true }); });

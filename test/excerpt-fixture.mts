@@ -11,7 +11,14 @@ export async function excerptFixture({ checkedFiles = false } = {}) {
   const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
   const { Ed, E, L } = ed, ev = ed.eval;
   const dir = mkdtempSync(join(tmpdir(), 'edwin-excerpt-'));
-  const files = checkedLocalFiles(dir, globalThis.EdFileCodec), path = files.resolve;
+  // Projection fixtures exercise literal CR/LF code units (including mixed
+  // endings), not the file codec's normalized view. Keep real checked disk
+  // receipts and writes for both kinds of visit.
+  const codec = globalThis.EdFileCodec;
+  const literalUTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const files = checkedLocalFiles(dir, checkedFiles ? codec : {
+    ...codec, decode: bytes => ({ text: literalUTF8.decode(bytes), encoding: 'utf-8', bom: false, eol: 'lf', binary: false }),
+  }), path = files.resolve;
   Ed.host.files = checkedFiles ? files : { ...files, stamp: undefined };
   after(() => { ev('(global-auto-revert-mode 0)'); rmSync(dir, { recursive: true, force: true }); });
   ev('(set! corfu-auto #f) (set! require-final-newline #f)');

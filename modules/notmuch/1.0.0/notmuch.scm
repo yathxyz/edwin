@@ -1401,27 +1401,21 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 
 (define (notmuch--compose-confirm recipients argv)
   ;; A long recipient list can be clipped in the one-line terminal minibuffer.
-  (let ((review (notmuch--buffer (generate-new-buffer-name "*notmuch send confirmation*"))))
-    (unwind-protect
-        (begin
-          (with-current-buffer review
-            (insert "Confirm sending this message to:\n\n"
-                    (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
-                    "\n\nTransport argv: "
-                    ;; Quote argument boundaries and escape nonprinting/bidi characters.
-                    (string-map (lambda (c) (if (char<=? #\space c #\~) c
-                                                (format "\\x%x;" (char->integer c))))
-                                (format "~s" argv))
-                    "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
-            (special-mode)
-            (set-buffer-read-only! #t)
-            (goto-char (point-min))
-            (set-buffer-modified-p #f))
-          (set-buffer review)
-          (notmuch--present)
-          (string=? "yes" (notmuch--read
-                           (string-append "Send to " recipients "? (type yes to send): "))))
-      (when (memq review (buffer-list)) (kill-buffer review)))))
+  (call-with-temporary-buffer
+   "*notmuch send confirmation*"
+   (string-append "Confirm sending this message to:\n\n"
+                  (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
+                  "\n\nTransport argv: "
+                  ;; Quote argument boundaries and escape nonprinting/bidi characters.
+                  (string-map (lambda (c) (if (char<=? #\space c #\~) c
+                                               (format "\\x%x;" (char->integer c))))
+                              (format "~s" argv))
+                  "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
+   (lambda (review)
+     (set-buffer review)
+     (notmuch--present)
+     (string=? "yes" (notmuch--read
+                      (string-append "Send to " recipients "? (type yes to send): "))))))
 
 (define-command (notmuch-compose-send)
   "Send the current draft, only after confirming its actual envelope recipients."

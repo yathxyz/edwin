@@ -158,7 +158,7 @@ test('killing a buffer immediately frees its tree, even if the host syntax handl
   host.syntax = undefined;
   const hook = L().get('kill-buffer-hook');
   L().set('kill-buffer-hook', false);
-  try { L().call('kill-buffer', [a]); }
+  try { Ed.closeServerBuffer(a); }
   finally { L().set('kill-buffer-hook', hook); }
   assert.ok(!E.buffers.includes(a));
   assert.equal(trees.has(id), false, 'freed without asking for another tree');
@@ -533,7 +533,7 @@ test('Markdown fences: timed-out edits stay plain; killing the owner clears live
   assert.deepEqual(blockFaces(b), [[KW, 'def']]);
   const live = [...trees.keys()].find(id => !before.has(id))!;
   assert.ok(live);
-  L().call('kill-buffer', [b]);
+  Ed.closeServerBuffer(b);
   assert.equal(trees.has(live), false, 'the live block tree was retired without a later parse');
   assert.deepEqual(blockFaces(inMode('markdown-mode', failed)), [[KW, 'def']], 'the failed entry was retired as well');
   hl = null;

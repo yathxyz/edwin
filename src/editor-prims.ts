@@ -1008,7 +1008,7 @@ function checkClose(b: EdBuffer) {
   if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
 }
 const closing = new WeakSet<EdBuffer>();
-function closeBuffer(b: EdBuffer, check: () => void) {
+function closeBuffer(b: EdBuffer, check: () => void | boolean) {
   if (b.minibuf) return false;
   checkClose(b);
   if (closing.has(b)) return signal('user-error', `${b.name}: already running its kill hooks`);
@@ -1018,10 +1018,12 @@ function closeBuffer(b: EdBuffer, check: () => void) {
     E.current = b;
     try { Ed.runHookSafely('kill-buffer-hook', []); }
     finally { if (E.current === b) E.current = saved; }
-    check();
+    if (check() === false) return false;
     checkClose(b);
-    Ed.hooks.beforeBufferKill?.(b);
-    check();
+    if (Ed.hooks.beforeBufferKill) {
+      Ed.hooks.beforeBufferKill(b);
+      if (check() === false) return false;
+    }
     const windows = Ed.windowList();
     if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
     Ed.unregisterBuffer(b);
@@ -1050,6 +1052,42 @@ function closeBuffer(b: EdBuffer, check: () => void) {
   Ed.runHookSafely('buffer-list-update-hook', []);
   return T;
 }
+// Host-owned disposals survive a change of focus. Adoption during a kill hook
+// revokes the disposal; it is never retried against the buffer's former name.
+Ed.retireOwnedBuffer = (b, owns) => { if (Ed.bufferLive(b) && owns()) closeBuffer(b, () => Ed.bufferLive(b) && owns()); };
+function temporaryReview(args: SchemeValue[]) {
+  if (args.length !== 3) return signal('wrong-number-of-arguments', 'call-with-temporary-buffer', args.length);
+  const [name, text, proc] = args;
+  if (typeof name !== 'string' || !name || typeof text !== 'string')
+    return signal('wrong-type-argument', 'Expected a buffer label and its initial text');
+  Ed.checkSaveContext();
+  const then = L.toFn(proc), b = Ed.newFileBuffer(name);
+  b.rope.reset(text); b.mode = 'special-mode'; b.evilState = 'motion'; b.readOnly = true;
+  const label = b.name, ver = b.ver, dirty = b.dirtyGeneration;
+  const owns = () => b.name === label && b.file === null && b.ver === ver && b.dirtyGeneration === dirty &&
+    b.readOnly && b.mode === 'special-mode' && !b.brainNote && !b.brainBody && !b.saveLocalBuffer && !b.shared;
+  if (Ed.hooks.publishTemporaryBuffer) Ed.hooks.publishTemporaryBuffer(b);
+  else { Ed.registerBuffer(b); if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []); }
+  if (!Ed.bufferLive(b) || !owns()) return signal('user-error', 'The temporary buffer changed before it could be displayed');
+  return { b, then, dispose: () => Ed.retireOwnedBuffer(b, owns) };
+}
+const callTemporary = L.D<SchemeProcedure>('call-with-temporary-buffer', 'NAME TEXT PROC',
+  'Call PROC with a freshly allocated read-only display of TEXT. Retire that object on return or quit, unless it was repurposed.', args => {
+    const { b, then, dispose } = temporaryReview(args);
+    let result;
+    try { result = L.apply(then, [b]); } catch (e) { dispose(); throw e; }
+    if (result instanceof Promise) return result.finally(dispose);
+    dispose(); return result;
+  });
+callTemporary.slicesCalls = true;
+callTemporary.gen = function* (args) {
+  if (!L.S.canSuspendHere()) return callTemporary(args);
+  const { b, then, dispose } = temporaryReview(args);
+  try {
+    const result = yield* L.S.applyG(then, [b]);
+    return result instanceof Promise ? (yield new L.S.Block(result, 'call-with-temporary-buffer')) as SchemeValue : result;
+  } finally { dispose(); }
+};
 // The daemon's explicit kill RPC already resolved an incarnation. Do not look up
 // a Scheme command (or a name) again. It runs the same cleanup and journal guards.
 Ed.closeServerBuffer = b => {
@@ -1308,16 +1346,22 @@ function deferEditorIO(run: () => Promise<unknown>) {
   });
   return L.UNSPEC;
 }
+function deferInteractive(c: SchemeValue, issued?: EdLifecycleIssue) {
+  // Capture before the calling Scheme command yields or seals its edit draft.
+  issued?.check();
+  return deferEditorIO(() => { issued?.check(); return Ed.runCommand(c); });
+}
 const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
-  const f = L.toFn(c);
-  if (L.prop(f, 'cooperative-command')) return deferEditorIO(() => Ed.runCommand(c));
+  const f = L.toFn(c), issued = Ed.beginLifecycleCommand(c, false, true);
+  if (issued || L.prop(f, 'cooperative-command')) return deferInteractive(c, issued);
   const args = immediateSpec(f);
   return args ? L.callProc(f, args) : Ed.callInteractively(c);
 });
 interactiveCall.slicesCalls = true;
 interactiveCall.gen = function* ([c]) {
-  const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command');
-  if (cooperative && !L.S.canSuspendHere()) return deferEditorIO(() => Ed.runCommand(c));
+  const f = L.toFn(c), cooperative = L.prop(f, 'cooperative-command'), issued = Ed.beginLifecycleCommand(c, false, true);
+  if ((cooperative || issued) && !L.S.canSuspendHere()) return deferInteractive(c, issued);
+  if (issued) return (yield new L.S.Block(Ed.callInteractively(c), L.cmdName(c))) as SchemeValue;
   const args = immediateSpec(f);
   if (cooperative) {
     if (args) return yield* L.S.applyG(f, args);

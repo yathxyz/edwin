@@ -56,7 +56,7 @@ Ed.rememberLifecyclePath = (prompt, value) => {
   }
   return value;
 };
-Ed.beginLifecycleCommand = (def, nested) => {
+Ed.beginLifecycleCommand = (def, nested, detached = false) => {
   const operation = def instanceof L.Sym && Object.hasOwn(commands, def.name) ? commands[def.name] : undefined;
   if (!operation) return;
   const f = frame(), prior = issues.get(f);
@@ -67,10 +67,14 @@ Ed.beginLifecycleCommand = (def, nested) => {
   const issue: Issue = reuse ? prior : { def, operation, origin, prefix: E.prefixArg != null, reading: true,
     at: surface(), binding: identity(origin), content: revision(origin),
     ownerContent: owner && revision(owner) || undefined };
-  if (!reuse) issues.set(f, issue);
+  if (!reuse && !detached) issues.set(f, issue);
   const check = () => {
     issue.at(); issue.binding();
     if (issue.origin !== E.current) fail('Lifecycle command cancelled: its issuing buffer changed');
+    if (operation === 'save') {
+      if (origin.excerpt) Ed.checkExcerptSave(origin);
+      else if (origin.excerptList) Ed.checkListSave(origin);
+    }
     issue.content(); issue.ownerContent?.();
   };
   return {
@@ -82,10 +86,10 @@ Ed.beginLifecycleCommand = (def, nested) => {
       return () => { if (previous) callers.set(state, previous); else callers.delete(state); };
     },
     formatting: def === op('save-buffer') && !origin.excerptList && !Ed.listLanguageDisplay(origin) ? {
-      source: owner ?? origin, check() { if (owner) Ed.checkExcerptSave(origin); check(); },
+      source: owner ?? origin, check,
       changed() { issue.content = revision(origin); if (owner) issue.ownerContent = revision(owner); },
     } : undefined,
-    end: reuse ? undefined : () => {
+    end: reuse || detached ? undefined : () => {
       if (prior) issues.set(f, prior); else issues.delete(f);
       if (issue.outstanding) for (const stop of issue.outstanding) stop();
     },
@@ -106,7 +110,7 @@ function ticket(p: SchemeValue) {
   const t = p instanceof Plan && plans.get(p);
   if (!t) return fail('Expected an issued lifecycle plan (already used or retired)');
   const thread = L.S.threadState, issued = thread && callers.get(thread);
-  if (issued && issued !== t.issue) return fail('Lifecycle plan belongs to a different request');
+  if (issued !== t.issue) return fail('Lifecycle plan belongs to a different request');
   return t;
 }
 // Plain (non-suspending) Scheme may compose (save-buffer) with (kill-emacs).

@@ -6119,6 +6119,9 @@ async function callInteractively(cmd: SchemeValue) {
   finally { commandInput = previous; keyInput = previousKeys; lifecycle?.end?.(); }
 }
 async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue) {
+  // A nested call can return control to an unfinished projection edit at its
+  // first await. Check while its draft (and its authority to refuse) still exists.
+  if (lifecycle?.savingProjection) lifecycle.check();
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const listCheck = E.current.excerptList && pendingFenceInput();
   const occurrence = !target && E.current.excerpt && excerptCommands.get(E.current);

@@ -30,13 +30,13 @@ function newGenerated(name: string, text?: string) {
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   return { buffer: b, release(failed = false) { stamp.held = false; if (failed) collectGenerated(b); } };
 }
-function collectGenerated(only?: EdBuffer) {
+function generatedOrphans(only?: EdBuffer) {
   const candidates = new Set<EdBuffer>();
   for (const b of only ? [only] : E.buffers) {
     const stamp = generated.get(b);
     if (stamp && !stamp.held && Ed.bufferLive(b) && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
   }
-  if (!candidates.size) return;
+  if (!candidates.size) return candidates;
   const keepConfig = (config: EdWinConfig) => {
     if (config.dir) for (const child of config.children) keepConfig(child);
     else if (config.ref.source) candidates.delete(config.ref.source);
@@ -54,12 +54,12 @@ function collectGenerated(only?: EdBuffer) {
     for (const tab of f.tabs) keepTab(tab);
     for (const { tab } of f.closedTabs) keepTab(tab);
   }
-  let ranHooks = false;
-  for (const b of candidates) {
-    // Killing one buffer can run hooks that edit or display another candidate.
-    if (ranHooks) { collectGenerated(b); continue; }
-    ranHooks = true;
-    try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); }
+  return candidates;
+}
+function collectGenerated(only?: EdBuffer) {
+  for (const b of generatedOrphans(only)) {
+    // A hook can adopt this buffer or a later candidate, in any frame or Winner tree.
+    try { Ed.retireOwnedBuffer(b, () => generatedOrphans(b).has(b)); } catch (e) { Ed.reportError(e); }
   }
 }
 

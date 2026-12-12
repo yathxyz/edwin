@@ -242,13 +242,13 @@ test('cold location pages bound source indexing, unserved preview work and unrel
   const read = (tag: string, arg: unknown) =>
     Ed.callWithEditorIO(L.get('language-request'), [doc, L.intern(tag), arg], 'background');
   const charCodeAt = String.prototype.charCodeAt, rope = localBuffer.rope, chunks = rope.ch;
-  const file = Object.getOwnPropertyDescriptor(unrelated, 'file')!;
+  const file = unrelated.file;
   const cost = { unrelated: 0, sentUnits: 0, localUnits: 0 }, inspected = new Set<string>();
   const localChar = rope.charCodeAt;
   t.mock.method(rope, 'charCodeAt', (offset: number) => { cost.localUnits++; return localChar.call(rope, offset); });
   let first, next;
   try {
-    Object.defineProperty(unrelated, 'file', { configurable: true, get() { cost.unrelated++; return file.value; } });
+    Object.defineProperty(unrelated, 'file', { configurable: true, get() { cost.unrelated++; return file; } });
     rope.ch = new Proxy(chunks, { get(target, key, self) {
       if (typeof key === 'string' && /^\d+$/.test(key)) inspected.add(key);
       return Reflect.get(target, key, self);
@@ -262,7 +262,7 @@ test('cold location pages bound source indexing, unserved preview work and unrel
   } finally {
     String.prototype.charCodeAt = charCodeAt;
     rope.ch = chunks;
-    Object.defineProperty(unrelated, 'file', file);
+    delete unrelated.file; // Restore the buffer's inherited indexed-path accessors.
   }
   assert.deepEqual([first[1].length, next[1].length], [16, 1]);
   assert.ok(inspected.size < chunks.length / 2, 'nearby previews did not read every destination chunk');
@@ -806,9 +806,9 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   assert.equal(f.of(DEFINITION).length, 3, 'dirty text is never sent as a disk position');
   L.call('set-buffer-modified-p', [false]);
   assert.throws(() => L.call('document-ref', [note]), /disk|synchroniz/i);
-  const reverting = Ed.runCommand(L.intern('revert-buffer'));
+  Ed.feedKey('<cmd:revert-buffer>', true);
   await until(() => E.prompt?.includes('Discard edits'), 'discarding the unsaved disk-only source');
-  Ed.feedKey('y', true); await reverting;
+  Ed.feedKey('y', true); await done();
   note.pt = note.text.indexOf('use');
   await keys('M-.');
   assert.equal(f.of(DEFINITION).length, 3, 'a fence with no file on disk cannot use a disk-only server');
