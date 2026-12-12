@@ -159,12 +159,13 @@ function installFileVisitWorker() {
   visitWorkerInstalled = true;
 }
 async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard, limit?: number): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
-  const path = checkedPath(resolve(name));
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
   const snapshot = await fileIo<EdLocalMissingFileSnapshot | { bytes: Uint8Array; revision: string; diskRevision: EdDiskFileRevision }>((done, fail) =>
     N.visitFile(path, (...[bytes, revision, error, diskRevision]) => {
       if (error !== null) return fail(new Error(error));
       done(bytes === null ? { diskRevision } : { bytes, revision, diskRevision });
-    }, expected?.revision, expected?.root, expected?.rootIdentity, expected?.listed?.parent, expected?.listed?.entry, limit), register);
+    }, expected?.revision, expected?.root, expected?.rootIdentity, expected?.listed?.parent, expected?.listed?.entry, limit, agentCredential), register);
   if (!('bytes' in snapshot)) return snapshot;
   const { bytes, revision, diskRevision } = snapshot;
   const diskStamp = diskRevision.stamp;
@@ -278,6 +279,10 @@ const files: EdHostFiles = {
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
   readForBoundedVisit,
   readForVisit,
+  async diagnosticIdentity(path, register) {
+    if (path.length > 4096 || isAgentCredential(path, null)) return null;
+    return fileIo<EdDiagnosticIdentity | null>(done => N.diagnosticIdentity(resolve(path), done, agentCredential), register);
+  },
   async preview(name, register) {
     const path = checkedPath(resolve(name));
     const bytes = await fileIo<Uint8Array | null>(done => N.previewFile(path, done), register);

@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import { EditClient, makeDir, startEdwind, stopEdwind, transport } from './edit-client.mts';
+import { diagnosticProbe } from './checked-local-files.mts';
 
 const [mode, family] = process.argv.slice(2);
 assert.ok(mode === 'direct' || mode === 'gen');
@@ -80,13 +81,16 @@ async function compile() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-report-bench-')), proc = fakeProc();
   const sourceFile = path.join(root, 'unit.c'), count = family === 'compile-first' || process.argv.includes('--small') ? 5000 : 100_000;
   // The host uses node:child_process, a real POSIX process group and actual file descriptors.
+  const stamp = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+  const probe = diagnosticProbe(stamp);
   Object.assign(host, { proc, files: {
     cwd: root, exists: (p: string) => metered(() => fs.existsSync(p)), resolve: (p: string) => path.resolve(root, p),
     truename: (p: string) => metered(() => fs.realpathSync.native(p)),
     stamp: (p: string) => metered(() => {
       const st = fs.statSync(p, { bigint: true, throwIfNoEntry: false });
-      return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}` : null;
+      return st ? stamp(st) : null;
     }),
+    diagnosticIdentity: (...args: Parameters<typeof probe>) => metered(() => probe(...args)),
   } });
   const log = path.join(root, 'diagnostics');
   fs.writeFileSync(log, Array.from({ length: count }, (_, n) => `unit.c:${2 + n % 2}:1: error: ${String(n).padStart(6, '0')}\n`).join(''));

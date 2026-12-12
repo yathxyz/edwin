@@ -70,16 +70,21 @@ pub(crate) fn dired_entry(path: &Path) -> io::Result<super::DiredRow> {
 impl Dir {
     pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(super::super::dired_stamp(&self.file.metadata()?)) }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+    pub(super) fn pin_entry(&self, name: &OsStr) -> io::Result<File> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_PATH | libc::O_NOFOLLOW;
         #[cfg(target_os = "macos")]
         let flags = libc::O_EVTONLY | libc::O_SYMLINK;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
         let name = c_name(name)?;
         // The metadata descriptor names the link itself, not its target.
-        let fd = from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
-        Ok(super::super::listed_revision(&fd.metadata()?))
+        from_fd(unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
+        Ok(super::super::listed_revision(&self.pin_entry(name)?.metadata()?))
     }
 
     #[cfg(not(target_os = "linux"))]

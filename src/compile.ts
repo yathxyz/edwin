@@ -684,8 +684,8 @@ function request(command: string, dir?: string | null, repeat?: SchemeValue, ori
 interface Report {
   recipe: Recipe;
   command: string; started: number; pin?: Pin; output?: Output; api?: EdCompilation;
-  files?: EdHostFiles; readers: Set<() => void>;
-  running: boolean; places: { place: Place; target?: DiagnosticTarget }[]; consume(rows: SchemeValue): SchemeValue;
+  files?: EdHostFiles; sampler?: EdHostFiles['diagnosticIdentity']; readers: Set<() => void>; visiting?: boolean;
+  running: boolean; places: DiagnosticRow[]; consume(s: SchemeValue, rows: SchemeValue): SchemeGen;
   interrupt(sig: EdProcSignal): boolean; quiesce(): Promise<EdProcExit>;
   readonly groupEnded: boolean; readonly groupVerified: boolean;
   stage(s: SchemeValue, header: string, display: SchemeValue): void; arm(s: SchemeValue): void;
@@ -693,21 +693,68 @@ interface Report {
   prepare(env: Record<string, string | null>): Promise<void>; publish(): void;
   finish(footer: string): void; route(): void;
 }
-interface DiagnosticTarget { path: string; revision: string | number | null; referent?: string; buffer?: WeakRef<EdBuffer>; ver?: number }
+interface DiagnosticTarget {
+  path: string; identity?: EdDiagnosticIdentity; stored?: number; buffer?: WeakRef<EdBuffer>; ver?: number;
+}
+interface DiagnosticRow { place: Place; target?: DiagnosticTarget }
+/* Test spelling and checked physical name separately. Never let the serving hook
+   resolve either path on the editor thread. */
+function diagnosticLocal(path: string) {
+  return path.length > 0 && path.length <= MAX_PATH && !path.includes('\0') && !path.startsWith('/ssh:') &&
+    !H.remoteFiles?.isPath(path) && (!Ed.sync?.started || (!!H.servedPath && !H.servedPath(path, true)));
+}
 function diagnosticPath(file: string, files?: EdHostFiles) {
-  const nonlocal = (p: string) => p.startsWith('/ssh:') || H.remoteFiles?.isPath(p);
-  if (file.includes('\0') || nonlocal(file)) return null;
+  if (!diagnosticLocal(file)) return null;
   const path = files ? files.resolve(file) : file;
-  if (path.length > MAX_PATH || nonlocal(path)) return null;
-  const served = Ed.sync?.started ? H.servedPath : undefined;
-  if (Ed.sync?.started && (!served || served(path))) return null;
-  if (files) {
-    // A route may classify only the supplied spelling. Check the referent, even without a daemon.
-    let real: string;
-    try { real = files.truename(path); } catch { return null; }
-    if (real.length > MAX_PATH || nonlocal(real) || served?.(real, true)) return null;
+  return path === file || diagnosticLocal(path) ? path : null;
+}
+/* Waking the reader on close does not depend on the host winning a race to
+   cancel OS work. Its later reply has no continuation that can publish it. */
+function* diagnosticRead<T>(r: Report, read: (register: EdRegisterCancel) => Promise<T | null>): SchemeGen<T | null> {
+  const reply = Promise.withResolvers<T | null>(), actions: (() => void)[] = [];
+  let stopped = false;
+  const stop = () => { stopped = true; reply.resolve(null); for (const f of actions) f(); actions.length = 0; };
+  r.readers.add(stop);
+  try {
+    try { void read(f => { if (stopped) f(); else actions.push(f); }).then(reply.resolve, () => reply.resolve(null)); }
+    catch { reply.resolve(null); }
+    const got = (yield new L.S.Block(reply.promise, 'compilation diagnostic')) as T | null;
+    actions.length = 0;
+    return got;
+  } finally { r.readers.delete(stop); stop(); }
+}
+const receiptPart = (s: string) => typeof s === 'string' && s.length > 0 && s.length <= MAX_PATH;
+function* sampleDiagnostic(r: Report, path: string): SchemeGen<EdDiagnosticIdentity | null> {
+  const { files, sampler } = r;
+  if (!files || files !== Ed.host.files || !sampler || sampler !== files.diagnosticIdentity || !diagnosticLocal(path)) return null;
+  const id = yield* diagnosticRead(r, register => sampler.call(files, path, register));
+  if (files !== Ed.host.files || sampler !== files.diagnosticIdentity || !id || !diagnosticLocal(path) ||
+      typeof id.real !== 'string' || !diagnosticLocal(id.real) || !receiptPart(id.stamp) || !receiptPart(id.entry) || !receiptPart(id.referent)) return null;
+  return { real: id.real, stamp: id.stamp, entry: id.entry, referent: id.referent };
+}
+function* diagnosticRows(r: Report, s: SchemeValue, found: Place[]): SchemeGen<DiagnosticRow[]> {
+  const targets = new Map<string, DiagnosticTarget>();
+  const rows = found.map(place => {
+    const path = diagnosticPath(place[0], r.files);
+    if (!path) return { place };
+    let target = targets.get(path);
+    if (!target) { target = { path }; targets.set(path, target); }
+    return { place, target };
+  });
+  // Capture all visiting buffers before even the first asynchronous lookup.
+  for (const b of E.buffers) {
+    const t = b.file && targets.get(b.file);
+    if (t) { t.buffer = new WeakRef(b); t.ver = b.ver; }
   }
-  return path;
+  for (const t of targets.values()) {
+    if (!r.files) t.stored = Ed.Store.revision(t.path);
+    else {
+      const id = yield* sampleDiagnostic(r, t.path);
+      reportOf(s); // Closed, repurposed or rerun: do not start the next request.
+      if (id) t.identity = id;
+    }
+  }
+  return rows;
 }
 const reports = new WeakMap<EdViewSource, Report>();
 const bufferStreams = new WeakMap<EdBuffer, SchemeValue>();
@@ -795,7 +842,7 @@ Ed.compileView = (spec, owner) => {
     });
     return proc;
   };
-  const issued = new WeakMap<EdViewRow, { seq: number; data: SchemeValue[] }>();
+  const issued = new WeakMap<EdViewRow, { seq: number; batch: number; data: SchemeValue[] }>();
   const source: EdViewSource = {
     valid,
     admit() {
@@ -842,9 +889,10 @@ Ed.compileView = (spec, owner) => {
       while (report && Ed.proc.replaying() && !cancel.cancelled) await Ed.yieldCommand();
       if (cancel.cancelled) return signal('stale-view-stream', 'Compile job cancelled');
       const end = performance.now() + ms, rows: EdViewRow[] = [];
+      const batch = id;
       const emit = (data: SchemeValue[]) => {
         const seq = id++, row: EdViewRow = [seq, revision, data];
-        if (report) issued.set(row, { seq, data: data.slice() });
+        if (report) issued.set(row, { seq, batch, data: data.slice() });
         rows.push(row);
       };
       const line = (newline: boolean) => { emit(['output', partial, newline]); partial = ''; };
@@ -901,7 +949,7 @@ Ed.compileView = (spec, owner) => {
     },
   };
   if (recipe) {
-    let seq = 0, skipPartial = false, consumedExit = false;
+    let seq = 0, skipPartial = false, consumedExit = false, consuming = false;
     const parse = newParse(null), terminal = { carry: '', kind: COMPILATION };
     const frame = initiatingFrame;
     let plan: { stream: SchemeValue; buf: EdBuffer; last?: EdBuffer; old?: SchemeValue; prior?: Report;
@@ -918,7 +966,7 @@ Ed.compileView = (spec, owner) => {
     };
     const r: Report = {
       recipe,
-      command, started: 0, running: false, places: [], route: requireRoute, files, readers: new Set(),
+      command, started: 0, running: false, places: [], route: requireRoute, files, sampler: files?.diagnosticIdentity, readers: new Set(),
       interrupt(sig) {
         const buf = r.output?.buffer;
         if (!r.running || !proc || !buf || frameOutputs.get(frame)?.deref() !== buf || liveReports.get(buf) !== r || !reportBuffer(buf)) return false;
@@ -1023,57 +1071,50 @@ Ed.compileView = (spec, owner) => {
         preparing.delete(frame); plan = undefined;
         published.resolve(true);
       },
-      consume(rows) {
-        if (!Array.isArray(rows) || rows.length > 64 || !r.output || !r.running || consumedExit) return deny();
-        const before = r.output.buffer.ver;
+      *consume(s, rows) {
+        if (!Array.isArray(rows) || rows.length > 64 || !r.output || !r.running || consumedExit || consuming) return deny();
+        const out = r.output, buf = out.buffer, before = buf.ver;
         // Validate the entire issued range before touching parser or buffer. Its editable presentation
         // is not input to the parser, including the path, the textual exit status, or a gap.
-        const data = rows.map((row, i) => {
+        const batch = issued.get(rows[0] as EdViewRow)?.batch;
+        const data = Array.from(rows, (row, i) => {
           const item = issued.get(row as EdViewRow);
-          if (!item || item.seq !== seq + i) return signal('stale-view-stream', 'Unissued or out-of-order compilation page');
+          if (!item || item.seq !== seq + i || item.batch !== batch) return signal('stale-view-stream', 'Unissued or out-of-order compilation page');
           return item.data;
         });
         seq += data.length;
-        let raw = '';
+        let raw = '', gap = false, final = false;
         for (const [tag, part, boundary] of data) {
           if (tag === 'gap') {
-            const out = r.output, buf = out.buffer;
-            append(buf, out.cut ? '' : DROPPED, out.head);
-            if (!out.cut) out.head += DROPPED.length;
-            out.lines = 0; out.cut = true; Ed.clearEditLog(buf);
+            gap = true;
             terminal.carry = parse.carry = ''; parse.msg = null; parse.info = false; parse.dirs.length = 0; skipPartial = !boundary;
-          } else if (tag === 'exit') consumedExit = true;
+          } else if (tag === 'exit') final = true;
           else if (!interrupted) raw += part as string;
         }
-        const { text, restart } = clean(terminal, raw, consumedExit);
-        if (text || restart) output(r.output, text, restart);
+        const { text, restart } = clean(terminal, raw, final);
         let parsed = text;
         if (skipPartial) {
           const nl = text.indexOf('\n'); parsed = nl < 0 ? '' : text.slice(nl + 1);
           if (nl >= 0) skipPartial = false;
         }
-        const found = scan(parse, parsed, restart, consumedExit);
-        let visitors: Map<string, EdBuffer> | undefined;
-        // Only rows observed together share metadata. A later page may diagnose a different revision.
-        const sampled = found.length ? new Map<string, DiagnosticTarget>() : undefined;
-        for (const p of found) {
-          let target = sampled!.get(p[0]);
-          if (!target) {
-            const path = diagnosticPath(p[0], files);
-            if (path) {
-              // Never read file contents on the page consumer.
-              if (!visitors) { visitors = new Map(); for (const v of E.buffers) if (v.file) visitors.set(v.file, v); }
-              const v = visitors.get(path);
-              const revision = files ? stampOf(path) : Ed.Store.revision(path);
-              const entry = files?.readForVisit ? files.tree?.entry(path) : undefined;
-              const referent = entry?.kind === 'file' ? entry.revision : entry?.referent;
-              target = { path, revision, referent, buffer: v && new WeakRef(v), ver: v?.ver };
-              sampled!.set(p[0], target);
-            }
-          }
-          r.places.push({ place: p, target });
+        const found = scan(parse, parsed, restart, final);
+        if (found.length) {
+          consuming = true;
+          try {
+            const places = yield* diagnosticRows(r, s, found);
+            reportOf(s);
+            if (liveReports.get(buf) !== r || buf.ver !== before) return signal('stale-view-stream', 'Compilation output changed');
+            r.places.push(...places);
+          } finally { consuming = false; }
         }
-        if (r.output.buffer.ver !== before) Ed.scheduleRender();
+        if (gap) {
+          append(buf, out.cut ? '' : DROPPED, out.head);
+          if (!out.cut) out.head += DROPPED.length;
+          out.lines = 0; out.cut = true; Ed.clearEditLog(buf);
+        }
+        if (text || restart) output(out, text, restart);
+        consumedExit = final;
+        if (buf.ver !== before) Ed.scheduleRender();
         const now = Date.now();
         return [found.map(placeList), consumedExit && [exit!.code ?? false, exit!.signal ?? false, stamp(now),
           ((now - r.started) / 1000).toFixed(2), exit!.error?.slice(0, fragment) ?? false, interrupted]];
@@ -1127,56 +1168,86 @@ publication.gen = function* ([s]) {
 D('%compilation-install!', 'STREAM', 'Start the prepared build and publish its owned output.', ([s]: SchemeValue[]) => {
   reportOf(s).publish(); return false;
 });
-D('%compilation-consume!', 'STREAM ROWS', 'Append an issued page and return its checked diagnostic labels and exit facts.', ([s, rows]: SchemeValue[]) => reportOf(s).consume(rows));
+const consume = D<SchemeProcedure>('%compilation-consume!', 'STREAM ROWS', 'Append an issued page and return its checked diagnostic labels and exit facts.', () =>
+  signal('cannot-block', 'Compilation paging requires a suspending editor thread'));
+consume.gen = function* ([s, rows]) {
+  if (!L.S.canSuspendHere()) return consume([s, rows]) as SchemeValue;
+  L.S.threadState!.viewFrame = Ed.frameContext();
+  return yield* reportOf(s).consume(s, rows);
+};
 D('%compilation-finish!', 'STREAM FOOTER', 'Finish the bound report after its exit row.', ([s, footer]: SchemeValue[]) => {
   if (typeof footer !== 'string') return signal('wrong-type-argument', 'Expected a compilation footer');
   reportOf(s).finish(footer); return false;
 });
-const location = D<SchemeProcedure>('%compilation-location', 'STREAM INDEX LIST', 'Resolve the issued coordinates against the local target observed at page consumption, not a compiler-supplied revision.', () =>
+const location = D<SchemeProcedure>('%compilation-location', 'STREAM INDEX LIST', 'Prepare a checked visit to the issued coordinates and local target observed at page consumption.', () =>
   signal('cannot-block', 'Resolving a compilation diagnostic needs a suspending editor thread'));
 location.gen = function* ([s, i, current]) {
   if (!L.S.canSuspendHere()) return location([s, i, current]) as SchemeValue;
   const r = reportOf(s), row = typeof i === 'number' && Number.isSafeInteger(i) && r.places[i];
   const p = row && row.place, t = row && row.target;
-  const stale = (): never => signal('user-error', 'Compilation diagnostic changed, missing or no longer local');
-  if (!p || !t || (!t.revision && !t.buffer)) return stale();
-  const frame = E.frame ?? E.implicit, window = E.sel, origin = cur(), pt = origin.pt, files = r.files;
-  const check = () => {
-    reportOf(s).route();
-    if (Ed.host.files !== files || diagnosticPath(p[0], files) !== t.path ||
-        (files ? stampOf(t.path) : Ed.Store.revision(t.path)) !== t.revision ||
-        cur() !== origin || E.sel !== window || origin.pt !== pt || E.mini || L.call('next-error--state', []) !== current) stale();
+  const stale = (): never => signal('user-error', `Compilation diagnostic changed, missing or no longer local${p ? ': ' + p[0] : ''}`);
+  const files = r.files, id = t ? t.identity : undefined;
+  if (!p || !t || (files ? !id : !t.stored && !t.buffer) || r.visiting) return stale();
+  const path = t.path, revision = id ? id.stamp : t.stored;
+  const frame = E.frame ?? E.implicit, window = E.sel, origin = cur(), pt = origin.pt, binding = window?.displayBinding;
+  const check = (pin = false) => {
+    try { const report = reportOf(s); if (pin) report.route(); }
+    catch (e) {
+      if (e instanceof L.SchemeError && (e.kind === 'stale-view-stream' || e.kind === 'process-error')) signal(e.kind, `${e.message}: ${path}`);
+      throw e;
+    }
+    if (Ed.host.files !== files || diagnosticPath(p[0], files) !== path ||
+        (id && (!diagnosticLocal(id.real) || r.sampler !== files?.diagnosticIdentity)) ||
+        (!files && Ed.Store.revision(t.path) !== revision) || cur() !== origin || E.sel !== window ||
+        window?.displayBinding !== binding || origin.pt !== pt || E.mini || !Array.isArray(current) ||
+        current[3] !== s || L.call('next-error--state', []) !== current) stale();
     const b = E.buffers.find(b => b.file === t.path);
     if ((t.buffer && (!b || t.buffer.deref() !== b || t.ver !== b.ver)) ||
         (b && (b.shared || b.modified || b.restriction || b.excerpt || b.excerptList || b.directory || b.fileFormat?.binary ||
-          b.minibuf || (b.disk && b.disk.stamp !== t.revision))) || (window?.dedicated && window.buffer !== b)) stale();
+          b.minibuf || (b.disk && b.disk.stamp !== revision))) || (window?.dedicated && window.buffer !== b)) stale();
     return b;
   };
-  let b = check();
-  if (!b) {
-    if (!t.revision) return stale();
-    let data: EdLocalFileSnapshot | string | null;
-    if (files) {
-      if (!files.readForVisit || !t.referent) return stale();
-      L.S.threadState!.viewFrame = frame;
-      const actions = new Set<() => void>(); let stopped = false;
-      const stop = () => { stopped = true; for (const f of actions) f(); actions.clear(); };
-      r.readers.add(stop);
-      try {
-        const reading = files.readForVisit(t.path, f => { if (stopped) f(); else actions.add(f); }, undefined, undefined, { revision: t.referent });
-        const got = (yield new L.S.Block(reading, 'compilation diagnostic')) as EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null;
-        actions.clear();
-        if (!got || !('rope' in got) || got.revision !== t.referent || got.diskStamp !== t.revision || got.format.binary) return stale();
-        data = got;
-      } finally { r.readers.delete(stop); stop(); }
-    } else data = Ed.Store.get(t.path);
-    if (data === null) return stale();
-    b = check() ?? Ed.openLocalFile(t.path, false, () => data, false, undefined, true) ?? undefined;
-    if (!b || (typeof t.revision === 'string' && b.disk && b.disk.stamp !== t.revision)) return stale();
-    t.buffer = new WeakRef(b); t.ver = b.ver;
-    check();
+  let b = check(true), ver = b?.ver;
+  const unchanged = (pin = false) => { if (check(pin) !== b || b?.ver !== ver) stale(); };
+  function* verify(pin: boolean): SchemeGen<void> {
+    const now = yield* sampleDiagnostic(r, path);
+    if (!now || !id || now.real !== id.real || now.entry !== id.entry || now.referent !== id.referent || now.stamp !== id.stamp) stale();
+    unchanged(pin);
   }
-  return L.list(b, p[1], p[2] ?? false, p[4] ? intern(p[4]) : false);
+  const thread = L.S.threadState!;
+  thread.viewFrame = frame;
+  r.visiting = true;
+  try {
+    if (id) yield* verify(!!b);
+    if (!b) {
+      let data: EdLocalFileSnapshot | string | null;
+      if (files) {
+        if (!files.readForVisit || !id) return stale();
+        const got = yield* diagnosticRead(r, register => files.readForVisit!(t.path, register, undefined, undefined, { revision: id.referent }));
+        unchanged();
+        if (!got || !('rope' in got) || got.revision !== id.referent || got.diskStamp !== id.stamp || got.format.binary ||
+            (got.diskRevision && got.diskRevision.stamp !== id.stamp)) return stale();
+        // A matching open handle does not prove the name still leads to it.
+        yield* verify(true);
+        data = got;
+      } else data = Ed.Store.get(t.path);
+      if (data === null) return stale();
+      b = Ed.openLocalFile(t.path, false, () => data, false, undefined, true, id?.real) ?? undefined;
+      if (!b) return stale();
+      ver = b.ver;
+      // Installing an undisplayed visitor runs ordinary file-visit hooks; one
+      // may have replaced the path after the checked read but before the jump.
+      if (id) yield* verify(true); else unchanged();
+      t.buffer = new WeakRef(b); t.ver = ver;
+    }
+    const buffer = b;
+    let used = false;
+    return () => {
+      if (used || L.S.threadState !== thread) return stale();
+      used = true; unchanged(true);
+      return L.call('visit-buffer-location', [buffer, p[1], p[2] ?? false, p[4] ? intern(p[4]) : false]);
+    };
+  } finally { r.visiting = false; }
 };
 D('%compilation-control-kind', '', 'Check the current output identity before dispatching a process control.', () => {
   const b = cur(), kind = kindOf(b);
