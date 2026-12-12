@@ -51,7 +51,8 @@ test('one confirmed save per dirty owner in displayed order, including hidden te
     const prompt = String(E.prompt);
     assert.match(prompt, /whole source file.*z-first\.txt.*outside the excerpts/);
     assert.equal(prompt.match(/z-first\.txt/g)?.length, 1);
-    assert.doesNotMatch(prompt, /a-second\.txt|c-clean\.txt/);
+    assert.match(prompt, /! also saves .*a-second\.txt/);
+    assert.doesNotMatch(prompt, /c-clean\.txt/);
     assert.deepEqual(readFileSync(a.file), Buffer.from(codec.encode('café\nold hidden', format)));
     assert.equal(disk(b), 'beta\nold hidden\n');
     await ed.keys('y');
@@ -216,7 +217,8 @@ test('auto-revert names merged, conflicted and missing sources without losing lo
 
   await command('save-buffer');
   assert.match(E.prompt, /auto-conflict\.txt/);
-  assert.doesNotMatch(E.prompt, /auto-merged\.txt|auto-gone\.txt/);
+  assert.match(E.prompt, /! also saves .*auto-gone\.txt/);
+  assert.doesNotMatch(E.prompt, /auto-merged\.txt/);
   await ed.keys('y');
   assert.match(E.echo, /Saved: none; Failed: .*auto-conflict\.txt.*disk changes conflict.*Not attempted: .*auto-gone\.txt/);
   list.pt = list.text.indexOf('char') + 1;

@@ -406,8 +406,9 @@ Ed.worktreeFile = async ({ spelling, resolved, root, listed, check }, limit, cre
       if (!snapshot || !('rope' in snapshot) || !snapshot.diskRevision || snapshot.revision !== listed.referent || before !== existing()) return stale();
       if (before) return Ed.checkedWorktreeBuffer(before, snapshot.diskRevision);
       // The save receipt belongs to the actual rooted read, not a mutable symlink alias.
-      const b = Ed.openLocalFile(resolved, false, () => snapshot, false, undefined, true) ?? stale();
-      created?.(b, snapshot); return b;
+      return Ed.openLocalFile(resolved, false, () => snapshot, false, undefined, true, {
+        real: resolved, created: created && ((b, retire) => created(b, snapshot, retire)),
+      }) ?? stale();
     });
   });
   return Ed.jobs.wait(work);

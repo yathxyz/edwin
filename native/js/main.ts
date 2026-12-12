@@ -318,7 +318,7 @@ function finish(code: number, why?: string, restart = false) {
   N.exit(code, restart);
 }
 /* End the program: storage flushed, the terminal given back, then exit with CODE. */
-async function quit(code: number, restart = false) {
+async function quit(code: number, restart = false, check?: () => void) {
   if (quitting) return;
   quitting = true;
   const saving = attached ? [...Ed.sync.buffers.values()].filter(b => b.saving) : [];
@@ -330,6 +330,9 @@ async function quit(code: number, restart = false) {
     Ed.message(`${refused[0].name}: ${refused[0].saveError}; not quitting`); Ed.scheduleRender();
     return;
   }
+  // Checked editor exits retain their lease across the final attached drain.
+  // Native teardown (signals, fatal errors and restarts) is not editor consent.
+  try { check?.(); } catch (error) { quitting = false; throw error; }
   const jobsStopped = Ed.jobs.shutdown();
   /* The language servers are told to shut down and exit, each KILLed past its bounds (under 2 s together);
      main.rs ends any child still left. */
@@ -339,7 +342,7 @@ async function quit(code: number, restart = false) {
   try { host.suspend!(); } catch (e) { console.error(e); }
   finish(code, attached?.unconfirmed ? `${NAME}: edwind had not confirmed ${attached.unconfirmed} edit(s) when ${NAME} quit` : undefined, restart);
 }
-Ed.hooks.killEmacs = code => { quit(code); };
+Ed.hooks.killEmacs = (code, check) => quit(code, false, check);
 function restartImage(check?: true) {
   const dirty = E.buffers.find(b => b.modified && !b.readOnly);
   if (dirty) return L.signal('user-error', `Save or discard changes in ${dirty.name} before restarting Edwin`);

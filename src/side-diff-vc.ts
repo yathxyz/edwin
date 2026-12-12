@@ -102,7 +102,6 @@ interface Request {
   checkRoute?(): void;
 }
 const requests = new WeakMap<SchemeForeign, Request>();
-const kill = L.toFn(intern('kill-buffer'));
 function requireWindow(win = E.sel) {
   if (win?.dedicated) return signal('dedicated-window', 'Cannot open a worktree comparison from a dedicated window');
 }
@@ -110,11 +109,11 @@ function target(path: string, selection: SideDiffSelection): Target {
   validPath(path);
   const { spelling, resolved } = selection, win = E.sel;
   const visit = () => Ed.findLocalFile(spelling, true) ?? (resolved !== spelling ? Ed.findLocalFile(resolved, true) : null);
-  let live = visit(), version = live?.ver, stamp = live?.disk?.revision, id = live?.id;
+  let live = visit(), version = live?.ver, stamp = live?.disk?.revision, id = live?.id, dirty = live?.dirtyGeneration;
   function check() {
     selection.check(); requireWindow(win);
     if (visit() !== live || live && (!Ed.bufferLive(live) || live.id !== id || live.ver !== version ||
-        live.disk?.revision !== stamp || live.shared || live.excerpt || live.excerptList || live.restriction)) stale();
+        live.disk?.revision !== stamp || live.dirtyGeneration !== dirty || live.shared || live.excerpt || live.excerptList || live.restriction)) stale();
     if (Ed.hooks.servedFileId?.(spelling) != null || Ed.hooks.servedFileId?.(resolved) != null)
       fail('Version-control comparisons require a local working buffer, not an edwind file');
   }
@@ -124,16 +123,11 @@ function target(path: string, selection: SideDiffSelection): Target {
     let rollback: (() => void) | undefined;
     checked();
     try {
-      const buffer = await Ed.worktreeFile({ ...selection, check: checked }, FILE_LIMIT, (b, snapshot) => {
+      const buffer = await Ed.worktreeFile({ ...selection, check: checked }, FILE_LIMIT, (b, snapshot, retire) => {
+        rollback = retire;
         if (live || b.file !== resolved || b.rope !== snapshot.rope || !b.disk?.revision || b.disk.revision !== snapshot.diskRevision || b.modified)
-          return stale(); // A file-visit hook has already changed or taken ownership of it.
-        const name = b.name, ver = b.ver, receipt = b.disk.revision;
-        rollback = () => {
-          if (Ed.bufferLive(b) && b !== E.current && b.file === resolved && b.name === name && b.ver === ver &&
-              b.disk?.revision === receipt && !b.modified && !b.shared && !Ed.allWindows().some(w => w.buffer === b || w.prev.includes(b)))
-            kill([b]);
-        };
-        live = b; version = b.ver; stamp = receipt; id = b.id;
+          return stale();
+        live = b; version = b.ver; stamp = b.disk.revision; id = b.id; dirty = b.dirtyGeneration;
       });
       await Ed.withCommandFrame(ctx.frame, () => {
         checked();

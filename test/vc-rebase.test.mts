@@ -425,7 +425,6 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   git(work, 'rebase', '--abort');
   /* the todo keys elsewhere; off a commit's line; moving past the ends */
   assert.equal(await errorOf(Promise.resolve().then(() => L('git-rebase-todo-pick'))), 'No rebase waits for this todo');
-  m = marked();
   await rebaseFrom('c2');
   goTo(lines().find(l => l.startsWith('# Rebase'))!);
   await keys('p');
@@ -444,7 +443,7 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   assert.match(String(await errorOf(Promise.resolve().then(() => L('git-fetch')))), /^Rebasing main interactively from [0-9a-f]+ c2 still runs in .*: see \*vc-process\*$/);
   Ed.setWindowBuffer(todo);
   await keys('C-c C-k');
-  await done(m);
+  await until(() => lastMessage() === 'Rebase aborted (C-c C-k): nothing changed', 'the todo abort result');
   /* a jj workspace */
   const jj = mkdir('jj');
   execFileSync('jj', ['git', 'init'], { cwd: jj, stdio: 'ignore' });
@@ -461,6 +460,52 @@ test('refused: a commit not in HEAD\'s history, a rebase in progress, the todo k
   assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, j, 'no child started');
+});
+
+test('opening status while an aborted rebase refreshes it still selects the status buffer', { timeout: 20000 }, async ({ signal }) => {
+  reset();
+  await rebaseFrom('c3');
+  const spawn = proc.spawn, message = Ed.message;
+  const stateRead = Promise.withResolvers<void>(), finishRebase = Promise.withResolvers<void>();
+  const statusRead = Promise.withResolvers<void>(), finishStatus = Promise.withResolvers<void>();
+  const reported = Promise.withResolvers<void>(), timedOut = Promise.withResolvers<never>();
+  signal.addEventListener('abort', () => timedOut.reject(signal.reason), { once: true });
+  const wait = (p: Promise<void>) => Promise.race([p, timedOut.promise]);
+  let holdState = true, holdStatus = true;
+  proc.spawn = (argv, opts, on) => {
+    const gate = holdState && argv.includes('--show-ref-format') ? (holdState = false, [stateRead, finishRebase]) :
+      holdStatus && argv.includes('--porcelain=v2') ? (holdStatus = false, [statusRead, finishStatus]) : null;
+    return spawn(argv, opts, (kind, data) => {
+      if (gate && kind === 'exit') {
+        gate[0].resolve();
+        void gate[1].promise.then(() => on(kind, data));
+      } else on(kind, data);
+    });
+  };
+  Ed.message = (text: string) => {
+    message(text);
+    if (text === 'Rebase aborted (C-c C-k): nothing changed') reported.resolve();
+  };
+  try {
+    await wait(keys('C-c C-k'));
+    await wait(stateRead.promise); // Git has aborted; hold the completion's metadata read.
+    noRebase(work);
+    visit(path.join(work, 'b.txt'));
+    const opening = ed.keys('SPC g g');
+    await wait(statusRead.promise); // The explicit open is reading its inventory.
+    finishRebase.resolve();
+    await wait(reported.promise); // Let the background refresh run before the open can publish.
+    finishStatus.resolve();
+    await wait(opening);
+    await Ed.vcDisplayCheck(E.current);
+    assert.equal(E.current.mode, 'git-status-mode', lastMessage());
+    assert.ok(lines().includes(`${hashOf('c3')} c3`), E.current.text);
+  } finally {
+    finishRebase.resolve();
+    finishStatus.resolve();
+    proc.spawn = spawn;
+    Ed.message = message;
+  }
 });
 
 test('rebase pins its instruction format and never hands untrusted command steps to Git', async () => {

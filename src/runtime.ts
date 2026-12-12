@@ -60,7 +60,7 @@ function resetOps() { budget = 0; S.watchdog.reset(); }
 
 /* A hook's value is a procedure or a list of them. In a buffer-local hook value, #t stands for the
    hook's default value, as t does in Emacs (add-hook! with LOCAL puts it there). */
-const hooking = { defaultValue: get };
+const hooking = { defaultValue: get, invoke: apply };
 function hookFns(name: string) {
   const h = get(name);
   if (h === undefined || h === false || h === NIL) return [];
@@ -74,7 +74,7 @@ function hookFns(name: string) {
   }
   return out;
 }
-function runHook(name: string, ...args: SchemeValue[]) { for (const f of hookFns(name)) apply(f, args); }
+function runHook(name: string, ...args: SchemeValue[]) { for (const f of hookFns(name)) hooking.invoke(f, args); }
 /* Global editor callbacks follow a binding; lexical closures keep their identity. */
 function liveCallback(f: SchemeValue): SchemeValue {
   const name = typeof f === 'function' && (f as SchemeProcedure).procName;

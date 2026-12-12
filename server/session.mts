@@ -198,6 +198,8 @@ export class Client {
         case 'sel': return this.onSel(msg);
         case 'save': case 'revert': case 'set-file-coding': return this.onFileOperation(msg);
         case 'review-save': return this.onReviewSave(msg);
+        case 'save-as': return this.onSaveAs(msg, wireBytes);
+        case 'review-revert': return this.onReviewRevert(msg);
         case 'projected-save': return this.onProjectedSave(msg);
         case 'call': return this.onCall(msg);
         case 'editor-frame-close': {
@@ -244,6 +246,9 @@ export class Client {
     const imageEpoch = this.server.image.servedEpoch();
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
     if (kind === 'frame' && this.caps.reviewedSave === true) caps.reviewedSave = true;
+    if (this.guardedEdits && this.caps.saveAs === true) caps.saveAs = true;
+    if (kind === 'frame' && this.caps.reviewedRevert === true) caps.reviewedRevert = true;
+    if (kind === 'frame' && this.caps.lifecycleReview === true) caps.lifecycleReview = true;
     if ((kind === 'frame' || kind === 'cli') && this.caps.tangleReview === true) caps.tangleReview = true;
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
@@ -331,6 +336,43 @@ export class Client {
     const review = buffers.consumeSaveReview(sb, frame, str(msg, 'permit'));
     const value = action === 'overwrite' ? await buffers.save(sb, undefined, { grant, review }) : await buffers.revert(sb, undefined, grant, review);
     if (action === 'overwrite' && sb.serverEdit) sb.serverEdit.saved = true;
+    this.send({ t: 'result', rid, value });
+  }
+  private async onSaveAs(msg: WireMessage, wireBytes?: number): Promise<void> {
+    const frame = this.callingFrame(msg.frame), rid = ridOf(msg), buf = str(msg, 'buf');
+    if (!frame || !this.guardedEdits || this.caps.saveAs !== true || !rid)
+      throw new ProtoError('bad_request', 'save-as needs a negotiated editor frame and rid');
+    if (wireBytes !== undefined && wireBytes > CLIENT_QUEUE_CAP)
+      throw new ProtoError('too_large', 'save-as exceeds the encoded byte budget');
+    const buffers = this.server.buffers, sb = buffers.live(buf);
+    if (!sb) throw new ProtoError('no_buffer', `No live save-as target ${buf}`);
+    const permit = str(msg, 'permit', true);
+    if (permit !== undefined) {
+      const value = await buffers.commitSaveAs(sb, frame, permit, str(msg, 'text', true), msg.newline === true);
+      if (sb.serverEdit) sb.serverEdit.saved = true;
+      this.send({ t: 'result', rid, value });
+    } else {
+      const file = str(msg, 'file'), name = str(msg, 'name'), incarnation = str(msg, 'incarnation'), base = int(msg, 'base');
+      if (!Number.isSafeInteger(base) || typeof msg.replace !== 'boolean')
+        throw new ProtoError('bad_request', 'save-as preparation needs an exact target version and operation');
+      const value = await buffers.prepareSaveAs(sb, frame, buffers.sourceGrant(this, sb),
+        { buf, file, name, incarnation, base, replace: msg.replace });
+      this.send({ t: 'result', rid, value });
+    }
+  }
+  private async onReviewRevert(msg: WireMessage): Promise<void> {
+    const frame = this.callingFrame(msg.frame), rid = ridOf(msg), base = int(msg, 'base');
+    if (!frame || this.caps.reviewedRevert !== true || !this.guardedEdits || !rid || !Number.isSafeInteger(base))
+      throw new ProtoError('bad_request', 'review-revert needs a negotiated editor frame and exact source version');
+    const buffers = this.server.buffers, buf = str(msg, 'buf'), file = str(msg, 'file'), incarnation = str(msg, 'incarnation');
+    const sb = buffers.live(buf);
+    if (!sb || sb.file !== file || sb.incarnation !== incarnation || sb.ver !== base)
+      throw new ProtoError('stale_base', `${file}: source changed before revert`);
+    const grant = buffers.sourceGrant(this, sb), permit = str(msg, 'permit', true);
+    let coding: EdFileCoding | undefined;
+    try { coding = fileCoding(msg.coding); } catch (e) { throw new ProtoError('bad_request', e.message); }
+    const value = permit === undefined ? await buffers.prepareRevert(sb, frame, grant, { buf, file, incarnation, base }, coding)
+      : await buffers.commitRevert(sb, frame, grant, permit, coding);
     this.send({ t: 'result', rid, value });
   }
   async onFileOperation(msg: WireMessage): Promise<void> {

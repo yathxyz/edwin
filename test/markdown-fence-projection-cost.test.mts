@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { Edwin } from './headless.mts';
 import { excerptFixture } from './excerpt-fixture.mts';
@@ -50,6 +51,8 @@ test('a source keypress updates a visible projection and a reader without reread
     assert.equal(Ed.excerptPoint(reader, source.text.indexOf(tail)), view.text.indexOf(tail));
     assert.equal(Ed.excerptSourcePoint(reader, view.text.indexOf(tail)), source.text.indexOf(tail));
     assert.ok(read < 2_000, `source keypress read ${read} UTF-16 units`);
+    await command('save-buffer');
+    assert.equal(readFileSync(source.file, 'utf8'), physical(next));
   } finally { Ed.releaseExcerpt(reader); }
 });
 

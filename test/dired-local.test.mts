@@ -592,7 +592,7 @@ test('a Dired rename carries the visited revision but does not accept disk chang
       }
     }
   } finally {
-    for (const b of opened) { b.modified = false; L.call('kill-buffer', [b]); }
+    for (const b of opened) Ed.closeServerBuffer(b);
     Ed.host.files = oldHostFiles;
     fs.rmSync(at('proj/guarded'), { recursive: true, force: true });
   }
@@ -823,7 +823,7 @@ test('remote grep distinguishes escaped names and delimiter lookalikes and jumps
     assert.deepEqual(visits, hits.map(hit => hit.name));
   } finally {
     if (E.mini) await keys('C-g');
-    for (const b of [origin, ...results]) L.call('kill-buffer', [b]);
+    for (const b of [origin, ...results]) Ed.closeServerBuffer(b);
     Ed.hooks.remoteFiles = origRemote;
     Ed.setWindowBuffer(prev);
   }
@@ -838,13 +838,16 @@ test('write-file to SSH leaves local file tracking behind and turns on the new m
   const pending = new Promise<void>(resolve => { complete = resolve; });
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
-    async save(buf: EdwinCore, name: string) {
+    async prepareSave(buf: EdwinCore, name: string) {
       assert.equal(buf, b);
       assert.equal(name, dst);
-      await pending;
-      buf.file = name;
-      Ed.markSaved(buf);
-      return false;
+      return { async commit(check: () => void) {
+        await pending;
+        check();
+        buf.file = name;
+        Ed.markSaved(buf);
+        return false;
+      } };
     },
   };
   try {
@@ -868,7 +871,7 @@ test('write-file to SSH leaves local file tracking behind and turns on the new m
     assert.equal(localSshProbes, 0);
   } finally {
     complete();
-    L.call('kill-buffer', [b]);
+    Ed.closeServerBuffer(b); // The fake SSH backend supplies save, not close receipts.
     Ed.hooks.remoteFiles = origRemote;
     Ed.setWindowBuffer(prev);
   }

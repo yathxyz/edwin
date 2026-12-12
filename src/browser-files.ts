@@ -9,6 +9,7 @@ type Listing = Pick<EdHostDirectoryListing, 'entries' | 'identity' | 'truncated'
 type Read = { bytes: Uint8Array; revision: string };
 interface Backend {
   read(path: string, maxBytes?: number, expected?: EdListedRead): Promise<Read | null>;
+  inspect(path: string, read: boolean): Promise<EdBrowserLifecycleReceipt>;
   write(path: string, bytes: Uint8Array, onlyNew?: boolean): Promise<string>;
   entry(path: string, snapshots?: boolean): Promise<Entry | null>;
   list(path: string, listed?: EdListedFile, snapshots?: boolean, query?: EdHostDirectoryQuery, register?: EdRegisterCancel): Promise<Listing>;
@@ -29,6 +30,7 @@ const occupied = (p: string) => new Error(`${p} already exists`);
 const notDir = (p: string) => new Error(`${p} is not a directory`);
 const notFile = (p: string) => new Error(`${p} is a directory`);
 const stale = () => new Error('The directory changed since it was listed; refresh Dired and try again');
+const targetChanged = (path: string) => new Error(`${path}: file or directory changed since the lifecycle request`);
 const protectedRoot = () => new Error('A file-store root or picker grant cannot be removed, moved, or replaced');
 const dirEntry = (mtime = 0): EdFileEntry => ({ kind: 'dir', size: 0, mtime, mode: 0o755 });
 const fileEntry = (size: number, mtime: number): EdFileEntry => ({ kind: 'file', size, mtime, mode: 0o644 });
@@ -145,13 +147,16 @@ function openDB(): Promise<IDBDatabase> {
 async function transaction<T>(db: IDBDatabase, writable: boolean, run: (nodes: IDBObjectStore, bytes: IDBObjectStore) => Promise<T>): Promise<T> {
   const names = ['nodes', 'bytes'];
   const tx = writable ? db.transaction(names, 'readwrite', { durability: 'strict' }) : db.transaction(names, 'readonly');
+  return complete(tx, () => run(tx.objectStore('nodes'), tx.objectStore('bytes')));
+}
+async function complete<T>(tx: IDBTransaction, run: () => Promise<T>) {
   const { promise: done, resolve, reject } = Promise.withResolvers<void>();
   tx.oncomplete = () => resolve();
   tx.onabort = () => reject(tx.error ?? new Error('The file transaction was aborted'));
   // The request and transaction can fail in separate events; always observe both.
   void done.catch(() => {});
   try {
-    const value = await run(tx.objectStore('nodes'), tx.objectStore('bytes'));
+    const value = await run();
     await done;
     return value;
   } catch (error) {
@@ -291,6 +296,25 @@ function indexedFiles(db: IDBDatabase): Backend {
     await depart(s, found);
     return true;
   }
+  function write(path: string, data: Uint8Array, onlyNew?: boolean, guard?: { parent: string; revision: string | null; check(): void }) {
+    return run(true, async (s, bytes) => {
+      const directory = await dir(s, parent(path)), old = await get(s, path);
+      if (guard && (directory.id !== guard.parent || (old?.id ?? null) !== guard.revision)) throw targetChanged(path);
+      if (old && onlyNew) throw occupied(path);
+      if (old?.kind === 'dir') throw notFile(path);
+      const value = row(path, 'file', data.byteLength);
+      if (old) value.slot = old.slot; else await admit(s, directory, value);
+      guard?.check();
+      await request(bytes.put(data, path));
+      await request(s.put(value));
+      await touch(s, directory);
+      // Requests are still in the active transaction. A quit or changed
+      // generation here aborts both stores before the auto-commit.
+      guard?.check();
+      if (guard) s.transaction.commit?.();
+      return value.id;
+    });
+  }
   return {
     read: (path, maxBytes, expected) => run(false, async (s, bytes) => {
       const found = await get(s, path);
@@ -304,17 +328,20 @@ function indexedFiles(db: IDBDatabase): Backend {
       if (!data) throw new Error('IndexedDB has metadata but no contents for this file');
       return { bytes: data, revision: found.id };
     }),
-    write: (path, data, onlyNew) => run(true, async (s, bytes) => {
-      const directory = await dir(s, parent(path));
-      const old = await get(s, path);
-      if (old && onlyNew) throw occupied(path);
-      if (old?.kind === 'dir') throw notFile(path);
-      const value = row(path, 'file', data.byteLength);
-      if (old) value.slot = old.slot; else await admit(s, directory, value);
-      await request(bytes.put(data, path));
-      await request(s.put(value));
-      await touch(s, directory);
-      return value.id;
+    write,
+    inspect: (path, read) => run(false, async (s, bytes) => {
+      const directory = await dir(s, parent(path)), file = await get(s, path);
+      if (file && file.kind !== 'file') throw notFile(path);
+      const revision = file?.id ?? null, id = directory.id;
+      const data = read && file ? await request<Uint8Array | undefined>(bytes.get(path)) : undefined;
+      if (read && file && !data) throw new Error('IndexedDB has metadata but no contents for this file');
+      return {
+        revision, binding: id, bytes: data,
+        verify: () => run(false, async s => {
+          if ((await get(s, parent(path)))?.id !== id || ((await get(s, path))?.id ?? null) !== revision) throw targetChanged(path);
+        }),
+        write: (data, check) => write(path, data, false, { parent: id, revision, check }),
+      };
     }),
     entry: path => run(false, async s => { const r = await get(s, path); return r ? rowEntry(r) : null; }),
     list: (path, listed, _snapshots, query, register) => run(false, async s => {
@@ -419,7 +446,8 @@ class HandleIndex {
       offset = 0;
     }
   }
-  page(materialize: (entry: HandleName) => Promise<Entry>, valid?: () => void): EdHostDirectoryPage {
+  page(materialize: (entry: HandleName) => Promise<Entry>, valid?: () => void,
+    pin?: (entries: EdRemoteEntry[]) => Promise<void>): EdHostDirectoryPage {
     const cache = new Map<HandleName, EdRemoteEntry>();
     return {
       count: this.count, prefix: this.prefix,
@@ -440,6 +468,7 @@ class HandleIndex {
             }
             out.push(entry);
           }
+          if (pin) { await pin(out); check(); }
           return out;
         });
       },
@@ -473,12 +502,62 @@ async function child(dir: FileSystemDirectoryHandle, name: string): Promise<Hand
   try { return await dir.getDirectoryHandle(name); }
   catch (e) { if (missing(e)) return null; throw e; }
 }
-async function commitFile(handle: FileSystemFileHandle, data: Blob | Uint8Array<ArrayBuffer>) {
+/* OPFS handles identify locators. A delete/recreate of an identical file (or
+   an ancestor) cannot be detected by isSameEntry, mtime or content. Tag Edwin
+   mutations under the same origin lock used for its file I/O. Only incarnation
+   tags live here, never bytes; losing the ledger must not authorize a write. */
+let ledger: Promise<IDBDatabase> | undefined;
+function opfsLedger() {
+  if (ledger) return ledger;
+  const req = indexedDB.open('edwin-opfs-incarnations', 1);
+  req.onupgradeneeded = () => req.result.createObjectStore('paths');
+  return ledger = request(req).then(db => {
+    db.onversionchange = () => { db.close(); ledger = undefined; };
+    return db;
+  }, e => { ledger = undefined; throw e; });
+}
+async function opfsGeneration(path: string | null, changed?: string[]) {
+  const db = await opfsLedger(), tx = changed ? db.transaction('paths', 'readwrite', { durability: 'strict' }) : db.transaction('paths');
+  return complete(tx, async () => {
+    const s = tx.objectStore('paths');
+    for (const p of changed ?? []) {
+      s.delete(IDBKeyRange.bound(p + '/', p + '0', false, true));
+      s.put(token(), p);
+    }
+    const chain = [];
+    for (let p = path; p && p !== BROWSER; p = parent(p)) chain.push(request<string | undefined>(s.get(p)));
+    return (await Promise.all(chain)).filter(Boolean).join('.');
+  });
+}
+// isSameEntry and a retained File can both survive replacement at the same
+// locator. Qualify the File's bytes with the incarnation at display, never
+// with the incarnation found later when a visited row is opened.
+const listedEpochs = new WeakMap<File, { path: string; epoch: string; table: Promise<IDBDatabase> }>();
+async function pinSnapshots(dir: string, entries: EdRemoteEntry[]) {
+  const rows = entries.filter(e => e.snapshot && !listedEpochs.has(e.snapshot));
+  if (!rows.length) return;
+  const table = opfsLedger(), db = await table, ancestors = dir === BROWSER ? '' : await opfsGeneration(dir);
+  for (let i = 0; i < rows.length; i += 128) {
+    const tx = db.transaction('paths'), tags = await complete(tx, () => {
+      const s = tx.objectStore('paths'), requests = [];
+      for (let j = i; j < Math.min(rows.length, i + 128); j++)
+        requests.push(request<string | undefined>(s.get(join(dir, rows[j].name))));
+      return Promise.all(requests);
+    });
+    for (let j = 0; j < tags.length; j++) {
+      const e = rows[i + j], tag = tags[j];
+      listedEpochs.set(e.snapshot!, { path: join(dir, e.name), table, epoch: tag && ancestors ? `${tag}.${ancestors}` : tag || ancestors });
+    }
+  }
+}
+const qualifiedRevision = (epoch: string, hash: string) => epoch ? `${epoch}:${hash}` : hash;
+async function commitFile(handle: FileSystemFileHandle, data: Blob | Uint8Array<ArrayBuffer>, beforeClose?: () => Promise<void>, dispatch?: () => void) {
   if (typeof handle.createWritable !== 'function') throw new Error('This browser does not support writing through file handles');
   const options = { keepExistingData: false, mode: 'exclusive' } as const;
   const stream = await handle.createWritable(options);
-  try { await stream.write(data); await stream.close(); }
-  catch (e) { try { await stream.abort(); } catch { /* failed or already closed */ } throw e; }
+  try { await stream.write(data); if (beforeClose) await beforeClose(); dispatch?.(); }
+  catch (e) { try { await stream.abort(); } catch { /* staging already failed */ } throw e; }
+  await stream.close();
 }
 const sameFile = (a: File, b: File) => a.lastModified === b.lastModified && a.size === b.size;
 interface Created { dir: FileSystemDirectoryHandle; handle: Handle; state?: File }
@@ -589,7 +668,67 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     forget(path);
     return true;
   }
+  const change = (...paths: string[]) => opfs ? opfsGeneration(null, paths) : Promise.resolve('');
+  async function inspect(path: string, read: boolean): Promise<EdBrowserLifecycleReceipt> {
+    if (!opfs) throw new Error(read
+      ? 'This device picker cannot verify the same file for revert. Keep the edits or use Download to export them.'
+      : 'This device picker cannot verify a conditional save against other applications. Use Download or save a copy in Browser files.');
+    if (!navigator.locks?.request) throw new Error('This browser cannot lock Browser files for checked file operations');
+    const directory = await dir(parent(path)), h = await child(directory, basename(path));
+    if (h && isDir(h)) throw notFile(path);
+    const file = h ? await h.getFile() : null, bytes = file && new Uint8Array(await file.arrayBuffer());
+    const table = opfsLedger(), epoch = await opfsGeneration(path), hash = bytes && await digest(bytes);
+    const revision = hash === null ? null : qualifiedRevision(epoch, hash);
+    async function checkedDirectory() {
+      if (table !== ledger || await opfsGeneration(path) !== epoch) throw targetChanged(path);
+      const at = await dir(parent(path));
+      if (!await directory.isSameEntry(at)) throw targetChanged(path);
+      return at;
+    }
+    async function verify() {
+      const now = await child(await checkedDirectory(), basename(path));
+      if (!h || !now) { if (now !== h) throw targetChanged(path); return; }
+      if (isDir(now) || !await h.isSameEntry(now)) throw targetChanged(path);
+      const latest = await now.getFile();
+      if (!sameFile(file!, latest) || await digest(new Uint8Array(await latest.arrayBuffer())) !== hash) throw targetChanged(path);
+    }
+    return {
+      bytes: read ? bytes ?? undefined : undefined, revision, binding: epoch, verify,
+      async write(data, check) {
+        // A missing file needs verification before even creating its empty
+        // entry. An existing file gets staged, then verified before close.
+        const out = view(data), result = await digest(out);
+        if (!h) await verify();
+        check();
+        const made: Created[] = [];
+        let closeSent = false, next = '';
+        try {
+          const target = h ?? (await newFile(directory, basename(path), made)).handle;
+          check();
+          await commitFile(target, out, async () => {
+            // Staged bytes are not visible until close. Recheck under the origin
+            // lock and actual writable stream, immediately before publication.
+            if (h) await verify();
+            else {
+              const now = await child(await checkedDirectory(), basename(path));
+              if (!now || !await stillCreated(made[0], now)) throw targetChanged(path);
+            }
+            check(); next = await opfsGeneration(path, [path]);
+          }, () => {
+            if (table !== ledger) throw targetChanged(path);
+            check(); closeSent = true;
+          });
+        } catch (e) {
+          if (closeSent) throw new Error(`${path}: write outcome unknown after dispatch; inspect the file before saving again: ${describe(e)}`, { cause: e });
+          if (made.length && !await rollback(made)) throw new Error(`${path}: a partial new file may remain; inspect it before saving again`, { cause: e });
+          throw e;
+        }
+        return qualifiedRevision(next, result);
+      },
+    };
+  }
   return {
+    inspect,
     async read(path, maxBytes, expected) {
       const handle = expected?.parentHandle ? await listedChild(path, expected) : await locate(path);
       if (!handle) return null;
@@ -605,26 +744,30 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       if (expected && (expected.size !== undefined && expected.size !== file.size ||
           expected.mtime !== undefined && expected.mtime !== file.lastModified)) throw stale();
       checkSize(file.size, maxBytes);
+      const pinned = opfs && expected?.snapshot ? listedEpochs.get(file) : undefined;
+      if (opfs && expected?.snapshot && (!pinned || pinned.path !== path || pinned.table !== ledger)) throw stale();
       const bytes = new Uint8Array(await file.arrayBuffer());
-      return { bytes, revision: await digest(bytes) };
+      return { bytes, revision: qualifiedRevision(opfs ? pinned?.epoch ?? await opfsGeneration(path) : '', await digest(bytes)) };
     },
     async write(path, data, onlyNew) {
       const handle = await locate(path);
-      const bytes = view(data), revision = await digest(bytes);
+      const bytes = view(data), hash = await digest(bytes);
+      let gen = '';
+      const publish = opfs ? async () => { gen = await opfsGeneration(path, [path]); } : undefined;
       if (handle) {
         if (onlyNew) throw occupied(path);
         if (isDir(handle)) throw notFile(path);
-        await commitFile(handle, bytes);
-        return revision;
+        await commitFile(handle, bytes, publish);
+        return qualifiedRevision(gen, hash);
       }
       const at = await dir(parent(path)), name = basename(path), made: Created[] = [];
       if (await child(at, name)) throw occupied(path);
-      try { await commitFile((await newFile(at, name, made)).handle, bytes); }
+      try { await commitFile((await newFile(at, name, made)).handle, bytes, publish); }
       catch (e) {
         if (!await rollback(made)) throw new Error(`${describe(e)}; could not remove a partial new file`, { cause: e });
         throw e;
       }
-      return revision;
+      return qualifiedRevision(gen, hash);
     },
     async entry(path, snapshots) {
       const h = await locate(path);
@@ -654,21 +797,25 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
         catch (e) { if (!missing(e)) throw e; }
       }
       check();
+      const pin = opfs && snapshots ? (rows: EdRemoteEntry[]) => pinSnapshots(path, rows) : undefined;
+      if (pin && !index) { await pin(entries); check(); }
       const page = index?.page(async e => {
         try { return await handleEntry(e.handle, snapshots); }
         catch (error) { if (missing(error)) throw stale(); throw error; }
-      });
+      }, undefined, pin);
       return { entries, identity, truncated, page, parentHandle: handle };
     },
     async remove(path) {
       const at = await locate(parent(path));
       if (!at) return;
       if (!isDir(at)) throw notDir(parent(path));
+      await change(path);
       if (!await remove(path, at, false)) throw new Error('The directory is not empty');
     },
     async removeAt(path, identity, name, recursive, listed) {
       const at = await locate(path), old = dirs.get(path);
       if (!at || !isDir(at) || !old || old.id !== identity || !await old.handle.isSameEntry(at)) throw stale();
+      await change(join(path, name));
       if (listed) {
         const h = await listedChild(join(path, name), listed, at) as Handle & { remove?: (opts: { recursive: boolean }) => Promise<void> };
         try { if (h.remove) await h.remove({ recursive }); else await at.removeEntry(name, { recursive }); }
@@ -682,6 +829,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       const source = listed ? await listedChild(from, listed, fromDir) : await child(fromDir, basename(from)), name = basename(to);
       if (!source) throw absent(from);
       if (await child(toDir, name)) throw occupied(to);
+      await change(...(move ? [from, to] : [to]));
       // Prefer a move on the verified source handle wherever the implementation supports it.
       if (move && (listed || opfs && !isDir(source))) {
         const native = (source as FileSystemFileHandle & { move?: (parent: FileSystemDirectoryHandle, name: string) => Promise<void> }).move;
@@ -732,6 +880,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
     async mkdir(path) {
       const at = await dir(parent(path)), name = basename(path);
       if (await child(at, name)) throw occupied(path);
+      await change(path);
       await at.getDirectoryHandle(name, { create: true });
     },
   };
@@ -914,8 +1063,49 @@ async function pick(kind: Kind) {
   });
 }
 
+async function inspectLifecycle(path: string, read: boolean, ctx: Pick<EdLifecycleContext, 'check' | 'checkBinding'>): Promise<EdBrowserLifecycleReceipt> {
+  const host = globalThis.EdHost;
+  const checkHost = () => {
+    if (host !== globalThis.EdHost || host.asyncFiles !== files || host.private ||
+        globalThis.Ed?.host && globalThis.Ed.host !== host) throw new Error('Browser file host or permission changed');
+  };
+  checkHost(); ctx.check();
+  if ((!beneath(path, BROWSER) && !beneath(path, DEVICE)) || resolve(path) !== path) throw new Error('Expected a resolved Browser or Device file, not a name');
+  const grant = device(path) ? mount(path).store : undefined;
+  return serial(async () => {
+    checkHost(); ctx.check();
+    const route = grant ?? browserStore();
+    const checkRoute = () => {
+      checkHost();
+      if ((grant ? mount(path).store : local) !== route) throw new Error(`${path}: file store or device grant changed`);
+    };
+    checkRoute();
+    const s = await route;
+    checkRoute(); ctx.check();
+    const captured = await s.inspect(path, read);
+    checkRoute(); ctx.check();
+    return {
+      revision: captured.revision, binding: captured.binding, bytes: captured.bytes,
+      verify: () => serial(async () => {
+        checkRoute(); ctx.check(); await captured.verify(); checkRoute(); ctx.check();
+      }),
+      write: (bytes, validate) => serial(async () => {
+        if (read) throw new Error('A read receipt cannot authorize a write');
+        const check = () => { checkRoute(); ctx.checkBinding(); validate(); };
+        check();
+        let revision: string;
+        try { revision = await captured.write(bytes, check); }
+        catch (e) { if (describe(e) !== message(e)) throw new Error(describe(e), { cause: e }); throw e; }
+        try { checkRoute(); ctx.checkBinding(); }
+        catch (e) { throw Object.assign(new Error(`${path}: bytes were written but the request changed after dispatch; buffer not marked saved`, { cause: e }), { published: true }); }
+        return revision;
+      }),
+    };
+  });
+}
+
 const files: EdHostAsyncFiles = {
-  resolve, checkTransferStore,
+  resolve, checkTransferStore, inspectLifecycle,
   label(path) {
     const p = resolve(path);
     if (p === BROWSER) return 'Browser files';
@@ -958,9 +1148,11 @@ const files: EdHostAsyncFiles = {
     const dst = resolve(to!);
     await operation(`Check ${src} to ${dst}`, async () => {
       await checkTransfer(src, dst);
-      const s = await store(dst);
-      if ((await s.entry(parent(dst)))?.kind !== 'dir') throw notDir(parent(dst));
-      if (await s.entry(dst)) throw occupied(dst);
+      await serial(async () => {
+        const s = await store(dst);
+        if ((await s.entry(parent(dst)))?.kind !== 'dir') throw notDir(parent(dst));
+        if (await s.entry(dst)) throw occupied(dst);
+      });
     });
   },
   async removeAt(p, identity, name, recursive, listed) {

@@ -177,9 +177,15 @@ for (const mode of ['direct', 'gen'] as const) test(`temporary window configurat
     const draft = E.current; assert.equal(draft.name, '*Task*');
     const text = draft.text;
     frame(t, 'not the writer');
-    refuses(() => call('brain-capture-kill'), /another frame or tab/i);
+    const elsewhere = state();
+    await assert.rejects(call('brain-capture-kill'), /another frame or tab/i);
+    assert.deepEqual(state(), elsewhere);
     assert.equal(Ed.getBuffer('*Task*'), draft); assert.equal(draft.text, text);
-    Ed.selectFrame(f); await call('brain-capture-kill');
+    Ed.selectFrame(f);
+    Ed.feedKey('<cmd:brain-capture-kill>', true, f); await Ed.whenIdle();
+    assert.match(E.prompt, /discard.*task draft/i);
+    assert.equal(E.current, draft);
+    Ed.feedKey('y', true, f); await Ed.whenIdle();
     assert.equal(Ed.getBuffer('*Task*'), null); assert.equal(E.current, origin);
     assert.equal(E.sel, w); assert.equal(E.root, w); assert.equal(origin.pt, 8);
   });

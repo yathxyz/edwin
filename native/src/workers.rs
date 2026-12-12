@@ -211,6 +211,14 @@ struct Replies {
 }
 
 impl Replies {
+    fn enqueue(&mut self, reply: Reply) {
+        self.queue.push_back(reply);
+        #[cfg(unix)]
+        if self.queue.len() == 1 {
+            crate::sys::wake_loop();
+        }
+    }
+
     fn push(&mut self, reply: Reply) -> bool {
         let id = reply.id();
         let Some(Some(budget)) = self.workers.get_mut(&id) else { return false };
@@ -222,14 +230,14 @@ impl Replies {
         }
         budget.count += 1;
         budget.bytes += bytes;
-        self.queue.push_back(reply);
+        self.enqueue(reply);
         true
     }
 
     fn fail(&mut self, id: Id, error: String) {
         if let Some(budget) = self.workers.get_mut(&id) {
             if budget.take().is_some() {
-                self.queue.push_back(Reply::Failed(id, error));
+                self.enqueue(Reply::Failed(id, error));
             }
         }
     }
@@ -584,10 +592,12 @@ fn run_worker(exit: &ReportExit, source: Packet, inbox: mpsc::Receiver<Packet>) 
     let now = v8::Function::new(scope, now).unwrap();
     set(scope, performance, "now", now.into());
     set(scope, global, "performance", performance.into());
-    // The same strict UTF-8 decoder used by the editor's file codec; no native I/O is exposed.
+    // The editor's pure UTF-8 codec; worker isolates get no native I/O.
     let native = v8::Object::new(scope);
     let decode = v8::Function::new(scope, crate::natives::decode_utf8).unwrap();
     set(scope, native, "decodeUtf8", decode.into());
+    let encode = v8::Function::new(scope, crate::natives::encode_utf8).unwrap();
+    set(scope, native, "encodeUtf8", encode.into());
     set(scope, global, "__n", native.into());
     let onmessage = v8::String::new(scope, "onmessage").unwrap();
 

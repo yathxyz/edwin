@@ -14,6 +14,7 @@ import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
 import { FAKE } from './lsp-xref-server.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -29,26 +30,18 @@ const reads: { file: string; max?: number }[] = [];
 const visitLimit = 16 * 1024 * 1024;
 const readSource = host.readFile;
 host.readFile = p => { reads.push({ file: p }); return readSource(p); };
+const local = checkedLocalFiles(tmp, EdFileCodec);
 host.files = {
-  cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string) => {
-    reads.push({ file: p });
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
-  },
-  readRegularDisk: (p: string, max: number) => {
+  ...local,
+  stamp: undefined, // Opt in to disk polling only in the disk-backed reads test.
+  read(p: string) { reads.push({ file: p }); return local.read(p); },
+  readWithRevision(p: string, coding?: EdFileCoding) { reads.push({ file: p }); return local.readWithRevision(p, coding); },
+  readRegularDisk(p: string, max: number) {
     reads.push({ file: p, max });
-    if (!fs.existsSync(p)) return null;
-    const st = fs.lstatSync(p);
-    if (!st.isFile() || st.size > max) throw new Error('not a bounded regular file');
-    const bytes = fs.readFileSync(p);
-    return { ...EdFileCodec.decode(bytes), bytes: bytes.length };
+    const snapshot = local.boundedVisit(p, max, true);
+    if (!snapshot && local.exists(p)) throw new Error('Not a bounded regular file');
+    return snapshot;
   },
-  write: (p: string, v: string, format?: EdFileFormat) => {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, format ? EdFileCodec.encode(v, format) : v);
-  },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 after(async () => {
@@ -64,7 +57,7 @@ beforeEach(async () => {
               (set! xref--history '())`);
   assert.equal(L.evalText('(null? xref--history)'), true, 'each test starts with empty xref history');
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file || b.excerpt || b.name === '*xref*') { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file || b.excerpt || b.name === '*xref*') Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -241,13 +234,13 @@ test('cold location pages bound source indexing, unserved preview work and unrel
   const read = (tag: string, arg: unknown) =>
     Ed.callWithEditorIO(L.get('language-request'), [doc, L.intern(tag), arg], 'background');
   const charCodeAt = String.prototype.charCodeAt, rope = localBuffer.rope, chunks = rope.ch;
-  const file = Object.getOwnPropertyDescriptor(unrelated, 'file')!;
+  const file = unrelated.file;
   const cost = { unrelated: 0, sentUnits: 0, localUnits: 0 }, inspected = new Set<string>();
   const localChar = rope.charCodeAt;
   t.mock.method(rope, 'charCodeAt', (offset: number) => { cost.localUnits++; return localChar.call(rope, offset); });
   let first, next;
   try {
-    Object.defineProperty(unrelated, 'file', { configurable: true, get() { cost.unrelated++; return file.value; } });
+    Object.defineProperty(unrelated, 'file', { configurable: true, get() { cost.unrelated++; return file; } });
     rope.ch = new Proxy(chunks, { get(target, key, self) {
       if (typeof key === 'string' && /^\d+$/.test(key)) inspected.add(key);
       return Reflect.get(target, key, self);
@@ -261,7 +254,7 @@ test('cold location pages bound source indexing, unserved preview work and unrel
   } finally {
     String.prototype.charCodeAt = charCodeAt;
     rope.ch = chunks;
-    Object.defineProperty(unrelated, 'file', file);
+    delete unrelated.file; // Restore the buffer's inherited indexed-path accessors.
   }
   assert.deepEqual([first[1].length, next[1].length], [16, 1]);
   assert.ok(inspected.size < chunks.length / 2, 'nearby previews did not read every destination chunk');
@@ -382,7 +375,7 @@ test('one reference is listed; selecting either an over-limit file or a director
     reads.length = 0;
     await keys('RET');
     assert.deepEqual(reads, [{ file, max: visitLimit }], 'the chosen row gets exactly one bounded read attempt');
-    assert.match(E.echo, /not a bounded regular file/);
+    assert.match(E.echo, /not a bounded regular file/i);
     assert.ok(E.current === list && E.sel === window, 'a refusal stays on the chosen row');
     const now = Ed.windowList();
     assert.equal(now.length, windows.length);
@@ -437,7 +430,8 @@ test('xref renders into its own live report despite a name collision and cleared
   L.call('rename-buffer', ['*renamed xref report*']);
   L.call('kill-all-local-variables', []);
   const user = L.call('get-buffer-create', ['*xref*']);
-  t.after(() => { for (const b of [report, user]) { b.modified = false; L.call('kill-buffer', [b]); } });
+  // These exact fixtures include a repurposed report and a user draft.
+  t.after(() => { for (const b of [report, user]) Ed.closeServerBuffer(b); });
   Ed.setWindowBuffer(user, E.sel);
   user.text = 'my reference notes\n';
   L.call('xref-mode', []);
@@ -453,7 +447,7 @@ test('xref renders into its own live report despite a name collision and cleared
   await keys('g r');
   const replacement = E.current;
   assert.equal(replacement !== report && replacement !== user, true, 'the old report now belongs to the user');
-  t.after(() => L.call('kill-buffer', [replacement]));
+  t.after(() => Ed.closeServerBuffer(replacement));
   assert.equal(replacement.mode, 'xref-mode');
   assert.deepEqual([report.text, report.ver, report.mode], [original, revision, 'fundamental-mode']);
   assert.deepEqual([user.ver, user.text], [rev, 'my reference notes\n']);
@@ -479,6 +473,7 @@ test('xref refuses the choice on an edited report and preserves that buffer when
   f.answer({ 'textDocument/references': { result: [loc(p['b.fake'], 0, 0)] } });
   await keys('g r');
   const report = E.current, window = E.sel, pt = report.pt;
+  t.after(() => Ed.closeServerBuffer(report));
   assert.equal(report.mode, 'xref-mode', E.echo);
   // An ordinary note replacing the heading leaves point on the same numbered line.
   Ed.applyOps(report, [[0, 1, 'B']]);
@@ -493,7 +488,7 @@ test('xref refuses the choice on an edited report and preserves that buffer when
   await keys('g r');
   const replacement = E.current;
   assert.equal(replacement !== report, true);
-  t.after(() => L.call('kill-buffer', [replacement]));
+  t.after(() => Ed.closeServerBuffer(replacement));
   assert.equal(replacement.mode, 'xref-mode');
   assert.deepEqual([report.text, report.ver], [text, revision]);
 });
@@ -753,8 +748,7 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   let probes = 0;
   host.files = { ...files as object, stamp: (file: string) => {
     probes++;
-    const st = fs.statSync(file, { throwIfNoEntry: false, bigint: true });
-    return st?.isFile() ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}` : null;
+    return local.stamp(file);
   } };
   t.after(() => { host.files = files; L.set('global-auto-revert-enabled', watching); });
   const f = fake({ ...ALL, textDocumentSync: { openClose: false, change: 0 } });
@@ -799,7 +793,9 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   assert.equal(f.of(DEFINITION).length, 3, 'dirty text is never sent as a disk position');
   L.call('set-buffer-modified-p', [false]);
   assert.throws(() => L.call('document-ref', [note]), /disk|synchroniz/i);
-  L.call('revert-buffer', []);
+  Ed.feedKey('<cmd:revert-buffer>', true);
+  await until(() => E.prompt?.includes('Discard edits'), 'discarding the unsaved disk-only source');
+  Ed.feedKey('y', true); await done();
   note.pt = note.text.indexOf('use');
   await keys('M-.');
   assert.equal(f.of(DEFINITION).length, 3, 'a fence with no file on disk cannot use a disk-only server');
@@ -958,13 +954,14 @@ test('xref-go-back skips the place of a killed buffer', async () => {
   f.answer({ 'textDocument/definition': { result: loc(pr['c.fake'], 0, 0) } });
   await keys('g d');
   assert.equal((E.current as Buf).file, pr['c.fake']);
-  b.modified = false; L.call('kill-buffer', [b]);
+  L.call('kill-buffer', [b]);
   await keys('C-t');
   assert.equal(E.current, a);
 });
 
 const DEFINITION = 'textDocument/definition', REFERENCES = 'textDocument/references';
-const noteText = 'prose\r\n  ```typescript\r\n  😀def\r\n  use\r\n  ```\r\nafter\r\n';
+// Mixed endings stay literal on visit, so the fence actually sends CRLF on the wire.
+const noteText = 'prose\r\n  ```typescript\r\n  😀def\r\n  use\r\n  ```\r\nafter\n';
 const range = (line: number, character: number, endLine: number, endCharacter: number) => ({
   start: { line, character }, end: { line: endLine, character: endCharacter },
 });
@@ -1200,8 +1197,12 @@ test('release and reopen an identical fence: ignore its pending reply and addres
   const first = await askBody(f, 'M-.', DEFINITION), old = first.textDocument.uri, session = Ed.lsp.sessionOf(note);
   L.call('eglot-mode', [0]);
   L.call('eglot-mode', [1]);
+  const source = uri(p['note.md']);
   const reopened = await until(() => f.of('textDocument/didOpen').find(m =>
-    m.textDocument.uri !== old && m.textDocument.text === '😀def\r\nuse'), 'new fence document opened');
+    m.textDocument.uri !== source && m.textDocument.uri !== old), 'new fence document opened');
+  const originalText = f.of('textDocument/didOpen').find(m => m.textDocument.uri === old)?.textDocument.text;
+  assert.equal(originalText, '😀def\r\nuse');
+  assert.equal(reopened.textDocument.text, originalText);
   assert.equal(Ed.lsp.sessionOf(note), session);
   assert.ok(f.of('textDocument/didClose').some(m => m.textDocument.uri === old));
   // An ordinary target makes even a bug that rejects tombstoned destination URIs observable here.
@@ -1218,7 +1219,9 @@ test('release and reopen an identical fence: ignore its pending reply and addres
 });
 
 test('document-ref validates whole accessible one-based gaps and pins the supplied marker, not current point', async () => {
-  const f = fake(), p = project('document-gaps', { 'other.fake': 'foreign\n', 'a.fake': 'ab😀\r\nend' });
+  // Keep the CRLF gap after the surrogate pair literal by mixing on-disk line endings.
+  const text = 'ab😀\r\nend\n';
+  const f = fake(), p = project('document-gaps', { 'other.fake': 'foreign\n', 'a.fake': text });
   await open(p['other.fake']);
   const foreign = L.evalText('(copy-marker 2)'), a = await open(p['a.fake']), window = E.sel, before = a.ver;
   const ref = (...args: unknown[]) => L.call('document-ref', args);
@@ -1244,7 +1247,7 @@ test('document-ref validates whole accessible one-based gaps and pins the suppli
                                (= 1 (vector-length (vector-ref xref-test-page 1)))
                                (not (vector-ref xref-test-page 2)))`), true);
   assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 1);
-  assert.deepEqual([a.pt, a.ver, a.text], [1, before, 'ab😀\r\nend']);
+  assert.deepEqual([a.pt, a.ver, a.text], [1, before, text]);
   // Interactive navigation, unlike the explicit read, still owns the original caret.
   f.answer({ [DEFINITION]: 'defer' });
   feed('g d');

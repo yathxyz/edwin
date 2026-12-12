@@ -399,7 +399,7 @@ before(async () => {
   note('page.md', '# Page\n\n');
   child = await startEdwind(dir, { env: { CREDENTIALS_DIRECTORY: creds } });
   const host = createHost({ storage: memoryStorage(), workers: false });
-  Ed = loadEdwin(host); E = Ed.E; L = runtime.L;
+  Ed = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' }); E = Ed.E; L = runtime.L;
   sync = await Ed.bootServed({ transport: transport(dir.cfg.socket), device: 'brain-test' });
   await Ed.whenIdle();
 });
@@ -1527,6 +1527,10 @@ test('a stale save and quit leaves the draft unsaved and shows the current Markd
   assert.equal(lastWrite().body.expect_revision, 6); assert.equal(STALE.body, 'New text in brain\n');
   const current = Ed.windowList().find((w: EdwinCore) => w.buffer !== b)?.buffer;
   assert.equal(current?.text, STALE.body); assert.equal(current?.readOnly, true);
+  L.call('set-buffer-modified-p', [false]);
+  assert.throws(() => L.call('kill-buffer', [b]), /unsaved Brain draft/);
+  await L.call('brain-node-find', [STALE.id]);
+  assert.equal(cur(), b); assert.equal(b.text, 'My edit: Old text', 'a hidden dirty flag cannot authorize replacing the draft');
 });
 
 test('brain-new-note accepts a title, creates on first save and patches on the next', async () => {
@@ -1887,7 +1891,12 @@ async function selectionJournal(t: TestContext, day: string) {
   const baselineNodes = NODES.length;
   t.after(async () => {
     if (E.mini) await keys('C-g');
-    const pending = Ed.getBuffer('*Task*'); if (pending?.capture) await L.call('brain-capture-kill');
+    const pending = Ed.getBuffer('*Task*');
+    if (pending?.capture) {
+      const w = Ed.windowFor(pending);
+      if (w) Ed.selectWindow(w); else Ed.popToBuffer(pending, true);
+      await discardCapture();
+    }
     L.set('journal-hiding-tag', h); L.set('brain-task-tags', tags); L.set('note-capture-templates', templates);
     NODES.length = baselineNodes;
     journal.length = 0;
@@ -2068,6 +2077,11 @@ const TASK_BUFFER = '*Task*', BLANK = '---\ntitle: \nstate: todo\n---\n\n';
 const evilState = (b: EdwinCore): string => (globalThis as unknown as { EvilCore: EdwinCore }).EvilCore.stateOf(b);
 async function capture(key = 'SPC o') { await keys(key); await until(() => cur().name === TASK_BUFFER, 'the buffer of the task'); return cur(); }
 const fieldLine = (key: string) => Ed.getBuffer(TASK_BUFFER).text.split('\n').find((l: string) => l.startsWith(key + ':'));
+async function discardCapture(key: 'y' | 'n' = 'y') {
+  await keys('C-c C-k');
+  await until(() => /Discard.*task draft/i.test(E.prompt ?? ''), 'the task discard question');
+  Ed.feedKey(key, true); await Ed.whenIdle();
+}
 
 test('SPC o writes a task in a buffer of its own: Markdown with its fields in the front matter; C-c C-c adds it, C-c C-k drops it', async () => {
   resetTasks();
@@ -2089,10 +2103,37 @@ test('SPC o writes a task in a buffer of its own: Markdown with its fields in th
   await capture(); await keys('ESC G'); await type('oIts text');
   await saying('No title', () => keys('C-c C-c'));
   assert.equal(cur().name, TASK_BUFFER); assert.equal(cur().text, BLANK + 'Its text\n');
-  await saying('The task is dropped', () => keys('C-c C-k'));
+  const draft = cur(), showing = E.sel;
+  await discardCapture('n');
+  assert.equal(cur(), draft); assert.equal(E.sel, showing); assert.equal(Ed.windowList().length, 2);
+  assert.equal(draft.text, BLANK + 'Its text\n');
+  await saying('The task is dropped', () => discardCapture());
   assert.equal(written.length, w); assert.equal(Ed.getBuffer(TASK_BUFFER), null);
   assert.equal(cur(), host); assert.equal(Ed.windowList().length, 1);
   await saying('No task is being written', () => L.call('brain-capture-finalize', []).catch((e: Error) => Ed.message(e.message)));
+});
+
+test('a late edit of a task capture is kept while the earlier revision is acknowledged', async t => {
+  resetTasks(); const origin = await visit('host.md'), b = await capture(), win = E.sel;
+  await type('Submitted title');
+  const call = sync.call.bind(sync), dispatched = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  t.mock.method(sync, 'call', async (opts: Msg) => {
+    const reply = await call(opts);
+    if (opts.cmd === 'brain-task-add') { dispatched.resolve(); await release.promise; }
+    return reply;
+  });
+  const saving = L.call('brain-capture-finalize', []);
+  try {
+    await Promise.race([dispatched.promise, saving]);
+    Ed.insertText(b, ' plus more');
+  } finally { release.resolve(); await saving; }
+  assert.equal(cur(), b); assert.equal(E.sel, win); assert.ok(!b.readOnly);
+  assert.match(b.text, /Submitted title plus more/);
+  assert.equal(written.length, 1); assert.equal(lastWrite().body.title, 'Submitted title');
+  await keys('C-c C-c');
+  assert.equal(written.length, 1); assert.equal(cur(), b);
+  await discardCapture();
+  assert.equal(cur(), origin); assert.equal(Ed.getBuffer(TASK_BUFFER), null); assert.equal(written.length, 1);
 });
 
 test('a task starts with the tags of brain-task-tags, the selection and the id of the note at point; its keys set its fields', async () => {
@@ -2180,7 +2221,7 @@ test('RET in the agenda changes the task at point in such a buffer: it starts as
   await saying('task:20261105-151207: nothing changed', () => keys('C-c C-c'));
   assert.equal(Ed.getBuffer(TASK_BUFFER), null); assert.equal(cur(), agenda(), 'the agenda is selected again');
   b = await edit(2); b.text = b.text.replace('Call the plumber', 'Never mind');
-  await saying('task:20261105-151207 is as it was', () => keys('C-c C-k'));
+  await saying('task:20261105-151207 is as it was', () => discardCapture());
   assert.equal(written.length, w); assert.equal(taskN(2).title, 'Call the plumber'); assert.equal(cur(), agenda());
 
   // Only what was changed is sent: a field by its key, the rest typed. Tags go as those added and removed.

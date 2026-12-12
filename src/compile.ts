@@ -1208,6 +1208,7 @@ location.gen = function* ([s, i, current]) {
     return b;
   };
   let b = check(true), ver = b?.ver;
+  let retire: (() => void) | undefined;
   const unchanged = (pin = false) => { if (check(pin) !== b || b?.ver !== ver) stale(); };
   function* verify(pin: boolean): SchemeGen<void> {
     const now = yield* sampleDiagnostic(r, path);
@@ -1232,9 +1233,10 @@ location.gen = function* ([s, i, current]) {
         data = got;
       } else data = Ed.Store.get(t.path);
       if (data === null) return stale();
-      b = Ed.openLocalFile(t.path, false, () => data, false, undefined, true, id?.real) ?? undefined;
+      b = Ed.openLocalFile(t.path, false, () => data, false, undefined, true, {
+        real: id?.real, created(visit, dispose) { ver = visit.ver; retire = dispose; },
+      }) ?? undefined;
       if (!b) return stale();
-      ver = b.ver;
       // Installing an undisplayed visitor runs ordinary file-visit hooks; one
       // may have replaced the path after the checked read but before the jump.
       if (id) yield* verify(true); else unchanged();
@@ -1244,10 +1246,14 @@ location.gen = function* ([s, i, current]) {
     let used = false;
     return () => {
       if (used || L.S.threadState !== thread) return stale();
-      used = true; unchanged(true);
-      return L.call('visit-buffer-location', [buffer, p[1], p[2] ?? false, p[4] ? intern(p[4]) : false]);
+      used = true;
+      try {
+        unchanged(true);
+        return L.call('visit-buffer-location', [buffer, p[1], p[2] ?? false, p[4] ? intern(p[4]) : false]);
+      } catch (e) { retire?.(); throw e; }
     };
-  } finally { r.visiting = false; }
+  } catch (e) { retire?.(); throw e; }
+  finally { r.visiting = false; }
 };
 D('%compilation-control-kind', '', 'Check the current output identity before dispatching a process control.', () => {
   const b = cur(), kind = kindOf(b);

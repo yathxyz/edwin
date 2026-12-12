@@ -40,7 +40,7 @@ beforeEach(async () => {
   if (E.mini) await keys('C-g');
   await keys('ESC');
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; b.readOnly = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   Ed.lsp.timing.completion = 50;
   Ed.lsp.timing.eldoc = 60_000;

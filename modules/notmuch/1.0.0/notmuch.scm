@@ -786,7 +786,7 @@ It must take recipients only from To, Cc, and Bcc, and strip Bcc before delivery
 Replies use the identity selected by notmuch when it matches a configured address.")
 
 (defvar-local notmuch--compose-state #f "Draft's current send/filing state.")
-(defvar-local notmuch--compose-pending-copy #f "Wire text of an already accepted but unfiled message.")
+(defvar-local notmuch--compose-pending-copy #f "Draft snapshot and wire text of an already accepted but unfiled message.")
 (put 'notmuch--compose-state 'permanent-local #t)
 (put 'notmuch--compose-pending-copy 'permanent-local #t)
 
@@ -1387,41 +1387,49 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
 (define (notmuch--compose-state! buffer state)
   (with-current-buffer buffer (setq-local notmuch--compose-state state)))
 
-(define (notmuch--compose-file-copy buffer folder copy)
+(define (notmuch--compose-close-sent buffer snapshot)
+  ;; The acknowledgement covered this exact text, not anything added while
+  ;; sending or filing. Clear only the sent text, not a newly adopted draft.
+  (when (memq buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (and (eq? (major-mode) 'notmuch-compose-mode) (eq? notmuch--compose-state 'sent)
+                 (not (buffer-file-name)) (= (buffer-size) (buffer-size buffer #t))
+                 (string=? snapshot (buffer-string)))
+        (with-inhibit-read-only (erase-buffer))
+        (when (and (not (buffer-file-name)) (zero? (buffer-size buffer #t)))
+          (kill-buffer buffer))))))
+
+(define (notmuch--compose-file-copy buffer folder pending)
   (notmuch--compose-state! buffer 'filing)
   (guard (failure
           (else (notmuch--compose-state! buffer 'sent)
                 (user-error (string-append "Mail was sent, but filing failed (use notmuch-compose-retry-filing): "
                                            (error-message failure)))))
     (notmuch--process (list notmuch-program "insert" "--no-hooks" "--decrypt=false" "--create-folder"
-                            (string-append "--folder=" folder) "+sent" "-unread" "-inbox") copy #f))
-  (with-current-buffer buffer (setq-local notmuch--compose-pending-copy #f))
-  (when (memq buffer (buffer-list)) (kill-buffer buffer))
+                            (string-append "--folder=" folder) "+sent" "-unread" "-inbox") (cdr pending) #f))
+  (when (memq buffer (buffer-list))
+    (with-current-buffer buffer (setq-local notmuch--compose-pending-copy #f)))
+  (notmuch--compose-state! buffer 'sent)
+  (notmuch--compose-close-sent buffer (car pending))
   (message "Mail sent and filed in ~a" folder))
 
 (define (notmuch--compose-confirm recipients argv)
   ;; A long recipient list can be clipped in the one-line terminal minibuffer.
-  (let ((review (notmuch--buffer (generate-new-buffer-name "*notmuch send confirmation*"))))
-    (unwind-protect
-        (begin
-          (with-current-buffer review
-            (insert "Confirm sending this message to:\n\n"
-                    (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
-                    "\n\nTransport argv: "
-                    ;; Quote argument boundaries and escape nonprinting/bidi characters.
-                    (string-map (lambda (c) (if (char<=? #\space c #\~) c
-                                                (format "\\x%x;" (char->integer c))))
-                                (format "~s" argv))
-                    "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
-            (special-mode)
-            (set-buffer-read-only! #t)
-            (goto-char (point-min))
-            (set-buffer-modified-p #f))
-          (set-buffer review)
-          (notmuch--present)
-          (string=? "yes" (notmuch--read
-                           (string-append "Send to " recipients "? (type yes to send): "))))
-      (when (memq review (buffer-list)) (kill-buffer review)))))
+  (call-with-temporary-buffer
+   "*notmuch send confirmation*"
+   (string-append "Confirm sending this message to:\n\n"
+                  (string-replace (string-replace recipients "; " "\n") ", " ",\n     ")
+                  "\n\nTransport argv: "
+                  ;; Quote argument boundaries and escape nonprinting/bidi characters.
+                  (string-map (lambda (c) (if (char<=? #\space c #\~) c
+                                               (format "\\x%x;" (char->integer c))))
+                              (format "~s" argv))
+                  "\n\nType yes in the minibuffer to send, or C-g to cancel.\n")
+   (lambda (review)
+     (set-buffer review)
+     (notmuch--present)
+     (string=? "yes" (notmuch--read
+                      (string-append "Send to " recipients "? (type yes to send): "))))))
 
 (define-command (notmuch-compose-send)
   "Send the current draft, only after confirming its actual envelope recipients."
@@ -1444,6 +1452,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
             (unless (and (memq buffer (buffer-list))
                          (eq? (major-mode buffer) 'notmuch-compose-mode)
                          (eq? (buffer-local-value 'notmuch--compose-state buffer) 'draft)
+                         (= (buffer-size buffer) (buffer-size buffer #t))
                          (string=? snapshot (with-current-buffer buffer (buffer-string))))
               (user-error "Draft changed or was closed during confirmation; mail not sent"))
             (let ((previous-read-only (buffer-read-only? buffer)))
@@ -1464,10 +1473,10 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
             ;; The transport has accepted the message. Nothing below may make this draft sendable again.
             (notmuch--compose-state! buffer 'sent)
             (if folder
-                (let ((copy (vector-ref delivery 1)))
-                  (with-current-buffer buffer (setq-local notmuch--compose-pending-copy copy))
-                  (notmuch--compose-file-copy buffer folder copy))
-                (begin (when (memq buffer (buffer-list)) (kill-buffer buffer))
+                (let ((pending (cons snapshot (vector-ref delivery 1))))
+                  (with-current-buffer buffer (setq-local notmuch--compose-pending-copy pending))
+                  (notmuch--compose-file-copy buffer folder pending))
+                (begin (notmuch--compose-close-sent buffer snapshot)
                        (message "Mail sent")))))))
 
 (define-command (notmuch-compose-retry-filing)
@@ -1486,10 +1495,7 @@ Reject ambiguous/obsolete address forms rather than give sendmail recipients not
   (let ((buffer (current-buffer)) (state notmuch--compose-state))
     (unless (and (eq? (major-mode) 'notmuch-compose-mode) (memq state '(draft sent)))
       (user-error "There is no notmuch draft to discard"))
-    (when (and (string=? "yes" (notmuch--read "Discard this draft buffer? (type yes): "))
-               (memq buffer (buffer-list))
-               (eq? (buffer-local-value 'notmuch--compose-state buffer) state))
-      (kill-buffer buffer))))
+    (kill-buffer buffer #t)))
 
 (define-key notmuch-compose-mode-map "C-c C-c" 'notmuch-compose-send)
 (define-key notmuch-compose-mode-map "C-c C-s" 'notmuch-compose-send)

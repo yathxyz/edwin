@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, pinListed, withRegularRead } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, listedStamp, pinListed, withRegularRead } from './files.mts';
 import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
@@ -133,6 +133,8 @@ export interface Moved { moved: string }
 export interface SBufInit { id: string; jid: string; name: string; file: string | null; ed: EdBuffer }
 export type SourceGrant = { readonly client: Client; readonly generation: string };
 type ProjectedSave = { client: Client; buf: string; incarnation: string; base: number; file: string };
+type SaveAsTarget = Omit<ProjectedSave, 'client'> & { name: string; replace: boolean };
+type SaveAsReview = { permit: string; file: string; replace: boolean; state: FileState; check(ops?: Op[]): void; checkPublishedName(): void };
 type SaveReview = { permit: string; disk: DiskFormat; check(): void };
 type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string }; review?: SaveReview };
 type CapturedText = string | readonly string[];
@@ -176,6 +178,8 @@ export class SBuf {
   conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
   diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
   readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
+  readonly saveAsReviews = new WeakMap<EditorFrame, SaveAsReview>();
+  readonly revertReviews = new WeakMap<EditorFrame, SaveReview & { coding?: EdFileCoding }>();
   saveNeedsRevert = false;
   private fileOp = Promise.resolve<unknown>(undefined);
   declare clients: Set<Client>; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
@@ -351,21 +355,57 @@ export class Buffers {
       if (dirtyFaces.has(sb) || (sb.ed.textFaceTick && entry.seq === null)) queueFaces(sb);
     });
     this.on('killed', sb => dirtyFaces.delete(sb));
-    /* Edwin's own kill-buffer must reach us: wrap it so a Scheme (kill-buffer) kills everywhere (R6.3). */
-    const L = (globalThis as unknown as { L: Lisp }).L;
-    const orig = L.get('kill-buffer');
-    const self = this;
-    const wrapped = function killBuffer(args: SchemeValue[]): SchemeValue {
-      const b = args.length && args[0] !== false && args[0] !== undefined ? Ed.toBuffer(args[0]) : Ed.E.current;
-      const sb = self.ofEd(b);
-      sb?.checkJournal();
-      if (sb && self.hooks.beforeKill) self.hooks.beforeKill(sb);
-      const r = orig(args);
-      if (sb && !Ed.E.buffers.includes(b)) self.forget(sb);
-      return r;
+    // Close plans, including direct Scheme calls, pass through this boundary after
+    // their kill hooks. A user redefinition of kill-buffer cannot bypass journal checks.
+    const before = Ed.hooks.beforeBufferKill, killed = Ed.hooks.bufferKilled;
+    Ed.hooks.fileBufferDirty = (b: EdBuffer) => this.ofEd(b)?.modified;
+    Ed.hooks.daemonCloseBacking = (b: EdBuffer) => {
+      const sb = this.ofEd(b), file = sb?.file;
+      if (!file || !sb) return;
+      const { fileState, incarnation, ver, savedVer } = sb;
+      const accepted = fileState?.disk.revision;
+      const receipt = (r: NonNullable<DiskFormat['revision']>) => ({
+        binding: r.parent, revision: r.entry === null ? null : `${r.entry}:${r.content}`,
+      });
+      return {
+        baseline: accepted && receipt(accepted),
+        read: () => {
+          if (this.ofEd(b) !== sb || sb.file !== file || sb.incarnation !== incarnation || sb.fileState !== fileState ||
+              sb.ver !== ver || sb.savedVer !== savedVer)
+            throw new ProtoError('stale_base', `${file}: buffer or savepoint changed during close`);
+          let current: DiskFormat['revision'];
+          try { current = this.readVisited(file, undefined, fileState?.disk).disk.revision; }
+          catch (e) {
+            if (!(e instanceof FileError) || e.code !== 'no_buffer') throw e;
+            current = missingSaveRevision(file);
+            if (fs.lstatSync(file, { throwIfNoEntry: false }))
+              throw new ProtoError('stale_base', `${file}: backing file changed during close inspection`);
+          }
+          if (!current) throw new ProtoError('refused_path', `${file}: cannot verify the backing file before close`);
+          return receipt(current);
+        },
+      };
     };
-    Object.assign(wrapped, { procName: orig.procName, doc: orig.doc, interactive: orig.interactive, arity: orig.arity, rest: orig.rest, optional: orig.optional, params: orig.params, props: orig.props });
-    L.set('kill-buffer', wrapped);
+    Ed.hooks.publishTemporaryBuffer = (b: EdBuffer) => {
+      this.checkWriter(); Ed.toBuffer(b); // Includes the calling thread's visibility check.
+      const id = 'name:' + b.name;
+      this.auth.parseId(id);
+      if (this.byId.has(id) || this.movedTo(id) || Ed.E.buffers.some((other: EdBuffer) => other.name === b.name))
+        throw new ProtoError('bad_id', 'Temporary display name is already in use');
+      // This snapshot is immutable and ephemeral: nothing is journalled, and
+      // present-buffer / killed notifications use its own exact incarnation.
+      this.create({ id, jid: randomId(), name: b.name, file: null, text: b.text, special: true }, b);
+    };
+    Ed.hooks.beforeBufferKill = (b: EdBuffer) => {
+      before?.(b);
+      const sb = this.ofEd(b);
+      if (sb) { sb.checkJournal(); this.hooks.beforeKill?.(sb); }
+    };
+    Ed.hooks.bufferKilled = (b: EdBuffer) => {
+      const sb = this.ofEd(b);
+      if (sb) this.forget(sb);
+      killed?.(b);
+    };
   }
   all(): SBuf[] { return [...this.byJid.values()]; }
   /* The loaded buffer ID names, or the one it was renamed to (an edit, sel or close sent before the client
@@ -607,12 +647,14 @@ export class Buffers {
 
   /* ---------- creation ---------- */
   /* Make the Edwin buffer and the wrapper; the text is set directly (no batch). */
-  create({ id, jid, name, file, text, fileState, special = false }: CreateInit): SBuf {
+  create({ id, jid, name, file, text, fileState, special = false }: CreateInit, temporary?: EdBuffer): SBuf {
     const Ed = this.Ed;
-    let ed = special ? Ed.getBuffer(name) : null;
+    let ed = temporary ?? (special ? Ed.getBuffer(name) : null);
+    const fresh = !!temporary || !ed;
+    if (temporary) Ed.registerBuffer(temporary);
     if (!ed) {
-      const uniq = Ed.getBuffer(name) ? (globalThis as unknown as { L: Lisp }).L.call('generate-new-buffer-name', [name]) : name;
-      ed = Ed.getBufferCreate(uniq);
+      ed = Ed.newFileBuffer(name);
+      Ed.registerBuffer(ed);
       ed.file = file; ed.mode = Ed.modeFor(file ? path.basename(file) : name);
       if (file) ed.fileFormat = (fileState ??= newFileState()).disk.format;
       Ed.withOrigin('disk', () => { ed.text = text; });
@@ -624,10 +666,12 @@ export class Buffers {
       this.syncHandles.remember(file, sb.fileState?.disk.revision);
     }
     sb.special = special;
+    if (temporary) sb.readOnly = 'temporary display';
     if (this.moved.delete(id)) this.index.schedule();
     sb.savedText = text; sb.savedHash = sha256(text);
     this.byId.set(id, sb); this.byJid.set(jid, sb);
     this.byEd.set(ed, sb);
+    if (fresh && Ed.E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     this.emit('created', sb);
     return sb;
   }
@@ -900,6 +944,104 @@ export class Buffers {
   }
 
   /* ---------- save / revert (§8.3) ---------- */
+  /* The chosen name can be a symlink; the file authority checks its referent,
+     and this receipt independently binds the name and its parent. A stage in
+     that directory changes its ctime, not its identity or permissions. */
+  private saveAsName(name: string, file: string) {
+    const lexical = lexicalPath(this.auth, name), entry = realEntry(lexical), resolved = this.auth.parseId(lexical);
+    if (this.auth.inRefused(entry) || resolved.kind !== 'file' || resolved.real !== file)
+      throw new ProtoError('refused_path', `${name}: save-as name no longer resolves to the approved file`);
+    const p = fs.statSync(path.dirname(entry), { bigint: true }), st = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+    return { entry, parent: `${p.dev}:${p.ino}:${p.mode}:${p.uid}:${p.gid}`, stamp: st && listedStamp(st), link: !!st?.isSymbolicLink() };
+  }
+  prepareSaveAs(sb: SBuf, frame: EditorFrame, grant: SourceGrant, target: SaveAsTarget) {
+    return sb.runFileOp(async () => {
+      const { name, file, base, incarnation, buf, replace } = target;
+      const state = sb.fileState!, format = sb.ed.fileFormat, chosen = this.saveAsName(name, file);
+      const checkName = (published: boolean) => {
+        const current = this.saveAsName(name, file);
+        if (current.entry !== chosen.entry || current.parent !== chosen.parent || current.link !== chosen.link ||
+            (!published || chosen.link) && current.stamp !== chosen.stamp)
+          throw new ProtoError('stale_base', `${name}: save-as name or disk entry changed; review it again`);
+      };
+      const check = (ops?: Op[]) => {
+        if (grant.client.server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
+        this.checkSourceWrite(sb, grant, ops, 'file');
+        if (frame.closed || frame.client !== grant.client || sb.id !== buf || sb.file !== file ||
+            sb.incarnation !== incarnation || sb.ver !== base || sb.fileState !== state || sb.ed.fileFormat !== format ||
+            sb.scopedWriter || sb.hold || sb.history.entries.get(base)?.pending || replace && sb.modified)
+          throw new ProtoError('stale_base', `${name}: save-as target changed; review it again`);
+        this.checkSaveConflict(sb);
+        checkName(false);
+      };
+      check();
+      if (!state?.disk.revision) throw new ProtoError('refused_path', `${name}: no verified disk baseline`);
+      const permit = randomId();
+      sb.saveAsReviews.set(frame, { permit, file, replace, state, check, checkPublishedName: () => checkName(true) });
+      return { permit, path: chosen.entry, exists: chosen.stamp !== undefined };
+    });
+  }
+  commitSaveAs(sb: SBuf, frame: EditorFrame, permit: string, replacement: string | undefined, newline: boolean) {
+    const review = sb.saveAsReviews.get(frame);
+    if (!review || review.permit !== permit)
+      throw new ProtoError('stale_base', 'No current save-as approval from this frame for this file');
+    sb.saveAsReviews.delete(frame);
+    const { file, check, state } = review;
+    if (review.replace !== (replacement !== undefined) || review.replace && newline)
+      throw new ProtoError('bad_request', 'Save-as text does not match the reviewed operation');
+    return sb.runFileOp(async () => {
+      check();
+      const ver = sb.ver, format = sb.ed.fileFormat!, by = frame.client.by(), rope = sb.ed.rope;
+      let ops: Op[] | undefined;
+      let text: CapturedText;
+      if (replacement !== undefined) {
+        const previous = sb.text;
+        if (replacement !== previous) ops = [[0, previous, replacement]];
+        text = replacement;
+      } else if (newline && rope.length && rope.charCodeAt(rope.length - 1) !== 10) {
+        ops = [[rope.length, '', '\n']];
+        text = rope.flat === null ? [...rope.ch, '\n'] : [rope.flat, '\n'];
+      } else text = rope.flat ?? rope.ch.slice();
+      const checkAuthority = () => {
+        if (ops) this.seq.checkEditPolicy(sb, ops, by);
+        check(ops);
+      };
+      checkAuthority();
+      const install = ops && this.seq.prepareSaveAsBatch(sb, ops, by);
+      let r: Awaited<ReturnType<typeof saveAtomicAsync>>;
+      try {
+        r = await saveAtomicAsync(file, text, format, state.disk, checkAuthority,
+          sb.requiresExplicitSave ? 'guarded-save-as' : 'save-as', this.syncHandles,
+          stat => {
+            // No other sequencer can run between the last check, namespace
+            // publication, and installing this exact (journaled) version.
+            review.checkPublishedName();
+            sb.disk = diskState(stat);
+            install?.();
+          });
+      } catch (e) {
+        if (e instanceof ProtoError) throw e;
+        if (e instanceof SaveCommittedError) {
+          sb.saveNeedsRevert = true;
+          sb.conflictDisk = undefined;
+          sb.setDiskChanged('conflict');
+          throw new ProtoError('refused_path', osMessage(e), { written: true });
+        }
+        throw new ProtoError('refused_path', `${file}: ${osMessage(e)}`);
+      }
+      const saved = install ? ver + 1 : ver;
+      const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
+      const next = {
+        disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
+          fileIdentity: 'file:' + r.revision.entry.split(':', 2).join(':') },
+        explicitSaveThrough: sb.requiresExplicitSave ? saved : state.explicitSaveThrough,
+        savedCopy: { ver: saved, hash: r.hash },
+      };
+      sb.disk = next.disk.identity;
+      return this.checkpointSave(sb, sb.saveCheckpoint = { file, text, state: next, staged: false });
+    });
+  }
+
   private projectionSavePermit(sb: SBuf, request: ProjectedSave, grant: SourceGrant | undefined): string {
     if (!grant || this.byId.get(request.buf) !== sb || sb.incarnation !== request.incarnation || sb.file !== request.file)
       throw new ProtoError('no_buffer', `${request.file}: save target moved, closed, or reopened; save again`);
@@ -1129,6 +1271,34 @@ export class Buffers {
       return this.checkpointSave(sb, sb.saveCheckpoint = { file, text, state, staged: false });
     });
   }
+  prepareRevert(sb: SBuf, frame: EditorFrame, grant: SourceGrant, target: Omit<ProjectedSave, 'client'>, coding?: EdFileCoding) {
+    return sb.runFileOp(async () => {
+      const { file, base, incarnation, buf } = target, state = sb.fileState, readOnly = sb.readOnly, saved = sb.savedVer;
+      const check = () => {
+        this.checkGrant(sb, grant);
+        const path = this.auth.parseId(file);
+        if (frame.closed || frame.client !== grant.client || sb.id !== buf || sb.file !== file || sb.incarnation !== incarnation ||
+            sb.ver !== base || sb.savedVer !== saved || sb.fileState !== state || sb.readOnly !== readOnly ||
+            sb.hold || sb.history.entries.get(base)?.pending || path.kind !== 'file' || path.real !== file)
+          throw new ProtoError('stale_base', `${file}: revert target changed`);
+      };
+      check();
+      const { disk } = this.readVisited(file, coding, state?.disk);
+      if (!disk.revision?.entry || !disk.revision.content || !state?.disk.revision || state.disk.revision.parent !== disk.revision.parent)
+        throw new ProtoError('refused_path', `${file}: cannot verify the visited file and parent directory`);
+      const permit = randomId();
+      sb.revertReviews.set(frame, { coding, disk, permit, check });
+      return { permit, dirty: sb.modified };
+    });
+  }
+  commitRevert(sb: SBuf, frame: EditorFrame, grant: SourceGrant, permit: string, coding?: EdFileCoding) {
+    const review = sb.revertReviews.get(frame);
+    if (!review || permit !== review.permit) throw new ProtoError('stale_base', 'No current revert receipt from this frame');
+    sb.revertReviews.delete(frame);
+    if (coding !== review.coding) throw new ProtoError('stale_base', 'Revert coding does not match the reviewed operation');
+    review.check();
+    return this.revert(sb, review.coding, grant, review);
+  }
   /* Reload the file as one batch by disk (R6.23). A coding override decodes the bytes again, never
      transcodes the text in the buffer or writes the original. */
   revert(sb: SBuf, coding?: EdFileCoding, grant?: SourceGrant, review?: SaveReview): Promise<{ buf: string; ver: number; saved: true }> {
@@ -1148,7 +1318,6 @@ export class Buffers {
       try { r = this.readVisited(sb.file, coding, sb.saveCheckpoint?.state.disk ?? sb.fileState!.disk); }
       catch (e) { throw new ProtoError(e.code || 'refused_path', e.message); }
       if (review && JSON.stringify(review.disk.revision) !== JSON.stringify(r.disk.revision)) {
-        this.watcher.check(sb, true);
         throw new ProtoError('stale_base', `${sb.file}: changed on disk since review; not reverted`);
       }
       await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
@@ -1484,8 +1653,7 @@ export class Buffers {
   /* ---------- kill (R6.3) ---------- */
   kill(sb: SBuf): void {
     sb.checkJournal();
-    const L = (globalThis as unknown as { L: Lisp }).L;
-    if (this.Ed.E.buffers.includes(sb.ed)) L.call('kill-buffer', [sb.ed]);
+    if (this.Ed.bufferLive(sb.ed)) this.Ed.closeServerBuffer(sb.ed);
     else { if (this.hooks.beforeKill) this.hooks.beforeKill(sb); this.forget(sb); }
   }
   /* The Edwin buffer is gone: tell the clients, drop the journal. */

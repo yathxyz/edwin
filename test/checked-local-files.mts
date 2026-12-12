@@ -57,7 +57,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
     links: Number(s.nlink),
     permissions: `${s.mode}:${s.uid}:${s.gid}:${s.ctimeNs}:${ro}`, readOnly: ro || undefined,
   });
-  function snapshot(name: string, forExport = false) {
+  function snapshot(name: string, forExport = false, hint?: EdDiskFileRevision, limit?: number) {
     if (forExport) {
       const entry = directEntry(name), leaf = basename(name), folded = leaf.toUpperCase();
       if (entry && entry.nlink !== 1n) throw new Error('Ambiguous hard-linked target');
@@ -69,11 +69,17 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
     if (!entry) return { diskRevision: { kind: 'missing', parent } as const };
     const s = statSync(name, { bigint: true, throwIfNoEntry: false });
     if (!s?.isFile()) return { diskRevision: { kind: 'other' } as const };
-    const location = entry.isSymbolicLink() ? `${parent}:${realpathSync(name)}` : parent;
+    const resolved = entry.isSymbolicLink() ? realpathSync(name) : null;
+    const location = resolved ? `${parent}:${id(statSync(dirname(resolved), { bigint: true }))}:${resolved}` : parent;
     const fd = openSync(name, 'r');
     try {
-      const st = fstatSync(fd, { bigint: true }), bytes = readFileSync(fd);
-      return { bytes, diskRevision: revision(st, bytes, parent, location, readOnly(name, st)), mode: st.mode, links: st.nlink };
+      const st = fstatSync(fd, { bigint: true }), ro = readOnly(name, st);
+      if (limit !== undefined && st.size > limit) throw new Error('Not a bounded regular file');
+      if (!forExport && hint && hint.parent === parent && hint.location === location && hint.identity === id(st) &&
+          hint.stamp === stamp(st) && hint.links === Number(st.nlink) && hint.permissions === `${st.mode}:${st.uid}:${st.gid}:${st.ctimeNs}:${ro}`)
+        return { diskRevision: hint, mode: st.mode, links: st.nlink };
+      const bytes = readFileSync(fd);
+      return { bytes, diskRevision: revision(st, bytes, parent, location, ro), mode: st.mode, links: st.nlink };
     } finally { closeSync(fd); }
   }
   const files = {
@@ -102,8 +108,14 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       }
       files.afterWrite?.(name);
     },
+    boundedVisit(name: string, limit: number, follow: boolean) {
+      name = path(name); if (!follow) directEntry(name);
+      const s = snapshot(name, false, undefined, limit);
+      return s.diskRevision.kind === 'file' && s.bytes ? { ...codec.decode(s.bytes), bytes: s.bytes.length,
+        revision: s.diskRevision.content, diskRevision: s.diskRevision } : null;
+    },
     entryIdentity(name: string) { return directFileIdentity(path(name)); },
-    diskState: (name: string, forExport = false) => snapshot(path(name), forExport).diskRevision,
+    diskState: (name: string, forExport = false, hint?: EdDiskFileRevision) => snapshot(path(name), forExport, hint).diskRevision,
     readWithRevision(name: string, coding?: EdFileCoding, _known?: unknown, forExport = false) {
       const s = snapshot(path(name), forExport);
       if (s.diskRevision.kind === 'other') throw new Error('Not a regular file');
@@ -115,7 +127,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       const s = snapshot(name, forExport), now = s.diskRevision;
       if (now.kind === 'other' || now.parent !== expected.parent || now.kind !== expected.kind || (now.kind === 'file' &&
           (expected.kind !== 'file' || now.location !== expected.location || now.identity !== expected.identity || now.content !== expected.content || now.links !== expected.links ||
-            ((allowReadOnly || forExport) && now.permissions !== expected.permissions)))) throw new Error('changed on disk before writing');
+            now.permissions !== expected.permissions))) throw new Error('changed on disk before writing');
       if (now.kind === 'file' && now.readOnly && !allowReadOnly) throw new Error('Permission denied: target is read-only');
       const bytes = codec.encode(text, format ?? { encoding: 'utf-8', bom: false, eol: 'lf', binary: false });
       const inPlace = now.kind === 'file' && (now.parent !== now.location || s.links! > 1n);

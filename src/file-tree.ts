@@ -18,7 +18,7 @@ interface EdFileTree {
   resolve(path: string, from?: string): EdFileTreePlace | Promise<EdFileTreePlace>;
   preflight(op: EdDiredOperation, src: string, dst: string | null, listed: EdListedFile, register: EdRegisterCancel): Promise<void>;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false | null>;
-  visitListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, check: () => void): Promise<EdBuffer | false | null>;
+  visitListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, check: () => void, lifecycle?: boolean): Promise<EdBuffer | false | null>;
   removeAt(dir: string, identity: string, name: string, recursive: boolean, listed?: EdListedFile, register?: EdRegisterCancel): Promise<EdFileDeletion>;
   rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
   copy(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
@@ -177,12 +177,22 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
     mtime: t.mtime ? (dir, register) => t.mtime!(dir, register) : dir => { const e = t.entry(dir); return e ? e.mtime : null; },
     resolve(p) { const e = t.entry(f.resolve(p)); return { dir: !!e && isDirEntry(e), name: p }; },
     visit: (name, display = true, background) => Ed.openLocalFile(name, display, undefined, background),
-    async visitListed(path, listed, register, check) {
+    async visitListed(path, listed, register, check, lifecycle) {
       if (!listed.referent) return staleEntry();
       const snap = await t.readListed?.(path, listed, register);
       check();
       if (!snap || !('rope' in snap)) return staleEntry();
       const existing = Ed.findLocalFile(path, true), disk = existing?.disk?.revision;
+      if (lifecycle) {
+        const expected = snap.diskRevision;
+        if (!expected || !t.checkedListedReads) return staleEntry();
+        const now = f.diskStateAsync ? await f.diskStateAsync(path, expected, register) : f.diskState?.(path) ?? f.readWithRevision?.(path).diskRevision;
+        check();
+        const same = (r?: EdDiskRevision) => r?.kind === 'file' && r.identity === expected.identity &&
+          r.parent === expected.parent && r.location === expected.location && r.stamp === expected.stamp &&
+          r.content === expected.content && r.permissions === expected.permissions && r.links === expected.links;
+        if (!same(now) || existing && !same(disk)) return staleEntry();
+      }
       if (existing && (snap.diskRevision || disk) && (disk?.kind !== 'file' || disk.identity !== snap.diskRevision?.identity)) return staleEntry();
       return Ed.openLocalFile(path, true, () => snap, false, undefined, true);
     },
@@ -591,7 +601,9 @@ function directoryInfo(stream: SchemeValue): SchemeValue[] {
 }
 class Selection implements SchemeForeign {
   readonly route: DirectoryRoute; readonly path: string; readonly directory: boolean; readonly listed: EdListedFile;
-  constructor(route: DirectoryRoute, path: string, directory: boolean, listed: EdListedFile) {
+  readonly buffer: EdBuffer; readonly window = E.sel; readonly binding = E.sel?.displayBinding;
+  constructor(route: DirectoryRoute, path: string, directory: boolean, listed: EdListedFile, source: EdBuffer) {
+    this.buffer = source;
     this.route = route; this.path = path; this.directory = directory; this.listed = listed;
   }
   __print() { return '#<listed-file>'; }
@@ -613,6 +625,46 @@ class Selection implements SchemeForeign {
     return [child, path, false];
   }
 }
+// Only a row validated by its listing (or accepted by the file picker) can
+// authorize an unopened file. A path, backend label or Scheme opener cannot.
+Ed.lifecycleOps.visit = (origin, selection, ctx) => {
+  if (!(selection instanceof Selection) || selection.directory)
+    return signal('wrong-type-argument', 'Expected a resolved file selection');
+  const { route, path, listed } = selection, { fs } = route;
+  const opened = Ed.bufferAtFile(path, fs === SERVED);
+  const token = opened && Ed.excerptSourceToken(opened), dirty = opened?.dirtyGeneration, disk = opened?.disk;
+  const check = () => {
+    ctx.check();
+    if (fs !== SERVED && Ed.bufferAtFile(path, false) !== opened) staleEntry();
+    if (origin !== E.current || origin !== selection.buffer || E.sel !== selection.window || E.sel?.displayBinding !== selection.binding ||
+        route.frame !== (E.frame ?? E.implicit) || route.owner !== route.frame && route.owner !== origin || !route.valid() ||
+        fs === BROWSER && browser !== Ed.host.asyncFiles || opened && (!Ed.bufferLive(opened) || opened.file !== path ||
+          Ed.excerptSourceToken(opened) !== token || opened.dirtyGeneration !== dirty || opened.disk !== disk)) staleEntry();
+  };
+  check();
+  if (!fs.visitListed || !listed.referent && !listed.handle) return staleEntry();
+  if (fs === BROWSER && browser) {
+    const files = browser;
+    return (async (): Promise<EdLifecycleAction> => {
+      if (!files.inspectLifecycle || listed.handle && !listed.snapshot) return staleEntry();
+      const permit = await files.inspectLifecycle(path, false, ctx);
+      check();
+      const snap = await files.read(path, undefined, { ...listed, revision: listed.entryRevision || undefined });
+      check();
+      if (!snap || snap.revision !== permit.revision || opened && opened.browserRevision !== snap.revision) return staleEntry();
+      const file = opened ? null : { ...(snap.bytes.length < 256 * 1024 ? EdFileCodec.decode(snap.bytes) :
+        await Ed.decodeDiskBytes(snap.bytes, undefined, ctx.onCancel)), revision: snap.revision };
+      check();
+      return { async commit() {
+        await permit.verify(); check();
+        if (opened && opened.browserRevision !== snap.revision) return staleEntry();
+        return Ed.openLocalFile(path, true, () => file, false, undefined, true);
+      } };
+    })();
+  }
+  return { commit: () => { check(); return fs.visitListed!(path, listed, ctx.onCancel, check, true); } };
+};
+
 // The compare reader may retain a listed-file instead of reinterpreting its
 // printed path. Its caller also confines the file to the opened worktree.
 Ed.compareListedFile = value => {
@@ -633,7 +685,7 @@ H.selectedFileTarget = selection => {
   };
   return selection.directory ? run() as Promise<EdDirectoryArgs> : () => run() as Promise<EdBuffer>;
 };
-async function directoryCheckRow(stream: SchemeValue, id: SchemeValue, revision: SchemeValue, original?: EdRemoteEntry): Promise<Selection> {
+async function directoryCheckRow(stream: SchemeValue, id: SchemeValue, revision: SchemeValue, original?: EdRemoteEntry, source = cur()): Promise<Selection> {
   const s = directorySource(stream), r = s.route, l = r.snapshot!, saved = r.issued.get(str(id));
   if (!saved || saved.revision !== revision) return staleEntry();
   const e = original ?? saved.entry, weak = !e.revision && !e.handle;
@@ -653,7 +705,7 @@ async function directoryCheckRow(stream: SchemeValue, id: SchemeValue, revision:
   Ed.viewStreams.check(stream); // A frame or owner may have gone away during the identity check.
   return new Selection(r, join(l.dir, e.name), isDirEntry(e), { parentIdentity: current.identity ?? l.identity ?? '',
     entryRevision: e.revision ?? '', referent: e.referent ?? (e.kind === 'link' ? undefined : e.revision),
-    handle: e.handle, parentHandle: l.parentHandle, snapshot: e.snapshot, size: e.size, mtime: e.mtime });
+    handle: e.handle, parentHandle: l.parentHandle, snapshot: e.snapshot, size: e.size, mtime: e.mtime }, source);
 }
 /* Directory polling needs only the backend's snapshot, never Scheme's displayed,
    sorted or filtered rows. Keep it tied to the listing that produced it. */
@@ -924,7 +976,7 @@ function pathPlan(prompt: string, base: string | null, fs: EdFileTree, origin?: 
         if (row && checked?.row !== row) {
           // Check before accepting, recording history, or walking a selected directory.
           checking = wait(t, Promise.resolve().then(async () => {
-            const selection = await directoryCheckRow(t.stream, row[0], row[1]);
+            const selection = await directoryCheckRow(t.stream, row[0], row[1], undefined, source);
             if (t === table && frame.minibuf.text === text) checked = { row, selection };
           }));
           return;
@@ -1138,11 +1190,13 @@ block('directory-entry-preflight', 'BATCH ENTRY DEST', 'Check this listed operan
     const key = to ?? path;
     return route.fs === LOCAL && Ed.host.files?.tree?.windows ? key.toLowerCase() : key;
   });
-block('directory-entry-action!', 'STREAM ENTRY OP', 'Check a listed entry before visiting it or returning its raw path.',
+block('directory-entry-action!', 'STREAM ENTRY OP', 'Check a listed entry before visiting it, returning its raw path, or issuing a resolved selection for buffer-lifecycle-prepare.',
   async args => {
     const [stream, row, op] = args;
-    if (args.length !== 3 || op !== intern('visit') && op !== intern('path')) return signal('wrong-type-argument', 'Invalid directory entry operation');
+    if (args.length !== 3 || op !== intern('visit') && op !== intern('path') && op !== intern('selection'))
+      return signal('wrong-type-argument', 'Invalid directory entry operation');
     const selection = await selectedRow(stream, row);
+    if (op === intern('selection')) return selection;
     if (op === intern('path')) return selection.path;
     return directorySource(stream).track(async register => {
       const target = await selection.target(register, () => { Ed.viewStreams.check(stream); });

@@ -71,6 +71,17 @@ for (const mode of ['direct', 'gen'] as const) test(`explicit file comparisons (
     await assert.rejects(call('diff-file-conflict', plain), /conflict markers/);
     assert.equal(Ed.findLocalFile(plain, true), null);
     assert.equal(b.text, 'same name, not a file');
+    const beforeKill = Ed.hooks.beforeBufferKill;
+    Ed.hooks.beforeBufferKill = (candidate: Edwin) => {
+      beforeKill?.(candidate);
+      if (candidate.file === plain) candidate.text = 'claimed during cleanup';
+    };
+    try {
+      await assert.rejects(call('diff-file-conflict', plain), /conflict markers/);
+      const claimed = Ed.findLocalFile(plain, true);
+      assert.equal(claimed?.text, 'claimed during cleanup');
+      Ed.closeServerBuffer(claimed);
+    } finally { Ed.hooks.beforeBufferKill = beforeKill; }
     const display = Ed.hooks.visited;
     Ed.hooks.visited = (...args: Edwin[]) => {
       display?.(...args);
@@ -225,7 +236,7 @@ for (const mode of ['direct', 'gen'] as const) test(`explicit file comparisons (
     const live = await Ed.visit(file, false); Ed.setWindowBuffer(live);
     st.mock.method(Ed, 'readMini', async () => {
       fs.renameSync(file, file + '.old'); fs.writeFileSync(file, 'a replacement\n');
-      Ed.setWindowBuffer(origin); await call('kill-buffer', live); return 'HEAD';
+      Ed.setWindowBuffer(origin); Ed.closeServerBuffer(live); return 'HEAD';
     });
     const old = a.tab;
     await Ed.runCommand(L.intern('diff-file-revision'));

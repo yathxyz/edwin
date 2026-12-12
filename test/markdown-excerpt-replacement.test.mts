@@ -1,21 +1,17 @@
 import assert from 'node:assert/strict';
-import { renameSync, statSync, writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { FakeSocket, Msg } from './edit-client.mts';
 import type { Edwin } from './headless.mts';
 import { excerptFixture } from './excerpt-fixture.mts';
 
-const { Ed, E, L, ev, command, paste, openNote } = await excerptFixture();
+const { Ed, E, L, ev, command, paste, openNote } = await excerptFixture({ checkedFiles: true });
 const fence = '```js\nold\n```\n';
 const newFence = '```js\nnew\n```\n';
 
 test('auto-revert must not retarget views when it accepts a new disk revision', async t => {
-  Ed.host.files.stamp = (file: string) => {
-    const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
-    return stat ? `${stat.ino}:${stat.mtimeNs}:${stat.size}` : null;
-  };
   ev('(set! auto-revert-interval 3600) (global-auto-revert-mode 1)');
-  t.after(() => { ev('(global-auto-revert-mode 0)'); delete Ed.host.files.stamp; });
+  t.after(() => { ev('(global-auto-revert-mode 0)'); });
   const look = () => L.call('auto-revert-buffers', []);
   await t.test('deleting the first of two identical fences', async () => {
     const { file, source, view } = await openNote(fence + fence, fence.indexOf('old'));

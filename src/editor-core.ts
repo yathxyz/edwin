@@ -78,6 +78,19 @@ class Buffer {
   private _mode: string;
   private _evilState: EdEvilState | undefined;
   private point = 0;
+  private dirty = false;
+  dirtyGeneration = 0;
+  private label = '';
+  private path: string | null = null;
+  private baseline?: EdBuffer['disk'];
+  get name() { return this.label; }
+  set name(next: string) { reindex(this, byLabel, this.label, next); this.label = next; }
+  get file() { return this.path; }
+  set file(next: string | null) { reindex(this, byPath, this.path, next); this.path = next; }
+  get disk() { return this.baseline; }
+  set disk(next: EdBuffer['disk']) { reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent); this.baseline = next; }
+  get modified() { return this.dirty; }
+  set modified(value: boolean) { if (value !== this.dirty) { this.dirty = value; this.dirtyGeneration++; } }
   declare private pointRows?: WeakMap<EdWindow, PointRow>;
   get pt() { return this.point; }
   set pt(p: number) {
@@ -220,12 +233,40 @@ const isLisp = (b: EdBuffer) => lispDialect(b) !== null;
 // The list supplies MRU order; membership must not depend on scanning it.
 const bufferOrder: EdBuffer[] = [], liveBuffers = new Set<EdBuffer>();
 const bufferLive = (b: EdBuffer) => liveBuffers.has(b);
-function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); }
+type Owners = Map<string, Set<EdBuffer>>;
+const byLabel: Owners = new Map(), byPath: Owners = new Map(), byLocation: Owners = new Map();
+function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: string | null) {
+  if (before === after || !bufferLive(b)) return;
+  if (before != null) {
+    const old = index.get(before);
+    if (old?.delete(b) && !old.size) index.delete(before);
+  }
+  if (after != null) {
+    let group = index.get(after); if (!group) index.set(after, group = new Set());
+    group.add(b);
+  }
+}
+function membership(b: EdBuffer, add: boolean) {
+  const member = (index: Owners, key?: string | null) => reindex(b, index, add ? null : key, add ? key : null);
+  member(byLabel, b.name); member(byPath, b.file); member(byLocation, b.disk?.revision?.parent);
+}
+function bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string) {
+  const match = (group?: Set<EdBuffer>) => {
+    if (group) for (const b of group) if (b !== except && !!b.shared === shared) return b;
+    return null;
+  };
+  return match(byPath.get(path)) ?? (diskLocation ? match(byLocation.get(diskLocation)) : null);
+}
+function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); membership(b, true); }
 function unregisterBuffer(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot kill a buffer inside a checked change hook');
+  membership(b, false);
   if (liveBuffers.delete(b)) bufferOrder.splice(bufferOrder.indexOf(b), 1);
 }
-function resetBuffers(next: EdBuffer[]) { bufferOrder.length = 0; liveBuffers.clear(); for (const b of next) registerBuffer(b); }
+function resetBuffers(next: EdBuffer[]) {
+  bufferOrder.length = 0; liveBuffers.clear(); byLabel.clear(); byPath.clear(); byLocation.clear();
+  for (const b of next) registerBuffer(b);
+}
 
 /* E.headless: no page to draw on (edwind, tests), as the host says. Redisplay and the browser wiring are
    then skipped, and everything else runs as in the page. */
@@ -248,7 +289,12 @@ function yankState(b = E.current): EdYankState { return privateYanks.get(b) ?? E
 /* The minibuffer, the echo area and the window tree are per frame (R9.2): E.minibuf, E.mini, E.echo,
    E.root, E.sel and the rest are accessors onto the selected frame (below, after Window). */
 
-function getBuffer(name: string) { return E.buffers.find(b => b.name === name) || null; }
+function getBuffer(name: string) {
+  const owners = byLabel.get(name);
+  if (!owners) return null;
+  // Only legacy duplicate labels need the old MRU tie-break.
+  return owners.size === 1 ? owners.values().next().value! : E.buffers.find(b => b.name === name) ?? null;
+}
 function getBufferCreate(name: string) {
   let b = getBuffer(name);
   if (!b) { b = new Buffer(name); registerBuffer(b); if (E.booted) runHookSafely('buffer-list-update-hook', []); }
@@ -2758,7 +2804,7 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
-      for (const fn of L.hookFns(name)) if (L.apply(fn, args) instanceof Promise)
+      for (const fn of L.hookFns(name)) if (L.hooking.invoke(fn, args) instanceof Promise)
         signal('user-error', 'A checked change hook must be synchronous');
     } else runHookSafely(name, args);
   }
@@ -2768,7 +2814,7 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
    buffer-local and its default value, so one broken function cannot break every later edit. */
 function runHookSafely(name: string, args?: SchemeValue[]) {
   for (const f of L.hookFns(name)) {
-    try { L.apply(f, args); }
+    try { L.hooking.invoke(f, args); }
     catch (e) {
       if (L.isQuit(e)) throw e;
       removeHookEverywhere(name, f);
@@ -3233,12 +3279,12 @@ function backupSource(b: EdBuffer): CheckedSource {
   // Appends need only a length checkpoint unless hard trimming evicts the prefix.
   let log: EdLogEntry[] | undefined;
   const preserveLog = () => { log ??= b.log.slice(0, length); };
-  const { folds, _ownerFolds, _foldVer, _foldPre } = b;
+  const { dirtyGeneration, folds, _ownerFolds, _foldVer, _foldPre } = b;
   const rollback = () => {
     if (log) { b.log.length = 0; b.log.push(...log); }
     else b.log.length = length;
     (b as Buffer)._logUnits = units;
-    b.ver = before.ver; b.modified = before.modified;
+    b.ver = before.ver; b.modified = before.modified; b.dirtyGeneration = dirtyGeneration;
     Object.assign(b, { folds, _ownerFolds, _foldVer, _foldPre });
     invalidateExcerptSyntax(b);
   };
@@ -5187,13 +5233,21 @@ function message(s: string) {
     return;
   }
   E.echo = s;
-  if (s) {
-    const m = getBufferCreate('*Messages*');
-    const was = E.inhibitRO; E.inhibitRO = true;
-    const atEnd = m.pt === m.rope.length;
-    const save = m.pt; m.pt = m.rope.length; insertText(m, s + '\n'); m.pt = atEnd ? m.rope.length : save; m.modified = false;
-    E.inhibitRO = was;
-  }
+  if (s) appendMessages(s + '\n');
+}
+function appendMessages(text: string, linePrefix = '') {
+  const b = getBufferCreate('*Messages*'), end = b.rope.length, point = b.pt;
+  // Appending to the host log should not create a draft or make an existing
+  // user edit in its buffer look saved.
+  const clean = !b.file && !b.modified && (!end || atSavedRevision(b));
+  const was = E.inhibitRO; E.inhibitRO = true;
+  try {
+    b.pt = end;
+    insertText(b, !end || b.rope.charCodeAt(end - 1) === 10 ? linePrefix + text : text);
+    b.pt = point === end ? b.rope.length : point;
+    if (clean) markSaved(b);
+  } finally { E.inhibitRO = was; }
+  return b;
 }
 function ding() { if (E.frame && E.frame.backend) { if (E.frame.backend.bell) E.frame.backend.bell(); return; } const f = E.frame && E.frame.root; if (!f) return; f.classList.remove('bell'); void f.offsetWidth; f.classList.add('bell'); }
 function errorText(e: unknown) {
@@ -5209,8 +5263,8 @@ function quietQuit(): never { L.quit(true); }
 // Keep a normal, catchable Scheme condition. If it reaches the command loop
 // after focus has moved, only the initiating frame should announce it.
 const errorFrames = new WeakMap<object, EdFrameState>();
-function userErrorInFrame(frame: EdFrameState, text: string): never {
-  const error = new SchemeError('user-error', text, []);
+function userErrorInFrame(frame: EdFrameState, text: string, condition = 'user-error'): never {
+  const error = new SchemeError(condition, text, []);
   errorFrames.set(error, frame); throw error;
 }
 function reportError(e: unknown) {
@@ -5407,14 +5461,73 @@ function changedConfirmation(token: Confirmation): never {
   token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
   return signal('user-error', 'Confirmation target changed');
 }
-function feedKey(k: string, deviceInput = false, frame = E.frame) {
+/* Discard authority starts at the first device key, not after a prompt or
+   a hook has run. It is never stored in Scheme, a macro or minibuffer text. */
+const discardKeys = new WeakMap<EdQueuedKey, EdKeyboardDiscard>();
+function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
+  const owner = FS(), window = owner.sel, tab = owner.tab, b = window?.buffer;
+  if (!b || b !== E.current || owner.mini || E.depth || !E.evil) return;
+  const generation = selectionGeneration, binding = window.displayBinding, revision = excerptSourceToken(b),
+    dirty = b.dirtyGeneration, file = b.file, name = b.name, disk = b.disk, receipt = disk?.revision,
+    browser = b.browserRevision, coding = b.fileCodingVersion, exit = hooks.killEmacs,
+    incarnation = b.sync?.incarnation, route = b.meta?.fileIdentity, readOnly = b.readOnly;
+  const drafts = exit ? Ed.captureExitDrafts() : undefined;
+  let used = false;
+  return async processCode => {
+    if (used) return signal('user-error', 'This discard request has already been used');
+    used = true;
+    let active = true, callbacks: (() => void)[] | undefined;
+    const cancel = () => {
+      active = false;
+      callbacks?.forEach(stop => stop());
+      callbacks = undefined;
+    };
+    const check = () => {
+      if (!active) quietQuit();
+      if (owner !== (E.frame ?? E.implicit) || generation !== selectionGeneration || owner.tab !== tab ||
+          owner.sel !== window || window.buffer !== b || window.displayBinding !== binding || E.current !== b ||
+          !bufferLive(b) || excerptSourceToken(b) !== revision || b.dirtyGeneration !== dirty ||
+          b.file !== file || b.name !== name || b.disk !== disk || b.disk?.revision !== receipt ||
+          b.browserRevision !== browser || b.fileCodingVersion !== coding || hooks.killEmacs !== exit ||
+          b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route || b.readOnly !== readOnly)
+        signal('user-error', 'Discard cancelled: its original window, buffer or revision changed');
+    };
+    check();
+    if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
+    if (!exit && (processCode !== undefined || name === '*scratch*')) {
+      message('Edwin lives in this page; close the tab to leave'); return false;
+    }
+    const checkCommit = () => {
+      check();
+      if (processCode === undefined && windowList().length !== 1)
+        signal('user-error', 'Discard cancelled: its window layout changed');
+    };
+    const quit = () => {
+      if (!active || owner.prompt !== null) return false;
+      cancel(); return true;
+    };
+    const remove = onForegroundQuit(quit, owner);
+    try {
+      if (takeQueuedQuit(owner)) quit();
+      checkCommit();
+      if (drafts) return await Ed.quitProgram(processCode ?? 0, () => { checkCommit(); drafts(); });
+      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop));
+    } finally { remove(); cancel(); }
+  };
+}
+function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = false) {
   if (frame !== E.frame) return;
   if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptForeground(frame ?? E.implicit)
       || hooks.cancelFileNameStart?.(frame ?? E.implicit))) return;
   const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
-  enqueueKey({ k, real: true, frame, confirmation: reader,
-    pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined });
+  const queued: EdQueuedKey = { k, real: true, frame, confirmation: reader, keyboard,
+    pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined };
+  if (keyboard && (k === ':' || k === 'Z')) {
+    const discard = captureKeyboardDiscard();
+    if (discard) discardKeys.set(queued, discard);
+  }
+  enqueueKey(queued);
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit(owner = FS()) {
@@ -5436,7 +5549,9 @@ async function yieldCommand() {
 const commandInterrupted = () => new SchemeError('command-interrupted', 'Scheme command interrupted', []);
 // Consume the key only when the runner is about to throw it into the command.
 function takeCommandInterrupt(state: SchemeThreadState) {
-  return !state.inCommandQuitCleanup && takeQueuedQuit(state.viewFrame) ? commandInterrupted() : undefined;
+  if (state.inCommandQuitCleanup || !takeQueuedQuit(state.viewFrame)) return;
+  globalThis.Ed.cancelLifecycleTask?.(state);
+  return commandInterrupted();
 }
 async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState, input?: InputTarget) {
   if (state.inCommandQuitCleanup) return pending;
@@ -5448,6 +5563,7 @@ async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadStat
     // Recursive readers own input, including C-g, while their prompt is open.
     if (interrupted || !acceptsQuit()) return false;
     interrupted = true;
+    globalThis.Ed.cancelLifecycleTask?.(state);
     hooks.cancelFileNameStart?.(owner);
     reject(commandInterrupted());
     return true;
@@ -5486,7 +5602,7 @@ type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; canc
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
-  if (opts?.commands) opts.event = undefined;
+  if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
   const input = opts?.input ?? (!opts?.topLevel && !opts?.mini ? commandInput : undefined);
@@ -5562,7 +5678,7 @@ async function nextKey(opts?: KeyReadOpts) {
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       check?.(it.k);
-      if (opts?.commands) opts.event = it;
+      if (opts) opts.event = it;
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
@@ -5614,12 +5730,21 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
   };
   const keyOpts: KeyReadOpts & { commands: true } = { mini: m, input, commands: true }, dispatchOpts = { mini: m, cancel, input };
+  let keyboardLine = opts.onKeyboardLine && !initial ? '' : undefined, submitted = false;
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
       const k = await nextKey(keyOpts);
       if (m.done) break;
+      if (keyboardLine !== undefined && !submitted) {
+        if (!keyOpts.event?.keyboard || keyOpts.event.resumed !== undefined || typeof k !== 'string') keyboardLine = undefined;
+        else if (k === 'RET') submitted = true;
+        else {
+          const ch = keyChar(k);
+          keyboardLine = ch && keyboardLine.length < 64 ? keyboardLine + ch : undefined;
+        }
+      } else if (submitted) keyboardLine = undefined;
       requireInputTarget(input, m);
       const before = mb.text;
       if (k === MINI_RESUME) {
@@ -5651,6 +5776,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (m.done.quit) L.quit(false);
   requireInputTarget(input);
   check?.();
+  if (submitted && keyboardLine === m.done.value) opts.onKeyboardLine?.(keyboardLine);
   if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
@@ -5973,16 +6099,27 @@ async function specArgs(spec: string, typed?: (text: string) => void) {
 }
 /* Only Scheme command bodies/specs need slices. In particular don't turn a primitive
    command's synchronous return into a generator or make all commands blocking-I/O contexts. */
-function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean) {
-  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait);
-  if (!inBufferEditPlan() || ownsEditReplay()) return L.callProc(f, args);
+function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue) {
+  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle);
+  if (lifecycle) {
+    const leave = lifecycle.bind(L.S.threadState!);
+    try { return globalThis.Ed.callDirectCommand(f, args); } finally { leave(); }
+  }
+  if (!inBufferEditPlan() || ownsEditReplay()) return globalThis.Ed.callDirectCommand(f, args);
   const { threads } = editReplay!, thread = L.S.threadState!;
   threads.add(thread);
-  try { return L.callProc(f, args); } finally { threads.delete(thread); }
+  try { return globalThis.Ed.callDirectCommand(f, args); } finally { threads.delete(thread); }
 }
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background'): Promise<SchemeValue> {
-  const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
+  const state = new L.S.ThreadState(L.cmdName(f));
+  try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
+  finally { globalThis.Ed.finishLifecycleTask(state); }
+}
+async function driveCommandThread(state: SchemeThreadState, f: SchemeProcedure, args: SchemeValue[], canWait: boolean,
+    owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
+  const S = L.S, gen = S.applyG(f, args);
   state.canSuspend = canWait;
+  lifecycle?.bind(state); // private thread; never reused by a subsequent command
   state.slicesOnly = !canWait;
   let value: unknown, rejected = false;
   // Avoid a timer turn in ordinary commands. Once a command is long enough to
@@ -5991,7 +6128,8 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   // An idle read owns its document lease, not the command that happened to be
   // waiting when its timer fired. Never lend it that command's replay authority.
   const target = !owner && inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
-  const check = owner ? null : pendingFenceInput(), input = owner ? undefined : commandInput;
+  let check = owner ? null : pendingFenceInput();
+  const input = owner ? undefined : commandInput;
   const replay = !owner && inBufferEditPlan() ? editReplay : undefined;
   replay?.threads.add(state);
   let resumed = false, inputFailure: unknown;
@@ -6005,7 +6143,9 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
       if (!resumed) throw error;
       // Unwind the suspended Scheme reader before denying the command. The
       // cancellation still reaches the caller even if Scheme catches it.
-      value = inputFailure = error;
+      globalThis.Ed.cancelLifecycleTask?.(state);
+      // Preserve the owner's actual refusal (including partially completed list saves).
+      value = inputFailure = rejected && lifecycle?.savingProjection ? value : error;
       rejected = true;
     }
     resumed = true;
@@ -6039,8 +6179,20 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
         rejected = true;
         continue;
       }
-      try { value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false; }
-      catch (error) { value = error; rejected = true; }
+      // A checked whole-source save can legitimately advance the displayed projection.
+      // Only its own commit renews the lease, and only on the same live occurrence.
+      const projection = lifecycle?.savingProjection && step.value.what === 'buffer-lifecycle-commit!' ? E.current : undefined;
+      const window = projection && captureListWindow(projection), point = projection?.pt,
+        occurrence = projection?.excerptList && listOccurrence(projection)?.id, excerpt = projection?.excerpt;
+      try {
+        value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false;
+        if (projection && window?.() && E.current === projection && point === projection.pt && excerpt === projection.excerpt &&
+            (!projection.excerptList || listOccurrence(projection)?.id === occurrence)) check = pendingFenceInput();
+      }
+      catch (error) {
+        if (L.isQuit(error)) globalThis.Ed.cancelLifecycleTask?.(state);
+        value = error; rejected = true;
+      }
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
@@ -6049,7 +6201,7 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'backg
   return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
-async function callInteractively(cmd: SchemeValue) {
+async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
   requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
@@ -6057,21 +6209,33 @@ async function callInteractively(cmd: SchemeValue) {
   const keysOnly = !!policy && policy === intern('key-snapshot');
   const input = keysOnly ? captureKeyOrigin() : policy || listSearch ?
     captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
-  if (!input && !previous) return invokeInteractive(cmd, f);
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true);
+  if (!input && !previous) {
+    const r = invokeInteractive(cmd, f, input, lifecycle, discard);
+    return lifecycle?.end ? r.finally(lifecycle.end) : r;
+  }
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   const previousKeys = keyInput;
   if (keysOnly) keyInput = bothInputs(keyInput, input);
   commandInput = keysOnly ? undefined : input ?? (inBufferEditPlan() || motion ? previous : undefined);
-  try { return await invokeInteractive(cmd, f, input); }
-  finally { commandInput = previous; keyInput = previousKeys; }
+  try { return await invokeInteractive(cmd, f, input, lifecycle, discard); }
+  finally { commandInput = previous; keyInput = previousKeys; lifecycle?.end?.(); }
 }
-async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget) {
+async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue,
+    discard?: EdKeyboardDiscard) {
+  // A nested call can return control to an unfinished projection edit at its
+  // first await. Check while its draft (and its authority to refuse) still exists.
+  if (lifecycle?.savingProjection) lifecycle.check();
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const listCheck = E.current.excerptList && pendingFenceInput();
   const occurrence = !target && E.current.excerpt && excerptCommands.get(E.current);
   const choosing = !target && cmd === intern('execute-extended-command') ? inlineTarget(E.current) : null;
   let spec = f.interactive as SchemeValue;
   if (spec === undefined) signal('wrong-type-argument', `${L.cmdName(cmd)} is not a command`);
+  if (discard && f === Ed.keyboardEx?.command) {
+    requireInputTarget(input);
+    return Ed.keyboardEx.run(discard);
+  }
   /* A command declared (:where 'server) runs in edwind (R4.27): the protocol client sends call{cmd, ctx}
      and the command loop goes on without waiting. */
   if (f.where === 'server' && hooks.serverCommand) return hooks.serverCommand(L.cmdName(cmd), f) as SchemeValue;
@@ -6083,7 +6247,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
-      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait);
+      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
     if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
@@ -6100,8 +6264,11 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   }
   /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
      came to is said after it. Null, at once, for every other command. */
-  const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
+  lifecycle?.doneReading();
+  lifecycle?.check();
+  const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args, lifecycle?.formatting) : null;
   const said = fos ? await fos : null;
+  if (fos) lifecycle?.check();
   if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
     signal('quit', 'The calling editor frame closed or changed');
   listCheck?.();
@@ -6109,20 +6276,24 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (choosing) checkInlineTarget(choosing);
   requireInputTarget(input);
   L.resetOps();
-  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait);
+  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
-async function callInteractivelySafe(cmd: SchemeValue) { try { return await callInteractively0(cmd); } catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; } }
+async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
+  try { return await callInteractively0(cmd, discard); }
+  catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; }
+}
 
 /* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
   initialVersion?: number; // The original root can predate the first saved undo-node id.
+  coalescedVersion?: number; // A coalesced edit changes the revision without changing this node's id.
   link?: WorkspaceLink;
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
@@ -6131,17 +6302,21 @@ type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
 };
+function emptyHistory(ver: number, savedVer: number): LocalHistory {
+  return { tree: null, ver, typeRun: 0, saved: null, savedVer };
+}
 const SELF_INSERT_LIMIT = 20;
 function clearUndo(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot clear undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   b.pendingUndo = null;
-  (b as Buffer)._history = { tree: null, ver: b.ver, typeRun: 0, saved: null, savedVer: -1 };
+  // Forget undo branches, not the owning store's acceptance of these exact bytes.
+  (b as Buffer)._history = emptyHistory(b.ver, atSavedRevision(b) ? b.ver : -1);
 }
 function historyAt(b: Buffer, base: EdSnap) {
   let h = b._history;
   if (!h || h.ver !== base.ver) {
-    h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
+    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1);
   }
   h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined; e.link = undefined;
@@ -6163,6 +6338,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
       !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
+    node.data.coalescedVersion = at.ver;
     node.data.mark = b.mark;
     node.data.modified = b.modified;
   } else {
@@ -6774,13 +6950,32 @@ function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldE
   if (!inChangeHook && !E.inhibitModHooks) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
   catch (e) { reportError(e); }
 }
-function markSaved(b: EdBuffer) {
+function markSaved(b: EdBuffer, clearModified = true) {
   if (b.excerpt || b.excerptList) return;
-  b.modified = false;
-  const h = (b as Buffer)._history;
-  if (!h) return;
+  if (clearModified) b.modified = false;
+  const h = (b as Buffer)._history ??= emptyHistory(b.ver, b.ver);
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+/* Capture the submitted undo revision, not the revision displayed when I/O completes. */
+function captureSaveRevision(b: EdBuffer) {
+  flushPendingUndo(b);
+  const ver = b.ver, h = (b as Buffer)._history;
+  const node = h?.ver === ver ? h.tree?.current : undefined;
+  const id = node?.id, coalescedVersion = node?.data.coalescedVersion;
+  if (node) h!.typeRun = SELF_INSERT_LIMIT;
+  return (clearModified: boolean) => {
+    if (b.ver === ver) return markSaved(b, clearModified);
+    const now = (b as Buffer)._history;
+    const submitted = id === undefined ? undefined : now?.tree?.find(id);
+    if (now && submitted && submitted.data.coalescedVersion === coalescedVersion) {
+      now.saved = submitted.id; now.savedVer = ver;
+      b.modified = !atSavedRevision(b);
+    } else {
+      invalidateSaved(b);
+      b.modified = true;
+    }
+  };
 }
 // Unlike the user-settable modified flag, these identities only match the accepted save point.
 function atSavedRevision(b: EdBuffer) {
@@ -6872,14 +7067,15 @@ function runSelectedCommand(def: SchemeValue) {
   const invoke = () => callInteractively(def);
   return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
 }
-function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean): Promise<void> {
+function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
+    projected?: boolean, discard?: EdKeyboardDiscard): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
-  if (target?.list) return executeCommand(def, keys, clipboard);
+  if (target?.list) return executeCommand(def, keys, clipboard, undefined, discard);
   if (target && (projected ?? namedFenceCommand(target, def)))
     return runInline(target, def, keys, clipboard);
-  return executeCommand(def, keys, clipboard);
+  return executeCommand(def, keys, clipboard, undefined, discard);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -6995,7 +7191,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   }
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
-    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>) {
+    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -7029,12 +7225,14 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   const singleSave = b.excerptList && E.thisCommand === intern('save-source-at-point');
   const saveOrigin = singleSave && listLease(b, false);
   const endWriteCommand = hooks.beginWorkspaceCommand?.();
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(def, false);
   E.running++;
   try {
     restoreRowGoal = hooks.resetRowGoal?.(def, b);
     if (hooks.preCommand) hooks.preCommand(def, b);
     try { L.resetOps(); L.runHook('pre-command-hook'); }
     catch (e) { if (excerpt) excerpt.failed = true; if (list) list.failed = true; reportError(e); }
+    lifecycle?.check();
     if (saveOrigin && !saveOrigin()) signal('user-error', 'The save occurrence changed before the command began');
     if (commandGeneration !== selectionGeneration || b !== E.current) checkOutputOrigin(def);
     layout = windowLayout();
@@ -7046,7 +7244,8 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
         const c = list ?? excerpt;
         const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
           !typedHandler(keys);
-        const result = await callInteractivelySafe(def);
+        if (discard && keys === 'Z Q') return discard();
+        const result = await callInteractivelySafe(def, discard);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
@@ -7129,6 +7328,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (list && !outerList) listCommands.delete(b);
     replayRecipe = outerRecipe;
     endWriteCommand?.();
+    lifecycle?.end?.();
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
 }
@@ -7243,7 +7443,8 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     E.echo = 'C-u ' + E.uDigits + '-'; return;
   }
   const owner = E.current, target = inlineTarget(owner);
-  let continuation = prompt;
+  let continuation: KeyReadOpts | undefined = prompt, lastEvent = event;
+  const discard = !E.depth && event && discardKeys.get(event);
   let seq = k;
   try {
     for (;;) {
@@ -7263,7 +7464,9 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
+        if (discard) continuation ??= {};
         const k2 = await nextKey(continuation);
+        lastEvent = continuation?.event;
         requireInputTarget(continuation?.input, continuation?.mini);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
@@ -7283,7 +7486,10 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         return;
       }
       if (event?.generation !== undefined && event.generation !== selectionGeneration) checkOutputOrigin(def);
-      await runCommand(def, seq, undefined, target, binding?.projected);
+      const approve = discard && (seq === ':' && def === intern('evil-ex') ||
+        seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
+        lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
+      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined);
       return;
     }
   } finally {
@@ -8804,7 +9010,7 @@ globalThis.Ed = {
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
-  bufferLive, registerBuffer, unregisterBuffer, resetBuffers,
+  bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,
@@ -8821,10 +9027,11 @@ globalThis.Ed = {
   scanSyntax,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
+  appendMessages,
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,

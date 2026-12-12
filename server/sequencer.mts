@@ -114,6 +114,20 @@ export class Sequencer {
     return this.applyBatch(sb, ops, by, { ...opts, policyChecked: true });
   }
 
+  /* A save-as can prepare the batch before staging any disk bytes. Install it
+     only at the checked namespace commit, after the exact base is rechecked. */
+  prepareSaveAsBatch(sb: SBuf, ops: Op[], by: By): () => void {
+    if (!sb.journal) throw new ProtoError('read_only', 'the source is not journaled');
+    const entry = this.prepareBatch(sb, ops, by, { undo: { g: 'save-as-' + (sb.ver + 1) }, guarded: true });
+    this.checkPublication(sb, entry);
+    return () => {
+      try { sb.journal!.appendSynced(batchLine(entry)); }
+      catch (e) { throw this.journalFailure(sb, entry, e); }
+      this.applyPreparedBatch(sb, entry, false);
+      this.finishCommit(sb, entry, null, sb.clients, this.hashIf(sb));
+    };
+  }
+
   private prepareBatch(sb: SBuf, ops: Op[], by: By, { cid = by.cid ?? null, seq = null, undo = null, replayAt, guarded }: BatchOpts): HistEntry {
     /* OT.check reads one op off the rope itself; joining the rope into a string first cost a 10 MB buffer 5 ms
        an edit. */

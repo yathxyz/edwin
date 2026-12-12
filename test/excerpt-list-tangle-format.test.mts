@@ -109,7 +109,7 @@ Object.assign(globalThis, { EdNativeHost: { dirname, join: resolve } });
 vm.runInThisContext(coreSource('babel', new URL('../native/js', import.meta.url).pathname).text);
 const bootBuffers = new Set(Ed.E.buffers);
 afterEach(() => {
-  for (const b of Ed.E.buffers) if (!bootBuffers.has(b)) L.call('kill-buffer', [b]);
+  for (const b of Ed.E.buffers) if (!bootBuffers.has(b)) Ed.closeServerBuffer(b);
 });
 const visit = (name: string) => L.call('find-file', [files.resolve(name)]);
 const runNative = async (n: ReturnType<typeof visit>, confirm: () => void = () => {}) => {

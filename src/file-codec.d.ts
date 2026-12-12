@@ -10,6 +10,7 @@ type EdDiskMissingRevision = { kind: 'missing'; parent: string };
 type EdWritableDiskRevision = EdDiskFileRevision | EdDiskMissingRevision;
 type EdDiskRevision = EdWritableDiskRevision | { kind: 'other' };
 interface EdNativeFileDecoder {
+  encodeUtf8(text: string): Uint8Array;
   decodeUtf8(bytes: Uint8Array): string | null;
   decodeUtf8(bytes: Uint8Array, normalizeCRLF: true): string | [string] | null;
 }

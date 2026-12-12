@@ -148,8 +148,7 @@ test('e makes the change at point the working copy, after offering to save the c
   assert.equal(fs.readFileSync(path.join(ws, 'b.txt'), 'utf8'), 'b\n', 'n saved nothing');
   assert.ok(lines().find(l => l.startsWith('@ '))!.includes(C.slice(0, 8)));
   assert.match(lastMessage(), /^Working copy +\(@\) now at: /);
-  a.modified = false;
-  L('kill-buffer', a);
+  Ed.closeServerBuffer(a);
 });
 
 test('c describes the change at point in a buffer, given to jj describe --stdin; C-c C-k leaves it', async () => {

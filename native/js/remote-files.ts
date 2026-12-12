@@ -11,13 +11,17 @@ type Version = string | null;
 interface Connection { generation: number; tail: Promise<unknown> }
 interface Address { authority: string; dest: string; port: string; path: string }
 interface State {
-  name: string; authority: string; token: Version; backedUp: boolean;
+  name: string; authority: string; receipt: Receipt; backedUp: boolean;
   readCoding?: EdFileCoding;
   timer?: number; auto?: string; autoToken?: Version; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
 }
-interface RemoteStat { token: Version; dir: boolean; identity?: string | null }
-type RemoteWrite = { token: string } | { conflict: Version };
-interface ReadHeader { token: Version; size: number }
+interface RemoteStat { token: Version; dir: boolean }
+interface Receipt {
+  route: string; token: Version; identity: string | null; digest: string | null; links: number;
+  readOnly: boolean; permissionProof: boolean;
+}
+type RemoteWrite = { receipt: Receipt } | { conflict: Version };
+interface ReadHeader { receipt: Receipt; size: number }
 interface PreviewHeader { size: number; capped: boolean; found: boolean }
 function tick() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -25,6 +29,16 @@ function tick() {
   return promise;
 }
 const validToken = (v: unknown): v is Version => v === null || typeof v === 'string';
+const hash = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+function validReceipt(v: unknown): v is Receipt {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Receipt;
+  return hash(r.route) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
+    (r.token === null ? r.digest === null && r.identity === null && r.links === 0 && !r.readOnly
+      : typeof r.token === 'string' && !!r.token && typeof r.identity === 'string' && !!r.identity && r.links > 0 && hash(r.digest));
+}
+const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
+  a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
 const states = new WeakMap<EdBuffer, State>();
 const connections = new Map<string, Connection>();
 let generation = 0;
@@ -72,6 +86,7 @@ const writeToken = (meta: unknown): meta is { token: string } => !!meta && typeo
   'token' in meta && typeof meta.token === 'string' && Object.keys(meta).length === 1;
 
 const SSH_HEADER_LIMIT = 64 << 10;
+const SSH_INPUT_CHUNK = 64 << 10; // Per-append byte limit of the native SSH input handle.
 const SEARCH_FRAME = 16 << 10, SEARCH_BATCH = 64, SEARCH_LIMIT = 5000;
 const DIRECTORY_LIMIT = 10000;
 const directoryOp = (op: string) => op === 'list-index' || op === 'list-rows';
@@ -117,7 +132,7 @@ function searchReader(id: string, op: string, receive: (rows: unknown[], count: 
 /* Serial per destination: otherwise two simultaneous first uses can both try to become master.
    Keep the queue behind the native child's reap, not behind the possibly abandoned editor wait. */
 function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[] = [], input: number | null = null,
-    retry = false, receive?: (rows: unknown[], count: number) => void, check?: () => void): Promise<{ meta: T; data?: Uint8Array }> {
+    receive?: (rows: unknown[], count: number) => void, check?: () => void): Promise<{ meta: T; data?: Uint8Array }> {
   const a = address(name), c = connection(a);
   const supervised = op === 'grep' || op === 'project-files' || directoryOp(op);
   const raw = op === 'read' || op === 'preview';
@@ -132,7 +147,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       N.load('native/remote-helper');
       helper = 'exec python3 -X utf8 -c ' + quote(edwinRemoteHelper) + ' ';
     }
-    for (let attempt = 0;; attempt++) {
+    {
       const id = crypto.randomUUID(), cmd = helper + quote(JSON.stringify([id, op, a.path, ...args]));
       let authorize: (() => void) | undefined;
       let releaseCommit: (() => void) | undefined;
@@ -157,7 +172,8 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
             const meta = replyMeta(prelude, id, op);
             if (cut === text.length - 1 && writeConflict(meta) && op === 'write') return;
             if (cut === text.length - 1 && writeReady(meta) && authorize) {
-              try { releaseCommit = ctx.beginCommit(); } catch (e) { if (L.isQuit(e)) return; throw e; }
+              try { check?.(); releaseCommit = ctx.beginCommit(); }
+              catch (error) { streamFailure = { error }; stop?.(); return; }
               authorize();
               ctx.progress({ message: 'Committing SSH upload' });
               return;
@@ -187,8 +203,9 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
         if (listedMutation) return signal('file-outcome-unknown', `SSH ${op} was not acknowledged: ${failure || 'invalid or missing reply'}`);
         if (!r.sshCommitSent) return signal('file-error', 'Invalid SSH reply (unexpected shell startup output or incomplete transfer)');
         const msg = `SSH save outcome unknown for ${printable(name)}; verify the file before retrying (${failed ? failure : 'invalid or missing acknowledgement'})`;
-        return signal('file-error', msg);
+        return signal('file-outcome-unknown', msg);
       };
+      if (r.sshCommitSent && failed) return invalid();
       if (listedMutation && (disconnected || r.status === 'timeout' || r.status === 'cancelled')) return invalid();
       if (!r.sshCommitSent) {
         ctx.throwIfCancelled();
@@ -196,7 +213,6 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
         if (invalidPrelude) return invalid();
         if (r.status === 'cancelled') return L.quit();
         if (disconnected) {
-          if (retry && attempt === 0 && !/Permission denied|Host key verification failed|Could not resolve/i.test(r.stderr)) continue;
           return signal('file-error', `SSH ${a.dest} disconnected or could not connect (batch mode; check your SSH agent, keys and host configuration): ${r.stderr.trim() || 'exit 255'}`);
         }
         if (r.status === 'timeout') return signal('file-error', `SSH ${a.dest} timed out`);
@@ -229,13 +245,15 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
       if (meta === undefined) return invalid();
       if (!raw) {
         if (bytes !== 0) return invalid();
-        if (stagedWrite && !(writeConflict(meta) ? op === 'write' : r.sshCommitSent && writeToken(meta))) return invalid();
+        if (stagedWrite && !(writeConflict(meta) ? op === 'write' : r.sshCommitSent &&
+            (op === 'auto-save' ? writeToken(meta) : !!meta && typeof meta === 'object' && 'receipt' in meta &&
+            validReceipt(meta.receipt) && meta.receipt.token !== null && meta.receipt.permissionProof))) return invalid();
         return { meta: meta as T };
       }
       const h = meta as ReadHeader | PreviewHeader;
       if (!h || !Number.isSafeInteger(h.size) || h.size < 0 || bytes !== h.size) return invalid();
       if (op === 'read') {
-        if (!('token' in h) || !validToken(h.token) || (h.token === null && bytes !== 0)) return invalid();
+        if (!('receipt' in h) || !validReceipt(h.receipt) || h.receipt.token === null && bytes !== 0) return invalid();
       } else if (bytes > 65536 || !('capped' in h) || typeof h.capped !== 'boolean' || !('found' in h) || typeof h.found !== 'boolean') return invalid();
       const data = new Uint8Array(bytes);
       let at = 0, yieldAt = 1 << 20;
@@ -269,15 +287,31 @@ function describe<T>(name: string, op: string, args: unknown[] = [], background 
 const stat = (name: string) => describe<RemoteStat>(name, 'stat');
 
 async function read(ctx: EdJobContext, name: string, coding?: EdFileCoding, known?: State, args?: unknown[], check?: () => void) {
-  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', args, null, false, undefined, check);
-  coding ??= meta.token !== null && meta.token === known?.token ? known.readCoding : undefined;
-  try { return { file: EdFileCodec.decode(data!, coding), token: meta.token, coding }; }
-  catch (e) { return signal('file-error', `${printable(name)}: ${Ed.errorText(e)}`) as never; }
+  const { meta, data } = await request<ReadHeader>(ctx, name, 'read', args, null, undefined, check);
+  coding ??= known && sameReceipt(known.receipt, meta.receipt) ? known.readCoding : undefined;
+  ctx.throwIfCancelled(); check?.();
+  const decoded = await EdNativeHost.decodeFile(data!, coding, cancel => ctx.onCancel(cancel));
+  return { file: { ...decoded, revision: meta.receipt.token ?? meta.receipt.route }, receipt: meta.receipt, coding };
 }
 
-/* Capture one revision without flattening its rope. Keep the encoded chunks through retries. */
+/* Region exports are bounded per input turn. Full snapshots use the native file codec worker. */
 async function prepare(ctx: EdJobContext, b: EdBuffer, from: number, to: number, format?: EdFileFormat) {
   const id = N.sshInputCreate(), ver = b.ver, n = b.rope.length;
+  if (from === 0 && to === n) {
+    try {
+      const check = () => { ctx.throwIfCancelled(); if (b.ver !== ver) signal('file-error', 'Buffer changed while encoding SSH upload'); };
+      let copied = 0;
+      for (const chunk of await EdNativeHost.encodeFile(b.rope.fork(), format, check)) {
+        check();
+        for (let at = 0; at < chunk.length; at += SSH_INPUT_CHUNK) {
+          const part = chunk.length <= SSH_INPUT_CHUNK ? chunk : chunk.subarray(at, at + SSH_INPUT_CHUNK);
+          N.sshInputAppend(id, part);
+          if ((copied += part.length) >= 1 << 20) { copied = 0; await tick(); check(); }
+        }
+      }
+      return id;
+    } catch (e) { N.sshInputDrop(id); throw e; }
+  }
   const bodyFormat = format?.bom ? { ...format, bom: false } : format;
   try {
     const offset = (p: number) => p < 0 ? Math.max(0, n + p) : Math.min(p, n);
@@ -307,17 +341,18 @@ async function prepare(ctx: EdJobContext, b: EdBuffer, from: number, to: number,
     return id;
   } catch (e) { N.sshInputDrop(id); throw e; }
 }
-function use(b: EdBuffer, name: string, { token, coding }: { token: Version; coding?: EdFileCoding }) {
-  const s: State = { name, authority: address(name).authority, token, readCoding: coding, backedUp: false };
+function use(b: EdBuffer, name: string, { receipt, coding }: { receipt: Receipt; coding?: EdFileCoding }) {
+  const s: State = { name, authority: address(name).authority, receipt, readCoding: coding, backedUp: false };
   states.set(b, s);
   return s;
 }
 async function open(name: string, display: boolean, background: boolean,
     checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
       { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void })) {
-  const match = checked && 'revision' in checked ? checked : undefined;
+  const match = checked && 'revision' in checked ? checked : undefined, route = pinnedRoute(name);
+  const check = () => { route(); checked?.check(); };
   const destination = Ed.beginFileVisit(display, background);
-  const existing = () => E.buffers.find(b => b.file === name && states.has(b));
+  const existing = () => E.buffers.find(b => b.file === name && states.get(b)?.name === name);
   const useExisting = (b: EdBuffer) => {
     if (destination.current()) { Ed.setWindowBuffer(b); const notice = Ed.fileNotice(b); if (notice) Ed.message(notice); }
     const notify = () => { H.visited?.(b, name, false); };
@@ -325,31 +360,40 @@ async function open(name: string, display: boolean, background: boolean,
     return b;
   };
   const before = existing();
+  const beforeVer = before?.ver, beforeDirty = before?.dirtyGeneration;
   if (before && !checked) return useExisting(before);
   const args = checked && ('listed' in checked ? [checked.listed] : [checked.root, checked.key, checked.revision]);
-  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, ctx => read(ctx, name, undefined, undefined, args, checked?.check));
+  const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, async ctx => {
+    const r = await read(ctx, name, undefined, undefined, args, check);
+    if (checked && !sameReceipt(r.receipt, await fileReceipt(ctx, name, check, args)))
+      return signal('user-error', 'SSH file changed before visit');
+    return r;
+  });
   checked?.register(() => job.cancel());
   const r = await (background ? job.promise : Ed.jobs.wait(job));
   const opened = existing();
   if (checked) {
-    checked.check();
-    if (match && r.token !== match.revision || opened && (opened.modified || states.get(opened)?.token !== r.token))
+    check();
+    if (opened !== before || match && r.receipt.token !== match.revision || opened && (Ed.lifecycleDirty(opened) ||
+        opened.ver !== beforeVer || opened.dirtyGeneration !== beforeDirty || !sameReceipt(states.get(opened)!.receipt, r.receipt)))
       return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
   }
   if (opened) return useExisting(opened);
-  const show = destination.current();
   const label = printable(address(name).path.split('/').pop() || name);
-  const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
+  const b = Ed.newFileBuffer(label);
+  Ed.registerBuffer(b);
   b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
   use(b, name, r);
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   if (match) {
     match.commit(b, () => { H.visited?.(b, name, true); Ed.runFileVisitHooks(b); });
     return b;
   }
   H.visited?.(b, name, true);
+  const show = destination.current();
   if (show) {
     Ed.setWindowBuffer(b);
-    if (r.token === null) Ed.message('(New remote file)');
+    if (r.receipt.token === null) Ed.message('(New remote file)');
     if (background) Ed.runHookSafely('window-configuration-change-hook', []);
   }
   const notice = Ed.fileNotice(b);
@@ -408,88 +452,111 @@ async function removeRecovery(ctx: EdJobContext, s?: State) {
     s.auto = undefined; s.autoToken = undefined;
   } catch (e) { if (!ctx.cancelled) Ed.message(`Recovery file kept: ${printable(path)} (${Ed.errorText(e)})`); }
 }
-/* Confirm a conflict in the command, never in a job whose C-g waiter may have gone away. Acknowledged
-   writes still update the buffer after C-g. Keep the prepared bytes until the last real attempt settles. */
-async function upload(name: string, b: EdBuffer, from: number, to: number, format: EdFileFormat | undefined, expected: Version, backup: boolean,
-    old: State | undefined, same: State | undefined, saved: (ctx: EdJobContext, token: string) => void | Promise<void>) {
-  const ver = b.ver;
-  let input: number | undefined;
-  const transfer: { pending?: Promise<unknown> } = {};
-  try {
-    for (;;) {
-      const job = remoteJob<{ conflict: Version } | null>(`Saving ${printable(name)}`, b, true, ctx => {
-        const attempt = (async () => {
-          if (input === undefined) {
-            if (b.ver !== ver) return signal('file-error', 'Buffer changed while preparing SSH upload');
-            input = await prepare(ctx, b, from, to, format);
-          }
-          const { meta } = await request<RemoteWrite>(ctx, name, 'write', [expected, backup], input, true);
-          if ('conflict' in meta) {
-            if (same) same.mark = 'SSH file changed';
-            return { conflict: meta.conflict };
-          }
-          await saved(ctx, meta.token);
-          return null;
-        })();
-        transfer.pending = attempt;
-        return attempt;
-      });
-      const result = await Ed.jobs.wait(job);
-      if (!result) return false;
-      for (;;) {
-        const ch = L.chr(await Ed.readChar(`Changed on disk. Overwrite? (y or n) ${printable(name)}`, undefined, undefined, undefined, true))?.toLowerCase();
-        if (ch === 'n') return signal('user-error', 'Remote file not saved; buffer unchanged');
-        if (ch === 'y') break;
-        Ed.ding();
-      }
-      expected = result.conflict;
-    }
-  } finally {
-    const release = () => { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; };
-    if (transfer.pending) void transfer.pending.then(release, release);
-    else release();
-  }
+function pinnedRoute(name: string) {
+  const c = connection(address(name)), epoch = c.generation;
+  return () => {
+    if (H.remoteFiles !== fs || c.generation !== epoch) signal('file-error', `SSH route changed: ${printable(name)}`);
+  };
 }
-async function save(b: EdBuffer, name: string) {
+function lifecycleJob<T>(label: string, b: EdBuffer, life: Pick<EdLifecycleContext, 'onCancel'>, run: (ctx: EdJobContext) => Promise<T>) {
+  const job = remoteJob(label, b, true, run);
+  life.onCancel(() => job.cancel());
+  return Ed.jobs.wait(job);
+}
+async function fileReceipt(ctx: EdJobContext, name: string, check: () => void, args?: unknown[]) {
+  const { meta } = await request<Receipt>(ctx, name, 'file-receipt', args, null, undefined, check);
+  if (!validReceipt(meta)) return signal('file-error', 'Invalid SSH file receipt');
+  check(); return meta;
+}
+function requireWriteReceipt(name: string, receipt: Receipt) {
+  if (!receipt.permissionProof)
+    signal('file-error', `${printable(name)}: cannot verify SSH file ACLs or security attributes; Python xattr APIs unavailable on the SSH host`);
+}
+function pinVisit(b: EdBuffer, name: string) {
+  const original = b.file, state = states.get(b), baseline = state?.receipt;
+  const old = state?.name === original ? state : undefined;
+  if (isPath(original) && !old) return signal('file-error', 'Cannot verify this SSH visit; revisit its source');
+  const destination = pinnedRoute(name), source = old && name !== original ? pinnedRoute(old.name) : undefined;
+  return { old, current: () => E.buffers.includes(b) && b.file === original && states.get(b) === state && state?.receipt === baseline,
+    check() {
+      destination(); source?.();
+      if (!this.current()) signal('file-error', `SSH buffer or visit changed: ${printable(name)}`);
+    } };
+}
+function checkLocation(name: string, old: Receipt, now: Receipt) {
+  if (old.route !== now.route || old.identity !== null && now.identity !== null && old.identity !== now.identity)
+    signal('file-error', `${printable(name)}: SSH file identity changed; revisit its source`);
+}
+async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext): Promise<EdRemoteSaveAction> {
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
-  const original = b.file, observed = states.get(b);
-  const old = observed?.name === original ? observed : undefined, same = old?.name === name ? old : undefined;
-  if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
-  if (old) old.saving = true;
-  const ver = b.ver, format = b.fileFormat, backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
-  return upload(name, b, 0, b.rope.length, format, same?.token ?? null, backup, old, same, async (ctx, token) => {
-    // An acknowledgement belongs to the visit that started the save, not whatever
-    // the buffer is visiting now. Text/coding edits alone do not change that visit.
-    if (same) {
-      same.token = token; same.backedUp ||= backup; same.mark = undefined;
-      same.readCoding = undefined;
-    }
-    if (!E.buffers.includes(b) || b.file !== original || states.get(b) !== observed) {
-      Ed.message(`Wrote ${printable(name)}`);
-      return;
-    }
-    const s = same || use(b, name, { token });
-    s.backedUp ||= backup; b.file = name;
-    if (b.ver === ver && b.fileFormat === format) { Ed.markSaved(b); b.fileCodingVersion = undefined; }
-    else armAutoSave(b, s);
-    H.wrote?.(b, name);
-    if (!ctx.cancelled && (!b.modified || s !== old)) await removeRecovery(ctx, old);
-    Ed.message(`Wrote ${printable(name)}`);
-  });
+  if (b.shared) return signal('user-error', 'Cannot retarget a server-owned buffer to SSH; use write-region to export it');
+  const visit = pinVisit(b, name), { old } = visit, same = old?.name === name ? old : undefined;
+  const validate = () => { life.check(); visit.check(); };
+  validate();
+  const rev = await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, validate));
+  requireWriteReceipt(name, rev);
+  if (same) checkLocation(name, same.receipt, rev);
+  if (rev.links > 1) return signal('file-error', `${printable(name)}: refusing to replace a multiply linked SSH file`);
+  const changed = same ? !sameReceipt(same.receipt, rev) : rev.token !== null;
+  const reason = [changed ? same ? 'changed on disk' : 'already exists' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
+  const question = reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
+  const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
+  return { question, commit(check) {
+    const ver = b.ver, dirty = b.dirtyGeneration, format = b.fileFormat;
+    const dispatch = () => {
+      // The lifecycle checked the reviewed revision before adding a final newline.
+      // Dispatch checks the exact resulting revision, including at the write handshake.
+      check(); visit.check();
+      if (b.ver !== ver || b.dirtyGeneration !== dirty || b.fileFormat !== format)
+        signal('file-error', 'Buffer changed while preparing SSH upload');
+    };
+    dispatch();
+    return lifecycleJob(`Saving ${printable(name)}`, b, life, async ctx => {
+      dispatch();
+      if (old?.saving) return signal('file-error', 'This remote buffer is already saving');
+      if (old) old.saving = true;
+      let input: number | undefined;
+      try {
+        input = await prepare(ctx, b, 0, b.rope.length, format);
+        const { meta } = await request<RemoteWrite>(ctx, name, 'write', [rev.token, backup, rev], input, undefined, dispatch);
+        if ('conflict' in meta) {
+          if (same) same.mark = 'SSH file changed';
+          return signal('file-error', `${printable(name)}: SSH file changed before writing; disk contents kept`);
+        }
+        if (meta.receipt.route !== rev.route || meta.receipt.links !== 1)
+          return signal('file-outcome-unknown', `SSH save outcome unknown: unexpected receipt for ${printable(name)}`);
+        if (visit.current()) {
+          const s = same ?? use(b, name, meta);
+          s.receipt = meta.receipt; s.backedUp ||= backup; s.mark = undefined; s.readCoding = undefined; b.file = name;
+          if (b.ver === ver && b.dirtyGeneration === dirty && b.fileFormat === format) { Ed.markSaved(b); b.fileCodingVersion = undefined; }
+          else armAutoSave(b, s);
+          H.wrote?.(b, name);
+          if (!ctx.cancelled && (!b.modified || s !== old)) await removeRecovery(ctx, old);
+        }
+        Ed.message(`Wrote ${printable(name)}`);
+        return false;
+      } finally { if (input !== undefined) N.sshInputDrop(input); if (old) old.saving = false; }
+    });
+  } };
 }
-async function revert(b: EdBuffer, coding?: EdFileCoding) {
-  const name = b.file!, ver = b.ver, old = states.get(b);
-  const job = remoteJob(`Reloading ${printable(name)}`, b, true, async ctx => {
-    const r = await read(ctx, name, coding, old);
-    if (r.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
-    if (b.ver !== ver || b.file !== name || !E.buffers.includes(b)) return signal('user-error', 'Buffer changed while reverting');
+async function prepareRevert(b: EdBuffer, coding: EdFileCoding | undefined, life: EdLifecycleContext): Promise<EdLifecycleAction> {
+  const name = b.file!, visit = pinVisit(b, name), old = visit.old!;
+  const check = () => { life.check(); visit.check(); };
+  check();
+  const r = await lifecycleJob(`Reading ${printable(name)}`, b, life, ctx => read(ctx, name, coding, old, undefined, check));
+  check();
+  if (r.receipt.token === null) return signal('file-error', `Remote file no longer exists: ${printable(name)}`);
+  checkLocation(name, old.receipt, r.receipt);
+  return { commit: () => lifecycleJob(`Reloading ${printable(name)}`, b, life, async ctx => {
+    const now = await fileReceipt(ctx, name, check);
+    check();
+    if (!sameReceipt(r.receipt, now)) return signal('file-error', 'SSH file changed before reverting');
     Ed.installDiskFile(b, r.file); b.fileCodingVersion = undefined; b.marks = {};
     use(b, name, r);
     await removeRecovery(ctx, old);
     Ed.message(Ed.fileNotice(b) ?? `Reloaded ${printable(name)}`);
     return false;
-  });
-  return Ed.jobs.wait(job);
+  }) };
 }
 function sameHost(src: string, dst: string) {
   const a = address(src), b = address(dst);
@@ -498,7 +565,9 @@ function sameHost(src: string, dst: string) {
 }
 async function transfer(op: string, src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
   const to = sameHost(src, dst);
-  const result = await describe(src, op, listed ? [to, listed, true] : [to], !!listed, register);
+  const result = await describe<string | { uncertain: string }>(src, op, listed ? [to, listed, true] : [to], !!listed, register);
+  if (op === 'rename' && result && typeof result === 'object' && typeof result.uncertain === 'string')
+    return signal('file-outcome-unknown', `SSH rename outcome unknown for ${printable(dst)}; check both paths (${printable(result.uncertain)})`);
   if (listed && result !== to) return signal('file-outcome-unknown', `SSH did not confirm the destination ${printable(dst)}`);
   return result;
 }
@@ -521,7 +590,7 @@ function validEntry(e: EdRemoteEntry) {
 function directoryFrames(dir: string, op: string, args: unknown[], receive: (rows: unknown[]) => void, register?: EdRegisterCancel,
                          current = fs.pinDirectory(dir)) {
   const job = remoteJob(`SSH ${op} ${printable(dir)}`, dir, false, async ctx =>
-    (await request<DirectoryStatus>(ctx, dir, op, args, null, false, receive, () => {
+    (await request<DirectoryStatus>(ctx, dir, op, args, null, receive, () => {
       if (!current()) signal('file-error', 'SSH directory route changed');
     })).meta);
   register?.(() => job.cancel());
@@ -542,7 +611,19 @@ async function directoryPage(dir: string, identity: string | null, names: string
   return { entries, identity: status.identity };
 }
 const fs: EdRemoteFiles = {
-  isPath, parent, save, revert,
+  isPath, parent, prepareSave, prepareRevert,
+  closeBacking(b, life) {
+    const name = b.file!, visit = pinVisit(b, name);
+    const check = () => { life.check(); visit.check(); };
+    const receipt = (r: Receipt): EdCloseBackingReceipt => ({
+      revision: r.token,
+      binding: JSON.stringify([r.route, r.identity, r.digest, r.links, r.readOnly, r.permissionProof]),
+    });
+    return {
+      baseline: receipt(visit.old!.receipt),
+      read: () => lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, check)).then(receipt),
+    };
+  },
   pinDirectory(name) {
     const c = connection(address(name)), epoch = c.generation;
     return () => c.generation === epoch;
@@ -615,34 +696,51 @@ const fs: EdRemoteFiles = {
   copy: (src, dst, listed, register) => transfer('copy', src, dst, listed, register),
   mkdir: name => describe(name, 'mkdir'),
   async exists(name) { return (await stat(name)).token !== null; },
-  async sameFile(a, b) {
-    const from = address(a), to = address(b);
-    if (from.authority !== to.authority) return false;
-    if (from.path === to.path) return true;
-    const original = await stat(a), other = await stat(b);
-    return original.identity != null && original.identity === other.identity;
-  },
   async verify(b) {
-    const s = states.get(b), r = await stat(b.file!);
-    const ok = !!s && s.token === r.token;
+    const s = states.get(b), name = b.file!, check = pinnedRoute(name);
+    const r = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
+    const ok = !!s && states.get(b) === s && b.file === s.name && sameReceipt(s.receipt, r);
     if (s) s.mark = ok ? undefined : 'SSH file changed';
     return ok;
   },
-  writeRegion(name, b, from, to) {
-    const format = from === 0 && to === b.rope.length ? b.fileFormat : undefined;
-    return upload(name, b, from, to, format, null, false, undefined, undefined, () => { Ed.message(`Wrote ${printable(name)}`); });
+  async writeRegion(name, b, from, to) {
+    const format = from === 0 && to === b.rope.length ? b.fileFormat : undefined, ver = b.ver, dirty = b.dirtyGeneration;
+    const window = Ed.captureListWindow(b), visit = pinVisit(b, name), check = () => {
+      visit.check();
+      if (!window() || b.ver !== ver || b.dirtyGeneration !== dirty || b.fileFormat !== format && from === 0 && to === b.rope.length)
+        signal('file-error', 'Buffer changed before SSH region write');
+    };
+    const rev = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
+    requireWriteReceipt(name, rev);
+    const source = visit.old?.authority === address(name).authority ? visit.old : undefined;
+    if (source && rev.identity !== null && rev.identity === source.receipt.identity)
+      return signal('file-error', 'Refusing to export to an alias of the visited SSH file; use save-buffer');
+    if (rev.token !== null && !await Ed.yesOrNo(`${Stack.displayPath(name)} already exists${rev.readOnly ? ' and is read-only on disk' : ''}. Overwrite?`, check, true))
+      return signal('user-error', 'Remote file not saved; buffer unchanged');
+    check();
+    return Ed.jobs.wait(remoteJob(`Writing ${printable(name)}`, b, true, async ctx => {
+      const input = await prepare(ctx, b, from, to, format);
+      try {
+        const { meta } = await request<RemoteWrite>(ctx, name, 'write', [rev.token, false, rev, source ? address(source.name).path : null], input, undefined, check);
+        if ('conflict' in meta) return signal('file-error', `${printable(name)} changed before writing`);
+        if (meta.receipt.route !== rev.route || meta.receipt.links !== 1)
+          return signal('file-outcome-unknown', `SSH write outcome unknown: unexpected receipt for ${printable(name)}`);
+        Ed.message(`Wrote ${printable(name)}`);
+        return false;
+      } finally { N.sshInputDrop(input); }
+    }));
   },
   async insertFile(b, name) {
     const job = remoteJob(`Reading ${printable(name)}`, b, true, ctx => read(ctx, name));
     const r = await Ed.jobs.wait(job);
-    if (r.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
-    const p = b.pt; Ed.insertText(b, r.file.text); b.pt = p; return r.file.text.length;
+    if (r.receipt.token === null) return signal('file-error', `No such remote file: ${printable(name)}`);
+    const p = b.pt; Ed.insertText(b, r.file.rope.toString()); b.pt = p; return r.file.rope.length;
   },
   async grep(dir, pattern, publish, register) {
     const prefix = dir.replace(/\/+$/, '') + '/', c = connection(address(dir));
     let root: string | undefined;
     const job = remoteJob(`SSH grep ${printable(dir)}`, dir, false, async ctx => {
-      await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, false, rows => {
+      await request<EdProjectInventory>(ctx, dir, 'grep', [pattern], null, rows => {
         for (const row of rows) {
           const hit = row as EdRemoteHit & { root: string };
           if (!hit || typeof hit.name !== 'string' || prefix.length + hit.name.length > 4096 ||
@@ -665,7 +763,7 @@ const fs: EdRemoteFiles = {
   projectFiles(dir, publish, register) {
     const { authority } = address(dir);
     const job = remoteJob(`SSH project-files ${printable(dir)}`, dir, false, async ctx => {
-      const { meta } = await request<EdProjectInventory>(ctx, dir, 'project-files', [], null, false, (rows, count) => {
+      const { meta } = await request<EdProjectInventory>(ctx, dir, 'project-files', [], null, (rows, count) => {
         for (let i = 0; i < rows.length; i++) {
           const name = rows[i];
           if (!searchPath(name)) signal('file-error', 'Invalid SSH project file name');

@@ -249,6 +249,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
   return true;
 }
 function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown }) {
+  Ed.finishLifecycleTask(job.ts);
   running = job.parent;
   if (!running) EdSchemeDev.highlight(null);
   let result: EdSchemeResult;
@@ -327,6 +328,7 @@ function clearDebug(view: DebugView, close: boolean) {
 function cancel(job: Evaluation, close = true) {
   if (job.cancelled) return;
   job.cancelled = true;
+  Ed.cancelLifecycleTask(job.ts);
   job.waiting = null;
   job.pause = null;
   const view = debugView?.job === job ? debugView : null;

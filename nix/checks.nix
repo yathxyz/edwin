@@ -192,7 +192,7 @@ in
     export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB_ROOT=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
-    node --test ${edwin}/edwin/test/browser-files.test.mts
+    node --test ${edwin}/edwin/test/browser-files.test.mts ${edwin}/edwin/test/lifecycle-browser.test.mts
     touch $out
   '';
 
@@ -260,6 +260,16 @@ in
   # --private session, the temporary directory and edwind's buffers are never looked at. The stamp's native is
   # tested by the package's cargo tests.
   edwin-autorevert = suite "autorevert" [ "autorevert.test.mts" ];
+  edwin-buffer-lifecycle = suiteWith [ pkgs.python3 ] "buffer-lifecycle" [
+    "lifecycle-interface.test.mts" "lifecycle-buffers.test.mts" "lifecycle-remote.test.mts"
+    "lifecycle-save.test.mts" "lifecycle-revert.test.mts" "lifecycle-exit.test.mts"
+    "server-save-as.test.mts" "evil-discard.test.mts"
+  ];
+  edwin-buffer-lifecycle-save-gen = pkgs.runCommand "edwin-buffer-lifecycle-save-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+    export HOME=$TMPDIR EDWIN_TEST_MODE=gen
+    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
+    touch $out
+  '';
 
   # tsc --strict over the TypeScript: edwind and its suites (tsconfig.json), the core (src) and desktop Edwin's
   # JavaScript (native/js). Node and tools/strip.mts only strip the types; this checks them.
@@ -419,6 +429,8 @@ in
   edwin-native = suite "native" [
     "term.test.mts"
     "native.test.mts"
+    "native-save-recovery.test.mts"
+    "native-history-record.test.mts"
   ];
 
   # Ed.proc (src/proc.ts): child processes for the core's TypeScript in a served frame against a real edwind, with

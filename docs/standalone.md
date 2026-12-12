@@ -6,9 +6,11 @@
 
 Build `nix build .#edwin-web` and serve the output directory over HTTPS (or HTTP on `127.0.0.1`). No edwind is needed. **Browser files** (`/browser/`) are private to the browser profile and origin. Edwin uses the origin-private filesystem (OPFS), or IndexedDB where the browser has no writable OPFS. Successful saves survive reloads; denied or full storage leaves edits unsaved and reports why. Clearing site data removes both files and drafts, and the browser may evict site data. Download important files to keep an independent copy.
 
+Edwin checks a Browser file again before saving or reverting it. Its OPFS checks cover files managed by Edwin tabs under the same origin lock; do not modify that private tree from another application. If a checked save cannot obtain the lock or record the revision, it refuses rather than switching stores. If the browser loses the acknowledgment for a write, inspect the file before trying another save.
+
 - Use **Find file** (`M-x find-file`), **Save** (`M-x save-buffer`), or `:e` and `:w`. An unnamed buffer asks for a filename when saved from **Save**. `M-x write-file` and `:saveas` save under another name. Relative paths in a file buffer start in its directory.
 - Use **Files** (`M-x dired-jump`) to browse the current directory. In Dired, `RET` visits, `+` creates a directory, `R` renames, and `D` deletes after confirmation. The command picker and file prompts work with [touch](touch.md). `SPC p f` finds and previews files in the current store.
-- Where supported, **Open device file** (`M-x open-device-file`) and **Open device folder** (`M-x open-device-folder`) grant Edwin access to the selected item. **Device** buffers save back to it with write permission. Grants are per tab; pick the item again after a reload. **Import file** (`M-x import-device-file`) instead makes a copy in **Browser files**, including on browsers with no writable device picker. **Download** (`M-x download-buffer`) exports a copy only after you confirm with a tap, click, or key press; it does not mark the buffer saved.
+- Where supported, **Open device file** (`M-x open-device-file`) and **Open device folder** (`M-x open-device-folder`) grant access to the selected item for this tab. The picker cannot verify that an external application has not replaced a device file, even one whose bytes are unchanged. Edwin therefore refuses to save back to it or revert a buffer from it. Save a copy under `/browser/`, or use **Download** (`M-x download-buffer`) to export after a confirming tap, click, or key press. Download does not mark the buffer saved. **Import file** (`M-x import-device-file`) makes a copy in **Browser files** without requiring a writable device picker.
 - Edwin checkpoints unsaved local edits, including unnamed buffers, and offers them after a reload or crash. If the file changed or its device grant is unavailable, the text opens in a separate buffer without overwriting the file. `M-x recover-unsaved-edits` offers the drafts again; set `local-recovery-enabled` to `#f` to opt out. Edits made immediately before a crash may not have reached the checkpoint.
 
 An attached frame defaults to **Server** files. An existing **Browser files** or **Device** buffer stays in its own store; use explicit `/browser/` or `/device/` paths to reach those stores from an attached frame. The mode line and file prompts identify the store.
@@ -18,6 +20,10 @@ The `edwin-browser-files` Nix check serves the static package to headless Chromi
 ## Native coverage
 
 Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
+
+SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-attribute APIs. SSH saves, exports, and recovery writes need those APIs to verify permissions; Edwin refuses to write when it cannot verify them.
+
+SSH saves check the path and file again after authorization, and Dired renames never replace an existing destination. Other programs need not honor Edwin’s lock, and POSIX cannot make either a replacing save or a no-clobber rename conditional on the old file’s identity. A program that changes a name in the final syscall window can still cause the wrong file to be moved or overwritten. Edwin reports detectable races as unconfirmed rather than trying to roll them back. Verify the remote file (and both paths for a rename) before retrying.
 
 Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`; `notes-directory` in `init.scm` can override it). Modified buffers overlay saved files; saves and external file changes update the index. `M-x notes-backlinks`, `notes-tasks`, `notes-grep`, `notes-rebuild`, `markdown-unlinked-mentions`, wiki completion and unopened-note lookup use the local corpus. Attached frames still use their owner's index.
 
@@ -36,7 +42,33 @@ signals and waits. `list-processes` shows their status. `call-process :size
 cleans up its sessions when it exits normally. Attached frames use the
 server's hub registry for these Scheme process commands.
 
-Standalone Edwin checkpoints unsaved text in local files under its state directory (`$XDG_STATE_HOME/edwin/recovery`, default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms, writes snapshots atomically, and removes them on save or deliberate discard. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
+Local saves check the approved file and its permissions before writing. A save
+to a new name never replaces an existing entry. A replacing save checks the
+destination immediately before publishing, but Linux, macOS and Windows do not
+make that rename conditional on the checked destination still being there.
+Another writer can replace the entry in that gap. On Linux and macOS, Edwin can
+detect some displacements after publication, such as when the approved
+single-link file still has a name. It cannot tell when another application
+unlinks the approved file and briefly puts its own file in that slot.
+
+Renaming a visited file never overwrites the destination. On Linux and macOS,
+another process can still change the source name between the final check and
+the move. Windows renames the open source file by handle; it does not depend on
+another lookup of the source leaf. On all three platforms, a directory or an
+alias in the path can be redirected after a check; pinning the parent keeps the
+operation in that directory, which may no longer be reachable at the same path.
+Saving through symbolic or hard links writes the open file in place, not a
+replacement entry. The write still reaches that file if its name changes, and
+concurrent writers to the same inode are not locked out.
+
+Edwin checks the resulting bindings and reports changes it can detect without
+trying to undo another process's work. On Linux and macOS a visited-file move
+also flushes both affected directories (once when they are the same). “File
+moved, durability unconfirmed” means the move happened but the directory
+changes might not survive a crash. After a post-write or post-move warning,
+inspect the paths before retrying.
+
+Standalone Edwin checkpoints unsaved local edits under `$XDG_STATE_HOME/edwin/recovery` (default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms. If a checked save of those exact bytes is already in flight, it keeps the previous recovery record and waits at most one more interval. A failed save keeps the draft; a successful save or deliberate discard removes the record. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
 
 Standalone `buffer-history` retains local text-file edits across sessions in
 `$XDG_STATE_HOME/edwin/file-history` (default `~/.local/state/edwin/file-history`).

@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { createHost, loadEdwin, type Edwin } from './headless.mts';
+import { historyRecordIO } from './history-record-io.mts';
+
+// Exercise the actual standalone loader, editor hooks, retention, writer undo and serializer.
+test('native history emits the original journal bytes across cached flushes, file switches, compaction and reload', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-history-record-')), dir = path.join(root, 'file-history');
+  const host = createHost({ workers: false }), Ed = loadEdwin(host), N = historyRecordIO(root);
+  t.after(() => { host.suspend(); fs.rmSync(root, { force: true, recursive: true }); });
+  fs.mkdirSync(dir); Ed.boot({ host }); await Ed.whenIdle();
+  Object.assign(globalThis, { __n: N, EdNativeHost: { STATE_DIR: root, join: path.join, truename: fs.realpathSync.native } });
+  const module = new URL('../native/js/history-runtime.mts', import.meta.url);
+  (await import(module.href)).installStandaloneHistory((p: string) => p.startsWith(dir + path.sep));
+  const now = 123456789; t.mock.timers.enable({ apis: ['Date'], now });
+  const file = path.join(root, 'notes «two»'), incarnation = randomUUID(), initial = 'é"❄\\\r\n';
+  const sidecar = path.join(dir, N.aiSha256(JSON.stringify(file)) + '.json');
+  let base = { ver: 0, at: 0, by: null as string | null, text: initial };
+  const batches = Array.from({ length: 1022 }, (_, i) => ({ at: 100 + i, by: 'seed', ops: [[initial.length + i, '', 'x']] }));
+  const legacy = () => Buffer.from(JSON.stringify({ format: 1, file, incarnation, base, batches }));
+  fs.writeFileSync(sidecar, legacy());
+  const visit = (name: string, pathname: string, text: string) => {
+    fs.writeFileSync(pathname, text);
+    const b = Ed.getBufferCreate(name); b.file = pathname; b.text = text; Ed.setWindowBuffer(b); Ed.hooks.visited(b, pathname, true);
+    return b;
+  };
+  const b = visit('notes', file, initial + 'x'.repeat(1022));
+  const append = (dest: Edwin, by: string, str: string) => Ed.applyOps(dest, [[dest.rope.length, 0, str]], by);
+  for (const [i, str] of ['Á', '👩‍🔬', '"\\', 'γ'].entries()) {
+    if (i === 2) {
+      const other = visit('other notes', path.join(root, 'other'), 'Other file');
+      append(other, 'local', '!'); Ed.hooks.wrote(other, other.file); Ed.setWindowBuffer(b);
+    }
+    batches.push({ at: now, by: 'alice', ops: [[b.rope.length, '', str]] });
+    append(b, 'alice', str);
+    if (batches.length > 1024) {
+      const dropped = batches.shift()!;
+      base = { ver: base.ver + 1, at: dropped.at, by: dropped.by, text: base.text + 'x' };
+    }
+    Ed.hooks.wrote(b, file);
+    assert.ok(fs.readFileSync(sidecar).equals(legacy()), `flush ${i + 1}: journal bytes differ from the original format`);
+  }
+  const saved = b.text;
+  Ed.hooks.bufferKilled(b);
+  const reopened = visit('notes reopened', file, saved), history = Ed.hooks.retainedHistory(reopened);
+  const oldest = await history.inspect({ version: 0 }); assert.equal(oldest.version, 2); assert.equal(oldest.text, initial + 'xx');
+  assert.equal((await history.inspect({})).text, saved); assert.equal(history.undoWriter('alice').partial, false);
+  assert.equal(reopened.text, saved.slice(0, -1)); host.suspend();
+  const durable = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+  assert.equal(durable.base.ver, 3); assert.equal(durable.base.text, initial + 'xxx');
+  assert.deepEqual(durable.batches.at(-1).of, ['alice', 1026]);
+  Ed.hooks.bufferKilled(reopened);
+  const again = visit('notes after undo', file, reopened.text);
+  assert.equal((await Ed.hooks.retainedHistory(again).inspect({ version: 1026 })).text, saved);
+});

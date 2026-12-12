@@ -11,6 +11,7 @@
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
 /// <reference path="./babel-core.d.ts" />
+/// <reference path="./lifecycle-remote.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -623,7 +624,7 @@ interface LispApi {
   hookFns(name: string): SchemeValue[];
   liveCallback(f: SchemeValue): SchemeValue;
   /* how a buffer-local hook's #t finds the default value (editor-core replaces defaultValue) */
-  hooking: { defaultValue: (name: string) => SchemeValue };
+  hooking: { defaultValue: (name: string) => SchemeValue; invoke(f: SchemeValue, args?: SchemeValue[]): SchemeValue };
   addHook(name: string, f: SchemeValue, append?: boolean): void;
   removeHook(name: string, f: SchemeValue): void;
   /* characters from Chars, code points or one-character strings */
@@ -1262,6 +1263,7 @@ interface EdQueuedKey {
   resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
   pasteText?: string;
   confirmation?: object;
+  keyboard?: boolean; // A raw host key, not even trusted composed text or a prompt button.
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1306,6 +1308,7 @@ interface EdMiniOpts {
   /* no candidate selected at first */
   noIndex?: boolean;
   onChange?: (text: string) => void;
+  onKeyboardLine?: (text: string) => void; // A literal line entered and submitted by raw keys.
   onSelect?: (cand: string | null, text: string) => void;
   /* A paged source can suspend an action on m.pending, or complete it itself. */
   beforeAction?: (kind: EdMiniAction, candidates: string[]) => boolean | void;
@@ -1732,15 +1735,16 @@ interface EdHooks {
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
-  revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
-  killEmacs?: ((code: number) => void) | null;
+  killEmacs?: ((code: number, check?: () => void) => void | Promise<void>) | null;
   suspendFrame?: (() => void) | null;
 }
+
+type EdKeyboardDiscard = (processCode?: number) => Promise<SchemeValue>;
 
 type EdListLineRangeResolver = (text: Rope, sourceOffset: number, owner: EdBuffer) => [number, number];
 
@@ -1986,15 +1990,20 @@ interface EdApi {
   keyChar(k: string): string | null;
   selfInsertable(k: string): boolean;
   message(s: string): void;
+  appendMessages(text: string, linePrefix?: string): EdBuffer;
   ding(): void;
   reportError(e: unknown): void;
-  userErrorInFrame(frame: EdFrameState, message: string): never;
+  userErrorInFrame(frame: EdFrameState, message: string, condition?: string): never;
   errorText(e: unknown): string;
   quietQuit(): never;
   QUIET: SchemeSym;
   /* The job registry intercepts C-g while an interactive job wait is pending. */
-  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null): void;
+  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null, keyboard?: boolean): void;
   confirmationToken(frame: EdFrame | null): object | undefined;
+  keyboardEx: { command: SchemeValue; run(discard: EdKeyboardDiscard): Promise<SchemeValue> };
+  closeDiscardBuffer(b: EdBuffer, check: () => void, onCancel: EdLifecycleContext['onCancel']): SchemeValue | Promise<SchemeValue>;
+  captureExitDrafts(): () => void;
+  quitProgram(code: number, check: () => void): SchemeValue | Promise<SchemeValue>;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   replayMacro(keys: string[], count: number): void;
@@ -2041,6 +2050,7 @@ interface EdApi {
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
+  captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
   atSavedRevision(b: EdBuffer): boolean;
   invalidateSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
@@ -2125,7 +2135,7 @@ interface EdApi {
   browserFilePath(name: string, buffer?: EdBuffer): string | null;
   fileStoreLabel(buffer: EdBuffer): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
-  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checkedReal?: string): EdBuffer | null;
+  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
@@ -2138,7 +2148,7 @@ interface EdApi {
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
-  yesOrNo(prompt: string, validate?: () => void, freshInputOnly?: boolean): Promise<boolean>;
+  yesOrNo(prompt: string, validate?: () => void, freshInputOnly?: boolean, cancel?: EdPromptCancel): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -2324,6 +2334,8 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
+  prepareSaveAs(b: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void):
+    Promise<{ path: string; exists: boolean; commit(text?: string, newline?: boolean): Promise<EdServerReply> }>;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
   saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;
@@ -2397,9 +2409,6 @@ interface EdRemoteFiles {
   pinDirectory(path: string): () => boolean;
   visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
   visitListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, check: () => void): Promise<EdBuffer>;
-  save(b: EdBuffer, path: string): Promise<boolean>;
-  revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
-  sameFile(a: string, b: string): Promise<boolean>;
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;
@@ -2518,6 +2527,10 @@ type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
 type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
 type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
+interface EdCheckedLocalVisit {
+  real?: string;
+  created?(b: EdBuffer, retire: () => void): void;
+}
 type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string; diskRevision?: EdDiskFileRevision };
 /* One metadata-only observation: checked canonical spelling, polling stamp, no-follow entry
    revision and the regular referent's readForVisit revision. */
@@ -3122,6 +3135,7 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
+  abortMessage(buffer: EdBuffer): void;
   cleanMessage(text: string, comment: string): string;
   pathLabel(path: string): string;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;

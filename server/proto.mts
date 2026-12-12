@@ -177,9 +177,10 @@ export interface SelMsg { t: 'sel'; buf: string; ranges: unknown[] }
 export interface SaveMsg { t: 'save' | 'revert' | 'set-file-coding'; rid?: string; buf: string; coding?: EdFileCoding }
 export type ReviewSaveMsg = { t: 'review-save'; frame: number; rid: string; buf: string; base: number } &
   ({ action?: undefined } | { action: 'overwrite' | 'revert'; permit: string });
+export interface ReviewRevertMsg { t: 'review-revert'; frame: number; rid: string; buf: string; file: string; incarnation: string; base: number; coding?: EdFileCoding; permit?: string }
 export interface CallMsg { t: 'call'; rid: string; frame?: number; cmd?: string; form?: string; args?: unknown[]; ctx?: Record<string, unknown>; buf?: string; evaluation?: SchemeEvaluation }
 export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
-export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | ReviewSaveMsg | CallMsg | ImageQueryMsg;
+export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | ReviewSaveMsg | ReviewRevertMsg | CallMsg | ImageQueryMsg;
 
 /* Server → client. */
 export interface WelcomeMsg { t: 'welcome'; proto: number; writer: string; resume: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }

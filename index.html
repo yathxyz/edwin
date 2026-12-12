@@ -267,6 +267,7 @@ const scmLoaded = (async () => {
     'language-format', 'language-workspace',
     'compilation', 'history-report', 'jobs-report',
     'worktree-status', 'worktree-jj', 'worktree-history',
+    'buffer-lifecycle', 'lifecycle-buffers', 'lifecycle-save', 'lifecycle-revert',
     'saved-layouts', 'cursor-commands', 'evil-edit', 'kill-ring'
   ];
   const [texts, changes] = await Promise.all([
@@ -288,6 +289,7 @@ const scmLoaded = (async () => {
 <script src="src/editor-core.js"></script>
 <script src="src/excerpt-list.js"></script>
 <script src="src/multiple-cursors.js"></script>
+<script src="src/buffer-lifecycle.js"></script>
 <script src="src/editor-prims.js"></script>
 <script src="src/evil-core.js"></script>
 <script src="src/pool.js"></script>

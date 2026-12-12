@@ -13,6 +13,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown; dirs?: unknown; private?: boolean };
@@ -53,7 +54,6 @@ host.files = {
   remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
   list: () => [] as string[],
   exists: (n: string) => { exists++; return fs.existsSync(resolve(n)); },
-  stamp(n: string) { try { const s = fs.statSync(resolve(n), { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; } },
   tree: {
     entry(p: string) {
       if (path.dirname(p) === BIG || path.dirname(p) === VAR) return { kind: 'file', size: 1, mtime: 0, mode: 0o644 };
@@ -85,6 +85,8 @@ host.dirs = { home: HOME, cwd: DIR, config: path.join(HOME, '.config/edwin'), st
 const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
+const { writeChecked, readWithRevision, diskState, stamp } = checkedLocalFiles(DIR, EdFileCodec);
+Object.assign(host.files!, { writeChecked, readWithRevision, diskState, stamp });
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 L.evalText('(set! corfu-auto #f)');
 /* The look runs by hand: the timer never fires. */
@@ -100,7 +102,7 @@ after(async () => {
 const DEFAULTS = { ...Ed.lsp.timing };
 beforeEach(async () => {
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file || b.mode === 'dired-mode') { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file || b.mode === 'dired-mode') Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   host.private = false;
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);

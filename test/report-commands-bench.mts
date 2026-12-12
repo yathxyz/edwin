@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { historyRecordIO } from './history-record-io.mts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
@@ -345,41 +345,13 @@ async function journal() {
 
 async function localJournal() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-report-history-'));
-  const sidecars = path.join(dir, 'file-history'), lock = path.join(sidecars, 'write.lock');
+  const sidecars = path.join(dir, 'file-history');
   fs.mkdirSync(sidecars);
-  const hash = (s: string) => createHash('sha256').update(s).digest('hex');
   let written = '';
   // Only the native filesystem/crypto bindings are supplied by Node. The actual standalone
   // runtime loads and indexes each durable sidecar, reconstructs the version, transforms
   // the selective undo, journals it, and schedules its normal delayed checkpoint.
-  const io = {
-    aiSha256: hash,
-    fileStamp: (p: string) => {
-      const st = fs.statSync(p, { bigint: true, throwIfNoEntry: false });
-      return st ? `${st.ino}:${st.size}:${st.mtimeNs}` : null;
-    },
-    pathAbsent: (p: string) => !fs.existsSync(p),
-    lstat: (p: string) => {
-      const st = fs.lstatSync(p, { throwIfNoEntry: false }); if (!st) return null;
-      return { kind: st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other', size: st.size, mtime: st.mtimeMs };
-    },
-    readRegularFileBytes: (p: string, limit: number) => {
-      const st = fs.lstatSync(p); return st.isFile() && st.size <= limit ? fs.readFileSync(p) : null;
-    },
-    decodeUtf8: (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(bytes),
-    mkdirs: (p: string, mode: number) => fs.mkdirSync(p, { recursive: true, mode }),
-    readDir: (p: string) => fs.readdirSync(p, { withFileTypes: true }).map(e => [e.name, e.isDirectory()]),
-    tryStateLock: (p: string) => { assert.equal(p, lock); return fs.openSync(p, 'wx', 0o600); },
-    releaseStateLock: (fd: number) => { fs.closeSync(fd); fs.unlinkSync(lock); },
-    writeFile: (p: string, text: string) => {
-      const temp = p + '.tmp', fd = fs.openSync(temp, 'wx', 0o600);
-      try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      fs.renameSync(temp, p);
-      const parent = fs.openSync(path.dirname(p), 'r');
-      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
-      written = p;
-    },
-  };
+  const io = historyRecordIO(dir, p => { written = p; });
   Object.assign(globalThis, { EdNativeHost: { STATE_DIR: dir, join: path.join, truename: fs.realpathSync.native },
     __n: Object.fromEntries(Object.entries(io).map(([k, fn]) => [k, (...args: unknown[]) => metered(() => Reflect.apply(fn, io, args))])) });
   try {
@@ -398,7 +370,7 @@ async function localJournal() {
     const latest = 'ab'.repeat(48), selected = latest.slice(0, -1), undone = latest.slice(0, -2) + 'b';
     const batches = [...latest].map((c, i) => ({ by: i % 2 ? 'bob' : 'alice', at: 1000 + i, ops: [[i, '', c]] }));
     for (let i = -warmup; i < samples; i++) {
-      const file = path.join(dir, `subject-${i}.txt`), sidecar = path.join(sidecars, hash(JSON.stringify(file)) + '.json');
+      const file = path.join(dir, `subject-${i}.txt`), sidecar = path.join(sidecars, io.aiSha256(JSON.stringify(file)) + '.json');
       fs.writeFileSync(file, latest);
       fs.writeFileSync(sidecar, JSON.stringify({ format: 1, file, incarnation: crypto.randomUUID(),
         base: { ver: 0, at: 0, by: null, text: '' }, batches }));

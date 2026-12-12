@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { createHost, loadEdwin } from './headless.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
@@ -32,13 +33,9 @@ await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const history = (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHistory;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-docs-')));
-host.files = {
-  cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } },
-  write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],
-};
+const files = checkedLocalFiles(tmp, globalThis.EdFileCodec);
+host.files = { ...files, remove: (p: string) => fs.rmSync(p, { force: true }), temp: [] };
+L.call('global-auto-revert-mode', [0]);
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 L.evalText(`(define-language fake2-mode "Fake2" :files '("\\\\.fake2$"))`);
 after(async () => {
@@ -50,7 +47,7 @@ after(async () => {
 const DEFAULTS = { ...Ed.lsp.timing };
 beforeEach(async () => {
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -171,6 +168,14 @@ async function held(b: EdBufferLike, flush = true) {
   return await s.conn.request('fake/text', { uri: uriOf(b.file!) }) as { text: string; version: number; languageId: string } | null;
 }
 const run = (command: string, b: unknown, args: unknown[] = []) => { Ed.setWindowBuffer(b); return L.call(command, args); };
+async function discard(b: EdBufferLike) {
+  Ed.setWindowBuffer(b);
+  const done = Ed.runCommand(L.intern('kill-current-buffer'));
+  await until(() => E.prompt?.includes('discard'), 'the discard question');
+  assert.ok(E.prompt.includes(b.name), E.prompt);
+  Ed.feedKey('y', true); await done;
+  assert.ok(!E.buffers.includes(b));
+}
 
 test('visiting a file whose mode has a server turns eglot-mode on; didOpen once it is initialized, with the uri, languageId, version and text', async () => {
   const f = fake(2);
@@ -202,7 +207,8 @@ test('visiting a file whose mode has a server turns eglot-mode on; didOpen once 
    The test file lives in a real project; its body is never a visited file. */
 function fencedNote(name: string, text: string) {
   const file = project(name, 'notes/note.md', text), b = Ed.getBufferCreate(file);
-  b.file = file; b.mode = 'markdown-mode'; b.text = text; b.modified = false;
+  b.file = file; b.mode = 'markdown-mode'; b.text = text;
+  Ed.clearUndo(b); Ed.markSaved(b); Ed.noteDisk(b, undefined, files.diskState(file));
   Ed.setWindowBuffer(b);
   return b;
 }
@@ -252,7 +258,7 @@ test('fenced documents: two excerpts and the note share a stripped CRLF document
   await ts.conn.request('fake/text', { uri: '' });
   const u2 = g.of('textDocument/didOpen')[0].textDocument.uri;
   assert.notEqual(u, u2); assert.ok(u2.endsWith('.ts'));
-  b.modified = false; L.call('kill-buffer', [b]);
+  await discard(b);
   assert.equal(await ts.conn.request('fake/text', { uri: u2 }), null);
   assert.equal(fs.existsSync(filename), false); assert.equal(fs.existsSync(new URL(u2)), false);
   assert.deepEqual(f.errors(), []); assert.deepEqual(g.errors(), []);
@@ -605,12 +611,13 @@ test('save-buffer: didSave after the change before it; write-file to another nam
   const b = visit(p);
   await Ed.lsp.ready(Ed.lsp.sessionOf(b));
   b.pt = 0; Ed.insertText(b, 'zero ');
-  run('save-buffer', b);
+  await run('save-buffer', b);
   await held(b);
   assert.deepEqual(methods(f.lines()).slice(-2), ['textDocument/didChange', 'textDocument/didSave'], 'the pending change goes first');
   assert.deepEqual(f.of('textDocument/didSave')[0], { textDocument: { uri: uriOf(p) } }, 'save: true asks for no text');
   const q = path.join(path.dirname(p), 'sub', 'b.fake');
-  run('write-file', b, [q]);
+  fs.mkdirSync(path.dirname(q));
+  await run('write-file', b, [q]);
   await held(b);
   assert.deepEqual(methods(f.lines()).slice(-2), ['textDocument/didClose', 'textDocument/didOpen']);
   assert.deepEqual(f.of('textDocument/didClose')[0], { textDocument: { uri: uriOf(p) } });
@@ -619,7 +626,7 @@ test('save-buffer: didSave after the change before it; write-file to another nam
   assert.equal(Ed.lsp.sessions().length, 1, 'the same project: the same session');
   /* to another project: that project's session */
   const other = project('save-other', 'x', '');
-  run('write-file', b, [path.join(path.dirname(other), 'c.fake')]);
+  await run('write-file', b, [path.join(path.dirname(other), 'c.fake')]);
   assert.equal(Ed.lsp.sessions().length, 2);
   assert.equal(Ed.lsp.sessionOf(b).root, path.dirname(other));
   await Ed.lsp.ready(Ed.lsp.sessionOf(b));
@@ -681,8 +688,7 @@ test('eglot-mode off and on, a major mode changed, a kill: didClose, and didOpen
   run('fake-mode', b);
   assert.equal(Ed.lsp.sessionOf(b), s);
   const closes = f.of('textDocument/didClose').length;
-  b.modified = false;
-  L.call('kill-buffer', [b]);
+  await discard(b);
   await s.conn.request('fake/text', { uri: '' });
   assert.equal(f.of('textDocument/didClose').length, closes + 1);
   assert.equal(s.buffers.size, 0);
@@ -720,7 +726,7 @@ test('the sync a server asks for: none tells nothing; openClose alone tells no c
   const b = visit(p);
   const s = Ed.lsp.sessionOf(b);
   await Ed.lsp.ready(s);
-  Ed.insertText(b, 'y'); Ed.lsp.flush(b); run('save-buffer', b);
+  Ed.insertText(b, 'y'); Ed.lsp.flush(b); await run('save-buffer', b);
   L.call('kill-buffer', [b]);
   await s.conn.request('fake/text', { uri: '' });
   await Ed.lsp.shutdown(s);
@@ -731,7 +737,7 @@ test('the sync a server asks for: none tells nothing; openClose alone tells no c
   const c = visit(q);
   const t = Ed.lsp.sessionOf(c);
   await Ed.lsp.ready(t);
-  Ed.insertText(c, 'y'); Ed.lsp.flush(c); run('save-buffer', c);
+  Ed.insertText(c, 'y'); Ed.lsp.flush(c); await run('save-buffer', c);
   await held(c);
   assert.deepEqual(methods(g.lines()), ['initialize', 'initialized', 'textDocument/didOpen'], 'opened, no change and no save told');
   run('eglot-shutdown', c);

@@ -13,7 +13,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
-import { directFileIdentity } from './checked-local-files.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: { truename: (p: string) => string; [k: string]: unknown } };
@@ -24,15 +24,7 @@ await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 L.evalText('(set! corfu-auto #f)');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-actions-')));
-host.files = {
-  cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string) => { if (!fs.existsSync(p)) return null; if (fs.statSync(p).isDirectory()) throw new Error('is a directory'); return fs.readFileSync(p, 'utf8'); },
-  write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null; } catch { return null; } },
-  entryIdentity: directFileIdentity,
-  list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
-};
+host.files = checkedLocalFiles(tmp, EdFileCodec);
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 L.evalText('(global-auto-revert-mode 0)'); // the fixture tracks disk stamps, but does not start the background poll
 after(async () => {
@@ -51,7 +43,7 @@ beforeEach(async () => {
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -641,7 +633,7 @@ test('asked while the server starts: the range follows an edit made meanwhile; t
   f.answer({ 'textDocument/codeAction': { hold: true, result: [{ title: 'Fix', edit: changes(pr['b.fake'], edit(0, 0, 0, 0, 'y')) }] } });
   mx('eglot-code-actions');
   await until(() => f.of('textDocument/codeAction').length === 2, 'the request');
-  b.modified = false; L.call('kill-buffer', [b]);
+  L.call('kill-buffer', [b]);
   f.release();
   await done();
   assert.equal(E.mini, null);

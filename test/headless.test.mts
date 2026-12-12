@@ -654,7 +654,7 @@ test('gptel rewrite keeps the selected buffer and revision through confirmation'
           ed.Ed.editText(b, 0, 0, prefix);
           ed.Ed.editText(b, 0, prefix.length, ''); // identical text, but a different revision
         }
-        if (phase === 'closed') ed.L.call('kill-buffer', [b]);
+        if (phase === 'closed') ed.Ed.closeServerBuffer(b); // The owner disappears while the review is open.
         approval.resolve(phase === 'deny' ? 'n' : phase === 'non-answer' ? 'yesterday' : phase === 'accept' ? 'y' : 'yes');
         if (phase === 'approval') await assert.rejects(work.promise, /buffer changed/);
         else if (phase === 'closed') await assert.rejects(work.promise, /job cancelled/i);

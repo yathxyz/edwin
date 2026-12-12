@@ -15,6 +15,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-format-')));
 /* A stand-in direnv, first on PATH: in a directory under an .envrc it exports a PATH with bin/ of that directory
@@ -27,22 +28,14 @@ process.env.PATH = `${fakeBin}:${process.env.PATH}`;
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const history = (globalThis as typeof globalThis & { EdHistory: Edwin }).EdHistory;
 L.evalText('(set! corfu-auto #f)');
-host.files = {
-  cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p),
-  label: (p: string) => path.relative(root, p),
-  stamp: (p: string) => { try { const s = fs.statSync(p); return s.isFile() ? `${s.ino}:${s.mtimeMs}:${s.size}` : null; } catch { return null; } },
-  /* What a save writes (format-on-save's cases): on the disk under root. */
-  read: (p: string) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } },
-  write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => p, temp: [] as string[],
-};
+const files = checkedLocalFiles(root, globalThis.EdFileCodec);
+host.files = { ...files, label: (p: string) => path.relative(root, p), remove: (p: string) => fs.rmSync(p, { force: true }) };
 // All ordinary cases exercise an explicitly trusted fixture checkout.
 fs.mkdirSync(path.join(root, '.git'));
 Ed.host.storage.set(`project-trust:${root}`, 'yes');
@@ -61,9 +54,12 @@ function visit(file: string | null, mode: string, text: string) {
   Ed.deleteOtherWindows();
   const b = Ed.getBufferCreate(`*format-${++n}*`);
   Ed.setWindowBuffer(b);
-  if (file) { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); b.file = path.join(root, file); }
+  if (file) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); b.file = path.join(root, file);
+    Ed.noteDisk(b, undefined, files.diskState(b.file));
+  }
   L.call(mode, []);
-  b.text = text; b.pt = 0; b.mark = null; b.modified = false; Ed.clearUndo(b);
+  b.text = text; b.pt = 0; b.mark = null; Ed.markSaved(b); Ed.clearUndo(b);
   L.evalText('(evil-normal-state)');
   return b;
 }
@@ -99,7 +95,7 @@ test('alejandra formats a Nix buffer: its output in place, point and the mark on
   assert.equal(b.text, want);
   assert.equal(b.modified, true);
   /* Formatted text again: nothing changes. */
-  b.modified = false;
+  Ed.markSaved(b);
   const nodes = history.nodes(b), current = history.current(b);
   await format();
   assert.equal(b.text, want); assert.equal(b.modified, false);
@@ -221,11 +217,16 @@ test('a buffer changed while its formatter ran, or killed, is left alone', async
   assert.equal(b.text, 'zabc\n');
   assert.match(E.echo, /changed while sh ran; the buffer is left as it was/);
   const k = visit('t/z.txt', 'fmt-test-mode', 'abc\n');
-  await keys('SPC b'); Ed.feedKey('f');
+  Ed.insertText(k, 'unsaved ');
+  // Start the formatter outside the key loop so it can dispatch a checked close while the child waits.
+  const pending = Ed.callInteractively(L.S.intern('format-buffer'));
   await until(() => proc.running().length === 1, 'the formatter');
-  L.call('kill-buffer', [k]);
+  await keys('<cmd:kill-current-buffer>');
+  assert.match(E.prompt ?? '', /z\.txt.*discard its unsaved changes/, E.echo);
+  Ed.feedKey('y', true); await Ed.whenIdle();
+  assert.equal(Ed.bufferLive(k), false);
   fs.writeSync(writer, '\n');
-  await settled();
+  await pending; await settled();
   assert.match(E.echo, /was killed while sh ran/);
 });
 
@@ -370,7 +371,7 @@ test('format-on-save-mode is off unless its language is in format-on-save-modes;
   const copy = typed('fos/copy.nix', 'nix-mode', UGLY);
   await keys(`: w SPC ${path.join(root, 'fos/copy2.nix').split('').map(c => (c === ' ' ? 'SPC' : c)).join(' ')} RET`); await settled();
   assert.equal(copy.text, UGLY);
-  copy.modified = false;
+  Ed.markSaved(copy);
   assert.equal(proc.calls.length, calls, ':w FILE spawned nothing');
 });
 
@@ -395,7 +396,7 @@ test('on save a formatter that fails, is not on PATH or has no file to run by le
   assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'not with no file');
   d.file = path.join(root, 'fos/d.sh'); d.readOnly = true;
   assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'nor read-only');
-  d.readOnly = false; d.modified = false;
+  d.readOnly = false; Ed.markSaved(d);
   assert.equal(Ed.hooks.formatOnSave('save-buffer', []), null, 'nor unmodified');
   assert.equal(Ed.hooks.formatOnSave('find-file', []), null, 'nor for a command that does not save');
 });
@@ -463,7 +464,9 @@ test('SSH files are never sent to a local formatter, even on save with the mode 
   b.file = remote;
   Ed.hooks.remoteFiles = {
     isPath: (name: string | null) => name?.startsWith('/ssh:') ?? false,
-    async save(buf: Edwin, name: string) { writes.push([name, buf.text]); Ed.markSaved(buf); return false; },
+    async prepareSave(buf: Edwin, name: string) {
+      return { commit(check: () => void) { check(); writes.push([name, buf.text]); Ed.markSaved(buf); return false; } };
+    },
   };
   try {
     L.call('format-on-save-mode', [1]);
@@ -499,7 +502,8 @@ test('an untrusted project saves without starting its formatter and remembers th
 
 test('incomplete formatter output cannot change text or overwrite an unrelated error buffer', async () => {
   const original = Ed.getBuffer('*Format Output*');
-  if (original) L.call('kill-buffer', [original]);
+  // Retire the display left by earlier cases in this process to free the fixture name.
+  if (original) Ed.closeServerBuffer(original);
   const unrelated = Ed.getBufferCreate('*Format Output*');
   unrelated.text = 'unsaved note'; unrelated.modified = true;
   L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
@@ -520,5 +524,5 @@ test('incomplete formatter output cannot change text or overwrite an unrelated e
     assert.equal(unrelated.modified, true);
     assert.match(E.echo, /stopped before closing its output/);
     assert.ok(E.buffers.some((o: Edwin) => o !== unrelated && o.name.startsWith('*Format Output*') && o.text === 'worker still active\n'));
-  } finally { proc.spawn = spawn; unrelated.modified = false; L.call('kill-buffer', [unrelated]); }
+  } finally { proc.spawn = spawn; Ed.closeServerBuffer(unrelated); }
 });

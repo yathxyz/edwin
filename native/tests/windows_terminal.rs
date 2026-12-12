@@ -326,8 +326,8 @@ fn conpty_draws_accepts_input_and_quits() {
     tty.input.write_all(b"\x1b").unwrap();
     tty.see(&child, "NORMAL"); // Wait for the new frame, not the initial Normal mode.
     tty.input.write_all(b"\x18\x03").unwrap(); // C-x C-c: Ctrl-C must reach the editor as a key.
-    tty.see(&child, "Modified buffers exist; exit anyway?");
-    tty.input.write_all(b"yes\r").unwrap();
+    tty.see(&child, "Exit and discard unsaved changes in *scratch*?");
+    tty.input.write_all(b"y").unwrap();
     tty.finish(child, 0);
 }
 

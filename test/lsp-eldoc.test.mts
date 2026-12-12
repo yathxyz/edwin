@@ -13,6 +13,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -24,13 +25,8 @@ await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 L.evalText('(set! corfu-auto #f)');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-eldoc-')));
-host.files = {
-  cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  read: (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null),
-  write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
-  remove: (p: string) => { fs.rmSync(p, { force: true }); },
-  list: () => [] as string[], truename: (p: string) => p, label: (p: string) => p, temp: [] as string[],
-};
+host.files = checkedLocalFiles(tmp, EdFileCodec);
+L.evalText('(global-auto-revert-mode 0)');
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 after(async () => {
   await Ed.lsp.shutdownAll();
@@ -43,7 +39,7 @@ beforeEach(async () => {
   if (E.mini) await keys('C-g');
   await keys('ESC');
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   Ed.lsp.timing.eldoc = 100;
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);

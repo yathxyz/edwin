@@ -42,7 +42,7 @@ interface EdApi {
   compareWorktreeRepo(origin: SchemeValue, handle: SchemeValue): VcRepo;
   compareListedFile(value: SchemeValue): { path: string; listed: EdListedFile };
   worktreeDirectory(path: string, listed: EdListedFile, check: () => void): EdDirectoryArgs;
-  worktreeFile(selection: SideDiffSelection, limit?: number, created?: (b: EdBuffer, snapshot: EdLocalFileSnapshot) => void): Promise<EdBuffer>;
+  worktreeFile(selection: SideDiffSelection, limit?: number, created?: (b: EdBuffer, snapshot: EdLocalFileSnapshot, retire: () => void) => void): Promise<EdBuffer>;
   checkedWorktreeBuffer(buffer: EdBuffer, opened?: EdDiskFileRevision): EdBuffer;
   vcViewRepo?(b: EdBuffer): VcRepo | undefined;
   vcDisplayCheck(b: EdBuffer): Promise<void> | undefined;

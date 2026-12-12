@@ -49,11 +49,11 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     await report(file);
     L.evalText('(define diagnostic-buffer-name generate-new-buffer-name)');
     L.set('generate-new-buffer-name', () => victim.name);
-    try { await assert.rejects(visit(), /fresh buffer/); }
+    try { await visit(); }
     finally { L.evalText('(set! generate-new-buffer-name diagnostic-buffer-name)'); }
     assert.deepEqual([victim.text, victim.modified, victim.file], ['not saved', true, null]);
-    assert.equal(collision.file, null); assert.equal(Ed.E.current, origin); assert.equal(index(), false);
-    await visit(); assert.notEqual(Ed.E.current, victim); assert.notEqual(Ed.E.current, collision);
+    assert.equal(collision.file, null); assert.equal(index(), 0);
+    assert.notEqual(Ed.E.current, victim); assert.notEqual(Ed.E.current, collision);
     assert.equal(Ed.E.current.file, at(file)); assert.equal(Ed.E.current.text, 'diagnosed contents\n');
   });
 
@@ -117,6 +117,7 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     try {
       await assert.rejects(visit(), /hook\.c/);
       assert.equal(Ed.E.current, origin); assert.equal(index(), false);
+      assert.equal(Ed.findLocalFile(file, true), null, 'the failed jump releases its unpublished visit');
     } finally { Ed.hooks.visited = visited; }
   });
 
@@ -198,7 +199,7 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     try {
       const run = await start(); emit(old); finish();
       await Promise.race([entered.promise, run.exit.then(() => assert.fail('report finished before pending metadata'))]);
-      if (action === 'close') L.call('kill-buffer', [run.buffer]);
+      if (action === 'close') await Ed.callWithEditorIO(L.intern('kill-buffer'), [run.buffer]);
       else {
         await Ed.callWithEditorIO(L.intern('recompile'), []);
         emit(next); finish();

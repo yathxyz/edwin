@@ -128,7 +128,10 @@ interface GitShow { oid: string; parents: string[]; author: string; authorDate: 
 /* A view: a buffer of the repository REPO drawn from its model, with its folds, the rows drawn last, the
    sections, and the number of the latest read (a read started earlier draws nothing). */
 interface GitViewBase { repo: VcRepo; folds: Map<string, boolean>; rows: GitRow[]; top: GitSection; seq: number }
-interface GitStatus extends GitViewBase { kind: 'status'; model: GitModel; display: StatusDisplay }
+interface GitStatus extends GitViewBase {
+  kind: 'status'; model: GitModel; display: StatusDisplay;
+  opening?: { refreshNeeded: boolean };
+}
 interface GitLogView extends GitViewBase { kind: 'log'; log: GitLog }
 interface GitShowView extends GitViewBase { kind: 'show'; show: GitShow }
 /* a view another module draws (VcView.open): its kind and its model, which only that kind reads */
@@ -145,7 +148,8 @@ const VIEW_MODES = new Set(['git-status-mode', 'git-log-mode', 'git-revision-mod
 
 /* Buffer-local variables and a generated name are not provenance. Only a host
    allocation is registered here, and only draw() advances its text revision. */
-const ownedViews = new WeakMap<EdBuffer, { view: GitView; marker: object; mode: string; name: string; version: number }>();
+interface OwnedView { view: GitView; marker: object; mode: string; name: string; version: number }
+const ownedViews = new WeakMap<EdBuffer, OwnedView>();
 function ownView(b: EdBuffer, view: GitView) {
   // Compare-capable views expose only their directory to legacy consumers.
   // A buffer-local marker cannot replace the row, model or historical file.
@@ -154,10 +158,14 @@ function ownView(b: EdBuffer, view: GitView) {
   b.gitView = marker;
   ownedViews.set(b, { view, marker, mode: b.mode, name: b.name, version: b.ver });
 }
+function ownsView(b: EdBuffer, o: OwnedView) {
+  return o.marker === b.gitView && o.version === b.ver && o.mode === b.mode && o.name === b.name &&
+    !b.file && b.readOnly && Ed.bufferLive(b);
+}
 function viewOf(b: EdBuffer): GitView {
   const o = ownedViews.get(b);
   if (!o) return signal('user-error', 'Not a git buffer') as never;
-  if (o.marker !== b.gitView || o.version !== b.ver || o.mode !== b.mode || o.name !== b.name || b.file || !b.readOnly || !Ed.bufferLive(b))
+  if (!ownsView(b, o))
     return signal('user-error', 'Stale version control display; no longer the issued rows') as never;
   return o.view;
 }
@@ -931,10 +939,17 @@ function draw(b: EdBuffer, at: string | null = null) {
 }
 
 /* ---------- the buffer ---------- */
-/* Read B's repository again and draw it. A refresh started later wins; a buffer killed meanwhile is left. */
+function deferStatusRefresh(v: GitStatus) {
+  if (!v.opening) return false;
+  v.opening.refreshNeeded = true;
+  return true;
+}
+/* Read B's repository again and draw it. A refresh started later wins, except
+   that a hidden refresh must not supersede an explicit status open. */
 async function refresh(b: EdBuffer) {
   const v = viewOf(b);
   if (v.kind === 'log' || v.kind === 'blame') { refreshHistory(b); return; }
+  if (v.kind === 'status' && deferStatusRefresh(v)) return;
   const seq = ++v.seq;
   if (v.kind === 'status') {
     await refreshStatus(b, v, seq);
@@ -1318,6 +1333,9 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
   if (more) checkedDisplay(b);
   if (old) Ed.checkWorktreeRepo(old.repo);
   const seq = old ? ++old.seq : 0, ver = b?.ver;
+  const opening = b && old && display && !more && ctx.request
+    ? { buffer: b, view: old, refreshNeeded: old.opening?.refreshNeeded ?? false } : undefined;
+  if (opening) opening.view.opening = opening;
   let closed = false, published = false;
   const check = () => {
     ctx.check();
@@ -1325,7 +1343,22 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
       signal('user-error', 'Stale Git status snapshot');
   };
   const src = statusReader(r, old, more, !display ? 'cursor' : ctx.request ? 'publish' : 'display', check);
-  return { requireExhausted: true, read: src.read, close() { closed = true; src.close(); },
+  return { requireExhausted: true, read: src.read, close() {
+      closed = true; src.close();
+      if (!opening || opening.view.opening !== opening) return;
+      const { buffer, view } = opening;
+      delete view.opening;
+      if (!opening.refreshNeeded) return;
+      // The explicit open replaces a redundant refresh once it has verified
+      // the new display. If it could not, still run the completion refresh.
+      const refreshIfCurrent = () => {
+        const o = ownedViews.get(buffer);
+        if (view.seq === seq && o?.view === view && ownsView(buffer, o))
+          return refresh(buffer).catch(Ed.reportError);
+      };
+      if (published) void Ed.vcDisplayCheck(buffer)?.catch(refreshIfCurrent);
+      else void refreshIfCurrent();
+    },
     publish(...args) {
       if (!ctx.request) return signal('user-error', 'Git status publication needs a command request');
       check();
@@ -2322,8 +2355,12 @@ function indexOrigin(b: EdBuffer, v: GitStatus, keyMode = b.keyModeVersion) {
   if (!win) return staleStatus();
   const binding = win.displayBinding, tab = frame.tab;
   const sameRow = Ed.trackBufferRow(b, win, b.pt - col, lineStartB(b, line + 1));
-  const live = () => E.buffers.includes(b) && b.ver === ver && v.seq === seq && statusOf(b) === v && v.model === m;
-  return { origin: b, win, frame, live, check() {
+  const active = () => {
+    const o = ownedViews.get(b);
+    return !!o && o.view === v && ownsView(b, o);
+  };
+  const live = () => b.ver === ver && v.seq === seq && v.model === m && active();
+  return { origin: b, win, frame, live, active, check() {
     if ((E.frame ?? E.implicit) !== frame || frame.sel !== win || win.displayBinding !== binding || win.buffer !== b ||
         E.current !== b || frame.tab !== tab || !live() || b.keyModeVersion !== keyMode || !sameRow() || here(b).row !== row) staleStatus();
   } };
@@ -2338,7 +2375,9 @@ function indexPick(operation: EdIndexOperation, b: EdBuffer, v: GitStatus, t: Gi
     question: `${operation === 'stage' ? 'Stage' : 'Unstage'} ${named(v, t)}${range}?`,
     diffRevision: JSON.stringify([t.part, m.oid, m.indexRevision, m.places.get(f.path)?.key, f.orig && m.places.get(f.orig)?.key]),
     installed: command ? async installed => {
+      if (!at.active() || deferStatusRefresh(v)) return;
       if (at.live()) await refreshSelectedStatus(b, v, { before: m, target: t, installed }, ++v.seq, ver);
+      else await refresh(b); // The write outlived its rows; never use their narrower refresh.
     } : undefined,
     review: command ? async () => { if (at.live()) await refresh(b); } : undefined,
     verify: checkPreimages(v, t.part, files, false), patch: () => patchOf(v, t, files, operation === 'unstage'),
@@ -2389,14 +2428,16 @@ L.D('%git-index-request', 'OPERATION', 'Capture the current status action, inclu
   const at = indexOrigin(b, v), key = new FileSelection();
   fileSelections.set(key, { operation, check: at.check, async run() {
     const check = () => Ed.withCommandFrame(at.frame, at.check);
+    let written = false;
     try {
       if (!applicable) return false; // Review an already-staged/not-staged row without granting a write.
       const files = t.file ? [t.file] : v.model[t.part], specs = pathspecs(files, operation === 'unstage');
       const verify = checkPreimages(v, t.part, files);
       await git(v, operation === 'stage' ? ['add', '--', ...specs] : ['reset', '-q', '--', ...specs],
         async () => { check(); await verify(); check(); });
+      written = true;
       return true;
-    } finally { if (at.live()) await refresh(b); }
+    } finally { if (at.live() || written && at.active()) await refresh(b); }
   } });
   return [intern('files'), key];
 });
@@ -3538,7 +3579,7 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
    conflict on a pick or an edit is handed back unedited, as `:` would (the git-sequencer's way). Every rebase
    Edwin runs but its abort has the frame as its editors, so a reword left in the todo is reached by r r too. */
 interface RebaseEditor { edit: (file: string) => Promise<boolean | null>; aborted: 'todo' | 'message' | null; open: Set<EdBuffer>; todoDue: boolean }
-interface GitTodoPending { repo: VcRepo; done(ok: boolean): void }
+interface GitTodoPending { repo: VcRepo; owns(): boolean; done(text: string | null): void }
 /* the steps whose message git asks the frame for, by their todo verb */
 const EDITED_STEPS = new Set(['reword', 'r', 'squash', 's', 'fixup', 'f']);
 
@@ -3577,10 +3618,23 @@ function rebaseEditor(r: VcRepo, interactive = false): RebaseEditor {
   } };
   return ed;
 }
-/* A rebase run with ED as its editors; a todo or message buffer still open when git ends goes with it. */
+/* Dispose of the rebase's editor buffers when Git exits. */
 async function rebaseRun(r: VcRepo, args: string[], ed: RebaseEditor, beforeWrite?: VcRunOptions['beforeWrite']): Promise<EdProcResult> {
   try { return await runLong(r, args, { edit: ed.edit, beforeWrite }); }
-  finally { for (const b of ed.open) if (E.buffers.includes(b)) L.call('kill-buffer', [b]); }
+  finally {
+    for (const b of ed.open) {
+      const todo = b.gitTodo as GitTodoPending | undefined;
+      if (todo) finishTodo(b, todo, null);
+      else Vc.abortMessage(b);
+    }
+  }
+}
+
+function finishTodo(b: EdBuffer, todo: GitTodoPending, text: string | null) {
+  const { ver, dirtyGeneration, readOnly } = b;
+  todo.done(text);
+  Ed.retireOwnedBuffer(b, () =>
+    !b.gitTodo && todo.owns() && b.ver === ver && b.dirtyGeneration === dirtyGeneration && b.readOnly === readOnly);
 }
 
 /* The todo FILE of R's rebase in its buffer: true when it is handed back (C-c C-c), false when the rebase is
@@ -3589,18 +3643,28 @@ function editTodo(r: VcRepo, ed: RebaseEditor, file: string): Promise<boolean> {
   const files = Ed.host.files!, disk = files.readDisk?.(file);
   const text = files.readDisk ? disk?.text ?? null : files.read(file);
   if (text === null || disk?.binary || disk?.encoding.startsWith('utf-16')) signal('file-error', `Could not read ${shown(file)} as a Git todo`);
-  /* another rebase's todo under the same name (a repository of the same name) gets a name of its own */
-  const name = `*git-rebase-todo: ${repoName(r)}*`;
-  const b = Ed.getBufferCreate(Ed.getBuffer(name) ? L.call('generate-new-buffer-name', [name]) as string : name);
+  const b = freshViewBuffer(`*git-rebase-todo: ${repoName(r)}*`), { name, mode } = b;
+  const owned = () => b.name === name && !b.file && !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer;
   b.text = text!; b.pt = 0; b.modified = false; Ed.clearUndo(b);
+  const initialVersion = b.ver, initialDirty = b.dirtyGeneration;
+  const untouched = () => b.ver === initialVersion && b.dirtyGeneration === initialDirty;
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+  if (!Ed.bufferLive(b) || !owned() || b.mode !== mode || !untouched())
+    return signal('user-error', 'The rebase todo buffer was repurposed');
+  const owns = () => owned() && b.mode === 'git-rebase-todo-mode';
   try { Ed.switchMajorMode(b, 'git-rebase-todo-mode'); }
-  catch (e) { L.call('kill-buffer', [b]); throw e; }
+  catch (e) {
+    Ed.retireOwnedBuffer(b, () => owns() && untouched());
+    throw e;
+  }
+  if (!Ed.bufferLive(b) || !owns()) return signal('user-error', 'The rebase todo buffer was repurposed');
   b.pt = Math.max(0, lineStartB(b, todoLines(b)[0] ?? 1));
   ed.open.add(b);
   return new Promise<boolean>(done => {
-    b.gitTodo = { repo: r, done: (ok: boolean) => {
+    b.gitTodo = { repo: r, owns, done: (draft: string | null) => {
       delete b.gitTodo; ed.open.delete(b);
-      if (ok) try { files.write(file, b.text, disk ?? undefined); } catch (e) { Ed.reportError(e); ok = false; }
+      let ok = draft !== null;
+      if (draft !== null) try { files.write(file, draft, disk ?? undefined); } catch (e) { Ed.reportError(e); ok = false; }
       if (!ok) ed.aborted = 'todo';
       done(ok);
     } } as GitTodoPending;
@@ -3682,20 +3746,18 @@ CMD('git-rebase-todo-finish', '', '', 'Hand the todo back to git as it is (C-c C
   const b = cur(), pending = todoOfBuffer(b), text = b.text;
   if (hasExec(text)) await requireExecTrust(pending.repo);
   if (b.gitTodo !== pending || b.text !== text) signal('user-error', 'The rebase todo changed while asking; nothing handed to Git');
-  pending.done(true);
-  L.call('kill-buffer', [b]);
+  finishTodo(b, pending, text);
   return false;
 });
 CMD('git-rebase-todo-abort', '', '', 'Abort the rebase this todo is for (C-c C-k, Z Q): nothing is changed.', () => {
   const b = cur();
-  todoOfBuffer(b).done(false);
-  L.call('kill-buffer', [b]);
+  finishTodo(b, todoOfBuffer(b), null);
   return false;
 });
 /* A todo buffer killed another way aborts its rebase. */
 L.D('git--rebase-todo-killed', '', 'kill-buffer-hook: a rebase todo killed before C-c C-c aborts its rebase.', () => {
   const t = cur().gitTodo as GitTodoPending | undefined;
-  if (t) t.done(false);
+  if (t) t.done(null);
   return false;
 });
 L.addHook('kill-buffer-hook', intern('git--rebase-todo-killed'));

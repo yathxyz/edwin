@@ -160,6 +160,20 @@ for (const mode of ['direct', 'gen'] as const) test(`tab layout commands (${mode
     assert.equal(Ed.getBuffer(first.name), null); assert.equal(E.sel.buffer === adopted, true);
   });
 
+  await t.test('a buffer adopted by its own orphan-cleanup hook stays live', async t => {
+    const f = frame(t), b = E.current; ev('(tab-new)'); const orphan = E.current;
+    L.set('adopt-me', orphan);
+    ev(`(define (adopt-current)
+          (when (eq? (current-buffer) adopt-me)
+            (set-window-buffer (selected-window) adopt-me)))
+        (add-hook! 'kill-buffer-hook adopt-current)`);
+    t.after(() => ev("(remove-hook! 'kill-buffer-hook adopt-current)"));
+    const [token] = call('frame-layout', f, 4);
+    call('frame-layout-apply!', token, [1, 0, [[false, 0, [false, b, 1, 1, false]]], L.intern('replace')]);
+    await Promise.resolve();
+    assert.ok(Ed.bufferLive(orphan)); assert.ok(E.sel.buffer === orphan);
+  });
+
   await t.test('a comparison preparing its panes owns its snapshot across another frame’s destruction', async t => {
     frame(t); const other = frame(t);
     const opening = EdSideDiff.open([{ buffer: E.current }, { name: 'preparing', text: 'snapshot\n' }]);

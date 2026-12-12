@@ -91,6 +91,34 @@ only to an active linked comparison, which already bounds viewport work.
 `read-clipboard SELECTION [CHANGED?]` can ignore the last text the editor
 wrote; this adds only a text comparison and does not change clipboard grants.
 
+### Buffer lifecycle
+
+`(buffer-lifecycle-prepare buffer op options)` asks the owning backend for a
+plan. `buffer` must be a live buffer object; a name is not an identity. `op`
+is `save`, `revert`, `rename`, `close` or `visit`. A visit needs a resolved
+entry, not a path to guess from a buffer name. Preparation does not publish
+anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
+
+| Operation | Options |
+|---|---|
+| `close` | `#f`. Discarding user edits, including an unnamed draft, needs a decision. If the backing file changes while the question is open, close requires a new answer about the changed file. |
+| `rename` | A new buffer label, or `#(file destination)` for a move without replacement on a checked local backend. |
+| `save` | `#f` for the owning destination; `#(file path)` for a first save; `#(write-file path)` to save as; `at-point` for a whole source in an excerpt list. An interactive path must match the host filename reader. |
+| `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. A native revert checks the visited file identity and rechecks the live parent and leaf after reading. |
+| `visit` | A file selection from the checked directory backend. Paths, labels and Scheme procedures are not selections. |
+
+`(buffer-lifecycle-commit! plan decision)` consumes the plan even on refusal.
+Use `'apply` when no question is required, or `#f` to discard the plan.
+A reviewed change needs the opaque answer returned by
+`(%buffer-lifecycle-answer plan (%buffer-lifecycle-question plan))`. The
+reader checks the exact question and accepts only device input typed after it
+was displayed; a Scheme boolean is not consent. An answer cannot be transferred.
+The host verifies the issuing window and buffer, backend, dirty generation,
+permissions and operation-specific disk receipt before publication. A plan and
+its answer belong to the preparing task, including its asynchronous continuations.
+Returning, raising an error, or cancelling retires outstanding plans; it does
+not undo a write already dispatched. Callers must not retry an uncertain write.
+
 ### Live frame layouts
 
 `(frame-layout frame limit)` returns `#(token plan)`. Use `(selected-frame)`

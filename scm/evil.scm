@@ -1199,25 +1199,25 @@ where the buffer has a syntax tree, the nodes of the tree around it (SPC v)."
         (else (user-error "E32: No file name"))))
 (set-procedure-property! evil-write 'evil-ex-complete 'file)
 
-(define (evil--quit-program force code)
-  "End the program with exit status CODE, as Vim does on its last window.
-Unless FORCE, refuse while any buffer has unsaved changes."
+(define (evil--quit-program)
+  "Exit with status zero, refusing while any buffer has unsaved changes."
   (let ((changed (modified-buffers)))
-    (cond ((or force (null? changed)) (kill-emacs code))
+    (cond ((null? changed) (kill-emacs 0))
           ((memq (current-buffer) changed)
            (user-error "E37: No write since last change (add ! to override)"))
           (else (user-error "E162: No write since last change for buffer \"~a\"" (buffer-name (car changed)))))))
 
-(evil-define-command (evil-quit force)
-  "Close this window (:q).  On the last window, end the program where the
-host runs Edwin as one (the terminal), else close the buffer. A browser's
-scratch buffer stays open: close the tab to leave.
-It refuses to drop unsaved changes unless FORCE (:q!)."
+(evil-define-command (evil-quit bang)
+  "Close this window (:q). On the last window, exit the terminal or close
+the browser's buffer. A browser's scratch buffer stays open.
+Type :q! to explicitly discard unsaved changes."
   #:no-repeat
   (interactive "<!>")
   (cond ((pair? (cdr (window-list))) (delete-window))
-        ((can-kill-emacs?) (evil--quit-program force 0))
-        ((and (not (excerpt-list-buffer?)) (buffer-modified?) (not force))
+        ((and bang (or (can-kill-emacs?) (not (equal? (buffer-name) "*scratch*"))))
+         (user-error "Type :q! or ZQ using physical keys to discard changes"))
+        ((can-kill-emacs?) (evil--quit-program))
+        ((and (not (excerpt-list-buffer?)) (buffer-modified?) (not bang))
          (user-error "E37: No write since last change (add ! to override)"))
         ((equal? (buffer-name) "*scratch*")
          (message "Edwin lives in this page; close the tab to leave"))
@@ -1287,13 +1287,13 @@ It refuses to drop unsaved changes unless FORCE (:q!)."
         (%after-file-save (with-current-buffer (car files) (save-buffer))
                           (lambda () (loop (cdr files) (+ n 1)))))))
 
-(evil-define-command (evil-quit-all force)
-  "End the program (:qa), refusing while buffers have unsaved changes unless
-FORCE (:qa!).  In a page, explain that Edwin cannot close it."
+(evil-define-command (evil-quit-all bang)
+  "End the program (:qa). Type :qa! to explicitly discard unsaved changes.
+In a page, explain that Edwin cannot close it."
   #:no-repeat
   (interactive "<!>")
   (if (can-kill-emacs?)
-      (evil--quit-program force 0)
+      (if bang (user-error "Type :qa! using physical keys to discard changes") (evil--quit-program))
       (message "Edwin lives in this page; close the tab to leave")))
 
 (evil-define-command (evil-save-and-quit-all)

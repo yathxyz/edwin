@@ -27,6 +27,7 @@ interface UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
   get(id: number): UndoNode<T>;
+  find(id: number): UndoNode<T> | undefined;
   nodes(): UndoNodeInfo[];
   entries(attached: () => boolean): UndoMetadataCursor;
   append(data: T): UndoNode<T>;
@@ -73,6 +74,7 @@ class Tree<T> implements UndoTree<T> {
     return n;
   }
   get(id: number) { return this.index.get(id) ?? L.signal('user-error', 'Undo state is no longer available') as never; }
+  find(id: number) { return this.index.get(id); }
   nodes() { return Array.from(this.index.values(), info); }
   entries(attached: () => boolean): UndoMetadataCursor {
     const it = this.index.values(), generation = this.generation;

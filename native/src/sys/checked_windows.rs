@@ -280,6 +280,11 @@ impl Dir {
         if revision(&file_info(&source)?) != expected { return Err(super::changed()) }
         target.rename_handle(&source, dst.file_name().ok_or_else(super::changed)?, false)
     }
+    pub(super) fn move_file(&self, name: &OsStr, expected: &super::Meta, target: &Dir, dest: &OsStr) -> io::Result<()> {
+        let source = self.open_at(name, FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE, false, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)?;
+        if !metadata(&source)?.same_version(expected) { return Err(super::changed()) }
+        target.rename_handle(&source, dest, false)
+    }
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
     }
@@ -447,11 +452,14 @@ impl Stage {
         Ok(())
     }
 
-    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+    pub(super) fn prepare_publish(&self, stage: &File) -> io::Result<()> {
         // Never put a deny-all object at the public name, even for one syscall.
         set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
         self.final_dacl.verify(stage)?;
-        stage.sync_all()?;
+        stage.sync_all()
+    }
+
+    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         parent.rename_handle(stage, dest, replacing)
     }
 }

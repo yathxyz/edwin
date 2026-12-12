@@ -224,11 +224,14 @@ test('R4.46 timers run as background threads: run-with-timer, repeat, cancel-tim
   c.close();
 });
 
+// These isolated scheduler cases have no editor buffers or lifecycle receipts.
+const schedulerEditor = { message() {}, finishLifecycleTask() {} };
+
 test('R4.46 cancel-timer clears a pending repeat', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const S = loadSchemeIn(SCHEME_SOURCE) as any;
   const log = { error() {}, warn() {}, info() {}, debug() {} };
-  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: { message() {} } } as unknown as Server);
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: schedulerEditor } as unknown as Server);
   t.after(() => sched.lag.disable());
   let hits = 0;
   sched.fireTimer = () => { hits++; };
@@ -274,7 +277,7 @@ test('R4.41, R4.42 scheduler deadlines charge runnable time and use the shorter 
   const S = loadSchemeIn(SCHEME_SOURCE) as any;
   const log = { error() {}, warn() {}, info() {}, debug() {} };
   const buffers = { seq: { drainHeld() {} } };
-  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: { message() {} }, buffers } as unknown as Server);
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: schedulerEditor, buffers } as unknown as Server);
   sched.stopping = true;
   t.after(() => sched.lag.disable());
   const gate = Promise.withResolvers<void>();
@@ -305,7 +308,7 @@ test('R4.35 a thread suspended with no debugger, or whose debugger fails, is res
   const S = loadSchemeIn(SCHEME_SOURCE) as any; // any: the suite uses S.Suspend, which scheme-load's Scheme leaves out
   const errors: string[] = [];
   const log = { error: (ev: string) => errors.push(ev), warn() {}, info() {}, debug() {} };
-  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: { message() {} } } as unknown as Server);
+  const sched = new Scheduler({ log, L: { S, resetOps() {} }, Ed: schedulerEditor } as unknown as Server);
   sched.stopping = true;
   try {
     const cond = new S.SchemeError('error', 'boom', []);

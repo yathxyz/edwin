@@ -193,7 +193,7 @@ function resolveEx(name: string) {
 }
 // :!COMMAND takes its entire tail as the shell line.
 const commandName = /^(!|[a-zA-Z]+|&&|&|~|[<>=@*#]+)/;
-async function exExecute(line: string) {
+async function exExecute(line: string, discard?: EdKeyboardDiscard) {
   const s = line.replace(/^[\s:]+/, '');
   if (!s) return;
   if (s[0] === '(') {
@@ -242,6 +242,19 @@ async function exExecute(line: string) {
   }
   if (!e) signal('user-error', `E492: Not an editor command: ${line}`);
   Ed.requireLocalReplay(e!.cmd);
+  if (discard && !range && s === line) {
+    if (e!.full === 'quit' && e!.cmd === intern('evil-quit') && bang && !arg) {
+      await discard(); return;
+    }
+    if ((e!.full === 'qall' || e!.full === 'quitall') && e!.cmd === intern('evil-quit-all') && bang && !arg) {
+      await discard(0); return;
+    }
+    if (e!.full === 'cquit' && e!.cmd === intern('evil-quit-all-with-error-code')) {
+      const code = arg && L.call('string->number', [arg]);
+      if (code && typeof code !== 'number') signal('wrong-type-argument', 'Expected a numeric exit status');
+      await discard(typeof code === 'number' ? code & 255 : 1); return;
+    }
+  }
   const saved = E.ex;
   E.ex = { owner: b, lines: lines && lines[0] === 0 ? [1, Math.max(1, lines[1])] : lines, arg: arg || null, bang, name, line };
   try { await ((truthy(L.prop(e!.cmd, 'ex-project')) && Ed.runInlineCommand(e!.cmd)) || Ed.callInteractively(e!.cmd)); }
@@ -281,18 +294,30 @@ function exCompleter(text: string) {
   return items.filter(x => x.startsWith(lastw)).map(x => `${pre}${name}${bang} ${head}${x}`);
 }
 const exLabel = (s: string) => (s.match(/(\S+)$/) || ['', ''])[1].replace(/^[%.$\d,;+\-'<>]+(?=[a-z])/i, '');
-CMD('evil-ex', async () => {
+async function readExLine(onKeyboardLine?: (text: string) => void) {
   const b = cur(), st = stateOf(b);
   let init = '';
   if (st === 'visual') { EC.visualRange(b, true); init = "'<,'>"; }
   else if (E.prefixArg !== null) { const c = Ed.prefixNumeric(E.prefixArg); init = c === 1 ? '.' : `.,.+${c - 1}`; }
-  return [await Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, match: c => c, kind: 'ex', keepOrder: true, noIndex: true })];
-}, 'COMMAND', 'Read an ex command line and run it (:). A line that starts with ( is evaluated as Lisp.', async ([s]: [string]) => {
+  return Ed.readMini(':', init, exCompleter, { history: E.exHistory, label: exLabel, match: c => c,
+    kind: 'ex', keepOrder: true, noIndex: true, onKeyboardLine });
+}
+async function runExLine(s: string, discard?: EdKeyboardDiscard) {
   if (!s.trim()) return false;
   E.lastEx = s;
-  await exExecute(s);
+  await exExecute(s, discard);
   return false;
-});
+}
+const evilEx = CMD('evil-ex', async () => [await readExLine()], 'COMMAND',
+  'Read an ex command line and run it (:). A line that starts with ( is evaluated as Lisp.', ([s]: [string]) => runExLine(s));
+Ed.keyboardEx = {
+  command: evilEx,
+  async run(discard) {
+    let keyboardLine: string | undefined;
+    const line = await readExLine(text => { keyboardLine = text; });
+    return runExLine(line, keyboardLine === line ? discard : undefined);
+  },
+};
 put('evil-ex', 'input-at-origin', intern('projection-dispatch'));
 /* The ! operator, as in Vim and evil: the lines of the motion (or of the selection) give the ex line its range,
    .,.+N! (or '<,'>!), and the shell line typed after it filters them (:{range}!, src/compile.ts). */

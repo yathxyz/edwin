@@ -186,7 +186,7 @@ for (const listed of [false, true]) {
     const le: EdFileFormat = { encoding: 'utf-16le', eol: 'crlf', bom: true, binary: false };
     const be: EdFileFormat = { ...le, encoding: 'utf-16be' };
     const b = open(`${kind}-explicit-revert.txt`, codec.encode('café\n', le));
-    replace(b.file, codec.encode('café\n', be));
+    writeFileSync(b.file, codec.encode('café\n', be));
     L.call('revert-buffer', []);
     modify(b); view(b, listed);
     await save(listed);
@@ -203,7 +203,8 @@ for (const listed of [false, true]) {
     try {
       modify(b); view(b, listed);
       await save(listed);
-      await declineConflict(listed);
+      assert.equal(E.prompt, null, 'a stale prepared write must not become a new overwrite question');
+      assert.match(E.echo, /changed on disk/i);
       assert.equal(readFileSync(b.file, 'utf8'), 'hook disk update\n');
       assert.ok(b.modified);
     } finally { ev(`(remove-hook! 'before-save-hook ${hook})`); }

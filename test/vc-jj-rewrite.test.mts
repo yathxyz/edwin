@@ -13,11 +13,11 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
-import { readRegular } from './checked-local-files.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
-ed.eval('(set! corfu-auto #f)');
+ed.eval('(set! corfu-auto #f) (global-auto-revert-mode 0)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-vc-jj-rewrite-')));
@@ -35,10 +35,8 @@ const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
-  readRegular,
-  read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
-  exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
-  write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
+  ...checkedLocalFiles(root, globalThis.EdFileCodec),
+  remove() { throw new Error('not here'); },
   tree: {
     names: (d: string) => fs.readdirSync(d),
     entry(p: string) {
@@ -65,7 +63,7 @@ const opCount = (cwd: string) => jj(cwd, 'op', 'log', '--no-graph', '--ignore-wo
 /* The whole graph: each commit's id with its parents' ids, a line each, sorted. */
 const graph = (cwd: string) => of(cwd, 'all()', 'commit_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")').split('\n').sort().join('\n');
 
-const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-jj-rewrite test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
+const from = (file: string) => ed.L.call('find-file', [file]);
 const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 /* Point to the log line of change ID (its first 8 letters). */
@@ -414,7 +412,6 @@ test('S offers to save first and refuses when the save rewrites the issued commi
   assert.deepEqual(ops(n, 'split'), []);
   assert.deepEqual(filesOf(w, '@'), ['k.txt'], 'the snapshot of the save is the change now');
   assert.equal(changeOf(w, '@'), at, 'no child made');
-  m.modified = false;
   L('kill-buffer', m);
 });
 

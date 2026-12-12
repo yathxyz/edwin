@@ -351,6 +351,20 @@ fn read(p: impl AsRef<Path>) -> String {
 }
 
 #[test]
+fn evil_discard_requires_keys_on_the_terminal() {
+    let d = workdir("evil-discard");
+    for (name, keys) in [("ex.txt", ":q!\r"), ("normal.txt", "ZQ")] {
+        let file = d.join(name);
+        std::fs::write(&file, "original\n").unwrap();
+        let mut t = Pty::spawn(&d, &["-nw", name], &[]);
+        t.ready().keys("A-draft").esc().keys_until(":q\r", b"E37");
+        t.keys_until(":(evil-quit #t)\r", b"physical keys");
+        assert_eq!(t.keys(keys).exit(), 0);
+        assert_eq!(read(file), "original\n");
+    }
+}
+
+#[test]
 fn restored_editor_publishes_checked_git_status() {
     let d = workdir("scheme-worktree");
     let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
@@ -550,7 +564,8 @@ fn cq_exits_nonzero_and_saves_nothing() {
     let d = workdir("cq");
     std::fs::write(d.join("COMMIT_EDITMSG"), "msg\n").unwrap();
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
-    t.ready().keys("dd:cq\r");
+    t.ready().keys_until("dd:q\r", b"E37");
+    t.keys(":cq\r");
     assert_eq!(t.exit(), 1);
     t.assert_final_leave(1);
     assert_eq!(read(d.join("COMMIT_EDITMSG")), "msg\n");
@@ -981,7 +996,9 @@ fn local_plain_revert_reuses_only_the_unchanged_read_override() {
     t.wait_for(from, b"reloaded");
     let from = t.out.len();
     t.keys(":(set-buffer-file-coding-system 'latin-1)\r");
-    t.keys("\x1bxrevert-buffer\r:w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Discard edits");
+    t.keys("y").wait_for(from, b"reloaded");
+    t.keys(":w copy.txt\r").wait_for(from, b"Wrote copy.txt");
     assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), bytes);
     std::fs::write(&p, b"changed on disk").unwrap();
     let from = t.out.len();
@@ -3226,8 +3243,8 @@ fn scheme_repl_reads_multiline_forms_streams_and_recalls_history() {
     t.keys("\x1bp");
     t.wait_for(recalled, b"123000");
     t.keys("\x18\x03");
-    t.wait_for(recalled, b"Modified buffers exist; exit anyway?");
-    t.keys("yes\r");
+    t.wait_for(recalled, b"Exit and discard unsaved changes in *Scheme REPL*?");
+    t.keys("y");
     assert_eq!(t.exit(), 0);
 }
 

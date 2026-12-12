@@ -707,7 +707,7 @@ test('native project grep previews decoded snapshots, drops old previews, and re
     slow.resolve(null);
     if (E.mini) await keys('C-g');
     const b = Ed.getBuffer(second);
-    if (b) L.call('kill-buffer', [b]);
+    if (b) Ed.closeServerBuffer(b); // The preview fixture has no file lifecycle backend.
     Ed.hooks.visited = visited; Ed.host.files = files; L.set('project-root', root);
   }
 });

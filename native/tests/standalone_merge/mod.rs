@@ -91,6 +91,8 @@ fn standalone_conflicting_and_binary_disk_edits_still_require_confirmed_save() {
     let file = d.join("note.txt");
     fs::write(&file, BASE).unwrap();
     let mut t = launch(&d);
+    // The full path belongs to the reviewed question; keep it on one terminal row.
+    t.resize(180, 24);
     t.ready().keys("ggA ours").esc();
     let original = draft(&mut t, &d, OURS, None);
 

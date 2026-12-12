@@ -21,7 +21,9 @@ type Journal = FileBase & { v: 1; text: string };
 type Draft = FileBase & { path: string; ver: number };
 const bases = new WeakMap<EdBuffer, FileBase>();
 const drafts = new Map<EdBuffer, Draft>();
-const pending = new Set<EdBuffer>();
+// A pending burst gets at most one extra interval, and only for the exact revision being saved.
+const pending = new Map<EdBuffer, boolean>();
+const writing = new WeakMap<EdBuffer, Set<() => boolean>>();
 let owner: { id: string; lock: number } | null = null;
 let timer: number | undefined, offering = false, lastError = '';
 
@@ -38,8 +40,13 @@ function fileOf(b: EdBuffer) {
   return b.file && !b.shared && !b.directory && !b.fileFormat?.binary && !Ed.hooks.remoteFiles?.isPath(b.file) ? b.file : null;
 }
 
-function forget(b: EdBuffer) {
+function dropPending(b: EdBuffer) {
   pending.delete(b);
+  if (!pending.size && timer !== undefined) { clearTimeout(timer); timer = undefined; }
+}
+
+function forget(b: EdBuffer) {
+  dropPending(b);
   const draft = drafts.get(b);
   if (draft) {
     N.remove(draft.path);
@@ -64,29 +71,44 @@ function snapshot(b: EdBuffer, base: FileBase) {
   const key = b.file ? base.file : `${base.file}\0${b.id}`;
   const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(key)}.json`);
   const data: Journal = { ...base, v: 1, text: b.text };
-  N.writeFile(path, JSON.stringify(data));
+  N.writePrivateState(path, JSON.stringify(data));
   drafts.set(b, { ...base, path, ver: b.ver });
   if (prev && prev.path !== path) N.remove(prev.path);
 }
 
-function checkpoint() {
+function persist(b: EdBuffer) {
+  dropPending(b);
+  try {
+    let base = bases.get(b);
+    // Undo can reach the old clean revision while a different one is being written.
+    if (!Ed.lifecycleDirty(b) && !writing.has(b)) forget(b);
+    else if (base && enabled()) {
+      // A successful merge advanced the disk stamp; a conflict leaves it at the draft's original base.
+      if (b.disk && b.disk.stamp !== base.stamp) {
+        base = { file: base.file, stamp: b.disk.stamp };
+        bases.set(b, base);
+      }
+      snapshot(b, base);
+    }
+  } catch (e) { report(e); }
+}
+
+function arm() {
+  if (timer === undefined && pending.size) timer = setTimeout(() => checkpoint(true), INTERVAL);
+}
+function savingCurrent(b: EdBuffer) {
+  const active = writing.get(b);
+  if (active) for (const exact of active) if (exact()) return true;
+  return false;
+}
+function checkpoint(allowSaveGrace = false) {
   clearTimeout(timer);
   timer = undefined;
-  for (const b of pending) {
-    try {
-      let base = bases.get(b);
-      if (!b.modified) forget(b);
-      else if (base && enabled()) {
-        // A successful merge advanced the disk stamp; a conflict leaves it at the draft's original base.
-        if (b.disk && b.disk.stamp !== base.stamp) {
-          base = { file: base.file, stamp: b.disk.stamp };
-          bases.set(b, base);
-        }
-        snapshot(b, base);
-      }
-    } catch (e) { report(e); }
+  for (const [b, deferred] of pending) {
+    if (allowSaveGrace && !deferred && savingCurrent(b)) pending.set(b, true);
+    else persist(b);
   }
-  pending.clear();
+  arm();
 }
 
 function queue(b: EdBuffer) {
@@ -98,9 +120,8 @@ function queue(b: EdBuffer) {
     const file = H.truename(f);
     bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
   }
-  pending.add(b);
-  // Coalesce one burst without indefinitely postponing writes while someone keeps typing.
-  if (timer === undefined) timer = setTimeout(checkpoint, INTERVAL);
+  if (!pending.has(b)) pending.set(b, false);
+  arm();
 }
 
 function decode(path: string): Journal {
@@ -136,7 +157,7 @@ async function recover(journal: Journal) {
   Ed.replaceText(b, 0, b.rope.length, text);
   b.pt = 0; b.modified = true;
   snapshot(b, base);
-  pending.delete(b);
+  dropPending(b);
   Ed.message(separate ? `Recovered ${H.label(file)} in a separate buffer; the visited file was not changed` : `Recovered unsaved edits for ${H.label(file)}`);
   Ed.scheduleRender();
 }
@@ -190,6 +211,17 @@ L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved loc
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
 const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled;
+hooks.localSavePending = (b, exact, result) => {
+  let active = writing.get(b);
+  if (!active) writing.set(b, active = new Set());
+  active.add(exact);
+  const settled = () => {
+    active.delete(exact);
+    if (!active.size) writing.delete(b);
+    if (pending.get(b)) persist(b); // Failed write, or edits since submission: the timer already came due.
+  };
+  void result.then(settled, settled);
+};
 hooks.edited = (b, entry, batch) => { edited?.(b, entry, batch); queue(b); };
 hooks.visited = (b, name, fresh) => {
   visited?.(b, name, fresh);
@@ -199,12 +231,31 @@ hooks.visited = (b, name, fresh) => {
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
-  try { forget(b); } catch (e) { report(e); }
+  if (!Ed.bufferLive(b) || b.file !== name) return;
+  const clean = !Ed.lifecycleDirty(b);
+  if (clean) try { forget(b); } catch (e) { report(e); }
   const f = fileOf(b);
   if (f) {
     const file = H.truename(f);
     bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
+    if (!clean) queue(b); // Keep the journal until a snapshot with the new disk baseline is published.
   } else bases.delete(b);
+};
+hooks.localFileRenamed = (b, file, receipt) => {
+  const active = enabled();
+  if (!fileOf(b) || (!active && !bases.has(b))) return;
+  // Use the checked destination and receipt, not a second resolution of the name after the move.
+  const base = { file, stamp: receipt.stamp };
+  bases.set(b, base);
+  if (!active) return;
+  try {
+    if (Ed.lifecycleDirty(b)) snapshot(b, base);
+    else forget(b);
+    dropPending(b);
+  } catch (e) {
+    queue(b);
+    throw e;
+  }
 };
 hooks.bufferKilled = b => {
   killed?.(b);
@@ -217,11 +268,13 @@ globalThis.EdNativeRecovery = {
   close() {
     clearTimeout(timer);
     timer = undefined;
+    // Explicit exit discards ordinary drafts, but cannot certify a write that is still in flight.
+    for (const b of pending.keys()) if (writing.has(b)) persist(b);
     pending.clear();
     if (!owner) return;
     try {
-      for (const b of drafts.keys()) forget(b);
-      N.remove(H.join(root, `${owner.id}.lock`));
+      for (const b of drafts.keys()) if (!writing.has(b)) forget(b);
+      if (!drafts.size) N.remove(H.join(root, `${owner.id}.lock`));
     } catch (e) { report(e); }
     finally { N.releaseStateLock(owner.lock); owner = null; }
   },

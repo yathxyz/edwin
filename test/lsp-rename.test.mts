@@ -46,7 +46,7 @@ beforeEach(async () => {
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -326,7 +326,7 @@ test('a document closed while the server worked is refused even if reopened with
   f.answer(late);
   let done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 1, 'the request');
-  b.modified = false; L.call('kill-buffer', [b]);
+  Ed.closeServerBuffer(b);
   f.release();
   await done;
   assert.equal(E.echo, "The server's edit is not applied: b.fake was closed or reopened while the server worked");
@@ -339,7 +339,7 @@ test('a document closed while the server worked is refused even if reopened with
   Ed.setWindowBuffer(a);
   done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 2, 'the second request');
-  b2.modified = false; L.call('kill-buffer', [b2]);
+  Ed.closeServerBuffer(b2);
   const b3 = Ed.visit(pr['b.fake'], false) as Buf; // Reopen without invalidating the rename's original window.
   b3.pt = 0; Ed.insertText(b3, 'XX'); Ed.lsp.flush(b3);
   assert.ok(E.running > 0, 'the rename still waits for its answer');

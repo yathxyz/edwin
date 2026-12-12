@@ -321,7 +321,7 @@ test('a revision that is not UTF-8 is shown lossily; a file visited through a sy
   const files = host.files as unknown as { truename: (n: string) => string }, was = files.truename;
   files.truename = (n: string) => { try { return fs.realpathSync(n); } catch (e) { return n; } };
   try {
-    for (const x of E.buffers.filter((x: Edwin) => x.file === G)) L('kill-buffer', x);
+    for (const x of E.buffers.filter((x: Edwin) => x.file === G)) Ed.closeServerBuffer(x);
     const link = path.join(root, 'hist-link');
     fs.symlinkSync(hist, link);
     visit(path.join(link, 'g.scm'), 3);

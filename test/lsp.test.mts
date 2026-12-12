@@ -14,6 +14,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -23,8 +24,10 @@ Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-')));
-host.files = { cwd: tmp, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(tmp, p),
-  truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } } };
+host.files = checkedLocalFiles(tmp, EdFileCodec);
+L.evalText('(global-auto-revert-mode 0)');
+// This suite starts sessions explicitly; a genuine file visit still supplies the checked backing revision.
+L.evalText("(remove-hook! 'find-file-hook lsp--ensure)");
 after(async () => {
   await Ed.lsp.shutdownAll();
   for (const id of proc.running()) proc.kill(id, 'KILL');
@@ -106,15 +109,15 @@ function fake(mode: string) {
 }
 const methods = (lines: { what: string }[]) => lines.map(l => l.what.split(' ')[0]);
 /* A project directory (with a .git) holding FILE, and a buffer visiting it in MODE. */
-function project(name: string, files: string[] = ['a.fake'], mode = 'fake-mode') {
+function project(name: string, files: string[] = ['a.fake'], mode = 'fake-mode', text = '') {
   const dir = path.join(tmp, name);
   fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
   return files.map(f => {
     const p = path.join(dir, f);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, '');
-    const b = Ed.getBufferCreate(`${name}/${f}`);
-    b.file = p; b.mode = mode;
+    fs.writeFileSync(p, text);
+    const b = Ed.openLocalFile(p, false);
+    b.mode = mode;
     return b;
   });
 }
@@ -654,8 +657,7 @@ test('a session keeps the argv it started with: a later declaration changes only
 test('a real server, nil: initialize, a KILL started again, shutdown and exit', { skip: !process.env.EDWIN_LSP_REAL && 'EDWIN_LSP_REAL is not set' }, async () => {
   Object.assign(Ed.lsp.timing, { restartDelay: 50 });
   L.evalText(`(define-language-server 'nil :modes '(nix-mode) :command '(${JSON.stringify(process.env.EDWIN_LSP_REAL)}))`);
-  const [b] = project('nix', ['default.nix'], 'nix-mode');
-  fs.writeFileSync(b.file, 'let x = 1; in x\n');
+  const [b] = project('nix', ['default.nix'], 'nix-mode', 'let x = 1; in x\n');
   run('eglot', b);
   const s = Ed.lsp.sessionOf(b);
   await Ed.lsp.ready(s);

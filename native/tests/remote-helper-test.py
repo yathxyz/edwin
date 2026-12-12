@@ -23,6 +23,9 @@ codec_cases = json.loads((Path(__file__).resolve().parents[2] / 'test/fixtures/f
 
 class RemoteHelper(unittest.TestCase):
     def setUp(self):
+        connection = patch.dict(os.environ, SSH_CONNECTION='127.0.0.1 49152 127.0.0.1 22')
+        connection.start()
+        self.addCleanup(connection.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
@@ -41,7 +44,8 @@ class RemoteHelper(unittest.TestCase):
 
     def write_process(self, wait_seconds=4):
         code = "__name__ = 'test'\n" + source + f"\nWRITE_WAIT_SECONDS = {wait_seconds}\nmain_args()\nmain()\n"
-        args = json.dumps(['test', 'write', str(self.path), self.version(), True])
+        permit = self.helper['probe'](str(self.path), [])
+        args = json.dumps(['test', 'write', str(self.path), permit['token'], True, permit])
         return subprocess.Popen([sys.executable, '-c', code, args, '3'],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -125,7 +129,7 @@ class RemoteHelper(unittest.TestCase):
                 result = proc.wait(timeout=4)
                 if marker == b'!':
                     self.assertEqual(result, 0, proc.stderr.read())
-                    self.assertEqual(json.loads(proc.stdout.readline()), ['test', 'write', {'token': self.version()}])
+                    self.assertEqual(json.loads(proc.stdout.readline()), ['test', 'write', {'receipt': self.helper['probe'](str(self.path), [])}])
                     self.assertEqual(self.path.read_bytes(), b'new')
                 else:
                     self.assertNotEqual(result, 0)
@@ -211,6 +215,51 @@ class RemoteHelper(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 self.helper['no_replace'](src, dst)
         self.assertTrue(other.is_dir())
+
+    def test_listed_rename_rechecks_source_before_calling_renameat(self):
+        self.path.write_bytes(b'approved')
+        dst = self.root / 'landing'
+        race = self.root / 'retired'
+        listed = self.listed()
+        rename = self.helper['exclusive_rename']()
+
+        def resolver():
+            self.path.rename(race)
+            self.path.write_bytes(b'unapproved')
+            return rename
+
+        self.helper.update(op='rename', path=str(self.path), args=[str(dst), listed, True],
+                           exclusive_rename=resolver, reply=lambda _: None)
+        with self.assertRaisesRegex(ValueError, 'directory changed'):
+            self.helper['main']()
+        self.assertFalse(dst.exists())
+        self.assertEqual(self.path.read_bytes(), b'unapproved')
+        self.assertEqual(race.read_bytes(), b'approved')
+
+    def test_listed_rename_that_moves_the_wrong_inode_is_not_acknowledged(self):
+        self.path.write_bytes(b'approved')
+        dst = self.root / 'landing'
+        race = self.root / 'retired'
+        listed = self.listed()
+        rename = self.helper['exclusive_rename']()
+        replies = []
+
+        def raced_rename(*args):
+            self.path.rename(race)
+            self.path.write_bytes(b'unapproved')
+            return rename(*args)
+
+        self.helper.update(op='rename', path=str(self.path), args=[str(dst), listed, True],
+                           exclusive_rename=lambda: raced_rename, reply=replies.append)
+        self.helper['main']()
+        self.assertEqual(len(replies), 1)
+        self.assertIsInstance(replies[0], dict)
+        self.assertIn('binding changed', replies[0]['uncertain'])
+        self.assertEqual(race.read_bytes(), b'approved')
+
+    def listed(self):
+        stamp = self.helper['listed_stamp']
+        return dict(parentIdentity=stamp(self.root.stat()), entryRevision=stamp(self.path.lstat()))
 
     def test_3_existing_version_rechecked_after_upload(self):
         self.path.write_bytes(b'old')

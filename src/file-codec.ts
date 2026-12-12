@@ -99,7 +99,8 @@ function encode(text: string, { encoding, bom, eol }: EdFileFormat) {
   if (error) throw new Error(error);
   if (eol === 'crlf') text = text.replace(/\n/g, '\r\n');
   if (encoding === 'utf-8') {
-    return new TextEncoder().encode(bom ? '\ufeff' + text : text);
+    if (bom) text = '\ufeff' + text;
+    return typeof TextEncoder === 'undefined' ? native!.encodeUtf8(text) : new TextEncoder().encode(text);
   }
   if (encoding === 'latin-1') {
     const bytes = new Uint8Array(text.length);
