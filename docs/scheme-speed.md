@@ -1632,3 +1632,8 @@ Source time is the union of overlapping measured intervals (admission, page
 reads, file checks, undo replay/checkout or explicit RPCs). No time is
 subtracted from wall. Setup, prompt preparation, resets between samples and
 human think time are excluded.
+
+Native startup loads the three report modules and `next-error.scm` after
+snapshot restore, before user init. With the new `next-error` state baked
+in, one Linux build measured 12,451,882 bytes against the unchanged
+12,451,840-byte budget. The reserved Windows margin is unchanged.
