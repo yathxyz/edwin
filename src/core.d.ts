@@ -1,6 +1,7 @@
 /// <reference path="./window-state.d.ts" />
 /// <reference path="./view-stream.d.ts" />
 /// <reference path="./worktree.d.ts" />
+/// <reference path="./vc-policy.d.ts" />
 /// <reference path="./worktree-apply.d.ts" />
 /// <reference path="./worktree-history.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
@@ -2438,7 +2439,11 @@ interface EdHostTree {
   mtime?(dir: string, register?: EdRegisterCancel): Promise<number | null>;
   names(dir: string, limit?: number): string[];
   list?(dir: string, listed?: EdListedFile, spelling?: string, limit?: number): { names: string[]; identity: string | null };
-  readListed?(path: string, expected: EdListedFile, register: EdRegisterCancel): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  /* If true, readListed enforces the limit on the opened file and, with root, walks components
+     without following links from the directory matching its Dired revision. */
+  checkedListedReads?: true;
+  readListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, limit?: number,
+    root?: { path: string; revision: string }): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   preflight(op: EdDiredOperation, src: string, dst: string | null, listed: EdListedFile): void;
   rename(src: string, dst: string, listed?: EdListedFile): void;
   copy(src: string, dst: string, listed?: EdListedFile): void;
@@ -2449,7 +2454,7 @@ type EdRegisterCancel = (cancel: () => void) => void;
 /* Only a held launch reports preparation: 'ready' is the positive receipt. Exit is always last. */
 type EdHostProcHandler = (kind: 'prepared' | 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
 /* An open directory owned by this process backend, never a Scheme value. */
-interface EdCheckedCwd { path: string; id: number; valid(): boolean; close(): void }
+interface EdCheckedCwd { path: string; id: number; valid(): boolean; revision?(): string | null; close(): void }
 type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: never } |
   { cancel: EdPromptCancel; checkedCwd: EdCheckedCwd; quit?: never };
 /* native: child processes (host-native.ts, over the natives of native/src/proc.rs). The core reaches them
@@ -2527,6 +2532,8 @@ interface EdHostFiles {
   entryIdentity?(name: string): string | null; // No-follow regular file, null if missing, error for a link or other entry.
   /* Read at most maxBytes from a regular file. Null only when missing; the final path must not be a link. */
   readRegular(name: string, maxBytes: number): string | null;
+  /* Off-thread bounded no-follow read for metadata; missing, binary and UTF-16 return null. */
+  readRegularTextAsync?(name: string, maxBytes: number): Promise<string | null>;
   readRegularDisk?(name: string, maxBytes: number): (EdDecodedFile & { bytes: number }) | null;
   preview(name: string, register?: EdRegisterCancel): Promise<string | null>;
   readRegularBytes?(name: string, maxBytes: number): Uint8Array | null;
@@ -3089,6 +3096,7 @@ interface VcRepo {
 interface VcWorktreeScope {
   readonly cwd: EdCheckedCwd;
   readonly gitDir?: string;
+  readonly commonDir?: string;
   readonly closed: boolean;
   readonly children: Set<EdProc>;
   check(): void;
@@ -3105,10 +3113,12 @@ type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'
   beforeWrite?: () => Promise<void>;
   /* Only apply --cached: its transaction owns a private index in the validated Git directory. */
   checkedIndex?: { dir: string; prepare(checkTrust: () => void): Promise<string> };
+  proofIndex?: string; // read-only semantic proof of a sealed, private index
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
   cleanMessage(text: string, comment: string): string;
+  pathLabel(path: string): string;
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;
@@ -3330,6 +3340,7 @@ interface VcViewKind {
   read(r: VcRepo, model: unknown): Promise<unknown>;
   show(r: VcRepo, rev: string): Promise<false>;
   more?(b: EdBuffer): Promise<false>;
+  checkVisit?(): Promise<void>;
 }
 interface VcViewApi {
   faces: { SECTION: number; DIM: number; BRANCH: number; REMOTE: number; HASH: number; HUNK: number; ADDED: number; REMOVED: number };
@@ -3339,6 +3350,7 @@ interface VcViewApi {
   model(b: EdBuffer, kind: VcViewKind): unknown;
   /* what the line at point in B, a buffer of KIND, says RET does there; null on a line that says nothing */
   at(b: EdBuffer, kind: VcViewKind): VcRowExtra | null;
+  fileSelection(b: EdBuffer, kind: VcViewKind, path: string): SideDiffSelection;
   /* the same for every selected line in Visual state (which it leaves), else for the line at point */
   selected(b: EdBuffer, kind: VcViewKind): VcRowExtra[];
   /* draw B again from its model, without reading */
@@ -3394,12 +3406,13 @@ interface EdNatives extends EdNativeFileDecoder {
   pathFromBytes?(bytes: Uint8Array): string | null;
   /* With SINGLELINK, also refuse any hard link on the opened file. */
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
+  readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null) => void, excluded?: string): number;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
   visitFile(path: string, receive: (...args:
     [bytes: null, revision: null, error: string] |
     [bytes: null, revision: null, error: null, diskRevision: EdDiskMissingRevision] |
     [bytes: Uint8Array, revision: string, error: null, diskRevision: EdDiskFileRevision]
-  ) => void, revision?: string, root?: string, rootIdentity?: string, parent?: string, entry?: string): number;
+  ) => void, revision?: string, root?: string, rootIdentity?: string, parent?: string, entry?: string, limit?: number): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null, revisions?: string[]) => void, checked?: boolean, excluded?: string): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;
@@ -3487,6 +3500,7 @@ interface EdNatives extends EdNativeFileDecoder {
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
   procOpenCwd?(path: string, canonical: string): number;
   procCwdValid?(id: number): boolean;
+  procCwdRevision?(id: number): string | null;
   procCloseCwd?(id: number): void;
   procPinsAvailable?(): boolean;
   procStartGateAvailable?(): boolean;

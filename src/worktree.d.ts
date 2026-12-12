@@ -22,16 +22,23 @@ interface EdWorktreeSource extends EdViewSource {
   publish?(...args: SchemeValue[]): EdBuffer;
 }
 type EdWorktreeProvider = (ctx: EdWorktreeContext, filter: SchemeValue) => EdWorktreeSource;
+interface EdGitWriteBinding {
+  readonly directories: readonly { readonly path: string; readonly real: string }[];
+  readonly files: readonly { readonly path: string; readonly content: string | null }[];
+  check(): void;
+}
 interface EdApi {
   openWorktreeRepo(dir: string, backend: EdWorktreeBackend, onClose: EdRegisterCancel, previous?: VcRepo): Promise<VcRepo>;
   forkWorktreeRepo(repo: VcRepo, onClose: EdRegisterCancel): VcRepo;
   checkWorktreeRepo(repo: VcRepo): void;
   worktreeGitDir(repo: VcRepo): string;
+  worktreeWriteBinding(repo: VcRepo, gitDir: string, commonDir: string): EdGitWriteBinding;
   retainWorktreeRepo(buffer: EdBuffer, repo: VcRepo): void;
   holdWorktreeRepo(repo: VcRepo): (() => void) | undefined;
   takeWorktreeDisplay(origin: SchemeValue, repo: SchemeValue, kind: EdWorktreeKind, show: (repo: VcRepo) => EdBuffer): void;
   worktreeDirectory(path: string, listed: EdListedFile, check: () => void): EdDirectoryArgs;
-  worktreeFile(path: string, listed: EdListedFile, check: () => void, limit?: number): Promise<EdBuffer>;
+  worktreeFile(selection: SideDiffSelection, limit?: number): Promise<EdBuffer>;
+  checkedWorktreeBuffer(buffer: EdBuffer, opened?: EdDiskFileRevision): EdBuffer;
   vcViewRepo?(b: EdBuffer): VcRepo | undefined;
   vcDisplayCheck(b: EdBuffer): Promise<void> | undefined;
   worktreeDisplay: {

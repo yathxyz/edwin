@@ -20,6 +20,15 @@
   view stale; `g r` reads it again.
   Git blame reads ordinary files through the checked native reader; it refuses
   binary files and text whose bytes cannot be sent to Git unchanged as UTF-8.
+  Git log pages keep their original branch and tag labels even when refs move.
+  File names are escaped in rows and confirmations. A file comparison refuses
+  an out-of-date, unmodified buffer rather than showing its old text as current.
+  Git views do not run configured filters, hooks or external diff programs.
+  Staging that would need an external filter is refused rather than installing
+  unfiltered content. Separate commit and transport commands retain their grants.
+- Opening a Jujutsu log no longer snapshots the working copy. The log shows
+  the last recorded JJ operation; run `jj status` to record working-copy edits,
+  then refresh. A row whose commit or operation changed cannot authorize a write.
 - `compile` and `recompile` leave the previous run and its diagnostics in
   place on preparation refusal. When replacing a running build, Edwin waits
   for its process group to release the workspace before running the new command.

@@ -176,7 +176,7 @@ test('SPC g g shows the sections of a repository with every kind of change', asy
   assert.equal(b.pt, 0, 'point at the start');
   /* Only Git's status, patch, history and membership reads: no supplemental pathname-based byte read. */
   const subs = proc.calls.map(c => c.argv[c.argv.findIndex((a: string, i: number) => i > 0 && !a.startsWith('-') && c.argv[i - 1] !== '-c')]);
-  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'log', 'ls-files', 'rev-parse', 'status']);
+  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'log', 'ls-files', 'rev-parse', 'status', 'symbolic-ref']);
   for (const c of proc.calls) {
     assert.ok(c.argv.includes('core.hooksPath=/dev/null') && (c.argv.includes('config') || c.argv.includes('--no-lazy-fetch')), c.argv.join(' '));
   }
@@ -281,9 +281,16 @@ test('C-j, C-k, g j and g k move between sections; RET visits the file at its li
   await keys('g k');
   assert.equal(lineAtPoint(), 'modified   a.txt', 'no earlier sibling: stays');
   assert.equal(lastMessage(), 'No previous section');
-  /* Bring the live buffer up to the changed file's contents before visiting the added line. */
-  const status = E.current;
-  E.buffers.find((x: Edwin) => x.file === path.join(work, 'a.txt')).text = fs.readFileSync(path.join(work, 'a.txt'), 'utf8');
+  /* The previous case changed a.txt on disk. A clean visiting buffer must
+     review that change before it can stand for this row's working file. */
+  const status = E.current, file = E.buffers.find((x: Edwin) => x.file === path.join(work, 'a.txt'));
+  goTo('+four');
+  await keys('RET');
+  assert.equal(E.current, status);
+  assert.match(lastMessage(), /visited file changed on disk/);
+  Ed.setWindowBuffer(file);
+  await ed.L.call('revert-buffer', []);
+  Ed.setWindowBuffer(status);
   goTo('+four');
   await keys('RET');
   assert.equal(E.current.file, path.join(work, 'a.txt'));
@@ -346,7 +353,7 @@ test('refused: outside a repository; a jj workspace shows jj\'s log (SPC g G tak
   from(path.join(jj, 'f.txt'));
   await keys('SPC g g');
   assert.equal(E.current.mode, 'jj-log-mode', 'jj\'s log, the status view of a jj workspace (test/vc-jj.test.mts)');
-  assert.ok(proc.calls.slice(n).every(c => c.argv[0] === 'jj'), 'jj alone ran');
+  assert.ok(proc.calls.slice(n).every(c => c.argv[0] === proc.vcProgram('jj')), 'jj alone ran');
   await keys('SPC g G');
   assert.equal(E.current.mode, 'git-status-mode', 'the colocated git repository');
   assert.match(E.current.text, /^Head:     /);
@@ -381,7 +388,7 @@ test('a diff that is not UTF-8 shows its files without hunks; a name with a newl
   from(path.join(odd, 'latin1.txt'));
   await keys('SPC g g');
   const b = E.current;
-  assert.deepEqual(lines().slice(2, 6), ['Unstaged changes (2)', '(the diff is not shown: its text is not UTF-8)', 'modified   latin1.txt', 'modified   line?break.txt'],
+  assert.deepEqual(lines().slice(2, 6), ['Unstaged changes (2)', '(the diff is not shown: its text is not UTF-8)', 'modified   latin1.txt', 'modified   line\\nbreak.txt'],
     'the files, with no hunks to unfold');
   assert.deepEqual(new Set(classes(b, 4)), new Set(['git-dim']));
   /* killed while it reads: nothing is drawn into it, and nothing fails */
@@ -511,7 +518,7 @@ test('a later file page captures its own patch, and an incomplete heading never 
   const next = proc.calls.length;
   await keys('+');
   const later = proc.calls.slice(next);
-  assert.ok(!later.some(c => c.argv.includes('status')), 'next page does not reacquire the inventory');
+  assert.equal(later.filter(c => c.argv.includes('status')).length, 1, 'one inventory verification for the whole page');
   assert.deepEqual(later.filter(c => c.argv.includes('diff')).map(c => c.argv.slice(c.argv.indexOf('--') + 1)), [[':(literal)src/p64']]);
   goTo('modified   src/p64…'); await keys('TAB');
   assert.ok(lines().includes('+read on the next page'));
@@ -575,6 +582,114 @@ function changedFile(name: string) {
   from(p); return { dir, p };
 }
 
+test('a command-origin status cursor cannot publish enabled rows after exhaustion', async () => {
+  const { p } = changedFile('cursor-publish'), git = ed.L.intern('git'), kind = ed.L.intern('status');
+  const o = ed.L.call('%worktree-origin', [git, kind, false]);
+  try {
+    const r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [o, git]);
+    const s = ed.L.call('worktree-snapshot', [r, kind, false]), layout = [];
+    for (;;) {
+      const [rows, continuation] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [s, 32, 4]);
+      for (const row of rows) layout.push(ed.L.call('worktree--status-layout', [row]));
+      if (!continuation) break;
+    }
+    write(p, 'edited after the last row\n');
+    const b = ed.L.call('%worktree-publish!', [o, r, s, layout]);
+    const fence = Ed.vcDisplayCheck(b);
+    assert.ok(fence, 'publication must start a verifier, even for an exhausted plain cursor');
+    await assert.rejects(fence, /stale.*refresh/i);
+  } finally { ed.L.call('%worktree-release-origin!', [o]); }
+});
+
+test('missing index evidence leaves a published status stale', async () => {
+  changedFile('missing-index');
+  const index = proc.gitIndex;
+  proc.gitIndex = (...args) => args[0] === 'revision' ? Promise.resolve(null) : index(...args);
+  try {
+    await ed.keys('SPC g G');
+    assert.equal(E.current.mode, 'git-status-mode');
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { proc.gitIndex = index; }
+});
+
+for (const change of ['inventory', 'branch', 'detachment']) test(`post-publication status checks the ${change} even when the index and HEAD OID match`, async () => {
+  const { dir } = changedFile('postgate-' + change), clean = path.join(dir, 'clean');
+  write(clean, 'unchanged\n'); git(dir, 'add', '--', 'clean'); git(dir, 'commit', '-qm', 'with clean file');
+  if (change === 'branch') git(dir, 'branch', 'other');
+  if (change === 'detachment') {
+    // The branch really has the same spelling as porcelain's detached marker.
+    git(dir, 'branch', '(detached)'); git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/(detached)');
+  }
+  // Change only inert repository data once the old rows are installed. In
+  // particular, keep the index, directory and original dirty file unchanged.
+  const prepare = Ed.hooks.prepareBuffer;
+  let changed = false;
+  Ed.hooks.prepareBuffer = (b: Edwin) => {
+    prepare?.(b);
+    if (!changed && b.mode === 'git-status-mode' && b === E.current) {
+      changed = true;
+      if (change === 'branch') git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+      else if (change === 'detachment') git(dir, 'update-ref', '--no-deref', 'HEAD', 'main');
+      else write(clean, 'now changed in place\n');
+    }
+  };
+  try {
+    await ed.keys('SPC g G'); assert.ok(changed);
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { Ed.hooks.prepareBuffer = prepare; }
+});
+
+test('a regular file blocking a tracked descendant is verifiable absence, bound to that exact blocker', async () => {
+  const dir = mkdir('blocked-descendant'), blocker = path.join(dir, 'd'), ignore = path.join(dir, '.gitignore');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(blocker, 'file'), 'tracked\n'); git(dir, 'add', '--', 'd/file');
+  write(ignore, '/d\n'); git(dir, 'add', '--', '.gitignore'); git(dir, 'commit', '-qm', 'base');
+  fs.rmSync(blocker, { recursive: true }); write(blocker, 'ordinary file\n');
+  // The ignored blocker has no row of its own. Only the missing descendant's
+  // witness can distinguish a later in-place change, not porcelain or HEAD.
+  from(ignore); await keys('SPC g G');
+  const status = E.current;
+  goTo('deleted    d/file…'); await keys('RET'); assert.equal(E.current, status);
+  const { Vc } = globalThis as unknown as { Vc: Edwin }, run = Vc.run;
+  Vc.run = async (repo: unknown, argv: string[], opts: unknown) => {
+    const result = await run(repo, argv, opts);
+    if (argv[0] === 'diff' && argv.includes(':(literal)d/file')) write(blocker, 'changed ordinary file\n');
+    return result;
+  };
+  try {
+    await ed.keys('g r');
+    await assert.rejects(Ed.vcDisplayCheck(status), /stale.*refresh/i);
+  } finally { Vc.run = run; }
+});
+
+test('a nested worktree may be listed without authorizing its directory as an ordinary file', async () => {
+  const dir = mkdir('nested-status'), sub = path.join(dir, 'sub'), file = path.join(dir, 'tracked');
+  git(dir, 'init', '-q', '-b', 'main'); write(file, 'outer\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'outer');
+  write(path.join(sub, 'inner'), 'another worktree\n'); git(sub, 'init', '-q', '-b', 'main');
+  git(sub, 'add', '.'); git(sub, 'commit', '-qm', 'inner');
+  from(file); await keys('SPC g G'); goTo('sub/');
+  const n = proc.calls.length; await keys('s');
+  assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('add')), 'no write without the nested Git state as a preimage');
+  assert.equal(git(dir, 'ls-files', '--', 'sub'), '');
+});
+
+test('the next status page verifies retained file witnesses, not only new rows', async () => {
+  const dir = mkdir('retained-file'), selected = path.join(dir, 'p00');
+  git(dir, 'init', '-q', '-b', 'main');
+  for (let i = 0; i <= 64; i++) write(path.join(dir, `p${String(i).padStart(2, '0')}`), 'untracked\n');
+  from(selected); await keys('SPC g G');
+  assert.ok(lines().includes('p00') && !lines().includes('p64'));
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = (p: string) => {
+    const e = entry(p);
+    return p === selected && e && lines().includes('p64') ? { ...e, revision: 'new leaf receipt' } : e;
+  };
+  try {
+    await ed.keys('+'); assert.ok(lines().includes('p64'));
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { tree.entry = entry; }
+});
+
 test('status waits for its before receipt, but publishes pending rows before comparing the captured index', async () => {
   const { dir } = changedFile('pending-status'), origin = E.current;
   const before = Ed.worktreeIndexFileRevision, started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -620,7 +735,7 @@ test('status waits for its before receipt, but publishes pending rows before com
 });
 
 test('a superseded status check cannot invalidate a newer verified display', async () => {
-  const { dir, p } = changedFile('superseded-status'), gate = holdIndexComparison(), opening = ed.keys('SPC g G');
+  const { dir } = changedFile('superseded-status'), p = path.join(dir, 'new'), gate = holdIndexComparison(), opening = ed.keys('SPC g G');
   try {
     await gate.entered;
     const b = E.current;
@@ -632,7 +747,7 @@ test('a superseded status check cannot invalidate a newer verified display', asy
     await keys('g r');
     assert.equal(E.current, b); goTo('Head:     main replaced');
     gate.release(); await gate.ended;
-    goTo('modified   file…'); await keys('RET');
+    goTo('new'); await keys('RET');
     assert.equal(E.current.file, p);
   } finally { gate.release(); await opening; }
 });
@@ -760,10 +875,11 @@ test('a pathname stamp without a listed identity cannot authorize staging or vis
   };
   try {
     assert.ok(host.files.stamp(p));
-    await keys('SPC g G'); const status = E.current;
-    goTo('untracked'); await keys('RET'); assert.equal(E.current, status);
-    await keys('s');
+    await ed.keys('SPC g G'); const status = E.current;
+    await assert.rejects(Ed.vcDisplayCheck(status), /stale.*refresh/i);
+    goTo('untracked'); await ed.keys('RET'); assert.equal(E.current, status);
+    await ed.keys('s');
     assert.equal(git(dir, 'ls-files', '--', 'untracked'), '');
-    assert.match(lastMessage(), /could not be verified|changed/i);
+    assert.match(lastMessage(), /stale.*refresh/i);
   } finally { tree.entry = entry; }
 });

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
@@ -55,6 +55,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* A program run directly (not through Vc), for the fixtures and to look at the result. */
 const run = (cwd: string, prog: string, args: string[], input?: string) =>
@@ -69,7 +70,7 @@ const commitOf = (cwd: string, rev: string) => of(cwd, rev, 'commit_id');
 const changeOf = (cwd: string, rev: string) => of(cwd, rev, 'change_id');
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-jj test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text.slice(0, 4000)}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -79,7 +80,17 @@ const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 const jjCalls = (n: number) => proc.calls.slice(n).map(c => c.argv);
 /* An argv's part after the runner's fixed switches. */
-const sub = (argv: string[]) => argv.slice(argv.indexOf('ui.log-word-wrap=false') + 1);
+const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['log', 'op', 'diff', 'file', 'abandon'].includes(a)));
+const logCalls = (n: number) => jjCalls(n).map(sub).filter(a => a[0] === 'log');
+/* A structurally invalid final record delivered by the host, after jj's genuine rows. */
+async function malformedLog(body: () => Promise<void>) {
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, sub(argv)[0] !== 'log' ? on : (kind, data) => {
+    if (kind === 'exit') on('out', '[]\n');
+    on(kind, data);
+  });
+  try { await body(); } finally { proc.spawn = spawn; }
+}
 
 /* ---------- the fixture ---------- */
 /*  @    (empty, the merge's conflict inherited)
@@ -108,7 +119,7 @@ const M = changeOf(ws, '@');
 jj(ws, 'new');
 const DATE = '2026-01-01';
 const expectedLog = () => [
-  `Changes in ${ws}`,
+  `Changes in ${ws} (last jj snapshot)`,
   `@ ${ids(ws, '@')} (conflict) (empty) (no description set)  Test ${DATE}`,
   `× ${ids(ws, `change_id(${M})`)} (conflict) (empty) merge  Test ${DATE}`,
   `○ ${ids(ws, `change_id(${S})`)} side "quoted" ]["x"]  Test ${DATE}`,
@@ -129,16 +140,14 @@ test('SPC g g in a jj workspace shows its log, read from Edwin\'s template, not 
   assert.equal(Ed.MODE_NAMES['jj-log-mode'], 'jj Log');
   assert.ok(b.readOnly);
   assert.equal(b.text, expectedLog().join('\n') + '\n');
-  /* one read: jj log with no graph and Edwin's template, every field a JSON value; no revset of Edwin's, so the
-     user's revsets.log chooses the changes */
-  const calls = jjCalls(n);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].slice(0, 7), ['jj', '--no-pager', '--color=never', '--config', 'ui.diff-formatter=:git', '--config', 'ui.log-word-wrap=false']);
-  const a = sub(calls[0]);
+  // The log read uses the captured operation and the read-only policy.
+  const [a] = logCalls(n);
+  const pinned = '--at-operation=' + jj(ws, 'op', 'log', '--ignore-working-copy', '--no-graph', '-n1', '-T', 'id');
+  assert.ok(a.includes(pinned) && a.includes('--ignore-working-copy'));
   assert.deepEqual(a.slice(0, 4), ['log', '--no-graph', '--limit', '257']);
   assert.equal(a[4], '-T');
   assert.match(a[5], /^"\[" \+\+ json\(change_id\) \+\+ "," \+\+ json\(commit_id\)/);
-  assert.equal(a.length, 6, 'no -r');
+  assert.ok(!a.includes('-r'), 'the default revset');
   /* the order is jj's */
   assert.deepEqual(lines().slice(1).filter(l => l).map(l => l.split(' ')[2]),
     jj(ws, 'log', '--no-graph', '--ignore-working-copy', '-T', 'commit_id.short(8) ++ "\\n"').trim().split('\n'));
@@ -188,13 +197,12 @@ test('RET on a change shows it: its header, description and diff by file and hun
     '+added',
     '',
   ].join('\n'));
-  /* the header by the line's change id, then the diff by the commit id it read, with --ignore-working-copy: the
-     header's read took the snapshot; both through revsets Edwin builds (a bookmark named like an id cannot
-     stand for it) */
-  const calls = jjCalls(n).map(sub);
+  const calls = jjCalls(n).map(sub).filter(a => a[0] === 'log' || a[0] === 'diff');
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].slice(0, 6), ['log', '--no-graph', '--limit', '2', '-r', `change_id(${B})`]);
-  assert.deepEqual(calls[1], ['diff', '--ignore-working-copy', '--git', '-r', `commit_id(${commit})`]);
+  const op = '--at-operation=' + jj(ws, 'op', 'log', '--ignore-working-copy', '--no-graph', '-n1', '-T', 'id');
+  assert.ok(calls.every(a => a.includes(op) && a.includes('--ignore-working-copy')));
+  assert.equal(calls[0][calls[0].indexOf('-r') + 1], `commit_id(${commit})`);
+  assert.equal(calls[1][calls[1].indexOf('-r') + 1], `commit_id(${commit})`);
   /* faces of the header and the diff */
   assert.deepEqual(new Set(classes(b, 1).slice(11)), new Set(['git-remote']));
   assert.deepEqual(new Set(classes(b, 2).slice(11)), new Set(['git-hash']));
@@ -276,7 +284,7 @@ test('a merge: its parents, its conflict; RET on a parent shows it in the same b
   await keys('q');
 });
 
-test('g r reads the log again; the change view follows its change as it is rewritten', async () => {
+test('g r refreshes the log; refreshing a change view reads its recorded commit without snapshotting', async () => {
   L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
   goTo(expectedLog()[4]);
   /* a change made outside Edwin: the log read again shows it first, point kept on its change */
@@ -291,39 +299,37 @@ test('g r reads the log again; the change view follows its change as it is rewri
   await keys('SPC g g');
   assert.equal(E.current.name, '*jj-log: ws*');
   assert.match(lines()[1], / described outside {2}Test /);
-  /* the working copy's change: a file written, then g r in its view shows the new diff (the change id, not
-     the commit id it was opened by, which the snapshot replaced) */
+  /* Disk-only edits don't change what an explicit change refresh displays. */
   goTo(lines()[1]);
   await keys('RET');
   assert.ok(!lines().includes('new file   c.txt'));
   const before = commitOf(ws, '@');
   write(path.join(ws, 'c.txt'), 'c\n');
   await keys('g r');
-  assert.ok(lines().includes('new file   c.txt'), E.current.text);
-  assert.notEqual(commitOf(ws, '@'), before, 'the snapshot rewrote the working copy\'s commit');
+  assert.ok(!lines().includes('new file   c.txt'), E.current.text);
+  assert.equal(commitOf(ws, '@'), before);
   assert.equal(lines()[1], `Commit:    ${commitOf(ws, '@')}`);
   fs.rmSync(path.join(ws, 'c.txt'));
   jj(ws, 'abandon', '@');
   await keys('q');
 });
 
-test('RET on the working copy\'s line after a file is written shows the change as the snapshot leaves it', async () => {
+test('RET on the working copy after a disk edit visits the issued commit without taking a snapshot', async () => {
   L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
   await keys('g r');
   const drawn = commitOf(ws, '@');
   goTo(lines()[1]);
   assert.ok(lineAtPoint().startsWith(`@ ${ids(ws, '@')}`));
-  /* the work tree changes after the log was drawn: the next jj command's snapshot rewrites @ into a new commit
-     and hides the one the line was drawn from */
+  /* This edit is not part of the issued commit. */
   write(path.join(ws, 'd.txt'), 'd\n');
   await keys('RET');
   const now = commitOf(ws, '@');
-  assert.notEqual(now, drawn, 'the snapshot rewrote the working copy\'s commit');
+  assert.equal(now, drawn);
   assert.equal(E.current.name, '*jj-change: ws*');
   assert.equal(lines()[0], `Change:    ${changeOf(ws, '@')}`);
   assert.equal(lines()[1], `Commit:    ${now}`);
   assert.ok(lines().some(l => /^State: +working copy/.test(l)), E.current.text);
-  assert.ok(lines().includes('new file   d.txt'), E.current.text);
+  assert.ok(!lines().includes('new file   d.txt'), E.current.text);
   fs.rmSync(path.join(ws, 'd.txt'));
   jj(ws, 'abandon', '@');
   await keys('q');
@@ -346,7 +352,7 @@ test('a diff larger than 16 MiB is not shown: a note says so', async () => {
   L('kill-buffer', '*jj-log: big*');
 });
 
-test('a bookmark named like a change id stands for nothing: the ids Edwin gives back are inside commit_id() and change_id()', async () => {
+test('a bookmark named like a change id cannot redirect a commit visit', async () => {
   /* a bookmark named as B's change id, on S: jj's own `-r ID` takes the bookmark */
   jj(ws, 'bookmark', 'create', B, '-r', `change_id(${S})`);
   assert.equal(of(ws, B, 'change_id'), S, 'the control: a bare id is the bookmark');
@@ -357,7 +363,7 @@ test('a bookmark named like a change id stands for nothing: the ids Edwin gives 
   await keys('RET');
   assert.equal(lines()[0], `Change:    ${B}`);
   await keys('g r');
-  assert.equal(lines()[0], `Change:    ${B}`, 'read again by change_id(), still B');
+  assert.equal(lines()[0], `Change:    ${B}`, 'read again by commit ID');
   jj(ws, 'bookmark', 'delete', B);
   await keys('q');
 });
@@ -381,22 +387,20 @@ test('+ reads more changes, the log read again with a larger limit; at the end i
   assert.deepEqual(shownIds(), all.slice(0, 256));
   assert.equal(lines().filter(l => l).at(-1), '(more: + or RET here reads the next 256)');
   /* a + whose read fails keeps the limit it had: g r then asks for the same */
-  const cfg = path.join(HOME, '.config', 'jj', 'config.toml'), was = fs.readFileSync(cfg, 'utf8');
-  fs.writeFileSync(cfg, was + '[template-aliases]\nempty = \'"not a boolean"\'\n');
-  try {
+  await malformedLog(async () => {
     await keys('+');
     assert.equal(lastMessage(), 'process-error: jj log printed what Edwin cannot read (see *vc-process*)');
-  } finally { fs.writeFileSync(cfg, was); }
+  });
   const k = proc.calls.length;
   await keys('g r');
-  assert.deepEqual(sub(proc.calls[k].argv).slice(0, 4), ['log', '--no-graph', '--limit', '257']);
+  assert.deepEqual(logCalls(k)[0].slice(0, 4), ['log', '--no-graph', '--limit', '257']);
   assert.deepEqual(shownIds(), all.slice(0, 256));
   // An unchanged commit in the previous page can acquire a bookmark.
   const tip = all[10];
   jj(long, 'bookmark', 'create', '-r', tip, 'page-marker');
   const n = proc.calls.length;
   await keys('+');
-  assert.deepEqual(sub(proc.calls[n].argv).slice(0, 4), ['log', '--no-graph', '--limit', '513']);
+  assert.deepEqual(logCalls(n)[0].slice(0, 4), ['log', '--no-graph', '--limit', '513']);
   assert.deepEqual(shownIds(), all);
   assert.ok(lines().some(l => l.includes(` ${tip} `) && l.includes(' page-marker ')));
   assert.ok(!lines().some(l => l.startsWith('(more')));
@@ -451,16 +455,13 @@ test('refused: outside a jj workspace; git\'s commands in a jj buffer; under the
 });
 
 test('a log line jj prints that is not the template\'s shape is refused whole, not half read', async () => {
-  /* a user template alias that shadows a field the template uses gives a line of another shape */
-  const cfg = path.join(HOME, '.config', 'jj', 'config.toml'), was = fs.readFileSync(cfg, 'utf8');
-  fs.writeFileSync(cfg, was + '[template-aliases]\nempty = \'"not a boolean"\'\n');
-  try {
+  await malformedLog(async () => {
     L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
     const text = E.current.text;
     await keys('g r');
     assert.equal(lastMessage(), 'process-error: jj log printed what Edwin cannot read (see *vc-process*)');
     assert.equal(E.current.text, text, 'the buffer keeps what it showed');
-  } finally { fs.writeFileSync(cfg, was); }
+  });
 });
 
 test('a jj log publishes only issued rows in order, never mutated fields or a copied receipt', async () => {
@@ -502,6 +503,7 @@ test('a jj log publishes only issued rows in order, never mutated fields or a co
     assert.equal(E.current, file);
     rows.reverse();
     const b = publish();
+    await Ed.vcDisplayCheck(b);
     assert.notEqual(b, collision);
     assert.equal(collision.text, 'not a jj view');
     assert.match(b.text, /issued subject/);
@@ -529,10 +531,10 @@ test('one raw jj row fetches only its prefix and lookahead; a changed bookmark i
     const [rows, next] = await call('view-stream-next', stream, 1, 4);
     assert.equal(rows[0][2][13], 'newest');
     assert.equal(next, stream);
-    assert.deepEqual(sub(proc.calls[n].argv).slice(0, 4), ['log', '--no-graph', '--limit', '2']);
+    assert.deepEqual(logCalls(n)[0].slice(0, 4), ['log', '--no-graph', '--limit', '2']);
     jj(dir, 'bookmark', 'create', 'moved-prefix');
-    await assert.rejects(call('view-stream-next', stream, 1, 4), /prefix changed/);
-    assert.deepEqual(sub(proc.calls[n + 1].argv).slice(0, 4), ['log', '--no-graph', '--limit', '3']);
+    await assert.rejects(call('view-stream-next', stream, 1, 4), /operation changed/);
+    assert.equal(logCalls(n).length, 1, 'no extension read from a newer operation');
   } finally { L('view-stream-close!', stream); }
 });
 
@@ -567,8 +569,86 @@ test('abandon refuses a rewrite of the selected change during confirmation', asy
   assert.match(E.prompt, /Abandon .*first description/);
   jj(dir, 'describe', '-m', 'replacement');
   await keys('y');
-  assert.match(lastMessage(), /rewritten; refresh/);
+  assert.match(lastMessage(), /operation changed; refresh/);
   assert.equal(changeOf(dir, '@'), id);
   assert.equal(of(dir, '@', 'description.first_line()'), 'replacement');
   assert.ok(jjCalls(n).every(argv => sub(argv)[0] !== 'abandon'), 'nothing dispatched');
+});
+
+test('a write from a nondivergent row names the displayed immutable commit', async () => {
+  const dir = mkdir('immutable-target');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'issued parent');
+  const commit = commitOf(dir, '@');
+  const op = jj(dir, 'op', 'log', '--no-graph', '--ignore-working-copy', '-n1', '-T', 'id');
+  from(path.join(dir, 'f')); await keys('SPC g J');
+  E.current.pt = Ed.lineStartB(E.current, 2);
+  const n = proc.calls.length;
+  await keys('o');
+  const argv = jjCalls(n).find(a => a.includes('new'));
+  assert.equal(argv?.[argv.indexOf('-r') + 1], `commit_id(${commit})`);
+  assert.ok(argv?.includes('--at-operation=' + op));
+  assert.equal(commitOf(dir, '@-'), commit);
+});
+
+test('reading a raw jj cursor does not snapshot unsnapshotted files', async () => {
+  const dir = mkdir('readonly');
+  jj(dir, 'git', 'init');
+  const file = path.join(dir, 'f'), before = commitOf(dir, '@');
+  write(file, 'on disk only\n'); from(file);
+  const kind = ed.L.intern('log'), backend = ed.L.intern('jj'), origin = L('%worktree-origin', backend, kind, false);
+  const call = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(ed.L.intern(name), args);
+  const repo = await call('worktree-open', origin, backend), stream = L('worktree-snapshot', repo, kind, false);
+  try {
+    const [rows] = await call('view-stream-next', stream, 1, 4);
+    assert.equal(rows[0][1], before);
+    assert.equal(commitOf(dir, '@'), before);
+  } finally { L('view-stream-close!', stream); }
+});
+
+for (const [view, filter] of [['log', false], ['status', [ed.L.intern('display')]]] as const)
+  test(`exhausted jj ${view} rows refuse a newer operation even when their commit is unchanged`, async () => {
+    const dir = mkdir('stale-' + view);
+    jj(dir, 'git', 'init'); jj(dir, 'describe', '-m', 'issued');
+    from(path.join(dir, 'f'));
+    const kind = ed.L.intern(view), backend = ed.L.intern('jj'), origin = L('%worktree-origin', backend, kind, filter);
+    const call = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(ed.L.intern(name), args);
+    const repo = await call('worktree-open', origin, backend), stream = L('worktree-snapshot', repo, kind, filter);
+    try {
+      const pages = [];
+      for (;;) {
+        const [rows, next] = await call('view-stream-next', stream, 64, 4);
+        if (rows.length) pages.push(L('worktree--jj-present-page', rows));
+        if (!next) break;
+      }
+      jj(dir, 'bookmark', 'create', 'after-issue');
+      const b = L('%worktree-publish!', origin, repo, stream, pages);
+      await assert.rejects(Ed.vcDisplayCheck(b), /stale jj view.*operation changed/i);
+      b.pt = Ed.lineStartB(b, 2);
+      await ed.keys('RET');
+      assert.equal(E.current.mode, 'jj-log-mode', 'stale row must not open a change');
+      assert.match(lastMessage(), /operation.*changed|stale.*view/i);
+    } finally { L('view-stream-close!', stream); }
+    await keys('g r');
+    assert.match(lines()[1], / after-issue /, 'refresh issued the new bookmark');
+    goTo(lines()[1]);
+    await keys('RET');
+    assert.equal(E.current.mode, 'jj-change-mode', 'only fresh rows permit a visit');
+  });
+
+test('a registered JJ repository and workspace configuration cannot reshape an issued log field', async () => {
+  const dir = mkdir('registered');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'recorded subject');
+  jj(dir, 'config', 'set', '--repo', 'template-aliases.empty', 'commit_id.short(8)');
+  jj(dir, 'config', 'set', '--workspace', 'template-aliases.empty', 'description.first_line()');
+  const co = commitOf(dir, '@');
+  assert.equal(of(dir, '@', 'empty'), 'recorded subject');
+  from(path.join(dir, 'f')); await keys('SPC g J');
+  assert.equal(E.current.mode, 'jj-log-mode', lastMessage());
+  assert.match(lines()[1], / \(empty\) recorded subject /);
+  E.current.pt = Ed.lineStartB(E.current, 2);
+  await keys('RET');
+  assert.equal(lines()[1], `Commit:    ${co}`);
+  assert.equal(of(dir, '@', 'empty'), 'recorded subject', 'the original configuration is unchanged');
 });

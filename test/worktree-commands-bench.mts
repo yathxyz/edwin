@@ -110,8 +110,9 @@ let costs: Cost[] | undefined, traceSerial = 0;
 let observe: ((paintedBuffer?: string) => void) | undefined;
 function subcommand(argv: string[]) {
   const tool = path.basename(argv[0]);
+  if (argv.length === 2 && argv[1] === '--version') return `${tool} --version`;
   for (let i = 1; i < argv.length; i++) {
-    if (['-c', '--config', '-C', '--git-dir', '--work-tree'].includes(argv[i])) { i++; continue; }
+    if (['-c', '--config', '--repository', '--at-operation', '--config-file', '-C', '--git-dir', '--work-tree'].includes(argv[i])) { i++; continue; }
     if (!argv[i].startsWith('-')) return `${tool} ${argv[i]}`;
   }
   throw new Error(`Unknown command: ${argv.join(' ')}`);

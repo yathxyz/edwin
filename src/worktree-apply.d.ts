@@ -1,9 +1,14 @@
-type EdIndexAction = 'revision' | 'prepare' | 'install' | 'abort';
+type EdIndexAction = 'revision' | 'prepare' | 'seal' | 'install' | 'abort';
+interface EdIndexGuard {
+  root: string; common: string; paths: string[];
+  files: readonly { path: string; content: string | null }[];
+  directories: readonly { path: string; real: string }[];
+}
 interface EdNatives {
-  gitIndex?(action: EdIndexAction, path: string, revision: string, receive: (result: string | null, error: string | null) => void): number;
+  gitIndex?(action: EdIndexAction, path: string, revision: string, guard: string, receive: (result: string | null, error: string | null) => void): number;
 }
 interface EdHostProc {
-  gitIndex?(action: EdIndexAction, path: string, revision: string): Promise<string | null>;
+  gitIndex?(action: EdIndexAction, path: string, revision: string, guard?: EdIndexGuard): Promise<string | null>;
 }
 type EdIndexOperation = 'stage' | 'unstage';
 interface EdIndexPick {

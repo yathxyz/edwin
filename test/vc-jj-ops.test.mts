@@ -57,12 +57,13 @@ const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file),
 /* What jj itself says of REV, read with no snapshot. */
 const of = (cwd: string, rev: string, template: string) => jj(cwd, 'log', '--no-graph', '--ignore-working-copy', '-r', rev, '-T', template + ' ++ "\\n"').replace(/\n$/, '');
 const changeOf = (cwd: string, rev: string) => of(cwd, rev, 'change_id');
+const commitRev = (id: string) => `commit_id(${of(ws, `change_id(${id})`, 'commit_id')})`;
 const shortOf = (cwd: string, rev: string) => of(cwd, rev, 'change_id.shortest(8)');
 const descriptionOf = (cwd: string, rev: string) => JSON.parse(of(cwd, rev, 'json(description)'));
 const opCount = (cwd: string) => jj(cwd, 'op', 'log', '--no-graph', '--ignore-working-copy', '-T', 'id ++ "\\n"').split('\n').filter(l => l).length;
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-jj-ops test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 /* Point to the log line of change ID (its first 8 letters). */
 const onChange = (id: string) => {
@@ -73,7 +74,8 @@ const onChange = (id: string) => {
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* An argv's part after the runner's fixed switches. */
-const sub = (argv: string[]) => argv.slice(argv.indexOf('ui.log-word-wrap=false') + 1);
+const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'new', 'edit', 'describe', 'squash', 'abandon'].includes(a)))
+  .filter(a => !/^--at-operation=[0-9a-f]{128}$/.test(a));
 const ops = (n: number, name: string) => proc.calls.slice(n).map(c => sub(c.argv)).filter(a => a[0] === name);
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
@@ -115,9 +117,10 @@ jj(ws, 'new');
 test('o starts a new change on the change at point; the log is read again and shows it', async () => {
   await openLog();
   onChange(B);
+  const parent = commitRev(B);
   const n = proc.calls.length;
   await keys('o');
-  assert.deepEqual(ops(n, 'new'), [['new', '-r', `change_id(${B})`]]);
+  assert.deepEqual(ops(n, 'new'), [['new', '-r', parent]]);
   assert.equal(changeOf(ws, '@-'), B, "@'s parent is B");
   assert.equal(of(ws, '@', 'empty'), 'true');
   /* the log after it, read again in the same buffer: the new @ there */
@@ -134,11 +137,12 @@ test('e makes the change at point the working copy, after offering to save the c
   a.text = 'b saved\n'; a.modified = true;
   await openLog();
   onChange(C);
+  const destination = commitRev(C);
   const n = proc.calls.length;
   await keys('e');
   assert.equal(E.prompt, 'Save b.txt before jj edit? (y or n) ');
   await keys('n');
-  assert.deepEqual(ops(n, 'edit'), [['edit', '-r', `change_id(${C})`]]);
+  assert.deepEqual(ops(n, 'edit'), [['edit', '-r', destination]]);
   assert.equal(changeOf(ws, '@'), C);
   assert.equal(fs.readFileSync(path.join(ws, 'c.txt'), 'utf8'), 'c\n', "C's files in the work tree");
   assert.equal(fs.readFileSync(path.join(ws, 'b.txt'), 'utf8'), 'b\n', 'n saved nothing');
@@ -151,12 +155,13 @@ test('e makes the change at point the working copy, after offering to save the c
 test('c describes the change at point in a buffer, given to jj describe --stdin; C-c C-k leaves it', async () => {
   await openLog();
   onChange(B);
+  const issued = commitRev(B);
   const n = proc.calls.length;
   await keys('c');
   const b = await messageBuffer('*jj-describe: ws*');
   assert.equal(b.text, `second\n\nJJ: Describing ${shortOf(ws, `change_id(${B})`)} in ${ws}.\nJJ: C-c C-c describes, C-c C-k aborts. Lines starting with JJ: are left out.\n`);
   await finish('second, described   \n\n\nwith a body\nJJ: left out\n');
-  assert.deepEqual(ops(n, 'describe'), [['describe', '-r', `change_id(${B})`, '--stdin']]);
+  assert.deepEqual(ops(n, 'describe'), [['describe', '-r', issued, '--stdin']]);
   assert.equal(descriptionOf(ws, `change_id(${B})`), 'second, described\n\nwith a body\n');
   assert.ok(lines().some(l => l.includes(B.slice(0, 8)) && l.includes(' second, described ')), E.current.text);
   /* aborted: nothing run, the description as it was */
@@ -178,10 +183,10 @@ test('a description jj refuses is said and kept: the next c on that change start
   /* B becomes immutable while its description is written */
   jj(ws, 'tag', 'set', 'hold', '-r', `change_id(${B})`);
   await finish('refused for now\n');
-  assert.match(lastMessage(), /^process-error: jj describe failed \(exit 1\): Commit [0-9a-f]+ is immutable \(see \*vc-process\*\)$/);
+  assert.match(lastMessage(), /jj operation changed; refresh/);
   assert.equal(descriptionOf(ws, `change_id(${B})`), 'second, described\n\nwith a body\n');
   jj(ws, 'tag', 'delete', 'hold');
-  await L('git-status-refresh'); await Ed.whenIdle();
+  await keys('g r');
   onChange(B);
   await keys('c');
   await messageBuffer('*jj-describe: ws*');
@@ -199,6 +204,7 @@ test('c in the change view describes the change it shows', async () => {
   onChange(C);
   await keys('RET');
   assert.equal(E.current.mode, 'jj-change-mode');
+  const issued = commitRev(C);
   const n = proc.calls.length;
   await keys('c');
   await messageBuffer('*jj-describe: ws*');
@@ -206,7 +212,7 @@ test('c in the change view describes the change it shows', async () => {
   E.current.text = 'third, from its view\n';
   await keys('C-c C-c');
   await until(() => !proc.running().length && E.current.mode === 'jj-change-mode' && Ed.getBuffer('*Messages*').text.length > said, 'the describe');
-  assert.deepEqual(ops(n, 'describe'), [['describe', '-r', `change_id(${C})`, '--stdin']]);
+  assert.deepEqual(ops(n, 'describe'), [['describe', '-r', issued, '--stdin']]);
   assert.equal(descriptionOf(ws, `change_id(${C})`), 'third, from its view\n');
   /* the view read again: its new description */
   assert.ok(lines().includes('    third, from its view'), E.current.text);
@@ -227,7 +233,7 @@ test('immutable changes are refused before anything is written; jj\'s own refusa
   await keys('s');
   assert.equal(lastMessage(), `The parent of ${shortOf(ws, `change_id(${B})`)} second, described is immutable: jj does not squash into it`);
   assert.equal(E.current.mode, 'jj-log-mode', 'no message buffer');
-  assert.deepEqual(proc.calls.slice(n).map(c => sub(c.argv)[0]), ['log', 'log', 'log', 'log'], 'only reads');
+  assert.ok(proc.calls.slice(n).every(c => ['log', 'op'].includes(sub(c.argv)[0]) && c.argv.includes('--ignore-working-copy')), 'only read-only preflights');
   /* e on the root: jj refuses it, Edwin says why; no operation written */
   const before = opCount(ws);
   onChange('zzzzzzzz');
@@ -252,9 +258,10 @@ test('s squashes into the parent: with one description, at once; with both, the 
   jj(ws, 'new');
   await openLog();
   onChange(D);
+  const first = commitRev(D);
   let n = proc.calls.length;
   await keys('s');
-  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', `change_id(${D})`]]);
+  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', first]]);
   assert.equal(of(ws, `change_id(${D})`, 'change_id'), '', 'D is gone');
   assert.equal(descriptionOf(ws, `change_id(${C})`), 'third, from its view\n');
   assert.match(of(ws, `change_id(${C})`, 'diff.files().map(|f| f.path()).join(" ")'), /d\.txt/);
@@ -264,22 +271,23 @@ test('s squashes into the parent: with one description, at once; with both, the 
   jj(ws, 'status');
   const G = changeOf(ws, '@');
   jj(ws, 'new');
-  await L('git-status-refresh'); await Ed.whenIdle();
+  await keys('g r');
   onChange(G);
+  const second = commitRev(G);
   n = proc.calls.length;
   await keys('s');
   const b = await messageBuffer('*jj-squash: ws*');
   const short = shortOf(ws, `change_id(${G})`);
   assert.equal(b.text, `third, from its view\n\nfourth\n\nJJ: Squashing ${short} into its parent in ${ws}: the description of what it makes, the parent's above and ${short}'s below.\nJJ: C-c C-c squashes, C-c C-k aborts. Lines starting with JJ: are left out.\n`);
   await finish('-R /elsewhere --config ui.editor=evil\n\nthird and fourth\n');
-  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', `change_id(${G})`, '--message=-R /elsewhere --config ui.editor=evil\n\nthird and fourth\n']]);
+  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', second, '--message=-R /elsewhere --config ui.editor=evil\n\nthird and fourth\n']]);
   assert.equal(descriptionOf(ws, `change_id(${C})`), '-R /elsewhere --config ui.editor=evil\n\nthird and fourth\n');
   assert.equal(of(ws, `change_id(${G})`, 'change_id'), '');
   /* a merge is refused before anything is written */
   jj(ws, 'new', '-m', 'merge', `change_id(${B})`, `change_id(${C})`);
   const M = changeOf(ws, '@');
   jj(ws, 'new');
-  await L('git-status-refresh'); await Ed.whenIdle();
+  await keys('g r');
   onChange(M);
   n = proc.calls.length;
   await keys('s');
@@ -294,14 +302,15 @@ test('s squashes into the parent: with one description, at once; with both, the 
   jj(ws, 'status');
   const H = changeOf(ws, '@');
   jj(ws, 'new');
-  await L('git-status-refresh'); await Ed.whenIdle();
+  await keys('g r');
   onChange(H);
+  const third = commitRev(H);
   n = proc.calls.length;
   await keys('s');
   await messageBuffer('*jj-squash: ws*');
   assert.equal(E.current.text.split('\nJJ: ')[0], ' \n\non a space\n');
   await finish('on a space\n');
-  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', `change_id(${H})`, '--message=on a space\n']]);
+  assert.deepEqual(ops(n, 'squash'), [['squash', '-r', third, '--message=on a space\n']]);
   assert.equal(descriptionOf(ws, `change_id(${S})`), 'on a space\n');
   assert.equal(of(ws, `change_id(${H})`, 'change_id'), '', 'H is gone');
 });
@@ -318,6 +327,7 @@ test('x abandons the change at point after asking; a change view of it goes with
   await keys('q');
   L('switch-to-buffer', '*jj-log: ws*'); await Ed.whenIdle();
   onChange(X);
+  const issued = commitRev(X);
   const n = proc.calls.length;
   await keys('x');
   assert.equal(E.prompt, `Abandon ${shortOf(ws, `change_id(${X})`)} doomed? (y or n) `);
@@ -326,7 +336,7 @@ test('x abandons the change at point after asking; a change view of it goes with
   assert.deepEqual(ops(n, 'abandon'), []);
   await keys('x');
   await keys('y');
-  assert.deepEqual(ops(n, 'abandon'), [['abandon', '-r', `change_id(${X})`]]);
+  assert.deepEqual(ops(n, 'abandon'), [['abandon', '-r', issued]]);
   assert.equal(of(ws, `change_id(${X})`, 'change_id'), '', 'X is gone');
   assert.equal(changeOf(ws, `change_id(${Y})-`), B, 'its child rebased onto its parent');
   assert.match(lastMessage(), /^Abandoned 1 commits:/);

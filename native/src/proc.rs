@@ -229,6 +229,11 @@ pub fn cwd_valid(id: u32) -> bool {
     ST.with_borrow(|st| st.cwds.get(&id).is_some_and(|pin| pin.validate().is_ok()))
 }
 
+/// Compare file-listing receipts against the issued worktree's open root, not its pathname.
+pub fn cwd_revision(id: u32) -> Option<String> {
+    ST.with_borrow(|st| Some(crate::sys::dired_stamp(&st.cwds.get(&id)?.file.metadata().ok()?)))
+}
+
 pub fn close_cwd(id: u32) {
     ST.with_borrow_mut(|st| { st.cwds.remove(&id); });
 }

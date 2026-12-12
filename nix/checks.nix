@@ -625,8 +625,8 @@ in
   # a bookmark, a description with quotes, brackets and a control character) read by Edwin's JSON template under a
   # user jj config whose own log template, ASCII graph and word wrap would reshape jj's output, the lines compared
   # with what jj says of each change; RET on a change, a merge's parents and the root, with the header, the diff by
-  # file and hunk, folding and visiting; g r following a change as it is rewritten; RET on the working copy after
-  # a file is written showing the snapshot's commit; a diff past 16 MiB noted, not shown; a bookmark named like
+  # file and hunk, folding and visiting; stale row refusal after an operation changes; no implicit snapshot
+  # of dirty files; a diff past 16 MiB noted, not shown; a bookmark named like
   # a change id standing for nothing; + over 302 changes, a failed + keeping its limit; a line of another shape
   # refused; nothing under the replay. jj's operations (test/vc-jj-ops.test.mts): o, c, e, x and s on a change of the
   # log (c in the change view too), each argv checked after the runner's switches and its result read back with
@@ -722,10 +722,12 @@ in
       }
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules
-        node --test ${edwin}/edwin/test/worktree.test.mts ${edwin}/edwin/test/worktree-apply.test.mts
+        node --test ${edwin}/edwin/test/worktree{,-affiliation,-apply}.test.mts
         node --test ${edwin}/edwin/test/vc.test.mts ${edwin}/edwin/test/vc-diff.test.mts ${edwin}/edwin/test/vc-git.test.mts ${edwin}/edwin/test/vc-stage.test.mts ${edwin}/edwin/test/vc-commit.test.mts ${edwin}/edwin/test/vc-log.test.mts ${edwin}/edwin/test/vc-jj.test.mts ${edwin}/edwin/test/vc-jj-ops.test.mts ${edwin}/edwin/test/vc-jj-rewrite.test.mts ${edwin}/edwin/test/vc-history.test.mts ${edwin}/edwin/test/vc-remote.test.mts ${edwin}/edwin/test/vc-jj-remote.test.mts ${edwin}/edwin/test/vc-sequencer.test.mts ${edwin}/edwin/test/vc-conflict.test.mts ${edwin}/edwin/test/vc-rebase.test.mts ${edwin}/edwin/test/vc-flow.test.mts ${edwin}/edwin/test/vc-blame.test.mts ${edwin}/edwin/test/vc-timemachine.test.mts ${edwin}/edwin/test/vc-todos.test.mts
         EDWIN_TEST_MODE=gen node --test --test-concurrency=2 \
-          ${edwin}/edwin/test/{vc-git,vc-blame,vc-log,vc-jj,side-diff-vc}.test.mts
+          ${edwin}/edwin/test/{vc,vc-git,vc-stage,vc-blame,vc-log,vc-jj,side-diff-vc}.test.mts
+        EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/worktree-affiliation.test.mts
+        EDWIN_TEST_MODE=gen node --test --test-name-pattern='sequencer metadata is read off' ${edwin}/edwin/test/vc-sequencer.test.mts
         touch $out
       '';
 

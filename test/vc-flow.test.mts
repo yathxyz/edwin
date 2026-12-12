@@ -15,7 +15,7 @@ import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -66,6 +66,8 @@ const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineO
 const until = async (ok: () => boolean, what: string) => {
   for (const t = Date.now(); !ok(); await new Promise(r => setTimeout(r, 10))) if (Date.now() - t > 20000) assert.fail(`timed out waiting for ${what}\n${lastMessage()}\n${E.current.name}\n${E.current.text.slice(-2000)}`);
   await Ed.whenIdle();
+  // A background command may have published a new display since the key returned.
+  await Ed.vcDisplayCheck(E.current);
 };
 const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt) === p, `the prompt ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
 const inMode = async (mode: string, name: string) => { await until(() => E.current.mode === mode, `a buffer in ${mode}`); assert.equal(E.current.name, name); };
@@ -175,6 +177,7 @@ test('phase 3 end to end: stage a hunk, commit, rebase interactively through a c
   /* ---- the same repository with jj: describe a change, then squash it into its parent ---- */
   jj(work, 'git', 'init', '--colocate');
   write(path.join(work, 'j.txt'), 'j\n');
+  jj(work, 'status'); // Snapshot the fixture edit explicitly; the log only reads committed workspace state.
   Ed.setWindowBuffer(a);
   await keys('SPC g g');
   await inMode('jj-log-mode', '*jj-log: work*');

@@ -11,6 +11,14 @@ use directory_io::{tree_mtime, tree_probe, tree_rows, tree_scan};
 mod worktree_index;
 #[cfg(unix)]
 use worktree_index::git_index;
+#[cfg(unix)]
+#[path = "vc_policy.rs"]
+mod vc_policy;
+#[cfg(unix)]
+#[path = "jj_registry.rs"]
+mod jj_registry;
+#[cfg(unix)]
+use vc_policy::{open as git_view_open, close as git_view_close, jj_open as jj_view_open, jj_close as jj_view_close, program as vc_program, toml_copy as jj_toml_copy};
 
 use crate::ai_http::{http_cancel, http_poll, http_start, http_url};
 use crate::module_jobs::{
@@ -548,19 +556,26 @@ fn read_guarded_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follo
     check_read_cancelled(cancelled)?;
     let read = |file: &std::fs::File| {
         if let Some(guard) = guard {
-            if let Some((parent, entry)) = &guard.listed { sys::check_listed(path, parent, entry)?; }
-            if guard.project.is_none() && sys::file_revision(file)? != guard.revision { return Err(std::io::Error::other("stale listed file")) }
+            if guard.project.is_none() {
+                if let Some((parent, entry)) = &guard.listed { sys::check_listed(path, parent, entry)?; }
+                if sys::file_revision(file)? != guard.revision { return Err(std::io::Error::other("stale listed file")) }
+            }
         }
         let bytes = read_regular_with(file, max_bytes, VisitReader { reader: file, cancelled })?;
         check_read_cancelled(cancelled)?;
         let digest = sys::disk_digest(&bytes);
         Ok((bytes, digest))
     };
-    if let Some(ReadGuard { project: Some((root, id)), revision, .. }) = guard {
+    if let Some(ReadGuard { project: Some((root, id)), revision, listed }) = guard {
         let project = sys::ProjectRoot::open(root)?;
-        if project.identity() != id { return Err(std::io::Error::other("stale project directory")) }
+        if listed.is_none() && project.identity() != id { return Err(std::io::Error::other("stale project directory")) }
         let rel = path.strip_prefix(root).map_err(|_| std::io::Error::other("file outside project directory"))?;
-        project.read(&project.path.join(rel), revision, read)
+        let name = project.path.join(rel);
+        if let Some((parent, entry)) = listed {
+            project.read_listed(&name, id, parent, entry, revision, read)
+        } else {
+            project.read(&name, revision, read)
+        }
     } else {
         sys::read_checked_disk(path, follow_links, for_export, read)
     }
@@ -967,7 +982,8 @@ fn scan_inventory(
 
 enum FileWork {
     Preview(PathBuf),
-    Visit(PathBuf, Option<ReadGuard>),
+    Visit(PathBuf, Option<ReadGuard>, u64),
+    Regular(PathBuf, u64, Option<PathBuf>),
     Directory(directory_io::Work),
     #[cfg(unix)]
     Index(worktree_index::Work),
@@ -979,6 +995,7 @@ impl FileWork {
         match self {
             Self::Preview(_) => FileReply::Preview(None),
             Self::Visit(..) => FileReply::Visit(Err(error)),
+            Self::Regular(..) => FileReply::Regular(Err(error)),
             Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
             #[cfg(unix)]
             Self::Index(_) => FileReply::Index(Err(error)),
@@ -990,6 +1007,7 @@ impl FileWork {
 enum FileReply {
     Preview(Option<Vec<u8>>),
     Visit(Result<Option<VisitSnapshot>, String>),
+    Regular(Result<Option<Vec<u8>>, String>),
     Names(Vec<(PathBuf, Option<String>)>, usize),
     DirectoryBatch(directory_io::Batch),
     DirectoryDone(Result<directory_io::Status, String>),
@@ -1014,6 +1032,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 // Even a request cancelled before it starts has to free the lane.
                 let completion = match &work {
                     FileWork::Visit(..) => Some(FileReply::Visit(Ok(None))),
+                    FileWork::Regular(..) => Some(FileReply::Regular(Ok(None))),
                     FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
                     #[cfg(unix)]
                     FileWork::Index(_) => Some(FileReply::Index(Err("cancelled".into()))),
@@ -1029,14 +1048,19 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
             match work {
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
-                FileWork::Visit(path, guard) => {
-                    let result = read_guarded_visit(&path, &cancelled, MAX_FILE_BYTES, true, false, guard.as_ref());
+                FileWork::Visit(path, guard, limit) => {
+                    let result = read_guarded_visit(&path, &cancelled, limit, true, false, guard.as_ref());
                     let result = if cancelled.load(Ordering::Relaxed) {
                         Ok(None)
                     } else {
                         result.map(Some).map_err(|e| sys_msg(&e))
                     };
                     let _ = reply.send((id, FileReply::Visit(result)));
+                }
+                FileWork::Regular(path, limit, excluded) => {
+                    let result = sys::read_regular_snapshot(&path, excluded.as_deref(), |file|
+                        read_regular_with(file, limit, VisitReader { reader: file, cancelled: &cancelled }));
+                    let _ = reply.send((id, FileReply::Regular(result.map_err(|e| sys_msg(&e)))));
                 }
                 FileWork::Directory(work) => {
                     let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
@@ -1180,7 +1204,7 @@ impl FileIo {
         let request = FileRequest { id, work, cancelled: cancelled.clone() };
         // An inventory or slow volume must not starve the bounded preview lane.
         match &request.work {
-            FileWork::Visit(..) => {
+            FileWork::Visit(..) | FileWork::Regular(..) => {
                 self.visits.queued.push_back(request);
                 self.visits.dispatch(&self.reply);
             }
@@ -1237,6 +1261,8 @@ impl Drop for FileIoRuntime {
         FILE_IO.with(|io| drop(io.borrow_mut().take()));
         #[cfg(unix)]
         worktree_index::clear();
+        #[cfg(unix)]
+        vc_policy::clear();
     }
 }
 
@@ -1269,7 +1295,20 @@ fn visit_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
     };
     let listed = args.get(5).is_string().then(|| (arg_str(scope, &args, 5), arg_str(scope, &args, 6)));
     let guard = args.get(2).is_string().then(|| ReadGuard { revision: arg_str(scope, &args, 2), project, listed });
-    queue_file(scope, args.get(1), rv, FileWork::Visit(path.into(), guard));
+    let limit = if args.get(7).is_undefined() { MAX_FILE_BYTES }
+        else if let Some(limit) = file_byte_limit(args.get(7)) { limit.min(MAX_FILE_BYTES) }
+        else { return throw(scope, "invalid file byte limit") };
+    queue_file(scope, args.get(1), rv, FileWork::Visit(path.into(), guard, limit));
+}
+
+fn read_regular_file_async(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let Some(path) = arg_os(scope, &args, 0) else { return };
+    let Some(limit) = file_byte_limit(args.get(1)) else { return throw(scope, "invalid file byte limit") };
+    let excluded = if args.get(3).is_undefined() { None } else {
+        let Some(p) = arg_os(scope, &args, 3) else { return };
+        Some(PathBuf::from(p))
+    };
+    queue_file(scope, args.get(2), rv, FileWork::Regular(path.into(), limit.min(MAX_FILE_BYTES), excluded));
 }
 
 fn inventory_files(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
@@ -1319,7 +1358,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
             while Instant::now() < deadline {
                 let (id, reply) = io.replies.try_recv().ok()?;
                 let lane = match &reply {
-                    FileReply::Visit(_) => Some(&mut io.visits),
+                    FileReply::Visit(_) | FileReply::Regular(_) => Some(&mut io.visits),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
                     FileReply::DirectoryDone(_) => Some(&mut io.directories),
                     #[cfg(unix)]
@@ -1369,6 +1408,17 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
                 argc
+            }
+            FileReply::Regular(result) => {
+                match result {
+                    Ok(Some(bytes)) => match byte_array(tc, bytes) {
+                        Some(bytes) => args[0] = bytes.into(),
+                        None => args[1] = v8::String::new(tc, "byte array too long for V8").unwrap().into(),
+                    },
+                    Ok(None) => {}
+                    Err(error) => args[1] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                2
             }
             FileReply::DirectoryBatch(batch) => {
                 let partial = matches!(batch, directory_io::Batch::Index(_, true));
@@ -1486,7 +1536,7 @@ mod file_io_tests {
         let worker = file_worker("edwin-test-read", reply).unwrap();
         worker.send(FileRequest {
             id: 0,
-            work: FileWork::Visit(path.clone(), None),
+            work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES),
             cancelled: Arc::new(AtomicBool::new(true)),
         }).unwrap();
         let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1495,7 +1545,7 @@ mod file_io_tests {
         let read = || {
             worker.send(FileRequest {
                 id: 1,
-                work: FileWork::Visit(path.clone(), None),
+                work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES),
                 cancelled: Arc::new(AtomicBool::new(false)),
             }).unwrap();
             let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2403,6 +2453,15 @@ fn proc_cwd_valid(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_cwd_revision(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    match proc::cwd_revision(id) {
+        Some(stamp) => rv.set(v8::String::new(scope, &stamp).unwrap().into()),
+        None => rv.set_null(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_close_cwd(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     proc::close_cwd(args.get(0).uint32_value(scope).unwrap_or(0));
 }
@@ -3240,8 +3299,13 @@ macro_rules! natives {
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procStartGateAvailable" proc_start_gate_available,
             #[cfg(unix)] "gitIndex" git_index,
+            #[cfg(unix)] "gitViewOpen" git_view_open, #[cfg(unix)] "gitViewClose" git_view_close,
+            #[cfg(unix)] "jjTomlCopy" jj_toml_copy,
+            #[cfg(unix)] "jjViewOpen" jj_view_open, #[cfg(unix)] "jjViewClose" jj_view_close,
+            #[cfg(unix)] "vcProgram" vc_program,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
+            "readRegularFileAsync" read_regular_file_async,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,
             "entryIdentity" entry_identity,
             "decodeUtf8" decode_utf8, "encodeUtf8" encode_utf8,
@@ -3266,6 +3330,7 @@ macro_rules! natives {
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procSpawn" proc_spawn,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procOpenCwd" proc_open_cwd,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procCwdValid" proc_cwd_valid,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procCwdRevision" proc_cwd_revision,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseCwd" proc_close_cwd,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procWrite" proc_write,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procCloseStdin" proc_close_stdin,
@@ -3371,6 +3436,53 @@ mod tests {
             }
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_queued_reads_check_the_opened_file() {
+        let dir = std::env::temp_dir().join(format!("edwin-bounded-queued-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), b"abcd").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("alias")).unwrap();
+        let real = dir.canonicalize().unwrap();
+        let outcome = on_v8(move || {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            super::install(scope, context);
+            let _runtime = super::FileIoRuntime;
+            let global = context.global(scope);
+            let name = super::os_string::to_js(scope, real.as_os_str()).unwrap();
+            super::set(scope, global, "dir", name.into());
+            let js = v8::String::new(scope, r#"
+                const out = [], alias = dir + '/alias', entry = __n.lstat(alias), parent = __n.lstat(dir);
+                for (const [i, max] of [3, 4].entries()) __n.visitFile(alias,
+                    (bytes, rev, err) => { out[i] = err || bytes.join(); },
+                    entry.referent, undefined, undefined, parent.revision, entry.revision, max);
+                const file = dir + '/f', regular = __n.lstat(file);
+                for (const [i, root] of [parent.revision, 'stale'].entries()) __n.visitFile(file,
+                    (bytes, rev, err) => { out[i + 2] = err ? 'refused' : bytes.join(); },
+                    regular.revision, dir, root, parent.revision, regular.revision, 4);
+                for (const [i, [name, limit]] of [[file, 3], [file, 4], [alias, 4], [dir + '/missing', 0]].entries())
+                    __n.readRegularFileAsync(name, limit, (bytes, err) => {
+                        out[i + 4] = err || (bytes === null ? 'missing' : bytes.join());
+                    });
+                __n.readRegularFileAsync(file, 4, (_bytes, err) => { out[8] = err; }, file);
+            "#).unwrap();
+            v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while super::file_io_busy() {
+                assert!(std::time::Instant::now() < deadline, "file read did not complete");
+                super::pump_file_io(scope);
+                std::thread::yield_now();
+            }
+            let js = v8::String::new(scope, "out.join('|')").unwrap();
+            v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap().to_rust_string_lossy(scope)
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused");
     }
 
     #[cfg(unix)]
@@ -4576,7 +4688,7 @@ mod visit_cancellation_tests {
         for id in 1..=FILE_LANE_WORKERS as u32 + 1 {
             visits.queued.push_back(FileRequest {
                 id,
-                work: FileWork::Visit(PathBuf::new(), None),
+                work: FileWork::Visit(PathBuf::new(), None, MAX_FILE_BYTES),
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
         }

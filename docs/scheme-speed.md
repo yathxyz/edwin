@@ -2026,3 +2026,33 @@ the background checks, was 10.53 ms (generator blame refresh).
   51/47 ms (stage/unstage, direct p95-wall samples). The installed
   HEAD/split-index fence before publishing the refreshed rows took a
   further 47/50 ms. None of these moved to the background.
+
+### Cost of the repository, snapshot and index checks after `b4242aa`
+
+Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale fixtures as above. The filesystem and process fixtures now implement the same checked reads, isolated child policy and index proof operations as the host. Deltas compare the individual p95s with the recorded `b4242aa` samples; these are not interleaved runs. Costs include supervision, not just time inside Git or JJ.
+
+| Action | Direct wall / source / timer (ms) | Δ wall | Generator wall / source / timer (ms) | Δ wall |
+|---|---:|---:|---:|---:|
+| status open | 209.68 / 201.03 / 7.19 | +98.40 | 238.30 / 230.74 / 12.56 | +125.78 |
+| status refresh | 209.57 / 202.01 / 9.62 | +99.70 | 221.02 / 213.26 / 10.64 | +108.89 |
+| status unfold file | 0.92 / 0.00 / 0.00 | -0.42 | 1.03 / 0.00 / 0.03 | +0.25 |
+| status fold file | 1.16 / 0.00 / 0.16 | +0.55 | 1.27 / 0.00 / 0.27 | +0.51 |
+| status next file page | 195.94 / 188.65 / 8.07 | +78.44 | 225.28 / 217.57 / 8.38 | +111.51 |
+| status refresh all files | 221.51 / 209.16 / 5.26 | +104.84 | 249.31 / 237.79 / 6.21 | +129.35 |
+| blame open through last line | 283.06 / 263.06 / 9.79 | +164.82 | 187.01 / 169.36 / 4.84 | +64.21 |
+| blame refresh through last line | 267.24 / 248.80 / 7.96 | +149.95 | 195.10 / 177.73 / 6.67 | +75.97 |
+| git log open | 267.72 / 255.14 / 5.08 | +193.23 | 211.17 / 203.36 / 7.16 | +147.84 |
+| git log refresh | 257.00 / 251.08 / 7.31 | +189.24 | 223.49 / 216.79 / 7.82 | +158.42 |
+| git log next page (+) | 137.74 / 130.14 / 3.20 | +75.27 | 122.65 / 116.09 / 4.42 | +58.72 |
+| git log final page (RET) | 132.99 / 128.16 / 9.37 | +73.53 | 113.19 / 107.99 / 5.57 | +51.15 |
+| jj status/log open | 95.52 / 86.29 / 8.27 | +44.48 | 107.95 / 101.97 / 8.01 | +56.02 |
+| jj status/log refresh | 92.73 / 88.87 / 2.79 | +51.00 | 106.09 / 101.84 / 5.34 | +58.11 |
+| jj status/log next page (+) | 96.25 / 89.00 / 6.25 | +43.41 | 110.33 / 100.32 / 6.41 | +54.26 |
+| jj status/log final page (RET) | 93.78 / 85.23 / 5.52 | +44.27 | 119.97 / 113.56 / 4.76 | +64.69 |
+| stage one of two hunks | 744.22 / 734.70 / 13.45 | +462.58 | 801.83 / 783.18 / 13.10 | +524.42 |
+| unstage same hunk | 773.32 / 759.17 / 6.95 | +501.25 | 806.16 / 789.79 / 14.60 | +530.93 |
+
+- Read endpoints are publication, not authority to act. On open, p95 action eligibility was 321/347 ms for status, 403/271 ms for blame, and 134/162 ms for JJ (direct/generator). Git log freezes decorations and ancestry up front; later pages do not reread them.
+- Status open used 13 Git children across publication and verification versus 8 before: effective repository discovery, exact symbolic HEAD, and a second bounded porcelain inventory. Log open used 6 versus 2, including the decoration snapshot. Blame used 11 versus 8. JJ used one log plus two operation reads versus just the log; it no longer snapshots the dirty working copy. A direct JJ operation read averaged 34 ms supervised.
+- Stage used 37 Git children across verification, install and display refresh versus 15 before. In direct mode the two complete index manifests averaged 24 ms each, the selected blob read 23 ms, and the two private applies 24 ms each. These verify the selected change and the rest of the candidate, including opaque extensions. Repository binding and symbolic HEAD are checked again. The native-style prepare/seal/install operations in the headless fixture averaged 1/1/3 ms. Concurrent steps overlap; adding child times does not give command latency.
+- Folding still performs no source work. The largest p95 timer delay in this run was 14.60 ms (generator unstage); the additional latency is principally waiting for checked I/O, not time in a key handler.

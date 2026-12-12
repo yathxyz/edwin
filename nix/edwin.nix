@@ -13,6 +13,7 @@
   perl,
   tzdata,
   git,
+  jujutsu,
   curl,
   cacert,
   makeFontsConf,
@@ -238,6 +239,8 @@ rustPlatform.buildRustPackage {
 
   env.RUSTY_V8_ARCHIVE = rustyV8;
   env.EDWIN_CA_BUNDLE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
+  env.EDWIN_GIT_BINARY = "${git}/bin/git";
+  env.EDWIN_JJ_BINARY = "${jujutsu}/bin/jj";
   # build.rs embeds the ICU data the v8 crate carries; here the crate is in the vendored sources.
   # sources.rs embeds the stripped classic scripts and the standalone AI ES modules.
   nativeBuildInputs = [ nodejs ];

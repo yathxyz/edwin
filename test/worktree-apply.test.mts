@@ -106,13 +106,13 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   // install, without re-reading everybody's diffs between them.
   await keys('g r');
   await ready();
-  await pick('stage'); await keys('s');
+  await pick('stage'); await keys('s'); await ready();
   assert.equal(git('show', ':a'), 'after\n');
   const unfoldOther = async () => {
     if (!b.text.split('\n').includes('+three')) { go('modified   other…'); await keys('TAB'); }
     go('+three');
   };
-  await unfoldOther(); await keys('s');
+  await unfoldOther(); await keys('s'); await ready();
   assert.equal(git('show', ':other'), 'three\n');
   // A third-party writer immediately after the final rename is not our
   // successor receipt. The (unchanged) other row must still reject globally.
@@ -129,4 +129,76 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   await assert.rejects(apply(oldOther, 'unstage'), /Git status changed/);
   assert.equal(git('show', ':third'), 'raced\n');
   assert.equal(git('show', ':other'), 'three\n');
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`checked hunk publication evidence (${mode})`, async t => {
+  const { Ed, EdHost, VcDiff, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-publish-')));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const repo = path.join(dir, 'checkout'), main = path.join(dir, 'main');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' });
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' });
+  git(dir, 'init', '-q', main);
+  fs.writeFileSync(path.join(main, 'a'), 'before\n'); fs.writeFileSync(path.join(main, 'other'), 'one\n');
+  git(main, 'add', '.'); git(main, '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base');
+  const earlier = git(main, 'rev-parse', 'HEAD');
+  git(main, '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'tip');
+  git(main, 'worktree', 'add', '-q', '-b', 'selection', repo);
+  const a = path.join(repo, 'a'), other = path.join(repo, 'other'), gitfile = path.join(repo, '.git');
+  const admin = git(repo, 'rev-parse', '--absolute-git-dir').trim(), index = path.join(admin, 'index');
+  fs.writeFileSync(a, 'after\n');
+  const patch = git(repo, 'diff', '--', 'a'), file = VcDiff.parse(patch)[0];
+  // Capture two ordinary indexes as opaque, inert data. No helper is registered or run.
+  git(repo, 'add', '--', 'a'); fs.writeFileSync(other, 'two\n'); git(repo, 'add', '--', 'other');
+  const extra = fs.readFileSync(index); git(repo, 'reset', '-q', 'HEAD', '--', 'a', 'other');
+  const unchanged = fs.readFileSync(index);
+  const proc = EdHost.proc = fakeProc(), spawn = proc.spawn, io = proc.gitIndex;
+  EdHost.files = { cwd: repo, truename: fs.realpathSync, resolve: (p: string) => path.resolve(repo, p),
+    exists: fs.existsSync, tree: { names: fs.readdirSync, entry(p: string) {
+      const st = fs.lstatSync(p, { throwIfNoEntry: false });
+      return st ? { kind: st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other', size: st.size, mode: st.mode & 0o7777 } : null;
+    } } };
+  installVcPathIdentities(EdHost.files, Ed, L);
+  const head = path.join(admin, 'HEAD'), branch = git(repo, 'symbolic-ref', 'HEAD').trim();
+  const oid = git(repo, 'rev-parse', 'HEAD').trim(), ref = path.join(main, '.git', branch);
+  const branchHead = fs.readFileSync(head), pointer = fs.readFileSync(gitfile), refBytes = fs.readFileSync(ref);
+  for (const change of ['missing group receipt', 'extra entry', 'wrong blob', 'published bytes', 'selected file', 'symbolic HEAD', 'branch tip', 'gitfile'] as const) {
+    await t.test(change, async () => {
+      const r = await Ed.openWorktreeRepo(repo, 'git', (close: () => void) => t.after(close));
+      const revision = await Ed.worktreeIndexRevision(r);
+      const token = Ed.issueWorktreeApply({ operation: 'stage', repo: r, origin: Ed.E.current, frame: Ed.E.implicit,
+        win: Ed.E.sel, path: 'a', revision, diffRevision: '', file, hunk: 0, patch: () => patch, check() {}, async verify() {} });
+      let candidate: string | null = null, reached = false;
+      proc.spawn = (args, opts, on) => spawn(args, opts, (kind, data) => {
+        if (kind === 'exit' && candidate && args.includes('--cached') && args.includes('apply') && typeof data !== 'string') {
+          if (change === 'extra entry' || change === 'wrong blob') { fs.writeFileSync(candidate, change === 'extra entry' ? extra : unchanged); reached = true; }
+          if (change === 'missing group receipt') { data = { ...data }; delete data.groupComplete; reached = true; }
+        }
+        on(kind, data);
+      });
+      proc.gitIndex = async (...args: Parameters<typeof io>) => {
+        if (args[0] === 'install') {
+          if (change === 'published bytes') { fs.writeFileSync(args[1], unchanged); reached = true; }
+          if (change === 'selected file') { fs.writeFileSync(a, 'later\n'); reached = true; }
+          if (change === 'symbolic HEAD') { fs.writeFileSync(head, oid + '\n'); reached = true; }
+          if (change === 'branch tip') { fs.writeFileSync(ref, earlier); reached = true; }
+          if (change === 'gitfile') { fs.writeFileSync(gitfile, 'gitdir: changed\n'); reached = true; }
+        }
+        const result = await io(...args); if (args[0] === 'prepare') candidate = result; return result;
+      };
+      try {
+        const outcome = await Ed.callWithEditorIO(L.intern('worktree-apply!'), [token, [L.intern('stage')], true]).then(() => 'installed', () => 'refused');
+        assert.ok(reached, 'exercised the requested boundary');
+        assert.equal(outcome, 'refused'); assert.deepEqual(fs.readFileSync(index), unchanged);
+        assert.equal(fs.existsSync(index + '.lock'), false);
+      } finally {
+        proc.spawn = spawn; proc.gitIndex = io;
+        fs.writeFileSync(a, 'after\n'); fs.writeFileSync(head, branchHead); fs.writeFileSync(ref, refBytes);
+        fs.writeFileSync(gitfile, pointer); fs.writeFileSync(index, unchanged);
+      }
+    });
+  }
 });

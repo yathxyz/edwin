@@ -82,13 +82,16 @@ const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt)
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 /* The command done: a message said since MARK, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
-const done = async (mark: number) => { await until(() => Ed.getBuffer('*Messages*').text.length > mark && !proc.running().length, 'the command\'s message'); };
+const done = async (mark: number) => {
+  await until(() => Ed.getBuffer('*Messages*').text.length > mark && !proc.running().length, 'the command\'s message');
+  await Ed.vcDisplayCheck(E.current);
+};
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
 const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'check-ref-format', 'ls-tree', 'ls-files', 'grep']);
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
-  if (a[0] !== 'git') return [];
+  if (path.basename(a[0]) !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
   if (READS.has(sub)) return [];
   return [sub];
@@ -464,7 +467,7 @@ test('O h names the untracked files a hard reset overwrites where a file and a d
   assert.deepEqual(porcelain(work), []);
 });
 
-test('O h names whole a nested repository, and a directory whose name is not UTF-8, that a hard reset overwrites', async () => {
+test('O h names nested repositories and distinguishes raw pathname bytes from a UTF-8 replacement character', async () => {
   const start = rev(work, 'HEAD');
   const ask = async (to: string, tail: string) => {
     await status();
@@ -473,11 +476,13 @@ test('O h names whole a nested repository, and a directory whose name is not UTF
     await keys('O h');
     await asked('Hard reset main to (HEAD): ');
     await answer(to);
-    await question(`Hard reset main to ${short(work, to)} dir, discarding every uncommitted change to tracked files${tail}?`);
+    await until(() => !!E.prompt, 'the hard-reset question');
+    const prompt = E.prompt;
     await keys('n');
     await done(m);
     assert.equal(lastMessage(), 'Nothing reset');
     assert.deepEqual(writes(n), []);
+    assert.equal(prompt, `Hard reset main to ${short(work, to)} dir, discarding every uncommitted change to tracked files${tail}? (y or n) `);
   };
   /* the target tracks sub/file; sub/ is now a repository of its own, which ls-files lists as a directory and
      never looks into, holding an untracked sub/file the reset overwrites */
@@ -490,17 +495,23 @@ test('O h names whole a nested repository, and a directory whose name is not UTF
   await ask(dir, ', and overwriting the untracked directory sub/');
   assert.equal(read(path.join(work, 'sub', 'file')), 'precious\n');
   git(work, 'reset', '-q', '--hard', start); fs.rmSync(path.join(work, 'sub'), { recursive: true, force: true });
-  /* the target tracks a file in a directory named by a byte that is not UTF-8 (read as U+FFFD, a name git would
-     not know again); the directory, wholly untracked, is named whole */
-  const bad = Buffer.concat([Buffer.from(work + path.sep), Buffer.from([0xff])]), badFile = Buffer.concat([bad, Buffer.from('/p')]);
-  fs.mkdirSync(bad); fs.writeFileSync(badFile, 'f\n');
+  /* The valid UTF-8 directory can be queried by its exact name. On Unix, two other
+     directories have names that cannot be passed as UTF-8 arguments. */
+  const dirs = [Buffer.from('�'), ...(process.platform === 'win32' ? [] : [Buffer.of(0xfe), Buffer.of(0xff)])]
+    .map(name => Buffer.concat([Buffer.from(work + path.sep), name]));
+  const files = dirs.map(d => Buffer.concat([d, Buffer.from('/p')]));
+  for (const [i, d] of dirs.entries()) { fs.mkdirSync(d); fs.writeFileSync(files[i], 'f\n'); }
   git(work, 'add', '-A'); git(work, 'commit', '-q', '-m', 'dir');
   const bytes = rev(work, 'HEAD');
   git(work, 'read-tree', 'HEAD~1'); git(work, 'commit', '-q', '-m', 'none');   // the index without it, the file left in the work tree
-  fs.writeFileSync(badFile, 'precious\n');
-  await ask(bytes, ', and overwriting the untracked directory �/');
-  assert.equal(fs.readFileSync(badFile, 'utf8'), 'precious\n');
-  git(work, 'reset', '-q', '--hard', start); fs.rmSync(bad, { recursive: true, force: true });
+  for (const f of files) fs.writeFileSync(f, 'precious\n');
+  try {
+    await ask(bytes, dirs.length === 1 ? ', and overwriting the untracked file �/p' : ', and overwriting 3 untracked files �/p, \\xfe/, \\xff/');
+    for (const f of files) assert.equal(fs.readFileSync(f, 'utf8'), 'precious\n');
+  } finally {
+    git(work, 'reset', '-q', '--hard', start);
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
   assert.deepEqual(porcelain(work), []);
 });
 

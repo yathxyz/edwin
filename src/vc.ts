@@ -158,8 +158,8 @@ const HOOK_EVENTS = [...SEQ_HOOKS, ...WRITE_HOOKS, 'pre-push', 'fsmonitor-watchm
   'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit'];
 /* The sequenced operations whose commits may take the message Git has prepared (keepMessage). */
 const GIT_SEQUENCER = new Set(['merge', 'rebase', 'cherry-pick', 'revert']);
-/* Writes may need repository drivers; dropping a clean, smudge or merge driver can silently change what is
-   written. Require project trust rather than substituting raw content. Reads neutralize repository drivers. */
+/* File/index actions cannot run drivers, even for trusted projects: decline conversions needing
+   an external filter. Independent commit/sequencer and transport commands retain their grants. */
 const GIT_WRITE = new Set([...GIT_HOOKED, 'add', 'apply', 'bisect', 'branch', 'checkout', 'checkout-index', 'clean', 'clone',
   'commit-tree', 'fetch', 'gc', 'hash-object', 'init', 'ls-remote', 'maintenance', 'merge-file', 'mv', 'notes', 'pack-refs',
   'pull', 'read-tree', 'reflog', 'remote', 'repack', 'reset', 'restore', 'rm', 'stash', 'submodule', 'switch',
@@ -201,7 +201,6 @@ const GIT_AFTER: Record<string, string[]> = {
 /* The keys that name a signature program (gpg.program is gpg.openpgp.program's other name), by the format
    each is for, and the program git runs for a format no configuration names one for. */
 const GPG_KEYS: Record<string, string> = { 'gpg.program': 'openpgp', 'gpg.openpgp.program': 'openpgp', 'gpg.ssh.program': 'ssh', 'gpg.x509.program': 'x509' };
-const GPG_DEFAULT: Record<string, string> = { openpgp: 'gpg', ssh: 'ssh-keygen', x509: 'gpgsm' };
 /* Before every git subcommand: no pager, no fsmonitor hook, no external diff. git's safe.directory check is
    left as it is: a repository it refuses as unsafe stays refused. */
 const GIT_BASE = ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'diff.external='];
@@ -225,11 +224,23 @@ const ENV: Record<VcTool, Record<string, string | null>> = {
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'false', GIT_SEQUENCE_EDITOR: 'false', GIT_PAGER: 'cat',
     GIT_DIR: null, GIT_WORK_TREE: null, GIT_COMMON_DIR: null, GIT_INDEX_FILE: null, GIT_OBJECT_DIRECTORY: null,
     GIT_NAMESPACE: null, GIT_QUARANTINE_PATH: null, GIT_CONFIG: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
+    GIT_LITERAL_PATHSPECS: null, GIT_GLOB_PATHSPECS: null, GIT_NOGLOB_PATHSPECS: null, GIT_ICASE_PATHSPECS: null,
   },
   jj: { JJ_EDITOR: 'false', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'false' },
 };
 /* An empty GIT_ASKPASS takes precedence over either Git config or SSH_ASKPASS without starting a program. */
 const NO_ASKPASS = { GIT_ASKPASS: '', SSH_ASKPASS: '', SSH_ASKPASS_REQUIRE: 'never' };
+// View children start empty, even when the editor was launched from a project shell. Neither
+// PATH nor Git's additional command search path includes a directory. GIT_CONFIG_GLOBAL/SYSTEM
+// are documented replacements; GIT_CONFIG alone does not isolate a repository's config.
+const VIEW_ENV = { LC_ALL: 'C', PATH: '/dev/null', HOME: '/dev/null', XDG_CONFIG_HOME: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+  GIT_NO_REPLACE_OBJECTS: '1', GIT_EXEC_PATH: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+  GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'false', GIT_SEQUENCE_EDITOR: 'false', GIT_PAGER: 'cat' };
+function fixedProgram(tool: VcTool): string {
+  const path = Ed.host.proc?.vcProgram?.(tool);
+  return path?.startsWith('/') ? path : signal('process-error', `No installed absolute ${tool} executable for a worktree operation`);
+}
 
 const parentOf = (p: string) => p.slice(0, p.lastIndexOf('/')) || '/';
 const inDir = (d: string, name: string) => (d === '/' ? '/' : d + '/') + name;
@@ -317,7 +328,7 @@ function progressLog() {
    output (the first ERR_KEPT characters; with PROGRESS, all of it as it comes) and how it ended. The exit rejects with user-error when git refuses
    the repository as unsafe (safe.directory): that is shown as it is, never retried. */
 /* (WRAP: what starts ARGV, left out of the log) */
-function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | null>, opts: VcRunOptions, wrap: string[] = []): EdProc {
+function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | null>, opts: VcRunOptions, wrap: string[] = [], isolated = false): EdProc {
   const { onErr, onOut, progress, ...rest } = opts;
   const scope = Vc.worktreeScopeOf?.(r);
   let err = '';
@@ -328,8 +339,9 @@ function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | nul
     const ceiling = parentOf(r.root);
     if (!ceiling.includes(':')) env = { ...env, GIT_CEILING_DIRECTORIES: ceiling };
   }
-  const p = Ed.proc.spawn([...wrap, ...argv], {
-    ...rest, ...(scope ? { cwdHandle: scope.cwd.id } : { cwd: r.root }), env,
+  const launch = isolated ? [fixedProgram(argv[0] as VcTool), ...argv.slice(1)] : [...wrap, ...argv];
+  const p = Ed.proc.spawn(launch, {
+    ...rest, ...(isolated && { clearEnv: true }), ...(scope ? { cwdHandle: scope.cwd.id } : { cwd: r.root }), env,
     onOut: onOut && (s => { if (!scope?.closed) onOut(s); }),
     onErr: s => {
       if (scope?.closed) return;
@@ -359,8 +371,14 @@ function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | nul
    fail closed: a timed-out, truncated or incomplete listing is not an empty result. */
 async function gitProbe(r: VcRepo, args: string[], what: string, env = ENV.git, allowNone = false): Promise<string> {
   const out: string[] = [];
-  const p = spawnLogged(r, ['git', ...GIT_BASE, ...args], env,
-    { timeout: 5000, maxBytes: 1024 * 1024, onOut: s => { out.push(s); } });
+  // Only the pure discovery/config builtins consume the ordinary protected config, so Git
+  // applies its own ownership and safe.directory rules. Never inherit a GIT_* or loader setting.
+  const home = Ed.host.dirs?.home ?? Ed.host.proc?.environment?.('HOME');
+  const xdg = Ed.host.proc?.environment?.('XDG_CONFIG_HOME');
+  const probeEnv = { ...env, PATH: '/dev/null', GIT_EXEC_PATH: '/dev/null', ...(home?.startsWith('/') && { HOME: home }),
+    ...(xdg?.startsWith('/') && { XDG_CONFIG_HOME: xdg }) };
+  const p = spawnLogged(r, ['git', ...GIT_BASE, ...args], probeEnv,
+    { timeout: 5000, maxBytes: 1024 * 1024, onOut: s => { out.push(s); } }, [], true);
   p.closeStdin();
   const x = await p.exit;
   if (x.timedOut || x.truncated || x.stdoutComplete === false || x.error || x.signal ||
@@ -369,7 +387,7 @@ async function gitProbe(r: VcRepo, args: string[], what: string, env = ENV.git, 
   return out.join('');
 }
 
-interface GitSetting { key: string; value: string; local: boolean }
+interface GitSetting { key: string; value: string; implicit: boolean; local: boolean }
 async function gitConfig(r: VcRepo, pattern: string, what: string, pin: string[] = [], env = ENV.git): Promise<GitSetting[]> {
   const text = await gitProbe(r, [...pin, '-c', 'core.hooksPath=/dev/null', 'config', '--show-scope', '--null', '--get-regexp', pattern],
     `list ${what}`, env, true);
@@ -380,7 +398,7 @@ async function gitConfig(r: VcRepo, pattern: string, what: string, pin: string[]
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const scope = parts[i], item = parts[i + 1], nl = item.indexOf('\n');
     settings.push({ key: nl < 0 ? item : item.slice(0, nl), value: nl < 0 ? '' : item.slice(nl + 1),
-      local: scope === 'local' || scope === 'worktree' });
+      implicit: nl < 0, local: scope === 'local' || scope === 'worktree' });
   }
   return settings;
 }
@@ -389,19 +407,32 @@ const NO_HOOK_SETTINGS: [string, string][] = [['core.hooksPath', '/dev/null'],
   ...HOOK_EVENTS.map((n): [string, string] => [`hook.${n}.enabled`, 'false'])];
 const NO_HOOKS = NO_HOOK_SETTINGS.flatMap(([key, value]) => ['-c', `${key}=${value}`]);
 
-interface GitPlace { root: string; gitDir: string; commonDir: string; hooks: string }
-async function gitPlace(r: VcRepo): Promise<GitPlace> {
+interface GitPlace { root: string; gitDir: string; commonDir: string; hooks: string; object: string; refs: string; data?: Promise<string> }
+async function gitPlace(r: VcRepo, read = false): Promise<GitPlace> {
   const root = Vc.worktreeScopeOf?.(r) ? r.root : onDisk(r.root);
-  const mismatch = () => signal('user-error', `Git's effective worktree does not match ${r.root}; not written`);
+  const mismatch = () => signal('user-error', `Git's effective worktree does not match ${r.root}`);
   if (!Ed.host.files || /[\r\n]/.test(root) || !entryOf(inDir(root, '.git'))) mismatch();
   /* Use ordinary discovery for this probe: supplying --git-dir would bypass Git's safe.directory check. */
   const discovery = root === r.root ? r : { vcs: r.vcs, root };
-  const out = await gitProbe(discovery, ['--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
-    '--is-inside-work-tree', '--show-toplevel', '--absolute-git-dir', '--git-common-dir', '--git-path', 'hooks'], 'identify the worktree');
-  const fields = out.split('\n'), [inside, top, gitDir, commonDir, hooks] = fields;
-  if (fields.length !== 6 || fields[5] !== '' || inside !== 'true' ||
+  const out = await gitProbe(discovery, [...(read ? ['-c', 'core.hooksPath=/dev/null'] : []), '--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
+    '--is-inside-work-tree', '--show-toplevel', '--absolute-git-dir', '--git-common-dir', '--git-path', 'hooks',
+    '--show-object-format', '--show-ref-format'], 'identify the worktree');
+  const fields = out.split('\n'), [inside, top, gitDir, commonDir, hooks, object, refs] = fields;
+  if (fields.length !== 8 || fields[7] !== '' || inside !== 'true' ||
       ![top, gitDir, commonDir, hooks].every(p => p.startsWith('/') && !p.includes('\r')) || onDisk(top) !== root) mismatch();
-  return { root, gitDir: onDisk(gitDir), commonDir: onDisk(commonDir), hooks };
+  const admin = onDisk(gitDir), common = onDisk(commonDir), scope = Vc.worktreeScopeOf?.(r);
+  if (scope && (admin !== scope.gitDir || common !== scope.commonDir)) mismatch();
+  if (!scope) {
+    const marker = inDir(root, '.git'), e = entryOf(marker);
+    if (isDirEntry(e)) { if (onDisk(marker) !== admin) mismatch(); }
+    else {
+      const file = onDisk(marker), files = Ed.host.files!, bytes = files.readRegularBytes?.(file, 4096);
+      const text = bytes ? files.pathFromBytes?.(bytes) : files.readRegular?.(file, 4096);
+      const target = text && /^gitdir: ([^\0\r\n]+)(?:\r?\n)?$/.exec(text)?.[1];
+      if (!target || onDisk(target.startsWith('/') ? target : inDir(root, target)) !== admin) mismatch();
+    }
+  }
+  return { root, gitDir: admin, commonDir: common, hooks, object, refs };
 }
 
 /* The project must be allowed to run its own commands before a write can use its drivers or hooks.
@@ -434,69 +465,57 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
   return true;
 }
 
-/* The `-c` settings a read command runs with, so that nothing the repository's own configuration (local and
-   worktree scopes, the files they include) names runs: each filter and merge driver it declares emptied (git
-   then fails to run the empty command, `cannot run : No such file`, and goes on), and each signature program it
-   names set back to the user's (global, system or command scope; git's default when they name none). The user's
-   own drivers (git-lfs) stay. The mailmap.file it names, a file blame and log read (a FIFO there hangs them),
-   is set back to the user's too (none when they name none). */
-async function repoOverrides(r: VcRepo): Promise<string[]> {
-  const scope = Vc.worktreeScopeOf?.(r);
-  const keys = '^(filter|merge|diff|gpg|mailmap|hook)\\.';
-  const settings = await gitConfig(r, scope ? keys + '|^core\\.worktree$' : keys, 'read drivers and signature programs');
-  const filters = new Set<string>(), merges = new Set<string>(), diffs = new Set<string>(), repoGpg = new Set<string>(), userGpg: Record<string, string> = {};
-  let repoMailmap = false, userMailmap = '';
-  for (const { key, value, local: ofRepo } of settings) {
-    const format = GPG_KEYS[key];
-    if (format) {
-      if (ofRepo) repoGpg.add(format);
-      else userGpg[format] = value;   // the last one is git's
-      continue;
+// Only declarative settings used to interpret tracked data and display upstream/remote names
+// cross into the private config. Never forward includes, command names, helper-specific
+// subsections or extension switches that could cause another config file to be opened.
+const DATA_KEYS = '^(core\\.(filemode|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)|log\\.diffmerges|branch\\..+\\.(remote|merge|pushremote)|remote\\..+\\.(url|pushurl|fetch)|url\\..+\\.(insteadof|pushinsteadof))$';
+const DATA_KEY = new RegExp(DATA_KEYS);
+// Keep real local scope: e.g. remote get-url does not recognize command-scope URLs as
+// configured remotes. Only DATA_KEY-matched keys enter this encoder. Section and variable
+// names are fixed by the allowlist; arbitrary subsection names and values are quoted.
+const gitQuote = (s: string) => '"' + s.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\n').replace(/\t/g, '\\t').replace(/\x08/g, '\\b') + '"';
+function gitDataLine(key: string, value: string, implicit: boolean): string {
+  const first = key.indexOf('.'), last = key.lastIndexOf('.');
+  if (/[\x00-\x1f\x7f]/.test(key) || /[\x00-\x07\x0b-\x1f\x7f]/.test(value)) signal('user-error', 'Unsupported control byte in Git data configuration');
+  const section = key.slice(0, first) + (first === last ? '' : ' ' + gitQuote(key.slice(first + 1, last)));
+  return `[${section}]\n${key.slice(last + 1)}${implicit ? '' : ' = ' + gitQuote(value)}\n`;
+}
+function viewSettings(r: VcRepo, git: GitPlace, write: boolean) {
+  const keys = DATA_KEYS + '|^extensions\\.' + (write ? '|^filter\\..+\\.(clean|smudge|process|required)$' : '');
+  return git.data ??= gitConfig(r, keys, 'repository data settings', [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`],
+    { ...ENV.git, GIT_COMMON_DIR: git.commonDir }).then(settings => {
+    let data = '';
+    const home = Ed.host.dirs?.home ?? Ed.host.proc?.environment?.('HOME');
+    const xdg = Ed.host.proc?.environment?.('XDG_CONFIG_HOME') || (home && inDir(home, '.config'));
+    // The closed HOME must not turn a globally ignored file into a deletion candidate or
+    // change built-in end-of-line conversions. Attributes and excludes are data, not config.
+    if (xdg?.startsWith('/')) data = gitDataLine('core.excludesfile', inDir(xdg, 'git/ignore'), false) +
+      gitDataLine('core.attributesfile', inDir(xdg, 'git/attributes'), false);
+    for (const { key, value, implicit } of settings) {
+      if (DATA_KEY.test(key)) {
+        const path = key === 'core.excludesfile' || key === 'core.attributesfile';
+        if (path && value.startsWith('~/') && !home?.startsWith('/')) signal('user-error', 'Unknown home for a Git data file');
+        data += gitDataLine(key, path && value.startsWith('~/') ? inDir(home!, value.slice(2)) : value, implicit);
+      } else if (/^extensions\.(objectformat|refstorage|worktreeconfig|relativeworktrees|partialclone|preciousobjects)$/.test(key)) continue;
+      else if (key.startsWith('filter.') && write) {
+        if (key.endsWith('.required') ? !/^(?:false|no|off|0)$/i.test(value) : !!value)
+          signal('user-error', 'This file action cannot run a configured filter; no raw content was written');
+      } else signal('user-error', 'Unsupported Git repository extension or configuration key for an isolated worktree');
     }
-    if (key === 'mailmap.file') {
-      if (ofRepo) repoMailmap = true;
-      else userMailmap = value;
-      continue;
-    }
-    /* A driver's keys have three parts (filter.NAME.clean, merge.NAME.driver, diff.NAME.textconv); merge's and
-       diff's own settings (merge.conflictStyle, diff.external) two. */
-    const m = /^(filter|merge|diff)\.(.+)\.[^.]+$/s.exec(key);
-    if (!ofRepo || !m) continue;
-    /* `-c` takes the key up to the first '=': a name holding one could not be emptied. */
-    if (/[=\n]/.test(m[2])) signal('user-error', `${r.root} declares a ${m[1]} driver whose name git -c cannot name: see ${LOG}`);
-    (m[1] === 'filter' ? filters : m[1] === 'merge' ? merges : diffs).add(m[2]);
-  }
-  const c: string[] = [];
-  for (const n of filters) c.push('-c', `filter.${n}.clean=`, '-c', `filter.${n}.smudge=`, '-c', `filter.${n}.process=`, '-c', `filter.${n}.required=false`);
-  for (const n of merges) c.push('-c', `merge.${n}.driver=`);
-  /* A diff driver's programs too: `status -v` prints a diff and takes no --no-textconv. Emptied, git refuses
-     to run the empty program, so such a read fails (exit 128) and runs nothing. */
-  for (const n of diffs) c.push('-c', `diff.${n}.textconv=`, '-c', `diff.${n}.command=`);
-  for (const [key, format] of Object.entries(GPG_KEYS))
-    if (repoGpg.has(format)) c.push('-c', `${key}=${userGpg[format] ?? GPG_DEFAULT[format]}`);
-  if (repoMailmap) c.push('-c', `mailmap.file=${userMailmap}`);
-  if (settings.some(({ key }) => key.startsWith('hook.'))) c.push(...NO_HOOKS.slice(2));
-  if (scope?.gitDir) {
-    const claim = settings.findLast(s => s.key === 'core.worktree');
-    if (claim && (!claim.value || onDisk(claim.value.startsWith('/') ? claim.value : inDir(scope.gitDir, claim.value)) !== r.root))
-      signal('user-error', `Git's effective worktree does not match ${r.root}; not read`);
-    // Keep ordinary .git discovery (and Git's safe.directory refusal), but don't let a changed
-    // core.worktree redirect the read after the configuration probe.
-    c.push('-c', `core.worktree=${r.root}`);
-  }
-  return c;
+    return data;
+  });
 }
 
 // Reads issued together by one pinned source (e.g. the staged and unstaged diff)
 // take the same configuration snapshot. Evict before the next microtask, not
 // after the child exits: even a still-running probe is not a cache for a later
 // request. Distinct scopes never share a child, cancellation, or authority.
-const readBatch = new WeakMap<VcRepo, Promise<string[]>>();
-function readOverrides(r: VcRepo, pinned: boolean) {
-  if (!pinned) return repoOverrides(r);
+const readBatch = new WeakMap<VcRepo, Promise<GitPlace>>();
+function readPlace(r: VcRepo, pinned: boolean) {
+  if (!pinned) return gitPlace(r, true);
   const pending = readBatch.get(r);
   if (pending) return pending;
-  const p = repoOverrides(r);
+  const p = gitPlace(r, true);
   readBatch.set(r, p);
   queueMicrotask(() => readBatch.delete(r));
   return p;
@@ -649,6 +668,122 @@ function jjAdopts(r: VcRepo): string | null {
   return null;
 }
 
+type JjIdentity = [repoId: string | null, repoDir: string, workspaceId: string | null, workspaceDir: string];
+function jjIdentity(r: VcRepo): JjIdentity {
+  Vc.worktreeScopeOf?.(r)?.check();
+  const files = Ed.host.files, repoDir = jjRepoDir(r), workspaceDir = onDisk(inDir(r.root, '.jj'));
+  if (!files?.tree) return signal('process-error', 'Cannot verify jj configuration directories');
+  const id = (dir: string, name: string) => {
+    const path = inDir(dir, name);
+    if (!dir.startsWith('/') || path.length > 4096 || dir.startsWith('/ssh:') || H.remoteFiles?.isPath(dir))
+      return signal('process-error', 'Invalid local jj configuration directory');
+    const value = files.readRegular(path, 20); // bounded regular file, no final symlink
+    if (value === null || value.length === 20 && /^[0-9a-f]+$/.test(value)) return value;
+    return signal('process-error', `Invalid jj configuration identity: ${path}`);
+  };
+  return [id(repoDir, 'config-id'), repoDir, id(workspaceDir, 'workspace-config-id'), workspaceDir];
+}
+
+// Old jj reads repo-local settings directly. Only launch a version with the external
+// repo/workspace-config store; /dev/null as XDG_CONFIG_HOME cannot receive a migration.
+let checkedJjProgram: string | null = null;
+async function checkedJj() {
+  const jj = fixedProgram('jj');
+  if (jj === checkedJjProgram) return;
+  const x = await Ed.proc.run([jj, '--version'], { cwd: '/', clearEnv: true, env: { ...VIEW_ENV, JJ_CONFIG: '' }, timeout: 3000, maxBytes: 4096 });
+  const m = /^jj 0\.(\d+)\.\d+(?:[-+][\w.+-]+)?\s*$/.exec(x.out);
+  if (x.code !== 0 || x.error || x.signal || x.truncated || x.timedOut || x.stdoutComplete === false || !m || +m[1] < 45)
+    signal('process-error', 'Worktree views require jj 0.45 or newer with external workspace configuration');
+  checkedJjProgram = jj;
+}
+
+// Copy and parse declarative *user* policy separately. Neither the live source path nor this
+// TOML is given to a repository command. In particular even an authorized config may not
+// redefine commit_id(), a template, an executable, or one of Edwin's subcommands.
+async function jjLocalPolicy(r: VcRepo, ids: JjIdentity): Promise<string[]> {
+  const files = Ed.host.files!, proc = Ed.host.proc!, tree = files.tree!;
+  const unsupported = (what: string): never => signal('user-error', `Cannot preserve ${what} in an isolated jj operation; use jj in a terminal`);
+  const home = Ed.host.dirs?.home ?? proc.environment?.('HOME');
+  const xdg = proc.environment?.('XDG_CONFIG_HOME') || (home && inDir(home, '.config'));
+  if (!home?.startsWith('/') || !xdg?.startsWith('/')) return unsupported('the jj configuration root');
+  const configs: string[] = [], selected = new Map<string, string>(), root = onDisk(r.root);
+  const add = (file: string) => {
+    if (configs.length >= 32) unsupported('more than 32 jj configuration files');
+    const real = onDisk(file);
+    if (real === root || real.startsWith(inDir(root, '')) || real !== file) unsupported('repository-local or linked jj policy');
+    configs.push(file);
+  };
+  const layer = (dir: string) => {
+    add(inDir(dir, 'config.toml'));
+    const parts = inDir(dir, 'conf.d');
+    if (tree.entry(parts)) {
+      if (onDisk(parts) !== parts || !tree.names) unsupported('the jj configuration directory');
+      const entries = tree.names(parts, 33);
+      if (entries.length > 32) unsupported('a large jj configuration directory');
+      for (const n of entries.sort()) if (n.endsWith('.toml') && !n.includes('/')) add(inDir(parts, n));
+    }
+  };
+  const override = proc.environment?.('JJ_CONFIG');
+  if (override) unsupported('a custom JJ_CONFIG search path');
+  if (override == null) { layer('/etc/jj'); add(inDir(home, '.jjconfig.toml')); layer(inDir(xdg, 'jj')); }
+  // An ID in a checkout can name another repo's authorized config. Only use that external
+  // file when jj's own metadata pairs the ID with this canonical admin directory.
+  for (const [kind, id, dir] of [['repos', ids[0], ids[1]], ['workspaces', ids[2], ids[3]]] as const) {
+    if (!id) continue;
+    const base = inDir(xdg, `jj/${kind}/${id}`), conf = inDir(base, 'config.toml');
+    if (!tree.entry(conf)) continue;
+    const meta = inDir(base, 'metadata.binpb');
+    if (onDisk(meta) !== meta) unsupported('a linked jj registration');
+    const bytes = files.readRegularBytes?.(meta, 4100);
+    if (bytes && files.pathFromBytes) {
+      const header = (bytes[1] & 128) === 0 ? 2 : 3;
+      if (bytes[0] !== 10 || bytes.length < header || (bytes[1] & 127) + (header === 3 ? 128 * bytes[2] : 0) !== bytes.length - header ||
+          files.pathFromBytes(bytes.subarray(header)) !== dir) unsupported('an unauthenticated jj registration');
+    } else {
+      // Text-only hosts can verify the exact single-byte length prefix for ASCII paths.
+      if (!/^[\x20-\x7e]{1,127}$/.test(dir) || files.readRegular(meta, 4100) !== '\n' + String.fromCharCode(dir.length) + dir)
+        unsupported('an unauthenticated jj registration');
+    }
+    add(conf);
+  }
+  for (const file of configs) {
+    const text = files.readRegular(file, 262144);
+    if (!text) continue;
+    // Outside a repository jj wouldn't evaluate repo-conditional policy in its real context.
+    // Reject even escaped spellings rather than trying to interpret TOML here.
+    if (/--(?:scope|when)|\\[uU]/.test(text)) unsupported('conditional jj configuration');
+    if (tree.entry('/.jj')) unsupported('a repository at the filesystem root');
+    const copy = proc.jjTomlCopy?.(text);
+    if (!copy) return unsupported('a private copy of jj configuration');
+    try {
+      const x = await Ed.proc.run([fixedProgram('jj'), '--no-pager', '--color=never', '--ignore-working-copy', 'config', 'list', '--user',
+        '-T', 'self.name().escape_json() ++ "\\t" ++ self.value().as_string().escape_json() ++ "\\n"'], {
+        cwd: '/', clearEnv: true, env: { ...VIEW_ENV, JJ_CONFIG: inDir(copy.path, 'config.toml') }, timeout: 5000, maxBytes: 1048576,
+      });
+      if (x.code !== 0 || x.error || x.signal || x.truncated || x.timedOut || x.stdoutComplete === false) unsupported('jj configuration');
+      for (const row of x.out.split('\n')) {
+        if (!row) continue;
+        const tab = row.indexOf('\t');
+        if (tab < 1) unsupported('jj configuration');
+        const k: string = JSON.parse(row.slice(0, tab));
+        if (/^(user\.(name|email)|revset-aliases\."(immutable_heads|trunk)\(\)")$/.test(k)) {
+          const value: unknown = JSON.parse(row.slice(tab + 1));
+          if (typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)) return unsupported(k);
+          selected.set(k, value);
+        } else if (/^(revsets|revset-aliases|signing|snapshot)\./.test(k)) unsupported(k);
+      }
+    } finally { copy.close(); }
+  }
+  for (const [k, key] of [['JJ_USER', 'user.name'], ['JJ_EMAIL', 'user.email']]) {
+    const value = proc.environment?.(k);
+    if (value) {
+      if (/[\x00-\x1f\x7f]/.test(value)) unsupported(key);
+      selected.set(key, value);
+    }
+  }
+  return [...selected].flatMap(([k, v]) => ['--config', `${k}=${JSON.stringify(v)}`]);
+}
+
 function checkStart(r: VcRepo, args: string[]) {
   /* Before anything that waits: under the image's replay (and in a web frame, and in edwind) nothing starts. */
   const why = Ed.proc.refusal();
@@ -740,7 +875,7 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    Ed.proc.spawn gives it, its argv and environment fixed here. A jj repository that brings settings of its own
    is refused. */
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Promise<EdProc> {
-  const { keepMessage, beforeWrite, checkedIndex, literalPaths, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
@@ -749,10 +884,16 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
   if (checkedIndex && (!scope?.gitDir || r.vcs !== 'git' || args[0] !== 'apply' ||
       args.includes('--') || !args.includes('--cached') || checkedIndex.dir !== scope.gitDir))
     signal('process-error', 'A checked index is only for git apply --cached on its pinned worktree');
+  if (proofIndex !== undefined && (!scope?.gitDir || r.vcs !== 'git' ||
+      args.join('\0') !== 'ls-files\0--stage\0-v\0-z\0--debug'))
+    signal('process-error', 'A sealed index is only for the fixed index proof read');
   if (opts.edit && (r.vcs !== 'git' || args[0] !== 'rebase')) signal('process-error', 'Vc gives an editor to git rebase alone');
   args = args.slice();
   let argv: string[], env = ENV[r.vcs];
   let trustedWrite = false;
+  let binding: EdGitWriteBinding | undefined;
+  let isolated = false, viewPlace: GitPlace | undefined, gitData = '';
+  let jjId: JjIdentity | undefined;
   if (r.vcs === 'jj') {
     const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]);
     if (transport && !scope) r = { vcs: 'jj', root: onDisk(r.root) };
@@ -763,7 +904,22 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
       env = { ...env, ...policy.env };
       trustedWrite = policy.trusted;
     }
-    argv = ['jj', ...JJ_BASE, ...args];
+    isolated = !transport;
+    let jjPolicy: string[] = [];
+    if (isolated) {
+      await checkedJj();
+      jjId = jjIdentity(r);
+      // Skipping a snapshot does not make a rewrite read-only. Only actual view commands
+      // can use the purely historical mode without interpreting immutable/identity policy.
+      const read = ['log', 'status', 'diff', 'show', 'file', 'root'].includes(args[0]) ||
+        ['op', 'operation'].includes(args[0]) && ['log', 'show'].includes(args[1]) ||
+        ['workspace', 'bookmark'].includes(args[0]) && args[1] === 'list' ||
+        args[0] === 'git' && args[1] === 'remote' && args[2] === 'list';
+      if (!read || !args.includes('--ignore-working-copy') || args.some(a => /\b(?:immutable|trunk)\b/.test(a)))
+        jjPolicy = await jjLocalPolicy(r, jjId);
+      env = { ...VIEW_ENV, JJ_CONFIG: '', JJ_EDITOR: 'false' };
+    }
+    argv = ['jj', ...JJ_BASE, ...(isolated ? ['--repository', r.root, '--config', 'git.subprocess-path="/dev/null"', ...jjPolicy] : []), ...args];
   } else {
     /* git runs a builtin by its name; any other name it looks up as alias.NAME, a shell command when it starts
        with `!`, so the repository's alias under the subcommand's name is emptied (git then refuses the name:
@@ -772,21 +928,22 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
     if (literalPaths) pre.push('--literal-pathspecs');
     const write = gitWrite(args);
     if (!write) {
-      pre.push('-c', 'core.hooksPath=/dev/null');
-      /* (a git too old to know --no-lazy-fetch refuses it, and so runs nothing) */
-      pre.splice(1, 0, '--no-lazy-fetch');
-      // POSIX Git has no escape for ':' in a discovery ceiling. Verify the worktree explicitly there.
-      if (scope && parentOf(r.root).includes(':') && (await gitPlace(r)).gitDir !== scope.gitDir)
-        signal('user-error', `Git's effective repository does not match ${r.root}; not read`);
-      pre.push('-c', 'protocol.allow=never', '-c', 'log.showSignature=false', ...await readOverrides(r, !!scope));
+      viewPlace = await readPlace(r, !!scope);
+      pre.splice(1, 0, '--no-lazy-fetch', `--git-dir=${viewPlace.gitDir}`, `--work-tree=${viewPlace.root}`);
+      pre.push('-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'log.showSignature=false');
     } else {
       const git = await gitPlace(r);
       if (git.root !== r.root) r = { vcs: 'git', root: git.root };
-      if (scope && git.gitDir !== scope.gitDir) signal('user-error', 'Git worktree administration directory changed; not written');
+      binding = Ed.worktreeWriteBinding(r, git.gitDir, git.commonDir);
       if (checkedIndex) pre.push('-c', 'core.splitIndex=false');
       const pin = [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`];
       env = { ...env, GIT_COMMON_DIR: git.commonDir };
-      const trusted = await gitWriteTrust(r, git.hooks, sub, pin, command, env);
+      // These only change an index or selected paths, never refs in the private common dir.
+      // A project-trust grant for some other action is not consent to run a clean filter here.
+      if (checkedIndex || ['add', 'apply', 'restore', 'clean', 'rm', 'update-index', 'read-tree', 'checkout-index', 'mv'].includes(sub) ||
+          sub === 'reset' && args[1] === '-q' && args[2] === '--' ||
+          sub === 'checkout' && args[1] === '-q' && args[2] === '--no-recurse-submodules' && args[3] === '--') viewPlace = git;
+      const trusted = !viewPlace && await gitWriteTrust(r, git.hooks, sub, pin, command, env);
       trustedWrite = trusted;
       pre.splice(1, 0, '--no-lazy-fetch', ...pin);
       /* A trusted root does not confer trust on separate submodule worktrees. */
@@ -796,6 +953,17 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
       if (GIT_TRANSPORT.has(sub)) {
         pre.push('-c', 'protocol.ext.allow=never');
         env = { ...env, ...await transportEnv(r, pin, env, trusted) };
+      }
+    }
+    if (viewPlace) {
+      isolated = true;
+      env = { ...VIEW_ENV };
+      gitData = await viewSettings(r, viewPlace, write && sub !== 'clean');
+      if (proofIndex !== undefined) {
+        const dir = inDir(scope!.gitDir!, '');
+        if (!proofIndex.startsWith(dir) || !/^\.edwin-index-[a-f0-9]{16}\/proof$/.test(proofIndex.slice(dir.length)))
+          signal('process-error', 'Invalid private proof index');
+        env.GIT_INDEX_FILE = proofIndex;
       }
     }
     /* Going on after a conflict, the sequencer commits with the message it prepared: GIT_EDITOR=: is git's
@@ -808,6 +976,7 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
   }
   if (beforeWrite) await beforeWrite();
   const checkTrust = () => {
+    binding?.check();
     if (trustedWrite && !Ed.proc.projectTrusted(r.root))
       signal('user-error', `Project trust was revoked for ${r.root}; not written`);
   };
@@ -821,7 +990,20 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
     env = { ...env, GIT_INDEX_FILE: index };
   }
   checkTrust();
-  return opts.edit ? editing(o => spawnLogged(r, argv, env, o, EDIT_WRAP), opts) : spawnLogged(r, argv, env, opts);
+  let view: { path: string; close(): void } | undefined;
+  if (viewPlace) {
+    view = Ed.host.proc?.gitView?.(viewPlace.commonDir, viewPlace.object, viewPlace.refs, gitData);
+    if (!view) return signal('process-error', 'This host cannot isolate the Git repository configuration');
+    env = { ...env, GIT_COMMON_DIR: view.path };
+  } else if (jjId && (jjId[0] !== null || jjId[2] !== null)) {
+    view = Ed.host.proc?.jjView?.(...jjId);
+    if (!view) return signal('process-error', 'This host cannot isolate the jj configuration registry');
+    env = { ...env, XDG_CONFIG_HOME: view.path };
+  }
+  try {
+    const p = opts.edit ? editing(o => spawnLogged(r, argv, env, o, EDIT_WRAP), opts) : spawnLogged(r, argv, env, opts, [], isolated);
+    return view ? { ...p, exit: p.exit.finally(view.close) } : p;
+  } catch (e) { view?.close(); throw e; }
 }
 
 /* As start, then the child's whole output, error and exit once it has ended. INPUT goes to its standard input,
@@ -838,14 +1020,19 @@ async function run(r: VcRepo, args: string[], opts: VcRunOptions & { input?: str
   return { ...x, out: out.join(''), err: err.join('') };
 }
 
+// Reserve row/list punctuation as syntax, not filename bytes (arrows, fold marks, locations, lists).
+const pathLabel = (s: string) => s.replace(/[\\>,:\u0000-\u001f\u007f-\u009f\u2026\u2028-\u202e\u2066-\u2069\udc80-\udcff]/gu, ch => {
+  const n = ch.charCodeAt(0);
+  if (n >= 0xdc80) return '\\x' + (n - 0xdc00).toString(16);
+  return ch === '\\' || n < 32 ? JSON.stringify(ch).slice(1, -1) : '\\u' + n.toString(16).padStart(4, '0');
+});
 /* Offer to save the changed buffers that visit a file in REPO before DOING (`committing`, `jj new`), owner
    decision 12: ask. One question for them all; n goes on with what the files hold. */
-const shown = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, '?');
 async function offerSave(r: VcRepo, doing: string) {
   const under = r.root === '/' ? '/' : r.root + '/';
   const bs = E.buffers.filter(b => b.file && b.modified && b.file.startsWith(under) && !H.remoteFiles?.isPath(b.file));
   if (!bs.length) return;
-  const what = bs.length === 1 ? shown(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${shown(r.root)}`;
+  const what = bs.length === 1 ? pathLabel(bs[0].file!.slice(under.length)) : `${bs.length} changed buffers of ${pathLabel(r.root)}`;
   if (!await Ed.yesOrNo(`Save ${what} before ${doing}?`)) return;
   for (const b of bs) {
     if (!E.buffers.includes(b)) continue;
@@ -1054,5 +1241,5 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
-globalThis.Vc = { message, cleanMessage, repo, start, run, offerSave, conflicts };
+globalThis.Vc = { message, cleanMessage, repo, start, run, offerSave, conflicts, pathLabel };
 })();

@@ -135,7 +135,7 @@ test('SPC g t shows the file\'s newest revision in its window, in the background
   assert.equal(lastMessage(), `g.scm at ${s8(C4)} (4 of 4), 2026-04-01, Dave: fourth`);
   /* the revisions read once with the path after -- as a literal pathspec, the newest read by its hash; reads,
      the hooks off */
-  const calls = proc.calls.slice(n).filter(c => !c.argv.includes('config'));
+  const calls = proc.calls.slice(n).filter(c => !c.argv.includes('config') && !c.argv.includes('rev-parse'));
   assert.equal(calls.length, 2);
   assert.deepEqual(tail(calls[0].argv, 'log'), ['log', '--no-ext-diff', '--no-textconv', '--submodule=short', '--no-color', '--encoding=UTF-8',
     '--format=%x01%H%x00%an%x00%as%x00%s', '-z', '--name-only', '--follow', '--diff-filter=d', '--diff-merges=first-parent', '--', ':(literal)g.scm']);

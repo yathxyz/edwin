@@ -15,7 +15,7 @@ import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
 import { readRegular } from './checked-local-files.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 const Vc = (globalThis as unknown as { Vc: Edwin }).Vc;
 const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
@@ -222,6 +222,140 @@ const jjDir = mkdir('jj');
 direct(jjDir, 'jj', 'git', 'init');
 write(path.join(jjDir, 'f.txt'), 'jj file\n');
 
+test('a late local setting is not part of the config consumed by a Git read', async () => {
+  const dir = mkdir('config-snapshot');
+  direct(dir, 'git', 'init', '-q');
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => {
+    if (argv.includes('--get') && argv.includes('edwin.fixture'))
+      direct(dir, 'git', 'config', 'edwin.fixture', 'late-local-data');
+    return spawn(argv, opts, on);
+  };
+  try {
+    const r = await Vc.run(Vc.repo(dir), ['config', '--get', 'edwin.fixture'], T);
+    assert.equal(r.code, 1, r.err);
+    assert.equal(r.out, '');
+  } finally { proc.spawn = spawn; }
+});
+
+test('a configured push URL remains a real remote of the isolated Git repository', async () => {
+  const dir = mkdir('remote-scope'), name = 'q"uoted', url = '/fixture/plain "data"\\value';
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['remote', 'add', name, url], { cwd: dir });
+  const x = await Vc.run(Vc.repo(dir), ['remote', 'get-url', '--push', '--all', '--end-of-options', name], T);
+  assert.equal(x.code, 0, x.err);
+  assert.equal(x.out, url + '\n');
+});
+
+test('a trusted whole-file discard does not grant a broader child environment', async () => {
+  const dir = mkdir('discard-policy'), keep = path.join(dir, 'keep');
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  write(keep, 'keep\n'); write(path.join(dir, 'chosen'), 'discard\n');
+  await asTrusted(dir, async () => {
+    const x = await Vc.run(Vc.repo(dir), ['clean', '-f', '-d', '-q', '--', ':(literal)chosen'], T);
+    assert.equal(x.code, 0, x.err);
+    assert.equal(last().opts.clearEnv, true);
+    assert.ok(path.isAbsolute(last().argv[0]));
+  });
+  assert.equal(fs.readFileSync(keep, 'utf8'), 'keep\n');
+  assert.equal(fs.existsSync(path.join(dir, 'chosen')), false);
+});
+
+test('a configured exclude file still protects ignored files in the closed Git view', async () => {
+  const dir = mkdir('excludes-policy'), excludes = path.join(root, 'user excludes');
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['config', 'core.excludesFile', excludes], { cwd: dir });
+  write(excludes, 'keep\n'); write(path.join(dir, 'keep'), 'ignored\n'); write(path.join(dir, 'show'), 'untracked\n');
+  const x = await Vc.run(Vc.repo(dir), ['ls-files', '--others', '--exclude-standard'], T);
+  assert.equal(x.code, 0, x.err);
+  assert.equal(x.out, 'show\n');
+});
+
+test('checked apply uses a private config even after preparing its index in a trusted root', async () => {
+  const dir = mkdir('apply-policy'), admin = path.join(dir, '.git');
+  direct(dir, 'git', 'init', '-q');
+  const staging = path.join(admin, '.edwin-index-0000000000000000');
+  fs.mkdirSync(staging);
+  let release!: () => void;
+  const r = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { release = f; });
+  try {
+    await asTrusted(dir, async () => {
+      await Vc.run(r, ['apply', '--cached', '--allow-empty'], { ...T, checkedIndex: {
+        dir: admin, async prepare() { return path.join(staging, 'index'); },
+      } });
+      assert.equal(last().opts.clearEnv, true);
+      assert.ok(last().opts.env?.GIT_COMMON_DIR);
+      assert.notEqual(last().opts.env?.GIT_COMMON_DIR, admin);
+    });
+  } finally { release(); }
+});
+
+test('an inherited pathspec mode cannot add a second path to an exact selection', async () => {
+  const dir = mkdir('exact-rows');
+  direct(dir, 'git', 'init', '-q');
+  write(path.join(dir, 'A'), 'upper'); write(path.join(dir, 'a'), 'lower');
+  direct(dir, 'git', 'add', '--', 'a', 'A');
+  const key = 'GIT_ICASE_PATHSPECS', saved = process.env[key];
+  process.env[key] = '1';
+  try {
+    const x = await Vc.run(Vc.repo(dir), ['ls-files', '-z', '--', ':(literal)a'], T);
+    assert.equal(x.code, 0, x.err); assert.equal(x.out, 'a\0');
+  } finally { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; }
+});
+
+test('a view never discovers a different bare-shaped admin at the pinned root', async () => {
+  const dir = mkdir('bare-shaped');
+  direct(dir, 'git', 'init', '--bare', '-q'); direct(dir, 'git', 'config', '--unset', 'core.bare');
+  fs.mkdirSync(path.join(dir, '.git'));
+  let release!: () => void;
+  const r = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { release = f; });
+  try {
+    let read = false;
+    try { read = (await Vc.run(r, ['rev-parse', '--absolute-git-dir'], T)).code === 0; }
+    catch (e) { assert.match(Ed.errorText(e), /identify the worktree|does not match/); }
+    assert.equal(read, false, 'must not accept the unauthenticated same-directory repository');
+  } finally { release(); }
+});
+
+test('a JJ view does not inherit command-selection variables or search the worktree for jj', async () => {
+  const x = await Vc.run(Vc.repo(jjDir), ['log', '--no-graph', '-r', '@', '-T', 'commit_id'], T);
+  assert.equal(x.code, 0, x.err);
+  assert.equal(last().opts.clearEnv, true);
+  assert.ok(path.isAbsolute(last().argv[0]));
+});
+
+test('a local JJ write has a closed environment and retains its author identity', async () => {
+  const dir = mkdir('jj-local-policy');
+  direct(dir, 'jj', 'git', 'init');
+  const x = await Vc.run(Vc.repo(dir), ['new', '-m', 'local policy'], T);
+  assert.equal(x.code, 0, x.err);
+  assert.equal(last().opts.clearEnv, true);
+  assert.equal(last().argv[0], proc.vcProgram('jj'));
+  assert.equal(direct(dir, 'jj', 'log', '--no-graph', '-r', '@', '-T', 'author.email()'), 'test@example.invalid');
+});
+
+test('skipping the working copy does not skip an authenticated jj immutability rule for a rewrite', async () => {
+  const dir = mkdir('jj-immutable-policy');
+  const jj = (...args: string[]) => execFileSync('jj', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  jj('git', 'init'); jj('describe', '-m', 'protected parent'); jj('new');
+  jj('config', 'set', '--repo', 'revset-aliases."immutable_heads()"', '@-');
+  const result = await Vc.run(Vc.repo(dir), ['describe', '--ignore-working-copy', '-r', '@-', '-m', 'changed'], T);
+  assert.notEqual(result.code, 0, 'must not rewrite the configured immutable parent');
+  assert.match(result.err, /immutable/i);
+  assert.equal(jj('log', '--no-graph', '-r', '@-', '-T', 'description'), 'protected parent\n');
+});
+
+test('a trusted whole-file stage refuses a required filter rather than staging raw bytes', async () => {
+  const dir = mkdir('required-filter');
+  direct(dir, 'git', 'init', '-q');
+  direct(dir, 'git', 'config', 'filter.fixture.required', 'true');
+  write(path.join(dir, 'data'), 'ordinary bytes\n');
+  await asTrusted(dir, async () => {
+    await assert.rejects(Vc.run(Vc.repo(dir), ['add', '--', 'data'], T), (e: unknown) => /configured filter/.test(Ed.errorText(e)));
+  });
+  assert.equal(direct(dir, 'git', 'ls-files', '--', 'data'), '');
+});
+
 test('Vc.repo: the nearest repository up from a directory, .jj first; none outside one or without a file tree', () => {
   assert.deepEqual(Vc.repo(gitDir), { vcs: 'git', root: gitDir });
   assert.deepEqual(Vc.repo(path.join(gitDir, 'sub/deep')), { vcs: 'git', root: gitDir }, 'from a directory inside');
@@ -288,14 +422,103 @@ test('Git linked worktree and jj secondary workspace receipts include the target
   }
 });
 
-test('revoking a worktree while a config preflight runs kills the child and never dispatches the requested read', async () => {
+test('checked JJ clone configuration uses only a read-only identity registry', async t => {
+  const dir = path.join(root, 'scoped-configured-clone');
+  execFileSync('jj', ['git', 'clone', gitDir, dir], { stdio: 'pipe' });
+  execFileSync('jj', ['config', 'set', '--workspace', 'user.name', 'Local fixture'], { cwd: dir, stdio: 'pipe' });
+  const ws = path.join(dir, '.jj'), admin = path.join(ws, 'repo');
+  const ids = [['repos', fs.readFileSync(path.join(admin, 'config-id'), 'utf8')],
+               ['workspaces', fs.readFileSync(path.join(ws, 'workspace-config-id'), 'utf8')]];
+  let release!: () => void;
+  const repo = await Ed.openWorktreeRepo(dir, 'jj', (f: () => void) => { release = f; });
+  const read = () => Vc.run(repo, ['log', '--ignore-working-copy', '--no-graph', '-r', '@-', '-T', 'description'], T);
+  try {
+    const probe = path.join(root, 'read-only-metadata-probe');
+    fs.writeFileSync(probe, '', { flag: 'wx', mode: 0o400 });
+    let bypass = false;
+    try { fs.closeSync(fs.openSync(probe, 'r+')); bypass = true; }
+    catch (e) { if (!['EACCES', 'EPERM', 'EROFS'].includes((e as NodeJS.ErrnoException).code!)) throw e; }
+    if (bypass) {
+      const n = proc.calls.length;
+      await assert.rejects(read(), (e: unknown) => /writable jj configuration registry/i.test(Ed.errorText(e)));
+      assert.ok(!callsSince(n).some(c => c.argv.includes('log')), 'privileged writers cannot use this mechanism');
+      return;
+    }
+    await t.test('both bindings come from the pinned admin paths; no TOML or writable directory reaches jj', async () => {
+      const spawn = proc.spawn;
+      let registry: string | undefined;
+      proc.spawn = (argv, opts, on) => {
+        if (argv.includes('log')) {
+          registry = opts.env!.XDG_CONFIG_HOME!;
+          assert.ok(registry && fs.statSync(registry).isDirectory(), 'JJ needs a metadata registry for an assigned ID');
+          const names = fs.readdirSync(registry, { recursive: true, encoding: 'utf8' }).sort();
+          const want = ['jj', ...ids.flatMap(([kind, id]) => [`jj/${kind}`, `jj/${kind}/${id}`, `jj/${kind}/${id}/metadata.binpb`])].sort();
+          assert.deepEqual(names, want);
+          for (const [kind, id] of ids) {
+            const file = path.join('jj', kind, id, 'metadata.binpb');
+            assert.deepEqual(fs.readFileSync(path.join(registry, file)), fs.readFileSync(path.join(HOME, '.config', file)));
+          }
+          for (const item of ['', ...names]) {
+            const p = path.join(registry, item);
+            assert.ok(!fs.lstatSync(p).isSymbolicLink());
+            assert.throws(() => fs.accessSync(p, fs.constants.W_OK), 'no metadata can be replaced or migrated');
+          }
+        }
+        return spawn(argv, opts, on);
+      };
+      try { await read(); assert.ok(registry && !fs.existsSync(registry), 'released after the child exits'); }
+      finally { proc.spawn = spawn; }
+    });
+    await t.test('log of a normally cloned workspace can still read its parent commit', async () => {
+      const result = await read();
+      assert.equal(result.code, 0, result.err); assert.equal(result.out, 'first\n');
+    });
+  } finally { release(); }
+});
+
+test('a linked checkout with relative registration retains the backlink, not just its pinned admin', async () => {
+  const dir = path.join(root, 'relative-affiliate'), main = mkdir('relative-affiliate-main');
+  execFileSync('git', ['init', '-q'], { cwd: main });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'base'], { cwd: main });
+  execFileSync('git', ['-c', 'worktree.useRelativePaths=true', 'worktree', 'add', '-q', '--detach', dir], { cwd: main });
+  const admin = direct(dir, 'git', 'rev-parse', '--absolute-git-dir').trimEnd(), marker = path.join(dir, '.git');
+  // Both spellings designate the same registered checkout: a directory symlink
+  // is neither blanket permission nor a reason to deny a real reverse registration.
+  fs.unlinkSync(marker); fs.symlinkSync(admin, marker);
+  let release!: () => void;
+  const repo = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { release = f; });
+  try {
+    const binding = Ed.worktreeWriteBinding(repo, admin, path.join(main, '.git'));
+    fs.writeFileSync(path.join(admin, 'gitdir'), 'not-the-listed-checkout/.git\n');
+    assert.throws(() => binding.check(), (e: unknown) => /affiliation/.test(Ed.errorText(e)));
+  } finally { release(); }
+});
+
+test('a submodule write requires its own backlink through final dispatch, even with a non-path module name', async () => {
+  const project = mkdir('scoped-super'), dir = path.join(project, 'nested', 'checkout');
+  execFileSync('git', ['init', '-q', project]);
+  execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '--name', 'renamed', gitDir, dir], { cwd: project });
+  let release!: () => void;
+  const repo = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { release = f; });
+  try {
+    const args = ['add', '--dry-run', '--', 'a.txt'];
+    assert.equal((await Vc.run(repo, args, T)).code, 0);
+    const n = proc.calls.length;
+    await assert.rejects(Vc.run(repo, args, { ...T, async beforeWrite() {
+      execFileSync('git', ['config', '--local', '--unset', 'core.worktree'], { cwd: dir });
+    } }), (e: unknown) => /affiliation/.test(Ed.errorText(e)));
+    assert.ok(!callsSince(n).some(c => c.argv.includes('add')));
+  } finally { release(); }
+});
+
+test('revoking a worktree during discovery kills the child and never dispatches the requested read', async () => {
   let close!: () => void;
   const r = await Ed.openWorktreeRepo(gitDir, 'git', (f: () => void) => { close = f; });
   const n = proc.calls.length, killed: number[] = [], kill = proc.kill;
   proc.kill = (id, sig) => { if (sig === 'KILL') killed.push(id); return kill(id, sig); };
   try {
     const result = Vc.run(r, ['status'], T);
-    const calls = callsSince(n); assert.equal(calls.length, 1); assert.ok(calls[0].argv.includes('config'));
+    const calls = callsSince(n); assert.equal(calls.length, 1); assert.ok(calls[0].argv.includes('rev-parse'));
     close();
     await assert.rejects(result, (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e)));
     assert.deepEqual(killed, [calls[0].id]);
@@ -368,7 +591,7 @@ test('a pinned Git read cannot use its parent repository or a configured substit
   fs.mkdirSync(path.join(dir, '.git'), { recursive: true }); // invalid admin directory inside a valid repo
   let close!: () => void;
   const nested = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { close = f; });
-  try { assert.notEqual((await Vc.run(nested, ['status', '--porcelain'], T)).code, 0); }
+  try { await assert.rejects(Vc.run(nested, ['status', '--porcelain'], T), (e: unknown) => /identify the worktree|does not match/.test(Ed.errorText(e))); }
   finally { close(); }
   direct(dir, 'git', 'init', '-q'); direct(dir, 'git', 'config', 'core.worktree', gitDir);
   const claimed = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { close = f; });
@@ -385,18 +608,17 @@ test('status of a git and a jj repository, in the root, with the fixed argv and 
   assert.match(r.out, /^# branch\.head main$/m);
   assert.match(r.out, /^\? new\.txt$/m); assert.match(r.out, /^\? sub\/deep\/x\.txt$/m);
   const c = last();
-  assert.equal(c.argv[0], 'git'); assert.equal(c.opts.cwd, gitDir, 'run in the root');
+  assert.equal(c.argv[0], proc.vcProgram('git')); assert.equal(c.opts.cwd, gitDir, 'run in the root');
   const conf = (argv: string[]) => argv.flatMap((a, i) => (argv[i - 1] === '-c' ? [a] : []));
   assert.deepEqual(c.argv.slice(1, 3), ['--no-pager', '--no-lazy-fetch'], 'a read fetches nothing a partial clone lacks');
   assert.deepEqual(conf(c.argv), ['core.fsmonitor=false', 'core.pager=cat', 'diff.external=', 'alias.status=', 'core.hooksPath=/dev/null', 'protocol.allow=never', 'log.showSignature=false']);
   assert.deepEqual(c.argv.slice(c.argv.indexOf('status')), ['status', '--ignore-submodules=dirty', '--porcelain=v2', '--branch', '--untracked-files=all']);
   assert.equal(c.argv.some(a => /safe\.directory/.test(a)), false, 'safe.directory is never set');
-  assert.deepEqual(c.opts.env, {
-    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: 'false', GIT_SEQUENCE_EDITOR: 'false', GIT_PAGER: 'cat',
-    GIT_DIR: null, GIT_WORK_TREE: null, GIT_COMMON_DIR: null, GIT_INDEX_FILE: null, GIT_OBJECT_DIRECTORY: null,
-    GIT_NAMESPACE: null, GIT_QUARANTINE_PATH: null, GIT_CONFIG: null, LC_ALL: null, LANGUAGE: null, LC_MESSAGES: 'C',
-  });
-  assert.deepEqual(proc.calls[proc.calls.length - 2].argv.slice(-5), ['config', '--show-scope', '--null', '--get-regexp', '^(filter|merge|diff|gpg|mailmap|hook)\\.'], 'a read asks for the repository\'s drivers, signature programs and mailmap first');
+  assert.equal(c.opts.clearEnv, true);
+  assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null');
+  assert.equal(c.opts.env?.GIT_NO_REPLACE_OBJECTS, '1');
+  assert.ok(c.argv.includes(`--git-dir=${gitDir}/.git`));
+  assert.ok(c.argv.includes(`--work-tree=${gitDir}`));
   /* diff-producing subcommands get --no-ext-diff and --no-textconv after the subcommand. */
   await Vc.run(g, ['diff', '--stat'], T);
   assert.deepEqual(last().argv.slice(last().argv.indexOf('diff')), ['diff', '--no-ext-diff', '--no-textconv', '--submodule=short', '--ignore-submodules=dirty', '--stat']);
@@ -404,9 +626,11 @@ test('status of a git and a jj repository, in the root, with the fixed argv and 
   const s = await Vc.run(j, ['status'], T);
   assert.equal(s.code, 0, s.err);
   assert.match(s.out, /^Working copy changes:\nA f\.txt$/m);
-  assert.deepEqual(last().argv, ['jj', '--no-pager', '--color=never', '--config', 'ui.diff-formatter=:git', '--config', 'ui.log-word-wrap=false', 'status']);
+  assert.equal(last().argv[0], proc.vcProgram('jj'));
+  assert.ok(last().argv.includes('--no-pager') && last().argv.includes('ui.diff-formatter=:git'));
   assert.equal(last().opts.cwd, jjDir);
-  assert.deepEqual(last().opts.env, { JJ_EDITOR: 'false', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'false' });
+  assert.equal(last().opts.clearEnv, true);
+  assert.equal(last().opts.env?.JJ_CONFIG, '');
   const d = await Vc.run(j, ['log', '--no-graph', '-r', '@', '-T', 'change_id.short() ++ "|" ++ empty ++ "\\n"'], T);
   assert.match(d.out, /^[k-z]{12}\|false\n$/, 'a fixed template');
   const p = await Vc.start(g, ['log', '--format=%s'], { onOut: () => {} });
@@ -492,8 +716,8 @@ test('a repository whose own configuration names programs runs none of them thro
     assert.deepEqual(fired(), [], `git ${c[0]} through Vc runs nothing of the repository's`);
     if (c[0] === 'diff') assert.match(r.out, /^\+two$/m, 'and the diff is there');
   }
-  /* status -v prints a diff with the textconv driver and has no --no-textconv: the control runs it, Vc does not
-     (git then refuses the emptied program, so the read fails rather than running it). */
+  /* status -v prints a diff with the textconv driver and has no --no-textconv. Only the
+     control can see its definition. */
   clear(); touch(); direct(dir, 'git', 'add', 'a.txt');
   direct(dir, 'git', 'status', '-v');
   assert.ok(fired().includes('textconv'), 'the control: plain git status -v runs the textconv driver');
@@ -501,23 +725,9 @@ test('a repository whose own configuration names programs runs none of them thro
   await Vc.run(g, ['status', '-v'], T);
   assert.deepEqual(fired(), [], 'git status -v through Vc runs nothing of the repository\'s');
   direct(dir, 'git', 'reset', '-q');
-  const status = proc.calls.filter(x => x.argv.includes('status')).pop()!.argv;
-  for (const f of ['evil', 'inc']) for (const k of ['clean', 'smudge', 'process']) assert.ok(status.includes(`filter.${f}.${k}=`), `filter.${f}.${k} emptied`);
-  /* The pager: Vc's children write to pipes, where git starts none whatever its configuration says, so the argv
-     and environment Vc gave log and show run again here on a terminal (util-linux script), where git would. */
-  const onTty = (argv: string[], env: Record<string, string | null> = {}) => {
-    const e = { ...process.env } as Record<string, string>;
-    for (const [k, v] of Object.entries(env)) { if (v === null) delete e[k]; else e[k] = v; }
-    const cmd = argv.map(a => `'${a.replace(/'/g, `'\\''`)}'`).join(' ');
-    try { execFileSync('script', ['-qec', cmd, '/dev/null'], { cwd: dir, env: e, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 }); }
-    catch (err) { /* how it ended is no matter: the marker is */ }
-  };
   for (const c of ['log', 'show']) {
-    clear(); onTty(['git', c]);
-    assert.ok(fired().includes('pager'), `the control: plain git ${c} on a terminal runs the pager`);
     const call = proc.calls.filter(x => x.argv.includes(c)).pop()!;
-    clear(); onTty(call.argv, call.opts.env);
-    assert.deepEqual(fired(), [], `Vc's git ${c} on a terminal runs no pager, nor anything else of the repository's`);
+    assert.ok(call.argv.includes('--no-pager') && call.opts.clearEnv);
   }
   /* hooks: only commit, push and the sequencer keep them */
   write(path.join(dir, '.git/hooks/post-checkout'), `#!${sh}\n: > ${path.join(marks, 'post-checkout')}\n`);
@@ -535,7 +745,7 @@ test('a repository whose own configuration names programs runs none of them thro
   });
 });
 
-test('untrusted Git writes require trust for configured drivers', async () => {
+test('a configured filter prevents a whole-file write without asking for broader trust', async () => {
   const dir = mkdir('trust-drivers'), alias = path.join(root, 'trust-alias');
   direct(dir, 'git', 'init', '-q', '-b', 'main');
   fs.symlinkSync(dir, alias);
@@ -545,8 +755,8 @@ test('untrusted Git writes require trust for configured drivers', async () => {
   Ed.proc.requestProjectTrust = async (d: string) => { asked.push(d); return false; };
   try {
     const n = proc.calls.length;
-    await assert.rejects(Vc.run(g, ['add', '--', 'new.txt'], T), (e: unknown) => /needs project trust.*configured drivers/.test(Ed.errorText(e)));
-    assert.deepEqual(asked, [dir], 'one request, keyed by the canonical root');
+    await assert.rejects(Vc.run(g, ['add', '--', 'new.txt'], T), (e: unknown) => /configured filter/.test(Ed.errorText(e)));
+    assert.deepEqual(asked, [], 'trust cannot broaden a file action');
     assert.ok(callsSince(n).every(c => !c.argv.includes('add')), 'does not spawn the write');
     assert.equal(direct(dir, 'git', 'ls-files', '--', 'new.txt'), '');
   } finally { Ed.proc.requestProjectTrust = request; }
@@ -603,7 +813,6 @@ test('Git writes pin the linked worktree and its index before asynchronous final
   assert.equal(last().opts.cwd, wt);
   assert.ok(last().argv.includes(`--git-dir=${worktreeGit}`));
   assert.ok(last().argv.includes(`--work-tree=${wt}`));
-  assert.equal(last().opts.env?.GIT_COMMON_DIR, `${gitDir}/.git`);
   assert.ok(last().argv.includes('core.hooksPath=/dev/null'), 'ordinary writes do not enable hooks');
   assert.equal(direct(wt, 'git', 'show', ':pinned.txt'), 'linked worktree\n');
   assert.equal(direct(gitDir, 'git', 'ls-files', '--', 'pinned.txt'), '');
@@ -630,13 +839,13 @@ test('Git preflights fail closed on an unsuccessful probe even when its code ind
       exit: Promise.resolve({ code: 1, signal: null, timedOut, truncated: false, stdoutComplete: timedOut }) };
   };
   try {
-    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not list .*timed out/.test(Ed.errorText(e)));
+    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not identify .*timed out/.test(Ed.errorText(e)));
     assert.equal(attempts.length, 1);
-    assert.ok(attempts[0].includes('config'));
+    assert.ok(attempts[0].includes('rev-parse'));
     timedOut = false;
-    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not list .*output incomplete/.test(Ed.errorText(e)));
+    await assert.rejects(Vc.run(Vc.repo(gitDir), ['status'], T), (e: unknown) => /could not identify .*output incomplete/.test(Ed.errorText(e)));
     assert.equal(attempts.length, 2);
-    assert.ok(attempts[1].includes('config'));
+    assert.ok(attempts[1].includes('rev-parse'));
   } finally { Ed.proc.spawn = spawn; }
 });
 
@@ -690,7 +899,7 @@ test('every subcommand that is no write is a read, named or not; difftool, merge
     const r = await Vc.run(g, c, T);
     if (c[0] !== 'reflog') assert.equal(r.code, 0, `${c[0]}: ${r.err}`);
     assert.deepEqual(fired(), [], `git ${c.join(' ')} through Vc runs nothing of the repository's`);
-    for (const a of ['--no-lazy-fetch', 'protocol.allow=never', 'diff.evil.textconv=']) assert.ok(last().argv.includes(a), `${c[0]} gets ${a}`);
+    assert.ok(last().opts.clearEnv && last().argv.includes('--no-lazy-fetch'));
   }
   assert.ok(last().argv.includes('--no-textconv'), 'annotate gets blame\'s --no-textconv');
   /* a name of no builtin is a read too (its alias emptied, git refuses it) */
@@ -698,7 +907,7 @@ test('every subcommand that is no write is a read, named or not; difftool, merge
   assert.ok(last().argv.includes('--no-lazy-fetch'), 'a name in no list is a read');
   await asTrusted(dir, async () => {
     assert.equal((await Vc.run(g, ['add', 'a.txt'], T)).code, 0);
-    assert.ok(!last().argv.includes('diff.evil.textconv='), 'a trusted write retains project drivers');
+    assert.ok(last().opts.clearEnv && last().opts.env?.GIT_COMMON_DIR !== path.join(dir, '.git'), 'a trust grant does not change file-action isolation');
   });
   direct(dir, 'git', 'reset', '-q');
   /* difftool, mergetool and help run the repository's tool commands: the control runs them, Vc starts nothing */
@@ -721,7 +930,7 @@ test('every subcommand that is no write is a read, named or not; difftool, merge
   assert.equal(proc.calls.length, n, 'none of them started a child');
 });
 
-test('a repository\'s signature programs never run for a read, for any signature format; the user\'s own one does', async () => {
+test('signature verification cannot launch programs selected by a repository or a user configuration during a read', async () => {
   const dir = mkdir('signed'), marks = mkdir('sig-marks'), bin = mkdir('sig-bin');
   const fired = () => fs.readdirSync(marks).sort();
   const clear = () => { for (const f of fs.readdirSync(marks)) fs.rmSync(path.join(marks, f)); };
@@ -754,14 +963,13 @@ test('a repository\'s signature programs never run for a read, for any signature
     assert.equal(r.code, 0, `${c.join(' ')}: ${r.err}`);
     assert.deepEqual(fired(), [], `git ${c.join(' ')} through Vc runs no signature program of the repository's`);
   }
-  /* The user's own program (global scope) is the one a read runs. */
+  /* The isolated view is not a request to execute the user's configured verifier either. */
   const mine = marker(bin, marks, 'user-gpg');
   write(path.join(HOME, '.gitconfig'), `[gpg]\n\tprogram = ${mine}\n`);
   try {
     clear();
     await Vc.run(g, ['log', '--format=%G?', '-1', commits.openpgp], T);
-    assert.deepEqual(fired(), ['user-gpg']);
-    for (const s of [`gpg.program=${mine}`, `gpg.openpgp.program=${mine}`, 'gpg.ssh.program=ssh-keygen', 'gpg.x509.program=gpgsm']) assert.ok(last().argv.includes(s), s);
+    assert.deepEqual(fired(), []);
   } finally { fs.rmSync(path.join(HOME, '.gitconfig')); }
 });
 
@@ -863,7 +1071,6 @@ test('a repository\'s merge drivers never run for a read: a remerge diff merges 
     assert.equal(r.code, 0, `${c.join(' ')}: ${r.err}`);
     assert.deepEqual(fired(), [], `git ${c.join(' ')} through Vc runs no merge driver of the repository's`);
     assert.match(r.out, /^remerge CONFLICT \(content\): Merge conflict in f$/m, 'and the remerge diff is there');
-    assert.ok(last().argv.includes('merge.evil.driver='), 'the driver is emptied');
   }
 });
 
@@ -939,13 +1146,15 @@ test('jj settings a repository brings are refused, from its own workspaces and o
 
 test('a repository git refuses as unsafe is shown as such, not retried, with safe.directory never set', async () => {
   const g = Vc.repo(gitDir), n = proc.calls.length;
-  process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = '1';
-  process.env.LC_ALL = 'de_DE.UTF-8'; process.env.LANGUAGE = 'de';
+  // Inject Git's ownership-test knob at the OS seam. An inherited knob must *not* cross the
+  // clean environment; here it simulates the discovery decision on a same-owner test machine.
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, { ...opts, env: { ...opts.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' } }, on);
   try {
     await assert.rejects(Vc.run(g, ['status'], T), (e: unknown) => /git refuses .* as unsafe: it belongs to another user \(safe\.directory\)/.test(Ed.errorText(e)));
-  } finally { delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER; delete process.env.LC_ALL; delete process.env.LANGUAGE; }
+  } finally { proc.spawn = spawn; }
   const calls = callsSince(n);
-  assert.equal(calls.filter(c => c.argv.includes('status')).length, 1, 'one status, no retry');
+  assert.equal(calls.length, 1); assert.ok(calls[0].argv.includes('rev-parse'), 'ordinary discovery refused; no retry or final child');
   assert.equal(calls.some(c => c.argv.some(a => /safe\.directory/.test(a))), false);
   assert.match(lastMessage(), /as unsafe/);
   assert.match(vcLog(), /detected dubious ownership/);
@@ -986,7 +1195,7 @@ test('*vc-process*: each child\'s argv, its error output and how it ended, bound
   assert.equal(r.code, 128);
   const b = Ed.getBuffer('*vc-process*'), id = last().id;
   assert.ok(b.readOnly); assert.equal(b.modified, false); assert.equal(history.nodes(b).length, 1);
-  assert.ok(vcLog().includes(`$ git --no-pager --no-lazy-fetch -c core.fsmonitor=false -c core.pager=cat -c diff.external= -c alias.show= -c core.hooksPath=/dev/null`));
+  assert.ok(vcLog().includes(`$ git --no-pager --no-lazy-fetch --git-dir=${gitDir}/.git --work-tree=${gitDir}`));
   assert.ok(vcLog().includes(`  [${id}] in ${gitDir}\n`));
   assert.match(vcLog(), new RegExp(`fatal: ambiguous argument 'no-such-revision'[^]*\\n  \\[${id}\\] exit 128\\n$`));
   await Vc.run(g, ['rev-parse', '--verify', "it's a b"], T);

@@ -74,6 +74,7 @@ interface GitStash { name: string; oid: string; subject: string }
 /* A file of a section, including its porcelain record (modes and HEAD/index object ids) and the attached diff. */
 interface GitFile { path: string; orig: string | null; label: string; record: string; gitlink: boolean; diff: VcDiffFile | null }
 interface GitStatusData {
+  inventory: string | null; headers: string; ref: string | null;
   branch: string | null; oid: string | null; stashCount: number;
   upstream: string | null; gone: boolean; ahead: number; behind: number;
   untracked: GitFile[]; unmerged: GitFile[]; unstaged: GitFile[]; staged: GitFile[];
@@ -100,7 +101,7 @@ interface GitMark { path: string; line: number; keyword: string; text: string }
    how many (git am's too); the steps still to do, as the todo lists them. */
 type GitSeqOp = 'merge' | 'cherry-pick' | 'revert' | 'rebase' | 'am';
 interface GitTodo { text: string; oid: string | null }
-interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[]; rebase?: { token: string; exec: boolean; readable: boolean } }
+interface GitSeq { op: GitSeqOp; current: GitCommit | null; branch: string | null; onto: GitCommit | null; orig: string | null; step: number; of: number; todo: GitTodo[]; rebase?: { token: readonly unknown[]; exec: boolean; readable: boolean } }
 /* A section: its id (the ids of its parents and its own key, joined by NUL), the line of its heading and the
    line past its end, whether it has a body to fold, its parent and children. */
 interface GitSection { id: string; start: number; end: number; body: boolean; parent: GitSection | null; children: GitSection[] }
@@ -119,7 +120,8 @@ interface GitLogEntry { oid: string; hash: string; refs: string; author: string;
 /* The log: the commit it starts from (null: no commit yet), the commits read so far, whether there are more,
    what is being read (the log again from HEAD, or the next page; null: nothing), and why the last read failed
    (null: it did not). */
-interface GitLog { tip: string | null; commits: GitLogEntry[]; more: boolean; reading: 'all' | 'next' | null; note: string | null; layout?: EdHistoryLayout }
+interface GitLogRefs { tip: string | null; names: Map<string, string> }
+interface GitLog { refs?: GitLogRefs; commits: GitLogEntry[]; more: boolean; reading: 'all' | 'next' | null; note: string | null; layout?: EdHistoryLayout }
 /* A commit as the revision buffer shows it: its hash, parents, author and committer with their dates, the
    refs at it, its message, and its diff against its first parent (or why it is not shown). */
 interface GitShow { oid: string; parents: string[]; author: string; authorDate: string; committer: string; committerDate: string; refs: string; message: string; files: VcDiffFile[]; note: string | null }
@@ -169,6 +171,8 @@ const buffersOf = (r: VcRepo, kind: GitView['kind']) => E.buffers.filter(x => { 
 const repoName = (r: VcRepo) => r.root.slice(r.root.lastIndexOf('/') + 1) || '/';
 /* A name as a line shows it: a control character would break the line. */
 const shown = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, '?');
+const { pathLabel } = Vc;
+const pathPair = (path: string, orig: string | null) => orig === null ? pathLabel(path) : `${pathLabel(orig)} -> ${pathLabel(path)}`;
 const join = (root: string, p: string) => (root === '/' ? '/' : root + '/') + p;
 
 /* ---------- reading the repository ---------- */
@@ -200,46 +204,94 @@ function* statusFields(text: string) {
   }
 }
 
-/* `git status --porcelain=v2 --branch --show-stash -z` into the model's head, upstream, stash count and files.
-   Names are decoded lossily: they are shown, and a name that is not UTF-8 is not worth the whole buffer. */
-async function readStatus(r: VcRepo, specs: string[] = []): Promise<GitStatusData> {
+/* Keep the exact bounded porcelain bytes for verification. */
+async function porcelain(r: VcRepo, specs: string[] = []) {
   const x = await Vc.run(r, ['status', '--porcelain=v2', '--branch', specs.length ? '--no-ahead-behind' : '--show-stash',
-    '-z', '--untracked-files=normal', '--find-renames', '--', ...specs], { ...READ, lossy: true });
-  if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'git status');
+    '-z', '--untracked-files=normal', '--find-renames', '--', ...specs], { ...READ, rawStdout: true, lossy: true });
+  if (x.code !== 0 || x.signal || badRead(x)) failed(x, 'git status');
+  return x.out;
+}
+const statusDecoder = typeof TextDecoder !== 'undefined' && new TextDecoder('utf-8', { ignoreBOM: true });
+function statusText(raw: string) {
+  if (!/[^\x00-\x7f]/.test(raw)) return raw;
+  const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+  return statusDecoder ? statusDecoder.decode(bytes) :
+    (globalThis.__n as EdNatives & { decodeUtf8(b: Uint8Array, normalize: false, lossy: true): string }).decodeUtf8(bytes, false, true);
+}
+/* Git -z output carries bytes, not a locale string. If a name cannot round-trip
+   as UTF-8, retain its high bytes as lone surrogates for display only. */
+const pathDecoder = typeof TextDecoder !== 'undefined' && new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function gitPath(raw: string): string {
+  if (!/[^\x00-\x7f]/.test(raw)) return raw;
+  const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+  if (pathDecoder) {
+    try { return pathDecoder.decode(bytes); } catch { /* not UTF-8 */ }
+  } else {
+    const text = (globalThis.__n as EdNatives & EdNativeFileDecoder).decodeUtf8(bytes);
+    if (text !== null) return text;
+  }
+  return raw.replace(/[\x80-\xff]/g, c => String.fromCharCode(0xdc00 + c.charCodeAt(0)));
+}
+/* Some supporting status reads still decode lossily. Neither a raw pathname
+   nor the replacement character may be used as evidence for an action. */
+const displayOnlyPath = (p: string) => !p.isWellFormed() || p.includes('�');
+/* Porcelain shortens a symbolic ref and uses the legal branch name
+   "(detached)" as a marker. Keep the actual full ref (or real detachment). */
+async function statusRef(r: VcRepo): Promise<string | null> {
+  const x = await Vc.run(r, ['symbolic-ref', '--quiet', 'HEAD'], { timeout: READ.timeout, maxBytes: LINE_LIMIT, rawStdout: true });
+  if (x.code === 1 && !x.signal && !x.out && !badRead(x)) return null;
+  if (x.code !== 0 || x.signal || badRead(x) || !/^refs\/[^\0\n]+\n$/.test(x.out)) failed(x, 'git symbolic-ref');
+  return x.out.slice(0, -1);
+}
+async function readStatus(r: VcRepo, specs?: string[]) {
+  const [inventory, ref] = await Promise.all([porcelain(r, specs), statusRef(r)]);
+  return parseStatus(r, inventory, ref);
+}
+async function parseStatus(r: VcRepo, inventory: string, ref: string | null): Promise<GitStatusData> {
+  const short = ref?.replace(/^refs\/heads\//, '') ?? null;
   const m: GitStatusData = {
-    branch: null, oid: null, stashCount: 0, upstream: null, gone: false, ahead: 0, behind: 0,
+    inventory, headers: '', ref,
+    branch: short === null ? null : statusText(short), oid: null, stashCount: 0, upstream: null, gone: false, ahead: 0, behind: 0,
     untracked: [], unmerged: [], unstaged: [], staged: [],
   };
-  const tokens = statusFields(x.out);
-  let deadline = performance.now() + 4;
-  for (const t of tokens) {
+  const tokens = statusFields(inventory);
+  let deadline = performance.now() + 4, hasOid = false, hasHead = false;
+  for (const raw of tokens) {
     if (performance.now() >= deadline) { await statusTurn(r); deadline = performance.now() + 4; }
+    const t = raw.startsWith('# ') ? statusText(raw) : gitPath(raw);
     if (!t) continue;
     if (t.startsWith('# ')) {
+      m.headers += raw + '\0';
       const [k, ...rest] = t.slice(2).split(' '), v = rest.join(' ');
-      if (k === 'branch.oid') m.oid = v === '(initial)' ? null : v;
-      else if (k === 'branch.head') m.branch = v === '(detached)' ? null : v;
-      else if (k === 'branch.upstream') { m.upstream = v; m.gone = true; }
+      if (k === 'branch.oid') {
+        if (v !== '(initial)' && !OID.test(v)) return signal('user-error', 'Invalid HEAD in Git status');
+        hasOid = true; m.oid = v === '(initial)' ? null : v;
+      } else if (k === 'branch.head') {
+        if (raw.slice('# branch.head '.length) !== (short ?? '(detached)')) return signal('user-error', 'Stale Git status snapshot');
+        hasHead = true;
+      } else if (k === 'branch.upstream') { m.upstream = v; m.gone = true; }
       else if (k === 'branch.ab') { const ab = /^\+(\d+) -(\d+)$/.exec(v); if (ab) { m.ahead = +ab[1]; m.behind = +ab[2]; m.gone = false; } }
       else if (k === 'stash') m.stashCount = +v || 0;
       continue;
     }
     const kind = t[0];
-    if (kind === '?') { m.untracked.push({ path: t.slice(2), orig: null, label: '', record: t, gitlink: false, diff: null }); continue; }
+    if (kind === '?') { m.untracked.push({ path: t.slice(2), orig: null, label: '', record: raw, gitlink: false, diff: null }); continue; }
     if (kind === 'u') {
       const [f, path] = fields(t, 10);
-      m.unmerged.push({ path, orig: null, label: U_LABEL[f[1]] || f[1], record: t, gitlink: f[2].startsWith('S'), diff: null });
+      m.unmerged.push({ path, orig: null, label: U_LABEL[f[1]] || f[1], record: raw, gitlink: f[2].startsWith('S'), diff: null });
       continue;
     }
     if (kind !== '1' && kind !== '2') continue;   // '!' (ignored) is not asked for
     const [f, path] = fields(t, kind === '2' ? 9 : 8);
-    const orig = kind === '2' ? tokens.next().value : null, [x, y] = f[1];
-    if (orig === undefined) return signal('user-error', 'Incomplete rename in Git status');
+    const source = kind === '2' ? tokens.next().value : null, [x, y] = f[1];
+    if (source === undefined) return signal('user-error', 'Incomplete rename in Git status');
+    const orig = source === null ? null : gitPath(source), record = source === null ? raw : raw + '\0' + source;
     const gitlink = f[3] === '160000' || f[4] === '160000' || f[5] === '160000';
-    const of = (c: string) => ({ path, orig: (c === 'R' || c === 'C') ? orig : null, label: X_LABEL[c] || c, record: t, gitlink, diff: null });
+    const of = (c: string) => ({ path, orig: (c === 'R' || c === 'C') ? orig : null, label: X_LABEL[c] || c, record, gitlink, diff: null });
     if (x !== '.') m.staged.push(of(x));
     if (y !== '.') m.unstaged.push(of(y));
   }
+  if (!hasOid || !hasHead) return signal('user-error', 'Missing HEAD in Git status');
   return m;
 }
 
@@ -282,14 +334,24 @@ async function readStashes(r: VcRepo): Promise<GitStash[]> {
    out: each as `VERB HASH SUBJECT` (the hash shortened, the `# ` git puts before a subject dropped), with the commit
    it names (null: a line that names none, an exec's or a label's). */
 async function todoOf(r: VcRepo, text: string | null): Promise<GitTodo[]> {
-  const todo = (text || '').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')).map<GitTodo>(l => {
+  const todo: GitTodo[] = [], lines = /[^\n]+/g;
+  let nextTurn = 64 << 10;
+  for (let m; text && (m = lines.exec(text));) {
+    if (lines.lastIndex >= nextTurn) {
+      await statusTurn(r);
+      nextTurn = lines.lastIndex + (64 << 10);
+    }
+    const l = m[0].trim();
+    if (!l || l.startsWith('#')) continue;
+    if (todo.length === 1024) signal('user-error', 'Too many pending sequencer steps for the status display');
     const [verb, id = ''] = l.split(/\s+/, 2);
-    if (!/^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d|revert)$/.test(verb) || !/^[0-9a-f]{4,64}$/.test(id)) return { text: shown(l), oid: null };
+    if (!/^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d|revert)$/.test(verb) || !/^[0-9a-f]{4,64}$/.test(id)) {
+      todo.push({ text: shown(l), oid: null }); continue;
+    }
     const rest = l.slice(l.indexOf(id) + id.length).trim().replace(/^# /, '');
-    return { text: shown(`${verb} ${id.slice(0, 7)}${rest ? ' ' + rest : ''}`), oid: id };
-  });
+    todo.push({ text: shown(`${verb} ${id.slice(0, 7)}${rest ? ' ' + rest : ''}`), oid: id });
+  }
   /* A todo may hold Git-generated abbreviated object names. Resolve them as object prefixes, never as refs. */
-  if (todo.length > 1024) signal('user-error', 'Too many pending sequencer steps for the status display');
   const ids = [...new Set(todo.flatMap(t => t.oid ? [t.oid] : []))];
   const byId = new Map<string, string | null>();
   for (let k = 0; k < ids.length; k += 256) {
@@ -338,39 +400,37 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]
   const [rm, ra, sq, mh, ...pseudo] = paths.map(p => (p.startsWith('/') ? p : join(r.root, p)));
   const files = Ed.host.files;
   if (!files || !files.tree || !mh) return null;
-  const read = (p: string) => {
-    try {
-      if (files.readRegularDisk) {
-        const disk = files.readRegularDisk(p, MAX_BYTES);
-        return disk && !disk.binary && disk.encoding !== 'utf-16be' && disk.encoding !== 'utf-16le' ? disk.text : null;
-      }
-      if (files.readRegular) return files.readRegular(p, MAX_BYTES);
-      const e = files.tree!.entry(p);
-      return e?.kind === 'file' && e.size <= MAX_BYTES ? files.read(p) : null;
-    } catch (e) { return null; }
+  // Scalar metadata and multi-line todos use different descriptor limits.
+  const read = async (p: string, limit = 16 << 10) => {
+    if (files.readRegularTextAsync) return files.readRegularTextAsync(p, limit);
+    if (!files.tree!.entry(p)) return null;
+    return signal('user-error', 'Cannot inspect Git metadata without bounded asynchronous file reads') as never;
   };
   const isDir = (p: string) => { try { const e = files.tree!.entry(p); return !!e && e.kind === 'dir'; } catch (e) { return false; } };
-  const first = (p: string) => (read(p) || '').split('\n')[0].trim();
-  const num = (p: string) => { const n = parseInt(first(p), 10); return Number.isFinite(n) ? n : 0; };
+  const first = async (p: string) => {
+    const text = await read(p) ?? '', end = text.indexOf('\n');
+    return (end < 0 ? text : text.slice(0, end)).trim();
+  };
+  const num = async (p: string) => { const n = parseInt(await first(p), 10); return Number.isFinite(n) ? n : 0; };
   const heads = new Map<string, string>();
   if (format === 'reftable') {
     const hx = await Vc.run(r, ['for-each-ref', '--include-root-refs', '--format=%(refname)%00%(objectname)', ...PSEUDO], { ...READ, lossy: true });
     if (hx.code !== 0 || badRead(hx)) failed(hx, 'git for-each-ref');
     for (const l of hx.out.split('\n')) { const [name, oid] = l.split('\0'); if (PSEUDO.includes(name) && OID.test(oid)) heads.set(name, oid); }
-  } else PSEUDO.forEach((name, i) => { const oid = first(pseudo[i]); if (OID.test(oid)) heads.set(name, oid); });
+  } else await Promise.all(PSEUDO.map(async (name, i) => { const oid = await first(pseudo[i]); if (OID.test(oid)) heads.set(name, oid); }));
   const commit = async (oid: string | undefined): Promise<GitCommit | null> => (oid && OID.test(oid) ? (await readLog(r, ['--max-count=1', oid]))[0] || { oid, hash: oid.slice(0, 7), subject: '' } : null);
   const none: GitSeq = { op: 'merge', current: null, branch: null, onto: null, orig: null, step: 0, of: 0, todo: [] };
   const dir = isDir(rm) ? rm : isDir(ra) ? ra : null;
   if (dir) {
     const apply = dir === ra, at = (f: string) => dir + '/' + f;
-    const [step, of] = [num(at(apply ? 'next' : 'msgnum')), num(at(apply ? 'last' : 'end'))];
-    if (apply && read(at('applying')) !== null) return { ...none, op: 'am', step, of };
-    const head = first(at('head-name')), orig = first(at('orig-head')), ontoOid = first(at('onto')), stopped = heads.get('REBASE_HEAD');
-    const raw = apply ? '' : read(at('git-rebase-todo'));
+    const [step, of] = await Promise.all([num(at(apply ? 'next' : 'msgnum')), num(at(apply ? 'last' : 'end'))]);
+    if (apply && await read(at('applying')) !== null) return { ...none, op: 'am', step, of };
+    const [head, orig, ontoOid, done, raw] = await Promise.all([first(at('head-name')), first(at('orig-head')), first(at('onto')),
+      read(at(apply ? 'original-commit' : 'done'), 1 << 20), apply ? '' : read(at('git-rebase-todo'), 1 << 20)]);
+    const stopped = heads.get('REBASE_HEAD');
     /* The original operation, its pinned commits and its current step. A replaced operation can have the same
        branch and stopped commit; the private state file's identity and the actual todo/progress also count. */
-    const token = JSON.stringify([dir, files.stamp?.(at('orig-head')), head, orig, ontoOid, stopped, step, of,
-      read(at(apply ? 'original-commit' : 'done')), raw]);
+    const token = [dir, files.stamp?.(at('orig-head')), head, orig, ontoOid, stopped, step, of, done, raw];
     const [current, onto] = rebaseStateOnly ? [null, null] : await Promise.all([commit(stopped), commit(ontoOid)]);
     return {
       op: 'rebase', current, branch: head.startsWith('refs/heads/') ? head.slice(11) : null, onto, orig: OID.test(orig) ? orig : null,
@@ -378,10 +438,10 @@ async function readSeq(r: VcRepo, rebaseStateOnly = false, statePaths?: string[]
     };
   }
   if (rebaseStateOnly) return null;
-  const merging = first(mh);
+  const merging = await first(mh);
   if (OID.test(merging)) return { ...none, current: await commit(merging) };
   /* the todo's first line is the step it stopped at, done or not: git goes on from the line after it */
-  const todo = await todoOf(r, read(sq + '/todo'));
+  const todo = isDir(sq) ? await todoOf(r, await read(sq + '/todo', 1 << 20)) : [];
   for (const [ref, op] of [['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert']] as const)
     if (heads.has(ref)) return { ...none, op, current: await commit(heads.get(ref)), todo: todo.slice(1) };
   if (todo.length) return { ...none, op: todo[0].text.startsWith('revert ') ? 'revert' : 'cherry-pick', todo: todo.slice(1) };
@@ -397,11 +457,11 @@ const TODO_MAX = 200, TODO_COLS = 200, TODO_TIME = 10000;
 /* The TODO and FIXME lines of R's tracked files as their work tree has them, by `git grep`: the switches fix the
    output's shape against the user's and the repository's grep.patternType, grep.column, grep.lineNumber,
    grep.fullName and color.grep; the runner adds --no-textconv and --no-recurse-submodules. Binary files are left
-   out (-I). Exit 1 is no line found. Read lossily (it is only shown); a failure is the section's note, never the
-   status's. */
+   out (-I). Exit 1 is no line found. Only the match text is decoded lossily; a failure is the section's
+   note, never the status's. */
 async function readTodos(r: VcRepo, specs: string[] = []): Promise<{ todos: GitMark[]; count: number; note: string | null }> {
   const x = await Vc.run(r, ['grep', '--no-color', '--no-column', '--full-name', '-n', '-z', '-I', '-E', '-e', TODO_ERE, '--', ...specs],
-    { timeout: TODO_TIME, maxBytes: MAX_BYTES, lossy: true });
+    { timeout: TODO_TIME, maxBytes: MAX_BYTES, rawStdout: true, lossy: true });
   const none = (note: string) => ({ todos: [], count: 0, note: 'the TODOs are not listed: ' + note });
   if (x.timedOut) return none(`git grep took longer than ${TODO_TIME / 1000} s`);
   if (x.truncated) return none(`git grep printed more than ${MAX_BYTES / 1024 / 1024} MiB`);
@@ -419,14 +479,14 @@ async function readTodos(r: VcRepo, specs: string[] = []): Promise<{ todos: GitM
     at = e + 1;
     if (!m) continue;   // the two expressions agree on what they take; a line JavaScript does not take is left out
     if (++count > TODO_MAX) continue;
-    const rest = text.slice(m.index + m[0].length).trim();
-    todos.push({ path, line, keyword: m[1], text: rest.length > TODO_COLS ? rest.slice(0, TODO_COLS) + MARK : rest });
+    const rest = statusText(text.slice(m.index + m[0].length)).trim();
+    todos.push({ path: gitPath(path), line, keyword: m[1], text: rest.length > TODO_COLS ? rest.slice(0, TODO_COLS) + MARK : rest });
   }
   return { todos, count, note: null };
 }
 
-/* Match only reversible path identities, including a rename's source. Porcelain paths are lossy,
-   and a C-quoted invalid path in a diff must not take the place of a differently encoded valid one. */
+/* Match only reversible path identities, including a rename's source.
+   A C-quoted invalid path must not take the place of a differently encoded valid one. */
 function attachDiffs(files: GitFile[], diffs: VcDiffFile[]) {
   const by = new Map<string, VcDiffFile | null>();
   for (const d of diffs) {
@@ -448,10 +508,11 @@ function* filePaths(files: GitFile[]) {
   }
 }
 
-/* The children git clean could delete or git add could pick up under an untracked directory. */
-async function readUntracked(r: VcRepo, specs: string[] = []): Promise<string[] | null> {
-  const x = await Vc.run(r, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...specs], { ...READ, lossy: true });
-  if (x.code || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return null;
+/* Exact pathspec matches. Whole-file writes must also account for clean
+   tracked matches, which porcelain cannot report. */
+async function matchedPaths(r: VcRepo, specs: string[], cached: boolean): Promise<string[] | null> {
+  const x = await Vc.run(r, ['ls-files', ...(cached ? ['--cached', '--deduplicate'] : []), '--others', '--exclude-standard', '-z', '--', ...specs], { ...READ, lossy: true });
+  if (x.code !== 0 || x.signal || badRead(x)) return null;
   const paths = [];
   for (const p of statusFields(x.out)) {
     if (paths.length >= STATUS_LIMIT) return null;
@@ -460,47 +521,42 @@ async function readUntracked(r: VcRepo, specs: string[] = []): Promise<string[] 
   return paths;
 }
 
-interface StatusPlace { key: string; listed?: EdListedFile }
+interface StatusPlace { key: string; rootRevision?: string; listed?: EdListedFile }
 /* The native POSIX listed revision is the entry identity, size, mtime and
    ctime (including nanoseconds). A pathname stamp is not such a receipt.
    Never reopen a selected pathname merely to fingerprint its contents. */
-type StatusDirs = Map<string, string | null | undefined>;
-const dirRevision = (entry: EdFileEntry | null) => entry === null ? null : entry.kind === 'dir' ? entry.revision : undefined;
+type StatusDirs = Map<string, EdFileEntry | null>;
 function statusPlace(r: VcRepo, path: string, dirs?: StatusDirs): StatusPlace | undefined {
   const files = Ed.host.files, tree = files?.tree, p = path.replace(/\/$/, '');
-  if (!tree || tree.windows || !p || p.includes('�') || p.split('/').some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) return;
+  if (!tree || tree.windows || !p || displayOnlyPath(p) || p.split('/').some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git')) return;
   try {
-    const directory = (name: string) => {
-      if (!dirs) return dirRevision(tree.entry(name));
-      if (!dirs.has(name)) dirs.set(name, dirRevision(tree.entry(name)));
-      return dirs.get(name);
+    const ancestor = (name: string) => {
+      if (!dirs) return tree.entry(name);
+      if (!dirs.has(name)) dirs.set(name, tree.entry(name));
+      return dirs.get(name)!;
     };
     let parent = r.root;
-    const dir = directory(parent);
-    if (!dir) return;
-    const ancestry = [dir];
+    const root = ancestor(parent);
+    if (root?.kind !== 'dir' || !root.revision) return;
+    const dir = root.revision, ancestry = [dir];
     for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
-      const current = join(r.root, p.slice(0, k)), e = directory(current);
+      const current = join(r.root, p.slice(0, k)), e = ancestor(current);
       if (e === null) return { key: JSON.stringify([parent, ancestry, 'missing']) };
-      if (!e) return;
-      ancestry.push(e); parent = current;
+      if (!e.revision) return;
+      // An identified regular file proves ENOTDIR for this descendant. Do
+      // not probe through it, a symlink, or an unrecognized entry kind.
+      if (e.kind === 'file') return { key: JSON.stringify([current, ancestry, 'blocked', e.revision]) };
+      if (e.kind !== 'dir') return;
+      ancestry.push(e.revision); parent = current;
     }
     const abs = join(r.root, p), e = tree.entry(abs);
     if (!e) return { key: JSON.stringify([parent, ancestry, 'missing']) };
     if (!e.revision || e.kind === 'other') return;
-    return { key: JSON.stringify([ancestry, e.kind, e.revision, e.referent, e.mode, e.target]),
+    return { key: JSON.stringify([ancestry, e.kind, e.revision, e.referent, e.mode, e.target]), rootRevision: dir,
       listed: { parentIdentity: ancestry[ancestry.length - 1], entryRevision: e.revision,
         referent: e.kind === 'link' ? e.referent : e.revision, size: e.size, mtime: e.mtime } };
   } catch { return undefined; } // Unverifiable files can be displayed but cannot authorize a visit or write.
 }
-function checkStatusPlace(v: GitStatus, row: GitRow) {
-  Ed.checkWorktreeRepo(v.repo);
-  const path = row.at?.file?.path ?? row.visit?.path;
-  if (path === undefined) return;
-  const was = v.model.places.get(path);
-  if (!was || statusPlace(v.repo, path)?.key !== was.key) signal('user-error', 'The displayed file changed; refresh Git status');
-}
-function statusListed(v: GitStatus, path: string) { return v.model.places.get(path)?.listed; }
 
 async function statusTurn(r: VcRepo) {
   const turn = Promise.withResolvers<void>();
@@ -515,8 +571,10 @@ async function statusPlaces(r: VcRepo, paths: Iterable<string>, places: GitModel
   // Siblings share ancestry, not a file receipt. Fence each synchronous
   // pass at both ends; a cache is never carried across a yield or Git read.
   const dirs: StatusDirs = new Map(), verifyDirs = () => {
-    for (const [p, revision] of dirs)
-      if (dirRevision(Ed.host.files!.tree!.entry(p)) !== revision) staleStatus();
+    for (const [p, entry] of dirs) {
+      const now = Ed.host.files!.tree!.entry(p);
+      if (now?.kind !== entry?.kind || now?.revision !== entry?.revision) staleStatus();
+    }
     dirs.clear();
   };
   let deadline = performance.now() + 4;
@@ -524,7 +582,7 @@ async function statusPlaces(r: VcRepo, paths: Iterable<string>, places: GitModel
     if (performance.now() >= deadline) { verifyDirs(); await statusTurn(r); deadline = performance.now() + 4; }
     const where = statusPlace(r, path, dirs);
     if (verify || places.has(path)) {
-      if (places.get(path)?.key !== where?.key) staleStatus();
+      if (!where || places.get(path)?.key !== where.key) staleStatus();
     } else places.set(path, where);
   }
   verifyDirs();
@@ -578,21 +636,38 @@ async function resolve(r: VcRepo, rev: string): Promise<string | null> {
 /* The log's pages: so many commits each. git is asked for one more, to know whether there are more. No --graph
    and no --topo-order: both walk the whole history before the first line comes. */
 const PAGE = 256;
+// --all enables traversal, so --no-walk must follow it. Identify HEAD by the
+// source ref, not by output order. Later pages never consult live decorations.
+async function logRefs(r: VcRepo): Promise<GitLogRefs> {
+  const x = await Vc.run(r, ['log', '--single-worktree', '--decorate=short', '--source',
+    '--format=%H%x00%S%x00%D', '--max-count=16385', 'HEAD', '--all', '--no-walk=unsorted', '--'], { ...READ, maxBytes: 2 << 20, lossy: true });
+  const names = new Map<string, string>();
+  if (x.code !== 0 && !badRead(x) && await resolve(r, 'HEAD') === null) return { tip: null, names };
+  if (x.code !== 0 || badRead(x)) failed(x, 'git log');
+  let tip: string | null = null, count = 0;
+  for (const l of x.out.trimEnd().split('\n')) {
+    const [oid, source, label] = l.split('\0');
+    if (!OID.test(oid) || label === undefined) signal('process-error', 'Invalid Git decoration record');
+    if (++count > 16384) signal('user-error', 'Too many Git decorations for a log snapshot');
+    if (source === 'HEAD') tip = oid;
+    if (label) names.set(oid, label);
+  }
+  if (!tip) signal('process-error', 'Missing HEAD in Git decoration snapshot');
+  return { tip, names };
+}
 /* N commits of TIP's history (a full hash) past the first SKIP, newest first, in the shape the format fixes: the
    user's log.date, log.decorate and format.pretty do not count (--date and --format), nor log.showSignature (the
    runner's), and no signature is verified (no %G). Read lossily: they are only shown. */
-async function readCommits(r: VcRepo, tip: string, skip: number, n: number): Promise<GitLogEntry[]> {
-  const x = await Vc.run(r, ['log', '--no-color', '--encoding=UTF-8', '--date=short', '--format=%H%x00%h%x00%D%x00%an%x00%ad%x00%s',
-    '--skip=' + skip, '--max-count=' + n, tip, '--'], { ...READ, lossy: true });
-  // `log HEAD` itself captures the starting commit: only an unborn/refused HEAD
-  // needs the separate probe (to distinguish no history from a damaged repo).
-  if (tip === 'HEAD' && x.code !== 0 && !badRead(x) && await resolve(r, tip) === null) return [];
+async function readCommits(r: VcRepo, snapshot: GitLogRefs, skip: number, n: number): Promise<GitLogEntry[]> {
+  if (!snapshot.tip) return [];
+  const x = await Vc.run(r, ['log', '--no-color', '--no-decorate', '--encoding=UTF-8', '--date=short', '--format=%H%x00%h%x00%an%x00%ad%x00%s',
+    '--skip=' + skip, '--max-count=' + n, snapshot.tip, '--'], { ...READ, lossy: true });
   if (x.code !== 0 || badRead(x)) failed(x, 'git log');
   return x.out.split('\n').filter(l => l).map(l => {
-    const [oid, hash, refs, author, date, ...subject] = l.split('\0');
+    const [oid, hash, author, date, ...subject] = l.split('\0');
     if (!OID.test(oid) || !/^[0-9a-f]+$/.test(hash) || !oid.startsWith(hash) || date === undefined)
       signal('process-error', 'Invalid commit record from git log');
-    return { oid, hash, refs, author, date, subject: subject.join(' ') };
+    return { oid, hash, refs: snapshot.names.get(oid) ?? '', author, date, subject: subject.join(' ') };
   });
 }
 
@@ -706,7 +781,7 @@ function hunks(d: Drawer, path: string, hs: VcDiffHunk[], at?: (hunk: number, li
 }
 /* A file's heading: its label padded, then its name (`old -> new` for a rename or copy). */
 function fileHeading(label: string, path: string, orig: string | null): { text: string; spans: Spans } {
-  const name = orig !== null ? `${shown(orig)} -> ${shown(path)}` : shown(path), lab = label ? label.padEnd(label.length < 11 ? 11 : label.length + 1) : '';
+  const name = pathPair(path, orig), lab = label ? label.padEnd(label.length < 11 ? 11 : label.length + 1) : '';
   return { text: lab + name, spans: lab ? [[0, label.length, F.DIM]] : [] };
 }
 
@@ -732,8 +807,8 @@ type StatusCell = string | number;
 interface StatusFact { parent: string; key: string; kind: string; cells: StatusCell[]; extra?: GitExtra; group?: boolean }
 interface StatusLine { fact: StatusFact; text: string; spans: Spans }
 interface StatusDisplay { lines: StatusLine[]; folded: Set<string>; loaded: number; more: boolean }
-interface StatusPage { model: GitModel; display: StatusDisplay; verify?: (fork: VcRepo) => Promise<void> }
-interface SelectedStatus { model: GitModel; retained: Map<GitFile, StatusLine>; loaded: number; verify(): Promise<void> }
+interface StatusPage { model: GitModel; display: StatusDisplay; verify(fork: VcRepo): Promise<void> }
+interface SelectedStatus { model: GitModel; retained: Map<GitFile, StatusLine>; loaded: number; verify(repo: VcRepo): Promise<void> }
 const PARTS: GitPart[] = ['untracked', 'unmerged', 'unstaged', 'staged'];
 const PART_NAMES: Record<GitPart, string> = { untracked: 'Untracked files', unmerged: 'Unmerged paths', unstaged: 'Unstaged changes', staged: 'Staged changes' };
 const FILE_PAGE = 64, STATUS_LIMIT = 8192, LINE_LIMIT = 8192;
@@ -782,7 +857,7 @@ function logTail(line: HistoryLine, g: Pick<GitLog, 'note' | 'reading' | 'more'>
 }
 function drawLog(v: GitLogView, d: Drawer) {
   const g = v.log;
-  logHeading(d.line, v.repo, g.tip === null && !g.reading && !g.note);
+  logHeading(d.line, v.repo, !g.refs?.tip && !g.reading && !g.note);
   for (const c of g.commits) logEntry(d.line, c, g.layout!);
   logTail(d.line, g);
 }
@@ -905,11 +980,10 @@ const newView = (r: VcRepo) => ({ repo: r, folds: new Map<string, boolean>(), ro
 
 /* Collect only newly requested file witnesses. An unreadable path has no write
    witness; the display can still show it. Never feed a lossy name to Git. */
-async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[], after?: GitFile[][]) {
-  const safe = files.filter(f => !f.path.includes('�') && !f.orig?.includes('�'));
+async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[], verifyNow: boolean) {
+  const safe = files.filter(f => !displayOnlyPath(f.path) && !(f.orig && displayOnlyPath(f.orig)));
   if (!safe.length) return;
   await statusPlaces(r, filePaths(safe), m.places);
-  if (after) after.push(safe); // Keep the paths of this read, not a new inventory at verification time.
   return async () => {
     const dirs = part === 'untracked' && safe.some(f => f.path.endsWith('/'));
     if (part === 'unstaged' || part === 'staged') {
@@ -917,7 +991,7 @@ async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[],
       attachDiffs(safe, diff.files);
       if (diff.note) m.notes[part] = diff.note;
     } else if (part === 'untracked') {
-      const untracked = dirs ? await readUntracked(r, pathspecs(safe, true)) : safe.map(f => f.path);
+      const untracked = dirs ? await matchedPaths(r, pathspecs(safe, true), false) : safe.map(f => f.path);
       if (untracked === null) m.untrackedPaths = null;
       else if (m.untrackedPaths) {
         if (m.untrackedPaths.length + untracked.length > STATUS_LIMIT) signal('user-error', 'Too many untracked paths for the status display');
@@ -925,7 +999,7 @@ async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[],
         if (dirs) await statusPlaces(r, untracked, m.places);
       }
     }
-    if (!after) await statusPlaces(r, filePaths(safe), m.places, true);
+    if (verifyNow) await statusPlaces(r, filePaths(safe), m.places, true);
   };
 }
 
@@ -946,19 +1020,32 @@ async function collectTodos(r: VcRepo, m: GitModel, display: boolean) {
   m.todos = todo.todos; m.todoCount = todo.count; m.todoNote = todo.note;
   if (display && todo.todos.length) {
     const paths = new Set<string>();
-    for (const t of todo.todos) if (!m.places.has(t.path)) paths.add(t.path);
+    for (const t of todo.todos) if (!displayOnlyPath(t.path) && !m.places.has(t.path)) paths.add(t.path);
     await statusPlaces(r, paths, m.places);
   }
 }
 
-async function checkStatusSnapshot(r: VcRepo, model: GitModel, after?: GitFile[][]) {
-  if (after) for (const files of after) await statusPlaces(r, filePaths(files), model.places, true);
-  const [same, oid] = await Promise.all([Ed.worktreeIndexMatches(r, model.indexRevision), resolve(r, 'HEAD')]);
-  if (!same || oid !== model.oid) signal('user-error', 'Stale Git status snapshot');
+async function checkStatusSnapshot(r: VcRepo, model: GitModel) {
+  if (!model.indexRevision || model.untrackedPaths === null) signal('user-error', 'Stale Git status snapshot');
+  const [inventory, ref] = await Promise.all([porcelain(r), statusRef(r)]);
+  if (ref !== model.ref) signal('user-error', 'Stale Git status snapshot');
+  if (model.inventory !== null) {
+    if (inventory !== model.inventory) signal('user-error', 'Stale Git status snapshot');
+  } else {
+    // A prior selected-hunk update changed just its path records, without a
+    // repository-wide read. Compare those and the inherited records on '+'.
+    const live = await parseStatus(r, inventory, ref);
+    if (live.headers !== model.headers || PARTS.some(k => live[k].length !== model[k].length ||
+        live[k].some((f, i) => f.record !== model[k][i].record))) signal('user-error', 'Stale Git status snapshot');
+  }
+  // Includes previously issued pages, rename sources, children of untracked
+  // directories and TODO targets. Never acquire a replacement receipt here.
+  await statusPlaces(r, model.places.keys(), model.places, true);
+  if (!await Ed.worktreeIndexMatches(r, model.indexRevision)) signal('user-error', 'Stale Git status snapshot');
 }
 
 function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode: 'cursor' | 'display' | 'publish', check: () => void, selected?: SelectedStatus) {
-  const display = mode !== 'cursor', after = mode === 'publish' ? [] as GitFile[][] : undefined;
+  const display = mode !== 'cursor';
   let m: GitModel, loaded = 0, pending = false, done = false, budget = 1, bytes = 0, patchBytes = 0;
   const issued: { fact: StatusFact; id: string; nonce: SchemeSym; slot: number; index: string | false }[] = [];
   const lines: StatusLine[] = [], defaults = new Set<string>();
@@ -976,29 +1063,29 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode
     const detached = branch === null && !!oid, who = detached ? head?.hash ?? oid!.slice(0, 7) : shown(branch || '');
     return fact('', 'head', detached ? 'detached' : 'branch', ['Head:', who, oid ? shown(head?.subject ?? '') : '(no commit yet)'], { show: oid ?? undefined });
   };
-  let first: { branch: string | null; oid: string | null } | undefined;
+  let first: { ref: string | null; oid: string | null } | undefined;
   async function* records(): AsyncGenerator<StatusFact> {
     check();
     // A caller asking just for the header need not even open the index,
     // inspect untracked directories, or enumerate history/stashes/TODOs.
     // If it resumes, bind that first row to the ensuing inventory's HEAD.
     if (!more && !selected && budget === 1) {
-      const [ref, oid] = await Promise.all([Vc.run(r, ['symbolic-ref', '--quiet', 'HEAD'], { ...READ, lossy: true }), resolve(r, 'HEAD')]);
-      if (badRead(ref) || ref.code !== 0 && ref.code !== 1) failed(ref, 'git symbolic-ref');
-      const branch = ref.code === 1 ? null : ref.out.replace(/\n$/, '').replace(/^refs\/heads\//, '');
-      first = { branch, oid };
-      yield header(branch, oid, oid ? (await readLog(r, ['--max-count=1', oid]))[0] : null);
+      const [ref, oid] = await Promise.all([statusRef(r), resolve(r, 'HEAD')]);
+      first = { ref, oid };
+      yield header(ref === null ? null : statusText(ref.replace(/^refs\/heads\//, '')), oid, oid ? (await readLog(r, ['--max-count=1', oid]))[0] : null);
       check();
     }
     if (selected) m = selected.model;
     else if (more) {
-      // Reusing an inventory does not rebase its rows on a different index or checkout.
-      await checkStatusSnapshot(r, old!.model);
       const prior = old!.model;
+      // Do not start looking up more paths against a replaced index or HEAD.
+      // The display-owned check still verifies the full inventory afterwards.
+      const [same, oid] = await Promise.all([Ed.worktreeIndexMatches(r, prior.indexRevision), resolve(r, 'HEAD')]);
+      if (!same || oid !== prior.oid) return bad();
       m = { ...prior, places: new Map(prior.places), untrackedPaths: prior.untrackedPaths?.slice() ?? null, notes: { ...prior.notes } };
     } else {
       m = await collect(r, old?.model.indexRevision);
-      if (first && (first.branch !== m.branch || first.oid !== m.oid)) bad();
+      if (first && (first.ref !== m.ref || first.oid !== m.oid)) bad();
     }
     check();
     const total = PARTS.reduce((a, k) => a + m[k].length, 0);
@@ -1011,7 +1098,7 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode
       if (more && m[part] === old!.model[part]) m[part] = m[part].slice();
       const files = m[part].slice(k, end);
       if (more) for (let j = 0; j < files.length; j++) m[part][k + j] = files[j] = { ...files[j], diff: null };
-      return fileRead(r, m, part, files, after);
+      return fileRead(r, m, part, files, mode !== 'publish');
     };
     if (!selected) {
       // Display requests exhaust their issued files. Acquire the witnesses
@@ -1081,8 +1168,9 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode
           }
           const prior = retained.get(f);
           if (prior) { yield prior.fact; continue; }
-          yield fact(part, 'f:' + f.path, 'file', f.orig === null ? [f.label, shown(f.path)] : [f.label, shown(f.orig), ' -> ', shown(f.path)],
-            { at: { file: f, part }, visit: f.path.includes('�') ? undefined : { path: f.path, line: 1 } });
+          const label = pathLabel(f.path), visit = displayOnlyPath(f.path) || f.orig && displayOnlyPath(f.orig) ? undefined : { path: f.path, line: 1 };
+          yield fact(part, 'f:' + label, 'file', f.orig === null ? [f.label, label] : [f.label, pathLabel(f.orig), ' -> ', label],
+            { at: { file: f, part }, visit });
         }
         k = next;
       }
@@ -1119,16 +1207,16 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode
       else if (m.todoCount) {
         yield heading('todos', 'TODOs', m.todoCount);
         for (const t of m.todos) {
-          if (!selected && !display && !m.places.has(t.path)) m.places.set(t.path, statusPlace(r, t.path));
-          yield fact('todos', `L${t.line}:${t.path}`, 'mark', [t.keyword, shown(t.path), t.line, shown(t.text)],
-            { visit: { path: t.path, line: t.line } });
+          const visit = displayOnlyPath(t.path) ? undefined : { path: t.path, line: t.line }, label = pathLabel(t.path);
+          if (visit && !selected && !display && !m.places.has(t.path)) m.places.set(t.path, statusPlace(r, t.path));
+          yield fact('todos', `L${t.line}:${label}`, 'mark', [t.keyword, label, t.line, shown(t.text)], { visit });
         }
         if (m.todoCount > m.todos.length) yield fact('todos', 'more', 'remaining', [m.todoCount - m.todos.length, 'more']);
         yield space('todos');
       }
     }
-    if (selected) await selected.verify();
-    else if (!after) await checkStatusSnapshot(r, m);
+    if (selected) await selected.verify(r);
+    else if (mode !== 'publish') await checkStatusSnapshot(r, m);
     check();
   }
   const gen = records();
@@ -1191,7 +1279,11 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode
       lines[slot] = { fact, text, spans };
     }
     return { model: m, display: { lines, folded: defaults, loaded, more: pending },
-      verify: after && ((fork: VcRepo) => checkStatusSnapshot(fork, m, after)) };
+      verify: async (fork: VcRepo) => {
+        if (!selected) return checkStatusSnapshot(fork, m);
+        await selected.verify(fork);
+        await statusPlaces(fork, m.places.keys(), m.places, true);
+      } };
   }
   return { read, finish, close() { void gen.return(undefined); issued.length = 0; } };
 }
@@ -1206,8 +1298,7 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
   }
   // The old rows (and their old guard) remained in place through state-change
   // hooks. Switch guards before exposing any new row or invoking a draw hook.
-  if (page.verify) verifyDisplay(b, r, page.verify, frame);
-  else resetDisplayCheck(b);
+  verifyDisplay(b, r, page.verify, frame);
   if (existing) {
     v.model = page.model; v.display = page.display;
     v.repo = r; ownView(b, v);
@@ -1235,6 +1326,7 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
   const src = statusReader(r, old, more, !display ? 'cursor' : ctx.request ? 'publish' : 'display', check);
   return { requireExhausted: true, read: src.read, close() { closed = true; src.close(); },
     publish(...args) {
+      if (!ctx.request) return signal('user-error', 'Git status publication needs a command request');
       check();
       if (args.length !== 1) return signal('wrong-number-of-arguments', 'Git status publication');
       const page = src.finish(args[0]);
@@ -1306,19 +1398,32 @@ CMD('git-status-next-section', '', '', 'Point to the next section\'s heading, at
 CMD('git-status-previous-section', '', '', 'Point to the previous section\'s heading, at any depth (C-k).', () => move(cur(), -1, false));
 CMD('git-status-next-sibling', '', '', 'Point to the next section at the same depth (g j).', () => move(cur(), 1, true));
 CMD('git-status-previous-sibling', '', '', 'Point to the previous section at the same depth (g k).', () => move(cur(), -1, true));
-function statusSelection(b: EdBuffer, v: GitStatus, row: GitRow, path: string): SideDiffSelection {
-  const win = E.sel!, frame = Ed.frameContext(), binding = win.displayBinding, ver = b.ver;
-  const check = () => {
+function rowSelection(b: EdBuffer, v: GitView, row: GitRow, path: string): SideDiffSelection {
+  const win = E.sel!, frame = Ed.frameContext(), binding = win.displayBinding, ver = b.ver, repo = v.repo;
+  const origin = () => {
     if (Ed.frameContext() !== frame || frame.sel !== win || win.displayBinding !== binding || win.buffer !== b ||
-        b.ver !== ver || here(b).row !== row) signal('user-error', 'Git status selection changed');
-    checkStatusPlace(v, row);
+        b.ver !== ver || here(b).row !== row || (row.at?.file?.path ?? row.visit?.path) !== path || v.repo !== repo)
+      signal('user-error', 'Version control file selection changed');
+    Ed.checkWorktreeRepo(repo);
   };
-  check();
-  const listed = statusListed(v, path);
-  if (!listed?.referent) return signal('user-error', `${shown(path)} is not in the work tree or cannot be verified`);
-  const resolved = Ed.host.files!.truename(join(v.repo.root, path.replace(/\/$/, '')));
-  if (!resolved.startsWith(v.repo.root.replace(/\/$/, '') + '/')) return signal('user-error', 'The selected file resolves outside the work tree');
-  return { listed, check };
+  const changed = (): never => signal('user-error', 'The displayed file changed; refresh the version control view');
+  origin();
+  const current = statusPlace(repo, path), was = v.kind === 'status' ? v.model.places.get(path) : current;
+  if (was?.key !== current?.key) return changed();
+  if (!was?.listed?.referent || !was.rootRevision) return signal('user-error', `${pathLabel(path)} is not in the work tree or cannot be verified`);
+  if (Vc.worktreeScopeOf?.(repo)?.cwd.revision?.() !== was.rootRevision) return changed();
+  const spelling = join(repo.root, path.replace(/\/$/, '')), prefix = repo.root.replace(/\/$/, '') + '/', files = Ed.host.files!;
+  const resolved = files.truename(spelling);
+  if (!resolved.startsWith(prefix)) return signal('user-error', 'The selected file resolves outside the work tree');
+  const rel = resolved.slice(prefix.length), target = resolved === spelling ? was : statusPlace(repo, rel);
+  // Follow an in-tree leaf link only via its independently checked, root-relative regular target.
+  if (target?.rootRevision !== was.rootRevision || target.listed?.entryRevision !== was.listed.referent) return changed();
+  const check = () => {
+    origin();
+    if (statusPlace(repo, path)?.key !== was.key || files.truename(spelling) !== resolved ||
+        resolved !== spelling && statusPlace(repo, rel)?.key !== target.key) changed();
+  };
+  return { spelling, resolved, listed: target.listed, root: { path: repo.root, revision: was.rootRevision }, check };
 }
 CMD('git-status-visit', '', '', 'Show or visit what is at point (RET): a commit, in the revision buffer; the log\'s next page on its last line; else the file, on a hunk at its line, an untracked directory\'s listing. A file not in the work tree (deleted) is not visited.', () => {
   const b = cur(), v = viewOf(b), r = here(b).row;
@@ -1332,23 +1437,18 @@ CMD('git-status-visit', '', '', 'Show or visit what is at point (RET): a commit,
     if (w) Ed.selectWindow(w); else Ed.setWindowBuffer(src);
     src.pt = lineStartB(src, r.visit.line); Ed.scheduleRender(); return false;
   }
-  if (!r || !r.visit) signal('user-error', 'Nothing to visit here');
-  /* a commit's tree may name what a work tree cannot hold: a path out of the repository is never visited */
-  const rel = r!.visit!.path, p = join(v.repo.root, rel);
-  if (v.kind === 'status') {
-    const { listed, check } = statusSelection(b, v, r!, rel);
-    if (p.endsWith('/')) return Ed.callWithEditorIO(intern('dired'), [Ed.worktreeDirectory(p.slice(0, -1), listed, check)]);
-    const line = r!.visit!.line;
-    return Ed.worktreeFile(p, listed, check).then(file => { check(); return L.call('visit-buffer-location', [file, line]); });
-  }
-  if (rel.startsWith('/') || rel.split('/').includes('..')) signal('user-error', `${shown(rel)} is not in the work tree`);
-  if (!Ed.host.files || !Ed.host.files.exists(p.replace(/\/$/, ''))) signal('user-error', `${shown(r!.visit!.path)} is not in the work tree`);
-  if (p.endsWith('/')) return Ed.callWithEditorIO(intern('dired'), [p.slice(0, -1)]);
-  return L.call('visit-location', [p, r!.visit!.line]);
+  if (!r?.visit) return signal('user-error', 'Nothing to visit here');
+  const { path, line } = r.visit, selection = rowSelection(b, v, r, path);
+  const visit = () => {
+    selection.check();
+    if (path.endsWith('/')) return Ed.callWithEditorIO(intern('dired'), [Ed.worktreeDirectory(selection.resolved, selection.listed, selection.check)]);
+    return Ed.worktreeFile(selection).then(file => { selection.check(); return L.call('visit-buffer-location', [file, line]); });
+  };
+  return v.kind === 'ext' && v.ext.checkVisit ? v.ext.checkVisit().then(visit) : visit();
 });
 
 function comparisonPath(path: string | null): string {
-  if (!path || /[\0�]/.test(path) || path.split('/').some(p => !p || p === '.' || p === '..' || /^\.git$/i.test(p)))
+  if (!path || path.includes('\0') || displayOnlyPath(path) || path.split('/').some(p => !p || p === '.' || p === '..' || /^\.git$/i.test(p)))
     return signal('user-error', 'Invalid repository file path for comparison') as never;
   return path;
 }
@@ -1359,8 +1459,9 @@ function compareRow(source: 'default' | 'index' | 'conflict'): Promise<false> {
     const at = row?.at, file = at?.file;
     if (!at || !file) return signal('user-error', 'No file on this line') as never;
     if (file.gitlink || file.path.endsWith('/')) return signal('user-error', `${shown(file.path)} is not a regular file`) as never;
+    if (file.orig) comparisonPath(file.orig);
     const path = comparisonPath(file.path);
-    const selection = statusSelection(b, v, row!, path);
+    const selection = rowSelection(b, v, row!, path);
     if (source === 'conflict' || (source === 'default' && at.part === 'unmerged'))
       return EdSideDiffVc.conflict(v.repo, path, selection);
     /* An unstaged rename's index entry is under the old name. A staged rename's index entry is already under
@@ -1385,7 +1486,7 @@ function compareRow(source: 'default' | 'index' | 'conflict'): Promise<false> {
     if (file.notUtf8) return signal('user-error', 'Invalid repository file path for comparison') as never;
     const path = comparisonPath(file.newPath ?? file.oldPath);
     if (file.oldMode === '160000' || file.newMode === '160000') return signal('user-error', `${shown(path)} is not a regular file`) as never;
-    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev: v.show.oid, label: v.show.oid.slice(0, 12) });
+    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev: v.show.oid, label: v.show.oid.slice(0, 12) }, path, rowSelection(b, v, row!, path));
   }
   return signal('user-error', source === 'default' ? 'Not a Git status or revision buffer' : 'Not a git status buffer') as never;
 }
@@ -1411,7 +1512,7 @@ function gitRepo(doing: string): VcRepo {
 /* Show HEAD's log in the repository's log buffer, read again from HEAD when it is open. The command ends at once;
    the first page comes in the background. */
 function openLog(r: VcRepo): EdBuffer {
-  const b = viewBuffer(r, 'log', 'git-log-mode', () => ({ ...newView(r), kind: 'log', log: { tip: null, commits: [], more: false, reading: null, note: null } }));
+  const b = viewBuffer(r, 'log', 'git-log-mode', () => ({ ...newView(r), kind: 'log', log: { commits: [], more: false, reading: null, note: null } }));
   const v = viewOf(b); Ed.checkWorktreeRepo(v.repo); v.repo = r;
   b.pt = 0;
   Ed.setWindowBuffer(b); Ed.scheduleRender();
@@ -1493,7 +1594,13 @@ function selectedRows(b: EdBuffer, kind: VcViewKind): VcRowExtra[] {
 }
 /* Draw B, a view buffer, from its model again, without reading. */
 const redraw = (b: EdBuffer) => { draw(b); Ed.scheduleRender(); };
-globalThis.VcView = { faces: F, open: openView, model: modelOf, at: atPoint, selected: selectedRows, redraw, refresh, hunks, fileHeading, shown };
+globalThis.VcView = { faces: F, open: openView, model: modelOf, at: atPoint, selected: selectedRows, redraw, refresh, hunks, fileHeading, shown,
+  fileSelection(b, kind, path) {
+    const v = viewOf(b), row = here(b).row;
+    if (v.kind !== 'ext' || v.ext !== kind || row?.visit?.path !== path) return signal('user-error', 'Version control file selection changed');
+    return rowSelection(b, v, row, path);
+  },
+};
 
 /* ---------- blame ---------- */
 /* P's true name, every symbolic link followed; P where the host cannot say. */
@@ -1725,24 +1832,24 @@ function finishHistory(q: HistoryRead, repo: VcRepo) {
 (Ed.worktreeProviders ??= {})['git:log'] = (ctx, filter) => {
   const q = historyRequest(ctx, 'log', filter), g = q && (q.view as GitLogView).log;
   const skip = q?.next ? g!.commits.length : 0;
-  let tip = q?.next ? g!.tip : undefined;
+  let refs = q?.next ? g!.refs : undefined;
   return Ed.gitHistoryPage<GitLogEntry>(ctx, {
     batch: q ? PAGE : 0, count: q && !q.next ? Math.max(PAGE, g!.commits.length) : q ? PAGE : Number.MAX_SAFE_INTEGER,
     async fetch(at, n) {
       if (q) currentRead(q);
-      const items = tip === null ? [] : await readCommits(ctx.repo, tip ?? 'HEAD', skip + at, n + 1);
-      if (tip === undefined) tip = items[0]?.oid ?? null;
+      refs ??= await logRefs(ctx.repo);
+      const items = await readCommits(ctx.repo, refs, skip + at, n + 1);
       const more = items.length > n;
       if (more) items.pop();
       return { items, more };
     },
-    row: c => [c.oid, tip!, [c.hash, c.refs, c.author, c.date, c.subject]],
+    row: c => [c.oid, refs!.tip!, [c.hash, c.refs, c.author, c.date, c.subject]],
     prepare: q && (async (items, more, style) => {
       const old = g!.layout;
       const append = !!(skip && old && old.hash === style.hash && old.ref === style.ref && old.dim === style.dim &&
         old.gap === style.gap && old.tail === style.tail && old.open === style.open && old.close === style.close);
       const d = new HistoryDrawing(q.view, append ? skip + 1 : 0);
-      if (!append) logHeading(d.line, ctx.repo, tip === null);
+      if (!append) logHeading(d.line, ctx.repo, refs!.tip === null);
       const prefix = append ? 0 : skip;
       await prepareHistory(q, ctx, d, prefix + items.length,
         i => logEntry(d.line, i < prefix ? g!.commits[i] : items[i - prefix], style));
@@ -1750,10 +1857,10 @@ function finishHistory(q: HistoryRead, repo: VcRepo) {
     }),
     install: q && ((items, more, layout) => {
       currentRead(q);
-      // The first returned OID pins every continuation. A moving HEAD cannot stale this log.
+      // Revision traversal and its labels are independent of later ref changes.
       resetDisplayCheck(q.buffer);
       if (q.next) for (const c of items) g!.commits.push(c); else g!.commits = items;
-      g!.tip = tip!; g!.more = more; g!.reading = null; g!.layout = layout;
+      g!.refs = refs; g!.more = more; g!.reading = null; g!.layout = layout;
       return finishHistory(q, ctx.repo);
     }),
   });
@@ -2114,12 +2221,11 @@ function target(b: EdBuffer): GitTarget | null {
 }
 
 /* The names of FILES (with WITHORIG, a rename's or copy's old name too) as git's literal pathspecs, so a name
-   with `*` or `:(...)` names that file alone. Names come from status, read lossily: one with U+FFFD (a name that
-   is not UTF-8, or one that holds that character) is never given back to git. */
+   with `*` or `:(...)` names that file alone. Display-only spellings are never given back to Git. */
 function pathspecs(files: GitFile[], withOrig: boolean): string[] {
   const out: string[] = [];
   for (const f of files) for (const p of withOrig && f.orig !== null ? [f.orig, f.path] : [f.path]) {
-    if (p.includes('�')) signal('user-error', `${shown(p)}: its name is not UTF-8, so Edwin does not give it back to git; use a terminal`);
+    if (displayOnlyPath(p)) signal('user-error', `${pathLabel(p)}: its name is not UTF-8 or could not be verified losslessly; use a terminal`);
     out.push(':(literal)' + p);
   }
   return out;
@@ -2145,12 +2251,11 @@ function staleStatus(): never {
 /* Freeze the selected paths and their preimages before asking. At the runner's write boundary,
    compare only those paths, using full diffs as well for anything shown as a patch: git apply
    can match a hunk at a different offset, and a matching index alone says nothing about the work tree. */
-function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[]): (repo?: VcRepo) => Promise<void> {
+function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[], whole = true): (repo?: VcRepo) => Promise<void> {
   const m = v.model, specs = pathspecs(files, true), untracked = part === 'untracked';
-  if (!specs.length || untracked && !m.untrackedPaths) staleStatus();
-  const paths = new Set<string>();
-  if (untracked) {
-    const roots = new Set(files.map(f => f.path));
+  if (!m.indexRevision || !specs.length || untracked && !m.untrackedPaths) staleStatus();
+  const paths = new Set<string>(), roots = untracked ? new Set(files.map(f => f.path)) : null;
+  if (roots) {
     for (const path of m.untrackedPaths!) {
       if (roots.has(path)) paths.add(path);
       else for (let k = path.indexOf('/'); k >= 0; k = path.indexOf('/', k + 1)) {
@@ -2159,23 +2264,36 @@ function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[]): (repo?: 
     }
   } else for (const p of filePaths(files)) paths.add(p);
   if (!paths.size) staleStatus();
-  for (const p of paths) if (!m.places.get(p)) staleStatus();
+  for (const p of paths) {
+    // ls-files leaves a nested worktree as an opaque directory. Its listing
+    // identifies the directory, not the inner HEAD that add would stage.
+    if (roots && p.endsWith('/')) signal('user-error', 'Git did not enumerate this untracked directory; use a terminal to act on it');
+    if (!m.places.get(p)) staleStatus();
+  }
   const withDiff = files.some(f => f.diff);
   if (part === 'unstaged' && files.some(f => f.gitlink && !f.diff)) staleStatus();
   return async (repo = v.repo) => {
-    const [listed, status, diff] = await Promise.all([
-      untracked ? readUntracked(repo, specs) : null,
-      untracked ? null : readStatus(repo, specs),
+    const [listed, status, diff, same] = await Promise.all([
+      whole ? matchedPaths(repo, specs, true) : null,
+      readStatus(repo, specs),
       withDiff ? readDiff(repo, part === 'staged' ? ['diff', '--cached'] : ['diff'], [], false, specs, files.length === 1 ? files[0].diff! : undefined) : null,
+      whole ? Ed.worktreeIndexMatches(repo, m.indexRevision) : true,
     ]);
+    if (!same || status.oid !== m.oid || status.ref !== m.ref ||
+        whole && (!listed || listed.some(path => !paths.has(path)))) staleStatus();
     await statusPlaces(repo, paths, m.places, true);
-    if (untracked) {
-      if (!listed || listed.length !== paths.size || listed.some(p => !paths.has(p))) staleStatus();
+    if (roots) {
+      if (!listed || listed.length !== paths.size || !status.untracked.length ||
+          status.untracked.some(f => !roots.has(f.path) && !paths.has(f.path)) ||
+          status.staged.length || status.unstaged.length || status.unmerged.length) staleStatus();
       return;
     }
-    if (status!.oid !== m.oid) staleStatus();
-    const actual = status![part];
-    if (diff) attachDiffs(actual, diff.files);
+    if (PARTS.some(k => status[k].some(f => !paths.has(f.path) || f.orig !== null && !paths.has(f.orig)))) staleStatus();
+    const actual = status[part];
+    if (diff) {
+      if (diff.files.some(f => f.oldPath !== null && !paths.has(f.oldPath) || f.newPath !== null && !paths.has(f.newPath))) staleStatus();
+      attachDiffs(actual, diff.files);
+    }
     const byPath = new Map(actual.map(f => [f.path, f]));
     for (const f of files) {
       const g = byPath.get(f.path);
@@ -2197,7 +2315,7 @@ function indexPick(operation: EdIndexOperation, v: GitStatus, t: GitTarget, inst
       if (E.current !== b || win.displayBinding !== binding || frame.tab !== tab || b.ver !== ver ||
           statusOf(b) !== v || v.model !== m || here(b).row !== row) staleStatus();
     },
-    verify: checkPreimages(v, t.part, files), patch: () => patchOf(v, t, files, operation === 'unstage'),
+    verify: checkPreimages(v, t.part, files, false), patch: () => patchOf(v, t, files, operation === 'unstage'),
   });
 }
 Ed.captureWorktreeApply = op => {
@@ -2218,7 +2336,7 @@ const applyArgs = (...flags: string[]) => ['apply', ...flags, '--whitespace=nowa
 
 /* What T names, for a message: the selected lines, a hunk, a file or a whole part. */
 function named(v: GitStatus, t: GitTarget): string {
-  const n = t.file ? 1 : v.model[t.part].length, what = t.file ? shown(t.file.orig !== null ? `${t.file.orig} -> ${t.file.path}` : t.file.path) : `${n} file${n === 1 ? '' : 's'}`;
+  const n = t.file ? 1 : v.model[t.part].length, what = t.file ? pathPair(t.file.path, t.file.orig) : `${n} file${n === 1 ? '' : 's'}`;
   if (t.lines) return `the selected lines of ${what}`;
   if (t.hunk !== undefined) return `this hunk of ${what}`;
   return t.part === 'untracked' ? `untracked ${what}` : `the ${t.part} changes to ${what}`;
@@ -2252,7 +2370,10 @@ async function refreshSelectedStatus(b: EdBuffer, v: GitStatus, delta: HunkInsta
   if (!index || !installed) return changed();
   const files = [file], paths = new Set(filePaths(files)), specs = pathspecs(files, true);
   const checkPaths = () => {
-    for (const p of paths) if (statusPlace(r, p)?.key !== before.places.get(p)?.key) changed();
+    for (const p of paths) {
+      const was = before.places.get(p);
+      if (!was || statusPlace(r, p)?.key !== was.key) changed();
+    }
   };
   checkPaths();
   const parts = ['unstaged', 'staged'] as const;
@@ -2272,9 +2393,9 @@ async function refreshSelectedStatus(b: EdBuffer, v: GitStatus, delta: HunkInsta
     .find(l => l.startsWith('index '))?.match(/^index [0-9a-f]+\.\.([0-9a-f]+)(?: |$)/)?.[1];
   const need = (k: typeof parts[number]) => simple && (k === from ? diff.hunks.length > 1 : !other || work && work !== file.record.split(' ', 7)[6]);
   const [st, ...early] = await Promise.all([readStatus(r, specs), ...parts.map(k => need(k) ? readPatch(k) : null)] as const);
-  if (st.oid !== before.oid || st.branch !== before.branch ||
+  if (st.oid !== before.oid || st.ref !== before.ref ||
       PARTS.some(k => st[k].some(f => !paths.has(f.path) || f.orig !== null && !paths.has(f.orig)))) changed();
-  const m = { ...before, indexRevision: index, notes: { ...before.notes } };
+  const m = { ...before, inventory: null, indexRevision: index, notes: { ...before.notes } };
   if (st.untracked.length || before.untracked.some(f => paths.has(f.path)))
     m.untrackedPaths = before.untrackedPaths?.filter(p => !paths.has(p)).concat(st.untracked.map(f => f.path)) ?? null;
   await Promise.all(parts.map(async (k, i) => {
@@ -2325,12 +2446,16 @@ async function refreshSelectedStatus(b: EdBuffer, v: GitStatus, delta: HunkInsta
   // If Git produced a split index anyway, reacquire *only this path* under
   // the newly witnessed base before any rows can be published.
   let base: string | undefined;
-  const verify = async () => {
-    const x = await Vc.run(r, ['rev-parse', '--path-format=absolute', '--shared-index-path', '--verify', '--quiet', '--end-of-options', 'HEAD^{commit}'], READ);
+  const verify = async (repo: VcRepo) => {
+    const [x, ref] = await Promise.all([
+      Vc.run(repo, ['rev-parse', '--path-format=absolute', '--shared-index-path', '--verify', '--quiet', '--end-of-options', 'HEAD^{commit}'], READ),
+      statusRef(repo),
+    ]);
+    if (ref !== before.ref) changed();
     if (badRead(x) || x.code !== (before.oid ? 0 : 1)) changed();
     const lines = x.out ? x.out.replace(/\n$/, '').split('\n') : [];
     if (before.oid && lines.pop() !== before.oid || lines.length > 1) changed();
-    const actual = await Ed.worktreeIndexRevision(r, { before: installed, path: lines[0] ?? '' });
+    const actual = await Ed.worktreeIndexRevision(repo, { before: installed, path: lines[0] ?? '' });
     if (actual === index) return;
     if (index === installed && actual?.startsWith(installed + '|')) { base = actual; throw split; }
     changed();
@@ -2442,7 +2567,7 @@ function template(r: VcRepo, m: GitStatusData, kind: CommitKind, head: string): 
   if (kind === 'reword') lines.push('Only the message changes: the staged changes stay staged, and no pre-commit or commit-msg hook runs.');
   else if (m.staged.length) {
     lines.push('', kind === 'amend' ? 'Staged changes it takes as well:' : 'Changes to be committed:');
-    for (const f of m.staged) lines.push(`\t${(f.label + ':').padEnd(12)}${f.orig !== null ? `${shown(f.orig)} -> ` : ''}${shown(f.path)}`);
+    for (const f of m.staged) lines.push(`\t${(f.label + ':').padEnd(12)}${pathPair(f.path, f.orig)}`);
   }
   return lines.map(l => (l ? '# ' + l : '#')).join('\n').replace(/^# \t/gm, '#\t') + '\n';
 }
@@ -2607,7 +2732,7 @@ async function gitWrite(r: VcRepo, args: string[], beforeWrite?: VcRunOptions['b
 }
 const firstLine = (s: string) => shown(s.split('\n').find(l => l.trim()) || '').trim();
 /* NAMES for a message: the first five, then how many more. */
-const listed = (names: string[]) => names.slice(0, 5).map(shown).join(', ') + (names.length > 5 ? ` and ${names.length - 5} more` : '');
+const listed = (names: string[]) => names.slice(0, 5).map(pathLabel).join(', ') + (names.length > 5 ? ` and ${names.length - 5} more` : '');
 /* git's reason for a failure: its first `error:` or `fatal:` line, without the prefix. */
 function reason(x: EdProcResult): string {
   const l = (x.err + '\n' + x.out).split('\n').find(s => /^(error|fatal): /.test(s));
@@ -2808,7 +2933,7 @@ async function reset(r: VcRepo, place: HistoryPlace, mode: 'soft' | 'mixed' | 'h
   if (mode === 'hard') {
     const lost = await overwritten(r, oid);
     const also = lost.length === 0 ? ''
-      : `, and overwriting ${lost.length === 1 ? 'the untracked ' + (lost[0].endsWith('/') ? 'directory' : 'file') : lost.length + ' untracked files'} ${lost.slice(0, 3).map(shown).join(', ')}${lost.length > 3 ? ', …' : ''}`;
+      : `, and overwriting ${lost.length === 1 ? 'the untracked ' + (lost[0].endsWith('/') ? 'directory' : 'file') : lost.length + ' untracked files'} ${lost.slice(0, 3).map(p => pathLabel(gitPath(p))).join(', ')}${lost.length > 3 ? ', …' : ''}`;
     if (!await Ed.yesOrNo(`Hard reset ${head} to ${what}, discarding every uncommitted change to tracked files${also}?`)) { Ed.message('Nothing reset'); return; }
   }
   const x = await gitWrite(r, ['reset', '-q', '--' + mode, oid, '--']);
@@ -2823,7 +2948,7 @@ async function reset(r: VcRepo, place: HistoryPlace, mode: 'soft' | 'mixed' | 'h
    directory named is lost whole. Reads only. */
 async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
   const list = async (args: string[], what: string) => {
-    const x = await Vc.run(r, args, { ...READ, lossy: true });
+    const x = await Vc.run(r, args, { ...READ, rawStdout: true, lossy: true });
     if (x.code !== 0 || badRead(x)) failed(x, what);
     return x.out.split('\0').filter(p => p);
   };
@@ -2837,9 +2962,9 @@ async function overwritten(r: VcRepo, oid: string): Promise<string[]> {
   /* whether OID has a file at path P (a directory's ends in /) or at a directory P is in */
   const under = (p: string) => { for (let k = p.indexOf('/'); k >= 0 && k < p.length - 1; k = p.indexOf('/', k + 1)) if (files.has(p.slice(0, k))) return true; return files.has(p.replace(/\/$/, '')); };
   const lost = new Set<string>(), read: string[] = [];
-  /* A directory a path of OID is in is read, unless its name is not UTF-8 (read lossily, it holds U+FFFD and
-     cannot be given back to git): that one is named whole. */
-  const toRead = (d: string) => { if (d.includes('�')) lost.add(d); else read.push(d); };
+  /* Match and deduplicate raw bytes. Only directory pathspecs are decoded; a name
+     that cannot round-trip as UTF-8 is reported whole, never passed back to Git. */
+  const toRead = (d: string) => { const name = gitPath(d); if (name.isWellFormed()) read.push(name); else lost.add(d); };
   for (const p of others) {
     if (under(p) || (!p.endsWith('/') && dirs.has(p + '/'))) lost.add(p);
     else if (p.endsWith('/') && dirs.has(p)) toRead(p);
@@ -3354,7 +3479,8 @@ async function stepPrep(r: VcRepo, kind: GitSeqKind, step: 'continue' | 'skip' |
   }
   const beforeWrite = kind === 'rebase' ? async () => {
     const now = (await readSeq(r, true))?.rebase;
-    if (!now || now.token !== s!.rebase?.token) signal('user-error', 'The rebase changed while asking; no rebase step run');
+    const expected = s!.rebase?.token;
+    if (!now || !expected || !now.token.every((part, i) => part === expected[i])) signal('user-error', 'The rebase changed while asking; no rebase step run');
     if (step === 'abort') return;
     if (!now!.readable) signal('user-error', 'Cannot read the rebase todo; no rebase step run');
     if (now!.exec && !Ed.proc.projectTrusted(r.root))

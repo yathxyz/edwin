@@ -106,17 +106,18 @@ Ed.retainWorktreeRepo = (b, r) => {
 interface DisplayCheck {
   ready: Promise<void>;
   frame: EdFrameState;
+  backend: VcTool;
   reason?: string;
   cancel?: (why: string, superseded?: boolean) => void;
 }
 const checking = new Map<EdBuffer, DisplayCheck>();
 let staleRevision = 0;
-const staleLabel = 'Stale Git view; refresh with g r';
+const staleLabel = { git: 'Stale Git view; refresh with g r', jj: 'Stale jj view; refresh with g r' };
 function resetDisplayCheck(b: EdBuffer) {
   const c = checking.get(b);
   if (!c) return;
   // Keep the old guard installed while its children are being stopped.
-  c.cancel?.('Git view verification superseded', true);
+  c.cancel?.('View verification superseded', true);
   if (checking.get(b) === c) checking.delete(b);
   if (c.reason) ++staleRevision;
 }
@@ -125,12 +126,12 @@ Ed.worktreeDisplay = {
   reset: resetDisplayCheck,
   require(b) {
     const c = checking.get(b);
-    if (c) fail(c.reason ?? 'Git view verification pending; try the row again');
+    if (c) fail(c.reason ?? `${c.backend === 'git' ? 'Git' : 'jj'} view verification pending; try the row again`);
   },
   verify(b, repo, read, frame) {
     resetDisplayCheck(b);
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const c: DisplayCheck = { ready: promise, frame };
+    const c: DisplayCheck = { ready: promise, frame, backend: repo.vcs };
     checking.set(b, c);
     let stop: (() => void) | undefined, timer: number | undefined;
     const finish = (why?: string, superseded = false) => {
@@ -140,17 +141,17 @@ Ed.worktreeDisplay = {
       stop?.();
       if (why === undefined && checking.get(b) === c) { checking.delete(b); resolve(); return; }
       if (!superseded && checking.get(b) === c) {
-        c.reason = `${staleLabel}: ${why}`;
+        c.reason = `${staleLabel[c.backend]}: ${why}`;
         ++staleRevision;
         if ((frame === E.implicit || Ed.frameLive(frame)) && frame.sel?.buffer === b)
           Ed.withCommandFrame(frame, () => Ed.message(c.reason!));
         Ed.scheduleRender();
       }
-      reject(new L.SchemeError('stale-view-stream', c.reason ?? why ?? 'Git view verification superseded', []));
+      reject(new L.SchemeError('stale-view-stream', c.reason ?? why ?? 'View verification superseded', []));
     };
     c.cancel = finish;
     void promise.catch(() => {}); // Failure is reported even without an awaiting row command.
-    // Let publication complete before opening any descriptor or running the next Git child.
+    // Let publication complete before opening any descriptor or running the next child.
     timer = setTimeout(async () => {
       try {
         const fork = Ed.forkWorktreeRepo(repo, f => { stop = f; });
@@ -163,8 +164,8 @@ Ed.worktreeDisplay = {
 };
 const priorStatus = Ed.hooks.modeStatus, priorStatusKey = Ed.hooks.statusKey;
 Ed.hooks.modeStatus = (b, f) => {
-  const label = priorStatus?.(b, f) ?? '';
-  return checking.get(b)?.reason ? (label ? `${label} · ${staleLabel}` : staleLabel) : label;
+  const label = priorStatus?.(b, f) ?? '', c = checking.get(b);
+  return c?.reason ? (label ? `${label} · ${staleLabel[c.backend]}` : staleLabel[c.backend]) : label;
 };
 Ed.hooks.statusKey = () => {
   const key = priorStatusKey?.() ?? '';
@@ -347,21 +348,30 @@ apply.gen = function* (args) {
 };
 // An issued file visit and a comparison must use the bytes of the probed
 // object, even if an equal-length file takes its old name during a read.
-Ed.worktreeFile = async (path, listed, check, limit) => {
-  const tree = Ed.host.files?.tree, f = frame(), before = Ed.findLocalFile(path, true);
-  if (!tree?.readListed || !listed.referent || limit !== undefined && (listed.size === undefined || listed.size > limit))
-    return fail('Cannot verify a bounded worktree file at this row');
+Ed.checkedWorktreeBuffer = (buffer, opened) => {
+  const saved = buffer.disk?.revision;
+  if (buffer.shared || buffer.excerpt || buffer.restriction || buffer.excerptList ||
+      !opened || saved?.kind !== 'file' || saved.identity !== opened.identity) return stale();
+  if (!buffer.modified && saved.content !== opened.content)
+    return fail('The visited file changed on disk; review it before using the working buffer');
+  return buffer;
+};
+Ed.worktreeFile = async ({ spelling, resolved, root, listed, check }, limit) => {
+  const tree = Ed.host.files?.tree, f = frame();
+  if (!tree?.checkedListedReads || !tree.readListed || !listed.referent)
+    return fail('Cannot verify a rooted, bounded worktree file at this row');
+  const existing = () => Ed.findLocalFile(spelling, true) ?? (spelling !== resolved ? Ed.findLocalFile(resolved, true) : null);
+  const before = existing();
   check();
-  const work = Ed.jobs.start({ name: `Visit ${Ed.fileLabel(path)}`, owner: E.current, foreground: true, quiet: true }, async job => {
-    const snapshot = await tree.readListed!(path, listed, job.onCancel);
+  const work = Ed.jobs.start({ name: `Visit ${Ed.fileLabel(spelling)}`, owner: E.current, foreground: true, quiet: true }, async job => {
+    const snapshot = await tree.readListed!(resolved, listed, job.onCancel, limit, root);
     job.throwIfCancelled();
     return Ed.withCommandFrame(f, () => {
       check();
-      if (!snapshot || !('rope' in snapshot) || snapshot.revision !== listed.referent || before !== Ed.findLocalFile(path, true)) return stale();
-      const id = before?.disk?.revision;
-      if (before && (before.shared || before.excerpt || before.restriction || before.excerptList ||
-          id && (id.kind !== 'file' || id.identity !== snapshot.diskRevision?.identity))) return stale();
-      return before ?? Ed.openLocalFile(path, false, () => snapshot, false, undefined, true) ?? stale();
+      if (!snapshot || !('rope' in snapshot) || !snapshot.diskRevision || snapshot.revision !== listed.referent || before !== existing()) return stale();
+      if (before) return Ed.checkedWorktreeBuffer(before, snapshot.diskRevision);
+      // The save receipt belongs to the actual rooted read, not a mutable symlink alias.
+      return Ed.openLocalFile(resolved, false, () => snapshot, false, undefined, true) ?? stale();
     });
   });
   return Ed.jobs.wait(work);

@@ -343,7 +343,8 @@ test('a repository whose own configuration names programs runs none of them for 
   assert.equal(lines().length, 2, E.current.text + Ed.getBuffer('*vc-process*').text.slice(-3000));
   assert.match(lines()[1], / two$/);
   assert.ok(!Ed.getBuffer('*vc-process*').text.includes('SECRET') && !Ed.getBuffer('*Messages*').text.includes('SECRET'));
-  assert.ok(blames().at(-1)!.argv.includes('mailmap.file='), 'the repository\'s mailmap.file set back to the user\'s none');
+  assert.equal(blames().at(-1)!.opts.clearEnv, true);
+  assert.ok(blames().at(-1)!.opts.env?.GIT_COMMON_DIR, 'blame reads the isolated config rather than the repository mailmap setting');
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
 });
 

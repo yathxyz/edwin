@@ -43,7 +43,7 @@ Ed.worktreeIndexRevision = async (repo, observed) => {
   return after && after.split('|', 1)[0] === before ? after : null;
 };
 Ed.worktreeIndexMatches = async (repo, expected) => {
-  if (!expected) return (await Ed.worktreeIndexRevision(repo)) === null;
+  if (!expected) return false; // 'absent' is a receipt; null is not.
   return await probe(repo, expected.split('|')[1] ?? '') === expected;
 };
 Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, started: false, cancelled: false }); return key; };
@@ -52,6 +52,104 @@ Ed.cancelWorktreeApply = key => {
   const s = key instanceof Pick && picks.get(key); if (!s) return false;
   s.cancelled = true; s.stop?.(); return s.dispatched === true;
 };
+const PROOF_BYTES = 64 << 20;
+async function output(repo: VcRepo, args: string[], maxBytes: number, proofIndex?: string, input?: string) {
+  if (maxBytes <= 0) return refuse('Git index proof exceeds the byte limit');
+  const x = await Vc.run(repo, args, { timeout: 120000, maxBytes, rawStdout: true, proofIndex, input });
+  if (x.code !== 0 || x.signal || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return stale();
+  return x.out;
+}
+const raw = (s: string) => encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
+const manifest = (repo: VcRepo, maxBytes = PROOF_BYTES, proof?: string) => output(repo, ['ls-files', '--stage', '-v', '-z', '--debug'], maxBytes, proof);
+type Entry = { mode: string; oid: string; flags: number };
+// Paths are raw bytes, NUL-terminated (tabs/newlines are valid). Compare every
+// unrelated entry, including stage, flags and cached stat; only the split-index
+// in-memory "update in base" bit legitimately disappears on a full rewrite.
+function* entries(list: string, selected: Map<string, Entry | null>) {
+  const detail = /  ctime: \d+:\d+\n  mtime: \d+:\d+\n  dev: \d+\tino: \d+\n  uid: \d+\tgid: \d+\n  size: \d+\tflags: ([\da-f]+)\n/y;
+  for (let at = 0; at < list.length;) {
+    const tab = list.indexOf('\t', at), nul = list.indexOf('\0', at);
+    if (tab < 0 || nul <= tab) return stale();
+    detail.lastIndex = nul + 1;
+    const m = detail.exec(list); if (!m) return stale();
+    const path = list.slice(tab + 1, nul), flags = parseInt(m[1], 16) & ~0x08000000;
+    if (selected.has(path)) {
+      const e = /^[HhSs] ([0-7]{6}) ([\da-f]{40}(?:[\da-f]{24})?) 0$/.exec(list.slice(at, tab));
+      if (!e || selected.get(path)) return stale();
+      selected.set(path, { mode: e[1], oid: e[2], flags });
+    } else yield list.slice(at, detail.lastIndex - m[1].length - 1) + flags;
+    at = detail.lastIndex;
+  }
+}
+// Each object is looked up by its full ID, never by a mutable :path or ref.
+// Batch framing counts bytes; fail closed on missing objects, truncation,
+// another type, or a size inconsistent with the bounded raw response.
+async function blobs(repo: VcRepo, entries: (Entry | null)[], maxBytes: number) {
+  const ids = new Set(entries.filter((e): e is Entry => !!e && e.mode !== '160000').map(e => e.oid));
+  const data = ids.size ? await output(repo, ['cat-file', '--batch'], maxBytes, undefined, [...ids].join('\n') + '\n') : '';
+  const contents = new Map<string, string>(); let at = 0;
+  for (const id of ids) {
+    const nl = data.indexOf('\n', at);
+    if (nl < 0 || nl - at > 96) return stale();
+    const header = data.slice(at, nl).split(' ');
+    if (header.length !== 3 || header[0] !== id || header[1] !== 'blob' || !/^\d+$/.test(header[2])) return stale();
+    at = nl + 1; const end = at + Number(header[2]);
+    if (end >= data.length || data[end] !== '\n') return stale();
+    contents.set(id, data.slice(at, end)); at = end + 1;
+  }
+  if (at !== data.length) return stale();
+  return entries.map(e => !e ? '' : e.mode === '160000' ? `Subproject commit ${e.oid}\n` : contents.get(e.oid)!);
+}
+// Do not accept the blob Git produced merely because Git succeeded. Compare
+// prefix, changed span at its issued offset, and suffix to immutable blob data.
+async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean, before: string, proof: string) {
+  const from = reverse ? patch.newPath : patch.oldPath, to = reverse ? patch.oldPath : patch.newPath;
+  const paths = [from, to].filter((p): p is string => p !== null).map(raw);
+  const old = new Map(paths.map(k => [k, null] as [string, Entry | null])), next = new Map(old);
+  const after = await manifest(repo, PROOF_BYTES - before.length, proof);
+  const a = entries(before, old), b = entries(after, next);
+  let deadline = performance.now() + 4;
+  const turn = async () => {
+    const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
+    Vc.worktreeScopeOf?.(repo)?.check(); deadline = performance.now() + 4;
+  };
+  for (;;) {
+    const x = a.next(), y = b.next();
+    if (x.value !== y.value || x.done !== y.done) return stale();
+    if (x.done) break;
+    if (performance.now() >= deadline) await turn();
+  }
+  const get = (m: typeof old, p: string | null) => p === null ? null : m.get(raw(p))!;
+  const src = get(old, from), dst = get(next, to);
+  if (!!src !== !!from || !!dst !== !!to || dst && dst.mode !== ((reverse ? patch.oldMode : patch.newMode) ?? src?.mode)) return stale();
+  if (dst && dst.flags !== 0 && !(patch.status === 'copied' && reverse)) return stale();
+  if (from !== to) {
+    const copy = patch.status === 'copied';
+    const retained = (a: Entry | null, b: Entry | null) => !!a && !!b && a.oid === b.oid && a.mode === b.mode && a.flags === b.flags;
+    const priorTo = get(old, to);
+    if (from && (copy && !reverse ? !retained(src, get(next, from)) : !!get(next, from)) ||
+        to && (copy && reverse ? !retained(dst, priorTo) : priorTo && !(from === null && priorTo.flags & 0x20000000))) return stale();
+  }
+  const [base, result] = await blobs(repo, [src, dst], PROOF_BYTES - before.length - after.length);
+  const h = patch.hunks[0], count = reverse ? h.newLines : h.oldLines, start = reverse ? h.newStart : h.oldStart;
+  let at = 0;
+  for (let i = 0; i < start - (count ? 1 : 0); i++) {
+    const nl = base.indexOf('\n', at); if (nl < 0) return stale(); at = nl + 1;
+    if (!(i & 1023) && performance.now() >= deadline) await turn();
+  }
+  const left: string[] = [], right: string[] = [];
+  for (let i = 0; i < h.lines.length; i++) {
+    const line = h.lines[i], noLF = h.lines[i + 1]?.startsWith('\\');
+    const bytes = raw(line.slice(1)) + (noLF ? '' : '\n');
+    if (noLF) i++;
+    if (line[0] !== '+') left.push(bytes);
+    if (line[0] !== '-') right.push(bytes);
+  }
+  const removed = (reverse ? right : left).join(''), added = (reverse ? left : right).join('');
+  if (!base.startsWith(removed, at) || result.length !== base.length - removed.length + added.length ||
+      !result.startsWith(added, at) || result.slice(0, at) !== base.slice(0, at) ||
+      result.slice(at + added.length) !== base.slice(at + removed.length)) return stale();
+}
 Ed.applyWorktree = async (value, operations, consent) => {
   allowed(); const s = selected(value), p = s.pick;
   if (s.started || (E.frame ?? E.implicit) !== p.frame || E.current !== p.origin || E.sel !== p.win) return stale();
@@ -75,22 +173,44 @@ Ed.applyWorktree = async (value, operations, consent) => {
     for (const line of body) if ((units += line.length + 1) > 1 << 20) return refuse('Selected hunk exceeds the index edit limit');
     const patch = p.patch(); if (!patch) { Ed.message('No change selected'); return false; }
     if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
+    const [delta, ...others] = VcDiff.parse(patch), paths = [p.file.oldPath, p.file.newPath].filter((n): n is string => n !== null);
+    if (!delta || others.length || delta.hunks.length !== 1 || delta.notUtf8 || !paths.includes(p.path) ||
+        [delta.oldPath, delta.newPath].some(n => n !== null && !paths.includes(n))) return stale();
+    let before: string;
     const args = ['apply', '--cached', ...(p.operation === 'unstage' ? ['--reverse'] : []), '--whitespace=nowarn', '--no-ignore-whitespace'];
-    const x = await Vc.run(repo, args, { timeout: 120000, maxBytes: 1 << 20, input: patch,
-      checkedIndex: { dir, async prepare(trust) {
-        // Vc has already performed its effective repository and write-trust checks.
-        // The helper now takes index.lock and compares every byte, not only this path.
-        current(s); trust(); checkTrust = trust;
-        try { candidate = await io('prepare', dir, p.revision); }
-        catch (e) { return refuse(`Cannot prepare Git index: ${Ed.errorText(e)}`); }
-        if (!candidate) return stale();
-        current(s); await p.verify(repo); current(s); trust(); return candidate;
-      } },
+    const runApply = (prepare: NonNullable<VcRunOptions['checkedIndex']>['prepare']) =>
+      Vc.run(repo, args, { timeout: 120000, maxBytes: 1 << 20, waitGroup: true, input: patch, checkedIndex: { dir, prepare } });
+    const completed = (x: EdProcResult) => x.code === 0 && !x.signal && !x.error && !x.timedOut && !x.truncated && x.stdoutComplete !== false && x.groupComplete === true;
+    const x = await runApply(async trust => {
+      // Vc checked the effective repository and write trust. Compare every
+      // byte under index.lock, not just the selected path.
+      current(s); trust(); checkTrust = trust;
+      const common = Vc.worktreeScopeOf?.(repo)?.commonDir;
+      if (!common) return stale();
+      const binding = Ed.worktreeWriteBinding(repo, dir, common);
+      const { files, directories } = binding;
+      try { candidate = await io('prepare', dir, p.revision, { root: repo.root, common, paths, files, directories }); }
+      catch (e) { return refuse(`Cannot prepare Git index: ${Ed.errorText(e)}`); }
+      if (!candidate) return stale();
+      current(s); [before] = await Promise.all([manifest(repo), p.verify(repo)]); current(s); binding.check(); trust(); return candidate;
     });
-    if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false)
+    if (!completed(x))
       return refuse('Git could not prepare the selected change; the live index was not installed (see *vc-process*)');
     // No ambiguous failure here is reported as a rollback of Git's object writes.
-    try { current(s); await p.verify(repo); current(s); checkTrust!(); }
+    try {
+      current(s); const staging = candidate!; candidate = null; // a failed seal also consumes the native transaction
+      const proof = await io('seal', staging, '');
+      candidate = staging;
+      if (proof !== staging.slice(0, -'index'.length) + 'proof') return stale();
+      await verifyCandidate(repo, delta, p.operation === 'unstage', before!, proof);
+      before = '';
+      // ls-files cannot attest opaque optional extensions (e.g. the cached
+      // tree). Reproduce the issued edit with a fresh copy of the locked input
+      // under the helper-free checked-apply policy. Native requires identical
+      // bytes, not just another successful exit or matching display records.
+      if (!completed(await runApply(async trust => { current(s); checkTrust!(); trust(); return staging; }))) return stale();
+      current(s); await p.verify(repo); current(s); checkTrust!();
+    }
     catch (e) { return refuse(`Git index not installed: ${Ed.errorText(e)} (Git may have prepared objects)`); }
     const installing = candidate!; candidate = null; // install consumes the private transaction, even on failure
     s.dispatched = true;

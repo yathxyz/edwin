@@ -103,8 +103,15 @@ test('s stages a hunk and u unstages it: the index holds that hunk\'s change alo
   goTo('+L2');
   const hunkCalls = (start: number) => {
     const calls = proc.calls.slice(start).map(c => c.argv);
-    assert.equal(calls.filter(a => a.includes('apply')).length, 1);
-    assert.ok(calls.every(a => !a.includes('log') && !a.includes('grep') && !a.includes('ls-files')), 'no history, TODO or untracked inventory');
+    const writes = proc.calls.slice(start).filter(c => c.argv.includes('apply'));
+    assert.equal(writes.length, 2, 'candidate and independent proof');
+    for (const { opts } of writes) {
+      assert.equal(opts.waitGroup, true);
+      assert.match(opts.env?.GIT_INDEX_FILE ?? '', /\/\.edwin-index-[a-f0-9]+\/index$/, 'never apply to the live index');
+    }
+    assert.ok(calls.every(a => !a.includes('log') && !a.includes('grep')), 'no history or TODO inventory');
+    for (const a of calls.filter(a => a.includes('ls-files')))
+      assert.deepEqual(a.slice(a.indexOf('ls-files')), ['ls-files', '--stage', '-v', '-z', '--debug'], 'index proof, never a worktree inventory');
     const paths = calls.filter(a => a.includes('status') || a.includes('diff'));
     // At most the two live preimage checks and the two new index/worktree
     // patches of this path. Never read all files or even a second file.
@@ -129,7 +136,7 @@ test('s stages a hunk and u unstages it: the index holds that hunk\'s change alo
   assertIndex(work, 'a.txt', text(N), 'unstaged: the index as HEAD');
   /* all a.txt's hunks were picked by apply: only git apply, with the whitespace settings neutral, wrote */
   const applies = proc.calls.filter(c => c.argv.includes('apply'));
-  assert.equal(applies.length, 2);
+  assert.equal(applies.length, 4);
   for (const c of applies) {
     assert.ok(c.argv.includes('--cached') && c.argv.includes('--whitespace=nowarn') && c.argv.includes('--no-ignore-whitespace'), c.argv.join(' '));
     assert.ok(c.argv.includes('core.hooksPath=/dev/null'), 'no hook');
@@ -240,8 +247,12 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   await keys('n');
   assert.equal(lastMessage(), 'Nothing discarded');
   assert.equal(read(path.join(work, 'a.txt')), A, 'n: the work tree as it was');
-  const reads = ['status', 'diff', 'log', 'config', 'rev-parse', 'grep', 'ls-files'];
-  assert.equal(proc.calls.filter((c, i) => i >= n && !reads.some(s => c.argv.includes(s))).length, 0, 'n: no write ran');
+  const reads = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'symbolic-ref', 'grep', 'ls-files']);
+  for (const { argv } of proc.calls.slice(n)) {
+    const sub = argv.findIndex((arg, i) => i > 0 && !arg.startsWith('-') && argv[i - 1] !== '-c');
+    assert.ok(reads.has(argv[sub]), `n: unexpected command ${argv.join(' ')}`);
+    if (argv[sub] === 'symbolic-ref') assert.deepEqual(argv.slice(sub + 1), ['--quiet', 'HEAD']);
+  }
   goTo('+L2');
   await keys('x');
   await keys('y');
@@ -275,7 +286,8 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   goTo('Untracked files (3)');
   await keys('x y');
   for (const f of ['new.txt', 'starX.txt', 'u.txt']) assert.equal(fs.existsSync(path.join(work, f)), false, f);
-  assert.equal(git(work, 'status', '--porcelain'), ' M a.txt\n');
+  // Inspect the result without letting Git refresh the index under the displayed receipt.
+  assert.equal(git(work, '--no-optional-locks', 'status', '--porcelain'), ' M a.txt\n');
 });
 
 test('x on staged changes takes them out of the index and the work tree; refused where the work tree differs', async () => {
@@ -371,6 +383,42 @@ test('the repository\'s apply.whitespace and apply.ignoreWhitespace do not chang
   goTo('+more ');
   await keys('s');
   assertIndex(ws, 'w.txt', 'a  b\nkeep\ntrailing  \nmore \n');
+});
+
+for (const scope of ['porcelain', 'matched paths', 'diff', 'unknown matches']) test(`whole-file staging refuses out-of-selection or missing evidence: ${scope}`, async () => {
+  const repo = mkdir('match-' + scope), file = path.join(repo, 'selected');
+  git(repo, 'init', '-q', '-b', 'main'); write(file, 'base\n'); write(path.join(repo, 'other'), 'unchanged\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base'); write(file, 'edited\n');
+  from(file); await keys('SPC g G'); goTo('modified   selected…');
+  const { Vc } = globalThis as unknown as { Vc: Edwin }, run = Vc.run;
+  // Model an extra response to a literal selection, never broaden the actual
+  // argv. A clean tracked match need not occur in porcelain at all.
+  Vc.run = async (r: unknown, argv: string[], opts: unknown) => {
+    const result = await run(r, argv, opts);
+    if (argv.includes(':(literal)selected')) {
+      if (scope === 'porcelain' && argv[0] === 'status') return { ...result, out: result.out + '? other\0' };
+      if (scope === 'matched paths' && argv[0] === 'ls-files') return { ...result, out: result.out + 'other\0' };
+      if (scope === 'unknown matches' && argv[0] === 'ls-files') return { ...result, code: null, signal: 'TERM', out: '' };
+      if (scope === 'diff' && argv[0] === 'diff') return { ...result, out: result.out + result.out.replaceAll('selected', 'other') };
+    }
+    return result;
+  };
+  const n = proc.calls.length;
+  try {
+    await keys('s');
+    assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('add')), 'refuse before dispatching the write');
+    assertIndex(repo, 'selected', 'base\n');
+  } finally { Vc.run = run; }
+});
+
+test('a same-commit branch switch after display does not approve whole-file staging', async () => {
+  const repo = mkdir('file-branch-change'), file = path.join(repo, 'selected');
+  git(repo, 'init', '-q', '-b', 'main'); write(file, 'base\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+  git(repo, 'branch', 'other'); write(file, 'edited\n'); from(file); await keys('SPC g G'); goTo('modified   selected…');
+  git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+  const n = proc.calls.length; await keys('s');
+  assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('add')));
+  assertIndex(repo, 'selected', 'base\n');
 });
 
 test('stage and unstage hunks require the shown worktree and index preimages', async () => {
@@ -502,24 +550,89 @@ test('a tracked UTF-8 path attaches its own full diff correctly', async () => {
   assertIndex(repo, 'café.txt', 'new\n');
 });
 
+test('actionable paths and discard questions distinguish controls, escapes and rename boundaries', { skip: process.platform === 'win32' }, async () => {
+  const repo = mkdir('quoted-paths');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(path.join(repo, 'left'), 'first\n'); write(path.join(repo, 'left -> middle'), 'second\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+  git(repo, 'mv', '--', 'left', 'middle -> right'); git(repo, 'mv', '--', 'left -> middle', 'right');
+  for (const name of ['a\tb', 'a?b', 'a\\tb']) write(path.join(repo, name), 'untracked\n');
+  from(path.join(repo, 'origin')); await keys('SPC g g');
+
+  const questions = async (group: string, count: number) => {
+    const start = lineOf(group);
+    const entries = [];
+    for (let i = 0; i < count; ++i) {
+      E.current.pt = Ed.lineStartB(E.current, start + i + 1);
+      const label = lines()[start + i];
+      await keys('x');
+      const prompt = E.prompt;
+      assert.match(prompt, /^(Delete|Discard) /);
+      await keys('n');
+      entries.push([label, prompt]);
+    }
+    return entries;
+  };
+  const files = await questions('Untracked files (3)', 3), moves = await questions('Staged changes (2)', 2);
+  const distinct = [files, moves].flatMap(rows => [new Set(rows.map(([label]) => label)).size, new Set(rows.map(([, prompt]) => prompt)).size]);
+  assert.deepEqual(distinct, [3, 3, 2, 2], JSON.stringify([files, moves]));
+  assert.deepEqual(new Set(files.map(([label]) => label)), new Set(['a\\tb', 'a?b', 'a\\\\tb']));
+  for (const [label, prompt] of moves) assert.ok(prompt.includes(label.slice('renamed    '.length)), prompt);
+
+  const saves = [];
+  for (const name of ['a\tb', 'a?b', 'a\\tb']) {
+    const b = await Ed.visit(path.join(repo, name), false);
+    b.modified = true;
+    await keys('c c');
+    saves.push(E.prompt);
+    await keys('C-g');
+    b.modified = false;
+  }
+  assert.deepEqual(saves, ['a\\tb', 'a?b', 'a\\\\tb'].map(name => `Save ${name} before committing? (y or n) `));
+});
+
+test('TODO rows distinguish raw Git path bytes and never visit an invalid spelling', { skip: process.platform === 'win32' }, async () => {
+  const repo = mkdir('raw-todos');
+  git(repo, 'init', '-q', '-b', 'main');
+  for (const suffix of [Buffer.of(0xff), Buffer.from('�'), Buffer.from('\\xff')])
+    fs.writeFileSync(Buffer.concat([Buffer.from(repo + '/p'), suffix]), 'TODO: item\n');
+  git(repo, 'add', '.');
+  from(path.join(repo, 'x'));
+  await keys('SPC g g');
+  assert.deepEqual(lines().filter(l => /^TODO +p/.test(l)).map(l => l.trim().split(/\s+/)[1]).sort(),
+    ['p\\\\xff:1', 'p\\xff:1', 'p�:1']);
+  goTo(lines().find(l => /^TODO +p\\xff:1/.test(l))!);
+  const status = E.current;
+  await keys('RET');
+  assert.equal(E.current, status);
+  assert.match(lastMessage(), /Nothing to visit/);
+});
+
 test('refused: a name that is not UTF-8, under the image\'s replay', async () => {
   const odd = mkdir('odd');
   git(odd, 'init', '-q', '-b', 'main');
   const file = Buffer.concat([Buffer.from(odd + '/caf'), Buffer.from([0xe9]), Buffer.from('.txt')]);
   fs.writeFileSync(file, 'x\n');
+  const label = process.platform === 'win32' ? 'caf�.txt' : 'caf\\xe9.txt';
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(Buffer.concat([Buffer.from(odd + '/caf'), Buffer.of(0xff), Buffer.from('.txt')]), 'y\n');
+    fs.writeFileSync(path.join(odd, 'caf�.txt'), 'z\n');
+  }
   from(path.join(odd, 'x'));
   await keys('SPC g g');
-  goTo('caf�.txt');
+  if (process.platform !== 'win32')
+    assert.deepEqual(lines().filter(l => l.startsWith('caf')).sort(), ['caf\\xe9.txt', 'caf\\xff.txt', 'caf�.txt']);
+  goTo(label);
   const n = proc.calls.length;
   await keys('s');
-  assert.match(lastMessage(), /caf�\.txt: its name is not UTF-8/);
+  assert.ok(lastMessage().startsWith(`${label}: its name is not UTF-8`), lastMessage());
   assert.equal(proc.calls.slice(n).filter(c => c.argv.includes('add')).length, 0, 'nothing added');
   assert.deepEqual(inIndex(odd), []);
   git(odd, 'add', '.'); git(odd, 'commit', '-q', '-m', 'base');
   fs.writeFileSync(file, 'different\n');
   await keys('g r');
-  goTo('modified   caf�.txt');
-  assert.ok(!lines().includes('modified   caf�.txt…'), 'the invalid path gets no diff to unfold');
+  goTo('modified   ' + label);
+  assert.ok(!lines().includes('modified   ' + label + '…'), 'the invalid path gets no diff to unfold');
   /* the replay of the image starts nothing */
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];

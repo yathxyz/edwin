@@ -80,11 +80,14 @@ async function jjSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { 
   return output(repo, ['file', 'show', '--ignore-working-copy', '-r', rev, '-T', '""', '--', literal], path);
 }
 
-async function working(path: string) {
+function working(path: string) {
   localFiles(path);
   if (Ed.hooks.servedFileId?.(path) != null) return fail('Version-control comparisons require a local working buffer, not an edwind file');
   const disk = EdSideDiff.readLocal(path, FILE_LIMIT, 'visit-no-follow');
-  const b = disk === null ? await Ed.visit(path, false) : Ed.openLocalFile(path, false, () => disk);
+  if (disk === null) return fail(`Cannot visit missing working file ${shown(path)}`);
+  const visited = Ed.findLocalFile(path);
+  const b = visited ? Ed.checkedWorktreeBuffer(visited, typeof disk === 'string' ? undefined : disk.diskRevision)
+    : Ed.openLocalFile(path, false, () => disk, false, undefined, true);
   if (!b) return fail(`Cannot visit working file ${shown(path)}`);
   if (b.shared) return fail('Version-control comparisons require a local working buffer, not an edwind file');
   if (b.fileFormat?.binary || b.rope.indexOf('\0') >= 0) return fail(`Cannot compare binary file ${shown(path)}`);
@@ -111,10 +114,10 @@ function workingPath(repo: VcRepo, path: string) {
   return join(repo.root, path);
 }
 async function compare(repo: VcRepo, path: string, source: Source, originalPath = path, selection?: SideDiffSelection): Promise<false> {
-  const absolute = workingPath(repo, path);
+  const absolute = selection?.spelling ?? workingPath(repo, path);
   const original = source.kind === 'missing' ? '' : await (repo.vcs === 'git' ? gitSnapshot : jjSnapshot)(repo, validPath(originalPath), source);
   selection?.check();
-  const buffer = selection ? await Ed.worktreeFile(absolute, selection.listed, selection.check, FILE_LIMIT) : await working(absolute);
+  const buffer = selection ? await Ed.worktreeFile(selection, FILE_LIMIT) : working(absolute);
   if (selection && (buffer.fileFormat?.binary || buffer.rope.indexOf('\0') >= 0)) return fail(`Cannot compare binary file ${shown(path)}`);
   selection?.check();
   const label = source.kind === 'index' ? 'index' : source.kind === 'missing' ? source.label : source.label ?? source.rev;
@@ -123,7 +126,7 @@ async function compare(repo: VcRepo, path: string, source: Source, originalPath 
 }
 
 async function openConflict(path: string, selection?: SideDiffSelection): Promise<false> {
-  const buffer = selection ? await Ed.worktreeFile(path, selection.listed, selection.check, FILE_LIMIT) : await working(path);
+  const buffer = selection ? await Ed.worktreeFile(selection, FILE_LIMIT) : working(path);
   if (selection && (buffer.fileFormat?.binary || buffer.rope.indexOf('\0') >= 0)) return fail(`Cannot compare binary file ${shown(path)}`);
   selection?.check();
   await EdSideDiff.openConflict(buffer, shown(buffer.name), selection?.check);
@@ -150,5 +153,5 @@ CMD('diff-file-index', async () => [await pickFile()], '&optional FILE', 'Compar
 CMD('diff-file-conflict', async () => [await pickFile()], '&optional FILE', 'Open a local conflicted file with ours, the live result, and theirs.', ([file]: SchemeValue[]) => openConflict(file ? String(file) : currentFile() || fail('No file to compare')));
 for (const command of ['diff-file-revision', 'diff-file-index', 'diff-file-conflict'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
-globalThis.EdSideDiffVc = { compare, conflict: (repo, path, selection) => openConflict(workingPath(repo, path), selection) };
+globalThis.EdSideDiffVc = { compare, conflict: (repo, path, selection) => openConflict(selection?.spelling ?? workingPath(repo, path), selection) };
 })();

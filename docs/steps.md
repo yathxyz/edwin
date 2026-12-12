@@ -2693,20 +2693,15 @@ desktop-only stub; the log parsed from a template, not from graph text.
   description indented by four; then the diff, a section per file and hunk, drawn, folded (TAB), stepped (C-j,
   C-k, `g j`, `g k`) and visited (RET on a hunk line: the work tree's file at that line, a path that is absolute
   or holds `..` refused) exactly as git's revision buffer is.
-- **Reading a change**, one read after the other: the header by `jj log --no-graph --limit 2 -r REV -T
-  TEMPLATE` (exactly one line, else `No such change` or `That change is divergent`), then the diff by `jj diff
-  --ignore-working-copy --git -r commit_id(HEX)`, parsed by VcDiff.parse (lossy, shown only; 16 MiB, past it a
-  note). Every jj command takes a snapshot of the working copy and writes an operation, so two at once would
-  race: the header's read takes the snapshot, the diff's takes none. REV is the change's id, so when that
-  snapshot rewrites the working copy's change (a file written since the log was drawn), the view shows the
-  rewritten commit, not the one the line was drawn from, which the snapshot hides and `commit_id()` would still
-  name.
-- **What is given back to jj.** Only ids read from the template and checked, and only inside revset functions
-  Edwin writes: `change_id(ID)` for a line's or a parent's change, the first read and `g r` of the view alike (so
-  the view follows the change as it is rewritten, the working copy's as files change), or `commit_id(HEX)` when
-  the change is divergent (the log line's and each parent's `divergent` flag say so). A divergent working copy's
-  view, read by its commit id, can show the commit before a snapshot; `g r` on the log reads it again. A bare id would be a symbol, and jj takes a bookmark or tag of that name first:
-  a bookmark named like a change id then stands for nothing here. Nothing typed reaches a revset.
+- **Reading a change.** The log, header and diff use `--ignore-working-copy`.
+  They show JJ's last recorded working-copy state, not unsnapshotted files on disk.
+  The header and diff are read at the same operation; the diff is bounded to 16 MiB.
+  If the operation changed by the time the rows can be used, refresh the view.
+- **What is given back to jj.** A visit or mutation takes the issued full commit
+  ID, not a change ID or a bookmark with the same spelling. Operations that
+  depend on the workspace or parents also use the captured operation. A save
+  that changes this operation invalidates the old row. After recording fresh
+  working-copy edits with `jj status`, use `g r` to see them in Edwin.
 - **One drawing.** vc-git.ts gives its drawing to other version control as `VcView` (`open`, `model`, `refresh`,
   `hunks`, `fileHeading`, `shown`, `faces`): jj's buffers are views of kind `ext` with their own model, drawn,
   read again and shown by their `VcViewKind`, folded, stepped and visited by the git buffers' commands and faces.

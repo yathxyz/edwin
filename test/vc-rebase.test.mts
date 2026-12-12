@@ -85,6 +85,7 @@ const done = async (mark: number) => {
     const text = Ed.getBuffer('*Messages*').text.slice(mark).trimEnd();
     return text && !/(?:… \(see \*vc-process\*\)|C-c C-k \(Z Q\) aborts|(?:^|\n)Message aborted)$/.test(text) && !proc.running().length;
   }, 'the rebase result');
+  await Ed.vcDisplayCheck(E.current);
 };
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;
@@ -505,11 +506,11 @@ test('continue refuses a shell step in an untrusted existing rebase before launc
   goTo(stepOf('c3')); await keys('e'); await keys('Z Z');
   await done(m);
   const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), original = fs.readFileSync(todo, 'utf8');
-  const request = Ed.proc.requestProjectTrust, readRegular = host.files.readRegular, asked: string[] = [];
+  const request = Ed.proc.requestProjectTrust, read = host.files.readRegularTextAsync, asked: string[] = [];
   Ed.host.storage.set('project-trust:' + work, 'no');
   Ed.proc.requestProjectTrust = async (dir: string) => { asked.push(dir); return false; };
   /* No command is written to the checkout; only the editor sees this simulated todo. */
-  host.files.readRegular = (file: string) => file === todo ? 'exec\n' : host.files.read(file);
+  host.files.readRegularTextAsync = async (file: string, limit: number) => file === todo ? 'exec\n' : read(file, limit);
   try {
     const n = proc.calls.length, mark = marked(), head = rev(work, 'HEAD');
     await keys('r r');
@@ -519,7 +520,7 @@ test('continue refuses a shell step in an untrusted existing rebase before launc
     assert.equal(rev(work, 'HEAD'), head);
     assert.equal(fs.readFileSync(todo, 'utf8'), original);
   } finally {
-    host.files.readRegular = readRegular;
+    host.files.readRegularTextAsync = read;
     Ed.host.storage.set('project-trust:' + work, 'yes');
     Ed.proc.requestProjectTrust = request;
     reset();
