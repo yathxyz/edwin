@@ -104,7 +104,7 @@ anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 | `close` | `#f`. Discarding user edits, including an unnamed draft, needs a decision. If the backing file changes while the question is open, close requires a new answer about the changed file. |
 | `rename` | A new buffer label, or `#(file destination)` for a move without replacement on a checked local backend. |
 | `save` | `#f` for the owning destination; `#(file path)` for a first save; `#(write-file path)` to save as; `at-point` for a whole source in an excerpt list. An interactive path must match the host filename reader. |
-| `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. |
+| `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. A native revert checks the visited file identity and rechecks the live parent and leaf after reading. |
 | `visit` | A file selection from the checked directory backend. Paths, labels and Scheme procedures are not selections. |
 
 `(buffer-lifecycle-commit! plan decision)` consumes the plan even on refusal.

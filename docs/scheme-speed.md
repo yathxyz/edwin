@@ -2059,6 +2059,53 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 
 ## Saving a visited local file
 
+### Lifecycle review
+
+**All six final comparisons met the 10% limit.** Main `07138e9` and
+the reviewed build `415477ee34` ran 24 independent paired trials × 41
+measured saves per editor, size and variant (984 observations per cell).
+Trial count was fixed before this run. No trimming, early stopping or
+changes to the command, filesystem, pairing, CPU or gate. Brackets give
+the range of the individual trial p95s; times are wall-clock milliseconds.
+
+| Editor | File | Main p95 [range] | Reviewed p95 [range] | Change |
+|---|---:|---:|---:|---:|
+| Standalone terminal | 1 MB | 45.70 [11.01–146.84] | 45.98 [11.50–123.99] | +0.6% |
+| Standalone terminal | 20 MB | 151.34 [130.88–170.37] | 129.00 [107.68–140.99] | −14.8% |
+| Headless direct | 1 MB | 15.84 [5.44–177.72] | 13.96 [4.11–175.66] | −11.9% |
+| Headless direct | 20 MB | 101.54 [87.28–116.99] | 80.41 [63.35–118.54] | −20.8% |
+| Headless generator | 1 MB | 13.11 [4.18–20.13] | 11.76 [4.70–14.56] | −10.3% |
+| Headless generator | 20 MB | 103.93 [88.83–113.37] | 84.39 [67.66–88.77] | −18.8% |
+
+To reproduce, use the paired command below with `--trials 24` and the
+reviewed native output `0mks9n8cifscijhw6qgmdf5hrb1jhds2`.
+
+The first review build (`9fe9455540`) missed the limit on generator 1 MB:
+10.24 → 12.87 ms (+25.6%). The other five comparisons passed: native 1/20 MB
+52.11 → 41.98 / 149.46 → 127.47 ms; headless direct 1/20 MB
+12.54 → 12.62 / 88.88 → 66.21 ms; generator 20 MB 93.26 → 71.86 ms.
+The synchronous writer now retains the immutable string it submitted instead
+of also retaining the rope chunks from before flattening. The asynchronous
+writer still pins a rope. The benchmark, checked reads and hashes are unchanged.
+
+The next comparison (`415477ee34`) passed four cells but missed native
+1 MB (45.16 → 68.94 ms, +52.7%) and direct 1 MB (7.08 → 9.01 ms,
++27.3%). Native 20 MB was 152.98 → 132.80 ms, direct 20 MB
+99.00 → 76.18 ms, and generator 1/20 MB 10.26 → 11.11 /
+102.70 → 95.31 ms. In that run the six native 1 MB trial p95s ranged
+from 14.60 to 254.03 ms on main and 14.46 to 250.31 ms on the branch.
+
+In a separate CPU-10 trace (21 native 1 MB saves per build), each save
+made five fsyncs and no recovery write. Median editor-thread CPU was
+10.92 ms on main and 4.16 ms on the branch. A 64.65 ms branch save
+spent 10.75 ms in fsync; the editor also waited 25.85 ms to read an
+already-signaled worker reply. In a separate 36-save headless-direct
+probe, 16.15 ms of the slowest 19.16 ms save was off the editor
+thread's CPU. These traces account for individual samples, not the
+untraced p95s.
+
+### Initial lifecycle release
+
 **All six save-command p95s passed on the final release `da7a024f68`**,
 against fresh measurements of the unmodified `07138e9`. The comparison
 uses the same six pairs of editors × 41 measured saves per variant per
