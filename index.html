@@ -266,6 +266,7 @@ const scmLoaded = (async () => {
     'language-symbols', 'language-eldoc', 'language-flymake',
     'language-format', 'language-workspace',
     'compilation', 'history-report', 'jobs-report',
+    'worktree-status', 'worktree-jj', 'worktree-history',
     'saved-layouts', 'cursor-commands', 'evil-edit', 'kill-ring'
   ];
   const [texts, changes] = await Promise.all([
@@ -322,6 +323,8 @@ const scmLoaded = (async () => {
 <script src="src/proc.js"></script>
 <script src="src/vc.js"></script>
 <script src="src/vc-diff.js"></script>
+<script src="src/worktree-repo.js"></script>
+<script src="src/worktree-history.js"></script>
 <script src="src/vc-git.js"></script>
 <script src="src/vc-jj.js"></script>
 <script src="src/compile.js"></script>
@@ -339,6 +342,8 @@ const scmLoaded = (async () => {
 <script src="src/window-tabs.js"></script>
 <script src="src/frame-layout.js"></script>
 <script src="src/view-stream.js"></script>
+<script src="src/worktree.js"></script>
+<script src="src/worktree-apply.js"></script>
 <script src="src/window-layouts.js"></script>
 <script src="src/display.js"></script>
 <script src="src/side-diff-algorithm.js"></script>

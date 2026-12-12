@@ -17,6 +17,8 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
+import { installVcPathIdentities } from './vc-test-helpers.mts';
 
 const require = createRequire(import.meta.url);
 const fc = require('fast-check'); // any: fast-check's types are not resolvable from edwin/ (it lives in tools/node_modules)
@@ -47,7 +49,16 @@ for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'JJ_CONFIG', 'GIT
 after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc: FakeProc = fakeProc();
-(ed.host as NodeHost & { proc?: FakeProc }).proc = proc;
+const files = { ...checkedLocalFiles(root, globalThis.EdFileCodec), tree: {
+  names: (dir: string) => fs.readdirSync(dir),
+  entry(p: string) {
+    const s = fs.lstatSync(p, { throwIfNoEntry: false });
+    return s && { kind: s.isDirectory() ? 'dir' : s.isFile() ? 'file' : s.isSymbolicLink() ? 'link' : 'other',
+      size: s.size, mtime: s.mtimeMs, mode: s.mode & 0o7777 };
+  },
+} };
+Object.assign(ed.host as NodeHost, { proc, files });
+installVcPathIdentities(files, Ed);
 
 /* git run directly, for the fixtures and the checks: its output as bytes; a failure throws */
 const git = (cwd: string, args: string[], input?: Buffer | string) =>
@@ -131,6 +142,7 @@ test('parse: jj diff --git', async () => {
   execFileSync('jj', ['new'], { cwd: dir, stdio: 'ignore' });
   fs.writeFileSync(path.join(dir, 'f.txt'), 'a\nc');
   fs.writeFileSync(path.join(dir, 'n.txt'), 'n\n');
+  execFileSync('jj', ['status'], { cwd: dir, stdio: 'ignore' }); // record the input before the read-only diff
   const r = await Vc.run({ vcs: 'jj', root: dir }, ['diff', '--git'], T);
   assert.equal(r.code, 0, r.err);
   const files = VcDiff.parse(r.out);

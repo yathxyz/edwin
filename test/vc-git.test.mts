@@ -13,9 +13,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 ed.eval('(set! corfu-auto #f)');
@@ -43,7 +43,6 @@ host.files = {
   write() { throw new Error('not here'); }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
   tree: {
     names: (d: string) => fs.readdirSync(d),
-    list(d: string) { return { names: this.names(d), identity: null }; },
     entry(p: string) {
       let st: fs.Stats;
       try { st = fs.lstatSync(p); } catch (e) { return null; }
@@ -51,6 +50,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* A program run directly (not through Vc), for the fixtures: a failure is no exception. */
 const run = (cwd: string, prog: string, ...args: string[]) => {
@@ -62,10 +62,15 @@ const mkdir = (...p: string[]) => { const d = path.join(root, ...p); fs.mkdirSyn
 const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 const short = (cwd: string, rev: string) => git(cwd, 'rev-parse', '--short', rev).trim();
 
-/* A buffer as if visiting FILE (its directory is where SPC g g looks), shown in the selected window. */
-const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-git test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-/* Keys, then the commands they start, to the end. */
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+/* Use an actual visit and disk identity for worktree files. SSH and missing spellings
+   are origins for resolver refusals only. */
+const from = (file: string) => {
+  if (!file.startsWith('/ssh:') && fs.existsSync(file)) return Ed.openLocalFile(file, true);
+  const b = Ed.getBufferCreate(path.basename(file) + ' (vc-git test)'); b.file = file; Ed.setWindowBuffer(b); return b;
+};
+/* Ordinary interactions below use rows that are ready for a command. Tests of
+   the publication boundary itself dispatch directly and hold the actual receipt read. */
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = () => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -119,7 +124,7 @@ test('Git status, blame and time machine do not probe SSH files on the local hos
   const { truename, resolve } = host.files;
   host.files.truename = host.files.resolve = () => assert.fail('SSH path reached the local file system');
   try {
-    assert.match(await errorOf(ed.eval('(git-status)')) ?? '', /Not in a git repository/);
+    assert.match(await errorOf(Ed.callWithEditorIO(ed.L.intern('git-status'), [])) ?? '', /Not in a git repository/);
     assert.throws(() => ed.eval('(git-blame)'), /not available for SSH files/);
     assert.throws(() => ed.eval('(git-timemachine)'), /not available for SSH files/);
     assert.equal(proc.calls.length, n);
@@ -169,12 +174,11 @@ test('SPC g g shows the sections of a repository with every kind of change', asy
     '',
   ].join('\n'));
   assert.equal(b.pt, 0, 'point at the start');
-  /* Only reads ran, including blob IDs and untracked directory membership for later staging/discard checks. */
+  /* Only Git's status, patch, history and membership reads: no supplemental pathname-based byte read. */
   const subs = proc.calls.map(c => c.argv[c.argv.findIndex((a: string, i: number) => i > 0 && !a.startsWith('-') && c.argv[i - 1] !== '-c')]);
-  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'hash-object', 'log', 'ls-files', 'rev-parse', 'status']);
-  for (const [i, c] of proc.calls.entries()) {
+  assert.deepEqual([...new Set(subs)].sort(), ['config', 'diff', 'grep', 'log', 'ls-files', 'rev-parse', 'status', 'symbolic-ref']);
+  for (const c of proc.calls) {
     assert.ok(c.argv.includes('core.hooksPath=/dev/null') && (c.argv.includes('config') || c.argv.includes('--no-lazy-fetch')), c.argv.join(' '));
-    if (subs[i] === 'hash-object') assert.deepEqual(c.argv.slice(-3), ['hash-object', '--no-filters', '--stdin-paths']);
   }
   /* faces: a section heading, the head's branch and upstream, a label, a hash */
   assert.deepEqual(new Set(classes(b, lineOf('Untracked files (2)'))), new Set(['git-section']));
@@ -277,9 +281,16 @@ test('C-j, C-k, g j and g k move between sections; RET visits the file at its li
   await keys('g k');
   assert.equal(lineAtPoint(), 'modified   a.txt', 'no earlier sibling: stays');
   assert.equal(lastMessage(), 'No previous section');
-  /* RET on an added line visits the file there (the buffer from() made visits it: the headless host keeps no disk) */
-  const status = E.current;
-  E.buffers.find((x: Edwin) => x.file === path.join(work, 'a.txt')).text = fs.readFileSync(path.join(work, 'a.txt'), 'utf8');
+  /* The previous case changed a.txt on disk. A clean visiting buffer must
+     review that change before it can stand for this row's working file. */
+  const status = E.current, file = E.buffers.find((x: Edwin) => x.file === path.join(work, 'a.txt'));
+  goTo('+four');
+  await keys('RET');
+  assert.equal(E.current, status);
+  assert.match(lastMessage(), /visited file changed on disk/);
+  Ed.setWindowBuffer(file);
+  await ed.L.call('revert-buffer', []);
+  Ed.setWindowBuffer(status);
   goTo('+four');
   await keys('RET');
   assert.equal(E.current.file, path.join(work, 'a.txt'));
@@ -342,7 +353,7 @@ test('refused: outside a repository; a jj workspace shows jj\'s log (SPC g G tak
   from(path.join(jj, 'f.txt'));
   await keys('SPC g g');
   assert.equal(E.current.mode, 'jj-log-mode', 'jj\'s log, the status view of a jj workspace (test/vc-jj.test.mts)');
-  assert.ok(proc.calls.slice(n).every(c => c.argv[0] === 'jj'), 'jj alone ran');
+  assert.ok(proc.calls.slice(n).every(c => c.argv[0] === proc.vcProgram('jj')), 'jj alone ran');
   await keys('SPC g G');
   assert.equal(E.current.mode, 'git-status-mode', 'the colocated git repository');
   assert.match(E.current.text, /^Head:     /);
@@ -350,7 +361,7 @@ test('refused: outside a repository; a jj workspace shows jj\'s log (SPC g G tak
   from(path.join(work, 'a.txt'));
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
-  Ed.proc.replay(() => { ps.push(ed.L.call('vc-status', []), ed.L.call('git-status', [])); });
+  Ed.proc.replay(() => { for (const cmd of ['vc-status', 'git-status']) ps.push(Ed.callWithEditorIO(ed.L.intern(cmd), [])); });
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');
@@ -377,11 +388,11 @@ test('a diff that is not UTF-8 shows its files without hunks; a name with a newl
   from(path.join(odd, 'latin1.txt'));
   await keys('SPC g g');
   const b = E.current;
-  assert.deepEqual(lines().slice(2, 6), ['Unstaged changes (2)', '(the diff is not shown: its text is not UTF-8)', 'modified   latin1.txt', 'modified   line?break.txt'],
+  assert.deepEqual(lines().slice(2, 6), ['Unstaged changes (2)', '(the diff is not shown: its text is not UTF-8)', 'modified   latin1.txt', 'modified   line\\nbreak.txt'],
     'the files, with no hunks to unfold');
   assert.deepEqual(new Set(classes(b, 4)), new Set(['git-dim']));
   /* killed while it reads: nothing is drawn into it, and nothing fails */
-  const p = ed.L.call('git-status-refresh', []);
+  const p = Ed.callWithEditorIO(ed.L.intern('git-status-refresh'), []);
   ed.eval(`(kill-buffer "${b.name}")`);
   await p;
   assert.ok(!E.buffers.includes(b));
@@ -480,4 +491,395 @@ test('a revision diff of many short lines is shown with a limit note instead of 
   assert.equal(E.current.mode, 'git-revision-mode');
   assert.match(E.current.text, /the diff is not shown: it has more than 50000 lines/);
   assert.ok(lines().length < 20);
+});
+
+test('a later file page captures its own patch, and an incomplete heading never stages undisplayed files', async () => {
+  const dir = mkdir('file-pages'), sub = path.join(dir, 'src'), files = Array.from({ length: 65 }, (_, i) => path.join(sub, `p${String(i).padStart(2, '0')}`));
+  git(dir, 'init', '-q', '-b', 'main');
+  for (const p of files) write(p, 'base\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base');
+  for (const p of files) write(p, 'pending\n');
+  const tree = host.files.tree, entry = tree.entry, probes = new Map<string, number>();
+  const count = (p: string) => probes.get(p) ?? 0;
+  const begin = proc.calls.length;
+  from(files[0]);
+  tree.entry = (p: string) => { probes.set(p, count(p) + 1); return entry(p); };
+  try { await keys('SPC g G'); } finally { tree.entry = entry; }
+  assert.ok(lines().includes('modified   src/p63…'));
+  assert.ok(!lines().includes('modified   src/p64…'));
+  assert.equal(count(files[64]), 0, 'an unpublished file has no leaf probes');
+  assert.ok(count(sub) > 0 && count(sub) < 64, 'the shared ancestor is fenced per batch, not per file');
+  const open = proc.calls.slice(begin);
+  assert.equal(open.filter(c => c.argv.includes('diff')).length, 1, 'one diff regardless of how many layout chunks the first page took');
+  assert.ok(!open.some(c => c.argv.includes(':(literal)src/p64') || c.argv.includes('grep')));
+  goTo('Unstaged changes (65)'); await keys('s');
+  assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+  write(files[64], 'read on the next page\n');
+  const next = proc.calls.length;
+  await keys('+');
+  const later = proc.calls.slice(next);
+  assert.equal(later.filter(c => c.argv.includes('status')).length, 1, 'one inventory verification for the whole page');
+  assert.deepEqual(later.filter(c => c.argv.includes('diff')).map(c => c.argv.slice(c.argv.indexOf('--') + 1)), [[':(literal)src/p64']]);
+  goTo('modified   src/p64…'); await keys('TAB');
+  assert.ok(lines().includes('+read on the next page'));
+  const refresh = proc.calls.length;
+  await keys('g r');
+  const diffs = proc.calls.slice(refresh).filter(c => c.argv.includes('diff'));
+  assert.equal(diffs.length, 1, 'a whole-display refresh batches both issued pages');
+  assert.equal(diffs[0].argv.filter(a => a.startsWith(':(literal)')).length, files.length);
+  // Replacing a displayed file by byte-identical contents does not transfer its write witness.
+  goTo('modified   src/p64');
+  write(path.join(dir, 'replacement'), 'read on the next page\n'); fs.renameSync(path.join(dir, 'replacement'), files[64]);
+  await keys('s');
+  assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+  assert.match(lastMessage(), /changed|stale/i);
+});
+
+test('a replaced ancestor during the diff marks the published display stale even if the leaf and its parent survive', async () => {
+  const dir = mkdir('ancestor-race'), area = path.join(dir, 'area'), old = path.join(area, 'old'), next = path.join(area, 'next');
+  const p = path.join(old, 'inner', 'deep', 'file');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'before\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base'); write(p, 'after\n');
+  fs.mkdirSync(next);
+  from(p); const spawn = proc.spawn;
+  proc.spawn = (args, opts, on) => spawn(args, opts, !args.includes('diff') ? on : (kind, data) => {
+    if (kind === 'exit') {
+      fs.renameSync(path.join(old, 'inner'), path.join(next, 'inner'));
+      fs.renameSync(old, path.join(area, 'away')); fs.renameSync(next, old);
+    }
+    on(kind, data);
+  });
+  try {
+    await ed.keys('SPC g G');
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode');
+    goTo('modified   area/old/inner/deep/file…');
+    await assert.rejects(Ed.vcDisplayCheck(b), /stale.*refresh/i);
+    await ed.keys('RET');
+    assert.equal(E.current, b);
+    await ed.keys('s');
+    assert.match(lastMessage(), /stale.*refresh/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+  } finally { proc.spawn = spawn; }
+});
+
+/* Hold the first real index comparison. On a new display this is the
+   postcheck; release it to compare exactly the originally captured index. */
+function holdIndexComparison() {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
+  const matches = Ed.worktreeIndexMatches;
+  Ed.worktreeIndexMatches = async (...args: unknown[]) => {
+    Ed.worktreeIndexMatches = matches; entered.resolve();
+    try { await release.promise; return await matches(...args); }
+    finally { ended.resolve(); }
+  };
+  return { entered: entered.promise, ended: ended.promise, release: release.resolve };
+}
+function changedFile(name: string) {
+  const dir = mkdir(name), p = path.join(dir, 'file');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'base\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base'); write(p, 'changed\n');
+  from(p); return { dir, p };
+}
+
+test('a command-origin status cursor cannot publish enabled rows after exhaustion', async () => {
+  const { p } = changedFile('cursor-publish'), git = ed.L.intern('git'), kind = ed.L.intern('status');
+  const o = ed.L.call('%worktree-origin', [git, kind, false]);
+  try {
+    const r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [o, git]);
+    const s = ed.L.call('worktree-snapshot', [r, kind, false]), layout = [];
+    for (;;) {
+      const [rows, continuation] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [s, 32, 4]);
+      for (const row of rows) layout.push(ed.L.call('worktree--status-layout', [row]));
+      if (!continuation) break;
+    }
+    write(p, 'edited after the last row\n');
+    const b = ed.L.call('%worktree-publish!', [o, r, s, layout]);
+    const fence = Ed.vcDisplayCheck(b);
+    assert.ok(fence, 'publication must start a verifier, even for an exhausted plain cursor');
+    await assert.rejects(fence, /stale.*refresh/i);
+  } finally { ed.L.call('%worktree-release-origin!', [o]); }
+});
+
+test('missing index evidence leaves a published status stale', async () => {
+  changedFile('missing-index');
+  const index = proc.gitIndex;
+  proc.gitIndex = (...args) => args[0] === 'revision' ? Promise.resolve(null) : index(...args);
+  try {
+    await ed.keys('SPC g G');
+    assert.equal(E.current.mode, 'git-status-mode');
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { proc.gitIndex = index; }
+});
+
+for (const change of ['inventory', 'branch', 'detachment']) test(`post-publication status checks the ${change} even when the index and HEAD OID match`, async () => {
+  const { dir } = changedFile('postgate-' + change), clean = path.join(dir, 'clean');
+  write(clean, 'unchanged\n'); git(dir, 'add', '--', 'clean'); git(dir, 'commit', '-qm', 'with clean file');
+  if (change === 'branch') git(dir, 'branch', 'other');
+  if (change === 'detachment') {
+    // The branch really has the same spelling as porcelain's detached marker.
+    git(dir, 'branch', '(detached)'); git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/(detached)');
+  }
+  // Change only inert repository data once the old rows are installed. In
+  // particular, keep the index, directory and original dirty file unchanged.
+  const prepare = Ed.hooks.prepareBuffer;
+  let changed = false;
+  Ed.hooks.prepareBuffer = (b: Edwin) => {
+    prepare?.(b);
+    if (!changed && b.mode === 'git-status-mode' && b === E.current) {
+      changed = true;
+      if (change === 'branch') git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/other');
+      else if (change === 'detachment') git(dir, 'update-ref', '--no-deref', 'HEAD', 'main');
+      else write(clean, 'now changed in place\n');
+    }
+  };
+  try {
+    await ed.keys('SPC g G'); assert.ok(changed);
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { Ed.hooks.prepareBuffer = prepare; }
+});
+
+test('a regular file blocking a tracked descendant is verifiable absence, bound to that exact blocker', async () => {
+  const dir = mkdir('blocked-descendant'), blocker = path.join(dir, 'd'), ignore = path.join(dir, '.gitignore');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(path.join(blocker, 'file'), 'tracked\n'); git(dir, 'add', '--', 'd/file');
+  write(ignore, '/d\n'); git(dir, 'add', '--', '.gitignore'); git(dir, 'commit', '-qm', 'base');
+  fs.rmSync(blocker, { recursive: true }); write(blocker, 'ordinary file\n');
+  // The ignored blocker has no row of its own. Only the missing descendant's
+  // witness can distinguish a later in-place change, not porcelain or HEAD.
+  from(ignore); await keys('SPC g G');
+  const status = E.current;
+  goTo('deleted    d/file…'); await keys('RET'); assert.equal(E.current, status);
+  const { Vc } = globalThis as unknown as { Vc: Edwin }, run = Vc.run;
+  Vc.run = async (repo: unknown, argv: string[], opts: unknown) => {
+    const result = await run(repo, argv, opts);
+    if (argv[0] === 'diff' && argv.includes(':(literal)d/file')) write(blocker, 'changed ordinary file\n');
+    return result;
+  };
+  try {
+    await ed.keys('g r');
+    await assert.rejects(Ed.vcDisplayCheck(status), /stale.*refresh/i);
+  } finally { Vc.run = run; }
+});
+
+test('a nested worktree may be listed without authorizing its directory as an ordinary file', async () => {
+  const dir = mkdir('nested-status'), sub = path.join(dir, 'sub'), file = path.join(dir, 'tracked');
+  git(dir, 'init', '-q', '-b', 'main'); write(file, 'outer\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'outer');
+  write(path.join(sub, 'inner'), 'another worktree\n'); git(sub, 'init', '-q', '-b', 'main');
+  git(sub, 'add', '.'); git(sub, 'commit', '-qm', 'inner');
+  from(file); await keys('SPC g G'); goTo('sub/');
+  const n = proc.calls.length; await keys('s');
+  assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('add')), 'no write without the nested Git state as a preimage');
+  assert.equal(git(dir, 'ls-files', '--', 'sub'), '');
+});
+
+test('the next status page verifies retained file witnesses, not only new rows', async () => {
+  const dir = mkdir('retained-file'), selected = path.join(dir, 'p00');
+  git(dir, 'init', '-q', '-b', 'main');
+  for (let i = 0; i <= 64; i++) write(path.join(dir, `p${String(i).padStart(2, '0')}`), 'untracked\n');
+  from(selected); await keys('SPC g G');
+  assert.ok(lines().includes('p00') && !lines().includes('p64'));
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = (p: string) => {
+    const e = entry(p);
+    return p === selected && e && lines().includes('p64') ? { ...e, revision: 'new leaf receipt' } : e;
+  };
+  try {
+    await ed.keys('+'); assert.ok(lines().includes('p64'));
+    await assert.rejects(Ed.vcDisplayCheck(E.current), /stale.*refresh/i);
+  } finally { tree.entry = entry; }
+});
+
+test('status waits for its before receipt, but publishes pending rows before comparing the captured index', async () => {
+  const { dir } = changedFile('pending-status'), origin = E.current;
+  const before = Ed.worktreeIndexFileRevision, started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  Ed.worktreeIndexFileRevision = async (...args: unknown[]) => {
+    started.resolve(); await release.promise; return before(...args);
+  };
+  const prepare = Ed.hooks.prepareBuffer;
+  let hookError: string | undefined;
+  Ed.hooks.prepareBuffer = (b: Edwin) => {
+    prepare?.(b);
+    if (b.mode === 'git-status-mode' && b === E.current && hookError === undefined) {
+      goTo('modified   file…');
+      try { ed.L.call('%worktree-apply-target', [ed.L.intern('stage')]); hookError = 'issued'; }
+      catch (e) { hookError = Ed.errorText(e); }
+    }
+  };
+  const n = proc.calls.length, gate = holdIndexComparison(), opening = ed.keys('SPC g G');
+  try {
+    await started.promise;
+    assert.equal(E.current, origin);
+    assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('status')), 'the index is captured before porcelain');
+    release.resolve(); await gate.entered;
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode', 'publication does not wait for the after receipt');
+    await opening;
+    assert.match(hookError ?? '', /verification pending/i, 'even a synchronous first-display hook cannot capture an action');
+    goTo('modified   file…');
+    assert.throws(() => ed.L.call('%worktree-apply-target', [ed.L.intern('stage')]), /verification pending/i);
+    await ed.keys('RET'); assert.equal(E.current, b);
+    await ed.keys('s'); assert.match(lastMessage(), /verification pending/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+    write(path.join(dir, 'other'), 'external change\n'); git(dir, 'add', 'other');
+    gate.release();
+    await assert.rejects(Ed.vcDisplayCheck(b), /stale.*refresh/i);
+    const modeline = () => Ed.modelineFields(E.sel, Ed.windowState(E.sel), Ed.lineNoB(b, b.pt)).sync;
+    assert.match(modeline(), /stale git view.*g r/i);
+    await ed.keys('s'); assert.match(lastMessage(), /stale.*refresh/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), 'other\n');
+    await keys('g r');
+    assert.doesNotMatch(modeline(), /stale git view/i);
+    goTo('modified   file…'); await keys('RET'); assert.equal(E.current, origin);
+  } finally { Ed.hooks.prepareBuffer = prepare; Ed.worktreeIndexFileRevision = before; release.resolve(); gate.release(); await opening; }
+});
+
+test('a superseded status check cannot invalidate a newer verified display', async () => {
+  const { dir } = changedFile('superseded-status'), p = path.join(dir, 'new'), gate = holdIndexComparison(), opening = ed.keys('SPC g G');
+  try {
+    await gate.entered;
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode');
+    await opening;
+    // Install an entirely different inventory under the same buffer.
+    git(dir, 'add', 'file'); git(dir, 'commit', '-qm', 'replaced');
+    write(p, 'new text\n');
+    await keys('g r');
+    assert.equal(E.current, b); goTo('Head:     main replaced');
+    gate.release(); await gate.ended;
+    goTo('new'); await keys('RET');
+    assert.equal(E.current.file, p);
+  } finally { gate.release(); await opening; }
+});
+
+test('a selected hunk refresh does not publish against an unrelated index installed after the write', async () => {
+  const { dir } = changedFile('replaced-install');
+  await keys('SPC g G'); goTo('modified   file…'); await keys('TAB'); goTo('+changed');
+  const before = E.current.text, index = proc.gitIndex;
+  proc.gitIndex = async (...args) => {
+    const receipt = await index(...args);
+    if (args[0] === 'install') { write(path.join(dir, 'other'), 'external\n'); git(dir, 'add', 'other'); }
+    return receipt;
+  };
+  try {
+    await keys('s');
+    assert.equal(git(dir, 'show', ':file'), 'changed\n', 'the selected write actually installed');
+    assert.equal(git(dir, 'show', ':other'), 'external\n');
+    assert.equal(E.current.text, before, 'a successful install cannot transfer verified rows to the replacement index');
+    assert.match(lastMessage(), /installed.*status changed.*refresh/i);
+  } finally { proc.gitIndex = index; }
+});
+
+test('a literal status cursor filtered for display still verifies its final page before returning it', async () => {
+  const { dir } = changedFile('literal-display');
+  const gitSym = ed.L.intern('git'), r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [dir, gitSym]);
+  const stream = ed.L.call('worktree-snapshot', [r, ed.L.intern('status'), [ed.L.intern('display')]]);
+  const spawn = proc.spawn;
+  proc.spawn = (args, opts, on) => spawn(args, opts, !args.includes('diff') ? on : (kind, data) => {
+    if (kind === 'exit') git(dir, 'add', '--', 'file'); // Only the index changes; pathname witnesses all still match.
+    on(kind, data);
+  });
+  try {
+    await assert.rejects(async () => {
+      while ((await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 64, 4]))[1]) { /* exhaust */ }
+    }, /stale/i);
+    assert.equal(Ed.getBuffer('*git-status: literal-display*'), null);
+  } finally { proc.spawn = spawn; ed.L.call('worktree-close!', [r]); }
+});
+
+test('one status header needs no index or inventory, and a cursor cannot be upgraded to a display request', async () => {
+  const dir = mkdir('header-only'), p = path.join(dir, 'work');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'base\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'opening commit');
+  write(p, 'unstaged\n'); from(p);
+  const gitSym = ed.L.intern('git'), kind = ed.L.intern('status');
+  const o = ed.L.call('%worktree-origin', [gitSym, kind, false]);
+  const r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [o, gitSym]);
+  try {
+    assert.throws(() => ed.L.call('worktree-snapshot', [r, kind, [ed.L.intern('display')]]));
+    const stream = ed.L.call('worktree-snapshot', [r, kind, false]);
+    const n = proc.calls.length, index = proc.gitIndex; let probes = 0;
+    proc.gitIndex = (...args) => { probes++; return index(...args); };
+    try {
+      const [[row], continuation] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+      assert.equal(continuation, stream);
+      assert.deepEqual(row[2], [ed.L.intern('branch'), 'Head:', 'main', 'opening commit']);
+      assert.equal(probes, 0);
+      assert.ok(!proc.calls.slice(n).some(c => c.argv.some(a => ['status', 'grep', 'diff', 'ls-files', '--shared-index-path'].includes(a))));
+      git(dir, 'commit', '-qam', 'later');
+      await assert.rejects(Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]), /stale/i);
+    } finally { proc.gitIndex = index; }
+  } finally { ed.L.call('%worktree-release-origin!', [o]); }
+});
+
+test('a formatter cannot move a displayed action to a different file or reuse edited status text', async () => {
+  const dir = mkdir('forged-publication'), p = path.join(dir, 'shown');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'first\n'); write(path.join(dir, 'victim'), 'second\n');
+  const origin = from(p);
+  const forge = ed.eval(`(lambda ()
+    (let* ((o (%worktree-origin 'git 'status #f)) (r (worktree-open o 'git)) (s (worktree-snapshot r 'status #f)))
+      (unwind-protect
+       (let loop ((pages '()))
+         (let* ((p (view-stream-next s 64 4))
+                (next (vector-map (lambda (row)
+                        (let ((layout (worktree--status-layout row)))
+                          (if (eq? 'file (vector-ref (vector-ref row 2) 0))
+                              (vector (vector-ref layout 0) (vector-ref layout 1) '#(#("(" 0) 0 #("" 0) 0 #(")" 0)) #f)
+                              layout))) (vector-ref p 0)))
+                (all (cons next pages)))
+           (if (vector-ref p 1) (loop all) (%worktree-publish! o r s (apply vector-append (reverse all))))))
+       (view-stream-close! s))))`);
+  assert.match(await errorOf(Ed.callWithEditorIO(forge, [])) ?? '', /invalid Git status presentation/i);
+  assert.equal(E.current, origin);
+  assert.equal(Ed.getBuffer('*git-status: forged-publication*'), null);
+  await keys('SPC g G');
+  const b = E.current, original = b.text;
+  goTo('shown'); b.text = original.replace('shown', 'victim'); b.text = original;
+  const n = proc.calls.length;
+  assert.match(await errorOf(Ed.callWithEditorIO(ed.L.intern('git-status-stage'), [])) ?? '', /stale version control display/i);
+  assert.equal(proc.calls.length, n);
+  assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+});
+
+test('killing the old status while formatting never redirects publication to a new buffer', async () => {
+  const dir = mkdir('cancel-publication'), p = path.join(dir, 'work');
+  git(dir, 'init', '-q', '-b', 'main'); write(p, 'work\n');
+  const origin = from(p);
+  await keys('SPC g G');
+  const status = E.current;
+  assert.equal(status.mode, 'git-status-mode');
+  Ed.setWindowBuffer(origin);
+  ed.eval(`(define old-status-layout worktree--status-layout)
+           (set! worktree--status-layout
+             (lambda (row)
+               (set! worktree--status-layout old-status-layout)
+               (kill-buffer ${JSON.stringify(status.name)})
+               (old-status-layout row)))`);
+  try {
+    const err = await errorOf(Ed.callWithEditorIO(ed.L.intern('git-status'), []));
+    assert.match(err ?? '', /stale/i);
+    assert.equal(E.current, origin);
+    assert.equal(Ed.getBuffer(status.name), null);
+  } finally { ed.eval('(set! worktree--status-layout old-status-layout)'); }
+});
+
+test('a pathname stamp without a listed identity cannot authorize staging or visiting', async () => {
+  const dir = mkdir('unidentified'), p = path.join(dir, 'untracked');
+  git(dir, 'init', '-q', '-b', 'main'); write(p, 'private\n');
+  from(p);
+  const tree = host.files.tree, entry = tree.entry;
+  tree.entry = (name: string) => {
+    const e = entry(name);
+    return name === p && e ? { ...e, revision: undefined } : e;
+  };
+  try {
+    assert.ok(host.files.stamp(p));
+    await ed.keys('SPC g G'); const status = E.current;
+    await assert.rejects(Ed.vcDisplayCheck(status), /stale.*refresh/i);
+    goTo('untracked'); await ed.keys('RET'); assert.equal(E.current, status);
+    await ed.keys('s');
+    assert.equal(git(dir, 'ls-files', '--', 'untracked'), '');
+    assert.match(lastMessage(), /stale.*refresh/i);
+  } finally { tree.entry = entry; }
 });

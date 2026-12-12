@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -50,6 +50,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -63,7 +64,7 @@ const short = (cwd: string, r: string) => git(cwd, 'rev-parse', '--short', r).tr
 const commit = (cwd: string, file: string, text: string, msg: string) => { write(path.join(cwd, file), text); git(cwd, 'add', file); git(cwd, 'commit', '-q', '-m', msg); };
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-remote test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
@@ -79,17 +80,19 @@ const question = async (p: string) => { await until(() => E.prompt === p + ' (y 
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const done = async (mark: number) => {
   await until(() => !proc.running().length && Ed.getBuffer('*Messages*').text.slice(mark).split('\n').some((l: string) => l && !l.endsWith('… (see *vc-process*)')), 'the operation\'s message');
+  await Ed.vcDisplayCheck(E.current);
 };
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* The last call of git SUB: its argv from SUB on, and the whole of it. */
-const callOf = (sub: string) => proc.calls.filter(x => x.argv[0] === 'git' && x.argv.includes(sub)).at(-1)!.argv;
+const gitCall = (argv: string[], sub: string) => path.basename(argv[0]) === 'git' && argv.includes(sub);
+const callOf = (sub: string) => proc.calls.filter(x => gitCall(x.argv, sub)).at(-1)!.argv;
 const argvOf = (sub: string) => { const c = callOf(sub); return c.slice(c.indexOf(sub)); };
 /* The settings the last git SUB got in its environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_N, GIT_CONFIG_VALUE_N), as [key, value]s. */
 const configEnvOf = (sub: string): [string, string][] => {
-  const env = proc.calls.filter(x => x.argv[0] === 'git' && x.argv.includes(sub)).at(-1)!.opts.env || {};
+  const env = proc.calls.filter(x => gitCall(x.argv, sub)).at(-1)!.opts.env || {};
   return Array.from({ length: +(env.GIT_CONFIG_COUNT ?? 0) }, (_, n) => [env['GIT_CONFIG_KEY_' + n]!, env['GIT_CONFIG_VALUE_' + n]!]);
 };
-const ran = (n: number, sub: string) => proc.calls.slice(n).some(c => c.argv[0] === 'git' && c.argv.includes(sub));
+const ran = (n: number, sub: string) => proc.calls.slice(n).some(c => gitCall(c.argv, sub));
 
 /* ---------- the fixture ---------- */
 /* remote.git, bare; work: main with one commit, origin the bare remote, no upstream yet. */
@@ -459,7 +462,7 @@ test('credentials: the user\'s helpers are asked, never the repository\'s helper
       await asked('Fetch from remote (origin): ');
       await answer('');
       await until(() => ran(n, 'fetch'), 'git fetch to start');
-      const fetch = proc.calls.slice(n).find(c => c.argv[0] === 'git' && c.argv.includes('fetch'))!;
+      const fetch = proc.calls.slice(n).find(c => gitCall(c.argv, 'fetch'))!;
       assert.equal(fetch.opts.env?.GIT_TERMINAL_PROMPT, '0', 'git cannot prompt for terminal input');
       await done(m);
       assert.equal(lastMessage(), `process-error: Not fetched from origin: could not read Username for 'http://127.0.0.1:${port}': terminal prompts disabled; git asks no credentials here: they come from your credential helper or ssh agent (see *vc-process*)`);

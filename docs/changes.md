@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Git status shows files in pages; `+` loads more. Status, log and blame
+  refuse to replace a buffer created for another purpose. Refresh before
+  acting on a file that has been replaced, or staging a hunk after another
+  program has changed the index. Staging or unstaging one hunk updates the
+  selected file without rescanning the repository. `g r` refreshes the whole view.
+  If another writer changes the index just after installation, Edwin reports
+  the successful edit and asks you to refresh. A truncated TODO list also
+  asks for a refresh if staging changes which files belong to it.
+  Git status and blame show their rows while the final freshness check runs.
+  Until it passes, row commands refuse. If it fails, the mode line marks the
+  view stale; `g r` reads it again.
+  Git blame reads ordinary files through the checked native reader; it refuses
+  binary files and text whose bytes cannot be sent to Git unchanged as UTF-8.
+  Git log pages keep their original branch and tag labels even when refs move.
+  File names are escaped in rows and confirmations. A file comparison refuses
+  an out-of-date, unmodified buffer rather than showing its old text as current.
+  Git views do not run configured filters, hooks or external diff programs.
+  Staging that would need an external filter is refused rather than installing
+  unfiltered content. Separate commit and transport commands retain their grants.
+- Opening a Jujutsu log no longer snapshots the working copy. The log shows
+  the last recorded JJ operation; run `jj status` to record working-copy edits,
+  then refresh. A row whose commit or operation changed cannot authorize a write.
+
 ## 0.10.1
 
 - Language-server edits publish together or not at all, including edits made

@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_SCHEME_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -62,7 +63,7 @@ const changed = (cwd: string, rev = 'HEAD') => git(cwd, 'show', '--format=', '--
 const staged = (cwd: string) => git(cwd, 'diff', '--cached', '--name-only').split('\n').filter(l => l);
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-commit test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };

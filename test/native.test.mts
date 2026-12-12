@@ -4,6 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { installVcPathIdentities } from './vc-test-helpers.mts';
 import vm from 'node:vm';
 import { FILES, createHost, loadEdwin, coreSource } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
@@ -343,6 +347,77 @@ test('host-native.ts preserves native paths, file formats and bounded byte count
   assert.equal(decoded.encoding, 'latin-1');
   assert.equal(files.readRegularDisk!(name, disk.length)?.bytes, disk.length);
   files.write(name, decoded.text, decoded);
+});
+
+test('a listed read applies the caller’s limit to the opened referent', async () => {
+  const bytes = Uint8Array.of(65, 66, 67, 68);
+  const ctx = vm.createContext({ TextDecoder, Rope: E.current.rope.constructor, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work',
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    visitFile(_p: string, reply: (...args: unknown[]) => void, _rev: string, _root: string, _id: string,
+      _parent: string, _entry: string, limit = 32 << 20) {
+      if (bytes.length > limit) reply(null, null, 'file exceeds limit');
+      else reply(bytes, 'referent', null, { kind: 'file', stamp: 'disk' });
+      return 1;
+    },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const tree = ctx.EdNativeHost.createHost().files.tree;
+  const link = { parentIdentity: 'parent', entryRevision: 'link', size: 1, referent: 'referent' };
+  await assert.rejects(tree.readListed('link', link, () => {}, 3), /exceeds/);
+  assert.equal(String((await tree.readListed('link', link, () => {}, 4)).rope), 'ABCD');
+});
+
+test('regular metadata reads wait for bounded bytes and preserve the text-only disk policy', async () => {
+  let reply!: (bytes: Uint8Array | null, error: string | null) => void;
+  const ctx = vm.createContext({ TextDecoder, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work',
+    moduleSuffix: () => null, realpath: () => null, edwind: () => null,
+    readRegularFileAsync(_p: string, limit: number, done: typeof reply) {
+      assert.equal(limit, 16); reply = done; return 1;
+    },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files = ctx.EdNativeHost.createHost().files;
+  for (const [bytes, text] of [
+    [Uint8Array.of(0xef, 0xbb, 0xbf, 65, 13, 10), 'A\n'],
+    [Uint8Array.of(0xe9), 'é'], [Uint8Array.of(0), null],
+    [Uint8Array.of(0xff, 0xfe, 65, 0), null], [null, null],
+  ] as const) {
+    const reading = files.readRegularTextAsync('todo', 16);
+    reply(bytes, null);
+    assert.equal(await reading, text);
+  }
+});
+
+test('real regular metadata and listed readers enforce distinct byte and link contracts', { skip: process.platform === 'win32' }, async () => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'edwin-reader-')));
+  const file = path.join(dir, 'f'), alias = path.join(dir, 'alias');
+  const files: Edwin = { resolve: (p: string) => path.resolve(dir, p), truename: (p: string) => p,
+    tree: { entry: () => ({}) } };
+  installVcPathIdentities(files, Ed, { call() {} });
+  try {
+    await fs.writeFile(file, Uint8Array.of(0xe9, 13, 10));
+    await fs.symlink('f', alias);
+    const root = { path: dir, revision: files.tree.entry(dir).revision };
+    const readListed = async (p: string, limit: number, anchor?: typeof root) => {
+      const { identity, entry } = await files.tree.probe(dir, path.basename(p));
+      const listed = { parentIdentity: identity, entryRevision: entry.revision, referent: entry.referent ?? entry.revision };
+      return String((await files.tree.readListed(p, listed, () => {}, limit, anchor)).rope);
+    };
+    await assert.rejects(readListed(file, 2), /bounded|exceeds/);
+    assert.equal(await readListed(alias, 3), 'é\n');
+    await assert.rejects(readListed(alias, 2), /bounded|exceeds/);
+    assert.equal(await readListed(file, 3, root), 'é\n');
+    await assert.rejects(readListed(file, 3, { ...root, revision: 'previous directory' }));
+    await assert.rejects(readListed(alias, 3, root));
+    assert.equal(await files.readRegularTextAsync(file, 3), 'é\n');
+    await assert.rejects(files.readRegularTextAsync(file, 2), /bounded|exceeds/);
+    await assert.rejects(files.readRegularTextAsync(alias, 3));
+    assert.equal(await files.readRegularTextAsync(path.join(dir, 'missing'), 0), null);
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
 test('shared encoding cases distinguish structural binary signatures from similar text', () => {

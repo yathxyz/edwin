@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -58,7 +59,7 @@ const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file),
 const short = (cwd: string, rev: string) => git(cwd, 'rev-parse', '--short', rev).trim();
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-log test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text.slice(0, 4000)}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -133,7 +134,7 @@ test('l l opens the log at once and reads its first page in the background: 256 
   assert.equal(lines()[1], `${head} (HEAD -> main, tag: v1) commit 1000  Test 2026-01-01`);
   assert.deepEqual(logHashes(), all.slice(0, PAGE));
   assert.equal(lines().filter(l => l).at(-1), `(more: + or RET here reads the next ${PAGE})`);
-  /* the page read: HEAD resolved once to its full hash, one commit more than the page */
+  /* Decorations and tip are frozen together before walking any page. */
   const c = pageReads().at(-1)!;
   const tail = c.argv.slice(c.argv.indexOf('log'));
   assert.deepEqual(tail.slice(-4), ['--skip=0', `--max-count=${PAGE + 1}`, git(big, 'rev-parse', 'HEAD').trim(), '--']);
@@ -149,16 +150,18 @@ test('l l opens the log at once and reads its first page in the background: 256 
 
 test('the 1,000-commit log pages to its end: + and RET on the last line, each page in the background with bounded drawing work', { timeout: 30_000 }, async t => {
   const b = E.current, all = allHashes(big), log = b.gitView.log, commits = log.commits;
+  let prefix = 0;
   let visits = 0;
   log.commits = new Proxy(commits, {
     get(target, key, receiver) {
-      if (typeof key === 'string' && /^\d+$/.test(key)) visits++;
+      if (typeof key === 'string' && /^\d+$/.test(key) && +key < prefix) visits++;
       return Reflect.get(target, key, receiver);
     },
   });
   try {
     for (let page = 1; logHashes().length < all.length; page++) {
       const before = commits.length, after = Math.min(all.length, before + PAGE);
+      prefix = before;
       visits = 0;
       await withPageReadHeld(t.signal, async () => {
         if (page % 2) await keys('+');
@@ -166,7 +169,7 @@ test('the 1,000-commit log pages to its end: + and RET on the last line, each pa
         assert.equal(lines().filter(l => l).at(-1), `(reading the next ${PAGE}…)`, `page ${page} is read in the background`);
       });
       await settled();
-      assert.ok(visits <= before + after, `page ${page}: ${visits} commit visits; at most one pass for each of the loading and loaded views (${before} + ${after})`);
+      assert.equal(visits, 0, `page ${page} must not format commits already on screen`);
       assert.deepEqual(logHashes(), all.slice(0, after), `page ${page}`);
       assert.equal(E.current, b);
     }
@@ -290,6 +293,48 @@ test('RET on a commit of the log shows it: the header, the message, and its diff
   await keys('q');
 });
 
+for (const duringRead of [false, true]) test(`revision file visit refuses an outside ancestor ${duringRead ? 'replaced during the read' : 'already present'}`, async t => {
+  const repo = mkdir(duringRead ? 'link-during' : 'link-before'), dir = path.join(repo, 'notes'), file = path.join(dir, 'page');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(file, 'local text\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'local history');
+  from(path.join(repo, 'origin')); await keys('SPC g g'); await keys('l l'); await settled();
+  goTo(lines()[1]); await keys('RET');
+  const b = E.current;
+  goTo('new file   notes/page');
+  // Model changed metadata at the host seam; neither an outside file nor a real link is opened.
+  const files = host.files!, tree = files.tree, entry = tree.entry, real = files.truename;
+  const disk = files.readWithRevision(file);
+  let linked = !duringRead;
+  t.mock.method(tree, 'entry', (p: string) => linked && p === dir ? { ...entry(p), kind: 'link' } : entry(p));
+  t.mock.method(files, 'truename', (p: string) => linked && p === file ? path.join(root, 'elsewhere', 'page') : real(p));
+  const listed = tree.readListed;
+  t.mock.method(tree, 'readListed', (...args: unknown[]) => { if (args[0] === file) linked = true; return listed(...args); });
+  t.mock.method(files, 'readWithRevision', () => { linked = true; return disk; });
+  await keys('RET');
+  assert.ok(E.current === b, 'stay on the historical row');
+  assert.equal(Ed.findLocalFile(file, true), null, 'do not install a buffer through the changed ancestry');
+});
+
+test('a revision file visit requires the repository handle and the opened root to agree', async t => {
+  const repo = mkdir('root-receipt'), file = path.join(repo, 'page');
+  git(repo, 'init', '-q', '-b', 'main'); write(file, 'local text\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'local history');
+  from(path.join(repo, 'origin')); await keys('SPC g g'); await keys('l l'); await settled();
+  goTo(lines()[1]); await keys('RET'); goTo('new file   page');
+  const b = E.current, tree = host.files!.tree, entry = tree.entry, read = tree.readListed;
+  const original = entry(repo).revision, other = 'different opened root', info = entry(file);
+  const inert = await read(file, { parentIdentity: original, entryRevision: info.revision, referent: info.revision }, () => {});
+  // The host's pathname observations describe a different root; the issued repository handle does not.
+  t.mock.method(tree, 'entry', (p: string) => p === repo ? { ...entry(p), revision: other } : entry(p));
+  t.mock.method(tree, 'readListed', async (_p: string, guard: { parentIdentity: string }, _cancel: unknown, _cap: unknown, root: { revision: string }) => {
+    if (guard.parentIdentity !== other || root.revision !== other) throw Error('different opened root');
+    return inert;
+  });
+  await keys('RET');
+  assert.ok(E.current === b);
+  assert.equal(Ed.findLocalFile(file, true), null);
+});
+
 test('RET on a commit of the status buffer shows it: a recent commit, the head, a stash', async () => {
   write(path.join(small, 'a.txt'), 'stashed\n');
   git(small, 'stash', 'push', '-q', '-m', 'kept');
@@ -376,13 +421,13 @@ test('a log that cannot be read says so, and not that the repository has no comm
   git(c, 'init', '-q', '-b', 'main');
   write(path.join(c, 'f.txt'), 'f\n'); git(c, 'add', '.'); git(c, 'commit', '-q', '-m', 'one');
   from(path.join(c, 'f.txt'));
-  const PATH = process.env.PATH;
-  process.env.PATH = path.join(root, 'nonexistent');
+  const program = proc.vcProgram, missing = path.join(root, 'nonexistent', 'git');
+  proc.vcProgram = tool => tool === 'git' ? missing : program(tool);
   try { await keys('M-x'); await ed.type('git-log\n'); await Ed.whenIdle(); await settled(); }
-  finally { process.env.PATH = PATH; }
+  finally { proc.vcProgram = program; }
   assert.equal(E.current.name, '*git-log: nogit*');
   assert.equal(E.current.text, `Commits in ${c}\n(the log could not be read: see *vc-process*)\n`);
-  assert.match(lastMessage(), /cannot run git/);
+  assert.ok(lastMessage().includes(`cannot run ${missing}`), lastMessage());
 });
 
 test('a repository git refuses (exit 128) is not an empty history: the log says it could not be read, RET on its commit fails the same way', async () => {
@@ -397,12 +442,12 @@ test('a repository git refuses (exit 128) is not an empty history: the log says 
   /* git starts, then refuses the repository: `fatal: unknown repository extension`, exit 128 */
   git(c, 'config', 'core.repositoryformatversion', '1'); git(c, 'config', 'extensions.bogusext', 'true');
   const shown = Promise.resolve().then(() => L('git-status-visit'));
-  assert.match(String(await errorOf(shown)), /git rev-parse failed \(exit 128\): see \*vc-process\*/);
+  assert.match(String(await errorOf(shown)), /git .*exit 128.*see \*vc-process\*/);
   await keys('M-x'); await ed.type('git-log\n'); await Ed.whenIdle(); await settled();
   assert.equal(E.current.name, '*git-log: refused*');
   /* the page already shown stays, the note under it: no `No commit yet` */
   assert.equal(E.current.text, `Commits in ${c}\n${one}\n(the log could not be read: see *vc-process*)\n`);
-  assert.match(lastMessage(), /git rev-parse failed \(exit 128\): see \*vc-process\*/);
+  assert.match(lastMessage(), /git .*exit 128.*see \*vc-process\*/);
   assert.match(Ed.getBuffer('*vc-process*').text, /unknown repository extension/);
 });
 
@@ -449,11 +494,10 @@ test('refused: outside a repository, a jj workspace, an unknown revision; under 
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
-  /* an unknown revision is refused */
-  const shown: Promise<unknown>[] = [];
-  E.current.gitView.rows[1].show = '--output=/tmp/x';
-  shown.push(Promise.resolve().then(() => L('git-status-visit')));
-  assert.match(String(await errorOf(shown[0])), /Not a commit: --output=\/tmp\/x/);
+  /* Even another real commit is not the one the displayed line issued. */
+  E.current.gitView.rows[1].show = git(small, 'rev-parse', 'HEAD~').trim();
+  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /Not the issued commit row/);
+  assert.equal(proc.calls.length, k, 'a forged row starts no Git process');
 });
 
 test('a repository whose own configuration names programs runs none of them for its log and for a merge\'s revision buffer', async () => {
@@ -486,4 +530,59 @@ test('a repository whose own configuration names programs runs none of them for 
   await keys('RET');
   assert.match(E.current.text, /^new file   b\.txt$/m);
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
+});
+
+test('a direct log cursor reads only the requested prefix and cannot impersonate a display request', async () => {
+  const src = from(path.join(big, 'n.txt')), id = git(big, 'rev-parse', 'HEAD').trim();
+  const gitSym = ed.L.intern('git'), log = ed.L.intern('log');
+  const origin = L('%worktree-origin', gitSym, log, false);
+  const repo = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [origin, gitSym]);
+  const stream = L('worktree-snapshot', repo, log, false);
+  try {
+    const [rows, cont] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+    assert.equal(rows[0][0], id); assert.equal(rows[0][1], id);
+    assert.equal(rows[0][2][0], short(big, 'HEAD')); assert.equal(cont, stream);
+    assert.ok(pageReads().at(-1)!.argv.includes('--max-count=2'));
+    rows[0][0] = git(big, 'rev-parse', 'HEAD~').trim();
+    assert.throws(() => L('%worktree-publish!', origin, repo, stream, 1));
+    assert.equal(E.current, src);
+  } finally { L('view-stream-close!', stream); }
+});
+
+test('a second opening cannot claim the issued history display even with its exact filter', async () => {
+  from(path.join(big, 'n.txt')); await keys('SPC g g');
+  ed.eval(`(define original-history-pull worktree--history-pull)
+           (define other-history-refused #f)
+           (set! worktree--history-pull
+             (lambda (origin kind filter)
+               (worktree--with-repo (%worktree-origin 'git kind filter) 'git
+                 (lambda (repo)
+                   (guard (e (else (set! other-history-refused #t)))
+                     (view-stream-close! (worktree-snapshot repo kind filter)))))
+               (original-history-pull origin kind filter)))`);
+  try {
+    await keys('l l'); await settled();
+    assert.equal(ed.eval('other-history-refused'), true);
+    assert.equal(logHashes()[0], short(big, 'HEAD'));
+  } finally { ed.eval('(set! worktree--history-pull original-history-pull)'); }
+});
+
+test('a later log page retains the original decorations and unmodified parent graph', async () => {
+  const dir = mkdir('immutable-pages');
+  execFileSync('git', ['clone', '-q', big, dir]);
+  const original = allHashes(dir), labelTarget = 'HEAD~270', subject = git(dir, 'log', '-1', '--format=%s', labelTarget).trim();
+  git(dir, 'tag', 'at-open', labelTarget);
+  from(path.join(dir, 'n.txt'));
+  await keys('SPC g g'); await keys('l l'); await settled();
+  git(dir, 'tag', '-d', 'at-open'); git(dir, 'tag', 'after-open', labelTarget);
+  await keys('+'); await settled();
+  const row = lines().find(l => l.includes(` ${subject}  Test `));
+  assert.ok(row?.includes('tag: at-open') && !row.includes('after-open'), row);
+  const message = git(dir, 'log', '-1', '--format=%s', 'HEAD~400').trim();
+  git(dir, 'replace', 'HEAD~400', 'HEAD~600');
+  await keys('+'); await settled();
+  assert.deepEqual(logHashes(), original.slice(0, 3 * PAGE));
+  goTo(lines().find(l => l.startsWith(original[400] + ' '))!);
+  await keys('RET');
+  assert.ok(lines().includes('    ' + message), 'visiting the row must open the original commit object');
 });

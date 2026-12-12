@@ -11,9 +11,9 @@ interface SideDiffViewport {
 type SideDiffDiskRead = 'visit' | 'visit-no-follow' | 'snapshot';
 interface SideDiffApi {
   open(inputs: SideDiffInput[], options?: { focus?: number; validate?: () => void }): Promise<EdBuffer[]>;
-  openConflict(buffer: EdBuffer, label: string): Promise<EdBuffer[]>;
+  openConflict(buffer: EdBuffer, label: string, validate?: () => void): Promise<EdBuffer[]>;
   openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
-  readLocal(path: string, maxBytes: number, mode?: SideDiffDiskRead): EdDecodedFile | string | null;
+  readLocal(path: string, maxBytes: number, mode?: SideDiffDiskRead): (EdDecodedFile & { diskRevision?: EdDiskFileRevision }) | string | null;
   prepare(selected: EdWindow, point: number, rows: number): void;
   viewport(window: EdWindow, rows: number): SideDiffViewport | null;
   windowRebound(window: EdWindow): void;
@@ -23,8 +23,15 @@ interface SideDiffApi {
 }
 declare var EdSideDiff: SideDiffApi;
 
-type SideDiffRevisionSource = { kind: 'index' } | { kind: 'revision'; rev: string; label?: string } | { kind: 'missing'; label: string };
+type SideDiffRevisionSource = { kind: 'index'; entry?: string } | { kind: 'revision'; rev: string; label?: string } | { kind: 'missing'; label: string };
+interface SideDiffSelection {
+  spelling: string;
+  resolved: string;
+  root: { path: string; revision: string };
+  listed: EdListedFile;
+  check(): void;
+}
 declare var EdSideDiffVc: {
-  compare(repo: VcRepo, path: string, source: SideDiffRevisionSource, originalPath?: string): Promise<false>;
-  conflict(repo: VcRepo, path: string): Promise<false>;
+  compare(repo: VcRepo, path: string, source: SideDiffRevisionSource, originalPath?: string, selection?: SideDiffSelection): Promise<false>;
+  conflict(repo: VcRepo, path: string, selection?: SideDiffSelection): Promise<false>;
 };

@@ -1671,3 +1671,388 @@ for m in direct gen; do
   taskset -c 4,5 node --random-seed=1 --no-concurrent-recompilation test/lsp-writes-bench.mts "$m"
 done
 ```
+
+## Worktree streams: Git and Jujutsu
+
+The first table is the original run on `26aa0ad4ab`, not a comparison
+against main. Its apparent twofold evaluator difference for blame did not
+reproduce in the matched runs below.
+
+Linux x64, Node 24.22.3, Git 2.56.1, jj 0.47.1. Four warmups and 21 measured
+commands per cell. Figures are independent p95 **wall / source / maximum
+1-ms timer delay**, in milliseconds. Wall ends when the requested page is
+visible, not when the command first yields. Source is the union of provider
+and supervised child intervals; it is not subtracted. These are headless
+editor timings with real repositories and subprocesses, not native frame times.
+
+| Command | Direct | Generator |
+|---|---:|---:|
+| Git status open | 670.45 / 653.65 / 15.19 | 661.60 / 651.83 / 9.01 |
+| Git status refresh | 682.83 / 659.83 / 21.28 | 654.39 / 645.16 / 20.77 |
+| Unfold file | 1.79 / 0.00 / 0.79 | 2.76 / 0.00 / 1.76 |
+| Fold file | 1.32 / 0.00 / 0.32 | 1.89 / 0.00 / 0.89 |
+| Next file page | 552.31 / 540.81 / 10.22 | 549.01 / 539.92 / 7.61 |
+| JJ status/log open | 110.64 / 89.15 / 7.83 | 95.07 / 77.63 / 5.40 |
+| JJ refresh | 104.38 / 92.75 / 19.57 | 97.62 / 84.78 / 15.40 |
+| JJ next page (`+`) | 124.30 / 95.68 / 11.35 | 118.27 / 84.98 / 22.10 |
+| JJ final page (`RET`) | 131.70 / 96.26 / 13.10 | 114.70 / 86.00 / 16.13 |
+| Git log open | 241.32 / 231.29 / 1.74 | 242.20 / 225.36 / 7.34 |
+| Git log refresh | 248.51 / 239.40 / 6.53 | 234.22 / 221.56 / 17.02 |
+| Git log next page (`+`) | 130.87 / 122.12 / 3.26 | 122.34 / 115.10 / 3.39 |
+| Git log final page (`RET`) | 122.79 / 113.74 / 3.54 | 120.60 / 114.42 / 3.10 |
+| Git blame open through last line | 1250.13 / 1218.01 / 33.83 | 570.00 / 552.16 / 13.23 |
+| Git blame refresh through last line | 1220.63 / 1190.41 / 10.75 | 575.88 / 547.78 / 17.91 |
+| Stage one of two hunks | 1248.38 / 1236.12 / 19.24 | 1252.86 / 1241.31 / 23.52 |
+| Unstage same hunk | 1159.25 / 1145.41 / 6.32 | 1144.58 / 1135.96 / 7.71 |
+
+Git status used 160 modified files. Porcelain has no cursor: open/refresh
+read a capped inventory; `+` adds identities and patches for another page.
+The histories contained 640 imported commits; JJ also had its working change
+and root. JJ lacks a topological offset, so `+` reads a bounded prefix again
+(at most 4,096 changes, 16 MiB). Blame used 384 lines over three revisions.
+Git log reads the next range from its opening commit; blame reads its file
+once and passes the checked contents to Git. No provider batch exceeded 64
+rows. Hunk timings exercise the existing native commands, their checked
+index writes and the resulting status refresh, not a Scheme command migration.
+
+**The 16-ms timer-delay target was not consistently met.** Both evaluators
+exceeded it on Git status refresh and staging. Delay sampling found gaps
+overlapping source work; subprocess wait time alone does not explain an
+editor-thread delay. Local file folding took under 3 ms without VCS I/O.
+
+Reproduce: `node --random-seed=1 --no-concurrent-recompilation
+test/worktree-commands-bench.mts MODE FAMILY scale`, with `direct` and `gen`
+and families `git-status`, `jj-status`, `git-log`, `git-blame`, `git-apply`.
+`VC_BENCH_DELAYS=1` also samples the editor thread during stalls.
+
+### Did the first worktree-stream implementation regress?
+
+Yes. The same fixture and headless process host on `3d3c9bd` and
+`26aa0ad4ab` gave these p95 wall times (milliseconds, **direct / generator**).
+Each run used four warmups and 21 samples. Refresh ended at publication
+of the new rows, even when their text was identical to the old rows. The
+hunk fixture contained one modified file with two hunks; the harness
+checked the actual index blob after each operation.
+
+| Action | Main | First implementation |
+|---|---:|---:|
+| Git status open | 318 / 260 | 654 / 660 |
+| Git status refresh (current view) | 304 / 259 | 654 / 678 |
+| Git status next 64 files | All 160 already visible | 560 / 567 |
+| Git status refresh, all 160 visible | 304 / 259 | 990 / 994 |
+| Unfold file | 1.38 / 3.02 | 3.62 / 0.98 |
+| Fold file | 1.35 / 13.73 | 3.41 / 3.28 |
+| Git blame open, all 384 lines | 158 / 122 | 591 / 601 |
+| Git blame refresh, all 384 lines | 164 / 168 | 615 / 591 |
+| Git log open | 222 / 455 | 368 / 296 |
+| Git log refresh | 287 / 455 | 402 / 310 |
+| Git log next page | 121 / 252 | 207 / 167 |
+| Git log final page | 146 / 233 | 189 / 186 |
+| JJ open | 78 / 77 | 210 / 180 |
+| JJ refresh | 75 / 76 | 218 / 171 |
+| JJ next page | 85 / 78 | 248 / 173 |
+| JJ final page | 91 / 94 | 257 / 206 |
+| Stage one hunk | 558 / 521 | 1,424 / 1,286 |
+| Unstage it | 529 / 529 | 1,324 / 1,156 |
+
+These runs were sequential but not CPU-pinned. The old 1,250 vs 570 ms
+blame difference was not reproducible: both evaluators issued exactly
+eight config probes, three `rev-parse`, three `ls-files`, and two `blame`
+children. An isolated rerun of the original direct benchmark took 591 ms.
+Git Trace2 put Git itself at 0.6–1.9 ms per invocation in the matched
+blame run; the headless Node process-group supervisor took 52–55 ms
+**including** Git. Native Edwin does not start Node to supervise Git.
+
+The original stage/unstage ran 29/27 Git children vs 23/23 on main, and
+serialized more of them. Each also prepared and installed a private index
+and read two index revisions. Direct-mode mean checked installation was
+4.56/4.48 ms, preparation 1.03/0.86 ms, and a revision read 0.42/0.44 ms.
+The lock and index comparison did **not** explain the 0.8-second regression.
+
+Original branch, direct mode: **count × mean supervised lifetime in ms**.
+The repeated short invocations, not a long-running `git diff` or `git blame`,
+accounted for most of the slow source intervals.
+
+| Action | `26aa0ad4ab` subprocesses |
+|---|---|
+| Status open / refresh | config 7×52–53, rev-parse 4×51, status 52, log 50–51, diff 53 |
+| Next file page | config 5×53, rev-parse 4×51, diff 53 |
+| Blame open | config 8×54, ls-files 3×54, rev-parse 3×54, blame 2×52 |
+| Stage | config 14×54, rev-parse 5×53, diff 4×53, status 3×53, apply 56, log 54, grep 54 |
+| Unstage | config 13×54, rev-parse 5×53, diff 3×53, status 3×54, apply 54, log 53, grep 56 |
+
+### What the matched timings measure
+
+The comparison uses the same benchmark driver, repository generator,
+checked filesystem fixture and process supervisor for both product trees.
+`VC_BENCH_SOURCE` selects the product; `VC_BENCH_FIXTURE` selects the common
+test host. `VC_BENCH_TRACE2=1` records Git's own start-to-exit time separately
+from the child's supervised lifetime. Four warmups and 21 samples per cell;
+the p95 is the twentieth sorted observation. Main's status has no `+`: it
+already shows all 160 files at open. Its full-refresh comparator is the
+same measurement as its ordinary refresh, not another sample.
+
+The host still yields an input turn between pages, even for an already
+buffered reply. On Node this includes a timer interval: an already queued
+zero-delay close must run before the next page escapes.
+
+The optimized status batches the visible paths into literal pathspecs. It
+shares ancestor identity checks within a synchronous slice, then verifies
+the ancestors again before reusing the result. `+` retains the previous
+inventory and fetches the next files' patches, not all previous patches.
+Simultaneous reads in the same pinned request share a config preflight;
+a later batch, another request or a different repository does not.
+
+A hunk operation now refreshes only the named paths (both names for a
+rename). Other rows advance to the installed index revision only if the
+transaction took the exact displayed predecessor. An intervening write
+instead leaves the view stale and tells the user to refresh. Comparing the
+whole index under `index.lock` is intentional: changing an unrelated index
+entry must still prevent installation. There is no full-status, history
+or repository-wide TODO search on the successful hunk path.
+
+Blame sends the descriptor-checked contents to **one** `git blame` instead
+of rereading the file with Git for each display page. The host checks HEAD
+and the selected path's index stages before and after the read. Main did
+neither check. These fences cannot be moved into the middle of the read:
+they are what refuse a HEAD or index change while the result is in flight.
+
+### Main versus optimized worktree streams
+
+Alternating images on the same four P-cores (4, 6, 8, 10; not reserved).
+Each cell is p95 **wall / source / maximum timer delay**, ms, using the
+same flags and fixtures as above. No optimized cell missed 16 ms in this
+run; that is a percentile, not a worst-case guarantee.
+
+| Action | Main direct | Optimized direct | Main generator | Optimized generator |
+|---|---:|---:|---:|---:|
+| Git status open | 244.15 / 242.62 / 20.88 | 303.81 / 292.65 / 5.91 | 246.77 / 244.19 / 19.16 | 303.45 / 293.21 / 5.89 |
+| Git status refresh | 233.54 / 231.97 / 8.66 | 302.60 / 292.97 / 5.29 | 237.81 / 236.91 / 9.99 | 310.57 / 295.11 / 6.87 |
+| Unfold file | 1.00 / 0 / 0 | 1.86 / 0 / 0.86 | 1.90 / 0 / 0.90 | 0.75 / 0 / 0 |
+| Fold file | 1.06 / 0 / 0.06 | 0.70 / 0 / 0 | 1.24 / 0 / 0.24 | 2.01 / 0 / 1.01 |
+| Next 64 files | — | 296.52 / 286.24 / 2.54 | — | 302.33 / 291.58 / 4.97 |
+| Refresh all 160 files | 233.54 / 231.97 / 8.66 | 326.70 / 308.58 / 8.00 | 237.81 / 236.91 / 9.99 | 325.16 / 307.87 / 6.20 |
+| JJ open | 69.81 / 66.79 / 4.33 | 72.76 / 63.70 / 4.94 | 60.97 / 58.83 / 2.73 | 73.06 / 61.34 / 6.75 |
+| JJ refresh | 65.96 / 64.76 / 4.21 | 68.88 / 65.06 / 2.57 | 60.47 / 58.61 / 3.89 | 64.11 / 60.24 / 2.60 |
+| JJ next page | 70.81 / 68.17 / 3.38 | 83.07 / 74.39 / 3.95 | 63.06 / 60.83 / 3.96 | 74.80 / 65.82 / 4.71 |
+| JJ final page | 89.72 / 69.89 / 9.56 | 73.27 / 65.33 / 6.16 | 66.59 / 64.14 / 9.83 | 76.73 / 66.22 / 4.04 |
+| Git log open | 198.41 / 196.59 / 8.85 | 105.94 / 98.23 / 6.22 | 201.21 / 192.61 / 5.93 | 106.40 / 98.12 / 6.72 |
+| Git log refresh | 196.53 / 194.47 / 8.74 | 107.72 / 100.27 / 4.04 | 192.93 / 191.94 / 4.70 | 111.48 / 99.42 / 5.96 |
+| Git log next page | 101.43 / 100.65 / 4.76 | 106.57 / 100.08 / 2.44 | 98.04 / 96.93 / 4.89 | 109.73 / 101.52 / 2.59 |
+| Git log final page | 102.28 / 101.28 / 2.63 | 102.15 / 96.94 / 4.73 | 100.18 / 97.80 / 3.02 | 104.90 / 98.81 / 5.86 |
+| Blame open, all 384 lines | 96.33 / 94.13 / 3.10 | 312.92 / 294.97 / 5.21 | 97.96 / 96.22 / 3.12 | 324.10 / 298.77 / 5.80 |
+| Blame refresh, all 384 lines | 98.65 / 96.44 / 19.37 | 322.74 / 300.58 / 13.12 | 100.45 / 99.21 / 19.63 | 325.06 / 297.49 / 5.91 |
+| Stage one hunk | 480.47 / 479.24 / 36.59 | 539.52 / 536.89 / 7.07 | 476.28 / 475.01 / 7.50 | 543.64 / 540.27 / 6.25 |
+| Unstage it | 477.25 / 475.89 / 6.94 | 535.71 / 532.69 / 5.34 | 484.10 / 481.80 / 19.00 | 535.70 / 532.24 / 8.30 |
+
+**Where the wall time went.** Direct mode, count × mean supervised child
+lifetime in ms, rounded; the generator issues the same children. Lifetimes
+overlap. Git Trace2 measures Git itself; child lifetime also includes the
+headless Node group keeper, IPC and teardown. Do not extrapolate the
+keeper cost to the native editor.
+
+| Action | Main | Optimized |
+|---|---|---|
+| Status open | config 7×55, status 57, diff 2×57, grep 59, hash-object 51, log 50, rev-parse 51 | config 3×46, rev-parse 2×47, status 48, diff 50, log 47 |
+| Status refresh | config 7×54, status 55, diff 2×56, grep 57, hash-object 50, log 52, rev-parse 51 | config 3×47, rev-parse 2×47, status 48, diff 50, log 48 |
+| Next file page | — | config 3×47, rev-parse 2×45, diff 48; no status or repository-wide diff |
+| Full refresh | Same as status refresh | config 3×46, rev-parse 2×48, status 48, diff 56, log 52, grep 53 |
+| Git log open | config 2×47, rev-parse 47, log 48 | config 48, log 46 |
+| Blame open | config 46, blame 46 | config 3×47, rev-parse 2×48, ls-files 2×47, blame 46 |
+| Blame refresh | config 47, blame 46 | config 3×48, rev-parse 2×48, ls-files 2×48, blame 46 |
+| Stage | config 11×53, rev-parse 2×48, hash-object 2×51, status 2×53, diff 3×53, apply 49, grep 55, log 51 | config 5×46, rev-parse 2×45, status 3×49, diff 4×49, apply 48 |
+| Unstage | config 11×53, rev-parse 2×48, hash-object 2×50, status 2×52, diff 3×53, apply 49, grep 55, log 50 | config 5×46, rev-parse 2×46, status 3×48, diff 3×48, apply 49 |
+| JJ open / refresh / next / final | One `jj log`: 62 / 61 / 63 / 66 | One `jj log`: 59 / 58 / 61 / 61 |
+
+- **Status:** eight children instead of fourteen at open, but the
+  post-diff HEAD/config fence is serial. On this host those two children
+  take about 93 ms; Git itself takes 0.55 and 1.25 ms. The three
+  index receipt reads average 0.61 ms each. At full refresh, the 160
+  issued file rows and checked presentation also cost time: the p95
+  outside children is 29 ms versus 2 ms on main. Folding uses no child;
+  its sub-2.1-ms timings varied by more than 10% in both directions.
+- **Blame:** each fence runs one config probe, then `rev-parse` and
+  literal-path `ls-files --stage` together. Git takes 1.29 / 0.52 /
+  0.46 ms respectively and 0.97 ms for blame itself. Each fence therefore
+  adds roughly 95 ms of *supervised* critical path here. Both evaluators
+  use the same path. Dropping either fence would accept a stale result.
+- **Stage/unstage:** 15/14 processes versus 23/23 on main. The remaining
+  difference is in *serial* checks: verify repository and trust, compare
+  the selected preimage before and after private `apply`, then bind the
+  refreshed rows to the installed index and HEAD. Mean checked index
+  prepare/install/revision: 0.58 / 3.18 / 0.59 ms for stage, 0.49 /
+  2.57 / 0.22 ms for unstage. Git itself takes about 4 ms to apply,
+  under 1 ms per selected status/diff. None of those checks was removed.
+- **Paged histories:** Git log opens at the first returned commit;
+  continuation still uses that commit. JJ raw `next 1` asks for two
+  records (one lookahead); continuation verifies the returned prefix
+  before issuing another row. Display open/refresh/next/final take
+  4/1/4/3 stream pages instead of 9/5/13/13. JJ next still takes
+  12–13 ms p95 outside children versus 2–3 ms on main. This includes
+  yielding between pages and checking pinned identity and issued rows.
+  Git log next in generator mode likewise had 101.52 ms source in
+  109.73 ms wall, versus 96.93 in 98.04 on main.
+
+**The loop, not the child.** Profiling an earlier optimized run reproduced
+a 19.72-ms JJ refresh gap: 20.02 ms was V8 optimizing `renderText` on the
+editor thread under `--no-concurrent-recompilation`, not a Git read or GC.
+With normal concurrent optimization that compilation ran off-thread;
+refresh delay was 4.41 ms. Rendering now avoids a redundant cell fill,
+repeated color parsing and repacking plain rows' highlight flags. In an
+ordinary-JIT matched microbenchmark, 31 cached plain rows went from
+38–39 to 27 µs; fresh rows from 46 to 35–36 µs. A separate forced-serial
+diagnostic still saw a 19.36-ms final-page gap (4.24 ms with normal JIT).
+The table above retains the original forced-serial flag, not the more
+favorable normal-JIT figures.
+
+### Cost of a supervised Git child
+
+The earlier 93 ms was **two serial calls**: check the repository's effective
+configuration, then `rev-parse`. It was not 93 ms of identity checking or a
+90-ms wait after Git exited. Main's 14 children overlapped: 244/14 is a
+throughput figure, not the latency of a child. On `fc61165`, one ordinary
+headless `rev-parse` measured 49.75 ms median, 52.56 ms p95.
+
+Single-operation latency in **median / p95 ms**, four warmups and 21 serial
+samples of `rev-parse --verify HEAD` in a one-commit repository. Git 2.56.1,
+Node 24.22.3; headless pinned to CPU 4 and the release terminal to CPUs 0,2.
+`Vc.run` includes the config check. Neither the UI nor startup is in this clock.
+
+| Operation | Headless before | Headless after | Native before | Native after |
+|---|---:|---:|---:|---:|
+| One Git child, ordinary cwd | 49.99 / 51.83 | 22.80 / 24.15 | 1.31 / 4.12 | 1.25 / 4.01 |
+| One Git child, pinned cwd | 50.64 / 51.67 | 22.55 / 25.14 | 1.23 / 1.66 | 1.25 / 1.56 |
+| `Vc.run`, ordinary repository | 100.43 / 104.23 | 46.89 / 50.04 | 2.81 / 5.45 | 2.66 / 6.91 |
+| `Vc.run`, pinned repository | 102.12 / 104.48 | 47.81 / 50.56 | 2.84 / 4.45 | 2.76 / 4.53 |
+
+Headless starts a Node session leader for each child, checked or not. Even
+without launching a target, median time to the keeper's ready message fell
+from 49.40 to 22.87 ms when the keeper stopped loading Node's TypeScript
+stripper. The remaining Node launch keeps ownership of the process group;
+the config check and Git child now cost about one **old** child, not one new
+child. No timeouts, group teardown or cwd checks changed.
+
+Native uses SIGCHLD and pipe readiness, not a Node keeper. After the change,
+scoped config and `rev-parse` took 1.28 and 1.27 ms median from spawn to exit
+callback. Last stdout to exit notification on an ordinary child was 0.06 ms.
+Neither path requests the optional wait for group drain. Reproduce with
+`test/proc-supervision-bench.mts` and `tools/native-proc-bench.js`; the latter
+runs inside a private terminal build, not a simulated native host.
+
+### Publication versus eligibility on `fc61165` and the rebased branch
+
+The headless editor now answers two different timing questions: **when are
+the new rows visible, and when can I use them?** The read clock stops at
+publication of the new model, not the loading message or an identical old
+render. Delivery to the headless display backend is recorded separately.
+The write clock stops at completed refresh. A new measurement cannot start
+until all checks from the preceding action have settled. The driver also
+checks the actual Git index after each stage/unstage.
+
+Both images used the new keeper and the same checked filesystem fixture,
+Git 2.56.1, JJ 0.47.1, Node 24.22.3, the same four P-cores, seed and JIT
+flags as above. Four warmups and 21 samples per command per evaluator;
+160 changed paths, 640 commits, 384 blame lines, one file with two hunks
+for stage/unstage. `VC_BENCH_DATA` records the individual endpoints and
+supervised child lifetimes, including children started *after* publication.
+
+P95 **wall / source / maximum timer delay**, ms. “Next” is the first
+continuation and “final” is `RET` on the last continuation row.
+
+| Action | Main direct | Branch direct | Main generator | Branch generator |
+|---|---:|---:|---:|---:|
+| Git status open | 124.02 / 114.84 / 12.74 | 111.29 / 103.02 / 6.45 | 121.19 / 116.66 / 10.36 | 112.52 / 101.79 / 9.80 |
+| Git status refresh | 128.06 / 127.12 / 19.21 | 109.88 / 101.95 / 6.19 | 126.56 / 125.78 / 19.20 | 112.13 / 104.08 / 6.25 |
+| Unfold file | 1.85 / 0 / 0.85 | 1.35 / 0 / 0.35 | 2.55 / 0 / 1.55 | 0.79 / 0 / 0 |
+| Fold file | 1.58 / 0 / 0.58 | 0.61 / 0 / 0 | 0.96 / 0 / 0 | 0.76 / 0 / 0 |
+| Next 64 files | — | 117.50 / 109.58 / 6.70 | — | 113.77 / 102.93 / 7.43 |
+| Refresh all 160 files | 128.06 / 127.12 / 19.21 | 116.67 / 103.71 / 2.81 | 126.56 / 125.78 / 19.20 | 119.96 / 107.92 / 3.11 |
+| Git blame open | 51.62 / 50.27 / 3.06 | 118.24 / 100.35 / 2.96 | 50.92 / 49.85 / 2.94 | 122.80 / 103.68 / 3.96 |
+| Git blame refresh | 50.76 / 48.58 / 1.68 | 117.29 / 100.17 / 5.74 | 54.85 / 50.82 / 1.58 | 119.14 / 101.34 / 3.18 |
+| Git log open | 102.41 / 100.13 / 7.21 | 74.48 / 56.34 / 2.91 | 99.48 / 98.72 / 2.28 | 63.33 / 55.13 / 2.07 |
+| Git log refresh | 99.46 / 98.14 / 3.03 | 67.76 / 60.23 / 3.33 | 99.91 / 98.79 / 3.03 | 65.07 / 55.53 / 3.15 |
+| Git log next | 55.53 / 54.89 / 2.37 | 62.48 / 54.59 / 2.79 | 52.86 / 52.13 / 2.61 | 63.93 / 56.53 / 2.20 |
+| Git log final | 53.81 / 53.01 / 3.45 | 59.45 / 54.53 / 5.17 | 52.54 / 51.53 / 2.88 | 62.04 / 57.41 / 6.30 |
+| JJ open | 40.18 / 35.58 / 4.47 | 51.04 / 40.86 / 4.07 | 42.13 / 36.80 / 1.21 | 51.93 / 41.43 / 4.64 |
+| JJ refresh | 37.68 / 35.89 / 3.73 | 41.73 / 37.84 / 1.68 | 37.46 / 34.84 / 3.71 | 47.98 / 44.40 / 2.31 |
+| JJ next | 40.37 / 39.13 / 3.63 | 52.85 / 44.69 / 3.34 | 43.36 / 42.11 / 3.80 | 56.07 / 48.80 / 5.62 |
+| JJ final | 42.52 / 41.13 / 4.23 | 49.52 / 43.48 / 4.95 | 41.25 / 39.61 / 1.97 | 55.27 / 48.18 / 4.57 |
+| Stage one hunk | 229.88 / 227.92 / 4.92 | 281.64 / 278.36 / 6.51 | 233.17 / 231.92 / 20.89 | 277.41 / 273.56 / 4.98 |
+| Unstage it | 244.90 / 243.45 / 20.62 | 272.06 / 268.16 / 4.90 | 237.80 / 236.24 / 5.83 | 275.24 / 271.98 / 5.66 |
+
+P95 **delivery to headless display / row eligible**, ms (branch). All 21
+samples delivered a frame. Eligibility includes the command becoming idle.
+Log has no HEAD after-check to move: its first returned commit pins the log,
+and every continuation reads that commit, not HEAD.
+
+| Read | Direct | Generator |
+|---|---:|---:|
+| Status open | 111.83 / 162.71 | 113.04 / 161.44 |
+| Status refresh | 110.33 / 161.65 | 112.40 / 164.11 |
+| Next 64 files | 119.28 / 167.93 | 114.08 / 164.93 |
+| Refresh all files | 116.97 / 168.21 | 120.50 / 170.54 |
+| Blame open | 123.87 / 175.99 | 128.93 / 185.34 |
+| Blame refresh | 120.29 / 173.87 | 125.24 / 175.28 |
+
+**What still misses.** The 10% read and main-speed write targets were not
+met everywhere. The highest p95 timer delay on the branch, **including**
+the background checks, was 10.53 ms (generator blame refresh).
+
+- Git status requests 32 records per underlying pull instead of 16. On 48
+  paths this cut five input turns to three, without changing either set
+  of 48 path checks. The user-visible page and host's byte/row caps did
+  not change. Six Git children ran before open publication; two after.
+- Blame still must establish HEAD and this file's index stages **before**
+  starting `git blame --contents`. In the direct p95-open sample this took
+  48 ms (config, then parallel `rev-parse` and `ls-files`). Main did not
+  do it. The second such check began at 119.5 ms, after publication; it
+  cannot retroactively make an unverified row usable. A failed check is
+  visible in the mode line until refresh. Literal cursors still verify
+  before returning their last page.
+- Git log continuation was 6–11 ms slower. In the p95-wall samples,
+  5.3–10.5 ms was outside the two children on the branch versus 0.6–1.0
+  ms on main. A separate 300-commit direct trace measured 1.1–1.2 ms
+  per page turn and 0.3–0.9 ms in repository pin/pointer checks per
+  command. A turn between pages lets input and a queued close run.
+- JJ still runs one `jj log` per command. With 300 commits, direct open
+  spent 5.69 ms yielding for admission and four pages, 0.76 ms verifying
+  repository identity, 0.59 ms decoding/issuing and 0.29 ms presenting
+  and checking row receipts (medians). Refresh/next spent 2.24/2.21 ms
+  yielding and 0.87/1.02 ms checking identity. The previous prefix is
+  checked before extending it; unchanged rows are not formatted again.
+- Stage/unstage were 27–52 ms slower. Both retained effective-repository
+  and trust checks, the index lock, and the selected preimage checks on
+  **both** sides of private `git apply`. The second preimage check took
+  51/47 ms (stage/unstage, direct p95-wall samples). The installed
+  HEAD/split-index fence before publishing the refreshed rows took a
+  further 47/50 ms. None of these moved to the background.
+
+### Cost of the repository, snapshot and index checks after `b4242aa`
+
+Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale fixtures as above. The filesystem and process fixtures now implement the same checked reads, isolated child policy and index proof operations as the host. Deltas compare the individual p95s with the recorded `b4242aa` samples; these are not interleaved runs. Costs include supervision, not just time inside Git or JJ.
+
+| Action | Direct wall / source / timer (ms) | Δ wall | Generator wall / source / timer (ms) | Δ wall |
+|---|---:|---:|---:|---:|
+| status open | 209.68 / 201.03 / 7.19 | +98.40 | 238.30 / 230.74 / 12.56 | +125.78 |
+| status refresh | 209.57 / 202.01 / 9.62 | +99.70 | 221.02 / 213.26 / 10.64 | +108.89 |
+| status unfold file | 0.92 / 0.00 / 0.00 | -0.42 | 1.03 / 0.00 / 0.03 | +0.25 |
+| status fold file | 1.16 / 0.00 / 0.16 | +0.55 | 1.27 / 0.00 / 0.27 | +0.51 |
+| status next file page | 195.94 / 188.65 / 8.07 | +78.44 | 225.28 / 217.57 / 8.38 | +111.51 |
+| status refresh all files | 221.51 / 209.16 / 5.26 | +104.84 | 249.31 / 237.79 / 6.21 | +129.35 |
+| blame open through last line | 283.06 / 263.06 / 9.79 | +164.82 | 187.01 / 169.36 / 4.84 | +64.21 |
+| blame refresh through last line | 267.24 / 248.80 / 7.96 | +149.95 | 195.10 / 177.73 / 6.67 | +75.97 |
+| git log open | 267.72 / 255.14 / 5.08 | +193.23 | 211.17 / 203.36 / 7.16 | +147.84 |
+| git log refresh | 257.00 / 251.08 / 7.31 | +189.24 | 223.49 / 216.79 / 7.82 | +158.42 |
+| git log next page (+) | 137.74 / 130.14 / 3.20 | +75.27 | 122.65 / 116.09 / 4.42 | +58.72 |
+| git log final page (RET) | 132.99 / 128.16 / 9.37 | +73.53 | 113.19 / 107.99 / 5.57 | +51.15 |
+| jj status/log open | 95.52 / 86.29 / 8.27 | +44.48 | 107.95 / 101.97 / 8.01 | +56.02 |
+| jj status/log refresh | 92.73 / 88.87 / 2.79 | +51.00 | 106.09 / 101.84 / 5.34 | +58.11 |
+| jj status/log next page (+) | 96.25 / 89.00 / 6.25 | +43.41 | 110.33 / 100.32 / 6.41 | +54.26 |
+| jj status/log final page (RET) | 93.78 / 85.23 / 5.52 | +44.27 | 119.97 / 113.56 / 4.76 | +64.69 |
+| stage one of two hunks | 744.22 / 734.70 / 13.45 | +462.58 | 801.83 / 783.18 / 13.10 | +524.42 |
+| unstage same hunk | 773.32 / 759.17 / 6.95 | +501.25 | 806.16 / 789.79 / 14.60 | +530.93 |
+
+- Read endpoints are publication, not authority to act. On open, p95 action eligibility was 321/347 ms for status, 403/271 ms for blame, and 134/162 ms for JJ (direct/generator). Git log freezes decorations and ancestry up front; later pages do not reread them.
+- Status open used 13 Git children across publication and verification versus 8 before: effective repository discovery, exact symbolic HEAD, and a second bounded porcelain inventory. Log open used 6 versus 2, including the decoration snapshot. Blame used 11 versus 8. JJ used one log plus two operation reads versus just the log; it no longer snapshots the dirty working copy. A direct JJ operation read averaged 34 ms supervised.
+- Stage used 37 Git children across verification, install and display refresh versus 15 before. In direct mode the two complete index manifests averaged 24 ms each, the selected blob read 23 ms, and the two private applies 24 ms each. These verify the selected change and the rest of the candidate, including opaque extensions. Repository binding and symbolic HEAD are checked again. The native-style prepare/seal/install operations in the headless fixture averaged 1/1/3 ms. Concurrent steps overlap; adding child times does not give command latency.
+- Folding still performs no source work. The largest p95 timer delay in this run was 14.60 ms (generator unstage); the additional latency is principally waiting for checked I/O, not time in a key handler.

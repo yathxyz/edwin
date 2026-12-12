@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { BigIntStats, PathLike } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 
@@ -12,6 +12,26 @@ function directEntry(name: PathLike) {
 export function directFileIdentity(name: PathLike) {
   const st = directEntry(name);
   return st ? id(st) : null;
+}
+
+// Match the native bounded, no-follow regular-file read even if the name changes before open.
+export function readRegular(name: string, limit: number): string | null {
+  let fd: number;
+  try { fd = openSync(name, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > limit) throw new Error('Not a bounded regular file');
+    const bytes = Buffer.alloc(st.size + 1);
+    let n = 0;
+    while (n < bytes.length) {
+      const got = readSync(fd, bytes, n, bytes.length - n, null);
+      if (!got) break;
+      n += got;
+    }
+    if (n !== st.size) throw new Error('File size changed during bounded read');
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, n));
+  } finally { closeSync(fd); }
 }
 
 // Files on the real filesystem, with native-like path/byte checks and descriptor-based write receipts.
@@ -59,6 +79,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       return (directory ? s?.isDirectory() : s?.isFile()) ? stamp(s!) : null;
     },
     read: (name: string) => existsSync(path(name)) ? readFileSync(path(name), 'utf8') : null,
+    readRegular: (name: string, limit: number) => readRegular(path(name), limit),
     readDisk: (name: string, coding?: EdFileCoding) => existsSync(path(name)) ? codec.decode(readFileSync(path(name)), coding) : null,
     afterWrite: undefined as ((name: string) => void) | undefined,
     write(name: string, text: string, format?: EdFileFormat) {

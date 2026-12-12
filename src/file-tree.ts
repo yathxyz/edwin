@@ -350,6 +350,7 @@ class DirectoryRoute implements SchemeForeign {
   private flight?: DirectoryFlight;
   readonly rpcFrame = E.frame;
   listed?: EdListedFile;
+  checkOrigin?: () => void;
   order?: boolean;
   readonly frame = E.frame ?? E.implicit;
   readonly epoch = servedEpoch;
@@ -403,6 +404,7 @@ class DirectoryRoute implements SchemeForeign {
     return f.result;
   }
   valid() {
+    this.checkOrigin?.();
     return (!this.remoteValid || this.remoteValid()) && (this.fs === SERVED
       ? this.epoch === servedEpoch && Ed.sync.state === 'online' : this.fs === BROWSER || this.fs === H.remoteFiles || this.fs === local());
   }
@@ -418,6 +420,13 @@ function directoryRoute(owner: EdViewOwner, fs: EdFileTree, path: string | null,
   }
   return new DirectoryRoute(owner, fs, path, background);
 }
+Ed.worktreeDirectory = (path, listed, check) => {
+  const fs = local();
+  if (!fs || !listed.referent) return signal('user-error', 'Cannot verify this working directory');
+  check();
+  const r = directoryRoute(Ed.viewStreams.owner(E.frame || false), fs, path);
+  r.listed = listed; r.checkOrigin = check; return [r, path, false];
+};
 const staleEntry = () => signal('stale-view', 'Listed directory changed; refresh Dired and try again');
 const receipts = new WeakMap<SchemeValue[], { entry: EdRemoteEntry; revision: string; fs: EdFileTree; dir: string }>();
 const rowRevision = (e: EdRemoteEntry, identity?: string | null) =>
@@ -1020,7 +1029,9 @@ D('directory-view-tie!', 'STREAM BUFFER', 'Keep the directory stream only while 
     const source = Ed.viewStreams.check(s), buf = buffer(b);
     if (!(source instanceof DirectorySource) || source.picker || buf !== cur() || !E.buffers.includes(buf)
         || source.buffer && source.buffer !== buf) return signal('user-error', 'Not the current directory view');
-    Ed.viewStreams.tie(s, buf); source.buffer = buf; return false;
+    Ed.viewStreams.tie(s, buf); source.buffer = buf;
+    source.route.checkOrigin = undefined; // The listing now owns the checked directory.
+    return false;
   });
 block('directory-keep-entry?', 'STREAM ENTRY', 'Whether a marked entry is still in the refreshed snapshot with its original revision.', async ([s, row]) => {
   const source = directorySource(s), { route } = source, l = route.snapshot!, old = Array.isArray(row) && receipts.get(row);

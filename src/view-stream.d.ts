@@ -26,6 +26,7 @@ interface EdApi {
     owner(value: SchemeValue): EdViewOwner;
     open(owner: SchemeValue, spec: SchemeValue): SchemeForeign;
     check(stream: SchemeValue): EdViewSource;
+    exhausted(stream: SchemeValue): boolean;
     tie(stream: SchemeValue, buffer: EdBuffer): void;
     next(stream: SchemeValue, limit: SchemeValue, ms: SchemeValue): Promise<[EdViewRow[], SchemeForeign | false]>;
     release(stream: SchemeValue): void;

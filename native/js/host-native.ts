@@ -1,3 +1,4 @@
+/// <reference path="../../src/worktree-apply.d.ts" />
 /* The native host (DT1): the same names as host-browser.ts and host-node.cts (R4.1), for Edwin's core inside
    the desktop shell (native, a Rust program with V8 in it). The shell gives it __n, its natives:
    files, the terminal, sockets, child processes (host.proc), the environment, exit. Unlike the page and edwind, this host has a file
@@ -119,6 +120,30 @@ function fileIo<T>(queue: (resolve: (value: T) => void, reject: (error: Error) =
   register?.(() => { N.cancelFileIo(id); reject(new Error('File I/O cancelled')); });
   return promise;
 }
+function metadataText(bytes: Uint8Array): string | null {
+  const file = globalThis.EdFileCodec.decode(bytes);
+  return file.binary || file.encoding === 'utf-16be' || file.encoding === 'utf-16le' ? null : file.text;
+}
+let metadataWorkerInstalled = false;
+async function readRegularTextAsync(name: string, limit: number): Promise<string | null> {
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  const bytes = await fileIo<Uint8Array | null>((done, fail) => N.readRegularFileAsync(path, limit,
+    (bytes, error) => error === null ? done(bytes) : fail(new Error(error)), agentCredential));
+  if (bytes === null) return null;
+  if (bytes.length < 256 * 1024 || !EdPool.ok) return metadataText(bytes);
+  if (!metadataWorkerInstalled) {
+    const installFileCodec = EdFileCodec.install;
+    EdPool.define('decode-native-metadata', function (bytes: Uint8Array) {
+      if (!globalThis.EdFileCodec) installFileCodec();
+      return metadataText(bytes);
+    }, [installFileCodec, metadataText]);
+    metadataWorkerInstalled = true;
+  }
+  return EdPool.run<string | null>('decode-native-metadata', bytes, {
+    priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
+  });
+}
 type VisitInput = { bytes: Uint8Array; coding?: EdFileCoding };
 type DecodedVisit = { chunks: string[]; newlines: number[]; length: number; format: EdFileFormat };
 let visitWorkerInstalled = false;
@@ -133,13 +158,13 @@ function installFileVisitWorker() {
   }, [installFileCodec]);
   visitWorkerInstalled = true;
 }
-async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
+async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard, limit?: number): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
   const path = checkedPath(resolve(name));
   const snapshot = await fileIo<EdLocalMissingFileSnapshot | { bytes: Uint8Array; revision: string; diskRevision: EdDiskFileRevision }>((done, fail) =>
     N.visitFile(path, (...[bytes, revision, error, diskRevision]) => {
       if (error !== null) return fail(new Error(error));
       done(bytes === null ? { diskRevision } : { bytes, revision, diskRevision });
-    }, expected?.revision, expected?.root, expected?.rootIdentity, expected?.listed?.parent, expected?.listed?.entry), register);
+    }, expected?.revision, expected?.root, expected?.rootIdentity, expected?.listed?.parent, expected?.listed?.entry, limit), register);
   if (!('bytes' in snapshot)) return snapshot;
   const { bytes, revision, diskRevision } = snapshot;
   const diskStamp = diskRevision.stamp;
@@ -247,6 +272,7 @@ const files: EdHostFiles = {
   entryIdentity: name => directIdentity(resolve(name)),
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
+  readRegularTextAsync,
   write, writeChecked, remove: name => { N.remove(resolve(name)); listCache = null; }, list, resolve, label, truename, exists: name => N.stat(resolve(name)) !== null, get cwd() { return CWD; },
   ...(N.pathFromBytes ? { pathFromBytes: (bytes: Uint8Array) => N.pathFromBytes!(bytes) } : {}),
   sameFile: (a, b) => N.sameFile(resolve(a), resolve(b)),
@@ -299,8 +325,10 @@ const files: EdHostFiles = {
       (_batch, mtime, error) => error ? fail(new Error(error)) : done(mtime ?? null)), register),
     preflight: (op, src, dst, listed) => N.treePreflight(op, src, dst, listed.parentIdentity, listed.entryRevision),
     rename,
-    readListed: (path, expected, register) => readForVisit(path, register, undefined, undefined,
-      { revision: expected.referent!, listed: { parent: expected.parentIdentity, entry: expected.entryRevision } }),
+    checkedListedReads: true,
+    readListed: (path, expected, register, limit, root) => readForVisit(path, register, undefined, undefined,
+      { revision: expected.referent!, root: root?.path, rootIdentity: root?.revision,
+        listed: { parent: expected.parentIdentity, entry: expected.entryRevision } }, limit),
     copy: (src, dst, listed) => { N.copyTree(src, dst, listed?.parentIdentity, listed?.entryRevision); listCache = null; },
     removeAt: (dir, identity, name, recursive, listed) => {
       const result = N.treeRemove(dir, identity, name, recursive, listed?.entryRevision);
@@ -393,13 +421,30 @@ const deliver: EdNativeProcHandler = (id, kind, data) => {
 const proc: EdHostProc = {
   pinnedLaunches: N.procPinsAvailable?.() === true,
   supportsStartGate: N.procStartGateAvailable?.() === true,
+  vcProgram: N.vcProgram,
+  ...(N.gitViewOpen && N.gitViewClose ? { gitView(common: string, object: string, refs: string, data: string) {
+    const path = N.gitViewOpen!(common, object, refs, data);
+    return { path, close: () => N.gitViewClose!(path) };
+  } } : {}),
+  ...(N.jjTomlCopy && N.gitViewClose ? { jjTomlCopy(text: string) {
+    const path = N.jjTomlCopy!(text);
+    return { path, close: () => N.gitViewClose!(path) };
+  } } : {}),
+  ...(N.jjViewOpen && N.jjViewClose ? { jjView(repoId: string | null, repoDir: string, workspaceId: string | null, workspaceDir: string) {
+    const path = N.jjViewOpen!(repoId, repoDir, workspaceId, workspaceDir);
+    return { path, close: () => N.jjViewClose!(path) };
+  } } : {}),
+  ...(N.gitIndex ? { gitIndex: (action: EdIndexAction, path: string, revision: string, guard?: EdIndexGuard) =>
+    fileIo<string | null>((done, fail) => N.gitIndex!(action, path, revision, guard ? JSON.stringify(guard) : '', (value, error) =>
+      error ? fail(new Error(error)) : done(value))) } : {}),
   ...(N.procOpenCwd && N.procCwdValid && N.procCloseCwd ? { openCwd(name: string | null): EdCheckedCwd {
     const path = resolve(name ?? CWD), real = N.realpath(path);
     if (!real) throw new Error('Cannot resolve compile directory');
     const id = N.procOpenCwd!(path, real);
-    return { path: real, id, valid: () => N.procCwdValid!(id), close: () => N.procCloseCwd!(id) };
+    return { path: real, id, valid: () => N.procCwdValid!(id), revision: () => N.procCwdRevision?.(id) ?? null, close: () => N.procCloseCwd!(id) };
   } } : {}),
-  environment: env,
+  // An explicitly empty variable (e.g. JJ_CONFIG) is distinct from an absent one.
+  environment: N.env,
   executable(path) {
     if (!path.startsWith('/')) return null;
     try {

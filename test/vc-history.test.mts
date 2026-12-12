@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -65,7 +66,7 @@ const porcelain = (cwd: string) => git(cwd, 'status', '--porcelain').split('\n')
 const headName = (cwd: string) => git(cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD').trim();
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-history test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -81,15 +82,18 @@ const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt)
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 /* The command done: a message said since MARK, every child ended. */
 const marked = () => Ed.getBuffer('*Messages*').text.length;
-const done = async (mark: number) => { await until(() => Ed.getBuffer('*Messages*').text.length > mark && !proc.running().length, 'the command\'s message'); };
+const done = async (mark: number) => {
+  await until(() => Ed.getBuffer('*Messages*').text.length > mark && !proc.running().length, 'the command\'s message');
+  await Ed.vcDisplayCheck(E.current);
+};
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
 const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'check-ref-format', 'ls-tree', 'ls-files', 'grep']);
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
-  if (a[0] !== 'git') return [];
+  if (path.basename(a[0]) !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
-  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  if (READS.has(sub)) return [];
   return [sub];
 });
 const argvOf = (sub: string) => { const c = proc.calls.filter(x => x.argv.includes(sub)).at(-1)!.argv; return c.slice(c.indexOf(sub)); };
@@ -463,7 +467,7 @@ test('O h names the untracked files a hard reset overwrites where a file and a d
   assert.deepEqual(porcelain(work), []);
 });
 
-test('O h names whole a nested repository, and a directory whose name is not UTF-8, that a hard reset overwrites', async () => {
+test('O h names nested repositories and distinguishes raw pathname bytes from a UTF-8 replacement character', async () => {
   const start = rev(work, 'HEAD');
   const ask = async (to: string, tail: string) => {
     await status();
@@ -472,11 +476,13 @@ test('O h names whole a nested repository, and a directory whose name is not UTF
     await keys('O h');
     await asked('Hard reset main to (HEAD): ');
     await answer(to);
-    await question(`Hard reset main to ${short(work, to)} dir, discarding every uncommitted change to tracked files${tail}?`);
+    await until(() => !!E.prompt, 'the hard-reset question');
+    const prompt = E.prompt;
     await keys('n');
     await done(m);
     assert.equal(lastMessage(), 'Nothing reset');
     assert.deepEqual(writes(n), []);
+    assert.equal(prompt, `Hard reset main to ${short(work, to)} dir, discarding every uncommitted change to tracked files${tail}? (y or n) `);
   };
   /* the target tracks sub/file; sub/ is now a repository of its own, which ls-files lists as a directory and
      never looks into, holding an untracked sub/file the reset overwrites */
@@ -489,17 +495,23 @@ test('O h names whole a nested repository, and a directory whose name is not UTF
   await ask(dir, ', and overwriting the untracked directory sub/');
   assert.equal(read(path.join(work, 'sub', 'file')), 'precious\n');
   git(work, 'reset', '-q', '--hard', start); fs.rmSync(path.join(work, 'sub'), { recursive: true, force: true });
-  /* the target tracks a file in a directory named by a byte that is not UTF-8 (read as U+FFFD, a name git would
-     not know again); the directory, wholly untracked, is named whole */
-  const bad = Buffer.concat([Buffer.from(work + path.sep), Buffer.from([0xff])]), badFile = Buffer.concat([bad, Buffer.from('/p')]);
-  fs.mkdirSync(bad); fs.writeFileSync(badFile, 'f\n');
+  /* The valid UTF-8 directory can be queried by its exact name. On Unix, two other
+     directories have names that cannot be passed as UTF-8 arguments. */
+  const dirs = [Buffer.from('�'), ...(process.platform === 'win32' ? [] : [Buffer.of(0xfe), Buffer.of(0xff)])]
+    .map(name => Buffer.concat([Buffer.from(work + path.sep), name]));
+  const files = dirs.map(d => Buffer.concat([d, Buffer.from('/p')]));
+  for (const [i, d] of dirs.entries()) { fs.mkdirSync(d); fs.writeFileSync(files[i], 'f\n'); }
   git(work, 'add', '-A'); git(work, 'commit', '-q', '-m', 'dir');
   const bytes = rev(work, 'HEAD');
   git(work, 'read-tree', 'HEAD~1'); git(work, 'commit', '-q', '-m', 'none');   // the index without it, the file left in the work tree
-  fs.writeFileSync(badFile, 'precious\n');
-  await ask(bytes, ', and overwriting the untracked directory �/');
-  assert.equal(fs.readFileSync(badFile, 'utf8'), 'precious\n');
-  git(work, 'reset', '-q', '--hard', start); fs.rmSync(bad, { recursive: true, force: true });
+  for (const f of files) fs.writeFileSync(f, 'precious\n');
+  try {
+    await ask(bytes, dirs.length === 1 ? ', and overwriting the untracked file �/p' : ', and overwriting 3 untracked files �/p, \\xfe/, \\xff/');
+    for (const f of files) assert.equal(fs.readFileSync(f, 'utf8'), 'precious\n');
+  } finally {
+    git(work, 'reset', '-q', '--hard', start);
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
   assert.deepEqual(porcelain(work), []);
 });
 
@@ -545,13 +557,14 @@ test('z z and z i stash; z a applies the stash at point with its index; z p with
   assert.deepEqual(stashes(work), ['stash@{0} On main: index', 'stash@{1} On main: both']);
   assert.deepEqual(porcelain(work), [' M c.txt']);
   git(work, 'checkout', '-q', '--', 'c.txt');
-  /* a stash line whose name now stands for another stash (as after a push or drop elsewhere, made so here by its
-     recorded commit): refused, nothing popped */
+  /* Push a different commit into stash@{0} without refreshing the displayed row. */
   await until(() => !proc.running().length, 'the refresh');
-  const b = E.current, row = b.gitView.rows.find((r: { stash?: unknown }) => r.stash);
-  assert.ok(row, 'a stash line');
-  row.stash = { ...row.stash, oid: '0'.repeat(40) };
-  b.pt = Ed.lineStartB(b, b.gitView.rows.indexOf(row) + 1); m = marked(); await keys('z p'); await done(m); assert.match(lastMessage(), /^The stashes changed since stash@\{\d\} was shown: g r reads them again$/);
+  goTo('stash@{0} On main: index');
+  git(work, 'stash', 'store', '-m', 'moved since display', rev(work, 'stash@{1}'));
+  m = marked(); await keys('z p'); await done(m);
+  assert.match(lastMessage(), /^The stashes changed since stash@\{\d\} was shown: g r reads them again$/);
+  assert.equal(stashes(work)[0], 'stash@{0} moved since display');
+  git(work, 'stash', 'drop', '-q', 'stash@{0}');
   /* z p of stash@{1} ("both") with a.txt changed and committed since: a conflict, the stash kept */
   write(path.join(work, 'a.txt'), 'conflicting\n');
   git(work, 'commit', '-q', '-am', 'fourth');
@@ -813,4 +826,45 @@ test('fully qualified checkout candidates keep a branch and tag of the same shor
   await keys('b b'); await answer('refs/tags/same'); await done(m);
   assert.equal(headName(dir), '');
   assert.equal(rev(dir, 'HEAD'), tag);
+});
+
+test('a branch command keeps its issued commit and repository across log publication', { timeout: 8000 }, async t => {
+  const repo = mkdir('refresh-while-branching'), file = path.join(repo, 'f');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(file, 'one\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'one');
+  const first = rev(repo, 'HEAD');
+  write(file, 'two\n'); git(repo, 'commit', '-qam', 'two');
+  visit(file); await keys('SPC g g'); await keys('l l');
+  await until(() => E.current.mode === 'git-log-mode' && lines().some(l => l.startsWith(first.slice(0, 7))) &&
+    !E.current.text.includes('(reading'), 'both commits');
+  const log = E.current;
+  goTo(lines().find(l => l.startsWith(first.slice(0, 7)))!);
+  const spawn = proc.spawn;
+  const refresh = Promise.withResolvers<void>(), finishRefresh = Promise.withResolvers<void>();
+  const refs = Promise.withResolvers<void>(), finishRefs = Promise.withResolvers<void>();
+  const release = () => { refresh.resolve(); finishRefresh.resolve(); refs.resolve(); finishRefs.resolve(); };
+  t.signal.addEventListener('abort', release, { once: true });
+  proc.spawn = (argv, options, on) => {
+    const gate = argv.includes('--skip=0') ? [refresh, finishRefresh] : argv.includes('for-each-ref') ? [refs, finishRefs] : null;
+    return spawn(argv, options, (k, value) => {
+      if (gate && k === 'exit') { gate[0].resolve(); void gate[1].promise.then(() => on(k, value)); }
+      else on(k, value);
+    });
+  };
+  try {
+    await keys('g r'); await refresh.promise;
+    const m = marked();
+    const keypress = keys('b n');
+    await refs.promise;
+    // A redraw and a move of point after admission must not redirect the command.
+    finishRefresh.resolve();
+    // The branch command is deliberately suspended; Ed.whenIdle() would wait for it too.
+    while (log.text.includes('(reading')) { t.signal.throwIfAborted(); await new Promise(r => setTimeout(r, 1)); }
+    goTo(lines().find(l => l.includes(' two '))!);
+    finishRefs.resolve();
+    await keypress; await asked(`Create branch starting at (${first.slice(0, 7)}): `);
+    await keys('RET'); await asked('Name for new branch: ');
+    await answer('issued-commit'); await done(m);
+    assert.equal(rev(repo, 'issued-commit'), first);
+  } finally { release(); proc.spawn = spawn; t.signal.removeEventListener('abort', release); }
 });

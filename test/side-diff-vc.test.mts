@@ -7,6 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import '../src/file-codec.ts';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
+import { installVcPathIdentities } from './vc-test-helpers.mts';
 import { fakeProc } from './fake-proc.mts';
 import { setTimeout } from 'node:timers/promises';
 
@@ -50,13 +51,18 @@ const host = Object.assign(createHost({ workers: false }), {
   },
   proc,
 });
-const Ed = loadEdwin(host), E = Ed.E, L = (globalThis as typeof globalThis & { L: Edwin }).L;
+const Ed = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' }), E = Ed.E, L = (globalThis as typeof globalThis & { L: Edwin }).L;
 Ed.boot({ host });
 await Ed.whenIdle();
+installVcPathIdentities(host.files, Ed);
 const frame = Ed.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 120, rows: 25 }), draw() {} } });
 frame.focused = true;
-const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
-const call = async (name: string, ...args: unknown[]) => L.call(name, args);
+const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
+const call = async (name: string, ...args: unknown[]) => {
+  const result = await Ed.callWithEditorIO(L.intern(name), args);
+  await Ed.vcDisplayCheck(E.current);
+  return result;
+};
 function panes() { return Ed.leaves(frame.wroot).map((w: Edwin) => w.buffer); }
 function fileRow(name: RegExp) {
   const b = E.current;
@@ -134,6 +140,82 @@ test('Git status index/HEAD keys and log file rows compare real blobs with the s
   await call('diff-close');
 });
 
+test('a replaced working file is not the Git status row shown for RET or comparison', { skip: !hasGit }, async () => {
+  gitInit('replaced-row');
+  write('selected', 'base\n'); git('add', 'selected'); git('commit', '-qm', 'base');
+  write('selected', 'working\n');
+  await call('vc-status');
+  const status = E.current;
+  assert.equal(status.mode, 'git-status-mode');
+  fileRow(/^modified +selected/);
+  // Keep the old object alive; the new directory entry has identical bytes, not its identity.
+  fs.renameSync(resolve('selected'), resolve('old-object'));
+  write('selected', 'working\n');
+  const tabs = frame.tabs.length;
+  for (const key of ['RET', 'D', 'C-c i']) {
+    await keys(key);
+    assert.ok(E.current === status, `${key} left the issued status`);
+    assert.equal(frame.tabs.length, tabs);
+    assert.equal(Ed.findLocalFile(resolve('selected'), true), null);
+  }
+});
+
+test('status comparison refuses a clean visited buffer with stale content but keeps unsaved edits', { skip: !hasGit }, async () => {
+  gitInit('clean-content');
+  write('page', 'base\n'); git('add', 'page'); git('commit', '-qm', 'base');
+  write('page', 'first\n');
+  const live = await Ed.visit(resolve('page'), false);
+  assert.equal(live.modified, false);
+  write('page', 'later\n'); // In-place, same inode and byte count; the saved content receipt no longer matches.
+  await call('vc-status');
+  const status = E.current;
+  fileRow(/^modified +page/);
+  await assert.rejects(call('git-compare-side-by-side-index'), /changed on disk/);
+  assert.ok(E.current === status);
+  assert.equal(live.text, 'first\n');
+  live.text = 'my edit\n'; live.modified = true;
+  await call('git-compare-side-by-side-index');
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['base\n', 'my edit\n']);
+  await call('diff-close');
+});
+
+test('explicit index comparison checks the visited content receipt and never reopens a missing snapshot', { skip: !hasGit }, async () => {
+  gitInit('explicit-content');
+  write('page', 'base\n'); git('add', 'page'); git('commit', '-qm', 'base');
+  const file = resolve('page'), live = await Ed.visit(file, false);
+  write('page', 'next\n');
+  await assert.rejects(call('diff-file-index', file), /changed on disk/);
+  live.text = 'my edit\n'; live.modified = true;
+  await call('diff-file-index', file);
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['base\n', 'my edit\n']);
+  await call('diff-close');
+  const missing = resolve('missing');
+  await assert.rejects(call('diff-file-index', missing), /working file/);
+  assert.equal(Ed.findLocalFile(missing, true), null);
+});
+
+test('status comparison applies the comparison budget to the opened file', { skip: !hasGit || process.platform === 'win32' }, async t => {
+  gitInit('comparison-budget');
+  write('target', 'visible\n');
+  fs.symlinkSync('target', resolve('page'));
+  await call('vc-status');
+  fileRow(/^page$/);
+  const status = E.current, tree: Edwin = host.files.tree, read = tree.readListed;
+  // The listed entry fits, but the checked reader reports a larger referent. No large allocation.
+  t.mock.method(tree, 'readListed', (p: string, guard: unknown, cancel: unknown, limit?: number, root?: unknown) => {
+    if ((4 << 20) + 1 > (limit ?? Infinity)) throw new Error('opened file exceeds comparison budget');
+    return read(p, guard, cancel, limit, root);
+  });
+  await assert.rejects(call('git-compare-side-by-side-index'), /exceeds comparison budget/);
+  assert.ok(E.current === status);
+  assert.equal(Ed.findLocalFile(resolve('page'), true), null);
+  assert.equal(Ed.findLocalFile(resolve('target'), true), null);
+  t.mock.restoreAll();
+  await call('git-compare-side-by-side-index');
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['', 'visible\n']);
+  await call('diff-close');
+});
+
 test('Git unmerged status opens diff3 panes; resolution changes only the live result', { skip: !hasGit }, async () => {
   gitInit('git-conflicts');
   const f = 'collision.txt';
@@ -167,6 +249,7 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   const f = 'odd name [x].txt';
   write(f, 'before\nbase'); jj('commit', '-m', 'base revision'); jj('bookmark', 'create', 'base', '-r', '@-');
   write(f, 'before\nours');
+  jj('status'); // Publish the dirty workspace as a JJ operation before opening its read-only log.
 
   await call('vc-status');
   assert.equal(E.current.mode, 'jj-log-mode');
@@ -187,12 +270,12 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   assert.equal(panes()[0].text, 'before\nbase');
   await call('diff-close');
   await assert.rejects(call('diff-file-index', resolve(f)), /no index/i);
+  await call('kill-buffer', Ed.findLocalFile(resolve(f))); // The new merge workspace will replace this working file.
 
   jj('commit', '-m', 'ours'); jj('bookmark', 'create', 'ours', '-r', '@-');
   jj('new', 'base'); write(f, 'before\ntheirs'); jj('commit', '-m', 'theirs'); jj('bookmark', 'create', 'theirs', '-r', '@-');
   jj('new', 'ours', 'theirs');
-  const live = Ed.findLocalFile(resolve(f));
-  live.text = fs.readFileSync(resolve(f), 'utf8');
+  const live = await Ed.visit(resolve(f), false);
   await call('vc-status');
   fileRow(/^@ /);
   await keys('RET');

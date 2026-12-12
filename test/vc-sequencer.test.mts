@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -65,7 +66,7 @@ const headName = (cwd: string) => git(cwd, 'symbolic-ref', '--quiet', '--short',
 const gitPath = (cwd: string, p: string) => path.resolve(cwd, git(cwd, 'rev-parse', '--git-path', p).trim());
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-sequencer test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -83,15 +84,16 @@ const question = async (p: string) => { await until(() => E.prompt === p + ' (y 
 const marked = () => Ed.getBuffer('*Messages*').text.length;
 const done = async (mark: number) => {
   await until(() => { const t: string = Ed.getBuffer('*Messages*').text.slice(mark); return /\n?[^\n]*[^…\n)]\)?\n?$/.test(t) && t.trim() !== '' && !/… \(see \*vc-process\*\)\n?$/.test(t) && !proc.running().length; }, 'the command\'s message');
+  await Ed.vcDisplayCheck(E.current);
 };
 /* Answer the minibuffer with TEXT, then wait for the command to end. */
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 /* git's writes run since call N (every subcommand but the reads these commands make). */
 const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'rev-list', 'grep', 'ls-files']);
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
-  if (a[0] !== 'git') return [];
+  if (path.basename(a[0]) !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
-  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  if (READS.has(sub)) return [];
   return [sub];
 });
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;
@@ -636,4 +638,24 @@ test('refused: a revision that would be a switch, a step with nothing in progres
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, j, 'no child started');
+});
+
+test('sequencer metadata is read off the editor thread and refuses a todo beyond the row cap', async () => {
+  const dir = mkdir('bounded-sequencer');
+  execFileSync('git', ['clone', '-q', work, dir]);
+  const seq = gitPath(dir, 'sequencer'), file = path.join(seq, 'todo');
+  fs.mkdirSync(seq);
+  const sync = host.files.readRegular, seen: string[] = [];
+  host.files.readRegular = (p: string, n: number) => { if (p === file) seen.push(p); return sync(p, n); };
+  try {
+    write(file, '\n'.repeat(65_536) + 'pick ' + SECOND + ' first\n');
+    await status(dir);
+    assert.ok(header().some(l => /Cherry-pick/i.test(l)), JSON.stringify(header()));
+    write(file, ('pick ' + SECOND + ' first\n').repeat(1025));
+    const before = E.current.text;
+    await keys('g r');
+    assert.match(lastMessage(), /Too many pending sequencer steps/);
+    assert.equal(E.current.text, before);
+    assert.deepEqual(seen, [], 'reading the bounded todo must not call synchronous file I/O');
+  } finally { host.files.readRegular = sync; }
 });

@@ -5,14 +5,16 @@
 // them. Every spawn is recorded in `calls`, for a suite to check the argv and options it was given.
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { accessSync, closeSync, fstatSync, openSync, statSync, realpathSync, constants } from 'node:fs';
+import { accessSync, closeSync, fchmodSync, fstatSync, openSync, statSync, realpathSync, constants, mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
 import { readdir, readFile, readlink } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gitIndexHost } from './index-host.mts';
+import { readRegular } from './checked-local-files.mts';
 
-const keeper = fileURLToPath(new URL('./proc-group.mts', import.meta.url));
+const keeper = fileURLToPath(new URL('./proc-group.mjs', import.meta.url));
 const signals = new Set(['TERM', 'KILL', 'INT', 'HUP', 'QUIT', 'STOP', 'CONT', 'USR1', 'USR2']);
 
 export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; groupComplete?: boolean; error?: string };
@@ -20,9 +22,14 @@ export type ProcHandler = (kind: 'prepared' | 'out' | 'err' | 'exit', data: stri
 export interface SpawnOptions { cwd?: string; cwdHandle?: number; startGate?: boolean; waitGroup?: boolean; pin?: { executable: string; cwd: string }; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean; pty?: [number, number] }
 export interface FakeProc {
   supportsStartGate: true;
-  openCwd(path: string | null): { path: string; id: number; valid(): boolean; close(): void };
+  gitIndex: ReturnType<typeof gitIndexHost>;
+  openCwd(path: string | null): { path: string; id: number; valid(): boolean; revision(): string | null; close(): void };
   environment(key: string): string | undefined;
   executable(file: string): string | null;
+  vcProgram(tool: 'git' | 'jj'): string | null;
+  gitView(common: string, object: string, refs: string, data: string): { path: string; close(): void };
+  jjTomlCopy(text: string): { path: string; close(): void };
+  jjView(repoId: string | null, repoDir: string, workspaceId: string | null, workspaceDir: string): { path: string; close(): void };
   spawn(argv: string[], opts: SpawnOptions, on: ProcHandler): number;
   write(id: number, text: string): boolean;
   closeStdin(id: number): void;
@@ -55,7 +62,7 @@ function findProgram(name: string, PATH: string, cwd?: string) {
 
 // libuv already reaped the keeper. The number here can ONLY be used for observation:
 // even a recycled PGID means the original group finished; it must never receive a signal.
-// The keeper itself performed group KILL before dying (see proc-group.mts).
+// The keeper itself performed group KILL before dying (see proc-group.mjs).
 async function waitGroupExit(group: number) {
   try { process.kill(-group, 0); } // existence query, no signal delivered
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return; throw e; }
@@ -97,6 +104,11 @@ async function waitGroupExit(group: number) {
 }
 
 export function fakeProc(): FakeProc {
+  // Fixture programs are selected by the harness, not from a checkout or child environment.
+  const tools = Object.fromEntries(['git', 'jj'].map(tool => {
+    const dir = (process.env.PATH ?? '').split(path.delimiter).find(d => path.isAbsolute(d) && runnable(path.join(d, tool)));
+    return [tool, dir ? realpathSync(path.join(dir, tool)) : null];
+  }));
   let next = 1;
   let nextCwd = 0;
   const cwds = new Map<number, { fd: number; path: string; valid(): boolean }>();
@@ -105,6 +117,7 @@ export function fakeProc(): FakeProc {
   const calls: FakeProc['calls'] = [];
   return {
     calls,
+    gitIndex: gitIndexHost(),
     supportsStartGate: true,
     openCwd(name) {
       if (process.platform !== 'linux' && process.platform !== 'darwin') throw new Error('No checked process directory on this platform');
@@ -121,9 +134,70 @@ export function fakeProc(): FakeProc {
       const close = () => { if (cwds.delete(id)) closeSync(fd); };
       cwds.set(id, { fd, path: canonical, valid });
       if (!valid()) { close(); throw new Error('Compile directory changed'); }
-      return { path: canonical, id, valid, close };
+      return { path: canonical, id, valid, close, revision() {
+        if (!cwds.has(id)) return null;
+        const s = fstatSync(fd, { bigint: true });
+        return `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}`;
+      } };
     },
     environment: key => process.env[key],
+    vcProgram: tool => tools[tool],
+    gitView(common, object, refs, data) {
+      if (!path.isAbsolute(common) || !['sha1', 'sha256'].includes(object) || !['files', 'reftable'].includes(refs)) throw Error('Unsupported Git repository format');
+      const dir = mkdtempSync('/tmp/edwin-git.'), close = () => rmSync(dir, { recursive: true, force: true });
+      try {
+        writeFileSync(path.join(dir, 'config'), `[core]\nrepositoryFormatVersion=1\nbare=false\n[extensions]\nobjectFormat=${object}\nrefStorage=${refs}\n` + data);
+        mkdirSync(path.join(dir, 'info'));
+        for (const n of ['objects', 'refs', 'reftable', 'packed-refs', 'logs', 'shallow', 'info/attributes', 'info/exclude', 'info/sparse-checkout'])
+          symlinkSync(path.join(common, n), path.join(dir, n));
+        return { path: dir, close };
+      } catch (e) { close(); throw e; }
+    },
+    jjTomlCopy(text) {
+      const dir = mkdtempSync('/tmp/edwin-vc.'), close = () => rmSync(dir, { recursive: true, force: true });
+      try { writeFileSync(path.join(dir, 'config.toml'), text); return { path: dir, close }; }
+      catch (e) { close(); throw e; }
+    },
+    jjView(repoId, repoDir, workspaceId, workspaceDir) {
+      if (repoId === null && workspaceId === null) throw Error('Missing jj config identity');
+      const entries = [['repos', repoId, repoDir, 'config-id'], ['workspaces', workspaceId, workspaceDir, 'workspace-config-id']] as const;
+      for (const [, id, p, marker] of entries) {
+        if (Buffer.byteLength(p) > 4096 || Buffer.from(p).toString() !== p || p !== realpathSync(p) || !statSync(p).isDirectory() ||
+            id !== null && (id.length !== 20 || !/^[0-9a-f]+$/.test(id)) || readRegular(path.join(p, marker), 20) !== id)
+          throw Error('Unverified jj configuration identity');
+      }
+      const root = mkdtempSync('/tmp/edwin-jj.'), dirs = new Map<string, number>();
+      const mkdir = (p: string) => { mkdirSync(p, { mode: 0o700 }); dirs.set(p, openSync(p, constants.O_DIRECTORY)); return p; };
+      const denyWrite = (p: string, flags: number) => {
+        try { closeSync(openSync(p, flags, 0o600)); }
+        catch (e) { if (['EACCES', 'EPERM', 'EROFS'].includes((e as NodeJS.ErrnoException).code!)) return; throw e; }
+        throw Error('Writable jj configuration registry');
+      };
+      let closed = false;
+      const close = () => {
+        if (closed) return; closed = true;
+        for (const fd of dirs.values()) { try { fchmodSync(fd, 0o700); } finally { closeSync(fd); } }
+        rmSync(root, { recursive: true, force: true });
+      };
+      try {
+        dirs.set(root, openSync(root, constants.O_DIRECTORY));
+        const jj = mkdir(path.join(root, 'jj'));
+        for (const [kind, id, p] of entries) {
+          if (id === null) continue;
+          const bucket = mkdir(path.join(jj, kind)), registration = mkdir(path.join(bucket, id));
+          const file = path.join(registration, 'metadata.binpb');
+          const bytes = Buffer.from(p), n = bytes.length;
+          const tag = n < 128 ? [10, n] : [10, 128 | (n & 127), n >> 7];
+          writeFileSync(file, Buffer.concat([Buffer.from(tag), bytes]), { flag: 'wx', mode: 0o400 });
+          denyWrite(file, constants.O_WRONLY);
+        }
+        for (const [p, fd] of dirs) {
+          fchmodSync(fd, 0o500);
+          denyWrite(path.join(p, '.write-check'), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+        }
+        return { path: root, close };
+      } catch (e) { close(); throw e; }
+    },
     executable: file => runnable(file) ? realpathSync(file) : null,
     running: () => [...kids.keys()],
     spawn(argv, opts, on) {

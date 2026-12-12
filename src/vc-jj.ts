@@ -5,12 +5,11 @@
 
    Everything is read through the runner (src/vc.ts), from an explicit template whose every field is a JSON value
    (json()), one change a line: no line of jj's graph text is ever parsed, and the user's log templates, graph
-   style and date format do not change what is read. What is given back to jj is a revset Edwin builds,
-   `change_id(ID)`, or `commit_id(HEX)` for a divergent change, from ids read that way and checked (revOf); a
-   bookmark or tag of the same name as an id cannot shadow it.
+   style and date format do not change what is read. A row is issued for one commit at one repository operation.
+   Reads ignore the working copy; a bookmark, tag or later version of the same change cannot redirect a row.
 
    The everyday operations (docs/steps.md, "jj new, describe, edit, abandon and squash") act on the change at point
-   in the log, or the one the change view shows, by that revset alone: o new, c describe, e edit, x abandon (after
+   in the log, or the one the change view shows, by the issued commit and operation: o new, c describe, e edit, x abandon (after
    asking), s squash into the parent. A description is written in vc-message-mode and given on standard input, or
    as one --message= argument; jj itself never opens an editor (JJ_EDITOR is false).
 
@@ -34,29 +33,20 @@ const F = VcView.faces, shown = VcView.shown;
 /* Each read: at most this much output, and this long. A diff past the bound shows no files. */
 const MAX_BYTES = 16 * 1024 * 1024;
 const READ = { timeout: 120000, maxBytes: MAX_BYTES, lossy: true };
-/* Changes the log reads at first, and how many more each + reads. */
-const PAGE = 256;
+/* jj log has no offset in its default topological ordering. A larger
+   explicit page needs another prefix; cap both that query and the retained display. */
+const PAGE = 256, MAX_CHANGES = 4096;
 
 const COMMIT = /^[0-9a-f]{40,64}$/, CHANGE = /^[k-z]{32,64}$/;
-/* The revset a change is shown and read again by: its change id, which follows it as it is rewritten (the
-   working copy's, by the snapshot the next read takes), or its commit id when the change is divergent. */
-const revOf = (change: string, commit: string, divergent: boolean) => (divergent ? `commit_id(${commit})` : `change_id(${change})`);
-const REV = /^(commit_id\([0-9a-f]{40,64}\)|change_id\([k-z]{32,64}\))$/;
+const revOf = (commit: string) => `commit_id(${commit})`;
+const atOp = (op: string) => `--at-operation=${op}`;
+const snapshot = (op: string) => ['--ignore-working-copy', atOp(op)];
 
-/* A change as a log line shows it. */
-interface JjChange {
-  change: string; commit: string;
-  /* the shortest unique prefix of the change id and the rest of its first 8 letters; the commit id's first 8 */
-  prefix: string; rest: string; short: string;
-  bookmarks: string; tags: string;
-  current: boolean; root: boolean; empty: boolean; conflict: boolean; immutable: boolean; divergent: boolean;
-  author: string; date: string; subject: string;
-}
+interface LogLine { commit: string; change: string; rev: string; text: string; spans: VcSpans; data: SchemeValue[] }
 /* A change as the change view shows it. */
 interface JjShow {
   change: string; commit: string;
-  /* the parents' commit ids, change ids and whether each is divergent */
-  parents: string[]; parentChanges: string[]; parentDivergent: boolean[];
+  parents: string[]; parentChanges: string[];
   bookmarks: string; tags: string;
   author: string; authorDate: string; committer: string; committerDate: string;
   description: string;
@@ -65,9 +55,9 @@ interface JjShow {
   conflicts?: Set<string>;
 }
 /* The log: its changes, how many it asks for, whether there are more. */
-interface JjLog { changes: JjChange[]; limit: number; more: boolean }
+interface JjLog { op: string; lines: LogLine[]; limit: number; more: boolean }
 /* The change view: the revset it is read again by, and what it shows. */
-interface JjChangeModel { rev: string; show: JjShow }
+interface JjChangeModel { op: string; rev: string; show: JjShow }
 
 /* ---------- the templates ---------- */
 /* A template that prints FIELDS (template expressions) as one JSON array a line. */
@@ -80,14 +70,14 @@ const LOG_TEMPLATE = record([
 ]);
 const ISO = '"%Y-%m-%dT%H:%M:%S%:z"';
 const SHOW_TEMPLATE = record([
-  'change_id', 'commit_id', 'parents.map(|c| c.commit_id())', 'parents.map(|c| c.change_id())', 'parents.map(|c| stringify(c.divergent()))',
+  'change_id', 'commit_id', 'parents.map(|c| c.commit_id())', 'parents.map(|c| c.change_id())',
   'stringify(bookmarks.join(" "))', 'stringify(tags.join(" "))',
   'author.name()', 'author.email()', `stringify(author.timestamp().format(${ISO}))`,
   'committer.name()', 'committer.email()', `stringify(committer.timestamp().format(${ISO}))`,
   'description', ...FLAGS,
 ]);
 
-function failed(x: EdProcResult, what: string): never {
+function failed(x: EdProcExit, what: string): never {
   const why = x.error || (x.timedOut ? 'it took too long' : x.truncated ? 'its output was too long' : x.stdoutComplete === false ? 'its output was incomplete' : `exit ${x.code}`);
   return signal('process-error', `${what} failed (${why}): see *vc-process*`) as never;
 }
@@ -106,51 +96,227 @@ function fieldsOf(line: string, types: string): unknown[] | null {
 const unreadable = (what: string) => signal('process-error', `${what} printed what Edwin cannot read (see *vc-process*)`) as never;
 
 /* ---------- reading ---------- */
-/* The first LIMIT changes of the log (the user's revsets.log, as jj log shows them), and whether there are
-   more: jj is asked for one more. No --graph: the order is jj's, the graph's lines are not drawn. */
-async function readLog(r: VcRepo, limit: number): Promise<JjLog> {
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', String(limit + 1), '-T', LOG_TEMPLATE], READ);
-  if (x.code !== 0 || x.truncated || x.error || x.timedOut) failed(x, 'jj log');
-  const changes = x.out.split('\n').filter(l => l).map(l => {
-    const f = fieldsOf(l, 'sssssssbbbbbbsss');
-    if (!f || !COMMIT.test(f[1] as string) || !CHANGE.test(f[0] as string)) return unreadable('jj log');
-    const [change, commit, prefix, rest, short, bookmarks, tags, current, root, empty, conflict, immutable, divergent, author, date, subject] = f as [string, string, string, string, string, string, string, boolean, boolean, boolean, boolean, boolean, boolean, string, string, string];
-    return { change, commit, prefix, rest, short, bookmarks, tags, current, root, empty, conflict, immutable, divergent, author, date, subject };
-  });
-  return { changes: changes.slice(0, limit), limit, more: changes.length > limit };
+/* Read one bounded prefix, decode one stream slice at a time. Do not pipe an unbounded
+   `jj log` into a cursor: jj could have printed the rest before the next key arrives. */
+const LOG_LABELS = [' ', '  ', '@', '×', '◆', '○', '??', 'root()', '(conflict)', '(empty)', '(no description set)'];
+interface IssuedChange { index: number; row: EdViewRow; commit: string; change: string; rev: string; data: SchemeValue[]; mask: number }
+const issuedRows = new WeakMap<SchemeValue[], IssuedChange>();
+const invalidRow = (): never => signal('user-error', 'Expected the issued jj log row and its column plan');
+function logRecord(line: string): SchemeValue[] {
+  const f = fieldsOf(line, 'sssssssbbbbbbsss') as SchemeValue[] | null;
+  if (!f || !COMMIT.test(f[1] as string) || !CHANGE.test(f[0] as string) ||
+      f[4] !== (f[1] as string).slice(0, 8) || !(f[2] as string).length ||
+      !(f[0] as string).startsWith((f[2] as string) + (f[3] as string))) return unreadable('jj log');
+  return f;
+}
+type LogLayout = { cols: (number | string)[]; faces: number[] };
+function logLayout(c: IssuedChange, parts: SchemeValue): LogLayout {
+  if (!Array.isArray(parts) || parts.length > 64 || parts.length % 2) return invalidRow();
+  const cols: LogLayout['cols'] = [], faces: number[] = [];
+  let fields = 0;
+  for (let k = 0; k < parts.length; k += 2) {
+    const col = parts[k], face = parts[k + 1];
+    if (typeof col === 'number') {
+      if (!Number.isInteger(col) || col < 0 || col >= c.data.length || typeof c.data[col] !== 'string' || fields & (1 << col)) return invalidRow();
+      fields |= 1 << col;
+    } else if (typeof col !== 'string' || !LOG_LABELS.includes(col)) return invalidRow();
+    if (!(face === false || face instanceof L.Sym && Object.hasOwn(F, face.name))) return invalidRow();
+    cols.push(col); faces.push(face === false ? 0 : F[face.name as keyof typeof F]);
+  }
+  // The visit prefix must contain the issued ID *columns*, not similar printed text.
+  const d = c.data, node = d[5] ? '@' : d[8] ? '×' : d[9] ? '◆' : '○', afterId = d[10] ? 5 : 4;
+  if (cols[0] !== node || cols[1] !== ' ' || cols[2] !== 0 || cols[3] !== 1 || d[10] && cols[4] !== '??' ||
+      cols[afterId] !== ' ' || cols[afterId + 1] !== 2 || cols[afterId + 2] !== ' ') return invalidRow();
+  return { cols, faces };
+}
+function logLine(c: IssuedChange, { cols, faces }: LogLayout): LogLine {
+  let text = '';
+  const spans: VcSpans = [];
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i], s = typeof col === 'number' ? c.data[col] as string : col, start = text.length;
+    text += s;
+    if (text.length > 32768) return invalidRow();
+    if (faces[i] && s) spans.push([start, text.length, faces[i]]);
+  }
+  return { rev: c.rev, change: c.change, commit: c.commit, text, spans, data: c.data };
+}
+class PresentedPage {
+  readonly rows: SchemeValue[];
+  readonly lines: LogLine[];
+  constructor(rows: SchemeValue[], lines: LogLine[]) { this.rows = rows; this.lines = lines; }
+  __print() { return '#<jj-log-page>'; }
+}
+// Render inside the bounded read loop, not in the final synchronous publication.
+// Scheme chooses the layout from flags/presence; its decisions can be shared by
+// all rows with that shape. It never gets a reference to the private fields.
+L.D('%jj-log-present-page', 'ROWS LAYOUT', 'Present one issued jj log page using a synchronous Scheme layout per distinct field-presence vector.', ([rows, layout]: SchemeValue[]) => {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 64) return invalidRow();
+  const choose = L.toFn(layout), layouts = new Map<number, LogLayout>();
+  const n = rows.length, lines = new Array<LogLine>(n);
+  for (let i = 0; i < n; i++) {
+    const row = rows[i], c = Array.isArray(row) && issuedRows.get(row);
+    if (!c) return invalidRow();
+    let plan = layouts.get(c.mask);
+    if (!plan) {
+      plan = logLayout(c, L.callProc(choose, [c.data.map(Boolean)]));
+      layouts.set(c.mask, plan);
+    }
+    lines[i] = logLine(c, plan);
+  }
+  return new PresentedPage(rows, lines);
+});
+class LogReader {
+  private text?: string;
+  private offset = 0;
+  private queryLimit = 0;
+  private extend = false;
+  private child?: EdProc;
+  private closed = false;
+  private readonly issued: IssuedChange[] = [];
+  private count = 0;
+  private readonly previous?: JjLog;
+  private readonly display: boolean;
+  private more = false;
+  private op?: string;
+  readonly limit: number;
+  readonly repo: VcRepo;
+  constructor(repo: VcRepo, limit: number, display: boolean, previous?: JjLog) {
+    this.repo = repo; this.previous = previous; this.display = display;
+    this.limit = limit;
+  }
+  close() {
+    this.closed = true; this.child?.kill('KILL'); this.text = undefined;
+    for (const c of this.issued) issuedRows.delete(c.row);
+    this.issued.length = 0;
+  }
+  finish(pages: SchemeValue): JjLog {
+    if (!Array.isArray(pages) || pages.length > this.issued.length)
+      return signal('user-error', 'Expected all issued jj log rows');
+    const lines = this.previous ? this.previous.lines.slice(0, this.count) : new Array<LogLine>(this.count);
+    let i = 0;
+    for (const page of pages) {
+      if (!(page instanceof PresentedPage) || page.rows.length !== page.lines.length ||
+          i + page.lines.length > this.issued.length) return invalidRow();
+      for (let j = 0; j < page.lines.length; j++, i++) {
+        const c = this.issued[i], row = c.row, data = row[2], line = page.lines[j];
+        // Check the private rendering and the mutable returned row independently.
+        if (line.data !== c.data || page.rows[j] !== row || row.length !== 3 || row[0] !== c.rev || row[1] !== c.commit) return invalidRow();
+        if (this.display) {
+          if (data !== c.mask) return invalidRow();
+        } else {
+          if (!Array.isArray(data) || data.length !== c.data.length) return invalidRow();
+          for (let k = 0; k < data.length; k++) if (data[k] !== c.data[k]) return invalidRow();
+        }
+        lines[c.index] = line;
+      }
+    }
+    if (i !== this.issued.length) return invalidRow();
+    if (!this.op) return unreadable('jj op log');
+    return { op: this.op, lines, limit: this.limit, more: this.more };
+  }
+  async read(limit: number, ms: number) {
+    const buffered = this.readBuffered(limit, ms);
+    if (buffered) return buffered;
+    // Display commands explicitly request a complete prefix. A standalone
+    // cursor pays only for the rows requested by this pull plus one lookahead.
+    const cap = this.display ? this.limit : Math.min(this.limit, this.count + limit);
+    const out: string[] = [];
+    if (this.op) await requireOp(this.repo, this.op);
+    else this.op = await currentOp(this.repo);
+    if (this.closed) return signal('stale-view-stream', 'Closed jj log');
+    const p = await Vc.start(this.repo, ['log', '--no-graph', '--limit', String(cap + 1), '-T', LOG_TEMPLATE, ...snapshot(this.op)],
+      { ...READ, maxBytes: Math.min(MAX_BYTES, (cap + 1) * 32769), onOut: s => out.push(s) });
+    if (this.closed) { p.kill('KILL'); return signal('stale-view-stream', 'Closed jj log'); }
+    this.child = p;
+    try { p.closeStdin(); } catch (e) { p.kill('KILL'); throw e; }
+    const x = await p.exit;
+    this.child = undefined;
+    if (this.closed) return signal('stale-view-stream', 'Closed jj log');
+    if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
+    const text = out.join('');
+    // jj has no topological offset. The structured records already consumed
+    // (including @, bookmarks and every other field) must be byte-for-byte
+    // equal before extending a raw cursor. Never compare the display text.
+    if (this.text !== undefined && !text.startsWith(this.text.slice(0, this.offset)))
+      return signal('stale-view-stream', 'The jj log prefix changed while reading');
+    this.text = text; this.queryLimit = cap; this.extend = false;
+    return this.readBuffered(limit, ms)!;
+  }
+  private issue(f: SchemeValue[]): EdViewRow | undefined {
+    const change = f[0] as string, commit = f[1] as string, rev = revOf(commit);
+    const index = this.count++, previous = this.previous?.lines[index];
+    // A commit alone is insufficient: movable bookmarks and @ can change.
+    if (previous && previous.rev === rev && previous.commit === commit && previous.data.every((x, k) => f[k + 2] === x)) return;
+    const data = f.slice(2);
+    let mask = 0;
+    for (let k = 0; k < data.length; k++) {
+      if (data[k]) mask |= 1 << k;
+      if (k >= 3 && typeof data[k] === 'string') data[k] = shown(data[k] as string);
+    }
+    // Raw cursors expose the fields. UI rows need only their layout shape;
+    // both retain and check the same private IDs, fields and ordered row.
+    const row: EdViewRow = [rev, commit, this.display ? mask : data.slice()];
+    const c = { index, rev, change, commit, data, mask, row };
+    this.issued.push(c); issuedRows.set(row, c);
+    return row;
+  }
+  readBuffered(limit: number, ms: number) {
+    if (this.closed) return signal('stale-view-stream', 'Closed jj log');
+    const text = this.text;
+    if (text === undefined || this.extend) return undefined;
+    const deadline = performance.now() + ms, rows: EdViewRow[] = [];
+    let payload = 0;
+    while (this.offset < text.length && (rows.length < limit || this.count === this.queryLimit)) {
+      const end = text.indexOf('\n', this.offset), chars = end - this.offset;
+      if (end < 0 || chars > 32768) return unreadable('jj log');
+      // Compact receipts do not carry descriptions. Still bound the amount
+      // of private row text that one synchronous presentation can process.
+      if (this.count < this.queryLimit && rows.length && payload + chars > 32768) break;
+      const f = logRecord(text.slice(this.offset, end));
+      if (this.count === this.queryLimit) {
+        if (end + 1 !== text.length) return unreadable('jj log');
+        if (this.queryLimit < this.limit) this.extend = true; // Requery from zero; offset excludes the lookahead.
+        else { this.offset = end + 1; this.more = true; }
+        break;
+      }
+      this.offset = end + 1;
+      const row = this.issue(f);
+      if (row) { rows.push(row); payload += chars; }
+      if (performance.now() >= deadline) break;
+    }
+    return { rows, done: !this.extend && this.offset === text.length };
+  }
 }
 
-/* The change REV (a revset Edwin built) names: its header, read first, then its diff against its parents (jj's
-   diff -r, a merge's against its parents merged), read with --ignore-working-copy: the first read has taken the
-   working copy's snapshot, and a second snapshot at once would be a second operation. Both lossily: only shown. */
-async function readShow(r: VcRepo, rev: string): Promise<JjShow> {
-  const hx = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', SHOW_TEMPLATE], READ);
-  if (hx.code !== 0 || hx.truncated || hx.error || hx.timedOut) failed(hx, 'jj log');
+/* Read the issued commit, including its workspace flags, parents, diff and conflicts, at a single operation. */
+async function readShow(r: VcRepo, rev: string, op: string, visibleOnly = false): Promise<JjShow> {
+  const hx = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', visibleOnly ? rev + ' & ::visible_heads()' : rev, '-T', SHOW_TEMPLATE, ...snapshot(op)], READ);
+  if (hx.code !== 0 || hx.truncated || hx.error || hx.timedOut || hx.stdoutComplete === false) failed(hx, 'jj log');
   const ls = hx.out.split('\n').filter(l => l);
   if (ls.length !== 1) signal('user-error', ls.length ? 'That change is divergent: it names more than one commit' : 'No such change');
-  const f = fieldsOf(ls[0], 'sslllsssssssssbbbbbb'), n = f ? (f[2] as string[]).length : 0;
-  if (!f || !CHANGE.test(f[0] as string) || !COMMIT.test(f[1] as string) || !(f[2] as string[]).every(p => COMMIT.test(p))
-    || (f[3] as string[]).length !== n || !(f[3] as string[]).every(p => CHANGE.test(p))
-    || (f[4] as string[]).length !== n || !(f[4] as string[]).every(p => p === 'true' || p === 'false')) return unreadable('jj log');
-  const [change, commit, parents, parentChanges, divergentParents, bookmarks, tags, an, ae, authorDate, cn, ce, committerDate, description, current, root, empty, conflict, immutable, divergent] = f as [string, string, string[], string[], string[], string, string, string, string, string, string, string, string, string, boolean, boolean, boolean, boolean, boolean, boolean];
+  const f = fieldsOf(ls[0], 'ssllsssssssssbbbbbb'), n = f ? (f[2] as string[]).length : 0;
+  if (!f || !CHANGE.test(f[0] as string) || !COMMIT.test(f[1] as string) || revOf(f[1] as string) !== rev ||
+      !(f[2] as string[]).every(p => COMMIT.test(p)) || (f[3] as string[]).length !== n ||
+      !(f[3] as string[]).every(p => CHANGE.test(p))) return unreadable('jj log');
+  const [change, commit, parents, parentChanges, bookmarks, tags, an, ae, authorDate, cn, ce, committerDate, description, current, root, empty, conflict, immutable, divergent] = f as [string, string, string[], string[], string, string, string, string, string, string, string, string, string, boolean, boolean, boolean, boolean, boolean, boolean];
   const s: JjShow = {
-    change, commit, parents, parentChanges, parentDivergent: divergentParents.map(p => p === 'true'), bookmarks, tags, author: `${an} <${ae}>`, authorDate, committer: `${cn} <${ce}>`, committerDate,
+    change, commit, parents, parentChanges, bookmarks, tags, author: `${an} <${ae}>`, authorDate, committer: `${cn} <${ce}>`, committerDate,
     description: description.replace(/\s+$/, ''), current, root, empty, conflict, immutable, divergent, files: [], note: null,
   };
-  const dx = await Vc.run(r, ['diff', '--ignore-working-copy', '--git', '-r', `commit_id(${commit})`], READ);
+  const dx = await Vc.run(r, ['diff', '--git', '-r', rev, ...snapshot(op)], READ);
   if (dx.truncated) s.note = `the diff is not shown: it is larger than ${MAX_BYTES / 1024 / 1024} MiB`;
-  else if (dx.code !== 0 || dx.error || dx.timedOut) failed(dx, 'jj diff');
+  else if (dx.code !== 0 || dx.error || dx.timedOut || dx.stdoutComplete === false) failed(dx, 'jj diff');
   else {
     try { s.files = VcDiff.parse(dx.out); }
     catch (e) { s.note = e instanceof RangeError ? e.message : 'the diff is not shown: Edwin cannot read what jj printed (see *vc-process*)'; }
   }
   /* An unresolved merge may have no diff against its merged parents. Read its live conflict paths separately. */
-  if (s.current && s.conflict) s.conflicts = await readConflicts(r, commit);
+  if (s.current && s.conflict) s.conflicts = await readConflicts(r, rev, op);
   return s;
 }
 
-async function readConflicts(r: VcRepo, commit: string): Promise<Set<string>> {
-  const x = await Vc.run(r, ['file', 'list', '--ignore-working-copy', '-r', `commit_id(${commit})`, '-T', `if(conflict, ${record(['path'])})`], READ);
+async function readConflicts(r: VcRepo, rev: string, op: string): Promise<Set<string>> {
+  const x = await Vc.run(r, ['file', 'list', '-r', rev, '-T', `if(conflict, ${record(['path'])})`, ...snapshot(op)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj file list');
   const paths = new Set<string>();
   for (const line of x.out.split('\n')) if (line) {
@@ -162,37 +328,20 @@ async function readConflicts(r: VcRepo, commit: string): Promise<Set<string>> {
 }
 
 /* ---------- drawing ---------- */
-/* The node jj's graph would draw for C: @ the working copy's, × a conflict, ◆ immutable, ○ any other. */
-const node = (c: { current: boolean; conflict: boolean; immutable: boolean }) => (c.current ? '@' : c.conflict ? '×' : c.immutable ? '◆' : '○');
-
-/* The log's lines: a heading, a line per change, `NODE CHANGE COMMIT BOOKMARKS TAGS (STATES) DESCRIPTION  AUTHOR
-   DATE`, and a last line that says whether more can be read. */
+/* The mark belongs to the native rebase operation and changes without fetching the log. */
 function drawLog(g: JjLog, r: VcRepo, d: VcDrawer) {
-  const heading = `Changes in ${shown(r.root)}`;
+  const heading = `Changes in ${shown(r.root)} (last jj snapshot)`;
   d.line('heading', heading, [[0, heading.length, F.SECTION]]);
-  for (const c of g.changes) {
-    let text = '';
-    const spans: VcSpans = [];
-    const add = (s: string, face = 0) => { if (text) text += ' '; if (face) spans.push([text.length, text.length + s.length, face]); text += s; };
-    add(node(c), c.current ? F.BRANCH : c.conflict ? F.REMOVED : F.DIM);
-    add(c.prefix, F.REMOTE);
-    if (c.rest) { spans.push([text.length, text.length + c.rest.length, F.DIM]); text += c.rest; }
-    if (c.divergent) { spans.push([text.length, text.length + 2, F.REMOVED]); text += '??'; }
-    add(c.short, F.HASH);
-    if (c.root) add('root()', F.SECTION);
-    else {
-      if (c.bookmarks) add(shown(c.bookmarks), F.BRANCH);
-      if (c.tags) add(shown(c.tags), F.BRANCH);
-      if (c.conflict) add('(conflict)', F.REMOVED);
-      if (c.empty) add('(empty)', F.DIM);
-      add(c.subject ? shown(c.subject) : '(no description set)', c.subject ? 0 : F.DIM);
-      const tail = `${shown(c.author)} ${c.date}`;
-      text += ' '; add(tail, F.DIM);
-    }
-    if (sources.get(r.root)?.rev === revOf(c.change, c.commit, c.divergent)) add('[rebase source]', F.REMOVED);
-    d.line(c.commit, text, spans, { show: revOf(c.change, c.commit, c.divergent) });
+  const mark = sources.get(r.root)?.rev;
+  for (const l of g.lines) {
+    const marked = l.rev === mark;
+    d.line(l.commit, marked ? l.text + ' [rebase source]' : l.text,
+      marked ? [...l.spans, [l.text.length + 1, l.text.length + ' [rebase source]'.length, F.REMOVED]] : l.spans, { show: l.rev });
   }
-  if (g.more) { const t = `(more: + or RET here reads the next ${PAGE})`; d.line('more', t, [[0, t.length, F.DIM]], { more: true }); }
+  if (g.more) {
+    const t = g.limit === MAX_CHANGES ? `(showing the first ${MAX_CHANGES} changes)` : `(more: + or RET here reads the next ${PAGE})`;
+    d.line('more', t, [[0, t.length, F.DIM]], { more: g.limit < MAX_CHANGES });
+  }
 }
 
 /* The change view's lines: the header, its values at column COL, the description indented, then the diff a section
@@ -205,7 +354,7 @@ function drawShow(m: JjChangeModel, _r: VcRepo, d: VcDrawer) {
   d.line('commit', `${lab('Commit:')}${s.commit}`, [dim(7), [COL, COL + s.commit.length, F.HASH]]);
   s.parents.forEach((p, k) => {
     const l = k ? '' : s.parents.length > 1 ? 'Parents:' : 'Parent:', ch = s.parentChanges[k].slice(0, 8);
-    d.line('parent' + k, `${lab(l)}${ch} ${p}`, [dim(l.length), [COL, COL + ch.length, F.REMOTE], [COL + ch.length + 1, COL + ch.length + 1 + p.length, F.HASH]], { show: revOf(s.parentChanges[k], p, s.parentDivergent[k]) });
+    d.line('parent' + k, `${lab(l)}${ch} ${p}`, [dim(l.length), [COL, COL + ch.length, F.REMOTE], [COL + ch.length + 1, COL + ch.length + 1 + p.length, F.HASH]], { show: revOf(p) });
   });
   if (s.bookmarks) d.line('bookmarks', `${lab('Bookmarks:')}${shown(s.bookmarks)}`, [dim(10), [COL, COL + shown(s.bookmarks).length, F.BRANCH]]);
   if (s.tags) d.line('tags', `${lab('Tags:')}${shown(s.tags)}`, [dim(5), [COL, COL + shown(s.tags).length, F.BRANCH]]);
@@ -245,49 +394,121 @@ function refused() {
 const CHANGE_VIEW: VcViewKind = {
   name: 'jj-change', mode: 'jj-change-mode',
   draw: (m, r, d) => drawShow(m as JjChangeModel, r, d),
-  read: async (r, m) => { const c = m as JjChangeModel, s = await readShow(r, c.rev); return { rev: c.rev, show: s }; },
-  show: (r, rev) => showChange(r, rev),
+  read: async (r, m) => {
+    const { rev } = m as JjChangeModel, op = await currentOp(r), show = await readShow(r, rev, op, true);
+    await requireOp(r, op);
+    return { rev, show, op };
+  },
+  show: (_r, rev) => showChange(target(), rev),
+  checkVisit: () => verify(target()),
 };
-const LOG_VIEW: VcViewKind = {
-  name: 'jj-log', mode: 'jj-log-mode',
-  draw: (m, r, d) => drawLog(m as JjLog, r, d),
-  /* g r: as many changes as it shows, a page at least */
-  read: (r, m) => readLog(r, Math.max(PAGE, (m as JjLog).limit)),
-  show: (r, rev) => showChange(r, rev),
-  more: b => logMore(b),
-};
-
-/* Show the change REV (a line's revOf) names in R's change view, replacing the change it shows; g r reads it again
-   by the same revset. By its change id, the read that takes the snapshot shows the working copy's change as the
-   snapshot leaves it, not the commit the line was drawn from, which the snapshot hides. */
-async function showChange(r: VcRepo, rev: string): Promise<false> {
-  refused();
-  if (!REV.test(rev)) signal('user-error', `Not a change: ${shown(rev)}`);
-  const s = await readShow(r, rev);
-  const open = E.buffers.find(b => b.mode === CHANGE_VIEW.mode && b.gitView && (b.gitView as { repo: VcRepo }).repo.root === r.root);
-  const was = open ? VcView.model(open, CHANGE_VIEW) as JjChangeModel : null;
-  VcView.open(r, CHANGE_VIEW, { rev, show: s }, !was || was.show.change !== s.change);
-  return false;
+/* Each frame owns its display. Keep the version and row identities outside the buffer
+   and never discover an authoritative display by its name, mode or mutable Scheme data. */
+interface LogDisplay {
+  frame: EdFrameState; buffer: EdBuffer; repo: VcRepo; kind: VcViewKind; model: JjLog; version: number;
+}
+const logs = new WeakMap<EdBuffer, LogDisplay>();
+const frame = () => E.frame ?? E.implicit;
+function checkedLog(b: EdBuffer, owner = frame()): LogDisplay {
+  const v = logs.get(b);
+  if (!v || !Ed.bufferLive(b) || owner !== v.frame || b.mode !== 'jj-log-mode' || b.ver !== v.version ||
+      b.file || b.shared || b.excerpt || b.excerptList || b.restriction || !b.readOnly ||
+      VcView.model(b, v.kind) !== v.model) return signal('user-error', 'Not the unchanged jj log of this frame');
+  Ed.checkWorktreeRepo(v.repo);
+  return v;
+}
+function openLogFor(r: VcRepo, owner: EdFrameState) {
+  for (const b of E.buffers) {
+    const v = logs.get(b);
+    if (v?.repo.root === r.root && v.frame === owner) return v;
+  }
+}
+function logKind(): VcViewKind {
+  return {
+    name: 'jj-log', mode: 'jj-log-mode',
+    draw: (m, r, d) => drawLog(m as JjLog, r, d),
+    async read(repo, old) {
+      const previous = old as JjLog, reader = new LogReader(repo, previous.limit, true, previous);
+      try {
+        const pages: SchemeValue[] = [];
+        for (;;) {
+          const p = await reader.read(64, 4);
+          if (p.rows.length) pages.push(L.call('worktree--jj-present-page', [p.rows]));
+          if (p.done) {
+            const m = reader.finish(pages);
+            await requireOp(repo, m.op);
+            return m;
+          }
+          await Ed.yieldCommand();
+        }
+      } finally { reader.close(); }
+    },
+    show: async (_r, rev) => {
+      const pin = target();
+      if (rev !== pin.rev) return signal('user-error', 'Stale jj log row');
+      return showChange(pin, rev);
+    },
+    more: () => Ed.callWithEditorIO(intern('jj-log-more'), []) as Promise<false>,
+  };
 }
 
-/* Show R's log, read again when its buffer is open. */
-async function log(r: VcRepo): Promise<false> {
-  refused();
-  const open = E.buffers.find(b => b.mode === LOG_VIEW.mode && b.gitView && (b.gitView as { repo: VcRepo }).repo.root === r.root);
-  if (open) { await VcView.refresh(open); Ed.setWindowBuffer(open); Ed.scheduleRender(); return false; }
-  const g = await readLog(r, PAGE);
-  VcView.open(r, LOG_VIEW, g, true);
+/* RET never follows a rewrite. A parent link comes from the same operation as its change header. */
+async function showChange(pin: ChangeTarget, rev: string): Promise<false> {
+  const { r, op, check } = pin, owner = frame();
+  await verify(pin);
+  const s = await readShow(r, rev, op);
+  await requireOp(r, op);
+  Ed.withCommandFrame(owner, () => {
+    check();
+    const open = E.buffers.find(b => b.mode === CHANGE_VIEW.mode && Ed.vcViewRepo!(b)?.root === r.root);
+    const was = open ? VcView.model(open, CHANGE_VIEW) as JjChangeModel : null;
+    VcView.open(r, CHANGE_VIEW, { rev, show: s, op }, !was || was.show.commit !== s.commit);
+  });
   return false;
 }
-/* PAGE more changes: the log read again with a limit that much larger (jj log has no --skip). */
-async function logMore(b: EdBuffer): Promise<false> {
-  refused();
-  const g = VcView.model(b, LOG_VIEW) as JjLog;
-  if (!g.more) { Ed.message('No more changes'); return false; }
-  g.limit += PAGE;
-  try { await VcView.refresh(b); } catch (e) { g.limit -= PAGE; throw e; }
-  return false;
+
+function logProvider(ctx: EdWorktreeContext, filter: SchemeValue, display = false): EdWorktreeSource {
+  const { repo: r, frame: owner, origin } = ctx;
+  const prior = openLogFor(r, owner);
+  if (origin.mode === 'jj-log-mode' && prior?.buffer !== origin) checkedLog(origin, owner);
+  if (prior) checkedLog(prior.buffer, owner);
+  const version = prior?.version;
+  const delta = Array.isArray(filter) && filter.length === 2 && (display || filter[0] === intern('since-display'));
+  if (delta && prior?.buffer !== origin) return signal('user-error', 'An incremental jj log needs its own issued display');
+  const requested = delta ? filter[1] : display ? false : filter;
+  const limit = requested === false ? prior?.model.limit ?? PAGE :
+    delta ? requested : Array.isArray(filter) && filter.length === 1 ? filter[0] : false;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_CHANGES)
+    return signal('user-error', `Expected a jj log row limit from 1 to ${MAX_CHANGES}`);
+  const reader = new LogReader(r, limit, display, delta ? prior!.model : undefined);
+  return {
+    requireExhausted: true,
+    read: (n, ms) => reader.read(n, ms),
+    readBuffered: (n, ms) => reader.readBuffered(n, ms),
+    close() { reader.close(); },
+    publish(...args) {
+      if (args.length !== 1) return signal('user-error', 'Expected one jj log presentation');
+      const m = reader.finish(args[0]);
+      if (prior !== openLogFor(r, owner) || prior && checkedLog(prior.buffer, owner).version !== version)
+        return signal('user-error', 'The jj log changed while reading');
+      if (ctx.win.dedicated && ctx.win.buffer !== prior?.buffer)
+        return signal('dedicated-window', 'Cannot rebind a dedicated window');
+      const kind = prior?.kind ?? logKind();
+      const b = VcView.open(r, kind, m, !prior);
+      logs.set(b, { frame: owner, buffer: b, repo: r, kind, model: m, version: b.ver });
+      Ed.worktreeDisplay.verify(b, r, fork => requireOp(fork, m.op), owner);
+      return b;
+    },
+  };
 }
+(Ed.worktreeProviders ??= {})['jj:status'] = (ctx, filter) => logProvider(ctx, filter,
+  Array.isArray(filter) && filter[0] === intern('display') && (filter.length === 1 || filter.length === 2));
+Ed.worktreeProviders['jj:log'] = logProvider;
+L.D('%jj-log-page', '', 'The unchanged jj log’s row limit and the cap on its next page, or #f at the end.', () => {
+  refused();
+  const m = checkedLog(cur()).model;
+  return [m.limit, m.more && m.limit < MAX_CHANGES ? MAX_CHANGES : false];
+});
 
 /* The visit on a file heading or hunk gives its path, independent of how the name is displayed. */
 async function jjCompare(conflictOnly: boolean): Promise<false> {
@@ -308,22 +529,26 @@ async function jjCompare(conflictOnly: boolean): Promise<false> {
     return signal('user-error', `Cannot compare a file with a lossy name: ${shown(path)}`);
   if (file?.newMode && !/^100[0-7]{3}$/.test(file.newMode))
     return signal('user-error', `${shown(path)} is not a regular file in this change`);
-  // VcView.model checked that this buffer has a JJ change view.
-  const view = b.gitView as { repo: VcRepo }, r = view.repo;
-  if (conflicted) return EdSideDiffVc.conflict(r, path);
+  const pin = target(), { r } = pin;
+  await verify(pin);
+  const selection = VcView.fileSelection(b, CHANGE_VIEW, path);
+  if (conflicted) return EdSideDiffVc.conflict(r, path, selection);
   if (conflictOnly) return signal('user-error', 'No working-copy conflict at point');
-  if (!s.current) return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: `commit_id(${s.commit})`, label: s.commit.slice(0, 12) });
+  if (!s.current) return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: pin.rev, label: s.commit.slice(0, 12) }, undefined, selection);
   const parent = s.parents[0];
   if (!parent) return signal('user-error', 'This change has no first parent to compare');
   const original = file?.status === 'renamed' || file?.status === 'copied' ? file.oldPath ?? undefined : undefined;
-  return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: `commit_id(${parent})`, label: 'first parent' }, original);
+  return EdSideDiffVc.compare(r, path, { kind: 'revision', rev: revOf(parent), label: 'first parent' }, original, selection);
 }
 
 /* The jj workspace around the current buffer: a view's repository, else the buffer's directory's. */
 function workspace(): VcRepo {
   refused();
-  const b = cur(), v = b.gitView as { repo: VcRepo } | undefined;
-  const dir = v ? v.repo.root : Ed.compile.directory(b), r = dir ? Vc.repo(dir) : null;
+  const b = cur();
+  if (b.mode === 'jj-log-mode') return checkedLog(b).repo;
+  const repo = Ed.vcViewRepo?.(b);
+  if (repo?.vcs === 'jj') { Ed.checkWorktreeRepo(repo); return repo; }
+  const dir = repo?.root ?? Ed.compile.directory(b), r = dir ? Vc.repo(dir) : null;
   if (!r || r.vcs !== 'jj') signal('user-error', `Not in a jj workspace: ${dir || 'no directory'}`);
   return r!;
 }
@@ -336,8 +561,8 @@ interface JjInfo { change: string; commit: string; short: string; description: s
 /* An operation's run: its output is only said, never read. */
 const OP = { timeout: 120000, maxBytes: 1024 * 1024, lossy: true };
 
-async function readInfo(r: VcRepo, rev: string): Promise<JjInfo> {
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', INFO_TEMPLATE], READ);
+async function readInfo(r: VcRepo, rev: string, op: string): Promise<JjInfo> {
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', INFO_TEMPLATE, ...snapshot(op)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   const ls = x.out.split('\n').filter(l => l);
   if (ls.length !== 1) signal('user-error', ls.length ? 'That change is divergent: it names more than one commit' : 'No such change');
@@ -355,26 +580,87 @@ function mutable(i: JjInfo, doing: string) {
 
 /* The change an operation acts on, and its workspace: in the log, the change on the line at point; in the change
    view, the change it shows. Always a revset Edwin built (revOf), checked again here. */
-function target(): { r: VcRepo; rev: string } {
+interface ViewPin { r: VcRepo; op: string; check(): void }
+interface ChangeTarget extends ViewPin { rev: string; info(): Promise<JjInfo>; resume(): void }
+async function verify(pin: ViewPin, saveSnapshot = false) {
+  pin.check(); await requireOp(pin.r, pin.op, saveSnapshot); pin.check();
+}
+function viewPin() {
   refused();
-  const b = cur();
-  let rev: string | undefined;
-  if (b.mode === LOG_VIEW.mode) { const x = VcView.at(b, LOG_VIEW); rev = x ? x.show : undefined; }
-  else if (b.mode === CHANGE_VIEW.mode) rev = (VcView.model(b, CHANGE_VIEW) as JjChangeModel).rev;
-  else signal('user-error', 'Not a jj log or change buffer');
-  if (!rev || !REV.test(rev)) signal('user-error', 'No change at point');
-  return { r: (b.gitView as { repo: VcRepo }).repo, rev: rev! };
+  const b = cur(), owner = frame(), w = owner.sel, tab = owner.tab, pt = b.pt, version = b.ver, mode = b.mode;
+  let binding = w?.displayBinding;
+  if (mode !== 'jj-log-mode' && mode !== CHANGE_VIEW.mode) return signal('user-error', 'Not a jj log or change buffer') as never;
+  Ed.worktreeDisplay.require(b);
+  const log = mode === 'jj-log-mode' ? checkedLog(b) : undefined;
+  const kind = log?.kind ?? CHANGE_VIEW, model = log?.model ?? VcView.model(b, kind) as JjChangeModel;
+  const r = log?.repo ?? Ed.vcViewRepo!(b)!;
+  const check = () => {
+    if (owner !== E.implicit && !Ed.frameLive(owner) || !Ed.bufferLive(b) || !w || w.buffer !== b || owner.sel !== w || owner.tab !== tab || w.displayBinding !== binding ||
+        b.ver !== version || b.pt !== pt || b.mode !== mode || !b.readOnly ||
+        b.file || b.shared || b.excerpt || b.excerptList || b.restriction || Ed.vcViewRepo!(b) !== r || VcView.model(b, kind) !== model)
+      return signal('user-error', 'The jj view or row changed; nothing done');
+    Ed.worktreeDisplay.require(b); Ed.checkWorktreeRepo(r);
+  };
+  check();
+  return { r, op: model.op, model, check, resume() { binding = w?.displayBinding; check(); } };
+}
+function target(): ChangeTarget {
+  const pin = viewPin(), b = cur(), m = pin.model;
+  const line = 'lines' in m ? m.lines[Ed.lineNoB(b, b.pt) - 2] : m.show;
+  if (!line) return signal('user-error', 'No change at point');
+  const rev = revOf(line.commit);
+  if ('lines' in m && VcView.at(b, checkedLog(b).kind)?.show !== rev) return signal('user-error', 'No change at point');
+  return { ...pin, rev, async info() {
+    await verify(pin);
+    const i = await readInfo(pin.r, rev, pin.op);
+    pin.check();
+    if (revOf(i.commit) !== rev) return unreadable('jj log');
+    return i;
+  } };
 }
 
 /* Read R's log and change view again, one after the other: a change view whose change is gone (abandoned,
    squashed away) is killed. */
 async function reread(r: VcRepo) {
   const of = (kind: VcViewKind) => E.buffers.filter(b => { const v = b.gitView as { repo: VcRepo; ext?: VcViewKind } | undefined; return !!v && v.ext === kind && v.repo.root === r.root; });
-  for (const b of of(LOG_VIEW)) await VcView.refresh(b).catch(Ed.reportError);
+  const owner = frame();
+  let fresh: JjLog | undefined;
+  for (const b of E.buffers) {
+    const v = logs.get(b);
+    if (!v || v.repo.root !== r.root) continue;
+    try {
+      checkedLog(b, v.frame);
+      const version = v.version;
+      const updated = await v.kind.read(v.repo, v.model) as JjLog;
+      if (checkedLog(b, v.frame) !== v || v.version !== version) continue;
+      const view = b.gitView as { model: JjLog }; // checkedLog authenticated this VcView model.
+      view.model = v.model = updated;
+      VcView.redraw(b); v.version = b.ver;
+      Ed.worktreeDisplay.reset(b); // kind.read verified the complete new log before it was installed.
+      if (v.frame === owner) fresh = updated;
+    } catch (e) { Ed.reportError(e); }
+  }
   for (const b of of(CHANGE_VIEW)) {
-    try { await VcView.refresh(b); }
+    const old = VcView.model(b, CHANGE_VIEW) as JjChangeModel, version = b.ver;
+    try {
+      // Following our own completed operation may select a successor, but only from fresh,
+      // unambiguous rows of the log we just reissued. A visit never resolves a change ID.
+      let next: LogLine | undefined;
+      if (fresh) for (const l of fresh.lines) if (l.change === old.show.change) {
+        if (next || l.data[10]) { next = undefined; break; }
+        next = l;
+      }
+      const rev = next?.rev ?? old.rev, op = fresh?.op ?? await currentOp(r);
+      const show = await readShow(r, rev, op, true);
+      await requireOp(r, op);
+      if (Ed.bufferLive(b) && b.ver === version && VcView.model(b, CHANGE_VIEW) === old) {
+        const view = b.gitView as { model: JjChangeModel }; // model identity authenticated above
+        view.model = { rev, show, op };
+        VcView.redraw(b);
+      }
+    }
     catch (e) {
-      if (/No such change/.test(String(Ed.errorText(e)))) L.call('kill-buffer', [b]);
+      if (/No such change/.test(String(Ed.errorText(e))) && Ed.bufferLive(b) && b.ver === version) L.call('kill-buffer', [b]);
       else Ed.reportError(e);
     }
   }
@@ -385,9 +671,27 @@ function jjError(x: EdProcResult): string {
   const ls = x.err.split('\n').map(l => l.trim()).filter(l => l), e = ls.find(l => l.startsWith('Error:')) || ls[ls.length - 1];
   return e ? ': ' + shown(e.replace(/^Error: /, '')).slice(0, 200) : '';
 }
-/* jj ARGS in R (an operation WHAT names), then R's buffers read again and what jj said first said. */
-async function operate(r: VcRepo, args: string[], what: string, input?: string) {
-  await settle(r, await Vc.run(r, args, input === undefined ? OP : { ...OP, input }), what);
+/* Use the issued operation in the mutating child itself. A subsequent JJ operation cannot
+   substitute another parent, set of descendants, bookmark or working-copy commit. JJ treats
+   this like a concurrent operation: it does not check out the result. Let JJ's own stale-
+   workspace recovery preserve any intervening disk edits and update the checkout separately. */
+async function writeAt(pin: ViewPin, args: string[], opts: VcRunOptions & { input?: string } = OP) {
+  const cmd = args[0], end = args.indexOf('--'), boundary = end < 0 ? args.length : end;
+  const argv = [...args.slice(0, boundary), atOp(pin.op), ...args.slice(boundary)];
+  const x = await Vc.run(pin.r, argv, { ...opts, beforeWrite: async () => {
+    if (opts.beforeWrite) await opts.beforeWrite();
+    await verify(pin, true);
+  } });
+  if (x.code === 0 && !x.error && !x.timedOut) {
+    const wc = await Vc.run(pin.r, ['workspace', 'update-stale', atOp('@')], OP);
+    if (wc.code !== 0 || wc.error || wc.timedOut)
+      return signal('process-error', `jj ${cmd} completed, but the checkout was not updated${jjError(wc)}; inspect jj status`) as never;
+    if (!x.err.trim() && wc.err.startsWith('Working copy')) x.err = wc.err;
+  }
+  return x;
+}
+async function operate(pin: ViewPin, args: string[], what: string, input?: string) {
+  await settle(pin.r, await writeAt(pin, args, { ...OP, input }), what);
 }
 /* The end of operation WHAT, X: its failure raised, else R's buffers read again and what jj said first said. */
 async function settle(r: VcRepo, x: EdProcResult, what: string) {
@@ -403,87 +707,93 @@ const kept = new Map<string, string>();
 /* Write a message in `*jj-KIND: NAME*` from TEXT, the comment lines HEAD under it; then DONE with it. The command
    ends once the buffer is open; DONE runs when the message comes, its failure reported as a command's would be,
    and a refused message kept for the next. */
-function withMessage(r: VcRepo, kind: string, change: string, text: string, head: string[], done: (msg: string) => Promise<void>): false {
+function withMessage(pin: ChangeTarget, kind: string, change: string, text: string, head: string[], done: (msg: string) => Promise<void>): false {
+  const { r } = pin, owner = frame(), w = owner.sel!, tab = owner.tab;
+  pin.check();
   const key = r.root + '\0' + kind + '\0' + change, last = kept.get(key);
   const comments = head.map(l => 'JJ: ' + l).join('\n') + '\n';
   const name = `*jj-${kind}: ${r.root.slice(r.root.lastIndexOf('/') + 1) || '/'}*`;
-  const pending = Vc.message({ name, text: (last ?? text) + '\n' + comments, comment: 'JJ:' });
+  const pending = Vc.message({ name, text: (last ?? text) + '\n' + comments, comment: 'JJ:', beforeFinish: async () => {
+    if (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== message || w.displayBinding !== binding)
+      signal('user-error', 'The jj message view changed; nothing done');
+  } });
+  const message = w.buffer, binding = w.displayBinding;
   kept.delete(key);
   void pending.then(async msg => {
     if (msg === null) return;
-    try { await done(msg); } catch (e) { kept.set(key, msg); throw e; }
+    try { pin.resume(); await done(msg); } catch (e) { kept.set(key, msg); throw e; }
   }).catch(Ed.reportError).finally(() => Ed.scheduleRender());
   return false;
 }
 const asText = (d: string) => (d ? d.replace(/\n*$/, '\n') : '\n');
 
 async function jjNew(): Promise<false> {
-  const { r, rev } = target();
-  await Vc.offerSave(r, 'jj new');
-  await operate(r, ['new', '-r', rev], 'new');
+  const pin = target();
+  await Vc.offerSave(pin.r, 'jj new');
+  await operate(pin, ['new', '-r', pin.rev], 'new');
   return false;
 }
 async function jjEdit(): Promise<false> {
-  const { r, rev } = target();
-  await Vc.offerSave(r, 'jj edit');
-  await operate(r, ['edit', '-r', rev], 'edit');
+  const pin = target();
+  await Vc.offerSave(pin.r, 'jj edit');
+  await operate(pin, ['edit', '-r', pin.rev], 'edit');
   return false;
 }
 async function jjAbandon(): Promise<false> {
-  const { r, rev } = target();
-  const i = await readInfo(r, rev);
+  const pin = target(), i = await pin.info();
   mutable(i, 'abandon');
   if (!await Ed.yesOrNo(`Abandon ${named(i)}?`)) { Ed.message('Nothing abandoned'); return false; }
-  await Vc.offerSave(r, 'jj abandon');
-  await operate(r, ['abandon', '-r', rev], 'abandon');
+  await Vc.offerSave(pin.r, 'jj abandon');
+  await operate(pin, ['abandon', '-r', pin.rev], 'abandon');
   return false;
 }
 async function jjDescribe(): Promise<false> {
-  const { r, rev } = target();
-  const i = await readInfo(r, rev);
+  const pin = target(), i = await pin.info(), { r, rev } = pin;
   mutable(i, 'describe');
-  return withMessage(r, 'describe', i.change, asText(i.description), [
+  return withMessage(pin, 'describe', i.change, asText(i.description), [
     `Describing ${i.short} in ${shown(r.root)}.`,
     'C-c C-c describes, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(r, ['describe', '-r', rev, '--stdin'], 'describe', msg));
+  ], msg => operate(pin, ['describe', '-r', rev, '--stdin'], 'describe', msg));
 }
 /* Squash the change into its parent, refused before anything is written when the parent is immutable. When
    both have a description (jj's rule: not the empty string, so one of only whitespace counts) jj would ask for
    the one the result gets in an editor: it is written in a buffer instead, from the parent's and then the
    change's, and given as one --message= argument (never a separate one, which jj could take as a switch). */
 async function jjSquash(): Promise<false> {
-  const { r, rev } = target();
-  const i = await readInfo(r, rev);
+  const pin = target(), i = await pin.info(), { r, rev } = pin;
   mutable(i, 'squash');
   if (i.parents.length !== 1) signal('user-error', `${named(i)} is a merge: squash it from a terminal, naming the parent with --into`);
   if (i.parentsImmutable[0]) signal('user-error', `The parent of ${named(i)} is immutable: jj does not squash into it`);
   await Vc.offerSave(r, 'jj squash');
   const into = i.parents[0];
-  if (into === '' || i.description === '') { await operate(r, ['squash', '-r', rev], 'squash'); return false; }
-  return withMessage(r, 'squash', i.change, asText(into) + '\n' + asText(i.description), [
+  if (into === '' || i.description === '') { await operate(pin, ['squash', '-r', rev], 'squash'); return false; }
+  return withMessage(pin, 'squash', i.change, asText(into) + '\n' + asText(i.description), [
     `Squashing ${i.short} into its parent in ${shown(r.root)}: the description of what it makes, the parent's above and ${i.short}'s below.`,
     'C-c C-c squashes, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(r, ['squash', '-r', rev, '--message=' + msg], 'squash'));
+  ], msg => operate(pin, ['squash', '-r', rev, '--message=' + msg], 'squash'));
 }
 
 /* ---------- rewriting: rebase, split, undo and redo ---------- */
 /* The change r marked as a rebase's source, by workspace root: its revset and how it is named. */
-const sources = new Map<string, { rev: string; name: string }>();
+const sources = new Map<string, { rev: string; op: string; name: string }>();
 /* Draw R's open log again, its source mark as it is now. */
 function markLog(r: VcRepo) {
-  for (const b of E.buffers) { const v = b.gitView as { repo: VcRepo; ext?: VcViewKind } | undefined; if (v && v.ext === LOG_VIEW && v.repo.root === r.root) VcView.redraw(b); }
+  for (const b of E.buffers) {
+    const v = logs.get(b);
+    if (v?.repo.root === r.root) { checkedLog(b, v.frame); VcView.redraw(b); v.version = b.ver; }
+  }
 }
 
 /* r: with no source marked in the workspace, mark the change at point; on the marked change again, unmark it; on
    another, after asking, rebase the source and its descendants onto it (jj rebase -s SRC -o DEST). The mark goes
    once a destination is picked, whatever comes of it. */
 async function jjRebase(): Promise<false> {
-  const { r, rev } = target();
+  const { r, rev, op, info } = target();
   const src = sources.get(r.root);
   if (!src) {
-    const i = await readInfo(r, rev);
+    const i = await info();
     mutable(i, 'rebase');
-    sources.set(r.root, { rev, name: named(i) });
+    sources.set(r.root, { rev, op, name: named(i) });
     markLog(r);
     Ed.message(`Rebasing ${named(i)} and its descendants: r on the change to put them on, r on it again to stop`);
     return false;
@@ -491,14 +801,14 @@ async function jjRebase(): Promise<false> {
   sources.delete(r.root);
   markLog(r);
   if (src.rev === rev) { Ed.message('No rebase'); return false; }
-  let from: JjInfo;
-  try { from = await readInfo(r, src.rev); }
-  catch (e) { if (/No such change/.test(String(Ed.errorText(e)))) signal('user-error', `${src.name} is gone: nothing rebased`); throw e; }
+  const ontoPin = target(); // The intentional mark redraw replaced the old buffer version.
+  if (src.op !== ontoPin.op) return signal('user-error', 'The jj operation changed; mark the source again');
+  const from = await readInfo(r, src.rev, op);
   mutable(from, 'rebase');
-  const onto = await readInfo(r, rev);
+  const onto = await ontoPin.info();
   if (!await Ed.yesOrNo(`Rebase ${named(from)} and its descendants onto ${named(onto)}?`)) { Ed.message('Nothing rebased'); return false; }
   await Vc.offerSave(r, 'jj rebase');
-  await operate(r, ['rebase', '--source', src.rev, '--onto', rev], 'rebase');
+  await operate(ontoPin, ['rebase', '--source', src.rev, '--onto', rev], 'rebase');
   return false;
 }
 
@@ -509,9 +819,9 @@ function fileset(p: string): string {
   return `root-file:"${p.replace(/[\\"]/g, '\\$&')}"`;
 }
 /* The files the change REV changes now, each its name and, renamed or copied, the name it came from. */
-async function filesOf(r: VcRepo, rev: string): Promise<{ path: string; source: string }[]> {
-  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', '"[" ++ diff.files().map(|f| "[" ++ json(f.path()) ++ "," ++ json(f.source().path()) ++ "]").join(",") ++ "]\\n"'], READ);
-  if (x.code !== 0 || x.truncated || x.error || x.timedOut) failed(x, 'jj log');
+async function filesOf(r: VcRepo, rev: string, op: string): Promise<{ path: string; source: string }[]> {
+  const x = await Vc.run(r, ['log', '--no-graph', '--limit', '2', '-r', rev, '-T', '"[" ++ diff.files().map(|f| "[" ++ json(f.path()) ++ "," ++ json(f.source().path()) ++ "]").join(",") ++ "]\\n"', ...snapshot(op)], READ);
+  if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj log');
   const ls = x.out.split('\n').filter(l => l);
   if (ls.length !== 1) signal('user-error', ls.length ? 'That change is divergent: it names more than one commit' : 'No such change');
   let a: unknown;
@@ -528,52 +838,56 @@ async function jjSplit(): Promise<false> {
   refused();
   const b = cur();
   if (b.mode !== CHANGE_VIEW.mode) signal('user-error', 'S splits from the change view: RET on a change, then S on its files');
-  const { rev } = VcView.model(b, CHANGE_VIEW) as JjChangeModel, r = (b.gitView as { repo: VcRepo }).repo;
   const picked = [...new Set(VcView.selected(b, CHANGE_VIEW).map(x => x.visit && x.visit.path).filter((p): p is string => !!p))];
+  const pin = target(), { r, rev } = pin;
   if (!picked.length) signal('user-error', 'No file at point');
-  const i = await readInfo(r, rev);
+  const i = await pin.info();
   mutable(i, 'split');
-  /* the save first: when the change shown is @, a saved file is snapshotted into it and its files change */
   await Vc.offerSave(r, 'jj split');
-  const files = await filesOf(r, rev), sets: string[] = [];
+  await verify(pin, true);
+  const files = await filesOf(r, rev, pin.op), sets: string[] = [];
   for (const p of picked) {
     const f = files.find(x => x.path === p);
-    if (!f) signal('user-error', `${shown(p)} is not changed in ${named(i)} now: g r, then pick again`);
+    if (!f) signal('user-error', `${Vc.pathLabel(p)} is not changed in ${named(i)} now: g r, then pick again`);
     sets.push(fileset(f!.path));
     if (f!.source !== f!.path) sets.push(fileset(f!.source));
   }
   if (picked.length === files.length) signal('user-error', `Every file of ${named(i)} is picked: nothing would be left`);
-  const list = picked.map(shown).join(', ');
-  return withMessage(r, 'split', i.change, asText(i.description), [
+  const list = picked.map(Vc.pathLabel).join(', ');
+  return withMessage(pin, 'split', i.change, asText(i.description), [
     `Splitting ${list} off ${i.short} in ${shown(r.root)}: the description of the change that takes them; the rest keeps ${i.short}'s.`,
     'C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.',
-  ], msg => operate(r, ['split', '-r', rev, '--message=' + msg, '--', ...sets], 'split'));
+  ], msg => operate(pin, ['split', '-r', rev, '--message=' + msg, '--', ...sets], 'split'));
 }
 
-/* The workspace of the jj log or change view the current buffer is. */
-function viewRepo(): VcRepo {
-  refused();
-  const b = cur();
-  if (b.mode !== LOG_VIEW.mode && b.mode !== CHANGE_VIEW.mode) signal('user-error', 'Not a jj log or change buffer');
-  return (b.gitView as { repo: VcRepo }).repo;
-}
 /* One operation's id and description, read by the jj op command ARGS (op log, op show) with the template. */
 async function readOp(r: VcRepo, args: string[]): Promise<{ id: string; description: string }> {
   const what = 'jj ' + args.slice(0, 2).join(' ');
   const x = await Vc.run(r, [...args, '--no-graph', '-T', record(['id', 'description'])], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, what);
   const ls = x.out.split('\n').filter(l => l), f = ls.length === 1 ? fieldsOf(ls[0], 'ss') : null;
-  if (!f || !/^[0-9a-f]{12,}$/.test(f[0] as string)) return unreadable(what);
+  if (!f || !/^[0-9a-f]{128}$/.test(f[0] as string)) return unreadable(what);
   return { id: f[0] as string, description: f[1] as string };
 }
-/* jj's last operation, read as every jj command reads, after a snapshot of the working copy. */
-const headOp = (r: VcRepo) => readOp(r, ['op', 'log', '--limit', '1']);
+/* @ refuses divergent operation heads instead of merging them during a read. Only an explicit write
+   preflight snapshots disk edits: if that creates an operation, the old row cannot authorize a write. */
+const headArgs = (saveSnapshot: boolean) => ['op', 'log', '--limit', '1', atOp('@'), ...(saveSnapshot ? [] : ['--ignore-working-copy'])];
+async function currentOp(r: VcRepo, saveSnapshot = false): Promise<string> {
+  const x = await Vc.run(r, [...headArgs(saveSnapshot), '--no-graph', '-T', 'id'], { timeout: READ.timeout, maxBytes: 4096 });
+  if (x.code !== 0 || x.error || x.truncated || x.timedOut || x.stdoutComplete === false) failed(x, 'jj op log');
+  if (x.out.length !== 128 || !/^[0-9a-f]+$/.test(x.out)) return unreadable('jj op log');
+  return x.out;
+}
+async function requireOp(r: VcRepo, op: string, saveSnapshot = false) {
+  if (await currentOp(r, saveSnapshot) !== op)
+    signal('stale-view-stream', 'The jj operation changed; refresh with g r before acting');
+}
 /* The operation an undo or redo restored to, from its description `undo: restore to operation ID`, read back
    and checked to be ID. */
 async function restoredTo(r: VcRepo, description: string, prefix: string): Promise<{ id: string; description: string }> {
   const to = description.slice(prefix.length);
   if (!/^[0-9a-f]{12,}$/.test(to)) return unreadable('jj op log');
-  const op = await readOp(r, ['op', 'show', to, '--no-op-diff']);
+  const op = await readOp(r, ['op', 'show', to, '--no-op-diff', ...snapshot(to)]);
   if (op.id !== to) return unreadable('jj op show');
   return op;
 }
@@ -583,7 +897,7 @@ async function restoredTo(r: VcRepo, description: string, prefix: string): Promi
    (`again`). A redo is undone as any operation, but named by the operation it did again (`redo`): its own
    description is only that operation's full id. */
 async function undoTarget(r: VcRepo): Promise<{ head: string; op: { id: string; description: string }; how: 'last' | 'again' | 'redo' }> {
-  const head = await headOp(r);
+  const head = await readOp(r, headArgs(true));
   if (head.description.startsWith('undo: restore to operation ')) return { head: head.id, op: await restoredTo(r, head.description, 'undo: restore to operation '), how: 'again' };
   if (head.description.startsWith('redo: restore to operation ')) return { head: head.id, op: await restoredTo(r, head.description, 'redo: restore to operation '), how: 'redo' };
   return { head: head.id, op: head, how: 'last' };
@@ -593,20 +907,20 @@ async function undoTarget(r: VcRepo): Promise<{ head: string; op: { id: string; 
    those files back as they were. After an undo, it names the operation before, the one jj undo goes back over;
    after a redo, the operation redone. */
 async function jjUndo(): Promise<false> {
-  const r = viewRepo();
+  const pin = viewPin(), { r } = pin;
+  await verify(pin);
   const { head, op, how } = await undoTarget(r), what = shown(op.description.split('\n')[0]).slice(0, 120);
   const q = how === 'redo' ? `Undo jj's redo of ${what}?`
     : op.description === 'snapshot working copy'
     ? `Undo jj's snapshot of the working copy (the files written since jj last looked go back as they were)?`
     : how === 'again' ? `Undo jj's operation before that too, ${what}?` : `Undo jj's last operation, ${what}?`;
   if (!await Ed.yesOrNo(q)) { Ed.message('Nothing undone'); return false; }
-  if ((await headOp(r)).id !== head) signal('user-error', 'jj\'s operations changed while asking: nothing undone');
-  await operate(r, ['undo'], 'undo');
+  await operate({ ...pin, op: head }, ['undo'], 'undo');
   return false;
 }
 /* C-r: jj redo, the operation the last undo undid done again. */
 async function jjRedo(): Promise<false> {
-  await operate(viewRepo(), ['redo'], 'redo');
+  await operate(viewPin(), ['redo'], 'redo');
   return false;
 }
 
@@ -625,8 +939,8 @@ function quoted(name: string): string {
    branches) is left out. */
 interface JjBookmark { name: string; remote: string; present: boolean; tracked: boolean; conflict: boolean; commit: string }
 const BOOKMARK_TEMPLATE = record(['name', 'if(remote, remote, "")', 'present', 'tracked', 'conflict', 'if(normal_target, normal_target.commit_id(), "")']);
-async function readBookmarks(r: VcRepo): Promise<JjBookmark[]> {
-  const x = await Vc.run(r, ['bookmark', 'list', '--all-remotes', '-T', BOOKMARK_TEMPLATE], READ);
+async function readBookmarks(r: VcRepo, op: string): Promise<JjBookmark[]> {
+  const x = await Vc.run(r, ['bookmark', 'list', '--all-remotes', '-T', BOOKMARK_TEMPLATE, ...snapshot(op)], READ);
   if (x.code !== 0 || x.truncated || x.error || x.timedOut || x.stdoutComplete === false) failed(x, 'jj bookmark list');
   return x.out.split('\n').filter(l => l).map(l => {
     const f = fieldsOf(l, 'ssbbbs');
@@ -647,30 +961,31 @@ async function askName(prompt: string, cands: string[], def?: string, require = 
   return name;
 }
 /* The change at point, read, with the bookmarks: those of jj's list, and those on the change. */
-async function atPoint(): Promise<{ r: VcRepo; rev: string; i: JjInfo; all: JjBookmark[]; here: JjBookmark[] }> {
-  const { r, rev } = target();
-  const [i, all] = await Promise.all([readInfo(r, rev), readBookmarks(r)]);
-  return { r, rev, i, all, here: all.filter(b => b.commit === i.commit) };
+async function atPoint() {
+  const pin = target();
+  const [i, all] = await Promise.all([pin.info(), readBookmarks(pin.r, pin.op)]);
+  pin.check();
+  return { ...pin, i, all, here: all.filter(b => b.commit === i.commit) };
 }
 const locals = (bs: JjBookmark[]) => bs.filter(b => !b.remote && b.present).map(b => b.name);
 
 /* b c: a new bookmark on the change at point. */
 async function bookmarkCreate(): Promise<false> {
-  const { r, rev, i } = await atPoint();
+  const pin = await atPoint(), { rev, i } = pin;
   const name = (await Ed.readMini(`Create bookmark at ${named(i)}: `, '', null, { kind: 'jj-bookmark-name' })).trim();
-  await operate(r, ['bookmark', 'create', '-r', rev, '--', quoted(name)], 'bookmark create');
+  await operate(pin, ['bookmark', 'create', '-r', rev, '--', quoted(name)], 'bookmark create');
   return false;
 }
 /* b s: a bookmark, existing or new, set to the change at point; moving one backwards or sideways (off the
    change's ancestors) only after asking. */
 async function bookmarkSet(): Promise<false> {
-  const { r, rev, i, all, here } = await atPoint();
+  const pin = await atPoint(), { r, rev, i, all, here } = pin;
   const name = await askName(`Set bookmark to ${named(i)}`, locals(all).filter(n => !here.some(b => !b.remote && b.name === n)));
   const args = ['bookmark', 'set', '-r', rev, '--', quoted(name)];
-  const x = await Vc.run(r, args, OP);
+  const x = await writeAt(pin, args);
   if (x.code !== 0 && /Refusing to move bookmark backwards or sideways/.test(x.err)) {
     if (!await Ed.yesOrNo(`Move bookmark ${shown(name)} backwards or sideways to ${named(i)}?`)) { Ed.message('Nothing moved'); return false; }
-    await operate(r, ['bookmark', 'set', '-r', rev, '--allow-backwards', '--', quoted(name)], 'bookmark set');
+    await operate(pin, ['bookmark', 'set', '-r', rev, '--allow-backwards', '--', quoted(name)], 'bookmark set');
     return false;
   }
   await settle(r, x, 'bookmark set');
@@ -678,34 +993,34 @@ async function bookmarkSet(): Promise<false> {
 }
 /* b r: a local bookmark renamed, the change at point's by default. */
 async function bookmarkRename(): Promise<false> {
-  const { r, all, here } = await atPoint();
+  const pin = await atPoint(), { all, here } = pin;
   const old = await askName('Rename bookmark', locals(all), locals(here)[0], true);
   const name = (await Ed.readMini(`Rename ${shown(old)} to: `, '', null, { kind: 'jj-bookmark-name' })).trim();
-  await operate(r, ['bookmark', 'rename', '--', quoted(old), quoted(name)], 'bookmark rename');
+  await operate(pin, ['bookmark', 'rename', '--', quoted(old), quoted(name)], 'bookmark rename');
   return false;
 }
 /* b d and b f: a local bookmark deleted (its deletion pushed to its tracked remotes by the next push of it), or
    forgotten (jj stops knowing it; its remotes keep it), after asking. */
 async function bookmarkDelete(forget: boolean): Promise<false> {
-  const { r, all, here } = await atPoint();
+  const pin = await atPoint(), { all, here } = pin;
   const cands = forget ? [...new Set(all.filter(b => !b.remote).map(b => b.name))] : locals(all);
   const name = await askName(forget ? 'Forget bookmark' : 'Delete bookmark', cands, locals(here)[0], true);
   const q = forget ? `Forget bookmark ${shown(name)} (jj stops knowing it here; its remotes keep it)?`
     : `Delete bookmark ${shown(name)} (p d then deletes it on its remotes)?`;
   if (!await Ed.yesOrNo(q)) { Ed.message(forget ? 'Nothing forgotten' : 'Nothing deleted'); return false; }
-  await operate(r, ['bookmark', forget ? 'forget' : 'delete', '--', 'exact:' + quoted(name)], forget ? 'bookmark forget' : 'bookmark delete');
+  await operate(pin, ['bookmark', forget ? 'forget' : 'delete', '--', 'exact:' + quoted(name)], forget ? 'bookmark forget' : 'bookmark delete');
   return false;
 }
 /* b t and b u: a remote bookmark tracked, so that it is the local bookmark of that name and fetches move it, or
    no longer tracked; the change at point's by default. */
 async function bookmarkTrack(track: boolean): Promise<false> {
-  const { r, all, here } = await atPoint();
+  const pin = await atPoint(), { all, here } = pin;
   const of = (bs: JjBookmark[]) => bs.filter(b => b.remote && b.tracked !== track);
   const cands = of(all).map(remoteName);
   if (!cands.length) signal('user-error', track ? 'No remote bookmark is untracked: f f fetches them' : 'No remote bookmark is tracked');
   const pick = await askName(track ? 'Track remote bookmark' : 'Untrack remote bookmark', cands, of(here).map(remoteName)[0], true);
   const b = of(all).find(x => remoteName(x) === pick)!;
-  await operate(r, ['bookmark', track ? 'track' : 'untrack', '--', `${quoted(b.name)}@${quoted(b.remote)}`], track ? 'bookmark track' : 'bookmark untrack');
+  await operate(pin, ['bookmark', track ? 'track' : 'untrack', '--', `${quoted(b.name)}@${quoted(b.remote)}`], track ? 'bookmark track' : 'bookmark untrack');
   return false;
 }
 
@@ -765,23 +1080,23 @@ async function remoteOp(prep: (r: VcRepo) => Promise<[string, () => Promise<stri
 
 /* f f and f a: jj git fetch from the remotes jj's configuration names (git.fetch; else origin, or the one
    remote), or from every remote. */
-async function fetchRun(r: VcRepo, all: boolean): Promise<string> {
-  const x = await Vc.run(r, ['git', 'fetch', ...(all ? ['--all-remotes'] : [])], REMOTE);
+async function fetchRun(pin: ViewPin, all: boolean): Promise<string> {
+  const x = await writeAt(pin, ['git', 'fetch', ...(all ? ['--all-remotes'] : [])], REMOTE);
   if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git fetch');
   const { changes, warnings } = report(x), from = all ? 'Fetched from every remote' : 'Fetched';
   return `${from}: ${changes.length ? changes.join('; ') : 'nothing new'}${warnings.length ? ` (${warnings.join('; ')})` : ''}`;
 }
 /* A dry run identifies the remote(s) and ref updates. Keep the unmodified records for comparison; only the
    display copy is cleaned. The operation ID separately pins the full local and remote-tracking ref OIDs. */
-async function pushPlan(r: VcRepo, args: string[]) {
-  const dry = await Vc.run(r, ['git', 'push', ...args, '--dry-run'], { ...OP, lossy: false });
+async function pushPlan({ r, op }: ViewPin, args: string[]) {
+  const dry = await Vc.run(r, ['git', 'push', ...args, '--dry-run', ...snapshot(op)], { ...OP, lossy: false });
   if (dry.code !== 0 || dry.error || dry.timedOut || dry.truncated || dry.stdoutComplete === false) unreached(dry, 'jj git push');
   const rows = dry.err.split('\n').map(l => l.trim());
   const remotes = rows.flatMap(l => { const m = /^Changes to push to (.+):$/.exec(l); return m ? [m[1]] : []; });
   const signature = rows.filter(l => /^(Changes to push to |bookmark: |tag: )/.test(l)).join('\n');
   let destinations = '';
   if (remotes.length) {
-    const x = await Vc.run(r, ['git', 'remote', 'list'], { ...OP, lossy: false });
+    const x = await Vc.run(r, ['git', 'remote', 'list', ...snapshot(op)], { ...OP, lossy: false });
     if (x.code !== 0 || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) failed(x, 'jj git remote list');
     destinations = x.out;   // retain effective URLs for comparison only
   }
@@ -791,8 +1106,10 @@ async function pushPlan(r: VcRepo, args: string[]) {
 /* A destructive update needs approval. Before the real push, require the same plan and JJ operation. Without
    that guard, --deleted in particular could pick up a deletion made in another terminal during the question.
    JJ still supplies its remote lease. */
-async function pushPrep(r: VcRepo, args: string[], what: string): Promise<[string, () => Promise<string>] | null> {
-  const { id } = await headOp(r), plan = await pushPlan(r, args);
+async function pushPrep(pin: ViewPin, args: string[], what: string): Promise<[string, () => Promise<string>] | null> {
+  await verify(pin);
+  const plan = await pushPlan(pin, args);
+  pin.check();
   if (!plan.changes.length) { Ed.message(nothingDone(plan.dry, 'Nothing pushed')); return null; }
   if (!plan.remotes.length) unreadable('jj git push --dry-run');
   const remote = plan.remotes.map(shown).join(', ');
@@ -800,10 +1117,12 @@ async function pushPrep(r: VcRepo, args: string[], what: string): Promise<[strin
   if (risky && !await Ed.yesOrNo(`Push to ${remote}, ${plan.changes.join('; ')}?`)) { Ed.message('Nothing pushed'); return null; }
   return [`Pushing ${what} to ${remote}`, async () => {
     const beforeWrite = async () => {
-      if ((await headOp(r)).id !== id || (await pushPlan(r, args)).signature !== plan.signature || (await headOp(r)).id !== id)
+      pin.check();
+      if (await currentOp(pin.r) !== pin.op || (await pushPlan(pin, args)).signature !== plan.signature)
         signal('user-error', 'The jj push plan changed; nothing pushed. Review it again');
+      pin.check();
     };
-    const x = await Vc.run(r, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
+    const x = await writeAt(pin, ['git', 'push', ...args], { ...REMOTE, beforeWrite });
     if (x.code !== 0 || x.error || x.timedOut || x.truncated) unreached(x, 'jj git push');
     const done = report(x);
     return done.changes.length ? `Pushed to ${remote}: ${done.changes.join('; ')}` : nothingDone(x, 'Nothing pushed');
@@ -811,23 +1130,35 @@ async function pushPrep(r: VcRepo, args: string[], what: string): Promise<[strin
 }
 /* p p: the local bookmarks on the change at point, each by its name exactly (a new one is tracked on the
    remote as it is pushed). */
-async function pushBookmarks(r: VcRepo) {
-  const { i, here } = await atPoint();
+async function pushBookmarks() {
+  const pin = await atPoint(), { i, here } = pin;
   const names = here.filter(b => !b.remote && b.present && !b.conflict).map(b => b.name);
   if (!names.length) signal('user-error', `No bookmark on ${named(i)}: b c makes one, p c pushes it under a new one`);
-  return pushPrep(r, names.map(n => '--bookmark=exact:' + quoted(n)), names.map(shown).join(', '));
+  return pushPrep(pin, names.map(n => '--bookmark=exact:' + quoted(n)), names.map(shown).join(', '));
 }
 /* p c: the change at point under a bookmark jj names for it (templates.git_push_bookmark; push-CHANGE). */
-async function pushChange(r: VcRepo) {
-  const { rev } = target(), i = await readInfo(r, rev);
-  return pushPrep(r, ['--change', `commit_id(${i.commit})`], named(i));
+async function pushChange() {
+  const pin = target(), i = await pin.info();
+  return pushPrep(pin, ['--change', pin.rev], named(i));
 }
 
-CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp(async r => ['Fetching', () => fetchRun(r, false)]));
-CMD('jj-git-fetch-all', '', '', 'Fetch from every remote (f a): jj git fetch --all-remotes, in the background.', () => remoteOp(async r => ['Fetching from every remote', () => fetchRun(r, true)]));
+/* Remote commands also work from ordinary files. Capture that invocation before the first await. */
+async function remotePin(r: VcRepo): Promise<ViewPin> {
+  const b = cur();
+  if (b.mode === 'jj-log-mode' || b.mode === CHANGE_VIEW.mode) return viewPin();
+  const owner = frame(), w = owner.sel!, binding = w.displayBinding, tab = owner.tab, file = b.file;
+  const check = () => {
+    if (owner !== E.implicit && !Ed.frameLive(owner) || owner.sel !== w || owner.tab !== tab || w.buffer !== b || w.displayBinding !== binding || !Ed.bufferLive(b) || b.file !== file)
+      signal('user-error', 'The jj command origin changed; nothing done');
+  };
+  const op = await currentOp(r);
+  check(); return { r, op, check };
+}
+CMD('jj-git-fetch', '', '', 'Fetch from the remotes jj\'s configuration names (f f): jj git fetch, in the background, jj\'s error output in *vc-process*.', () => remoteOp(async r => { const pin = await remotePin(r); return ['Fetching', () => fetchRun(pin, false)]; }));
+CMD('jj-git-fetch-all', '', '', 'Fetch from every remote (f a): jj git fetch --all-remotes, in the background.', () => remoteOp(async r => { const pin = await remotePin(r); return ['Fetching from every remote', () => fetchRun(pin, true)]; }));
 CMD('jj-git-push', '', '', 'Push the bookmarks on the change at point (p p) to the remote jj\'s configuration names, in the background; a bookmark moved backwards or sideways there only after asking.', () => remoteOp(pushBookmarks));
 CMD('jj-git-push-change', '', '', 'Push the change at point under a bookmark jj names for it (p c): jj git push --change.', () => remoteOp(pushChange));
-CMD('jj-git-push-deleted', '', '', 'Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted.', () => remoteOp(r => pushPrep(r, ['--deleted'], 'the deleted bookmarks')));
+CMD('jj-git-push-deleted', '', '', 'Push the deletion of the bookmarks deleted here (p d), after naming them: jj git push --deleted.', () => remoteOp(async r => pushPrep(await remotePin(r), ['--deleted'], 'the deleted bookmarks')));
 CMD('jj-bookmark-create', '', '', 'Create a bookmark on the change at point (b c), its name asked for.', () => bookmarkCreate());
 CMD('jj-bookmark-set', '', '', 'Set a bookmark, existing or new, to the change at point (b s); one moved backwards or sideways only after asking.', () => bookmarkSet());
 CMD('jj-bookmark-rename', '', '', 'Rename a local bookmark (b r), the one on the change at point by default.', () => bookmarkRename());
@@ -847,17 +1178,13 @@ CMD('jj-edit', '', '', 'Make the change at point the working copy (e): jj edit, 
 CMD('jj-abandon', '', '', 'Abandon the change at point, after asking (x): jj abandon.', () => jjAbandon());
 CMD('jj-squash', '', '', 'Squash the change at point into its parent (s): jj squash; when both have a description, the one the result gets is written in a buffer.', () => jjSquash());
 
-CMD('jj-log', '', '','Show the log of the jj workspace the current buffer is in (SPC g J; SPC g g there): a change per line, from an explicit template; RET on one shows it with its diff, + reads more, g r reads it again.', () => log(workspace()));
-CMD('jj-log-more', '', '', 'Read the next changes of the jj log (+).', () => logMore(cur()));
 CMD('jj-compare-side-by-side', '', '', 'Compare the jj change file at point with its live buffer: use the first parent of the working-copy change, or the shown historical revision. Open conflict panes for a working-copy conflict.', () => jjCompare(false));
 CMD('jj-compare-side-by-side-conflict', '', '', 'Open conflict panes for the jj working-copy file at point.', () => jjCompare(true));
 
-for (const n of ['jj-log', 'jj-log-more', 'jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo', 'jj-redo',
+for (const n of ['jj-new', 'jj-describe', 'jj-edit', 'jj-abandon', 'jj-squash', 'jj-rebase', 'jj-split', 'jj-undo', 'jj-redo',
   'jj-git-fetch', 'jj-git-fetch-all', 'jj-git-push', 'jj-git-push-change', 'jj-git-push-deleted', 'jj-bookmark-create', 'jj-bookmark-set',
   'jj-bookmark-rename', 'jj-bookmark-delete', 'jj-bookmark-forget', 'jj-bookmark-track', 'jj-bookmark-untrack', 'jj-compare-side-by-side',
   'jj-compare-side-by-side-conflict']) L.put(intern(n), 'evil-repeat', intern('abort'));
 Ed.MODE_NAMES['jj-log-mode'] = 'jj Log';
 Ed.MODE_NAMES['jj-change-mode'] = 'jj Change';
-
-globalThis.VcJj = { log };
 })();

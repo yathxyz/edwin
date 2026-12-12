@@ -131,6 +131,12 @@ fn hex_digest(digest: &[u8]) -> String {
 
 /// Stream comparisons so inspecting the current revision does not allocate another file-sized buffer.
 pub(crate) fn digest_file(file: &File, max_bytes: u64) -> io::Result<String> {
+    digest_copy(file, max_bytes, &mut io::sink())
+}
+
+/// When the caller also needs a private copy, authenticate exactly the bytes
+/// written without a second file-sized read or a file-sized allocation.
+pub(crate) fn digest_copy(file: &File, max_bytes: u64, copy: &mut impl Write) -> io::Result<String> {
     let too_large = || Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes"));
     if file.metadata()?.len() > max_bytes {
         return Err(too_large());
@@ -148,6 +154,7 @@ pub(crate) fn digest_file(file: &File, max_bytes: u64) -> io::Result<String> {
         if read.limit() == 0 {
             return Err(too_large());
         }
+        copy.write_all(&buf[..len])?;
         hash.update(&buf[..len]);
     }
     Ok(hex_digest(&hash.finalize()))
@@ -198,6 +205,23 @@ impl ProjectRoot {
 
     pub(crate) fn read<T>(&self, path: &Path, expected: &str, read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
         read_checked_target(Target::in_dir(path, false, self.parent(path)?)?, false, Some(expected), read)
+    }
+
+    /// Worktree rows carry Dired revisions, not inventory identities. Check the listing
+    /// on the directories reached from the root descriptor, not by reopening the absolute leaf.
+    pub(crate) fn read_listed<T>(&self, path: &Path, root: &str, parent: &str, entry: &str, referent: &str,
+        read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
+        let name = path.file_name().ok_or_else(changed)?;
+        let checked_parent = || {
+            if self.dir.dired_stamp()? != root { return Err(changed()) }
+            let dir = self.parent(path)?;
+            if dir.dired_stamp()? != parent || dir.dired_row(name)?.revision != entry { return Err(changed()) }
+            Ok(dir)
+        };
+        let target = Target::in_dir(path, false, checked_parent()?)?;
+        let disk = read_checked_target(target, false, Some(referent), read)?;
+        checked_parent()?;
+        Ok(disk)
     }
 }
 
@@ -467,6 +491,38 @@ pub(crate) fn read_checked_disk<T>(
     read: impl FnOnce(&File) -> io::Result<(T, String)>,
 ) -> io::Result<DiskRead<T>> {
     read_checked_target(Target::pin(path, for_export)?, follow_links, None, read)
+}
+
+/// Read-only metadata needs no save receipt, hash or writable-handle probe. Check the
+/// no-follow leaf on the pinned parent and the version that actually supplied the bytes.
+pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
+    read: impl FnOnce(&File) -> io::Result<T>) -> io::Result<Option<T>> {
+    let target = match Target::pin(path, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    match target.dir.entry(target.name, false)? {
+        Entry::Missing => return Ok(None),
+        Entry::File => {}
+        _ => return Err(Error::other("not a regular file")),
+    }
+    let file = target.dir.open_file(target.name, Access::Read, false)?;
+    let before = metadata(&file)?;
+    if let Some(excluded) = excluded {
+        match std::fs::canonicalize(excluded) {
+            Ok(p) if entry_identity(&p)?.as_ref() == Some(&before.identity) => return Err(Error::other("Private file: access refused")),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let data = read(&file)?;
+    if !metadata(&file)?.same_version(&before) ||
+        !metadata(&target.dir.open_file(target.name, Access::Metadata, false)?)?.same_version(&before) {
+        return Err(changed());
+    }
+    target.verify_parent()?;
+    Ok(Some(data))
 }
 
 fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>,

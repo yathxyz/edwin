@@ -12,7 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 const git = (cwd: string, ...args: string[]) => {
   try { return execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, encoding: 'utf8' }); }
@@ -64,7 +65,7 @@ const hashOf = (subject: string) => { const l = git(work, 'log', '--format=%h %s
 const gitPath = (cwd: string, p: string) => path.resolve(cwd, git(cwd, 'rev-parse', '--git-path', p).trim());
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-rebase test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -77,9 +78,14 @@ const until = async (ok: () => boolean, what: string) => {
 const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt) === p, `the prompt ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 const marked = () => Ed.getBuffer('*Messages*').text.length;
-/* The command done: a message said since MARK that is not the one it starts with, every child ended. */
+/* A reword first closes its message buffer, then Git reports where the rebase
+   actually stopped. The child list may be empty between those two events. */
 const done = async (mark: number) => {
-  await until(() => { const t: string = Ed.getBuffer('*Messages*').text.slice(mark); return t.trim() !== '' && !/… \(see \*vc-process\*\)\n?$/.test(t) && !/C-c C-k \(Z Q\) aborts\n?$/.test(t) && !proc.running().length; }, 'the command\'s message');
+  await until(() => {
+    const text = Ed.getBuffer('*Messages*').text.slice(mark).trimEnd();
+    return text && !/(?:… \(see \*vc-process\*\)|C-c C-k \(Z Q\) aborts|(?:^|\n)Message aborted)$/.test(text) && !proc.running().length;
+  }, 'the rebase result');
+  await Ed.vcDisplayCheck(E.current);
 };
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;
@@ -500,11 +506,11 @@ test('continue refuses a shell step in an untrusted existing rebase before launc
   goTo(stepOf('c3')); await keys('e'); await keys('Z Z');
   await done(m);
   const todo = gitPath(work, 'rebase-merge/git-rebase-todo'), original = fs.readFileSync(todo, 'utf8');
-  const request = Ed.proc.requestProjectTrust, readRegular = host.files.readRegular, asked: string[] = [];
+  const request = Ed.proc.requestProjectTrust, read = host.files.readRegularTextAsync, asked: string[] = [];
   Ed.host.storage.set('project-trust:' + work, 'no');
   Ed.proc.requestProjectTrust = async (dir: string) => { asked.push(dir); return false; };
   /* No command is written to the checkout; only the editor sees this simulated todo. */
-  host.files.readRegular = (file: string) => file === todo ? 'exec\n' : host.files.read(file);
+  host.files.readRegularTextAsync = async (file: string, limit: number) => file === todo ? 'exec\n' : read(file, limit);
   try {
     const n = proc.calls.length, mark = marked(), head = rev(work, 'HEAD');
     await keys('r r');
@@ -514,7 +520,7 @@ test('continue refuses a shell step in an untrusted existing rebase before launc
     assert.equal(rev(work, 'HEAD'), head);
     assert.equal(fs.readFileSync(todo, 'utf8'), original);
   } finally {
-    host.files.readRegular = readRegular;
+    host.files.readRegularTextAsync = read;
     Ed.host.storage.set('project-trust:' + work, 'yes');
     Ed.proc.requestProjectTrust = request;
     reset();

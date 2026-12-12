@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
+import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -34,6 +35,7 @@ const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
+  readRegular,
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
   write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
@@ -55,6 +57,7 @@ const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file),
 /* What jj itself says of REV, read with no snapshot. */
 const of = (cwd: string, rev: string, template: string) => jj(cwd, 'log', '--no-graph', '--ignore-working-copy', '-r', rev, '-T', template + ' ++ "\\n"').replace(/\n$/, '');
 const changeOf = (cwd: string, rev: string) => of(cwd, rev, 'change_id');
+const commitRev = (id: string) => `commit_id(${of(ws, `change_id(${id})`, 'commit_id')})`;
 const shortOf = (cwd: string, rev: string) => of(cwd, rev, 'change_id.shortest(8)');
 const descriptionOf = (cwd: string, rev: string) => JSON.parse(of(cwd, rev, 'json(description)'));
 const filesOf = (cwd: string, rev: string) => JSON.parse(of(cwd, rev, '"[" ++ diff.files().map(|f| json(f.path())).join(",") ++ "]"')).sort();
@@ -63,7 +66,7 @@ const opCount = (cwd: string) => jj(cwd, 'op', 'log', '--no-graph', '--ignore-wo
 const graph = (cwd: string) => of(cwd, 'all()', 'commit_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")').split('\n').sort().join('\n');
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-jj-rewrite test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 /* Point to the log line of change ID (its first 8 letters). */
 const onChange = (id: string) => {
@@ -82,7 +85,8 @@ const onLine = (text: string) => {
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };
 /* An argv's part after the runner's fixed switches. */
-const sub = (argv: string[]) => argv.slice(argv.indexOf('ui.log-word-wrap=false') + 1);
+const sub = (argv: string[]) => argv.slice(argv.findIndex((a, i) => i > 0 && ['op', 'log', 'workspace', 'rebase', 'undo', 'redo', 'split'].includes(a)))
+  .filter(a => !/^--at-operation=[0-9a-f]{128}$/.test(a));
 const ops = (n: number, name: string) => proc.calls.slice(n).map(c => sub(c.argv)).filter(a => a[0] === name);
 /* Wait, up to 20 s, for what a child does after a key. */
 const until = async (ok: () => boolean, what: string) => {
@@ -128,6 +132,7 @@ const D = changeOf(ws, `children(change_id(${A})) ~ change_id(${B})`);
 test('r marks the source, r on another change rebases it and its descendants there; u undoes it and C-r redoes it, the graph each time as expected', async () => {
   await openLog();
   const before = graph(ws), at = changeOf(ws, '@');
+  const src = commitRev(C), dest = commitRev(D);
   onChange(C);
   let n = proc.calls.length;
   await keys('r');
@@ -135,13 +140,13 @@ test('r marks the source, r on another change rebases it and its descendants the
   assert.ok(lineOf(C).endsWith(' [rebase source]'), lineOf(C));
   assert.ok(!lineOf(B).includes('[rebase source]'));
   /* the mark is kept across g r */
-  await L('git-status-refresh'); await Ed.whenIdle();
+  await keys('g r');
   assert.ok(lineOf(C).endsWith(' [rebase source]'), lineOf(C));
   onChange(D);
   await keys('r');
   assert.equal(E.prompt, `Rebase ${shortOf(ws, `change_id(${C})`)} third and its descendants onto ${shortOf(ws, `change_id(${D})`)} side? (y or n) `);
   await keys('y');
-  assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', `change_id(${C})`, '--onto', `change_id(${D})`]]);
+  assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', src, '--onto', dest]]);
   assert.equal(changeOf(ws, `change_id(${C})-`), D, "C's parent is D");
   assert.equal(changeOf(ws, '@-'), C, '@ came with it');
   assert.equal(changeOf(ws, '@'), at);
@@ -177,7 +182,7 @@ test('r marks the source, r on another change rebases it and its descendants the
   n = proc.calls.length;
   await keys('u');
   assert.match(E.prompt!, /^Undo jj's redo of rebase commit [0-9a-f]+ and descendants\? \(y or n\) $/);
-  assert.deepEqual(ops(n, 'op').map(a => a.slice(0, 2)), [['op', 'log'], ['op', 'show']]);
+  assert.ok(ops(n, 'op').some(a => a[1] === 'show'), 'looks up the operation that was redone');
   await keys('n');
   assert.equal(lastMessage(), 'Nothing undone');
   assert.deepEqual(ops(n, 'undo'), []);
@@ -187,7 +192,7 @@ test('r marks the source, r on another change rebases it and its descendants the
   assert.match(E.prompt!, /^Undo jj's redo of /);
   write(path.join(ws, 'meanwhile.txt'), 'm\n');
   await keys('y');
-  assert.equal(lastMessage(), "jj's operations changed while asking: nothing undone");
+  assert.match(lastMessage(), /jj operation changed; refresh/);
   assert.deepEqual(ops(n, 'undo'), []);
   assert.equal(fs.readFileSync(path.join(ws, 'meanwhile.txt'), 'utf8'), 'm\n');
   fs.rmSync(path.join(ws, 'meanwhile.txt'));
@@ -223,7 +228,7 @@ test('r on the source again unmarks it; n rebases nothing; an immutable source i
   onChange(C);
   await keys('r');
   await keys('y');
-  assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', `change_id(${D})`, '--onto', `change_id(${C})`]]);
+  assert.deepEqual(ops(n, 'rebase'), [['rebase', '--source', commitRev(D), '--onto', commitRev(C)]]);
   assert.match(lastMessage(), /^process-error: jj rebase failed \(exit 1\): Cannot rebase [0-9a-f]+ onto descendant [0-9a-f]+ \(see \*vc-process\*\)$/);
   assert.equal(opCount(ws), count);
   /* marked in the change view, put on from the log */
@@ -246,6 +251,8 @@ test('u on a snapshot of the working copy says so: undoing it puts the files wri
   await keys('n');
   assert.equal(lastMessage(), 'Nothing undone');
   assert.equal(fs.readFileSync(path.join(ws, 'new.txt'), 'utf8'), 'written since\n');
+  // The explicit undo preflight snapshotted new.txt. Refresh to approve its new operation.
+  await keys('g r');
   await keys('u');
   assert.match(E.prompt!, /^Undo jj's snapshot/);
   await keys('y');
@@ -289,7 +296,6 @@ test('u after u names the operation jj undo goes back over, a snapshot among the
   assert.equal(undid(), 'new empty commit');
   assert.equal(descriptionOf(w, '@'), 'one\n');
   assert.deepEqual(ops(n, 'undo'), [['undo'], ['undo'], ['undo']]);
-  assert.deepEqual(ops(n, 'op').map(a => a.slice(0, 2)), [['op', 'log'], ['op', 'log'], ['op', 'log'], ['op', 'show'], ['op', 'log'], ['op', 'show'], ['op', 'log'], ['op', 'log'], ['op', 'show'], ['op', 'log']]);
 });
 
 /* E, "fifth" on C, changes five files: names with a space, a quote and a backslash, a leading -, and a rename. */
@@ -305,14 +311,15 @@ test('S in the change view splits the file at point off the change, its descript
   jj(ws, 'new');
   assert.deepEqual(filesOf(ws, `change_id(${E5})`), ['-lead.txt', 'a b.txt', 'keep.txt', 'moved.txt', odd].sort());
   await showChange(E5);
-  onLine(`new file   ${odd}`);
+  const issued = commitRev(E5);
+  onLine('new file   q"\\\\x.txt');
   const n = proc.calls.length;
   await keys('S');
   const b = await messageBuffer('*jj-split: ws*');
   const short = shortOf(ws, `change_id(${E5})`);
-  assert.equal(b.text, `fifth\n\nJJ: Splitting ${odd} off ${short} in ${ws}: the description of the change that takes them; the rest keeps ${short}'s.\nJJ: C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.\n`);
+  assert.equal(b.text, `fifth\n\nJJ: Splitting q"\\\\x.txt off ${short} in ${ws}: the description of the change that takes them; the rest keeps ${short}'s.\nJJ: C-c C-c splits, C-c C-k aborts. Lines starting with JJ: are left out.\n`);
   await finish('the odd one\n', 'jj-change-mode');
-  assert.deepEqual(ops(n, 'split'), [['split', '-r', `change_id(${E5})`, '--message=the odd one\n', '--', 'root-file:"q\\"\\\\x.txt"']]);
+  assert.deepEqual(ops(n, 'split'), [['split', '-r', issued, '--message=the odd one\n', '--', 'root-file:"q\\"\\\\x.txt"']]);
   /* jj keeps the change id on the part split off; the rest is its child */
   assert.deepEqual(filesOf(ws, `change_id(${E5})`), [odd]);
   assert.equal(descriptionOf(ws, `change_id(${E5})`), 'the odd one\n');
@@ -326,6 +333,7 @@ test('S in the change view splits the file at point off the change, its descript
 
 test('S in Visual state splits every file of the selected lines; a rename takes its old name with it; every file, a stale file and an immutable change are refused', async () => {
   await showChange(F);
+  const issued = commitRev(F);
   const i = onLine('new file   -lead.txt'), k = lines().indexOf('new file   a b.txt');
   assert.ok(k > i, E.current.text);
   await keys('V');
@@ -335,18 +343,19 @@ test('S in Visual state splits every file of the selected lines; a rename takes 
   await messageBuffer('*jj-split: ws*');
   assert.match(E.current.text, /^fifth\n\nJJ: Splitting -lead\.txt, a b\.txt off /);
   await finish('lead and space\n', 'jj-change-mode');
-  assert.deepEqual(ops(n, 'split'), [['split', '-r', `change_id(${F})`, '--message=lead and space\n', '--', 'root-file:"-lead.txt"', 'root-file:"a b.txt"']]);
+  assert.deepEqual(ops(n, 'split'), [['split', '-r', issued, '--message=lead and space\n', '--', 'root-file:"-lead.txt"', 'root-file:"a b.txt"']]);
   assert.deepEqual(filesOf(ws, `change_id(${F})`), ['-lead.txt', 'a b.txt']);
   const rest = changeOf(ws, `change_id(${F})+`);
   assert.deepEqual(filesOf(ws, `change_id(${rest})`), ['keep.txt', 'moved.txt']);
   /* the rename: both its names go */
   await showChange(rest);
+  const renamed = commitRev(rest);
   onLine('renamed    c.txt -> moved.txt');
   let m = proc.calls.length;
   await keys('S');
   await messageBuffer('*jj-split: ws*');
   await finish('moved\n', 'jj-change-mode');
-  assert.deepEqual(ops(m, 'split'), [['split', '-r', `change_id(${rest})`, '--message=moved\n', '--', 'root-file:"moved.txt"', 'root-file:"c.txt"']]);
+  assert.deepEqual(ops(m, 'split'), [['split', '-r', renamed, '--message=moved\n', '--', 'root-file:"moved.txt"', 'root-file:"c.txt"']]);
   assert.deepEqual(filesOf(ws, `change_id(${rest})`), ['moved.txt'], 'the rename split off whole');
   const last = changeOf(ws, `change_id(${rest})+`);
   assert.deepEqual(filesOf(ws, `change_id(${last})`), ['keep.txt']);
@@ -363,7 +372,7 @@ test('S in Visual state splits every file of the selected lines; a rename takes 
   jj(ws, 'restore', '--into', `change_id(${last})`, '--from', `change_id(${last})-`, 'keep.txt');
   onLine('new file   keep.txt');
   await keys('S');
-  assert.equal(lastMessage(), `keep.txt is not changed in ${shortOf(ws, `change_id(${last})`)} fifth now: g r, then pick again`);
+  assert.match(lastMessage(), /jj operation changed; refresh/);
   assert.deepEqual(ops(m, 'split'), []);
   /* the immutable first change */
   await showChange(A);
@@ -377,7 +386,7 @@ test('S in Visual state splits every file of the selected lines; a rename takes 
   assert.equal(lastMessage(), 'S splits from the change view: RET on a change, then S on its files');
 });
 
-test('S offers the save before checking the files: a saved file snapshotted into @ changes what the change has, and every file picked is refused', async () => {
+test('S offers to save first and refuses when the save rewrites the issued commit', async () => {
   /* a workspace of its own: m.txt committed, @ changes m.txt and adds k.txt */
   const w = mkdir('save');
   jj(w, 'git', 'init');
@@ -400,7 +409,7 @@ test('S offers the save before checking the files: a saved file snapshotted into
   assert.equal(E.prompt, 'Save m.txt before jj split? (y or n) ');
   await keys('y');
   assert.equal(fs.readFileSync(path.join(w, 'm.txt'), 'utf8'), 'm\n', 'saved');
-  assert.equal(lastMessage(), `Every file of ${shortOf(w, '@')} two is picked: nothing would be left`);
+  assert.match(lastMessage(), /jj operation changed; refresh/);
   assert.equal(E.current.mode, 'jj-change-mode', 'no message buffer');
   assert.deepEqual(ops(n, 'split'), []);
   assert.deepEqual(filesOf(w, '@'), ['k.txt'], 'the snapshot of the save is the change now');

@@ -26,7 +26,8 @@ function reserve(v: SchemeValue, spec: SchemeValue) {
   const target = owner(v);
   if (!Array.isArray(spec) || !(spec[0] instanceof L.Sym)) return refuse('Expected a typed view request vector');
   const tag = spec[0].name, factory = tag === 'directory' ? Ed.directoryView : tag === 'project-grep' ? Ed.grepView :
-    tag === 'compile' ? Ed.compileView : tag === 'jobs' ? Ed.jobsView : tag === 'history' ? Ed.historyView : undefined;
+    tag === 'compile' ? Ed.compileView : tag === 'jobs' ? Ed.jobsView : tag === 'history' ? Ed.historyView :
+    tag === 'worktree' ? Ed.worktreeView : undefined;
   if (!factory) return refuse('Unknown or unavailable view source');
   if (active.size >= STREAMS) return refuse('Too many open view streams');
   const source = factory(spec, target), s = new Stream();
@@ -144,6 +145,7 @@ Ed.sync?.on('state', state => {
   else if (state === 'offline' && online) { online = false; shutdown(); }
 });
 Ed.viewStreams = { owner, open, next, close, shutdown, check: v => cursor(token(v)).source,
+  exhausted: v => { const c = cursor(token(v)); return !c.pending && c.end && c.batch.length === 0; },
   retire: b => disposeMatching(c => c.owner === b || c.buffer === b),
   releaseSource: source => disposeMatching(c => c.source === source),
   tie: (v, b) => {

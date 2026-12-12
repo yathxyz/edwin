@@ -715,6 +715,10 @@ test('themes, set-face-color! and Markdown faces resolve to colours', async () =
   assert.equal(faceAt(m, 2, 0).fg, D.PALETTE.dark.kw);
   ev('(set-face-color! \'kw "#123456")');
   assert.equal(faceAt(draw(), 2, 0).fg, '#123456', 'a set-face-color! token wins, as on the page');
+  host.page.setVar('md-heading', 'rgb(12 34 56)');
+  assert.equal(faceAt(draw(), 2, 0).fg, '#0c2238', 'a new first-choice token overrides the prior fallback');
+  host.page.setVar('md-heading', '');
+  assert.equal(faceAt(draw(), 2, 0).fg, '#123456', 'removing the override restores the current fallback');
   host.page.setVar('kw', '');
   D.setTheme(frame, 'light');
   const f = D.resolveFace('default markdown-code', 'light');
