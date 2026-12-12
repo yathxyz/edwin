@@ -2059,6 +2059,40 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 
 ## Saving a visited local file
 
+**Final result: all six save-command p95s were within the 10% limit** on
+`e9e70ace02` versus `07138e9`. The largest increase was 2.5% for headless
+direct at 1 MB. The table shows wall-clock milliseconds, with the range of
+individual trial p95s in brackets. None of the samples were dropped.
+
+| Editor | File | Before p95 [range] | After p95 [range] | Change |
+|---|---:|---:|---:|---:|
+| Standalone terminal | 1 MB | 42.10 [13.06–65.43] | 41.19 [14.13–46.82] | −2.2% |
+| Standalone terminal | 20 MB | 158.47 [140.95–228.33] | 137.60 [105.06–174.39] | −13.2% |
+| Headless direct | 1 MB | 11.00 [4.98–12.57] | 11.28 [4.70–12.52] | +2.5% |
+| Headless direct | 20 MB | 100.84 [90.76–113.32] | 75.30 [66.90–85.13] | −25.3% |
+| Headless generator | 1 MB | 19.98 [6.13–172.86] | 15.70 [4.58–144.33] | −21.4% |
+| Headless generator | 20 MB | 99.99 [88.47–104.08] | 80.58 [69.20–82.29] | −19.4% |
+
+Two live editors, each with its own local file and history, take turns
+saving on the same filesystem and CPU. One command finishes and its
+disk contents are verified **before** the next starts. The first saver
+flips every pair (`AB, BA, …`), and the starting order flips every trial.
+Each variant's p95 is calculated over all 246 of its own observations,
+not from pairwise ratios. This ordering, sample count and threshold were
+fixed before timing the final binary: it exposes the two editors to
+more nearly the same disk load, but does not eliminate variability.
+
+The final product also stopped serializing and copying the unchanged base
+of a retained history record on every save. The standalone host writes
+the same durable bytes; fsyncs remain inside the clock. In a separate
+native 1 MB run (two pairs of fresh processes, 41 samples per pair),
+editor-thread CPU median/p95 went from **7.51/8.75 to 2.38/3.04 ms**;
+all Edwin threads combined went from 8.03/10.80 to 5.01/10.53 ms.
+These are Linux per-thread scheduler counters bracketing the edit, save,
+receipt, and possible redraw, not the command-only wall times above.
+
+### Earlier grouped comparison (same workload)
+
 `07138e9` (old `save-buffer`) versus `d628d7f090` (lifecycle plans). **Five
 of six p95 comparisons met the 10% limit. The standalone 1 MB save did
 not: 39.08 → 63.25 ms (+61.8%).** Times are wall-clock milliseconds per
@@ -2135,16 +2169,22 @@ history and recovery settings did not move.
 
 ### Reproduce
 
-From the measured checkout on Linux, with Python 3.11+ and Node 24:
+Linux, Python 3.11+ (measured with 3.14.10), and the benchmark driver
+from this checkout. Keep the archives, binaries and JSON to rerun without
+rebuilding. Both timed standalone artifacts were ordinary `.#edwin`
+releases, not Rust tests or builds with checks disabled.
 
 ```sh
 d=$(mktemp -d)
-mkdir "$d/before"
+mkdir "$d/before" "$d/after"
 git archive 07138e9 | tar xf - -C "$d/before"
+git archive e9e70ace02 | tar xf - -C "$d/after"
 (cd "$d/before" && nix build .#edwin --max-jobs 1 --cores 4 -o "$d/old")
-nix build .#edwin --max-jobs 1 --cores 4 -o "$d/new"
-taskset -c 10 python3 test/save-bench.py --native "$d/new/bin/edwin" \
-  --node "$(command -v node)" --source "$PWD" --data "$d" \
+(cd "$d/after" && nix build .#edwin --max-jobs 1 --cores 4 -o "$d/new")
+(cd "$d/before" && nix build --inputs-from . nixpkgs#nodejs_24 \
+  --max-jobs 1 --cores 4 -o "$d/node")
+taskset -c 10 python3 test/save-bench.py --interleave-saves --native "$d/new/bin/edwin" \
+  --node "$d/node/bin/node" --source "$d/after" --data "$d" \
   --baseline "$d/old/bin/edwin" "$d/before" "$d/before.json" \
   --output "$d/after.json" --trials 6
 ```
@@ -2153,3 +2193,9 @@ Choose an available CPU and keep `--data` on the real filesystem to
 measure. The JSON files preserve every timed observation and run settings;
 `python3 test/save-bench.py --compare "$d/before.json" "$d/after.json"`
 recomputes the gate and exits nonzero if any p95 is more than 10% slower.
+To reproduce the earlier grouped table, archive `d628d7f090` for the
+after image and omit `--interleave-saves`. Do not mix the two protocols'
+JSON. The final time-matched run used these release outputs (store hash):
+`knl4rkrai5q6xw9iibds3qxi7yrwrb1l` before,
+`6rixgx2v8z25a5sr3nf3l2c2477lvqi7` after, and Node 24.21.0
+`gxq2cd70i077rah1d4hkzc1lpq8q4pv8`.
