@@ -5,6 +5,7 @@ import { Socket } from 'node:net';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { startEdwin, type Edwin } from './headless.mts';
+import { freshFrame } from './frame-runtime.mts';
 import { makeDir, type FakeSocket, type Msg } from './edit-client.mts';
 import { Server, loadConfig, makeLog } from '../server/main.mts';
 import { Buffers, type SBuf } from '../server/buffers.mts';
@@ -28,10 +29,10 @@ function local(t: TestContext, version = 0, text = '') {
     sb.hold = null; buffers.seq.drainHeld(sb);
     await buffers.shutdown(); rmSync(dir.root, { recursive: true, force: true });
   });
-  function client(receive?: (msg: Msg) => void) {
+  function client(receive?: (msg: Msg) => void, handshake = true) {
     const socket = new Socket(); t.mock.method(socket, 'write', (raw: string | Buffer) => { if (receive) receive(JSON.parse(String(raw))); return true; });
     const c = new Client(server, socket); clients.push(c);
-    c.onHello({ t: 'hello', proto: 1, cid: 'abcd1234', device: 'büro 🎵', kind: 'frame', caps: { guardedEdit: true, writerIdentity: true } });
+    if (handshake) c.onHello({ t: 'hello', proto: 1, cid: 'abcd1234', device: 'büro 🎵', kind: 'frame', caps: { guardedEdit: true, writerIdentity: true } });
     return c;
   }
   return { sb, buffers, client, journal: () => readFileSync(join(dir.dirs.state, 'buffers', 'wire.jsonl')) };
@@ -88,6 +89,73 @@ test('cancelling a journal inspection releases its held read, not another frame 
   sb.hold = null; buffers.seq.drainHeld(sb); await turn();
   assert.equal(result(right)?.value?.version, 0); assert.equal(sb.ver, 0);
 });
+
+for (const mode of ['direct', 'gen'] as const) for (const timing of ['held', 'committed', 'failed', 'old daemon'] as const)
+  test(`journal restore outcome: ${timing} (${mode})`, { timeout: 5000 }, async t => {
+    const { sb, buffers, client, journal } = local(t, 0, 'old');
+    await buffers.seq.commit(sb, buffers.seq.applyBatch(sb, [[0, 'old', 'new']], { kind: 'server' }), null);
+    const before = journal(), { Ed: editor, EdHost } = freshFrame(mode);
+    editor.boot({ host: EdHost, served: true });
+    const keys = async (s: string) => { for (const k of editor.kbd(s).split(' ')) editor.feedKey(k, true); await editor.whenIdle(); };
+    let restore: Msg | undefined, delivered = false;
+    const received = Promise.withResolvers<Msg>();
+    const c = client(m => queueMicrotask(() => {
+      if (m.t === 'welcome' && timing === 'old daemon') delete m.caps.historyRestoreCancel;
+      if (restore && m.rid === restore.rid && (m.t === 'result' || m.t === 'error')) {
+        delivered = true;
+        if (timing === 'committed') editor.feedKey('C-g', true); // Durable, but not yet delivered.
+        received.resolve(m);
+      }
+      socket.onmessage!({ data: JSON.stringify(m) });
+    }), false);
+    const socket: FakeSocket = {
+      onopen: null, onmessage: null, onclose: null, onerror: null,
+      close() { c.onClose(); },
+      send(raw) {
+        const m = JSON.parse(raw);
+        if (m.cmd === 'buffer-history' && m.args[0].action === 'restore') restore = m;
+        c.onLine(raw, Buffer.byteLength(raw) + 1);
+      },
+    };
+    const start = editor.sync.start({ transport: () => socket }); socket.onopen!(); await start;
+    t.after(() => editor.sync.shutdown());
+    const b = await editor.sync.open(sb.id); editor.setWindowBuffer(b);
+    await keys('g H'); const side = editor.E.current;
+    await keys('n');
+    while (side.text.includes('Loading journal…') && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 1));
+    assert.match(side.text, /Version 0 ·/);
+    const shown = side.text;
+    if (timing === 'held') hold(sb);
+    const writing = Promise.withResolvers<void>(), flush = Promise.withResolvers<void>();
+    if (timing === 'failed') t.mock.method(sb.journal!, 'append', () => { writing.resolve(); return flush.promise; });
+    await keys('R');
+    if (timing === 'old daemon') {
+      assert.equal(restore, undefined, 'do not dispatch an uncancellable restore');
+      assert.match(side.text, /update.*edwind/i); assert.equal(sb.ver, 1); return;
+    }
+    assert.ok(restore);
+    if (timing === 'held') {
+      c.dispatch({ t: 'interrupt', rid: restore.rid, frame: restore.frame + 1 });
+      client().dispatch({ t: 'interrupt', rid: restore.rid, frame: restore.frame });
+      await turn(); assert.equal(delivered, false, 'only the calling frame may cancel this restore');
+      await keys('C-g'); await turn();
+      assert.equal(delivered, true, 'cancellation releases the wait before the holder finishes');
+      sb.hold = null; buffers.seq.drainHeld(sb);
+    } else if (timing === 'failed') {
+      await writing.promise; await keys('C-g'); flush.reject(new Error('disk sync failure'));
+    }
+    const reply = await received.promise; await turn();
+    if (timing === 'committed') {
+      assert.equal(sb.text, 'old'); assert.equal(b.text, 'old'); assert.equal(sb.ver, 2);
+      assert.ok(editor.E.current === b, 'a successful restore returns to its source despite the late quit');
+      assert.match(editor.E.echo, /Restored journal version 0/);
+    } else {
+      assert.equal(sb.text, 'new'); assert.equal(b.text, 'new'); assert.equal(sb.ver, 1);
+      assert.ok(journal().equals(before)); assert.equal(editor.E.current, side);
+      if (timing === 'held') { assert.equal(reply.error?.condition, 'quit'); assert.equal(side.text, shown); }
+      else assert.match(side.text, /disk sync failure/);
+    }
+  });
 
 test('12: held ordinary and guarded requests share a bounded retained-byte budget', async t => {
   const { sb, buffers, client } = local(t), a = client(), b = client();

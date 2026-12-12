@@ -991,6 +991,13 @@ D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.'
   b.modified = truthy(f); return f;
 });
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
+Ed.freshBuffer = name => {
+  const candidate = L.call('generate-new-buffer-name', [name]);
+  if (typeof candidate !== 'string' || Ed.getBuffer(candidate) || (candidate !== name &&
+      !(candidate.startsWith(name) && /^<\d+>$/.test(candidate.slice(name.length)))))
+    return signal('user-error', `Not a fresh buffer name for ${name}`);
+  return new Ed.Buffer(candidate);
+};
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
   if (b.minibuf) return false;
@@ -1193,7 +1200,16 @@ function immediateSpec(f: SchemeProcedure) {
       && !(f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi)) ? syncSpec(spec as string) : null;
 }
 function deferEditorIO(run: () => Promise<unknown>) {
-  Ed.deferCommand(async () => { await run(); }); // commandLoop reports deferred errors.
+  const frame = E.frame ?? E.implicit, { tab, sel, mini } = frame, buffer = E.current;
+  const binding = sel?.displayBinding, { file, id } = buffer, generation = Ed.inputGeneration();
+  Ed.deferCommand(async () => {
+    // A cooperative interactive spec can itself wait for keyboard input.
+    // Do not invoke it (even to read arguments) in a replacement context.
+    if ((E.frame ?? E.implicit) !== frame || frame.tab !== tab || E.sel !== sel || sel?.displayBinding !== binding ||
+        E.mini !== mini || E.current !== buffer || buffer.file !== file || buffer.id !== id || generation !== Ed.inputGeneration())
+      return signal('user-error', 'Deferred command cancelled: its source or window changed');
+    await run();
+  });
   return L.UNSPEC;
 }
 const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
@@ -1947,7 +1963,8 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const diskRevision = typeof snapshot === 'object' && snapshot && 'diskRevision' in snapshot ? snapshot.diskRevision : undefined;
     const content = snapshot && typeof snapshot === 'object' && !('rope' in snapshot || 'text' in snapshot) ? null : snapshot;
     const label = read || host.asyncFiles ? fileLabel(file) : name;
-    const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
+    const b = Ed.getBuffer(label) ? Ed.freshBuffer(label) : new Ed.Buffer(label);
+    Ed.registerBuffer(b);
     b.file = file; b.mode = Ed.modeFor(name);
     if (host.asyncFiles) b.browserRevision = revision;
     if (typeof content === 'string' || content === null) {
@@ -1960,6 +1977,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     }
     b.pt = 0;
     if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision);
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     Ed.hooks.visited?.(b, file, true);
     if (show) {
       Ed.setWindowBuffer(b);

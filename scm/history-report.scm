@@ -66,10 +66,14 @@
 (define (history--pull r stream req)
   (let ((s (hash-ref history--reports r)) (a (car req)))
     (unwind-protect
-     (guard (e (else (history--wanted! s #f) (%history-journal-error! r (error-message e))))
+     (guard (e (else (when (eq? req (history--wanted s))
+                       (history--wanted! s #f) (%history-journal-error! r (error-message e)))))
        (let* ((p (view-stream-next stream 1 4)) (row (vector-ref (vector-ref p 0) 0))
               (id (vector-ref row 0)) (d (vector-ref row 2)) (want (history--wanted s)))
-         (cond ((eq? req want)
+         (cond ((and (eq? req want) (vector-ref a 1) (not (zero? (cdr req))))
+                ;; A retried time query resolved the anchor, not its counted offset.
+                (history--wanted! s (cons (vector id #f (vector-ref a 2)) (cdr req))))
+               ((eq? req want)
                 (%history-journal-present! r stream (history--version-label row))
                 (history--shown! s (vector id #f (vector-ref a 2))) (history--wanted! s #f))
                ((and want (eq? a (car want)) (not (vector-ref a 0)))
@@ -91,13 +95,13 @@
          (set! started? #t)))
      (when (and stream (not started?)) (view-stream-close! stream) (history--running! s #f)))))
 
-(define (history--open journal?)
-  (let* ((facts (%history-capture)) (r (vector-ref facts 0)) (name (vector-ref facts 1)) (journal (vector-ref facts 2))
+(define (history--open facts journal?)
+  (let* ((r (vector-ref facts 0)) (name (vector-ref facts 1)) (journal (vector-ref facts 2))
          (tree? (not (and journal? journal))) (old (vector-ref facts 4))
          (head (if tree?
                    (format "Undo Tree: ~a\nn/p rows · [/] parent/redo · v node · d diff · R checkout · q quit~a" name (if journal " · H journal" ""))
                    (format "~a: ~a\nn/p older/newer · v version · t time · G latest · d diff · R restore · q quit" journal name))))
-    (if (and old (eq? tree? (history--tree? (hash-ref history--reports old)))) (%history-focus! old)
+    (if (and old (eq? tree? (history--tree? (hash-ref history--reports old)))) (%history-focus! r)
         (let* ((pos (and tree? (%history-index r)))
                (s (history--report r head tree? (and pos (vector-ref pos 1)) -1 #() #f #f #f #f)))
           (hash-table-set! history--reports r s)
@@ -105,10 +109,10 @@
               (history--open-journal s (if (vector-ref facts 3) "w filter by writer · U undo newest edit by selected writer" "")))))) #f)
 (define-command (undo-tree-visualize)
   "Browse this buffer's branching undo tree in a read-only side window."
-  (%call-with-editor-io-or-defer history--open #f))
+  (%call-with-editor-io-or-defer history--open (%history-capture) #f))
 (define-command (buffer-history)
   "Browse the retained journal when the buffer's owner keeps one, or this session's branching undo tree otherwise."
-  (%call-with-editor-io-or-defer history--open #t))
+  (%call-with-editor-io-or-defer history--open (%history-capture) #t))
 (define (history--step n)
   (let ((s (history--current)))
     (unless (zero? n)

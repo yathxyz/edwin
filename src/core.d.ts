@@ -1574,7 +1574,7 @@ interface EdHistoryOwner {
   title: string;
   valid?(): boolean;
   inspect(request: EdHistoryInspect, cancel?: EdPromptCancel): Promise<EdRetainedVersion>;
-  restore(version: EdRetainedVersion, abort?: { readonly aborted: boolean }): Promise<void>;
+  restore(version: EdRetainedVersion, cancel?: EdPromptCancel): Promise<void>;
   writerLabel(by: unknown): string;
   writers?(): string[];
   undoWriter?(writer: string, preview?: EdRetainedVersion): { version: number; partial: boolean } | null;
@@ -1839,6 +1839,8 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  /* Allocate, but do not register, a buffer with a checked fresh display name. */
+  freshBuffer(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
   makeExcerptList(name: string, pieces: EdExcerptPiece[]): EdBuffer;
   makeTanglePreview(note: EdBuffer, base: string, target: string): EdBuffer;
@@ -2495,6 +2497,8 @@ type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string;
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
+  /* Bounded regular-file read. With EXPECTED, check the opened handle; revision and diskStamp
+     in a successful snapshot must describe the file that supplied its bytes. */
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */

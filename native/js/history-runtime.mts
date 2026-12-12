@@ -323,13 +323,16 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
         if (s.ver !== latest || s.incarnation !== incarnation) throw stale();
         return { version: selected, latest, oldest, ...stamp, text, incarnation };
       },
-      async restore(hit, abort) {
+      async restore(hit, cancel) {
         current(b, s);
         Ed.checkRO(b);
         if (s.ver !== hit.latest || s.incarnation !== hit.incarnation) throw stale();
-        const editorVer = b.ver, text = await s.history.text(hit.version, hit.latest, s.head);
+        const check = () => { if (cancel?.cancelled) L.quit(true); };
+        check();
+        const editorVer = b.ver, text = await s.history.text(hit.version, hit.latest, s.head, check);
         current(b, s);
-        if (s.ver !== hit.latest || b.ver !== editorVer || abort?.aborted || b.restriction || b.excerpt || b.excerptList) throw stale();
+        check();
+        if (s.ver !== hit.latest || b.ver !== editorVer || b.restriction || b.excerpt || b.excerptList) throw stale();
         edit(b, () => { Ed.applyLineDiff(b, text, 'local'); });
       },
       undoWriter(writer, preview) {

@@ -70,6 +70,22 @@ test('history previews durable text; restore is selective, append-only and guard
     const target = await inspect(a, BUF, { offset: -99 });
     assert.deepEqual(target, { ...genesis, latest: 2 }, 'positions clamp at the base');
     const file = journal(dir), prefix = fs.readFileSync(file, 'utf8');
+    // One socket read admits the Scheme holder and our restore before either can finish.
+    // The holder only reads; releasing it cannot invalidate the restore by advancing the version.
+    const holder = a.newRid(), restoring = a.newRid(), listing = a.newRid();
+    a.sock.write([
+      { t: 'call', rid: holder, frame: 1, form: '(buffer-string)', buf: BUF },
+      { t: 'call', rid: restoring, frame: 1, cmd: 'buffer-history', buf: BUF, args: [restoreRequest(target)] },
+      { t: 'call', rid: listing, frame: 1, cmd: 'thread-list' },
+      { t: 'interrupt', rid: restoring, frame: 1 },
+    ].map(m => JSON.stringify(m) + '\n').join(''));
+    const threads = await a.next(m => m.rid === listing);
+    assert.deepEqual(threads.value.find((row: { rid: string }) => row.rid === holder)?.held, [BUF]);
+    await a.next(m => m.rid === holder);
+    const cancelled = await a.next(m => m.rid === restoring);
+    assert.equal(cancelled.error?.condition, 'quit', JSON.stringify(cancelled));
+    assert.deepEqual(await inspect(a, BUF), two);
+    assert.equal(fs.readFileSync(file, 'utf8'), prefix, 'cancellation did not append a restore');
     const restores = await Promise.all([command(a, BUF, restoreRequest(target)), command(b, BUF, restoreRequest(target))]);
     assert.equal(restores.filter(r => r.code === 'stale_base').length, 1);
     assert.deepEqual(restores.find(r => r.t === 'result')?.value, { version: 3 });

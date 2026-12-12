@@ -49,6 +49,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown, 
   };
   // An uncommitted version can disappear on a write failure. Do not hand it out as a cursor or
   // let a restore race it. A thread may also have unsequenced edits in the live rope while held.
+  signal?.throwIfAborted();
   for (let pending; sb.hold || (pending = history.entries.get(sb.ver)?.pending);) {
     if (sb.hold) await seq.waitHeld(sb, client, 0, signal);
     else {
@@ -91,6 +92,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown, 
   if (JSON.stringify({ t: 'edits', buf: sb.id, ver: latest + 1, by, ops, undo }).length > CLIENT_QUEUE_CAP - 32) {
     throw new ProtoError('too_large', 'The restore diff is too large for a single edits batch');
   }
+  signal?.throwIfAborted(); // After applying the batch, finish the journal write and return its real outcome.
   const entry = seq.applySourceBatch(sb, ops, by, { cid: client.cid, undo }, grant);
   await seq.commit(sb, entry, null);
   return { version: entry.ver };

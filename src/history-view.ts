@@ -53,10 +53,10 @@ interface View {
   previewVer: number;
   first: number;
   ids: number[];
-  rank: number;
+  placing?: boolean;
   shown?: number | EdRetainedVersion;
   request?: object;
-  busy?: { aborted: boolean };
+  busy?: () => void;
   journalRead?: Issued;
   replaying?: boolean;
   stop?: () => void;
@@ -77,7 +77,7 @@ Ed.sync?.on('state', state => {
     online = false; connection++;
     for (const v of views) {
       cancelDiff(v); v.stop?.(); v.stop = undefined; v.request = undefined;
-      if (v.busy) v.busy.aborted = true;
+      v.busy?.();
     }
   }
 });
@@ -95,16 +95,23 @@ function sameRoute(r: Route) {
       !b.sync.opening && !b.sync.snap && Ed.sync.buffers.get(r.id as string) === b))
     && (!r.tree || (r.tree.valid() && b.ver === r.ver));
 }
+const reportBuffers = new WeakMap<EdBuffer, { name: string; mode: string }>();
+function owned(b: EdBuffer, ver: number) {
+  const receipt = reportBuffers.get(b);
+  return receipt?.name === b.name && receipt.mode === b.mode && b.ver === ver && b.readOnly &&
+    !b.modified && !b.file && !b.shared && !b.sync && widened(b);
+}
+const ownedSide = (v: View) => owned(v.side, v.sideVer);
+const ownedPreview = (v: View) => owned(v.preview, v.previewVer);
 function intact(v: View) {
-  return alive(v) && sameRoute(v.route) && v.side.ver === v.sideVer && v.preview.ver === v.previewVer &&
-    !v.side.restriction && !v.preview.restriction;
+  return alive(v) && sameRoute(v.route) && ownedSide(v) && ownedPreview(v);
 }
 function checked(raw: SchemeValue): Route {
   if (Ed.proc?.replaying() || globalThis.EdCursors?.replaying()) return fail('Cannot use a history report during replay');
   if (!(raw instanceof Route) || raw.frame !== frame() || !(raw.view ? intact(raw.view) : sameRoute(raw)))
     return fail('History source or report changed; reopen history');
   if (!raw.view && (raw.frame.tab !== raw.tab || E.current !== raw.origin || E.sel !== raw.win ||
-      raw.win.buffer !== raw.origin || (raw.old && !alive(raw.old)))) return fail('History window changed while reading');
+      raw.win.buffer !== raw.origin || (raw.old && !intact(raw.old)))) return fail('History window changed while reading');
   return raw;
 }
 interface Issued { route: Route; first: number; ids: number[]; generation?: object; hit?: EdRetainedVersion }
@@ -185,10 +192,18 @@ Ed.historyView = (spec, b) => {
 };
 
 function alive(v: View) {
-  if (!views.has(v) || !liveFrame(v.frame) || !E.buffers.includes(v.source)) return false;
+  if (!views.has(v) || !liveFrame(v.frame) || !Ed.bufferLive(v.source) || !Ed.bufferLive(v.side) || !Ed.bufferLive(v.preview)) return false;
   if (!v.frame.tabs.includes(v.tab)) return false;
   const ws = Ed.leaves(v.tab.wroot);
   return ws.includes(v.sideWin) && v.sideWin.buffer === v.side && ws.includes(v.sourceWin) && v.sourceWin.buffer === v.preview;
+}
+
+function discard(b: EdBuffer, ver: number) {
+  if (!owned(b, ver)) return;
+  if (Ed.bufferLive(b)) L.call('kill-buffer', [b]);
+  // Saved configurations may still hold the old object. Never wipe a buffer
+  // which survived kill-buffer or was repurposed by its hooks.
+  if (!Ed.bufferLive(b) && owned(b, ver)) { b.rope.reset(''); Ed.clearEditLog(b); Ed.clearUndo(b); }
 }
 
 function close(v: View, focus = false) {
@@ -199,7 +214,7 @@ function close(v: View, focus = false) {
   v.route.closed = true; v.route.tree = undefined; v.route.view = undefined;
   v.request = undefined; v.shown = undefined; v.ids = [];
   v.stop?.(); v.stop = undefined;
-  if (v.busy) v.busy.aborted = true;
+  v.busy?.();
   if (liveFrame(v.frame) && v.frame.tab === v.tab) {
     const current = E.current, active = v.frame === frame();
     try {
@@ -218,29 +233,30 @@ function close(v: View, focus = false) {
       });
     } finally { if (!active) E.current = current; }
   }
-  for (const b of [v.side, v.preview]) {
-    if (E.buffers.includes(b)) L.call('kill-buffer', [b]);
-    // Winner's saved configurations can still reference the buffers. Do not let them pin a preview.
-    b.rope.reset(''); Ed.clearEditLog(b); Ed.clearUndo(b);
-  }
+  discard(v.side, v.sideVer); discard(v.preview, v.previewVer);
   Ed.scheduleRender();
 }
 
-function sweep() { for (const v of views) if (!alive(v)) close(v); }
+function sweep() { for (const v of views) if (!v.placing && !alive(v)) close(v); }
 D('%history-view-sweep', '', 'Discard history views which no longer have their two windows.', () => { sweep(); return false; });
 for (const hook of ['window-configuration-change-hook', 'buffer-list-update-hook']) L.addHook(hook, intern('%history-view-sweep'));
 Ed.onFrameEvent(e => { if (e.type === 'blur' && views.size) sweep(); });
 
-function generated(b: EdBuffer, text: string) {
-  b.text = text; b.modified = false;
-  Ed.clearUndo(b);
+function generated(b: EdBuffer, text: string, start?: number, length = 0) {
+  const saved = E.inhibitModHooks;
+  E.inhibitModHooks = true; // Hooks must not shift a row while the host is binding its identity.
+  try { if (start === undefined) b.text = text; else Ed.editText(b, start, length, text); }
+  finally { E.inhibitModHooks = saved; }
+  b.modified = false; Ed.clearUndo(b);
   // A generated display has no consumers of its discarded versions; caches can rebuild on a miss.
   Ed.clearEditLog(b);
 }
 
-function temp(name: string, mode: string) {
-  const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
+function temp(name: string, mode: string, text: string) {
+  const b = Ed.freshBuffer(name);
   b.mode = mode; b.readOnly = true; b.evilState = 'motion';
+  b.rope.reset(text); // Detached: no readers, log or undo history yet.
+  reportBuffers.set(b, { name: b.name, mode });
   return b;
 }
 
@@ -249,8 +265,7 @@ function status(v: View, text: string) {
   text = line(text);
   if (text === v.status) return;
   const p = Ed.lineStartB(v.side, 3);
-  Ed.editText(v.side, p, v.status.length, text);
-  Ed.clearUndo(v.side); Ed.clearEditLog(v.side);
+  generated(v.side, text, p, v.status.length);
   v.sideVer = v.side.ver;
   v.status = text;
 }
@@ -487,9 +502,11 @@ function present(v: View, text: string) {
 
 function journalOwner(b: EdBuffer): EdHistoryOwner | null {
   if (!b.shared) return Ed.hooks.retainedHistory?.(b) ?? null;
+  const caller = E.frame;
   const rpc = async (request: unknown, cancel?: EdPromptCancel) => {
-    const reply = await Ed.sync.call({ cmd: 'buffer-history', buf: b.id as string, args: [request], cancel });
+    const reply = await Ed.sync.call({ cmd: 'buffer-history', buf: b.id as string, args: [request], frame: caller, cancel });
     if (!b.shared || Ed.sync.state !== 'online' || Ed.sync.buffers.get(b.id as string) !== b) fail('Journal source disconnected');
+    if (reply.error?.condition === 'quit') L.quit(true);
     if (reply.error) throw new Error(reply.error.report);
     return reply.value;
   };
@@ -497,10 +514,10 @@ function journalOwner(b: EdBuffer): EdHistoryOwner | null {
     title: 'Daemon Journal',
     writerLabel: by => Ed.sync.writerLabel(by),
     async inspect(request, cancel) { return await rpc({ action: 'inspect', ...request }, cancel) as EdRetainedVersion; },
-    async restore({ version, latest, incarnation }) {
+    async restore({ version, latest, incarnation }, cancel) {
       if (b.inflight || b.queue?.length) fail('Wait for the source buffer’s edits to reach edwind');
       if (b.sver !== latest) fail('The journal has advanced; re-inspect before restoring');
-      await rpc({ action: 'restore', version, latest, incarnation });
+      await rpc({ action: 'restore', version, latest, incarnation }, cancel);
     },
   };
 }
@@ -520,24 +537,62 @@ function active(raw: SchemeValue) {
   const v = current();
   return v === installed(raw) ? v : fail('History selection changed');
 }
-function install(r: Route) {
-  if (r.view) return active(r);
-  if (r.old) { close(r.old, true); r.old = undefined; }
-  const w = E.sel!, b = r.source, sourceStart = w.start, opening = b.text;
-  if (w.buffer !== b || !widened(b)) return fail('History source window changed');
-  const sideWin = Ed.splitWindow(w, 'right'); sideWin.popup = true;
-  const side = temp(' *History*', !r.tree && r.journal?.writers ? LOCAL_SIDE_MODE : SIDE_MODE);
-  const preview = temp(' *History Preview*', PREVIEW_MODE);
-  Ed.setWindowBuffer(side, sideWin); Ed.selectWindow(sideWin); Ed.setWindowBuffer(preview, w);
+function restoreWindow(w: EdWindow) {
+  const { buffer, start, prev } = w, point = w === E.sel ? buffer.pt : w.pt;
+  return () => {
+    if (w.buffer !== buffer) Ed.setWindowBuffer(buffer, w);
+    w.pt = point; if (E.sel === w) buffer.pt = point;
+    w.start = start; w.prev = prev;
+  };
+}
+function install(r: Route, stream: SchemeValue, p: Issued, text: string, label: string) {
+  const old = r.old, w = old?.sourceWin ?? r.win, b = r.source;
+  const { first, ids, hit } = p;
+  const side = temp(' *History*', !r.tree && r.journal?.writers ? LOCAL_SIDE_MODE : SIDE_MODE, text);
+  const preview = temp(' *History Preview*', PREVIEW_MODE, hit?.text ?? '');
+  // Name generation runs replaceable Scheme. Recheck both reservations and
+  // the capture after it, before moving a window or retiring the old report.
+  checked(r);
+  Ed.viewStreams.check(stream);
+  if (r.view || b.ver !== r.ver) return fail('History changed while opening');
+  if (Ed.getBuffer(side.name) || Ed.getBuffer(preview.name)) return fail('History buffer name no longer fresh');
+  if (w.dedicated || old?.sideWin.dedicated) return fail('Cannot display history in a dedicated window');
+  const opening = b.text, sourceStart = old?.sourceStart ?? w.start;
+  const rollbackSource = restoreWindow(w), rollbackSide = old && restoreWindow(old.sideWin);
+  const sideWin = old?.sideWin ?? Ed.splitWindow(w, 'right');
+  if (!old) sideWin.popup = true;
+  if (hit) { side.pt = Ed.lineStartB(side, 3); preview.pt = Math.min(b.pt, preview.rope.length); }
+  Ed.registerBuffer(side); Ed.registerBuffer(preview);
+  if (old) old.placing = true;
+  try {
+    Ed.setWindowBuffer(side, sideWin); Ed.selectWindow(sideWin); Ed.setWindowBuffer(preview, w);
+    if (r.view || !sameRoute(r) || b.ver !== r.ver || w.buffer !== preview || sideWin.buffer !== side ||
+        E.sel !== sideWin || E.current !== side || !owned(side, 0) || !owned(preview, 0))
+      fail('History source or report changed during placement');
+    if (hit) w.start = Math.min(sourceStart, preview.rope.length);
+  } catch (error) {
+    if (rollbackSide) rollbackSide(); else Ed.deleteWindow(sideWin, false);
+    rollbackSource(); Ed.selectWindow(r.win, true);
+    discard(side, 0); discard(preview, 0);
+    throw error;
+  } finally { if (old) old.placing = false; }
   const v: View = { route: r, frame: r.frame, tab: r.tab, source: b, sourceWin: w, sourceStart, side, sideWin,
-    preview, opening, selected: null, diff: false, diffReady: false, status: '', sideVer: side.ver,
-    previewVer: preview.ver, ids: [], first: 0, rank: 0 };
+    preview, opening, shown: hit, selected: hit?.text ?? null, diff: false, diffReady: false, status: label,
+    sideVer: side.ver, previewVer: preview.ver, ids, first };
   views.add(v); ofBuffer.set(side, v); ofBuffer.set(preview, v); r.view = v;
-  return v;
+  if (old) { r.old = undefined; close(old); }
+  Ed.scheduleRender();
 }
 function selectedRank(v: View) {
-  const p = v.frame.sel === v.sideWin ? v.side.pt : v.sideWin.pt, row = Ed.lineNoB(v.side, p) - 5;
-  return row >= 0 && row < v.ids.length ? v.first + row : v.rank;
+  if (v.frame.sel !== v.sideWin) return fail('Select a history row');
+  const row = Ed.lineNoB(v.side, v.side.pt) - 5;
+  return row >= 0 && row < v.ids.length ? v.first + row : fail('Point is not on an undo node row');
+}
+function compareId(v: View) {
+  if (v.route.tree) return v.ids[selectedRank(v) - v.first];
+  if (v.request || typeof v.shown !== 'object' || Ed.lineNoB(v.side, v.side.pt) !== 3 ||
+      Number(/^Version (\d+) ·/.exec(v.status)?.[1]) !== v.shown.version) return fail('Point is not on the inspected journal version row');
+  return v.shown.version;
 }
 function safeText(value: SchemeValue, max: number) {
   return typeof value === 'string' && value.length <= max ? value : fail('Invalid history presentation');
@@ -551,7 +606,10 @@ D('%history-capture', '', 'Capture the current source, its window and its retain
     r.old?.route ?? false];
 });
 D('%history-current', '', 'The history route in the selected window only.', () => current().route);
-D('%history-focus!', 'ROUTE', 'Select the controls in a live history view.', ([r]) => { Ed.selectWindow(active(r).sideWin); return false; });
+D('%history-focus!', 'CAPTURE', 'Refocus only the report at the captured origin.', ([raw]) => {
+  const old = checked(raw).old ?? fail('History view changed');
+  Ed.selectWindow(active(old.route).sideWin); return false;
+});
 D('%history-index', 'ROUTE', 'Pin the retained preorder index and its opening node; read only rank and size.', ([raw]) => {
   const r = checked(raw);
   if (r.view || r.ver !== r.source.ver) return fail('Undo tree changed while opening');
@@ -574,7 +632,8 @@ D('%history-publish!', 'ROUTE STREAM HEADER STATUS RANGE LINES', 'Bind lines to 
   const r = checked(raw);
   if (r.view && active(raw).busy) return fail('History update in progress');
   const top = safeText(header, 8192), statusLine = line(safeText(label, 8192)), detail = line(safeText(range, 8192));
-  if (top.split('\n').length !== 2 || !Array.isArray(lines) || lines.length > PAGE) return fail('Invalid report header or page');
+  if (top.split('\n').length !== 2 || (r.tree && !detail) || !Array.isArray(lines) || lines.length > PAGE)
+    return fail('Invalid report header, range or page');
   const p = issued.get(Ed.viewStreams.check(stream));
   if (!p || p.route !== r || (r.tree ? p.ids.length !== Math.min(PAGE, r.tree.size - p.first) || p.ids.length !== lines.length :
       !r.journal || r.view || lines.length !== 0 || !p.hit || r.source.ver !== r.ver ||
@@ -583,13 +642,13 @@ D('%history-publish!', 'ROUTE STREAM HEADER STATUS RANGE LINES', 'Bind lines to 
     const text = safeText(lines[i], 256);
     if (text !== line(text) || Number(/^[* ] +#([0-9]+) /.exec(text)?.[1]) !== p.ids[i]) return fail('Row no longer matches the issued node');
   }
-  // Switching away from an old report can retire its stream as the owner
-  // buffer dies. Hold only the already-verified snapshot for this publication.
-  const { ids, hit } = p, v = install(r);
-  v.first = p.first; v.ids = ids;
-  generated(v.side, `${top}\n${statusLine}\n${detail ? detail + '\n' : ''}${lines.length ? lines.join('\n') + '\n' : ''}`);
-  v.status = statusLine; v.sideVer = v.side.ver;
-  if (hit) { v.shown = hit; v.selected = hit.text; showPreview(v, hit.text, true); }
+  const text = `${top}\n${statusLine}\n${detail ? detail + '\n' : ''}${lines.length ? lines.join('\n') + '\n' : ''}`;
+  if (!r.view) install(r, stream, p, text, statusLine);
+  else {
+    const v = r.view;
+    generated(v.side, text);
+    v.first = p.first; v.ids = p.ids; v.status = statusLine; v.sideVer = v.side.ver;
+  }
   return false;
 });
 interface TreeRequest { id: number; label: string }
@@ -599,7 +658,7 @@ function choose(v: View, rank: number, label: string, loading: string) {
   if (id === undefined) return fail('Node is not on the published page');
   if (Number(/^Node #(\d+) ·/.exec(label)?.[1]) !== id) return fail('Node label does not match the published row');
   const point = Ed.lineStartB(v.side, rank - v.first + 5);
-  v.rank = rank; v.sideWin.pt = point;
+  v.sideWin.pt = point;
   if (v.frame.sel === v.sideWin) v.side.pt = point;
   const initial = v.shown === undefined && id === v.route.tree!.current;
   if (initial || id === v.shown) {
@@ -689,15 +748,14 @@ compare.gen = function* ([raw]) {
   if (!L.S.canSuspendHere()) return compare([raw]) as SchemeValue;
   const v = active(raw), r = v.route;
   if (v.frame.sel !== v.sideWin) return fail('Select a history row to compare');
-  const rank = selectedRank(v), id = v.ids[rank - v.first], hit = v.shown;
-  if (!r.tree && (!hit || typeof hit !== 'object' || v.request)) return fail('Wait for a journal preview before comparing');
+  const id = compareId(v), hit = v.shown;
   L.S.threadState!.viewFrame = v.frame;
   const text = r.tree ? hit === id && v.selected !== null ? v.selected :
     (yield new L.S.Block(EdHistory.text(v.source, id), 'history text')) as string : (hit as EdRetainedVersion).text;
   let cancelled = false;
   const validate = () => {
-    if (cancelled || active(raw) !== v || v.frame.sel !== v.sideWin || rank !== selectedRank(v) ||
-        (!r.tree && (v.shown !== hit || v.request))) fail('History selection changed while comparing');
+    if (cancelled || active(raw) !== v || v.frame.sel !== v.sideWin || id !== compareId(v) ||
+        (!r.tree && v.shown !== hit)) fail('History selection changed while comparing');
   };
   validate();
   try {
@@ -720,23 +778,29 @@ D('%history-apply!', 'ROUTE ACTION', 'Apply only the previewed private node or r
     return false;
   }
   if (action !== intern('restore')) return fail('Unknown history action');
-  const busy = { aborted: false }; v.busy = busy;
-  status(v, typeof hit === 'number' ? `Checking out node #${hit}…` : `Restoring journal version ${hit.version}…`);
-  const abort = { get aborted() { return busy.aborted || !alive(v) || !widened(v.source) || v.source.file !== r.file ||
-    v.source.id !== r.id || v.source.shared !== r.shared || v.source.meta?.fileIdentity !== r.fileIdentity ||
-    v.source.sync !== r.sync || v.source.sync?.incarnation !== r.incarnation || connection !== r.epoch ||
-    v.side.ver !== v.sideVer || v.preview.ver !== v.previewVer || !!v.side.restriction || !!v.preview.restriction; } };
-  const off = Ed.onForegroundQuit(() => { busy.aborted = true; return true; }, v.frame);
+  const previous = v.status;
+  let stopped = false;
+  const displayOK = () => alive(v) && ownedSide(v) && ownedPreview(v) &&
+    v.side.ver === v.sideVer && v.preview.ver === v.previewVer && !v.side.restriction && !v.preview.restriction;
+  const valid = () => displayOK() && widened(v.source) && v.source.file === r.file &&
+    v.source.id === r.id && v.source.shared === r.shared && v.source.meta?.fileIdentity === r.fileIdentity &&
+    v.source.sync === r.sync && v.source.sync?.incarnation === r.incarnation && connection === r.epoch;
+  const cancel: EdPromptCancel = { get cancelled() { return stopped || !valid(); }, onCancel: null };
+  const stop = v.busy = () => { if (!stopped) { stopped = true; cancel.onCancel?.(); } };
+  const off = Ed.onForegroundQuit(() => { stop(); return true; }, v.frame);
+  const pending = typeof hit === 'number' ? `Checking out node #${hit}…` : `Restoring journal version ${hit.version}…`;
+  // Cancellation is a request, not the result: only the backend knows whether it crossed the commit point.
   void (async () => {
     try {
-      if (typeof hit === 'number') await EdHistory.checkout(v.source, hit, abort);
-      else await r.journal!.restore(hit, abort);
-      if (!abort.aborted) {
-        close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
-        if (typeof hit !== 'number' && frame() === v.frame) Ed.message(`Restored journal version ${hit.version}`);
-      }
-    } catch (err) { if (!abort.aborted) status(v, errorMessage(err)); }
-    finally { off(); v.busy = undefined; }
+      status(v, pending);
+      if (typeof hit === 'number') await EdHistory.checkout(v.source, hit, { get aborted() { return cancel.cancelled; } });
+      else await r.journal!.restore(hit, cancel);
+      if (valid()) close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
+      if (typeof hit !== 'number' && liveFrame(v.frame))
+        Ed.withFrame(v.frame, () => Ed.message(`Restored journal version ${hit.version}`));
+    } catch (err) {
+      if (displayOK()) status(v, stopped && L.isQuit(err) ? previous : errorMessage(err));
+    } finally { off(); v.busy = undefined; }
   })();
   return false;
 });

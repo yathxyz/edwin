@@ -283,7 +283,7 @@ function connect() {
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true,
-      tangleReview: true, historyReadCancel: true,
+      tangleReview: true, historyReadCancel: true, historyRestoreCancel: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -1231,7 +1231,10 @@ async function checkoutShared(b: SyncBuffer, id: number, abort?: { readonly abor
   const { sock, state } = sync, { sver, id: buf } = b, { historyEpoch } = s;
   let expected = tree.current, version = b.ver, applied = 0;
   const check = () => {
-    if (abort?.aborted) signal('user-error', applied ? 'Checkout canceled after applying part of the route' : 'Checkout canceled');
+    if (abort?.aborted) {
+      if (applied) signal('user-error', 'Checkout canceled after applying part of the route');
+      signal('quit', 'Checkout canceled');
+    }
     checkGuardedHistoryIdle(b);
     if (!b.shared || b.id !== buf || sync.sock !== sock || sync.state !== state || sync.closing || sync.epochChanged ||
         s.opening || s.tree !== tree || s.historyEpoch !== historyEpoch || tree.current !== expected || b.ver !== version ||
@@ -1543,14 +1546,20 @@ function pinTangle(frame: EdFrame | null): TangleLease | undefined {
       !b.inflight && !b.queue.length && b.sync.replicaVer === ver);
 }
 function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tangle, cancel }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
-  if (cancel?.cancelled) return Promise.resolve({ error: { condition: 'quit', report: 'Journal inspection cancelled' } });
+  if (cancel?.cancelled) return Promise.resolve({ error: { condition: 'quit', report: 'Journal request cancelled' } });
   if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
     const local = H.localBoard?.(cmd, args ?? []);
     if (local) return local;
   }
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
-  if (cancel && cmd === 'buffer-history' && sync.welcome?.caps.historyReadCancel !== true)
-    return Promise.resolve({ error: { condition: 'user-error', report: 'Update edwind to browse its journal with cancellable reads' } });
+  if (cancel && cmd === 'buffer-history') {
+    const request = args?.[0], caps = sync.welcome?.caps;
+    if (request && typeof request === 'object' && 'action' in request && request.action === 'restore') {
+      if (caps?.historyRestoreCancel !== true)
+        return Promise.resolve({ error: { condition: 'user-error', report: 'Update edwind to restore journal versions with cancellation' } });
+    } else if (caps?.historyReadCancel !== true)
+      return Promise.resolve({ error: { condition: 'user-error', report: 'Update edwind to browse its journal with cancellable reads' } });
+  }
   if (cmd === 'babel-tangle' && sync.welcome?.caps.tangleReview !== true)
     return Promise.resolve({ error: { condition: 'user-error', report: 'This edwind cannot review export targets; update it before tangling' } });
   const rid = requestId ?? live?.rid ?? newRid();
