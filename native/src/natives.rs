@@ -1026,6 +1026,8 @@ type FileReplies = mpsc::Sender<(u32, FileReply)>;
 
 fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
     let (requests, work) = mpsc::channel::<FileRequest>();
+    #[cfg(unix)]
+    let wake = sys::file_reply_waker();
     std::thread::Builder::new().name(name.into()).spawn(move || {
         while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
             if cancelled.load(Ordering::Relaxed) {
@@ -1041,6 +1043,8 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 };
                 if let Some(event) = completion {
                     let _ = reply.send((id, event));
+                    #[cfg(unix)]
+                    wake();
                 }
                 continue;
             }
@@ -1077,6 +1081,8 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                     let _ = reply.send((id, FileReply::InventoryDone(result.map_err(|e| sys_msg(&e)))));
                 }
             }
+            #[cfg(unix)]
+            wake();
         }
     })?;
     Ok(requests)
@@ -1527,6 +1533,29 @@ mod file_io_tests {
             .unwrap();
         assert_eq!(read_preview_handle(opened), None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_file_read_wakes_an_idle_native_frame() {
+        use std::{collections::HashSet, io, time::Duration};
+        let prior: HashSet<_> = sys::poll_fds().into_iter().map(|(fd, _)| fd).collect();
+        let (reply, result) = mpsc::channel();
+        let worker = file_worker("edwin-test-file-wake", reply).unwrap();
+        let mut fds: Vec<_> = sys::poll_fds().into_iter().filter(|(fd, _)| !prior.contains(fd))
+            .map(|(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
+        worker.send(FileRequest { id: 1, work: FileWork::Regular(std::env::current_exe().unwrap(), 1, None),
+            cancelled: Arc::new(AtomicBool::new(false)) }).unwrap();
+        // A capped read fails but must still wake the sleeping frame to report it.
+        // Poll only this reader's descriptors: unrelated SIGCHLDs cannot pass the test.
+        let poll = |fds: &mut Vec<libc::pollfd>, ms| loop {
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
+            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { break n; }
+        };
+        assert!(poll(&mut fds, 500) > 0, "file reply did not wake the frame");
+        assert!(matches!(result.recv_timeout(Duration::ZERO), Ok((1, FileReply::Regular(Err(_))))));
+        sys::wait(0);
+        assert_eq!(poll(&mut fds, 0), 0, "an idle frame would spin after reading its reply");
     }
 
     #[test]

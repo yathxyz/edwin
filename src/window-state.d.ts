@@ -42,7 +42,8 @@ interface EdApi {
     finishRemoval(f: EdFrameState, removed: EdTab[], closeIndex: number | null, replacing: boolean): void;
     requireIdle(f: EdFrameState): void;
     historyCommit(receipt: SchemeValue, token: SchemeValue, frame: EdFrameState, activeTabPlan: SchemeValue): () => void;
-    newGenerated(name: string, text?: string): { buffer: EdBuffer; release(failed?: boolean): void };
+    newGenerated(name: string, text?: string, snapshot?: boolean): { buffer: EdBuffer; release(failed?: boolean): void };
+    checkSnapshot(b: EdBuffer): void;
     updateGenerated(b: EdBuffer, text: string): void;
     collectGenerated(): void;
     openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void): EdTab;

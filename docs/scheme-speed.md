@@ -2105,3 +2105,55 @@ to the path printed by `python3 tools/native-worktree-fixture.py "$EDWIN_VC_FAMI
 Export those three variables and `EDWIN_LOG`, use an isolated home, and run
 `edwin -nw -f native-worktree-bench` on a PTY. The log contains individual
 samples, child commands and the publication, paint and eligibility clocks.
+
+### Native terminal: Scheme comparison and hunk commands
+
+Same Linux native PTY and clocks as above. Before = `26f1b3d` (step 1).
+Each fixture ran before/after, then after/before, four warmups and 21 measured
+executions per image each time. The table pools all 42 samples per cell;
+p95 is nearest rank. “Paint” ends when the terminal flushes the correct panes
+or updated status. “Eligible” includes the command and any pending view
+verification. The two clocks need not finish in that order. Children are
+Git or JJ children per command; the counts did not change.
+
+| Action | Paint p95 ms, before → after | Eligible p95 ms, before → after | Children |
+|---|---:|---:|---:|
+| Status open, 160 modified files | 61.7 → 45.6 | 85.3 → 62.7 | 13 |
+| Git status `D` (HEAD) | 39.1 → 38.9 | 39.1 → 38.8 | 9 |
+| Git status `C-c i` (index) | 27.9 → 27.3 | 27.8 → 27.3 | 6 |
+| Git revision row `D` | 39.0 → 32.1 | 38.9 → 32.1 | 9 |
+| Git `diff-file-revision` | 28.1 → 38.7 | 28.0 → 38.7 | 9 |
+| `diff-file-index` | 19.8 → 29.3 | 19.8 → 29.2 | 6 |
+| Git conflict row `D` | 10.3 → 3.3 | 7.4 → 3.2 | 0 |
+| Git conflict row `C-c c` | 6.3 → 4.5 | 6.3 → 4.5 | 0 |
+| Git `diff-file-conflict` | 1.8 → 4.1 | 1.5 → 4.1 | 0 |
+| JJ working-copy row `D` (first parent) | 52.0 → 57.7 | 51.9 → 57.6 | 4 |
+| JJ historical change row `D` | 55.9 → 49.8 | 55.9 → 49.8 | 4 |
+| JJ `diff-file-revision` | 41.8 → 41.7 | 41.7 → 41.7 | 3 |
+| JJ conflict row `D` | 17.9 → 17.6 | 17.9 → 17.5 | 1 |
+| JJ conflict row `C-c c` | 17.5 → 20.3 | 17.5 → 20.2 | 1 |
+| JJ `diff-file-conflict` | 2.8 → 4.9 | 1.6 → 4.8 | 0 |
+| Stage one of two hunks | 130.7 → 130.6 | 147.1 → 142.1 | 35 |
+| Unstage that hunk | 139.1 → 117.9 | 154.0 → 135.4 | 34 |
+
+`git-compare`, `git-conflict`, `jj-compare` and `jj-conflict` are additional
+benchmark families. Opens must show the exact immutable pane text and the
+original writable target. Closing must restore the original tab and window.
+Explicit Git revision/index opens cost an additional 10.6/9.5 ms p95 in
+this run; they now pin the issuing repository and file and check their stream
+and generated panes through publication. No extra Git child.
+
+For `apply`, the meter sends `y` through device input only after seeing the
+question flushed to the terminal. The table excludes the wait for the user,
+not the time to ask: question p95 was **1.3 ms** for stage and **1.8 ms** for
+unstage. Time from answer to repainted status was **129.8/117.1 ms**. Use
+`EDWIN_VC_HUNK_PROMPT=legacy-none` only for the promptless before image.
+Independent reads check index membership, mode, blob and unchanged worktree
+bytes. These are shared-machine wall times: the step-1 stage binary previously
+measured 87.2 ms and measured 130.7 ms in this comparison.
+
+Native Unix file-worker completions used to wait for the next 4 ms poll;
+several dependent checked reads could each incur that delay. Replies now
+wake the native event loop. With only this change, the 21-sample status p95
+went from **52.6 to 22.9 ms**, 13 Git children in both images. The paired
+table above measures the whole change, not the isolated wakeup.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the scale fixture from test/worktree-commands-bench.mts; print its origin file.
+"""Build an isolated native worktree benchmark fixture; print its origin file.
 
-Usage: python3 tools/native-worktree-fixture.py {status,blame,log,apply} REPO
+Usage: python3 tools/native-worktree-fixture.py FAMILY REPO (see --help)
 REPO must be absent or empty. The caller owns it and removes it after the run.
 """
 import argparse
@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+FAMILIES = ('status', 'blame', 'log', 'apply', 'git-compare', 'git-conflict', 'jj-compare', 'jj-conflict')
 
 
 def fixture(family, repo, home):
@@ -19,13 +21,75 @@ def fixture(family, repo, home):
         'GIT_AUTHOR_NAME': 'Test', 'GIT_COMMITTER_NAME': 'Test',
         'GIT_AUTHOR_EMAIL': 'test@example.invalid', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
         'GIT_AUTHOR_DATE': '2026-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-01-01T00:00:00Z',
+        'JJ_CONFIG': '', 'JJ_USER': 'Test', 'JJ_EMAIL': 'test@example.invalid',
+        'JJ_TIMESTAMP': '2026-01-01T00:00:00+00:00', 'JJ_OP_TIMESTAMP': '2026-01-01T00:00:00+00:00',
+        'JJ_OP_HOSTNAME': 'bench', 'JJ_OP_USERNAME': 'test',
     }
 
-    def git(*args, stdin=b''):
-        subprocess.run(['git', *args], input=stdin, env=env, cwd=repo, check=True,
-                       stdout=subprocess.DEVNULL)
+    def run(argv, stdin=b'', expected=0):
+        x = subprocess.run(argv, input=stdin, env=env, cwd=repo, timeout=30, stdout=subprocess.DEVNULL)
+        if x.returncode != expected:
+            raise RuntimeError(f'{argv} exited {x.returncode}, expected {expected}')
+
+    def git(*args, stdin=b'', expected=0):
+        run(['git', *args], stdin, expected)
+
+    target = repo / 'target.txt'
+
+    def version(word):
+        target.write_bytes(f'before\n{word}\nafter\n'.encode())
+
+    if family.startswith('jj-'):
+        seq = 0
+
+        def jj(*args):
+            nonlocal seq
+            seq += 1
+            env['JJ_RANDOMNESS_SEED'] = str(seq)
+            run(['jj', '--no-pager', '--color=never', *args])
+
+        jj('git', 'init', '--no-colocate')
+        version('shown')
+        jj('commit', '-m', 'shown revision')
+        if family == 'jj-compare':
+            version('parent')
+            jj('commit', '-m', 'parent revision')
+            version('working')
+            jj('describe', '-m', 'live revision')  # snapshot before the read-only editor launch
+        else:
+            jj('bookmark', 'create', 'base', '-r', '@-')
+            version('ours')
+            jj('commit', '-m', 'ours')
+            jj('bookmark', 'create', 'ours', '-r', '@-')
+            jj('new', 'base')
+            version('theirs')
+            jj('commit', '-m', 'theirs')
+            jj('bookmark', 'create', 'theirs', '-r', '@-')
+            jj('new', 'ours', 'theirs')
+        return target.name
 
     git('init', '-q', '--template=', '-b', 'main')
+    if family.startswith('git-'):
+        version('shown')
+        git('add', '--', target.name)
+        git('commit', '-qm', 'shown revision')
+        if family == 'git-compare':
+            version('head')
+            git('commit', '-qam', 'head revision')
+            version('index')
+            git('add', '--', target.name)
+            version('working')
+        else:
+            git('checkout', '-qb', 'other')
+            version('theirs')
+            git('commit', '-qam', 'theirs')
+            git('checkout', '-q', 'main')
+            version('ours')
+            git('commit', '-qam', 'ours')
+            git('-c', 'merge.conflictStyle=diff3', 'merge', '--no-edit', 'other', expected=1)
+            if b'<<<<<<<' not in target.read_bytes():
+                raise RuntimeError('merge did not materialize the fixture conflict')
+        return target.name
     if family in ('apply', 'status'):
         base = ''.join(f'line {n}\n' for n in range(1, 21)).encode()
         changed = base.replace(b'line 1\n', b'bench change 1\n').replace(b'line 18\n', b'bench change 18\n')
@@ -60,7 +124,7 @@ def fixture(family, repo, home):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('family', choices=('status', 'blame', 'log', 'apply'))
+    parser.add_argument('family', choices=FAMILIES)
     parser.add_argument('repo', type=Path)
     args = parser.parse_args()
     repo = args.repo.absolute()

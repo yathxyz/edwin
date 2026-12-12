@@ -4,7 +4,11 @@
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 class Pick { __print() { return '#<worktree-selection>'; } }
-interface Selection { pick: EdIndexPick; started: boolean; cancelled: boolean; dispatched?: boolean; stop?: () => void }
+class Consent { __print() { return '#<worktree-consent>'; } }
+interface Selection {
+  pick: EdIndexPick; asked?: boolean; approval?: { receipt: Consent; patch: string };
+  cancelled: boolean; dispatched?: boolean; stop?: () => void;
+}
 const picks = new WeakMap<Pick, Selection>();
 const refuse = (s: string): never => L.signal('user-error', s);
 const stale = () => refuse('Git status changed or could not be verified; nothing was written. Review the refreshed status and try again');
@@ -46,7 +50,7 @@ Ed.worktreeIndexMatches = async (repo, expected) => {
   if (!expected) return false; // 'absent' is a receipt; null is not.
   return await probe(repo, expected.split('|')[1] ?? '') === expected;
 };
-Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, started: false, cancelled: false }); return key; };
+Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, cancelled: false }); return key; };
 Ed.isWorktreeApplyTarget = v => { const s = v instanceof Pick && picks.get(v); return !!s && !s.cancelled; };
 Ed.cancelWorktreeApply = key => {
   const s = key instanceof Pick && picks.get(key); if (!s) return false;
@@ -158,12 +162,40 @@ async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean
       !result.startsWith(added, at) || result.slice(0, at) !== base.slice(0, at) ||
       result.slice(at + added.length) !== base.slice(at + removed.length)) return stale();
 }
+function atPoint(s: Selection) {
+  const p = s.pick;
+  if ((E.frame ?? E.implicit) !== p.frame || E.current !== p.origin || E.sel !== p.win) stale();
+  current(s);
+}
+Ed.confirmWorktreeApply = async (value, operation) => {
+  const s = selected(value), p = s.pick;
+  atPoint(s);
+  if (s.asked || operation !== L.intern(p.operation) || p.hunk === undefined) return refuse('Expected the issued hunk operation');
+  s.asked = true;
+  try {
+    const body = p.file.hunks[p.hunk].lines;
+    if (body.length > 8192) return refuse('Selected hunk exceeds the index edit limit');
+    let units = 0;
+    for (const line of body) if ((units += line.length + 1) > 1 << 20) return refuse('Selected hunk exceeds the index edit limit');
+    const patch = p.patch();
+    if (!patch) { Ed.message('No change selected'); return false; }
+    if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
+    const check = () => atPoint(s);
+    if (!await Ed.yesOrNo(p.question, check, true)) { Ed.message('Git index left unchanged'); return false; }
+    check();
+    const receipt = new Consent();
+    s.approval = { receipt, patch };
+    return receipt;
+  } finally { if (!s.approval) s.cancelled = true; }
+};
 Ed.applyWorktree = async (value, operations, consent) => {
   allowed(); const s = selected(value), p = s.pick;
-  if (s.started || (E.frame ?? E.implicit) !== p.frame || E.current !== p.origin || E.sel !== p.win) return stale();
-  if (!Array.isArray(operations) || operations.length !== 1 || operations[0] !== L.intern(p.operation) || consent !== true || p.hunk === undefined)
-    return refuse('Expected the issued hunk operation and affirmative consent');
-  s.started = true;
+  atPoint(s);
+  if (!Array.isArray(operations) || operations.length !== 1 || operations[0] !== L.intern(p.operation) || p.hunk === undefined)
+    return refuse('Expected the issued hunk operation');
+  if (!s.approval || consent !== s.approval.receipt) return refuse('Expected fresh consent for this exact worktree selection');
+  const { patch } = s.approval;
+  s.approval = undefined; // Consume before the first suspension, even on failure.
   const io = Ed.host.proc?.gitIndex; if (!io) return refuse('This backend cannot compare and install the Git index');
   const dir = Ed.worktreeGitDir(p.repo); let candidate: string | null = null, checkTrust: (() => void) | undefined;
   const repo = Ed.forkWorktreeRepo(p.repo, close => { s.stop = close; });
@@ -172,15 +204,10 @@ Ed.applyWorktree = async (value, operations, consent) => {
     Ed.cancelWorktreeApply(value); return true;
   };
   const off = Ed.onForegroundQuit(interrupt, p.frame);
+  let review = false;
   try {
     if (!p.frame.mini && p.frame.prompt === null && Ed.takeQueuedQuit(p.frame)) interrupt();
     current(s);
-    const body = p.file.hunks[p.hunk].lines;
-    if (body.length > 8192) return refuse('Selected hunk exceeds the index edit limit');
-    let units = 0;
-    for (const line of body) if ((units += line.length + 1) > 1 << 20) return refuse('Selected hunk exceeds the index edit limit');
-    const patch = p.patch(); if (!patch) { Ed.message('No change selected'); return false; }
-    if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
     const [delta, ...others] = VcDiff.parse(patch), paths = [p.file.oldPath, p.file.newPath].filter((n): n is string => n !== null);
     if (!delta || others.length || delta.hunks.length !== 1 || delta.notUtf8 || !paths.includes(p.path) ||
         [delta.oldPath, delta.newPath].some(n => n !== null && !paths.includes(n))) return stale();
@@ -225,15 +252,17 @@ Ed.applyWorktree = async (value, operations, consent) => {
     let installed: string | null;
     try { installed = await io('install', installing, ''); }
     catch (e) { return refuse(`Git index installation not confirmed: ${Ed.errorText(e)}`); }
-    p.installed?.(installed);
+    await p.installed?.(installed);
     if (s.cancelled) Ed.message('Git index installation finished after the quit request');
     return true;
   } catch (e) {
     if (s.cancelled && !s.dispatched) L.signal('quit', 'Git index edit cancelled before installation');
+    review = !s.dispatched;
     throw e;
   } finally {
     off(); s.stop?.(); s.stop = undefined; s.dispatched = false; s.cancelled = true;
     if (candidate) await io('abort', candidate, '');
+    if (review) await p.review?.();
   }
 };
 // Page the selected file/hunk already captured by status. Scalar row payloads

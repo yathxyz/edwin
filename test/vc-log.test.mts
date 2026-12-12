@@ -282,13 +282,15 @@ test('RET on a commit of the log shows it: the header, the message, and its diff
   assert.ok(!lines().some(l => l.startsWith('Parent')), 'a root commit has none');
   assert.match(b.text, /^new file   a\.txt\n@@ -0,0 \+1,3 @@\n\+one\n/m);
   assert.match(b.text, /^new file   old\.txt$/m);
-  /* a path a commit's tree names out of the repository is never visited */
+  // A projection of row metadata attached to the public view cannot redirect a visit.
+  goTo('new file   a.txt');
+  const index = Ed.lineNoB(b, b.pt) - 1;
   for (const bad of ['../outside.txt', '/etc/passwd', 'a/../../x']) {
-    b.gitView.rows[0].visit = { path: bad, line: 1 };
-    b.pt = 0;
-    assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /is not in the work tree/, bad);
+    Reflect.set(b.gitView, 'rows', { [index]: { visit: { path: bad, line: 1 } } });
+    await keys('RET');
+    assert.equal(E.current.file, path.join(small, 'a.txt'));
+    Ed.setWindowBuffer(b);
   }
-  assert.equal(E.current, b);
   await keys('g r');
   await keys('q');
 });
