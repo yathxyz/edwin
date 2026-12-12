@@ -960,7 +960,8 @@ test('xref-go-back skips the place of a killed buffer', async () => {
 });
 
 const DEFINITION = 'textDocument/definition', REFERENCES = 'textDocument/references';
-const noteText = 'prose\r\n  ```typescript\r\n  😀def\r\n  use\r\n  ```\r\nafter\r\n';
+// Mixed endings stay literal on visit, so the fence actually sends CRLF on the wire.
+const noteText = 'prose\r\n  ```typescript\r\n  😀def\r\n  use\r\n  ```\r\nafter\n';
 const range = (line: number, character: number, endLine: number, endCharacter: number) => ({
   start: { line, character }, end: { line: endLine, character: endCharacter },
 });
@@ -1196,8 +1197,12 @@ test('release and reopen an identical fence: ignore its pending reply and addres
   const first = await askBody(f, 'M-.', DEFINITION), old = first.textDocument.uri, session = Ed.lsp.sessionOf(note);
   L.call('eglot-mode', [0]);
   L.call('eglot-mode', [1]);
+  const source = uri(p['note.md']);
   const reopened = await until(() => f.of('textDocument/didOpen').find(m =>
-    m.textDocument.uri !== old && m.textDocument.text === '😀def\r\nuse'), 'new fence document opened');
+    m.textDocument.uri !== source && m.textDocument.uri !== old), 'new fence document opened');
+  const originalText = f.of('textDocument/didOpen').find(m => m.textDocument.uri === old)?.textDocument.text;
+  assert.equal(originalText, '😀def\r\nuse');
+  assert.equal(reopened.textDocument.text, originalText);
   assert.equal(Ed.lsp.sessionOf(note), session);
   assert.ok(f.of('textDocument/didClose').some(m => m.textDocument.uri === old));
   // An ordinary target makes even a bug that rejects tombstoned destination URIs observable here.
@@ -1214,7 +1219,9 @@ test('release and reopen an identical fence: ignore its pending reply and addres
 });
 
 test('document-ref validates whole accessible one-based gaps and pins the supplied marker, not current point', async () => {
-  const f = fake(), p = project('document-gaps', { 'other.fake': 'foreign\n', 'a.fake': 'ab😀\r\nend' });
+  // Keep the CRLF gap after the surrogate pair literal by mixing on-disk line endings.
+  const text = 'ab😀\r\nend\n';
+  const f = fake(), p = project('document-gaps', { 'other.fake': 'foreign\n', 'a.fake': text });
   await open(p['other.fake']);
   const foreign = L.evalText('(copy-marker 2)'), a = await open(p['a.fake']), window = E.sel, before = a.ver;
   const ref = (...args: unknown[]) => L.call('document-ref', args);
@@ -1240,7 +1247,7 @@ test('document-ref validates whole accessible one-based gaps and pins the suppli
                                (= 1 (vector-length (vector-ref xref-test-page 1)))
                                (not (vector-ref xref-test-page 2)))`), true);
   assert.equal(E.current, a); assert.equal(E.sel, window); assert.equal(Ed.windowList().length, 1);
-  assert.deepEqual([a.pt, a.ver, a.text], [1, before, 'ab😀\r\nend']);
+  assert.deepEqual([a.pt, a.ver, a.text], [1, before, text]);
   // Interactive navigation, unlike the explicit read, still owns the original caret.
   f.answer({ [DEFINITION]: 'defer' });
   feed('g d');

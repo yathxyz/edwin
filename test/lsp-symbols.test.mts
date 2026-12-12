@@ -25,6 +25,7 @@ const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 L.evalText('(set! corfu-auto #f)');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-symbols-')));
 host.files = checkedLocalFiles(tmp, EdFileCodec);
+L.evalText('(global-auto-revert-mode 0)');
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
 L.evalText(`(define-language plain-mode "Plain" :files '("\\\\.plain$"))`);
 after(async () => {

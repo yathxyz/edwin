@@ -25,6 +25,7 @@ await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-lsp-')));
 host.files = checkedLocalFiles(tmp, EdFileCodec);
+L.evalText('(global-auto-revert-mode 0)');
 // This suite starts sessions explicitly; a genuine file visit still supplies the checked backing revision.
 L.evalText("(remove-hook! 'find-file-hook lsp--ensure)");
 after(async () => {
