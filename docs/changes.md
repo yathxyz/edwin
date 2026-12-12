@@ -5,6 +5,13 @@
 - Save, revert, rename and close keep the buffer and window where the command
   started. A confirmation applies once, to the change shown: queued keys cannot
   answer it, and changing the file or replacing the buffer invalidates it.
+  Close now asks before discarding an unnamed draft and asks again if the
+  backing file changes during the question. Typing `:q!` or `ZQ` explicitly
+  discards; a macro or Scheme call cannot substitute for those keystrokes.
+- Saving a copy to an attached server no longer shows the replacement to
+  other editors before the save succeeds. Undo during a local save leaves
+  the buffer dirty if its text differs from the revision written. Renaming
+  a visited file carries its recovery draft to the new path.
 
 - Git status shows files in pages; `+` loads more. Status, log and blame
   refuse to replace a buffer created for another purpose. Refresh before
