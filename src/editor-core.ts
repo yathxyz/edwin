@@ -5235,8 +5235,8 @@ function quietQuit(): never { L.quit(true); }
 // Keep a normal, catchable Scheme condition. If it reaches the command loop
 // after focus has moved, only the initiating frame should announce it.
 const errorFrames = new WeakMap<object, EdFrameState>();
-function userErrorInFrame(frame: EdFrameState, text: string): never {
-  const error = new SchemeError('user-error', text, []);
+function userErrorInFrame(frame: EdFrameState, text: string, condition = 'user-error'): never {
+  const error = new SchemeError(condition, text, []);
   errorFrames.set(error, frame); throw error;
 }
 function reportError(e: unknown) {

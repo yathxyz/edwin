@@ -282,7 +282,7 @@ function connect() {
     sync.sockOpen = true;
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
-      caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true,
+      caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true, saveAs: true,
       tangleReview: true, historyReadCancel: true, historyRestoreCancel: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
@@ -2171,8 +2171,9 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
   void opened.catch(e => { if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); } });
   return null;
 }
-function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-save' | 'review-save' | 'review-revert', buffer: EdBuffer | string | undefined,
-    options?: { coding?: EdFileCoding; incarnation?: string; base?: number; file?: string; permit?: string; frame?: number; action?: 'overwrite' | 'revert' }) {
+function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-save' | 'review-save' | 'review-revert' | 'save-as', buffer: EdBuffer | string | undefined,
+    options?: { coding?: EdFileCoding; incarnation?: string; base?: number; file?: string; permit?: string; frame?: number; action?: 'overwrite' | 'revert';
+      name?: string; replace?: boolean; text?: string; newline?: boolean }, frame = E.frame) {
   const b = typeof buffer === 'string' ? sync.buffers.get(buffer) : buffer;
   if (!b) return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'no such buffer' } });
   if ((t === 'save' || t === 'review-save') && sync.state === 'online' && sync.welcome?.caps.reviewedSave !== true)
@@ -2184,13 +2185,52 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-sav
   // A successful explicit revert may reload identical text without sending a disk batch.
   const finish = t === 'revert' || options?.action === 'revert' || t === 'review-revert' && options?.permit
     ? (r: SyncReply) => { if (!r.error) Ed.releaseExcerpt(b); resolve(r); } : resolve;
-  sync.calls.set(rid, { resolve: finish, frame: E.frame, at: Date.now(), rid });
+  sync.calls.set(rid, { resolve: finish, frame, at: Date.now(), rid });
   if (!send({ t, rid, buf, ...options })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   return promise;
 }
 function save(b: EdBuffer | string | undefined) { return fileOperation('save', b); }
 function revert(b: EdBuffer | string | undefined, coding?: EdFileCoding) { return fileOperation('revert', b, { coding }); }
 function setFileCoding(b: EdBuffer | string | undefined, coding: EdFileCoding) { return fileOperation('set-file-coding', b, { coding }); }
+
+async function prepareSaveAs(buffer: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void) {
+  const b = buffer as SyncBuffer, file = b.file, socket = sync.sock;
+  const owner = frame ?? E.implicit;
+  if (sync.welcome?.caps.saveAs !== true)
+    return Ed.userErrorInFrame(owner, 'Upgrade edwind to write a checked server save-as', 'file-error');
+  // A save-as of the same visited file does not replace a different buffer.
+  // Its existing ordinary edits still need an acknowledged, exact version.
+  if (!replace && (b.inflight || b.queue.length)) {
+    if (await waitForQueuedEdits(b, true) !== true)
+      return Ed.userErrorInFrame(owner, `${name}: server edits could not be acknowledged`, 'file-error');
+    check();
+  }
+  const unchanged = guardShared(b), incarnation = b.sync.incarnation;
+  if (!file || !unchanged || !incarnation || socket !== sync.sock || b.saving || b.meta?.diskChanged || replace && b.modified)
+    return Ed.userErrorInFrame(owner, `${name}: the server save-as target is unavailable or has pending changes`, 'file-error');
+  const base = b.sver, frameId = editorFrameId(frame);
+  const r = await fileOperation('save-as', b, { frame: frameId, name, file, base, incarnation, replace }, frame);
+  if (r.error) return Ed.userErrorInFrame(owner, r.error.report, 'file-error');
+  const receipt = r.value as { permit?: string; path?: string; exists?: boolean } | undefined;
+  if (!receipt?.permit || typeof receipt.path !== 'string' || typeof receipt.exists !== 'boolean')
+    return Ed.userErrorInFrame(owner, `${name}: edwind did not identify the save-as target`, 'file-error');
+  const { permit, path, exists } = receipt, id = b.id;
+  return {
+    path, exists,
+    async commit(text?: string, newline?: boolean) {
+      if (!unchanged() || b.file !== file || b.meta?.diskChanged || b.saving || replace && b.modified)
+        return Ed.userErrorInFrame(owner, `${name}: server save-as target changed`, 'file-error');
+      b.saving = true;
+      try {
+        const reply = await fileOperation('save-as', b, { frame: frameId, permit, text, newline }, frame);
+        const saved = reply.value as { buf?: string; ver?: number; saved?: boolean } | undefined;
+        if (!reply.error && (saved?.saved !== true || saved.buf !== id || saved.ver !== base && saved.ver !== base + 1))
+          return Ed.userErrorInFrame(owner, `${name}: edwind did not confirm the save-as`, 'file-error');
+        return reply;
+      } finally { b.saving = false; Ed.scheduleRender(); }
+    },
+  };
+}
 
 function projectionSaveState(buffer: EdBuffer) {
   const b = buffer as SyncBuffer;
@@ -2223,10 +2263,10 @@ async function saveProjection(b: EdBuffer, permit: string): Promise<void> {
   } finally { b.saving = false; Ed.scheduleRender(); }
 }
 /* Wait only if the dependent request would pass unsent edits on the wire. */
-function waitForQueuedEdits(buffer: EdBuffer) {
+function waitForQueuedEdits(buffer: EdBuffer, includeInflight = false) {
   const b = buffer as SyncBuffer;
   if (sync.state !== 'online' || sync.buffers.get(b.id) !== b) return false;
-  if (!b.queue.length) return true;
+  if (!b.queue.length && (!includeInflight || !b.inflight)) return true;
   const waiting = b.sync.queuedEditsSent ??= {
     ...Promise.withResolvers<boolean | 'timeout'>(),
     timer: setTimeout(() => finishQueuedEdits(b, 'timeout'), 30_000),
@@ -2719,6 +2759,6 @@ function importPending(list: (SyncPending | null)[]) {
 }
 
 Ed.sync = Object.assign(sync, { start, open, visit, close: closeBuffer, shutdown: close, call, waitForQueuedEdits,
-  save, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
+  save, prepareSaveAs, prepareProjectionSave, saveProjection, revert, setFileCoding, anchorAdd, anchorRemove, refreshCandidates, exportPending, fromJSON, writerColor, writerLabel });
 Ed.bootServed = bootServed;
 })();

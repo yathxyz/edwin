@@ -2478,49 +2478,44 @@ async function writeBrowserBytes(name: string, text: string, format = utf8File) 
   try { return await host.asyncFiles!.write(name, EdFileCodec.encode(text, format)); }
   catch (e) { return signal('file-error', `Cannot write ${fileLabel(name)}: ${Ed.errorText(e)}`); }
 }
-/* The server owns the target of an attached browser's save-as, and acknowledges
-   the save only after receiving the target buffer's edits. */
+/* The replica is not edited speculatively: edwind publishes the checked
+   replacement only if it can publish it at the approved destination. */
 async function prepareServerWrite(source: EdBuffer, name: string, origin: () => void, visit = true, region?: string): Promise<SaveWrite> {
-  const sync = Ed.sync, destination = Ed.beginFileVisit(visit, false);
-  const inspect = async () => {
-    const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name, parent: true }] });
-    if (reply.error) return signal('file-error', reply.error.report);
-    const s = reply.value as { id?: string; path?: string; identity?: string; entry?: { revision?: string; referent?: string } | null } | null;
-    if (!s?.id || !s.path || !s.identity || s.entry !== null && !s.entry?.revision)
-      return signal('file-error', `Cannot resolve a writable server file for ${name}`);
-    return { id: s.id, path: s.path, parent: s.identity, entry: s.entry?.revision, referent: s.entry?.referent };
-  };
-  const stat = await inspect();
-  origin();
-  const target = await sync.open(stat.id, { create: true });
-  origin();
-  if (!target || target.readOnly || target.modified && target !== source || !target.shared || !target.file || target.meta?.diskChanged)
-    return signal('file-error', `Cannot write ${name}: the server buffer is unavailable, read-only or modified`);
-  const ver = target.ver, incarnation = target.sync?.incarnation, file = target.file;
-  const live = () => sync.buffers.get(stat.id) === target && target.file === file && target.sync?.incarnation === incarnation &&
-    !target.readOnly && !target.meta?.diskChanged && browserFilePath(name, source) === null && Ed.sync === sync;
+  const sync = Ed.sync, destination = Ed.beginFileVisit(visit, false), frame = E.frame, owner = frame ?? E.implicit;
+  const atOrigin = (check: () => void) => Ed.withCommandFrame(owner, check);
+  const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name }], frame });
+  if (reply.error) return Ed.userErrorInFrame(owner, reply.error.report, 'file-error');
+  const id = (reply.value as { id?: string } | null)?.id;
+  if (!id) return Ed.userErrorInFrame(owner, `Cannot resolve a writable server file for ${name}`, 'file-error');
+  atOrigin(origin);
+  const target = await sync.open(id, { create: true });
+  atOrigin(origin);
+  if (!target?.shared || !target.file || target.readOnly || target !== source && target.modified || target.meta?.diskChanged)
+    return Ed.userErrorInFrame(owner, `Cannot write ${name}: the server buffer is unavailable, read-only or modified`, 'file-error');
+  const replace = target !== source, file = target.file, incarnation = target.sync?.incarnation;
+  const receipt = await sync.prepareSaveAs(target, name, replace, frame, () => atOrigin(origin));
+  atOrigin(origin);
+  const live = () => sync.buffers.get(id) === target && target.file === file && target.sync?.incarnation === incarnation;
   return {
-    question: visit && target !== source && stat.entry ? `${Stack.displayPath(stat.path)} already exists on the server. Overwrite it?` : undefined,
-    async write(check) {
-      const current = await inspect();
-      check();
-      if (!live() || target.ver !== ver || target !== source && target.modified || stat.id !== current.id || stat.parent !== current.parent ||
-          stat.path !== current.path || stat.entry !== current.entry || stat.referent !== current.referent)
-        return signal('file-error', `${name}: server save target changed`);
-      const text = region ?? source.text, sourceVer = source.ver;
-      if (target !== source && target.text !== text) Ed.replaceText(target, 0, target.rope.length, text);
-      const written = target.ver;
-      if (await sync.waitForQueuedEdits(target) !== true) return signal('file-error', `Cannot write ${name}: server edits could not be sent`);
-      check();
-      if (!live() || written !== target.ver) return signal('file-error', `${name}: server buffer changed before saving`);
-      const saved = await sync.save(target);
-      if (saved.error) return signal('file-error', saved.error.report);
-      if (visit && !source.shared && !source.file && source.ver === sourceVer) {
+    question: visit && replace && receipt.exists ? `${Stack.displayPath(receipt.path)} already exists on the server. Overwrite it?` : undefined,
+    serverFrame: owner,
+    serverCommitsNewline: !replace,
+    async write(check, newline) {
+      atOrigin(check);
+      if (!live() || browserFilePath(name, source) !== null || Ed.sync !== sync)
+        return Ed.userErrorInFrame(owner, `${name}: server save target changed`, 'file-error');
+      const sourceVer = source.ver, dirty = source.dirtyGeneration;
+      const saved = await receipt.commit(replace ? region ?? source.text : undefined, newline);
+      if (saved.error) return Ed.userErrorInFrame(owner, saved.error.report, 'file-error');
+      if (visit && Ed.bufferLive(source) && !source.shared && !source.file && source.ver === sourceVer && source.dirtyGeneration === dirty) {
         Ed.markSaved(source);
         await globalThis.EdBrowserRecovery?.discard(source);
       }
-      if (destination.current()) Ed.setWindowBuffer(target);
-      Ed.message(`Wrote ${name} [Server]`);
+      if (frame && !Ed.frameLive(frame)) return false;
+      Ed.withCommandFrame(owner, () => {
+        if (live() && destination.current()) Ed.setWindowBuffer(target);
+        Ed.message(`Wrote ${name} [Server]`);
+      });
       return false;
     },
   };
@@ -2608,7 +2603,9 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
 type SaveWrite = {
   question?: string;
   hookBase?: string | Rope | false;
-  write(check: () => void): SchemeValue | void | Promise<unknown>;
+  serverFrame?: EdFrameState;
+  serverCommitsNewline?: boolean;
+  write(check: () => void, newline?: boolean): SchemeValue | void | Promise<unknown>;
 };
 let saveHook: { buffer: EdBuffer; old: SaveWrite['hookBase'] } | undefined;
 function runBeforeSave(b: EdBuffer, old?: SaveWrite['hookBase']) {
@@ -3175,17 +3172,17 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
           if ((w.question || personal) && (b.ver !== ver || b.dirtyGeneration !== dirty ||
               !shared && addNewline !== truthy(Ed.localValue(b, 'require-final-newline'))))
             return signal('user-error', 'Source bytes or newline policy changed during the reviewed save');
-          if (addNewline) finishNewline(b, addNewline, checkpoint);
+          if (addNewline && !w.serverCommitsNewline) finishNewline(b, addNewline, checkpoint);
           const ready = b.ver, generation = b.dirtyGeneration;
           const check = () => {
             binding();
             if (b.ver !== ready || b.dirtyGeneration !== generation) return signal('user-error', 'The save target changed before writing');
           };
           check();
-          return w.write(check);
+          return w.write(check, w.serverCommitsNewline && addNewline && Ed.lifecycleDirty(b) && b.fileCodingVersion !== b.ver);
         } finally { if (E.current === b) E.current = previous; }
       });
-      return afterSaveStep(result, () => {
+      const finish = () => {
         if (saveAs && given && destination !== null && b.file === destination && Ed.bufferLive(b)) {
           const label = browser ? fileLabel(b.file) : given;
           if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
@@ -3193,6 +3190,11 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
           if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
         }
         runAfterSave(b); return false;
+      };
+      return afterSaveStep(result, () => {
+        if (!w.serverFrame) return finish();
+        if (w.serverFrame === E.implicit || Ed.frameLive(w.serverFrame)) return Ed.withCommandFrame(w.serverFrame, finish);
+        return false;
       });
     },
   }));

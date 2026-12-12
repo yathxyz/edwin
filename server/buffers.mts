@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProtoError, CHUNK } from './proto.mts';
 import { PathError, canonicalFilePath, checkPathName, expandHome, under, underConfigured, windowsEntry, windowsOperand, windowsPathId } from './paths.mts';
-import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, pinListed, withRegularRead } from './files.mts';
+import { readText, readExportTarget, legacyMixedText, saveAtomicAsync, checkedSaves, checkSaveRevision, checkSaveRevisionAsync, checkOrdinarySaveRevision, compatibleSaveAccess, missingSaveRevision, movingSaveRevision, writeAtomic, fsyncDir, sha256, diskState, sameDisk, newFileState, tangleEntryKey, sameFormat, FileError, FileReadLimit, SaveRevisionChanged, SaveCommittedError, SaveDirectoryHandles, BIG, diskObjectKey, listedStamp, pinListed, withRegularRead } from './files.mts';
 import { textBlocks } from './save-blocks.mts';
 import { checkProtected } from './agent-files.mts';
 import { Journal, JournalRecovery, readJournal, healTail, rollbackInterrupted, header as journalHeader, Index, randomId, jidPath, SNAP_NEW, FORMAT, stageCompaction, appendCompactionTail } from './journal.mts';
@@ -133,6 +133,8 @@ export interface Moved { moved: string }
 export interface SBufInit { id: string; jid: string; name: string; file: string | null; ed: EdBuffer }
 export type SourceGrant = { readonly client: Client; readonly generation: string };
 type ProjectedSave = { client: Client; buf: string; incarnation: string; base: number; file: string };
+type SaveAsTarget = Omit<ProjectedSave, 'client'> & { name: string; replace: boolean };
+type SaveAsReview = { permit: string; file: string; replace: boolean; state: FileState; check(ops?: Op[]): void; checkPublishedName(): void };
 type SaveReview = { permit: string; disk: DiskFormat; check(): void };
 type SaveOptions = { automatic?: true; grant?: SourceGrant; projection?: ProjectedSave & { permit: string }; review?: SaveReview };
 type CapturedText = string | readonly string[];
@@ -176,6 +178,7 @@ export class SBuf {
   conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
   diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
   readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
+  readonly saveAsReviews = new WeakMap<EditorFrame, SaveAsReview>();
   readonly revertReviews = new WeakMap<EditorFrame, SaveReview & { coding?: EdFileCoding }>();
   saveNeedsRevert = false;
   private fileOp = Promise.resolve<unknown>(undefined);
@@ -914,6 +917,104 @@ export class Buffers {
   }
 
   /* ---------- save / revert (§8.3) ---------- */
+  /* The chosen name can be a symlink; the file authority checks its referent,
+     and this receipt independently binds the name and its parent. A stage in
+     that directory changes its ctime, not its identity or permissions. */
+  private saveAsName(name: string, file: string) {
+    const lexical = lexicalPath(this.auth, name), entry = realEntry(lexical), resolved = this.auth.parseId(lexical);
+    if (this.auth.inRefused(entry) || resolved.kind !== 'file' || resolved.real !== file)
+      throw new ProtoError('refused_path', `${name}: save-as name no longer resolves to the approved file`);
+    const p = fs.statSync(path.dirname(entry), { bigint: true }), st = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+    return { entry, parent: `${p.dev}:${p.ino}:${p.mode}:${p.uid}:${p.gid}`, stamp: st && listedStamp(st), link: !!st?.isSymbolicLink() };
+  }
+  prepareSaveAs(sb: SBuf, frame: EditorFrame, grant: SourceGrant, target: SaveAsTarget) {
+    return sb.runFileOp(async () => {
+      const { name, file, base, incarnation, buf, replace } = target;
+      const state = sb.fileState!, format = sb.ed.fileFormat, chosen = this.saveAsName(name, file);
+      const checkName = (published: boolean) => {
+        const current = this.saveAsName(name, file);
+        if (current.entry !== chosen.entry || current.parent !== chosen.parent || current.link !== chosen.link ||
+            (!published || chosen.link) && current.stamp !== chosen.stamp)
+          throw new ProtoError('stale_base', `${name}: save-as name or disk entry changed; review it again`);
+      };
+      const check = (ops?: Op[]) => {
+        if (grant.client.server.stopping) throw new ProtoError('shutting_down', 'edwind is stopping');
+        this.checkSourceWrite(sb, grant, ops, 'file');
+        if (frame.closed || frame.client !== grant.client || sb.id !== buf || sb.file !== file ||
+            sb.incarnation !== incarnation || sb.ver !== base || sb.fileState !== state || sb.ed.fileFormat !== format ||
+            sb.scopedWriter || sb.hold || sb.history.entries.get(base)?.pending || replace && sb.modified)
+          throw new ProtoError('stale_base', `${name}: save-as target changed; review it again`);
+        this.checkSaveConflict(sb);
+        checkName(false);
+      };
+      check();
+      if (!state?.disk.revision) throw new ProtoError('refused_path', `${name}: no verified disk baseline`);
+      const permit = randomId();
+      sb.saveAsReviews.set(frame, { permit, file, replace, state, check, checkPublishedName: () => checkName(true) });
+      return { permit, path: chosen.entry, exists: chosen.stamp !== undefined };
+    });
+  }
+  commitSaveAs(sb: SBuf, frame: EditorFrame, permit: string, replacement: string | undefined, newline: boolean) {
+    const review = sb.saveAsReviews.get(frame);
+    if (!review || review.permit !== permit)
+      throw new ProtoError('stale_base', 'No current save-as approval from this frame for this file');
+    sb.saveAsReviews.delete(frame);
+    const { file, check, state } = review;
+    if (review.replace !== (replacement !== undefined) || review.replace && newline)
+      throw new ProtoError('bad_request', 'Save-as text does not match the reviewed operation');
+    return sb.runFileOp(async () => {
+      check();
+      const ver = sb.ver, format = sb.ed.fileFormat!, by = frame.client.by(), rope = sb.ed.rope;
+      let ops: Op[] | undefined;
+      let text: CapturedText;
+      if (replacement !== undefined) {
+        const previous = sb.text;
+        if (replacement !== previous) ops = [[0, previous, replacement]];
+        text = replacement;
+      } else if (newline && rope.length && rope.charCodeAt(rope.length - 1) !== 10) {
+        ops = [[rope.length, '', '\n']];
+        text = rope.flat === null ? [...rope.ch, '\n'] : [rope.flat, '\n'];
+      } else text = rope.flat ?? rope.ch.slice();
+      const checkAuthority = () => {
+        if (ops) this.seq.checkEditPolicy(sb, ops, by);
+        check(ops);
+      };
+      checkAuthority();
+      const install = ops && this.seq.prepareSaveAsBatch(sb, ops, by);
+      let r: Awaited<ReturnType<typeof saveAtomicAsync>>;
+      try {
+        r = await saveAtomicAsync(file, text, format, state.disk, checkAuthority,
+          sb.requiresExplicitSave ? 'guarded-save-as' : 'save-as', this.syncHandles,
+          stat => {
+            // No other sequencer can run between the last check, namespace
+            // publication, and installing this exact (journaled) version.
+            review.checkPublishedName();
+            sb.disk = diskState(stat);
+            install?.();
+          });
+      } catch (e) {
+        if (e instanceof ProtoError) throw e;
+        if (e instanceof SaveCommittedError) {
+          sb.saveNeedsRevert = true;
+          sb.conflictDisk = undefined;
+          sb.setDiskChanged('conflict');
+          throw new ProtoError('refused_path', osMessage(e), { written: true });
+        }
+        throw new ProtoError('refused_path', `${file}: ${osMessage(e)}`);
+      }
+      const saved = install ? ver + 1 : ver;
+      const coding = format.encoding === 'latin-1' || (!format.bom && format.encoding.startsWith('utf-16')) ? format.encoding : undefined;
+      const next = {
+        disk: { format, coding, trailing: r.trailing, identity: diskState(r.stat), revision: r.revision,
+          fileIdentity: 'file:' + r.revision.entry.split(':', 2).join(':') },
+        explicitSaveThrough: sb.requiresExplicitSave ? saved : state.explicitSaveThrough,
+        savedCopy: { ver: saved, hash: r.hash },
+      };
+      sb.disk = next.disk.identity;
+      return this.checkpointSave(sb, sb.saveCheckpoint = { file, text, state: next, staged: false });
+    });
+  }
+
   private projectionSavePermit(sb: SBuf, request: ProjectedSave, grant: SourceGrant | undefined): string {
     if (!grant || this.byId.get(request.buf) !== sb || sb.incarnation !== request.incarnation || sb.file !== request.file)
       throw new ProtoError('no_buffer', `${request.file}: save target moved, closed, or reopened; save again`);

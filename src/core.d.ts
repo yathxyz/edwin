@@ -1987,7 +1987,7 @@ interface EdApi {
   message(s: string): void;
   ding(): void;
   reportError(e: unknown): void;
-  userErrorInFrame(frame: EdFrameState, message: string): never;
+  userErrorInFrame(frame: EdFrameState, message: string, condition?: string): never;
   errorText(e: unknown): string;
   quietQuit(): never;
   QUIET: SchemeSym;
@@ -2323,6 +2323,8 @@ interface EdSyncApi {
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;
   save(b: EdBuffer | string): Promise<EdServerReply>;
+  prepareSaveAs(b: EdBuffer, name: string, replace: boolean, frame: EdFrame | null, check: () => void):
+    Promise<{ path: string; exists: boolean; commit(text?: string, newline?: boolean): Promise<EdServerReply> }>;
   prepareProjectionSave(b: EdBuffer): Promise<string>;
   saveProjection(b: EdBuffer, permit: string): Promise<void>;
   revert(b: EdBuffer | string, coding?: EdFileCoding): Promise<EdServerReply>;

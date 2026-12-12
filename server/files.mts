@@ -322,8 +322,8 @@ export function readExportTarget(real: string, options: TextReadOptions): TextFi
   });
 }
 
-type SaveKind = 'ordinary' | 'automatic' | 'guarded' | 'export';
-const portableSave = (kind: SaveKind) => !checkedSaves && (kind === 'ordinary' || kind === 'automatic');
+type SaveKind = 'ordinary' | 'automatic' | 'guarded' | 'export' | 'save-as' | 'guarded-save-as';
+const portableSave = (kind: SaveKind) => !checkedSaves && (kind === 'ordinary' || kind === 'automatic' || kind === 'save-as');
 const ownerWriteOnlyEmpty = (st: fs.BigIntStats) => !windows && st.isFile() && st.size === 0n && st.nlink === 1n &&
   (st.mode & 0o7777n) === 0o200n && st.uid === BigInt(process.geteuid!());
 // Explicit ordinary save only: the sole possible bytes of this unchanged empty
@@ -360,7 +360,7 @@ function checkedEntry(real: string, target: string, parent: string, expected: Sa
   }
   if (!st.isFile()) return fail('a link or non-regular file occupies the save target');
   if (!st.ino || st.nlink < 1n) return fail('cannot verify file identity or link count');
-  if (kind !== 'ordinary' && st.nlink !== 1n) return fail('ambiguous writers for the same file (hard-linked target)');
+  if (kind !== 'ordinary' && kind !== 'save-as' && st.nlink !== 1n) return fail('ambiguous writers for the same file (hard-linked target)');
   if (!(st.mode & 0o222n)) return fail('file is read-only on disk');
   if (kind === 'export') exportPermissions(real, st);
   if (entryRevision(st) !== expected.entry) return changed();
@@ -519,6 +519,9 @@ function* stageText(fd: number, text: SaveText, format: EdFileFormat, append: bo
 
 function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before: DiskFormat, checkAuthority?: () => void, kind: SaveKind = checkAuthority ? 'guarded' : 'ordinary', sync?: SaveDirectoryHandles, published?: (stat: fs.Stats) => void): SaveSteps<Saved> {
   let committed = false;
+  // Save-as also commits a buffer version. Its publication tail must not
+  // yield to another daemon writer after the final authority check.
+  const saveAs = kind === 'save-as' || kind === 'guarded-save-as';
   try { return yield* saveDirectory(real, function*(anchor, parent, checkDir, syncFd) {
     const target = path.join(anchor, path.basename(real));
     const expected = kind === 'ordinary' ? writeOnlyEmpty(target, parent, before.revision) : before.revision;
@@ -606,15 +609,19 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
             if (link.dev !== owner.dev || link.ino !== owner.ino) throw new Error('staging entry changed after linking');
             fs.unlinkSync(stage);
           }
-          published?.(fs.fstatSync(fd));
-          if (stageSyncFd !== undefined) yield { op: 'sync', fd: stageSyncFd };
+          if (!saveAs) published?.(fs.fstatSync(fd));
+          if (stageSyncFd !== undefined) {
+            if (saveAs) fs.fsyncSync(stageSyncFd);
+            else yield { op: 'sync', fd: stageSyncFd };
+          }
           const result = fs.fstatSync(fd, { bigint: true }), entry = entryRevision(result);
           if (result.nlink !== 1n || result.size !== staged.size || result.mtimeNs !== staged.mtimeNs ||
               permissions(staged) !== permissions(result))
             throw new Error(`could not verify the written entry (staged ${entryRevision(staged)}, published handle ${entry})`);
           // Rename/link necessarily changes ctime. Verify the bytes before accepting that
           // new metadata, rather than pairing another writer's content with our digest.
-          yield* verify(result);
+          if (saveAs) runSaveSync(verify(result));
+          else yield* verify(result);
           return { bytes: encoded.bytes, stat: fs.fstatSync(fd), hash: encoded.hash, trailing: !encoded.bytes || append || last.endsWith('\n'),
             revision: { parent, entry, content: encoded.content } };
         } finally {
@@ -625,11 +632,15 @@ function* atomicSave(real: string, text: SaveText, format: EdFileFormat, before:
       } finally { fs.closeSync(fd); }
     });
     checkDir();
-    if (!windows) yield { op: 'sync', fd: syncFd! };
+    if (!windows) {
+      if (saveAs) fs.fsyncSync(syncFd!);
+      else yield { op: 'sync', fd: syncFd! };
+    }
     checkDir();
     const named = entryRevision(fs.lstatSync(target, { bigint: true }));
     if (named !== saved.revision.entry)
       throw new Error(`could not verify the written entry (published handle ${saved.revision.entry}, final name ${named})`);
+    if (saveAs) published?.(saved.stat);
     return saved;
   }, true, portableSave(kind), sync ?? true); } catch (e) {
     if (committed) throw new SaveCommittedError(`${real}: file written; durability or final state unconfirmed (${e.message}); revert to reconcile`, { cause: e });
