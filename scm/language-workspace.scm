@@ -76,7 +76,7 @@
        (message "~a: ~a~a" title
                 (cond ((or result cmd)
                        (string-join (append (if result (list (if changed (workspace--count result scope)
-                                                                "its edit changes nothing")) '())
+                                                                 "its edit changes nothing")) '())
                                             (if cmd (list (string-append cmd " run")) '())) "; "))
                       (else "nothing done"))
                 (if changed ", not saved" ""))))))
