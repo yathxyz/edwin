@@ -1030,7 +1030,7 @@ struct FileRequest {
 
 enum FileMessage {
     Queued(FileRequest),
-    History { path: OsString, bytes: Vec<u8>, done: mpsc::Sender<Result<(), String>> },
+    History { path: OsString, prefix: save_io::Chunk, tail: Vec<u8>, done: mpsc::Sender<Result<save_io::Chunk, String>> },
 }
 
 type FileReplies = mpsc::Sender<(u32, FileReply)>;
@@ -1047,8 +1047,8 @@ fn file_worker_loop(reply: FileReplies) -> (mpsc::Sender<FileMessage>, impl FnOn
         while let Ok(message) = work.recv() {
             let FileRequest { id, work, cancelled } = match message {
                 FileMessage::Queued(request) => request,
-                FileMessage::History { path, bytes, done } => {
-                    let _ = done.send(publish_history(&path, &bytes));
+                FileMessage::History { path, prefix, tail, done } => {
+                    let _ = done.send(publish_history(&path, prefix, &tail));
                     continue;
                 }
             };
@@ -1928,14 +1928,16 @@ fn write_file<'s>(
     }
 }
 
-fn publish_history(path: &OsStr, bytes: &[u8]) -> Result<(), String> {
-    sys::write_file(Path::new(path), bytes).map_err(|e| io_msg(path, &e))
+fn publish_history(path: &OsStr, prefix: save_io::Chunk, tail: &[u8]) -> Result<save_io::Chunk, String> {
+    sys::write_history_record(Path::new(path), prefix.as_ref(), tail).map_err(|e| io_msg(path, &e))?;
+    Ok(prefix)
 }
 
-fn write_history_record(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+fn write_history_record(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let Some(path) = arg_os(scope, &args, 0) else { return };
-    let Some(text) = args.get(1).to_string(scope) else { return };
-    let bytes = os_string::js_utf8(scope, text, true);
+    let Some(text) = args.get(2).to_string(scope) else { return };
+    let tail = os_string::js_utf8(scope, text, true);
+    let Some(prefix) = save_io::Chunk::take(scope, args.get(1)) else { return };
     // History owns a lease and must finish publishing before returning. Reuse the
     // previous document writer for this sequential commit (disk journals batch
     // fsyncs by writer), but never queue behind an unrelated, possibly blocked save.
@@ -1946,15 +1948,18 @@ fn write_history_record(scope: &mut v8::HandleScope, args: v8::FunctionCallbackA
     });
     let result = if let Some(worker) = worker {
         let (done, reply) = mpsc::channel();
-        if worker.send(FileMessage::History { path, bytes, done }).is_err() {
+        if worker.send(FileMessage::History { path, prefix, tail, done }).is_err() {
             return throw(scope, "file I/O worker stopped before publishing history");
         }
         // A private reply, not the editor event queue: never pump JS under the lease.
         reply.recv().unwrap_or_else(|_| Err("history publication outcome unknown; reconcile with disk".into()))
     } else {
-        publish_history(&path, &bytes)
+        publish_history(&path, prefix, &tail)
     };
-    if let Err(message) = result { throw(scope, &message); }
+    match result {
+        Ok(prefix) => rv.set(prefix.into_js(scope).into()),
+        Err(message) => throw(scope, &message),
+    }
 }
 
 fn write_private_state(

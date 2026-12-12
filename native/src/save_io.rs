@@ -5,23 +5,29 @@ use std::{io, path::PathBuf, sync::{Arc, Mutex}};
 
 // A non-shared ArrayBuffer, detached before dispatch. Retaining its backing store keeps the
 // bytes live, and detachment prevents any JS view from mutating them while the worker reads.
-struct Chunk { store: v8::SharedRef<v8::BackingStore>, start: usize, len: usize }
+pub(super) struct Chunk { store: v8::SharedRef<v8::BackingStore>, start: usize, len: usize }
 unsafe impl Send for Chunk {}
 
 impl Chunk {
-    fn take(scope: &mut v8::HandleScope, value: v8::Local<v8::Value>) -> Option<Self> {
+    pub(super) fn take(scope: &mut v8::HandleScope, value: v8::Local<v8::Value>) -> Option<Self> {
         let Ok(view) = value.try_cast::<v8::Uint8Array>() else {
-            throw(scope, "writeCheckedDiskAsync requires encoded file bytes"); return None;
+            throw(scope, "file write requires encoded file bytes"); return None;
         };
         let buffer = view.buffer(scope)?;
         let store = buffer.get_backing_store();
         if store.is_shared() || !buffer.is_detachable() || buffer.was_detached() {
-            throw(scope, "writeCheckedDiskAsync requires transferable file bytes"); return None;
+            throw(scope, "file write requires transferable file bytes"); return None;
         }
         let (start, len) = (view.byte_offset(), view.byte_length());
         buffer.detach(None)?;
         if !buffer.was_detached() { throw(scope, "could not transfer file bytes"); return None }
         Some(Self { store, start, len })
+    }
+
+    /// Return the transferred view only after its worker has relinquished the store.
+    pub(super) fn into_js<'s>(self, scope: &mut v8::HandleScope<'s>) -> v8::Local<'s, v8::Uint8Array> {
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &self.store);
+        v8::Uint8Array::new(scope, buffer, self.start, self.len).unwrap()
     }
 }
 
@@ -232,11 +238,13 @@ mod tests {
         let result = exercise(&dir, r#"
             const file = dir + '/note', journal = dir + '/journal';
             await save(file, Uint8Array.of(7), await state(file));
-            __n.writeHistoryRecord(journal, 'previous');
-            __n.writeHistoryRecord(journal, 'é\n');
-            assert(__n.readFileBytes(journal).join() === '195,169,10', 'history not replaced at return');
+            const original = Uint8Array.of(9, 195, 169, 7).subarray(1, 3);
+            let prefix = __n.writeHistoryRecord(journal, original, 'previous');
+            assert(original.byteLength === 0 && prefix.byteOffset === 1 && prefix.byteLength === 2, 'lost transferred prefix bounds');
+            prefix = __n.writeHistoryRecord(journal, prefix, '😀\n');
+            assert(__n.readFileBytes(journal).join() === '195,169,240,159,152,128,10', 'wrong prefix, tail, or publication order');
             const bad = file + '/journal';
-            try { __n.writeHistoryRecord(bad, 'cannot publish'); }
+            try { __n.writeHistoryRecord(bad, prefix, 'cannot publish'); }
             catch (e) { assert(e instanceof Error && e.message.includes('journal'), 'missing write error'); return; }
             throw Error('failed history publication returned success');
         "#, |_| {});

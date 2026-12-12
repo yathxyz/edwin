@@ -206,14 +206,18 @@ pub(super) fn revision(info: &BY_HANDLE_FILE_INFORMATION) -> String {
 }
 
 pub fn write_file(path: &Path, text: &[u8]) -> io::Result<()> {
-    write_file_inner(path, text, false)
+    write_file_inner(path, text, &[], false)
 }
 
 pub fn write_private_state(path: &Path, text: &[u8]) -> io::Result<()> {
-    write_file_inner(path, text, true)
+    write_file_inner(path, text, &[], true)
 }
 
-fn write_file_inner(path: &Path, text: &[u8], private: bool) -> io::Result<()> {
+pub(crate) fn write_history_record(path: &Path, prefix: &[u8], tail: &[u8]) -> io::Result<()> {
+    write_file_inner(path, prefix, tail, false)
+}
+
+fn write_file_inner(path: &Path, text: &[u8], tail: &[u8], private: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             let linked = if m.file_type().is_symlink() {
@@ -232,7 +236,8 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> io::Result<()> {
                     return Err(io::Error::other("not a regular file"));
                 }
                 file.write_all(text)?;
-                file.set_len(text.len() as u64)?;
+                file.write_all(tail)?;
+                file.set_len(text.len() as u64 + tail.len() as u64)?;
                 return file.sync_all();
             }
         }
@@ -247,7 +252,7 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> io::Result<()> {
     temp_name.push(format!(".edwin-{}~", std::process::id()));
     let tmp = path.with_file_name(temp_name);
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let written = file.write_all(text).and_then(|()| file.sync_all());
+    let written = file.write_all(text).and_then(|()| file.write_all(tail)).and_then(|()| file.sync_all());
     drop(file);
 
     let result = written.and_then(|()| {

@@ -429,6 +429,7 @@ in
     "term.test.mts"
     "native.test.mts"
     "native-save-recovery.test.mts"
+    "native-history-record.test.mts"
   ];
 
   # Ed.proc (src/proc.ts): child processes for the core's TypeScript in a served frame against a real edwind, with

@@ -2709,14 +2709,15 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const rope = b.rope.fork();
   const dispatch = () => {
     check();
-    if (b.ver !== ver || b.fileFormat !== format || b.file !== original || b.disk !== disk || !Ed.bufferLive(b) ||
+    if (b.ver !== ver || b.dirtyGeneration !== dirtyGeneration || b.fileCodingVersion !== fileCodingVersion ||
+        b.fileFormat !== format || b.file !== original || b.disk !== disk || !Ed.bufferLive(b) ||
         host.files !== files || host.asyncFiles || Ed.hooks.remoteFiles?.isPath(file))
       return signal('user-error', `${file}: save target changed before writing; save again`);
   };
   const install = (revision: EdDiskFileRevision) => {
     if (Ed.bufferLive(b) && b.file === original && b.disk === disk && !b.shared) {
       b.file = file;
-      if (b.ver === ver && b.fileFormat === format) {
+      if (b.ver === ver && b.fileFormat === format && b.dirtyGeneration === dirtyGeneration && b.fileCodingVersion === fileCodingVersion) {
         Ed.markSaved(b);
         b.fileCodingVersion = undefined;
       }
@@ -3131,10 +3132,10 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
               !shared && addNewline !== truthy(Ed.localValue(b, 'require-final-newline'))))
             return signal('user-error', 'Source bytes or newline policy changed during the reviewed save');
           if (addNewline) finishNewline(b, addNewline, checkpoint);
-          const ready = b.ver;
+          const ready = b.ver, generation = b.dirtyGeneration;
           const check = () => {
             binding();
-            if (b.ver !== ready) return signal('user-error', 'The save bytes changed before writing');
+            if (b.ver !== ready || b.dirtyGeneration !== generation) return signal('user-error', 'The save target changed before writing');
           };
           check();
           return w.write(check);

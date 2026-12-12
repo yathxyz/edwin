@@ -2056,3 +2056,100 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 - Status open used 13 Git children across publication and verification versus 8 before: effective repository discovery, exact symbolic HEAD, and a second bounded porcelain inventory. Log open used 6 versus 2, including the decoration snapshot. Blame used 11 versus 8. JJ used one log plus two operation reads versus just the log; it no longer snapshots the dirty working copy. A direct JJ operation read averaged 34 ms supervised.
 - Stage used 37 Git children across verification, install and display refresh versus 15 before. In direct mode the two complete index manifests averaged 24 ms each, the selected blob read 23 ms, and the two private applies 24 ms each. These verify the selected change and the rest of the candidate, including opaque extensions. Repository binding and symbolic HEAD are checked again. The native-style prepare/seal/install operations in the headless fixture averaged 1/1/3 ms. Concurrent steps overlap; adding child times does not give command latency.
 - Folding still performs no source work. The largest p95 timer delay in this run was 14.60 ms (generator unstage); the additional latency is principally waiting for checked I/O, not time in a key handler.
+
+## Saving a visited local file
+
+`07138e9` (old `save-buffer`) versus `d628d7f090` (lifecycle plans). **Five
+of six p95 comparisons met the 10% limit. The standalone 1 MB save did
+not: 39.08 → 63.25 ms (+61.8%).** Times are wall-clock milliseconds per
+`C-x C-s`, not time to return a promise. Brackets show the range of the six
+individual trial p95s, not confidence intervals.
+
+| Editor | File | Before p95 [range] | After p95 [range] | Change |
+|---|---:|---:|---:|---:|
+| Standalone terminal | 1 MB | 39.08 [11.75–57.52] | 63.25 [15.76–69.04] | +61.8% |
+| Standalone terminal | 20 MB | 138.90 [77.96–158.05] | 110.23 [49.33–131.67] | −20.6% |
+| Headless direct | 1 MB | 8.22 [5.16–8.95] | 7.67 [3.88–10.08] | −6.7% |
+| Headless direct | 20 MB | 88.49 [77.96–90.49] | 59.48 [58.74–61.92] | −32.8% |
+| Headless generator | 1 MB | 10.82 [4.09–13.68] | 6.78 [3.75–10.71] | −37.3% |
+| Headless generator | 20 MB | 93.93 [82.72–98.94] | 69.77 [68.99–70.18] | −25.7% |
+
+Each cell is the nearest-rank p95 of **246 saves**: 41 after six warmups in
+each of six fresh editors. Within each trial each before/after pair ran
+serially, reversing order on alternate trials. The native executable is the
+normal release `edwin -nw` in a 24×80 PTY, with the shipped generator
+evaluator, history, recovery and checked disk writer. Headless uses Node
+24.21.0, each revision's `test/checked-local-files.mts`, workers off. That
+host checks revisions and atomically renames on real disk; it does not
+simulate the native writer's fsyncs. Compare within a host, not across them.
+Linux 6.18.65, i5-13500. All threads inherited affinity to CPU 10; the core
+was **not** exclusively reserved. The files and native state were on the
+same ext4 filesystem on mirrored NVMe, not tmpfs.
+
+Exactly 1,000,000 or 20,000,000 bytes of single-link ASCII text, in
+100-byte lines ending in LF, mode 0640. Each edit replaces the first byte
+with alternating `A`/`B`, outside the clock. Timing starts in the
+pre-command hook and ends in the post-command hook, after undo finalization;
+it excludes key lookup, the initial dispatch bookkeeping and the final
+draw. Before/after-save hooks must each run once. Every save must leave
+a clean buffer, a *new* inode, the right mode and link count, and the
+expected SHA-256 of **all** installed bytes. These checks warm the page
+cache. Headless also checks that exactly one checked write of the target
+returned the buffer's installed receipt; an unchecked write is an error.
+Auto-revert is off on both revisions. The tiny observation written after
+the clock stops is on `/dev/shm`; an earlier probe used the target
+filesystem and could disturb its journal. The measured file and the real
+history and recovery settings did not move.
+
+### What the native tails measured
+
+- In an earlier asynchronous build, a recovery checkpoint ran in 5 of 21
+  traced 20 MB saves, against none before. The median with a checkpoint
+  was 128.64 ms, versus 59.29 without. An old timer no longer carries
+  over from an already-saved edit to the next dirty generation. Recovery
+  stays enabled; the file comparison and durable publication are timed.
+- For repeated 20 MB saves, the writer can compare the actual opened
+  preimage against its last published bytes when the entire receipt
+  matches. It retains at most one image (32 MiB), not all visited files.
+  In a separate alternating comparison, median file-worker CPU fell from
+  28.67 to 19.29 ms and from 29.15 to 19.37 ms in the reverse order
+  (21 observations per run). This is CPU, not time saved from every
+  command; it says nothing about first saves or switching files.
+- The 1 MB file qualifies for standalone retained history; the 20 MB
+  file does not. In 11 traced saves with the history-writer change, all
+  five successful fsyncs (parent preflight, staged data, target parent,
+  history data, history directory) ran on **one thread**. None was removed
+  or deferred past the clock. In a separate four-trial `strace` of the
+  final binary and baseline, the slower final trial's 47.80 ms p95
+  included 36.48 ms inside fsync; the slower baseline trial's 62.56 ms
+  included 46.77 ms there. The faster final trial's 19.04 ms p95 included
+  10.04 ms *before* the writer opened its target, including worker
+  delivery and encoding. None of the 82 final traced saves wrote recovery.
+  These are diagnostic samples, not decompositions of the untraced gate.
+- As a separate jitter control, two live editors alternated **individual**
+  1 MB saves, never concurrently: median 10.36 → 10.55 ms, p95
+  14.46 → 15.47 ms, 61 observations each after six warmups. This changes
+  the order of the filesystem's sync callers; it does **not** replace the
+  missed comparison above. The probe does not wait for a timer before
+  stopping its clock.
+
+### Reproduce
+
+From the measured checkout on Linux, with Python 3.11+ and Node 24:
+
+```sh
+d=$(mktemp -d)
+mkdir "$d/before"
+git archive 07138e9 | tar xf - -C "$d/before"
+(cd "$d/before" && nix build .#edwin --max-jobs 1 --cores 4 -o "$d/old")
+nix build .#edwin --max-jobs 1 --cores 4 -o "$d/new"
+taskset -c 10 python3 test/save-bench.py --native "$d/new/bin/edwin" \
+  --node "$(command -v node)" --source "$PWD" --data "$d" \
+  --baseline "$d/old/bin/edwin" "$d/before" "$d/before.json" \
+  --output "$d/after.json" --trials 6
+```
+
+Choose an available CPU and keep `--data` on the real filesystem to
+measure. The JSON files preserve every timed observation and run settings;
+`python3 test/save-bench.py --compare "$d/before.json" "$d/after.json"`
+recomputes the gate and exits nonzero if any p95 is more than 10% slower.

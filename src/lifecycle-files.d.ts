@@ -11,8 +11,8 @@ interface EdHostFiles {
 }
 type EdDiskReply<T> = (...args: [value: T, error: null] | [value: null, error: Error & { published?: boolean }]) => void;
 interface EdNatives {
-  /** Synchronous durability barrier for a retained history publication under its session lease. */
-  writeHistoryRecord(path: string, text: string): void;
+  /** Synchronously publish a retained history under its lease. Moves PREFIX out and back on success. */
+  writeHistoryRecord(path: string, prefix: Uint8Array, tail: string): Uint8Array;
   diskStateAsync(path: string, reply: EdDiskReply<EdDiskRevision>, excluded?: string, baseline?: EdDiskFileRevision): number;
   /** Consumes the supplied view(s)' backing stores. Dispatch is the point of no cancellation. */
   writeCheckedDiskAsync(path: string, bytes: Uint8Array | Uint8Array[], expected: EdWritableDiskRevision,

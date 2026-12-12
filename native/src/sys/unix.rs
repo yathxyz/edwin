@@ -308,14 +308,18 @@ pub fn append_file(p: &Path, text: &[u8], single_link: bool) -> std::io::Result<
 
 /// Stage an ordinary write in the same directory. Links keep their inode and take already encoded bytes.
 pub fn write_file(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    write_file_inner(path, text, false)
+    write_file_inner(path, text, &[], false)
 }
 
 pub fn write_private_state(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    write_file_inner(path, text, true)
+    write_file_inner(path, text, &[], true)
 }
 
-fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<()> {
+pub(crate) fn write_history_record(path: &Path, prefix: &[u8], tail: &[u8]) -> std::io::Result<()> {
+    write_file_inner(path, prefix, tail, false)
+}
+
+fn write_file_inner(path: &Path, text: &[u8], tail: &[u8], private: bool) -> std::io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -335,7 +339,8 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<
             return Err(std::io::Error::other("not a regular file"));
         }
         f.write_all(text)?;
-        f.set_len(text.len() as u64)?;
+        f.write_all(tail)?;
+        f.set_len(text.len() as u64 + tail.len() as u64)?;
         f.sync_all()
     };
     if in_place {
@@ -360,6 +365,7 @@ fn write_file_inner(path: &Path, text: &[u8], private: bool) -> std::io::Result<
     let mut f = opts.open(&tmp)?;
     let done = (|| {
         f.write_all(text)?;
+        f.write_all(tail)?;
         if let Some(m) = mode {
             f.set_permissions(std::fs::Permissions::from_mode(m))?;
         }

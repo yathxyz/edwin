@@ -115,3 +115,25 @@ test('a symlink retargeted by before-save-hook authorizes neither a write to its
   assert.throws(() => L.call('evil-write', [alias, false]), /alias.*changed/);
   assert.equal(readFileSync(original, 'utf8'), 'original'); assert.equal(readFileSync(other, 'utf8'), 'replacement'); assert.ok(b.modified);
 });
+
+test('a later dirty generation revokes dispatch and a delayed receipt cannot mark that generation clean', async t => {
+  const host = Ed.host.files;
+  t.after(() => { delete host.writeCheckedAsync; });
+  for (const dispatched of [false, true]) {
+    const file = files.resolve(`generation-${dispatched}`); writeFileSync(file, 'original');
+    const b = visit(file), parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    host.writeCheckedAsync = async (name: string, rope: { toString(): string }, format: EdFileFormat | undefined,
+        expected: EdWritableDiskRevision, allow: boolean, check: () => void) => {
+      const publish = () => { check(); return files.writeChecked(name, rope.toString(), format, expected, allow); };
+      const receipt = dispatched ? publish() : undefined;
+      parked.resolve(); await resume.promise; return receipt ?? publish();
+    };
+    const save = L.call('save-buffer', []);
+    await parked.promise;
+    ev('(set-buffer-modified-p #f) (set-buffer-modified-p #t)');
+    resume.resolve();
+    if (dispatched) await save; else await assert.rejects(save, /changed before writing/);
+    assert.ok(b.modified);
+    assert.equal(readFileSync(file, 'utf8'), dispatched ? 'local original' : 'original');
+  }
+});

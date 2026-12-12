@@ -1,5 +1,6 @@
 """Linux save-command benchmark. See docs/scheme-speed.md for matched build/run commands."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import errno
 import fcntl
 import hashlib
@@ -48,7 +49,8 @@ PROBE = '''
 '''
 
 
-def run(host, binary, root, mb, warm, samples, parent):
+@contextmanager
+def editor(host, binary, root, mb, parent):
     # Keep the observer's checked write off the journal we are timing. In
     # particular, it must not make the editor thread the last fsync caller.
     with (tempfile.TemporaryDirectory(dir=parent, prefix='edwin-save-') as name,
@@ -122,23 +124,27 @@ def run(host, binary, root, mb, warm, samples, parent):
             raise RuntimeError(f'{host}: missing observation {n}; output: {tail!r}; '
                                f'log: {log.read_text()[-2000:] if log.exists() else "(none)"}')
 
-        timings = []
+        i = 0
+
+        def save():
+            nonlocal i, baseline
+            i += 1
+            os.write(inp, b'\x18J\x18\x13' if host == 'native' else b'save\n')
+            ms, before, after, state = receipt(i)
+            assert (int(before), int(after), state) == (i, i, 'saved'), (i, ms, before, after, state)
+            st = target.stat()
+            assert st.st_ino != baseline.st_ino and st.st_size == mb * 1_000_000
+            assert st.st_nlink == 1 and (st.st_mode & 0o7777) == 0o640
+            with target.open('rb') as f:
+                assert hashlib.file_digest(f, 'sha256').digest() == accepted[i % 2]
+            baseline = st
+            elapsed = float(ms)
+            assert math.isfinite(elapsed) and elapsed > 0, ms
+            return elapsed
+
         try:
             assert receipt(0) == ['ready']
-            for i in range(1, warm + samples + 1):
-                os.write(inp, b'\x18J\x18\x13' if host == 'native' else b'save\n')
-                ms, before, after, state = receipt(i)
-                assert (int(before), int(after), state) == (i, i, 'saved'), (i, ms, before, after, state)
-                st = target.stat()
-                assert st.st_ino != baseline.st_ino and st.st_size == mb * 1_000_000
-                assert st.st_nlink == 1 and (st.st_mode & 0o7777) == 0o640
-                with target.open('rb') as f:
-                    assert hashlib.file_digest(f, 'sha256').digest() == accepted[i % 2]
-                baseline = st
-                elapsed = float(ms)
-                assert math.isfinite(elapsed) and elapsed > 0, ms
-                if i > warm:
-                    timings.append(elapsed)
+            yield save
             if host != 'native':
                 child.stdin.close()
                 assert child.wait(timeout=10) == 0, child.stdout.read().decode()
@@ -150,7 +156,6 @@ def run(host, binary, root, mb, warm, samples, parent):
             elif child.poll() is None:
                 child.kill()
                 child.wait()
-        return timings
 
 
 def p95(xs):
@@ -182,6 +187,8 @@ def main():
     p.add_argument('--output', type=Path, help='write raw samples and run settings as JSON')
     p.add_argument('--baseline', type=Path, nargs=3, metavar=('NATIVE', 'SOURCE', 'OUTPUT'),
                    help='also run this baseline, alternating before/after order, and enforce the p95 gate')
+    p.add_argument('--interleave-saves', action='store_true',
+                   help='keep both editors live; alternate the first saver after every pair of commands')
     p.add_argument('--samples', type=int, default=41)
     p.add_argument('--warmups', type=int, default=6)
     p.add_argument('--trials', type=int, default=6, help='independent editor processes per cell; even counts balance order')
@@ -190,6 +197,8 @@ def main():
         return compare(args.compare)
     if not all([args.native, args.source, args.output, args.data]) or not (args.native_only or args.node):
         p.error('supply --native, --source, --data, --output and (unless --native-only) --node')
+    if args.interleave_saves and not args.baseline:
+        p.error('--interleave-saves requires --baseline')
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != 1:
         p.error('pin to one idle physical CPU with taskset -c CPU')
@@ -204,7 +213,8 @@ def main():
                     samples=args.samples, warmups=args.warmups, trials=args.trials)
 
     def image(native, source):
-        return dict(protocol=2, settings=settings, native=str(native.resolve()), source=str(source.resolve()), cells={})
+        return dict(protocol=3 if args.interleave_saves else 2, settings=settings,
+                    native=str(native.resolve()), source=str(source.resolve()), cells={})
 
     images = [('product', args.output, image(args.native, args.source))]
     if args.baseline:
@@ -216,11 +226,24 @@ def main():
         for host in (['native'] if args.native_only else ['native', 'direct', 'gen']):
             for mb in [1, 20]:
                 name = f'{host}-{mb}MB'
-                for label, _, result in (reversed(images) if t % 2 else images):
-                    binary = result['native'] if host == 'native' else str(args.node.resolve())
-                    obs = run(host, binary, result['source'], mb, args.warmups, args.samples, args.data)
-                    result['cells'].setdefault(name, []).append(obs)
-                    print(f'{label} {name:14s} trial {t+1}: p50 {statistics.median(obs):.2f}  p95 {p95(obs):.2f} ms', flush=True)
+                order = images[::-1] if t % 2 else images
+                groups = [order] if args.interleave_saves else [[entry] for entry in order]
+                for group in groups:
+                    with ExitStack() as stack:
+                        saves = []
+                        for label, _, result in group:
+                            binary = result['native'] if host == 'native' else str(args.node.resolve())
+                            save = stack.enter_context(editor(host, binary, result['source'], mb, args.data))
+                            obs = []
+                            result['cells'].setdefault(name, []).append(obs)
+                            saves.append((label, save, obs))
+                        for i in range(args.warmups + args.samples):
+                            for _, save, obs in (reversed(saves) if i % 2 else saves):
+                                elapsed = save()
+                                if i >= args.warmups:
+                                    obs.append(elapsed)
+                        for label, _, obs in saves:
+                            print(f'{label} {name:14s} trial {t+1}: p50 {statistics.median(obs):.2f}  p95 {p95(obs):.2f} ms', flush=True)
     for _, output, result in images:
         output.write_text(json.dumps(result, indent=2) + '\n')
     return compare([output for _, output, _ in images]) if args.baseline else 0
