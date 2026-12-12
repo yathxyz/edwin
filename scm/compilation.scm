@@ -28,22 +28,22 @@
 
 (define (compilation--read stream)
   (when (%compilation-await-publication stream)
-   (let loop ((adding? #t))
-    (let* ((page (view-stream-next stream 64 4))
-           (batch (%compilation-consume! stream (vector-ref page 0)))
-           (places (vector-ref batch 0)) (exit (vector-ref batch 1))
-           ;; Once a handover refuses, never alias a later label to a skipped
-           ;; native index. The displayed output remains independent of the list.
-           (adding? (and adding? (or (zero? (vector-length places))
-                                     (guard (e (else (message "~a" (error-message e)) #f))
-                                       (next-error--append! stream places))))))
-      (if exit
-          (let ((status (compilation--status exit)) (err (vector-ref exit 4)))
-            (%compilation-finish! stream (format #f "\n~a at ~a, duration ~a s~a\n" status
-                                                 (vector-ref exit 2) (vector-ref exit 3)
-                                                 (if err (string-append " (" err ")") "")))
-            (message "~a" status))
-          (loop adding?))))))
+    (let loop ((adding? #t))
+      (let* ((page (view-stream-next stream 64 4))
+             (batch (%compilation-consume! stream (vector-ref page 0)))
+             (places (vector-ref batch 0)) (exit (vector-ref batch 1))
+             ;; Once a handover refuses, never alias a later label to a skipped
+             ;; native index. The displayed output remains independent of the list.
+             (adding? (and adding? (or (zero? (vector-length places))
+                                       (guard (e (else (message "~a" (error-message e)) #f))
+                                         (next-error--append! stream places))))))
+        (if exit
+            (let ((status (compilation--status exit)) (err (vector-ref exit 4)))
+              (%compilation-finish! stream (format #f "\n~a at ~a, duration ~a s~a\n" status
+                                                   (vector-ref exit 2) (vector-ref exit 3)
+                                                   (if err (string-append " (" err ")") "")))
+              (message "~a" status))
+            (loop adding?))))))
 
 ;; Resolve display policy before publication; only the checked endpoint can bind
 ;; the run's real buffer. Never give a caller a half-installed report.
