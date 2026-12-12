@@ -13,6 +13,8 @@
   the buffer dirty if its text differs from the revision written. Renaming
   a visited file carries its recovery draft to the new path.
 
+## 0.11.0
+
 - Git status shows files in pages; `+` loads more. Status, log and blame
   refuse to replace a buffer created for another purpose. Refresh before
   acting on a file that has been replaced, or staging a hunk after another
@@ -32,9 +34,26 @@
   Git views do not run configured filters, hooks or external diff programs.
   Staging that would need an external filter is refused rather than installing
   unfiltered content. Separate commit and transport commands retain their grants.
+  Staging or unstaging a hunk or Visual selection now asks about that file;
+  type `y` after the question appears. Leaving the selected row or changing
+  the Visual range invalidates that answer, even if you return to it.
+  The file and section commands are unchanged.
+  Git and JJ comparisons open in the frame that requested them. Moving to a
+  different row or replacing its file while the comparison is opening does
+  not redirect it. A same-named buffer is not reused as a comparison pane.
+  If the Git index entry or the JJ operation changes while its comparison is
+  opening, Edwin keeps the original tab and asks you to refresh. A comparison
+  pane that no longer serves its original role cannot transfer changes.
+  `diff-file-index` and `diff-file-revision` now require a file in the issuing
+  repository. Outside version control, `diff-file-conflict` still compares local
+  markers without starting a process, for files in the issuing directory tree.
 - Opening a Jujutsu log no longer snapshots the working copy. The log shows
   the last recorded JJ operation; run `jj status` to record working-copy edits,
   then refresh. A row whose commit or operation changed cannot authorize a write.
+- Compilation checks diagnostic files without blocking input on disk metadata.
+  Closing or rerunning the compilation cancels outstanding checks. `next-error`
+  names the file and refuses the jump if its identity changed since Edwin read
+  the diagnostic page. Plain compiler output cannot identify an earlier version.
 
 ## 0.10.1
 

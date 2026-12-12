@@ -1,4 +1,5 @@
 use super::Wake;
+use std::io;
 use std::os::fd::RawFd;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,7 +65,7 @@ impl Waker {
                         })
                         .collect();
                     // SAFETY: p is a valid pollfd array for the call.
-                    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, -1) };
+                    let n = retry_interrupted(|| unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, -1) } as libc::ssize_t);
                     let ctl_ready = p.last().is_some_and(|c| c.revents != 0);
                     if n > 0 && !(ctl_ready && n == 1) {
                         let _ = proxy.send_event(Wake);
@@ -72,7 +73,7 @@ impl Waker {
                     // Wait for disarm's byte, then say the descriptors are main.rs's again.
                     let mut b = [0u8; 1];
                     // SAFETY: reading one byte from our own pipe.
-                    unsafe { libc::read(ctl_r, b.as_mut_ptr() as *mut libc::c_void, 1) };
+                    retry_interrupted(|| unsafe { libc::read(ctl_r, b.as_mut_ptr().cast(), 1) });
                     if tx_done.send(()).is_err() {
                         break;
                     }
@@ -95,7 +96,18 @@ impl Waker {
     fn disarm(&self) {
         let b = [1u8];
         // SAFETY: writing one byte to our own pipe.
-        unsafe { libc::write(self.ctl[1], b.as_ptr() as *const libc::c_void, 1) };
+        retry_interrupted(|| unsafe { libc::write(self.ctl[1], b.as_ptr().cast(), 1) });
         let _ = self.done.recv();
+    }
+}
+
+// An interrupted poll must not leave the window asleep with nobody watching
+// the armed descriptors. The disarm handshake likewise needs its control byte.
+fn retry_interrupted(mut call: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
+    loop {
+        let result = call();
+        if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return result;
+        }
     }
 }

@@ -2219,9 +2219,9 @@ Ed.beginFileVisit = (display, background) => {
   };
 };
 /* READ is supplied by layout restore: use the bounded host reader and never create missing files. */
-function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null;
+function visitLocal(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null;
 function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | Promise<EdBuffer> | null;
-function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background = false, coding?: EdFileCoding, listed = false) {
+function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background = false, coding?: EdFileCoding, listed = false, checked?: EdCheckedLocalVisit) {
   const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
   function useExisting(b: EdBuffer, show: boolean) {
     if (show) {
@@ -2249,8 +2249,17 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
         localReadCoding.set(b, { coding, revision: content.revision });
     }
     b.pt = 0;
-    if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision);
+    if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision, checked?.real);
     if (!host.files && !host.asyncFiles) Ed.noteStoredFile(b, file);
+    if (checked?.created) {
+      // Capture ownership before any hook can adopt or edit an unpublished visit.
+      const { name, mode, ver, dirtyGeneration, readOnly, disk, fileFormat } = b;
+      checked.created(b, () => Ed.retireOwnedBuffer(b, () => b.file === file && b.name === name && b.mode === mode &&
+        b.ver === ver && b.dirtyGeneration === dirtyGeneration && b.readOnly === readOnly && b.disk === disk &&
+        b.fileFormat === fileFormat && !b.modified && !b.saving && !b.shared && !b.brainNote && !b.brainBody &&
+        !b.saveLocalBuffer && !b.excerpt && !b.excerptList && !b.restriction &&
+        b !== E.current && !Ed.allWindows().some(w => w.buffer === b || w.prev.includes(b))));
+    }
     if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     Ed.hooks.visited?.(b, file, true);
     if (show) {
@@ -3936,16 +3945,16 @@ async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = f
   }
 }
 Ed.yesOrNo = yesOrNo;
-function underTemp(file: string) {
+function underTemp(file: string, checkedReal?: string) {
   const dirs = host.files!.temp;
   if (!dirs?.length) return false;
-  const t = host.files!.truename(file);
+  const t = checkedReal ?? host.files!.truename(file);
   return dirs.some(d => t === d || t.startsWith(d.replace(/\/$/, '') + '/'));
 }
 /* Auto-revert looks at PATH, a file or a directory: the desktop program's, outside a --private session and the
    temporary directory. */
-function looksAt(path: string) {
-  return !!host.files?.stamp && !host.private && !Ed.hooks.remoteFiles?.isPath(path) && !underTemp(path);
+function looksAt(path: string, checkedReal?: string) {
+  return !!host.files?.stamp && !host.private && !Ed.hooks.remoteFiles?.isPath(path) && !underTemp(path, checkedReal);
 }
 Ed.looksAt = looksAt;
 function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(file) : undefined; }
@@ -3962,9 +3971,9 @@ function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string
   Ed.hooks.documentBaselineChanged?.(b);
 }
 /* Legacy readers take a polling stamp before the read. Checked readers carry their descriptor's receipt. */
-function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision) {
+function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision, checkedReal?: string) {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) { b.disk = undefined; return; }
-  const watchStamp = revision ? (looksAt(b.file) ? revision.kind === 'file' ? revision.stamp : null : undefined)
+  const watchStamp = revision ? (looksAt(b.file, checkedReal) ? revision.kind === 'file' ? revision.stamp : null : undefined)
     : stamp !== undefined ? stamp : diskStamp(b.file);
   recordDisk(b, watchStamp, undefined, b.fileFormat, revision);
   if (watchStamp !== undefined) armPoll();

@@ -763,6 +763,7 @@ test('a selected hunk refresh does not publish against an unrelated index instal
   };
   try {
     await keys('s');
+    assert.match(E.prompt, /^Stage this hunk of file\?/); await keys('y');
     assert.equal(git(dir, 'show', ':file'), 'changed\n', 'the selected write actually installed');
     assert.equal(git(dir, 'show', ':other'), 'external\n');
     assert.equal(E.current.text, before, 'a successful install cannot transfer verified rows to the replacement index');

@@ -11,21 +11,32 @@ function setProject(tab: EdTab) { L.set('project-root', tab.project || false); }
 L.defvar('tab-bar-show-always', false, 'Show the tab bar even when the frame has only one tab.');
 L.defvar('project-switch-use-tabs', false, 'Switch projects in their own tabs, preserving each project’s windows.');
 
-const generated = new WeakMap<EdBuffer, { name: string; ver: number; held: boolean }>();
+type Generated = { name: string; ver: number; held: boolean; snapshot: boolean };
+const generated = new WeakMap<EdBuffer, Generated>();
+function generatedIntact(b: EdBuffer, stamp: Generated) {
+  return b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file &&
+    (!stamp.snapshot || b.readOnly && !b.shared && !b.excerpt && !b.excerptList && !b.restriction);
+}
+function snapshotIntact(b: EdBuffer) {
+  const stamp = generated.get(b);
+  return !!stamp?.snapshot && Ed.bufferLive(b) && generatedIntact(b, stamp);
+}
 function updateGenerated(b: EdBuffer, text: string) {
   const stamp = generated.get(b);
-  const pristine = stamp && stamp.name === b.name && stamp.ver === b.ver && !b.modified && !b.file;
+  const pristine = stamp && generatedIntact(b, stamp);
+  if (stamp?.snapshot && (!pristine || !Ed.bufferLive(b))) signal('stale-view-stream', 'Comparison snapshot pane changed');
   b.text = text;
   Ed.clearEditLog(b);
   Ed.clearUndo(b);
   if (pristine) stamp.ver = b.ver;
 }
-function newGenerated(name: string, text?: string) {
+function newGenerated(name: string, text?: string, snapshot = false) {
   let unique = name;
   for (let k = 2; Ed.getBuffer(unique); k++) unique = `${name}<${k}>`;
-  const b = new Ed.Buffer(unique), stamp = { name: unique, ver: b.ver, held: true };
+  const b = new Ed.Buffer(unique), stamp = { name: unique, ver: b.ver, held: true, snapshot: false };
   generated.set(b, stamp);
   if (text !== undefined) { updateGenerated(b, text); b.pt = 0; }
+  if (snapshot) { stamp.snapshot = true; b.readOnly = true; }
   Ed.registerBuffer(b);
   if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   return { buffer: b, release(failed = false) { stamp.held = false; if (failed) collectGenerated(b); } };
@@ -34,7 +45,7 @@ function generatedOrphans(only?: EdBuffer) {
   const candidates = new Set<EdBuffer>();
   for (const b of only ? [only] : E.buffers) {
     const stamp = generated.get(b);
-    if (stamp && !stamp.held && Ed.bufferLive(b) && b !== E.current && b.name === stamp.name && b.ver === stamp.ver && !b.modified && !b.file) candidates.add(b);
+    if (stamp && !stamp.held && Ed.bufferLive(b) && b !== E.current && generatedIntact(b, stamp)) candidates.add(b);
   }
   if (!candidates.size) return candidates;
   const keepConfig = (config: EdWinConfig) => {
@@ -389,5 +400,5 @@ function historyCommit(receipt: SchemeValue, token: SchemeValue, f: EdFrameState
 }
 
 Ed.tabs = { items, dom, click, switchProject, frameSelected, finishRemoval, requireIdle, newGenerated, updateGenerated, collectGenerated,
-  openTransient, isTransient, close, historyCommit };
+  openTransient, isTransient, close, historyCommit, snapshotIntact };
 })();

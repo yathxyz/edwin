@@ -4,7 +4,11 @@
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
 class Pick { __print() { return '#<worktree-selection>'; } }
-interface Selection { pick: EdIndexPick; started: boolean; cancelled: boolean; dispatched?: boolean; stop?: () => void }
+class Consent { __print() { return '#<worktree-consent>'; } }
+interface Selection {
+  pick: EdIndexPick; asked?: boolean; approval?: { receipt: Consent; patch: string };
+  cancelled: boolean; dispatched?: boolean; stop?: () => void;
+}
 const picks = new WeakMap<Pick, Selection>();
 const refuse = (s: string): never => L.signal('user-error', s);
 const stale = () => refuse('Git status changed or could not be verified; nothing was written. Review the refreshed status and try again');
@@ -46,21 +50,19 @@ Ed.worktreeIndexMatches = async (repo, expected) => {
   if (!expected) return false; // 'absent' is a receipt; null is not.
   return await probe(repo, expected.split('|')[1] ?? '') === expected;
 };
-Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, started: false, cancelled: false }); return key; };
+Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, cancelled: false }); return key; };
 Ed.isWorktreeApplyTarget = v => { const s = v instanceof Pick && picks.get(v); return !!s && !s.cancelled; };
-Ed.cancelWorktreeApply = key => {
-  const s = key instanceof Pick && picks.get(key); if (!s) return false;
+function cancel(s: Selection) {
   s.cancelled = true; s.stop?.(); return s.dispatched === true;
-};
+}
 const PROOF_BYTES = 64 << 20;
-async function output(repo: VcRepo, args: string[], maxBytes: number, proofIndex?: string, input?: string) {
-  if (maxBytes <= 0) return refuse('Git index proof exceeds the byte limit');
-  const x = await Vc.run(repo, args, { timeout: 120000, maxBytes, rawStdout: true, proofIndex, input });
+function proofOutput(x: EdProcResult) {
   if (x.code !== 0 || x.signal || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return stale();
   return x.out;
 }
 const raw = (s: string) => encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
-const manifest = (repo: VcRepo, maxBytes = PROOF_BYTES, proof?: string) => output(repo, ['ls-files', '--stage', '-v', '-z', '--debug'], maxBytes, proof);
+const manifest = async (repo: VcRepo) => proofOutput(await Vc.run(repo, ['ls-files', '--stage', '-v', '-z', '--debug'],
+  { timeout: 120000, maxBytes: PROOF_BYTES, rawStdout: true }));
 type Entry = { mode: string; oid: string; flags: number };
 // Paths are raw bytes, NUL-terminated (tabs/newlines are valid). Compare every
 // unrelated entry, including stage, flags and cached stat; only the split-index
@@ -84,9 +86,7 @@ function* entries(list: string, selected: Map<string, Entry | null>) {
 // Each object is looked up by its full ID, never by a mutable :path or ref.
 // Batch framing counts bytes; fail closed on missing objects, truncation,
 // another type, or a size inconsistent with the bounded raw response.
-async function blobs(repo: VcRepo, entries: (Entry | null)[], maxBytes: number) {
-  const ids = new Set(entries.filter((e): e is Entry => !!e && e.mode !== '160000').map(e => e.oid));
-  const data = ids.size ? await output(repo, ['cat-file', '--batch'], maxBytes, undefined, [...ids].join('\n') + '\n') : '';
+function blobs(entries: (Entry | null)[], ids: string[], data: string) {
   const contents = new Map<string, string>(); let at = 0;
   for (const id of ids) {
     const nl = data.indexOf('\n', at);
@@ -100,24 +100,16 @@ async function blobs(repo: VcRepo, entries: (Entry | null)[], maxBytes: number) 
   if (at !== data.length) return stale();
   return entries.map(e => !e ? '' : e.mode === '160000' ? `Subproject commit ${e.oid}\n` : contents.get(e.oid)!);
 }
-// Do not accept the blob Git produced merely because Git succeeded. Compare
-// prefix, changed span at its issued offset, and suffix to immutable blob data.
-async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean, before: string, proof: string) {
+async function compareManifests(patch: VcDiffFile, reverse: boolean, before: string, after: string, tick: () => Promise<void> | undefined) {
   const from = reverse ? patch.newPath : patch.oldPath, to = reverse ? patch.oldPath : patch.newPath;
   const paths = [from, to].filter((p): p is string => p !== null).map(raw);
   const old = new Map(paths.map(k => [k, null] as [string, Entry | null])), next = new Map(old);
-  const after = await manifest(repo, PROOF_BYTES - before.length, proof);
   const a = entries(before, old), b = entries(after, next);
-  let deadline = performance.now() + 4;
-  const turn = async () => {
-    const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
-    Vc.worktreeScopeOf?.(repo)?.check(); deadline = performance.now() + 4;
-  };
   for (;;) {
     const x = a.next(), y = b.next();
     if (x.value !== y.value || x.done !== y.done) return stale();
     if (x.done) break;
-    if (performance.now() >= deadline) await turn();
+    const turn = tick(); if (turn) await turn;
   }
   const get = (m: typeof old, p: string | null) => p === null ? null : m.get(raw(p))!;
   const src = get(old, from), dst = get(next, to);
@@ -130,7 +122,26 @@ async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean
     if (from && (copy && !reverse ? !retained(src, get(next, from)) : !!get(next, from)) ||
         to && (copy && reverse ? !retained(dst, priorTo) : priorTo && !(from === null && priorTo.flags & 0x20000000))) return stale();
   }
-  const [base, result] = await blobs(repo, [src, dst], PROOF_BYTES - before.length - after.length);
+  return [src, dst];
+}
+// Do not accept the blob Git produced merely because Git succeeded. Compare
+// prefix, changed span at its issued offset, and suffix to immutable blob data.
+async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean, before: string, proof: string) {
+  const maxBytes = PROOF_BYTES - before.length;
+  if (maxBytes <= 0) return refuse('Git index proof exceeds the byte limit');
+  let deadline = performance.now() + 4;
+  const turn = async () => {
+    const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
+    Vc.worktreeScopeOf?.(repo)?.check(); deadline = performance.now() + 4;
+  };
+  let pair!: (Entry | null)[], ids!: string[];
+  const response = await Vc.runIndexProof(repo, proof, maxBytes, async manifest => {
+    deadline = performance.now() + 4;
+    pair = await compareManifests(patch, reverse, before, proofOutput(manifest), () => performance.now() >= deadline ? turn() : undefined);
+    ids = [...new Set(pair.filter((e): e is Entry => !!e && e.mode !== '160000').map(e => e.oid))];
+    return ids;
+  });
+  const [base, result] = blobs(pair, ids, response ? proofOutput(response) : '');
   const h = patch.hunks[0], count = reverse ? h.newLines : h.oldLines, start = reverse ? h.newStart : h.oldStart;
   let at = 0;
   for (let i = 0; i < start - (count ? 1 : 0); i++) {
@@ -150,29 +161,56 @@ async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean
       !result.startsWith(added, at) || result.slice(0, at) !== base.slice(0, at) ||
       result.slice(at + added.length) !== base.slice(at + removed.length)) return stale();
 }
-Ed.applyWorktree = async (value, operations, consent) => {
+function atPoint(s: Selection) {
+  const p = s.pick;
+  if ((E.frame ?? E.implicit) !== p.frame || E.current !== p.origin || E.sel !== p.win) stale();
+  current(s);
+}
+Ed.confirmWorktreeApply = async (value, operation) => {
+  const s = selected(value), p = s.pick;
+  atPoint(s);
+  if (s.asked || operation !== L.intern(p.operation) || p.hunk === undefined) return refuse('Expected the issued hunk operation');
+  s.asked = true;
+  try {
+    const body = p.file.hunks[p.hunk].lines;
+    if (body.length > 8192) return refuse('Selected hunk exceeds the index edit limit');
+    let units = 0;
+    for (const line of body) if ((units += line.length + 1) > 1 << 20) return refuse('Selected hunk exceeds the index edit limit');
+    const patch = p.patch();
+    if (!patch) { Ed.message('No change selected'); return false; }
+    if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
+    const check = () => atPoint(s);
+    if (!await Ed.yesOrNo(p.question, check, true)) { Ed.message('Git index left unchanged'); return false; }
+    check();
+    const receipt = new Consent();
+    s.approval = { receipt, patch };
+    return receipt;
+  } finally { if (!s.approval) s.cancelled = true; }
+};
+Ed.applyWorktree = (value, operations, consent) => {
   allowed(); const s = selected(value), p = s.pick;
-  if (s.started || (E.frame ?? E.implicit) !== p.frame || E.current !== p.origin || E.sel !== p.win) return stale();
-  if (!Array.isArray(operations) || operations.length !== 1 || operations[0] !== L.intern(p.operation) || consent !== true || p.hunk === undefined)
-    return refuse('Expected the issued hunk operation and affirmative consent');
-  s.started = true;
+  atPoint(s);
+  if (!Array.isArray(operations) || operations.length !== 1 || operations[0] !== L.intern(p.operation) || p.hunk === undefined)
+    return refuse('Expected the issued hunk operation');
+  if (!s.approval || consent !== s.approval.receipt) return refuse('Expected fresh consent for this exact worktree selection');
+  const { patch } = s.approval;
+  s.approval = undefined; // Consume before the first suspension, even on failure.
+  return { result: runWorktreeApply(s, patch), cancel: () => cancel(s) };
+};
+async function runWorktreeApply(s: Selection, patch: string) {
+  const p = s.pick;
   const io = Ed.host.proc?.gitIndex; if (!io) return refuse('This backend cannot compare and install the Git index');
   const dir = Ed.worktreeGitDir(p.repo); let candidate: string | null = null, checkTrust: (() => void) | undefined;
   const repo = Ed.forkWorktreeRepo(p.repo, close => { s.stop = close; });
   const interrupt = () => {
     if (p.frame.mini || p.frame.prompt !== null) return false; // a trust question owns its own quit
-    Ed.cancelWorktreeApply(value); return true;
+    cancel(s); return true;
   };
   const off = Ed.onForegroundQuit(interrupt, p.frame);
+  let review = false;
   try {
     if (!p.frame.mini && p.frame.prompt === null && Ed.takeQueuedQuit(p.frame)) interrupt();
     current(s);
-    const body = p.file.hunks[p.hunk].lines;
-    if (body.length > 8192) return refuse('Selected hunk exceeds the index edit limit');
-    let units = 0;
-    for (const line of body) if ((units += line.length + 1) > 1 << 20) return refuse('Selected hunk exceeds the index edit limit');
-    const patch = p.patch(); if (!patch) { Ed.message('No change selected'); return false; }
-    if (patch.length > 1 << 20) return refuse('Selected patch exceeds the index edit limit');
     const [delta, ...others] = VcDiff.parse(patch), paths = [p.file.oldPath, p.file.newPath].filter((n): n is string => n !== null);
     if (!delta || others.length || delta.hunks.length !== 1 || delta.notUtf8 || !paths.includes(p.path) ||
         [delta.oldPath, delta.newPath].some(n => n !== null && !paths.includes(n))) return stale();
@@ -217,17 +255,19 @@ Ed.applyWorktree = async (value, operations, consent) => {
     let installed: string | null;
     try { installed = await io('install', installing, ''); }
     catch (e) { return refuse(`Git index installation not confirmed: ${Ed.errorText(e)}`); }
-    p.installed?.(installed);
+    await p.installed?.(installed);
     if (s.cancelled) Ed.message('Git index installation finished after the quit request');
     return true;
   } catch (e) {
     if (s.cancelled && !s.dispatched) L.signal('quit', 'Git index edit cancelled before installation');
+    review = !s.dispatched;
     throw e;
   } finally {
     off(); s.stop?.(); s.stop = undefined; s.dispatched = false; s.cancelled = true;
     if (candidate) await io('abort', candidate, '');
+    if (review) await p.review?.();
   }
-};
+}
 // Page the selected file/hunk already captured by status. Scalar row payloads
 // are copies of display data, never authority to stage or unstage those lines.
 (Ed.worktreeProviders ??= {})['git:diff'] = (ctx, filter) => {

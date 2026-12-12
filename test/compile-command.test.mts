@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { freshFrame } from './frame-runtime.mts';
 import { fakeProc } from './fake-proc.mts';
+import { diagnosticProbe } from './checked-local-files.mts';
 
 async function until(check: () => boolean, why: string) {
   const end = Date.now() + 5000;
@@ -17,8 +18,10 @@ for (const mode of ['direct', 'gen'] as const) test(`checked compilation command
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ed-build-')), proj = path.join(tmp, 'project');
   fs.mkdirSync(proj); fs.mkdirSync(path.join(proj, '.git'));
   const file = path.join(proj, 'one.c'); fs.writeFileSync(file, 'a\nb\nc\n');
+  const stamp = (s: fs.BigIntStats) => `${s.dev}:${s.ino}:${s.mtimeNs}`;
   host.files = { cwd: tmp, exists: fs.existsSync, resolve: (p: string) => path.resolve(tmp, p), truename: fs.realpathSync,
-    stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}:${s.mtimeNs}`; } catch { return null; } },
+    stamp: (p: string) => { try { return stamp(fs.statSync(p, { bigint: true })); } catch { return null; } },
+    diagnosticIdentity: diagnosticProbe(stamp, s => 'file:' + stamp(s)),
     read: (p: string) => fs.readFileSync(p, 'utf8') };
   const source = Ed.E.current; source.file = file; source.text = 'a\nb\nc\n'; source.modified = false;
   const cmd = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(L.intern(name), args);

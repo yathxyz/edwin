@@ -1858,6 +1858,7 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  trackBufferRow(b: EdBuffer, win: EdWindow, start: number, end: number): () => boolean;
   /* Allocate, but do not register, a buffer with a checked fresh display name. */
   freshBuffer(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
@@ -2134,7 +2135,7 @@ interface EdApi {
   browserFilePath(name: string, buffer?: EdBuffer): string | null;
   fileStoreLabel(buffer: EdBuffer): string;
   visit(name: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | null | false>;
-  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null;
+  openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background?: boolean, coding?: EdFileCoding, listed?: boolean, checked?: EdCheckedLocalVisit): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | null | Promise<EdBuffer | null>;
   saveLocalFile(b: EdBuffer, ensureFinalNewline?: boolean): void | Promise<unknown>;
   /* Open without holding the interactive command loop. */
@@ -2526,13 +2527,21 @@ type IndentHow = 'new' | 'cycle';
 interface EdReadCoding { coding: EdFileCoding; revision: string }
 type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
 type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
+interface EdCheckedLocalVisit {
+  real?: string;
+  created?(b: EdBuffer, retire: () => void): void;
+}
 type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string; diskRevision?: EdDiskFileRevision };
+/* One metadata-only observation: checked canonical spelling, polling stamp, no-follow entry
+   revision and the regular referent's readForVisit revision. */
+interface EdDiagnosticIdentity { real: string; stamp: string; entry: string; referent: string }
 interface EdHostFiles {
   read(name: string): string | null;
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Bounded regular-file read. With EXPECTED, check the opened handle; revision and diskStamp
      in a successful snapshot must describe the file that supplied its bytes. */
   readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  diagnosticIdentity?(path: string, register: EdRegisterCancel): Promise<EdDiagnosticIdentity | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
   readForBoundedVisit?(name: string, maxBytes: number, followLinks: boolean): (EdLocalDiskRead & { bytes: number }) | null;
@@ -3135,6 +3144,7 @@ interface VcApi {
   worktreeScopeOf?(r: VcRepo): VcWorktreeScope | undefined;
   start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
   run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
+  runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, select: (manifest: EdProcResult) => Promise<string[]>): Promise<EdProcResult | null>;
   /* ask once whether to save the changed buffers visiting files in the repository before DOING, and save them on y */
   offerSave(r: VcRepo, doing: string): Promise<void>;
   /* the conflicts git's or jj's markers mark in a text, in order */
@@ -3333,6 +3343,7 @@ interface EdLspApi {
 type VcSpans = [number, number, number][];
 interface VcRowExtra {
   visit?: { path: string; line: number };
+  revisionFile?: VcDiffFile;
   show?: string;
   more?: boolean;
 }
@@ -3360,11 +3371,11 @@ interface VcViewApi {
   model(b: EdBuffer, kind: VcViewKind): unknown;
   /* what the line at point in B, a buffer of KIND, says RET does there; null on a line that says nothing */
   at(b: EdBuffer, kind: VcViewKind): VcRowExtra | null;
-  fileSelection(b: EdBuffer, kind: VcViewKind, path: string): SideDiffSelection;
+  fileSelection(b: EdBuffer, kind: VcViewKind): { repo: VcRepo; path: string; file?: VcDiffFile; selection: SideDiffSelection };
   /* the same for every selected line in Visual state (which it leaves), else for the line at point */
   selected(b: EdBuffer, kind: VcViewKind): VcRowExtra[];
-  /* draw B again from its model, without reading */
-  redraw(b: EdBuffer): void;
+  /* draw B again, optionally installing a newly read external model */
+  redraw(b: EdBuffer, model?: unknown): void;
   /* read B again (its kind's read) and draw it, keeping folds and point */
   refresh(b: EdBuffer): Promise<void>;
   /* a file's hunks under D's current section, each a section of its lines that RET visits */
@@ -3418,11 +3429,12 @@ interface EdNatives extends EdNativeFileDecoder {
   readRegularFileBytes(path: string, maxBytes: number, singleLink?: boolean, stamp?: string): Uint8Array | null;
   readRegularFileAsync(path: string, maxBytes: number, receive: (bytes: Uint8Array | null, error: string | null) => void, excluded?: string): number;
   previewFile(path: string, receive: (bytes: Uint8Array | null) => void): number;
+  diagnosticIdentity(path: string, receive: (id: EdDiagnosticIdentity | null) => void, excluded?: string): number;
   visitFile(path: string, receive: (...args:
     [bytes: null, revision: null, error: string] |
     [bytes: null, revision: null, error: null, diskRevision: EdDiskMissingRevision] |
     [bytes: Uint8Array, revision: string, error: null, diskRevision: EdDiskFileRevision]
-  ) => void, revision?: string, root?: string, rootIdentity?: string, parent?: string, entry?: string, limit?: number): number;
+  ) => void, revision?: string, root?: string, rootIdentity?: string, parent?: string, entry?: string, limit?: number, excluded?: string): number;
   inventoryFiles(path: string, home: string, discover: boolean, receive: (names: string[] | null, count: number | null, status?: EdProjectInventory | null, error?: string | null, revisions?: string[]) => void, checked?: boolean, excluded?: string): number;
   cancelFileIo(id: number): void;
   encodeUtf8(text: string): Uint8Array;

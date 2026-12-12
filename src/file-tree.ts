@@ -186,7 +186,7 @@ function localFs(f: EdHostFiles, t: EdHostTree): EdFileTree {
       if (lifecycle) {
         const expected = snap.diskRevision;
         if (!expected || !t.checkedListedReads) return staleEntry();
-        const now = f.diskStateAsync ? await f.diskStateAsync(path, expected) : f.diskState?.(path) ?? f.readWithRevision?.(path).diskRevision;
+        const now = f.diskStateAsync ? await f.diskStateAsync(path, expected, register) : f.diskState?.(path) ?? f.readWithRevision?.(path).diskRevision;
         check();
         const same = (r?: EdDiskRevision) => r?.kind === 'file' && r.identity === expected.identity &&
           r.parent === expected.parent && r.location === expected.location && r.stamp === expected.stamp &&
@@ -663,6 +663,14 @@ Ed.lifecycleOps.visit = (origin, selection, ctx) => {
     })();
   }
   return { commit: () => { check(); return fs.visitListed!(path, listed, ctx.onCancel, check, true); } };
+};
+
+// The compare reader may retain a listed-file instead of reinterpreting its
+// printed path. Its caller also confines the file to the opened worktree.
+Ed.compareListedFile = value => {
+  if (!(value instanceof Selection) || value.directory || value.route.frame !== Ed.frameContext() ||
+      value.route.fs !== local() || !value.route.valid() || !value.listed.referent) return staleEntry();
+  return { path: value.path, listed: value.listed };
 };
 H.selectedFileTarget = selection => {
   if (!(selection instanceof Selection)) return signal('wrong-type-argument', 'Expected a file selection');

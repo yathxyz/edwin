@@ -232,6 +232,64 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_wake_save_and_revert_publish_each_receipt_before_waking() {
+        use super::{Expected, ImageCache, Op, Receipt, Work, MAX_FILE_BYTES};
+        use natives::file_io_tests::{file_wake_channel, wait_for_file_wake};
+        use natives::{file_worker, FileMessage, FileReply, FileRequest, FileWork};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let dir = directory("wake");
+        let path = dir.join("note");
+        fs::write(&path, b"before save").unwrap();
+        let (reply, result, fd) = file_wake_channel();
+        let worker = file_worker("edwin-test-lifecycle-wake", reply).unwrap();
+        let receive = |work, operation: &str| {
+            assert!(!wait_for_file_wake(fd, 0), "unexpected wake before {operation}");
+            worker.send(FileMessage::Queued(FileRequest {
+                id: 1,
+                work,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            })).unwrap();
+            // This descriptor is also in the window waker's poll set. A bounded
+            // assertion wait is not a fallback: no editor pump runs until it signals.
+            assert!(wait_for_file_wake(fd, 5000), "{operation} did not wake the idle frame");
+            let (id, receipt) = result.try_recv().unwrap();
+            assert_eq!(id, 1);
+            {
+                // wait() also drains the process-global signal pipe. Don't take
+                // SIGCHLD out from under a parallel subprocess test.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let _signals = crate::proc::tests::serial();
+                sys::wait(0);
+            }
+            assert!(!wait_for_file_wake(fd, 0), "terminal wait did not drain {operation}'s wake");
+            receipt
+        };
+        let save_io = |op| FileWork::Save(Work { path: path.clone(), excluded: None, op });
+        let FileReply::Save(Ok(Receipt::State(sys::DiskRead::File { disk, .. }))) =
+            receive(save_io(Op::State(None)), "save preflight")
+        else { panic!("no save preflight receipt") };
+        let write = Op::Write {
+            expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, cache: ImageCache::default(),
+        };
+        let FileReply::Save(Ok(Receipt::Written(_))) = receive(save_io(write), "checked write")
+        else { panic!("no checked write receipt") };
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        fs::write(&path, b"revert to this").unwrap();
+        let FileReply::Visit(Ok(Some(sys::DiskRead::File { data, disk, .. }))) =
+            receive(FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None), "revert read")
+        else { panic!("no revert read receipt") };
+        assert_eq!(data, b"revert to this");
+        let FileReply::Save(Ok(Receipt::State(sys::DiskRead::File { disk: verified, .. }))) =
+            receive(save_io(Op::State(Some(disk.clone()))), "revert recheck")
+        else { panic!("no revert recheck receipt") };
+        assert_eq!(disk.content, verified.content);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn history_publication_replaces_before_return_and_reports_a_failed_write() {
         let dir = directory("history");

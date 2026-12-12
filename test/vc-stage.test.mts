@@ -68,6 +68,9 @@ const inIndex = (cwd: string) => git(cwd, 'ls-files', '--cached').split('\n').fi
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-stage test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
 const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
+const editHunk = async (k: string) => {
+  await keys(k); assert.match(E.prompt, /^(Unstage|Stage) (this hunk|the selected lines) of /); await keys('y');
+};
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -119,7 +122,7 @@ test('s stages a hunk and u unstages it: the index holds that hunk\'s change alo
     for (const argv of paths) assert.deepEqual(argv.slice(argv.indexOf('--') + 1), [':(literal)a.txt']);
   };
   let start = proc.calls.length;
-  await keys('s');
+  await editHunk('s');
   hunkCalls(start);
   assertIndex(work, 'a.txt', with_({ 2: 'L2' }));
   assert.equal(read(path.join(work, 'a.txt')), A, 'the work tree is left');
@@ -131,7 +134,7 @@ test('s stages a hunk and u unstages it: the index holds that hunk\'s change alo
   await keys('TAB');
   goTo('@@ -1,5 +1,5 @@');
   start = proc.calls.length;
-  await keys('u');
+  await editHunk('u');
   hunkCalls(start);
   assertIndex(work, 'a.txt', text(N), 'unstaged: the index as HEAD');
   /* all a.txt's hunks were picked by apply: only git apply, with the whitespace settings neutral, wrote */
@@ -151,7 +154,7 @@ test('in Visual state s and u take the changed lines selected within one hunk', 
   goTo('-l17');
   await keys('V j');
   assert.equal(E.current.evilState, 'visual');
-  await keys('s');
+  await editHunk('s');
   assert.equal(E.current.evilState, 'motion', 'Visual state left');
   /* -l17 and -l18 picked, +L17 and +L18 not: both lines removed in the index */
   assertIndex(work, 'a.txt', text(N.filter(l => l !== 'l17' && l !== 'l18')));
@@ -162,14 +165,14 @@ test('in Visual state s and u take the changed lines selected within one hunk', 
   const staged = lines().lastIndexOf('-l17') + 1;
   E.current.pt = Ed.lineStartB(E.current, staged);
   await keys('V');
-  await keys('u');
+  await editHunk('u');
   assertIndex(work, 'a.txt', text(N.filter(l => l !== 'l18')), 'only -l17 unstaged');
   E.current.pt = Ed.lineStartB(E.current, lines().lastIndexOf('-l18') + 1);
-  await keys('u');
+  await editHunk('u');
   assertIndex(work, 'a.txt', text(N), 'u on a line without a selection: its whole hunk');
   /* now +L18 alone: l18 stays as context, L18 added after it */
   goTo('+L18');
-  await keys('V s');
+  await editHunk('V s');
   assertIndex(work, 'a.txt', text([...N.slice(0, 18), 'L18', ...N.slice(18)]));
   git(work, 'reset', '-q', '--', 'a.txt');
   await keys('g r');
@@ -374,14 +377,14 @@ test('the repository\'s apply.whitespace and apply.ignoreWhitespace do not chang
   await keys('SPC g g');
   await unfold('modified   w.txt');
   goTo('+trailing  ');
-  await keys('s');
+  await editHunk('s');
   assertIndex(ws, 'w.txt', 'a  b\nkeep\ntrailing  \n', 'the trailing white space kept');
   git(ws, 'config', 'apply.whitespace', 'error');
   write(path.join(ws, 'w.txt'), 'a  b\nkeep\ntrailing  \nmore \n');
   await keys('g r');
   await unfold('modified   w.txt');
   goTo('+more ');
-  await keys('s');
+  await editHunk('s');
   assertIndex(ws, 'w.txt', 'a  b\nkeep\ntrailing  \nmore \n');
 });
 
@@ -433,7 +436,7 @@ test('stage and unstage hunks require the shown worktree and index preimages', a
   const current = with_({ 2: 'picked', 17: 'edited' });
   write(a, current);
   let n = proc.calls.length;
-  await keys('s');
+  await editHunk('s');
   assert.match(lastMessage(), /Git status changed.*nothing was written/);
   assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
   assertIndex(repo, 'a.txt', text(N));
@@ -442,19 +445,19 @@ test('stage and unstage hunks require the shown worktree and index preimages', a
 
   goTo('+picked');
   write(other, 'an unrelated edit\n');
-  await keys('s');
+  await editHunk('s');
   assertIndex(repo, 'a.txt', with_({ 2: 'picked' }), 'an unrelated edit does not block staging');
   assert.equal(read(a), current);
   await unfold('modified   a.txt');
   goTo('+picked');
   git(repo, 'add', 'a.txt'); // only the index changed, outside the picked hunk
   n = proc.calls.length;
-  await keys('u');
+  await editHunk('u');
   assert.match(lastMessage(), /Git status changed.*nothing was written/);
   assert.ok(proc.calls.slice(n).every(c => !c.argv.includes('apply')));
   assertIndex(repo, 'a.txt', current);
   assert.equal(read(a), current);
-  goTo('+picked'); await keys('u');
+  goTo('+picked'); await editHunk('u');
   assertIndex(repo, 'a.txt', with_({ 17: 'edited' }));
   assert.equal(read(a), current);
 });
@@ -531,7 +534,7 @@ test('unstaging a new file updates only its TODO and path rows on an unborn bran
   git(repo, 'add', '.'); from(file); await keys('SPC g g');
   assert.match(E.current.text, /^TODOs \(2\)$/m);
   await unfold('new file   added'); goTo('+TODO: selected');
-  const n = proc.calls.length; await keys('u');
+  const n = proc.calls.length; await editHunk('u');
   assert.deepEqual(inIndex(repo), ['kept']);
   assert.match(E.current.text, /^added$/m); assert.match(E.current.text, /^TODOs \(1\)$/m);
   assert.match(E.current.text, /^FIXME +kept:1 retained$/m);
@@ -546,7 +549,7 @@ test('a tracked UTF-8 path attaches its own full diff correctly', async () => {
   write(file, 'new\n');
   from(file); await keys('SPC g g');
   await unfold('modified   café.txt');
-  goTo('+new'); await keys('s');
+  goTo('+new'); await editHunk('s');
   assertIndex(repo, 'café.txt', 'new\n');
 });
 
@@ -636,8 +639,11 @@ test('refused: a name that is not UTF-8, under the image\'s replay', async () =>
   /* the replay of the image starts nothing */
   const m = proc.calls.length;
   const ps: Promise<unknown>[] = [];
-  Ed.proc.replay(() => { for (const c of ['git-status-stage', 'git-status-unstage', 'git-status-discard']) ps.push(ed.L.call(c, [])); });
-  for (const p of ps) { let e: unknown = null; try { await p; } catch (x) { e = x; } assert.match(String(Ed.errorText(e)), /while the image replays/); }
+  Ed.proc.replay(() => {
+    for (const c of ['git-status-stage', 'git-status-unstage', 'git-status-discard'])
+      ps.push(assert.rejects(async () => ed.L.call(c, []), /while the image replays/));
+  });
+  await Promise.all(ps);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, m, 'no child started');
 });

@@ -147,10 +147,31 @@ test('c w rewords the last commit alone: the staged changes stay staged, no pre-
   git(work, 'add', 'a.txt');
   const tree = git(work, 'rev-parse', 'HEAD^{tree}');
   await keys('g r');
+  const status = E.current;
   await keys('c w');
   const b = await messageBuffer(NAME);
   assert.match(b.text, /^Change a and b\n\nThe body, {2}kept as written\.\n\n# Rewording [0-9a-f]+ Change a and b on branch main in .*\n# C-c C-c commits, C-c C-k aborts\. Lines starting with # are left out\.\n# Only the message changes: the staged changes stay staged, and no pre-commit or commit-msg hook runs\.\n$/);
-  await finish('Reworded\n');
+  // Hold the final check only after the new rows have been drawn. The
+  // commit's result message does not promise that those rows are actionable.
+  const matches = Ed.worktreeIndexMatches, release = Promise.withResolvers<void>();
+  let postcheck = false;
+  Ed.worktreeIndexMatches = async (...args: unknown[]) => {
+    if (!postcheck && /^\S+ Reworded$/m.test(status.text)) {
+      postcheck = true;
+      await release.promise;
+    }
+    return matches(...args);
+  };
+  const first = git(work, 'rev-parse', '--short', 'HEAD~1').trim(), row = `${first} first`;
+  try {
+    await Promise.all([finish('Reworded\n'), (async () => {
+      await until(() => postcheck && E.current === status && lines().includes(row), 'the displayed reworded status');
+      const verified = Ed.vcDisplayCheck(status);
+      assert.ok(verified, 'the new rows are displayed but not yet verified');
+      release.resolve();
+      await verified;
+    })()]);
+  } finally { release.resolve(); Ed.worktreeIndexMatches = matches; }
   assert.deepEqual(messages(work), ['Reworded\n', 'first\n']);
   assert.equal(git(work, 'rev-parse', 'HEAD^{tree}'), tree, 'the tree as it was');
   assert.deepEqual(staged(work), ['a.txt'], 'still staged');
@@ -158,8 +179,7 @@ test('c w rewords the last commit alone: the staged changes stay staged, no pre-
   assert.equal(fs.existsSync(pre), false, 'nor pre-commit');
   assert.deepEqual(commits().at(-1)!.argv.slice(-6), ['--amend', '--only', '--no-verify', '--cleanup=verbatim', '-F', '-']);
   /* c f on the first commit's line in Recent commits: fixup! first, the staged change in it, the hook run */
-  const first = git(work, 'rev-parse', '--short', 'HEAD~1').trim();
-  goTo(`${first} first`);
+  goTo(row);
   const n = commits().length;
   await keys('c f');
   await until(() => commits().length > n && !proc.running().length && lines().includes(`${git(work, 'rev-parse', '--short', 'HEAD').trim()} fixup! first`), 'the fixup');
