@@ -2343,7 +2343,17 @@ fn rename_visited_disk(scope: &mut v8::HandleScope, args: v8::FunctionCallbackAr
     };
     let disk = sys::DiskFileRevision { parent: parent.clone(), location: parent, identity, stamp, content, permissions, links, read_only: false };
     match sys::rename_visited(Path::new(&src), Path::new(&dst), &dst_parent, disk, protected.as_deref()) {
-        Ok(disk) => rv.set(disk_file_revision(scope, &disk).into()), Err(e) => throw(scope, &io_msg(&src, &e)),
+        Ok(outcome) => {
+            let result = v8::Object::new(scope);
+            let revision = disk_file_revision(scope, &outcome.revision);
+            set(scope, result, "revision", revision.into());
+            if let Some(warning) = outcome.durability_warning {
+                let value = v8::String::new(scope, &warning).unwrap();
+                set(scope, result, "durabilityWarning", value.into());
+            }
+            rv.set(result.into());
+        }
+        Err(e) => throw(scope, &io_msg(&src, &e)),
     }
 }
 

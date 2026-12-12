@@ -159,7 +159,7 @@ for (const mode of ['direct', 'gen'] as const) test(`buffer close and rename (${
     EdHost.files = { ...files, diskStateAsync: async (name: string) => files.diskState(name),
       renameDestination: absent, renameChecked(src: string, dst: string, disk: EdDiskFileRevision, destination: string) {
         assert.deepEqual(files.diskState(src), disk); assert.equal(absent(dst), destination);
-        linkSync(src, dst); unlinkSync(src); return files.diskState(dst);
+        linkSync(src, dst); unlinkSync(src); return { revision: files.diskState(dst) };
       } };
     const src = join(root, 'source.txt'), occupied = join(root, 'existing.txt'), dst = join(root, 'free.txt');
     writeFileSync(src, 'source'); writeFileSync(occupied, 'leave me');

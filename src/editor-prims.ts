@@ -1165,11 +1165,18 @@ Ed.lifecycleOps.rename = (b, options, ctx) => {
     checkDestination();
     if (now.kind !== 'file' || !sameDiskRevision(now, revision) || now.permissions !== revision.permissions || now.readOnly)
       return signal('file-error', `${src}: disk contents, identity or permissions changed; not renamed`);
-    const receipt = files.renameChecked!(src, dst, now, parent);
+    const { revision: receipt, durabilityWarning } = files.renameChecked!(src, dst, now, parent);
     retargetLocalFile(b, dst, receipt);
     const next = fileLabel(dst);
     if (b.name === label && (label === src || label === fileLabel(src)) && !Ed.getBuffer(next)) b.name = next;
+    let warning = durabilityWarning;
+    try { Ed.hooks.localFileRenamed?.(b, dst, receipt); }
+    catch (e) {
+      const recovery = `File moved, but edit recovery could not be updated: ${e instanceof Error ? e.message : Ed.errorText(e)}`;
+      warning = warning ? `${warning}. ${recovery}` : recovery;
+    }
     Ed.hooks.documentBaselineChanged?.(b);
+    if (warning) Ed.message(warning);
     return dst;
   } };
 };
@@ -2748,6 +2755,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
   const { file: original, ver, disk, fileFormat: format, dirtyGeneration, fileCodingVersion } = b;
   const rope = b.rope.fork();
+  const acceptSave = Ed.captureSaveRevision(b);
   const dispatch = () => {
     check();
     if (b.ver !== ver || b.dirtyGeneration !== dirtyGeneration || b.fileCodingVersion !== fileCodingVersion ||
@@ -2758,9 +2766,12 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   const install = (revision: EdDiskFileRevision) => {
     if (Ed.bufferLive(b) && b.file === original && b.disk === disk && !b.shared) {
       b.file = file;
-      if (b.ver === ver && b.fileFormat === format && b.dirtyGeneration === dirtyGeneration && b.fileCodingVersion === fileCodingVersion) {
-        Ed.markSaved(b);
+      if (b.fileFormat === format && b.fileCodingVersion === fileCodingVersion) {
+        acceptSave(b.dirtyGeneration === dirtyGeneration);
         b.fileCodingVersion = undefined;
+      } else {
+        Ed.invalidateSaved(b);
+        b.modified = true;
       }
       recordDisk(b, watch ? revision.stamp : undefined, rope, format, revision);
       if (watch) armPoll();
@@ -3173,6 +3184,7 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
               !shared && addNewline !== truthy(Ed.localValue(b, 'require-final-newline'))))
             return signal('user-error', 'Source bytes or newline policy changed during the reviewed save');
           if (addNewline && !w.serverCommitsNewline) finishNewline(b, addNewline, checkpoint);
+          else checkpoint?.();
           const ready = b.ver, generation = b.dirtyGeneration;
           const check = () => {
             binding();

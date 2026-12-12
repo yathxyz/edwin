@@ -71,7 +71,7 @@ function snapshot(b: EdBuffer, base: FileBase) {
   const key = b.file ? base.file : `${base.file}\0${b.id}`;
   const path = prev?.file === base.file ? prev.path : H.join(root, `${session.id}-${N.aiSha256(key)}.json`);
   const data: Journal = { ...base, v: 1, text: b.text };
-  N.writeFile(path, JSON.stringify(data));
+  N.writePrivateState(path, JSON.stringify(data));
   drafts.set(b, { ...base, path, ver: b.ver });
   if (prev && prev.path !== path) N.remove(prev.path);
 }
@@ -80,7 +80,8 @@ function persist(b: EdBuffer) {
   dropPending(b);
   try {
     let base = bases.get(b);
-    if (!Ed.lifecycleDirty(b)) forget(b);
+    // Undo can reach the old clean revision while a different one is being written.
+    if (!Ed.lifecycleDirty(b) && !writing.has(b)) forget(b);
     else if (base && enabled()) {
       // A successful merge advanced the disk stamp; a conflict leaves it at the draft's original base.
       if (b.disk && b.disk.stamp !== base.stamp) {
@@ -239,6 +240,22 @@ hooks.wrote = (b, name) => {
     bases.set(b, { file, stamp: b.disk ? b.disk.stamp : N.fileStamp(file) });
     if (!clean) queue(b); // Keep the journal until a snapshot with the new disk baseline is published.
   } else bases.delete(b);
+};
+hooks.localFileRenamed = (b, file, receipt) => {
+  const active = enabled();
+  if (!fileOf(b) || (!active && !bases.has(b))) return;
+  // Use the checked destination and receipt, not a second resolution of the name after the move.
+  const base = { file, stamp: receipt.stamp };
+  bases.set(b, base);
+  if (!active) return;
+  try {
+    if (Ed.lifecycleDirty(b)) snapshot(b, base);
+    else forget(b);
+    dropPending(b);
+  } catch (e) {
+    queue(b);
+    throw e;
+  }
 };
 hooks.bufferKilled = b => {
   killed?.(b);

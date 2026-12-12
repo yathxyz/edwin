@@ -6188,6 +6188,7 @@ const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, mod
 type LocalEdge = {
   mark: number | null; modified: boolean; ops: EdLogEntry[] | null;
   initialVersion?: number; // The original root can predate the first saved undo-node id.
+  coalescedVersion?: number; // A coalesced edit changes the revision without changing this node's id.
   link?: WorkspaceLink;
   excerpt?: { view: EdBuffer['id']; occurrence?: number; command: SchemeValue; materialization?: EcMaterialization; boundaries?: Map<number, EcSpliceBoundary> };
   cursors?: { before: EdCursorSnapshot; after: EdCursorSnapshot };
@@ -6232,6 +6233,7 @@ function recordUndo(b: EdBuffer, before: EdSnap, coalesce: boolean, excerpt?: Lo
       !node.children.length && node.id !== h.saved) {
     h.typeRun++;
     ops = node.data.ops;
+    node.data.coalescedVersion = at.ver;
     node.data.mark = b.mark;
     node.data.modified = b.modified;
   } else {
@@ -6843,12 +6845,32 @@ function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldE
   if (!inChangeHook && !E.inhibitModHooks) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
   catch (e) { reportError(e); }
 }
-function markSaved(b: EdBuffer) {
+function markSaved(b: EdBuffer, clearModified = true) {
   if (b.excerpt || b.excerptList) return;
-  b.modified = false;
+  if (clearModified) b.modified = false;
   const h = (b as Buffer)._history ??= emptyHistory(b.ver, b.ver);
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
+}
+/* Capture the submitted undo revision, not the revision displayed when I/O completes. */
+function captureSaveRevision(b: EdBuffer) {
+  flushPendingUndo(b);
+  const ver = b.ver, h = (b as Buffer)._history;
+  const node = h?.ver === ver ? h.tree?.current : undefined;
+  const id = node?.id, coalescedVersion = node?.data.coalescedVersion;
+  if (node) h!.typeRun = SELF_INSERT_LIMIT;
+  return (clearModified: boolean) => {
+    if (b.ver === ver) return markSaved(b, clearModified);
+    const now = (b as Buffer)._history;
+    const submitted = id === undefined ? undefined : now?.tree?.find(id);
+    if (now && submitted && submitted.data.coalescedVersion === coalescedVersion) {
+      now.saved = submitted.id; now.savedVer = ver;
+      b.modified = !atSavedRevision(b);
+    } else {
+      invalidateSaved(b);
+      b.modified = true;
+    }
+  };
 }
 // Unlike the user-settable modified flag, these identities only match the accepted save point.
 function atSavedRevision(b: EdBuffer) {
@@ -8894,7 +8916,7 @@ globalThis.Ed = {
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
-  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
+  specCodes, callInteractively, callWithEditorIO, undoStep, redoStep, clearUndo, clearEditLog, recordUndo, flushPendingUndo, snap, markSaved, captureSaveRevision, atSavedRevision, invalidateSaved, runCommand, dispatch, commandLoop, executeKeys, searchPaint, searchPreviewPaint, render, renderBuffer,
   runSelectedCommand, runInlineCommand,
   discardWindowState, notifyLayoutChange, viewStart, restoreViewStart,
   visibleTextRows, appendVisibleSpan,

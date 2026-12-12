@@ -2040,6 +2040,7 @@ interface EdApi {
   takeCommandInterrupt(state: SchemeThreadState): SchemeError | undefined;
   undoStep(b: EdBuffer): unknown;
   markSaved(b: EdBuffer): void;
+  captureSaveRevision(b: EdBuffer): (clearModified: boolean) => void;
   atSavedRevision(b: EdBuffer): boolean;
   invalidateSaved(b: EdBuffer): void;
   clearUndo(b: EdBuffer): void;
