@@ -52,8 +52,11 @@ for (const mode of ['direct', 'gen'] as const) test(`native edit journal follows
   edit('retry'); const failed = saving(); tick(200); assert.equal(journal().text, 'later');
   edit('during failure'); gate.reject(new Error('disk full')); await assert.rejects(failed, /disk full/);
   assert.equal(journal().text, 'during failure'); assert.equal(files.read(file), 'sending');
+  edit('submitted'); const old = saving(); edit('newer'); tick(200);
+  assert.equal(journal().text, 'newer', 'the due timer never defers a newer unsaved revision');
+  gate.reject(new Error('replaced')); await assert.rejects(old, /replaced/);
 
-  edit('hung'); const hung = saving(); tick(200); assert.equal(journal().text, 'during failure');
+  edit('hung'); const hung = saving(); tick(200); assert.equal(journal().text, 'newer');
   tick(200); assert.equal(journal().text, 'hung', 'a stuck write cannot indefinitely postpone the journal');
   gate.resolve(); await hung; assert.equal(journal(), null);
 

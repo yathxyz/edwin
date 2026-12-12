@@ -210,10 +210,7 @@ L.defvar('local-recovery-enabled', true, 'Keep a durable snapshot of unsaved loc
 L.CMD('recover-unsaved-edits', '', '', 'Offer to recover unsaved local file edits from an interrupted session.', () => offer());
 const hooks = Ed.hooks;
 const edited = hooks.edited, visited = hooks.visited, wrote = hooks.wrote, killed = hooks.bufferKilled;
-hooks.localSavePending = (b, result) => {
-  const { ver, file, dirtyGeneration, fileFormat, fileCodingVersion, disk } = b;
-  const exact = () => b.ver === ver && b.file === file && b.dirtyGeneration === dirtyGeneration &&
-    b.fileFormat === fileFormat && b.fileCodingVersion === fileCodingVersion && b.disk === disk;
+hooks.localSavePending = (b, exact, result) => {
   let active = writing.get(b);
   if (!active) writing.set(b, active = new Set());
   active.add(exact);
@@ -233,6 +230,7 @@ hooks.visited = (b, name, fresh) => {
 };
 hooks.wrote = (b, name) => {
   wrote?.(b, name);
+  if (!Ed.bufferLive(b) || b.file !== name) return;
   const clean = !Ed.lifecycleDirty(b);
   if (clean) try { forget(b); } catch (e) { report(e); }
   const f = fileOf(b);

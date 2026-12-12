@@ -49,12 +49,16 @@ PROBE = '''
 
 
 def run(host, binary, root, mb, warm, samples, parent):
-    with tempfile.TemporaryDirectory(dir=parent, prefix='edwin-save-') as name:
+    # Keep the observer's checked write off the journal we are timing. In
+    # particular, it must not make the editor thread the last fsync caller.
+    with (tempfile.TemporaryDirectory(dir=parent, prefix='edwin-save-') as name,
+          tempfile.TemporaryDirectory(dir='/dev/shm', prefix='edwin-save-observer-') as obs):
         d = Path(name).resolve()
         config = d / 'config' / 'edwin'
         config.mkdir(parents=True)
-        reports = d / 'observations'
-        reports.mkdir()
+        reports = Path(obs)
+        if reports.stat().st_dev == d.stat().st_dev:
+            raise ValueError('put the target on a real filesystem separate from the /dev/shm observer')
         (config / 'init.scm').write_text(PROBE.replace('RECEIPT', json.dumps(str(reports / 'r'))))
         target = d / 'save.txt'
         # Exactly decimal MB, ordinary single-link UTF-8 text with a final LF. Only
@@ -180,7 +184,7 @@ def main():
                    help='also run this baseline, alternating before/after order, and enforce the p95 gate')
     p.add_argument('--samples', type=int, default=41)
     p.add_argument('--warmups', type=int, default=6)
-    p.add_argument('--trials', type=int, default=3)
+    p.add_argument('--trials', type=int, default=6, help='independent editor processes per cell; even counts balance order')
     args = p.parse_args()
     if args.compare:
         return compare(args.compare)
@@ -200,7 +204,7 @@ def main():
                     samples=args.samples, warmups=args.warmups, trials=args.trials)
 
     def image(native, source):
-        return dict(protocol=1, settings=settings, native=str(native.resolve()), source=str(source.resolve()), cells={})
+        return dict(protocol=2, settings=settings, native=str(native.resolve()), source=str(source.resolve()), cells={})
 
     images = [('product', args.output, image(args.native, args.source))]
     if args.baseline:

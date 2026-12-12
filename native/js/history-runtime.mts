@@ -208,8 +208,8 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     const batch = [...s.history.entries.values()].map(({ at, by, ops, undo }) => ({ at, by, ops,
       ...(undo.of === undefined ? {} : { of: [undo.ofCid, undo.of] }) }));
     const base = { ...s.history.oldest, text: s.history.baseChunks()!.join('') };
-    // Native writes atomically replace an ordinary file and sync it before returning.
-    N.writeFile(s.path, JSON.stringify({ format: 1, file: s.file, incarnation: s.incarnation, base, batches: batch }));
+    // Keep the history lease until both file and directory are durable.
+    N.writeHistoryRecord(s.path, JSON.stringify({ format: 1, file: s.file, incarnation: s.incarnation, base, batches: batch }));
     s.stamp = N.fileStamp(s.path);
   }
 

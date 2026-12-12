@@ -367,7 +367,7 @@ async function localJournal() {
     readDir: (p: string) => fs.readdirSync(p, { withFileTypes: true }).map(e => [e.name, e.isDirectory()]),
     tryStateLock: (p: string) => { assert.equal(p, lock); return fs.openSync(p, 'wx', 0o600); },
     releaseStateLock: (fd: number) => { fs.closeSync(fd); fs.unlinkSync(lock); },
-    writeFile: (p: string, text: string) => {
+    writeHistoryRecord: (p: string, text: string) => {
       const temp = p + '.tmp', fd = fs.openSync(temp, 'wx', 0o600);
       try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
       fs.renameSync(temp, p);

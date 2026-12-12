@@ -38,7 +38,7 @@ signals and waits. `list-processes` shows their status. `call-process :size
 cleans up its sessions when it exits normally. Attached frames use the
 server's hub registry for these Scheme process commands.
 
-Standalone Edwin checkpoints unsaved text in local files under its state directory (`$XDG_STATE_HOME/edwin/recovery`, default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms, writes snapshots atomically, and removes them on save or deliberate discard. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
+Standalone Edwin checkpoints unsaved local edits under `$XDG_STATE_HOME/edwin/recovery` (default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms. If a checked save of those exact bytes is already in flight, it keeps the previous recovery record and waits at most one more interval. A failed save keeps the draft; a successful save or deliberate discard removes the record. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
 
 Standalone `buffer-history` retains local text-file edits across sessions in
 `$XDG_STATE_HOME/edwin/file-history` (default `~/.local/state/edwin/file-history`).

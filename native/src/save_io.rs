@@ -227,6 +227,24 @@ mod tests {
     }
 
     #[test]
+    fn history_publication_replaces_before_return_and_reports_a_failed_write() {
+        let dir = directory("history");
+        let result = exercise(&dir, r#"
+            const file = dir + '/note', journal = dir + '/journal';
+            await save(file, Uint8Array.of(7), await state(file));
+            __n.writeHistoryRecord(journal, 'previous');
+            __n.writeHistoryRecord(journal, 'é\n');
+            assert(__n.readFileBytes(journal).join() === '195,169,10', 'history not replaced at return');
+            const bad = file + '/journal';
+            try { __n.writeHistoryRecord(bad, 'cannot publish'); }
+            catch (e) { assert(e instanceof Error && e.message.includes('journal'), 'missing write error'); return; }
+            throw Error('failed history publication returned success');
+        "#, |_| {});
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
     fn async_save_owns_subviews_and_rechecks_old_bytes_and_parent() {
         let dir = directory("checked");
         fs::create_dir(dir.join("sub")).unwrap();

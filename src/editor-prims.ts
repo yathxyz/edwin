@@ -2700,7 +2700,7 @@ function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext): 
 /* Install the receipt before notifying observers, which may edit or write the source again. */
 function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean, check: () => void) {
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
-  const { file: original, ver, disk, fileFormat: format } = b;
+  const { file: original, ver, disk, fileFormat: format, dirtyGeneration, fileCodingVersion } = b;
   const rope = b.rope.fork();
   const dispatch = () => {
     check();
@@ -2725,7 +2725,12 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
   if (files.writeCheckedAsync) {
     const result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
       .then(install, e => checkedWriteError(file, e));
-    if (original === file) Ed.hooks.localSavePending?.(b, result);
+    if (original === file && Ed.hooks.localSavePending) {
+      try {
+        Ed.hooks.localSavePending(b, () => b.ver === ver && b.file === file && b.disk === disk &&
+          b.fileFormat === format && b.dirtyGeneration === dirtyGeneration && b.fileCodingVersion === fileCodingVersion, result);
+      } catch (e) { Ed.reportError(e); }
+    }
     return result;
   }
   dispatch();
