@@ -238,14 +238,14 @@ async function encodeFile(immutable: Rope, selected: EdFileFormat | undefined, c
   else await Promise.all(Array.from({ length: lanes }, encode));
   return parts;
 }
-async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel) {
+async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel, strict = false) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
   return fileIo<EdDiskRevision>((done, fail) => N.diskStateAsync(path, (...[value, error]) =>
-    error === null ? done(value) : fail(error), agentCredential, baseline), register);
+    error === null ? done(value) : fail(error), agentCredential, baseline, strict), register);
 }
 async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
-  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {
+  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, strict = false) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
   const bytes = await encodeFile(immutable, format, check);
@@ -256,7 +256,7 @@ async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFo
     expected, allowReadOnly, (...[value, error]) => {
       if (error === null || error.published) listCache = null;
       if (error === null) done(value); else fail(error);
-    }, agentCredential));
+    }, agentCredential, strict));
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at

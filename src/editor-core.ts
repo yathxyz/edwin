@@ -83,12 +83,32 @@ class Buffer {
   private label = '';
   private path: string | null = null;
   private baseline?: EdBuffer['disk'];
+  private diskIdentity: string | null = null;
+  private visitIdentityOverride: string | null = null;
+  get fileVisitIdentity() { return this.visitIdentityOverride ?? this.diskIdentity; }
+  setFileVisitIdentity(identity: string | null) {
+    const previous = this.fileVisitIdentity;
+    this.visitIdentityOverride = identity;
+    fileVisitIndex(this, this.path, previous, this.path, this.fileVisitIdentity);
+  }
   get name() { return this.label; }
   set name(next: string) { reindex(this, byLabel, this.label, next); this.label = next; }
   get file() { return this.path; }
-  set file(next: string | null) { reindex(this, byPath, this.path, next); this.path = next; }
+  set file(next: string | null) {
+    if (next === this.path) return;
+    reindex(this, byPath, this.path, next);
+    fileVisitIndex(this, this.path, this.fileVisitIdentity, next, null);
+    this.diskIdentity = this.visitIdentityOverride = null;
+    this.path = next;
+  }
   get disk() { return this.baseline; }
-  set disk(next: EdBuffer['disk']) { reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent); this.baseline = next; }
+  set disk(next: EdBuffer['disk']) {
+    reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent);
+    const previous = this.fileVisitIdentity;
+    this.baseline = next;
+    this.diskIdentity = next?.revision?.kind === 'file' ? next.revision.identity : null;
+    fileVisitIndex(this, this.path, previous, this.path, this.fileVisitIdentity);
+  }
   get modified() { return this.dirty; }
   set modified(value: boolean) { if (value !== this.dirty) { this.dirty = value; this.dirtyGeneration++; } }
   declare private pointRows?: WeakMap<EdWindow, PointRow>;
@@ -235,6 +255,25 @@ const bufferOrder: EdBuffer[] = [], liveBuffers = new Set<EdBuffer>();
 const bufferLive = (b: EdBuffer) => liveBuffers.has(b);
 type Owners = Map<string, Set<EdBuffer>>;
 const byLabel: Owners = new Map(), byPath: Owners = new Map(), byLocation: Owners = new Map();
+const byFileIdentity: Owners = new Map(), uncheckedVisits = new Set<EdBuffer>();
+let uncheckedVisitGeneration = 0;
+function fileVisitIndex(b: EdBuffer, oldFile: string | null, old: string | null,
+    file: string | null, identity: string | null) {
+  if (!bufferLive(b)) return;
+  const before = oldFile && old, after = file && identity;
+  reindex(b, byFileIdentity, before, after);
+  const unchecked = !!file && after === null;
+  if (unchecked !== uncheckedVisits.has(b) || (unchecked && oldFile !== file)) {
+    if (unchecked) uncheckedVisits.add(b); else uncheckedVisits.delete(b);
+    uncheckedVisitGeneration++;
+  }
+}
+function fileVisitConflict(path: string, identity: string, except: EdBuffer | null) {
+  const named = byPath.get(path), physical = byFileIdentity.get(identity);
+  if (named) for (const b of named) if (b !== except) return true;
+  if (physical) for (const b of physical) if (b !== except) return true;
+  return false;
+}
 function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: string | null) {
   if (before === after || !bufferLive(b)) return;
   if (before != null) {
@@ -249,6 +288,9 @@ function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: str
 function membership(b: EdBuffer, add: boolean) {
   const member = (index: Owners, key?: string | null) => reindex(b, index, add ? null : key, add ? key : null);
   member(byLabel, b.name); member(byPath, b.file); member(byLocation, b.disk?.revision?.parent);
+  const identity = (b as Buffer).fileVisitIdentity;
+  if (add) fileVisitIndex(b, null, null, b.file, identity);
+  else fileVisitIndex(b, b.file, identity, null, null);
 }
 function bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string) {
   const match = (group?: Set<EdBuffer>) => {
@@ -265,6 +307,7 @@ function unregisterBuffer(b: EdBuffer) {
 }
 function resetBuffers(next: EdBuffer[]) {
   bufferOrder.length = 0; liveBuffers.clear(); byLabel.clear(); byPath.clear(); byLocation.clear();
+  byFileIdentity.clear(); uncheckedVisits.clear(); uncheckedVisitGeneration++;
   for (const b of next) registerBuffer(b);
 }
 
@@ -9011,6 +9054,8 @@ globalThis.Ed = {
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
   bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
+  setFileVisitIdentity: (b, identity) => (b as Buffer).setFileVisitIdentity(identity),
+  fileVisitConflict, uncheckedFileVisitGeneration: () => uncheckedVisitGeneration, uncheckedFileVisits: () => uncheckedVisits,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,

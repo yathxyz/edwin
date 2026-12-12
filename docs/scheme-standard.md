@@ -95,7 +95,7 @@ wrote; this adds only a text comparison and does not change clipboard grants.
 
 `(buffer-lifecycle-prepare buffer op options)` asks the owning backend for a
 plan. `buffer` must be a live buffer object; a name is not an identity. `op`
-is `save`, `revert`, `rename`, `close` or `visit`. A visit needs a resolved
+is `save`, `revert`, `rename`, `close`, `visit` or `grep-edit`. A visit needs a resolved
 entry, not a path to guess from a buffer name. Preparation does not publish
 anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 
@@ -106,6 +106,7 @@ anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 | `save` | `#f` for the owning destination; `#(file path)` for a first save; `#(write-file path)` to save as; `at-point` for a whole source in an excerpt list. An interactive path must match the host filename reader. |
 | `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. A native revert checks the visited file identity and rechecks the live parent and leaf after reading. |
 | `visit` | A file selection from the checked directory backend. Paths, labels and Scheme procedures are not selections. |
+| `grep-edit` | `#f`, on the issuing editable grep report only. The host resolves changed result rows against their search-time sources. No paths, replacements or revisions are accepted as options. Open files share one unsaved undo step; one unopened file uses a conditional save. Mixing disk and buffer writes, or saving several disk files, is refused before publication. |
 
 `(buffer-lifecycle-commit! plan decision)` consumes the plan even on refusal.
 Use `'apply` when no question is required, or `#f` to discard the plan.

@@ -1,4 +1,4 @@
-type EdLifecycleOp = 'save' | 'revert' | 'rename' | 'close' | 'visit';
+type EdLifecycleOp = 'save' | 'revert' | 'rename' | 'close' | 'visit' | 'grep-edit';
 type EdLifecycleReview = (prompt: string, check: () => void, cancel: EdPromptCancel) => Promise<boolean>;
 interface EdHooks {
   /** Pin the calling frame once, including for follow-up questions after I/O. */
@@ -14,6 +14,8 @@ interface EdLifecycleContext {
   forBuffer(buffer: EdBuffer): EdLifecycleContext;
   /** Validate the issued buffer, origin, backend, permission and dirty generation. */
   check(): void;
+  /** Revalidate a grep origin inside its already-admitted synchronous text transaction. Not a save permission. */
+  checkTransaction?(): void;
   /** For the owning adapter after a sanctioned hook/final newline or its own publication. */
   checkBinding(): void;
   onCancel(cleanup: () => void): void;
@@ -40,3 +42,23 @@ interface EdLifecycleIssue {
   bind(state: SchemeThreadState): () => void;
 }
 interface EdBuffer { dirtyGeneration: number }
+
+/** Search-owned authority, never reconstructed from a displayed or Scheme-supplied path. */
+interface EdGrepEditProof {
+  prepare(ctx: EdLifecycleContext): EdGrepEditSource | Promise<EdGrepEditSource>;
+}
+interface EdGrepEditSource {
+  file: string;
+  identity: string;
+  visitor: EdBuffer | null;
+  rope: Rope;
+  format?: EdFileFormat;
+  check(applied?: number): void;
+  recheck(): void | Promise<void>;
+  commitUnopened?(rope: Rope): void | Promise<void>;
+}
+interface EdGrepLineChange { n: number; text: string; replacement?: string; eol?: string; raw?: boolean }
+interface EdGrepEditFile { file: string; proof: EdGrepEditProof; lines: EdGrepLineChange[] }
+interface EdApi {
+  prepareGrepPublication(result: EdBuffer, files: EdGrepEditFile[], ctx: EdLifecycleContext, done: () => void): Promise<EdLifecycleAction>;
+}

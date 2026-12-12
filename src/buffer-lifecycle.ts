@@ -11,6 +11,7 @@ const commands: Record<string, EdLifecycleOp> = {
   'save-buffers-kill-terminal': 'save',
   'revert-buffer': 'revert', 'revert-buffer-with-coding-system': 'revert', 'rename-buffer': 'rename',
   'rename-visited-file': 'rename', 'kill-buffer': 'close', 'kill-current-buffer': 'close',
+  'grep-edit-finish': 'grep-edit',
 };
 function surface() {
   const f = frame(), tab = f.tab, win = f.sel, shown = win?.buffer, binding = win?.displayBinding;
@@ -208,12 +209,14 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
     member.add(stop);
   }
   if (issue) (issue.outstanding ??= new Set()).add(stop);
-  const checkBinding = () => {
+  const checkOwner = () => {
     if (released) return fail(`${label}: lifecycle request retired or cancelled`);
-    Ed.checkSaveContext(); at(); binding();
+    at(); binding();
   };
+  const checkBinding = () => { Ed.checkSaveContext(); checkOwner(); };
   const ctx: EdLifecycleContext = { interactive: !!issue, origin: issue?.origin ?? E.current, command: issue && L.cmdName(issue.def),
     selectedPath: issue?.path, prefix: issue?.prefix ?? false, checkBinding, check() { checkBinding(); content(); },
+    checkTransaction: kind === 'grep-edit' ? () => { checkOwner(); content(); } : undefined,
     review: Ed.hooks.captureLifecycleReview?.(),
     forBuffer(target) {
       checkBinding();

@@ -4,6 +4,10 @@ import { freshFrame } from './frame-runtime.mts';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import type { Edwin } from './headless.mts';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 for (const mode of ['direct', 'gen'] as const) test(`project grep pages (${mode})`, async () => {
   const { Ed, L, EdHost } = freshFrame(mode), E = Ed.E;
@@ -192,4 +196,157 @@ test('listed browser reads check the file handle before accessing file bytes', a
     assert.equal(Ed.E.win.text, 'same bytes'); assert.equal(Ed.E.win.readOnly, true);
     assert.ok(!Ed.E.win.file);
   } finally { L.call('view-stream-close!', [stream]); }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`checked project grep results can be edited (${mode})`, async t => {
+  const { Ed, L, EdHost, EdFileCodec, Rope } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  L.call('global-auto-revert-mode', [0]);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'edwin-project-grep-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const name = join(root, 'report.txt'), outside = join(root, 'other.txt');
+  const suffix = 'x'.repeat(220) + ' last\t\\ field ';
+  const original = `first\r\nneedle ${suffix}\r\nlast\r\n`;
+  writeFileSync(name, original); writeFileSync(outside, 'not a project match\n');
+  const base = checkedLocalFiles(root, EdFileCodec);
+  let pause: (() => Promise<void>) | undefined;
+  Ed.host.files = {
+    ...base,
+    async projectFiles(_p: unknown, publish: Function) {
+      publish([name], 1, [base.stamp(name)]);
+      return { root, rootIdentity: 'project' };
+    },
+    async readForVisit(p: string, register: (stop: () => void) => void, _coding: unknown, _known: unknown, guard: EdLocalReadGuard) {
+      assert.equal(p, name);
+      if (guard?.root !== root || guard.rootIdentity !== 'project' || guard.revision !== base.stamp(p)) return null;
+      if (pause) {
+        const closed = Promise.withResolvers<void>();
+        register(closed.resolve);
+        await Promise.race([pause(), closed.promise]);
+      }
+      const { text, diskRevision, ...format } = base.readWithRevision(p);
+      return { rope: new Rope(text), format, revision: guard.revision, diskRevision };
+    },
+  };
+  L.set('project-root', root);
+  const origin = Ed.getBufferCreate('project origin');
+  Ed.setWindowBuffer(origin);
+  const run = (fn: string, ...args: Edwin[]) => Ed.callWithEditorIO(L.intern(fn), args);
+  const open = () => L.call('view-stream-open', [Ed.E.current, [L.intern('project-grep'), 'needle']]);
+  const next = (s: Edwin) => run('view-stream-next', s, 1, 4);
+  const edit = (s: Edwin) => run('%project-grep-edit-results!', s);
+  const report = () => Ed.getBuffer('*Project Grep*');
+  const keys = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k, true); await Ed.whenIdle(); };
+  const finish = async () => {
+    await keys('C-c', 'C-c');
+    assert.ok(Ed.E.prompt, Ed.E.echo);
+    await keys('y');
+  };
+  const visit = async () => {
+    const stream = open();
+    const [[r]] = await next(stream);
+    await run('%project-grep-visit!', stream, r[0], r[1]);
+    L.call('view-stream-close!', [stream]);
+    return Ed.E.win;
+  };
+
+  await t.test('refuses another stream, and a grep-mode lookalike is not edit authority', async () => {
+    const forged = L.call('view-stream-open', [origin, [L.intern('jobs')]]);
+    try { await assert.rejects(edit(forged), /expected a project grep stream/i); }
+    finally { L.call('view-stream-close!', [forged]); }
+    const fake = Ed.getBufferCreate('pretend project grep');
+    Ed.setWindowBuffer(fake);
+    fake.text = `${outside}:1:1:pretend match\n`;
+    fake.mode = 'grep-mode';
+    try { await assert.rejects(run('grep-change-to-grep-edit-mode'), /results|output|grep/i); }
+    finally { Ed.setWindowBuffer(origin); }
+    assert.equal(readFileSync(outside, 'utf8'), 'not a project match\n');
+  });
+
+  await t.test('refuses a result after the disk changed or an unopened source was visited', async () => {
+    const s = open(); await next(s);
+    writeFileSync(name, 'disk changed after search\n');
+    try { await assert.rejects(edit(s), /stale|changed/i); }
+    finally { writeFileSync(name, original); }
+    assert.equal(Ed.E.win, origin);
+    const unopened = open(); await next(unopened);
+    const b = await visit();
+    Ed.setWindowBuffer(origin);
+    try { await assert.rejects(edit(unopened), /stale|opened|changed/i); }
+    finally { L.call('kill-buffer', [b]); }
+    assert.equal(report(), null);
+  });
+
+  await t.test('refuses a changed or killed and reopened live source', async () => {
+    let b = await visit(); Ed.setWindowBuffer(origin);
+    let s = open(); await next(s);
+    const previous = b.text;
+    b.text += 'unsaved edit';
+    try { await assert.rejects(edit(s), /stale|changed/i); }
+    finally { b.text = previous; Ed.markSaved(b); }
+    s = open(); await next(s);
+    L.call('kill-buffer', [b]);
+    b = await visit(); Ed.setWindowBuffer(origin);
+    try { await assert.rejects(edit(s), /stale|closed|changed/i); }
+    finally { L.call('kill-buffer', [b]); }
+    assert.equal(report(), null);
+  });
+
+  await t.test('C-g cancels collection and does not display a late result', async () => {
+    const held = Promise.withResolvers<void>(), reading = Promise.withResolvers<void>();
+    pause = () => { reading.resolve(); return held.promise; };
+    const stream = open();
+    const pending = edit(stream);
+    const checked = assert.rejects(pending, /quit/i);
+    try {
+      await Promise.race([reading.promise, pending]);
+      Ed.feedKey('C-g', true);
+      await checked;
+    } finally { held.resolve(); pause = undefined; await checked; }
+    await Ed.whenIdle();
+    assert.equal(Ed.E.win, origin);
+    assert.equal(report(), null);
+    await assert.rejects(next(stream), /stale|closed/i);
+  });
+
+  await t.test('forged paged fields cannot redirect or replace the published row', async () => {
+    const s = open();
+    const [[row]] = await next(s);
+    assert.ok(!row[2][3].includes('last'), 'the picker does not carry the full text');
+    row[0] = 123456; row[1] = 'forged revision';
+    row[2][0] = outside; row[2][1] = 99; row[2][2] = 99; row[2][3] = 'forged text';
+    await edit(s);
+    const out = report();
+    try {
+      assert.ok(out.text.includes('needle ' + 'x'.repeat(220) + ' last\\t\\\\ field '));
+      assert.ok(!out.text.includes('forged text'));
+      assert.ok(!out.text.includes('other.txt'));
+      await keys('C-c', 'C-p');
+      Ed.editText(out, out.text.indexOf('needle ' + suffix.slice(0, 40)), 'needle'.length, 'pinned');
+      await finish();
+      assert.equal(readFileSync(name, 'utf8'), original.replace('needle', 'pinned'));
+      assert.ok(!Ed.E.buffers.some((b: Edwin) => b.file === name), 'saving the checked result does not visit the file');
+      assert.equal(readFileSync(outside, 'utf8'), 'not a project match\n');
+    } finally {
+      Ed.setWindowBuffer(origin); L.call('kill-buffer', [out]);
+      writeFileSync(name, original);
+    }
+  });
+
+  await t.test('command exposes a genuine report for the current file, with the full escaped row', async () => {
+    const b = await visit();
+    await keys('<cmd:project-find-regexp-editable>');
+    assert.match(Ed.E.mini?.prompt ?? '', /regexp/i);
+    await keys(...'needle', 'RET');
+    const out = report();
+    assert.ok(out); assert.equal(Ed.E.win, out);
+    assert.ok(out.text.includes('needle ' + 'x'.repeat(220) + ' last\\t\\\\ field '));
+    await keys('<cmd:grep-change-to-grep-edit-mode>');
+    assert.equal(out.readOnly, false);
+    Ed.editText(out, out.text.indexOf('needle ' + suffix.slice(0, 40)), 'needle'.length, 'changed');
+    await finish();
+    assert.match(b.text, /changed x{220} last\t\\ field /, Ed.E.echo);
+    assert.equal(readFileSync(name, 'utf8'), original, 'editing a live buffer does not save it');
+    assert.equal(out.readOnly, true);
+  });
 });

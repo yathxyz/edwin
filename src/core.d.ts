@@ -1027,9 +1027,6 @@ interface EdBuffer extends SchemeForeign {
   editorconfig?: Map<string, string>;
   /* *compilation* and *grep*: the command it shows and its directory (compile.ts) */
   compile?: { command: string; dir: string | null };
-  /* Structured grep identities and stamps, separated from their displayed rows (compile.ts). */
-  grepRows?: { rows: EdGrepRow[]; stamps: Map<string, string | null>; ver: number };
-  grepEdit?: { text: string; lines: string[]; rows: EdGrepRow[]; writing?: boolean };
   /* global-auto-revert-mode's look at a buffer that is not a file's (a dired listing): true when it reads B
      again (editor-prims.ts) */
   autoRevert?: (b: EdBuffer) => boolean;
@@ -2171,6 +2168,10 @@ interface EdApi {
   openUrl(target: string, opts?: { confirmed?: boolean }): string | null;
   /* set by compile.ts */
   compile: EdCompileApi;
+  grepEdits: {
+    prepare(buffer: EdBuffer, ctx: EdLifecycleContext): Promise<EdLifecycleAction>;
+    publish(frame: EdFrameState, dir: string | null, rows: readonly EdGrepProjectRow[]): EdBuffer;
+  };
   /* set by syntax.ts */
   syntax: EdSyntaxApi;
   /* set by lsp.ts */
@@ -2180,9 +2181,15 @@ interface EdApi {
 
 /* ---------- editor: compile (compile.ts) ---------- */
 
-/* A row of *grep* being edited: its line in the buffer (from 0), its FILE:LINE:[COLUMN:] prefix, the file and
-   line it names, and the text the search found there. */
-interface EdGrepRow { line: number; prefix: string; file: string; n: number; text: string; eol: '' | '\n' | '\r\n' }
+/* Structured hits carry source authority separately from their escaped display. */
+interface EdGrepRow {
+  line: number; prefix: string; file: string; n: number; text: string; eol?: string;
+  raw?: boolean; proof?: EdGrepEditProof;
+}
+interface EdGrepProjectRow {
+  file: string; label: string; n: number; col: number | null; text: string; eol?: string;
+  raw?: boolean; proof: EdGrepEditProof;
+}
 
 /* A compilation: its command, the directory it runs in (null: where the program runs), its buffer, its exit
    (after all of its output is in the buffer), and kill (INT unless told), false once it has ended or another
@@ -2393,7 +2400,7 @@ interface EdDirectoryContext { dir: string; served: boolean }
 interface EdRemoteEntry extends EdFileEntry { name: string }
 interface EdFileDeletion { deleted: boolean; identity: string }
 type EdDiredOperation = 'copy' | 'rename' | 'delete';
-interface EdRemoteHit { name: string; line: number; col: number; text: string; revision: string }
+interface EdRemoteHit { name: string; line: number; col: number; text: string; revision: string; edit?: EdGrepEditProof }
 type EdProjectInventory = { truncated?: boolean; skippedNames?: number; skippedDirs?: number; root?: string; rootIdentity?: string };
 type EdProjectScope = { kind: 'local' | 'served' | 'saved' | 'ssh' | 'browser'; root: string | null; discover?: boolean };
 type EdProjectPublish = (names: string[], count: number, revisions?: string[]) => void;
@@ -2426,7 +2433,7 @@ interface EdRemoteFiles {
   rename(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
   copy(src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel): Promise<unknown>;
   mkdir(path: string): Promise<unknown>;
-  grep(dir: string, pattern: string, publish: (rows: EdRemoteHit[]) => void, register: EdRegisterCancel): Promise<void>;
+  grep(dir: string, pattern: string, publish: (rows: EdRemoteHit[]) => void, register: EdRegisterCancel, editable?: boolean): Promise<void>;
   visitMatch(name: string, revision: string, register: EdRegisterCancel, check: () => void,
     commit: (b: EdBuffer, notify: () => void) => void, root: string): Promise<EdBuffer>;
 }
@@ -2540,7 +2547,7 @@ interface EdHostFiles {
   readDisk?(name: string, coding?: EdFileCoding, known?: EdReadCoding): (EdDecodedFile & { revision?: string }) | null;
   /* Bounded regular-file read. With EXPECTED, check the opened handle; revision and diskStamp
      in a successful snapshot must describe the file that supplied its bytes. */
-  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
+  readForVisit?(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard, maxBytes?: number): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null>;
   diagnosticIdentity?(path: string, register: EdRegisterCancel): Promise<EdDiagnosticIdentity | null>;
   readWithRevision?(name: string, coding?: EdFileCoding, known?: EdReadCoding, forExport?: boolean): EdLocalDiskRead | EdLocalMissingFileSnapshot;
   /* Bounded visit of a regular file, with byte accounting and save authority from the same read. */
@@ -2576,6 +2583,12 @@ interface EdHostFiles {
   readonly temp?: string[];
   /* Directory operations; absent where the files are not a tree. */
   tree?: EdHostTree;
+}
+interface EdApi {
+  setFileVisitIdentity(buffer: EdBuffer, identity: string | null): void;
+  fileVisitConflict(path: string, identity: string, except: EdBuffer | null): boolean;
+  uncheckedFileVisitGeneration(): number;
+  uncheckedFileVisits(): ReadonlySet<EdBuffer>;
 }
 interface EdHostDirectoryQuery { order: 'dired' | 'picker'; limit: number }
 interface EdHostDirectoryPage {

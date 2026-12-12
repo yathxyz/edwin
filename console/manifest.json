@@ -52,6 +52,7 @@
   "src/worktree-history.js",
   "src/vc-git.js",
   "src/vc-jj.js",
+  "src/grep-publication.js",
   "src/compile.js",
   "src/lsp-rpc.js",
   "src/syntax.js",

@@ -571,9 +571,11 @@ const { projectGrepJob } = globalThis.EdProjectGrep;
 EdPool.define('project-grep', projectGrepJob);
 const MAX_PROJECT_HITS = 5000, GREP_IN_FLIGHT = 4;
 type GrepFile = string | EdLocalFileSnapshot | (EdDecodedFile & { revision: string; diskRevision?: EdDiskFileRevision });
-type GrepReceipt = { kind: 'local'; files: EdHostFiles; guard: EdLocalReadGuard }
+type GrepLocalReceipt = { kind: 'local'; files: EdHostFiles; guard: EdLocalReadGuard };
+type GrepReceipt = GrepLocalReceipt
   | { kind: 'browser'; files: EdHostAsyncFiles; guard: EdListedRead } | { kind: 'saved'; version: number };
-type GrepSource = { buffer: EdBuffer; version: number; store: EdProjectScope['kind'] } | { revision: number | string; receipt?: GrepReceipt };
+type GrepSource = { buffer: EdBuffer; version: number; store: EdProjectScope['kind']; receipt?: GrepLocalReceipt }
+  | { revision: number | string; receipt?: GrepReceipt; diskRevision?: EdDiskFileRevision; edit?: EdGrepEditProof };
 type GrepMatch = EdProjectGrepHit & { source: GrepSource };
 
 /* Only active transport work retains cancellation hooks. */
@@ -703,9 +705,10 @@ async function* grepBatches(scope: EdProjectScope, pat: string, stop: ProjectCan
     if (performance.now() >= deadline) { await tick(); stop.check(); deadline = performance.now() + 3; }
     if (!b.file || b.name.startsWith(' ') || b.mode === 'special-mode' || b.directory || b.fileFormat?.binary || !liveStore(b, kind)) continue;
     const name = b.file, key = kind === 'local' ? files!.resolve(name) : name;
-    if (kind === 'served' ? root && !beneath(key, root) : !disk.has(key)) continue;
+    const receipt = disk.get(key);
+    if (kind === 'served' ? root && !beneath(key, root) : !receipt) continue;
     if (key.includes('\0') || key.split('/').some(s => s === '.' || s === '..') || seen.has(key)) continue;
-    seen.add(key); targets.push({ name, b });
+    seen.add(key); targets.push({ name, b, receipt: receipt?.kind === 'local' ? receipt : undefined });
   }
   for (const [name, receipt] of disk) if (!seen.has(name)) targets.push({ name, receipt });
   const running = new Set<ProjectCancel>();
@@ -723,8 +726,9 @@ async function* grepBatches(scope: EdProjectScope, pat: string, stop: ProjectCan
       }
       stop.check();
       if (b && !live()) return;
-      const source: GrepSource = b ? { buffer: b, version: b.ver, store: kind }
-        : { receipt, revision: receipt?.kind === 'saved' ? receipt.version : grepRevision(file as Exclude<GrepFile, string>) };
+      const source: GrepSource = b ? { buffer: b, version: b.ver, store: kind, receipt: receipt?.kind === 'local' ? receipt : undefined }
+        : { receipt, revision: receipt?.kind === 'saved' ? receipt.version : grepRevision(file as Exclude<GrepFile, string>),
+            diskRevision: file && typeof file !== 'string' ? file.diskRevision : undefined };
       if (pattern.literal && !EdPool.ok) {
         const text = b ? b.rope : typeof file === 'string' ? file : 'rope' in file! ? file.rope : file!.text;
         yield* literalBatches(name, text, pat, src, flags, source, () => {
@@ -799,11 +803,12 @@ function showGrepHit(b: EdBuffer, x: { line: number; col: number }, w = E.sel!) 
 }
 
 type GrepActions = { preview(id: SchemeValue, revision: SchemeValue): void;
-  visit(id: SchemeValue, revision: SchemeValue): Promise<boolean> };
+  visit(id: SchemeValue, revision: SchemeValue): Promise<boolean>;
+  edit(stream: SchemeValue): Promise<EdBuffer> };
 const grepActions = new WeakMap<EdViewSource, GrepActions>();
 const revisionOf = (x: GrepMatch) => 'version' in x.source ? x.source.version : x.source.revision;
 
-async function* sshGrep(remote: EdRemoteFiles, root: string, pat: string, stop: ProjectCancel) {
+async function* sshGrep(remote: EdRemoteFiles, root: string, pat: string, stop: ProjectCancel, editable: boolean) {
   const queue: EdRemoteHit[][] = [], prefix = root.replace(/\/+$/, '') + '/';
   let wake = Promise.withResolvers<void>(), finished = false, offset = 0;
   const pending = remote.grep(root, pat, batch => {
@@ -811,25 +816,41 @@ async function* sshGrep(remote: EdRemoteFiles, root: string, pat: string, stop: 
     if (batch.some(x => !x.name.startsWith(prefix) || /(?:^|\/)\.{0,2}(?:\/|$)|\0/.test(x.name.slice(prefix.length)) || typeof x.revision !== 'string'))
       signal('file-error', 'Invalid SSH grep reply');
     queue.push(batch); wake.resolve();
-  }, stop.register).finally(() => { finished = true; wake.resolve(); });
+  }, stop.register, editable || undefined).finally(() => { finished = true; wake.resolve(); });
   void pending.catch(() => {}); // Failure is delivered by the iterator, not by the transport callback.
   stop.register(() => wake.resolve());
   for (;;) {
     stop.check();
     if (finished) await pending;
     if (offset < queue.length) {
-      yield queue[offset++].map(x => ({ ...x, source: { revision: x.revision } }));
+      yield queue[offset++].map(({ name, line, col, text, revision, edit }) => ({ name, line, col, text, source: { revision, edit } }));
       if (offset === queue.length) offset = queue.length = 0;
     } else if (finished) return;
     else { wake = Promise.withResolvers<void>(); await wake.promise; }
   }
 }
 
+/* Project search previews are intentionally capped. Restore the exact logical
+   row only after opting in, from the pinned live revision or a checked reread. */
+const MAX_GREP_EDIT_TEXT = 2 * 1024 * 1024;
+function grepEditLine(rope: Rope, hit: GrepMatch, remaining: number) {
+  const count = rope.newlines(), n = hit.line;
+  if (!Number.isSafeInteger(n) || n < 1 || n > count + 1) return grepStale();
+  const start = rope.lineStart(n), eol = n <= count ? '\n' : '';
+  const end = eol ? rope.lineStart(n + 1) - 1 : rope.length;
+  if (end - start > remaining) return signal('user-error', 'Project grep results contain too much text to edit');
+  const text = rope.slice(start, end);
+  if (!text.startsWith(hit.text)) return grepStale();
+  return { text, eol };
+}
+
 Ed.grepView = spec => {
   const pat = spec[1];
-  if (spec.length !== 2 || typeof pat !== 'string' || pat.length > 4096 || !pat.trim() || pat.includes('\0'))
+  const editable = spec.length === 3 && spec[2] === intern('editable');
+  if (spec.length !== (editable ? 3 : 2) || typeof pat !== 'string' || pat.length > 4096 || !pat.trim() || pat.includes('\0'))
     return signal('user-error', 'Expected a nonempty project grep pattern (at most 4096 characters)');
-  const scope = projectScope(cur(), true), dir = scope.root, remote = H.remoteFiles, files = host.files, browser = host.asyncFiles;
+  const searched = cur(), scope = projectScope(searched, true), dir = scope.root;
+  const remote = H.remoteFiles, files = host.files, browser = host.asyncFiles;
   if (dir && (dir.length > 4096 || dir.includes('\0') || /^\/ssh:/.test(dir) && scope.kind !== 'ssh'))
     return signal('file-error', 'Invalid project grep directory');
   if (scope.kind === 'local' && (!files?.readForVisit || !files.projectFiles))
@@ -841,8 +862,8 @@ Ed.grepView = spec => {
     remote.parent(dir); // Validate the SSH authority before starting a job.
   } else if (!pattern.literal && !EdPool.ok)
     return signal('user-error', 'Regular expressions require a search worker; literal project search is available');
-  const frame = E.frame, owner = frame || E.implicit, w = E.sel!, pushJump = EC.prepareJump(w, cur(), cur().pt);
-  const stop = new ProjectCancel(), scan = ssh ? sshGrep(remote!, dir!, pat, stop) : grepBatches(scope, pat, stop, pattern);
+  const frame = E.frame, owner = frame || E.implicit, w = E.sel!, pushJump = EC.prepareJump(w, searched, searched.pt);
+  const stop = new ProjectCancel(), scan = ssh ? sshGrep(remote!, dir!, pat, stop, editable) : grepBatches(scope, pat, stop, pattern);
   const issued: GrepMatch[] = [];
   let batch: GrepMatch[] = [], offset = 0, eof = false;
   const row = (id: SchemeValue, rev: SchemeValue) => {
@@ -926,6 +947,76 @@ Ed.grepView = spec => {
     }
     return false;
   };
+  const edit = async (stream: SchemeValue) => {
+    const check = () => {
+      stop.check();
+      if (!valid() || (E.frame || E.implicit) !== owner) grepStale();
+    };
+    try {
+      check(); clear();
+      if (searched !== orig.b) return grepStale();
+      if (ssh && !editable) return signal('user-error', 'Use project-find-regexp-editable for SSH results');
+      if (!ssh && scope.kind !== 'local') return signal('user-error', 'This project backend does not support editable grep results');
+      // Discard the presentation pages, not the retained provider rows. A
+      // caller may have already read pages and mutated even their IDs.
+      while (!Ed.viewStreams.exhausted(stream)) {
+        await Ed.viewStreams.next(stream, 64, 4);
+        check();
+      }
+      if (!issued.length) return signal('user-error', 'No matches for ' + pat);
+      const rows: EdGrepProjectRow[] = [];
+      const live: GrepMatch[] = [];
+      let previous: GrepSource | undefined, rope: Rope | undefined, proof: EdGrepEditProof | undefined;
+      let verification: ProjectCancel | undefined;
+      stop.register(() => verification?.cancel());
+      let remaining = MAX_GREP_EDIT_TEXT, deadline = performance.now() + 4;
+      for (const x of issued) {
+        if (performance.now() >= deadline) { await tick(); check(); deadline = performance.now() + 4; }
+        const source = x.source;
+        remaining -= x.name.length + 32;
+        if (remaining < 0) return signal('user-error', 'Project grep results contain too much text to edit');
+        if (ssh) {
+          if ('buffer' in source || !source.edit)
+            return signal('user-error', 'An SSH match has no complete checked line; refine the search or use the match picker');
+          remaining -= x.text.length;
+          if (remaining < 0) return signal('user-error', 'Project grep results contain too much text to edit');
+          rows.push({ file: x.name, label: x.name, n: x.line, col: x.col + 1, text: x.text, proof: source.edit });
+          continue;
+        }
+        if (source !== previous) {
+          const receipt = source.receipt;
+          if (receipt?.kind !== 'local') return signal('user-error', 'A match has no checked local file receipt');
+          const { files, guard } = receipt, file = x.name;
+          if (files.resolve(file) !== file) return grepStale();
+          if ('buffer' in source) {
+            const b = grepLiveBuffer(x) ?? grepStale();
+            const visitor = { buffer: b, version: source.version };
+            rope = b.rope; live.push(x);
+            proof = { prepare: ctx => Ed.prepareLocalGrepSource({ file, files, guard, visitor }, ctx) };
+          } else {
+            const revision = source.diskRevision;
+            if (!revision) return signal('user-error', 'A match has no checked disk revision');
+            if (grepOpenFile(file, receipt)) return grepStale();
+            const request = verification = new ProjectCancel();
+            const snapshot = await readGrepFile(file, receipt, request.register).catch(() => null);
+            verification = undefined;
+            check();
+            if (!snapshot || typeof snapshot === 'string' || !('rope' in snapshot)
+                || !grepSameFile(file, snapshot, source) || grepOpenFile(file, receipt)) return grepStale();
+            rope = snapshot.rope;
+            proof = { prepare: ctx => Ed.prepareLocalGrepSource({ file, files, guard, revision }, ctx) };
+          }
+          previous = source;
+        }
+        const line = grepEditLine(rope!, x, remaining);
+        remaining -= line.text.length;
+        rows.push({ file: x.name, label: x.name, n: x.line, col: x.col + 1, ...line, proof: proof! });
+      }
+      check();
+      for (const x of live) if (!grepLiveBuffer(x)) return grepStale();
+      return Ed.grepEdits.publish(owner, dir, rows);
+    } finally { Ed.viewStreams.release(stream); }
+  };
   type Page = { rows: EdViewRow[]; done: boolean };
   type Demand = { limit: number; ms: number; resolve(page: Page): void; reject(e: unknown): void };
   let demand = Promise.withResolvers<Demand | null>(), active: Demand | undefined, job: EdJob<void> | undefined;
@@ -974,7 +1065,7 @@ Ed.grepView = spec => {
       return answer.promise; // The waiting stream owns C-g and closes this job.
     },
   };
-  grepActions.set(source, { preview, visit });
+  grepActions.set(source, { preview, visit, edit });
   return source;
 };
 const actions = (stream: SchemeValue) => grepActions.get(Ed.viewStreams.check(stream)) ?? signal('user-error', 'Expected a project grep stream');
@@ -982,6 +1073,12 @@ D('%project-grep-preview!', 'STREAM ID REVISION', 'Preview this checked match; #
   ([s, id, rev]: SchemeValue[]) => { actions(s).preview(id, rev); return false; });
 Ed.blockingEditorPrimitive('%project-grep-visit!', 'STREAM ID REVISION', 'Visit a checked project match; refuse if its file or buffer changed.',
   ([s, id, rev]) => actions(s).visit(id, rev));
+Ed.blockingEditorPrimitive('%project-grep-edit-results!', 'STREAM', 'Publish an editable report from a checked project grep stream, then close the stream.',
+  args => {
+    if (args.length !== 1) return signal('wrong-number-of-arguments', '%project-grep-edit-results!', args.length);
+    const stream = args[0];
+    return Ed.jobs.waitFor(actions(stream).edit(stream), () => Ed.viewStreams.release(stream));
+  });
 D('%project-grep-root-label', '', 'Quoted name of the current search root, or #f.', () => {
   const root = projectScope(cur()).root;
   return root ? quoteGrepField(root) : false;

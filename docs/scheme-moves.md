@@ -47,7 +47,11 @@ Device and OPFS handles identify a location, not an inode. Dired reads the liste
 file snapshot. For a mutation it rechecks the handle and metadata; replacing a
 file with one of identical metadata may be indistinguishable on those backends.
 
-Editable grep results retain their per-file disk writer: a user can edit an
-unvisited file, and one refused file does not prevent writing others.
-`document-edits-apply!` is an all-or-nothing transaction on open, unsaved
-documents, not a transaction on files on disk.
+Editable grep commands and their prompts are Scheme. The search provider
+keeps the original source rows and receipts; labels and edited filenames
+grant no authority. `grep-edit-finish` uses the lifecycle prepare/decision/
+commit protocol. For visited files it uses the `document-edits-apply!`
+in-memory transaction, with one linked undo step and no disk write. For
+one unvisited file it uses the owning native or SSH checked save. Neither
+filesystem backend offers a multi-file transaction: if any changed target
+is unvisited in a multi-file plan, nothing is applied.

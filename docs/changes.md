@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `M-x project-find-regexp-editable` opens editable search results for local
+  and SSH projects. In a results buffer, `C-c C-p` starts editing and
+  `C-c C-c` asks before applying. Deleting a result row leaves its source
+  line alone. A stale source is named and nothing is applied.
+- Changes to open files stay unsaved and undo together from any of their
+  buffers. One unopened file can be saved directly. For several files,
+  visit them before searching: Edwin will not partially write a batch.
 - Save, revert, rename and close keep the buffer and window where the command
   started. A confirmation applies once, to the change shown: queued keys cannot
   answer it, and changing the file or replacing the buffer invalidates it.

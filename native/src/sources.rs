@@ -51,6 +51,7 @@ pub const JS: &[(&str, &str)] = &[
     ("worktree-history", include_str!("../../src/worktree-history.js")),
     ("vc-git", include_str!("../../src/vc-git.js")),
     ("vc-jj", include_str!("../../src/vc-jj.js")),
+    ("grep-publication", include_str!("../../src/grep-publication.js")),
     ("compile", include_str!("../../src/compile.js")),
     ("lsp-rpc", include_str!("../../src/lsp-rpc.js")),
     ("syntax", include_str!("../../src/syntax.js")),

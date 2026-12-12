@@ -640,20 +640,29 @@ fn check_private_identity(excluded: Option<&Path>, identity: &str) -> io::Result
 /// A matching metadata observation can reuse the visitor's digest as a *hint*. The
 /// checked writer still compares actual on-disk bytes immediately before publication.
 pub(crate) fn editor_disk_state(path: &Path, excluded: Option<&Path>, baseline: Option<&DiskFileRevision>,
-    max_bytes: u64, check: impl Fn() -> io::Result<()>) -> io::Result<DiskRead<()>> {
+    max_bytes: u64, for_export: bool, check: impl Fn() -> io::Result<()>) -> io::Result<DiskRead<()>> {
+    let inspect = |state: DiskRead<()>| {
+        if for_export {
+            if let DiskRead::File { disk, .. } = &state {
+                preflight_export_metadata(path, &disk.parent, &disk.identity)?;
+            }
+        }
+        Ok(state)
+    };
     if let Some(known) = baseline {
         check()?;
-        let state = read_checked_target(Target::pin(path, false)?, true, None, excluded, |file| {
+        let state = read_checked_target(Target::pin(path, for_export)?, !for_export, None, excluded, |file| {
             if file.metadata()?.len() > max_bytes {
                 return Err(Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes")));
             }
             Ok(((), known.content.clone()))
         })?;
-        if !matches!(&state, DiskRead::File { disk, .. } if disk != known) { return Ok(state) }
+        if !matches!(&state, DiskRead::File { disk, .. } if disk != known) { return inspect(state) }
+        if for_export { return Err(changed()) }
     }
     check()?;
-    read_checked_target(Target::pin(path, false)?, true, None, excluded,
-        |file| Ok(((), digest_checked(file, max_bytes, &mut io::sink(), check)?)))
+    inspect(read_checked_target(Target::pin(path, for_export)?, !for_export, None, excluded,
+        |file| Ok(((), digest_checked(file, max_bytes, &mut io::sink(), check)?)))?)
 }
 
 pub(crate) struct DiagnosticIdentity {
@@ -807,14 +816,14 @@ impl<C> Default for PublishedImage<C> {
 
 impl<C: AsRef<[u8]>> PublishedImage<C> {
     pub(crate) fn write(&mut self, path: &Path, chunks: Vec<C>, expected: &EditorExpected,
-        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
+        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool, for_export: bool) -> io::Result<Arc<DiskFileRevision>> {
         let prior = self.last.take();
         let image = match (&prior, expected) {
             (Some((disk, old)), EditorExpected::File(f)) if disk.as_ref() == f => Some(old),
             _ => None,
         };
         let disk = write_checked_chunks(path, chunks.iter().map(|c| c.as_ref()), expected.borrowed(),
-            false, allow_read_only, excluded, |file, content| match image {
+            for_export, allow_read_only, excluded, |file, content| match image {
                 Some(parts) => same_bytes(file, max_read, parts),
                 None => Ok(digest_file(file, max_read)? == content),
             })?;

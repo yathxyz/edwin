@@ -3,6 +3,15 @@ interface EdApi {
   pushKill(text: string, buffer?: EdBuffer): void;
   splitsEditingUnit(t: EdText, pos: number): boolean;
   emacsSearchSource(source: string): string;
+  prepareLocalGrepSource(input: EdLocalGrepSourceInput, ctx: EdLifecycleContext): Promise<EdGrepEditSource>;
+}
+interface EdLocalGrepSourceInput {
+  file: string;
+  files: EdHostFiles;
+  guard: EdLocalReadGuard;
+  revision?: EdDiskFileRevision;
+  visitor?: { buffer: EdBuffer; version: number } | null;
+  diskSearch?: boolean;
 }
 
 (function () {
@@ -2223,6 +2232,7 @@ function visitLocal(name: string, display: boolean, read: (file: string) => EdDe
 function visitLocal(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding, listed?: boolean): EdBuffer | Promise<EdBuffer> | null;
 function visitLocal(name: string, display: boolean, read?: (file: string) => EdDecodedFile | EdLocalFileSnapshot | string | null, background = false, coding?: EdFileCoding, listed = false, checked?: EdCheckedLocalVisit) {
   const file = fileOf(name), destination = Ed.beginFileVisit(display, background), { origin } = destination;
+  const files = host.files;
   function useExisting(b: EdBuffer, show: boolean) {
     if (show) {
       Ed.setWindowBuffer(b);
@@ -2249,7 +2259,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
         localReadCoding.set(b, { coding, revision: content.revision });
     }
     b.pt = 0;
-    if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision, checked?.real);
+    if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision, checked?.real, files);
     if (!host.files && !host.asyncFiles) Ed.noteStoredFile(b, file);
     if (checked?.created) {
       // Capture ownership before any hook can adopt or edit an unpublished visit.
@@ -2273,7 +2283,6 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
   const existing = findLocalFile(file, listed);
   if (existing) return useExisting(existing, display);
   const cannotRead = (e: unknown): never => signal('file-error', `Cannot read ${name}: ${e instanceof Error ? e.message : e}`);
-  const files = host.files;
   const browser = host.asyncFiles;
   if (!read && browser) {
     const opened = browser.read(file).then(snapshot => {
@@ -2879,8 +2888,31 @@ function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext, i
   };
 }
 
+// Both ordinary saves and grep's unvisited write dispatch through the same
+// checked writer. Strict publication also forbids aliases and unsafe metadata.
+function dispatchLocalWrite(file: string, { files, revision }: LocalSavePermit, source: Rope,
+    format: EdFileFormat | undefined, allowReadOnly: boolean, check: () => void,
+    install: (revision: EdDiskFileRevision, submitted: Rope | string) => void, strict = false) {
+  if (files.writeCheckedAsync) {
+    const rope = source.fork();
+    return files.writeCheckedAsync(file, rope, format, revision, allowReadOnly, check, strict)
+      .then(saved => install(saved, rope), e => checkedWriteError(file, e));
+  }
+  check();
+  const submitted = source.toString();
+  let saved: EdDiskFileRevision;
+  try { saved = files.writeChecked!(file, submitted, format, revision, allowReadOnly, strict); }
+  catch (e) { return checkedWriteError(file, e); }
+  install(saved, submitted);
+}
+
+function notifyLocalFileWrite(notify: EdHooks['filesChanged'], file: string, type: 1 | 2) {
+  try { notify?.([{ path: file, type }]); } catch (e) { Ed.reportError(e); }
+}
+
 /* Install the receipt before notifying observers, which may edit or write the source again. */
-function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean, check: () => void) {
+function writeLocalFile(b: EdBuffer, file: string, permit: LocalSavePermit, allowReadOnly: boolean, check: () => void) {
+  const { files, revision: expected } = permit;
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
   const { file: original, ver, disk, fileFormat: format, dirtyGeneration, fileCodingVersion } = b;
   const acceptSave = Ed.captureSaveRevision(b);
@@ -2901,34 +2933,144 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
         Ed.invalidateSaved(b);
         b.modified = true;
       }
-      recordDisk(b, watch ? revision.stamp : undefined, submitted, format, revision);
+      recordDisk(b, watch ? revision.stamp : undefined, submitted, format, revision, files);
       if (watch) armPoll();
       localReadCoding.delete(b);
     }
-    try { notify?.([{ path: file, type: expected.kind === 'missing' ? 1 : 2 }]); } catch (e) { Ed.reportError(e); }
+    notifyLocalFileWrite(notify, file, expected.kind === 'missing' ? 1 : 2);
     try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
   };
-  if (files.writeCheckedAsync) {
-    const rope = b.rope.fork();
-    const result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
-      .then(revision => install(revision, rope), e => checkedWriteError(file, e));
-    if (original === file && Ed.hooks.localSavePending) {
-      try {
-        Ed.hooks.localSavePending(b, () => b.ver === ver && b.file === file && b.disk === disk &&
-          b.fileFormat === format && b.dirtyGeneration === dirtyGeneration && b.fileCodingVersion === fileCodingVersion, result);
-      } catch (e) { Ed.reportError(e); }
-    }
-    return result;
+  const result = dispatchLocalWrite(file, permit, b.rope, format, allowReadOnly, dispatch, install);
+  if (result && original === file && Ed.hooks.localSavePending) {
+    try {
+      Ed.hooks.localSavePending(b, () => b.ver === ver && b.file === file && b.disk === disk &&
+        b.fileFormat === format && b.dirtyGeneration === dirtyGeneration && b.fileCodingVersion === fileCodingVersion, result);
+    } catch (e) { Ed.reportError(e); }
   }
-  dispatch();
-  // The synchronous backend already needs a string. Keep those exact immutable
-  // bytes' source rather than retaining a second rope and its pre-flatten chunks.
-  const submitted = b.text;
-  let revision: EdDiskFileRevision;
-  try { revision = files.writeChecked!(file, submitted, format, expected, allowReadOnly); }
-  catch (e) { return checkedWriteError(file, e); }
-  install(revision, submitted);
+  return result;
 }
+
+const LOCAL_GREP_SOURCE_LIMIT = 4 * 1024 * 1024;
+const sameGrepRevision = (before: EdDiskFileRevision, after: EdDiskFileRevision) =>
+  sameDiskRevision(before, after) && before.stamp === after.stamp && before.permissions === after.permissions &&
+  before.readOnly === after.readOnly;
+const sameGrepFormat = (a: EdFileFormat, b: EdFileFormat) =>
+  a.encoding === b.encoding && a.bom === b.bom && a.eol === b.eol && a.binary === b.binary;
+
+Ed.prepareLocalGrepSource = async (input, ctx) => {
+  const { file, files, guard, revision: searched, visitor: opened, diskSearch } = input;
+  const visitor = opened?.buffer ?? null;
+  const { remoteFiles, servedPath, servedRoot } = Ed.hooks, synced = Ed.sync?.started;
+  const refuse = (why: string) => signal('user-error', `${Stack.displayPath(file)}: ${why}`);
+  const stale = () => refuse('grep source changed since the search');
+  const checkRoute = () => {
+    if (files !== host.files || host.asyncFiles || host.private ||
+        Ed.hooks.remoteFiles !== remoteFiles || Ed.hooks.servedPath !== servedPath ||
+        Ed.hooks.servedRoot !== servedRoot || Ed.sync?.started !== synced)
+      return stale();
+  };
+  ctx.check();
+  checkRoute();
+  if (remoteFiles?.isPath(file) || (synced && servedPath?.(file, true)) ||
+      !guard.root || !guard.rootIdentity || !guard.revision || guard.listed || fileOf(file) !== file ||
+      !file.startsWith(guard.root.replace(/\/$/, '') + '/') || !files.readForVisit ||
+      !(files.diskStateAsync || files.diskState) || !(visitor || files.writeCheckedAsync || files.writeChecked))
+    return refuse('no checked local search or save authority');
+
+  const formatHint = visitor && localReadCoding.get(visitor) || undefined;
+  const read = async () => {
+    let snapshot: EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null;
+    try {
+      snapshot = await files.readForVisit!(file, ctx.onCancel, undefined, formatHint, guard, LOCAL_GREP_SOURCE_LIMIT);
+    } catch (e) {
+      ctx.check();
+      return refuse(`cannot recheck the search source (${fileHostError(e)})`);
+    }
+    ctx.check();
+    checkRoute();
+    if (!snapshot || !('rope' in snapshot) || snapshot.revision !== guard.revision ||
+        snapshot.diskRevision?.kind !== 'file') return stale();
+    if (snapshot.rope.length > LOCAL_GREP_SOURCE_LIMIT || snapshot.format.binary) return refuse('source is too large or binary');
+    return { rope: snapshot.rope, format: snapshot.format, revision: snapshot.diskRevision };
+  };
+  const snapshot = await read(), revision = snapshot.revision;
+  if (searched && !sameGrepRevision(searched, revision)) return stale();
+  const { identity } = revision;
+  const visit = visitor && {
+    rope: visitor.rope, disk: visitor.disk, format: visitor.fileFormat, mode: visitor.mode, dirty: visitor.dirtyGeneration,
+  };
+  if (visitor && visit) {
+    const baseline = visit.disk?.revision;
+    if (baseline?.kind !== 'file' || diskBases.get(visit.disk!)?.files !== files ||
+        !sameGrepRevision(baseline, revision) || !visit.format ||
+        !sameGrepFormat(visit.format, snapshot.format)) return refuse('visiting buffer has no matching checked disk revision');
+    if (diskSearch && Ed.lifecycleDirty(visitor))
+      return refuse('visiting buffer does not match the disk search');
+  }
+  const rope = visit?.rope || snapshot.rope, format = visit?.format || snapshot.format;
+  if (rope.length > LOCAL_GREP_SOURCE_LIMIT) return refuse('source is too large');
+
+  const uncheckedGeneration = Ed.uncheckedFileVisitGeneration();
+  const check = (applied = 0) => {
+    ctx.check();
+    checkRoute();
+    if (Ed.fileVisitConflict(file, identity, visitor)) return refuse('another buffer visits the file or an alias');
+    if (uncheckedGeneration !== Ed.uncheckedFileVisitGeneration()) return refuse('file visitors changed during grep editing');
+    if (visitor && visit && (!Ed.bufferLive(visitor) || visitor.file !== file || visitor.ver !== opened!.version + applied ||
+        visitor.rope !== visit.rope || visitor.disk !== visit.disk || visitor.fileFormat !== visit.format ||
+        visitor.mode !== visit.mode || (!applied && visitor.dirtyGeneration !== visit.dirty) ||
+        visitor.fileCodingVersion !== undefined || visitor.shared || visitor.browserRevision !== undefined ||
+        visitor.brainNote || visitor.brainBody || visitor.saveLocalBuffer || visitor.directory || visitor.minibuf ||
+        visitor.readOnly || visitor.restriction || visitor.saving || visitor.excerpt || visitor.excerptList ||
+        Ed.listLanguageDisplay(visitor) || visitor.disk?.conflict))
+      return stale();
+  };
+  const checkDisk = async () => {
+    if (revision.parent !== revision.location || revision.links !== 1 || revision.readOnly || files.truename(file) !== file)
+      return refuse('the searched entry is an alias, multiply linked or read-only');
+    let state: EdDiskRevision;
+    try {
+      state = files.diskStateAsync ? await files.diskStateAsync(file, revision, ctx.onCancel, true) : files.diskState!(file, true, revision);
+    } catch (e) {
+      ctx.check();
+      return refuse(`cannot verify a writable grep source (${fileHostError(e)})`);
+    }
+    if (state.kind !== 'file' || !sameGrepRevision(revision, state)) return stale();
+    check();
+    // Checked visitors are indexed by path and by physical identity, including
+    // links. Unchecked visits are exceptional; check their possible aliasing
+    // here, not during the synchronous splice transaction.
+    let unchecked = 0;
+    for (const b of Ed.uncheckedFileVisits()) {
+      if (!b.file || Ed.hooks.remoteFiles?.isPath(b.file) || b.browserRevision !== undefined) continue;
+      const path = b.shared ? Ed.hooks.localDaemonFiles && Ed.hooks.servedRoot
+        ? files.resolve(`${Ed.hooks.servedRoot}/${b.file}`) : null : files.resolve(b.file);
+      if (!path) continue;
+      if (++unchecked > 64) return refuse('too many unverified file visitors');
+      if (files.sameFile?.(file, path) || files.truename(path) === file)
+        return refuse('an unverified buffer visits the file or an alias');
+    }
+  };
+  check();
+  await checkDisk();
+  const recheck = async () => {
+    check();
+    const next = await read();
+    if (!sameGrepRevision(revision, next.revision)) return stale();
+    await checkDisk();
+  };
+  const source: EdGrepEditSource = { file, identity: `local:${identity}`, visitor, rope, format, check, recheck };
+  if (!visitor) source.commitUnopened = async output => {
+    Ed.checkSaveContext();
+    if (output.length > LOCAL_GREP_SOURCE_LIMIT) return refuse('replacement exceeds the source size limit');
+    await recheck();
+    Ed.checkSaveContext();
+    const notify = Ed.hooks.filesChanged;
+    await dispatchLocalWrite(file, { files, revision }, output, format, false, check,
+      () => notifyLocalFileWrite(notify, file, 2), true);
+  };
+  return source;
+};
 
 type ListSaveTarget = {
   source: EdBuffer; file: string | null; label: string; token: number; disk: EdBuffer['disk'];
@@ -3960,22 +4102,23 @@ Ed.looksAt = looksAt;
 function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(file) : undefined; }
 Ed.diskStamp = diskStamp;
 /* Keep the saved snapshot with its stamp. A rope fork shares immutable chunks without flattening a visit. */
-const diskBases = new WeakMap<NonNullable<EdBuffer['disk']>, { text: Rope | string; format?: EdFileFormat }>();
-function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string | Rope, format = b.fileFormat, revision?: EdWritableDiskRevision) {
+const diskBases = new WeakMap<NonNullable<EdBuffer['disk']>, { text: Rope | string; format?: EdFileFormat; files?: EdHostFiles }>();
+function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string | Rope, format = b.fileFormat,
+    revision?: EdWritableDiskRevision, files = host.files) {
   if (stamp === undefined && !revision) { b.disk = undefined; return; }
   const state: NonNullable<EdBuffer['disk']> = { stamp: revision?.kind === 'file' ? revision.stamp : stamp ?? null, revision };
   if (stamp === undefined) state.watch = false;
   if ((revision || stamp !== undefined && Ed.hooks.mergeDisk) && !format?.binary)
-    diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format });
+    diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format, files: revision ? files : undefined });
   b.disk = state;
   Ed.hooks.documentBaselineChanged?.(b);
 }
 /* Legacy readers take a polling stamp before the read. Checked readers carry their descriptor's receipt. */
-function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision, checkedReal?: string) {
+function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision, checkedReal?: string, files = host.files) {
   if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) { b.disk = undefined; return; }
   const watchStamp = revision ? (looksAt(b.file, checkedReal) ? revision.kind === 'file' ? revision.stamp : null : undefined)
     : stamp !== undefined ? stamp : diskStamp(b.file);
-  recordDisk(b, watchStamp, undefined, b.fileFormat, revision);
+  recordDisk(b, watchStamp, undefined, b.fileFormat, revision, files);
   if (watchStamp !== undefined) armPoll();
 }
 Ed.noteDisk = noteDisk;

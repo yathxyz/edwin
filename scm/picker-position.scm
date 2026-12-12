@@ -148,19 +148,28 @@
                       (%project-grep-visit! stream (vector-ref r 0) (vector-ref r 1))
                       (%record-completion! "grep-match" key))))))))
 
-(define (project-grep--read)
+(define (project-grep--read editable?)
   (let* ((root (%project-grep-root-label))
          (pattern (read-minibuffer-string (if root (string-append "Find regexp in " root ": ") "Find regexp: ")
                                           #f #f "grep"))
-         (stream (view-stream-open (current-buffer) (vector 'project-grep pattern))))
-    (unwind-protect (project-grep--choose stream pattern) (view-stream-close! stream))))
+         (stream (view-stream-open (current-buffer)
+                                   (if editable? (vector 'project-grep pattern 'editable)
+                                       (vector 'project-grep pattern)))))
+    (unwind-protect
+     (if editable? (%project-grep-edit-results! stream) (project-grep--choose stream pattern))
+     (view-stream-close! stream))))
 
 (define-command (project-find-regexp #!optional file line col window record)
-  "Search the current project. Preview or visit a match on this page, or choose More matches to continue."
+  "Search the current project. Preview or visit a match on this page, or choose More matches to continue. To edit results, use project-find-regexp-editable."
   (interactive)
-  (if file (%visit-grep-position file line col window record) (%call-with-editor-io-or-defer project-grep--read)))
+  (if file (%visit-grep-position file line col window record) (%call-with-editor-io-or-defer project-grep--read #f)))
+
+(define-command (project-find-regexp-editable)
+  "Search the current project into *Project Grep*. Use C-c C-p there to edit the matching lines."
+  (interactive)
+  (%call-with-editor-io-or-defer project-grep--read #t))
 
 (add-hook! 'post-command-pulse 'project-find-regexp)
-(for-each set-command-cooperative! '(consult-line consult-imenu project-find-regexp))
+(for-each set-command-cooperative! '(consult-line consult-imenu project-find-regexp project-find-regexp-editable))
 
 (provide 'picker-position)

@@ -764,7 +764,8 @@ test('a bare \\r in a matched line is a character of it, not a terminal\'s resta
   await child.finish();
   assert.deepEqual(errorList(), [[`${d}/a.txt`, 1, false, 'x'], [`${d}/a.txt`, 2, false, 'y']]);
   assert.match(gtext(), /\na\.txt:1:x\na\.txt:2:y\n/);
-  assert.equal(c.buffer.grepRows, undefined, 'shell output can be navigated but has no editable preimages');
+  Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === c.buffer));
+  assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), /read-only/);
 });
 
 test('M-s g from *grep* searches the directory that grep ran in, not the program\'s', async () => {
