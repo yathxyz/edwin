@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInContext } from 'node:vm';
 import { freshFrame } from './frame-runtime.mts';
 
 for (const mode of ['direct', 'gen'] as const) {
-  const { Ed, L, EdHost } = freshFrame(mode);
+  const image = freshFrame(mode), { Ed, L, EdHost } = image;
   Ed.boot({ host: EdHost }); await Ed.whenIdle();
   const ev = (s: string) => { L.resetOps(); return L.evalText(s); };
   const call = (name: string, ...args: unknown[]) => L.call(name, args);
@@ -50,6 +51,55 @@ for (const mode of ['direct', 'gen'] as const) {
     finally { resume.resolve(false); }
     assert.throws(() => apply(ev('held-lifecycle-plan')), /retired|cancelled/i);
     assert.equal(b.name, 'cancelled origin');
+  });
+
+  for (const owner of ['waiting', 'returned', 'failed']) test(`${mode}: a ${owner} anonymous task cannot lend its reviewed discard to another task`, async t => {
+    const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 24 }), draw() {} } });
+    t.after(() => frame.destroy());
+    const file = `task-owned-${owner}.txt`; Ed.Store.set(file, 'original');
+    const b = call('find-file', file); Ed.setWindowBuffer(b); Ed.insertText(b, 'draft ');
+    const ready = Promise.withResolvers<void>(), finish = Promise.withResolvers<false>();
+    Ed.blockingEditorPrimitive('pause-after-consent', '', '', () => { ready.resolve(); return finish.promise; });
+    ev(`(define approved-close #f) (define discard-answer #f)
+        (define (borrow-discard) (buffer-lifecycle-commit! approved-close discard-answer))
+        (define-command (approve-close) (interactive)
+          (set! approved-close (buffer-lifecycle-prepare (current-buffer) 'close #f))
+          (set! discard-answer (%buffer-lifecycle-answer approved-close (%buffer-lifecycle-question approved-close)))
+          (pause-after-consent)
+          ${owner === 'failed' ? '(error "owner failed")' : '#f'})
+        (set-command-cooperative! 'approve-close)`);
+    Ed.feedKey('<cmd:approve-close>', true); await Ed.whenIdle();
+    assert.match(Ed.E.prompt ?? '', /discard/i); Ed.feedKey('y', true);
+    await ready.promise;
+    try {
+      if (owner !== 'waiting') { finish.resolve(false); await Ed.whenIdle(); }
+      await assert.rejects(Ed.callWithEditorIO(L.intern('borrow-discard'), []),
+        owner === 'waiting' ? /different task/ : /retired/);
+      assert.equal(Ed.getBuffer(b.name), b); assert.equal(b.text, 'draft original');
+    } finally { finish.resolve(false); await Ed.whenIdle(); }
+  });
+
+  test(`${mode}: returning from a noncooperative command retires an unused plan`, async () => {
+    const b = select('ordinary command owner');
+    ev(`(define unused-dispatch-plan #f)
+        (define-command (leave-unused-plan) (interactive)
+          (set! unused-dispatch-plan (buffer-lifecycle-prepare (current-buffer) 'rename "too late")) #f)`);
+    await Ed.runCommand(L.intern('leave-unused-plan'));
+    assert.throws(() => apply(ev('unused-dispatch-plan')), /retired/);
+    assert.equal(b.name, 'ordinary command owner');
+  });
+
+  test(`${mode}: a direct lifecycle continuation keeps its own plan across asynchronous work`, async () => {
+    const b = select('asynchronous owner'), started = Promise.withResolvers<void>(), finish = Promise.withResolvers<boolean>();
+    const vmPromise = runInContext('Promise', image) as PromiseConstructor;
+    L.D('async-lifecycle-input', '', '', () => { started.resolve(); return vmPromise.resolve(finish.promise); });
+    ev(`(define-command (continue-plan) (interactive)
+          (let ((p (buffer-lifecycle-prepare (current-buffer) 'rename "resumed owner")))
+            (%buffer-lifecycle-then (async-lifecycle-input) (lambda (ok) (buffer-lifecycle-commit! p 'apply)))))`);
+    const done = Ed.runCommand(L.intern('continue-plan'));
+    await Promise.race([done, started.promise]); assert.equal(b.name, 'asynchronous owner');
+    finish.resolve(true); await done;
+    assert.equal(b.name, 'resumed owner');
   });
 
   test(`${mode}: a caller outside the issuing command cannot consume its plan while it waits`, async () => {

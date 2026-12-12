@@ -114,9 +114,10 @@ A reviewed change needs the opaque answer returned by
 reader checks the exact question and accepts only device input typed after it
 was displayed; a Scheme boolean is not consent. An answer cannot be transferred.
 The host verifies the issuing window and buffer, backend, dirty generation,
-permissions and operation-specific disk receipt before publication. Cancelling
-the issuing task retires its outstanding plans; it does not undo a write
-already dispatched. Callers must not retry an uncertain write.
+permissions and operation-specific disk receipt before publication. A plan and
+its answer belong to the preparing task, including its asynchronous continuations.
+Returning, raising an error, or cancelling retires outstanding plans; it does
+not undo a write already dispatched. Callers must not retry an uncertain write.
 
 ### Live frame layouts
 

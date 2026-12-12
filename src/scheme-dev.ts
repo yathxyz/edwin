@@ -249,6 +249,7 @@ function localEvaluate(req: EdSchemeRequest, environment?: SchemeEnvironment, fo
   return true;
 }
 function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown }) {
+  Ed.finishLifecycleTask(job.ts);
   running = job.parent;
   if (!running) EdSchemeDev.highlight(null);
   let result: EdSchemeResult;

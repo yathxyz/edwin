@@ -24,6 +24,8 @@ interface EdApi {
   lifecycleOps: Record<EdLifecycleOp, EdLifecyclePrepare>;
   rememberLifecyclePath(prompt: string, value: string): string;
   cancelLifecycleTask(state: SchemeThreadState): void;
+  finishLifecycleTask(state: SchemeThreadState): void;
+  callDirectCommand(proc: SchemeProcedure, args: SchemeValue[]): SchemeValue;
 }
 interface EdLifecycleIssue {
   readonly savingProjection: boolean;

@@ -183,7 +183,10 @@ export class Thread {
     if (this.ts.unwinding) return false;
     const S = this.sched.S;
     if (c instanceof S.Interrupt || (c instanceof S.Unwind && c.tag === this.abortTag) ||
-        (c instanceof S.SchemeError && (c.kind === 'quit' || c.kind === 'thread-cancelled'))) this.ts.unwinding = true;
+        (c instanceof S.SchemeError && (c.kind === 'quit' || c.kind === 'thread-cancelled'))) {
+      this.ts.unwinding = true;
+      this.sched.Ed.cancelLifecycleTask(this.ts);
+    }
     if (this.state === 'blocked' || this.state === 'suspended') {
       if (this.state === 'suspended' && this.sched.onUnsuspend) this.sched.onUnsuspend(this);
       this.waitToken++; this.resume = { throw: c }; this.ask = null; this.suspend = null; this.waiting = null; this.sched.ready(this);
@@ -319,6 +322,7 @@ export class Scheduler {
     t.resume = { value: y }; this.ready(t);
   }
   finish(t: Thread, error: unknown, value: SchemeValue): void {
+    this.Ed.finishLifecycleTask(t.ts);
     t.state = 'done'; t.waiting = null; t.suspend = null;
     this.release(t);
     /* A mutex a finished thread still holds is released, so a forgotten mutex-unlock! blocks nobody for good. */

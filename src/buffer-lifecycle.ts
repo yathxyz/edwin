@@ -98,19 +98,40 @@ Ed.beginLifecycleCommand = (def, nested, detached = false) => {
 class Plan { __print() { return '#<buffer-lifecycle-plan>'; } }
 class Answer { __print() { return '#<buffer-lifecycle-decision>'; } }
 type Ticket = { action: EdLifecycleAction; ctx: EdLifecycleContext; answer?: Answer; asking?: boolean;
-  issue?: Issue; label: string; operation: EdLifecycleOp; release(cancel: boolean): void };
+  owner: object; issue?: Issue; label: string; operation: EdLifecycleOp; release(cancel: boolean): void };
 const plans = new WeakMap<Plan, Ticket>();
-const tasks = new WeakMap<SchemeThreadState, Set<() => void>>(), cancelled = new WeakSet<SchemeThreadState>();
-Ed.cancelLifecycleTask = state => {
-  cancelled.add(state);
-  const member = tasks.get(state);
-  if (member) { tasks.delete(state); for (const stop of member) stop(); }
+const main = L.S.threadState!, tasks = new WeakMap<object, Set<() => void>>(), retired = new WeakSet<object>();
+// Direct dispatch shares the permanent evaluator. Allocate a distinct owner only
+// if the command actually takes a receipt or schedules a lifecycle continuation.
+let direct: object | null | undefined;
+const ownerOf = (thread: SchemeThreadState) => thread === main && direct !== undefined ? (direct ??= {}) : thread;
+function retire(owner: object) {
+  retired.add(owner);
+  const member = tasks.get(owner);
+  if (member) { tasks.delete(owner); for (const stop of member) stop(); }
+}
+Ed.cancelLifecycleTask = retire;
+Ed.finishLifecycleTask = thread => { if (tasks.has(thread)) retire(thread); };
+Ed.callDirectCommand = (proc, args) => {
+  if (L.S.threadState !== main) return L.callProc(proc, args);
+  const previous = direct; direct = null;
+  try {
+    const result = L.callProc(proc, args), owner = direct as object | null;
+    if (owner) {
+      if (result && typeof (result as Promise<unknown>).then === 'function')
+        return Promise.resolve(result).finally(() => retire(owner));
+      retire(owner);
+    }
+    return result;
+  } catch (e) { if (direct) retire(direct); throw e; }
+  finally { direct = previous; }
 };
 function ticket(p: SchemeValue) {
   const t = p instanceof Plan && plans.get(p);
   if (!t) return fail('Expected an issued lifecycle plan (already used or retired)');
   const thread = L.S.threadState, issued = thread && callers.get(thread);
   if (issued !== t.issue) return fail('Lifecycle plan belongs to a different request');
+  if (ownerOf(thread!) !== t.owner) return fail('Lifecycle plan belongs to a different task');
   return t;
 }
 // Plain (non-suspending) Scheme may compose (save-buffer) with (kill-emacs).
@@ -168,9 +189,8 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
     if (issue.operation !== kind) return fail('Lifecycle operation differs from the issued command');
     if (b !== issue.origin && issue.def !== op('kill-buffer')) return fail('Lifecycle command target differs from its issuing buffer');
   }
-  // The permanent main evaluator has no cancellable task. Do not retain its receipts.
-  const task = thread && (thread.canSuspend || thread.liveEvaluation) ? thread : undefined;
-  if (task && cancelled.has(task)) return fail('Lifecycle task cancelled');
+  const owner = ownerOf(thread!), task = owner === main ? undefined : owner;
+  if (retired.has(owner)) return fail('Lifecycle task cancelled');
   const p = new Plan(), label = b.file ?? b.name;
   let released = false, cleanups: (() => void)[] | undefined;
   const stop = () => release(true);
@@ -200,7 +220,7 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
     },
     onCancel(fn) { if (released) fn(); else (cleanups ??= []).push(fn); } };
   const accept = (action: EdLifecycleAction) => {
-    ctx.check(); plans.set(p, { ctx, label, issue, operation: kind, action, release }); return p;
+    ctx.check(); plans.set(p, { ctx, label, owner, issue, operation: kind, action, release }); return p;
   };
   try {
     ctx.check();
@@ -242,8 +262,20 @@ primitive('buffer-lifecycle-commit!', 'PLAN DECISION', 'Consume PLAN once. Only 
 // A direct (non-suspending) Scheme call may compose promises from an I/O backend.
 // Memory operations remain synchronous, including kill-buffer in cleanup hooks.
 const then = L.D<SchemeProcedure>('%buffer-lifecycle-then', 'RESULT PROCEDURE', 'Continue a lifecycle read or question on its result.', ([value, proc]) => {
-  const apply = (v: SchemeValue) => L.apply(proc, [v]);
-  return value instanceof Promise ? value.then(apply) : apply(value);
+  if (!(value instanceof Promise)) return L.apply(proc, [value]);
+  const thread = L.S.threadState!, owner = ownerOf(thread), issue = callers.get(thread);
+  if (owner !== main && !tasks.has(owner)) tasks.set(owner, new Set());
+  return value.then(v => {
+    if (retired.has(owner)) return fail('Lifecycle task retired before its continuation');
+    const previous = L.S.switchTo(thread), scope = direct, outer = callers.get(thread);
+    if (thread === main) direct = owner === main ? undefined : owner;
+    if (issue) callers.set(thread, issue); else callers.delete(thread);
+    try { return L.apply(proc, [v]); }
+    finally {
+      if (outer) callers.set(thread, outer); else callers.delete(thread);
+      direct = scope; L.S.switchTo(previous);
+    }
+  });
 });
 then.gen = function* ([value, proc]) {
   if (!L.S.canSuspendHere()) return then([value, proc]);

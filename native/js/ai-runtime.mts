@@ -480,6 +480,7 @@ function install() {
       kill() { return thread.interrupt(new Aborted()); },
       interrupt(error) {
         if (done || ts.unwinding) return false;
+        Ed.cancelLifecycleTask(ts);
         if (cancelWait) cancelWait({ error }); else pending = { error };
         return true;
       },
@@ -526,7 +527,7 @@ function install() {
           cancelWait = undefined;
         }
       } catch (e) { result.reject(e); }
-      finally { done = true; retire?.(); }
+      finally { done = true; Ed.finishLifecycleTask(ts); retire?.(); }
     })();
     return thread;
   }

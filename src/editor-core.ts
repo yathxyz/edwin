@@ -6006,15 +6006,21 @@ function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: bool
   if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle);
   if (lifecycle) {
     const leave = lifecycle.bind(L.S.threadState!);
-    try { return L.callProc(f, args); } finally { leave(); }
+    try { return globalThis.Ed.callDirectCommand(f, args); } finally { leave(); }
   }
-  if (!inBufferEditPlan() || ownsEditReplay()) return L.callProc(f, args);
+  if (!inBufferEditPlan() || ownsEditReplay()) return globalThis.Ed.callDirectCommand(f, args);
   const { threads } = editReplay!, thread = L.S.threadState!;
   threads.add(thread);
-  try { return L.callProc(f, args); } finally { threads.delete(thread); }
+  try { return globalThis.Ed.callDirectCommand(f, args); } finally { threads.delete(thread); }
 }
 async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
-  const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
+  const state = new L.S.ThreadState(L.cmdName(f));
+  try { return await driveCommandThread(state, f, args, canWait, owner, lifecycle); }
+  finally { globalThis.Ed.finishLifecycleTask(state); }
+}
+async function driveCommandThread(state: SchemeThreadState, f: SchemeProcedure, args: SchemeValue[], canWait: boolean,
+    owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
+  const S = L.S, gen = S.applyG(f, args);
   state.canSuspend = canWait;
   lifecycle?.bind(state); // private thread; never reused by a subsequent command
   state.slicesOnly = !canWait;
