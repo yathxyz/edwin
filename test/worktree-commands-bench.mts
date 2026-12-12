@@ -2,8 +2,8 @@
 // node --random-seed=1 --no-concurrent-recompilation test/worktree-commands-bench.mts direct|gen git-status|jj-status|git-log|git-blame|git-apply [small|scale] [samples]
 // Default: scale, 4 warmups + 21 samples. Small skips user-level paging when the view fits.
 // VC_BENCH_SOURCE selects the unpacked product tree. VC_BENCH_FIXTURE selects the
-// COMMON checked-fs/keeper test tree (e.g. the 26aa0ad archive, including its legacy
-// regular-file referent). Set the latter identically for all comparison images.
+// common checked filesystem (26aa0ad includes the legacy regular-file referent).
+// Both images use the process transport beside this driver, not the product's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,6 +13,7 @@ import { PerformanceObserver, type PerformanceEntry } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Edwin } from './headless.mts';
+import { fakeProc } from './fake-proc.mts';
 
 const [mode, family, size = 'scale', repetitions = '21', ...extra] = process.argv.slice(2);
 assert.ok(mode === 'direct' || mode === 'gen', 'expected direct or gen');
@@ -28,7 +29,6 @@ const moduleAt = (tree: string | undefined, name: string) => tree
   ? pathToFileURL(path.resolve(tree, 'test', name)).href : new URL(name, import.meta.url).href;
 const fixtureTree = process.env.VC_BENCH_FIXTURE, image = moduleAt(process.env.VC_BENCH_SOURCE, 'headless.mts');
 const { checkedLocalFiles }: typeof import('./checked-local-files.mts') = await import(moduleAt(fixtureTree, 'checked-local-files.mts'));
-const { fakeProc }: typeof import('./fake-proc.mts') = await import(moduleAt(fixtureTree, 'fake-proc.mts'));
 const { installVcPathIdentities }: typeof import('./vc-test-helpers.mts') = await import(moduleAt(fixtureTree, 'vc-test-helpers.mts'));
 const { createHost, loadEdwin }: typeof import('./headless.mts') = await import(image);
 const proc = fakeProc(), host = createHost({ workers: false });
@@ -49,6 +49,7 @@ function fixture() {
   fs.mkdirSync(path.join(home, '.config'), { recursive: true }); fs.mkdirSync(repo);
   Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), TZ: 'UTC', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'Test', GIT_COMMITTER_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    JJ_RANDOMNESS_SEED: '1', JJ_OP_TIMESTAMP: '2026-01-01T00:00:00+00:00', JJ_OP_HOSTNAME: 'bench', JJ_OP_USERNAME: 'test',
     GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z', JJ_USER: 'Test', JJ_EMAIL: 'test@example.invalid', JJ_TIMESTAMP: '2026-01-01T00:00:00+00:00' });
   if (family === 'jj-status') jj('git', 'init', '--colocate'); else git('init', '-q', '-b', 'main');
   if (family === 'git-status' || family === 'git-apply') {
@@ -103,9 +104,10 @@ function metered<T>(call: () => T): T {
 const reads = new Map<string, number>();
 const publications = new Map<string, number>();
 const streamed = !!Ed.worktreeProviders;
-type Cost = { name: string; at: number; ms: number; trace?: string; gitMs?: number };
+type Cost = { name: string; at: number; ms: number; trace?: string; gitMs?: number; argv?: string[] };
+const data = process.env.VC_BENCH_DATA;
 let costs: Cost[] | undefined, traceSerial = 0;
-const breakdown = new Map<string, Cost[][]>();
+let observe: ((paintedBuffer?: string) => void) | undefined;
 function subcommand(argv: string[]) {
   const tool = path.basename(argv[0]);
   for (let i = 1; i < argv.length; i++) {
@@ -115,10 +117,12 @@ function subcommand(argv: string[]) {
   throw new Error(`Unknown command: ${argv.join(' ')}`);
 }
 function cost(name: string) {
-  const c: Cost = { name, at: clock(), ms: 0 };
+  const c: Cost = { name, at: clock(), ms: NaN };
   costs?.push(c); return c;
 }
 function instrument() {
+  const schedule = Ed.scheduleRender;
+  Ed.scheduleRender = () => { schedule(); observe?.(); };
   const index = proc.gitIndex;
   proc.gitIndex = (...args) => metered(async () => {
     const c = cost('index ' + args[0]);
@@ -127,6 +131,7 @@ function instrument() {
   const spawn = proc.spawn;
   proc.spawn = (argv, options, on) => {
     const c = cost(subcommand(argv));
+    if (data && costs) c.argv = argv;
     if (traceGit && costs && c.name.startsWith('git ')) {
       c.trace = path.join(root, 'trace-' + ++traceSerial);
       options = { ...options, env: { ...options.env, GIT_TRACE2_EVENT: c.trace } };
@@ -171,6 +176,7 @@ function instrument() {
         const publish = s.publish.bind(s); s.publish = (...a: unknown[]) => {
           const result = explain ? traceSync(2, () => publish(...a)) : publish(...a);
           publications.set(kind, (publications.get(kind) ?? 0) + 1);
+          observe?.();
           return result;
         };
       }
@@ -185,54 +191,95 @@ const tail = () => { const r = E.current.rope; return r.slice(Math.max(0, r.leng
 function position(row: string) {
   const n = lines().indexOf(row); assert.ok(n >= 0, `missing ${row} in ${E.current.name}: ${E.echo}`); E.current.pt = Ed.lineStartB(E.current, n + 1);
 }
-async function until(done: () => boolean, label: string) {
-  const deadline = clock() + 20_000;
-  while (!done()) { if (clock() > deadline) assert.fail(`${label}: ${E.current.name}, ${E.echo}, tail ${tail()}`); await sleep(1); }
+interface Sample {
+  display: number; paint?: number; verified: number; eligible: number; complete: number;
+  source: number; delay: number; fullSource: number; fullDelay: number;
+  phases: number[]; window: [number, number]; calls: Cost[];
 }
-const records = new Map<string, number[][]>();
-const gapWindows = new Map<number[], [number, number]>();
+const records = new Map<string, Sample[]>();
 function traceMark(now: number) {
   const cpu = process.threadCpuUsage();
   return [(cpu.user + cpu.system) / 1000, sourceClock(now), ...synchronous, process.memoryUsage().heapUsed / 1048576];
 }
-async function measure(i: number, label: string, sequence: string, ready?: () => boolean, kind?: string) {
+async function measure(i: number, label: string, sequence: string, ready: () => boolean, kind?: string) {
+  assert.equal(depth, 0, `source still active before ${label}`);
   const prior = kind ? publications.get(kind) ?? 0 : 0;
   const old = E.current, ver = old.ver, rowsBefore = old.gitView?.rows;
   const commandCosts: Cost[] = [];
   costs = i >= 0 ? commandCosts : undefined;
   const start = clock(), source = sourceClock(start); let last = start, delay = 0;
   let mark = explain ? traceMark(start) : undefined, gapPhases: number[] = [], window: [number, number] = [start, start];
-  const tick = () => {
+  const tick = (advance = true) => {
     const now = clock(), gap = now - last - 1;
     if (mark) {
       const next = traceMark(now);
       if (!gapPhases.length || gap > delay) { gapPhases = next.map((n, k) => n - mark![k]); window = [last, now]; }
-      mark = next;
+      if (advance) mark = next;
     }
-    delay = Math.max(delay, gap); last = now;
+    delay = Math.max(delay, gap); if (advance) last = now;
+    return now;
   };
-  const timer = setInterval(tick, 1);
+  let display: number | undefined, paint: number | undefined, verified = 0, eligible = 0, complete = 0, fullSource = 0;
+  let displaySource = 0, displayDelay = 0, displayPhases: number[] = [], displayWindow = window;
+  let b: Edwin;
+  const receipt = Promise.withResolvers<void>();
+  observe = paintedBuffer => {
+    if (display === undefined) {
+      // An identical refresh can preserve b.ver. Count real publications when available;
+      // main replaces its row array. Never treat a loading footer as the requested page.
+      const fresh = streamed && kind ? (publications.get(kind) ?? 0) > prior :
+        old !== E.current || ver !== old.ver || rowsBefore !== old.gitView?.rows;
+      if (!fresh || E.current !== E.sel?.buffer || !E.current.readOnly || !ready()) return;
+      const now = tick(false); b = E.current; display = now - start;
+      displaySource = sourceClock(now) - source; displayDelay = delay; displayPhases = gapPhases; displayWindow = window;
+      receipt.resolve();
+    }
+    if (paint === undefined && paintedBuffer === b.name) paint = clock() - start;
+  };
+  // Observe installation on publish/redisplay requests, idle, actual model delivery
+  // and the existing delay sampler. No forced redisplay, spin loop or busy-child gate.
+  const timer = setInterval(() => { tick(); observe!(); }, 1);
+  const expired = Promise.withResolvers<never>();
+  const timeout = setTimeout(() => expired.reject(new Error(`${label}: ${E.current.name}, ${E.echo}, tail ${tail()}`)), 20_000);
   try {
-    await keys(sequence);
-    // A refresh may reproduce byte-identical text without changing b.ver. A
-    // completed publish (or main's replacement row array) is its fresh receipt.
-    if (ready) await until(() => !depth && (streamed && kind ? (publications.get(kind) ?? 0) > prior :
-      old !== E.current || ver !== old.ver || rowsBefore !== old.gitView?.rows) && ready(), label);
-  } finally { tick(); clearInterval(timer); costs = undefined; }
+    const idle = keys(sequence).then(() => { observe!(); });
+    await Promise.race([expired.promise, Promise.all([idle, receipt.promise.then(async () => {
+      const check: Promise<void> | undefined = streamed && Ed.vcDisplayCheck ? Ed.vcDisplayCheck(b) : undefined;
+      if (check) await check; // rejection includes a snapshot that was already stale
+      verified = check ? clock() - start : display!;
+    })])]);
+    eligible = clock() - start; // both the editor and its published rows can accept an action
+    // Include late-starting checks and children crossing publication in THIS command.
+    // Only the completion endpoint waits on background work, never the display clock.
+    while (depth) { assert.ok(clock() - start < 20_000, `${label}: source did not drain`); await sleep(1); }
+    tick(); complete = last - start; fullSource = sourceClock(last) - source;
+    assert.equal(b, E.current, `${label}: display changed during verification`);
+    const remaining = streamed && Ed.vcDisplayCheck ? Ed.vcDisplayCheck(b) : undefined;
+    if (remaining) { await remaining; assert.fail(`${label}: verification changed after the installed receipt`); }
+    assert.doesNotMatch(E.echo, /stale|refused|could not be verified|nothing was written/i, label);
+  } finally { clearInterval(timer); clearTimeout(timeout); costs = undefined; }
+  // A coalesced identical refresh need not deliver another frame. Give a scheduled
+  // headless frame its ordinary turn, outside the completion clock; never force one.
+  if (paint === undefined) await sleep(0);
+  observe = undefined;
   if (i >= 0) {
-    const results = records.get(label) ?? [];
-    const row = [last - start, sourceClock(last) - source, delay, ...gapPhases];
-    results.push(row); records.set(label, results); gapWindows.set(row, window);
     // Decode after the measured endpoint. t_abs is Git's own time, not the Node
     // keeper, spawn IPC, stdout decode, result delivery, or group teardown.
-    for (const c of commandCosts) if (c.trace) {
-      const events = fs.readFileSync(c.trace, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
-      const quit = events.find(e => e.event === 'atexit' && e.sid === events[0].sid);
-      assert.equal(typeof quit?.t_abs, 'number', `no Git exit for ${c.name}`);
-      c.gitMs = quit.t_abs * 1000; fs.unlinkSync(c.trace);
+    for (const c of commandCosts) {
+      assert.ok(Number.isFinite(c.ms), `no completion for ${c.name}`);
+      if (c.trace) {
+        const events = fs.readFileSync(c.trace, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+        const quit = events.find(e => e.event === 'atexit' && e.sid === events[0].sid);
+        assert.equal(typeof quit?.t_abs, 'number', `no Git exit for ${c.name}`);
+        c.gitMs = quit.t_abs * 1000; fs.unlinkSync(c.trace); delete c.trace;
+      }
+      c.at -= start;
     }
-    if (!breakdown.has(label)) breakdown.set(label, []);
-    breakdown.get(label)!.push(commandCosts);
+    const rows = records.get(label) ?? [];
+    rows.push({ display: display!, paint, verified, eligible, complete, source: displaySource, delay: displayDelay,
+      fullSource, fullDelay: delay, phases: family === 'git-apply' ? gapPhases : displayPhases,
+      window: family === 'git-apply' ? window : displayWindow, calls: commandCosts });
+    records.set(label, rows);
   }
 }
 const kill = async (b: Edwin) => { await call('kill-buffer', b); await Ed.whenIdle(); };
@@ -255,15 +302,16 @@ async function status(origin: Edwin) {
     await measure(i, 'status refresh', 'g r', ready, 'git:status');
     checkFiles(count);
     const b = E.current; position(folded);
-    await measure(i, 'status unfold file', 'TAB'); assert.ok(lines().includes('+' + first), E.echo);
-    await measure(i, 'status fold file', 'TAB'); assert.ok(lines().includes(folded) && !lines().includes('+' + first), E.echo);
+    const unfolded = () => b.rope.indexOf('+' + first) >= 0;
+    await measure(i, 'status unfold file', 'TAB', unfolded); assert.ok(lines().includes('+' + first), E.echo);
+    await measure(i, 'status fold file', 'TAB', () => !unfolded()); assert.ok(lines().includes(folded) && !lines().includes('+' + first), E.echo);
     if (more()) {
       const n = Math.min(files, 2 * count);
-      await measure(i, 'status next file page', '+', () => b.rope.indexOf(headings[n - 1]) >= 0);
+      await measure(i, 'status next file page', '+', () => b.rope.indexOf(headings[n - 1]) >= 0, 'git:status');
       checkFiles(n);
       // Prepare a complete view outside the next timed interval. Its refresh
       // now owes the user every row, just as the unpaged image's refresh does.
-      while (more()) { const old = b.ver; await keys('+'); await until(() => !depth && b.ver !== old, 'status page'); }
+      while (more()) await measure(-1, 'status page', '+', () => modeIs('git-status-mode'), 'git:status');
       checkFiles(files);
       await measure(i, 'status refresh all files', 'g r', full, 'git:status');
       checkFiles(files);
@@ -272,14 +320,14 @@ async function status(origin: Edwin) {
   }
 }
 async function apply() {
-  await keys('SPC g g');
+  await measure(-1, 'status opener', 'SPC g g', () => modeIs('git-status-mode'), 'git:status');
   const heading = 'modified   ' + file(0);
   async function hunk(part: string) {
     const text = lines(), n = text.findIndex(l => l.startsWith(part + ' changes'));
     assert.ok(n >= 0, E.echo);
     const row = text.findIndex((l, k) => k > n && (l === heading || l === heading + '…'));
     assert.ok(row > n); E.current.pt = Ed.lineStartB(E.current, row + 1);
-    if (text[row].endsWith('…')) await keys('TAB');
+    if (text[row].endsWith('…')) await measure(-1, 'open hunk', 'TAB', () => E.current.rope.indexOf('+' + first) >= 0);
     position('+' + first);
   }
   for (let i = -warmup; i < samples; i++) {
@@ -307,17 +355,24 @@ async function log(origin: Edwin) {
       assert.ok(visible[i].endsWith(' ' + description), `wrong contents on ${label} row ${i + 1}: ${visible[i]}`);
     }
   };
-  const settled = () => modeIs(logMode) && !tail().includes('(reading') && (size === 'small' || tail().includes('(more:'));
+  const settled = (page: number) => {
+    const end = Math.min(page * pageSize, all.length), last = all[end - 1][0];
+    return () => {
+      if (!modeIs(logMode)) return false;
+      const t = tail();
+      return t.includes(last) && !t.includes('(reading') && t.includes('(more:') === (end < all.length);
+    };
+  };
   let opener = origin;
-  if (!isJJ) { await keys('SPC g g'); await until(() => modeIs('git-status-mode') && !depth, 'status opener'); opener = E.current; }
+  if (!isJJ) { await measure(-1, 'status opener', 'SPC g g', () => modeIs('git-status-mode'), 'git:status'); opener = E.current; }
   for (let i = -warmup; i < samples; i++) {
     Ed.setWindowBuffer(opener);
-    await measure(i, label + ' open', isJJ ? 'SPC g g' : 'l l', settled, kind); checkPage(1);
-    await measure(i, label + ' refresh', 'g r', settled, kind); checkPage(1);
+    await measure(i, label + ' open', isJJ ? 'SPC g g' : 'l l', settled(1), kind); checkPage(1);
+    await measure(i, label + ' refresh', 'g r', settled(1), kind); checkPage(1);
     if (size === 'scale') {
-      await measure(i, label + ' next page (+)', '+', settled, kind); checkPage(2);
+      await measure(i, label + ' next page (+)', '+', settled(2), kind); checkPage(2);
       position(lines().find(l => l.startsWith('(more:'))!);
-      await measure(i, label + ' final page (RET)', 'RET', () => !/\((?:reading|more:)/.test(tail()), kind); checkPage(3);
+      await measure(i, label + ' final page (RET)', 'RET', settled(3), kind); checkPage(3);
     }
     await kill(E.current);
   }
@@ -349,10 +404,10 @@ try {
   } } });
   Ed.boot({ host }); await Ed.whenIdle();
   installVcPathIdentities(Ed.host.files, Ed); instrument();
-  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 32 }), draw() {} } });
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 32 }), draw(model: { title: string }) { observe?.(model.title); } } });
   Ed.selectFrame(frame); frame.focused = true;
   const origin = await Ed.visit(path.join(repo, name), true); assert.equal(E.current, origin);
-  console.log(`${image} (${streamed ? 'streamed' : 'unpaged'}), host ${moduleAt(fixtureTree, 'fake-proc.mts')}, ${process.version} ${process.platform}/${process.arch}, ${git('--version').trim()}${family === 'jj-status' ? ', ' + jj('--version').trim() : ''}, ${mode} ${family} ${size}, ${warmup} warmups + ${samples} samples; ` +
+  console.log(`${image} (${streamed ? 'streamed' : 'unpaged'}), files ${moduleAt(fixtureTree, 'checked-local-files.mts')}, transport ${moduleAt(undefined, 'fake-proc.mts')}, ${process.version} ${process.platform}/${process.arch}, ${git('--version').trim()}${family === 'jj-status' ? ', ' + jj('--version').trim() : ''}, ${mode} ${family} ${size}, ${warmup} warmups + ${samples} samples; ` +
     (family === 'git-status' || family === 'git-apply' ? `${files} modified files` : family === 'git-blame' ? `${blameLines} lines, 3 revisions` : `${commits} imported commits`));
   if (family === 'git-status') await status(origin);
   else if (family === 'git-apply') await apply();
@@ -360,21 +415,31 @@ try {
   else await log(origin);
   if (streamed) assert.ok(reads.size > 0 && largest > 0 && largest <= 64, 'expected bounded provider pages');
   if (observer) gc.push(...observer.takeRecords());
-  console.log(`Provider reads ${JSON.stringify(Object.fromEntries(reads))}, largest batch ${largest}; p95 wall / source / max 1-ms timer delay (ms)`);
+  if (data) fs.writeFileSync(data, JSON.stringify({ image, files: moduleAt(fixtureTree, 'checked-local-files.mts'),
+    transport: moduleAt(undefined, 'fake-proc.mts'), streamed, hasCheck: !!Ed.vcDisplayCheck, explain, traceGit,
+    mode, family, size, samples, warmup, records: Object.fromEntries(records) }));
+  console.log(`Provider reads ${JSON.stringify(Object.fromEntries(reads))}, largest batch ${largest}; p95 wall / source / max 1-ms timer delay (ms); read endpoint = fresh publication, write endpoint = completed refresh`);
   for (const [label, rows] of records) {
     assert.equal(rows.length, samples);
-    const p95 = (values: number[]) => values.sort((a, b) => a - b)[Math.ceil(.95 * samples) - 1].toFixed(2);
-    console.log(`${mode} | ${label} | ${[0, 1, 2].map(c => p95(rows.map(r => r[c]))).join(' / ')}`);
-    const commands = breakdown.get(label)!;
-    const childMs = commands.map(calls => {
+    const p95 = (values: number[]) => values.length ? values.sort((a, b) => a - b)[Math.ceil(.95 * values.length) - 1].toFixed(2) : '—';
+    const write = family === 'git-apply';
+    const wall = (s: Sample) => write ? s.complete : s.display;
+    const delay = (s: Sample) => write ? s.fullDelay : s.delay;
+    console.log(`${mode} | ${label} | ${[rows.map(wall), rows.map(s => write ? s.fullSource : s.source), rows.map(delay)].map(p95).join(' / ')}`);
+    const paints = rows.flatMap(r => r.paint === undefined ? [] : [r.paint]);
+    console.log(`  p95 publication / headless draw (${paints.length}/${samples}) / verified / action eligible / full completion (ms): ` +
+      [rows.map(r => r.display), paints, rows.map(r => r.verified), rows.map(r => r.eligible), rows.map(r => r.complete)].map(p95).join(' / '));
+    const commands = rows.map(r => r.calls);
+    const childMs = rows.map(r => {
       let end = 0, union = 0;
-      for (const { name, at, ms } of calls) if (!name.startsWith('index ')) {
-        union += Math.max(0, at + ms - Math.max(end, at)); end = Math.max(end, at + ms);
+      for (const { name, at, ms } of r.calls) if (!name.startsWith('index ') && at < wall(r)) {
+        const finish = Math.min(at + ms, wall(r));
+        union += Math.max(0, finish - Math.max(end, at)); end = Math.max(end, finish);
       }
       return union;
     });
-    const outside = rows.map((r, i) => r[0] - childMs[i]);
-    console.log(`  p95 supervised children union / wall outside children (ms): ${p95(childMs)} / ${p95(outside)}`);
+    const outside = rows.map((r, i) => wall(r) - childMs[i]);
+    console.log(`  p95 supervised children union / wall outside children through endpoint (ms): ${p95(childMs)} / ${p95(outside)}`);
     const byName = new Map<string, { count: number; hostMs: number; gitMs: number }>();
     for (const calls of commands) for (const { name, ms, gitMs } of calls) {
       let sum = byName.get(name);
@@ -385,14 +450,14 @@ try {
       [...byName].map(([n, s]) => `${n} ${(s.count / samples).toFixed(1)}×${(s.hostMs / s.count).toFixed(2)}` +
         (traceGit && n.startsWith('git ') ? ` (${(s.gitMs / s.count).toFixed(2)})` : '')).join('; '));
     if (explain) {
-      const r = rows.slice().sort((a, b) => a[2] - b[2])[Math.ceil(.95 * samples) - 1];
-      const [a, b] = gapWindows.get(r)!;
+      const r = rows.slice().sort((a, b) => delay(a) - delay(b))[Math.ceil(.95 * samples) - 1];
+      const [a, b] = r.window;
       const gcMs = gc.reduce((sum, e) => sum + Math.max(0, Math.min(b, e.startTime + e.duration) - Math.max(a, e.startTime)), 0);
-      console.log(`  ${label} p95-delay interval, thread CPU / pending source / spawn sync / child event sync / publish sync / file host sync (ms, may overlap) / net heap MiB / GC ms: ${[...r.slice(3), gcMs].map(n => n.toFixed(2)).join(' / ')}`);
+      console.log(`  ${label} p95-delay interval, thread CPU / pending source / spawn sync / child event sync / publish sync / file host sync (ms, may overlap) / net heap MiB / GC ms: ${[...r.phases, gcMs].map(n => n.toFixed(2)).join(' / ')}`);
       if (process.env.VC_BENCH_PROFILE_GAPS === '1') {
         const offset = Number(process.hrtime.bigint() / 1000n) - clock() * 1000;
         for (const sample of rows) {
-          const [start, end] = gapWindows.get(sample)!;
+          const [start, end] = sample.window;
           console.log(`  profile-gap ${JSON.stringify([label, Math.round(offset + start * 1000), Math.round(offset + end * 1000)])}`);
         }
       }

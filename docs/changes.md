@@ -15,6 +15,9 @@
   If another writer changes the index just after installation, Edwin reports
   the successful edit and asks you to refresh. A truncated TODO list also
   asks for a refresh if staging changes which files belong to it.
+  Git status and blame show their rows while the final freshness check runs.
+  Until it passes, row commands refuse. If it fails, the mode line marks the
+  view stale; `g r` reads it again.
   Git blame reads ordinary files through the checked native reader; it refuses
   binary files and text whose bytes cannot be sent to Git unchanged as UTF-8.
 - `compile` and `recompile` leave the previous run and its diagnostics in

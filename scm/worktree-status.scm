@@ -45,7 +45,7 @@
 
 (define (worktree--status-pull origin repo stream)
   (let loop ((pages '()))
-    (let* ((page (view-stream-next stream 16 4)) (chunk (vector-map worktree--status-layout (vector-ref page 0)))
+    (let* ((page (view-stream-next stream 32 4)) (chunk (vector-map worktree--status-layout (vector-ref page 0)))
            (all (cons chunk pages)))
       (cond ((vector-ref page 1) (loop all))
             ((null? pages) (%worktree-publish! origin repo stream chunk))

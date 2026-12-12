@@ -58,7 +58,7 @@ const commitAll = (cwd: string, msg: string) => { git(cwd, 'add', '-A'); git(cwd
 
 /* A buffer as if visiting FILE (its directory is where SPC g g looks), shown in the selected window. */
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-todos test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };

@@ -64,7 +64,7 @@ const short = (cwd: string, r: string) => git(cwd, 'rev-parse', '--short', r).tr
 const commit = (cwd: string, file: string, text: string, msg: string) => { write(path.join(cwd, file), text); git(cwd, 'add', file); git(cwd, 'commit', '-q', '-m', msg); };
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-remote test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const L = (name: string, ...args: unknown[]) => ed.L.call(name, args);
 const errorOf = async (p: Promise<unknown>) => { try { await p; } catch (e) { return Ed.errorText(e) as string; } return null; };

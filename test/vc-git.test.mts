@@ -15,7 +15,7 @@ import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin({ mode: process.env.EDWIN_SCHEME_MODE === 'gen' ? 'gen' : 'direct' });
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 const { EdHistory: history } = globalThis as unknown as { EdHistory: Edwin };
 ed.eval('(set! corfu-auto #f)');
@@ -68,8 +68,9 @@ const from = (file: string) => {
   if (!file.startsWith('/ssh:') && fs.existsSync(file)) return Ed.openLocalFile(file, true);
   const b = Ed.getBufferCreate(path.basename(file) + ' (vc-git test)'); b.file = file; Ed.setWindowBuffer(b); return b;
 };
-/* Keys, then the commands they start, to the end. */
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+/* Ordinary interactions below use rows that are ready for a command. Tests of
+   the publication boundary itself dispatch directly and hold the actual receipt read. */
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = () => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -527,13 +528,13 @@ test('a later file page captures its own patch, and an incomplete heading never 
   assert.match(lastMessage(), /changed|stale/i);
 });
 
-test('a replaced ancestor during the diff refuses publication even if the leaf and its parent survive', async () => {
+test('a replaced ancestor during the diff marks the published display stale even if the leaf and its parent survive', async () => {
   const dir = mkdir('ancestor-race'), area = path.join(dir, 'area'), old = path.join(area, 'old'), next = path.join(area, 'next');
   const p = path.join(old, 'inner', 'deep', 'file');
   git(dir, 'init', '-q', '-b', 'main');
   write(p, 'before\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base'); write(p, 'after\n');
   fs.mkdirSync(next);
-  const origin = from(p), spawn = proc.spawn;
+  from(p); const spawn = proc.spawn;
   proc.spawn = (args, opts, on) => spawn(args, opts, !args.includes('diff') ? on : (kind, data) => {
     if (kind === 'exit') {
       fs.renameSync(path.join(old, 'inner'), path.join(next, 'inner'));
@@ -542,10 +543,133 @@ test('a replaced ancestor during the diff refuses publication even if the leaf a
     on(kind, data);
   });
   try {
-    assert.match(await errorOf(Ed.callWithEditorIO(ed.L.get('git-status'), [])) ?? '', /changed|stale/i);
-    assert.equal(E.current, origin);
-    assert.equal(Ed.getBuffer('*git-status: ancestor-race*'), null);
+    await ed.keys('SPC g G');
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode');
+    goTo('modified   area/old/inner/deep/file…');
+    await assert.rejects(Ed.vcDisplayCheck(b), /stale.*refresh/i);
+    await ed.keys('RET');
+    assert.equal(E.current, b);
+    await ed.keys('s');
+    assert.match(lastMessage(), /stale.*refresh/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
   } finally { proc.spawn = spawn; }
+});
+
+/* Hold the first real index comparison. On a new display this is the
+   postcheck; release it to compare exactly the originally captured index. */
+function holdIndexComparison() {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), ended = Promise.withResolvers<void>();
+  const matches = Ed.worktreeIndexMatches;
+  Ed.worktreeIndexMatches = async (...args: unknown[]) => {
+    Ed.worktreeIndexMatches = matches; entered.resolve();
+    try { await release.promise; return await matches(...args); }
+    finally { ended.resolve(); }
+  };
+  return { entered: entered.promise, ended: ended.promise, release: release.resolve };
+}
+function changedFile(name: string) {
+  const dir = mkdir(name), p = path.join(dir, 'file');
+  git(dir, 'init', '-q', '-b', 'main');
+  write(p, 'base\n'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'base'); write(p, 'changed\n');
+  from(p); return { dir, p };
+}
+
+test('status waits for its before receipt, but publishes pending rows before comparing the captured index', async () => {
+  const { dir } = changedFile('pending-status'), origin = E.current;
+  const before = Ed.worktreeIndexFileRevision, started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  Ed.worktreeIndexFileRevision = async (...args: unknown[]) => {
+    started.resolve(); await release.promise; return before(...args);
+  };
+  const prepare = Ed.hooks.prepareBuffer;
+  let hookError: string | undefined;
+  Ed.hooks.prepareBuffer = (b: Edwin) => {
+    prepare?.(b);
+    if (b.mode === 'git-status-mode' && b === E.current && hookError === undefined) {
+      goTo('modified   file…');
+      try { ed.L.call('%worktree-apply-target', [ed.L.intern('stage')]); hookError = 'issued'; }
+      catch (e) { hookError = Ed.errorText(e); }
+    }
+  };
+  const n = proc.calls.length, gate = holdIndexComparison(), opening = ed.keys('SPC g G');
+  try {
+    await started.promise;
+    assert.equal(E.current, origin);
+    assert.ok(!proc.calls.slice(n).some(c => c.argv.includes('status')), 'the index is captured before porcelain');
+    release.resolve(); await gate.entered;
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode', 'publication does not wait for the after receipt');
+    await opening;
+    assert.match(hookError ?? '', /verification pending/i, 'even a synchronous first-display hook cannot capture an action');
+    goTo('modified   file…');
+    assert.throws(() => ed.L.call('%worktree-apply-target', [ed.L.intern('stage')]), /verification pending/i);
+    await ed.keys('RET'); assert.equal(E.current, b);
+    await ed.keys('s'); assert.match(lastMessage(), /verification pending/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '');
+    write(path.join(dir, 'other'), 'external change\n'); git(dir, 'add', 'other');
+    gate.release();
+    await assert.rejects(Ed.vcDisplayCheck(b), /stale.*refresh/i);
+    const modeline = () => Ed.modelineFields(E.sel, Ed.windowState(E.sel), Ed.lineNoB(b, b.pt)).sync;
+    assert.match(modeline(), /stale git view.*g r/i);
+    await ed.keys('s'); assert.match(lastMessage(), /stale.*refresh/i);
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), 'other\n');
+    await keys('g r');
+    assert.doesNotMatch(modeline(), /stale git view/i);
+    goTo('modified   file…'); await keys('RET'); assert.equal(E.current, origin);
+  } finally { Ed.hooks.prepareBuffer = prepare; Ed.worktreeIndexFileRevision = before; release.resolve(); gate.release(); await opening; }
+});
+
+test('a superseded status check cannot invalidate a newer verified display', async () => {
+  const { dir, p } = changedFile('superseded-status'), gate = holdIndexComparison(), opening = ed.keys('SPC g G');
+  try {
+    await gate.entered;
+    const b = E.current;
+    assert.equal(b.mode, 'git-status-mode');
+    await opening;
+    // Install an entirely different inventory under the same buffer.
+    git(dir, 'add', 'file'); git(dir, 'commit', '-qm', 'replaced');
+    write(p, 'new text\n');
+    await keys('g r');
+    assert.equal(E.current, b); goTo('Head:     main replaced');
+    gate.release(); await gate.ended;
+    goTo('modified   file…'); await keys('RET');
+    assert.equal(E.current.file, p);
+  } finally { gate.release(); await opening; }
+});
+
+test('a selected hunk refresh does not publish against an unrelated index installed after the write', async () => {
+  const { dir } = changedFile('replaced-install');
+  await keys('SPC g G'); goTo('modified   file…'); await keys('TAB'); goTo('+changed');
+  const before = E.current.text, index = proc.gitIndex;
+  proc.gitIndex = async (...args) => {
+    const receipt = await index(...args);
+    if (args[0] === 'install') { write(path.join(dir, 'other'), 'external\n'); git(dir, 'add', 'other'); }
+    return receipt;
+  };
+  try {
+    await keys('s');
+    assert.equal(git(dir, 'show', ':file'), 'changed\n', 'the selected write actually installed');
+    assert.equal(git(dir, 'show', ':other'), 'external\n');
+    assert.equal(E.current.text, before, 'a successful install cannot transfer verified rows to the replacement index');
+    assert.match(lastMessage(), /installed.*status changed.*refresh/i);
+  } finally { proc.gitIndex = index; }
+});
+
+test('a literal status cursor filtered for display still verifies its final page before returning it', async () => {
+  const { dir } = changedFile('literal-display');
+  const gitSym = ed.L.intern('git'), r = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [dir, gitSym]);
+  const stream = ed.L.call('worktree-snapshot', [r, ed.L.intern('status'), [ed.L.intern('display')]]);
+  const spawn = proc.spawn;
+  proc.spawn = (args, opts, on) => spawn(args, opts, !args.includes('diff') ? on : (kind, data) => {
+    if (kind === 'exit') git(dir, 'add', '--', 'file'); // Only the index changes; pathname witnesses all still match.
+    on(kind, data);
+  });
+  try {
+    await assert.rejects(async () => {
+      while ((await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 64, 4]))[1]) { /* exhaust */ }
+    }, /stale/i);
+    assert.equal(Ed.getBuffer('*git-status: literal-display*'), null);
+  } finally { proc.spawn = spawn; ed.L.call('worktree-close!', [r]); }
 });
 
 test('one status header needs no index or inventory, and a cursor cannot be upgraded to a display request', async () => {

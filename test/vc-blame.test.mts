@@ -83,9 +83,12 @@ const until = async (ok: () => boolean, what: string) => {
   for (const t = Date.now(); !ok(); await new Promise(r => setTimeout(r, 5))) if (Date.now() - t > 20000) assert.fail(`timed out waiting for ${what}\n${E.current.text.slice(-2000)}`);
   await Ed.whenIdle();
 };
-/* The blame buffer done reading: no `(blaming …)` line, no child left. */
+/* Ordinary callers want both published rows and a view eligible for row actions. */
 const reading = (b: Edwin = E.current) => /^\(blaming /.test(b.text.replace(/\n$/, '').split('\n').at(-1) || '');
-const settled = (b: Edwin = E.current) => until(() => !reading(b) && !proc.running().length, 'the blame');
+const settled = async (b: Edwin = E.current) => {
+  await until(() => !reading(b) && !proc.running().length, 'the blame');
+  await Ed.vcDisplayCheck(b);
+};
 const blames = () => proc.calls.filter(c => c.argv.includes('blame'));
 const tail = (argv: string[]) => argv.slice(argv.indexOf('blame'));
 /* git's own blame of FILE: the full hash of each line's commit, in order */
@@ -93,6 +96,25 @@ const gitBlame = (cwd: string, file: string, contents?: string) => {
   const out = execFileSync('git', ['blame', '-l', '-s', '--root', ...(contents !== undefined ? ['--contents', '-'] : []), '--', file], { cwd, input: contents ?? '', encoding: 'utf8' });
   return out.split('\n').filter(l => l).map(l => l.slice(0, 40));
 };
+
+/* Hold the real post-blame index reply, not the contents read, preflight or blame itself. */
+async function withAfterCheckHeld(signal: AbortSignal, run: (held: Promise<void>, release: () => void) => Promise<void>) {
+  const held = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), spawn = proc.spawn;
+  const release = () => finish.resolve(), abort = () => { held.reject(signal.reason); release(); };
+  let blamed = false, holding = false;
+  signal.addEventListener('abort', abort, { once: true });
+  proc.spawn = (args, opts, on) => {
+    if (args.includes('blame')) blamed = true;
+    if (!blamed || !args.includes('ls-files') || holding) return spawn(args, opts, on);
+    holding = true;
+    return spawn(args, opts, (kind, data) => {
+      if (kind !== 'exit') on(kind, data);
+      else { held.resolve(); void finish.promise.then(() => on(kind, data)); }
+    });
+  };
+  try { await run(held.promise, release); }
+  finally { release(); proc.spawn = spawn; signal.removeEventListener('abort', abort); }
+}
 
 /* ---------- the fixture: three commits by three authors, each in a time zone of its own ---------- */
 const hist = mkdir('hist'), F = path.join(hist, 'f.txt');
@@ -435,16 +457,17 @@ test('a late blame reply cannot install rows for an earlier source revision', { 
   } finally { stop(); proc.spawn = spawn; t.signal.removeEventListener('abort', stop); }
 });
 
-test('a multi-page display checks HEAD and the path’s index stages around one blame of the opened bytes', async () => {
+test('all pages of a blame are visible before its HEAD/index after-check; stale rows cannot be visited', { timeout: 8000 }, async t => {
   const file = path.join(hist, 'pages.txt');
   write(file, 'original\n'.repeat(384)); const oid = commitAs(hist, 'Test', '2026-07-03T00:00:00Z', 'many lines');
-  visit(file); const start = proc.calls.length;
+  const src = visit(file), start = proc.calls.length;
   await keys('SPC g b'); await settled();
   const calls = proc.calls.slice(start).map(c => c.argv);
   assert.equal(calls.filter(a => a.includes('blame')).length, 1);
   assert.equal(E.current.gitView.rows.length, 384);
   assert.ok(E.current.gitView.rows.every((row: { show: string }) => row.show === oid));
-  // Change only the staged bytes while Git is running; nothing from that snapshot may be published.
+  // Change only the staged bytes while Git is running. The drawn rows must never become actionable.
+  Ed.editText(src, src.rope.length, 0, 'new line\n'); src.modified = true;
   const spawn = proc.spawn;
   proc.spawn = (args, opts, on) => {
     if (args.includes('blame')) {
@@ -454,10 +477,55 @@ test('a multi-page display checks HEAD and the path’s index stages around one 
     return spawn(args, opts, on);
   };
   try {
-    await keys('g r'); await settled();
-    assert.match(lastMessage(), /HEAD or the index changed during blame/);
-    assert.match(lines().at(-1)!, /the blame could not be read/);
+    await withAfterCheckHeld(t.signal, async (held, release) => {
+      await keys('g r'); await held;
+      assert.equal(reading(), false);
+      assert.match(lines()[384], /^00000000 Not committed yet .* new line$/);
+      assert.equal(E.current.gitView.rows.length, 385);
+      const b = E.current, n = proc.calls.length;
+      const visitError = () => errorOf(Promise.resolve().then(() => L('git-status-visit')));
+      assert.match(String(await visitError()), /verification pending/i);
+      assert.equal(proc.calls.length, n); assert.equal(E.current, b);
+      const checked = Ed.vcDisplayCheck(b);
+      release();
+      await assert.rejects(checked, /stale.*refresh/i);
+      assert.match(String(await visitError()), /stale.*refresh/i);
+      assert.equal(proc.calls.length, n); assert.equal(E.current, b);
+    });
   } finally { proc.spawn = spawn; }
+});
+
+test('a source edit during post-verification invalidates even the displayed committed row', { timeout: 8000 }, async t => {
+  const file = path.join(hist, 'late-source.txt');
+  write(file, 'original\n'); commitAs(hist, 'Test', '2026-07-04T00:00:00Z', 'source');
+  const src = visit(file);
+  await withAfterCheckHeld(t.signal, async (held, release) => {
+    await keys('SPC g b'); await held;
+    const b = E.current, checked = Ed.vcDisplayCheck(b);
+    assert.ok(lines()[0].endsWith(' original'));
+    Ed.editText(src, 0, 0, 'later\n'); src.modified = true;
+    release(); await assert.rejects(checked, /Stale blamed file/);
+    const n = proc.calls.length;
+    assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /stale.*refresh/i);
+    assert.equal(proc.calls.length, n); assert.equal(E.current, b);
+  });
+});
+
+test('a later blame refresh supersedes a held check of the old source revision', { timeout: 8000 }, async t => {
+  const file = path.join(hist, 'new-generation.txt');
+  write(file, 'original\n'); commitAs(hist, 'Test', '2026-07-04T00:00:00Z', 'refresh');
+  const src = visit(file);
+  await withAfterCheckHeld(t.signal, async (held, release) => {
+    await keys('SPC g b'); await held;
+    const b = E.current;
+    assert.ok(lines()[0].endsWith(' original'));
+    const old = assert.rejects(Ed.vcDisplayCheck(b));
+    Ed.editText(src, 0, 0, 'later\n'); src.modified = true;
+    await keys('g r'); await settled(b);
+    release(); await old;
+    assert.match(lines()[0], /^00000000 Not committed yet .* later$/);
+    goLine(1); await keys('RET'); assert.equal(E.current, src);
+  });
 });
 
 test('a direct blame cursor bounds the Git line range and rejects later pages after the source changes', async () => {
@@ -475,4 +543,38 @@ test('a direct blame cursor bounds the Git line range and rejects later pages af
     await assert.rejects(next(), /Stale blamed file/);
     assert.equal(E.current, src);
   } finally { L('view-stream-close!', stream); }
+});
+
+test('a standalone blame cursor waits for its last-page check before returning even one row', { timeout: 8000 }, async t => {
+  const file = path.join(hist, 'last-page.txt');
+  write(file, 'original\n'); commitAs(hist, 'Test', '2026-07-05T00:00:00Z', 'raw');
+  const src = visit(file), backend = ed.L.intern('git'), kind = ed.L.intern('blame');
+  const origin = L('%worktree-origin', backend, kind, false);
+  const repo = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [origin, backend]);
+  const stream = L('worktree-snapshot', repo, kind, false);
+  try {
+    await withAfterCheckHeld(t.signal, async (held, release) => {
+      const next = Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+      await held;
+      Ed.editText(src, 0, 0, 'later\n'); src.modified = true;
+      release(); await assert.rejects(next, /Stale blamed file/);
+    });
+  } finally { L('view-stream-close!', stream); }
+});
+
+test('disconnect revokes a published blame while its after-check is pending', { timeout: 8000 }, async t => {
+  const file = path.join(hist, 'disconnect.txt');
+  write(file, 'tracked\n'); commitAs(hist, 'Test', '2026-07-06T00:00:00Z', 'disconnect');
+  visit(file);
+  await withAfterCheckHeld(t.signal, async (held, release) => {
+    await keys('SPC g b'); await held;
+    const b = E.current;
+    assert.ok(lines()[0].endsWith(' tracked'));
+    const revoked = assert.rejects(Ed.vcDisplayCheck(b));
+    Ed.sync.emit('state', 'online'); Ed.sync.emit('state', 'offline');
+    release(); await revoked;
+    const n = proc.calls.length;
+    assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /stale|closed|changed/i);
+    assert.equal(proc.calls.length, n); assert.equal(E.current, b);
+  });
 });

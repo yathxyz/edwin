@@ -19,8 +19,17 @@ Ed.gitHistoryPage = <T>(ctx: EdWorktreeContext, listing: EdHistoryListing<T>): E
   let at = 0, offset = 0, chunk: T[] = [], more = true, done = false, closed = false, published = false;
   const style = listing.install && displayLayout();
   let kept: T[] | undefined;
+  const take = (limit: number) => {
+    const n = Math.min(chunk.length - offset, limit), rows = new Array<EdViewRow>(n);
+    for (let i = 0; i < n; i++) rows[i] = listing.row(chunk[offset++], at++);
+    done = offset === chunk.length && (!more || at === listing.count);
+    return { rows, done };
+  };
   return {
     requireExhausted: true,
+    // No I/O, yield or preparation inside an already fetched Git page. The worktree
+    // wrapper still checks the live pin before returning these separately encoded rows.
+    readBuffered(limit) { return !closed && offset + limit < chunk.length ? take(limit) : undefined; },
     async read(limit) {
       if (closed || done) return { rows: [], done: true };
       if (offset === chunk.length) {
@@ -33,14 +42,9 @@ Ed.gitHistoryPage = <T>(ctx: EdWorktreeContext, listing: EdHistoryListing<T>): E
           else for (const item of chunk) kept.push(item);
         }
       }
-      const rows: EdViewRow[] = [];
-      while (offset < chunk.length && rows.length < limit) {
-        const item = chunk[offset++];
-        rows.push(listing.row(item, at++));
-      }
-      done = offset === chunk.length && (!more || at === listing.count);
+      const page = take(limit);
       if (done && listing.prepare && kept && style) await listing.prepare(kept, more, style);
-      return { rows, done };
+      return page;
     },
     publish(...args) {
       ctx.check();

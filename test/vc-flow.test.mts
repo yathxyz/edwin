@@ -59,7 +59,7 @@ const read = (file: string) => fs.readFileSync(file, 'utf8');
 const subjects = (cwd: string) => git(cwd, 'log', '--format=%s', 'HEAD').split('\n').filter(l => l);
 const hashOf = (cwd: string, subject: string) => git(cwd, 'log', '--format=%h %s', 'HEAD').split('\n').find(l => l.slice(l.indexOf(' ') + 1) === subject)!.split(' ')[0];
 
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };

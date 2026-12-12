@@ -65,7 +65,7 @@ const hashOf = (subject: string) => { const l = git(work, 'log', '--format=%h %s
 const gitPath = (cwd: string, p: string) => path.resolve(cwd, git(cwd, 'rev-parse', '--git-path', p).trim());
 
 const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-rebase test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -78,9 +78,13 @@ const until = async (ok: () => boolean, what: string) => {
 const asked = async (p: string) => { await until(() => (E.mini && E.mini.prompt) === p, `the prompt ${JSON.stringify(p)} (now ${JSON.stringify(E.mini && E.mini.prompt)})`); };
 const question = async (p: string) => { await until(() => E.prompt === p + ' (y or n) ', `the question ${JSON.stringify(p)} (now ${JSON.stringify(E.prompt)})`); };
 const marked = () => Ed.getBuffer('*Messages*').text.length;
-/* The command done: a message said since MARK that is not the one it starts with, every child ended. */
+/* A reword first closes its message buffer, then Git reports where the rebase
+   actually stopped. The child list may be empty between those two events. */
 const done = async (mark: number) => {
-  await until(() => { const t: string = Ed.getBuffer('*Messages*').text.slice(mark); return t.trim() !== '' && !/… \(see \*vc-process\*\)\n?$/.test(t) && !/C-c C-k \(Z Q\) aborts\n?$/.test(t) && !proc.running().length; }, 'the command\'s message');
+  await until(() => {
+    const text = Ed.getBuffer('*Messages*').text.slice(mark).trimEnd();
+    return text && !/(?:… \(see \*vc-process\*\)|C-c C-k \(Z Q\) aborts|(?:^|\n)Message aborted)$/.test(text) && !proc.running().length;
+  }, 'the rebase result');
 };
 const answer = async (text: string) => { await ed.type(text + '\n'); await Ed.whenIdle(); };
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;

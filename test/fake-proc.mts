@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitIndexHost } from './index-host.mts';
 
-const keeper = fileURLToPath(new URL('./proc-group.mts', import.meta.url));
+const keeper = fileURLToPath(new URL('./proc-group.mjs', import.meta.url));
 const signals = new Set(['TERM', 'KILL', 'INT', 'HUP', 'QUIT', 'STOP', 'CONT', 'USR1', 'USR2']);
 
 export type ProcExit = { code: number | null; signal: string | null; timedOut: boolean; truncated: boolean; stdoutComplete?: boolean; groupComplete?: boolean; error?: string };
@@ -57,7 +57,7 @@ function findProgram(name: string, PATH: string, cwd?: string) {
 
 // libuv already reaped the keeper. The number here can ONLY be used for observation:
 // even a recycled PGID means the original group finished; it must never receive a signal.
-// The keeper itself performed group KILL before dying (see proc-group.mts).
+// The keeper itself performed group KILL before dying (see proc-group.mjs).
 async function waitGroupExit(group: number) {
   try { process.kill(-group, 0); } // existence query, no signal delivered
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return; throw e; }

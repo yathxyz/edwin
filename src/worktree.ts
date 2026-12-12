@@ -99,6 +99,77 @@ Ed.retainWorktreeRepo = (b, r) => {
   if (was) forget(b);
   if (p) { ++p.n; displays.set(b, r); }
 };
+
+// Rows can be shown before their final freshness read, never used for an action.
+// The display (not the exhausted Scheme cursor) owns the verifier. Token identity
+// prevents a late failure or success from changing a replacement snapshot.
+interface DisplayCheck {
+  ready: Promise<void>;
+  frame: EdFrameState;
+  reason?: string;
+  cancel?: (why: string, superseded?: boolean) => void;
+}
+const checking = new Map<EdBuffer, DisplayCheck>();
+let staleRevision = 0;
+const staleLabel = 'Stale Git view; refresh with g r';
+function resetDisplayCheck(b: EdBuffer) {
+  const c = checking.get(b);
+  if (!c) return;
+  // Keep the old guard installed while its children are being stopped.
+  c.cancel?.('Git view verification superseded', true);
+  if (checking.get(b) === c) checking.delete(b);
+  if (c.reason) ++staleRevision;
+}
+Ed.vcDisplayCheck = b => checking.get(b)?.ready;
+Ed.worktreeDisplay = {
+  reset: resetDisplayCheck,
+  require(b) {
+    const c = checking.get(b);
+    if (c) fail(c.reason ?? 'Git view verification pending; try the row again');
+  },
+  verify(b, repo, read, frame) {
+    resetDisplayCheck(b);
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const c: DisplayCheck = { ready: promise, frame };
+    checking.set(b, c);
+    let stop: (() => void) | undefined, timer: number | undefined;
+    const finish = (why?: string, superseded = false) => {
+      if (!c.cancel) return;
+      c.cancel = undefined;
+      clearTimeout(timer);
+      stop?.();
+      if (why === undefined && checking.get(b) === c) { checking.delete(b); resolve(); return; }
+      if (!superseded && checking.get(b) === c) {
+        c.reason = `${staleLabel}: ${why}`;
+        ++staleRevision;
+        if ((frame === E.implicit || Ed.frameLive(frame)) && frame.sel?.buffer === b)
+          Ed.withCommandFrame(frame, () => Ed.message(c.reason!));
+        Ed.scheduleRender();
+      }
+      reject(new L.SchemeError('stale-view-stream', c.reason ?? why ?? 'Git view verification superseded', []));
+    };
+    c.cancel = finish;
+    void promise.catch(() => {}); // Failure is reported even without an awaiting row command.
+    // Let publication complete before opening any descriptor or running the next Git child.
+    timer = setTimeout(async () => {
+      try {
+        const fork = Ed.forkWorktreeRepo(repo, f => { stop = f; });
+        await Ed.withCommandFrame(frame, () => read(fork));
+        Ed.checkWorktreeRepo(fork);
+        finish();
+      } catch (e) { finish(Ed.errorText(e)); }
+    }, 0);
+  },
+};
+const priorStatus = Ed.hooks.modeStatus, priorStatusKey = Ed.hooks.statusKey;
+Ed.hooks.modeStatus = (b, f) => {
+  const label = priorStatus?.(b, f) ?? '';
+  return checking.get(b)?.reason ? (label ? `${label} · ${staleLabel}` : staleLabel) : label;
+};
+Ed.hooks.statusKey = () => {
+  const key = priorStatusKey?.() ?? '';
+  return staleRevision ? `${key}:${staleRevision}` : key;
+};
 class Repo {
   readonly origin: Origin;
   readonly pins = new Pins();
@@ -209,7 +280,7 @@ Ed.worktreeView = (spec, owner) => {
   if (!factory) return fail(`No ${t.kind} view on ${repo.vcs}`);
   let closed = false;
   const stops = new Set<() => void>();
-  const ctx: EdWorktreeContext = { repo, origin: o.b, frame: o.frame, win: o.win,
+  const ctx: EdWorktreeContext = { repo, origin: o.b, frame: o.frame, win: o.win, request: o.kind ? o : undefined,
     check() { if (closed) stale(); check(r); Ed.checkWorktreeRepo(repo); },
     cancel() { retire(r); },
     onClose(f) { if (closed) f(); else stops.add(f); } };
@@ -296,11 +367,24 @@ Ed.worktreeFile = async (path, listed, check, limit) => {
   return Ed.jobs.wait(work);
 };
 const prior = Ed.hooks.bufferKilled;
-Ed.hooks.bufferKilled = b => { for (const r of live) if (r.origin.b === b || r.view === b) retire(r); forget(b); prior?.(b); };
-Ed.onFrameEvent(({ type, frame: f }) => { if (type === 'blur' && f && !Ed.frameLive(f)) for (const r of live) if (r.origin.frame === f) retire(r); });
+Ed.hooks.bufferKilled = b => {
+  resetDisplayCheck(b);
+  for (const r of live) if (r.origin.b === b || r.view === b) retire(r);
+  forget(b); prior?.(b);
+};
+Ed.onFrameEvent(({ type, frame: f }) => {
+  if (type !== 'blur' || !f || Ed.frameLive(f)) return;
+  for (const c of checking.values()) if (c.frame === f) c.cancel?.('issuing frame closed');
+  for (const r of live) if (r.origin.frame === f) retire(r);
+});
 let online = Ed.sync?.state === 'online';
 Ed.sync?.on('state', state => {
   if (state === 'online') online = true;
-  else if (online && state === 'offline') { online = false; ++epoch; for (const r of live) retire(r); for (const b of displays.keys()) forget(b); }
+  else if (online && state === 'offline') {
+    online = false; ++epoch;
+    for (const c of checking.values()) c.cancel?.('session disconnected');
+    for (const r of live) retire(r);
+    for (const b of displays.keys()) forget(b);
+  }
 });
 })();

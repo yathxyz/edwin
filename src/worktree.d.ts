@@ -7,6 +7,8 @@ interface EdWorktreeContext {
   readonly origin: EdBuffer;
   readonly frame: EdFrameState;
   readonly win: EdWindow;
+  /** Issued command receipt, not a cursor created from a literal root handle. */
+  readonly request?: SchemeValue;
   check(): void;
   onClose(fn: () => void): void;
   cancel(): void;
@@ -31,6 +33,12 @@ interface EdApi {
   worktreeDirectory(path: string, listed: EdListedFile, check: () => void): EdDirectoryArgs;
   worktreeFile(path: string, listed: EdListedFile, check: () => void, limit?: number): Promise<EdBuffer>;
   vcViewRepo?(b: EdBuffer): VcRepo | undefined;
+  vcDisplayCheck(b: EdBuffer): Promise<void> | undefined;
+  worktreeDisplay: {
+    verify(b: EdBuffer, repo: VcRepo, check: (fork: VcRepo) => Promise<void>, frame: EdFrameState): void;
+    require(b: EdBuffer): void;
+    reset(b: EdBuffer): void;
+  };
   worktreeProviders: Partial<Record<`${VcTool}:${EdWorktreeKind}`, EdWorktreeProvider>>;
   worktreeView: EdViewFactory;
   captureWorktreeApply(operation: SchemeValue): SchemeValue;

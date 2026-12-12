@@ -158,6 +158,10 @@ function viewOf(b: EdBuffer): GitView {
     return signal('user-error', 'Stale version control display; no longer the issued rows') as never;
   return o.view;
 }
+const verifyDisplay = (b: EdBuffer, repo: VcRepo, check: (fork: VcRepo) => Promise<void>, frame = Ed.frameContext()) =>
+  Ed.worktreeDisplay.verify(b, repo, check, frame);
+const resetDisplayCheck = (b: EdBuffer) => Ed.worktreeDisplay.reset(b);
+const checkedDisplay = (b: EdBuffer) => Ed.worktreeDisplay.require(b);
 Ed.vcViewRepo = b => ownedViews.has(b) ? viewOf(b).repo : undefined;
 const statusOf = (b: EdBuffer) => { const v = viewOf(b); return v.kind === 'status' ? v : signal('user-error', 'Not a git status buffer') as never; };
 const logOf = (b: EdBuffer) => { const v = viewOf(b); return v.kind === 'log' ? v : signal('user-error', 'Not a git log buffer') as never; };
@@ -728,7 +732,7 @@ type StatusCell = string | number;
 interface StatusFact { parent: string; key: string; kind: string; cells: StatusCell[]; extra?: GitExtra; group?: boolean }
 interface StatusLine { fact: StatusFact; text: string; spans: Spans }
 interface StatusDisplay { lines: StatusLine[]; folded: Set<string>; loaded: number; more: boolean }
-interface StatusPage { model: GitModel; display: StatusDisplay }
+interface StatusPage { model: GitModel; display: StatusDisplay; verify?: (fork: VcRepo) => Promise<void> }
 interface SelectedStatus { model: GitModel; retained: Map<GitFile, StatusLine>; loaded: number; verify(): Promise<void> }
 const PARTS: GitPart[] = ['untracked', 'unmerged', 'unstaged', 'staged'];
 const PART_NAMES: Record<GitPart, string> = { untracked: 'Untracked files', unmerged: 'Unmerged paths', unstaged: 'Unstaged changes', staged: 'Staged changes' };
@@ -816,6 +820,7 @@ const build = (v: GitView) => drawing(v, d => (v.kind === 'status' ? drawStatus(
 
 /* The row of point's line in B, and how far into the line point is. */
 function here(b: EdBuffer, checked = true): { row: GitRow | undefined; col: number; line: number } {
+  if (checked) checkedDisplay(b);
   const v = viewOf(b), line = lineNoB(b, b.pt), row = v.rows[line - 1];
   if (checked && (v.kind === 'log' || v.kind === 'blame')) checkHistoryRow(b, v, line, row);
   return { row, col: b.pt - lineStartB(b, line), line };
@@ -900,10 +905,11 @@ const newView = (r: VcRepo) => ({ repo: r, folds: new Map<string, boolean>(), ro
 
 /* Collect only newly requested file witnesses. An unreadable path has no write
    witness; the display can still show it. Never feed a lossy name to Git. */
-async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[]) {
+async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[], after?: GitFile[][]) {
   const safe = files.filter(f => !f.path.includes('�') && !f.orig?.includes('�'));
   if (!safe.length) return;
   await statusPlaces(r, filePaths(safe), m.places);
+  if (after) after.push(safe); // Keep the paths of this read, not a new inventory at verification time.
   return async () => {
     const dirs = part === 'untracked' && safe.some(f => f.path.endsWith('/'));
     if (part === 'unstaged' || part === 'staged') {
@@ -919,7 +925,7 @@ async function fileRead(r: VcRepo, m: GitModel, part: GitPart, files: GitFile[])
         if (dirs) await statusPlaces(r, untracked, m.places);
       }
     }
-    await statusPlaces(r, filePaths(safe), m.places, true);
+    if (!after) await statusPlaces(r, filePaths(safe), m.places, true);
   };
 }
 
@@ -945,7 +951,14 @@ async function collectTodos(r: VcRepo, m: GitModel, display: boolean) {
   }
 }
 
-function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, display: boolean, check: () => void, selected?: SelectedStatus) {
+async function checkStatusSnapshot(r: VcRepo, model: GitModel, after?: GitFile[][]) {
+  if (after) for (const files of after) await statusPlaces(r, filePaths(files), model.places, true);
+  const [same, oid] = await Promise.all([Ed.worktreeIndexMatches(r, model.indexRevision), resolve(r, 'HEAD')]);
+  if (!same || oid !== model.oid) signal('user-error', 'Stale Git status snapshot');
+}
+
+function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, mode: 'cursor' | 'display' | 'publish', check: () => void, selected?: SelectedStatus) {
+  const display = mode !== 'cursor', after = mode === 'publish' ? [] as GitFile[][] : undefined;
   let m: GitModel, loaded = 0, pending = false, done = false, budget = 1, bytes = 0, patchBytes = 0;
   const issued: { fact: StatusFact; id: string; nonce: SchemeSym; slot: number; index: string | false }[] = [];
   const lines: StatusLine[] = [], defaults = new Set<string>();
@@ -962,10 +975,6 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, disp
   const header = (branch: string | null, oid: string | null, head: GitCommit | null) => {
     const detached = branch === null && !!oid, who = detached ? head?.hash ?? oid!.slice(0, 7) : shown(branch || '');
     return fact('', 'head', detached ? 'detached' : 'branch', ['Head:', who, oid ? shown(head?.subject ?? '') : '(no commit yet)'], { show: oid ?? undefined });
-  };
-  const snapshot = async (model: GitModel) => {
-    const [same, oid] = await Promise.all([Ed.worktreeIndexMatches(r, model.indexRevision), resolve(r, 'HEAD')]);
-    if (!same || oid !== model.oid) bad();
   };
   let first: { branch: string | null; oid: string | null } | undefined;
   async function* records(): AsyncGenerator<StatusFact> {
@@ -984,7 +993,7 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, disp
     if (selected) m = selected.model;
     else if (more) {
       // Reusing an inventory does not rebase its rows on a different index or checkout.
-      await snapshot(old!.model);
+      await checkStatusSnapshot(r, old!.model);
       const prior = old!.model;
       m = { ...prior, places: new Map(prior.places), untrackedPaths: prior.untrackedPaths?.slice() ?? null, notes: { ...prior.notes } };
     } else {
@@ -1002,7 +1011,7 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, disp
       if (more && m[part] === old!.model[part]) m[part] = m[part].slice();
       const files = m[part].slice(k, end);
       if (more) for (let j = 0; j < files.length; j++) m[part][k + j] = files[j] = { ...files[j], diff: null };
-      return fileRead(r, m, part, files);
+      return fileRead(r, m, part, files, after);
     };
     if (!selected) {
       // Display requests exhaust their issued files. Acquire the witnesses
@@ -1119,7 +1128,7 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, disp
       }
     }
     if (selected) await selected.verify();
-    else await snapshot(m);
+    else if (!after) await checkStatusSnapshot(r, m);
     check();
   }
   const gen = records();
@@ -1181,18 +1190,25 @@ function statusReader(r: VcRepo, old: GitStatus | undefined, more: boolean, disp
       }
       lines[slot] = { fact, text, spans };
     }
-    return { model: m, display: { lines, folded: defaults, loaded, more: pending } };
+    return { model: m, display: { lines, folded: defaults, loaded, more: pending },
+      verify: after && ((fork: VcRepo) => checkStatusSnapshot(fork, m, after)) };
   }
   return { read, finish, close() { void gen.return(undefined); issued.length = 0; } };
 }
 
-function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?: () => void, append = false) {
-  const b = existing ?? viewBuffer(r, 'status', 'git-status-mode', () => ({ ...newView(r), kind: 'status', ...page }), check);
+function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?: () => void, append = false, frame?: EdFrameState) {
+  const b = existing ?? viewBuffer(r, 'status', 'git-status-mode', () => ({ ...newView(r), kind: 'status', model: page.model, display: page.display }), check);
   const v = statusOf(b);
   if (existing) {
     if (!append) keepHunks(v.display, page.display);
     if (EvilCore.stateOf(b) === 'visual') EvilCore.setState(b, 'motion');
     check?.();
+  }
+  // The old rows (and their old guard) remained in place through state-change
+  // hooks. Switch guards before exposing any new row or invoking a draw hook.
+  if (page.verify) verifyDisplay(b, r, page.verify, frame);
+  else resetDisplayCheck(b);
+  if (existing) {
     v.model = page.model; v.display = page.display;
     v.repo = r; ownView(b, v);
   }
@@ -1207,6 +1223,7 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
   if (!display && filter !== false) return signal('user-error', 'Unknown Git status filter');
   const r = ctx.repo, b = buffersOf(r, 'status')[0], old = b && statusOf(b);
   if (more && (!old || b !== ctx.origin || !old.display.more)) return signal('user-error', 'No more status files here');
+  if (more) checkedDisplay(b);
   if (old) Ed.checkWorktreeRepo(old.repo);
   const seq = old ? ++old.seq : 0, ver = b?.ver;
   let closed = false, published = false;
@@ -1215,13 +1232,13 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
     if (closed || published || (old ? !E.buffers.includes(b) || old.seq !== seq || ver !== b.ver || viewOf(b) !== old : buffersOf(r, 'status').length !== 0))
       signal('user-error', 'Stale Git status snapshot');
   };
-  const src = statusReader(r, old, more, display, check);
+  const src = statusReader(r, old, more, !display ? 'cursor' : ctx.request ? 'publish' : 'display', check);
   return { requireExhausted: true, read: src.read, close() { closed = true; src.close(); },
     publish(...args) {
       check();
       if (args.length !== 1) return signal('wrong-number-of-arguments', 'Git status publication');
       const page = src.finish(args[0]);
-      const report = installStatus(r, page, b, check, more);
+      const report = installStatus(r, page, b, check, more, ctx.frame);
       published = true;
       Ed.setWindowBuffer(report);
       if (statusOf(report).model !== page.model) signal('user-error', 'Stale Git status publication');
@@ -1235,7 +1252,7 @@ function installStatus(r: VcRepo, page: StatusPage, existing?: EdBuffer, check?:
 async function refreshStatus(b: EdBuffer, v: GitStatus, seq: number, selected?: SelectedStatus) {
   const ver = b.ver, live = () => E.buffers.includes(b) && v.seq === seq && b.ver === ver;
   const check = () => { if (!live() || viewOf(b) !== v) signal('user-error', 'Stale Git status refresh'); Ed.checkWorktreeRepo(v.repo); };
-  const src = statusReader(v.repo, v, false, true, check, selected), plans: SchemeValue[] = [];
+  const src = statusReader(v.repo, v, false, 'display', check, selected), plans: SchemeValue[] = [];
   try {
     for (;;) {
       const page = await src.read(16, 4);
@@ -1580,8 +1597,9 @@ function openBlame(r: VcRepo, src: EdBuffer, line: number): EdBuffer {
 }
 
 interface HistoryRead {
-  buffer: EdBuffer; view: GitLogView | GitBlameView; frame: EdFrameState; seq: number; version: number;
+  buffer: EdBuffer; view: GitLogView | GitBlameView; repo: VcRepo; frame: EdFrameState; seq: number; version: number;
   next: boolean; claimed: boolean; detached: boolean; cancel?: () => void; input?: () => EdBlameInput;
+  request?: SchemeValue;
   drawing?: HistoryDrawing;
 }
 const historyReads = new WeakMap<EdBuffer, HistoryRead>();
@@ -1607,13 +1625,14 @@ function checkHistoryRow(b: EdBuffer, v: GitLogView | GitBlameView, line: number
 
 function currentRead(req: HistoryRead) {
   const { buffer, view, version, seq } = req;
-  if (historyReads.get(buffer) !== req || buffer.ver !== version || view.seq !== seq || viewOf(buffer) !== view)
+  if (historyReads.get(buffer) !== req || buffer.ver !== version || view.seq !== seq || view.repo !== req.repo || viewOf(buffer) !== view)
     historyError('Stale Git history request');
 }
 function historyRequest(ctx: EdWorktreeContext, kind: 'log' | 'blame', filter: SchemeValue) {
   if (filter === false) return undefined; // general read-only cursor, never a display capability
   const q = historyReads.get(ctx.origin);
-  if (!q || q.view.kind !== kind || q.frame !== ctx.frame || q.claimed || !Array.isArray(filter) || filter.length !== 2 ||
+  if (!q || !ctx.request || ctx.request !== q.request || q.view.kind !== kind || q.frame !== ctx.frame ||
+      q.claimed || !Array.isArray(filter) || filter.length !== 2 ||
       filter[0] !== intern(q.next ? 'next' : 'refresh') || filter[1] !== q.seq ||
       q.view.repo.root !== ctx.repo.root) return historyError('Not an issued Git history request');
   currentRead(q); q.claimed = true; q.cancel = ctx.cancel;
@@ -1731,6 +1750,8 @@ function finishHistory(q: HistoryRead, repo: VcRepo) {
     }),
     install: q && ((items, more, layout) => {
       currentRead(q);
+      // The first returned OID pins every continuation. A moving HEAD cannot stale this log.
+      resetDisplayCheck(q.buffer);
       if (q.next) for (const c of items) g!.commits.push(c); else g!.commits = items;
       g!.tip = tip!; g!.more = more; g!.reading = null; g!.layout = layout;
       return finishHistory(q, ctx.repo);
@@ -1743,14 +1764,15 @@ Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
   if (!q && (origin.shared || !file || !/^(?:\/|[A-Za-z]:\/)/.test(file) || H.remoteFiles?.isPath(file)))
     return historyError('Blame needs a local visited file');
   const input = q ? q.input!() : Ed.gitBlameInput(ctx.repo, Ed.host.files!.truename(file!), origin);
+  const source = q && blameBuffers.get(q.buffer);
   let contents: string | undefined;
   let head: string | null | undefined;
   let index: string | undefined;
-  async function checkInputs() {
+  async function checkInputs(repo: VcRepo, check: () => void) {
     // Blame uses the index as well as HEAD. Only inspect the stages of this
     // exact file; hashing an unrelated large index for every line page is not necessary.
-    const [now, x] = await Promise.all([resolve(ctx.repo, 'HEAD'),
-      Vc.run(ctx.repo, ['ls-files', '--stage', '-z', '--', input.path], { ...READ, maxBytes: 64 * 1024, literalPaths: true })]);
+    const [now, x] = await Promise.all([resolve(repo, 'HEAD'),
+      Vc.run(repo, ['ls-files', '--stage', '-z', '--', input.path], { ...READ, maxBytes: 64 * 1024, literalPaths: true })]);
     if (x.code !== 0 || badRead(x)) failed(x, 'git ls-files');
     let stages = '';
     for (const l of x.out.split('\0')) {
@@ -1761,7 +1783,7 @@ Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
       stages += stage + ';';
     }
     if (head !== undefined && (head !== now || index !== stages)) historyError('HEAD or the index changed during blame; refresh it');
-    head = now; index = stages; ctx.check(); input.check();
+    head = now; index = stages; check(); input.check();
   }
   let cursor: Generator<GitBlameLine, undefined> | undefined, ahead: GitBlameLine | undefined, width = 0;
   return Ed.gitHistoryPage<GitBlameLine>(ctx, {
@@ -1770,7 +1792,7 @@ Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
       if (q) currentRead(q);
       if (!cursor) {
         if (contents === undefined) contents = await input.read(ctx.onClose);
-        ctx.check(); input.check(); await checkInputs();
+        ctx.check(); input.check(); await checkInputs(ctx.repo, ctx.check);
         // The display requests the complete already-opened file under READ's 16 MiB
         // output cap. A standalone cursor reads only the prefix its caller requested.
         const range = q || contents === '' ? [] : ['-L', `${at + 1},+${n + 1}`];
@@ -1792,7 +1814,7 @@ Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
       if (!q) {
         if (more && !cursor.next().done) historyError('Git blame exceeded its requested line range');
         cursor = undefined; ahead = undefined;
-        if (!more) await checkInputs();
+        if (!more) await checkInputs(ctx.repo, ctx.check);
       } else if (!more) cursor = undefined;
       return { items, more };
     },
@@ -1802,11 +1824,21 @@ Ed.worktreeProviders['git:blame'] = (ctx, filter) => {
       const g = (q.view as GitBlameView).blame, d = new HistoryDrawing(q.view, 0), heads = new Map<GitBlameCommit, string>();
       if (!items.length) blameTail(d.line, { ...g, lines: items, reading: false });
       await prepareHistory(q, ctx, d, items.length, i => blameEntry(d.line, items[i], i, input.path, style, heads));
-      d.flush(); await checkInputs();
+      d.flush();
     }),
     install: q && ((items, _more, layout) => {
       currentRead(q); input.check();
       const g = (q.view as GitBlameView).blame;
+      // The pull is about to retire; its ctx.check() and, for detached reads, its child
+      // repo die with it. Verify the published binding on the retained display pin instead.
+      const { buffer, view, frame } = q, repo = q.detached ? q.repo : ctx.repo;
+      const win = q.detached ? undefined : ctx.win, binding = win?.displayBinding, tab = frame.tab;
+      const issued = () => {
+        if (viewOf(buffer) !== view || view.repo !== repo || blameBuffers.get(buffer) !== source ||
+            blameInputs.get(buffer) !== input || win && (frame.tab !== tab || win.buffer !== buffer || win.displayBinding !== binding))
+          historyError('The blamed source or display changed; refresh its blame');
+      };
+      verifyDisplay(buffer, repo, fork => { issued(); return checkInputs(fork, issued); }, frame);
       g.lines = items; g.reading = false; g.layout = layout;
       blameInputs.set(q.buffer, input);
       return finishHistory(q, ctx.repo);
@@ -1819,6 +1851,7 @@ function startHistory(b: EdBuffer, kind: 'log' | 'blame', next: boolean, detache
   if (why) signal('process-error', why);
   const v = viewOf(b);
   if (v.kind !== kind || next && v.kind !== 'log') return historyError('Not the requested Git history display');
+  const repo = v.repo;
   let input: HistoryRead['input'];
   if (v.kind === 'log') {
     if (next && (v.log.reading || !v.log.more)) return historyError('No available next log page');
@@ -1829,33 +1862,36 @@ function startHistory(b: EdBuffer, kind: 'log' | 'blame', next: boolean, detache
     delete binding.prepared;
     input = () => {
       if (src && (src.ver !== ver || !E.buffers.includes(src))) return historyError('The blamed source changed before its read');
-      return prepared ?? Ed.gitBlameInput(v.repo, binding.file, src);
+      return prepared ?? Ed.gitBlameInput(repo, binding.file, src);
     };
     v.blame.reading = true; v.blame.note = null;
   }
   historyReads.get(b)?.cancel?.();
   drawHistoryFooter(b, v); Ed.scheduleRender();
   const seq = ++v.seq, frame = Ed.frameContext();
-  const q: HistoryRead = { buffer: b, view: v, frame, seq, version: b.ver, next, input, detached, claimed: false };
+  const q: HistoryRead = { buffer: b, view: v, repo, frame, seq, version: b.ver, next, input, detached, claimed: false };
   historyReads.set(b, q);
   const filter = [intern(next ? 'next' : 'refresh'), seq];
   const run = async () => {
     if (!detached) {
       const k = intern(kind), origin = L.call('%worktree-origin', [intern('git'), k, filter]);
+      q.request = origin;
       await Ed.callWithEditorIO(intern('worktree--history-pull'), [origin, k, filter], 'background');
     } else {
       // Check the retained display pin, but allocate a fresh child scope:
       // superseding this read must not cancel siblings using the display pin.
-      Ed.checkWorktreeRepo(v.repo);
+      Ed.checkWorktreeRepo(repo);
       const stops = new Set<() => void>();
       let closed = false, source: EdWorktreeSource | undefined;
       const cancel = () => { closed = true; for (const stop of stops) stop(); stops.clear(); };
       const onClose = (f: () => void) => { if (closed) f(); else stops.add(f); };
       q.cancel = cancel;
       try {
-        const repo = Ed.forkWorktreeRepo(v.repo, onClose);
-        const ctx: EdWorktreeContext = { origin: b, repo, frame, win: frame.sel!, cancel, onClose,
-          check() { currentRead(q); Ed.checkWorktreeRepo(repo); } };
+        const fork = Ed.forkWorktreeRepo(repo, onClose);
+        // A detached read has no Scheme origin; use this private invocation's own token.
+        q.request = filter;
+        const ctx: EdWorktreeContext = { origin: b, repo: fork, request: filter, frame, win: frame.sel!, cancel, onClose,
+          check() { currentRead(q); Ed.checkWorktreeRepo(fork); } };
         ctx.check(); source = Ed.worktreeProviders[`git:${kind}`]!(ctx, filter);
         let count = 0;
         for (;;) {
@@ -2063,6 +2099,7 @@ CMD('git-timemachine-quit', '', '', 'Leave the time machine (q): its buffer kill
 interface GitTarget extends GitAt { lines?: number[] }
 function target(b: EdBuffer): GitTarget | null {
   const v = statusOf(b);
+  checkedDisplay(b); // Includes a Visual selection, which does not go through here().
   if (EvilCore.stateOf(b) === 'visual') {
     const [s, e] = EvilCore.visualRange(b, true);
     EvilCore.setState(b, 'motion');
@@ -3514,6 +3551,7 @@ const COMMIT_LISTS = new Set(['\0unpulled', '\0unpushed', '\0recent']);
 function selectedCommits(b: EdBuffer): string[] {
   const v = b.gitView ? viewOf(b) : undefined;
   if (!v || v.kind === 'ext' || EvilCore.stateOf(b) !== 'visual') return [];
+  checkedDisplay(b);
   const [s, e] = EvilCore.visualRange(b, true);
   EvilCore.setState(b, 'motion');
   const commits: string[] = [], last = Math.min(v.rows.length, lineNoB(b, Math.max(s, e - 1)));

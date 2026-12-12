@@ -57,8 +57,12 @@ await Ed.whenIdle();
 installVcPathIdentities(host.files, Ed);
 const frame = Ed.makeFrame(null, { backend: { tty: true, size: () => ({ cols: 120, rows: 25 }), draw() {} } });
 frame.focused = true;
-const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
-const call = async (name: string, ...args: unknown[]) => Ed.callWithEditorIO(L.intern(name), args);
+const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); await Ed.vcDisplayCheck(E.current); };
+const call = async (name: string, ...args: unknown[]) => {
+  const result = await Ed.callWithEditorIO(L.intern(name), args);
+  await Ed.vcDisplayCheck(E.current);
+  return result;
+};
 function panes() { return Ed.leaves(frame.wroot).map((w: Edwin) => w.buffer); }
 function fileRow(name: RegExp) {
   const b = E.current;

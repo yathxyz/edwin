@@ -34,7 +34,9 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   installVcPathIdentities(EdHost.files, Ed, L);
   const origin = Ed.getBufferCreate('index test'); origin.file = a; Ed.setWindowBuffer(origin);
   const keys = async (k: string) => { for (const key of Ed.kbd(k).split(' ')) Ed.feedKey(key, true); await Ed.whenIdle(); };
+  const ready = () => Ed.vcDisplayCheck(Ed.E.current);
   await keys('SPC g g');
+  await ready();
   const b = Ed.E.current;
   assert.equal(b.mode, 'git-status-mode', Ed.getBuffer('*Messages*')?.text);
   function go(s: string) { const i = b.text.split('\n').indexOf(s); assert.notEqual(i, -1, b.text); b.pt = Ed.lineStartB(b, i + 1); }
@@ -59,6 +61,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   await assert.rejects(apply(status, 'stage'), /Git status changed/);
   assert.deepEqual(fs.readFileSync(index), original); assert.equal(git('show', ':a'), 'before\n'); assert.equal(git('show', ':other'), 'two\n');
   await keys('g r');
+  await ready();
   const valid = await pick('stage');
   const gitSym = L.intern('git'), diff = L.intern('diff'), filter = [valid];
   const issued = L.call('%worktree-origin', [gitSym, diff, filter]);
@@ -94,6 +97,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   await apply(valid, 'stage'); assert.ok(blocked);
   assert.equal(git('show', ':a'), 'after\n'); assert.equal(git('show', ':other'), 'two\n');
   proc.gitIndex = real; await keys('g r');
+  await ready();
   const restore = await pick('unstage');
   go('modified   a'); await assert.rejects(apply(restore, 'unstage')); assert.equal(git('show', ':a'), 'after\n');
   await apply(await pick('unstage'), 'unstage'); assert.equal(git('show', ':a'), 'before\n');
@@ -101,6 +105,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
   // Successive edits to independent paths are allowed after our own exact
   // install, without re-reading everybody's diffs between them.
   await keys('g r');
+  await ready();
   await pick('stage'); await keys('s');
   assert.equal(git('show', ':a'), 'after\n');
   const unfoldOther = async () => {

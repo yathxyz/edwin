@@ -59,7 +59,7 @@ const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file),
 const short = (cwd: string, rev: string) => git(cwd, 'rev-parse', '--short', rev).trim();
 
 const from = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-log test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
-const keys = async (k: string) => { await ed.keys(k); await Ed.whenIdle(); };
+const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text.slice(0, 4000)}`); return i + 1; };
 const goTo = (s: string) => { const b = E.current; b.pt = Ed.lineStartB(b, lineOf(s)); };
@@ -505,4 +505,22 @@ test('a direct log cursor reads only the requested prefix and cannot impersonate
     assert.throws(() => L('%worktree-publish!', origin, repo, stream, 1));
     assert.equal(E.current, src);
   } finally { L('view-stream-close!', stream); }
+});
+
+test('a second opening cannot claim the issued history display even with its exact filter', async () => {
+  from(path.join(big, 'n.txt')); await keys('SPC g g');
+  ed.eval(`(define original-history-pull worktree--history-pull)
+           (define other-history-refused #f)
+           (set! worktree--history-pull
+             (lambda (origin kind filter)
+               (worktree--with-repo (%worktree-origin 'git kind filter) 'git
+                 (lambda (repo)
+                   (guard (e (else (set! other-history-refused #t)))
+                     (view-stream-close! (worktree-snapshot repo kind filter)))))
+               (original-history-pull origin kind filter)))`);
+  try {
+    await keys('l l'); await settled();
+    assert.equal(ed.eval('other-history-refused'), true);
+    assert.equal(logHashes()[0], short(big, 'HEAD'));
+  } finally { ed.eval('(set! worktree--history-pull original-history-pull)'); }
 });
