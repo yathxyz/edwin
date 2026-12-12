@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.1
+
 - Language-server edits publish together or not at all, including edits made
   by change hooks. Undo in any affected buffer takes back the whole change;
   if another buffer has moved on, Edwin names it and changes nothing.
