@@ -20,6 +20,7 @@ interface EdWorktreeSource extends EdViewSource {
   /** Even rows split off by the host byte cap must have reached Scheme. */
   requireExhausted?: boolean;
   publish?(...args: SchemeValue[]): EdBuffer;
+  publishPanes?(roles: SchemeValue, revision: SchemeValue, focus: SchemeValue): Promise<false>;
 }
 type EdWorktreeProvider = (ctx: EdWorktreeContext, filter: SchemeValue) => EdWorktreeSource;
 interface EdGitWriteBinding {
@@ -36,8 +37,12 @@ interface EdApi {
   retainWorktreeRepo(buffer: EdBuffer, repo: VcRepo): void;
   holdWorktreeRepo(repo: VcRepo): (() => void) | undefined;
   takeWorktreeDisplay(origin: SchemeValue, repo: SchemeValue, kind: EdWorktreeKind, show: (repo: VcRepo) => EdBuffer): void;
+  captureCompareOrigin(backend: EdWorktreeBackend): SchemeForeign;
+  captureLocalCompareCheck(): () => void;
+  compareWorktreeRepo(origin: SchemeValue, handle: SchemeValue): VcRepo;
+  compareListedFile(value: SchemeValue): { path: string; listed: EdListedFile };
   worktreeDirectory(path: string, listed: EdListedFile, check: () => void): EdDirectoryArgs;
-  worktreeFile(selection: SideDiffSelection, limit?: number): Promise<EdBuffer>;
+  worktreeFile(selection: SideDiffSelection, limit?: number, created?: (b: EdBuffer, snapshot: EdLocalFileSnapshot) => void): Promise<EdBuffer>;
   checkedWorktreeBuffer(buffer: EdBuffer, opened?: EdDiskFileRevision): EdBuffer;
   vcViewRepo?(b: EdBuffer): VcRepo | undefined;
   vcDisplayCheck(b: EdBuffer): Promise<void> | undefined;
@@ -49,7 +54,6 @@ interface EdApi {
   worktreeProviders: Partial<Record<`${VcTool}:${EdWorktreeKind}`, EdWorktreeProvider>>;
   worktreeView: EdViewFactory;
   captureWorktreeApply(operation: SchemeValue): SchemeValue;
-  applyWorktree(token: SchemeValue, operations: SchemeValue, consent: SchemeValue): Promise<SchemeValue>;
+  applyWorktree(token: SchemeValue, operations: SchemeValue, consent: SchemeValue): { result: Promise<SchemeValue>; cancel(): boolean };
   isWorktreeApplyTarget(value: SchemeValue): boolean;
-  cancelWorktreeApply(token: SchemeValue): boolean;
 }

@@ -105,6 +105,7 @@ test('phase 3 end to end: stage a hunk, commit, rebase interactively through a c
   await unfold('modified   a.txt');
   goTo('+L2');
   await keys('s');
+  assert.match(E.prompt, /^Stage this hunk of a\.txt\?/); await keys('y');
   assert.equal(git(work, 'show', ':a.txt'), text({ 2: 'L2' }), 'the hunk alone staged');
   await commit('first hunk');
   assert.equal(git(work, 'show', 'HEAD:a.txt'), text({ 2: 'L2' }));

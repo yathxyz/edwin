@@ -80,4 +80,25 @@
 (for-each (lambda (c) (set-command-cooperative! c) (put c 'evil-repeat 'abort))
           '(vc-status git-status git-status-more git-status-refresh))
 (evil-define-key 'motion 'git-status-mode "+" 'git-status-more)
+
+;; The request captures the row and any Visual selection synchronously.
+;; Do not retry a refused hunk as a whole-file operation.
+(define (worktree--index-edit request op)
+  (if (not request)
+      (message (if (eq? op 'stage) "Nothing to stage here" "Nothing to unstage here"))
+      (let ((target (vector-ref request 1)))
+        (case (vector-ref request 0)
+          ((hunk)
+           (let ((consent (%worktree-confirm-apply! target op)))
+             (when consent (worktree-apply! target (vector op) consent))))
+          ((files)
+           (unless (%git-apply-files! target op) (message (if (eq? op 'stage) "Already staged" "Not staged"))))
+          (else (user-error "Invalid status selection"))))) #f)
+(define-command (git-status-stage)
+  "Stage the file or section at point. For a hunk or its selected lines, confirm the index edit."
+  (%call-with-editor-io-or-defer worktree--index-edit (%git-index-request 'stage) 'stage))
+(define-command (git-status-unstage)
+  "Unstage the file or section at point. For a hunk or its selected lines, confirm the index edit."
+  (%call-with-editor-io-or-defer worktree--index-edit (%git-index-request 'unstage) 'unstage))
+(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(git-status-stage git-status-unstage))
 (provide 'worktree-status)

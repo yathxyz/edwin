@@ -243,7 +243,14 @@ async function measure(i: number, label: string, sequence: string, ready: () => 
   const expired = Promise.withResolvers<never>();
   const timeout = setTimeout(() => expired.reject(new Error(`${label}: ${E.current.name}, ${E.echo}, tail ${tail()}`)), 20_000);
   try {
-    const idle = keys(sequence).then(() => { observe!(); });
+    const idle = keys(sequence).then(async () => {
+      // Older comparison images stage directly. On images with consent, send
+      // a fresh device event only after the actual command owns its question.
+      if (family === 'git-apply' && (sequence === 's' || sequence === 'u') && Ed.confirmationToken?.(E.frame)) {
+        assert.match(E.prompt, /^(Stage|Unstage) this hunk of /); await keys('y');
+      }
+      observe!();
+    });
     await Promise.race([expired.promise, Promise.all([idle, receipt.promise.then(async () => {
       const check: Promise<void> | undefined = streamed && Ed.vcDisplayCheck ? Ed.vcDisplayCheck(b) : undefined;
       if (check) await check; // rejection includes a snapshot that was already stale

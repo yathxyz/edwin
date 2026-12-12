@@ -1854,6 +1854,7 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  trackBufferRow(b: EdBuffer, win: EdWindow, start: number, end: number): () => boolean;
   /* Allocate, but do not register, a buffer with a checked fresh display name. */
   freshBuffer(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;
@@ -3129,6 +3130,7 @@ interface VcApi {
   worktreeScopeOf?(r: VcRepo): VcWorktreeScope | undefined;
   start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
   run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
+  runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, select: (manifest: EdProcResult) => Promise<string[]>): Promise<EdProcResult | null>;
   /* ask once whether to save the changed buffers visiting files in the repository before DOING, and save them on y */
   offerSave(r: VcRepo, doing: string): Promise<void>;
   /* the conflicts git's or jj's markers mark in a text, in order */
@@ -3327,6 +3329,7 @@ interface EdLspApi {
 type VcSpans = [number, number, number][];
 interface VcRowExtra {
   visit?: { path: string; line: number };
+  revisionFile?: VcDiffFile;
   show?: string;
   more?: boolean;
 }
@@ -3354,11 +3357,11 @@ interface VcViewApi {
   model(b: EdBuffer, kind: VcViewKind): unknown;
   /* what the line at point in B, a buffer of KIND, says RET does there; null on a line that says nothing */
   at(b: EdBuffer, kind: VcViewKind): VcRowExtra | null;
-  fileSelection(b: EdBuffer, kind: VcViewKind, path: string): SideDiffSelection;
+  fileSelection(b: EdBuffer, kind: VcViewKind): { repo: VcRepo; path: string; file?: VcDiffFile; selection: SideDiffSelection };
   /* the same for every selected line in Visual state (which it leaves), else for the line at point */
   selected(b: EdBuffer, kind: VcViewKind): VcRowExtra[];
-  /* draw B again from its model, without reading */
-  redraw(b: EdBuffer): void;
+  /* draw B again, optionally installing a newly read external model */
+  redraw(b: EdBuffer, model?: unknown): void;
   /* read B again (its kind's read) and draw it, keeping folds and point */
   refresh(b: EdBuffer): Promise<void>;
   /* a file's hunks under D's current section, each a section of its lines that RET visits */

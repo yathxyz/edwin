@@ -2056,3 +2056,118 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 - Status open used 13 Git children across publication and verification versus 8 before: effective repository discovery, exact symbolic HEAD, and a second bounded porcelain inventory. Log open used 6 versus 2, including the decoration snapshot. Blame used 11 versus 8. JJ used one log plus two operation reads versus just the log; it no longer snapshots the dirty working copy. A direct JJ operation read averaged 34 ms supervised.
 - Stage used 37 Git children across verification, install and display refresh versus 15 before. In direct mode the two complete index manifests averaged 24 ms each, the selected blob read 23 ms, and the two private applies 24 ms each. These verify the selected change and the rest of the candidate, including opaque extensions. Repository binding and symbolic HEAD are checked again. The native-style prepare/seal/install operations in the headless fixture averaged 1/1/3 ms. Concurrent steps overlap; adding child times does not give command latency.
 - Folding still performs no source work. The largest p95 timer delay in this run was 14.60 ms (generator unstage); the additional latency is principally waiting for checked I/O, not time in a key handler.
+
+### Native terminal: key to visible Git result
+
+These are **native Edwin**, not the Node host above. Linux x86-64, i5-13500,
+CPUs 4,6,8,10, Git 2.56.1, release terminal build, shipped generator
+evaluator, 120×32 PTY. Each cell is **p95 wall ms / Git children**. Time
+runs from input dispatch on the live frame until the result has been drawn
+and flushed to the PTY, not until the terminal emulator presents pixels.
+Counts include children of the command that run after publication; they were
+constant across samples. The last column times action eligibility separately.
+
+| Action | Before streams (`fc61165`) | Merged streams (`07138e9`) | After optimization | Eligible p95 ms, before / merged / after |
+|---|---:|---:|---:|---:|
+| Status open, 160 modified files | 25.7 / 14 | 77.7 / 13 | 71.9 / 13 | 25.5 / 92.8 / 87.0 |
+| Blame open, all 384 lines | 12.3 / 2 | 31.2 / 11 | 26.9 / 11 | 11.5 / 36.5 / 39.8 |
+| Log open, first 256 of 640 commits | 14.5 / 4 | 14.6 / 6 | 17.4 / 6 | 14.0 / 13.4 / 16.9 |
+| Stage one of two hunks | 35.9 / 23 | 190.0 / 37 | 87.2 / 35 | 35.9 / 200.6 / 98.4 |
+| Unstage that hunk | 36.0 / 23 | 185.2 / 36 | 87.7 / 34 | 36.0 / 196.6 / 99.8 |
+
+Four warmups, then 21 samples per command per image; nearest-rank p95.
+Status used to show 160 files at once; the merged command shows 64 and a
+continuation. Blame, log and status opens check the entire result, not a
+loading buffer. Stage/unstage start on the same hunk and include repaint of
+the updated status. Independent Git reads verify the exact indexed blob and
+the unchanged worktree bytes outside each timed interval. Repeating the hunk
+measurements in reverse image order gave stage/unstage p95 **84.2/88.3 ms**
+after versus **189.3/188.4 ms** on merged main.
+
+Two private `git apply` children are still required: the replay proves the
+opaque index extensions, which `ls-files` cannot. Native Edwin now wakes
+when the group observer finishes rather than collecting its answer on the
+next 20 ms timer. Across the stage samples, supervised `apply` child p95
+fell from 23.5 to 2.2 ms. The two index manifests describe **different**
+indexes (locked original and sealed candidate); both remain. Reading the
+sealed manifest and looking up the selected immutable blob IDs now use one
+repository/configuration preflight instead of two. There is still one
+bounded `cat-file --batch` for both blobs, and publication still rechecks the
+selected preimage, repository binding and lock. No write check runs after
+the write it protects.
+
+To reproduce, append `tools/native-worktree-cases.js` and then
+`tools/native-worktree-bench.js` to `src/vc.ts` **in a disposable source
+tree** before stripping/building the terminal binary (as in
+`tools/native-proc-bench.js`). For each `EDWIN_VC_FAMILY` (`status`, `blame`,
+`log`, `apply`), set `EDWIN_VC_REPO` to a new absolute path and `EDWIN_VC_FILE`
+to the path printed by `python3 tools/native-worktree-fixture.py "$EDWIN_VC_FAMILY" "$EDWIN_VC_REPO"`.
+Export those three variables and `EDWIN_LOG`, use an isolated home, and run
+`edwin -nw -f native-worktree-bench` on a PTY. The log contains individual
+samples, child commands and the publication, paint and eligibility clocks.
+
+### Native terminal: Scheme comparison and hunk commands
+
+Same Linux native PTY and clocks as above. Before = `26f1b3d` (step 1).
+Each fixture ran before/after, then after/before, four warmups and 21 measured
+executions per image each time. The table pools all 42 samples per cell;
+p95 is nearest rank. “Paint” ends when the terminal flushes the correct panes
+or updated status. “Eligible” includes the command and any pending view
+verification. The two clocks need not finish in that order. Children are
+Git or JJ children per command; the counts did not change.
+
+| Action | Paint p95 ms, before → after | Eligible p95 ms, before → after | Children |
+|---|---:|---:|---:|
+| Status open, 160 modified files | 61.7 → 45.6 | 85.3 → 62.7 | 13 |
+| Git status `D` (HEAD) | 39.1 → 38.9 | 39.1 → 38.8 | 9 |
+| Git status `C-c i` (index) | 27.9 → 27.3 | 27.8 → 27.3 | 6 |
+| Git revision row `D` | 39.0 → 32.1 | 38.9 → 32.1 | 9 |
+| Git `diff-file-revision` | 28.1 → 38.7 | 28.0 → 38.7 | 9 |
+| `diff-file-index` | 19.8 → 29.3 | 19.8 → 29.2 | 6 |
+| Git conflict row `D` | 10.3 → 3.3 | 7.4 → 3.2 | 0 |
+| Git conflict row `C-c c` | 6.3 → 4.5 | 6.3 → 4.5 | 0 |
+| Git `diff-file-conflict` | 1.8 → 4.1 | 1.5 → 4.1 | 0 |
+| JJ working-copy row `D` (first parent) | 52.0 → 57.7 | 51.9 → 57.6 | 4 |
+| JJ historical change row `D` | 55.9 → 49.8 | 55.9 → 49.8 | 4 |
+| JJ `diff-file-revision` | 41.8 → 41.7 | 41.7 → 41.7 | 3 |
+| JJ conflict row `D` | 17.9 → 17.6 | 17.9 → 17.5 | 1 |
+| JJ conflict row `C-c c` | 17.5 → 20.3 | 17.5 → 20.2 | 1 |
+| JJ `diff-file-conflict` | 2.8 → 4.9 | 1.6 → 4.8 | 0 |
+| Stage one of two hunks | 130.7 → 130.6 | 147.1 → 142.1 | 35 |
+| Unstage that hunk | 139.1 → 117.9 | 154.0 → 135.4 | 34 |
+
+`git-compare`, `git-conflict`, `jj-compare` and `jj-conflict` are additional
+benchmark families. Opens must show the exact immutable pane text and the
+original writable target. Closing must restore the original tab and window.
+Explicit Git revision/index opens cost an additional 10.6/9.5 ms p95 in
+this run; they now pin the issuing repository and file and check their stream
+and generated panes through publication. No extra Git child.
+
+For `apply`, the meter sends `y` through device input only after seeing the
+question flushed to the terminal. The table excludes the wait for the user,
+not the time to ask: question p95 was **1.3 ms** for stage and **1.8 ms** for
+unstage. Time from answer to repainted status was **129.8/117.1 ms**. Use
+`EDWIN_VC_HUNK_PROMPT=legacy-none` only for the promptless before image.
+Independent reads check index membership, mode, blob and unchanged worktree
+bytes. These are shared-machine wall times: the step-1 stage binary previously
+measured 87.2 ms and measured 130.7 ms in this comparison.
+
+Native Unix file-worker completions used to wait for the next 4 ms poll;
+several dependent checked reads could each incur that delay. Replies now
+wake the native event loop. With only this change, the 21-sample status p95
+went from **52.6 to 22.9 ms**, 13 Git children in both images. The paired
+table above measures the whole change, not the isolated wakeup.
+
+### Native terminal: one hunk, key to updated status
+
+| Action | Before checked transaction (`fc61165`) | Merged main (`07138e9`) | Reviewed Scheme hunk command |
+|---|---:|---:|---:|
+| Stage one of two hunks, p95 ms / Git children | 35.9 / 23 | 206.7 / 37 | 56.2 / 35 |
+
+Same native PTY and `apply` fixture. Three rotations of the three images,
+four warmups and 21 measured stages per image per rotation; nearest-rank p95
+over 63 stages per image. The clock starts at `s` and ends when the updated
+status is flushed. It includes showing the question and processing `y`, but
+not the user's time to answer. Both older images staged without a question.
+The earlier 87.2 and 130.7 ms figures for the step-1 binary used this same
+endpoint on separate shared-machine runs; neither was an eligibility timer.

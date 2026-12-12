@@ -613,6 +613,13 @@ class Selection implements SchemeForeign {
     return [child, path, false];
   }
 }
+// The compare reader may retain a listed-file instead of reinterpreting its
+// printed path. Its caller also confines the file to the opened worktree.
+Ed.compareListedFile = value => {
+  if (!(value instanceof Selection) || value.directory || value.route.frame !== Ed.frameContext() ||
+      value.route.fs !== local() || !value.route.valid() || !value.listed.referent) return staleEntry();
+  return { path: value.path, listed: value.listed };
+};
 H.selectedFileTarget = selection => {
   if (!(selection instanceof Selection)) return signal('wrong-type-argument', 'Expected a file selection');
   const window = E.sel, origin = window?.buffer;

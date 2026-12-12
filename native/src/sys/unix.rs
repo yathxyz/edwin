@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::{Ready, ssh_spec, utf8_prefix_len};
@@ -641,6 +642,7 @@ struct State {
     out: Vec<u8>,
     carry: Vec<u8>,
     socks: HashMap<u32, Sock>,
+    file_wake: Option<(UnixStream, FileReplyWaker)>,
     next_sock: u32,
     /// Why a remote socket closed (ssh's last words), until JS asks (sock_error).
     sock_errors: HashMap<u32, String>,
@@ -648,6 +650,31 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
+}
+
+#[derive(Clone)]
+pub(crate) struct FileReplyWaker(Arc<UnixStream>);
+
+impl FileReplyWaker {
+    pub(crate) fn notify(&self) {
+        // write_all retries EINTR. A full nonblocking socket is already readable.
+        let _ = (&*self.0).write_all(&[1]);
+    }
+}
+
+/// File replies live in the worker channel, not in this socket. A nonblocking
+/// byte wakes both poll loops. If the socket cannot be created, the file I/O
+/// scheduler keeps its bounded polling fallback.
+pub(crate) fn file_reply_waker() -> Option<FileReplyWaker> {
+    ST.with_borrow_mut(|st| {
+        if st.file_wake.is_none() {
+            let (r, w) = UnixStream::pair().ok()?;
+            r.set_nonblocking(true).ok()?;
+            w.set_nonblocking(true).ok()?;
+            st.file_wake = Some((r, FileReplyWaker(Arc::new(w))));
+        }
+        st.file_wake.as_ref().map(|(_, w)| w.clone())
+    })
 }
 
 static mut SIG_PIPE: [RawFd; 2] = [-1, -1];
@@ -1050,7 +1077,9 @@ pub fn poll_fds() -> Vec<(RawFd, i16)> {
     // SAFETY: reading a static set once at startup.
     let mut fds = vec![(unsafe { SIG_PIPE[0] }, libc::POLLIN)];
     ST.with(|st| {
-        fds.extend(st.borrow().socks.values().map(|s| {
+        let st = st.borrow();
+        if let Some((r, _)) = &st.file_wake { fds.push((r.as_raw_fd(), libc::POLLIN)); }
+        fds.extend(st.socks.values().map(|s| {
             let out = if s.outq.is_empty() { 0 } else { libc::POLLOUT };
             (s.stream.as_raw_fd(), libc::POLLIN | out)
         }))
@@ -1122,6 +1151,11 @@ pub fn wait(timeout: i32) -> Ready {
                 revents: 0,
             });
         }
+        let wake = st.file_wake.as_ref().map(|(r, _)| {
+            let i = fds.len();
+            fds.push(libc::pollfd { fd: r.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            i
+        });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (children, tags) = {
             let children = fds.len();
@@ -1135,6 +1169,10 @@ pub fn wait(timeout: i32) -> Ready {
             for p in fds.iter_mut() {
                 p.revents = 0;
             }
+        }
+        if wake.is_some_and(|i| fds[i].revents & libc::POLLIN != 0) {
+            // Both callers pump the reply channel after wait(), even if there were other events.
+            if let Some((r, _)) = &mut st.file_wake { let _ = r.read(&mut [0; 256]); }
         }
         if fds[0].revents & libc::POLLIN != 0 {
             let mut b = [0u8; 64];

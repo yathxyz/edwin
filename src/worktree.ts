@@ -67,8 +67,8 @@ function scope(o: Origin) {
   return o.epoch === epoch && (o.frame === E.implicit || Ed.frameLive(o.frame)) && o.frame.tabs.includes(o.tab) &&
     Ed.host.proc === o.proc && Ed.host.files === o.files && o.files?.cwd === o.cwd;
 }
-function capture(backend: EdWorktreeBackend, filter: SchemeValue, kind?: EdWorktreeKind, path?: string) {
-  permitted();
+function capture(backend: EdWorktreeBackend, filter: SchemeValue, kind?: EdWorktreeKind, path?: string, localOnly = false) {
+  if (!localOnly) permitted();
   if (!E.sel || E.mini || E.current !== E.sel.buffer || !Ed.bufferLive(E.current)) return stale();
   return new Origin(backend, filter, kind, path);
 }
@@ -202,6 +202,21 @@ function check(r: Repo) {
   if (!current(r)) stale();
   permitted();
 }
+Ed.captureCompareOrigin = backend => capture(backend, false, 'diff');
+Ed.captureLocalCompareCheck = () => {
+  const o = capture('auto', false, undefined, undefined, true);
+  const check = () => {
+    if (o.frame !== frame() || !scope(o) || !atOrigin(o) || E.mini || E.current !== o.b) stale();
+    if (Ed.host.kind === 'browser' || Ed.proc.replaying() || globalThis.EdCursors?.replaying())
+      fail('Cannot compare local files in a browser or during replay');
+  };
+  check(); return check;
+};
+Ed.compareWorktreeRepo = (o, r) => {
+  if (!(r instanceof Repo) || !(o instanceof Origin) || r.origin !== o || o.admitted !== r || o.kind !== 'diff' ||
+      o.filter !== false || !r.repo || r.spent || o.frame !== frame()) return stale();
+  check(r); Ed.checkWorktreeRepo(r.repo); return r.repo;
+};
 D('%worktree-origin', 'BACKEND KIND FILTER', 'Capture the issuing buffer, window, route and exact snapshot request before deferring I/O.', args => {
   arity('%worktree-origin', args, 3);
   const k = choice(args[1], kinds);
@@ -277,7 +292,7 @@ Ed.worktreeView = (spec, owner) => {
   const t = spec[1];
   if (spec.length !== 2 || !(t instanceof Ticket) || t.r.origin.b !== owner || t.r.origin.frame !== frame()) return stale();
   const r = t.r, o = r.origin, repo = r.repo!;
-  const factory = Ed.worktreeProviders[`${repo.vcs}:${t.kind}`];
+  const factory = t.kind === 'diff' && t.filter === false ? EdSideDiffVc.panes : Ed.worktreeProviders[`${repo.vcs}:${t.kind}`];
   if (!factory) return fail(`No ${t.kind} view on ${repo.vcs}`);
   let closed = false;
   const stops = new Set<() => void>();
@@ -327,6 +342,20 @@ D('%worktree-publish!', 'ORIGIN REPO STREAM . PRESENTATION', 'Publish only recor
   Ed.retainWorktreeRepo(b, r.repo!); r.view = b; r.binding = o.win.displayBinding;
   return b;
 });
+const panes = D('%worktree-publish-panes!', 'ORIGIN REPO STREAM ROLES REVISION FOCUS', 'Open only the issued panes of this exhausted comparison, once, in its original frame.',
+  () => L.signal('cannot-block', 'Opening comparison panes needs a suspending editor thread'));
+panes.gen = function* (args) {
+  arity('%worktree-publish-panes!', args, 6);
+  if (!L.S.canSuspendHere()) return panes(args) as SchemeValue;
+  const [o, r, stream, roles, revision, focus] = args;
+  if (!(o instanceof Origin) || !(r instanceof Repo) || r.origin !== o || o.admitted !== r ||
+      o.frame !== frame() || !r.stream || r.stream !== stream) return stale();
+  const got = sources.get(Ed.viewStreams.check(stream));
+  if (got?.r !== r || !got.source.publishPanes || !Ed.viewStreams.exhausted(stream)) return stale();
+  check(r); Ed.checkWorktreeRepo(r.repo!); L.S.threadState!.viewFrame = o.frame;
+  try { return (yield new L.S.Block(got.source.publishPanes(roles, revision, focus), 'worktree-publish-panes')) as SchemeValue; }
+  finally { retire(r); }
+};
 D('worktree-close!', 'REPO', 'Release an unused repository handle or its snapshot. A published buffer retains its own identity pin.', args => {
   arity('worktree-close!', args, 1); const r = args[0];
   if (!(r instanceof Repo) || r.origin.frame !== frame()) return stale(); retire(r); return false;
@@ -334,15 +363,21 @@ D('worktree-close!', 'REPO', 'Release an unused repository handle or its snapsho
 D('%worktree-apply-target', 'OPERATION', 'Capture the issued row under point for one checked operation; not its printed text.', args => {
   arity('%worktree-apply-target', args, 1); permitted(); return Ed.captureWorktreeApply(args[0]);
 });
-const apply = D('worktree-apply!', 'TOKEN OPERATIONS CONSENT', 'Apply a bounded enumerated plan to its issued selection. Consent does not grant project trust.',
+Ed.blockingEditorPrimitive('%worktree-confirm-apply!', 'TOKEN OPERATION',
+  'Ask about the issued hunk in its window. Return a single-use receipt for fresh device consent, or false.', args => {
+    arity('%worktree-confirm-apply!', args, 2); permitted();
+    return Ed.confirmWorktreeApply(args[0], args[1]);
+  });
+const apply = D('worktree-apply!', 'TOKEN OPERATIONS CONSENT', 'Apply a bounded enumerated plan with the host confirmation receipt for that exact selection. Consent does not grant project trust.',
   () => L.signal('cannot-block', 'Applying a worktree operation needs a suspending editor thread'));
 apply.gen = function* (args) {
   arity('worktree-apply!', args, 3);
   if (!L.S.canSuspendHere()) return apply(args) as SchemeValue;
   permitted(); L.S.threadState!.viewFrame = frame();
-  try { return (yield new L.S.Block(Ed.applyWorktree(args[0], args[1], args[2]), 'worktree-apply!')) as SchemeValue; }
+  const edit = Ed.applyWorktree(args[0], args[1], args[2]);
+  try { return (yield new L.S.Block(edit.result, 'worktree-apply!')) as SchemeValue; }
   catch (e) {
-    if (Ed.cancelWorktreeApply(args[0])) fail('Git index installation was dispatched; refresh status to see its outcome');
+    if (edit.cancel()) fail('Git index installation was dispatched; refresh status to see its outcome');
     throw e;
   }
 };
@@ -356,7 +391,7 @@ Ed.checkedWorktreeBuffer = (buffer, opened) => {
     return fail('The visited file changed on disk; review it before using the working buffer');
   return buffer;
 };
-Ed.worktreeFile = async ({ spelling, resolved, root, listed, check }, limit) => {
+Ed.worktreeFile = async ({ spelling, resolved, root, listed, check }, limit, created) => {
   const tree = Ed.host.files?.tree, f = frame();
   if (!tree?.checkedListedReads || !tree.readListed || !listed.referent)
     return fail('Cannot verify a rooted, bounded worktree file at this row');
@@ -371,7 +406,8 @@ Ed.worktreeFile = async ({ spelling, resolved, root, listed, check }, limit) => 
       if (!snapshot || !('rope' in snapshot) || !snapshot.diskRevision || snapshot.revision !== listed.referent || before !== existing()) return stale();
       if (before) return Ed.checkedWorktreeBuffer(before, snapshot.diskRevision);
       // The save receipt belongs to the actual rooted read, not a mutable symlink alias.
-      return Ed.openLocalFile(resolved, false, () => snapshot, false, undefined, true) ?? stale();
+      const b = Ed.openLocalFile(resolved, false, () => snapshot, false, undefined, true) ?? stale();
+      created?.(b, snapshot); return b;
     });
   });
   return Ed.jobs.wait(work);

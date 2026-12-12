@@ -358,10 +358,19 @@ children; `(worktree-close! repo)` also closes its outstanding snapshots.
 Command entry points capture a narrower, single-use origin, kind and filter
 before suspending. A publication must match that exact request.
 
+A comparison command opens a `diff` stream with its issued origin. It
+returns two pane roles (`snapshot`, `working`) or three (`ours`, `working`,
+`theirs`). The working pane is the checked live buffer. Roles, source kind,
+file and label describe the request; none authorizes a path lookup. Opening
+the panes requires the exhausted stream and matching request, roles and
+revision. Point, file and frame are checked again before the tab is shown.
+
 `(worktree-apply! token operations consent)` requires a selection issued for
-the current status row, a one-element vector (`stage` or `unstage`), and
-explicit true consent. It rechecks the file, patch, repository and index;
-consent cannot bypass replay or project policy. Git builds a candidate index
+the current status row, a one-element vector (`stage` or `unstage`), and a
+single-use consent receipt from `%worktree-confirm-apply!` for that exact
+selection and operation. `#t`, typeahead and input from another frame do not
+count. It rechecks the file, patch, repository and index; consent cannot
+bypass replay or project policy. Git builds a candidate index
 under its normal writer lock and only publishes it if verification succeeds.
 No procedure accepts argv, an arbitrary patch, or an alternate index path.
 
