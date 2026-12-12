@@ -148,8 +148,10 @@ const ESC_START = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-
 function clean(r: { carry: string; kind: Pick<Kind, 'restarts'> }, text: string, final: boolean) {
   let s = r.carry + text; r.carry = '';
   const k = s.lastIndexOf('\x1b');
-  if (!final && k >= 0 && s.length - k < 4096 && !ESC_START.test(s.slice(k))) { r.carry = s.slice(k); s = s.slice(0, k); }
-  s = s.replace(ESC, '').replace(/\x1b/g, '');
+  if (k >= 0) {
+    if (!final && s.length - k < 4096 && !ESC_START.test(s.slice(k))) { r.carry = s.slice(k); s = s.slice(0, k); }
+    s = s.replace(ESC, '').replace(/\x1b/g, '');
+  }
   if (!r.kind.restarts) {
     if (!final && s.endsWith('\r')) { r.carry = '\r' + r.carry; s = s.slice(0, -1); }
     return { text: s.replace(/\r\n/g, '\n'), restart: false };
@@ -903,6 +905,7 @@ Ed.compileView = (spec, owner) => {
       },
       consume(rows) {
         if (!Array.isArray(rows) || rows.length > 64 || !r.output || !r.running || consumedExit) return deny();
+        const before = r.output.buffer.ver;
         // Validate the entire issued range before touching parser or buffer. Its editable presentation
         // is not input to the parser, including the path, the textual exit status, or a gap.
         const data = rows.map((row, i) => {
@@ -946,7 +949,7 @@ Ed.compileView = (spec, owner) => {
           }
           r.places.push(p);
         }
-        Ed.scheduleRender();
+        if (r.output.buffer.ver !== before) Ed.scheduleRender();
         const now = Date.now();
         return [found.map(placeList), consumedExit && [exit!.code ?? false, exit!.signal ?? false, stamp(now),
           ((now - r.started) / 1000).toFixed(2), exit!.error?.slice(0, fragment) ?? false, interrupted]];

@@ -278,6 +278,18 @@ test('escapes are dropped, a carriage return starts its line again, bytes that a
   await shows("printf 'a\\r\\r\\r\\nb\\r\\rc\\n'", 'a\nc');
 });
 
+test('a stream of carriage returns does not repaint the unchanged compilation report', async t => {
+  scratch();
+  const child = await controlledRun(() => Ed.compile.start('progress', root));
+  const b = child.run.buffer, first = b.ver, redraw = Ed.scheduleRender;
+  let unchanged = 0;
+  t.mock.method(Ed, 'scheduleRender', () => { if (b.ver === first) unchanged++; redraw(); });
+  child.chunk('\r'.repeat(64000) + 'ready\n');
+  await child.finish();
+  assert.match(output(), /^ready\n/);
+  assert.equal(unchanged, 0, 'unprinted control characters do not invalidate the screen');
+});
+
 test('a run of 400000 carriage returns is processed in linear work', async () => {
   scratch();
   const cost = async (count: number) => {
@@ -287,9 +299,16 @@ test('a run of 400000 carriage returns is processed in linear work', async () =>
     const { user, system } = process.threadCpuUsage(before);
     return user + system;
   };
-  await cost(250);
-  const small = await cost(25000);
-  assert.ok(await cost(400000) < 28 * small, '16× longer CR run exceeds linear budget');
+  // Measure the async pipeline, not the JIT/GC of a single pull. Warm both
+  // inputs; alternate them and compare medians at the original 28× limit.
+  for (const n of [250, 4000, 25000, 400000]) await cost(n);
+  const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1];
+  for (const n of [250, 25000]) {
+    const small: number[] = [], big: number[] = [];
+    for (let i = 0; i < 5; i++) { small.push(await cost(n)); big.push(await cost(16 * n)); }
+    const a = median(small), b = median(big);
+    assert.ok(b < 28 * a, `16× carriage return run (${n}): ${b} vs ${a} CPU µs (limit 28×)`);
+  }
   const final = await controlledRun(() => Ed.compile.start('final carriage return run', root));
   final.chunk('before\n' + '\r'.repeat(400000) + 'x\n' + '\r'.repeat(400000));
   assert.equal((await final.finish()).code, 0);

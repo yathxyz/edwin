@@ -1541,13 +1541,13 @@ async actions wait for a visible result or cancellation, not just dispatch.
 
 | Compilation (default V8 compilation concurrency) | Direct: wall / source / delay | Generator: wall / source / delay |
 |---|---:|---:|
-| `RET`, start to first 64 diagnostic lines | 116.70 / 110.58 / 1.34 | 118.15 / 111.80 / 0.93 |
-| `g r`, `y`, live rerun to new first page | 120.33 / 112.69 / 1.79 | 116.80 / 108.71 / 1.77 |
-| `C-c C-k` to child exit and footer | 5.26 / 3.27 / 1.37 | 5.27 / 3.09 / 1.30 |
-| Settled `SPC` forward | 0.52 / 0.00 / 0.00 | 0.56 / 0.00 / 0.00 |
-| Settled `PageUp` backward | 0.53 / 0.00 / 0.00 | 0.58 / 0.00 / 0.00 |
-| `M-g n` next error | 0.66 / 0.00 / 0.00 | 0.59 / 0.00 / 0.00 |
-| `M-g p` previous error | 0.64 / 0.01 / 0.00 | 0.61 / 0.00 / 0.00 |
+| `RET`, start to first 64 diagnostic lines | 116.69 / 110.24 / 1.04 | 120.59 / 114.31 / 1.27 |
+| `g r`, `y`, live rerun to new first page | 117.11 / 107.97 / 1.93 | 116.81 / 111.53 / 1.33 |
+| `C-c C-k` to child exit and footer | 5.29 / 3.17 / 1.31 | 5.37 / 3.28 / 1.27 |
+| Settled `SPC` forward | 0.56 / 0.00 / 0.00 | 0.57 / 0.00 / 0.00 |
+| Settled `PageUp` backward | 0.56 / 0.00 / 0.00 | 0.59 / 0.00 / 0.00 |
+| `M-g n` next error | 0.81 / 0.00 / 0.00 | 0.63 / 0.01 / 0.00 |
+| `M-g p` previous error | 0.66 / 0.00 / 0.00 | 0.64 / 0.00 / 0.00 |
 
 The Node process host starts a real POSIX process group and reads a **100,000-line,
 2,600,000-byte** diagnostic log. A settled run kept 20,000 output lines and
@@ -1560,20 +1560,20 @@ These are 100×24 grid-model draws, not a native terminal or GPU measurement.
 
 For comparison with the older benches, **forcing synchronous V8 optimization**
 (`--no-concurrent-recompilation`) produced the following results on the same
-log. Rerun **exceeded 16 ms** of loop delay in both modes with this flag. In a
+log. Rerun **exceeded 16 ms** of loop delay in the generator with this flag. In a
 separate 5,000-line trace TurboFan compiled `drawWindow` in 18.9 and 18.7 ms
 and `renderText` in 19.6 ms on the foreground thread. The production-style
 run above does not force that work onto the thread.
 
 | Compilation (serialized V8 optimization) | Direct: wall / source / delay | Generator: wall / source / delay |
 |---|---:|---:|
-| Start | 110.81 / 104.45 / 1.75 | 115.34 / 109.33 / 1.87 |
-| Live rerun | 111.02 / 104.91 / 17.26 | 117.81 / 110.16 / 16.98 |
-| Interrupt | 5.40 / 3.21 / 1.29 | 5.22 / 3.13 / 1.66 |
-| Page forward | 1.73 / 0.00 / 0.73 | 2.05 / 0.00 / 1.05 |
-| Page backward | 1.10 / 0.00 / 0.10 | 1.49 / 0.00 / 0.49 |
-| Next error | 1.89 / 0.00 / 0.89 | 1.42 / 0.00 / 0.42 |
-| Previous error | 1.32 / 0.00 / 0.32 | 1.04 / 0.00 / 0.04 |
+| Start | 122.29 / 115.80 / 2.18 | 119.31 / 112.14 / 2.19 |
+| Live rerun | 115.87 / 108.55 / 14.70 | 116.76 / 109.58 / 17.93 |
+| Interrupt | 5.37 / 3.21 / 1.33 | 5.33 / 3.31 / 1.37 |
+| Page forward | 1.76 / 0.00 / 0.76 | 1.85 / 0.00 / 0.85 |
+| Page backward | 1.09 / 0.00 / 0.09 | 1.09 / 0.00 / 0.09 |
+| Next error | 1.84 / 0.01 / 0.84 | 1.33 / 0.01 / 0.33 |
+| Previous error | 1.43 / 0.01 / 0.43 | 1.03 / 0.00 / 0.03 |
 
 | Report command (serialized V8 optimization) | Direct: wall / source / delay | Generator: wall / source / delay |
 |---|---:|---:|
