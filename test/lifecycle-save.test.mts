@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
@@ -21,6 +21,16 @@ test('a save confirmation does not cover new buffer bytes, including hook edits 
     assert.equal(readFileSync(file, 'utf8'), 'conflicting bytes');
     assert.equal(b.modified, true);
   }
+});
+
+test('ordinary headless saves compare permissions even when both modes are writable', { skip: process.platform === 'win32' }, () => {
+  const file = files.resolve('permission-change');
+  writeFileSync(file, 'original', { mode: 0o600 });
+  const b = visit(file), plan = ev("(buffer-lifecycle-prepare (current-buffer) 'save #f)");
+  chmodSync(file, 0o644);
+  assert.throws(() => L.call('buffer-lifecycle-commit!', [plan, L.S.intern('apply')]), /changed on disk/);
+  assert.equal(readFileSync(file, 'utf8'), 'original');
+  assert.equal(b.modified, true);
 });
 
 test('retargeting a symlink after the save question writes neither referent', { skip: process.platform === 'win32' }, async () => {

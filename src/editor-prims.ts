@@ -2873,7 +2873,6 @@ function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext, i
 function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean, check: () => void) {
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
   const { file: original, ver, disk, fileFormat: format, dirtyGeneration, fileCodingVersion } = b;
-  const rope = b.rope.fork();
   const acceptSave = Ed.captureSaveRevision(b);
   const dispatch = () => {
     check();
@@ -2882,7 +2881,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
         host.files !== files || host.asyncFiles || Ed.hooks.remoteFiles?.isPath(file))
       return signal('user-error', `${file}: save target changed before writing; save again`);
   };
-  const install = (revision: EdDiskFileRevision) => {
+  const install = (revision: EdDiskFileRevision, submitted: Rope | string) => {
     if (Ed.bufferLive(b) && b.file === original && b.disk === disk && !b.shared) {
       b.file = file;
       if (b.fileFormat === format && b.fileCodingVersion === fileCodingVersion) {
@@ -2892,7 +2891,7 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
         Ed.invalidateSaved(b);
         b.modified = true;
       }
-      recordDisk(b, watch ? revision.stamp : undefined, rope, format, revision);
+      recordDisk(b, watch ? revision.stamp : undefined, submitted, format, revision);
       if (watch) armPoll();
       localReadCoding.delete(b);
     }
@@ -2900,8 +2899,9 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
     try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
   };
   if (files.writeCheckedAsync) {
+    const rope = b.rope.fork();
     const result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
-      .then(install, e => checkedWriteError(file, e));
+      .then(revision => install(revision, rope), e => checkedWriteError(file, e));
     if (original === file && Ed.hooks.localSavePending) {
       try {
         Ed.hooks.localSavePending(b, () => b.ver === ver && b.file === file && b.disk === disk &&
@@ -2911,10 +2911,13 @@ function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }
     return result;
   }
   dispatch();
+  // The synchronous backend already needs a string. Keep those exact immutable
+  // bytes' source rather than retaining a second rope and its pre-flatten chunks.
+  const submitted = b.text;
   let revision: EdDiskFileRevision;
-  try { revision = files.writeChecked!(file, b.text, format, expected, allowReadOnly); }
+  try { revision = files.writeChecked!(file, submitted, format, expected, allowReadOnly); }
   catch (e) { return checkedWriteError(file, e); }
-  install(revision);
+  install(revision, submitted);
 }
 
 type ListSaveTarget = {
