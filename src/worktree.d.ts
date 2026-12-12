@@ -54,7 +54,6 @@ interface EdApi {
   worktreeProviders: Partial<Record<`${VcTool}:${EdWorktreeKind}`, EdWorktreeProvider>>;
   worktreeView: EdViewFactory;
   captureWorktreeApply(operation: SchemeValue): SchemeValue;
-  applyWorktree(token: SchemeValue, operations: SchemeValue, consent: SchemeValue): Promise<SchemeValue>;
+  applyWorktree(token: SchemeValue, operations: SchemeValue, consent: SchemeValue): { result: Promise<SchemeValue>; cancel(): boolean };
   isWorktreeApplyTarget(value: SchemeValue): boolean;
-  cancelWorktreeApply(token: SchemeValue): boolean;
 }

@@ -2157,3 +2157,17 @@ several dependent checked reads could each incur that delay. Replies now
 wake the native event loop. With only this change, the 21-sample status p95
 went from **52.6 to 22.9 ms**, 13 Git children in both images. The paired
 table above measures the whole change, not the isolated wakeup.
+
+### Native terminal: one hunk, key to updated status
+
+| Action | Before checked transaction (`fc61165`) | Merged main (`07138e9`) | Reviewed Scheme hunk command |
+|---|---:|---:|---:|
+| Stage one of two hunks, p95 ms / Git children | 35.9 / 23 | 206.7 / 37 | 56.2 / 35 |
+
+Same native PTY and `apply` fixture. Three rotations of the three images,
+four warmups and 21 measured stages per image per rotation; nearest-rank p95
+over 63 stages per image. The clock starts at `s` and ends when the updated
+status is flushed. It includes showing the question and processing `y`, but
+not the user's time to answer. Both older images staged without a question.
+The earlier 87.2 and 130.7 ms figures for the step-1 binary used this same
+endpoint on separate shared-machine runs; neither was an eligibility timer.

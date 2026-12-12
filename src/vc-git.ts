@@ -2218,7 +2218,9 @@ function target(b: EdBuffer): GitTarget | null {
   const v = statusOf(b);
   checkedDisplay(b); // Includes a Visual selection, which does not go through here().
   if (EvilCore.stateOf(b) === 'visual') {
-    const origin = indexOrigin(b, v), [s, e] = EvilCore.visualRange(b, true);
+    // visualRange exits to Normal, then we go to Motion. Allow exactly these
+    // transitions, not a selection entered and left by one of their hooks.
+    const origin = indexOrigin(b, v, b.keyModeVersion + 2), [s, e] = EvilCore.visualRange(b, true);
     EvilCore.setState(b, 'motion');
     origin.check(); // Visual-exit and motion-entry hooks may replace the view or move point.
     const from = lineNoB(b, s) - 1, to = lineNoB(b, Math.max(s, e - 1));
@@ -2315,14 +2317,15 @@ function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[], whole = t
 
 /* File, section, hunk and Visual commands freeze the same published location
    before Scheme can suspend. A failed hunk never falls back to a file edit. */
-function indexOrigin(b: EdBuffer, v: GitStatus) {
-  const win = E.sel, frame = E.frame ?? E.implicit, ver = b.ver, row = here(b).row, m = v.model, seq = v.seq;
+function indexOrigin(b: EdBuffer, v: GitStatus, keyMode = b.keyModeVersion) {
+  const win = E.sel, frame = E.frame ?? E.implicit, ver = b.ver, { row, col, line } = here(b), m = v.model, seq = v.seq;
   if (!win) return staleStatus();
   const binding = win.displayBinding, tab = frame.tab;
+  const sameRow = Ed.trackBufferRow(b, win, b.pt - col, lineStartB(b, line + 1));
   const live = () => E.buffers.includes(b) && b.ver === ver && v.seq === seq && statusOf(b) === v && v.model === m;
   return { origin: b, win, frame, live, check() {
     if ((E.frame ?? E.implicit) !== frame || frame.sel !== win || win.displayBinding !== binding || win.buffer !== b ||
-        E.current !== b || frame.tab !== tab || !live() || here(b).row !== row) staleStatus();
+        E.current !== b || frame.tab !== tab || !live() || b.keyModeVersion !== keyMode || !sameRow() || here(b).row !== row) staleStatus();
   } };
 }
 function indexPick(operation: EdIndexOperation, b: EdBuffer, v: GitStatus, t: GitTarget, command: boolean): SchemeValue {
@@ -2377,15 +2380,14 @@ function named(v: GitStatus, t: GitTarget): string {
 interface HunkInstall { before: GitModel; target: GitTarget; installed: string | null }
 
 class FileSelection { __print() { return '#<git-file-selection>'; } }
-const fileSelections = new WeakMap<FileSelection, { operation: EdIndexOperation; run(): Promise<boolean> }>();
+const fileSelections = new WeakMap<FileSelection, { operation: EdIndexOperation; check(): void; run(): Promise<boolean> }>();
 L.D('%git-index-request', 'OPERATION', 'Capture the current status action, including a Visual range, before deferring it.', ([op]: SchemeValue[]) => {
   const operation = indexOperation(op), b = cur(), v = statusOf(b), t = target(b);
   if (!t) return false;
   const applicable = (operation === 'unstage') === (t.part === 'staged');
   if (applicable && t.hunk !== undefined) return [intern('hunk'), indexPick(operation, b, v, t, true)];
   const at = indexOrigin(b, v), key = new FileSelection();
-  fileSelections.set(key, { operation, async run() {
-    at.check();
+  fileSelections.set(key, { operation, check: at.check, async run() {
     const check = () => Ed.withCommandFrame(at.frame, at.check);
     try {
       if (!applicable) return false; // Review an already-staged/not-staged row without granting a write.
@@ -2401,6 +2403,7 @@ L.D('%git-index-request', 'OPERATION', 'Capture the current status action, inclu
 Ed.blockingEditorPrimitive('%git-apply-files!', 'SELECTION OPERATION', 'Run the host-granted whole-file or section edit for this issued row.', async ([key, op]) => {
   const operation = indexOperation(op), action = key instanceof FileSelection && fileSelections.get(key);
   if (!action || action.operation !== operation) return staleStatus();
+  action.check();
   fileSelections.delete(key as FileSelection); return action.run();
 });
 

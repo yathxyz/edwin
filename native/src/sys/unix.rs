@@ -642,7 +642,7 @@ struct State {
     out: Vec<u8>,
     carry: Vec<u8>,
     socks: HashMap<u32, Sock>,
-    file_wake: Option<(UnixStream, Arc<UnixStream>)>,
+    file_wake: Option<(UnixStream, FileReplyWaker)>,
     next_sock: u32,
     /// Why a remote socket closed (ssh's last words), until JS asks (sock_error).
     sock_errors: HashMap<u32, String>,
@@ -652,22 +652,29 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
 }
 
+#[derive(Clone)]
+pub(crate) struct FileReplyWaker(Arc<UnixStream>);
+
+impl FileReplyWaker {
+    pub(crate) fn notify(&self) {
+        // write_all retries EINTR. A full nonblocking socket is already readable.
+        let _ = (&*self.0).write_all(&[1]);
+    }
+}
+
 /// File replies live in the worker channel, not in this socket. A nonblocking
-/// byte wakes both poll loops. If the socket is full it is already readable;
-/// if it cannot be created the existing bounded file-I/O poll still works.
-pub(crate) fn file_reply_waker() -> impl Fn() + Send {
-    let writer = ST.with_borrow_mut(|st| {
+/// byte wakes both poll loops. If the socket cannot be created, the file I/O
+/// scheduler keeps its bounded polling fallback.
+pub(crate) fn file_reply_waker() -> Option<FileReplyWaker> {
+    ST.with_borrow_mut(|st| {
         if st.file_wake.is_none() {
             let (r, w) = UnixStream::pair().ok()?;
             r.set_nonblocking(true).ok()?;
             w.set_nonblocking(true).ok()?;
-            st.file_wake = Some((r, Arc::new(w)));
+            st.file_wake = Some((r, FileReplyWaker(Arc::new(w))));
         }
         st.file_wake.as_ref().map(|(_, w)| w.clone())
-    });
-    move || {
-        if let Some(w) = &writer { let _ = (&**w).write(&[1]); }
-    }
+    })
 }
 
 static mut SIG_PIPE: [RawFd; 2] = [-1, -1];
@@ -1164,6 +1171,7 @@ pub fn wait(timeout: i32) -> Ready {
             }
         }
         if wake.is_some_and(|i| fds[i].revents & libc::POLLIN != 0) {
+            // Both callers pump the reply channel after wait(), even if there were other events.
             if let Some((r, _)) = &mut st.file_wake { let _ = r.read(&mut [0; 256]); }
         }
         if fds[0].revents & libc::POLLIN != 0 {

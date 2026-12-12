@@ -42,33 +42,36 @@ function validPath(p: string | undefined): string {
     return fail('Invalid repository file path');
   return p;
 }
-async function gitSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
-  let mode: string, id: string;
-  if (source.kind === 'index') {
-    const listing = fields(await output(repo, ['ls-files', '--stage', '-z', '--', path]));
-    const item = listing.find(s => s.slice(s.indexOf('\t') + 1) === path);
-    if (source.entry !== undefined && (item ?? '') !== source.entry) return fail('The Git index entry changed; refresh status');
-    if (!item) return '';
-    const m = /^(\d{6}) ([a-f0-9]+) ([0-3])\t/.exec(item);
-    if (!m) return fail('Malformed Git index entry');
-    if (m[3] !== '0') return fail('This file has an unmerged index; use diff-file-conflict');
-    [, mode, id] = m;
-  } else {
-    const rev = (await output(repo, ['rev-parse', '--verify', '--end-of-options', source.rev + '^{commit}'])).trim();
-    if (!oid.test(rev)) return fail('Malformed Git revision ID');
-    const listing = fields(await output(repo, ['ls-tree', '-z', rev, '--', path]));
-    const item = listing.find(s => s.slice(s.indexOf('\t') + 1) === path);
-    if (!item) return '';
-    const m = /^(\d{6}) \S+ ([a-f0-9]+)\t/.exec(item);
-    if (!m) return fail('Malformed Git tree entry');
-    [, mode, id] = m;
-  }
+async function gitIndexEntry(repo: VcRepo, path: string, expected?: string) {
+  const listing = fields(await output(repo, ['ls-files', '--stage', '-z', '--', path]));
+  const entry = listing.find(s => s.slice(s.indexOf('\t') + 1) === path) ?? '';
+  if (expected !== undefined && entry !== expected)
+    signal('stale-view-stream', 'The Git index entry changed; refresh status or rerun the comparison');
+  return entry;
+}
+function gitBlob(repo: VcRepo, path: string, mode: string, id: string) {
   if (!/^100\d{3}$/.test(mode) || !oid.test(id)) return fail(`${shown(path)} is not a regular file in Git`);
   return output(repo, ['cat-file', 'blob', id], path);
 }
-async function jjSnapshot(repo: VcRepo, path: string, source: Exclude<Source, { kind: 'missing' }>) {
-  if (source.kind === 'index') return fail('Jujutsu has no index; use diff-file-revision');
-  const rev = (await output(repo, ['log', '--ignore-working-copy', '-G', `--revision=${source.rev}`, '-T', 'commit_id ++ "\\n"'])).trim();
+function gitIndexSnapshot(repo: VcRepo, path: string, entry: string) {
+  if (!entry) return '';
+  const m = /^(\d{6}) ([a-f0-9]+) ([0-3])\t/.exec(entry);
+  if (!m) return fail('Malformed Git index entry');
+  if (m[3] !== '0') return fail('This file has an unmerged index; use diff-file-conflict');
+  return gitBlob(repo, path, m[1], m[2]);
+}
+async function gitSnapshot(repo: VcRepo, path: string, revision: string) {
+  const rev = (await output(repo, ['rev-parse', '--verify', '--end-of-options', revision + '^{commit}'])).trim();
+  if (!oid.test(rev)) return fail('Malformed Git revision ID');
+  const listing = fields(await output(repo, ['ls-tree', '-z', rev, '--', path]));
+  const item = listing.find(s => s.slice(s.indexOf('\t') + 1) === path);
+  if (!item) return '';
+  const m = /^(\d{6}) \S+ ([a-f0-9]+)\t/.exec(item);
+  if (!m) return fail('Malformed Git tree entry');
+  return gitBlob(repo, path, m[1], m[2]);
+}
+async function jjSnapshot(repo: VcRepo, path: string, revision: string) {
+  const rev = (await output(repo, ['log', '--ignore-working-copy', '-G', `--revision=${revision}`, '-T', 'commit_id ++ "\\n"'])).trim();
   if (!oid.test(rev)) return fail('Choose a single Jujutsu revision for the comparison');
   const commit = `commit_id(${rev})`; // A bookmark named after this full hex ID is not the selected object.
   // JJ strings are not shell strings. Escape each byte that its double-quoted fileset syntax requires.
@@ -259,7 +262,7 @@ loose.gen = function* (args) {
   L.S.threadState!.viewFrame = o.frame;
   try {
     return (yield new L.S.Block(o.file.publish({ frame: o.frame, check }, (b, validate) =>
-      EdSideDiff.openConflict(b, shown(b.name), validate, o.frame)), 'local-conflict')) as SchemeValue;
+      EdSideDiff.openConflict(b, shown(b.name), { validate, owner: o.frame })), 'local-conflict')) as SchemeValue;
   } finally { active = false; }
 };
 
@@ -273,15 +276,23 @@ const panes: EdWorktreeProvider = (ctx, filter) => {
   const conflict = source.kind === 'conflict', roles = (conflict ? ['ours', 'working', 'theirs'] : ['snapshot', 'working']).map(x => intern(x));
   const label = source.kind === 'revision' ? source.label ?? source.rev : source.kind === 'missing' ? source.label : source.kind;
   let at = 0, publishing = false, original = '';
+  const { repo } = ctx, path = r.originalPath ?? file.path, { verify } = r;
+  let verifySource = verify && (() => verify(repo));
   const check = () => { ctx.check(); r.checkRoute?.(); file.check(); };
   check();
   return {
     async read(limit) {
       if (!at) {
-        if (r.verify) await r.verify(ctx.repo);
+        if (verifySource) await verifySource();
         Ed.withCommandFrame(ctx.frame, check);
-        if (source.kind !== 'conflict' && source.kind !== 'missing')
-          original = await (ctx.repo.vcs === 'git' ? gitSnapshot : jjSnapshot)(ctx.repo, r.originalPath ?? file.path, source);
+        if (source.kind === 'index') {
+          if (repo.vcs !== 'git') return fail('Jujutsu has no index; use diff-file-revision');
+          const entry = await gitIndexEntry(repo, path, source.entry);
+          verifySource = async () => { await gitIndexEntry(repo, path, entry); };
+          original = await gitIndexSnapshot(repo, path, entry);
+        } else if (source.kind === 'revision') {
+          original = await (repo.vcs === 'git' ? gitSnapshot : jjSnapshot)(repo, path, source.rev);
+        }
       }
       Ed.withCommandFrame(ctx.frame, check);
       const rows: EdViewRow[] = [];
@@ -300,10 +311,10 @@ const panes: EdWorktreeProvider = (ctx, filter) => {
       // Copy the scalar settings before suspension; never use the mutable Scheme plan across I/O.
       const first = plan[0], selected = plan.indexOf(focus);
       return file.publish({ frame: ctx.frame, check() { ctx.check(); r.checkRoute?.(); } }, (buffer, validate) => {
-        if (conflict) return EdSideDiff.openConflict(buffer, shown(buffer.name), validate, ctx.frame);
+        if (conflict) return EdSideDiff.openConflict(buffer, shown(buffer.name), { validate, verifySource, owner: ctx.frame });
         const saved = { name: `${shown(file.path)} (${shown(label)})`, text: original }, live = { buffer };
         return EdSideDiff.open(first === intern('snapshot') ? [saved, live] : [live, saved],
-          { focus: selected, validate, owner: ctx.frame });
+          { focus: selected, validate, verifySource, owner: ctx.frame });
       });
     },
     close() { original = ''; },

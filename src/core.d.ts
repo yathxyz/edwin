@@ -1854,6 +1854,7 @@ interface EdApi {
   SENTINEL: string;
   getBuffer(name: string): EdBuffer | null;
   getBufferCreate(name: string): EdBuffer;
+  trackBufferRow(b: EdBuffer, win: EdWindow, start: number, end: number): () => boolean;
   /* Allocate, but do not register, a buffer with a checked fresh display name. */
   freshBuffer(name: string): EdBuffer;
   makeFenceExcerpt(source: EdBuffer, pos: number, name: string): EdBuffer;

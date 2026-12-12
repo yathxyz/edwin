@@ -39,6 +39,7 @@ const host = Object.assign(createHost({ workers: false }), {
     get cwd() { return cwd; }, resolve, label: (name: string) => path.relative(cwd, name),
     readDisk: (name: string) => readRegularDisk(name, 4 << 20),
     read: (name: string) => readRegularDisk(name, 4 << 20)?.text ?? null,
+    write: (name: string, text: string) => fs.writeFileSync(resolve(name), text),
     readRegular: (name: string, limit: number) => readRegularDisk(name, limit)?.text ?? null,
     readRegularDisk,
     truename: (name: string) => { const abs = resolve(name); return fs.existsSync(abs) ? slash(fs.realpathSync(abs)) : abs; },
@@ -259,6 +260,135 @@ test('Git status index/HEAD keys and log file rows compare real blobs with the s
   await call('diff-file-index', resolve(file));
   assert.equal(panes()[0].text, 'index\n');
   await call('diff-close');
+});
+
+for (const action of ['diff-push-change', 'diff-take-change']) {
+  test(`open revision comparison rejects ${action} through a writable snapshot`, { skip: !hasGit }, async () => {
+    gitInit(`writable-snapshot-${action}`);
+    write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+    write('page', 'working\n');
+    const origin = frame.tab;
+    await call('diff-file-revision', resolve('page'), 'HEAD');
+    try {
+      const [snapshot, working] = panes(), version = snapshot.ver;
+      assert.equal(snapshot.readOnly, true);
+      assert.equal(E.current, working);
+      await call('set-buffer-read-only!', false, snapshot);
+      assert.equal(snapshot.ver, version);
+      working.pt = 0;
+      if (action === 'diff-push-change') {
+        await keys('C-c C-d');
+        assert.equal(snapshot.text, 'original\n');
+      } else {
+        await assert.rejects(call(action), /Comparison panes changed/);
+        assert.equal(working.text, 'working\n');
+      }
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+      await call('set-buffer-read-only!', true, snapshot);
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+    } finally { await keys('C-c C-q'); }
+    assert.equal(frame.tab, origin);
+  });
+
+  test(`open revision comparison rejects ${action} through a reassociated working buffer`, { skip: !hasGit }, async () => {
+    gitInit(`reassociated-working-${action}`);
+    const file = resolve('page'), renamed = resolve('other');
+    write(file, 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+    write(file, 'working\n');
+    const origin = frame.tab;
+    await call('diff-file-revision', file, 'HEAD');
+    try {
+      const [snapshot, working] = panes(), version = working.ver;
+      assert.equal(E.current, working);
+      await call('write-file', renamed);
+      assert.equal(working.file, renamed);
+      assert.equal(working.ver, version);
+      if (action === 'diff-push-change') Ed.selectWindow(Ed.leaves(frame.wroot)[0]);
+      E.current.pt = 0;
+      await assert.rejects(call(action), /Comparison panes changed/);
+      assert.equal(snapshot.text, 'original\n');
+      assert.equal(working.text, 'working\n');
+      Ed.selectWindow(Ed.leaves(frame.wroot)[1]);
+      await call('write-file', file);
+      assert.equal(working.file, file);
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+    } finally { await keys('C-c C-q'); }
+    assert.equal(frame.tab, origin);
+  });
+}
+
+test('open conflict comparison cannot resolve into a reassociated result', async () => {
+  workspace('reassociated-conflict-result');
+  const file = resolve('page'), renamed = resolve('other');
+  const text = '<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n';
+  write(file, text);
+  const origin = frame.tab;
+  await call('diff-file-conflict', file);
+  try {
+    const [ours, result, theirs] = panes(), version = result.ver;
+    assert.equal(E.current, result);
+    await call('write-file', renamed);
+    assert.equal(result.file, renamed);
+    assert.equal(result.ver, version);
+    result.pt = 0;
+    await assert.rejects(call('diff-take-theirs'), /Comparison panes changed/);
+    assert.deepEqual([ours.text, result.text, theirs.text], ['ours\n', text, 'theirs\n']);
+  } finally { await keys('C-c C-q'); }
+  assert.equal(frame.tab, origin);
+});
+
+test('a revision snapshot is not a diff destination under inhibit-read-only', { skip: !hasGit }, async () => {
+  gitInit('inhibit-read-only-snapshot');
+  write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+  write('page', 'working\n');
+  L.evalText('(define (test-push-under-inhibit-read-only) (with-inhibit-read-only (diff-push-change)))');
+  await call('diff-file-revision', resolve('page'), 'HEAD');
+  try {
+    const [snapshot, working] = panes();
+    working.pt = 0;
+    await assert.rejects(call('test-push-under-inhibit-read-only'), /read.only/i);
+    assert.equal(snapshot.text, 'original\n');
+    await call('diff-take-change');
+    assert.equal(working.text, 'original\n');
+  } finally { await call('diff-close'); }
+});
+
+test('status comparison remains actionable after an ordinary working edit', { skip: !hasGit }, async () => {
+  gitInit('edited-working-pane');
+  write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+  write('page', 'working\n');
+  await call('vc-status');
+  fileRow(/^modified +page/);
+  await keys('D');
+  try {
+    const [snapshot, working] = panes();
+    Ed.editText(working, 0, 'working'.length, 'new edit');
+    for (let i = 0; ; i++) {
+      try { await call('diff-changes'); break; }
+      catch (e) { if (i === 50 || !Ed.errorText(e).includes('Comparison is updating')) throw e; }
+      await setTimeout(10);
+    }
+    working.pt = 0;
+    await call('diff-take-change');
+    assert.equal(working.text, 'original\n');
+    assert.equal(snapshot.text, 'original\n');
+  } finally { await call('diff-close'); }
+});
+
+test('a generic comparison follows its live buffer after Save As', async () => {
+  workspace('generic-diff-live-files');
+  const file = resolve('page'), renamed = resolve('other');
+  write(file, 'working\n');
+  const working = await Ed.visit(file, false), other = Ed.getBufferCreate('other-diff-buffer');
+  other.text = 'take this\n';
+  await call('diff-buffers', working, other);
+  try {
+    await call('write-file', renamed);
+    assert.equal(working.file, renamed);
+    working.pt = 0;
+    await call('diff-take-change');
+    assert.equal(working.text, 'take this\n');
+  } finally { await call('diff-close'); }
 });
 
 test('a replaced working file is not the Git status row shown for RET or comparison', { skip: !hasGit }, async () => {

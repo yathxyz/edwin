@@ -34,6 +34,29 @@ for (const mode of ['direct', 'gen'] as const) test(`explicit file comparisons (
   const a = make(origin), b = make(peer); Ed.selectFrame(a);
   t.after(() => { b.destroy(); a.destroy(); });
   const call = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(L.intern(name), args);
+  const index = L.intern('index'), diff = L.intern('diff'), snapshot = L.intern('snapshot'), working = L.intern('working');
+  const gitBackend = L.intern('git'), jjBackend = L.intern('jj');
+  function go(buffer: Edwin, match: RegExp) {
+    const row = buffer.text.split('\n').findIndex((line: string) => match.test(line));
+    assert.ok(row >= 0, buffer.text);
+    buffer.pt = Ed.lineStartB(buffer, row + 1);
+  }
+  function choice(command: string, key: string) {
+    const offered = L.call('cdr', [L.call(command, [])]);
+    return L.call('cadr', [L.call('assq', [L.intern(key), offered])]);
+  }
+  async function read(o: unknown, backend: unknown) {
+    const repo = await call('worktree-open', o, backend), stream = L.call('worktree-snapshot', [repo, diff, false]);
+    const [rows, more] = await call('view-stream-next', stream, 3, 4);
+    assert.equal(more, false); assert.deepEqual(Array.from(rows, (row: Edwin) => row[0].name), ['snapshot', 'working']);
+    return { o, repo, stream, rows };
+  }
+  const publish = '%worktree-publish-panes!';
+  async function restore(o?: unknown) {
+    if (a.tab.name === 'Diff') await call('diff-close');
+    if (o) L.call('%worktree-release-origin!', [o]);
+    Ed.setWindowBuffer(origin);
+  }
   await t.test('a supplied file cannot choose an unrelated repository', async () => {
     const other = path.join(foreign, 'page');
     try {
@@ -88,16 +111,11 @@ for (const mode of ['direct', 'gen'] as const) test(`explicit file comparisons (
     }
   });
   await t.test('only matching stream and pane revisions can publish; layout does not supply bytes', async () => {
-    const index = L.intern('index'), diff = L.intern('diff'), snapshot = L.intern('snapshot'), working = L.intern('working');
-    async function read() {
+    function readFile() {
       const [o, backend] = L.call('%worktree-file-comparison', [index, file, false]);
-      const repo = await call('worktree-open', o, backend), stream = L.call('worktree-snapshot', [repo, diff, false]);
-      const [rows, more] = await call('view-stream-next', stream, 3, 4);
-      assert.equal(more, false); assert.deepEqual(Array.from(rows, (row: Edwin) => row[0].name), ['snapshot', 'working']);
-      return { o, repo, stream, rows };
+      return read(o, backend);
     }
-    const x = await read(), y = await read(), plan = [working, snapshot];
-    const publish = '%worktree-publish-panes!';
+    const x = await readFile(), y = await readFile(), plan = [working, snapshot];
     try {
       await assert.rejects(call(publish, x.o, x.repo, y.stream, plan, y.rows[0][1], working));
       await assert.rejects(call(publish, x.o, x.repo, x.stream, plan, y.rows[0][1], working));
@@ -110,6 +128,83 @@ for (const mode of ['direct', 'gen'] as const) test(`explicit file comparisons (
       if (a.tab.name === 'Diff') await call('diff-close');
       L.call('%worktree-release-origin!', [x.o]); L.call('%worktree-release-origin!', [y.o]);
     }
+  });
+  await t.test('an exhausted Git status index stream rejects a newer index entry', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+    await call('git-status');
+    await Ed.vcDisplayCheck(Ed.E.current);
+    const status = a.sel.buffer, tab = a.tab;
+    go(status, /^modified +page/);
+    const o = choice('%git-compare-row', 'index');
+    try {
+      const x = await read(o, gitBackend);
+      git('add', 'page');
+      assert.equal(git('show', ':page'), 'working\n');
+      await assert.rejects(call(publish, o, x.repo, x.stream, [snapshot, working], x.rows[0][1], working), /index entry changed.*refresh/i);
+      assert.equal(a.tab, tab); assert.equal(a.sel.buffer, status);
+    } finally { git('reset', '-q', 'HEAD', '--', 'page'); await restore(o); }
+  });
+  await t.test('interactive diff-file-index rejects insertion of a missing entry during alignment', async st => {
+    const untracked = path.join(root, 'untracked');
+    fs.writeFileSync(untracked, 'working copy of untracked file\n');
+    const indexPath = path.join(root, '.git', 'index'), alternate = path.join(temp, 'staged-index');
+    const before = fs.readFileSync(indexPath);
+    fs.writeFileSync(alternate, before);
+    execFileSync('git', ['add', '--', 'untracked'], {
+      cwd: root, env: { ...process.env, GIT_INDEX_FILE: alternate }, stdio: 'pipe',
+    });
+    const after = fs.readFileSync(alternate);
+    const live = await Ed.visit(untracked, false);
+    Ed.setWindowBuffer(live);
+    const tab = a.tab, calc = EdSideDiffAlgorithm.job;
+    const align = st.mock.method(EdSideDiffAlgorithm, 'job', (...args: unknown[]) => {
+      // Change the index bytes without also tripping the independent .git directory guard.
+      fs.writeFileSync(indexPath, after);
+      return calc(...args);
+    });
+    try {
+      const messages = Ed.getBuffer('*Messages*').text.length;
+      await Ed.runCommand(L.intern('diff-file-index'));
+      await Ed.whenIdle();
+      assert.equal(align.mock.callCount(), 1);
+      assert.match(Ed.getBuffer('*Messages*').text.slice(messages), /index entry changed.*refresh/i);
+      assert.equal(a.tab, tab); assert.equal(a.sel.buffer, live);
+    } finally {
+      await restore();
+      fs.writeFileSync(indexPath, before);
+      fs.unlinkSync(untracked);
+    }
+  });
+  await t.test('an exhausted jj working-copy stream rejects an operation changed during alignment', async st => {
+    const dir = path.join(temp, 'jj'), name = path.join(dir, 'jj-page');
+    fs.mkdirSync(dir);
+    const jj = (...args: string[]) => execFileSync('jj', args, {
+      cwd: dir, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, JJ_CONFIG: '/dev/null', JJ_USER: 'Test', JJ_EMAIL: 'test@example.invalid' },
+    });
+    jj('git', 'init');
+    fs.writeFileSync(name, 'parent\n'); jj('commit', '-m', 'parent');
+    fs.writeFileSync(name, 'working\n'); jj('describe', '-m', 'working');
+    const from = Ed.getBufferCreate('open jj workspace');
+    from.file = path.join(dir, 'not-visited'); Ed.setWindowBuffer(from);
+    await call('jj-log');
+    await Ed.vcDisplayCheck(Ed.E.current);
+    go(a.sel.buffer, /^@ /);
+    Ed.feedKey(Ed.kbd('RET'), true); await Ed.whenIdle();
+    const change = a.sel.buffer, tab = a.tab;
+    assert.equal(change.mode, 'jj-change-mode', Ed.getBuffer('*Messages*').text);
+    go(change, /^modified +jj-page/);
+    const o = choice('%jj-compare-row', 'parent');
+    try {
+      const x = await read(o, jjBackend);
+      const calc = EdSideDiffAlgorithm.job;
+      const align = st.mock.method(EdSideDiffAlgorithm, 'job', (...args: unknown[]) => {
+        jj('bookmark', 'create', 'after-alignment-start');
+        return calc(...args);
+      });
+      await assert.rejects(call(publish, o, x.repo, x.stream, [snapshot, working], x.rows[0][1], working), /operation changed.*refresh/i);
+      assert.equal(align.mock.callCount(), 1);
+      assert.equal(a.tab, tab); assert.equal(a.sel.buffer, change);
+    } finally { await restore(o); }
   });
   await t.test('focus changing during alignment publishes only in the issuing frame', async st => {
     const calc = EdSideDiffAlgorithm.job;

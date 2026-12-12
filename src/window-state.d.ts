@@ -43,7 +43,7 @@ interface EdApi {
     requireIdle(f: EdFrameState): void;
     historyCommit(receipt: SchemeValue, token: SchemeValue, frame: EdFrameState, activeTabPlan: SchemeValue): () => void;
     newGenerated(name: string, text?: string, snapshot?: boolean): { buffer: EdBuffer; release(failed?: boolean): void };
-    checkSnapshot(b: EdBuffer): void;
+    snapshotIntact(b: EdBuffer): boolean;
     updateGenerated(b: EdBuffer, text: string): void;
     collectGenerated(): void;
     openTransient(windows: EdWindow[], selected: number, name: string, dispose: () => void): EdTab;

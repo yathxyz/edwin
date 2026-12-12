@@ -374,9 +374,10 @@ apply.gen = function* (args) {
   arity('worktree-apply!', args, 3);
   if (!L.S.canSuspendHere()) return apply(args) as SchemeValue;
   permitted(); L.S.threadState!.viewFrame = frame();
-  try { return (yield new L.S.Block(Ed.applyWorktree(args[0], args[1], args[2]), 'worktree-apply!')) as SchemeValue; }
+  const edit = Ed.applyWorktree(args[0], args[1], args[2]);
+  try { return (yield new L.S.Block(edit.result, 'worktree-apply!')) as SchemeValue; }
   catch (e) {
-    if (Ed.cancelWorktreeApply(args[0])) fail('Git index installation was dispatched; refresh status to see its outcome');
+    if (edit.cancel()) fail('Git index installation was dispatched; refresh status to see its outcome');
     throw e;
   }
 };

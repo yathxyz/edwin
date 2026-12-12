@@ -1022,12 +1022,45 @@ struct FileRequest {
     cancelled: Arc<AtomicBool>,
 }
 
-type FileReplies = mpsc::Sender<(u32, FileReply)>;
+#[derive(Clone)]
+struct FileReplies {
+    tx: mpsc::Sender<(u32, FileReply)>,
+    #[cfg(unix)]
+    wake: Option<sys::FileReplyWaker>,
+}
+
+impl FileReplies {
+    fn channel() -> (Self, mpsc::Receiver<(u32, FileReply)>) {
+        let (tx, rx) = mpsc::channel();
+        (Self {
+            tx,
+            #[cfg(unix)]
+            wake: sys::file_reply_waker(),
+        }, rx)
+    }
+
+    fn can_wake(&self) -> bool {
+        #[cfg(unix)]
+        { self.wake.is_some() }
+        #[cfg(not(unix))]
+        { false }
+    }
+
+    fn send(&self, id: u32, reply: FileReply) -> bool {
+        // Publish first: a wait may consume the byte immediately, then look for the reply.
+        if self.tx.send((id, reply)).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+        true
+    }
+}
 
 fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<FileRequest>> {
     let (requests, work) = mpsc::channel::<FileRequest>();
-    #[cfg(unix)]
-    let wake = sys::file_reply_waker();
     std::thread::Builder::new().name(name.into()).spawn(move || {
         while let Ok(FileRequest { id, work, cancelled }) = work.recv() {
             if cancelled.load(Ordering::Relaxed) {
@@ -1042,13 +1075,11 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                     FileWork::Preview(_) => None,
                 };
                 if let Some(event) = completion {
-                    let _ = reply.send((id, event));
-                    #[cfg(unix)]
-                    wake();
+                    reply.send(id, event);
                 }
                 continue;
             }
-            let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send((id, event)).is_ok();
+            let send = |event| !cancelled.load(Ordering::Relaxed) && reply.send(id, event);
             match work {
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
@@ -1059,30 +1090,28 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                     } else {
                         result.map(Some).map_err(|e| sys_msg(&e))
                     };
-                    let _ = reply.send((id, FileReply::Visit(result)));
+                    reply.send(id, FileReply::Visit(result));
                 }
                 FileWork::Regular(path, limit, excluded) => {
                     let result = sys::read_regular_snapshot(&path, excluded.as_deref(), |file|
                         read_regular_with(file, limit, VisitReader { reader: file, cancelled: &cancelled }));
-                    let _ = reply.send((id, FileReply::Regular(result.map_err(|e| sys_msg(&e)))));
+                    reply.send(id, FileReply::Regular(result.map_err(|e| sys_msg(&e))));
                 }
                 FileWork::Directory(work) => {
                     let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
-                    let _ = reply.send((id, FileReply::DirectoryDone(result.map_err(|e| sys_msg(&e)))));
+                    reply.send(id, FileReply::DirectoryDone(result.map_err(|e| sys_msg(&e))));
                 }
                 #[cfg(unix)]
                 FileWork::Index(work) => {
-                    let _ = reply.send((id, FileReply::Index(work.run().map_err(|e| sys_msg(&e)))));
+                    reply.send(id, FileReply::Index(work.run().map_err(|e| sys_msg(&e))));
                 }
                 FileWork::Inventory { start, home, discover, checked, excluded } => {
                     let result = scan_inventory(&start, &home, discover, &cancelled, checked, excluded.as_deref(), |batch, count| {
                         send(FileReply::Names(batch, count))
                     });
-                    let _ = reply.send((id, FileReply::InventoryDone(result.map_err(|e| sys_msg(&e)))));
+                    reply.send(id, FileReply::InventoryDone(result.map_err(|e| sys_msg(&e))));
                 }
             }
-            #[cfg(unix)]
-            wake();
         }
     })?;
     Ok(requests)
@@ -1143,7 +1172,7 @@ impl FileLane {
                 match file_worker(self.name, reply.clone()) {
                     Ok(requests) => *slot = Some(FileWorker { requests, active: None }),
                     Err(e) => {
-                        let _ = reply.send((id, request.work.failed(sys_msg(&e))));
+                        reply.send(id, request.work.failed(sys_msg(&e)));
                         continue;
                     }
                 }
@@ -1156,7 +1185,7 @@ impl FileLane {
                 }
                 Err(e) => {
                     *slot = None;
-                    let _ = reply.send((id, e.0.work.failed("file I/O worker stopped".into())));
+                    reply.send(id, e.0.work.failed("file I/O worker stopped".into()));
                 }
             }
         }
@@ -1181,13 +1210,14 @@ struct FileIo {
     visits: FileLane,
     reply: FileReplies,
     replies: mpsc::Receiver<(u32, FileReply)>,
+    next_reply: Option<(u32, FileReply)>,
     pending: HashMap<u32, PendingFile>,
     seq: u32,
 }
 
 impl FileIo {
     fn new() -> Self {
-        let (reply, replies) = mpsc::channel();
+        let (reply, replies) = FileReplies::channel();
         Self {
             preview: None,
             inventory: FileLane::new("edwin-file-inventory"),
@@ -1195,6 +1225,7 @@ impl FileIo {
             visits: FileLane::new("edwin-file-read"),
             reply,
             replies,
+            next_reply: None,
             pending: HashMap::new(),
             seq: 0,
         }
@@ -1339,30 +1370,40 @@ fn cancel_file_io(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgumen
 }
 
 pub fn file_io_busy() -> bool {
-    FILE_IO.with(|io| io.borrow().as_ref().is_some_and(|io| !io.pending.is_empty()))
+    FILE_IO.with_borrow(|io| io.as_ref().is_some_and(|io| !io.pending.is_empty() || io.next_reply.is_some()))
 }
 
 pub fn limit_file_io_wait(ms: f64) -> f64 {
     const POLL_MS: f64 = 4.0;
-    if !file_io_busy() {
-        ms
-    } else if ms < 0.0 {
-        POLL_MS
-    } else {
-        ms.min(POLL_MS)
-    }
+    FILE_IO.with_borrow(|io| {
+        let Some(io) = io else { return ms };
+        if io.next_reply.is_some() {
+            0.0
+        } else if io.pending.is_empty() || io.reply.can_wake() {
+            ms
+        } else if ms < 0.0 {
+            POLL_MS
+        } else {
+            ms.min(POLL_MS)
+        }
+    })
 }
 
 pub fn pump_file_io(scope: &mut v8::HandleScope) {
     let deadline = Instant::now() + Duration::from_millis(3);
-    while Instant::now() < deadline {
+    loop {
         let scope = &mut v8::HandleScope::new(scope);
         let tc = &mut v8::TryCatch::new(scope);
         let next = FILE_IO.with(|io| {
             let mut io = io.borrow_mut();
             let io = io.as_mut()?;
-            while Instant::now() < deadline {
-                let (id, reply) = io.replies.try_recv().ok()?;
+            while let Some((id, reply)) = io.next_reply.take().or_else(|| io.replies.try_recv().ok()) {
+                if Instant::now() >= deadline {
+                    // wait() may have drained the notification for this reply. Keep it
+                    // for the next turn and make that turn run without sleeping.
+                    io.next_reply = Some((id, reply));
+                    break;
+                }
                 let lane = match &reply {
                     FileReply::Visit(_) | FileReply::Regular(_) => Some(&mut io.visits),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
@@ -1497,6 +1538,152 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
 mod file_io_tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn wait_for_file_wake(fd: std::os::fd::RawFd, ms: i32) -> bool {
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        loop {
+            let n = unsafe { libc::poll(&mut p, 1, ms) };
+            if n >= 0 {
+                return p.revents & libc::POLLIN != 0;
+            }
+            assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted);
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_wake_channel() -> (FileReplies, mpsc::Receiver<(u32, FileReply)>, std::os::fd::RawFd) {
+        let prior = sys::poll_fds();
+        let (reply, result) = FileReplies::channel();
+        // Watch only the new file reply descriptor, not (for example) another test's SIGCHLD.
+        let (fd, _) = sys::poll_fds().into_iter().find(|f| !prior.contains(f)).unwrap();
+        (reply, result, fd)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_wake_inventory_batch_and_completion_each_notify() {
+        let path = std::env::temp_dir().join(format!("edwin-wake-inventory-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("one"), "").unwrap();
+        let (reply, result, fd) = file_wake_channel();
+        let worker = file_worker("edwin-test-inventory-wake", reply).unwrap();
+        worker.send(FileRequest {
+            id: 1,
+            work: FileWork::Inventory { start: path.clone(), home: path.clone(), discover: false, checked: false, excluded: None },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }).unwrap();
+        assert!(matches!(result.recv_timeout(Duration::from_secs(2)), Ok((1, FileReply::Names(..)))));
+        assert!(matches!(result.recv_timeout(Duration::from_secs(2)), Ok((1, FileReply::InventoryDone(Ok(_))))));
+        std::fs::remove_dir_all(path).unwrap();
+        assert!(wait_for_file_wake(fd, 500));
+        // Take just one notification, independently of wait() which can drain them together.
+        let mut byte = 0u8;
+        assert_eq!(unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) }, 1);
+        assert!(wait_for_file_wake(fd, 500), "the inventory batch did not notify independently of completion");
+        sys::wait(0);
+        assert!(!wait_for_file_wake(fd, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_wake_disconnected_lane_reports_its_error() {
+        let (reply, result, fd) = file_wake_channel();
+        let mut lane = FileLane::new("edwin-test-dead-lane");
+        let (requests, worker) = mpsc::channel();
+        drop(worker);
+        lane.workers[0] = Some(FileWorker { requests, active: None });
+        lane.queued.push_back(FileRequest {
+            id: 1,
+            work: FileWork::Regular(PathBuf::new(), 0, None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        lane.dispatch(&reply);
+        assert!(wait_for_file_wake(fd, 500), "the editor would sleep through a worker failure");
+        assert!(matches!(result.try_recv(), Ok((1, FileReply::Regular(Err(message))))
+            if message == "file I/O worker stopped"));
+    }
+
+    #[cfg(unix)]
+    fn with_file_io(f: impl FnOnce(&mut v8::HandleScope) + Send + 'static) {
+        crate::snapshot::on_v8(move || {
+            let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            let scope = &mut v8::HandleScope::new(isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let _runtime = FileIoRuntime;
+            FILE_IO.with(|io| *io.borrow_mut() = Some(FileIo::new()));
+            f(scope);
+        });
+    }
+
+    #[cfg(unix)]
+    fn file_io_script<'s>(scope: &mut v8::HandleScope<'s>, source: &str) -> v8::Local<'s, v8::Value> {
+        let js = v8::String::new(scope, source).unwrap();
+        v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_wake_outstanding_read_preserves_editor_timeout() {
+        with_file_io(|scope| {
+            let receive = v8::Local::<v8::Function>::try_from(file_io_script(scope, "() => {}")).unwrap();
+            FILE_IO.with(|io| {
+                io.borrow_mut().as_mut().unwrap().pending.insert(1, PendingFile {
+                    receive: v8::Global::new(scope, receive),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                });
+            });
+            pump_file_io(scope);
+            assert_eq!(limit_file_io_wait(-1.0), -1.0, "an outstanding read must not set a polling timeout");
+            assert_eq!(limit_file_io_wait(75.0), 75.0);
+            // A missing wake socket (also the non-Unix path) still needs a timer.
+            FILE_IO.with_borrow_mut(|io| io.as_mut().unwrap().reply.wake = None);
+            assert_eq!(limit_file_io_wait(-1.0), 4.0);
+            assert_eq!(limit_file_io_wait(75.0), 4.0);
+            assert_eq!(limit_file_io_wait(1.0), 1.0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_wake_budgeted_pump_services_backlog_after_wait_drains_socket() {
+        with_file_io(|scope| {
+            let receive = v8::Local::<v8::Function>::try_from(file_io_script(scope, r#"
+                let turns = 0;
+                () => {
+                    if (++turns === 1) {
+                        const deadline = Date.now() + 10;
+                        while (Date.now() < deadline) {}
+                    }
+                }
+            "#)).unwrap();
+            FILE_IO.with(|io| {
+                let mut io = io.borrow_mut();
+                let io = io.as_mut().unwrap();
+                for id in 1..=2 {
+                    io.pending.insert(id, PendingFile {
+                        receive: v8::Global::new(scope, receive),
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                    });
+                    assert!(io.reply.send(id, FileReply::Preview(None)));
+                }
+            });
+            sys::wait(0);
+            let mut turns = 0;
+            for _ in 0..10 {
+                pump_file_io(scope);
+                turns = file_io_script(scope, "turns").int32_value(scope).unwrap();
+                if turns != 0 { break }
+            }
+            assert_eq!(turns, 1, "the slow callback must use up this turn's reply budget");
+            assert_eq!(limit_file_io_wait(-1.0), 0.0, "there is no wake left for the queued reply");
+            sys::wait(0);
+            pump_file_io(scope);
+            assert_eq!(file_io_script(scope, "turns").int32_value(scope), Some(2));
+            assert_eq!(limit_file_io_wait(-1.0), -1.0);
+        });
+    }
+
     #[test]
     fn preview_reads_a_bounded_byte_prefix() {
         let path = std::env::temp_dir().join(format!("edwin-preview-text-{}", std::process::id()));
@@ -1538,30 +1725,26 @@ mod file_io_tests {
     #[cfg(unix)]
     #[test]
     fn completed_file_read_wakes_an_idle_native_frame() {
-        use std::{collections::HashSet, io, time::Duration};
-        let prior: HashSet<_> = sys::poll_fds().into_iter().map(|(fd, _)| fd).collect();
-        let (reply, result) = mpsc::channel();
+        let (reply, result, fd) = file_wake_channel();
         let worker = file_worker("edwin-test-file-wake", reply).unwrap();
-        let mut fds: Vec<_> = sys::poll_fds().into_iter().filter(|(fd, _)| !prior.contains(fd))
-            .map(|(fd, events)| libc::pollfd { fd, events, revents: 0 }).collect();
-        worker.send(FileRequest { id: 1, work: FileWork::Regular(std::env::current_exe().unwrap(), 1, None),
-            cancelled: Arc::new(AtomicBool::new(false)) }).unwrap();
-        // A capped read fails but must still wake the sleeping frame to report it.
-        // Poll only this reader's descriptors: unrelated SIGCHLDs cannot pass the test.
-        let poll = |fds: &mut Vec<libc::pollfd>, ms| loop {
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
-            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { break n; }
-        };
-        assert!(poll(&mut fds, 500) > 0, "file reply did not wake the frame");
-        assert!(matches!(result.recv_timeout(Duration::ZERO), Ok((1, FileReply::Regular(Err(_))))));
-        sys::wait(0);
-        assert_eq!(poll(&mut fds, 0), 0, "an idle frame would spin after reading its reply");
+        for cancelled in [false, true] {
+            worker.send(FileRequest { id: 1, work: FileWork::Regular(std::env::current_exe().unwrap(), 1, None),
+                cancelled: Arc::new(AtomicBool::new(cancelled)) }).unwrap();
+            // A capped or cancelled read still needs to wake the frame to free the lane.
+            assert!(wait_for_file_wake(fd, 500), "file reply did not wake the frame");
+            let (id, event) = result.try_recv().unwrap();
+            assert_eq!(id, 1);
+            assert!(if cancelled { matches!(event, FileReply::Regular(Ok(None))) }
+                else { matches!(event, FileReply::Regular(Err(_))) });
+            sys::wait(0);
+            assert!(!wait_for_file_wake(fd, 0), "an idle frame would spin after reading its reply");
+        }
     }
 
     #[test]
     fn offloaded_visit_preserves_raw_bytes_and_exact_disk_versions() {
         let path = std::env::temp_dir().join(format!("edwin-offloaded-visit-{}", std::process::id()));
-        let (reply, completion) = mpsc::channel();
+        let (reply, completion) = FileReplies::channel();
         let worker = file_worker("edwin-test-read", reply).unwrap();
         worker.send(FileRequest {
             id: 0,
@@ -1731,7 +1914,7 @@ mod file_io_tests {
     #[test]
     fn inventory_lane_can_run_again_while_a_cancelled_worker_stays_occupied() {
         let mut lane = FileLane::new("edwin-test-inventory");
-        let (reply, completion) = mpsc::channel();
+        let (reply, completion) = FileReplies::channel();
         let (blocked_requests, _blocked_worker) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         lane.workers[0] = Some(FileWorker { requests: blocked_requests, active: Some((1, cancelled.clone())) });
@@ -4713,7 +4896,7 @@ mod visit_cancellation_tests {
             *slot = Some(FileWorker { requests, active: None });
             work
         });
-        let (reply, _) = mpsc::channel();
+        let (reply, _) = FileReplies::channel();
         for id in 1..=FILE_LANE_WORKERS as u32 + 1 {
             visits.queued.push_back(FileRequest {
                 id,

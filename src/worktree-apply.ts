@@ -52,10 +52,9 @@ Ed.worktreeIndexMatches = async (repo, expected) => {
 };
 Ed.issueWorktreeApply = pick => { const key = new Pick(); picks.set(key, { pick, cancelled: false }); return key; };
 Ed.isWorktreeApplyTarget = v => { const s = v instanceof Pick && picks.get(v); return !!s && !s.cancelled; };
-Ed.cancelWorktreeApply = key => {
-  const s = key instanceof Pick && picks.get(key); if (!s) return false;
+function cancel(s: Selection) {
   s.cancelled = true; s.stop?.(); return s.dispatched === true;
-};
+}
 const PROOF_BYTES = 64 << 20;
 function proofOutput(x: EdProcResult) {
   if (x.code !== 0 || x.signal || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return stale();
@@ -188,7 +187,7 @@ Ed.confirmWorktreeApply = async (value, operation) => {
     return receipt;
   } finally { if (!s.approval) s.cancelled = true; }
 };
-Ed.applyWorktree = async (value, operations, consent) => {
+Ed.applyWorktree = (value, operations, consent) => {
   allowed(); const s = selected(value), p = s.pick;
   atPoint(s);
   if (!Array.isArray(operations) || operations.length !== 1 || operations[0] !== L.intern(p.operation) || p.hunk === undefined)
@@ -196,12 +195,16 @@ Ed.applyWorktree = async (value, operations, consent) => {
   if (!s.approval || consent !== s.approval.receipt) return refuse('Expected fresh consent for this exact worktree selection');
   const { patch } = s.approval;
   s.approval = undefined; // Consume before the first suspension, even on failure.
+  return { result: runWorktreeApply(s, patch), cancel: () => cancel(s) };
+};
+async function runWorktreeApply(s: Selection, patch: string) {
+  const p = s.pick;
   const io = Ed.host.proc?.gitIndex; if (!io) return refuse('This backend cannot compare and install the Git index');
   const dir = Ed.worktreeGitDir(p.repo); let candidate: string | null = null, checkTrust: (() => void) | undefined;
   const repo = Ed.forkWorktreeRepo(p.repo, close => { s.stop = close; });
   const interrupt = () => {
     if (p.frame.mini || p.frame.prompt !== null) return false; // a trust question owns its own quit
-    Ed.cancelWorktreeApply(value); return true;
+    cancel(s); return true;
   };
   const off = Ed.onForegroundQuit(interrupt, p.frame);
   let review = false;
@@ -264,7 +267,7 @@ Ed.applyWorktree = async (value, operations, consent) => {
     if (candidate) await io('abort', candidate, '');
     if (review) await p.review?.();
   }
-};
+}
 // Page the selected file/hunk already captured by status. Scalar row payloads
 // are copies of display data, never authority to stage or unstage those lines.
 (Ed.worktreeProviders ??= {})['git:diff'] = (ctx, filter) => {
