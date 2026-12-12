@@ -147,9 +147,10 @@ const VIEW_MODES = new Set(['git-status-mode', 'git-log-mode', 'git-revision-mod
    allocation is registered here, and only draw() advances its text revision. */
 const ownedViews = new WeakMap<EdBuffer, { view: GitView; marker: object; mode: string; name: string; version: number }>();
 function ownView(b: EdBuffer, view: GitView) {
-  // A status marker exposes its directory to legacy host consumers, not the
-  // mutable model, including file names, patches, or the row/action table.
-  const marker = view.kind === 'status' ? Object.freeze({ kind: view.kind, repo: view.repo }) : view;
+  // Compare-capable views expose only their directory to legacy consumers.
+  // A buffer-local marker cannot replace the row, model or historical file.
+  const marker = view.kind === 'log' || view.kind === 'blame' ? view
+    : Object.freeze({ kind: view.kind, get repo() { return view.repo; } });
   b.gitView = marker;
   ownedViews.set(b, { view, marker, mode: b.mode, name: b.name, version: b.ver });
 }
@@ -1399,10 +1400,11 @@ CMD('git-status-previous-section', '', '', 'Point to the previous section\'s hea
 CMD('git-status-next-sibling', '', '', 'Point to the next section at the same depth (g j).', () => move(cur(), 1, true));
 CMD('git-status-previous-sibling', '', '', 'Point to the previous section at the same depth (g k).', () => move(cur(), -1, true));
 function rowSelection(b: EdBuffer, v: GitView, row: GitRow, path: string): SideDiffSelection {
-  const win = E.sel!, frame = Ed.frameContext(), binding = win.displayBinding, ver = b.ver, repo = v.repo;
+  const win = E.sel!, frame = Ed.frameContext(), tab = frame.tab, binding = win.displayBinding, ver = b.ver, repo = v.repo;
   const origin = () => {
-    if (Ed.frameContext() !== frame || frame.sel !== win || win.displayBinding !== binding || win.buffer !== b ||
-        b.ver !== ver || here(b).row !== row || (row.at?.file?.path ?? row.visit?.path) !== path || v.repo !== repo)
+    if (Ed.frameContext() !== frame || frame.sel !== win || frame.tab !== tab || win.displayBinding !== binding || win.buffer !== b ||
+        b.shared || b.excerpt || b.excerptList || b.restriction || b.ver !== ver || here(b).row !== row ||
+        (row.at?.file?.path ?? row.visit?.path) !== path || v.repo !== repo)
       signal('user-error', 'Version control file selection changed');
     Ed.checkWorktreeRepo(repo);
   };
@@ -1453,47 +1455,48 @@ function comparisonPath(path: string | null): string {
   return path;
 }
 
-function compareRow(source: 'default' | 'index' | 'conflict'): Promise<false> {
-  const b = cur(), v = viewOf(b), row = here(b).row;
-  if (v.kind === 'status') {
-    const at = row?.at, file = at?.file;
-    if (!at || !file) return signal('user-error', 'No file on this line') as never;
-    if (file.gitlink || file.path.endsWith('/')) return signal('user-error', `${shown(file.path)} is not a regular file`) as never;
-    if (file.orig) comparisonPath(file.orig);
-    const path = comparisonPath(file.path);
-    const selection = rowSelection(b, v, row!, path);
-    if (source === 'conflict' || (source === 'default' && at.part === 'unmerged'))
-      return EdSideDiffVc.conflict(v.repo, path, selection);
-    /* An unstaged rename's index entry is under the old name. A staged rename's index entry is already under
-       the new name, even when point is on an unstaged modification of that file. */
-    const indexPath = at.part === 'unstaged' ? file.orig ?? path : path;
-    if (source === 'index') {
-      if (at.part === 'unmerged') return signal('user-error', 'This file has an unmerged index; open the side-by-side conflict instead') as never;
-      const rec = file.record, field = rec[0] === '?' ? [] : fields(rec, rec[0] === '2' ? 9 : 8)[0];
-      const entry = field[4] && field[4] !== '000000' ? `${field[4]} ${field[7]} 0\t${indexPath}` : '';
-      return EdSideDiffVc.compare(v.repo, path, { kind: 'index', entry }, comparisonPath(indexPath), selection);
-    }
-    const rev = v.model.oid;
-    if (rev === null) return EdSideDiffVc.compare(v.repo, path, { kind: 'missing', label: 'unborn HEAD' }, path, selection);
-    const headPath = at.part === 'staged' ? file.orig ?? path
-      : at.part === 'unstaged' ? v.model.staged.find(f => f.path === indexPath)?.orig ?? indexPath : path;
-    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev, label: 'HEAD' }, comparisonPath(headPath), selection);
-  }
-  if (v.kind === 'show' && source === 'default') {
-    /* Revision hunks and their lines sit in a section directly below the file heading. */
-    const parent = row?.sec.parent, file = row?.revisionFile ?? (parent && v.rows[parent.start]?.revisionFile);
-    if (!file) return signal('user-error', 'No file on this line') as never;
-    if (file.notUtf8) return signal('user-error', 'Invalid repository file path for comparison') as never;
-    const path = comparisonPath(file.newPath ?? file.oldPath);
-    if (file.oldMode === '160000' || file.newMode === '160000') return signal('user-error', `${shown(path)} is not a regular file`) as never;
-    return EdSideDiffVc.compare(v.repo, path, { kind: 'revision', rev: v.show.oid, label: v.show.oid.slice(0, 12) }, path, rowSelection(b, v, row!, path));
-  }
-  return signal('user-error', source === 'default' ? 'Not a Git status or revision buffer' : 'Not a git status buffer') as never;
+/* The patch metadata belongs to the file heading. Hunk headings and lines
+   get it from their own parent section, never a pathname lookup in the model. */
+function revisionFileAt(v: GitView, row: GitRow) {
+  const heading = row.sec.parent;
+  return row.revisionFile ?? (heading && v.rows[heading.start]?.revisionFile) ?? undefined;
 }
 
-CMD('git-compare-side-by-side', '', '', 'Compare the file at point with the displayed HEAD or revision, or open its three-pane conflict.', () => compareRow('default'));
-CMD('git-compare-side-by-side-index', '', '', 'Compare the Git status file at point with its index entry.', () => compareRow('index'));
-CMD('git-compare-side-by-side-conflict', '', '', 'Open the Git status file at point as a three-pane text conflict.', () => compareRow('conflict'));
+L.D('%git-compare-row', '', 'Issue the available comparison sources for the exact Git file row at point.', (args: SchemeValue[]) => {
+  if (args.length) return signal('wrong-number-of-arguments', '%git-compare-row');
+  const b = cur(), v = viewOf(b), row = here(b).row;
+  if (!row) return signal('user-error', 'No file on this line');
+  if (v.kind === 'status') {
+    const at = row.at, file = at?.file;
+    if (!at || !file) return signal('user-error', 'No file on this line');
+    if (file.gitlink || file.path.endsWith('/')) return signal('user-error', `${shown(file.path)} is not a regular file`);
+    const path = comparisonPath(file.path), selection = rowSelection(b, v, row, path);
+    // Both names come from this same porcelain record. An unstaged edit of
+    // a staged rename has its index blob at the new name and HEAD at the old.
+    const rec = file.record, headPath = rec[0] === '2' ? comparisonPath(gitPath(rec.slice(rec.indexOf('\0') + 1))) : path;
+    const oid = v.model.oid, head: SideDiffRevisionSource = oid === null ? { kind: 'missing', label: 'unborn HEAD' }
+      : { kind: 'revision', rev: oid, label: 'HEAD' };
+    const unmerged = at.part === 'unmerged';
+    const alternatives: SchemeValue[] = [intern(unmerged ? 'git-unmerged' : 'git-status'),
+      L.list(intern('head'), EdSideDiffVc.issue(v.repo, path, head, selection, headPath)),
+      L.list(intern('conflict'), EdSideDiffVc.issue(v.repo, path, { kind: 'conflict' }, selection))];
+    if (!unmerged) {
+      const indexPath = comparisonPath(file.orig && at.part === 'unstaged' ? file.orig : path);
+      const field = rec[0] === '?' ? [] : fields(rec, rec[0] === '2' ? 9 : 8)[0];
+      const entry = field[4] && field[4] !== '000000' ? `${field[4]} ${field[7]} 0\t${indexPath}` : '';
+      alternatives.push(L.list(intern('index'), EdSideDiffVc.issue(v.repo, path, { kind: 'index', entry }, selection, indexPath)));
+    }
+    return L.list(...alternatives);
+  }
+  if (v.kind !== 'show') return signal('user-error', 'Not a Git status or revision buffer');
+  const file = revisionFileAt(v, row);
+  if (!file) return signal('user-error', 'No file on this line');
+  if (file.notUtf8) return signal('user-error', 'Invalid repository file path for comparison');
+  const path = comparisonPath(file.newPath ?? file.oldPath), rev = v.show.oid;
+  if (file.oldMode === '160000' || file.newMode === '160000') return signal('user-error', `${shown(path)} is not a regular file`);
+  return L.list(intern('git-revision'), L.list(intern('revision'), EdSideDiffVc.issue(v.repo, path,
+    { kind: 'revision', rev, label: rev.slice(0, 12) }, rowSelection(b, v, row, path))));
+});
 
 /* ---------- the log and the revision buffer ---------- */
 /* The repository a log or a commit is shown for: a git buffer's, else git's around the current buffer's
@@ -1592,13 +1595,20 @@ function selectedRows(b: EdBuffer, kind: VcViewKind): VcRowExtra[] {
   } else rows = [here(b).row];
   return rows.filter((r): r is GitRow => !!r && !!(r.visit || r.show || r.more)).map(r => ({ visit: r.visit, show: r.show, more: r.more }));
 }
-/* Draw B, a view buffer, from its model again, without reading. */
-const redraw = (b: EdBuffer) => { draw(b); Ed.scheduleRender(); };
+/* Replace a verified external model without exposing its mutable row table. */
+const redraw = (b: EdBuffer, model?: unknown) => {
+  if (model !== undefined) {
+    const v = viewOf(b);
+    if (v.kind !== 'ext') return signal('user-error', 'Not an external version control view');
+    v.model = model;
+  }
+  draw(b); Ed.scheduleRender();
+};
 globalThis.VcView = { faces: F, open: openView, model: modelOf, at: atPoint, selected: selectedRows, redraw, refresh, hunks, fileHeading, shown,
-  fileSelection(b, kind, path) {
-    const v = viewOf(b), row = here(b).row;
-    if (v.kind !== 'ext' || v.ext !== kind || row?.visit?.path !== path) return signal('user-error', 'Version control file selection changed');
-    return rowSelection(b, v, row, path);
+  fileSelection(b, kind) {
+    const v = viewOf(b), row = here(b).row, path = row?.visit?.path;
+    if (v.kind !== 'ext' || v.ext !== kind || !row || !path) return signal('user-error', 'No file with a readable name at point');
+    return { repo: v.repo, path, file: revisionFileAt(v, row), selection: rowSelection(b, v, row, path) };
   },
 };
 
@@ -2208,8 +2218,11 @@ function target(b: EdBuffer): GitTarget | null {
   const v = statusOf(b);
   checkedDisplay(b); // Includes a Visual selection, which does not go through here().
   if (EvilCore.stateOf(b) === 'visual') {
-    const [s, e] = EvilCore.visualRange(b, true);
+    // visualRange exits to Normal, then we go to Motion. Allow exactly these
+    // transitions, not a selection entered and left by one of their hooks.
+    const origin = indexOrigin(b, v, b.keyModeVersion + 2), [s, e] = EvilCore.visualRange(b, true);
     EvilCore.setState(b, 'motion');
+    origin.check(); // Visual-exit and motion-entry hooks may replace the view or move point.
     const from = lineNoB(b, s) - 1, to = lineNoB(b, Math.max(s, e - 1));
     if (to - from > 8192) signal('user-error', 'Selection exceeds 8192 diff lines');
     const rows = v.rows.slice(from, to), first = rows.length ? rows[0].at : undefined;
@@ -2302,28 +2315,45 @@ function checkPreimages(v: GitStatus, part: GitPart, files: GitFile[], whole = t
   };
 }
 
-/* Capture only private, published rows. The renderer/ver protects the meaning
-   of the row while a trust prompt, a child or an index comparison is pending. */
-function indexPick(operation: EdIndexOperation, v: GitStatus, t: GitTarget, installed?: EdIndexPick['installed']): SchemeValue {
-  const b = cur(), win = E.sel, frame = E.frame ?? E.implicit, ver = b.ver, row = here(b).row, m = v.model, f = t.file;
-  if (!win || !row || !f?.diff || !m.indexRevision || t.part !== (operation === 'stage' ? 'unstaged' : 'staged')) return staleStatus();
-  const files = [f], binding = win.displayBinding, tab = frame.tab;
-  return Ed.issueWorktreeApply({ operation, repo: v.repo, origin: b, frame, win, path: f.path,
-    file: f.diff, revision: m.indexRevision, hunk: t.hunk, installed,
+/* File, section, hunk and Visual commands freeze the same published location
+   before Scheme can suspend. A failed hunk never falls back to a file edit. */
+function indexOrigin(b: EdBuffer, v: GitStatus, keyMode = b.keyModeVersion) {
+  const win = E.sel, frame = E.frame ?? E.implicit, ver = b.ver, { row, col, line } = here(b), m = v.model, seq = v.seq;
+  if (!win) return staleStatus();
+  const binding = win.displayBinding, tab = frame.tab;
+  const sameRow = Ed.trackBufferRow(b, win, b.pt - col, lineStartB(b, line + 1));
+  const live = () => E.buffers.includes(b) && b.ver === ver && v.seq === seq && statusOf(b) === v && v.model === m;
+  return { origin: b, win, frame, live, check() {
+    if ((E.frame ?? E.implicit) !== frame || frame.sel !== win || win.displayBinding !== binding || win.buffer !== b ||
+        E.current !== b || frame.tab !== tab || !live() || b.keyModeVersion !== keyMode || !sameRow() || here(b).row !== row) staleStatus();
+  } };
+}
+function indexPick(operation: EdIndexOperation, b: EdBuffer, v: GitStatus, t: GitTarget, command: boolean): SchemeValue {
+  const m = v.model, f = t.file, at = indexOrigin(b, v), ver = b.ver;
+  if (!f?.diff || !m.indexRevision || t.part !== (operation === 'stage' ? 'unstaged' : 'staged')) return staleStatus();
+  const files = [f];
+  const range = t.lines?.length ? ` (hunk ${t.hunk! + 1}, diff lines ${t.lines[0] + 1}–${t.lines[t.lines.length - 1] + 1})` : '';
+  return Ed.issueWorktreeApply({ operation, repo: v.repo, ...at, path: f.path,
+    file: f.diff, revision: m.indexRevision, hunk: t.hunk,
+    question: `${operation === 'stage' ? 'Stage' : 'Unstage'} ${named(v, t)}${range}?`,
     diffRevision: JSON.stringify([t.part, m.oid, m.indexRevision, m.places.get(f.path)?.key, f.orig && m.places.get(f.orig)?.key]),
-    check() {
-      if (E.current !== b || win.displayBinding !== binding || frame.tab !== tab || b.ver !== ver ||
-          statusOf(b) !== v || v.model !== m || here(b).row !== row) staleStatus();
-    },
+    installed: command ? async installed => {
+      if (at.live()) await refreshSelectedStatus(b, v, { before: m, target: t, installed }, ++v.seq, ver);
+    } : undefined,
+    review: command ? async () => { if (at.live()) await refresh(b); } : undefined,
     verify: checkPreimages(v, t.part, files, false), patch: () => patchOf(v, t, files, operation === 'unstage'),
   });
 }
-Ed.captureWorktreeApply = op => {
+function indexOperation(op: SchemeValue): EdIndexOperation {
   const why = Ed.proc.refusal(); if (why) signal('process-error', why);
-  if (op !== intern('stage') && op !== intern('unstage')) return signal('user-error', 'Expected stage or unstage');
-  const b = cur(), v = statusOf(b), t = target(b);
+  if (op === intern('stage')) return 'stage';
+  if (op === intern('unstage')) return 'unstage';
+  return signal('user-error', 'Expected stage or unstage');
+}
+Ed.captureWorktreeApply = op => {
+  const operation = indexOperation(op), b = cur(), v = statusOf(b), t = target(b);
   if (!t) return signal('user-error', 'No diff at point');
-  return indexPick(op === intern('stage') ? 'stage' : 'unstage', v, t);
+  return indexPick(operation, b, v, t, false);
 };
 
 /* git ARGS in V's repository, a write, with INPUT on its standard input; signals when it fails. */
@@ -2348,11 +2378,34 @@ function named(v: GitStatus, t: GitTarget): string {
    different writer's. Unchanged rows also keep their original path and diff
    witnesses; even after our own transition every action verifies those anew. */
 interface HunkInstall { before: GitModel; target: GitTarget; installed: string | null }
-async function applyHunk(v: GitStatus, t: GitTarget, op: EdIndexOperation): Promise<HunkInstall | false> {
-  const delta: HunkInstall = { before: v.model, target: t, installed: null };
-  const pick = indexPick(op, v, t, revision => { delta.installed = revision; });
-  return await Ed.applyWorktree(pick, [intern(op)], true) ? delta : false;
-}
+
+class FileSelection { __print() { return '#<git-file-selection>'; } }
+const fileSelections = new WeakMap<FileSelection, { operation: EdIndexOperation; check(): void; run(): Promise<boolean> }>();
+L.D('%git-index-request', 'OPERATION', 'Capture the current status action, including a Visual range, before deferring it.', ([op]: SchemeValue[]) => {
+  const operation = indexOperation(op), b = cur(), v = statusOf(b), t = target(b);
+  if (!t) return false;
+  const applicable = (operation === 'unstage') === (t.part === 'staged');
+  if (applicable && t.hunk !== undefined) return [intern('hunk'), indexPick(operation, b, v, t, true)];
+  const at = indexOrigin(b, v), key = new FileSelection();
+  fileSelections.set(key, { operation, check: at.check, async run() {
+    const check = () => Ed.withCommandFrame(at.frame, at.check);
+    try {
+      if (!applicable) return false; // Review an already-staged/not-staged row without granting a write.
+      const files = t.file ? [t.file] : v.model[t.part], specs = pathspecs(files, operation === 'unstage');
+      const verify = checkPreimages(v, t.part, files);
+      await git(v, operation === 'stage' ? ['add', '--', ...specs] : ['reset', '-q', '--', ...specs],
+        async () => { check(); await verify(); check(); });
+      return true;
+    } finally { if (at.live()) await refresh(b); }
+  } });
+  return [intern('files'), key];
+});
+Ed.blockingEditorPrimitive('%git-apply-files!', 'SELECTION OPERATION', 'Run the host-granted whole-file or section edit for this issued row.', async ([key, op]) => {
+  const operation = indexOperation(op), action = key instanceof FileSelection && fileSelections.get(key);
+  if (!action || action.operation !== operation) return staleStatus();
+  action.check();
+  fileSelections.delete(key as FileSelection); return action.run();
+});
 
 /* UTF-8 byte order (Git's path order) is Unicode scalar order, not UTF-16
    code-unit order for names containing supplementary characters. */
@@ -2468,41 +2521,18 @@ async function refreshSelectedStatus(b: EdBuffer, v: GitStatus, delta: HunkInsta
   }
 }
 
-/* A failed write gets a fresh status for review. A successful checked hunk
-   needs only the new selected-path records, not another repository snapshot. */
-async function act(what: string, actOn: (v: GitStatus, t: GitTarget) => Promise<void | false | HunkInstall>) {
+/* Discard retains its native writer and question. */
+async function act(what: string, actOn: (v: GitStatus, t: GitTarget) => Promise<void>) {
   const b = cur(), v = statusOf(b);
   const why = Ed.proc.refusal();
   if (why) signal('process-error', why);
   const t = target(b);
   if (!t) { Ed.message(`Nothing to ${what} here`); return false; }
-  const model = v.model, ver = b.ver, seq = v.seq;
-  let delta: void | false | HunkInstall;
-  try { delta = await actOn(v, t); } catch (e) {
-    if (E.buffers.includes(b)) await refresh(b);
-    throw e;
-  }
-  if (!E.buffers.includes(b) || delta === false) return false;
-  if (!delta) await refresh(b);
-  else if (model === v.model && seq === v.seq && ver === b.ver)
-    await refreshSelectedStatus(b, v, delta, ++v.seq, ver);
+  try { await actOn(v, t); }
+  finally { if (E.buffers.includes(b)) await refresh(b); }
   return false;
 }
 
-CMD('git-status-stage', '', '', 'Stage what is at point (s): an untracked, unstaged or conflicted file (a conflict is then marked resolved), a hunk, a whole part of the status on its heading; in Visual state, the changed lines selected within one hunk.', () =>
-  act('stage', async (v, t) => {
-    if (t.part === 'staged') { Ed.message('Already staged'); return; }
-    const files = t.file ? [t.file] : v.model[t.part];
-    if (t.hunk === undefined) return git(v, ['add', '--', ...pathspecs(files, false)], checkPreimages(v, t.part, files));
-    return applyHunk(v, t, 'stage');
-  }));
-CMD('git-status-unstage', '', '', 'Unstage what is at point (u): a staged file (a rename\'s both names), a hunk, all staged changes on their heading; in Visual state, the changed lines selected within one hunk.', () =>
-  act('unstage', async (v, t) => {
-    if (t.part !== 'staged') { Ed.message('Not staged'); return; }
-    const files = t.file ? [t.file] : v.model.staged;
-    if (t.hunk === undefined) return git(v, ['reset', '-q', '--', ...pathspecs(files, true)], checkPreimages(v, t.part, files));
-    return applyHunk(v, t, 'unstage');
-  }));
 CMD('git-status-discard', '', '', 'Discard what is at point, after asking (x): delete an untracked file or directory; put an unstaged file, hunk or the selected lines back as the index has them; take a staged one out of both the index and the work tree (refused where the work tree has other changes there). A conflict is not discarded.', () =>
   act('discard', async (v, t) => {
     if (t.part === 'unmerged') signal('user-error', 'A conflict is not discarded here: resolve it, then stage it with s');
@@ -3704,8 +3734,7 @@ CMD('git-rebase-skip', '', '', 'Skip the commit the rebase in progress stopped a
 CMD('git-rebase-abort', '', '', 'Abort the rebase in progress (r a), after asking: the branch back where it was before it.', () => seqOp(r => stepPrep(r, 'rebase', 'abort')));
 
 for (const n of ['git-status-toggle', 'git-status-next-section', 'git-status-previous-section',
-  'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit', 'git-status-stage', 'git-status-unstage', 'git-status-discard',
-  'git-compare-side-by-side', 'git-compare-side-by-side-index', 'git-compare-side-by-side-conflict',
+  'git-status-next-sibling', 'git-status-previous-sibling', 'git-status-visit', 'git-status-discard',
   'git-commit', 'git-commit-amend', 'git-commit-reword', 'git-commit-fixup',
   'git-checkout', 'git-branch-create', 'git-branch-new', 'git-branch-delete', 'git-branch-rename', 'git-reset-soft', 'git-reset-mixed',
   'git-reset-hard', 'git-stash', 'git-stash-index', 'git-stash-apply', 'git-stash-pop', 'git-stash-drop', 'git-tag-create', 'git-tag-delete',

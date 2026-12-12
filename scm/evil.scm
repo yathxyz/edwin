@@ -1695,6 +1695,20 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
 (set! evil-motion-state-modes (append evil-motion-state-modes '(git-status-mode git-log-mode git-revision-mode git-blame-mode
                                                                 jj-log-mode jj-change-mode)))
 
+;; Linked panes keep their buffer's major mode. Only the display knows
+;; whether this window is still a comparison pane or only its tab survives.
+(define side-diff-map (make-sparse-keymap "side-diff-map"))
+(define side-diff-closed-map (make-sparse-keymap "side-diff-closed-map"))
+(define side-diff-normal-map (make-sparse-keymap "side-diff-normal-map"))
+(set-keymap-parent side-diff-normal-map side-diff-map)
+(evil--bind side-diff-map
+  "C-c C-n" 'diff-next-change "C-c C-p" 'diff-previous-change
+  "C-c C-o" 'diff-take-change "C-c C-d" 'diff-push-change "C-c C-q" 'diff-close
+  "C-c 1" 'diff-take-ours "C-c 2" 'diff-take-theirs "C-c 3" 'diff-take-both)
+(define-key side-diff-closed-map "C-c C-q" 'diff-close)
+(evil--bind side-diff-normal-map "] c" 'diff-next-change "[ c" 'diff-previous-change)
+(for-each (lambda (c) (put c 'evil-repeat 'abort)) '(diff-next-change diff-previous-change))
+
 ;; git's status buffer (SPC g g), as evil-collection binds magit's: TAB folds
 ;; the section at point, g r reads the repository again, C-j and C-k step
 ;; through the sections, g j and g k through those of the same depth.

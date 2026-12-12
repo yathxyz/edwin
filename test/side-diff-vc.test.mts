@@ -39,6 +39,7 @@ const host = Object.assign(createHost({ workers: false }), {
     get cwd() { return cwd; }, resolve, label: (name: string) => path.relative(cwd, name),
     readDisk: (name: string) => readRegularDisk(name, 4 << 20),
     read: (name: string) => readRegularDisk(name, 4 << 20)?.text ?? null,
+    write: (name: string, text: string) => fs.writeFileSync(resolve(name), text),
     readRegular: (name: string, limit: number) => readRegularDisk(name, limit)?.text ?? null,
     readRegularDisk,
     truename: (name: string) => { const abs = resolve(name); return fs.existsSync(abs) ? slash(fs.realpathSync(abs)) : abs; },
@@ -77,9 +78,10 @@ async function until(screen: RegExp) {
 function command(program: string, args: string[], code = 0) {
   const r = spawnSync(program, args, { cwd, env, encoding: 'utf8' });
   assert.equal(r.status, code, String(r.error || r.stderr));
+  return r.stdout;
 }
 function git(...args: string[]) { command('git', args); }
-function jj(...args: string[]) { command('jj', ['--no-pager', '--color=never', ...args]); }
+function jj(...args: string[]) { return command('jj', ['--no-pager', '--color=never', ...args]); }
 function write(name: string, text: string | Uint8Array) { fs.writeFileSync(resolve(name), text); }
 function workspace(name: string) {
   cwd = slash(path.join(temp, name)); fs.mkdirSync(cwd);
@@ -90,6 +92,126 @@ function gitInit(name: string) {
   git('init', '-q', '-b', 'main'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
   git('config', 'core.autocrlf', 'false');
 }
+
+// Suspend a real read after it was requested, without racing a sleep against a child.
+async function duringRead(action: () => Promise<unknown>, change: () => void | Promise<void>) {
+  const vc = (globalThis as typeof globalThis & { Vc: Edwin }).Vc, run = vc.run;
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  vc.run = async (...args: unknown[]) => { entered.resolve(); await finish.promise; return run(...args); };
+  try {
+    const pending = action();
+    await Promise.race([entered.promise, pending.then(() => assert.fail('command never read the repository'))]);
+    try { await change(); } finally { finish.resolve(); }
+    return await pending;
+  } finally { finish.resolve(); vc.run = run; }
+}
+
+for (const vcs of ['git', 'jj'] as const) {
+  test(`${vcs} row comparison finishes on its issuing frame and cannot adopt a later visit`, { skip: vcs === 'git' ? !hasGit : !hasJJ }, async () => {
+    if (vcs === 'git') {
+      gitInit('git-compare-frame');
+      write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'base');
+    } else {
+      workspace('jj-compare-frame'); jj('git', 'init');
+      write('previous', 'original\n'); jj('commit', '-m', 'base');
+      fs.renameSync(resolve('previous'), resolve('page')); jj('status');
+    }
+    write('page', 'working\n');
+    await call('vc-status');
+    if (vcs === 'jj') { fileRow(/^@ /); await keys('RET'); }
+    fileRow(vcs === 'jj' ? /^renamed +previous -> page/ : /^modified +page/);
+    const origin = E.current, other = Ed.getBufferCreate(`unrelated frame: ${vcs}`);
+    const away = Ed.makeFrame(null, { buffer: other, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    Ed.selectFrame(frame);
+    try {
+      const tabs = away.tabs.length;
+      await duringRead(() => keys('D'), () => { Ed.selectFrame(away); });
+      assert.equal(E.frame === away && E.current === other, true, 'the other frame kept focus and its buffer');
+      assert.equal(away.tabs.length, tabs);
+      assert.deepEqual(panes().map((b: Edwin) => b.text), ['original\n', 'working\n']);
+      Ed.selectFrame(frame);
+      const live = E.current;
+      await call('diff-close');
+      assert.ok(E.current === origin);
+      // Revisit the same disk object as a different buffer before any source bytes arrive.
+      // Its unsaved text must not be substituted for the live buffer at issuance.
+      const count = frame.tabs.length;
+      await duringRead(() => keys('D'), async () => {
+        await call('kill-buffer', live);
+        const replacement = await Ed.visit(resolve('page'), false, true);
+        replacement.text = 'other visit\n'; replacement.modified = true;
+      });
+      assert.equal(frame.tabs.length, count);
+      assert.ok(E.current === origin);
+    } finally { Ed.selectFrame(frame); away.destroy(); }
+  });
+}
+
+test('renamed Git rows keep both spellings and do not claim colliding buffers or copied displays', { skip: !hasGit }, async () => {
+  gitInit('compare-rename');
+  write('old', 'old contents\n'); git('add', 'old'); git('commit', '-qm', 'base');
+  git('mv', 'old', 'new');
+  write('new', 'unsaved on disk\n');
+  const collision = Ed.getBufferCreate('*new (HEAD)*');
+  collision.text = 'unrelated notes';
+  await call('vc-status');
+  fileRow(/^modified +new/);
+  const status = E.current, fake = Ed.getBufferCreate('counterfeit status');
+  fake.mode = status.mode; fake.text = status.text; fake.pt = status.pt;
+  fake.readOnly = true; fake.gitView = status.gitView;
+  Ed.setWindowBuffer(fake);
+  const tabs = frame.tabs.length;
+  await keys('D');
+  assert.equal(frame.tabs.length, tabs);
+  assert.ok(E.current === fake);
+  Ed.setWindowBuffer(status);
+  await keys('D');
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['old contents\n', 'unsaved on disk\n']);
+  assert.ok(panes()[0] !== collision);
+  await call('diff-close');
+  assert.equal(collision.text, 'unrelated notes');
+  await keys('C-c i');
+  assert.deepEqual(panes().map((b: Edwin) => b.text), ['old contents\n', 'unsaved on disk\n']);
+  await call('diff-close');
+});
+
+test('a mutable revision table cannot substitute another genuine file row for the one displayed', { skip: !hasGit }, async () => {
+  gitInit('forged-revision');
+  write('shown', 'chosen\n'); write('substitute', 'not chosen\n');
+  git('add', 'shown', 'substitute'); git('commit', '-qm', 'two files');
+  await call('vc-status');
+  fileRow(/[0-9a-f]{7,} two files$/); await keys('RET');
+  const b = E.current;
+  assert.equal(b.mode, 'git-revision-mode');
+  fileRow(/^new file +substitute/);
+  const other = Ed.lineNoB(b, b.pt) - 1;
+  fileRow(/^new file +shown/);
+  const table = [...(b.gitView.rows ?? [])];
+  table[Ed.lineNoB(b, b.pt) - 1] = table[other];
+  Reflect.set(b.gitView, 'rows', table); // A copied public marker must not be a row authority.
+  await keys('D');
+  assert.equal(Ed.findLocalFile(resolve('substitute'), true), null);
+  assert.deepEqual(panes().map((p: Edwin) => p.text), ['chosen\n', 'chosen\n']);
+  await call('diff-close');
+});
+
+test('a jj diff with duplicate file headings cannot authorize a comparison', { skip: !hasJJ }, async t => {
+  workspace('jj-duplicate-path'); jj('git', 'init');
+  write('path', 'data'); jj('status');
+  await call('vc-status');
+  fileRow(/^@ /);
+  const vc = (globalThis as typeof globalThis & { Vc: Edwin }).Vc, run = vc.run;
+  t.mock.method(vc, 'run', async (repo: Edwin, args: string[], opts: Edwin) => {
+    const r = await run(repo, args, opts);
+    return args[0] === 'diff' ? { ...r, out: r.out + r.out } : r;
+  });
+  await keys('RET'); t.mock.restoreAll();
+  fileRow(/^new file +path/);
+  const change = E.current;
+  await assert.rejects(call('jj-compare-side-by-side'), /ambiguous file/i);
+  assert.ok(E.current === change);
+  assert.equal(Ed.findLocalFile(resolve('path'), true), null);
+});
 
 test('Git status index/HEAD keys and log file rows compare real blobs with the same live buffer', { skip: !hasGit }, async () => {
   gitInit('git-revisions');
@@ -138,6 +260,135 @@ test('Git status index/HEAD keys and log file rows compare real blobs with the s
   await call('diff-file-index', resolve(file));
   assert.equal(panes()[0].text, 'index\n');
   await call('diff-close');
+});
+
+for (const action of ['diff-push-change', 'diff-take-change']) {
+  test(`open revision comparison rejects ${action} through a writable snapshot`, { skip: !hasGit }, async () => {
+    gitInit(`writable-snapshot-${action}`);
+    write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+    write('page', 'working\n');
+    const origin = frame.tab;
+    await call('diff-file-revision', resolve('page'), 'HEAD');
+    try {
+      const [snapshot, working] = panes(), version = snapshot.ver;
+      assert.equal(snapshot.readOnly, true);
+      assert.equal(E.current, working);
+      await call('set-buffer-read-only!', false, snapshot);
+      assert.equal(snapshot.ver, version);
+      working.pt = 0;
+      if (action === 'diff-push-change') {
+        await keys('C-c C-d');
+        assert.equal(snapshot.text, 'original\n');
+      } else {
+        await assert.rejects(call(action), /Comparison panes changed/);
+        assert.equal(working.text, 'working\n');
+      }
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+      await call('set-buffer-read-only!', true, snapshot);
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+    } finally { await keys('C-c C-q'); }
+    assert.equal(frame.tab, origin);
+  });
+
+  test(`open revision comparison rejects ${action} through a reassociated working buffer`, { skip: !hasGit }, async () => {
+    gitInit(`reassociated-working-${action}`);
+    const file = resolve('page'), renamed = resolve('other');
+    write(file, 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+    write(file, 'working\n');
+    const origin = frame.tab;
+    await call('diff-file-revision', file, 'HEAD');
+    try {
+      const [snapshot, working] = panes(), version = working.ver;
+      assert.equal(E.current, working);
+      await call('write-file', renamed);
+      assert.equal(working.file, renamed);
+      assert.equal(working.ver, version);
+      if (action === 'diff-push-change') Ed.selectWindow(Ed.leaves(frame.wroot)[0]);
+      E.current.pt = 0;
+      await assert.rejects(call(action), /Comparison panes changed/);
+      assert.equal(snapshot.text, 'original\n');
+      assert.equal(working.text, 'working\n');
+      Ed.selectWindow(Ed.leaves(frame.wroot)[1]);
+      await call('write-file', file);
+      assert.equal(working.file, file);
+      await assert.rejects(call('diff-changes'), /Comparison panes changed/);
+    } finally { await keys('C-c C-q'); }
+    assert.equal(frame.tab, origin);
+  });
+}
+
+test('open conflict comparison cannot resolve into a reassociated result', async () => {
+  workspace('reassociated-conflict-result');
+  const file = resolve('page'), renamed = resolve('other');
+  const text = '<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n';
+  write(file, text);
+  const origin = frame.tab;
+  await call('diff-file-conflict', file);
+  try {
+    const [ours, result, theirs] = panes(), version = result.ver;
+    assert.equal(E.current, result);
+    await call('write-file', renamed);
+    assert.equal(result.file, renamed);
+    assert.equal(result.ver, version);
+    result.pt = 0;
+    await assert.rejects(call('diff-take-theirs'), /Comparison panes changed/);
+    assert.deepEqual([ours.text, result.text, theirs.text], ['ours\n', text, 'theirs\n']);
+  } finally { await keys('C-c C-q'); }
+  assert.equal(frame.tab, origin);
+});
+
+test('a revision snapshot is not a diff destination under inhibit-read-only', { skip: !hasGit }, async () => {
+  gitInit('inhibit-read-only-snapshot');
+  write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+  write('page', 'working\n');
+  L.evalText('(define (test-push-under-inhibit-read-only) (with-inhibit-read-only (diff-push-change)))');
+  await call('diff-file-revision', resolve('page'), 'HEAD');
+  try {
+    const [snapshot, working] = panes();
+    working.pt = 0;
+    await assert.rejects(call('test-push-under-inhibit-read-only'), /read.only/i);
+    assert.equal(snapshot.text, 'original\n');
+    await call('diff-take-change');
+    assert.equal(working.text, 'original\n');
+  } finally { await call('diff-close'); }
+});
+
+test('status comparison remains actionable after an ordinary working edit', { skip: !hasGit }, async () => {
+  gitInit('edited-working-pane');
+  write('page', 'original\n'); git('add', 'page'); git('commit', '-qm', 'initial');
+  write('page', 'working\n');
+  await call('vc-status');
+  fileRow(/^modified +page/);
+  await keys('D');
+  try {
+    const [snapshot, working] = panes();
+    Ed.editText(working, 0, 'working'.length, 'new edit');
+    for (let i = 0; ; i++) {
+      try { await call('diff-changes'); break; }
+      catch (e) { if (i === 50 || !Ed.errorText(e).includes('Comparison is updating')) throw e; }
+      await setTimeout(10);
+    }
+    working.pt = 0;
+    await call('diff-take-change');
+    assert.equal(working.text, 'original\n');
+    assert.equal(snapshot.text, 'original\n');
+  } finally { await call('diff-close'); }
+});
+
+test('a generic comparison follows its live buffer after Save As', async () => {
+  workspace('generic-diff-live-files');
+  const file = resolve('page'), renamed = resolve('other');
+  write(file, 'working\n');
+  const working = await Ed.visit(file, false), other = Ed.getBufferCreate('other-diff-buffer');
+  other.text = 'take this\n';
+  await call('diff-buffers', working, other);
+  try {
+    await call('write-file', renamed);
+    assert.equal(working.file, renamed);
+    working.pt = 0;
+    await call('diff-take-change');
+    assert.equal(working.text, 'take this\n');
+  } finally { await call('diff-close'); }
 });
 
 test('a replaced working file is not the Git status row shown for RET or comparison', { skip: !hasGit }, async () => {
@@ -250,6 +501,10 @@ test('Jujutsu status/log use literal filesets; default diff markers preserve abs
   write(f, 'before\nbase'); jj('commit', '-m', 'base revision'); jj('bookmark', 'create', 'base', '-r', '@-');
   write(f, 'before\nours');
   jj('status'); // Publish the dirty workspace as a JJ operation before opening its read-only log.
+  // A bare hex revset resolves a bookmark before a commit. Listing and reading
+  // the file must both retain the issued commit, including after resolving 'base'.
+  const id = jj('log', '-r', 'base', '--no-graph', '-T', 'commit_id').trim();
+  jj('bookmark', 'create', id, '-r', '@');
 
   await call('vc-status');
   assert.equal(E.current.mode, 'jj-log-mode');

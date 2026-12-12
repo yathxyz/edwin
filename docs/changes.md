@@ -21,6 +21,19 @@
   Git views do not run configured filters, hooks or external diff programs.
   Staging that would need an external filter is refused rather than installing
   unfiltered content. Separate commit and transport commands retain their grants.
+  Staging or unstaging a hunk or Visual selection now asks about that file;
+  type `y` after the question appears. Leaving the selected row or changing
+  the Visual range invalidates that answer, even if you return to it.
+  The file and section commands are unchanged.
+  Git and JJ comparisons open in the frame that requested them. Moving to a
+  different row or replacing its file while the comparison is opening does
+  not redirect it. A same-named buffer is not reused as a comparison pane.
+  If the Git index entry or the JJ operation changes while its comparison is
+  opening, Edwin keeps the original tab and asks you to refresh. A comparison
+  pane that no longer serves its original role cannot transfer changes.
+  `diff-file-index` and `diff-file-revision` now require a file in the issuing
+  repository. Outside version control, `diff-file-conflict` still compares local
+  markers without starting a process, for files in the issuing directory tree.
 - Opening a Jujutsu log no longer snapshots the working copy. The log shows
   the last recorded JJ operation; run `jj status` to record working-copy edits,
   then refresh. A row whose commit or operation changed cannot authorize a write.

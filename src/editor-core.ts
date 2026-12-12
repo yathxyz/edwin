@@ -72,13 +72,33 @@ let checkedTransaction: LocalTextTransaction | undefined;
 let wake: (() => void) | null = null;
 interface Buffer extends EdBuffer { _mark: EdMarker; _marks: Map<string, EdMarker>; _lv: number; _history?: LocalHistory; _logUnits: number }
 const excerptCommands = new WeakMap<EdBuffer, EcExcerptCommand>();
+interface PointRow { start: number; end: number }
 class Buffer {
   declare static count: number | undefined;
   private _mode: string;
   private _evilState: EdEvilState | undefined;
   private point = 0;
+  declare private pointRows?: WeakMap<EdWindow, PointRow>;
   get pt() { return this.point; }
-  set pt(p: number) { checkedTransaction?.coordinates(this); this.point = p; }
+  set pt(p: number) {
+    checkedTransaction?.coordinates(this);
+    if (this.pointRows && p !== this.point) {
+      const win = (E.frame ?? E.implicit).sel;
+      if (win) {
+        const row = this.pointRows.get(win);
+        if (row && !(p >= row.start && p < row.end)) this.pointRows.delete(win);
+      }
+    }
+    this.point = p;
+  }
+  // An opt-in witness, not a command-end sample: moving away and back in
+  // the same Scheme command must not revive it. Store no token or callback.
+  trackRow(win: EdWindow, start: number, end: number) {
+    const rows = this.pointRows ??= new WeakMap(), previous = rows.get(win);
+    const row = previous?.start === start && previous.end === end ? previous : { start, end };
+    if (row !== previous) rows.set(win, row);
+    return () => rows.get(win) === row;
+  }
   keyModeVersion = 0;
   get mode() { return this._mode; }
   set mode(value: string) {
@@ -8769,6 +8789,7 @@ ${forwardSexp}
 ${parenDepths}`;
 globalThis.Ed = {
   clampPoint, restrictBuffer, bufferHandle, frameContext: FS, withCommandFrame,
+  trackBufferRow: (b, win, start, end) => (b as Buffer).trackRow(win, start, end),
   isolateYanks, yankState,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
   scheduleJobRender,

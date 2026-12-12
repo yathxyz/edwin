@@ -117,6 +117,7 @@ pub enum Pipe {
     Out,
     Err,
     Offer,
+    Group,
 }
 
 #[derive(Default)]
@@ -729,6 +730,7 @@ fn leader_exited(child: &StdChild) -> io::Result<bool> {
 /// for a task in kernel exit must not block the editor.
 struct GroupCheck {
     result: Receiver<io::Result<()>>,
+    wake: PipeReader,
     _owner: Sender<()>,
 }
 
@@ -736,6 +738,7 @@ impl GroupCheck {
     fn start(group: u32) -> io::Result<Self> {
         let (send, result) = mpsc::channel();
         let (owner, cancel) = mpsc::channel();
+        let (wake, notify) = io::pipe()?;
         std::thread::Builder::new().name("compile-exit".into()).spawn(move || {
             let check = (|| {
                 #[cfg(target_os = "linux")]
@@ -748,8 +751,10 @@ impl GroupCheck {
                 Ok(())
             })();
             let _ = send.send(check);
+            // Publish first. Closing the writer wakes poll even if it hasn't armed the fd yet.
+            drop(notify);
         })?;
-        Ok(Self { result, _owner: owner })
+        Ok(Self { result, wake, _owner: owner })
     }
 }
 
@@ -983,9 +988,9 @@ pub fn until_deadline() -> Option<Duration> {
             .procs
             .values()
             .flat_map(|p| {
-                // If TERM was sent, do not wake just for a drain deadline until after KILL.
-                [p.offer.as_ref().map(|o| o.deadline), p.deadline, p.drain_deadline.filter(|_| !p.terminating || p.deadline.is_none())]
-                    .into_iter().flatten()
+                // After KILL, the observer's descriptor wakes the loop instead of the drain timer.
+                let drain = p.drain_deadline.filter(|_| p.group_check.is_none() && (!p.terminating || p.deadline.is_none()));
+                [p.offer.as_ref().map(|o| o.deadline), p.deadline, drain].into_iter().flatten()
             })
             .min()
             .map(|d| d.saturating_duration_since(now))
@@ -1010,6 +1015,9 @@ pub fn poll_fds(mut add: impl FnMut(RawFd, i16)) {
 fn each_pipe(mut add: impl FnMut(RawFd, i16, u32, Pipe)) {
     ST.with(|st| {
         for (&id, p) in &st.borrow().procs {
+            if let Some(check) = &p.group_check {
+                add(check.wake.as_raw_fd(), libc::POLLIN, id, Pipe::Group);
+            }
             if let Some(offer) = &p.offer {
                 let (fd, events) = offer.poll();
                 add(fd, events, id, Pipe::Offer);
@@ -1047,7 +1055,8 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                         p.offer_result(id, result, ev);
                     }
                 }
-                _ => p.pull(id, which, 1, ev),
+                Pipe::Out | Pipe::Err => p.pull(id, which, 1, ev),
+                Pipe::Group => {} // The exit pass below collects the result.
             }
         }
         let now = Instant::now();
@@ -1113,18 +1122,14 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                 p.err.file = None;
                 let result = match &p.group_check {
                     Some(check) => match check.result.try_recv() {
-                        Ok(done) => Some(done),
-                        Err(TryRecvError::Empty) => None,
-                        Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("group observer stopped"))),
+                        Ok(done) => done,
+                        Err(TryRecvError::Empty) => return true,
+                        Err(TryRecvError::Disconnected) => Err(io::Error::other("group observer stopped")),
                     },
                     None => match GroupCheck::start(p.child.id()) {
-                        Ok(check) => { p.group_check = Some(check); None }
-                        Err(e) => Some(Err(e)),
+                        Ok(check) => { p.group_check = Some(check); return true; }
+                        Err(e) => Err(e),
                     },
-                };
-                let Some(result) = result else {
-                    p.drain_deadline = Some(now + Duration::from_millis(20));
-                    return true;
                 };
                 group_complete = Some(result.is_ok());
                 if let Err(e) = result { p.error = Some(format!("cannot verify process group exit: {e}")); }
@@ -1428,6 +1433,25 @@ pub(crate) mod tests {
         assert!(write(other, b"still running\n").unwrap());
         close_stdin(other);
         assert_eq!(finish(other, LONG).0, "still running\n");
+    }
+
+    #[test]
+    fn checked_exit_wakes_an_idle_loop_after_the_leader_and_pipes_are_done() {
+        let _g = serial();
+        let id = run(&["true"], |s| s.wait_group = true);
+        let end = Instant::now() + LONG;
+        loop {
+            // No regular ticks or other jobs: the long timeout is only a watchdog for a lost wake.
+            let ready = sys::wait(LONG.as_millis() as i32);
+            assert!(Instant::now() < end, "no wake for checked process exit");
+            for event in ready.procs {
+                if let Event::Exit(i, x) = event {
+                    assert_eq!(i, id);
+                    assert_eq!(x, Exit { code: Some(0), stdout_complete: true, group_complete: Some(true), ..Exit::default() });
+                    return;
+                }
+            }
+        }
     }
 
     #[test]

@@ -874,7 +874,8 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
 /* ARGS (a subcommand first) for REPO's program, in its root, with the hardening above; a running child, as
    Ed.proc.spawn gives it, its argv and environment fixed here. A jj repository that brings settings of its own
    is refused. */
-async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Promise<EdProc> {
+interface ProofRead { place?: GitPlace }
+async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}, proof?: ProofRead): Promise<EdProc> {
   const { keepMessage, beforeWrite, checkedIndex, literalPaths, proofIndex, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
@@ -928,7 +929,8 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
     if (literalPaths) pre.push('--literal-pathspecs');
     const write = gitWrite(args);
     if (!write) {
-      viewPlace = await readPlace(r, !!scope);
+      viewPlace = proof?.place ?? await readPlace(r, !!scope);
+      if (proof) proof.place = viewPlace;
       pre.splice(1, 0, '--no-lazy-fetch', `--git-dir=${viewPlace.gitDir}`, `--work-tree=${viewPlace.root}`);
       pre.push('-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'log.showSignature=false');
     } else {
@@ -1008,16 +1010,29 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
 
 /* As start, then the child's whole output, error and exit once it has ended. INPUT goes to its standard input,
    which is then closed (at once without one). */
-async function run(r: VcRepo, args: string[], opts: VcRunOptions & { input?: string } = {}): Promise<EdProcResult> {
+async function run(r: VcRepo, args: string[], opts: VcRunOptions & { input?: string } = {}, proof?: ProofRead): Promise<EdProcResult> {
   const { input, onOut, onErr, ...rest } = opts;
   const out: string[] = [], err: string[] = [];
-  const p = await start(r, args, { ...rest, onOut: s => { out.push(s); if (onOut) onOut(s); }, onErr: s => { err.push(s); if (onErr) onErr(s); } });
+  const p = await start(r, args, { ...rest, onOut: s => { out.push(s); if (onOut) onOut(s); }, onErr: s => { err.push(s); if (onErr) onErr(s); } }, proof);
   try {
     if (input) { Vc.worktreeScopeOf?.(r)?.check(); p.write(input); }
     p.closeStdin();
   } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
   const x = await p.exit;
   return { ...x, out: out.join(''), err: err.join('') };
+}
+
+// Two reads of one sealed candidate, using one checked read policy. Keep the
+// snapshot private to this call. No blob child exists until the manifest has
+// exited, the caller has checked its entries, and the exact byte cap is known.
+async function runIndexProof(r: VcRepo, proofIndex: string, maxBytes: number, select: (manifest: EdProcResult) => Promise<string[]>) {
+  const proof: ProofRead = {}, opts = { timeout: 120000, maxBytes, rawStdout: true };
+  const manifest = await run(r, ['ls-files', '--stage', '-v', '-z', '--debug'], { ...opts, proofIndex }, proof);
+  const ids = await select(manifest);
+  if (!ids.length) return null; // absent entries and gitlinks don't name blobs
+  const remaining = maxBytes - manifest.out.length;
+  if (remaining <= 0) return signal('user-error', 'Git index proof exceeds the byte limit');
+  return run(r, ['cat-file', '--batch'], { ...opts, maxBytes: remaining, input: ids.join('\n') + '\n' }, proof);
 }
 
 // Reserve row/list punctuation as syntax, not filename bytes (arrows, fold marks, locations, lists).
@@ -1241,5 +1256,6 @@ for (const [side, key, keep] of [
   CMD(`vc-conflict-diff3-keep-${side}`, '', '', `Keep ${side} (C-c ^ d ${key}), treating the base marker as such. Use only when you know Git created this conflict in diff3 or zdiff3 style.`, () => conflictKeep(keep, true));
 }
 
-globalThis.Vc = { message, cleanMessage, repo, start, run, offerSave, conflicts, pathLabel };
+globalThis.Vc = { message, cleanMessage, repo, start: (r, a, o) => start(r, a, o), run: (r, a, o) => run(r, a, o),
+  runIndexProof, offerSave, conflicts, pathLabel };
 })();
