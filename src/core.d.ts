@@ -2175,7 +2175,8 @@ interface EdCompileApi {
   recompile(): Promise<EdCompilation>;
   running(): boolean;
   /* Literal supported rg commands provide structured, editable results. Other shell commands produce
-     read-only navigation output. regrep runs the last again, grepping says whether one runs. */
+     read-only navigation output. regrep repeats this frame's unchanged, selected grep output in its
+     checked directory. grepping reports whether this frame has a running grep. */
   grep(command: string, dir?: string | null): Promise<EdCompilation>;
   regrep(): Promise<EdCompilation>;
   grepping(): boolean;
@@ -2194,13 +2195,16 @@ interface EdProcOptions extends EdProcSpawnOptions {
   onOut?(text: string): void;
   onErr?(text: string): void;
 }
-/* A running child: its input, signals, and its exit (after all of its output). */
+/* A running child: its input, signals, and exit after output. With waitGroup, a true groupComplete
+   receipt means no member of its supervised process group still runs or holds files. */
 interface EdProc {
   readonly id: number;
   readonly argv: string[];
   write(text: string): boolean;
   closeStdin(): void;
   kill(signal?: EdProcSignal): boolean;
+  /** Held launches only. True after this helper acknowledges its private launch record. */
+  readonly prepared?: Promise<boolean>;
   readonly exit: Promise<EdProcExit>;
 }
 /* What Ed.proc.run gives back: the exit, and all of the output and error. */
@@ -2428,8 +2432,8 @@ interface EdHostTree {
   mkdir(path: string): void;
 }
 type EdRegisterCancel = (cancel: () => void) => void;
-/* A child's events as its host delivers them: output and error text as they come, then its exit, once. */
-type EdHostProcHandler = (kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
+/* Only a held launch reports preparation: 'ready' is the positive receipt. Exit is always last. */
+type EdHostProcHandler = (kind: 'prepared' | 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
 /* An open directory owned by this process backend, never a Scheme value. */
 interface EdCheckedCwd { path: string; id: number; valid(): boolean; close(): void }
 type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: never } |
@@ -2438,6 +2442,7 @@ type EdEnvOptions = { quit?: boolean; cancel?: EdPromptCancel; checkedCwd?: neve
    through Ed.proc only (proc.ts), which refuses what this does not. spawn throws when the child cannot run. */
 interface EdHostProc {
   pinnedLaunches?: boolean;
+  supportsStartGate?: boolean;
   openCwd?(path: string | null): EdCheckedCwd;
   environment?(key: string): string | null | undefined;
   executable?(path: string): string | null;
@@ -3455,12 +3460,14 @@ interface EdNatives extends EdNativeFileDecoder {
      environment (null removes a name); past timeout ms it gets TERM, then KILL; past maxBytes of output and
      error it is killed; output that is not UTF-8 ends it with an error unless lossy; merge sends its error
      into its output. procWrite queues text for its input (false once that is closed); procKill signals its
-     process group (false when it is not running) */
+     still-owned process group (false when no longer owned). Linux/macOS clean the group on leader exit
+     even if descendants closed all pipes. Windows has no procSpawn/openCwd compilation backend. */
   procSpawn?(argv: string[], opts?: EdProcSpawnOptions): number;
   procOpenCwd?(path: string, canonical: string): number;
   procCwdValid?(id: number): boolean;
   procCloseCwd?(id: number): void;
   procPinsAvailable?(): boolean;
+  procStartGateAvailable?(): boolean;
   procPid?(id: number): number | null;
   procWrite?(id: number, text: string): boolean;
   procCloseStdin?(id: number): void;
@@ -3492,6 +3499,8 @@ type EdProcSignal = 'TERM' | 'KILL' | 'INT' | 'HUP' | 'QUIT' | 'STOP' | 'CONT' |
 interface EdProcSpawnOptions {
   cwd?: string;
   cwdHandle?: number;
+  startGate?: boolean;  // hold a checked compile until one write('go\n') followed by closeStdin()
+  waitGroup?: boolean;  // verify process-group cleanup before reporting exit
   pin?: { executable: string; cwd: string };
   env?: Record<string, string | null>;
   clearEnv?: boolean;
@@ -3508,6 +3517,7 @@ interface EdProcExit {
   code: number | null;
   signal: string | null;
   signalNumber?: number;
+  groupComplete?: boolean;  // requested waitGroup succeeded; false if cleanup could not be verified
   timedOut: boolean;
   truncated: boolean;
   stdoutComplete?: boolean;
@@ -3533,8 +3543,7 @@ interface EdNativeLoop {
   proc: EdNativeProcHandler;
   gui(json: string): void;
 }
-/* A child's output or error as it comes (text), then its exit, once (an EdProcExit). */
-type EdNativeProcHandler = (id: number, kind: 'out' | 'err' | 'exit', data: string | EdProcExit) => void;
+type EdNativeProcHandler = (id: number, ...event: Parameters<EdHostProcHandler>) => void;
 /* host-native.ts's module: the host, and the path helpers main.ts uses. */
 interface EdNativeHostModule {
   createHost(opts?: { storage?: EdHostStorage; dark?: boolean }): EdHost;

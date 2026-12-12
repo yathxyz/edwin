@@ -426,14 +426,14 @@ in
   # canonical project trust, missing direnv, loading note and timeout, cancellation through M-!, no secret
   # leakage in errors) and with the real one, whose
   # blocked .envrc does not run.
-  edwin-proc = suiteWith [ pkgs.direnv ] "proc" [ "proc.test.mts" ];
+  edwin-proc = suiteWith [ pkgs.direnv ] "proc" [ "proc.test.mts" "proc-gate.test.mts" ];
 
   # compile (src/compile.ts) in the headless runtime, with host.proc stood in by test/fake-proc.mts: output
   # streamed into *compilation*, the status line on exit, recompile with the same command and directory,
   # kill-compilation, the line cap, and no compilation in a web frame, with no host.proc or while the image replays;
   # the error places in each tool's log (test/fixtures/compile) fed to next-error as they come, and linear parse work;
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
-  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" ];
+  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" "compile-review.test.mts" "compile-diagnostic.test.mts" ];
 
   # Editing *grep* (src/compile.ts, grep-edit-mode) with a real rg over a throwaway tree: changed rows of three
   # files written back, a file changed since the search refused with nothing of it written, a drifted line, a

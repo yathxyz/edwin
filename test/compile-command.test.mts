@@ -43,7 +43,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked compilation command
     const text = source.text, name = source.name;
     L.evalText('(define old-compile-name generate-new-buffer-name)');
     L.set('generate-new-buffer-name', () => name);
-    try { await assert.rejects(cmd('compile', 'echo unrelated'), /fresh compilation/); }
+    try { await assert.rejects(cmd('compile', 'echo unrelated'), /fresh buffer/); }
     finally { L.evalText('(set! generate-new-buffer-name old-compile-name)'); }
     assert.equal(source.text, text); assert.equal(source.compile, undefined); assert.equal(report(), null);
   });
@@ -129,7 +129,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked compilation command
       proc.spawn = (args, opts, on) => {
         if (args[0] !== 'sh') return spawn(args, opts, on);
         out = s => on('out', s);
-        end = () => on('exit', { code: 0, signal: null, truncated: false, timedOut: false });
+        end = () => on('exit', { code: 0, signal: null, truncated: false, timedOut: false, groupComplete: true });
         return -31;
       };
       try {
@@ -151,10 +151,13 @@ for (const mode of ['direct', 'gen'] as const) test(`checked compilation command
     const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
     let reads = 0;
     files.readForVisit = async (p: string, _register: unknown, _coding: unknown, _known: unknown, guard: { revision: string }) => {
-      const stamp = files.stamp(p); reads++;
-      assert.equal(guard.revision, 'file:' + stamp);
-      started.resolve(); await finish.promise;
-      return { rope: new source.rope.constructor('first\nsecond\n'), format: { encoding: 'utf-8', eol: 'lf', bom: false, binary: false }, diskStamp: stamp };
+      const handle = await fs.promises.open(p, 'r'); reads++;
+      try {
+        const s = await handle.stat({ bigint: true }), stamp = `${s.dev}:${s.ino}:${s.mtimeNs}`, revision = 'file:' + stamp;
+        assert.equal(guard.revision, revision);
+        started.resolve(); await finish.promise;
+        return { rope: new source.rope.constructor(await handle.readFile('utf8')), format: { encoding: 'utf-8', eol: 'lf', bom: false, binary: false }, revision, diskStamp: stamp };
+      } finally { await handle.close(); }
     };
     try {
       await cmd('compile', "printf 'two.txt:2:1: error: second\\n'");

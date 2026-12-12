@@ -505,19 +505,16 @@ test('C-c C-c over many slow files bounds the writes per turn; *grep* is read-on
   assert.ok(!b.grepEdit && b.readOnly, 'read-only, the editing over');
 });
 
-test('rerunning a grep preserves unsaved rows in its old buffer', async () => {
+test('rerunning a grep refuses an output buffer with unsaved rows', async () => {
   tree(); await grep();
   const before = gbuf();
   await keys('C-c C-p');
   before.pt = before.text.indexOf('old needle one');
   Ed.insertText(before, 'unsaved edition: ');
   assert.equal(before.modified, true);
-  const oldText = before.text;
+  const oldText = before.text, calls = proc.calls.length;
   await keys('g r');
-  const end = Date.now() + 5000;
-  while (Ed.compile.grepping() && Date.now() < end) await new Promise(r => setTimeout(r, 10));
-  const newer = Ed.getBuffer('*grep*<2>');
-  assert.ok(newer && newer.readOnly && newer.text.includes('alpha.txt:2:5:old needle one'));
+  assert.match(E.echo, /owned|changed|output/i); assert.equal(proc.calls.length, calls);
   assert.equal(before.text, oldText);
   assert.equal(before.modified, true);
   assert.ok(before.grepEdit);

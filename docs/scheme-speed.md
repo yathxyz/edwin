@@ -1557,6 +1557,9 @@ doesn't wait for EOF. Scrolling uses the indexed buffer; stepping checked the
 real file stamps and visited different lines of an already-open source. Start
 and rerun require 64 lines from a **new PID**; interrupt requires its exit.
 These are 100×24 grid-model draws, not a native terminal or GPU measurement.
+These figures precede checked replacement and use a local test filesystem.
+They do not bound slow filesystems: diagnostic identity is sampled when a
+page is consumed, and metadata checks for distinct files can delay input.
 
 For comparison with the older benches, **forcing synchronous V8 optimization**
 (`--no-concurrent-recompilation`) produced the following results on the same

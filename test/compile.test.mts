@@ -14,6 +14,7 @@ import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc, ProcHandler } from './fake-proc.mts';
 import { assertCpuScaling } from './work-cost.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -44,7 +45,7 @@ async function controlledRun(start: () => Promise<Edwin>) {
     return {
       run,
       chunk: (s: string) => event('out', s),
-      finish: () => { event('exit', { code: 0, signal: null, timedOut: false, truncated: false }); return run.exit; },
+      finish: () => { event('exit', { code: 0, signal: null, timedOut: false, truncated: false, groupComplete: true }); return run.exit; },
     };
   } finally { proc.spawn = spawn; }
 }
@@ -186,11 +187,14 @@ test('a new compilation replaces a running one: the old child is killed and its 
   const old = await controlledRun(() => Ed.compile.start('old build', root));
   let killed: string | undefined;
   const kill = proc.kill;
-  proc.kill = (id, signal) => id === -1 ? (killed = signal, true) : kill(id, signal);
+  proc.kill = (id, signal) => {
+    if (id !== -1) return kill(id, signal);
+    killed = signal;
+    queueMicrotask(() => { old.chunk('OLD\n'); void old.finish(); });
+    return true;
+  };
   try { await (await Ed.compile.start('echo NEW', root)).exit; } finally { proc.kill = kill; }
   assert.equal(killed, 'KILL');
-  old.chunk('OLD\n');
-  await old.finish();
   assert.ok(text().includes('NEW')); assert.ok(!text().includes('OLD'));
   assert.equal(text().match(/^Compilation /gm)!.length, 2, 'one started line and one status line');
   assert.match(text(), STATUS('Compilation finished'));
@@ -694,7 +698,7 @@ test('M-s g reads the command, offering grep-command; rg searches the buffer\'s 
   const call = proc.calls[proc.calls.length - 1];
   assert.deepEqual(call.argv, ['sh', '-c', 'exec </dev/null\nexec "$@"', 'sh', 'rg', '--json', '--no-config', '--encoding=none', '-S', '--sort=path', 'needle']);
   assert.equal(call.opts.merge, false, 'only stdout carries JSON matches; stderr is displayed separately');
-  assert.equal(call.opts.cwd, G, 'the buffer\'s directory');
+  assert.ok(call.opts.cwdHandle); assert.equal(gbuf().compile.dir, G, 'the buffer\'s directory');
   const b = gbuf();
   assert.equal(b.mode, 'grep-mode'); assert.equal(b.readOnly, true);
   assert.equal(E.current.name, '*compile-scratch*', 'shown in another window, not selected');
@@ -771,7 +775,7 @@ test('M-s g from *grep* searches the directory that grep ran in, not the program
   try {
     const c = await Ed.compile.grep('rg -nSH --no-heading --column --sort=path needle src'); await c.exit;
   } finally { delete host.files; }
-  assert.equal(proc.calls[proc.calls.length - 1].opts.cwd, G);
+  assert.equal(gbuf().compile.dir, G);
   assert.deepEqual(errorList().map(r => r[0]), [`${G}/src/beta.rs`]);
 });
 
@@ -809,7 +813,7 @@ test('a grep and a compilation run side by side; g r, C-c C-k and killing the bu
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await keys('g r');
   await until(() => shellCallsSince(n).length > 0 && !Ed.compile.grepping() && /Grep finished/.test(gtext()), 'the grep again');
-  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[proc.calls[n - 1].argv, G]], 'one grep in the same directory');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwdHandle]), [[proc.calls[n - 1].argv, proc.calls[n - 1].opts.cwdHandle]], 'one grep in the same pinned directory');
   assert.equal(Ed.compile.running(), true);
   /* C-c C-k in *grep* interrupts the grep only. */
   scratch();
@@ -902,4 +906,152 @@ test('recompile starts once with several cursors; an explicitly replayed tool st
     await keys('C-g');
     L.call('kill-buffer', [b]);
   }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`auxiliary command ownership (${mode})`, async t => {
+  const { Ed: ed, L: l, EdHost: h } = freshFrame(mode), p = h.proc = fakeProc();
+  ed.boot({ host: h }); await ed.whenIdle();
+  const d = fs.mkdtempSync(path.join(root, 'aux-')), e = fs.mkdtempSync(path.join(root, 'other-'));
+  h.files = { cwd: root, resolve: (f: string) => path.resolve(root, f), exists: fs.existsSync };
+  const frame = (dir: string) => {
+    const b = ed.getBufferCreate(dir); b.file = path.join(dir, 'source.txt');
+    return ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  };
+  const a = frame(d), b = frame(e), source = a.sel.buffer;
+  const cmd = (name: string, ...args: unknown[]) => ed.callWithEditorIO(l.intern(name), args);
+  const select = (f: Edwin, buffer: Edwin) => { ed.selectFrame(f); ed.setWindowBuffer(buffer); };
+  const listFiles = (f: Edwin) => ed.withCommandFrame(f, () => Array.from(
+    l.evalText('(let ((s (next-error--state))) (vector-map car (vector-copy (vector-ref s 0) 0 (next-error--count s))))')));
+  const reports = () => p.calls.filter(c => c.argv[0] === 'sh');
+  t.after(() => { for (const id of p.running()) p.kill(id, 'KILL'); a.destroy(); b.destroy(); });
+
+  for (const kind of ['grep', 'async-shell-command']) {
+    const name = kind === 'grep' ? '*grep*' : '*Async Shell Command*';
+    await t.test(`${kind} refuses a replaced rerun directory`, async () => {
+      select(a, source);
+      await cmd(kind, 'pwd'); const out = ed.getBuffer(name);
+      await until(() => out.text.includes(' at ') && out.text.includes('duration '), 'original run finished');
+      select(a, out);
+      fs.renameSync(d, d + '-old'); fs.mkdirSync(d);
+      try {
+        const n = reports().length;
+        await assert.rejects(cmd('recompile'), /stale|changed|directory/i);
+        assert.equal(reports().length, n, 'no shell in the replacement directory');
+      } finally { fs.rmdirSync(d); fs.renameSync(d + '-old', d); }
+      await cmd('recompile');
+      await until(() => out.text.includes('duration '), 'valid rerun finished');
+      assert.equal(out.text.includes(d + '\n'), true); assert.equal(reports().at(-1)?.opts.cwdHandle, reports().at(-2)?.opts.cwdHandle);
+    });
+    for (const action of ['kill-compilation', 'recompile']) await t.test(`${kind} ${action} requires the unchanged output`, async () => {
+      select(a, source); await cmd(kind, 'exec sleep 20');
+      const out = ed.getBuffer(name), original = out.mode, id = reports().at(-1)!.id;
+      select(a, out); out.mode = 'fundamental-mode';
+      try {
+        const n = reports().length;
+        await assert.rejects(cmd(action), /owned|output|changed/i);
+        assert.ok(p.running().includes(id)); assert.equal(reports().length, n);
+      } finally { out.mode = original; p.kill(id, 'KILL'); }
+    });
+    for (const [field, changed] of [['command', 'echo unrelated'], ['dir', e]]) await t.test(`${kind} rechecks its ${field} after awaiting the environment`, async () => {
+      select(a, source); await cmd(kind, 'pwd'); const out = ed.getBuffer(name);
+      await until(() => out.text.includes('duration '), 'original run finished');
+      select(a, out);
+      const saved = out.compile[field], original = ed.proc.envFor, ready = Promise.withResolvers<void>(), env = Promise.withResolvers<{}>();
+      ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+      try {
+        const n = reports().length, start = cmd('recompile'); await Promise.race([ready.promise, start]);
+        out.compile[field] = changed; env.resolve({});
+        await assert.rejects(start, /owned|output|changed/i); assert.equal(reports().length, n);
+      } finally { env.resolve({}); ed.proc.envFor = original; out.compile[field] = saved; }
+    });
+  }
+  await t.test('native regrep cannot borrow a repurposed or another frame’s output', async () => {
+    select(a, source); const r = await ed.compile.grep('pwd', d); await r.exit;
+    for (const frame of [b, a]) {
+      select(frame, r.buffer);
+      const n = reports().length;
+      if (frame === a) r.buffer.readOnly = false;
+      try { await assert.rejects(ed.compile.regrep(), /owned|output|changed/i); assert.equal(reports().length, n); }
+      finally { r.buffer.readOnly = true; }
+    }
+  });
+  await t.test('a pending rerun cannot reuse a window rebound away and back to the same output', async () => {
+    select(a, source); const r = await ed.compile.grep('pwd', d); await r.exit; select(a, r.buffer);
+    const original = ed.proc.envFor, ready = Promise.withResolvers<void>(), env = Promise.withResolvers<{}>();
+    ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+    try {
+      const n = reports().length, start = ed.compile.regrep(); await Promise.race([ready.promise, start]);
+      ed.setWindowBuffer(source); ed.setWindowBuffer(r.buffer); env.resolve({});
+      await assert.rejects(start, /owned|output|changed/i); assert.equal(reports().length, n);
+    } finally { env.resolve({}); ed.proc.envFor = original; }
+  });
+  await t.test('deferred recompile cannot borrow the output selected later in the same Scheme form', async () => {
+    select(a, source); await cmd('async-shell-command', 'printf original-shell');
+    const shell = ed.getBuffer('*Async Shell Command*');
+    await until(() => shell.text.includes('duration '), 'shell finished');
+    const grep = await ed.compile.grep('pwd', d); await grep.exit; select(a, grep.buffer);
+    const n = reports().length;
+    l.evalText('(begin (recompile) (switch-to-buffer "*Async Shell Command*"))');
+    await new Promise<void>(resolve => ed.deferCommand(resolve));
+    assert.equal(ed.E.current, shell); assert.equal(reports().length, n);
+  });
+  await t.test('an issued excerpt refresh cannot enter a replacement directory after the output was killed', async () => {
+    select(a, source); fs.writeFileSync(path.join(d, 'match.txt'), 'needle\n');
+    const r = await ed.compile.grep('rg -F needle match.txt', d); await r.exit;
+    const token = l.call('%grep-excerpt-search', [r.buffer]); l.call('kill-buffer', [r.buffer]);
+    fs.renameSync(d, d + '-old'); fs.mkdirSync(d);
+    try {
+      const n = reports().length;
+      await assert.rejects(cmd('%grep-excerpt-refresh', token), /stale|changed|directory/i);
+      assert.equal(reports().length, n, 'no shell in the replacement directory');
+    } finally { fs.rmdirSync(d); fs.renameSync(d + '-old', d); }
+  });
+  await t.test('a confirmed repeat cannot act on a different run installed in the same window and buffer', async () => {
+    select(a, source);
+    const first = await ed.compile.grep('exec sleep 20', d); select(a, first.buffer);
+    const ready = Promise.withResolvers<void>(), answer = Promise.withResolvers<boolean>(), ask = ed.yesOrNo;
+    ed.yesOrNo = () => { ready.resolve(); return answer.promise; };
+    try {
+      const repeat = ed.callInteractively(l.intern('recompile')); await Promise.race([ready.promise, repeat]);
+      const next = await ed.compile.grep('echo other; exec sleep 20', d);
+      const n = reports().length, id = reports().at(-1)!.id;
+      answer.resolve(true);
+      await assert.rejects(repeat, /owned|output|changed|stale/i);
+      assert.ok(p.running().includes(id)); assert.equal(reports().length, n);
+      next.kill('KILL'); await next.exit;
+    } finally {
+      answer.resolve(false); ed.yesOrNo = ask;
+      for (const id of p.running()) p.kill(id, 'KILL');
+      await until(() => !ed.compile.grepping(), 'pending search stopped');
+    }
+  });
+  for (const phase of ['command prompt', 'environment', 'output timer']) await t.test(`grep stays in the initiating frame across its ${phase}`, async () => {
+    ed.selectFrame(b); ed.deleteOtherWindows(); ed.setWindowBuffer(ed.getBuffer(e));
+    l.evalText(`(next-error-set-list! '(("keep-B" 1)))`); b.echo = 'untouched';
+    select(a, source); ed.deleteOtherWindows(); l.evalText(`(next-error-set-list! '(("replace-A" 1)))`);
+    const ready = Promise.withResolvers<void>(), input = Promise.withResolvers<string>(), env = Promise.withResolvers<{}>();
+    const read = ed.readMini, envFor = ed.proc.envFor, spawn = p.spawn;
+    const command = 'grep delayed', events: ProcHandler[] = [];
+    ed.readMini = () => { ready.resolve(); return input.promise; };
+    if (phase === 'environment') ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+    p.spawn = (args, opts, on) => {
+      if (args[0] !== 'sh') return spawn(args, opts, on);
+      events.push(on); return -88;
+    };
+    try {
+      const start = phase === 'command prompt' ? ed.callInteractively(l.intern('grep')) : cmd('grep', command);
+      if (phase === 'output timer') await start; else await ready.promise;
+      ed.selectFrame(b); input.resolve(command); env.resolve({}); await start;
+      assert.equal(events.length, 1);
+      events[0]('out', 'source.txt:1:timer\n');
+      const out = ed.getBuffer('*grep*'); await until(() => out.text.includes('source.txt:1:timer\n'), 'timer flush');
+      events[0]('out', 'last.txt:2:exit'); events[0]('exit', { code: 0, signal: null, timedOut: false, truncated: false });
+      await until(() => out.text.includes('duration '), 'final flush');
+      assert.deepEqual(listFiles(a), [path.join(d, 'source.txt'), path.join(d, 'last.txt')]);
+      assert.deepEqual(listFiles(b), ['keep-B']);
+      assert.equal(ed.E.frame, b); assert.equal(b.echo, 'untouched');
+      assert.ok(ed.withCommandFrame(a, () => ed.windowList().some((w: Edwin) => w.buffer === out)));
+      assert.ok(ed.windowList().every((w: Edwin) => w.buffer !== out));
+    } finally { ed.readMini = read; ed.proc.envFor = envFor; p.spawn = spawn; env.resolve({}); input.resolve(command); }
+  });
 });

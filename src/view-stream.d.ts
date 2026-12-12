@@ -29,6 +29,7 @@ interface EdApi {
     tie(stream: SchemeValue, buffer: EdBuffer): void;
     next(stream: SchemeValue, limit: SchemeValue, ms: SchemeValue): Promise<[EdViewRow[], SchemeForeign | false]>;
     release(stream: SchemeValue): void;
+    releaseSource(source: EdViewSource): void;
     retire(buffer: EdBuffer): void;
     close(stream: SchemeValue): false;
     shutdown(): void;

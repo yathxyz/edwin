@@ -248,9 +248,11 @@ Output data is `#("output" text newline?)`; fragments can be shorter than
 a line. A slow reader receives `#("gap" discarded-UTF-16-units)` if the
 bounded queue overflows. The last row reports `"exit"`, code or `#f`, signal
 or `#f`, timeout, truncation, stdout completeness and error text or `#f`.
-The interactive compilation consumer requests a launch acknowledgement before
-publishing its output buffer. It then pulls in the background, including while
-the user scrolls. Rerun uses the original checked directory handle.
+The interactive consumer preflights its output and parks its page reader
+before it can retire a compilation. A replacement command and its environment
+cannot execute until the old process group is confirmed stopped. Its handle
+belongs to that exact request. Scrolling does not stop or drain the job.
+Rerun uses the original checked directory handle.
 
 The read-only `#(history)` request accepts the current widened source buffer.
 It reads retained **undo tree metadata**, not version text or the journal.
@@ -271,6 +273,9 @@ is not permission to restore. Writer filtering requires owner support.
 An attached frame negotiates `historyReadCancel` before inspecting a journal.
 During replay or a pending write, closing a stream interrupts only its own
 inspection, not the writer or a read on another frame or connection.
+A shared journal restore separately requires `historyRestoreCancel`. Before
+apply, quitting leaves source and journal unchanged. Once apply has started,
+the frame reports the write's outcome even if the user pressed `C-g`.
 `#(jobs anchor)` takes `#f` or a positive job id in the selected frame's
 public catalogue. It starts at the anchor if retained, otherwise the first
 row. An anchor cannot select an owner or authorize an output read or cancel.

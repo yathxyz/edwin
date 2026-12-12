@@ -1231,6 +1231,48 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn terminal_input_is_delivered_while_compile_offer_is_pending() {
+        use crate::proc;
+        use std::os::fd::OwnedFd;
+        let _guard = proc::tests::serial();
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let cwd = proc::open_cwd(&dir, &dir).unwrap();
+        let job = proc::spawn(proc::Spec {
+            argv: ["sh", "-c", ":"].map(Into::into).into(),
+            cwd_handle: Some(cwd), start_gate: true, merge: true, lossy: true, wait_group: true,
+            ..proc::Spec::default()
+        }).unwrap();
+        proc::close_cwd(cwd);
+        // No poll yet: even an immediately scheduled helper has not received its offer.
+        // Freeze it so this wait cannot succeed merely because the startup was fast.
+        assert!(proc::kill(job, libc::SIGSTOP));
+        let early = proc::write(job, b"go\n").unwrap();
+        let (input, mut keys) = std::io::pipe().unwrap();
+        ST.with_borrow_mut(|s| s.tty = Some(Tty {
+            file: OwnedFd::from(input).into(), raw: true,
+            // SAFETY: this test descriptor is a pipe; these settings are never applied.
+            saved: unsafe { std::mem::zeroed() },
+        }));
+        keys.write_all(b"q").unwrap();
+        let turn = wait(100);
+        ST.with_borrow_mut(|s| s.tty = None);
+        assert!(proc::kill(job, libc::SIGKILL));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let exit = loop {
+            assert!(std::time::Instant::now() < end, "cancelled gate was not reaped");
+            if let Some(exit) = wait(100).procs.into_iter().find_map(|e| match e {
+                proc::Event::Exit(i, x) if i == job => Some(x), _ => None,
+            }) { break exit }
+        };
+        assert_eq!(turn.input.as_deref(), Some(OsStr::new("q")));
+        assert!(!turn.procs.iter().any(|e| matches!(e, proc::Event::Prepared(i, _) if *i == job)),
+            "input was held until the stopped helper's handshake timed out");
+        assert!(!early, "spawn awaited the ACK or admitted approval before it");
+        assert_eq!(exit.group_complete, Some(true));
+    }
+
     #[test]
     fn copied_localtime_must_match_the_named_zone() {
         let root = std::env::temp_dir().join(format!("edwin-copied-zone-{}", std::process::id()));

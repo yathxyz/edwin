@@ -10,6 +10,7 @@
   writeShellScript,
   nodejs,
   python3,
+  perl,
   tzdata,
   git,
   curl,
@@ -265,6 +266,7 @@ rustPlatform.buildRustPackage {
   preCheck = ''
     export HOME=$TMPDIR
     export TZDIR=${tzdata}/share/zoneinfo
+    export EDWIN_TEST_PERL=${lib.getExe perl}
     # The tree-sitter tests (native/src/syntax.rs) load the grammar bundle; the binary under test has no share/.
     export EDWIN_TEST_GRAMMARS=${grammars}
     export EDWIN_TEST_MODULE_DIR="$TMPDIR/edwin-test-modules"

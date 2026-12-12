@@ -384,14 +384,15 @@ function deferredStorage(): EdHostStorage & { flush(): void; open(file: string):
 /* ---------- child processes: the natives of native/src/proc.rs, for Ed.proc (src/proc.ts) ----------
    Each child's events go to the function its spawn was given, the exit last. */
 const children = new Map<number, EdHostProcHandler>();
-function deliver(id: number, kind: 'out' | 'err' | 'exit', data: string | EdProcExit) {
+const deliver: EdNativeProcHandler = (id, kind, data) => {
   const on = children.get(id);
   if (!on) return;
   if (kind === 'exit') children.delete(id);
   on(kind, data);
-}
+};
 const proc: EdHostProc = {
   pinnedLaunches: N.procPinsAvailable?.() === true,
+  supportsStartGate: N.procStartGateAvailable?.() === true,
   ...(N.procOpenCwd && N.procCwdValid && N.procCloseCwd ? { openCwd(name: string | null): EdCheckedCwd {
     const path = resolve(name ?? CWD), real = N.realpath(path);
     if (!real) throw new Error('Cannot resolve compile directory');

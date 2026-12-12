@@ -145,6 +145,7 @@ Ed.sync?.on('state', state => {
 });
 Ed.viewStreams = { owner, open, next, close, shutdown, check: v => cursor(token(v)).source,
   retire: b => disposeMatching(c => c.owner === b || c.buffer === b),
+  releaseSource: source => disposeMatching(c => c.source === source),
   tie: (v, b) => {
     const c = cursor(token(v));
     if (c.buffer && c.buffer !== b) refuse('Cannot transfer a view stream to another buffer');

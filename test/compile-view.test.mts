@@ -263,3 +263,38 @@ for (const mode of ['direct', 'gen'] as const) test(`native compilation view (${
     } finally { proc.spawn = spawn; proc.kill = kill; }
   });
 });
+
+for (const mode of ['direct', 'gen'] as const) test(`interrupt a redirected build group only once (${mode})`, async () => {
+  const { Ed, EdHost: host } = freshFrame(mode), proc = host.proc = fakeProc();
+  Ed.boot({ host }); await Ed.whenIdle();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ed-build-int-')), peerOut = Promise.withResolvers<string>();
+  const other = Ed.proc.spawn(['sh', '-c', 'echo $$; exec sleep 15'], { onOut: peerOut.resolve });
+  const kill = proc.kill, signals: string[] = [];
+  try {
+    const peer = Number(await peerOut.promise);
+    for (const shell of ['exit 23', ':']) {
+      const pidFile = path.join(dir, 'pid');
+      const run = await Ed.compile.start(`trap '' INT; sleep 15 </dev/null >/dev/null 2>&1 & ` +
+        `trap '${shell}' INT; echo $! > pid; while :; do wait; done`, dir);
+      const deadline = Date.now() + 3000;
+      while (!fs.existsSync(pidFile) || !fs.readFileSync(pidFile, 'ascii').trim()) {
+        assert.ok(Date.now() < deadline, 'waiting for redirected descendant'); await delay(5);
+      }
+      const descendant = Number(fs.readFileSync(pidFile, 'ascii')); fs.unlinkSync(pidFile);
+      signals.length = 0;
+      proc.kill = (id, sig) => { if (sig) signals.push(sig); return kill(id, sig); };
+      assert.equal(run.kill('INT'), true); run.kill('INT');
+      const exit = await run.exit;
+      assert.deepEqual(signals, shell === ':' ? ['INT', 'KILL'] : ['INT']);
+      if (shell !== ':') assert.equal(exit.code, 23);
+      assert.equal(exit.groupComplete, true);
+      assert.equal(running(descendant), false, 'exit is the group barrier, not just shell exit or EOF');
+      assert.ok(running(peer), 'the independent group is untouched');
+      assert.equal(run.kill('KILL'), false);
+    }
+  } finally {
+    proc.kill = kill;
+    for (const id of proc.running()) proc.kill(id, 'KILL');
+    await other.exit; Ed.viewStreams.shutdown(); fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
