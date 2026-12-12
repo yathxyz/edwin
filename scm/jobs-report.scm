@@ -19,6 +19,7 @@
         (string-append (cond (count (if total (format "  ~a/~a" count total) (format "  ~a" count)))
                              (fraction (format "  ~a%" (floor (+ 0.5 (* fraction 100))))) (else ""))
                        (if msg (string-append (if (or count fraction) " " "  ") msg) "")))))
+;; Publication verifies the leading "ID  NAME  [" against the issued job.
 (define (jobs--line row)
   (let* ((d (vector-ref row 2)) (owner (vector-ref d 3)) (remote? (vector-ref d 4))
          (name (vector-ref owner 1)))

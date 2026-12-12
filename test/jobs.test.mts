@@ -23,7 +23,7 @@ async function jobFeed(t: TestContext, daemonJobs: EdJobs) {
   let subscribe!: (c: Client) => void;
   const server = {
     Ed: { jobs: daemonJobs },
-    buffers: { ofEd: () => null },
+    buffers: { ofEd: () => null, on: () => () => {} },
     onDisconnect() {},
     onMessage(_type: string, receive: typeof subscribe) { subscribe = receive; },
     defineCommand() {},
@@ -337,7 +337,7 @@ test('bounded job snapshots deliver terminal updates to frames that saw the runn
 test('daemon output is bounded before transport and explicit actions exclude private jobs', async t => {
   const actions = new Map<string, (client: Client, args: unknown[]) => { value: unknown }>();
   const server = {
-    Ed: { jobs }, buffers: { byId: new Map() }, onDisconnect() {}, onMessage() {},
+    Ed: { jobs }, buffers: { on: () => () => {} }, onDisconnect() {}, onMessage() {},
     defineCommand(name: string, fn: (client: Client, args: unknown[]) => { value: unknown }) { actions.set(name, fn); },
   } as unknown as Server;
   await installEditorJobs(server); t.after(() => stopEditorJobs(server));

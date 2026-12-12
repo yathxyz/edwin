@@ -37,9 +37,9 @@ function projectKey(path: string) {
   const file = Ed.hooks.remoteFiles?.isPath(path) ? path : Ed.host.files?.resolve(path) ?? path;
   return file.replace(/[/\\]+$/, '') || '/';
 }
-const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ');
-function publish() {
-  jobsRevision++;
+const singleLine = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ');
+function publish(catalogue = true) {
+  if (catalogue) { jobsRevision++; wakeReports(); }
   for (const fn of listeners) try { fn(); } catch (e) { Ed.reportError(e); }
 }
 function prune(now: number) {
@@ -144,7 +144,7 @@ class Job<T> implements EdJob<T> {
       write(text) {
         if (job.state !== 'running' || !text) return;
         job.output = (job.output + text.slice(-OUTPUT_LIMIT)).slice(-OUTPUT_LIMIT);
-        if (job.listed) publish();
+        if (job.listed) publish(false); // Output is observable, but no jobs row contains it.
       },
     };
     this.workFinished = Promise.resolve().then(async () => {
@@ -229,9 +229,12 @@ class RemoteJob implements EdJob<undefined> {
   }
   corresponds(row: EdJobWire) {
     const old = this.row, a = old.owner, b = row.owner;
+    // A file move changes its buffer id, not its incarnation. Without that
+    // proof from an older peer, only accept the original buffer id.
     return old.name === row.name && old.kind === row.kind && old.foreground === row.foreground &&
       (old.state === 'running' || old.state === row.state) &&
-      (a === b || (a !== null && b !== null && typeof a === 'object' && typeof b === 'object' && a.buffer === b.buffer));
+      (a === b || (a !== null && b !== null && typeof a === 'object' && typeof b === 'object' &&
+        a.incarnation === b.incarnation && (a.buffer === b.buffer || typeof a.incarnation === 'string' && a.incarnation.length > 0)));
   }
   update(row: EdJobWire) {
     this.row = row;
@@ -516,6 +519,7 @@ D('%jobs-listed?', 'STREAM ID', 'Whether the public anchor still exists in this 
   const src = Ed.viewStreams.check(s);
   return src instanceof JobsSource && src.owner === frame() && typeof id === 'number' && !!listedJob(id);
 });
+const boundedLine = (s: SchemeValue): s is string => typeof s === 'string' && s.length <= 1024 && s === singleLine(s);
 D('%jobs-publish!', 'STREAM ROWS HEADER LINES SHOW?', 'Install one bounded, checked page with its immutable line identities.', ([s, rows, header, lines, show]: SchemeValue[]) => {
   const src = Ed.viewStreams.check(s);
   if (!(src instanceof JobsSource) || !src.receipts || src.owner !== frame() || src.prior !== currentReport() || src.version !== src.prior?.version)
@@ -524,12 +528,15 @@ D('%jobs-publish!', 'STREAM ROWS HEADER LINES SHOW?', 'Install one bounded, chec
       !src.prior || !Ed.windowList().some(w => w.buffer === src.prior!.buffer)) return signal('user-error', 'Jobs report window changed');
   if (show && E.sel?.dedicated && E.sel.buffer !== src.prior?.buffer) return signal('dedicated-window', 'Cannot rebind a dedicated window');
   if (!Array.isArray(rows) || rows.length > 16 || !Array.isArray(lines) || rows.length !== lines.length ||
-      [header, ...lines].some(x => typeof x !== 'string' || x.length > 1024 || /[\r\n]/.test(x)))
+      !boundedLine(header) || !lines.every(boundedLine))
     return signal('user-error', 'Expected one bounded jobs line per row');
-  const slots = rows.map(row => {
+  const slots = rows.map((row, i) => {
     if (!Array.isArray(row)) return signal('user-error', 'Not an issued job row');
     const j = src.receipts!.get(row as EdViewRow);
     if (!j || row[0] !== j.id || row[1] !== src.revision) return signal('user-error', 'Not an issued job row');
+    // Both the formatted string and the row's data vector went through Scheme.
+    // Only the receipt identifies the job whose name and id this line may show.
+    if (!lines[i].startsWith(`${j.id}  ${reportLabel(j.name)}  [`)) return signal('user-error', 'Job label does not match the issued row');
     return j;
   });
   const r: Report = src.prior ? checked(src.prior) : { frame: frame(), buffer: newBuffer('*Jobs*'), version: 0, revision: 0, slots: [] };
@@ -565,12 +572,12 @@ function wake(r: Report, elapsed = false) {
     if (r.dirty && !r.reading) wake(r);
   });
 }
-jobs.subscribe(() => {
+function wakeReports() {
   for (const ref of watching) {
     const r = ref.deref();
     if (!r || !liveReport(r)) watching.delete(ref); else wake(r);
   }
-});
+}
 D('%jobs-wake!', 'BUFFER', 'Deliver a coalesced catalogue or timer notification to its original frame.', ([b]: SchemeValue[]) => {
   const r = b instanceof Ed.Buffer && byBuffer.get(b);
   if (r) wake(r);

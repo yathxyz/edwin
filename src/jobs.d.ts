@@ -8,7 +8,7 @@ interface EdJobWire {
   name: string;
   state: EdJobState;
   kind: EdJobKind;
-  owner: string | { buffer: string; name: string } | null;
+  owner: string | { buffer: string; name: string; incarnation?: string } | null;
   foreground: boolean;
   elapsed: number;
   progress: EdJobProgress | null;

@@ -120,4 +120,71 @@ for (const mode of ['direct', 'gen'] as const) test(`an output read keeps its fr
   Ed.jobs.syncPeer([{ ...row, name: 'reused by B' }], peer);
   assert.throws(() => L.call('%jobs-cancel!', [pin]));
   await assert.rejects(L.call('job-output', [original]), /no longer/);
+
+  // An owner path may be reused too. Incarnation-aware peers distinguish that
+  // replacement; legacy peers cannot prove a rename to a different path.
+  for (const [before, after] of [
+    [{ buffer: 'notes', name: 'notes', incarnation: 'original' }, { buffer: 'notes', name: 'notes', incarnation: 'replacement' }],
+    [{ buffer: 'notes', name: 'notes' }, { buffer: 'other', name: 'other' }],
+  ]) {
+    Ed.jobs.syncPeer([{ ...row, owner: before }], peer);
+    const old = Ed.jobs.list()[0];
+    Ed.jobs.syncPeer([{ ...row, owner: after }], peer);
+    await assert.rejects(L.call('job-output', [old]), /no longer/);
+  }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`jobs publication binds visible labels (${mode})`, async t => {
+  const { Ed, EdHost, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const hold = Promise.withResolvers<void>();
+  const first = Ed.jobs.start({ name: 'Morning\nnotes' }, () => hold.promise);
+  Ed.jobs.start({ name: 'Evening notes' }, () => hold.promise);
+  const privateJob = Ed.jobs.start({ name: 'Private notes', private: true }, () => hold.promise);
+  const call = (name: string) => Ed.callWithEditorIO(L.intern(name), []);
+  const report = await call('list-jobs');
+  t.after(() => { L.call('jobs-quit', []); hold.resolve(); });
+  assert.match(report.text.split('\n')[2], new RegExp(`^${first.id}  Morning notes  `));
+  assert.doesNotMatch(report.text, /Private notes/);
+  L.evalText('(define original-job-line jobs--line)');
+  for (const [label, body] of [
+    ['exchanged lines', `(original-job-line (vector-ref jobs--rows (if (= (vector-ref row 0) ${first.id}) 1 0)))`],
+    ['substituted name', '(begin (vector-set! (vector-ref row 2) 0 "Private notes") (original-job-line row))'],
+    ['line separator', '(string-append (original-job-line row) "\u2028Evening notes")'],
+    ['direction override', '(string-append (original-job-line row) "\u202eEvening notes")'],
+  ]) await t.test(label, async () => {
+    const before = [report.text, report.ver, report.pt];
+    L.evalText(`(set! jobs--line (lambda (row) ${body}))`);
+    try {
+      await assert.rejects(call('jobs-refresh'), { kind: 'user-error' });
+      assert.deepEqual([report.text, report.ver, report.pt], before, 'a refused label leaves the old page selected');
+      assert.equal(first.state, 'running'); assert.equal(privateJob.state, 'running');
+    } finally { L.evalText('(set! jobs--line original-job-line)'); }
+  });
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`list-jobs publishes across output-only writes (${mode})`, async t => {
+  const { Ed, EdHost, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const hold = Promise.withResolvers<void>(), writer = Promise.withResolvers<EdJobContext>();
+  Ed.jobs.start({ name: 'Writer' }, (ctx: EdJobContext) => { writer.resolve(ctx); return hold.promise; });
+  for (let i = 1; i <= 16; ++i) Ed.jobs.start({ name: `Reader ${i};` }, () => hold.promise);
+  t.after(() => hold.resolve());
+  const ctx = await writer.promise, factory = Ed.jobsView;
+  let pulls = 0;
+  Ed.jobsView = (...args: unknown[]) => {
+    const source = factory(...args), read = source.read.bind(source);
+    source.read = (...budget: unknown[]) => {
+      if (++pulls === 2) ctx.write('second pull output');
+      return read(...budget);
+    };
+    return source;
+  };
+  const call = (name: string) => Ed.callWithEditorIO(L.intern(name), []);
+  const report = await call('list-jobs');
+  assert.ok(pulls >= 2); assert.match(report.text, /Reader 15;/);
+  assert.doesNotMatch(report.text, /Reader 16;|second pull output/);
+  const output = await call('jobs-show-output');
+  assert.match(output.text, /Writer \(running\)\n\nsecond pull output/);
+  Ed.setWindowBuffer(report); L.call('jobs-quit', []);
 });

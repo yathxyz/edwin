@@ -23,7 +23,7 @@ export async function install(server: Server) {
         id: job.id, name: job.name.slice(0, 256), state: job.state, kind: job.kind, progress: job.progress,
         foreground: job.foreground,
         elapsed: (job.finishedAt ?? now) - job.startedAt,
-        owner: b ? { buffer: b.id, name: b.name.slice(0, 256) } : typeof job.owner === 'string' ? job.owner.slice(0, 512) : null,
+        owner: b ? { buffer: b.id, name: b.name.slice(0, 256), incarnation: b.incarnation } : typeof job.owner === 'string' ? job.owner.slice(0, 512) : null,
         error: job.state === 'failed' && job.error ? String(job.error instanceof Error ? job.error.message : job.error).slice(0, 1024) : undefined,
         placeholder: target && pos !== undefined && Number.isSafeInteger(pos) ? { buffer: target.id, ver: target.ver, pos } : undefined,
       };
@@ -54,10 +54,11 @@ export async function install(server: Server) {
     const next = snapshot();
     for (const [c, last] of clients) send(c, next, last);
   }
-  const stop = jobs.subscribe(() => {
+  function changed() {
     if (clients.size && !timer) timer = setTimeout(flush, 125);
-  });
-  unsubscribers.set(server, () => { stop(); clearTimeout(timer); clients.clear(); });
+  }
+  const stop = jobs.subscribe(changed), stopRenames = server.buffers.on('renamed', changed);
+  unsubscribers.set(server, () => { stop(); stopRenames(); clearTimeout(timer); clients.clear(); });
   server.onDisconnect(c => { clients.delete(c); if (!clients.size) { clearTimeout(timer); timer = undefined; } });
   server.onMessage('editor-jobs-subscribe', c => {
     if (!eligible(c)) return;
