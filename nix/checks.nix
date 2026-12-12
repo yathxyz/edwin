@@ -113,6 +113,8 @@ let
         export EDWIN_LSP_BODY_PYRIGHT=${lib.getExe' pkgs.pyright "pyright-langserver"}
         export EDWIN_LSP_BODY_TYPESCRIPT=${lib.getExe pkgs.typescript-language-server}
         node --test ${edwin}/edwin/test/lsp-body*.test.mts ${edwin}/edwin/test/lsp-xref.test.mts
+        node --test ${edwin}/edwin/test/document-range-transaction.test.mts ${edwin}/edwin/test/lsp-write-*.test.mts \
+          ${edwin}/edwin/test/lsp-{action-consent,file-authority}.test.mts
         node --test --test-concurrency=1 ${edwin}/edwin/test/lsp-{eldoc,symbols,diagnostics}.test.mts
         node --test --test-name-pattern='fenced' ${edwin}/edwin/test/lsp-docs.test.mts
         node --test --test-name-pattern='dynamic registration refuses' ${edwin}/edwin/test/lsp-watched-files.test.mts
@@ -540,6 +542,7 @@ in
       ''
         export HOME=$TMPDIR NODE_PATH=${devDeps}/node_modules EDWIN_LSP_REAL=${lib.getExe pkgs.nil} EDWIN_LSP_SERVERS=1
         node --test ${edwin}/edwin/test/lsp-rpc.test.mts ${edwin}/edwin/test/lsp.test.mts ${edwin}/edwin/test/lsp-docs.test.mts ${edwin}/edwin/test/lsp-eldoc.test.mts ${edwin}/edwin/test/lsp-diagnostics.test.mts ${edwin}/edwin/test/lsp-rename.test.mts ${edwin}/edwin/test/lsp-completion.test.mts ${edwin}/edwin/test/lsp-code-actions.test.mts ${edwin}/edwin/test/lsp-symbols.test.mts ${edwin}/edwin/test/lsp-servers.test.mts ${edwin}/edwin/test/lsp-watched-files.test.mts ${edwin}/edwin/test/lsp-direnv.test.mts
+        EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/lsp-{rename,code-actions}.test.mts
         touch $out
       '';
 

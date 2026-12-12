@@ -277,6 +277,23 @@ class Rope {
     while (need-- > 0) k = s.indexOf('\n', k + 1);
     return this.off[lo] + k + 1;
   }
+  /* Undo one attempted splice, even if it threw after changing a chunk
+     table. Splice may coalesce either neighbour; everything outside those
+     chunks stays put. Multiple checkpoints must be restored in reverse. */
+  spliceCheckpoint(pos: number, del: number) {
+    const n = this.ch.length, first = this.find(pos);
+    const a = Math.max(0, first - 1), end = Math.min(n, (del ? this.find(pos + del - 1) : first) + 2);
+    const ch = this.ch.slice(a, end), nl = this.nl.slice(a, end), cr = this.cr.slice(a, end);
+    const keep = n - (end - a), { len, flat } = this;
+    return () => {
+      this.ch.splice(a, this.ch.length - keep, ...ch);
+      this.nl.splice(a, this.nl.length - keep, ...nl);
+      this.cr.splice(a, this.cr.length - keep, ...cr);
+      this.len = len; this.flat = flat; this.ci = 0;
+      const dirty = Math.max(0, a - 1);
+      this.dirty = this.dirty < 0 ? dirty : Math.min(this.dirty, dirty);
+    };
+  }
   /* Replace DEL characters at POS with INS; return the removed text. */
   splice(pos: number, del: number, ins: string) {
     const n = this.len;

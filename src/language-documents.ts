@@ -1,4 +1,4 @@
-/* The Scheme read boundary. Transport data and page cursors never enter Scheme as writable authority. */
+/* The Scheme document boundary. Transport data and page cursors never enter Scheme as writable authority. */
 (function () {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L;
@@ -25,6 +25,7 @@ function asDocument(value: SchemeValue) {
 const retired = Symbol('language task cancelled');
 class Task {
   stopped = false;
+  live = () => !this.stopped;
   pages?: WeakMap<Cursor, Stream>;
   private stops = new Set<() => void>();
   __print() { return '#<language-task>'; }
@@ -35,10 +36,10 @@ class Task {
     if (this.stopped) stop(); else this.stops.add(stop);
   });
 }
-L.D('%language-task', '', 'Create a cancellation owner for a background language read.', (args: SchemeValue[]) => {
+L.D('%language-task', '', 'Create a cancellation owner for language requests and their replies.', (args: SchemeValue[]) => {
   arity('%language-task', args, 0); return new Task();
 });
-L.D('%language-cancel!', 'TASK', 'Retire TASK and cancel its scheduled page or RPC.', (args: SchemeValue[]) => {
+L.D('%language-cancel!', 'TASK', 'Retire TASK, its page cursors and uncommitted plans, and cancel any wait.', (args: SchemeValue[]) => {
   arity('%language-cancel!', args, 1);
   if (!(args[0] instanceof Task)) return L.signal('wrong-type-argument', 'Expected a language task');
   args[0].cancel(); return false;
@@ -80,6 +81,14 @@ L.D('document-ref', 'TARGET [POSITION]', 'Pin an attached language document at a
     typeof pos === 'number' && Number.isSafeInteger(pos) ? pos - 1 : null;
   if (p === null || !Number.isSafeInteger(p)) return L.signal('args-out-of-range', 'Expected a position in the target buffer');
   return new DocumentRef(Ed.lsp.documentAt(b, p));
+});
+L.D('document-edits-apply!', 'DOCUMENTS PLANS', 'Apply sorted #(BEG END TEXT) plans to pinned documents as one checked transaction. Return #(EDITS FILES); never save.', (args: SchemeValue[]) => {
+  arity('document-edits-apply!', args, 2);
+  const [documents, plans] = args;
+  if (!Array.isArray(documents) || !Array.isArray(plans) || documents.length !== plans.length)
+    return L.signal('wrong-type-argument', 'Expected parallel vectors of documents and edit plans');
+  if (documents.length > 1000) return L.signal('args-out-of-range', 'Too many documents in workspace edit');
+  return Ed.lsp.applyDocumentEdits(documents.map(asDocument), plans);
 });
 // A real host turn, not a chain of resolved promises that starves input. Quitting the idle wait
 // only rejects it: no send, sync, decode, or cursor advancement is scheduled by the callback.
@@ -157,7 +166,7 @@ Ed.blockingEditorPrimitive('language-request', 'DOCUMENT KIND ARGS', 'Read one t
     }
     await inputTurn(wait);
     if (task?.stopped) return false;
-    const pages = await doc.pin.request(tag.name, params, wait);
+    const pages = await doc.pin.request(tag.name, params, wait, task?.live);
     if (!pages || !doc.pin.current() || task?.stopped) return false;
     return await pageTurn(() => !task?.stopped && doc.pin.current() && page(doc, tag, pages, task), wait);
   } catch (e) { if (task?.stopped) return false; throw e; }

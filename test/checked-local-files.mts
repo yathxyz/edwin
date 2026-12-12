@@ -1,13 +1,23 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import type { BigIntStats } from 'node:fs';
+import type { BigIntStats, PathLike } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+
+const id = (s: BigIntStats) => `${s.dev}:${s.ino}`;
+function directEntry(name: PathLike) {
+  const entry = lstatSync(name, { bigint: true, throwIfNoEntry: false });
+  if (entry && !entry.isFile()) throw new Error('Linked or non-regular file');
+  return entry;
+}
+export function directFileIdentity(name: PathLike) {
+  const st = directEntry(name);
+  return st ? id(st) : null;
+}
 
 // Files on the real filesystem, with native-like path/byte checks and descriptor-based write receipts.
 // This models the editor interface; native tests cover interleaving and OS-specific enforcement.
 export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
   const path = (name: string) => resolve(cwd, name);
-  const id = (s: BigIntStats) => `${s.dev}:${s.ino}`;
   const stamp = (s: BigIntStats) => `${id(s)}:${s.mtimeNs}:${s.size}`;
   const readOnly = (name: string, s: BigIntStats) => {
     if ((s.mode & 0o222n) === 0n) return true;
@@ -18,11 +28,6 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
     links: Number(s.nlink),
     permissions: `${s.mode}:${s.uid}:${s.gid}:${s.ctimeNs}:${ro}`, readOnly: ro || undefined,
   });
-  function directEntry(name: string) {
-    const entry = lstatSync(name, { bigint: true, throwIfNoEntry: false });
-    if (entry && !entry.isFile()) throw new Error('Linked or non-regular file');
-    return entry;
-  }
   function snapshot(name: string, forExport = false) {
     if (forExport) {
       const entry = directEntry(name), leaf = basename(name), folded = leaf.toUpperCase();
@@ -67,7 +72,7 @@ export function checkedLocalFiles(cwd: string, codec: typeof EdFileCodec) {
       }
       files.afterWrite?.(name);
     },
-    entryIdentity(name: string) { const st = directEntry(path(name)); return st ? id(st) : null; },
+    entryIdentity(name: string) { return directFileIdentity(path(name)); },
     diskState: (name: string, forExport = false) => snapshot(path(name), forExport).diskRevision,
     readWithRevision(name: string, coding?: EdFileCoding, _known?: unknown, forExport = false) {
       const s = snapshot(path(name), forExport);

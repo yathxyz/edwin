@@ -1315,7 +1315,14 @@ editorIO.gen = function* ([proc, ...args]) {
 };
 const editorIOOrDefer = D<SchemeProcedure>('%call-with-editor-io-or-defer', 'PROCEDURE . ARGS',
   'Wait for PROCEDURE on this thread, or defer it and return an unspecified value.',
-  ([proc, ...args]) => deferEditorIO(() => Ed.callWithEditorIO(proc, args)));
+  ([proc, ...args]) => {
+    const run = () => Ed.callWithEditorIO(proc, args);
+    // A deferred callback has no projection transaction of its own. Run
+    // it as a local command so its fence/list draft commits before return.
+    return cur().excerpt || cur().excerptList
+      ? deferEditorIO(() => Ed.runCommand(Object.assign(run, { interactive: '' })))
+      : deferEditorIO(run);
+  });
 editorIOOrDefer.gen = function* (args) {
   return L.S.canSuspendHere() ? yield* editorIO.gen!(args) : editorIOOrDefer(args) as SchemeValue;
 };
@@ -1955,7 +1962,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       Ed.setWindowBuffer(b);
       const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
     }
-    Ed.hooks.visited?.(b, file, false);
+    Ed.hooks.visited?.(b, file, false, show);
     return b;
   }
   function install(snapshot: string | EdDecodedFile | EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null,
@@ -3307,6 +3314,7 @@ function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string
   else if (Ed.hooks.mergeDisk && !format?.binary)
     diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format });
   b.disk = state;
+  Ed.hooks.documentBaselineChanged?.(b);
 }
 /* Legacy readers take a polling stamp before the read. Checked readers carry their descriptor's receipt. */
 function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision) {
@@ -3630,8 +3638,9 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'lazy'],
+const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'after-snapshot'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
+  ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;

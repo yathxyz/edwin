@@ -493,6 +493,8 @@ test('fence WorkspaceEdit preserves raw path bytes but refuses encoded separator
   };
   mkdirSync(bytesOf(parent));
   Ed.host.files = { ...files, pathFromBytes, exists: (p: string) => existsSync(bytesOf(p)),
+    stamp: (p: string, directory?: boolean) => files.stamp(bytesOf(p), directory),
+    entryIdentity: (p: string) => files.entryIdentity(bytesOf(p)),
     read: (p: string) => existsSync(bytesOf(p)) ? readFileSync(bytesOf(p), 'utf8') : null,
     truename: (p: string) => existsSync(bytesOf(p)) ? pathFromBytes(realpathSync.native(bytesOf(p), { encoding: 'buffer' })) : p,
   };
@@ -535,6 +537,23 @@ test('a pending rename cannot follow unchanged code into a re-languaged occurren
   assert.equal(note.ver, before);
   assert.equal(note.text, exact.replace('scheme', 'python'));
   assert.match(E.echo, /changed|unavailable/);
+});
+
+test('a delayed rename cannot edit a fence detached and reattached with the same bytes and point', async () => {
+  const { note, b, doc, reply } = await openNote('rename-reopen', true);
+  await renamePrompt(); newName();
+  await nextRequest(RENAME, doc.uri, 0);
+  L.call('eglot-mode', [0]);
+  await until(() => sent('textDocument/didClose', doc.uri).length === 1, 'original body detached');
+  const n = sent('textDocument/didOpen').length;
+  await L.call('eglot', []);
+  await until(() => sent('textDocument/didOpen').slice(n).some(m => m.textDocument?.text === logical), 'same body reopened');
+  const before = note.ver;
+  await reply(RENAME, single(doc.uri));
+  await done();
+  assert.equal(note.ver, before); assert.equal(note.text, exact); assert.equal(b.text, logical);
+  assert.equal(note.modified, false);
+  await command('undo'); assert.match(E.echo, /Already at oldest change/i);
 });
 
 test('a sole quickfix can edit the fence, but not via applyEdit or an action with a command', async () => {

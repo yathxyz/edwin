@@ -539,7 +539,22 @@ H.fenceBody = (b, pos, r = b.rope) => {
   const ls = bol(r, pos), md = fenceAt(ranges, ls);
   if (!md?.closer || ls === md.limit) return null;
   const body = agreedFenceBody(r, md, fenceAt(babelRanges, md.opener.pos), cache);
+  if (r === b.rope && (cache.lastBody?.ver !== b.ver || cache.lastBody.open !== md.opener.pos))
+    cache.lastBody = { ver: b.ver, open: md.opener.pos, start: body?.start, end: body?.end };
   return body && pos <= (ls === body.open ? physicalContentEnd(r, body.start - 1) : body.end) ? body : null;
+};
+// A synchronous writer must not build the delimiter indexes or parse an
+// info string to decide its authority. Consult only the published index
+// and the last body classification from this revision; unknown is not prose.
+H.plainWriteSurface = (b, p) => {
+  if (!isMd(b) || !p) return true;
+  const c = b._mdf as MdFences | undefined;
+  if (!c || c.ver !== b.ver || c.rope !== b.rope) return undefined;
+  const f = fenceAt(c.ranges, p);
+  if (!f?.closer || p < f.opener.next || p >= f.closer.pos) return true;
+  const body = c.lastBody;
+  if (!body || body.ver !== b.ver || body.open !== f.opener.pos) return undefined;
+  return body.start === undefined || p < body.start || p > body.end!;
 };
 /* The caller splices only inside PREV's body (including inserting its separator when adjacent).
    The unchanged prefix of the document proves container entry for both readers. */
@@ -1533,6 +1548,7 @@ interface MdFences {
   rope: EdText; len: number; ver?: number; re: RegExp; mdFrom: number; babelFrom: number;
   markdown: MdIndex<BabelFenceCandidate>; babel: MdIndex<BabelFenceCandidate>;
   bareCr?: MdIndex<number>;
+  lastBody?: { ver: number; open: number; start?: number; end?: number };
   ranges: MdIndex<BabelFenceRange>; babelRanges: MdIndex<BabelFenceRange> | null;
 }
 interface MdFrontMatter { rope: EdText; ver?: number; end: number }
