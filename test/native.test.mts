@@ -561,7 +561,8 @@ test(':q on the last window ends the program; changes refuse it until :q!', asyn
   await type(':q\n');
   assert.match(E.echo, /E37/);
   assert.deepEqual(exits, []);
-  await type(':q!\n');
+  for (const key of [':', 'q', '!', 'RET']) Ed.display.input(frame, { type: 'key', key });
+  await Ed.whenIdle();
   assert.deepEqual(exits, [0]);
 });
 
@@ -580,8 +581,10 @@ test(':cq leaves with status 1 or its argument, saving nothing', async () => {
   disk.write('c.txt', 'c\n');
   await type(':e c.txt\n');
   await type('dd');
-  await type(':cq\n');
-  await type(':cq 7\n');
+  for (const seq of [[':', 'c', 'q', 'RET'], [':', 'c', 'q', 'SPC', '7', 'RET']]) {
+    for (const key of seq) Ed.display.input(frame, { type: 'key', key });
+    await Ed.whenIdle();
+  }
   assert.deepEqual(exits, [1, 7]);
   assert.equal(disk.read('c.txt'), 'c\n');
 });

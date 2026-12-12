@@ -59,6 +59,36 @@ async function editor(t: TestContext, fallback = false, front?: { url: string; s
   return { ...b, buffer, echo, ex, find, findPath, mx, prompt, reload, text };
 }
 
+test('evil discard requires keyboard events on the browser', { timeout: 15000, skip: !web }, async t => {
+  const { evaluate, key, until, text, find, prompt, tap } = await editor(t);
+  const path = '/browser/discard.txt';
+  await evaluate(`EdHost.asyncFiles.write(${JSON.stringify(path)}, new TextEncoder().encode("original\\n"))`);
+  const colon = () => key(':', 'Semicolon', 186, 8, ':');
+  const enter = () => key('Enter', 'Enter', 13);
+  const openDraft = async () => {
+    await find('discard.txt');
+    await key('i', 'KeyI', 73, 0, 'i');
+    await text('draft ');
+    await key('Escape', 'Escape', 27);
+    assert.equal(await evaluate('Ed.E.current.modified'), true);
+  };
+  await openDraft();
+  await colon(); await prompt(':'); await text('q!'); await enter(); await evaluate('Ed.whenIdle()');
+  assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.modified]'), [path, true], 'inserted text cannot discard');
+  const typeBang = async () => { await key('q', 'KeyQ', 81, 0, 'q'); await key('!', 'Digit1', 49, 8, '!'); };
+  await colon(); await prompt(':'); await typeBang(); await tap(ok); await evaluate('Ed.whenIdle()');
+  assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.modified]'), [path, true], 'a prompt button cannot discard');
+  await colon(); await prompt(':');
+  await typeBang(); await enter();
+  const closed = () => until(() => evaluate(`!Ed.E.buffers.some(b => b.file === ${JSON.stringify(path)})`), 'discarded buffer');
+  await closed();
+  await openDraft();
+  await key('Z', 'KeyZ', 90, 8, 'Z'); await key('Q', 'KeyQ', 81, 8, 'Q');
+  await closed();
+  await find('discard.txt');
+  assert.equal(await evaluate('Ed.E.current.text'), 'original\n');
+});
+
 test('only an IME commit begun in this overwrite prompt grants confirmation', { timeout: 30000, skip: !web }, async t => {
   const { call, evaluate, until } = await editor(t);
   const input = 'Ed.E.frame.el("input")';

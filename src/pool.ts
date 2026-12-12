@@ -714,13 +714,7 @@ function onMessage(s: PoolSlot, m: PoolFromWorker) {
 }
 /* Output of display/write in a thread: appended to *Messages*, each line prefixed with the thread. */
 function appendMessages(k: number, s: string) {
-  const mb = Ed.getBufferCreate('*Messages*');
-  const was = E.inhibitRO; E.inhibitRO = true;
-  try {
-    const n = mb.rope.length, atEnd = mb.pt === n, save = mb.pt;
-    const prefix = n === 0 || mb.rope.charCodeAt(n - 1) === 10 ? '[thread ' + k + '] ' : '';
-    mb.pt = n; Ed.insertText(mb, prefix + s); mb.pt = atEnd ? mb.rope.length : save; mb.modified = false;
-  } finally { E.inhibitRO = was; }
+  const mb = Ed.appendMessages(s, '[thread ' + k + '] ');
   if (Ed.windowFor(mb) && !E.mini) Ed.render();
 }
 

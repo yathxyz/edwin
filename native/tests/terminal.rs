@@ -351,6 +351,20 @@ fn read(p: impl AsRef<Path>) -> String {
 }
 
 #[test]
+fn evil_discard_requires_keys_on_the_terminal() {
+    let d = workdir("evil-discard");
+    for (name, keys) in [("ex.txt", ":q!\r"), ("normal.txt", "ZQ")] {
+        let file = d.join(name);
+        std::fs::write(&file, "original\n").unwrap();
+        let mut t = Pty::spawn(&d, &["-nw", name], &[]);
+        t.ready().keys("A-draft").esc().keys_until(":q\r", b"E37");
+        t.keys_until(":(evil-quit #t)\r", b"physical keys");
+        assert_eq!(t.keys(keys).exit(), 0);
+        assert_eq!(read(file), "original\n");
+    }
+}
+
+#[test]
 fn restored_editor_publishes_checked_git_status() {
     let d = workdir("scheme-worktree");
     let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
@@ -550,7 +564,8 @@ fn cq_exits_nonzero_and_saves_nothing() {
     let d = workdir("cq");
     std::fs::write(d.join("COMMIT_EDITMSG"), "msg\n").unwrap();
     let mut t = Pty::spawn(&d, &["COMMIT_EDITMSG"], &[]);
-    t.ready().keys("dd:cq\r");
+    t.ready().keys_until("dd:q\r", b"E37");
+    t.keys(":cq\r");
     assert_eq!(t.exit(), 1);
     t.assert_final_leave(1);
     assert_eq!(read(d.join("COMMIT_EDITMSG")), "msg\n");

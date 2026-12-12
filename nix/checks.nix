@@ -263,11 +263,11 @@ in
   edwin-buffer-lifecycle = suiteWith [ pkgs.python3 ] "buffer-lifecycle" [
     "lifecycle-interface.test.mts" "lifecycle-buffers.test.mts" "lifecycle-remote.test.mts"
     "lifecycle-save.test.mts" "lifecycle-revert.test.mts" "lifecycle-exit.test.mts"
-    "server-save-as.test.mts"
+    "server-save-as.test.mts" "evil-discard.test.mts"
   ];
   edwin-buffer-lifecycle-save-gen = pkgs.runCommand "edwin-buffer-lifecycle-save-gen" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR EDWIN_TEST_MODE=gen
-    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as}.test.mts
+    node --test ${edwin}/edwin/test/{lifecycle-save,lifecycle-exit,server-save-as,evil-discard}.test.mts
     touch $out
   '';
 

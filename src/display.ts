@@ -1415,7 +1415,7 @@ function input(f: EdFrame, ev: EdDisplayEvent) {
             return readClipboard('clipboard', value => yankClipboardText(text = value));
           },
         });
-      } else Ed.feedKey(ev.key, true, f);
+      } else Ed.feedKey(ev.key, true, f, true);
       return;
     }
     case 'paste': if (!ev.text) return; take(); E.pasteText = ev.text; Ed.feedKey('<cmd:clipboard-yank>'); return;

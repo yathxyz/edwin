@@ -1263,6 +1263,7 @@ interface EdQueuedKey {
   resumed?: number; // Selection generation in which a parked frame's bounded input was resumed.
   pasteText?: string;
   confirmation?: object;
+  keyboard?: boolean; // A raw host key, not even trusted composed text or a prompt button.
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1307,6 +1308,7 @@ interface EdMiniOpts {
   /* no candidate selected at first */
   noIndex?: boolean;
   onChange?: (text: string) => void;
+  onKeyboardLine?: (text: string) => void; // A literal line entered and submitted by raw keys.
   onSelect?: (cand: string | null, text: string) => void;
   /* A paged source can suspend an action on m.pending, or complete it itself. */
   beforeAction?: (kind: EdMiniAction, candidates: string[]) => boolean | void;
@@ -1738,9 +1740,11 @@ interface EdHooks {
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;
   /* the host: kill-emacs and suspend-frame (native main.ts) */
-  killEmacs?: ((code: number) => void) | null;
+  killEmacs?: ((code: number, check?: () => void) => void | Promise<void>) | null;
   suspendFrame?: (() => void) | null;
 }
+
+type EdKeyboardDiscard = (processCode?: number) => Promise<SchemeValue>;
 
 type EdListLineRangeResolver = (text: Rope, sourceOffset: number, owner: EdBuffer) => [number, number];
 
@@ -1985,6 +1989,7 @@ interface EdApi {
   keyChar(k: string): string | null;
   selfInsertable(k: string): boolean;
   message(s: string): void;
+  appendMessages(text: string, linePrefix?: string): EdBuffer;
   ding(): void;
   reportError(e: unknown): void;
   userErrorInFrame(frame: EdFrameState, message: string, condition?: string): never;
@@ -1992,8 +1997,12 @@ interface EdApi {
   quietQuit(): never;
   QUIET: SchemeSym;
   /* The job registry intercepts C-g while an interactive job wait is pending. */
-  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null): void;
+  feedKey(k: string, deviceInput?: boolean, frame?: EdFrame | null, keyboard?: boolean): void;
   confirmationToken(frame: EdFrame | null): object | undefined;
+  keyboardEx: { command: SchemeValue; run(discard: EdKeyboardDiscard): Promise<SchemeValue> };
+  closeDiscardBuffer(b: EdBuffer, check: () => void, onCancel: EdLifecycleContext['onCancel']): SchemeValue | Promise<SchemeValue>;
+  captureExitDrafts(): () => void;
+  quitProgram(code: number, check: () => void): SchemeValue | Promise<SchemeValue>;
   feedClipboardCommand(command: EdQueuedClipboardCommand): void;
   unreadKeys(keys: string[], real?: boolean): void;
   replayMacro(keys: string[], count: number): void;

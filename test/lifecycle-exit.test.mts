@@ -33,7 +33,7 @@ test('noncooperative Scheme save followed by kill-emacs waits for the checked wr
   const exits: number[] = []; Ed.hooks.killEmacs = (code: number) => exits.push(code);
   t.after(() => { Ed.hooks.killEmacs = prior; delete host.diskStateAsync; delete host.writeCheckedAsync; });
   ev('(define (compound-save-and-exit) (save-buffer) (kill-emacs 3))');
-  for (const fail of [true, false]) {
+  for (const fail of [false, true]) {
     const file = files.resolve(`compound-${fail}`); writeFileSync(file, 'original');
     const b = L.call('find-file', [file]); Ed.setWindowBuffer(b); Ed.insertText(b, 'updated ');
     const reading = Promise.withResolvers<void>(), writing = Promise.withResolvers<void>(),
@@ -54,7 +54,7 @@ test('noncooperative Scheme save followed by kill-emacs waits for the checked wr
       await assert.rejects(done, /test write refused/); assert.ok(b.modified);
       assert.deepEqual(exits, []); assert.equal(readFileSync(file, 'utf8'), 'original');
     } else {
-      await done; assert.deepEqual(exits, [3]); assert.equal(readFileSync(file, 'utf8'), 'updated original');
+      await done; assert.deepEqual(exits.splice(0), [3]); assert.equal(readFileSync(file, 'utf8'), 'updated original');
     }
   }
 });

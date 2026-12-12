@@ -3522,7 +3522,7 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
    sets neither: there the commands below say how to leave instead. */
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
-const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && Ed.lifecycleDirty(b));
+const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && closeDirty(b));
 const modifiedFiles = () => modifiedBuffers().filter(b => b.file);
 function guardBrainDraftsOnExit() {
   const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || Ed.lifecycleDirty(b)));
@@ -3532,15 +3532,35 @@ D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-
 D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is drawn on a character terminal.', () => bool(!(E.frame && E.frame.backend && E.frame.backend.tty)));
 D('modified-file-buffers', '', 'The buffers that visit a file and have unsaved changes.', () => listOf(modifiedFiles()));
 D('modified-buffers', '', 'All live buffers with unsaved changes, including fileless buffers.', () => listOf(modifiedBuffers()));
-CMD('kill-emacs', '', '&optional ARG', 'End the program with exit status ARG (0 when absent, 1 for #t), dropping unsaved changes.', ([a]) => {
-  const exit = Ed.hooks.killEmacs, code = exitCode(a), frame = E.frame ?? E.implicit;
+Ed.captureExitDrafts = () => {
+  const pending = new Map(modifiedBuffers().map(b => [b, [Ed.excerptSourceToken(b), b.dirtyGeneration, b.file] as const]));
+  return () => {
+    for (const b of modifiedBuffers()) {
+      const before = pending.get(b);
+      if (!before || before[0] !== Ed.excerptSourceToken(b) || before[1] !== b.dirtyGeneration || before[2] !== b.file)
+        signal('user-error', `${b.name}: unsaved changes arrived during exit; not exiting`);
+    }
+  };
+};
+Ed.quitProgram = (code, check) => {
+  const exit = Ed.hooks.killEmacs, frame = E.frame ?? E.implicit;
   if (!exit) { Ed.message(LEAVE_PAGE); return false; }
-  return Ed.afterIssuedSaves(frame, () => {
-    if ((E.frame ?? E.implicit) !== frame || Ed.hooks.killEmacs !== exit) return signal('user-error', 'The exit destination changed');
+  const verify = () => {
+    if ((E.frame ?? E.implicit) !== frame || Ed.hooks.killEmacs !== exit) signal('user-error', 'The exit destination changed');
     guardBrainDraftsOnExit();
-    exit(code); return false;
+    check();
+  };
+  return Ed.afterIssuedSaves(frame, () => {
+    verify();
+    const done = exit(code, verify);
+    return done instanceof Promise ? done.then(() => false) : false;
   });
-});
+};
+CMD('kill-emacs', '', '&optional ARG', 'End a clean program with exit status ARG (0 when absent, 1 for #t). Refuse to discard unsaved drafts.', ([a]) =>
+  Ed.quitProgram(exitCode(a), () => {
+    const dirty = modifiedBuffers()[0];
+    if (dirty) signal('user-error', `${dirty.name}: unsaved changes; save or exit interactively to discard them`);
+  }));
 CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z in a terminal, then fg).', () => {
   if (!Ed.hooks.suspendFrame) { Ed.message('Nothing to suspend: Edwin runs inside this page'); return false; }
   Ed.hooks.suspendFrame(); return false;
@@ -3611,7 +3631,7 @@ function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
       }
       checkPending();
       if (pending.size && !await Ed.yesOrNo(`Exit and discard unsaved changes in ${[...pending.keys()].map(label).join(', ')}?`, checkPending, true, cancel)) return false;
-      return Ed.afterIssuedSaves(frame, () => { checkPending(); exit(0); return false; });
+      return await Ed.quitProgram(0, checkPending);
     } finally { abandon(); }
   } };
 }
@@ -4564,7 +4584,7 @@ function wire(f: EdFrame) {
     }
     if (k === 'C-v' && Ed.hooks.nativePaste && Ed.hooks.nativePaste()) return true;
     event?.preventDefault();
-    Ed.feedKey(k, event?.isTrusted, f);
+    Ed.feedKey(k, event?.isTrusted, f, !!event?.isTrusted && event.type === 'keydown');
     return true;
   };
   const softKey = (key: string, ctrlKey = false, altKey = false, event?: Event) => send({ key, ctrlKey, altKey, shiftKey: /^[A-Z]$/.test(key), metaKey: false }, event);
@@ -4593,7 +4613,7 @@ function wire(f: EdFrame) {
   const feedText = (v: string, typed = false) => {
     for (const ch of v) {
       if ((pressed(ctrl) || pressed(meta)) && softKey(ch === '\n' ? 'Enter' : ch === '\t' ? 'Tab' : ch)) continue;
-      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch, typed, f);
+      Ed.feedKey(ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch === '\t' ? 'TAB' : ch, typed, f, false);
     }
   };
   /* IME composition (Q5): the intermediate values stay in the textarea; the composed text is fed once at

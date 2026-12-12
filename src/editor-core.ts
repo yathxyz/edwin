@@ -5213,13 +5213,21 @@ function message(s: string) {
     return;
   }
   E.echo = s;
-  if (s) {
-    const m = getBufferCreate('*Messages*');
-    const was = E.inhibitRO; E.inhibitRO = true;
-    const atEnd = m.pt === m.rope.length;
-    const save = m.pt; m.pt = m.rope.length; insertText(m, s + '\n'); m.pt = atEnd ? m.rope.length : save; m.modified = false;
-    E.inhibitRO = was;
-  }
+  if (s) appendMessages(s + '\n');
+}
+function appendMessages(text: string, linePrefix = '') {
+  const b = getBufferCreate('*Messages*'), end = b.rope.length, point = b.pt;
+  // Appending to the host log should not create a draft or make an existing
+  // user edit in its buffer look saved.
+  const clean = !b.file && !b.modified && (!end || atSavedRevision(b));
+  const was = E.inhibitRO; E.inhibitRO = true;
+  try {
+    b.pt = end;
+    insertText(b, !end || b.rope.charCodeAt(end - 1) === 10 ? linePrefix + text : text);
+    b.pt = point === end ? b.rope.length : point;
+    if (clean) markSaved(b);
+  } finally { E.inhibitRO = was; }
+  return b;
 }
 function ding() { if (E.frame && E.frame.backend) { if (E.frame.backend.bell) E.frame.backend.bell(); return; } const f = E.frame && E.frame.root; if (!f) return; f.classList.remove('bell'); void f.offsetWidth; f.classList.add('bell'); }
 function errorText(e: unknown) {
@@ -5433,14 +5441,73 @@ function changedConfirmation(token: Confirmation): never {
   token.validate?.(); // Prefer the command's explanation, e.g. which save target changed.
   return signal('user-error', 'Confirmation target changed');
 }
-function feedKey(k: string, deviceInput = false, frame = E.frame) {
+/* Discard authority starts at the first device key, not after a prompt or
+   a hook has run. It is never stored in Scheme, a macro or minibuffer text. */
+const discardKeys = new WeakMap<EdQueuedKey, EdKeyboardDiscard>();
+function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
+  const owner = FS(), window = owner.sel, tab = owner.tab, b = window?.buffer;
+  if (!b || b !== E.current || owner.mini || E.depth || !E.evil) return;
+  const generation = selectionGeneration, binding = window.displayBinding, revision = excerptSourceToken(b),
+    dirty = b.dirtyGeneration, file = b.file, name = b.name, disk = b.disk, receipt = disk?.revision,
+    browser = b.browserRevision, coding = b.fileCodingVersion, exit = hooks.killEmacs,
+    incarnation = b.sync?.incarnation, route = b.meta?.fileIdentity, readOnly = b.readOnly;
+  const drafts = exit ? Ed.captureExitDrafts() : undefined;
+  let used = false;
+  return async processCode => {
+    if (used) return signal('user-error', 'This discard request has already been used');
+    used = true;
+    let active = true, callbacks: (() => void)[] | undefined;
+    const cancel = () => {
+      active = false;
+      callbacks?.forEach(stop => stop());
+      callbacks = undefined;
+    };
+    const check = () => {
+      if (!active) quietQuit();
+      if (owner !== (E.frame ?? E.implicit) || generation !== selectionGeneration || owner.tab !== tab ||
+          owner.sel !== window || window.buffer !== b || window.displayBinding !== binding || E.current !== b ||
+          !bufferLive(b) || excerptSourceToken(b) !== revision || b.dirtyGeneration !== dirty ||
+          b.file !== file || b.name !== name || b.disk !== disk || b.disk?.revision !== receipt ||
+          b.browserRevision !== browser || b.fileCodingVersion !== coding || hooks.killEmacs !== exit ||
+          b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route || b.readOnly !== readOnly)
+        signal('user-error', 'Discard cancelled: its original window, buffer or revision changed');
+    };
+    check();
+    if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
+    if (!exit && (processCode !== undefined || name === '*scratch*')) {
+      message('Edwin lives in this page; close the tab to leave'); return false;
+    }
+    const checkCommit = () => {
+      check();
+      if (processCode === undefined && windowList().length !== 1)
+        signal('user-error', 'Discard cancelled: its window layout changed');
+    };
+    const quit = () => {
+      if (!active || owner.prompt !== null) return false;
+      cancel(); return true;
+    };
+    const remove = onForegroundQuit(quit, owner);
+    try {
+      if (takeQueuedQuit(owner)) quit();
+      checkCommit();
+      if (drafts) return await Ed.quitProgram(processCode ?? 0, () => { checkCommit(); drafts(); });
+      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop));
+    } finally { remove(); cancel(); }
+  };
+}
+function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = false) {
   if (frame !== E.frame) return;
   if (k === 'C-g' && (awaitingInput && hooks.cancelGuarded?.(awaitingInput.source) || interruptForeground(frame ?? E.implicit)
       || hooks.cancelFileNameStart?.(frame ?? E.implicit))) return;
   const reader = deviceInput && confirmation?.frame === frame && confirmation.window === selWin() &&
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
-  enqueueKey({ k, real: true, frame, confirmation: reader,
-    pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined });
+  const queued: EdQueuedKey = { k, real: true, frame, confirmation: reader, keyboard,
+    pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined };
+  if (keyboard && (k === ':' || k === 'Z')) {
+    const discard = captureKeyboardDiscard();
+    if (discard) discardKeys.set(queued, discard);
+  }
+  enqueueKey(queued);
   if (k === 'C-g' && !commandSlices) hooks.interruptEvaluation?.();
 }
 function takeQueuedQuit(owner = FS()) {
@@ -5515,7 +5582,7 @@ type KeyReadOpts = { sentinel?: boolean; mini?: EdMini; topLevel?: boolean; canc
 function nextKey(opts: KeyReadOpts & { commands: true }): Promise<string | EdQueuedClipboardCommand>;
 function nextKey(opts?: KeyReadOpts): Promise<string>;
 async function nextKey(opts?: KeyReadOpts) {
-  if (opts?.commands) opts.event = undefined;
+  if (opts) opts.event = undefined;
   const target = inlineRunning?.view === E.current ? inlineRunning : null;
   const check = opts?.checkInput ?? (!opts?.topLevel && !opts?.mini ? pendingFenceInput() : null);
   const input = opts?.input ?? (!opts?.topLevel && !opts?.mini ? commandInput : undefined);
@@ -5591,7 +5658,7 @@ async function nextKey(opts?: KeyReadOpts) {
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
       check?.(it.k);
-      if (opts?.commands) opts.event = it;
+      if (opts) opts.event = it;
       E.lastKeyReal = it.real;
       if (it.k !== SENTINEL && !it.noRecord && it.clipboard?.name !== 'primary-yank' && hooks.recordKey) hooks.recordKey(it);
       if (it.k !== SENTINEL && !it.clipboard) globalThis.EdCursors?.record(it.k);
@@ -5643,12 +5710,21 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
     if (!m.done) { m.action = undefined; m.done = { quit: true }; wakeUp(); }
   };
   const keyOpts: KeyReadOpts & { commands: true } = { mini: m, input, commands: true }, dispatchOpts = { mini: m, cancel, input };
+  let keyboardLine = opts.onKeyboardLine && !initial ? '' : undefined, submitted = false;
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
     while (!m.done) {
       const k = await nextKey(keyOpts);
       if (m.done) break;
+      if (keyboardLine !== undefined && !submitted) {
+        if (!keyOpts.event?.keyboard || keyOpts.event.resumed !== undefined || typeof k !== 'string') keyboardLine = undefined;
+        else if (k === 'RET') submitted = true;
+        else {
+          const ch = keyChar(k);
+          keyboardLine = ch && keyboardLine.length < 64 ? keyboardLine + ch : undefined;
+        }
+      } else if (submitted) keyboardLine = undefined;
       requireInputTarget(input, m);
       const before = mb.text;
       if (k === MINI_RESUME) {
@@ -5680,6 +5756,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   if (m.done.quit) L.quit(false);
   requireInputTarget(input);
   check?.();
+  if (submitted && keyboardLine === m.done.value) opts.onKeyboardLine?.(keyboardLine);
   if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
@@ -6104,7 +6181,7 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'backg
   return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
-async function callInteractively(cmd: SchemeValue) {
+async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
   requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
@@ -6114,17 +6191,18 @@ async function callInteractively(cmd: SchemeValue) {
     captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
   const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true);
   if (!input && !previous) {
-    const r = invokeInteractive(cmd, f, input, lifecycle);
+    const r = invokeInteractive(cmd, f, input, lifecycle, discard);
     return lifecycle?.end ? r.finally(lifecycle.end) : r;
   }
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   const previousKeys = keyInput;
   if (keysOnly) keyInput = bothInputs(keyInput, input);
   commandInput = keysOnly ? undefined : input ?? (inBufferEditPlan() || motion ? previous : undefined);
-  try { return await invokeInteractive(cmd, f, input, lifecycle); }
+  try { return await invokeInteractive(cmd, f, input, lifecycle, discard); }
   finally { commandInput = previous; keyInput = previousKeys; lifecycle?.end?.(); }
 }
-async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue) {
+async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue,
+    discard?: EdKeyboardDiscard) {
   // A nested call can return control to an unfinished projection edit at its
   // first await. Check while its draft (and its authority to refuse) still exists.
   if (lifecycle?.savingProjection) lifecycle.check();
@@ -6134,6 +6212,10 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   const choosing = !target && cmd === intern('execute-extended-command') ? inlineTarget(E.current) : null;
   let spec = f.interactive as SchemeValue;
   if (spec === undefined) signal('wrong-type-argument', `${L.cmdName(cmd)} is not a command`);
+  if (discard && f === Ed.keyboardEx?.command) {
+    requireInputTarget(input);
+    return Ed.keyboardEx.run(discard);
+  }
   /* A command declared (:where 'server) runs in edwind (R4.27): the protocol client sends call{cmd, ctx}
      and the command loop goes on without waiting. */
   if (f.where === 'server' && hooks.serverCommand) return hooks.serverCommand(L.cmdName(cmd), f) as SchemeValue;
@@ -6181,7 +6263,10 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
-async function callInteractivelySafe(cmd: SchemeValue) { try { return await callInteractively0(cmd); } catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; } }
+async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
+  try { return await callInteractively0(cmd, discard); }
+  catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; }
+}
 
 /* ---------- undo: the log describes edits; the tree describes how to reach retained states ---------- */
 const snap = (b: EdBuffer): EdSnap => ({ ver: b.ver, pt: b.pt, mark: b.mark, modified: b.modified });
@@ -6962,14 +7047,15 @@ function runSelectedCommand(def: SchemeValue) {
   const invoke = () => callInteractively(def);
   return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
 }
-function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current), projected?: boolean): Promise<void> {
+function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
+    projected?: boolean, discard?: EdKeyboardDiscard): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
-  if (target?.list) return executeCommand(def, keys, clipboard);
+  if (target?.list) return executeCommand(def, keys, clipboard, undefined, discard);
   if (target && (projected ?? namedFenceCommand(target, def)))
     return runInline(target, def, keys, clipboard);
-  return executeCommand(def, keys, clipboard);
+  return executeCommand(def, keys, clipboard, undefined, discard);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -7085,7 +7171,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   }
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
-    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>) {
+    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -7138,7 +7224,8 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
         const c = list ?? excerpt;
         const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
           !typedHandler(keys);
-        const result = await callInteractivelySafe(def);
+        if (discard && keys === 'Z Q') return discard();
+        const result = await callInteractivelySafe(def, discard);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
@@ -7336,7 +7423,8 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     E.echo = 'C-u ' + E.uDigits + '-'; return;
   }
   const owner = E.current, target = inlineTarget(owner);
-  let continuation = prompt;
+  let continuation: KeyReadOpts | undefined = prompt, lastEvent = event;
+  const discard = !E.depth && event && discardKeys.get(event);
   let seq = k;
   try {
     for (;;) {
@@ -7356,7 +7444,9 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         E.pendingKeys = seq;
         if (!E.mini && /^[CM]-|^ESC/.test(seq)) E.echo = seq + '-';
         if (!continuation && !target && !owner.excerpt) continuation = { input: captureInputTarget(null) };
+        if (discard) continuation ??= {};
         const k2 = await nextKey(continuation);
+        lastEvent = continuation?.event;
         requireInputTarget(continuation?.input, continuation?.mini);
         if (k2 === 'ESC' || k2 === 'C-g') {
           if (!E.mini && k2 === 'C-g') globalThis.EdCursors?.cancel();
@@ -7376,7 +7466,10 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
         return;
       }
       if (event?.generation !== undefined && event.generation !== selectionGeneration) checkOutputOrigin(def);
-      await runCommand(def, seq, undefined, target, binding?.projected);
+      const approve = discard && (seq === ':' && def === intern('evil-ex') ||
+        seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
+        lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
+      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined);
       return;
     }
   } finally {
@@ -8913,6 +9006,7 @@ globalThis.Ed = {
   scanSyntax,
   nextListStart, prevListEnd, defunBefore, defunAfter, balancedLisp, balanceSpan, keepsBalance, indentLine, lispIndentFor, lispIndentEdits, isLisp, lispDialect, lispDefiners: LISP_DEFINERS, modeFor, MODE_NAMES,
   normKey, kbd, defineKey, lookupIn, lookupKey, lookupWith, activeMaps, whereIs, keyName, keyChar, selfInsertable, message, ding,
+  appendMessages,
   reportError, userErrorInFrame, errorText, quietQuit, QUIET, feedKey, confirmationToken, feedClipboardCommand, unreadKeys, flushReplay, nextKey, readMini, exitMini, abortMini, completeMini, historyMove,
   replayMacro, captureKeyOrigin, withKeyOrigin, wakeInput: wakeUp,
   miniCandidates, refreshMini, miniMove, miniInsert, histories, historyFor, prescient, annotateCommand, annotateFunction, annotateVariable, annotateBuffer, annotateFile, readKeySeq, readChar, commandNames, functionNames, variableNames, bufferNames, isCommand, prefixNumeric, specArgs,
