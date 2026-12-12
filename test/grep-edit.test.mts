@@ -56,7 +56,7 @@ const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; fil
 host.proc = proc;
 host.files = files;
 host.dirs = { home: root, cwd: T, config: path.join(root, '.config/edwin'), state: path.join(root, '.local/state/edwin') };
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -348,7 +348,10 @@ test('one map of true names per C-c C-c: writing 200 files with 50 visiting buff
     assert.equal(E.echo, 'Wrote 200 lines in 200 files');
     assert.equal(bytes('f199.txt'), 'a pin\n');
     assert.ok(truenames <= 200 + 50, `${truenames} true names for 200 files and 50 buffers`);
-  } finally { for (const v of visiting) L.call('kill-buffer', [v]); }
+  } finally {
+    // The legacy files fixture cannot verify a close; these visits only belong to this case.
+    for (const v of visiting) Ed.closeServerBuffer(v);
+  }
 });
 
 test('a file of mixed line ends keeps its \\r on the CRLF line written; a byte order mark is kept', async () => {

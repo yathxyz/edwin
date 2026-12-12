@@ -28,7 +28,7 @@ process.env.PATH = `${fakeBin}:${process.env.PATH}`;
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -217,11 +217,16 @@ test('a buffer changed while its formatter ran, or killed, is left alone', async
   assert.equal(b.text, 'zabc\n');
   assert.match(E.echo, /changed while sh ran; the buffer is left as it was/);
   const k = visit('t/z.txt', 'fmt-test-mode', 'abc\n');
-  await keys('SPC b'); Ed.feedKey('f');
+  Ed.insertText(k, 'unsaved ');
+  // Start the formatter outside the key loop so it can dispatch a checked close while the child waits.
+  const pending = Ed.callInteractively(L.S.intern('format-buffer'));
   await until(() => proc.running().length === 1, 'the formatter');
-  Ed.closeServerBuffer(k);
+  await keys('<cmd:kill-current-buffer>');
+  assert.match(E.prompt ?? '', /z\.txt.*discard its unsaved changes/, E.echo);
+  Ed.feedKey('y', true); await Ed.whenIdle();
+  assert.equal(Ed.bufferLive(k), false);
   fs.writeSync(writer, '\n');
-  await settled();
+  await pending; await settled();
   assert.match(E.echo, /was killed while sh ran/);
 });
 
@@ -497,7 +502,8 @@ test('an untrusted project saves without starting its formatter and remembers th
 
 test('incomplete formatter output cannot change text or overwrite an unrelated error buffer', async () => {
   const original = Ed.getBuffer('*Format Output*');
-  if (original) L.call('kill-buffer', [original]);
+  // Retire the display left by earlier cases in this process to free the fixture name.
+  if (original) Ed.closeServerBuffer(original);
   const unrelated = Ed.getBufferCreate('*Format Output*');
   unrelated.text = 'unsaved note'; unrelated.modified = true;
   L.evalText(`(define-formatter 'fmt-test-mode '("tr" "a-z" "A-Z"))`);
@@ -518,5 +524,5 @@ test('incomplete formatter output cannot change text or overwrite an unrelated e
     assert.equal(unrelated.modified, true);
     assert.match(E.echo, /stopped before closing its output/);
     assert.ok(E.buffers.some((o: Edwin) => o !== unrelated && o.name.startsWith('*Format Output*') && o.text === 'worker still active\n'));
-  } finally { proc.spawn = spawn; L.call('kill-buffer', [unrelated]); }
+  } finally { proc.spawn = spawn; Ed.closeServerBuffer(unrelated); }
 });
