@@ -69,7 +69,8 @@ function writePrompt(r: Repl, result = '', draft = '') {
   const separator = rope.length && rope.at(rope.length - 1) !== '\n' ? '\n' : '';
   append(r, separator + result + (result && !result.endsWith('\n') ? '\n' : '') + PROMPT + draft);
   r.start = rope.length - draft.length;
-  r.buf.modified = false;
+  if (draft) r.buf.modified = true;
+  else Ed.markSaved(r.buf); // Only the published transcript and empty prompt remain.
   Ed.clearUndo(r.buf);
 }
 function ensureRepl(): Repl {
