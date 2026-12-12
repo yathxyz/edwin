@@ -1102,7 +1102,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                         let name = id.real.as_os_str();
                         name.as_encoded_bytes().len() <= DIAGNOSTIC_PATH_LIMIT || os_string::to_utf16(name).len() <= DIAGNOSTIC_PATH_LIMIT
                     });
-                    let _ = reply.send((id, FileReply::Diagnostic(receipt)));
+                    reply.send(id, FileReply::Diagnostic(receipt));
                 }
                 FileWork::Regular(path, limit, excluded) => {
                     let result = sys::read_regular_snapshot(&path, excluded.as_deref(), |file|
@@ -1747,11 +1747,16 @@ mod file_io_tests {
     fn diagnostic_worker_observes_metadata_even_when_the_file_is_too_large_to_visit() {
         let path = std::env::temp_dir().join(format!("edwin-diagnostic-metadata-{}", std::process::id()));
         std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
-        let (reply, completion) = mpsc::channel();
+        #[cfg(unix)]
+        let (reply, completion, fd) = file_wake_channel();
+        #[cfg(not(unix))]
+        let (reply, completion) = FileReplies::channel();
         let worker = file_worker("edwin-test-diagnostic", reply).unwrap();
         worker.send(FileRequest { id: 1, work: FileWork::Diagnostic(path.clone(), None),
             cancelled: Arc::new(AtomicBool::new(false)) }).unwrap();
-        let (_, FileReply::Diagnostic(Some(id))) = completion.recv_timeout(Duration::from_secs(5)).unwrap()
+        #[cfg(unix)]
+        assert!(wait_for_file_wake(fd, 5000), "diagnostic reply did not wake the idle frame");
+        let (1, FileReply::Diagnostic(Some(id))) = completion.recv_timeout(Duration::from_secs(5)).unwrap()
             else { panic!("no diagnostic receipt") };
         assert_eq!(id.real.canonicalize().unwrap(), path.canonicalize().unwrap());
         #[cfg(windows)]
