@@ -130,11 +130,16 @@ test('C-c C-p makes *grep* editable; C-c C-c writes the changed rows of three fi
 });
 
 test('stamping 3000 grep files does one stamp per file as each batch arrives', async t => {
+  tree();
   const paths = Array.from({ length: 3000 }, (_, i) => `f${i}.txt`);
   const chunk = (names: string[]) => names.flatMap(name => [1, 2].map(line =>
     JSON.stringify({ type: 'match', data: { path: { text: name }, lines: { text: 'a needle\n' }, line_number: line, submatches: [{ start: 2, end: 8 }] } }))).join('\n') + '\n';
   let event!: ProcHandler, stamps = 0;
-  const spawn = t.mock.method(proc, 'spawn', (_argv: string[], _opts: unknown, on: ProcHandler) => { event = on; return -1; });
+  const actual = proc.spawn;
+  const spawn = t.mock.method(proc, 'spawn', (...args: Parameters<FakeProc['spawn']>) => {
+    if (args[0][0] !== 'sh') return actual(...args); // Pinned direnv lookup is a separate process.
+    event = args[2]; return -1;
+  });
   stampFor = p => p.endsWith('/.envrc') ? null : `stamp-${++stamps}`;
   try {
     const run = await Ed.compile.grep(CMD, T);
