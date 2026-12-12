@@ -699,6 +699,30 @@ const FORMAT = 'textDocument/formatting', REGION = 'textDocument/rangeFormatting
 const formatHistory = (b: unknown) =>
   (globalThis as typeof globalThis & { EdHistory: { nodes(b: unknown): { id: number }[] } }).EdHistory.nodes(b).map(n => n.id);
 
+for (const region of [false, true]) test(`direct formatting call defers on the original ${region ? 'selection' : 'fence'}`, async () => {
+  const { b, note } = await noteCase(`direct-format-${region}`, true, ['abc def']);
+  const method = region ? REGION : FORMAT, cmd = region ? 'eglot-format-region' : 'eglot-format-buffer';
+  answer({ [method]: [{ range: range(0, 0, 3), newText: 'ABC' }] });
+  if (region) { b.pt = 0; b.mark = 3; b.markActive = true; }
+  L.evalText(`(${cmd})`);
+  await Ed.whenIdle();
+  assert.equal(note.text.includes('ABC def'), true, E.echo);
+  assert.equal(b.text, 'ABC def');
+  if (region) assert.deepEqual(sent(method).at(-1)?.range, range(0, 0, 3));
+});
+
+test('direct region formatting cannot adopt a changed selection before the deferred command runs', async () => {
+  const { b, note } = await noteCase('direct-format-replaced-selection', true, ['abc def']);
+  const text = note.text, n = sent(REGION).length, history = formatHistory(note);
+  answer({ [REGION]: [{ range: range(0, 0, 7), newText: 'wrong' }] });
+  b.pt = 0; b.mark = 3; b.markActive = true;
+  L.evalText('(eglot-format-region)');
+  b.mark = 7;
+  await Ed.whenIdle();
+  assert.equal(sent(REGION).length, n); assert.equal(note.text, text);
+  assert.deepEqual(formatHistory(note), history);
+});
+
 test('a late formatting reply cannot write or add undo after its fence reopens', async () => {
   const { b, note } = await noteCase('format-reopened-fence', true, ['unchanged']);
   const before = note.text, ver = note.ver, history = formatHistory(note), n = sent(FORMAT).length;

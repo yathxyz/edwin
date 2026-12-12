@@ -12,6 +12,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { directFileIdentity } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: Record<string, unknown> & { truename(p: string): string; stamp(p: string): string | null; resolve(p: string): string } };
@@ -28,6 +29,7 @@ host.files = {
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null; } catch { return null; } },
+  entryIdentity: directFileIdentity,
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
@@ -157,7 +159,7 @@ test('initialize says workspace edits with documentChanges, and rename', async (
   assert.deepEqual(c.textDocument.rename, {});
 });
 
-test('rename across already-synced files: atomically committed, UTF-16 positions over CRLF and CR, unsaved, one undo step per buffer', async () => {
+test('rename across already-synced files: atomic, UTF-16 over CRLF and CR, unsaved, one linked undo step', async () => {
   const f = fake();
   const pr = project('across', {
     'a.fake': 'let thing = 1\nthing + thing\n',
@@ -210,19 +212,16 @@ test('rename across already-synced files: atomically committed, UTF-16 positions
   Ed.lsp.flush(c);
   await until(() => f.of('textDocument/didChange').some((x: { textDocument: { uri: string } }) => x.textDocument.uri === uri(pr['lib/c.fake'])), 'c told of the edit');
   assert.equal(f.of('textDocument/didOpen').filter((x: { textDocument: { uri: string } }) => x.textDocument.uri === uri(pr['lib/c.fake']))[0].textDocument.text, '😀 thing\r\nx\rthing 𝄞 thing\n');
-  /* undo: one step a buffer, the earlier edit of a its own */
+  /* Undo the whole rename, leaving the earlier independent edit in a. */
   await keys('u');
   assert.equal(a.text, 'let thing = 1\nthing + thing\nz\n');
-  await keys('u');
-  assert.equal(a.text, 'let thing = 1\nthing + thing\n');
-  Ed.setWindowBuffer(b);
-  await keys('u');
   assert.equal(b.text, 'use thing\n');
   assert.equal(b.modified, false);
-  Ed.setWindowBuffer(c);
-  await keys('u');
   assert.equal(c.text, '😀 thing\r\nx\rthing 𝄞 thing\n');
   assert.equal(c.modified, false);
+  await keys('u');
+  assert.equal(a.text, 'let thing = 1\nthing + thing\n');
+  Ed.setWindowBuffer(c);
   await keys('u');
   assert.match(E.echo, /Already at oldest change/, 'c had no step before the rename');
 });

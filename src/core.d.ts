@@ -685,6 +685,7 @@ interface Rope {
      ordinary editor line numbers count LF only. */
   lineOf(p: number, universal?: boolean): number;
   lineStart(n: number, universal?: boolean): number;
+  spliceCheckpoint(pos: number, del: number): () => void;
   /* replace DEL units at POS by INS; gives back the removed text */
   splice(pos: number, del: number, ins: string): string;
   append(s: string): void;
@@ -799,6 +800,7 @@ interface EdSnap {
   pt: number;
   mark: number | null;
   modified: boolean;
+  checkedWorkspace?: boolean;
   [field: string]: unknown;
 }
 /* An edit for applyOps: N units (or the text itself) removed at POS, INS inserted. */
@@ -1595,6 +1597,8 @@ interface EdHooks {
   fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
   /* True outside a language body, false inside, undefined if answering would require parsing. */
   plainWriteSurface?: (b: EdBuffer, pos: number) => boolean | undefined;
+  /* Disk receipt, source incarnation or accessible range changed without a text edit. */
+  documentBaselineChanged?: (b: EdBuffer) => void;
   /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
   fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number, rows: EdChangedSpan[]) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
@@ -1626,6 +1630,8 @@ interface EdHooks {
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
+  /* Bound checked language writes to the initiating display before any command hooks run. */
+  beginWorkspaceCommand?: () => (() => void) | undefined;
   preCommand?: ((def: SchemeValue, b: EdBuffer) => void) | null;
   postCommand?: ((def: SchemeValue, b: EdBuffer, failed: boolean) => void) | null;
   resetRowGoal?: (def: SchemeValue, b: EdBuffer) => (() => void) | undefined;
@@ -1691,7 +1697,7 @@ interface EdHooks {
   /* the files offered by find-file, and the file visits (stack.ts) */
   recentFiles?: (() => string[]) | null;
   recentVisits?: ((verify?: boolean) => string[]) | null;
-  visited?: ((b: EdBuffer, name: string, fresh: boolean) => void) | null;
+  visited?: ((b: EdBuffer, name: string, fresh: boolean, displayed?: boolean) => void) | null;
   wrote?: ((b: EdBuffer, name: string) => void) | null;
   /* files made (1), changed (2) or deleted (3), by absolute path, as Ed.Store's writes, global-auto-revert-mode's
      looks and dired's listings see them; set only while a language server watches files (lsp.ts) */
@@ -1787,7 +1793,9 @@ interface EdApi {
   checkSaveContext(): void;
   requireLocalReplay(cmd: SchemeValue): void;
   checkDocumentRange(b: EdBuffer, from: number, to: number): void;
-  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null, validate?: () => void): void;
+  joinDocumentOps(text: EdText, ops: EdAppliedOp[]): void;
+  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null, validate?: () => void,
+    beforePublish?: (participants: Iterable<EdBuffer>) => void): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
   applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
@@ -2125,7 +2133,7 @@ interface EdApi {
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
-  yesOrNo(prompt: string, validate?: () => void): Promise<boolean>;
+  yesOrNo(prompt: string, validate?: () => void, freshInputOnly?: boolean): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -3243,7 +3251,7 @@ interface EdLanguageDocument {
   current(): boolean;
   atPoint(): boolean;
   supports(kind: string, required?: boolean): boolean;
-  request(kind: string, args: SchemeValue[], wait: EdLanguageWait): Promise<EdLanguagePages | undefined>;
+  request(kind: string, args: SchemeValue[], wait: EdLanguageWait, taskLive?: () => boolean): Promise<EdLanguagePages | undefined>;
   bind(page: SchemeValue[], document: SchemeValue): void;
   retainPages(pages: EdLanguagePages): () => EdLanguagePages | undefined;
 }

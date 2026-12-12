@@ -13,6 +13,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
+import { directFileIdentity } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: { truename: (p: string) => string; [k: string]: unknown } };
@@ -29,6 +30,7 @@ host.files = {
   write: (p: string, v: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, v); },
   remove: (p: string) => { fs.rmSync(p, { force: true }); },
   stamp: (p: string) => { try { const s = fs.statSync(p, { bigint: true }); return s.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null; } catch { return null; } },
+  entryIdentity: directFileIdentity,
   list: () => [] as string[], truename: (p: string) => { try { return fs.realpathSync(p); } catch { return p; } }, label: (p: string) => p, temp: [] as string[],
 };
 L.evalText(`(define-language fake-mode "Fake" :files '("\\\\.fake$"))`);
@@ -177,7 +179,7 @@ test('initialize advertises code actions and executeCommand but not server-reque
   assert.deepEqual(c.workspace.executeCommand, {});
 });
 
-test('the actions at point listed, the preferred first, malformed, disabled and empty ones left out, titles cleaned and numbered; the one chosen applied across files, one undo step a buffer', async () => {
+test('the actions at point listed, the preferred first, malformed, disabled and empty ones left out, titles cleaned and numbered; the chosen edit undoes across files', async () => {
   const f = fake();
   const pr = project('list', { 'a.fake': 'let thing = 1\nthing\n', 'lib/b.fake': 'use thing\n' });
   const b = await open(pr['lib/b.fake']);
@@ -222,11 +224,8 @@ test('the actions at point listed, the preferred first, malformed, disabled and 
   assert.equal(fs.readFileSync(pr['lib/b.fake'], 'utf8'), 'use thing\n', 'nothing saved');
   await keys('u');
   assert.equal(a.text, '# 😀\nlet thing = 1\nthing\n', 'one undo step');
-  Ed.setWindowBuffer(b);
-  await keys('u');
   assert.equal(b.text, 'use thing\n');
   /* the second of two titles alike is the one it names */
-  Ed.setWindowBuffer(a);
   mx('eglot-code-actions');
   await picker();
   choose('Inline thing (2)');
@@ -324,7 +323,7 @@ test("a command: refused when unlisted, n sends nothing, y applies only the atta
   f.answer({ 'textDocument/codeAction': { result: [act] } });
   mx('eglot-code-actions'); await picker(); choose('Organize');
   await question('Organize: let fake run its command fake.organize?');
-  Ed.feedKey('n');
+  Ed.feedKey('n', true);
   await done();
   assert.equal(E.echo, 'Organize: nothing done');
   assert.equal(a.text, 'b\na\n');
@@ -333,7 +332,7 @@ test("a command: refused when unlisted, n sends nothing, y applies only the atta
   f.answer({ 'textDocument/codeAction': { result: [act] }, 'workspace/executeCommand': { requests: [applyEdit(changes(pr['a.fake'], edit(1, 0, 3, 0, 'a\nb\n'))), applyEdit(changes(pr['c.fake'], edit(0, 0, 0, 1, 'C')))], result: null } });
   mx('eglot-code-actions'); await picker(); choose('Organize');
   await question('Organize: let fake run its command fake.organize?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await done();
   assert.deepEqual(f.of('workspace/executeCommand'), [{ command: 'fake.organize', arguments: ['x', { y: 1 }] }]);
   assert.equal(a.text, '# sorted\nb\na\n');
@@ -357,7 +356,7 @@ test('a command error after an attached edit reports the published edit and does
     'workspace/executeCommand': { error: { code: -32603, message: 'boom' } } });
   mx('eglot-code-action-quickfix');
   await question('Both: let fake run its command fake.fail?');
-  Ed.feedKey('y'); await done();
+  Ed.feedKey('y', true); await done();
   assert.match(E.echo, /edit applied, not saved; fake\.fail sent; execution not confirmed .*boom/);
   assert.equal(f.of('workspace/executeCommand').length, 1);
   assert.equal(a.text, 'two\n');
@@ -378,7 +377,7 @@ test("the action's edit of another open file is sent before the command; repeate
   ], result: null } });
   mx('eglot-code-actions'); await picker(); choose('Two');
   await question('Two: let fake run its command fake.organize?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await done();
   assert.deepEqual(answers(f).map((x: { result: { applied: boolean } }) => x.result.applied), [false, false, false, false, false]);
   assert.equal(b.text, 'Eone\n');
@@ -407,7 +406,7 @@ test("the server's independent edit is refused before, during and after a comman
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Fix', command: 'fake.organize' }] }, 'workspace/executeCommand': { requests: [applyEdit(changes(outside['o.fake'], edit(0, 0, 0, 3, 'X')))], result: null } });
   mx('eglot-code-actions'); await picker(); choose('Fix');
   await question('Fix: let fake run its command fake.organize?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await done();
   const last = answers(f).pop();
   assert.equal(last.result.applied, false);
@@ -419,13 +418,13 @@ test("the server's independent edit is refused before, during and after a comman
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Fix', command: 'fake.fail' }] }, 'workspace/executeCommand': { error: { code: -32603, message: 'boom' } } });
   mx('eglot-code-actions'); await picker(); choose('Fix');
   await question('Fix: let fake run its command fake.fail?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await done();
   assert.match(E.echo, /workspace\/executeCommand: boom/);
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Fix', command: 'fake.fail' }] }, 'workspace/executeCommand': 'hang' });
   mx('eglot-code-actions'); await picker(); choose('Fix');
   await question('Fix: let fake run its command fake.fail?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await until(() => f.of('workspace/executeCommand').length === 3, 'the command sent');
   Ed.feedKey('C-g');
   await done();
@@ -451,7 +450,7 @@ test('an edit refused as the text changed while the server worked or the action 
   b.pt = 0; Ed.insertText(b, 'XX'); Ed.lsp.flush(b);
   choose('Both');
   await question('Both: let fake run its command fake.organize?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   await done();
   assert.equal(E.echo, "The server's edit is not applied: b.fake has changed since the server made the edit");
   assert.equal(a.text, 'thing\n'); assert.equal(b.text, 'XXthing\n');
@@ -479,7 +478,7 @@ test('a late multi-file action refuses a second target edited and undone without
   assert.equal(b.text, 'two\n');
   f.release();
   await question('Both: let fake run its command fake.organize?');
-  Ed.feedKey('y'); await done();
+  Ed.feedKey('y', true); await done();
   assert.match(E.echo, /b\.fake has changed/);
   assert.equal(a.text, 'one\n'); assert.equal(b.text, 'two\n');
   assert.equal(f.of('workspace/executeCommand').length, 0);
@@ -512,7 +511,7 @@ test('only an issued action row can request consent; denying it consumes the ent
               (set-command-cooperative! 'test-deny-action)`);
   mx('test-deny-action'); // Recursive input must be owned by the command loop.
   await question('Organize: let fake run its command fake.organize?');
-  Ed.feedKey('n'); await done();
+  Ed.feedKey('n', true); await done();
   await assert.rejects(select(row), /already used/i);
   await assert.rejects(select(sibling), /already used/i);
   assert.equal(b.text, 'one\n');
@@ -577,8 +576,8 @@ test('dropped when the server stopped while the action was chosen, or the buffer
   await Ed.lsp.ready(Ed.lsp.sessionOf(a));
   mx('eglot-code-actions'); await picker(); choose('Run');
   await question('Run: let fake run its command fake.organize?');
+  Ed.feedKey('y', true); // Answer the displayed question, then leave before the reader consumes it.
   Ed.setWindowBuffer(b);
-  Ed.feedKey('y');
   await done();
   assert.match(E.echo, /^Run: dropped, as .*a\.fake is no longer current or its server no longer runs$/);
   assert.equal(f.of('workspace/executeCommand').length, 0, 'not run');
@@ -592,7 +591,7 @@ test('dropped when the server stopped while the action was chosen, or the buffer
   f.answer({ 'textDocument/codeAction': { result: [{ title: 'Run', command: 'fake.organize' }] }, 'workspace/executeCommand': 'hang' });
   mx('eglot-code-actions'); await picker(); choose('Run');
   await question('Run: let fake run its command fake.organize?');
-  Ed.feedKey('y');
+  Ed.feedKey('y', true);
   try {
     await until(() => f.of('workspace/executeCommand').length === 1, 'the command sent');
     c.pt = 0; Ed.insertText(c, 'X'); Ed.lsp.flush(c);

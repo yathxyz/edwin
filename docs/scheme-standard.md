@@ -222,25 +222,37 @@ logical document. Gaps are one-based; the end is exclusive. A language
 server can also return host-prepared plans tied to its request. Pass their
 document and plan vectors back together; do not rebuild them from URIs.
 
-All destinations must belong to the same live server and workspace. The
-writer checks the original ranges, not just the changed middles left by a
-diff. A fence or excerpt-list write can edit only its pinned occurrence.
-Overlaps, stale sources, inaccessible or protected text and invalid UTF-16
-or CRLF boundaries refuse the whole batch. The writer rechecks after
-before-change hooks. Multiple ordinary buffers publish through the local
-workspace transaction; there is no fallback to editing them one by one.
-The result is `#(EDITS FILES)`. No file is visited, created, renamed,
-deleted or saved. A refused batch contributes no undo group.
-The wire limits are 1,000 documents and 100,000 edits, or 2,048 edits for
-one mapped occurrence. Deleted plus inserted text is limited to 8,388,608
-UTF-16 units (2,097,152 for a mapped write); the undo budget can refuse a
-smaller plan. A raw write cannot parse a cold Markdown buffer to grant
-itself ordinary-file authority. Interactive commands prepare the surface
-before requesting the edit.
+The host takes the workspace and editing surface from the issuing window's
+caret, not from a supplied document or `set-buffer`. A fence or excerpt can
+edit only its active occurrence. Background location resolution does not
+count as visiting a file. A file alias does not authorize the real file;
+a missing fence owner must still be missing under the same parent.
+
+The writer checks every original range, including protected text removed by
+trimming, then rechecks authority after before-change hooks. Adjacent edits
+are checked against their combined outer boundaries. Cancelling a language
+task also retires its outstanding edit plans.
+
+Multiple ordinary buffers publish through one local transaction. A refused
+plan publishes no hook edits or undo groups. Undo from any participating
+buffer takes back the whole edit, or reports why it cannot without changing
+any of them. The result is `#(EDITS FILES)`; no file is visited, created,
+renamed, deleted or saved.
+
+A reply can name 1,000 documents, independent of how many are open. At most
+2,048 input edits are accepted, including no-ops. Deleted plus inserted
+text is limited to 8,388,608 UTF-16 units (2,097,152 for a mapped write);
+formatting and fence projection also limit row count and encoded size
+before building replacements. The undo budget can refuse a smaller plan.
+A raw write cannot parse a cold Markdown buffer to grant itself ordinary-file
+authority. Interactive commands prepare the surface before requesting the edit.
 
 An action's server command is separate authority. Only the originating
 server can execute it, only if advertised, and only with the host's
-confirmation. A fence or excerpt cannot authorize a server command.
+confirmation from input typed after the prompt. Queued Scheme input and
+typeahead cannot answer it. A command attached to an edit is not sent until
+the edited documents have been sent on the same connection. A fence or
+excerpt cannot authorize a server command.
 An independent `workspace/applyEdit` request never acquires that consent.
 
 ### Brain journal

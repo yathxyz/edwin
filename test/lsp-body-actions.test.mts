@@ -493,6 +493,8 @@ test('fence WorkspaceEdit preserves raw path bytes but refuses encoded separator
   };
   mkdirSync(bytesOf(parent));
   Ed.host.files = { ...files, pathFromBytes, exists: (p: string) => existsSync(bytesOf(p)),
+    stamp: (p: string, directory?: boolean) => files.stamp(bytesOf(p), directory),
+    entryIdentity: (p: string) => files.entryIdentity(bytesOf(p)),
     read: (p: string) => existsSync(bytesOf(p)) ? readFileSync(bytesOf(p), 'utf8') : null,
     truename: (p: string) => existsSync(bytesOf(p)) ? pathFromBytes(realpathSync.native(bytesOf(p), { encoding: 'buffer' })) : p,
   };

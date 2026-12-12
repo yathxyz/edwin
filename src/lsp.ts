@@ -99,7 +99,9 @@ const docs = new WeakMap<EdBuffer, Doc>();
 // Disk-only read incarnations are never didOpen documents (in particular, not workspace-edit targets).
 const diskDocs = new WeakMap<EdBuffer, ReadDocument>();
 const readDocument = (b: EdBuffer) => docs.get(b) ?? diskDocs.get(b);
-const navigationOnly = new WeakSet<EdBuffer>();
+// New location visitors are not workspace members. A root permits adoption on a
+// selected in-project jump; null (external or diagnostic) requires an explicit visit.
+const navigationOnly = new WeakMap<EdBuffer, string | null>();
 let navigating = false;
 /* eglot-mode's variable: on while the buffer is attached to a session. */
 const MODE_VAR = 'eglot-enabled';
@@ -148,6 +150,7 @@ interface ReadDocument {
 interface Doc extends ReadDocument {
   opened: number; checked: number; matchesSent: boolean; sent: number; text: string; sync: Sync;
   timer: ReturnType<typeof setTimeout> | null;
+  held?: HeldDoc;
 }
 
 /* A reader pins the existing excerpt projection, not its own editable copy.
@@ -725,7 +728,8 @@ function openDoc(s: Session, b: EdBuffer) {
   const d: Doc = { ...identity, opened: version, checked: b.ver, matchesSent: true, sent: version, text, sync, timer: null };
   docs.set(b, d);
   try { s.conn.notify('textDocument/didOpen', { textDocument: { uri: d.uri, languageId: languageId(b.mode), version: d.sent, text } }); }
-  catch (e) { docs.delete(b); }
+  catch { docs.delete(b); return; }
+  if (!h && docs.get(b) === d) registerWorkspaceDoc(b, d);
 }
 // Keep a decoder only while *all* its owning buffer revisions are live. Each
 // buffer owns one link of a short chain of weak maps (ordinary files: one).
@@ -761,6 +765,7 @@ function forgetDoc(b: EdBuffer) {
   const d = docs.get(b);
   if (!d) return;
   if (d.timer) clearTimeout(d.timer);
+  if (d.held) unregisterWorkspaceDoc(d.held);
   docs.delete(b);
   const h = byReader.get(b);
   if (h) {
@@ -791,6 +796,7 @@ function flush(b: EdBuffer) {
   if (d.checked === b.ver) return;
   const text = b.text, ver = b.ver;
   d.checked = ver;
+  if (d.held) refreshWorkspaceDoc(b, true);
   d.matchesSent = text === d.text;
   if (d.matchesSent || !d.sync.change) return;
   const changes = d.sync.change === 2 ? [change(d.text, text)] : [{ text }];
@@ -837,7 +843,11 @@ function indexedFile(path: string) {
 }
 function previewBuffer(path: string) { const b = indexedFile(path); return b?.fileFormat?.binary ? undefined : b; }
 const prevVisit = H.visited, prevKill = H.bufferKilled;
-H.visited = (b, name, fresh) => { trackPreview(b); prevVisit?.(b, name, fresh); };
+H.visited = (b, name, fresh, displayed) => {
+  if (fresh && navigating) navigationOnly.set(b, null);
+  else if (!navigating && displayed && E.sel?.buffer === b && navigationOnly.delete(b)) ensure(b);
+  trackPreview(b); prevVisit?.(b, name, fresh, displayed);
+};
 H.bufferKilled = b => { replyLinks.delete(b); forgetPreview(b); prevKill?.(b); };
 const prevEdited = H.edited;
 H.edited = (b, entry, batch) => {
@@ -1115,7 +1125,10 @@ function start(b: EdBuffer, interactive = false): Session {
   if (!server) signal('lsp-error', `No language server is declared for ${b.mode}`);
   const root = rootOf(b);
   if (!root) signal('lsp-error', b.file ? `${b.name} is not a file on this machine: no language server for it` : `${b.name} visits no file: no language server for it`);
-  navigationOnly.delete(b);
+  if (navigationOnly.has(b)) {
+    if (!interactive || E.sel?.buffer !== b) return signal('user-error', 'Visit this location before starting its language server');
+    navigationOnly.delete(b);
+  }
   const s = sessionAt(server!, root!, interactive);
   attach(s, b);
   return s;
@@ -1499,7 +1512,7 @@ function readTarget(b: EdBuffer, create = true, lease?: BodyPreparation): ReadTa
    alone is not evidence that a buffer was not closed and reopened. */
 interface LanguagePin extends EdLanguageDocument {
   target: ReadTarget; display: EdBuffer; window: EdWindow; doc: ReadDocument; s: Session;
-  sourceVer: number; stamp: string | null;
+  sourceVer: number; stamp: string | null; diskRevision?: EdWritableDiskRevision;
 }
 function languageSite(b: EdBuffer, p: number) {
   const q = b.restriction;
@@ -1572,7 +1585,8 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
   const valid = (checkPoint = true) => current() && focused(checkPoint);
   const target: ReadTarget = { b, body, pt, list: list ?? undefined, valid };
   if (body) body.preparing = 0; // A pin owns this otherwise provisional attachment.
-  return { target, display, window, s, doc, sourceVer: source.ver, stamp: source.disk?.stamp ?? null, current, atPoint: valid,
+  return { target, display, window, s, doc, sourceVer: source.ver, stamp: source.disk?.stamp ?? null,
+    diskRevision: source.disk?.revision, current, atPoint: valid,
     retainPages(pages) { return retainPages(pages, reader, source, display); },
     bind(page, document) {
       pageOrigins.set(page, this);
@@ -1589,7 +1603,7 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
       if (required) return signal('user-error', family ? `${s.name} gives no ${family.what}` : 'Unknown language request kind');
       return false;
     },
-    async request(name, args, wait) {
+    async request(name, args, wait, taskLive) {
       const writer = writeFamilies.get(name), family = writer ?? readFamilies.get(name);
       if (!family) return signal('user-error', 'Unknown language request kind');
       if (!(family.args ? family.args(args) : !args.length))
@@ -1608,7 +1622,10 @@ function documentAt(b: EdBuffer, offset: number): LanguagePin {
       if ('request' in family) {
         // A disk-only attachment permits verified reads, not edits against an unsent revision.
         if (!synced) return signal('user-error', 'Writing requires an open, synchronized language document');
-        return family.request(this, args, wait);
+        // A receipt can outlive its RPC and its last page. The task must
+        // still own its issuing pin at action selection and the final splice.
+        const issuer = taskLive ? { ...this, current: () => taskLive() && current(), atPoint: () => taskLive() && valid() } : this;
+        return family.request(issuer, args, wait);
       }
       const params = family.params ? family.params(this, args) : { textDocument: { uri: doc.uri }, position: locationIndex(reader).position(pt),
         context: name === 'references' ? { includeDeclaration: true } : undefined };
@@ -1698,10 +1715,8 @@ function resolveXref(x: Xref, root: string, chosen: boolean, publishedPath?: str
   if (!b.file || f.truename(b.file) !== canonical) return signal('user-error', `${where}: the visited file changed`);
   const pt = locationIndex(b).at(x.line, x.character), q = b.restriction;
   if (q && (pt < q.s || pt > q.e)) return signal('args-out-of-range', 'The location is outside the accessible source');
-  if (publishedPath === undefined && inside && inProject(f, b.file, root, canonical))
-    ensure(b, false);
-  else if (!ofBuffer.has(b))
-    navigationOnly.add(b);
+  if (navigationOnly.has(b) && publishedPath === undefined && inside && inProject(f, b.file, root, canonical))
+    navigationOnly.set(b, root); // Only navigating to the result may attach it.
   return { b, pt };
 }
 /* The buffer name, mode, local variables and even all the public row vectors can be changed
@@ -1819,6 +1834,11 @@ D('%xref-navigate', 'PLACE HOW', 'Visit a checked (buffer . position) in the cur
   w.pt = p - 1;
   // An unselected window saves its own point; remember that position for a later visit too.
   if (w === E.sel || E.sel?.buffer !== b) b.pt = w.pt;
+  const root = navigationOnly.get(b), f = Ed.host.files;
+  if (!navigating && root && f && b.file && how !== intern('preview') && w === E.sel && w.buffer === b && inProject(f, b.file, root)) {
+    navigationOnly.delete(b);
+    ensure(b, false);
+  }
   return b;
 });
 
@@ -2735,7 +2755,8 @@ L.set('flymake-diagnostics-buffer-mode-map', new Ed.Keymap('flymake-diagnostics-
 /* ---- workspace edits and rename ---- */
 
 /* A workspace edit changes at most EDIT_FILES_MAX files and makes at most EDIT_EDITS_MAX text edits. */
-const EDIT_FILES_MAX = 1000, EDIT_EDITS_MAX = 100_000, EDIT_UNITS_MAX = 8 * 1024 * 1024, MAPPED_UNITS_MAX = 2 * 1024 * 1024;
+const EDIT_FILES_MAX = 1000, EDIT_EDITS_MAX = 2048, EDIT_UNITS_MAX = 8 * 1024 * 1024, MAPPED_UNITS_MAX = 2 * 1024 * 1024;
+const FORMAT_ROWS_MAX = 2048;
 /* One file's part of a workspace edit: its absolute path, the version the server says the edits are of (null:
    none given), and the edits, each a range of the text it was made against (from 0, UTF-16 units) and its new
    text, in the server's order. */
@@ -2756,7 +2777,16 @@ function fileEdits(edit: unknown, nm: (p: string) => string, onlyPath?: string):
   if (o.documentChanges !== undefined && (!Array.isArray(o.documentChanges) || onlyPath && o.changes !== undefined) ||
       o.changes !== undefined && (!o.changes || typeof o.changes !== 'object' || Array.isArray(o.changes)))
     return refuse('malformed or ambiguous workspace edit');
-  const parts: { uri: unknown; version: unknown; edits: unknown }[] = [];
+  const parts: { uri: unknown; version: unknown; edits: unknown[] }[] = [];
+  let count = 0;
+  const add = (uri: unknown, version: unknown, edits: unknown) => {
+    if (!Array.isArray(edits)) {
+      const path = typeof uri === 'string' && pathOf(uri);
+      return refuse(path ? `its edits of ${nm(path)} are not a list` : 'the document edits are not a list');
+    }
+    if ((count += edits.length) > EDIT_EDITS_MAX) return refuse(`it makes more than ${EDIT_EDITS_MAX} edits`);
+    parts.push({ uri, version, edits });
+  };
   if (Array.isArray(o.documentChanges)) {
     if (o.documentChanges.length > EDIT_FILES_MAX) return refuse(`it changes more than ${EDIT_FILES_MAX} files`);
     for (const dc of o.documentChanges) {
@@ -2764,17 +2794,17 @@ function fileEdits(edit: unknown, nm: (p: string) => string, onlyPath?: string):
       const c = dc as { kind?: unknown; textDocument?: { uri?: unknown; version?: unknown }; edits?: unknown };
       if (c.kind !== undefined) return refuse(`it would ${typeof c.kind === 'string' ? clean(c.kind.slice(0, 20)).replace(/\n/g, ' ') : 'change'} a file, which is not done here`);
       if (!c.textDocument || typeof c.textDocument !== 'object') return refuse('a document change names no document');
-      parts.push({ uri: c.textDocument.uri, version: c.textDocument.version, edits: c.edits });
+      add(c.textDocument.uri, c.textDocument.version, c.edits);
     }
   } else if (o.changes && typeof o.changes === 'object') {
     const changes = o.changes as Record<string, unknown>;
     for (const uri in changes) if (Object.hasOwn(changes, uri)) {
       if (parts.length === EDIT_FILES_MAX) return refuse(`it changes more than ${EDIT_FILES_MAX} files`);
-      parts.push({ uri, version: null, edits: changes[uri] });
+      add(uri, null, changes[uri]);
     }
   }
   const out: FileEdit[] = [], seen = new Set<string>();
-  let n = 0, units = 0;
+  let units = 0;
   for (const p of parts) {
     const path = typeof p.uri === 'string' ? pathOf(p.uri) : null;
     if (!path) return refuse(`${typeof p.uri === 'string' ? clean(cut(p.uri, 200)) : 'a document'} is not a file`);
@@ -2785,9 +2815,6 @@ function fileEdits(edit: unknown, nm: (p: string) => string, onlyPath?: string):
     seen.add(path);
     if (p.version === undefined) return refuse(`the version of ${nm(path)} is missing`);
     if (p.version !== null && !Number.isSafeInteger(p.version)) return refuse(`the version of ${nm(path)} is not a number`);
-    if (!Array.isArray(p.edits)) return refuse(`its edits of ${nm(path)} are not a list`);
-    if ((n += p.edits.length) > EDIT_EDITS_MAX) return refuse(`it makes more than ${EDIT_EDITS_MAX} edits`);
-    if (onlyPath && n > 2048) return refuse('too many edits to this excerpt');
     const edits: FileEdit['edits'] = [];
     for (const e of p.edits) {
       if (hasUnsupportedEditMetadata(e))
@@ -2804,14 +2831,30 @@ function fileEdits(edit: unknown, nm: (p: string) => string, onlyPath?: string):
   return out;
 }
 
-function addTrimmedOp(ops: EdEditOp[], at: number, old: string, text: string) {
+function addTrimmedOp(ops: EdAppliedOp[], at: number, old: string, text: string) {
   const n = Math.min(old.length, text.length);
   let pre = 0; while (pre < n && old.charCodeAt(pre) === text.charCodeAt(pre)) pre++;
   if (pre && (!textGap(old, pre) || !textGap(text, pre))) pre--;
   let suf = 0; while (suf < n - pre && old.charCodeAt(old.length - 1 - suf) === text.charCodeAt(text.length - 1 - suf)) suf++;
   if (suf && (!textGap(old, old.length - suf) || !textGap(text, text.length - suf))) suf--;
   if (pre + suf !== old.length || pre + suf !== text.length)
-    ops.push([at + pre, old.length - pre - suf, text.slice(pre, text.length - suf)]);
+    ops.push([at + pre, old.slice(pre, old.length - suf), text.slice(pre, text.length - suf)]);
+}
+
+// Bound both row tables before constructing either one. Count encoded EOLs,
+// too: a formatter can return LF for a fence that must retain CRLF.
+function chargeFormatting(text: string, budget: { rows: number; units: number }, eol?: string) {
+  const breaks = /\r\n|[\r\n]/g;
+  let end = 0, units = text.length, lines = 0;
+  while (breaks.test(text)) {
+    if (++budget.rows > FORMAT_ROWS_MAX) return refuse('too many formatting rows');
+    end = breaks.lastIndex;
+    if (eol ? eol.endsWith('\n') : text.charCodeAt(end - 1) === 10) lines++;
+    if (eol) units += eol.length - (text.charCodeAt(end - 1) === 10 && text.charCodeAt(end - 2) === 13 ? 2 : 1);
+  }
+  if (end < text.length && ++budget.rows > FORMAT_ROWS_MAX) return refuse('too many formatting rows');
+  if ((budget.units += units) > MAPPED_UNITS_MAX) return refuse('the formatting edit is too large');
+  return lines;
 }
 
 function formattingRows(text: string) {
@@ -2828,7 +2871,7 @@ function formattingRows(text: string) {
 
 /* Find the untouched rows before assigning endings, so neither their actual
    endings nor their code and Markdown prefixes go through a splice. */
-function addFormattingOps(ops: EdEditOp[], at: number, old: string, text: string, eol: string) {
+function addFormattingOps(ops: EdAppliedOp[], at: number, old: string, text: string, eol: string) {
   const a = formattingRows(old), b = formattingRows(text);
   const hunks = globalThis.Rope.lineHunks(a.rows, b.rows);
   if (!hunks) return 'too many differing rows to match the unchanged fence code';
@@ -2859,7 +2902,7 @@ function addFormattingOps(ops: EdEditOp[], at: number, old: string, text: string
   const last = hunks.at(-1), n = a.rows.length, m = b.rows.length;
   if (n > (last?.[1] ?? 0) && m > (last?.[3] ?? 0)) {
     const end = a.end(n - 1), ended = b.end(m - 1) < text.length;
-    if ((end < old.length) !== ended) ops.push([at + end, old.length - end, ended ? eol : '']);
+    if ((end < old.length) !== ended) ops.push([at + end, old.slice(end), ended ? eol : '']);
   }
 }
 
@@ -2885,18 +2928,35 @@ function wirePlan(b: EdBuffer, fe: FileEdit, name: string): DocumentRow[] {
   return rows;
 }
 function opsFor(t: string, rows: DocumentRow[], format?: BodyFormat) {
-  const ops: EdEditOp[] = [];
-  for (const [beg, end, text] of rows) {
-    const s = beg - 1, e = end - 1;
+  const input: EdAppliedOp[] = [], ops: EdAppliedOp[] = [];
+  const budget = { rows: 0, units: 0 };
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const [beg, end, text] = rows[i], s = beg - 1, e = end - 1;
     if (format?.span && (s < format.span[0] || e > format.span[1])) return refuse('an edit is outside the accessible fence range');
     const old = t.slice(s, e);
+    if (format) {
+      const before = chargeFormatting(old, budget), after = chargeFormatting(text, budget, format.eol);
+      // Replaced rows can keep their spelling. Newly introduced rows need
+      // continuation prefixes even when the logical reply itself fits.
+      if ((budget.units += Math.max(0, after - before) * format.prefixWidth) > MAPPED_UNITS_MAX)
+        return refuse('the formatting edit is too large');
+    }
+    input.push([s, old, text]);
+  }
+  // Formatter hunks acquire their physical EOLs below. Judge their final
+  // boundaries only after that conversion, not against the server spelling.
+  if (!format) Ed.joinDocumentOps(t, input);
+  for (let i = input.length - 1; i >= 0; i--) {
+    const [s, old, text] = input[i];
     if (old === text) continue;
     if (format && (/[\r\n]/.test(old) || /[\r\n]/.test(text))) {
       const failure = addFormattingOps(ops, s, old, text, format.eol);
       if (failure) return refuse(failure);
     } else addTrimmedOp(ops, s, old, text);
   }
-  return ops.reverse();
+  ops.reverse();
+  if (format) Ed.joinDocumentOps(t, ops);
+  return ops;
 }
 
 /* The read target can follow an unchanged body after intervening prose edits.
@@ -2904,6 +2964,7 @@ function opsFor(t: string, rows: DocumentRow[], format?: BodyFormat) {
    Doc is mutable; keep the version and text that actually went on the wire. */
 interface BodyEdit {
   target: ReadTarget; h: BodyHandle; view: EdBuffer; ownerVer: number;
+  site: WriteSite;
   doc: Doc; version: number; text: string;
   access: EdBuffer['restriction']; stamp: string | null;
 }
@@ -2911,13 +2972,14 @@ async function captureBodyEdit(target: ReadTarget, cap: string, what: string, ow
   const { body: h, b: view } = target;
   if (!h || ownerVer === undefined || view.excerpt?.source !== h.owner) return refuse('invoke this command inside the editable fence body');
   const access = view.restriction && { ...view.restriction };
+  const site = captureWriteSite();
   await readyFor(h.view, cap, what, wait);
   if (!target.valid() || h.owner.ver !== ownerVer) return refuse('its fence, source, point or window changed');
   flush(h.view);
   const doc = docs.get(h.view);
   if (!doc || !bodyCurrent(h, doc)) return refuse('its fence document is no longer synchronized');
   if (!textGap(doc.text, target.pt)) return refuse('point is not on an LSP text boundary');
-  const t = { target, h, view, ownerVer, access, doc, version: doc.sent, text: doc.text, stamp: h.owner.disk?.stamp ?? null };
+  const t = { target, site, h, view, ownerVer, access, doc, version: doc.sent, text: doc.text, stamp: h.owner.disk?.stamp ?? null };
   checkBodyEdit(t);
   return t;
 }
@@ -2935,28 +2997,29 @@ async function requestBodyEdit(t: BodyEdit, method: string, params: Record<strin
   return res;
 }
 
-interface BodyFormat { span?: readonly [number, number]; eol: string }
+interface BodyFormat { span?: readonly [number, number]; eol: string; prefixWidth: number }
 // Completion keeps its original request lease through the popup/snippet
 // prompt; its accepted item uses exactly the same checked writer as rename.
 function applyBodyEdits(t: BodyEdit, edits: unknown, view: EdBuffer) {
   checkBodyEdit(t, view);
   const pin = documentAt(view, view.pt);
   if (pin.doc !== t.doc) return refuse('the fence document changed');
-  return applyPreparedReply(prepareDocumentReply(pin, { changes: { [t.doc.uri]: edits } }, null, undefined, () => checkBodyEdit(t, view))).edits;
+  return applyPreparedReply(prepareDocumentReply(t.site, pin, { changes: { [t.doc.uri]: edits } }, null, undefined, () => checkBodyEdit(t, view))).edits;
 }
 
 interface ListEdit {
   target: ReadTarget & { list: ListOrigin };
+  site: WriteSite;
   doc: Doc; version: number; text: string; stamp: string | null;
 }
 async function captureListEdit(target: ReadTarget, cap: string, what: string, wait = quittable): Promise<ListEdit> {
-  const list = target.list!;
+  const list = target.list!, site = captureWriteSite();
   const b = documentBuffer(target), s = await readyFor(b, cap, what, wait);
   if (!target.valid()) return refuse('its excerpt, source, point or window changed');
   flush(b);
   const doc = docs.get(b);
   if (!doc || !textGap(doc.text, target.pt)) return refuse('the server document or its UTF-16 position is unavailable');
-  const t = { target: { ...target, list }, doc, version: doc.sent, text: doc.text,
+  const t = { target: { ...target, list }, site, doc, version: doc.sent, text: doc.text,
     stamp: list.item.source.disk?.stamp ?? null };
   checkListEdit(t);
   return t;
@@ -2990,7 +3053,7 @@ function applyListWorkspaceEdit(t: ListEdit, edit: unknown, caret: number) {
   checkListEdit(t);
   const { display } = t.target.list, pin = documentAt(display, display.pt);
   if (pin.doc !== t.doc) return refuse('the excerpt document changed');
-  return applyPreparedReply(prepareDocumentReply(pin, edit, null, undefined, () => checkListEdit(t)), caret).edits;
+  return applyPreparedReply(prepareDocumentReply(t.site, pin, edit, null, undefined, () => checkListEdit(t)), caret).edits;
 }
 
 function listActionRange(t: ReadTarget) {
@@ -3052,6 +3115,7 @@ for (const kind of ['formatting', 'rangeFormatting'] as const) {
         return refuse('select one continuous range of code to format');
       if (span && !span.every(p => textGap(text, p)))
         return refuse(list ? 'select one continuous range of code to format' : 'the formatting range is not on LSP text boundaries');
+      const site = captureWriteSite(pin);
       const validate = () => {
         if (!pin.atPoint() || cur() !== b || doc.sent !== sent) return refuse('its excerpt, source, point, window or document version changed');
         checkSelection?.();
@@ -3067,7 +3131,8 @@ for (const kind of ['formatting', 'rangeFormatting'] as const) {
       }, { timeout: timing.request });
       const edits = await wait(rpc, () => rpc.cancel());
       return { pull: () => {
-        const [documents, plans] = prepareDocumentReply(pin, { changes: { [doc.uri]: edits ?? [] } }, null, { span, eol }, validate);
+        const format = { span, eol, prefixWidth: bounds?.prefix.length ?? 0 };
+        const [documents, plans] = prepareDocumentReply(site, pin, { changes: { [doc.uri]: edits ?? [] } }, null, format, validate);
         return { rows: [[documents, plans, intern(list ? 'excerpt' : 'fence')]], more: false };
       } };
     },
@@ -3075,26 +3140,58 @@ for (const kind of ['formatting', 'rangeFormatting'] as const) {
 }
 
 interface HeldDoc {
-  b: EdBuffer; d: Doc; ver: number; token: number; sent: number; stamp: string | null;
+  b: EdBuffer; d: Doc; born: number; since: number; ver: number; token: number; stamp: string | null;
+  disk: EdBuffer['disk'];
   range: EdBuffer['restriction']; lo?: number; hi?: number;
 }
-interface Held { s: Session; gen: number; paths: Map<string, HeldDoc> }
-
-// Snapshot already-held objects, not a way to look up a pathname later. No
-// text copies, canonicalization, or scans through E.buffers per target.
-function heldBy(s: Session): Held {
-  const paths = new Map<string, HeldDoc>();
-  if (s.buffers.size > EDIT_FILES_MAX + BODY_LIMIT) return refuse('too many open documents to pin a workspace edit');
-  for (const b of s.buffers) {
-    const d = docs.get(b);
-    if (!d || byReader.has(b) || d.s !== s || !live(d)) continue;
-    if (paths.size >= EDIT_FILES_MAX) return refuse('too many open documents to pin a workspace edit');
-    if (paths.has(d.path)) return refuse('ambiguous open document path');
-    const range = b.restriction;
-    paths.set(d.path, { b, d, sent: d.sent, ver: b.ver, token: Ed.excerptSourceToken(b),
-      stamp: b.disk?.stamp ?? null, range, lo: range?.s, hi: range?.e });
-  }
-  return { s, gen: s.gen, paths };
+interface Held { s: Session; gen: number; epoch: number }
+interface WriteRegistry {
+  paths: Map<string, Set<HeldDoc>>;
+  // Diagnostic only: a recent close gets a more specific refusal. Eviction cannot grant a write.
+  closed: Map<string, number>;
+}
+const registries = new WeakMap<Session, WriteRegistry>();
+let writeEpoch = 0;
+function registerWorkspaceDoc(b: EdBuffer, d: Doc) {
+  let r = registries.get(d.s);
+  if (!r) registries.set(d.s, r = { paths: new Map(), closed: new Map() });
+  let same = r.paths.get(d.path);
+  if (!same) r.paths.set(d.path, same = new Set());
+  const range = b.restriction, born = ++writeEpoch;
+  same.add(d.held = { b, d, born, since: born, ver: b.ver, token: Ed.excerptSourceToken(b),
+    disk: b.disk, stamp: b.disk?.stamp ?? null, range, lo: range?.s, hi: range?.e });
+}
+function unregisterWorkspaceDoc(h: HeldDoc) {
+  const { d } = h, r = registries.get(d.s)!, same = r.paths.get(d.path)!;
+  same.delete(h); delete d.held;
+  const at = ++writeEpoch;
+  if (!same.size) r.paths.delete(d.path);
+  else if (same.size === 1) same.values().next().value!.since = at; // was ambiguous
+  r.closed.delete(d.path); r.closed.set(d.path, at);
+  if (r.closed.size > 256) r.closed.delete(r.closed.keys().next().value!);
+}
+// One live record per open ordinary document. An edit not yet flushed fails
+// the separate checked-version test. Syncing or resetting a baseline advances
+// its watermark; an old request cannot acquire the newer authority.
+function refreshWorkspaceDoc(b: EdBuffer, synced = false) {
+  const h = docs.get(b)?.held;
+  if (!h) return;
+  const range = b.restriction, stamp = b.disk?.stamp ?? null, token = Ed.excerptSourceToken(b);
+  if (!synced && h.ver === b.ver && h.token === token && h.range === range &&
+      h.lo === range?.s && h.hi === range?.e && h.disk === b.disk && h.stamp === stamp) return;
+  h.since = ++writeEpoch; h.ver = b.ver; h.token = token; h.disk = b.disk; h.stamp = stamp;
+  h.range = range; h.lo = range?.s; h.hi = range?.e;
+}
+H.documentBaselineChanged = refreshWorkspaceDoc;
+function heldBy(s: Session): Held { return { s, gen: s.gen, epoch: writeEpoch }; }
+function heldFile(held: Held, path: string, name: string) {
+  const r = registries.get(held.s), same = r?.paths.get(path);
+  if (same && same.size > 1) return refuse(`${name} has an ambiguous open document path`);
+  const h = same?.values().next().value;
+  if (!h || h.born > held.epoch) return refuse((r?.closed.get(path) ?? 0) > held.epoch
+    ? `${name} was closed or reopened while the server worked` : `${name} was not synced to this server when it was asked`);
+  if (h.since > held.epoch) return refuse(`${name} has changed since the server made the edit`);
+  return h;
 }
 
 class IssuedDocumentPlan {
@@ -3103,20 +3200,23 @@ class IssuedDocumentPlan {
   __print() { return '#<document-edit-plan>'; }
 }
 interface DocumentReply {
+  site: WriteSite;
   origin: LanguagePin; pins: LanguagePin[]; plans: IssuedDocumentPlan[]; format?: BodyFormat; validate?: () => void;
 }
 // Both sides of every issued pair carry provenance. Substituting a fresh
 // document-ref, dropping a no-op target, or reordering an issued receipt
 // must not turn its surviving members into stand-alone, unguarded edits.
 const replyMembers = new WeakMap<object, DocumentReply>(), preparedPairs = new WeakMap<SchemeValue[], DocumentReply>();
-function prepareDocumentReply(origin: LanguagePin, edit: unknown, held: Held | null, format?: BodyFormat, validate?: () => void): SchemeValue[] {
+function prepareDocumentReply(site: WriteSite, origin: LanguagePin, edit: unknown, held: Held | null, format?: BodyFormat, validate?: () => void): SchemeValue[] {
   const { s, target } = origin, mapped = !!(target.body || target.list);
   const nm = (p: string) => cut(clean(under(p, s.root) ?? abbr(p)).replace(/\n/g, ' '), 200);
   if (!origin.current() || !mapped && (!held || held.s !== s || held.gen !== s.gen))
     return refuse('the server or the project file identities are no longer available');
   validate?.();
+  site.validate();
+  site.admit(origin);
   const fes = fileEdits(edit, nm, mapped ? origin.doc.path : undefined);
-  const reply: DocumentReply = { origin, pins: [], plans: [], validate, format };
+  const reply: DocumentReply = { site, origin, pins: [], plans: [], validate, format };
   const docsOut: SchemeValue[] = [];
   const issue = (p: LanguagePin, rows: DocumentRow[]) => {
     // A pin obtained independently remains usable for a user-specified plan;
@@ -3130,15 +3230,15 @@ function prepareDocumentReply(origin: LanguagePin, edit: unknown, held: Held | n
     let p = origin;
     if (!mapped) {
       if (under(fe.path, s.root) === null) return refuse(`${name} is not in ${nm(s.root)}`);
-      const h = held!.paths.get(fe.path);
-      if (!h) return refuse(`${name} was not synced to this server when it was asked`);
+      const h = heldFile(held!, fe.path, name);
       const { b, d, range } = h;
       if (docs.get(b) !== d || !live(d) || ofBuffer.get(b) !== s || !Ed.bufferLive(b))
         return refuse(`${name} was closed or reopened while the server worked`);
-      if (h.ver !== b.ver || Ed.excerptSourceToken(b) !== h.token || h.sent !== d.sent || d.checked !== b.ver ||
+      if (h.ver !== b.ver || Ed.excerptSourceToken(b) !== h.token || d.checked !== b.ver ||
           !d.matchesSent || h.range !== b.restriction || h.lo !== range?.s || h.hi !== range?.e)
         return refuse(`${name} has changed since the server made the edit`);
-      if ((b.disk?.stamp ?? null) !== h.stamp) return refuse(`${name} has changed on disk or no longer names the same project file`);
+      if (b.disk !== h.disk || (b.disk?.stamp ?? null) !== h.stamp)
+        return refuse(`${name} has changed on disk or no longer names the same project file`);
       if (origin.doc !== d) p = documentAt(b, range?.s ?? 0);
       if (p.doc !== d || p.target.body || p.target.list) return refuse(`${name} is no longer the same local buffer`);
     }
@@ -3156,6 +3256,64 @@ function prepareDocumentReply(origin: LanguagePin, edit: unknown, held: Held | n
   return pair;
 }
 
+// Bound the whole command, including Scheme before it calls a writer. Do not parse
+// a fence or walk the filesystem on each keystroke. A cold fence may acquire its
+// first server, but only on the captured owner, caret and project file.
+let commandSite: ((source: EdBuffer, s: Session, occurrence?: number) => boolean) | undefined;
+const leaveWriteCommand = () => { commandSite = undefined; };
+H.beginWorkspaceCommand = () => {
+  if (commandSite) return; // Nested dispatch cannot widen its caller's authority.
+  const frame = E.frame ?? E.implicit, window = frame.sel, display = window?.buffer, generation = Ed.inputGeneration();
+  const item = display?.excerptList ? Ed.listOccurrence(display) : null;
+  const source = item?.source ?? display?.excerpt?.source ?? display, file = source?.file, mode = source?.mode;
+  const root = source && (ofBuffer.get(source) ?? ownerReaders.get(source)?.[0]?.s)?.root;
+  const point = display?.pt, ver = source?.ver, id = item?.id;
+  commandSite = (owner, s, occurrence) => (E.frame ?? E.implicit) === frame && frame.sel === window && generation === Ed.inputGeneration() &&
+    window?.buffer === display && source === owner && owner.file === file && owner.mode === mode && occurrence === id &&
+    (!root || s.root === root) && (!!display && (!display.excerptList && !globalThis.Markdown?.isMarkdown(owner) ||
+      display.pt === point && owner.ver === ver));
+  return leaveWriteCommand;
+};
+
+interface WriteSite {
+  display: EdBuffer; source: EdBuffer; s: Session; mapped: boolean;
+  validate(verifyProject?: boolean): void;
+  admit(pin: LanguagePin): void;
+}
+// A document-ref is an address, not the issuer. Resolve the real window's
+// caret, independently of both the Scheme current buffer and the requested gap.
+// The request keeps this site through page decoding, menus, hooks and commit.
+function captureWriteSite(origin?: LanguagePin): WriteSite {
+  const frame = E.frame ?? E.implicit, window = frame.sel, display = window?.buffer, generation = Ed.inputGeneration();
+  if (!window || !display) return refuse('there is no selected editing window');
+  const caret = display.pt, { source, physical, reader, body, list } = languageSite(display, caret);
+  const s = ofBuffer.get(reader);
+  if (!s) return refuse('the selected editing surface has no language workspace');
+  const gen = s.gen, token = Ed.excerptSourceToken(source), mode = source.mode, file = source.file;
+  const site: WriteSite = { display, source, s, mapped: !!(body || list),
+    validate(verifyProject = false) {
+      const b = cur();
+      if (frame !== (E.frame ?? E.implicit) || window !== frame.sel || window.buffer !== display || generation !== Ed.inputGeneration() ||
+          b !== display && Ed.inlineSource(b) !== display && Ed.listLanguageDisplay(b) !== display ||
+          display.pt !== caret || s.gen !== gen || ofBuffer.get(reader) !== s || source.file !== file || source.mode !== mode ||
+          Ed.excerptSourceToken(source) !== token || list && Ed.listOccurrence(display)?.id !== list.item.id ||
+          (body ? bodyHandles.get(body.path) !== body : plainWriteSurface(source, physical) !== true) ||
+          commandSite && !commandSite(source, s, list?.item.id) || verifyProject && rootOf(source) !== s.root)
+        return refuse('the initiating window, editing surface or workspace changed');
+    },
+    admit(pin) {
+      const t = pin.target;
+      if (pin.s !== s) return refuse('mixed sessions or foreign workspace');
+      if (t.body !== body || t.list?.display !== list?.display || t.list?.item.id !== list?.item.id ||
+          !t.body && plainWriteSurface(t.list?.item.source ?? t.b, t.pt) !== true)
+        return refuse('the requested document is not on the active fence or excerpt projection');
+    },
+  };
+  site.validate();
+  if (origin) site.admit(origin);
+  return site;
+}
+
 function checkWriteSession(s: Session, verifyDisk = true) {
   const auth = writeSessions.get(s), b = cur();
   if (E.editOrigin !== 'local' || Ed.proc.refusal() || b.shared ||
@@ -3165,6 +3323,26 @@ function checkWriteSession(s: Session, verifyDisk = true) {
       auth.requiresTrust && !Ed.proc.projectTrusted(s.root)))
     return refuse('the project directory, trust or local file backend changed');
   return auth;
+}
+// Missing is a receipt for a particular parent and name, not a null polling stamp.
+// Check the direct entry before asking for diskState so an already-created file
+// is refused without reading its contents.
+function writeEntryMatches(f: EdHostFiles, path: string, pin: LanguagePin) {
+  const { diskRevision: revision, stamp } = pin;
+  try {
+    const entry = f.entryIdentity ? f.entryIdentity(path) : f.tree?.entry(path);
+    if (stamp) {
+      if (typeof entry === 'string') {
+        if (revision?.kind === 'file' && entry !== revision.identity) return false;
+      } else if (entry?.kind !== 'file') return false;
+      return f.stamp?.(path) === stamp && f.truename(path) === path;
+    }
+    if (entry !== null || revision?.kind !== 'missing' || !f.diskState) return false;
+    const parent = parentOf(path);
+    if (f.truename(parent) !== parent) return false;
+    const now = f.diskState(path);
+    return now.kind === 'missing' && now.parent === revision.parent;
+  } catch { return false; } // No-follow lookups reject links and non-regular entries.
 }
 function checkWritePin(pin: LanguagePin, auth: WriteSession, verifyDisk: boolean, directories?: Map<string, string>) {
   const { target, s } = pin, { b, body, list } = target, reader = documentBuffer(target);
@@ -3192,15 +3370,15 @@ function checkWritePin(pin: LanguagePin, auth: WriteSession, verifyDisk: boolean
   }
   if (!verifyDisk) return;
   const f = auth.files, path = body ? f.resolve(owner.file) : doc.path, canonical = body?.canonical ?? doc.canonical;
-  if (!canonical || !body && (!f.stamp || !pin.stamp)) return refuse(`${name} has no verified local file identity`);
-  if (under(path, s.root) === null || under(canonical, auth.root) === null || reservedBodyPath(canonical) ||
+  const revision = pin.diskRevision;
+  if (!canonical || !(f.entryIdentity || f.tree) || !(pin.stamp && f.stamp || body && revision?.kind === 'missing' && f.diskState))
+    return refuse(`${name} has no verified local file identity`);
+  if (canonical !== path) return refuse(`${name} is a file alias, not a direct project entry`);
+  if (s.root !== auth.root || under(path, s.root) === null || reservedBodyPath(path) ||
       !body && !owner.file.startsWith('/') && f.resolve(owner.file) !== path ||
-      projectOf(f, path, directories) !== s.root || (canonical !== path || s.root !== auth.root) && projectOf(f, canonical, directories) !== auth.root ||
-      Ed.sync?.started && (H.servedPath?.(path) || H.servedPath?.(canonical)))
+      projectOf(f, path, directories) !== s.root || Ed.sync?.started && H.servedPath?.(path))
     return refuse(`${name} is not in ${oneLine(abbr(s.root), 200)}`);
-  if ((owner.disk?.stamp ?? null) !== pin.stamp || canonical !== path && f.truename(path) !== canonical ||
-      pin.stamp && (!f.stamp || f.stamp(path) !== pin.stamp || canonical !== path && f.stamp(canonical) !== pin.stamp) ||
-      f.truename(path) !== canonical)
+  if (pin.stamp !== owner.disk?.stamp || revision !== owner.disk?.revision || !writeEntryMatches(f, path, pin))
     return refuse(`${name} has changed on disk or no longer names the same project file`);
 }
 
@@ -3216,29 +3394,34 @@ function checkOriginalRange(pin: LanguagePin, s: number, e: number) {
     Ed.checkDocumentRange(b, base + a - start, base + z - start);
   } else Ed.checkDocumentRange(b, s, e);
 }
-function publishDocumentPlans(pins: LanguagePin[], plans: SchemeValue[], issued?: DocumentReply, caret?: number) {
+function editRows(plan: SchemeValue) {
+  const source = plan instanceof IssuedDocumentPlan ? plan.rows : plan;
+  if (!Array.isArray(source)) return refuse('expected a vector of document edits');
+  return source;
+}
+function publishDocumentPlans(pins: LanguagePin[], plans: SchemeValue[], issued?: DocumentReply, caret?: number, forCommand = false) {
   if (!pins.length || pins.length > EDIT_FILES_MAX || pins.length !== plans.length) return refuse('expected matching bounded document and plan vectors');
   if (issued && issued.pins.length !== pins.length) return refuse('an issued workspace edit must be applied in full');
-  const s = pins[0].s, mapped = pins[0].target.body || pins[0].target.list;
+  const site = issued?.site ?? captureWriteSite(), { s, mapped } = site;
   if (mapped && pins.length !== 1)
     return refuse('an excerpt can edit only its active occurrence');
   const batches: { pin: LanguagePin; b: EdBuffer; rows: DocumentRow[]; ops: EdEditOp[] }[] = [];
   const identities = new Set<string>();
   let count = 0, units = 0;
+  // Count every original row, including empty edits, before copying any.
+  for (const plan of plans) if ((count += editRows(plan).length) > EDIT_EDITS_MAX) return refuse('too many document edits');
   for (let i = 0; i < pins.length; i++) {
     const pin = pins[i], plan = plans[i], b = documentBuffer(pin.target);
-    if (pin.s !== s || !!(pin.target.body || pin.target.list) !== !!mapped) return refuse('mixed sessions or projection owners');
+    site.admit(pin);
     if (replyMembers.get(pin) !== issued || issued && (pin !== issued.pins[i] || plan !== issued.plans[i]) ||
         !issued && plan instanceof IssuedDocumentPlan) return refuse('invalid or substituted workspace edit receipt');
-    const source = plan instanceof IssuedDocumentPlan ? plan.rows : plan;
-    if (!Array.isArray(source)) return refuse('expected a vector of document edits');
+    const source = editRows(plan);
     if (!mapped) {
       for (const key of [pin.doc.canonical, pin.stamp]) if (key) {
         if (identities.has(key)) return refuse(`it names ${cut(clean(b.name), 200)} twice`);
         identities.add(key);
       }
     }
-    if ((count += source.length) > (mapped ? 2048 : EDIT_EDITS_MAX)) return refuse('too many document edits');
     const rows: DocumentRow[] = issued ? issued.plans[i].rows : [];
     let previous = 1;
     for (const row of source) {
@@ -3256,13 +3439,14 @@ function publishDocumentPlans(pins: LanguagePin[], plans: SchemeValue[], issued?
     batches.push({ pin, b, rows, ops: [] });
   }
   const otherOrigin = issued && !pins.some(pin => pin.doc === issued.origin.doc) && issued.origin;
+  const offSite = !mapped && !batches.some(({ b }) => b === site.source);
   const validate = (verifyDisk = true) => {
-    if (!mapped && !plainWriteSurface(cur())) return refuse('an excerpt can edit only its active occurrence');
+    site.validate(verifyDisk && offSite);
     issued?.validate?.();
     const auth = checkWriteSession(s, verifyDisk), directories = verifyDisk && batches.length > 1 ? new Map<string, string>() : undefined;
     if (otherOrigin) checkWritePin(otherOrigin, auth, verifyDisk, directories);
     for (const { pin, rows } of batches) {
-      if (!issued && !mapped && !plainWriteSurface(pin.target.b, pin.target.pt)) return refuse('not a pinned ordinary editing surface');
+      site.admit(pin);
       checkWritePin(pin, auth, verifyDisk, directories);
       for (const [beg, end] of rows) checkOriginalRange(pin, beg - 1, end - 1);
     }
@@ -3273,9 +3457,14 @@ function publishDocumentPlans(pins: LanguagePin[], plans: SchemeValue[], issued?
   validate(!!mapped);
   let edits = 0;
   for (const batch of batches) {
-    batch.ops = opsFor(docs.get(batch.b)!.text, batch.rows, issued?.format);
+    const doc = docs.get(batch.b)!;
+    batch.ops = opsFor(doc.text, batch.rows, issued?.format);
+    if (forCommand && (batch.ops.length ? !doc.sync.change : doc.sent !== batch.b.ver))
+      return refuse(`${s.name} cannot sync ${cut(clean(batch.b.name), 200)} before running its command`);
     edits += batch.ops.length;
   }
+  if (forCommand && otherOrigin && docs.get(otherOrigin.display)!.sent !== otherOrigin.display.ver)
+    return refuse(`${s.name} cannot sync the current document before running its command`);
   const changed = batches.filter(x => x.ops.length);
   if (mapped) {
     const { target: { list, body, b } } = pins[0], planned = batches[0].ops;
@@ -3292,14 +3481,22 @@ function publishDocumentPlans(pins: LanguagePin[], plans: SchemeValue[], issued?
       });
       edits = ops.length;
     } else if (planned.length) Ed.applyCheckedExcerptOps(b, planned, validate);
-  } else if (changed.length) Ed.applyWorkspaceOps(changed, cur(), validate);
-  else validate();
-  return { edits, files: changed.length, changed: changed.map(x => x.b) };
+  } else if (changed.length) {
+    Ed.applyWorkspaceOps(changed, site.display, validate, participants => {
+      // The checked receipts (and the sync checks for an attached command)
+      // authorize these destinations only. Hooks cannot enlist a third file.
+      const allowed = changed.length > 1 ? new Set(changed.map(x => x.b)) : null;
+      for (const b of participants) if (allowed ? !allowed.has(b) : b !== changed[0].b)
+        return refuse(`a change hook edited an unapproved target: ${cut(clean(b.name), 200)}`);
+    });
+  } else validate();
+  return { edits, files: changed.length,
+    commandTargets: forCommand ? batches.map(({ b, pin }) => ({ b, doc: pin.doc, ver: b.ver })) : undefined };
 }
-function applyPreparedReply(pair: SchemeValue[], caret?: number) {
+function applyPreparedReply(pair: SchemeValue[], caret?: number, forCommand = false) {
   const issued = preparedPairs.get(pair);
   if (!issued) return refuse('expected an issued workspace edit');
-  return publishDocumentPlans(issued.pins, issued.plans, issued, caret);
+  return publishDocumentPlans(issued.pins, issued.plans, issued, caret, forCommand);
 }
 function applyDocumentEdits(pins: EdLanguageDocument[], plans: SchemeValue[]): SchemeValue {
   const r = publishDocumentPlans(pins as LanguagePin[], plans, pins.length ? replyMembers.get(pins[0]) : undefined);
@@ -3363,6 +3560,7 @@ writeFamilies.set('rename', { cap: 'renameProvider', what: 'renames',
   args: a => a.length === 1 && typeof a[0] === 'string' && a[0].length <= 4096 && !!a[0].trim(),
   async request(pin, [n], wait) {
     workspaceSite(pin);
+    const site = captureWriteSite(pin);
     const name = (n as string).trim(), shown = cut(clean(name), 200), held = workspaceHeld(pin);
     const rpc = pin.s.conn!.request('textDocument/rename', { textDocument: { uri: pin.doc.uri },
       position: locationIndex(documentBuffer(pin.target)).position(pin.target.pt), newName: name }, { timeout: timing.request });
@@ -3371,7 +3569,7 @@ writeFamilies.set('rename', { cap: 'renameProvider', what: 'renames',
     if (result == null) return signal('user-error', `${pin.s.name} renames nothing here`);
     return { pull() {
       workspaceSite(pin);
-      const [documents, plans] = prepareDocumentReply(pin, result, held, undefined, () => workspaceSite(pin));
+      const [documents, plans] = prepareDocumentReply(site, pin, result, held, undefined, () => workspaceSite(pin));
       return { rows: [[documents, plans, workspaceScope(pin), shown]], more: false };
     } };
   },
@@ -3462,6 +3660,7 @@ Ed.blockingEditorPrimitive('%workspace-starting-document', '', 'Wait for the sta
 });
 
 interface ActionReply {
+  site: WriteSite;
   pin: LanguagePin; held: Held | null; checkSelection: () => void; used: boolean;
 }
 const actionRows = new WeakMap<SchemeValue[], { reply: ActionReply; action: CodeAction }>();
@@ -3472,6 +3671,7 @@ writeFamilies.set('codeAction', { cap: 'codeActionProvider', what: 'code actions
     const checkSelection = lease as SelectionCheck;
     checkSelection();
     workspaceSite(pin);
+    const site = captureWriteSite(pin);
     const target = pin.target, { body, list } = target, reader = documentBuffer(target), index = locationIndex(reader);
     const [lo, hi] = startingActionRanges.get(pin) ?? (list ? listActionRange(target) : bodyActionRange(target.b));
     startingActionRanges.delete(pin);
@@ -3491,7 +3691,7 @@ writeFamilies.set('codeAction', { cap: 'codeActionProvider', what: 'code actions
     }, { timeout: timing.request });
     const result = await wait(rpc, () => rpc.cancel());
     if (!workspaceReplyLive(pin, 'Code actions')) return undefined;
-    const reply = { pin, held, checkSelection, used: false };
+    const reply = { site, pin, held, checkSelection, used: false };
     const raw = Array.isArray(result) ? result : [], end = Math.min(raw.length, ACTION_WIRE_MAX);
     let i = 0;
     return { pull(budget) {
@@ -3535,7 +3735,7 @@ Ed.blockingEditorPrimitive('%workspace-select-action', 'ROW', 'Redeem one checke
         s.state !== 'running' || !s.conn || s.conn.closed() !== null))
       signal('user-error', `${a.title}: dropped, as ${cut(clean(b.name), 200)} is no longer current or its server no longer runs`);
   };
-  const validate = () => { identity(); workspaceSite(pin); reply.checkSelection(); };
+  const validate = () => { identity(); workspaceSite(pin); reply.checkSelection(); reply.site.validate(); };
   validate();
   if (a.blockedCommand || cmd && scope !== 'files') {
     if (pin.target.list) return refuse('server commands are not run from an excerpt list');
@@ -3549,7 +3749,7 @@ Ed.blockingEditorPrimitive('%workspace-select-action', 'ROW', 'Redeem one checke
   if (!cmd) {
     // Choosing an action must not decode its attached WorkspaceEdit on the RET key path.
     await inputTurn();
-    return [a.title, scope, prepareDocumentReply(pin, a.edit, held, undefined, validate), false, false];
+    return [a.title, scope, prepareDocumentReply(reply.site, pin, a.edit, held, undefined, validate), false, false];
   }
   const shown = cut(clean(cmd.name), 200), conn = s.conn!;
   const admitCommand = () => {
@@ -3560,19 +3760,28 @@ Ed.blockingEditorPrimitive('%workspace-select-action', 'ROW', 'Redeem one checke
       signal('user-error', `${a.title}: ${shown} is not a command ${s.name} runs, and Edwin runs none of a server's commands itself`);
   };
   admitCommand();
-  if (!await Ed.yesOrNo(`${a.title}: let ${s.name} run its command ${shown}?`)) return [a.title, scope, false, false, false];
-  await inputTurn();
   const approved = () => { validate(); admitCommand(); };
+  if (!await Ed.yesOrNo(`${a.title}: let ${s.name} run its command ${shown}?`, approved, true))
+    return [a.title, scope, false, false, false];
+  await inputTurn();
   approved();
-  const result = a.edit && applyPreparedReply(prepareDocumentReply(pin, a.edit, held, undefined, approved));
-  // The attached edit has intentionally advanced buffer revisions. Recheck the
-  // connection, document identity and grant, not the pre-edit text, after publication.
+  const result = a.edit && applyPreparedReply(prepareDocumentReply(reply.site, pin, a.edit, held, undefined, approved), undefined, true);
+  // Keep the *approved* document identities, but the revisions resulting from publication.
+  // A later flush can reenter the host, so verify all targets together after the last one.
+  const targets = result?.commandTargets ?? [];
+  if (!targets.some(t => t.doc === pin.doc)) targets.push({ b, doc: pin.doc, ver: b.ver });
   let sent = false;
   try {
     admitCommand();
-    flush(b);
-    if (result) for (const changed of result.changed) if (changed !== b) flush(changed);
+    for (const t of targets) flush(t.b);
     admitCommand();
+    for (const { b: target, doc, ver } of targets) {
+      const d = docs.get(target);
+      if (!d || d !== doc || !Ed.bufferLive(target) || !live(d) || ofBuffer.get(target) !== s ||
+          target.file !== d.file || target.mode !== d.mode || target.ver !== ver ||
+          d.sent !== ver || d.checked !== ver || !d.matchesSent)
+        signal('user-error', `${cut(clean(target.name), 200)} is not synchronized at revision ${ver}`);
+    }
     const rpc = conn.request('workspace/executeCommand', { command: cmd.name, ...(cmd.args ? { arguments: cmd.args } : {}) },
       { timeout: timing.request });
     sent = true;

@@ -1315,7 +1315,14 @@ editorIO.gen = function* ([proc, ...args]) {
 };
 const editorIOOrDefer = D<SchemeProcedure>('%call-with-editor-io-or-defer', 'PROCEDURE . ARGS',
   'Wait for PROCEDURE on this thread, or defer it and return an unspecified value.',
-  ([proc, ...args]) => deferEditorIO(() => Ed.callWithEditorIO(proc, args)));
+  ([proc, ...args]) => {
+    const run = () => Ed.callWithEditorIO(proc, args);
+    // A deferred callback has no projection transaction of its own. Run
+    // it as a local command so its fence/list draft commits before return.
+    return cur().excerpt || cur().excerptList
+      ? deferEditorIO(() => Ed.runCommand(Object.assign(run, { interactive: '' })))
+      : deferEditorIO(run);
+  });
 editorIOOrDefer.gen = function* (args) {
   return L.S.canSuspendHere() ? yield* editorIO.gen!(args) : editorIOOrDefer(args) as SchemeValue;
 };
@@ -1955,7 +1962,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
       Ed.setWindowBuffer(b);
       const notice = Ed.fileNotice(b); if (notice) Ed.message(notice);
     }
-    Ed.hooks.visited?.(b, file, false);
+    Ed.hooks.visited?.(b, file, false, show);
     return b;
   }
   function install(snapshot: string | EdDecodedFile | EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null,
@@ -3307,6 +3314,7 @@ function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string
   else if (Ed.hooks.mergeDisk && !format?.binary)
     diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format });
   b.disk = state;
+  Ed.hooks.documentBaselineChanged?.(b);
 }
 /* Legacy readers take a polling stamp before the read. Checked readers carry their descriptor's receipt. */
 function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskRevision) {

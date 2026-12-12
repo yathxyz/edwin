@@ -1652,17 +1652,18 @@ additive.
 
 | Eglot command | Wall | Key to send | RPC | File I/O | Loop delay | Render |
 |---|---:|---:|---:|---:|---:|---:|
-| Format buffer | 6.96 / 6.38 | 1.82 / 1.50 | 0.42 / 0.41 | 0.14 / 0.10 | 3.87 / 2.66 | 2.26 / 2.14 |
-| Format region | 5.60 / 5.78 | 1.79 / 1.57 | 0.33 / 0.42 | 0.36 / 0.38 | 2.56 / 2.81 | 1.76 / 2.01 |
-| Rename | 15.07 / 15.16 | 9.27 / 9.45 | 0.47 / 0.57 | 0.22 / 0.28 | 6.40 / 6.59 | 10.62 / 10.87 |
-| Code actions | 6.80 / 6.21 | 1.70 / 2.09 | 0.50 / 0.49 | 0.33 / 0.26 | 2.00 / 2.04 | 1.66 / 1.76 |
-| Quick fix | 6.06 / 5.60 | 1.64 / 1.69 | 0.39 / 0.38 | 0.16 / 0.19 | 2.26 / 2.93 | 2.53 / 1.98 |
-| Organize imports | 4.71 / 4.68 | 1.66 / 1.48 | 0.38 / 0.32 | 0.10 / 0.08 | 1.34 / 1.08 | 0.94 / 0.59 |
+| Format buffer | 7.41 / 6.96 | 1.63 / 1.52 | 0.33 / 0.35 | 0.14 / 0.16 | 3.40 / 3.07 | 3.57 / 3.37 |
+| Format region | 4.90 / 4.43 | 1.72 / 1.44 | 0.30 / 0.30 | 0.26 / 0.21 | 1.79 / 1.30 | 1.26 / 1.16 |
+| Rename | 9.62 / 7.85 | 4.17 / 3.94 | 0.58 / 0.58 | 0.21 / 0.22 | 2.68 / 2.40 | 4.04 / 3.77 |
+| Code actions | 8.24 / 7.84 | 1.76 / 1.89 | 0.38 / 0.37 | 0.21 / 0.22 | 1.97 / 1.87 | 2.06 / 2.12 |
+| Quick fix | 6.29 / 5.51 | 1.54 / 1.46 | 0.34 / 0.35 | 0.17 / 0.19 | 1.53 / 1.60 | 1.07 / 1.02 |
+| Organize imports | 8.27 / 7.18 | 1.49 / 1.38 | 0.38 / 0.37 | 0.07 / 0.09 | 3.39 / 2.37 | 3.00 / 3.06 |
 
 Headless Node 24.22.3 on Linux, two CPUs, a real child pipe and canned
 server replies. Formatting edited a quoted Markdown fence; ordinary
 workspace operations edited two open files. The benchmark checks the
-published text, displayed model, unchanged disk contents and source undo.
+published text, displayed model, unchanged disk contents and that one undo
+restores every changed source.
 These are not screen-paint times or worst-case server latency.
 
 ```sh

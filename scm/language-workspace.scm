@@ -38,7 +38,7 @@
   #f)
 
 (define-command (eglot-rename newname . origin)
-  "Rename the identifier at point to NEWNAME. Each target must be synced and unchanged. In a code fence only that fence can be edited. Each buffer's part is one undo step; nothing is saved."
+  "Rename the identifier at point to NEWNAME. Each target must be synced and unchanged. In a code fence only that fence can be edited. Undo in any affected buffer undoes the whole rename; nothing is saved."
   (interactive (workspace--read-name))
   (let ((name (if (string? newname) (string-trim newname) "")))
     (when (string-null? name) (user-error "No new name given"))

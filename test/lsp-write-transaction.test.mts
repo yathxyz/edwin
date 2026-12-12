@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { renameSync, statSync, writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { bodyProject } from './lsp-body-project.mts';
 import { FAKE } from './lsp-xref-server.mts';
 import type { Edwin } from './headless.mts';
@@ -8,14 +8,9 @@ import type { Edwin } from './headless.mts';
 const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
 const { Ed, E, L, put, trace, close, command } = await bodyProject(mode);
 after(close);
-Ed.host.files.stamp = (path: string) => {
-  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
-  return st?.isFile() ? `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}` : null;
-};
 const answers = put('answers.json', '{}');
 Ed.lsp.define('write-test', ['js-mode'], [process.execPath, put('server.cjs', FAKE), put('log', ''), answers,
   JSON.stringify({ renameProvider: true })]);
-L.evalText('(global-auto-revert-mode 0)');
 const ref = (b: Edwin) => L.call('document-ref', [b]);
 const apply = (docs: unknown[], plans: unknown[]) => L.call('document-edits-apply!', [docs, plans]);
 const state = (b: Edwin) => [b.ver, b.text, b.modified,
@@ -26,13 +21,13 @@ async function open(name: string, text: string) {
   return b;
 }
 
-test('raw transaction publishes disjoint one-based plans, leaves disk unsaved and gives each owner one undo', async () => {
+test('raw transaction publishes disjoint one-based plans, leaves disk unsaved and links undo across owners', async () => {
   const b = await open('raw-b.js', 'b'), a = await open('raw-a.js', '😀 hi there');
   assert.deepEqual(apply([ref(a), ref(b)], [[[4, 6, 'hello'], [7, 12, 'world']], [[1, 2, 'two']]]), [3, 2]);
   assert.deepEqual([a.text, b.text], ['😀 hello world', 'two']);
   assert.equal(Ed.host.files.read(a.file), '😀 hi there');
-  await command('undo'); assert.equal(a.text, '😀 hi there');
-  Ed.setWindowBuffer(b); await command('undo'); assert.equal(b.text, 'b');
+  Ed.setWindowBuffer(b); await command('undo');
+  assert.deepEqual([a.text, b.text], ['😀 hi there', 'b']);
 });
 
 test('a forged, cross-session, stale, malformed or protected no-op second plan never writes or opens undo', async () => {
@@ -96,6 +91,20 @@ test('a byte-identical unsent ABA of an empty wire target is not the held revisi
   assert.deepEqual(state(a), before);
 });
 
+for (const atHook of [false, true]) test(`cancelling a task ${atHook ? 'in a hook' : 'after its reply'} retires its issued write`, async () => {
+  const b = await open(`cancel-write-${atHook}.js`, 'original'), before = state(b);
+  const task = L.call('%language-task', []), cancel = () => L.call('%language-cancel!', [task]);
+  writeFileSync(answers, JSON.stringify({ 'textDocument/rename': { result: { changes: {
+    [Ed.lsp.uri(b.file)]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 8 } }, newText: 'changed' }],
+  } } } }));
+  const page = await Ed.callWithEditorIO(L.intern('language-request'), [ref(b), L.intern('rename'), ['changed', task]]);
+  const [documents, plans] = page[1][0], previous = Ed.hooks.checkEdit;
+  if (atHook) Ed.hooks.checkEdit = cancel; else cancel();
+  try { assert.throws(() => apply(documents, plans), /cancel|changed|stale|retired/i); }
+  finally { Ed.hooks.checkEdit = previous; }
+  assert.deepEqual(state(b), before);
+});
+
 test('losing a privileged server’s trust or a no-op file’s identity inside a hook invalidates the transaction', async () => {
   const root = put('privileged/.git/HEAD', 'ref: refs/heads/test').slice(0, -'/.git/HEAD'.length);
   const key = `project-trust:${root}`;
@@ -122,6 +131,7 @@ test('a narrowed focused document replaces a range with longer text through the 
   const view = E.current;
   assert.equal(view.text, 'abc def');
   await command('eglot');
+  await Ed.lsp.ready(Ed.lsp.sessionOf(view));
   view.pt = 1;
   L.call('narrow-to-region', [2, 4]);
   const pin = ref(view), before = state(note);

@@ -1,6 +1,6 @@
 // Node 24: for m in direct gen; do node --random-seed=1 --no-concurrent-recompilation test/lsp-writes-bench.mts "$m"; done
 import assert from 'node:assert/strict';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { bodyProject } from './lsp-body-project.mts';
 import type { FakeProc } from './fake-proc.mts';
 import type { Edwin } from './headless.mts';
@@ -20,11 +20,7 @@ const rows = new Map<string, number[][]>();
 // Real verified files: include the cost of the local source/identity reads in wall time;
 // observe it separately rather than folding stat/realpath into the server round trip.
 const files = Ed.host.files;
-files.stamp = (p: string) => {
-  const s = statSync(p, { bigint: true, throwIfNoEntry: false });
-  return s?.isFile() ? `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}` : null;
-};
-for (const name of ['read', 'readRegular', 'exists', 'truename', 'stamp']) {
+for (const name of ['read', 'readRegular', 'exists', 'truename', 'stamp', 'entryIdentity']) {
   const read = files[name].bind(files);
   files[name] = (...args: unknown[]) => {
     const s = active;
@@ -146,9 +142,9 @@ try {
       for (const d of [origin, other]) assert.equal(d.b.text,
         organize ? d.text.replace('z, a', 'a, z') : d.text.replaceAll('tiny', 'blue'), `${command}: ${d.b.name}: ${E.echo}`);
       record(rep, command, s, organize ? "import {a, z} from 'tools';" : origin.prefix + 'blue' + origin.suffix);
-      // Reset through the real undo history, outside the timer; one undo per changed source.
-      await undo(); Ed.setWindowBuffer(other.b); await undo(); Ed.setWindowBuffer(origin.b);
-      for (const d of [origin, other]) assert.equal(d.b.text, d.text, 'one undo restores each source');
+      // Outside the timer: a single undo from the origin restores both files.
+      await undo();
+      for (const d of [origin, other]) assert.equal(d.b.text, d.text, 'one linked undo restores both sources');
     }
   }
   for (const d of [origin, other]) assert.equal(readFileSync(d.file, 'utf8'), d.text);

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fakeProc } from './fake-proc.mts';
+import { directFileIdentity } from './checked-local-files.mts';
 import { createHost, loadEdwin, type Edwin } from './headless.mts';
 
 interface Message {
@@ -43,6 +44,11 @@ export async function bodyProject(mode: 'direct' | 'gen') {
   const read = (p: string) => existsSync(p) ? readFileSync(p, 'utf8') : null;
   Ed.host.files = {
     cwd: dir, exists: existsSync, resolve: (p: string) => resolve(dir, p), read,
+    entryIdentity: directFileIdentity,
+    stamp: (p: string, directory = false) => {
+      const st = statSync(p, { bigint: true, throwIfNoEntry: false });
+      return st && (directory ? st.isDirectory() : st.isFile()) ? `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}` : null;
+    },
     readRegular: (p: string, max: number) => {
       if (!existsSync(p)) return null;
       const st = lstatSync(p);
@@ -52,7 +58,7 @@ export async function bodyProject(mode: 'direct' | 'gen') {
     write: writeFileSync, remove: (p: string) => rmSync(p, { force: true }), list: () => [],
     truename: (p: string) => existsSync(p) ? realpathSync(p) : p, label: basename,
   };
-  L.evalText('(set! corfu-auto #f)');
+  L.evalText('(set! corfu-auto #f) (global-auto-revert-mode 0)');
   const sent = (method: string, uri?: string) => traffic.filter(m => m.method === method &&
     (uri === undefined || m.params?.textDocument?.uri === uri)).map(m => m.params!);
   const put = (name: string, text: string) => {
