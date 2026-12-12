@@ -216,6 +216,51 @@ class RemoteHelper(unittest.TestCase):
                 self.helper['no_replace'](src, dst)
         self.assertTrue(other.is_dir())
 
+    def test_listed_rename_rechecks_source_before_calling_renameat(self):
+        self.path.write_bytes(b'approved')
+        dst = self.root / 'landing'
+        race = self.root / 'retired'
+        listed = self.listed()
+        rename = self.helper['exclusive_rename']()
+
+        def resolver():
+            self.path.rename(race)
+            self.path.write_bytes(b'unapproved')
+            return rename
+
+        self.helper.update(op='rename', path=str(self.path), args=[str(dst), listed, True],
+                           exclusive_rename=resolver, reply=lambda _: None)
+        with self.assertRaisesRegex(ValueError, 'directory changed'):
+            self.helper['main']()
+        self.assertFalse(dst.exists())
+        self.assertEqual(self.path.read_bytes(), b'unapproved')
+        self.assertEqual(race.read_bytes(), b'approved')
+
+    def test_listed_rename_that_moves_the_wrong_inode_is_not_acknowledged(self):
+        self.path.write_bytes(b'approved')
+        dst = self.root / 'landing'
+        race = self.root / 'retired'
+        listed = self.listed()
+        rename = self.helper['exclusive_rename']()
+        replies = []
+
+        def raced_rename(*args):
+            self.path.rename(race)
+            self.path.write_bytes(b'unapproved')
+            return rename(*args)
+
+        self.helper.update(op='rename', path=str(self.path), args=[str(dst), listed, True],
+                           exclusive_rename=lambda: raced_rename, reply=replies.append)
+        self.helper['main']()
+        self.assertEqual(len(replies), 1)
+        self.assertIsInstance(replies[0], dict)
+        self.assertIn('binding changed', replies[0]['uncertain'])
+        self.assertEqual(race.read_bytes(), b'approved')
+
+    def listed(self):
+        stamp = self.helper['listed_stamp']
+        return dict(parentIdentity=stamp(self.root.stat()), entryRevision=stamp(self.path.lstat()))
+
     def test_3_existing_version_rechecked_after_upload(self):
         self.path.write_bytes(b'old')
         token = self.version()

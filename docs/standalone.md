@@ -21,6 +21,10 @@ The `edwin-browser-files` Nix check serves the static package to headless Chromi
 
 Local file editing, Dired, disk diff and revert, undo, project search, SSH files, compilation, language servers, native modules, editor jobs, Markdown editing and reviewed Babel, Brain CLI commands, model chat, inline completion, and reviewed `ai-agent` turns do not need edwind. `room` reports local buffer sizes, `list-threads` reports the local evaluator and worker pool, the inspector pages through large values, and a cooperative Scheme evaluation can use `future-wait`.
 
+SSH visits, disk checks, and reverts work on hosts whose Python lacks extended-attribute APIs. SSH saves, exports, and recovery writes need those APIs to verify permissions; Edwin refuses to write when it cannot verify them.
+
+SSH saves check the path and file again after authorization, and Dired renames never replace an existing destination. Other programs need not honor Edwin’s lock, and POSIX cannot make either a replacing save or a no-clobber rename conditional on the old file’s identity. A program that changes a name in the final syscall window can still cause the wrong file to be moved or overwritten. Edwin reports detectable races as unconfirmed rather than trying to roll them back. Verify the remote file (and both paths for a rename) before retrying.
+
 Standalone Edwin indexes `.md` files under `EDWIN_NOTES_DIR` (default `~/notes`; `notes-directory` in `init.scm` can override it). Modified buffers overlay saved files; saves and external file changes update the index. `M-x notes-backlinks`, `notes-tasks`, `notes-grep`, `notes-rebuild`, `markdown-unlinked-mentions`, wiki completion and unopened-note lookup use the local corpus. Attached frames still use their owner's index.
 
 Standalone board requests use the same local notes index and mutation rules as

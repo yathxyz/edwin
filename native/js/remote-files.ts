@@ -16,7 +16,10 @@ interface State {
   timer?: number; auto?: string; autoToken?: Version; autoJob?: EdJob<void>; saving?: boolean; mark?: string;
 }
 interface RemoteStat { token: Version; dir: boolean }
-interface Receipt { route: string; token: Version; identity: string | null; digest: string | null; links: number; readOnly: boolean }
+interface Receipt {
+  route: string; token: Version; identity: string | null; digest: string | null; links: number;
+  readOnly: boolean; permissionProof: boolean;
+}
 type RemoteWrite = { receipt: Receipt } | { conflict: Version };
 interface ReadHeader { receipt: Receipt; size: number }
 interface PreviewHeader { size: number; capped: boolean; found: boolean }
@@ -30,12 +33,12 @@ const hash = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64
 function validReceipt(v: unknown): v is Receipt {
   if (!v || typeof v !== 'object') return false;
   const r = v as Receipt;
-  return hash(r.route) && typeof r.readOnly === 'boolean' && Number.isSafeInteger(r.links) &&
+  return hash(r.route) && typeof r.readOnly === 'boolean' && typeof r.permissionProof === 'boolean' && Number.isSafeInteger(r.links) &&
     (r.token === null ? r.digest === null && r.identity === null && r.links === 0 && !r.readOnly
       : typeof r.token === 'string' && !!r.token && typeof r.identity === 'string' && !!r.identity && r.links > 0 && hash(r.digest));
 }
 const sameReceipt = (a: Receipt, b: Receipt) => a.route === b.route && a.token === b.token && a.identity === b.identity &&
-  a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly;
+  a.digest === b.digest && a.links === b.links && a.readOnly === b.readOnly && a.permissionProof === b.permissionProof;
 const states = new WeakMap<EdBuffer, State>();
 const connections = new Map<string, Connection>();
 let generation = 0;
@@ -244,7 +247,7 @@ function request<T>(ctx: EdJobContext, name: string, op: string, args: unknown[]
         if (bytes !== 0) return invalid();
         if (stagedWrite && !(writeConflict(meta) ? op === 'write' : r.sshCommitSent &&
             (op === 'auto-save' ? writeToken(meta) : !!meta && typeof meta === 'object' && 'receipt' in meta &&
-            validReceipt(meta.receipt) && meta.receipt.token !== null))) return invalid();
+            validReceipt(meta.receipt) && meta.receipt.token !== null && meta.receipt.permissionProof))) return invalid();
         return { meta: meta as T };
       }
       const h = meta as ReadHeader | PreviewHeader;
@@ -465,6 +468,10 @@ async function fileReceipt(ctx: EdJobContext, name: string, check: () => void, a
   if (!validReceipt(meta)) return signal('file-error', 'Invalid SSH file receipt');
   check(); return meta;
 }
+function requireWriteReceipt(name: string, receipt: Receipt) {
+  if (!receipt.permissionProof)
+    signal('file-error', `${printable(name)}: cannot verify SSH file ACLs or security attributes; Python xattr APIs unavailable on the SSH host`);
+}
 function pinVisit(b: EdBuffer, name: string) {
   const original = b.file, state = states.get(b), baseline = state?.receipt;
   const old = state?.name === original ? state : undefined;
@@ -487,16 +494,18 @@ async function prepareSave(b: EdBuffer, name: string, life: EdLifecycleContext):
   const validate = () => { life.check(); visit.check(); };
   validate();
   const rev = await lifecycleJob(`Checking ${printable(name)}`, b, life, ctx => fileReceipt(ctx, name, validate));
+  requireWriteReceipt(name, rev);
   if (same) checkLocation(name, same.receipt, rev);
   if (rev.links > 1) return signal('file-error', `${printable(name)}: refusing to replace a multiply linked SSH file`);
   const changed = same ? !sameReceipt(same.receipt, rev) : rev.token !== null;
   const reason = [changed ? same ? 'changed on disk' : 'already exists' : '', rev.readOnly ? 'is read-only on disk' : ''].filter(Boolean).join(' and ');
   const question = reason ? `${Stack.displayPath(name)} ${reason}. Overwrite?` : undefined;
   const backup = L.truthy(L.get('make-backup-files')) && !same?.backedUp;
-  return { question, commit(check = life.check) {
+  return { question, commit(check) {
     const ver = b.ver, dirty = b.dirtyGeneration, format = b.fileFormat;
     const dispatch = () => {
-      if (question) life.check();
+      // The lifecycle checked the reviewed revision before adding a final newline.
+      // Dispatch checks the exact resulting revision, including at the write handshake.
       check(); visit.check();
       if (b.ver !== ver || b.dirtyGeneration !== dirty || b.fileFormat !== format)
         signal('file-error', 'Buffer changed while preparing SSH upload');
@@ -556,7 +565,9 @@ function sameHost(src: string, dst: string) {
 }
 async function transfer(op: string, src: string, dst: string, listed?: EdListedFile, register?: EdRegisterCancel) {
   const to = sameHost(src, dst);
-  const result = await describe(src, op, listed ? [to, listed, true] : [to], !!listed, register);
+  const result = await describe<string | { uncertain: string }>(src, op, listed ? [to, listed, true] : [to], !!listed, register);
+  if (op === 'rename' && result && typeof result === 'object' && typeof result.uncertain === 'string')
+    return signal('file-outcome-unknown', `SSH rename outcome unknown for ${printable(dst)}; check both paths (${printable(result.uncertain)})`);
   if (listed && result !== to) return signal('file-outcome-unknown', `SSH did not confirm the destination ${printable(dst)}`);
   return result;
 }
@@ -688,6 +699,7 @@ const fs: EdRemoteFiles = {
         signal('file-error', 'Buffer changed before SSH region write');
     };
     const rev = await Ed.jobs.wait(remoteJob(`Checking ${printable(name)}`, b, true, ctx => fileReceipt(ctx, name, check)));
+    requireWriteReceipt(name, rev);
     const source = visit.old?.authority === address(name).authority ? visit.old : undefined;
     if (source && rev.identity !== null && rev.identity === source.receipt.identity)
       return signal('file-error', 'Refusing to export to an alias of the visited SSH file; use save-buffer');

@@ -16,10 +16,29 @@ const native = fileURLToPath(new URL('../native/js/', import.meta.url));
 function transport(image: vm.Context) {
   const inputs = new Map<number, Buffer[]>();
   let next = 0;
-  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, server: '127.0.0.1' };
+  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, server: '127.0.0.1',
+    fault: '' as '' | 'replace-race' | 'no-xattrs' };
   image.crypto = crypto;
   image.__n = {
-    load: () => vm.runInContext(coreSource('remote-helper', native).text, image),
+    load() {
+      const { text } = coreSource('remote-helper', native);
+      vm.runInContext(text.replace("if __name__ == '__main__':", `
+fault = os.environ.get('EDWIN_TEST_REMOTE_FAULT')
+if fault == 'no-xattrs':
+    for api in ('listxattr', 'getxattr'):
+        if hasattr(os, api): delattr(os, api)
+elif fault == 'replace-race':
+    original_replace = os.replace
+    def raced_replace(src, dst, *, src_dir_fd, dst_dir_fd):
+        os.rename(dst, dst + '.retired', src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dst_dir_fd)
+        with os.fdopen(fd, 'wb') as external:
+            external.write(b'external save')
+        original_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+    os.replace = raced_replace
+
+if __name__ == '__main__':`), image);
+    },
     sshInputCreate() { inputs.set(++next, []); return next; },
     sshInputAppend(id: number, part: Uint8Array) {
       assert.ok(part.byteLength <= 65536, 'native SSH input rejects appends larger than 64 KiB');
@@ -40,7 +59,7 @@ function transport(image: vm.Context) {
       assert.equal(dest, 'fixture');
       const data = input === null ? null : Buffer.concat(inputs.get(input)!);
       const child = spawn('sh', ['-c', `${command} ${data?.length ?? 0}`], {
-        env: { ...process.env, SSH_CONNECTION: `127.0.0.1 49152 ${trace.server} 22` },
+        env: { ...process.env, SSH_CONNECTION: `127.0.0.1 49152 ${trace.server} 22`, EDWIN_TEST_REMOTE_FAULT: trace.fault },
       });
       let sent = false, err = '', size = 0;
       const chunks: string[] = [];
@@ -82,6 +101,22 @@ for (const mode of ['direct', 'gen'] as const) {
   const accept = async (p: Edwin, q: string) => {
     const reading = L.call('%buffer-lifecycle-answer', [p, q]);
     assert.ok(Ed.E.prompt.includes(q)); Ed.feedKey('y', true); return await reading;
+  };
+  const save = () => mode === 'gen' ? Ed.callInteractively(L.intern('save-buffer')) : L.call('save-buffer', []);
+  const reviewedSave = async () => {
+    const entered = Promise.withResolvers<string>();
+    const ask = Ed.yesOrNo;
+    Ed.yesOrNo = (q: string, ...args: unknown[]) => {
+      const answer = ask(q, ...args);
+      entered.resolve(q);
+      return answer;
+    };
+    try {
+      const saved = save();
+      assert.match(await Promise.race([entered.promise, saved]), /changed on disk/);
+      Ed.feedKey('y', true);
+      await saved;
+    } finally { Ed.yesOrNo = ask; }
   };
   const opt = { skip: process.platform === 'win32' };
 
@@ -154,6 +189,57 @@ for (const mode of ['direct', 'gen'] as const) {
     await assert.rejects(async () => apply(p, answer), /changed|permissions/);
     assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants);
     assert.equal(await readFile(file, 'utf8'), 'other writer'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: an approved SSH overwrite can add the host-controlled final newline`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'newline');
+    await writeFile(file, 'initial');
+    const b = await visit(file); Ed.insertText(b, 'mine ');
+    await writeFile(file, 'other writer');
+    L.set('require-final-newline', true);
+    try {
+      await reviewedSave();
+      assert.equal(await readFile(file, 'utf8'), 'mine initial\n');
+      assert.equal(b.text, 'mine initial\n');
+      assert.equal(b.modified, false);
+
+      await writeFile(file, 'third writer');
+      Ed.insertText(b, 'next ');
+      L.evalText('(setq-local before-save-hook (list (lambda () (insert "not reviewed "))))');
+      const grants = trace.authorized;
+      await assert.rejects(reviewedSave, /changed during the reviewed save/);
+      assert.equal(trace.authorized, grants);
+      assert.equal(await readFile(file, 'utf8'), 'third writer');
+      assert.equal(b.modified, true);
+    } finally { L.set('require-final-newline', false); }
+  });
+
+  test(`${mode}: SSH without xattr APIs can read and verify but cannot publish a save`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'no-xattrs');
+    await writeFile(file, 'initial');
+    trace.fault = 'no-xattrs';
+    try {
+      const b = await visit(file);
+      assert.equal(b.text, 'initial');
+      assert.equal(await L.call('verify-visited-file-modtime', [b]), true);
+      Ed.insertText(b, 'mine ');
+      const writes = trace.writes;
+      await assert.rejects(save, /cannot verify SSH.*(?:ACL|permission).*xattr/i);
+      assert.equal(trace.writes, writes);
+      assert.equal(await readFile(file, 'utf8'), 'initial');
+      assert.equal(b.modified, true);
+    } finally { trace.fault = ''; }
+  });
+
+  test(`${mode}: an SSH publication that did not unlink the approved inode stays unconfirmed`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'replace-race');
+    await writeFile(file, 'initial');
+    const b = await visit(file); Ed.insertText(b, 'mine ');
+    trace.fault = 'replace-race';
+    try { await assert.rejects(save, /outcome unknown.*still linked/); }
+    finally { trace.fault = ''; }
+    assert.equal(await readFile(file + '.retired', 'utf8'), 'initial');
+    assert.equal(b.modified, true);
   });
 
   test(`${mode}: a dirty edit after SSH staging revokes authorization; a lost acknowledgement stays unknown`, opt, async t => {

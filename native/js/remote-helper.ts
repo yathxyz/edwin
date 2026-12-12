@@ -3,7 +3,7 @@
 const edwinRemoteHelper = String.raw`
 import codecs, ctypes, errno, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, stat, subprocess, sys, time
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 DIR = os.O_RDONLY | os.O_DIRECTORY
 REG = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -100,7 +100,7 @@ def file_hash(stream):
     stream.seek(0)
     return digest.hexdigest()
 
-def path_proof(path, target):
+def path_proof(path, target, permission_proof):
     # Bind every traversed directory and symlink, including links in the parent and
     # the parent of an absent leaf. Directory ctime changes when we stage a sibling;
     # bind its identity and access policy, not its unrelated children.
@@ -120,7 +120,7 @@ def path_proof(path, target):
                 continue
             name = name or '.'
             directory = os.fstat(fd)
-            access = sorted((key, value.hex()) for key, value in access_metadata(fd).items())
+            access = sorted((key, value.hex()) for key, value in access_metadata(fd).items()) if permission_proof else None
             trace.append((inode(directory), directory.st_mode, directory.st_uid, directory.st_gid, access, name))
             entry = Entry(fd, name)
             st = entry.info()
@@ -150,15 +150,24 @@ def path_proof(path, target):
         os.close(fd)
 
 def receipt(path, target, st, digest):
-    route = path_proof(path, target)
+    permission_proof = has_access_metadata()
+    route = path_proof(path, target, permission_proof)
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError('Not a regular SSH file')
+    read_only = False
+    if st is not None:
+        if not st.st_mode & 0o222:
+            read_only = True
+        elif os.access in os.supports_effective_ids:
+            read_only = not os.access(target.name, os.W_OK, dir_fd=target.fd, effective_ids=True)
+        else:
+            read_only = not (os.getuid() == os.geteuid() and os.getgid() == os.getegid()
+                             and os.access(target.name, os.W_OK, dir_fd=target.fd))
     token = target.token(st)
     if token != target.token(target.info()):
         raise ValueError('SSH file changed while checking revision')
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        raise ValueError('Not a regular SSH file')
     return dict(token=token, route=route, identity=json.dumps(inode(st)) if st else None, digest=digest if st else None,
-                links=st.st_nlink if st else 0,
-                readOnly=bool(st and (not st.st_mode & 0o222 or not os.access(target.name, os.W_OK, dir_fd=target.fd, effective_ids=True))))
+                links=st.st_nlink if st else 0, readOnly=read_only, permissionProof=permission_proof)
 
 def probe(path, args):
     match = len(args) == 3
@@ -292,13 +301,21 @@ def staging_file(fd, name):
     return os.fdopen(os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=fd), 'w+b')
 
+def has_access_metadata():
+    return hasattr(os, 'listxattr') and hasattr(os, 'getxattr')
+
+def require_access_metadata():
+    if not has_access_metadata():
+        raise ValueError('Cannot verify SSH file ACLs or security attributes: Python xattr APIs unavailable on the SSH host')
+
 def access_metadata(fd):
+    require_access_metadata()
     try:
         return {key: os.getxattr(fd, key) for key in os.listxattr(fd)
                 if key.startswith(('system.', 'security.', 'trusted.'))}
-    except (AttributeError, OSError) as e:
+    except OSError as e:
         # A filesystem without extended attributes has no ACLs or security attributes to keep.
-        if isinstance(e, OSError) and e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+        if e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
             return {}
         raise ValueError('Cannot verify SSH file ACLs or security attributes: ' + str(e)) from e
 
@@ -380,16 +397,22 @@ def authorize_write():
 
 def recheck_write(path, target, current, auto, permit, exclude):
     with locate(path, not auto) as latest:
-        rev = latest.token(latest.info())
-        if rev != current or latest.key != target.key or permit and receipt(path, latest, latest.info(), permit['digest']) != permit:
+        st = latest.info()
+        rev = latest.token(st)
+        if rev != current or latest.key != target.key:
             return dict(conflict=rev)
         if exclude is not None:
             with locate(exclude) as source:
                 a, b = source.info(), latest.info()
                 if source.key == latest.key or a and b and inode(a) == inode(b):
                     raise ValueError('Refusing to export to an alias of the visited SSH file; use save-buffer')
+        if permit and receipt(path, latest, st, permit['digest']) != permit:
+            return dict(conflict=latest.token(latest.info()))
 
 def replace(path, expected, backup, auto=False, permit=None, exclude=None):
+    require_access_metadata()
+    if permit is not None and permit['permissionProof'] is not True:
+        raise ValueError('Cannot verify SSH file ACLs or security attributes: write requires an SSH permission receipt')
     with locate(path, not auto) as target:
         before = target.info()
         if before is not None and not stat.S_ISREG(before.st_mode):
@@ -402,7 +425,7 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None):
                 raise ValueError('SSH file path or permissions changed before writing')
             if before and (before.st_nlink != 1 or permit['readOnly'] and before.st_uid != os.geteuid()):
                 raise ValueError('Cannot safely replace a linked or protected SSH file')
-        with staging(target) as staged, staging_file(staged, 'data') as payload:
+        with staging(target) as staged, staging_file(staged, 'data') as payload, ExitStack() as opened:
             upload(payload)
             payload.flush()
             # Cooperating saves serialize from validation through commit, never during upload.
@@ -411,18 +434,21 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None):
             latest = version(path, not auto)
             if latest != current:
                 return dict(conflict=latest)
+            original = None
             if before is not None and not auto:
-                with target.regular() as original:
-                    if target.token(os.fstat(original.fileno())) != current:
-                        return dict(conflict=version(path))
-                    if permit and file_hash(original) != permit['digest']:
-                        raise ValueError('SSH file contents changed before writing')
-                    preserve_access(original.fileno(), payload.fileno(), before)
-                    if backup:
-                        with staging_file(staged, 'backup') as saved:
-                            shutil.copyfileobj(original, saved, 65536)
-                            saved.flush()
-                            os.fsync(saved.fileno())
+                # Keep the approved inode open across publication so we can detect a
+                # swap which left it linked, even if our payload did reach the name.
+                original = opened.enter_context(target.regular())
+                if target.token(os.fstat(original.fileno())) != current:
+                    return dict(conflict=version(path))
+                if permit and file_hash(original) != permit['digest']:
+                    raise ValueError('SSH file contents changed before writing')
+                preserve_access(original.fileno(), payload.fileno(), before)
+                if backup:
+                    with staging_file(staged, 'backup') as saved:
+                        shutil.copyfileobj(original, saved, 65536)
+                        saved.flush()
+                        os.fsync(saved.fileno())
             elif not auto:
                 mask = os.umask(0o077)
                 os.umask(mask)
@@ -451,6 +477,8 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None):
                         return conflict
                 os.replace('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd)
             os.fsync(target.fd)
+            if permit and original is not None and os.fstat(original.fileno()).st_nlink != 0:
+                raise ValueError('SSH publication may have replaced a different file: the approved file is still linked')
             after = os.fstat(payload.fileno())
             if permit:
                 return dict(receipt=receipt(path, target, after, digest))
@@ -464,11 +492,52 @@ def exclusive_rename():
         raise ValueError('Atomic no-clobber rename is unavailable on this SSH host')
     return rename
 
-def no_replace(src, dst):
+def no_replace(src, dst, check=None):
     rename = exclusive_rename()
-    if rename(src.fd, os.fsencode(src.name), dst.fd, os.fsencode(dst.name), 1):
+    source, destination = os.fsencode(src.name), os.fsencode(dst.name)
+    if check is not None:
+        check()
+    if rename(src.fd, source, dst.fd, destination, 1):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), dst.name)
+
+def move_entry(path, dst, src, target, listed):
+    original = src.info()
+    if original is None:
+        raise FileNotFoundError(path)
+    expected = src.token(original)
+    changed = 'Listed directory changed; refresh Dired before renaming'
+
+    @contextmanager
+    def live_entries():
+        with locate(dst, False) as to, locate(path, False) as frm:
+            yield frm, to
+
+    def check():
+        # No-replace compares the destination, not the source. Keep all other
+        # work out of the gap between the last check and renameat2.
+        with live_entries() as (frm, to):
+            if frm.key != src.key or to.key != target.key:
+                raise ValueError(changed)
+            if listed:
+                check_entry(frm, listed)
+            if frm.token(frm.info()) != expected:
+                raise ValueError(changed)
+
+    no_replace(src, target, check)
+    try:
+        os.fsync(target.fd)
+        if src.key[:2] != target.key[:2]:
+            os.fsync(src.fd)
+        with live_entries() as (frm, to):
+            moved = to.info()
+            if (frm.key != src.key or to.key != target.key or frm.info() is not None or
+                    moved is None or inode(moved) != inode(original)):
+                raise ValueError('SSH rename binding changed during publication')
+    except (OSError, ValueError) as e:
+        # A completed rename cannot be rolled back safely. Report it as unconfirmed.
+        return dict(uncertain=str(e))
+    return dst
 
 def copy_private(src, dst, expected=None):
     # Build under a private directory; publish only when all bytes and access checks are done.
@@ -967,7 +1036,8 @@ def main():
             os.close(fd)
     elif op == 'write':
         if (len(args) not in (3, 4) or not isinstance(args[2], dict) or
-                set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly'} or args[0] != args[2]['token']):
+                set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly', 'permissionProof'} or
+                args[0] != args[2]['token']):
             raise ValueError('Missing or inconsistent SSH write receipt')
         reply(replace(path, args[0], args[1], permit=args[2],
                       exclude=args[3] if len(args) == 4 else None))
@@ -1059,17 +1129,16 @@ def main():
             dst = os.path.join(dst, os.path.basename(path))
         with locate(path, False) as src, locate(dst, False) as target:
             listed = args[1] if len(args) > 1 else None
-            if listed: check_entry(src, listed)
             if op == 'rename':
-                no_replace(src, target)
-                os.fsync(src.fd)
-            else:
-                if os.path.isdir(path) and os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
-                    raise ValueError('Cannot copy a directory into itself')
-                with staging(target) as work:
-                    staged = Entry(work, 'data')
-                    copy_private(src, staged, listed)
-                    no_replace(staged, target)
+                reply(move_entry(path, dst, src, target, listed))
+                return
+            if listed: check_entry(src, listed)
+            if os.path.isdir(path) and os.path.commonpath((os.path.realpath(dst), os.path.realpath(path))) == os.path.realpath(path):
+                raise ValueError('Cannot copy a directory into itself')
+            with staging(target) as work:
+                staged = Entry(work, 'data')
+                copy_private(src, staged, listed)
+                no_replace(staged, target)
             os.fsync(target.fd)
         reply(dst)
     elif op == 'grep':
