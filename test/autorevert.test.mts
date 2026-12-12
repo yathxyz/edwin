@@ -163,9 +163,8 @@ test('revert-buffer takes the stamp again: the next save does not ask', async ()
   const b = visit(at('r.txt'), 'r\n');
   await keys('x');
   replace(at('r.txt'), 'outside\n');
-  const reverting = Ed.runCommand(L.intern('revert-buffer'));
-  await Ed.whenIdle(); assert.match(E.prompt, /Discard edits/);
-  Ed.feedKey('y', true); await reverting;
+  await keys('<cmd:revert-buffer>'); assert.match(E.prompt, /Discard edits/);
+  await keys('y');
   assert.equal(b.text, 'outside\n');
   b.pt = 0; await keys('x'); await keys(':'); await type('w'); await keys('RET');
   assert.equal(E.prompt, null);
