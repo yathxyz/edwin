@@ -3930,7 +3930,7 @@ mod syntax_tests {
               throw new Error(`${grammar} at ${place}, edit ${i}: ${JSON.stringify(work)}`);
           }
         }
-        globalThis.L.call('kill-buffer', [b]);
+        Ed.closeServerBuffer(b);
       }
       'syntax incremental viewport work\nok'
     "#;
