@@ -2,13 +2,6 @@
 
 ## Unreleased
 
-## 0.10.1
-
-- Language-server edits publish together or not at all, including edits made
-  by change hooks. Undo in any affected buffer takes back the whole change;
-  if another buffer has moved on, Edwin names it and changes nothing.
-  Edits remain unsaved. A server command requires an answer typed after the
-  confirmation appears; typeahead cannot authorize it.
 - Git status shows files in pages; `+` loads more. Status, log and blame
   refuse to replace a buffer created for another purpose. Refresh before
   acting on a file that has been replaced, or staging a hunk after another
@@ -31,6 +24,14 @@
 - Opening a Jujutsu log no longer snapshots the working copy. The log shows
   the last recorded JJ operation; run `jj status` to record working-copy edits,
   then refresh. A row whose commit or operation changed cannot authorize a write.
+
+## 0.10.1
+
+- Language-server edits publish together or not at all, including edits made
+  by change hooks. Undo in any affected buffer takes back the whole change;
+  if another buffer has moved on, Edwin names it and changes nothing.
+  Edits remain unsaved. A server command requires an answer typed after the
+  confirmation appears; typeahead cannot authorize it.
 - `compile` and `recompile` leave the previous run and its diagnostics in
   place on preparation refusal. When replacing a running build, Edwin waits
   for its process group to release the workspace before running the new command.
