@@ -17,10 +17,12 @@ pub use windows::*;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use checked::{check_listed, transfer_listed};
 pub(crate) use checked::{dired_entry, DiredDirectory, DiredRow};
+pub(crate) use checked::{rename_destination, rename_visited};
 
 #[path = "checked.rs"]
 mod checked;
 pub(crate) use checked::{DiskFileRevision, DiskRead, ExpectedDisk, PublishedError, digest_file, disk_digest, entry_identity, preflight_export_metadata, read_checked_disk, write_checked_disk};
+pub(crate) use checked::{editor_disk_state, EditorExpected, IncompleteWrite, PublishedImage};
 pub(crate) use checked::read_regular_snapshot;
 #[cfg(unix)]
 pub(crate) use checked::digest_copy;

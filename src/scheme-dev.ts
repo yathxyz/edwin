@@ -327,6 +327,7 @@ function clearDebug(view: DebugView, close: boolean) {
 function cancel(job: Evaluation, close = true) {
   if (job.cancelled) return;
   job.cancelled = true;
+  Ed.cancelLifecycleTask(job.ts);
   job.waiting = null;
   job.pause = null;
   const view = debugView?.job === job ? debugView : null;

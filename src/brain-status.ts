@@ -502,7 +502,7 @@ function enableBodySave(b: EdBuffer, opened: Item) {
       try { await change(owner, [{ before, fields: { body } }], false, b, after => {
         baseline = after;
         if (note) { note.revision = after.revision!; note.body = body; }
-        if (b.text === body) Ed.markSaved(b); else b.modified = true;
+        if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
       }); } finally { b.saving = false; }
     });
   } };
@@ -527,11 +527,13 @@ async function editBody(s: Status, item: Item) {
   } else {
     const liveDraft = cli.draft(item.id);
     if (liveDraft) { Ed.setWindowBuffer(liveDraft); Ed.scheduleRender(); return; }
-    const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*Brain body: ${cli.oneLine(n.title)}*`]) as string);
+    const b = Ed.freshBuffer(`*Brain body: ${cli.oneLine(n.title)}*`);
+    Ed.registerBuffer(b);
     Ed.switchMajorMode(b, 'markdown-mode');
     b.text = n.body ?? ''; b.pt = 0;
-    Ed.markSaved(b);
+    Ed.clearUndo(b); Ed.markSaved(b);
     enableBodySave(b, taskReply(n, item.id));
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     Ed.setWindowBuffer(b);
   }
   Ed.message('C-x C-s saves this body to Brain');

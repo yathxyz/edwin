@@ -89,6 +89,20 @@ impl Dir {
         if unsafe { libc::renameatx_np(self.file.as_raw_fd(), src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_EXCL) } == 0 { return Ok(()) }
         Err(Error::last_os_error())
     }
+    pub(super) fn move_file(&self, name: &OsStr, expected: &super::Meta, target: &Dir, dest: &OsStr) -> io::Result<()> {
+        if !metadata(&self.open_file(name, Access::Metadata, false)?)?.same_version(expected) { return Err(super::changed()) }
+        let (src, dst) = (c_name(name)?, c_name(dest)?);
+        // Both parents are pinned descriptors. Never emulate no-replace with check-then-rename.
+        #[cfg(target_os = "linux")]
+        let result = unsafe { libc::syscall(libc::SYS_renameat2, self.file.as_raw_fd(), src.as_ptr(),
+            target.file.as_raw_fd(), dst.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let result = unsafe { libc::renameatx_np(self.file.as_raw_fd(), src.as_ptr(), target.file.as_raw_fd(), dst.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if result == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Err(ErrorKind::Unsupported.into())
+    }
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
     }

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import v8 from 'node:v8';
 import { excerptFixture } from './excerpt-fixture.mts';
 
-const { Ed, E, L, ev, openNote, paste } = await excerptFixture();
+const { Ed, E, ev, openNote, paste } = await excerptFixture();
 test('keeping an unavailable view open does not keep a killed source, rope, or undo tree alive', async () => {
   const { view, retired, refs } = await (async () => {
     const fence = '```js\nx\n```\n', text = fence + fence + 'p'.repeat(256 * 1024);
@@ -14,7 +14,7 @@ test('keeping an unavailable view open does not keep a killed source, rope, or u
     assert.equal(retired.text, '');
     await paste('y');
     const refs = [source, source.rope, source._history.tree].map(x => new WeakRef(x));
-    L.call('kill-buffer', [source]);
+    Ed.closeServerBuffer(source);
     return { view, retired, refs };
   })();
   assert.ok(E.buffers.includes(view)); assert.equal(ev('(excerpt-source-buffer)'), false);

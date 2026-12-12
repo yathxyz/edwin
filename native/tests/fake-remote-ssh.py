@@ -9,6 +9,7 @@ import time
 
 root = Path(os.environ['EDWIN_FAKE_REMOTE']).resolve()
 assert Path.cwd() == root
+os.environ['SSH_CONNECTION'] = '127.0.0.1 49152 127.0.0.1 22'
 argv = sys.argv[1:]
 socket = Path(argv[argv.index('-S') + 1])
 if '-O' in argv:
@@ -107,7 +108,7 @@ if op == 'write':
             if child.returncode:
                 sys.exit(child.returncode)
             if first and json.loads(first)[2] == {'ready': True}:
-                assert isinstance(json.loads(ack)[2]['token'], str), ack
+                assert isinstance(json.loads(ack)[2]['receipt']['token'], str), ack
                 if lose_ack:
                     print('Connection reset after commit', file=sys.stderr)
                     sys.exit(255)

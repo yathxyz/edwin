@@ -1,13 +1,14 @@
 // The core's seams for the desktop program (DT1): a host file system (host.files), leaving with an exit status
 // (hooks.killEmacs), suspending, the input half of the display seam, and persistent tables read again.
 // The Node host stands in for host-native.ts; the program itself is tested by native/tests.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { installVcPathIdentities } from './vc-test-helpers.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 import vm from 'node:vm';
 import { FILES, createHost, loadEdwin, coreSource } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
@@ -35,22 +36,22 @@ const feed = async (keys: string[]) => { for (const k of keys) Ed.feedKey(k); aw
 const keys = (s: string) => feed(Ed.kbd(s).split(' '));
 const type = (s: string) => feed([...s].map(ch => (ch === ' ' ? 'SPC' : ch === '\n' ? 'RET' : ch)));
 const ev = (src: string) => { L.resetOps(); return L.evalText(src); };
-ev('(set! display-line-numbers #f)');
+ev('(set! display-line-numbers #f) (global-auto-revert-mode 0)');
 
-/* A file system in memory, rooted at /w, as host-native.ts shapes host.files. */
-const disk = new Map<string, string>(), links = new Map<string, string>();   // links: a symbolic link's path -> its target's
+const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'edwin-native-host-'));
+const disk = checkedLocalFiles(dir, globalThis.EdFileCodec);
+after(() => fs.rm(dir, { recursive: true, force: true }));
 let failWrites = false;
 host.files = {
-  cwd: '/w',
-  resolve: (n: string) => (n.startsWith('/') ? n : '/w/' + n),
-  label: (p: string) => (p.startsWith('/w/') ? p.slice(3) : p),
-  read(n: string) { const p = this.resolve(n); return disk.has(p) ? disk.get(p)! : null; },
-  async preview(n: string) { return disk.get(this.resolve(n)) ?? null; },
-  write(n: string, t: string) { if (failWrites) throw new Error('Permission denied'); disk.set(this.resolve(n), t); },
-  remove(n: string) { disk.delete(this.resolve(n)); },
-  list: () => [...disk.keys()].filter(p => p.startsWith('/w/')).map(p => p.slice(3)),
-  exists(n: string) { return disk.has(this.resolve(n)); },
-  truename(n: string) { const p = this.resolve(n); return links.get(p) || p; },
+  ...disk,
+  label: p => path.relative(dir, p),
+  async preview(n) { return disk.read(n); },
+  writeChecked(...args: Parameters<typeof disk.writeChecked>) {
+    if (failWrites) throw new Error('Permission denied');
+    return disk.writeChecked(...args);
+  },
+  remove(n) { rmSync(disk.resolve(n), { force: true }); },
+  list: () => readdirSync(dir),
 };
 const exits: number[] = [];
 let suspended = 0;
@@ -63,7 +64,7 @@ frame.focused = true;
 const fresh = async () => {
   await keys('ESC'); if (E.mini) Ed.abortMini();
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   exits.length = 0;
 };
 
@@ -75,22 +76,22 @@ test('boot.ts loads the core files in host-node.cts\'s order', () => {
 
 test('with host.files a file is a path: visit reads it, the buffer keeps the absolute name, save writes it', async () => {
   await fresh();
-  disk.set('/w/notes.txt', 'one\ntwo\n');
+  disk.write('notes.txt', 'one\ntwo\n');
   await type(':e notes.txt\n');
   const b = E.current;
   assert.equal(b.name, 'notes.txt');
-  assert.equal(b.file, '/w/notes.txt');
+  assert.equal(b.file, disk.resolve('notes.txt'));
   assert.equal(b.text, 'one\ntwo\n');
   await type('Ax');
   await keys('ESC');
   await type(':w\n');
-  assert.equal(disk.get('/w/notes.txt'), 'onex\ntwo\n');
+  assert.equal(disk.read('notes.txt'), 'onex\ntwo\n');
   assert.equal(E.echo, 'Wrote notes.txt');
 });
 
 test('a file under a second name (a symbolic link) is the buffer already open', async () => {
   await fresh();
-  disk.set('/w/real.txt', 'r\n'); links.set('/w/alias.txt', '/w/real.txt');
+  disk.write('real.txt', 'r\n'); await fs.symlink(disk.resolve('real.txt'), disk.resolve('alias.txt'));
   await type(':e real.txt\n');
   const b = E.current;
   await type(':e alias.txt\n');
@@ -178,6 +179,25 @@ test('cancelling a desktop directory scan before its first reply revokes the wor
   assert.deepEqual(cancelled, [53]);
 });
 
+test('cancelling one pending save inspection does not cancel the next inspection of that path', async () => {
+  type Reply = (value: EdDiskRevision, error: null) => void;
+  const replies: Reply[] = [], cancelled: number[] = [];
+  const ctx = vm.createContext({ __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', edwind: () => null, moduleSuffix: () => null,
+    realpath: () => null, diskStateAsync: (_path: string, reply: Reply) => replies.push(reply),
+    cancelFileIo: (id: number) => cancelled.push(id),
+  } });
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files = ctx.EdNativeHost.createHost().files;
+  let cancel!: () => void;
+  const stale = files.diskStateAsync('notes', undefined, (stop: () => void) => { cancel = stop; });
+  const next = files.diskStateAsync('notes');
+  cancel(); await assert.rejects(stale, /cancelled/i);
+  assert.deepEqual(cancelled, [1]);
+  const now = { kind: 'missing', parent: '/work' } as const;
+  replies[1](now, null); assert.equal(await next, now);
+});
+
 test('host-native.ts: repeated home separators do not select a root-relative module', () => {
   const loaded: string[] = [];
   const ctx = vm.createContext({ __n: {
@@ -238,6 +258,45 @@ test('host-native.ts refuses an unpaired surrogate before saving a new file with
   assert.equal(written, undefined);
   files.writeChecked!('new.txt', 'café\n', undefined, missing);
   assert.deepEqual(written, Buffer.from('café\n'));
+});
+
+test('a checked desktop save keeps a scalar spanning batches and cannot publish after its guard expires', async () => {
+  const worker = vm.createContext({ __n: { encodeUtf8: (text: string) => Buffer.from(text) } });
+  const jobs = new Map<string, (input: unknown) => Uint8Array>();
+  const receipt: EdDiskFileRevision = { kind: 'file', identity: 'file', stamp: '1', parent: '/work', location: '/work',
+    content: 'saved', permissions: 'rw', links: 1 };
+  let written = Buffer.from('original');
+  const ctx = vm.createContext({ EdPool: {
+    size: 2,
+    define(name: string, fn: Function, deps: Function[]) {
+      jobs.set(name, vm.runInContext(`(function () { ${deps.join('\n')}; return (${fn}); })()`, worker));
+    },
+    async run(name: string, input: unknown) { return jobs.get(name)!(structuredClone(input)); },
+  }, __n: {
+    windows: () => false, env: () => null, cwd: () => '/work', realpath: () => null, edwind: () => null,
+    moduleSuffix: () => null,
+    writeCheckedDiskAsync(_path: string, bytes: Uint8Array | Uint8Array[], _rev: unknown, _force: boolean,
+      reply: (value: EdDiskFileRevision, error: null) => void) {
+      written = Buffer.concat(Array.isArray(bytes) ? bytes : [bytes]); reply(receipt, null);
+    },
+  } });
+  vm.runInContext(coreSource('file-codec').text, ctx);
+  vm.runInContext(coreSource('host-native', NATIVE_JS).text, ctx);
+  const files = ctx.EdNativeHost.createHost().files, Rope = E.current.rope.constructor;
+  const rope = new Rope('x'.repeat((1 << 20) - 1) + '\ud834');
+  rope.append('\udd1e\nend');
+  const format: EdFileFormat = { encoding: 'utf-8', bom: true, eol: 'crlf', binary: false };
+  const expected = Buffer.from('\ufeff' + 'x'.repeat((1 << 20) - 1) + '𝄞\r\nend');
+  assert.equal(await files.writeCheckedAsync('notes', rope.fork(), format, receipt, false, () => {}), receipt);
+  assert.deepEqual(written, expected);
+
+  let valid = true;
+  const pending = files.writeCheckedAsync('notes', new Rope('stale'), undefined, receipt, false, () => {
+    if (!valid) throw new Error('Buffer changed before publication');
+  });
+  valid = false;
+  await assert.rejects(pending, /Buffer changed/);
+  assert.deepEqual(written, expected);
 });
 
 test('host-native.ts routes previews through the native response callback without visiting the file', async () => {
@@ -475,7 +534,7 @@ test('require-final-newline adds the newline a saved file lacks', async () => {
     await type('ihi');
     await keys('ESC');
     await type(':w\n');
-    assert.equal(disk.get('/w/bare.txt'), 'hi\n');
+    assert.equal(disk.read('bare.txt'), 'hi\n');
   } finally { ev('(set! require-final-newline #f)'); }
 });
 
@@ -486,14 +545,14 @@ test('a write that fails is an error, and the buffer stays modified', async () =
   await keys('ESC');
   failWrites = true;
   try { await type(':wq\n'); } finally { failWrites = false; }
-  assert.match(E.echo, /Cannot write \/w\/locked.txt: Permission denied/);
+  assert.ok(E.echo.includes(`Cannot write ${disk.resolve('locked.txt')}: Permission denied`), E.echo);
   assert.equal(E.current.modified, true);
   assert.deepEqual(exits, [], ':wq did not quit after the failed write');
 });
 
 test(':q on the last window ends the program; changes refuse it until :q!', async () => {
   await fresh();
-  disk.set('/w/q.txt', 'q\n');
+  disk.write('q.txt', 'q\n');
   await type(':e q.txt\n');
   await type(':q\n');
   assert.deepEqual(exits, [0]);
@@ -518,18 +577,18 @@ test(':q in a split closes the window only', async () => {
 
 test(':cq leaves with status 1 or its argument, saving nothing', async () => {
   await fresh();
-  disk.set('/w/c.txt', 'c\n');
+  disk.write('c.txt', 'c\n');
   await type(':e c.txt\n');
   await type('dd');
   await type(':cq\n');
   await type(':cq 7\n');
   assert.deepEqual(exits, [1, 7]);
-  assert.equal(disk.get('/w/c.txt'), 'c\n');
+  assert.equal(disk.read('c.txt'), 'c\n');
 });
 
 test(':wq and ZZ save first; :qa names another changed buffer; :wqa saves them all', async () => {
   await fresh();
-  disk.set('/w/a.txt', 'a\n'); disk.set('/w/b.txt', 'b\n');
+  disk.write('a.txt', 'a\n'); disk.write('b.txt', 'b\n');
   await type(':e a.txt\n'); await type('x');
   await type(':e b.txt\n'); await type('x');
   await type(':w\n');
@@ -537,29 +596,29 @@ test(':wq and ZZ save first; :qa names another changed buffer; :wqa saves them a
   assert.match(E.echo, /E162: No write since last change for buffer "a.txt"/);
   assert.deepEqual(exits, []);
   await type(':wqa\n');
-  assert.equal(disk.get('/w/a.txt'), '\n');
+  assert.equal(disk.read('a.txt'), '\n');
   assert.deepEqual(exits, [0]);
   exits.length = 0;
   await type('Ay'); await keys('ESC');
   await type('ZZ');
-  assert.equal(disk.get('/w/b.txt'), 'y\n');
+  assert.equal(disk.read('b.txt'), 'y\n');
   assert.deepEqual(exits, [0]);
 });
 
 test('C-x C-c asks about each changed file, then leaves', async () => {
   await fresh();
-  disk.set('/w/x.txt', 'x\n');
+  disk.write('x.txt', 'x\n');
   await type(':e x.txt\n'); await type('x');
   await keys('C-x C-c');
-  assert.match(E.prompt || '', /Save file \/w\/x.txt\?/);
-  await type('y');
-  assert.equal(disk.get('/w/x.txt'), '\n');
+  assert.ok(E.prompt?.includes(`Save file ${disk.resolve('x.txt')}?`), E.prompt);
+  Ed.feedKey('y', true); await Ed.whenIdle();
+  assert.equal(disk.read('x.txt'), '\n');
   assert.deepEqual(exits, [0]);
   exits.length = 0;
   await type('ix'); await keys('ESC');
-  await keys('C-x C-c'); await type('n');
-  assert.match(E.mini ? E.mini.prompt : '', /Modified buffers exist; exit anyway\?/);
-  await type('no\n');
+  await keys('C-x C-c'); Ed.feedKey('n', true); await Ed.whenIdle();
+  assert.match(E.prompt ?? '', /Exit and discard unsaved changes in .*x\.txt/);
+  Ed.feedKey('n', true); await Ed.whenIdle();
   assert.deepEqual(exits, []);
 });
 
@@ -587,7 +646,7 @@ test('without the host hooks the commands say how to leave the page', async () =
 test('display.input: keys, paste, focus, mouse and wheel in cell terms', async () => {
   await fresh();
   const D = Ed.display;
-  disk.set('/w/m.txt', Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
+  disk.write('m.txt', Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
   await type(':e m.txt\n');
   const b = E.current;
   Ed.render();
@@ -617,8 +676,8 @@ test('display.input: keys, paste, focus, mouse and wheel in cell terms', async (
 });
 
 test('Ed.reloadPersistent reads the tables again, replacing what it read before', () => {
-  host.storage.set('edwin:recentf', JSON.stringify(['/w/one.txt', '/w/two.txt']));
-  disk.set('/w/one.txt', '1'); disk.set('/w/two.txt', '2');
+  host.storage.set('edwin:recentf', JSON.stringify([disk.resolve('one.txt'), disk.resolve('two.txt')]));
+  disk.write('one.txt', '1'); disk.write('two.txt', '2');
   Ed.reloadPersistent();
   Ed.reloadPersistent();
   const recent = L.arr(ev('(recentf-list)'));
@@ -626,9 +685,10 @@ test('Ed.reloadPersistent reads the tables again, replacing what it read before'
 });
 
 test('save-place leaves commit messages at the top, as Vim and Emacs do', async () => {
+  await fs.mkdir(disk.resolve('.git'));
   for (const [name, kept] of [['.git/COMMIT_EDITMSG', false], ['kept.txt', true]] as [string, boolean][]) {
     await fresh();
-    disk.set('/w/' + name, 'a\nb\nc\n');
+    disk.write(name, 'a\nb\nc\n');
     await type(`:e ${name}\n`);
     await type('jj');
     await fresh();

@@ -652,10 +652,12 @@ async function saveJournal(b: EdBuffer, j: BrainJournalDraft, body: string): Pro
 /* Use a private, fileless Markdown buffer, identified by node id, not title. Reopening one must not
    replace its text or advance its revision behind the user's edits. */
 function noteBuffer(title: string, text: string, id: string | null, revision: number) {
-  const b = Ed.getBufferCreate(L.call('generate-new-buffer-name', [`*brain note: ${oneLine(title) || id}*`]) as string);
+  const b = Ed.freshBuffer(`*brain note: ${oneLine(title) || id}*`);
+  Ed.registerBuffer(b);
   Ed.switchMajorMode(b, 'markdown-mode');
-  b.text = text; b.pt = 0; b.modified = id === null;
+  b.text = text; b.pt = 0; Ed.clearUndo(b); Ed.markSaved(b); b.modified = id === null;
   b.brainNote = { id, title, revision, body: text };
+  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   return b;
 }
 
@@ -681,7 +683,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
   const present = (fn: () => void) => {
     if (frame === E.implicit || E.frames.some(f => f === frame)) Ed.withFrame(frame, fn);
   };
-  if (note.id && !b.modified) { Ed.message('(No changes need to be saved)'); return false; }
+  if (note.id && !Ed.lifecycleDirty(b)) { Ed.message('(No changes need to be saved)'); return false; }
   if (b.saving) return Ed.userErrorInFrame(frame, j ? `Journal ${j.date}: save already in progress` : 'The brain note is already being saved');
   const body = b.text;
   b.saving = true;
@@ -702,7 +704,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
       return signal('user-error', j ? 'Brain did not confirm the journal update' : 'Brain did not return the requested note and its new revision');
     if (note.id === null) note.id = v.id;
     note.revision = v.revision; note.body = body;
-    if (b.text === body) Ed.markSaved(b); else b.modified = true;
+    if (b.text === body) Ed.markSaved(b); else { Ed.invalidateSaved(b); b.modified = true; }
     present(() => Ed.message(j ? `Saved Brain journal: ${j.date}` : `Saved brain note: ${oneLine(note.title)}`));
     return false;
   } catch (e) {
@@ -716,7 +718,7 @@ async function saveNote(b: EdBuffer): Promise<false> {
 function heldDraft(b: EdBuffer | undefined, id: string, title: string, body: string, revision: number) {
   if (!Number.isSafeInteger(revision)) return signal('user-error', 'Brain did not return the note revision');
   if (!b) return noteBuffer(title, body, id, revision);
-  if (!b.modified && !b.saving) {
+  if (!Ed.lifecycleDirty(b) && !b.saving) {
     if (b.text !== body) { b.text = body; b.pt = Math.min(b.pt, b.rope.length); Ed.clearUndo(b); Ed.markSaved(b); }
     const note = b.brainNote!;
     note.title = title; note.body = body; note.revision = revision;

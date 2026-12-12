@@ -5,11 +5,15 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 #[cfg_attr(unix, path = "checked_unix.rs")]
 #[cfg_attr(windows, path = "checked_windows.rs")]
 mod platform;
 use platform::{Dir, finish_write, metadata, prepare_stage};
+#[path = "checked_rename.rs"]
+mod checked_rename;
+pub(crate) use checked_rename::{rename_destination, rename_visited};
 
 /// After a namespace commit, failures cannot be treated as permission to retry the write.
 #[derive(Debug)]
@@ -22,10 +26,21 @@ impl std::fmt::Display for PublishedError {
 }
 impl std::error::Error for PublishedError {}
 
+/// A short in-place write may have changed a shared inode before the error arrived.
+#[derive(Debug)]
+pub(crate) struct IncompleteWrite(Error);
+impl std::fmt::Display for IncompleteWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "In-place save may be incomplete: {}; reconcile with disk before retrying", self.0)
+    }
+}
+impl std::error::Error for IncompleteWrite {}
+
 fn published(step: &'static str) -> impl FnOnce(Error) -> Error {
     move |e| Error::other(PublishedError(step, e))
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct DiskFileRevision {
     pub(crate) parent: String,
     pub(crate) location: String,
@@ -46,6 +61,18 @@ pub(crate) enum DiskRead<T> {
 pub(crate) enum ExpectedDisk<'a> {
     Missing { parent: &'a str },
     File { parent: &'a str, location: &'a str, identity: &'a str, content: &'a str, permissions: &'a str, links: u64 },
+}
+
+pub(crate) enum EditorExpected { Missing(String), File(DiskFileRevision) }
+
+impl EditorExpected {
+    fn borrowed(&self) -> ExpectedDisk<'_> {
+        match self {
+            Self::Missing(parent) => ExpectedDisk::Missing { parent },
+            Self::File(f) => ExpectedDisk::File { parent: &f.parent, location: &f.location,
+                identity: &f.identity, content: &f.content, permissions: &f.permissions, links: f.links },
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -137,14 +164,29 @@ pub(crate) fn digest_file(file: &File, max_bytes: u64) -> io::Result<String> {
 /// When the caller also needs a private copy, authenticate exactly the bytes
 /// written without a second file-sized read or a file-sized allocation.
 pub(crate) fn digest_copy(file: &File, max_bytes: u64, copy: &mut impl Write) -> io::Result<String> {
+    digest_checked(file, max_bytes, copy, || Ok(()))
+}
+
+fn digest_checked(file: &File, max_bytes: u64, copy: &mut impl Write, check: impl Fn() -> io::Result<()>) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    scan_bytes(file, max_bytes, check, |block| {
+        copy.write_all(block)?;
+        hash.update(block);
+        Ok(true)
+    })?;
+    Ok(hex_digest(&hash.finalize()))
+}
+
+fn scan_bytes(file: &File, max_bytes: u64, check: impl Fn() -> io::Result<()>,
+    mut accept: impl FnMut(&[u8]) -> io::Result<bool>) -> io::Result<bool> {
     let too_large = || Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes"));
     if file.metadata()?.len() > max_bytes {
         return Err(too_large());
     }
     let mut read = file.take(max_bytes + 1);
-    let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];
     loop {
+        check()?;
         let len = match read.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -154,10 +196,30 @@ pub(crate) fn digest_copy(file: &File, max_bytes: u64, copy: &mut impl Write) ->
         if read.limit() == 0 {
             return Err(too_large());
         }
-        copy.write_all(&buf[..len])?;
-        hash.update(&buf[..len]);
+        if !accept(&buf[..len])? { return Ok(false) }
     }
-    Ok(hex_digest(&hash.finalize()))
+    Ok(true)
+}
+
+/// Compare against exactly the immutable snapshot that supplied the prior receipt.
+/// Buffer the disk reads independently of the shape or number of encoding chunks.
+fn same_bytes<C: AsRef<[u8]>>(file: &File, max_bytes: u64, chunks: &[C]) -> io::Result<bool> {
+    let mut chunks = chunks.iter().map(|c| c.as_ref()).filter(|c| !c.is_empty());
+    let mut expected = &[][..];
+    let matches = scan_bytes(file, max_bytes, || Ok(()), |mut block| {
+        while !block.is_empty() {
+            if expected.is_empty() {
+                let Some(next) = chunks.next() else { return Ok(false) };
+                expected = next;
+            }
+            let n = block.len().min(expected.len());
+            if block[..n] != expected[..n] { return Ok(false) }
+            block = &block[n..];
+            expected = &expected[n..];
+        }
+        Ok(true)
+    })?;
+    Ok(matches && expected.is_empty() && chunks.next().is_none())
 }
 
 struct Target<'a> {
@@ -204,7 +266,7 @@ impl ProjectRoot {
     }
 
     pub(crate) fn read<T>(&self, path: &Path, expected: &str, read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
-        read_checked_target(Target::in_dir(path, false, self.parent(path)?)?, false, Some(expected), read)
+        read_checked_target(Target::in_dir(path, false, self.parent(path)?)?, false, Some(expected), None, read)
     }
 
     /// Worktree rows carry Dired revisions, not inventory identities. Check the listing
@@ -219,7 +281,7 @@ impl ProjectRoot {
             Ok(dir)
         };
         let target = Target::in_dir(path, false, checked_parent()?)?;
-        let disk = read_checked_target(target, false, Some(referent), read)?;
+        let disk = read_checked_target(target, false, Some(referent), None, read)?;
         checked_parent()?;
         Ok(disk)
     }
@@ -235,6 +297,26 @@ impl<'a> Target<'a> {
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing file name"))?;
         let parent = format!("{}:{}", dir.identity, disk_digest(name.as_encoded_bytes()));
         Ok(Self { path, dir, name, parent, for_export })
+    }
+
+    // A missing credential has no inode to compare. Its slot still belongs to the
+    // credential store when the parent was reached through a different directory alias.
+    fn check_private_slot(&self, excluded: Option<&Path>) -> io::Result<()> {
+        let Some(secret) = excluded else { return Ok(()) };
+        let Some(name) = secret.file_name() else { return Ok(()) };
+        #[cfg(unix)]
+        let same_name = self.name == name;
+        #[cfg(windows)]
+        let same_name = self.name.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase();
+        if same_name {
+            match Dir::open(secret.parent().ok_or_else(changed)?) {
+                Ok(dir) if dir.identity == self.dir.identity => return Err(Error::other("Private file: access refused")),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn check_spelling(&self) -> io::Result<()> {
@@ -259,14 +341,16 @@ impl<'a> Target<'a> {
         if !link {
             return Ok(self.parent.clone());
         }
-        // Bind a genuinely visited alias to its referent, even when both referents have a hard link
-        // to the same inode. The canonical name is not trusted to supply the opened file's identity.
+        // Bind both the canonical spelling and its physical parent. Replacing the
+        // referent's directory with another containing a hard link to the same inode
+        // leaves both the canonical spelling and the leaf identity unchanged.
         let resolved = std::fs::canonicalize(self.path)?;
-        let resolved_file = super::open_for_read(&resolved, false)?;
+        let dir = Dir::open(resolved.parent().ok_or_else(changed)?)?;
+        let resolved_file = dir.open_file(resolved.file_name().ok_or_else(changed)?, Access::Metadata, false)?;
         if metadata(&resolved_file)?.identity != meta.identity {
             return Err(changed());
         }
-        Ok(format!("{}:{}", self.parent, disk_digest(resolved.as_os_str().as_encoded_bytes())))
+        Ok(format!("{}:{}:{}", self.parent, dir.identity, disk_digest(resolved.as_os_str().as_encoded_bytes())))
     }
 
     fn verify_parent(&self) -> io::Result<()> {
@@ -323,7 +407,7 @@ impl<'a> Target<'a> {
         self.stage_candidate(random_stage_name, |name| self.dir.check_export_owner(name, _original))
     }
 
-    fn stage(&self, bytes: &[u8], original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<File> {
+    fn stage<'b>(&self, chunks: impl Iterator<Item = &'b [u8]>, original: Option<&Meta>, recheck: impl FnOnce() -> io::Result<()>) -> io::Result<(File, String)> {
         let replacing = original.is_some();
         let mode = if replacing { 0o600 } else if self.for_export { 0o644 } else { 0o666 };
         #[cfg(unix)]
@@ -340,7 +424,12 @@ impl<'a> Target<'a> {
             // apply the creation mode, ACL and umask without changing the process-wide mask.
             #[cfg(unix)]
             let intended_mode = match original { Some(m) => m.mode, None => metadata(&file)?.mode };
-            file.write_all(bytes)?;
+            let mut hash = Sha256::new();
+            for bytes in chunks {
+                file.write_all(bytes)?;
+                hash.update(bytes);
+            }
+            let content = hex_digest(&hash.finalize());
             if let Some(original) = original { prepare_stage(&file, original, self.for_export)?; }
             file.sync_all()?;
             let staged = metadata(&file)?;
@@ -363,18 +452,22 @@ impl<'a> Target<'a> {
             if final_stage.links != 1 || !staged.same_version(&final_stage) { return Err(changed()) }
             // No portable replace-if-same-inode rename; the last existing-entry check is
             // optimistic. Creation never replaces another entry.
-            stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)
+            stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)?;
+            Ok(content)
         })();
         #[cfg(all(test, unix))]
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
-        if let Err(e) = result { stage.discard(&self.dir, file)?; return Err(e) }
+        let content = match result {
+            Ok(content) => content,
+            Err(e) => { stage.discard(&self.dir, file)?; return Err(e) }
+        };
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
         #[cfg(unix)]
         sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
-        Ok(written)
+        Ok((written, content))
     }
 
     fn revision(&self, location: String, meta: Meta, content: String, writable: bool) -> DiskFileRevision {
@@ -490,7 +583,38 @@ pub(crate) fn read_checked_disk<T>(
     for_export: bool,
     read: impl FnOnce(&File) -> io::Result<(T, String)>,
 ) -> io::Result<DiskRead<T>> {
-    read_checked_target(Target::pin(path, for_export)?, follow_links, None, read)
+    read_checked_target(Target::pin(path, for_export)?, follow_links, None, None, read)
+}
+
+fn check_private_identity(excluded: Option<&Path>, identity: &str) -> io::Result<()> {
+    if let Some(excluded) = excluded {
+        match std::fs::canonicalize(excluded) {
+            Ok(p) if entry_identity(&p)?.as_deref() == Some(identity) => return Err(Error::other("Private file: access refused")),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// A matching metadata observation can reuse the visitor's digest as a *hint*. The
+/// checked writer still compares actual on-disk bytes immediately before publication.
+pub(crate) fn editor_disk_state(path: &Path, excluded: Option<&Path>, baseline: Option<&DiskFileRevision>,
+    max_bytes: u64, check: impl Fn() -> io::Result<()>) -> io::Result<DiskRead<()>> {
+    if let Some(known) = baseline {
+        check()?;
+        let state = read_checked_target(Target::pin(path, false)?, true, None, excluded, |file| {
+            if file.metadata()?.len() > max_bytes {
+                return Err(Error::new(ErrorKind::FileTooLarge, format!("file exceeds {max_bytes} bytes")));
+            }
+            Ok(((), known.content.clone()))
+        })?;
+        if !matches!(&state, DiskRead::File { disk, .. } if disk != known) { return Ok(state) }
+    }
+    check()?;
+    read_checked_target(Target::pin(path, false)?, true, None, excluded,
+        |file| Ok(((), digest_checked(file, max_bytes, &mut io::sink(), check)?)))
 }
 
 /// Read-only metadata needs no save receipt, hash or writable-handle probe. Check the
@@ -508,14 +632,7 @@ pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
     }
     let file = target.dir.open_file(target.name, Access::Read, false)?;
     let before = metadata(&file)?;
-    if let Some(excluded) = excluded {
-        match std::fs::canonicalize(excluded) {
-            Ok(p) if entry_identity(&p)?.as_ref() == Some(&before.identity) => return Err(Error::other("Private file: access refused")),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
+    check_private_identity(excluded, &before.identity)?;
     let data = read(&file)?;
     if !metadata(&file)?.same_version(&before) ||
         !metadata(&target.dir.open_file(target.name, Access::Metadata, false)?)?.same_version(&before) {
@@ -525,9 +642,10 @@ pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
     Ok(Some(data))
 }
 
-fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>,
+fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Option<&str>, excluded: Option<&Path>,
     read: impl FnOnce(&File) -> io::Result<(T, String)>) -> io::Result<DiskRead<T>> {
     let for_export = target.for_export;
+    target.check_private_slot(excluded)?;
     target.check_spelling()?;
     let link = match target.dir.entry(target.name, false)? {
         Entry::Missing => return Ok(DiskRead::Missing(target.parent)),
@@ -547,6 +665,7 @@ fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Opti
     };
     let file = target.dir.open_file(target.name, Access::Read, link)?;
     let before = metadata(&file)?;
+    check_private_identity(excluded, &before.identity)?;
     if expected.is_some_and(|r| r != before.revision) { return Err(changed()) }
     if for_export { before.check_export()?; }
     let location = target.location(link, &before)?;
@@ -569,15 +688,50 @@ pub(crate) fn write_checked_disk(
     for_export: bool,
     allow_read_only: bool,
 ) -> io::Result<DiskFileRevision> {
+    write_checked_chunks(path, std::iter::once(bytes), expected, for_export, allow_read_only, None,
+        |file, content| Ok(digest_file(file, max_read)? == content))
+}
+
+/// Only this writer can pair a receipt with its original, immutable output bytes.
+/// A matching receipt changes *how* we check the disk bytes, never whether we read them.
+pub(crate) struct PublishedImage<C> { last: Option<(Arc<DiskFileRevision>, Vec<C>)> }
+
+impl<C> Default for PublishedImage<C> {
+    fn default() -> Self { Self { last: None } }
+}
+
+impl<C: AsRef<[u8]>> PublishedImage<C> {
+    pub(crate) fn write(&mut self, path: &Path, chunks: Vec<C>, expected: &EditorExpected,
+        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
+        let prior = self.last.take();
+        let image = match (&prior, expected) {
+            (Some((disk, old)), EditorExpected::File(f)) if disk.as_ref() == f => Some(old),
+            _ => None,
+        };
+        let disk = write_checked_chunks(path, chunks.iter().map(|c| c.as_ref()), expected.borrowed(),
+            false, allow_read_only, excluded, |file, content| match image {
+                Some(parts) => same_bytes(file, max_read, parts),
+                None => Ok(digest_file(file, max_read)? == content),
+            })?;
+        let disk = Arc::new(disk);
+        if retain { self.last = Some((Arc::clone(&disk), chunks)); }
+        Ok(disk)
+    }
+}
+
+fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> + Clone,
+    expected: ExpectedDisk<'_>, for_export: bool, allow_read_only: bool, excluded: Option<&Path>,
+    bytes_match: impl FnOnce(&File, &str) -> io::Result<bool>,
+) -> io::Result<DiskFileRevision> {
     let target = Target::pin(path, for_export).map_err(missing_or_switched)?;
+    target.check_private_slot(excluded)?;
     target.check_spelling()?;
     match expected {
         ExpectedDisk::Missing { parent } => {
             if parent != target.parent {
                 return Err(changed());
             }
-            let content = disk_digest(bytes);
-            let written = target.stage(bytes, None, || target.verify_parent())?;
+            let (written, content) = target.stage(chunks, None, || { target.verify_parent()?; target.check_private_slot(excluded) })?;
             let meta = committed_meta(&written, 1)?;
             let writable = !meta.read_only;
             Ok(target.revision(target.parent.clone(), meta, content, writable))
@@ -595,6 +749,7 @@ pub(crate) fn write_checked_disk(
             let open_read = || target.dir.open_file(target.name, Access::Read, link).map_err(missing_or_switched);
             let read = open_read()?;
             let accepted = metadata(&read)?;
+            check_private_identity(excluded, &accepted.identity)?;
             if for_export { accepted.check_export()?; }
             if accepted.links != links || accepted.identity != identity || target.location(link, &accepted)? != location {
                 return Err(changed());
@@ -616,7 +771,7 @@ pub(crate) fn write_checked_disk(
                 // where timestamps are coarse or writes defer their metadata updates.
                 let observed = open_read()?;
                 let meta = metadata(&observed)?;
-                if !accepted.same_version(&meta) || digest_file(&observed, max_read)? != content
+                if !accepted.same_version(&meta) || !bytes_match(&observed, content)?
                     || !meta.same_version(&metadata(&observed)?)
                 {
                     return Err(changed());
@@ -633,24 +788,31 @@ pub(crate) fn write_checked_disk(
                 if target.writable(link, &current)?.is_some() != can_write {
                     return Err(changed());
                 }
-                Ok(())
+                check_private_identity(excluded, &current.identity)
             };
-            let written_content = disk_digest(bytes);
-            let written = if link || accepted.links > 1 {
+            let (written, written_content) = if link || accepted.links > 1 {
                 let mut file = writable.ok_or_else(denied)?;
+                // Finish hashing before the final check; keep the in-place mutation window short.
+                let mut hash = Sha256::new();
+                for bytes in chunks.clone() { hash.update(bytes); }
+                let content = hex_digest(&hash.finalize());
                 recheck()?;
                 file.seek(SeekFrom::Start(0))?;
-                let incomplete = |e| Error::other(format!("In-place save may be incomplete: {e}; reconcile with disk before retrying"));
-                file.write_all(bytes).map_err(incomplete)?;
-                file.set_len(bytes.len() as u64).map_err(incomplete)?;
+                let incomplete = |e| Error::other(IncompleteWrite(e));
+                let mut len = 0;
+                for bytes in chunks {
+                    file.write_all(bytes).map_err(incomplete)?;
+                    len += bytes.len() as u64;
+                }
+                file.set_len(len).map_err(incomplete)?;
                 file.sync_all().map_err(published("file durability unconfirmed"))?;
-                finish_write(file).map_err(published("could not finish the written file"))?
+                (finish_write(file).map_err(published("could not finish the written file"))?, content)
             } else {
                 // Some Windows filesystems will not replace an open destination, even if the
                 // handle shared deletion. Retain the identity, not an open handle to the old file.
                 drop(read);
                 drop(writable);
-                target.stage(bytes, Some(&accepted), recheck)?
+                target.stage(chunks, Some(&accepted), recheck)?
             };
             // Do not look up the path here. An intervening replacement isn't our written object.
             let meta = committed_meta(&written, links)?;
@@ -736,6 +898,61 @@ mod tests {
             parent: &disk.parent, location: &disk.location, identity: &disk.identity,
             content: &disk.content, permissions: &disk.permissions, links: disk.links,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn visited_rename_moves_the_observed_file_only_and_returns_its_new_save_receipt() {
+        let root = test_directory("visited-rename");
+        let (src, dst) = (root.join("source"), root.join("destination"));
+        fs::write(&src, b"visited").unwrap();
+        let parent = rename_destination(&dst, None).unwrap();
+        fs::write(&dst, b"other").unwrap();
+        assert!(rename_destination(&dst, None).is_err());
+        assert!(rename_visited(&src, &dst, &parent, revision(&src), None).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"other");
+        fs::remove_file(&dst).unwrap();
+        let stale = revision(&src);
+        fs::rename(&src, root.join("original")).unwrap();
+        fs::write(&src, b"visited").unwrap();
+        assert!(rename_visited(&src, &dst, &parent, stale, None).is_err());
+        assert!(!dst.exists());
+        let disk = rename_visited(&src, &dst, &parent, revision(&src), None).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"visited");
+        write_checked_disk(&dst, b"next save", expected(&disk), 1024, false, false).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"next save");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visited_rename_refuses_links_and_a_vacant_name_in_a_redirected_parent() {
+        use std::os::unix::fs::symlink;
+        let root = test_directory("rename-alias");
+        let (src, dir) = (root.join("file"), root.join("dir"));
+        fs::write(&src, b"original").unwrap();
+        fs::create_dir(&dir).unwrap();
+        symlink(&dir, root.join("alias")).unwrap();
+        let dst = root.join("alias/out");
+        let parent = rename_destination(&dst, None).unwrap();
+        let secret = dir.join("out");
+        assert!(rename_destination(&dst, Some(&secret)).is_err());
+        assert!(rename_visited(&src, &dst, &parent, revision(&src), Some(&secret)).is_err());
+        let source_alias = root.join("source-alias");
+        fs::hard_link(&src, &source_alias).unwrap();
+        assert!(rename_visited(&src, &dst, &parent, revision(&src), Some(&source_alias)).is_err());
+        symlink(&src, &dst).unwrap();
+        assert!(rename_destination(&dst, None).is_err());
+        assert!(rename_visited(&src, &dst, &parent, revision(&src), None).is_err());
+        fs::remove_file(&dst).unwrap();
+        symlink("does-not-exist", &dst).unwrap();
+        assert!(rename_destination(&dst, None).is_err());
+        fs::rename(&dir, root.join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(rename_visited(&src, &dst, &parent, revision(&src), None).is_err());
+        assert_eq!(fs::read(src).unwrap(), b"original"); assert!(!dst.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -857,7 +1074,7 @@ mod tests {
             if replacing { fs::set_permissions(&path, fs::Permissions::from_mode(0o754)).unwrap(); }
             let target = Target::pin(&path, for_export).unwrap();
             let original = replacing.then(|| metadata(&File::open(&path).unwrap()).unwrap());
-            target.stage(b"draft", original.as_ref(), || {
+            target.stage(std::iter::once(b"draft".as_slice()), original.as_ref(), || {
                 assert_eq!(path.exists(), replacing);
                 for entry in fs::read_dir(&dir)? {
                     let entry = entry?;
@@ -905,7 +1122,7 @@ mod tests {
             fs::remove_file(&variant).unwrap();
             let target = Target::pin(&path, true).unwrap();
             let original = present.then(|| metadata(&File::open(&path).unwrap()).unwrap());
-            let written = target.stage(b"new", original.as_ref(), || fs::write(&variant, "late"));
+            let written = target.stage(std::iter::once(b"new".as_slice()), original.as_ref(), || fs::write(&variant, "late"));
             assert!(matches!(written, Err(e) if e.to_string().contains("case variant")));
             assert_eq!(fs::read(&variant).unwrap(), b"late");
             if present { assert_eq!(fs::read(&path).unwrap(), b"original"); } else { assert!(!path.exists()); }
@@ -958,7 +1175,7 @@ mod tests {
             if replacing { fs::write(&path, "original").unwrap(); }
             let target = Target::pin(&path, true).unwrap();
             let original = replacing.then(|| metadata(&File::open(&path).unwrap()).unwrap());
-            let write = target.stage(b"new", original.as_ref(), || {
+            let write = target.stage(std::iter::once(b"new".as_slice()), original.as_ref(), || {
                 let stage = fs::read_dir(&dir)?.filter_map(Result::ok).map(|e| e.path()).find(|p| p.is_dir()).unwrap();
                 fs::set_permissions(stage.join("data"), fs::Permissions::from_mode(0o601))
             });

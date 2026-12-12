@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { browserStoreFixture } from './browser-file-fixture.mts';
+import { freshFrame } from './frame-runtime.mts';
+
+const options = { timeout: 15000, skip: !process.env.EDWIN_WEB_ROOT };
+const setup = `const files = EdHost.asyncFiles, ctx = { interactive: false, check() {}, checkBinding() {}, onCancel() {} };
+  const path = '/browser/work/file', before = Uint8Array.of(17), overwrite = Uint8Array.of(42);
+  const inspect = read => files.inspectLifecycle(path, read, ctx);
+  const refused = promise => promise.then(() => null, e => e.message);`;
+
+for (const store of ['IndexedDB', 'OPFS']) test(`checked ${store} receipts reject changed bytes, a replaced parent and a rebound host`, options, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const result = await evaluate(`(async () => {
+    ${setup}
+    ${store === 'IndexedDB' ? "Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });" : ''}
+    await files.mkdir('/browser/work'); await files.write(path, before);
+    const save = await inspect(false), revert = await inspect(true);
+    await files.write(path, overwrite);
+    const changed = await refused(save.write(before, ctx.check)), staleRead = await refused(revert.verify());
+    const empty = await files.inspectLifecycle('/browser/work/new', false, ctx);
+    const sameBytes = await inspect(true);
+    await files.rename(path, path + '.old'); await files.copy(path + '.old', path);
+    const incarnation = await refused(sameBytes.verify());
+    await files.rename('/browser/work', '/browser/previous'); await files.mkdir('/browser/work');
+    const staleParent = await refused(empty.write(before, ctx.check));
+    const grant = await inspect(false);
+    const host = EdHost; window.EdHost = { asyncFiles: files };
+    const staleHost = await refused(grant.write(before, ctx.check)); window.EdHost = host;
+    return { changed, staleRead, incarnation, staleParent, staleHost, original:(await files.read('/browser/previous/file')).bytes[0],
+      file:await files.read(path), unexpected:await files.read('/browser/work/new'), reviewed:revert.bytes[0] };
+  })()`);
+  for (const reason of [result.changed, result.staleRead, result.incarnation, result.staleParent, result.staleHost]) assert.match(reason, /changed/i);
+  assert.deepEqual([result.original, result.file, result.unexpected, result.reviewed], [42, null, null, 17]);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a saved-store filename is not a browser file grant (${mode})`, async () => {
+  const { Ed, EdHost, L } = freshFrame(mode);
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  let probes = 0;
+  Ed.host.asyncFiles = { resolve: (p: string) => p, inspectLifecycle() { probes++; throw new Error('probed device by name'); } };
+  const b = Ed.getBufferCreate('legacy local draft'); b.file = '/device/fixture/name'; b.text = 'private text';
+  Ed.setWindowBuffer(b); b.modified = true;
+  for (const op of ['save', 'revert']) {
+    await assert.rejects(async () => Ed.callWithEditorIO(L.intern('buffer-lifecycle-prepare'), [b, L.intern(op), false]), /verify|authority|visit|binding|receipt/i);
+    assert.equal(probes, 0); assert.equal(b.text, 'private text'); assert.equal(b.modified, true);
+  }
+});
+
+test('a listed OPFS snapshot does not inherit a later incarnation at the same locator', options, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const [before, sibling, current, reopened] = await evaluate(`(async () => {
+    ${setup}
+    await files.mkdir('/browser/work');
+    const saved = await files.write(path, before);
+    const { entries, parentHandle } = await files.list('/browser/work', undefined, true);
+    const guard = { ...entries[0], parentHandle };
+    await files.write(path + '.neighbor', overwrite);
+    const sibling = (await files.read(path, undefined, guard)).revision;
+    await files.rename(path, path + '.away'); await files.rename(path + '.away', path);
+    const current = (await inspect(false)).revision;
+    // A platform may invalidate a File on move. If still readable, these are
+    // the original immutable bytes and their original authority, not the new one.
+    const reopened = await files.read(path, undefined, guard).then(r => r.revision, () => null);
+    return [saved, sibling, current, reopened];
+  })()`);
+  assert.equal(sibling, before); assert.notEqual(current, before);
+  assert.ok(reopened === null || reopened === before);
+});
+
+test('IndexedDB aborts both revision and bytes when the owner retires during staging', options, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const result = await evaluate(`(async () => {
+    ${setup}
+    Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });
+    await files.mkdir('/browser/work'); const revision = await files.write(path, before), receipt = await inspect(false);
+    let live = true;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const req = put.apply(this,args);
+      if (this.name === 'bytes') req.addEventListener('success', () => { live = false; });
+      return req;
+    };
+    try {
+      const error = await refused(receipt.write(overwrite, () => { if (!live) throw Error('retired'); }));
+      const snapshot = await files.read(path);
+      return [error, snapshot.bytes[0], snapshot.revision === revision];
+    } finally { IDBObjectStore.prototype.put = put; }
+  })()`);
+  assert.deepEqual(result, ['retired', 17, true]);
+});
+
+test('OPFS reports an unacknowledged close without repeating or undoing the write', options, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const [error, calls, saved] = await evaluate(`(async () => {
+    ${setup}
+    await files.mkdir('/browser/work'); const receipt = await inspect(false);
+    let calls = 0;
+    const proto = FileSystemWritableFileStream.prototype, close = proto.close;
+    proto.close = async function () { calls++; await close.call(this); throw Error('lost acknowledgement'); };
+    try {
+      const error = await refused(receipt.write(overwrite, ctx.check));
+      return [error, calls, (await files.read(path)).bytes[0]];
+    } finally { proto.close = close; }
+  })()`);
+  assert.match(error, /unknown after dispatch/i); assert.equal(calls, 1); assert.equal(saved, 42);
+});
+
+test('private frames, unbound names and device receipts never obtain a picker write grant', options, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const result = await evaluate(`(async () => {
+    ${setup}
+    const dir = await navigator.storage.getDirectory(), handle = await dir.getFileHandle('picked', {create:true});
+    let requests = 0;
+    handle.requestPermission = () => { requests++; return Promise.resolve('granted'); };
+    window.showOpenFilePicker = async () => [handle];
+    const picked = await files.pick('file');
+    EdHost.private = true;
+    const forbidden = await refused(files.inspectLifecycle(picked, false, ctx)); EdHost.private = false;
+    const guessed = await refused(files.inspectLifecycle('picked', false, ctx));
+    const save = await refused(files.inspectLifecycle(picked, false, ctx));
+    const revert = await refused(files.inspectLifecycle(picked, true, ctx));
+    return [forbidden, guessed, save, revert, requests, (await handle.getFile()).size];
+  })()`);
+  assert.match(result[0], /host|permission/i); assert.match(result[1], /resolved/i);
+  assert.match(result[2], /device picker cannot verify.*save/i); assert.match(result[3], /device picker cannot verify.*revert/i);
+  assert.deepEqual(result.slice(4), [0, 0]);
+});

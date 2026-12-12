@@ -1527,6 +1527,10 @@ test('a stale save and quit leaves the draft unsaved and shows the current Markd
   assert.equal(lastWrite().body.expect_revision, 6); assert.equal(STALE.body, 'New text in brain\n');
   const current = Ed.windowList().find((w: EdwinCore) => w.buffer !== b)?.buffer;
   assert.equal(current?.text, STALE.body); assert.equal(current?.readOnly, true);
+  L.call('set-buffer-modified-p', [false]);
+  assert.throws(() => L.call('kill-buffer', [b]), /unsaved Brain draft/);
+  await L.call('brain-node-find', [STALE.id]);
+  assert.equal(cur(), b); assert.equal(b.text, 'My edit: Old text', 'a hidden dirty flag cannot authorize replacing the draft');
 });
 
 test('brain-new-note accepts a title, creates on first save and patches on the next', async () => {

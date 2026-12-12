@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Save, revert, rename and close keep the buffer and window where the command
+  started. A confirmation applies once, to the change shown: queued keys cannot
+  answer it, and changing the file or replacing the buffer invalidates it.
+
 - Git status shows files in pages; `+` loads more. Status, log and blame
   refuse to replace a buffer created for another purpose. Refresh before
   acting on a file that has been replaced, or staging a hunk after another

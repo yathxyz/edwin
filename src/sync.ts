@@ -282,7 +282,7 @@ function connect() {
     sync.sockOpen = true;
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
-      caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true,
+      caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true,
       tangleReview: true, historyReadCancel: true, historyRestoreCancel: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
@@ -461,9 +461,7 @@ function open(id: string, { create, boundedBytes, register, incarnation }: { cre
     return Promise.reject(new Error('Listed buffer changed before opening'));
   if (b) return b.sync.opening || b.sver < 0 ? openPromise(b, register) : Promise.resolve(b);
   if (boundedBytes !== undefined && sync.welcome?.caps.boundedOpen !== true) return Promise.reject(new Error('edwind does not support bounded layout opens'));
-  let name = basename(id);
-  if (Ed.getBuffer(name)) name = L.call('generate-new-buffer-name', [name]) as string;
-  b = new Ed.Buffer(name) as SyncBuffer;
+  b = Ed.newFileBuffer(basename(id)) as SyncBuffer;
   b.id = id; b.shared = true; b.file = id; b.sver = -1; b.inflight = null; b.queue = []; b.hist = []; b.presence = [];
   b.meta = { file: null, mode: b.mode, modified: false, readOnly: false, saved: 0, diskChanged: null, eol: 'lf', anchors: [], locals: {} };
   b.readOnly = true;   // until the snapshot
@@ -501,6 +499,15 @@ function failOpen(b: SyncBuffer, error: Error) {
   Ed.releaseBufferReferences(b);
   settleOpen(b, error);
 }
+// The daemon already retired this subscription. Never run a user-overridable
+// command or let a draft kept by a kill hook become a visit of a local namesake.
+function retireReplica(b: SyncBuffer) {
+  if (!Ed.bufferLive(b)) return;
+  b.file = null; // No lifecycle hook may route this retired daemon identity to a local namesake.
+  try { Ed.closeServerBuffer(b); }
+  catch (e) { Ed.reportError(e); }
+  Ed.scheduleRender();
+}
 /* Ed.sync.close(buf): the subscription ends and the replica goes with it at once (close has no answer to wait
    for): kill-buffer moves every window showing it, in any frame, to another buffer first, so closed replicas do
    not pile up in the buffer list. An open still on its way is settled with an error. */
@@ -517,7 +524,7 @@ function closeBuffer(id: string | SyncBuffer) {
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source was closed');
   if (b.sync && b.sync.opening) { b.sync.opening = null; settleOpen(b, Object.assign(new Error(`${b.id}: closed`), { code: 'closed' })); }
-  if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } Ed.scheduleRender(); }
+  retireReplica(b);
   H.syncBufferState?.({ t: 'closed', buf: b.id });
 }
 function onSnap(msg: SyncSnapMsg) {
@@ -1467,7 +1474,7 @@ function onMoved(msg: SyncMovedMsg) {
       if (ws.length) have.sync.abandonedOpen = false;
       for (const w of ws) { w.buffer = have; have.sync.waiters.push(w); }
     } else for (const w of ws) w.resolve(have);
-    if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } Ed.scheduleRender(); }
+    retireReplica(b);
     sync.emit('moved', { buf: msg.buf, to: msg.to });
     return;
   }
@@ -1482,7 +1489,7 @@ function onKilled(msg: SyncKilledMsg) {
   finishQueuedEdits(b, false);
   sync.buffers.delete(b.id); b.shared = false;
   if (b.sync.guarded) unknownGuard(b.sync.guarded, 'the source was killed');
-  if (E.buffers.includes(b)) { try { L.call('kill-buffer', [b]); } catch (e) { Ed.reportError(e); } }
+  retireReplica(b);
   Ed.message(`${b.name} was killed on the server`);
   Ed.scheduleRender();
 }
@@ -2164,7 +2171,7 @@ function visit(name: string, display = true, background = false): SyncBuffer | n
   void opened.catch(e => { if (job.state !== 'cancelled') { Ed.reportError(e); Ed.scheduleRender(); } });
   return null;
 }
-function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-save' | 'review-save', buffer: EdBuffer | string | undefined,
+function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-save' | 'review-save' | 'review-revert', buffer: EdBuffer | string | undefined,
     options?: { coding?: EdFileCoding; incarnation?: string; base?: number; file?: string; permit?: string; frame?: number; action?: 'overwrite' | 'revert' }) {
   const b = typeof buffer === 'string' ? sync.buffers.get(buffer) : buffer;
   if (!b) return Promise.resolve<SyncReply>({ error: { condition: 'error', report: 'no such buffer' } });
@@ -2175,7 +2182,8 @@ function fileOperation(t: 'save' | 'revert' | 'set-file-coding' | 'projected-sav
   const rid = newRid(), buf = b.id;
   const { promise, resolve } = Promise.withResolvers<SyncReply>();
   // A successful explicit revert may reload identical text without sending a disk batch.
-  const finish = t === 'revert' || options?.action === 'revert' ? (r: SyncReply) => { if (!r.error) Ed.releaseExcerpt(b); resolve(r); } : resolve;
+  const finish = t === 'revert' || options?.action === 'revert' || t === 'review-revert' && options?.permit
+    ? (r: SyncReply) => { if (!r.error) Ed.releaseExcerpt(b); resolve(r); } : resolve;
   sync.calls.set(rid, { resolve: finish, frame: E.frame, at: Date.now(), rid });
   if (!send({ t, rid, buf, ...options })) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   return promise;
@@ -2225,54 +2233,86 @@ function waitForQueuedEdits(buffer: EdBuffer) {
   };
   return waiting.promise;
 }
-async function reviewSharedSave(b: SyncBuffer, current: () => boolean): Promise<SyncReply> {
-  const base = b.sver, frame = editorFrameId(E.frame);
+async function prepareReviewedSave(buffer: EdBuffer, ctx: EdLifecycleContext) {
+  const b = buffer as SyncBuffer, base = b.sver, frame = editorFrameId(E.frame), file = b.file;
+  const socket = sync.sock;
   const validate = () => {
-    if (!current() || b.sver !== base || b.inflight || b.queue.length)
+    ctx.check();
+    if (!ctx.interactive || !file || sync.buffers.get(b.id) !== b || socket !== sync.sock || b.file !== file ||
+        b.sver !== base || b.inflight || b.queue.length || b.readOnly || b.fileFormat?.binary)
       return signal('user-error', `${b.name}: the reviewed source or frame changed; save again`);
   };
   validate();
   const review = await fileOperation('review-save', b, { frame, base });
-  if (review.error) return review;
+  if (review.error) return signal('file-error', `${b.name}: ${review.error.report}`);
   const target = review.value as { permit?: string; deleted?: boolean; revision?: string } | undefined;
   if (!target?.permit || typeof target.revision !== 'string')
     return signal('file-error', `${b.name}: edwind did not identify the disk revision; not saved`);
   const choices = target.deleted ? 'o: recreate, q: cancel' : 'd: diff, r: revert to disk, o: overwrite, q: cancel';
-  const prompt = `${Ed.fileLabel(b.file!)} (${target.revision}): ${choices}? `;
-  for (;;) {
+  const prompt = `${Stack.displayPath(file!)} (${target.revision}): ${choices}? `;
+  return { write: async (check: () => void) => {
+    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+    const abandon = () => { cancel.cancelled = true; cancel.onCancel?.(); };
+    ctx.onCancel(abandon);
+    let active = true, granted: string | undefined, asking = false;
+    let work: Promise<SchemeValue> | undefined;
+    const authorize = (key: string) => {
+      check(); validate();
+      if (!active || granted !== key) return signal('user-error', 'No current approval for this shared file action');
+      active = false;
+    };
+    const choose: SchemeProcedure = async ([decide]) => {
+      if (!active || asking) return signal('user-error', 'No current shared save question');
+      asking = true;
+      for (;;) {
+        validate();
+        const key = L.chr(await Ed.readChar(prompt, cancel, undefined, validate, true))?.toLowerCase();
+        validate();
+        if (key === 'o' || key === 'q' || !target.deleted && (key === 'd' || key === 'r')) {
+          granted = key;
+          return L.apply(decide, [key]);
+        }
+        Ed.ding();
+      }
+    };
+    const commit = async (revert: boolean) => {
+      authorize(revert ? 'r' : 'o');
+      const r = await fileOperation('review-save', b, { frame, base, permit: target.permit, action: revert ? 'revert' : 'overwrite' });
+      if (r.error) return signal('file-error', `${b.name}: ${r.error.report}`);
+      if (revert) { Ed.message(`Reverted ${file}`); return L.quit(true); }
+      Ed.message(`Wrote ${file}`); return false;
+    };
+    const diff = async () => {
+      authorize('d');
+      await Ed.callWithEditorIO(intern('diff-buffer-with-file'), [b]); return L.quit(true);
+    };
     validate();
-    const key = L.chr(await Ed.readChar(prompt, undefined, undefined, validate, true))?.toLowerCase();
-    validate();
-    if (key === 'q') return L.quit(true);
-    if (key === 'd' && !target.deleted) {
-      await Ed.callWithEditorIO(intern('diff-buffer-with-file'), [b]);
-      return L.quit(true); // inspected, not saved; don't run after-save hooks
-    }
-    if (key === 'o' || key === 'r' && !target.deleted) {
-      const r = await fileOperation('review-save', b, { frame, base, permit: target.permit, action: key === 'o' ? 'overwrite' : 'revert' });
-      if (!r.error && key === 'r') { Ed.message(`Reverted ${b.file}`); return L.quit(true); }
-      return r;
-    }
-    Ed.ding();
-  }
+    b.saving = true; b.saveError = null;
+    try {
+      await L.call('lifecycle-save--shared-review', [choose, () => work = commit(false), () => work = commit(true),
+        () => work = diff(), () => L.quit(true)]);
+      if (work) await work;
+      if (active) return L.quit(true);
+      return false;
+    } finally { active = false; abandon(); b.saving = false; Ed.scheduleRender(); }
+  } };
 }
 /* In-flight edits are already ahead of a save on the wire. If more edits are
    still queued locally, drain the queue before marking saved or continuing :wq. */
-async function saveShared(b: SyncBuffer, reviewOrigin?: () => boolean): Promise<boolean> {
+async function saveShared(b: SyncBuffer, issued?: () => boolean): Promise<boolean> {
   if (b.fileFormat?.binary) return signal('file-error', Ed.fileNotice(b) || 'Binary file (read-only)');
   const { id, file, ver } = b, socket = sync.sock;
-  const current = reviewOrigin && (() => reviewOrigin() && sync.sock === socket && sync.buffers.get(id) === b &&
-    b.file === file && b.ver === ver && E.current === b);
+  const current = () => (!issued || issued()) && sync.sock === socket && sync.buffers.get(id) === b &&
+    b.file === file && b.ver === ver;
   while (b.queue.length) {
     const sent = await waitForQueuedEdits(b);
     if (sent === 'timeout') return signal('user-error', `${b.name}: timed out waiting for edwind to confirm edits; not saving`);
     if (!sent) return signal('user-error', `${b.name}: queued edits could not be sent; not saved`);
   }
-  if (current && !current()) return signal('user-error', `${b.name}: save target changed; save again`);
+  if (!current()) return signal('user-error', `${b.name}: save target changed; save again`);
   b.saving = true; b.saveError = null;
   try {
-    let r = await save(b);
-    if (current && r.error?.reviewConflict) r = await reviewSharedSave(b, current);
+    const r = await save(b);
     if (r.error) {
       b.modified = true; b.saveError = r.error.report;
       return signal('file-error', `${b.name}: ${r.error.report}`);
@@ -2281,9 +2321,30 @@ async function saveShared(b: SyncBuffer, reviewOrigin?: () => boolean): Promise<
     return false;
   } finally { b.saving = false; Ed.scheduleRender(); }
 }
-function revertShared(b: EdBuffer, coding?: EdFileCoding) {
-  revert(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : Ed.fileNotice(b) || `${b.file || b.id} reloaded`); Ed.scheduleRender(); });
-  return false;
+async function prepareSharedRevert(buffer: EdBuffer, coding: EdFileCoding | undefined, ctx: EdLifecycleContext): Promise<EdLifecycleAction> {
+  const b = buffer as SyncBuffer, socket = sync.sock, { id, file, sver: base } = b, { incarnation } = b.sync;
+  const check = () => {
+    ctx.check();
+    if (!socket || sync.state !== 'online' || sync.welcome?.caps.reviewedRevert !== true ||
+        sync.sock !== socket || b.sync.openedOn !== socket || sync.buffers.get(id) !== b ||
+        !file || b.file !== file || !incarnation || b.sync.incarnation !== incarnation || b.sver !== base ||
+        b.saving || b.inflight || b.queue.length || b.sync.opening || b.sync.snap || b.sync.guarded)
+      return signal('user-error', `${file || b.name}: edwind cannot verify the revert target`);
+  };
+  check();
+  const target = { incarnation: incarnation!, base, file: file!, coding, frame: editorFrameId(E.frame) };
+  const prepared = await fileOperation('review-revert', b, target);
+  if (prepared.error) return signal('file-error', prepared.error.report);
+  const { permit, dirty } = (prepared.value ?? {}) as { permit?: string; dirty?: boolean };
+  if (!permit || typeof permit !== 'string' || typeof dirty !== 'boolean') return signal('file-error', `${file}: no revert receipt from edwind`);
+  if (dirty && !Ed.lifecycleDirty(b)) return signal('user-error', `${file}: edwind and frame disagree about unsaved edits`);
+  check();
+  return { async commit() {
+    check();
+    const r = await fileOperation('review-revert', b, { ...target, permit });
+    if (r.error) return signal('file-error', r.error.report);
+    Ed.message(Ed.fileNotice(b) || `${file} reloaded`); Ed.scheduleRender(); return false;
+  } };
 }
 function setSharedFileCoding(b: EdBuffer, coding: EdFileCoding) {
   setFileCoding(b, coding).then(r => { Ed.message(r.error ? `${b.name}: ${r.error.report}` : `Save ${b.name} as ${coding}`); Ed.scheduleRender(); });
@@ -2579,7 +2640,8 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
   }
   Ed.hooks.visit = visit;
   Ed.hooks.saveShared = (b, origin) => saveShared(b as SyncBuffer, origin);
-  Ed.hooks.revertShared = revertShared;
+  Ed.hooks.prepareReviewedSave = prepareReviewedSave;
+  Ed.hooks.prepareSharedRevert = prepareSharedRevert;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) {

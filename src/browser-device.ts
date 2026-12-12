@@ -6,14 +6,14 @@ if (!files) return;
 
 async function openDevice(kind: 'file' | 'directory') {
   if (!files!.supportsPicker(kind)) return L.signal('user-error', kind === 'file'
-    ? 'This browser cannot open writable device files. Use import-device-file, then download-buffer to export.'
+    ? 'This browser cannot open device files through a picker. Use import-device-file, then download-buffer to export.'
     : 'This browser cannot open device folders. Use import-device-file for an individual file.');
   const path = await files!.pick(kind);
   if (path === null) return false;
   return kind === 'file' ? Ed.openLocalFile(path, true) : Ed.callWithEditorIO(L.intern('dired'), [path]);
 }
-L.CMD('open-device-file', '', '', 'Open a device file with permission to save changes back to it.', () => openDevice('file'));
-L.CMD('open-device-folder', '', '', 'Open a device folder in Dired, with permission to edit its files.', () => openDevice('directory'));
+L.CMD('open-device-file', '', '', 'Visit a file selected with the device picker. Use Download or save a copy in Browser files to keep edits.', () => openDevice('file'));
+L.CMD('open-device-folder', '', '', 'Open a selected device directory in Dired.', () => openDevice('directory'));
 
 L.CMD('import-device-file', '', '', 'Copy a device file into Browser files and visit the durable copy.', async () => {
   if (navigator.userActivation?.isActive === false) return L.signal('user-error', 'Use a key or tap to open the import picker');

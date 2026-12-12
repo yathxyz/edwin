@@ -1,32 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openChromium } from './chromium.mts';
+import { browserStoreFixture, staticUrl } from './browser-file-fixture.mts';
 import { makeDir, startEdwind, stopEdwind } from './edit-client.mts';
 import { start, type FrontConfig } from '../server/front.mts';
 
 const web = process.env.EDWIN_WEB_ROOT;
 const ok = '[data-prompt-key="RET"]', yes = '[data-prompt-key="y"]';
 const button = (cmd: string) => `button[data-cmd="${cmd}"]`;
-
-async function staticUrl(t: TestContext) {
-  const server = createServer((request, response) => {
-    const path = request.url === '/' ? '/index.html' : request.url ?? '';
-    if (!/^\/(index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm|modules\/notmuch\/1\.0\.0\/notmuch\.scm)$/.test(path)) { response.writeHead(404).end(); return; }
-    const type = path.endsWith('.html') ? 'text/html' : path.endsWith('.js') ? 'text/javascript' : 'text/plain';
-    try { response.writeHead(200, { 'Content-Type': type + '; charset=utf-8' }).end(readFileSync(join(web!, path))); }
-    catch (e) { response.destroy(e instanceof Error ? e : undefined); }
-  });
-  const listening = Promise.withResolvers<void>();
-  server.listen(0, '127.0.0.1', listening.resolve);
-  await listening.promise;
-  t.after(() => server.close());
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-}
 
 async function editor(t: TestContext, fallback = false, front?: { url: string; secret: string }) {
   const url = front?.url ?? await staticUrl(t);
@@ -152,15 +137,6 @@ test('IndexedDB copies get their own listed read identity', { timeout: 10000, sk
   assert.equal(original, 'fixture');
   assert.match(copied, /changed|stale/i, 'a receipt for the original cannot authorize its byte-identical copy');
 });
-
-async function browserStoreFixture(t: TestContext) {
-  const { call, evaluate, until } = await openChromium(t, true);
-  const url = await staticUrl(t) + 'src/browser-files.js';
-  await call('Page.navigate', { url });
-  await until(() => evaluate('location.href').then(href => href === url), 'browser-store fixture');
-  await evaluate(`(async () => { window.EdHost = {}; await import('/src/browser-files.js'); })()`);
-  return evaluate;
-}
 
 async function legacyDirectory(t: TestContext, populate: string) {
   const evaluate = await browserStoreFixture(t);
@@ -369,7 +345,7 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   await echo(/Recovered unsaved edits/);
   assert.equal(await evaluate('Ed.E.current.text'), draft);
   assert.equal(await evaluate('Ed.E.current.modified'), true);
-  await ex('e!'); await echo(/note\.txt.*reloaded/);
+  await ex('e!'); await echo(/Discard edits.*note\.txt/); await tap(yes); await echo(/note\.txt.*reloaded/);
   assert.equal(await evaluate('Ed.E.current.text'), contents);
   assert.equal(await evaluate('Ed.E.current.modified'), false);
 
@@ -441,8 +417,8 @@ test('phone import and confirmed download use real gestures', { timeout: 30000, 
   assert.equal(readFileSync(downloaded, 'utf8'), contents);
 });
 
-test('touch pickers visit and write through granted browser handles', { timeout: 30000, skip: !web }, async t => {
-  const { evaluate, until, tap, key, text, echo } = await editor(t);
+test('touch pickers visit device handles without granting unchecked saves', { timeout: 30000, skip: !web }, async t => {
+  const { evaluate, until, tap, key, text, echo, ex } = await editor(t);
   // Headless Chromium cannot drive the OS picker. Supply real Chromium filesystem handles
   // at that boundary, and require the command to reach the picker with an active gesture.
   await evaluate(`(async () => {
@@ -467,27 +443,30 @@ test('touch pickers visit and write through granted browser handles', { timeout:
   assert.equal(await evaluate('Ed.E.current.text'), 'Original');
   await key('A', 'KeyA', 65, 8, 'A'); await text(' edit'); await key('Escape', 'Escape', 27);
   await tap(button('save-buffer'));
-  await echo(/Wrote picked\.txt \[Device\]/);
-  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit');
+  await echo(/device picker cannot verify.*save/i);
+  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original');
+  assert.equal(await evaluate('Ed.E.current.modified'), true);
+  await ex('saveas /browser/picked.txt'); await echo(/Wrote picked\.txt \[Browser files\]/);
 
   // Another writer replaced these bytes. A scripted button activation must
   // not grant overwrite; the same button pressed by the user must still work.
-  await evaluate(`(async () => { const w = await fixture.createWritable(); await w.write('External version'); await w.close(); })()`);
+  await evaluate(`EdHost.asyncFiles.write('/browser/picked.txt', new TextEncoder().encode('External version'))`);
   await key('A', 'KeyA', 65, 8, 'A'); await text(' again'); await key('Escape', 'Escape', 27);
   await tap(button('save-buffer')); await echo(/Overwrite it/);
   await evaluate(`document.querySelector(${JSON.stringify(yes)}).click()`);
   await until(() => evaluate('Ed.E.prompt === null && Ed.E.running === 0'), 'overwrite command finished');
-  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'External version');
+  const contents = `EdHost.asyncFiles.read('/browser/picked.txt').then(s => new TextDecoder().decode(s.bytes))`;
+  assert.equal(await evaluate(contents), 'External version');
   assert.equal(await evaluate('Ed.E.current.modified'), true);
   await tap(button('save-buffer')); await echo(/Overwrite it/); await tap(yes);
-  await echo(/Wrote picked\.txt \[Device\]/);
-  assert.equal(await evaluate('(async () => (await fixture.getFile()).text())()'), 'Original edit again');
+  await echo(/Wrote picked\.txt \[Browser files\]/);
+  assert.equal(await evaluate(contents), 'Original edit again');
   await tap(button('open-device-folder'));
   await until(() => evaluate('Ed.E.current.mode === "dired-mode" && Ed.E.current.text.includes("picked.txt")'), 'Device folder listing');
   assert.equal(await evaluate('document.querySelector(".ml-sync").textContent'), 'Device');
   await key('Enter', 'Enter', 13);
   await until(() => evaluate('Ed.E.current.file?.endsWith("/picked.txt")'), 'file opened from the granted folder');
-  assert.equal(await evaluate('Ed.E.current.text'), 'Original edit again');
+  assert.equal(await evaluate('Ed.E.current.text'), 'Original');
 });
 
 test('attached console uses real edwind files and keeps browser files separate', { timeout: 30000, skip: !web }, async t => {

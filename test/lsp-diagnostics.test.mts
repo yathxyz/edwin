@@ -49,7 +49,7 @@ beforeEach(async () => {
   if (E.mini) await keys('C-g');
   await keys('ESC');
   await Ed.lsp.shutdownAll();
-  for (const b of E.buffers.slice()) if (b.file || b.name.startsWith('*Flymake')) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file || b.name.startsWith('*Flymake')) Ed.closeServerBuffer(b);
   L.call('delete-other-windows', []);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   Ed.lsp.timing.change = 60_000;   // a change is sent when the suite flushes it

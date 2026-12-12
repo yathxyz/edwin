@@ -49,7 +49,7 @@ const visitText = (text: string, name = `f${++n}.txt`) => {
   assert.equal(E.current.file, file);
   return E.current;
 };
-const kill = (b: Edwin) => { b.modified = false; L('kill-buffer', b); };
+const kill = (b: Edwin) => Ed.closeServerBuffer(b);
 /* Each conflict of the current buffer resolved with KEY, point put inside it first (on its last line, past the
    markers it starts with); the buffer's text after. */
 const resolveAll = async (key: string) => {

@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_SCHEME_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -35,9 +36,8 @@ const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
-  read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
-  exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
-  write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
+  ...checkedLocalFiles(root, globalThis.EdFileCodec),
+  remove() { throw new Error('not here'); },
   tree: {
     names: (d: string) => fs.readdirSync(d),
     entry(p: string) {
@@ -62,7 +62,11 @@ const messages = (cwd: string) => git(cwd, 'log', '--format=%B%x00').split('\0\n
 const changed = (cwd: string, rev = 'HEAD') => git(cwd, 'show', '--format=', '--name-only', rev).split('\n').filter(l => l).sort();
 const staged = (cwd: string) => git(cwd, 'diff', '--cached', '--name-only').split('\n').filter(l => l);
 
-const visit = (file: string) => { const b = Ed.getBufferCreate(path.basename(file) + ' (vc-commit test)'); b.file = file; Ed.setWindowBuffer(b); return b; };
+const visit = (file: string) => {
+  const previous = Ed.findLocalFile(file);
+  if (previous) Ed.closeServerBuffer(previous);
+  return ed.L.call('find-file', [file]);
+};
 const keys = async (k: string) => { await ed.keys(k); await Ed.vcDisplayCheck(E.current); };
 const lines = (): string[] => E.current.text.split('\n');
 const lineOf = (s: string) => { const i = lines().indexOf(s); assert.ok(i >= 0, `a line ${JSON.stringify(s)} in\n${E.current.text}`); return i + 1; };
@@ -275,7 +279,7 @@ test('save first: the changed buffers of the repository are offered, one questio
   assert.deepEqual(changed(work), ['b.txt']);
   assert.equal(read(path.join(work, 'a.txt')), 'saved\n');
   assert.equal(fs.existsSync(path.join(work, 'c.txt')), false);
-  for (const b of [a, c, other]) { b.modified = false; ed.L.call('kill-buffer', [b]); }
+  for (const b of [a, c, other]) Ed.closeServerBuffer(b);
 });
 
 test('refused before any message is written: nothing staged, a conflict, no commit yet, a jj workspace, the image\'s replay', async () => {

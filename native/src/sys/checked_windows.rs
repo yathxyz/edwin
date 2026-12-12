@@ -277,6 +277,11 @@ impl Dir {
         if revision(&file_info(&source)?) != expected { return Err(super::changed()) }
         target.rename_handle(&source, dst.file_name().ok_or_else(super::changed)?, false)
     }
+    pub(super) fn move_file(&self, name: &OsStr, expected: &super::Meta, target: &Dir, dest: &OsStr) -> io::Result<()> {
+        let source = self.open_at(name, FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE, false, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)?;
+        if !metadata(&source)?.same_version(expected) { return Err(super::changed()) }
+        target.rename_handle(&source, dest, false)
+    }
     pub(super) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self { file: self.file.try_clone()?, identity: self.identity.clone() })
     }

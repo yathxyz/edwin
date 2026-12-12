@@ -144,7 +144,7 @@ fn ssh_file_formats_survive_an_actual_write_without_text_changes() {
 }
 
 #[test]
-fn ssh_named_write_copies_encoded_bytes_and_saves_a_symlink_alias() {
+fn ssh_named_write_copies_encoded_bytes_but_never_exports_over_a_visited_alias() {
     let f = Fixture::new("ssh-named-write");
     let disk = f.file("original.txt");
     fs::write(&disk, b"caf\xe9\r\n").unwrap();
@@ -154,7 +154,10 @@ fn ssh_named_write_copies_encoded_bytes_and_saves_a_symlink_alias() {
     t.ready().wait_for(0, "café".as_bytes());
     t.keys("Ax").esc();
     let alias = f.name("fake", "alias.txt");
-    ex(&mut t, &format!("w {alias}"), &format!("Wrote {original}"));
+    ex(&mut t, &format!("w {alias}"), "alias of the visited SSH file");
+    assert_eq!(fs::read(&disk).unwrap(), b"caf\xe9\r\n");
+    assert!(!f.file("original.txt~").exists());
+    ex(&mut t, "w", &format!("Wrote {original}"));
     assert!(fs::symlink_metadata(f.file("alias.txt")).unwrap().is_symlink());
     assert_eq!(fs::read(&disk).unwrap(), b"caf\xe9x\r\n");
     assert_eq!(fs::read(f.file("original.txt~")).unwrap(), b"caf\xe9\r\n");
@@ -177,7 +180,8 @@ fn ssh_plain_revert_reuses_only_the_unchanged_read_override() {
     t.keys("utf-16le\r").wait_for(from, b"Reloaded");
     ex(&mut t, "(set-buffer-file-coding-system 'latin-1)", "#f");
     let from = t.out.len();
-    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Reloaded");
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Discard edits");
+    t.keys("y").wait_for(from, b"Reloaded");
     ex(&mut t, &format!("w {}", f.name("fake", "copy.txt")), "Wrote");
     assert_eq!(fs::read(f.file("copy.txt")).unwrap(), b"A\0B\0");
     fs::write(&disk, b"changed on disk").unwrap();
@@ -243,7 +247,7 @@ fn ssh_files_quote_names_list_search_and_check_existence() {
 }
 
 #[test]
-fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
+fn ssh_save_never_retries_and_requires_a_new_confirmation_after_disconnect() {
     let f = Fixture::new("ssh-save");
     let disk = f.file("save.txt");
     fs::write(&disk, "first\n").unwrap();
@@ -256,16 +260,18 @@ fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
     t.keys(":w\r");
     t.wait_for(from, b"Overwrite?");
     t.keys("n");
-    t.wait_for(from, b"buffer unchanged");
+    t.wait_for(from, b"not saved");
     assert_eq!(read(&disk), "other writer\n");
     assert!(!f.file("save.txt~").exists());
-    // Refuse once more, then lose both channels after the server reads incomplete stdin.
-    fs::write(f.0.join(".drops"), "2").unwrap();
+    assert!(f.calls("write ").is_empty());
+    // Lose the upload channel before commit. No automatic reconnect or second upload.
+    fs::write(f.0.join(".drops"), "1").unwrap();
     let from = t.out.len();
     t.keys(":w\r");
     t.wait_for(from, b"Overwrite?");
     t.keys("y");
-    t.wait_for(from, b"SSH disconnected");
+    t.wait_for(from, b"disconnected");
+    assert_eq!(f.calls("write ").len(), 1);
     assert_eq!(read(&disk), "other writer\n");
     assert!(!f.file("save.txt~").exists());
     assert!(fs::read_dir(f.file("")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".edwin-")));
@@ -278,14 +284,12 @@ fn ssh_save_refuses_conflicts_and_retries_on_fresh_connections() {
     assert_eq!(read(&disk), "first my-edit\n");
     assert_eq!(read(f.file("save.txt~")), "other writer\n");
     let writes = f.calls("write ");
-    assert_eq!(writes.len(), 6, "{writes:?}");
-    assert_ne!(writes[2], writes[3]);
-    assert_ne!(writes[3], writes[4]);
-    assert_eq!(writes[4], writes[5]);
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_ne!(writes[0], writes[1]);
 }
 
 #[test]
-fn ssh_detached_save_ack_cannot_retarget_the_buffer() {
+fn ssh_detached_save_ack_cannot_mark_newer_bytes_saved_or_spill_them_locally() {
     let f = Fixture::new("ssh-save-retarget");
     let disk = f.file("remote.txt");
     let local = f.0.join("local.txt");
@@ -306,17 +310,15 @@ fn ssh_detached_save_ack_cannot_retarget_the_buffer() {
     ex(&mut t, "(define pending-save (car (background-jobs))) (job-status pending-save)", "running");
     ex(&mut t, "(job-cancel! pending-save) (if (eq? (job-status pending-save) 'running) \"commit pending\" #f)", "commit pending");
     t.keys("A newer").esc();
-    t.keys(&format!(":(write-file {:?})\r", local.to_str().unwrap()));
-    t.wait_until("newer revision saved locally", |_| {
-        (fs::read(&local).ok().as_deref() == Some(b"original pending newer\n")).then_some(())
-    });
+    ex(&mut t, &format!("(write-file {:?})", local.to_str().unwrap()), "SSH destination");
+    assert!(!local.exists());
     let from = t.out.len();
     fs::remove_file(hold_ack).unwrap();
     t.wait_for(from, b"Wrote /ssh:fake:");
     ex(&mut t, "(job-status pending-save)", "done");
-    ex(&mut t, &format!("(string=? (buffer-file-name) {:?})", local.to_str().unwrap()), "#t");
-    ex(&mut t, "(buffer-modified-p)", "#f");
-    assert_eq!(read(&local), "original pending newer\n");
+    ex(&mut t, &format!("(string=? (buffer-file-name) {remote:?})"), "#t");
+    ex(&mut t, "(buffer-modified-p)", "#t");
+    assert!(!local.exists());
     assert_eq!(read(&disk), "original pending\n");
     assert_eq!(t.keys(":q!\r").exit(), 0);
 }
@@ -347,7 +349,7 @@ fn ssh_cancelled_before_commit_leaves_no_write_or_backup() {
     let from = t.out.len();
     t.keys("\x07");
     t.wait_for(from, b"Quit");
-    check_detached_read_and_cancel(&mut t, pid);
+    wait_for_cancelled_ssh(&mut t, pid);
     t.wait_until("cancelled SSH staging directory to be removed while the lock is still held", |_| {
         (!stage.exists()).then_some(())
     });
@@ -489,7 +491,9 @@ fn ssh_rejects_a_false_save_confirmation_and_truncated_read() {
     fs::write(&file, "external editor\n").unwrap();
     for bad in [".banner", ".extra"] {
         fs::write(f.0.join(bad), "").unwrap();
-        ex(&mut t, "w", "Invalid SSH reply");
+        let from = t.out.len();
+        t.keys(":w\r").wait_for(from, b"Overwrite?");
+        t.keys("y").wait_for(from, b"Invalid SSH reply");
         assert_eq!(read(&file), "external editor\n");
         ex(&mut t, "(buffer-modified-p)", "#t");
         fs::remove_file(f.0.join(bad)).unwrap();
@@ -578,7 +582,9 @@ fn ssh_revert_discards_undo_history_for_the_old_snapshot() {
     t.ready().wait_for(0, b"saved text");
     t.keys("A local edit").esc();
     fs::write(&file, "new disk version\n").unwrap();
-    ex(&mut t, "e!", "new disk version");
+    let from = t.out.len();
+    t.keys(":e!\r").wait_for(from, b"Discard edits");
+    t.keys("y").wait_for(from, b"new disk version");
     let from = t.out.len();
     t.keys("u");
     t.wait_for(from, b"Already at oldest change");

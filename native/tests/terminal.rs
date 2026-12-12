@@ -981,7 +981,9 @@ fn local_plain_revert_reuses_only_the_unchanged_read_override() {
     t.wait_for(from, b"reloaded");
     let from = t.out.len();
     t.keys(":(set-buffer-file-coding-system 'latin-1)\r");
-    t.keys("\x1bxrevert-buffer\r:w copy.txt\r").wait_for(from, b"Wrote copy.txt");
+    t.keys("\x1bxrevert-buffer\r").wait_for(from, b"Discard edits");
+    t.keys("y").wait_for(from, b"reloaded");
+    t.keys(":w copy.txt\r").wait_for(from, b"Wrote copy.txt");
     assert_eq!(std::fs::read(d.join("copy.txt")).unwrap(), bytes);
     std::fs::write(&p, b"changed on disk").unwrap();
     let from = t.out.len();

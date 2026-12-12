@@ -54,7 +54,7 @@ beforeEach(async () => {
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   Ed.lsp.timing.symbols = 50;
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
@@ -317,7 +317,7 @@ test('consult-imenu: the answer to a buffer no longer current or killed dropped;
   assert.match(E.echo, /^Symbols dropped: .*b\.fake is no longer the current buffer$/);
   mx('consult-imenu');
   await until(() => f.of('textDocument/documentSymbol').length === 2, 'the request');
-  a.modified = false; L.call('kill-buffer', [a]);
+  L.call('kill-buffer', [a]);
   f.release();
   await done();
   assert.equal(E.mini, null);

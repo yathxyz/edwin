@@ -51,7 +51,7 @@ beforeEach(async () => {
   await until(() => E.running === 0, 'the command before over');
   await Ed.lsp.shutdownAll();
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file) { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file) Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -641,7 +641,7 @@ test('asked while the server starts: the range follows an edit made meanwhile; t
   f.answer({ 'textDocument/codeAction': { hold: true, result: [{ title: 'Fix', edit: changes(pr['b.fake'], edit(0, 0, 0, 0, 'y')) }] } });
   mx('eglot-code-actions');
   await until(() => f.of('textDocument/codeAction').length === 2, 'the request');
-  b.modified = false; L.call('kill-buffer', [b]);
+  L.call('kill-buffer', [b]);
   f.release();
   await done();
   assert.equal(E.mini, null);

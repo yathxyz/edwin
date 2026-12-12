@@ -115,6 +115,7 @@ function project(name: string, files: string[] = ['a.fake'], mode = 'fake-mode')
     fs.writeFileSync(p, '');
     const b = Ed.getBufferCreate(`${name}/${f}`);
     b.file = p; b.mode = mode;
+    Ed.clearUndo(b); Ed.markSaved(b);
     return b;
   });
 }

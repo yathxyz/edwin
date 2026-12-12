@@ -1,4 +1,7 @@
+/// <reference path="../../src/lifecycle-files.d.ts" />
+/// <reference path="../../src/lifecycle-revert.d.ts" />
 /// <reference path="../../src/worktree-apply.d.ts" />
+/// <reference path="../../src/lifecycle-rename.d.ts" />
 /* The native host (DT1): the same names as host-browser.ts and host-node.cts (R4.1), for Edwin's core inside
    the desktop shell (native, a Rust program with V8 in it). The shell gives it __n, its natives:
    files, the terminal, sockets, child processes (host.proc), the environment, exit. Unlike the page and edwind, this host has a file
@@ -144,19 +147,8 @@ async function readRegularTextAsync(name: string, limit: number): Promise<string
     priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
   });
 }
-type VisitInput = { bytes: Uint8Array; coding?: EdFileCoding };
-type DecodedVisit = { chunks: string[]; newlines: number[]; length: number; format: EdFileFormat };
-let visitWorkerInstalled = false;
-function installFileVisitWorker() {
-  if (visitWorkerInstalled) return;
-  const installFileCodec = EdFileCodec.install;
-  EdPool.define('decode-native-file', function ({ bytes, coding }: VisitInput): DecodedVisit {
-    if (!globalThis.EdFileCodec) installFileCodec();
-    const { text, ...format } = globalThis.EdFileCodec.decode(bytes, coding);
-    const rope = new globalThis.Rope(text);
-    return { chunks: rope.ch, newlines: rope.nl, length: rope.len, format };
-  }, [installFileCodec]);
-  visitWorkerInstalled = true;
+function decodeFile(bytes: Uint8Array, coding?: EdFileCoding, register?: EdRegisterCancel) {
+  return globalThis.Ed.decodeDiskBytes(bytes, coding, register);
 }
 async function readForVisit(name: string, register: EdRegisterCancel, coding?: EdFileCoding, known?: EdReadCoding, expected?: EdLocalReadGuard, limit?: number): Promise<EdLocalFileSnapshot | EdLocalMissingFileSnapshot> {
   const path = checkedPath(resolve(name));
@@ -169,19 +161,11 @@ async function readForVisit(name: string, register: EdRegisterCancel, coding?: E
   const { bytes, revision, diskRevision } = snapshot;
   const diskStamp = diskRevision.stamp;
   const selected = coding ?? (known?.revision === revision ? known?.coding : undefined);
-  if (bytes.length < 256 * 1024 || !EdPool.ok) {
+  if (bytes.length < 256 * 1024) {
     const { text, ...format } = EdFileCodec.decode(bytes, selected);
     return { rope: new globalThis.Rope(text), format, revision, diskStamp, diskRevision };
   }
-  installFileVisitWorker();
-  const work = EdPool.run<DecodedVisit>('decode-native-file', { bytes, coding: selected }, {
-    priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
-  });
-  register(() => work.cancel?.({ hard: true }));
-  const { chunks, newlines, length, format } = await work;
-  const rope = new globalThis.Rope();
-  rope.ch = chunks; rope.nl = newlines; rope.len = length; rope.flat = null;
-  return { rope, format, revision, diskStamp, diskRevision };
+  return { ...await decodeFile(bytes, selected, register), revision, diskStamp, diskRevision };
 }
 function write(name: string, text: string, format?: EdFileFormat) {
   N.writeFile(checkedPath(resolve(name)), format ? EdFileCodec.encode(text, format) : text);
@@ -201,6 +185,77 @@ function writeChecked(name: string, text: string, format: EdFileFormat | undefin
   }
   listCache = null;
   return receipt;
+}
+
+// Bound each structured clone into the worker pool. Only short immutable rope chunks cross;
+// joining, Unicode validation, EOL conversion and encoding happen there. Returned buffers move.
+const SAVE_UNITS = 1 << 20, SAVE_CHUNKS = 512;
+function* saveBatches(chunks: string[]) {
+  let start = 0, skip = 0;
+  do {
+    let end = start, units = -skip;
+    while (end < chunks.length && units < SAVE_UNITS && end - start < SAVE_CHUNKS) units += chunks[end++].length;
+    const batch = start === 0 && end === chunks.length ? chunks : chunks.slice(start, end);
+    if (skip) batch[0] = batch[0].slice(skip);
+    skip = 0;
+    if (end < chunks.length) {
+      // append/splice may put a perfectly valid pair in adjacent chunks.
+      const last = batch[batch.length - 1], hi = last.charCodeAt(last.length - 1), lo = chunks[end].charCodeAt(0);
+      if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+        batch.push(chunks[end][0]); skip = 1;
+      }
+    }
+    yield batch;
+    start = end;
+  } while (start < chunks.length);
+}
+let encodeWorkerInstalled = false;
+async function encodeFile(immutable: Rope, selected: EdFileFormat | undefined, check: () => void) {
+  if (!encodeWorkerInstalled) {
+    const installFileCodec = EdFileCodec.install;
+    EdPool.define('encode-native-file', function ({ chunks, format }: { chunks: string[]; format: EdFileFormat }) {
+      if (!globalThis.EdFileCodec) installFileCodec();
+      return globalThis.EdFileCodec.encode(chunks.join(''), format);
+    }, [installFileCodec]);
+    encodeWorkerInstalled = true;
+  }
+  const batches = saveBatches(immutable.ch), parts: Uint8Array[] = [];
+  const format = selected ? { ...selected } : utf8File;
+  const body = format.bom ? { ...format, bom: false } : format;
+  let next = 0;
+  async function encode() {
+    for (const chunks of batches) {
+      check();
+      const index = next++;
+      parts[index] = await EdPool.run<Uint8Array>('encode-native-file', { chunks, format: index ? body : format },
+        { priority: 'ui', timeout: EdPool.JOB_LIMIT });
+    }
+  }
+  // Bounded in-flight input, even if a save is superseded or the pool is busy.
+  const lanes = Math.max(1, Math.min(3, EdPool.size, Math.ceil(immutable.length / SAVE_UNITS)));
+  if (lanes === 1) await encode();
+  else await Promise.all(Array.from({ length: lanes }, encode));
+  return parts;
+}
+async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel) {
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  return fileIo<EdDiskRevision>((done, fail) => N.diskStateAsync(path, (...[value, error]) =>
+    error === null ? done(value) : fail(error), agentCredential, baseline), register);
+}
+async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
+  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {
+  const path = resolve(name);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  const bytes = await encodeFile(immutable, format, check);
+  if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
+  check();
+  // No cancellation handler past this point: publication (including partial failure) is authoritative.
+  return fileIo<EdDiskFileRevision>((done, fail) => N.writeCheckedDiskAsync(path, bytes.length === 1 ? bytes[0] : bytes,
+    expected, allowReadOnly, (...[value, error]) => {
+      if (error === null || error.published) listCache = null;
+      if (error === null) done(value); else fail(error);
+    }, agentCredential));
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at
@@ -236,6 +291,12 @@ function rename(src: string, dst: string, listed?: EdListedFile) {
   N.rename(src, dst, listed?.parentIdentity, listed?.entryRevision);
   listCache = null;
 }
+function renameChecked(src: string, dst: string, disk: EdDiskFileRevision, destination: string) {
+  const receipt = N.renameVisitedDisk(resolve(dst), agentCredential ?? null, resolve(src), destination,
+    disk.parent, disk.identity, disk.stamp, disk.content, disk.permissions, disk.links);
+  listCache = null;
+  return receipt;
+}
 // The worker sorts raw UTF-16 names for the version. Append one bounded delivery
 // at a time; don't sort, stat, or join an entire directory on the editor thread.
 async function scanDirectory(dir: string, listed?: EdListedFile, spelling?: string, register?: EdRegisterCancel): Promise<EdTreeScan> {
@@ -266,9 +327,11 @@ async function scanDirectory(dir: string, listed?: EdListedFile, spelling?: stri
     } };
 }
 const files: EdHostFiles = {
+  renameDestination: name => N.renameVisitedDisk(resolve(name), agentCredential ?? null), renameChecked,
   /* An opaque stamp, changed by an edit in place or an atomic replacement. */
   stamp: (name, directory) => N.fileStamp(resolve(name), directory),
   diskState: (name, forExport, reviewed) => N.diskState(checkedPath(resolve(name), forExport), forExport, reviewed?.parent, reviewed?.identity),
+  diskStateAsync, writeCheckedAsync,
   entryIdentity: name => directIdentity(resolve(name)),
   get temp() { return TEMP; },
   read, readDisk, readWithRevision, readRegularBytes, readRegularDisk, readRegular: (name, limit) => readRegularDisk(name, limit)?.text ?? null,
@@ -694,7 +757,7 @@ function createHost(opts: { storage?: EdHostStorage; dark?: boolean } = {}): EdH
   return host;
 }
 
-globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname,
+globalThis.EdNativeHost = { createHost, resolve, truename, label, env, join, dirname, encodeFile, decodeFile,
   protectAgentCredential: path => { agentCredential = resolve(path); }, isAgentCredential: path => isAgentCredential(path),
   runSsh: (dest, port, command, input, generation, output, register, keepInput, rawStdout, stagedWrite, streamStdout) =>
     runProgram(dest, stagedWrite ? [port, command, 'ssh-write'] : keepInput ? [port, command, 'keep-stdin'] : [port, command],

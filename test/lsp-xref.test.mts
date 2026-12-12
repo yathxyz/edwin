@@ -14,6 +14,7 @@ import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc } from './fake-proc.mts';
 import { FAKE } from './lsp-xref-server.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -64,7 +65,7 @@ beforeEach(async () => {
               (set! xref--history '())`);
   assert.equal(L.evalText('(null? xref--history)'), true, 'each test starts with empty xref history');
   Ed.deleteOtherWindows();
-  for (const b of E.buffers.slice()) if (b.file || b.excerpt || b.name === '*xref*') { b.modified = false; L.call('kill-buffer', [b]); }
+  for (const b of E.buffers.slice()) if (b.file || b.excerpt || b.name === '*xref*') Ed.closeServerBuffer(b);
   Object.assign(Ed.lsp.timing, DEFAULTS);
   await until(() => proc.running().length === 0, 'no child left by the test before', 5000);
 });
@@ -393,11 +394,15 @@ test('one reference is listed; selecting either an over-limit file or a director
   }
 });
 
-test('definition navigation preserves the encoding of a bounded file visit', async () => {
+test('definition navigation preserves the encoding of a bounded file visit', async t => {
   const f = fake();
   const pr = project('encoded-target', { 'a.fake': 'source\n', 'b.fake': '' });
   const target = pr['b.fake'], format = EdFileCodec.withCoding(undefined, 'utf-16le');
   fs.writeFileSync(target, EdFileCodec.encode('target é\n', format));
+  const old = host.files, { writeChecked, diskState, boundedVisit } = checkedLocalFiles(tmp, EdFileCodec);
+  host.files = { ...old as object, writeChecked, diskState,
+    readRegularDisk: (name: string, limit: number) => boundedVisit(name, limit, true) };
+  t.after(() => { host.files = old; });
   await open(pr['a.fake']);
   f.answer({ 'textDocument/definition': { result: loc(target, 0, 7) } });
   await keys('g d');
@@ -437,7 +442,7 @@ test('xref renders into its own live report despite a name collision and cleared
   L.call('rename-buffer', ['*renamed xref report*']);
   L.call('kill-all-local-variables', []);
   const user = L.call('get-buffer-create', ['*xref*']);
-  t.after(() => { for (const b of [report, user]) { b.modified = false; L.call('kill-buffer', [b]); } });
+  t.after(() => { for (const b of [report, user]) L.call('kill-buffer', [b]); });
   Ed.setWindowBuffer(user, E.sel);
   user.text = 'my reference notes\n';
   L.call('xref-mode', []);
@@ -793,13 +798,17 @@ test('disk-backed read documents accept only the clean verified local incarnatio
   assert.equal(await Ed.callWithEditorIO(request, [ref()], 'background'), false, 'a new pin does not authorize stale disk text');
   assert.deepEqual([E.current === a, E.sel === window, a.ver, a.text, a.pt], [true, true, revision, text, 0]);
   assert.equal(fs.readFileSync(file, 'utf8'), 'changed externally\n');
+  const { readWithRevision, diskState } = checkedLocalFiles(tmp, EdFileCodec);
+  Object.assign(host.files as object, { readWithRevision, diskState });
   const note = await open(p['note.md']);
   Ed.applyOps(note, [[0, 0, '!']]);
   await keys('M-.');
   assert.equal(f.of(DEFINITION).length, 3, 'dirty text is never sent as a disk position');
   L.call('set-buffer-modified-p', [false]);
   assert.throws(() => L.call('document-ref', [note]), /disk|synchroniz/i);
-  L.call('revert-buffer', []);
+  const reverting = Ed.runCommand(L.intern('revert-buffer'));
+  await until(() => E.prompt?.includes('Discard edits'), 'discarding the unsaved disk-only source');
+  Ed.feedKey('y', true); await reverting;
   note.pt = note.text.indexOf('use');
   await keys('M-.');
   assert.equal(f.of(DEFINITION).length, 3, 'a fence with no file on disk cannot use a disk-only server');
@@ -958,7 +967,7 @@ test('xref-go-back skips the place of a killed buffer', async () => {
   f.answer({ 'textDocument/definition': { result: loc(pr['c.fake'], 0, 0) } });
   await keys('g d');
   assert.equal((E.current as Buf).file, pr['c.fake']);
-  b.modified = false; L.call('kill-buffer', [b]);
+  L.call('kill-buffer', [b]);
   await keys('C-t');
   assert.equal(E.current, a);
 });

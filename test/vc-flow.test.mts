@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { installVcPathIdentities } from './vc-test-helpers.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
@@ -35,7 +36,9 @@ const proc = fakeProc();
 after(() => { for (const id of proc.running()) proc.kill(id, 'KILL'); fs.rmSync(root, { recursive: true, force: true }); });
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
+const { writeChecked, diskState } = checkedLocalFiles(root, EdFileCodec);
 host.files = {
+  writeChecked, diskState,
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
   write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
@@ -93,7 +96,7 @@ test('phase 3 end to end: stage a hunk, commit, rebase interactively through a c
   await keys('SPC g g');
   assert.equal(E.current.mode, 'git-status-mode');
   /* (the buffer the status was opened from, never read from the file, goes: RET visits the file afresh) */
-  ed.L.call('kill-buffer', [f]);
+  Ed.closeServerBuffer(f);
   const commit = async (subject: string) => {
     const m = marked();
     await keys('c c');

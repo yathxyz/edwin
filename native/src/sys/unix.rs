@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 use super::{Ready, ssh_spec, utf8_prefix_len};
@@ -650,16 +651,20 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
 }
 
-static mut SIG_PIPE: [RawFd; 2] = [-1, -1];
+static SIG_PIPE: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
 
 extern "C" fn on_signal(sig: libc::c_int) {
     let b = sig as u8;
-    // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking and a full pipe drops the byte.
-    unsafe {
-        let fd = SIG_PIPE[1];
-        libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+    let fd = SIG_PIPE[1].load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: write(2) is async-signal-safe; the fd lives for the process. A
+        // full nonblocking pipe is already readable, so dropping a wake is fine.
+        unsafe { libc::write(fd, (&b as *const u8).cast(), 1); }
     }
 }
+
+/// Promptly wake poll(2) (including the GUI's poll thread) after queueing a worker reply.
+pub(crate) fn wake_loop() { on_signal(0); }
 
 const SIGNALS: &[libc::c_int] = &[
     libc::SIGWINCH,
@@ -691,16 +696,16 @@ fn handle(sig: libc::c_int, f: libc::sighandler_t) {
 
 pub fn install_signals() -> Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
-    {
+    let fds = {
         // SAFETY: pipe2 fills the array; the descriptors live as long as the process.
         let mut fds = [-1; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
             return Err("cannot open the signal pipe");
         }
-        unsafe { SIG_PIPE = fds };
-    }
+        fds
+    };
     #[cfg(target_os = "macos")]
-    {
+    let fds = {
         use std::os::fd::IntoRawFd;
 
         // Darwin has no pipe2. Rust's pipe handles close-on-exec for both ends.
@@ -712,8 +717,9 @@ pub fn install_signals() -> Result<(), &'static str> {
                 return Err("cannot make the signal pipe nonblocking");
             }
         }
-        unsafe { SIG_PIPE = [reader.into_raw_fd(), writer.into_raw_fd()] };
-    }
+        [reader.into_raw_fd(), writer.into_raw_fd()]
+    };
+    for (slot, fd) in SIG_PIPE.iter().zip(fds) { slot.store(fd, Ordering::Relaxed); }
     for &s in SIGNALS {
         handle(
             s,
@@ -867,22 +873,20 @@ pub fn suspend() -> Result<(), &'static str> {
 fn drain_signal(skip: libc::c_int) {
     let mut keep = Vec::new();
     let mut b = [0u8; 64];
+    let fd = SIG_PIPE[0].load(Ordering::Relaxed);
     // SAFETY: reading our own non-blocking pipe.
     loop {
-        let n = unsafe { libc::read(SIG_PIPE[0], b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
         if n <= 0 {
             break;
         }
         keep.extend(
             b[..n as usize]
                 .iter()
-                .filter(|&&x| x as libc::c_int != skip),
+                .copied().filter(|&x| x != 0 && x as libc::c_int != skip),
         );
     }
-    for x in keep {
-        // SAFETY: as in the handler.
-        unsafe { libc::write(SIG_PIPE[1], &x as *const u8 as *const libc::c_void, 1) };
-    }
+    for x in keep { on_signal(x as libc::c_int); }
 }
 
 pub fn tty_is_open() -> bool {
@@ -1047,8 +1051,7 @@ pub fn sock_count() -> usize {
 /// the display).
 #[allow(dead_code)]
 pub fn poll_fds() -> Vec<(RawFd, i16)> {
-    // SAFETY: reading a static set once at startup.
-    let mut fds = vec![(unsafe { SIG_PIPE[0] }, libc::POLLIN)];
+    let mut fds = vec![(SIG_PIPE[0].load(Ordering::Relaxed), libc::POLLIN)];
     ST.with(|st| {
         fds.extend(st.borrow().socks.values().map(|s| {
             let out = if s.outq.is_empty() { 0 } else { libc::POLLOUT };
@@ -1094,8 +1097,7 @@ pub fn wait(timeout: i32) -> Ready {
     ST.with(|st| {
         let mut st = st.borrow_mut();
         let mut fds: Vec<libc::pollfd> = Vec::new();
-        // SAFETY: reading a static set once at startup.
-        let sig_fd = unsafe { SIG_PIPE[0] };
+        let sig_fd = SIG_PIPE[0].load(Ordering::Relaxed);
         fds.push(libc::pollfd {
             fd: sig_fd,
             events: libc::POLLIN,
@@ -1140,11 +1142,11 @@ pub fn wait(timeout: i32) -> Ready {
             let mut b = [0u8; 64];
             // SAFETY: reading our own non-blocking pipe.
             let k = unsafe { libc::read(sig_fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
-            // SIGCHLD only wakes the loop: the children are reaped below, every turn, not reported to JS.
+            // Worker replies and SIGCHLD just wake the loop. Neither is JS input.
             for &x in b
                 .iter()
                 .take(k.max(0) as usize)
-                .filter(|&&x| x as libc::c_int != libc::SIGCHLD)
+                .filter(|&&x| x != 0 && x as libc::c_int != libc::SIGCHLD)
             {
                 let name = signal_name(x as libc::c_int);
                 if !ready.signals.contains(&name) {

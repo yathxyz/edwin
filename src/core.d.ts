@@ -11,6 +11,7 @@
 /// <reference path="./side-diff.d.ts" />
 /// <reference path="./ai-backends.d.ts" />
 /// <reference path="./babel-core.d.ts" />
+/// <reference path="./lifecycle-remote.d.ts" />
 
 /* Edwin's shared types: the model the core files (src/*.ts) and desktop Edwin (native/js/*.ts)
    hand each other, and the globals one file sets and the next reads.
@@ -1732,7 +1733,6 @@ interface EdHooks {
   loadPrimitiveDocs?: (f: SchemeProcedure) => Promise<void> | undefined;
   visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
-  revertShared?: ((b: EdBuffer, coding?: EdFileCoding) => unknown) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
@@ -2137,7 +2137,7 @@ interface EdApi {
   diskStamp(file: string): string | null | undefined;
   looksAt(path: string): boolean;
   armPoll(): void;
-  yesOrNo(prompt: string, validate?: () => void, freshInputOnly?: boolean): Promise<boolean>;
+  yesOrNo(prompt: string, validate?: () => void, freshInputOnly?: boolean, cancel?: EdPromptCancel): Promise<boolean>;
   servedName(id: string): string;
   symProp(sym: SchemeValue, name: string): SchemeValue;
   adviceOf(name: string): { how: string; fn: SchemeValue; name: string | null | undefined }[];
@@ -2396,9 +2396,6 @@ interface EdRemoteFiles {
   pinDirectory(path: string): () => boolean;
   visit(path: string, display?: boolean, background?: boolean): Promise<EdBuffer> | null;
   visitListed?(path: string, expected: EdListedFile, register: EdRegisterCancel, check: () => void): Promise<EdBuffer>;
-  save(b: EdBuffer, path: string): Promise<boolean>;
-  revert(b: EdBuffer, coding?: EdFileCoding): Promise<boolean>;
-  sameFile(a: string, b: string): Promise<boolean>;
   exists(path: string): Promise<boolean>;
   verify(b: EdBuffer): Promise<boolean>;
   insertFile(b: EdBuffer, path: string): Promise<number>;

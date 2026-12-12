@@ -398,7 +398,7 @@ test('a file visited through a symbolic link is blamed by its true name: its bla
   const files = host.files as unknown as { truename: (n: string) => string }, was = files.truename;
   files.truename = (n: string) => { try { return fs.realpathSync(n); } catch (e) { return n; } };
   try {
-    for (const x of E.buffers.filter((x: Edwin) => x.file === F)) L('kill-buffer', x);
+    for (const x of E.buffers.filter((x: Edwin) => x.file === F)) Ed.closeServerBuffer(x);
     const link = path.join(root, 'hist-link');
     fs.symlinkSync(hist, link);
     const src = visit(path.join(link, 'f.txt'), 2);

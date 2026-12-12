@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 type EdwinCore = any; // any: Edwin's core (src) is outside this program's types
 
@@ -21,30 +22,21 @@ const at = (p: string) => path.join(HOME, p);
 const writeInPlace = (p: string, text: string) => fs.writeFileSync(p, text);
 const replace = (p: string, data: string | Uint8Array) => { fs.writeFileSync(p + '.new', data); fs.renameSync(p + '.new', p); };
 
-let stamps = 0, reads = 0;
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+const host = createHost({ storage: memoryStorage(), workers: false });
+const Ed: EdwinCore = loadEdwin(host);
+const checked = checkedLocalFiles(HOME, globalThis.EdFileCodec);
+let stamps = 0;
 const statted: string[] = [];
-const resolve = (n: string) => (n.startsWith('/') ? path.normalize(n) : path.resolve(HOME, n));
 const files = {
-  resolve, cwd: HOME, temp: [TEMP],
-  truename: (n: string) => { const p = resolve(n); try { return fs.realpathSync(p); } catch (e) { return p; } },
+  ...checked, temp: [TEMP],
   label: (p: string) => (p.startsWith(HOME + '/') ? p.slice(HOME.length + 1) : p),
-  /* as the native readFile, a file that is not UTF-8 throws */
-  read(n: string) { reads++; let bytes; try { bytes = fs.readFileSync(resolve(n)); } catch (e) { return null; } return utf8.decode(bytes); },
-  write(n: string, t: string) { replace(resolve(n), t); },
-  remove(n: string) { fs.rmSync(resolve(n), { force: true }); },
-  list: () => [] as string[],
-  exists: (n: string) => fs.existsSync(resolve(n)),
-  stamp(n: string) {
-    stamps++; statted.push(resolve(n));
-    try { const s = fs.statSync(resolve(n), { bigint: true }); return s.isDirectory() ? null : `${s.ino}:${s.mtimeNs}:${s.size}`; } catch (e) { return null; }
+  stamp(n: string, dir = false) {
+    stamps++; statted.push(checked.resolve(n)); return checked.stamp(n, dir);
   },
 };
 
-const host = createHost({ storage: memoryStorage(), workers: false });
 host.files = files;
 host.dirs = { home: HOME, cwd: HOME, config: path.join(HOME, '.config/edwin'), state: path.join(HOME, '.local/state/edwin') };
-const Ed: EdwinCore = loadEdwin(host);
 Ed.boot({ host });
 await Ed.whenIdle();
 const E = Ed.E, L = (globalThis as unknown as { L: EdwinCore }).L;
@@ -91,18 +83,13 @@ test('another program\'s write updates an unmodified buffer and keeps point on i
   await keys('u');
   assert.equal(b.text, 'zero\none\ntwo\nthree\n', 'the revert is one undo step');
   assert.equal(b.modified, true, 'and undoing it leaves the buffer differing from its file');
-  b.modified = false; L.call('kill-buffer', [b]);
+  Ed.closeServerBuffer(b);
 });
 
 test('auto-revert updates the file format even when decoded text is unchanged and protects binary data', () => {
   const file = at('encoded.txt'), text = 'café\n', codec = globalThis.EdFileCodec;
   const le: EdFileFormat = { encoding: 'utf-16le', bom: true, eol: 'crlf', binary: false };
   const be: EdFileFormat = { ...le, encoding: 'utf-16be' };
-  host.files = {
-    ...files,
-    readDisk(n: string) { return codec.decode(fs.readFileSync(resolve(n))); },
-    write(n: string, t: string, format: EdFileFormat) { replace(resolve(n), codec.encode(t, format)); },
-  };
   let b: EdwinCore = null;
   try {
     replace(file, codec.encode(text, le));
@@ -131,7 +118,6 @@ test('auto-revert updates the file format even when decoded text is unchanged an
     assert.deepEqual(fs.readFileSync(file), binary);
   } finally {
     if (b) L.call('kill-buffer', [b]);
-    host.files = files;
   }
 });
 
@@ -167,6 +153,8 @@ test('a file gone from disk is no change: the buffer stays, saving makes the fil
   assert.equal(look(), 0);
   assert.equal(b.text, 'gone\n');
   await keys('x'); await keys(':'); await type('w'); await keys('RET');
+  assert.match(E.prompt, /changed on disk/);
+  await keys('y');
   assert.equal(fs.readFileSync(at('g.txt'), 'utf8'), 'one\n');
   L.call('kill-buffer', [b]);
 });
@@ -175,7 +163,9 @@ test('revert-buffer takes the stamp again: the next save does not ask', async ()
   const b = visit(at('r.txt'), 'r\n');
   await keys('x');
   replace(at('r.txt'), 'outside\n');
-  L.call('revert-buffer', []);
+  const reverting = Ed.runCommand(L.intern('revert-buffer'));
+  await Ed.whenIdle(); assert.match(E.prompt, /Discard edits/);
+  Ed.feedKey('y', true); await reverting;
   assert.equal(b.text, 'outside\n');
   b.pt = 0; await keys('x'); await keys(':'); await type('w'); await keys('RET');
   assert.equal(E.prompt, null);
@@ -192,23 +182,24 @@ test('a --private session and the temporary directory are never looked at', asyn
     assert.equal(look(), 0);
     assert.equal(b.text, 'secret\n');
     await keys('x'); await keys(':'); await type('w'); await keys('RET');
-    assert.equal(E.prompt, null, 'saving does not ask: nothing was looked at');
+    assert.match(E.prompt, /changed on disk/, 'explicit save still validates the revision');
+    await keys('n');
     assert.equal(stamps, 0, 'no stat of a private buffer\'s file');
-    b.modified = false; L.call('kill-buffer', [b]);
+    Ed.closeServerBuffer(b);
   } finally { host.private = false; }
   stamps = 0; statted.length = 0;
   const t = visit(path.join(TEMP, 'sops-edit.yaml'), 'key: plain\n');
   replace(path.join(TEMP, 'sops-edit.yaml'), 'key: other\n');
   assert.equal(look(), 0);
   assert.equal(t.text, 'key: plain\n');
-  assert.equal(t.disk, undefined);
+  assert.equal(t.disk.watch, false);
   assert.equal(statted.filter(p => p.startsWith(TEMP)).length, 0, 'no stat under the temporary directory');
   /* edwind's buffers are its own to follow (server/watch.mts): a shared buffer takes no stamp. */
   const s = visit(at('shared.md'), 'note\n');
   s.shared = true; Ed.noteDisk(s);
   assert.equal(s.disk, undefined);
   s.shared = false;
-  for (const x of [t, s]) { x.modified = false; L.call('kill-buffer', [x]); }
+  for (const x of [t, s]) Ed.closeServerBuffer(x);
 });
 
 test('with the mode off nothing follows the disk; on again, the timer looks every auto-revert-interval seconds', async t => {
@@ -232,11 +223,16 @@ test('with the mode off nothing follows the disk; on again, the timer looks ever
   L.call('kill-buffer', [b]);
 });
 
-test('a version that cannot be read is tried once, and a save over it still asks', async () => {
+test('a version that cannot be read is tried once, and a save over it still asks', async t => {
   ev('(set! auto-revert-interval 3600)'); ev('(global-auto-revert-mode 1)');
   const b = visit(at('bin.txt'), 'text\n');
   fs.writeFileSync(at('bin.txt'), Buffer.from([0xff, 0xfe, 0x00, 0x80]));
-  reads = 0;
+  let reads = 0;
+  const read = files.readWithRevision;
+  t.mock.method(files, 'readWithRevision', (n: string) => {
+    if (n === at('bin.txt')) { reads++; throw new Error('read refused'); }
+    return read(n);
+  });
   assert.equal(look(), 0);
   assert.equal(look(), 0);
   assert.equal(reads, 1, 'one read for the one version');
@@ -245,7 +241,7 @@ test('a version that cannot be read is tried once, and a save over it still asks
   assert.ok(/changed on disk/.test(E.prompt || ''), 'asks');
   await keys('n');
   assert.deepEqual([...fs.readFileSync(at('bin.txt'))], [0xff, 0xfe, 0x00, 0x80]);
-  b.modified = false; L.call('kill-buffer', [b]);
+  Ed.closeServerBuffer(b);
 });
 
 test('a revert is never folded into an open insert session: the look waits, and a save over the change still asks', async () => {
@@ -272,7 +268,7 @@ test('a revert is never folded into an open insert session: the look waits, and 
   assert.equal(look(), 1);
   await keys('i'); await type('X'); await keys('ESC'); await keys('u');
   assert.equal(b.text, 'y\nz\na\nb\n', 'one u takes back the typing only');
-  b.modified = false; L.call('kill-buffer', [b]);
+  Ed.closeServerBuffer(b);
 });
 
 test('a revert is never folded into a command still reading its keys (an operator waiting for its motion)', async () => {
@@ -295,11 +291,15 @@ test('a revert is never folded into a command still reading its keys (an operato
 
 test('visiting takes the stamp before reading: a write between the read and the stat is seen by the next look', async () => {
   fs.writeFileSync(at('v.txt'), 'old\n');
-  const read = files.read;
-  /* Another program writes just after the visit has read the file. */
-  files.read = (n: string) => { const t = read(n); if (resolve(n) === at('v.txt')) { files.read = read; replace(at('v.txt'), 'new\n'); } return t; };
+  const read = files.readWithRevision;
+  /* Another program writes just after the descriptor read. */
+  files.readWithRevision = (...args) => {
+    const s = read(...args);
+    if (checked.resolve(args[0]) === at('v.txt')) { files.readWithRevision = read; replace(at('v.txt'), 'new\n'); }
+    return s;
+  };
   let b;
-  try { b = L.call('find-file', [at('v.txt')]); } finally { files.read = read; }
+  try { b = L.call('find-file', [at('v.txt')]); } finally { files.readWithRevision = read; }
   Ed.setWindowBuffer(b); E.current = b;
   assert.equal(b.text, 'old\n');
   assert.equal(look(), 1);
@@ -312,11 +312,13 @@ test('a poll preserves explicit decoding for the observed revision, not its repl
   let replaceOnRead = false;
   host.files = {
     ...files,
-    readDisk(n: string, coding?: EdFileCoding, known?: { coding: EdFileCoding; revision: string }) {
-      const p = resolve(n);
-      if (replaceOnRead) { replaceOnRead = false; replace(p, text); }
-      const revision = files.stamp(n)!;
-      return { ...EdFileCodec.decode(fs.readFileSync(p), coding ?? (known?.revision === revision ? known.coding : undefined)), revision };
+    readWithRevision(n: string, coding?: EdFileCoding, known?: { coding: EdFileCoding; revision: string }) {
+      if (replaceOnRead) { replaceOnRead = false; replace(checked.resolve(n), text); }
+      const disk = checked.readWithRevision(n, coding);
+      if (!('text' in disk)) return disk;
+      const revision = disk.diskRevision.stamp;
+      const decoded = !coding && known?.revision === revision ? checked.readWithRevision(n, known.coding) : disk;
+      return { ...decoded, revision };
     },
   };
   let b: EdwinCore = null;

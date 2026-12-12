@@ -157,7 +157,7 @@ for (const ssh of [false, true]) {
     const saving = author.command('save-buffer');
     await until(() => /Save whole source file.*alpha\.md/.test(author.Ed.E.prompt ?? ''), 'first owner confirmation');
     assert.match(author.Ed.E.prompt, /including changes outside the excerpts/);
-    assert.doesNotMatch(author.Ed.E.prompt, /bravo\.md/);
+    assert.match(author.Ed.E.prompt, /! also saves .*bravo\.md/);
     assert.deepEqual(readFileSync(fileA), encode(original));
     void author.key('y');
     const release = await firstReceipt.promise;

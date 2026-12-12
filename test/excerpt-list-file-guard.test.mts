@@ -203,7 +203,8 @@ for (const listed of [false, true]) {
     try {
       modify(b); view(b, listed);
       await save(listed);
-      await declineConflict(listed);
+      assert.equal(E.prompt, null, 'a stale prepared write must not become a new overwrite question');
+      assert.match(E.echo, /changed on disk/i);
       assert.equal(readFileSync(b.file, 'utf8'), 'hook disk update\n');
       assert.ok(b.modified);
     } finally { ev(`(remove-hook! 'before-save-hook ${hook})`); }

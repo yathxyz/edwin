@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, rename, chmod, lstat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { freshFrame } from './frame-runtime.mts';
+import { coreSource } from './headless.mts';
+import type { Edwin } from './headless.mts';
+
+const native = fileURLToPath(new URL('../native/js/', import.meta.url));
+// Exercise the real protocol, helper, editor and Scheme commands; only the SSH transport
+// is local. Like the native transport it keeps stdin open after data until authorization.
+function transport(image: vm.Context) {
+  const inputs = new Map<number, Buffer[]>();
+  let next = 0;
+  const trace = { writes: 0, authorized: 0, ready: undefined as (() => void) | undefined, loseAck: false, server: '127.0.0.1' };
+  image.crypto = crypto;
+  image.__n = {
+    load: () => vm.runInContext(coreSource('remote-helper', native).text, image),
+    sshInputCreate() { inputs.set(++next, []); return next; },
+    sshInputAppend(id: number, part: Uint8Array) { inputs.get(id)!.push(Buffer.from(part)); },
+    sshInputDrop(id: number) { inputs.delete(id); },
+  };
+  image.EdNativeHost = {
+    async encodeFile(rope: Edwin, format: Edwin, check: () => void) {
+      check(); return [image.EdFileCodec.encode(rope.toString(), format ?? { encoding: 'utf-8', bom: false, eol: 'lf' })];
+    },
+    async decodeFile(bytes: Uint8Array, coding?: string) {
+      const { text, ...format } = image.EdFileCodec.decode(bytes, coding);
+      return { rope: new image.Rope(text), format };
+    },
+    async runSsh(dest: string, _port: string, command: string, input: number | null, _epoch: number,
+                 push: (s: string) => void, register: (stop: () => void, commit: () => void) => void) {
+      assert.equal(dest, 'fixture');
+      const data = input === null ? null : Buffer.concat(inputs.get(input)!);
+      const child = spawn('sh', ['-c', `${command} ${data?.length ?? 0}`], {
+        env: { ...process.env, SSH_CONNECTION: `127.0.0.1 49152 ${trace.server} 22` },
+      });
+      let sent = false, err = '', size = 0;
+      const chunks: string[] = [];
+      const exited = new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject); child.on('close', resolve);
+      });
+      child.stdout.on('data', (b: Buffer) => {
+        const s = b.toString('latin1'); size += b.length; chunks.push(s);
+        if (data && s.includes('"ready"')) trace.ready?.();
+        push(s);
+      });
+      child.stderr.on('data', (b: Buffer) => { err += b.toString(); });
+      child.stdin.on('error', e => { if ((e as NodeJS.ErrnoException).code !== 'EPIPE') throw e; });
+      register(() => { child.stdin.destroy(); child.kill(); }, () => { trace.authorized++; sent = true; child.stdin.end('!'); });
+      if (data) { trace.writes++; child.stdin.write(data); } else child.stdin.end();
+      const code = await exited;
+      if (data && sent && trace.loseAck) return { status: 'exited', code: 255, stderr: 'lost acknowledgement', sshCommitSent: true };
+      return { status: 'exited', code, stderr: err, stdoutChunks: chunks, stdoutBytes: size, sshCommitSent: sent };
+    },
+  };
+  vm.runInContext(coreSource('remote-files', native).text, image);
+  return trace;
+}
+
+for (const mode of ['direct', 'gen'] as const) {
+  const image = freshFrame(mode), { Ed, L, EdHost } = image;
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const frame = Ed.makeFrame(null, { backend: { size: () => ({ cols: 120, rows: 24 }), draw() {} } });
+  after(() => frame.destroy());
+  const trace = transport(image);
+  L.set('auto-save-default', false); L.set('require-final-newline', false);
+  const dir = async (t: TestContext) => {
+    const d = await mkdtemp(path.join(tmpdir(), 'edwin-lifecycle-ssh-'));
+    t.after(() => rm(d, { recursive: true, force: true })); return d;
+  };
+  const visit = (p: string) => Ed.hooks.remoteFiles.visit('/ssh:fixture:' + p);
+  const prepare = (b: Edwin, op: string) => L.call('buffer-lifecycle-prepare', [b, L.intern(op), false]);
+  const apply = (p: Edwin, d = L.intern('apply')) => L.call('buffer-lifecycle-commit!', [p, d]);
+  const accept = async (p: Edwin, q: string) => {
+    const reading = L.call('%buffer-lifecycle-answer', [p, q]);
+    assert.ok(Ed.E.prompt.includes(q)); Ed.feedKey('y', true); return await reading;
+  };
+  const opt = { skip: process.platform === 'win32' };
+
+  test(`${mode}: SSH lifecycle preserves a symlink, Latin-1 bytes, line endings and access mode`, opt, async t => {
+    const root = await dir(t), data = path.join(root, 'data'), alias = path.join(root, 'link');
+    const original = Buffer.from('caf\xe9\r\n', 'latin1');
+    await writeFile(data, original); await chmod(data, 0o640); await symlink('data', alias);
+    const b = await visit(alias); b.pt = 4; Ed.insertText(b, '!');
+    await L.call('save-buffer', []);
+    assert.deepEqual(await readFile(data), Buffer.from('caf\xe9!\r\n', 'latin1'));
+    assert.equal((await lstat(data)).mode & 0o777, 0o640);
+    assert.deepEqual(await readFile(data + '~'), original); assert.ok((await lstat(alias)).isSymbolicLink());
+    await writeFile(data, Buffer.from('r\xe9vis\xe9\r\n', 'latin1'));
+    await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
+  });
+
+  test(`${mode}: a missing SSH leaf is not authority to create it through a replacement directory alias`, opt, async t => {
+    const root = await dir(t), data = path.join(root, 'directory'), alias = path.join(root, 'alias');
+    await mkdir(data); await symlink(data, alias);
+    const b = await visit(path.join(alias, 'new')); Ed.insertText(b, 'not yet saved');
+    const p = await prepare(b, 'save'), grants = trace.authorized;
+    // Both resolutions end in exactly the same absent entry; the traversed link is different.
+    await symlink(data, alias + '.new'); await rename(alias + '.new', alias);
+    await assert.rejects(async () => apply(p), /changed|alias/);
+    assert.equal(trace.authorized, grants);
+    await assert.rejects(readFile(path.join(data, 'new')), { code: 'ENOENT' });
+    assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: an identical file behind a different SSH endpoint is not the prepared destination`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'endpoint');
+    await writeFile(file, 'original'); const b = await visit(file);
+    Ed.insertText(b, 'local '); const p = await prepare(b, 'save'), grants = trace.authorized;
+    trace.server = '127.0.0.2';
+    try { await assert.rejects(async () => apply(p), /changed|route/); }
+    finally { trace.server = '127.0.0.1'; }
+    assert.equal(trace.authorized, grants); assert.equal(await readFile(file, 'utf8'), 'original');
+  });
+
+  test(`${mode}: a same-byte replacement invalidates SSH revert without discarding local edits`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'notes'), replacement = file + '.new';
+    await writeFile(file, 'original'); const b = await visit(file);
+    Ed.insertText(b, 'local '); const p = await prepare(b, 'revert');
+    const answer = await accept(p, L.call('%buffer-lifecycle-question', [p]));
+    await writeFile(replacement, 'original'); await rename(replacement, file);
+    await assert.rejects(async () => apply(p, answer), /changed|stale/);
+    assert.equal(b.text, 'local original'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: SSH overwrite consent binds the disk mode and never starts a second upload`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'review');
+    await writeFile(file, 'initial', { mode: 0o600 }); const b = await visit(file);
+    Ed.insertText(b, 'my '); await writeFile(file, 'other writer');
+    const p = await prepare(b, 'save'), q = L.call('%buffer-lifecycle-question', [p]);
+    assert.match(q, /changed on disk/);
+    const answer = await accept(p, q);
+    await chmod(file, 0o400); const writes = trace.writes, grants = trace.authorized;
+    await assert.rejects(async () => apply(p, answer), /changed|permissions/);
+    assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants);
+    assert.equal(await readFile(file, 'utf8'), 'other writer'); assert.equal(b.modified, true);
+  });
+
+  test(`${mode}: a dirty edit after SSH staging revokes authorization; a lost acknowledgement stays unknown`, opt, async t => {
+    const root = await dir(t), file = path.join(root, 'pending');
+    await writeFile(file, 'initial'); const b = await visit(file);
+    Ed.insertText(b, 'send '); const first = await prepare(b, 'save');
+    const grants = trace.authorized; trace.ready = () => { b.pt = 0; Ed.insertText(b, 'later '); };
+    try { await assert.rejects(async () => apply(first), /changed/); }
+    finally { trace.ready = undefined; }
+    assert.equal(trace.authorized, grants); assert.equal(await readFile(file, 'utf8'), 'initial');
+    const next = await prepare(b, 'save'), writes = trace.writes; trace.loseAck = true;
+    try { await assert.rejects(async () => apply(next), /outcome unknown/); }
+    finally { trace.loseAck = false; }
+    assert.equal(trace.writes, writes + 1); assert.equal(trace.authorized, grants + 1);
+    assert.equal(await readFile(file, 'utf8'), 'later send initial'); assert.equal(b.modified, true);
+  });
+}

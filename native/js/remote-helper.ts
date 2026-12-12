@@ -1,7 +1,8 @@
 /* One invocation per operation. Requests are JSON in one shell-quoted argv word; file bodies
    are raw bytes, separate from the ASCII JSON response header. No remote installation. */
 const edwinRemoteHelper = String.raw`
-import codecs, ctypes, errno, fcntl, json, os, re, secrets, select, shutil, signal, stat, subprocess, sys, time
+import codecs, ctypes, errno, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, stat, subprocess, sys, time
+from collections import deque
 from contextlib import closing, contextmanager
 
 DIR = os.O_RDONLY | os.O_DIRECTORY
@@ -90,6 +91,92 @@ def locate(path, follow=True):
 def version(path, follow=True):
     with locate(path, follow) as entry:
         return entry.token(entry.info())
+
+def file_hash(stream):
+    digest = hashlib.sha256()
+    stream.seek(0)
+    for block in iter(lambda: stream.read(1 << 20), b''):
+        digest.update(block)
+    stream.seek(0)
+    return digest.hexdigest()
+
+def path_proof(path, target):
+    # Bind every traversed directory and symlink, including links in the parent and
+    # the parent of an absent leaf. Directory ctime changes when we stage a sibling;
+    # bind its identity and access policy, not its unrelated children.
+    endpoint = os.environ.get('SSH_CONNECTION', '').split()
+    if len(endpoint) != 4:
+        raise ValueError('Cannot verify SSH server endpoint')
+    # Bind the actual server and effective account, not the ephemeral client port:
+    # platforms without connection multiplexing legitimately reconnect each request.
+    trace = [(endpoint[2:], os.uname().nodename, os.geteuid(), os.getegid(), sorted(os.getgroups()))]
+    parts = deque(path.split('/')[1:])
+    fd = os.open('/', DIR)
+    links = 0
+    try:
+        while parts:
+            name = parts.popleft()
+            if not name and parts:
+                continue
+            name = name or '.'
+            directory = os.fstat(fd)
+            access = sorted((key, value.hex()) for key, value in access_metadata(fd).items())
+            trace.append((inode(directory), directory.st_mode, directory.st_uid, directory.st_gid, access, name))
+            entry = Entry(fd, name)
+            st = entry.info()
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                links += 1
+                if links > 40:
+                    raise ValueError('Too many symbolic links')
+                link = os.readlink(name, dir_fd=fd)
+                if entry.token(st) != entry.token(entry.info()):
+                    raise ValueError('SSH file alias changed')
+                trace.append((inode(st), st.st_ctime_ns, link))
+                if link.startswith('/'):
+                    root = os.open('/', DIR)
+                    os.close(fd)
+                    fd = root
+                parts.extendleft(reversed(link.split('/')))
+            elif parts:
+                child = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            else:
+                if target.key != entry.key:
+                    raise ValueError('SSH file alias changed')
+                return hashlib.sha256(json.dumps(trace).encode('ascii')).hexdigest()
+        raise ValueError('Invalid SSH file path')
+    finally:
+        os.close(fd)
+
+def receipt(path, target, st, digest):
+    route = path_proof(path, target)
+    token = target.token(st)
+    if token != target.token(target.info()):
+        raise ValueError('SSH file changed while checking revision')
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError('Not a regular SSH file')
+    return dict(token=token, route=route, identity=json.dumps(inode(st)) if st else None, digest=digest if st else None,
+                links=st.st_nlink if st else 0,
+                readOnly=bool(st and (not st.st_mode & 0o222 or not os.access(target.name, os.W_OK, dir_fd=target.fd, effective_ids=True))))
+
+def probe(path, args):
+    match = len(args) == 3
+    with (locate_match(path, *args[:2]) if match else locate(path)) as target:
+        st = target.info()
+        if st is None:
+            if args:
+                raise ValueError('File changed before visit')
+            return receipt(path, target, None, None)
+        with target.regular() as stream:
+            opened = os.fstat(stream.fileno())
+            rev = receipt(path, target, opened, file_hash(stream))
+            if match:
+                if rev['token'] != args[2]:
+                    raise ValueError('Project match is stale; run project search again')
+            elif args:
+                check_listed(path, args[0], opened)
+            return rev
 
 def preview(path):
     try:
@@ -291,15 +378,18 @@ def authorize_write():
     if marker != b'!' or read_byte():
         raise ValueError('Unexpected data after SSH upload')
 
-def recheck_write(path, target, current, auto):
+def recheck_write(path, target, current, auto, permit, exclude):
     with locate(path, not auto) as latest:
         rev = latest.token(latest.info())
-        if rev != current:
+        if rev != current or latest.key != target.key or permit and receipt(path, latest, latest.info(), permit['digest']) != permit:
             return dict(conflict=rev)
-        if latest.key != target.key:
-            raise ValueError('SSH save target changed during upload; file not replaced')
+        if exclude is not None:
+            with locate(exclude) as source:
+                a, b = source.info(), latest.info()
+                if source.key == latest.key or a and b and inode(a) == inode(b):
+                    raise ValueError('Refusing to export to an alias of the visited SSH file; use save-buffer')
 
-def replace(path, expected, backup, auto=False):
+def replace(path, expected, backup, auto=False, permit=None, exclude=None):
     with locate(path, not auto) as target:
         before = target.info()
         if before is not None and not stat.S_ISREG(before.st_mode):
@@ -307,6 +397,11 @@ def replace(path, expected, backup, auto=False):
         current = target.token(before)
         if current != expected:
             return dict(conflict=current)
+        if permit:
+            if receipt(path, target, before, permit['digest']) != permit:
+                raise ValueError('SSH file path or permissions changed before writing')
+            if before and (before.st_nlink != 1 or permit['readOnly'] and before.st_uid != os.geteuid()):
+                raise ValueError('Cannot safely replace a linked or protected SSH file')
         with staging(target) as staged, staging_file(staged, 'data') as payload:
             upload(payload)
             payload.flush()
@@ -320,6 +415,8 @@ def replace(path, expected, backup, auto=False):
                 with target.regular() as original:
                     if target.token(os.fstat(original.fileno())) != current:
                         return dict(conflict=version(path))
+                    if permit and file_hash(original) != permit['digest']:
+                        raise ValueError('SSH file contents changed before writing')
                     preserve_access(original.fileno(), payload.fileno(), before)
                     if backup:
                         with staging_file(staged, 'backup') as saved:
@@ -331,12 +428,13 @@ def replace(path, expected, backup, auto=False):
                 os.umask(mask)
                 os.fchmod(payload.fileno(), 0o666 & ~mask)
             os.fsync(payload.fileno())
-            conflict = recheck_write(path, target, current, auto)
+            digest = file_hash(payload) if permit else None
+            conflict = recheck_write(path, target, current, auto, permit, exclude)
             if conflict is not None:
                 return conflict
             authorize_write()
             # Other writers do not honor flock. Recheck after the authorization round trip.
-            conflict = recheck_write(path, target, current, auto)
+            conflict = recheck_write(path, target, current, auto, permit, exclude)
             if conflict is not None:
                 return conflict
             if before is None:
@@ -348,12 +446,15 @@ def replace(path, expected, backup, auto=False):
             else:
                 if backup and not auto:
                     publish_backup(staged, target)
-                    conflict = recheck_write(path, target, current, auto)
+                    conflict = recheck_write(path, target, current, auto, permit, exclude)
                     if conflict is not None:
                         return conflict
                 os.replace('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd)
             os.fsync(target.fd)
-            return dict(token=target.token(os.fstat(payload.fileno())))
+            after = os.fstat(payload.fileno())
+            if permit:
+                return dict(receipt=receipt(path, target, after, digest))
+            return dict(token=target.token(after))
 
 def exclusive_rename():
     # POSIX rename() is not no-clobber. Fail closed when the remote kernel has no such primitive.
@@ -789,7 +890,7 @@ def main():
         match = len(args) == 3
         listed = len(args) == 1 and isinstance(args[0], dict)
         limit = args[0] if args and not match and not listed else None
-        if args and not match and not listed and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
+        if limit is not None and (len(args) != 1 or type(limit) is not int or not 0 < limit <= 16 * 1024 * 1024):
             raise ValueError('Invalid layout read limit')
         def location():
             return locate_match(path, *args[:2]) if match else locate(path)
@@ -799,33 +900,39 @@ def main():
             except FileNotFoundError:
                 if match or listed:
                     raise ValueError('File changed before visit')
-                reply(dict(token=None, size=0))
+                reply(dict(receipt=receipt(path, target, None, None), size=0))
                 return
             with f:
                 st = os.fstat(f.fileno())
                 if limit is not None and st.st_size > limit:
                     raise ValueError('Remote file exceeds the layout read limit')
+                if st.st_size > GREP_FILE_BYTES:
+                    raise ValueError('Remote file exceeds the 64 MiB read limit')
                 before = target.token(st)
                 if match and (before != args[2] or st.st_size > GREP_FILE_BYTES or not still_listed(location(), before)):
                     raise ValueError('Project match is stale; run project search again')
                 if listed:
                     check_listed(path, args[0], st)
-                reply(dict(token=before, size=st.st_size))
-                if limit is None and not match:
-                    shutil.copyfileobj(f, sys.stdout.buffer, 65536)
-                else:
-                    remaining = st.st_size
-                    while remaining:
-                        chunk = f.read(min(remaining, 65536))
-                        if not chunk:
-                            raise ValueError('Remote file changed while being read; try again')
-                        sys.stdout.buffer.write(chunk)
-                        remaining -= len(chunk)
-                    if f.read(1):
+                rev = receipt(path, target, st, file_hash(f))
+                reply(dict(receipt=rev, size=st.st_size))
+                sent = hashlib.sha256()
+                remaining = st.st_size
+                while remaining:
+                    chunk = f.read(min(remaining, 65536))
+                    if not chunk:
                         raise ValueError('Remote file changed while being read; try again')
+                    sent.update(chunk)
+                    sys.stdout.buffer.write(chunk)
+                    remaining -= len(chunk)
+                if f.read(1) or sent.hexdigest() != rev['digest']:
+                    raise ValueError('Remote file changed while being read; try again')
                 if target.token(os.fstat(f.fileno())) != before or not still_listed(location(), before):
                     raise ValueError('Remote file changed while being read; try again')
                 if listed: check_listed(path, args[0], os.fstat(f.fileno()))
+                if rev != receipt(path, target, os.fstat(f.fileno()), rev['digest']):
+                    raise ValueError('SSH file path changed while reading')
+    elif op == 'file-receipt':
+        reply(probe(path, args))
     elif op == 'preview':
         data, capped = preview(path)
         reply(dict(size=len(data) if data is not None else 0, capped=capped, found=data is not None))
@@ -835,8 +942,7 @@ def main():
         try:
             with locate(path) as target:
                 st = target.info()
-                reply(dict(token=target.token(st), dir=st is not None and stat.S_ISDIR(st.st_mode),
-                           identity=json.dumps(inode(st)) if st is not None else None))
+                reply(dict(token=target.token(st), dir=st is not None and stat.S_ISDIR(st.st_mode)))
         except FileNotFoundError:
             reply(dict(token=None, dir=False))
     elif op in ('list-index', 'list-rows'):
@@ -860,7 +966,11 @@ def main():
         finally:
             os.close(fd)
     elif op == 'write':
-        reply(replace(path, *args))
+        if (len(args) not in (3, 4) or not isinstance(args[2], dict) or
+                set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly'} or args[0] != args[2]['token']):
+            raise ValueError('Missing or inconsistent SSH write receipt')
+        reply(replace(path, args[0], args[1], permit=args[2],
+                      exclude=args[3] if len(args) == 4 else None))
     elif op == 'auto-save':
         result = replace(path, args[0], False, auto=True)
         if 'conflict' in result:

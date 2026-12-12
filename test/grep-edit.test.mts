@@ -15,6 +15,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc, ProcHandler } from './fake-proc.mts';
+import { checkedLocalFiles } from './checked-local-files.mts';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-grep-edit-')));
 const T = path.join(root, 'tree');
@@ -208,14 +209,17 @@ test('without a changed stamp, a row whose line no longer holds what rg found re
   } finally { stampFor = null; await keys('C-c C-k'); }
 });
 
-test('a buffer visiting the file with unsaved changes refuses it; an unmodified one takes the new text', async () => {
+test('a buffer visiting the file with unsaved changes refuses it; an unmodified one takes the new text', async t => {
   tree();
+  const { readWithRevision, writeChecked, diskState, stamp } = checkedLocalFiles(T, EdFileCodec);
+  host.files = { ...files, readWithRevision, writeChecked, diskState, stamp };
+  t.after(() => { host.files = files; });
   const beta = L.call('find-file', [at('src/beta.rs')]), alpha = L.call('find-file', [at('alpha.txt')]);
   try {
   beta.pt = 0; Ed.insertText(beta, '// mine\n');
   assert.equal(beta.modified, true);
   Ed.setWindowBuffer(alpha);
-  await keys('i x ESC'); L.call('save-buffer', []);
+  await keys('i x ESC'); await L.call('save-buffer', []);
   const before = 'xfirst line\nold needle one\nmiddle\nold needle two\nlast\n';
   const after = 'xfirst line\nA\nmiddle\nold needle two\nlast\n';
   assert.equal(alpha.text, before); assert.equal(alpha.modified, false);
@@ -240,11 +244,16 @@ test('a buffer visiting the file with unsaved changes refuses it; an unmodified 
   assert.equal(alpha.text, after);
   assert.equal(alpha.modified, false, 'redo returns to the saved node');
   await keys('C-c C-k');
-  /* Its stamp is the write's: saving it does not ask about a change on disk. */
-  E.current = alpha; alpha.pt = 0; Ed.insertText(alpha, 'y'); L.call('save-buffer', []);
+  // The legacy grep writer reports a stamp, not a checked publication receipt.
+  // It cannot silently authorize a later overwrite by the lifecycle writer.
+  Ed.setWindowBuffer(alpha); alpha.pt = 0; Ed.insertText(alpha, 'y');
+  await keys('<cmd:save-buffer>');
+  assert.match(E.prompt ?? '', /verified disk baseline/);
+  assert.equal(bytes('alpha.txt'), after);
+  Ed.feedKey('y', true); await Ed.whenIdle();
   assert.match(E.echo, /^Wrote /);
   assert.equal(bytes('alpha.txt'), 'y' + after);
-  } finally { for (const b of [alpha, beta]) { b.modified = false; L.call('kill-buffer', [b]); } }
+  } finally { for (const b of [alpha, beta]) Ed.closeServerBuffer(b); }
 });
 
 test('lines added refuse the whole write; a changed prefix refuses its file; a changed line that is no row is put back', async () => {

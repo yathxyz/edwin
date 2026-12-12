@@ -176,6 +176,7 @@ export class SBuf {
   conflictDisk?: DiskFormat; // only the observed, reported three-way merge conflict
   diskNotice = 0; // also distinguishes two reported deletions separated by a reappearance
   readonly saveReviews = new WeakMap<EditorFrame, SaveReview>();
+  readonly revertReviews = new WeakMap<EditorFrame, SaveReview & { coding?: EdFileCoding }>();
   saveNeedsRevert = false;
   private fileOp = Promise.resolve<unknown>(undefined);
   declare clients: Set<Client>; declare autosave: NodeJS.Timeout | null; declare lastOpen: number;
@@ -351,21 +352,20 @@ export class Buffers {
       if (dirtyFaces.has(sb) || (sb.ed.textFaceTick && entry.seq === null)) queueFaces(sb);
     });
     this.on('killed', sb => dirtyFaces.delete(sb));
-    /* Edwin's own kill-buffer must reach us: wrap it so a Scheme (kill-buffer) kills everywhere (R6.3). */
-    const L = (globalThis as unknown as { L: Lisp }).L;
-    const orig = L.get('kill-buffer');
-    const self = this;
-    const wrapped = function killBuffer(args: SchemeValue[]): SchemeValue {
-      const b = args.length && args[0] !== false && args[0] !== undefined ? Ed.toBuffer(args[0]) : Ed.E.current;
-      const sb = self.ofEd(b);
-      sb?.checkJournal();
-      if (sb && self.hooks.beforeKill) self.hooks.beforeKill(sb);
-      const r = orig(args);
-      if (sb && !Ed.E.buffers.includes(b)) self.forget(sb);
-      return r;
+    // Close plans, including direct Scheme calls, pass through this boundary after
+    // their kill hooks. A user redefinition of kill-buffer cannot bypass journal checks.
+    const before = Ed.hooks.beforeBufferKill, killed = Ed.hooks.bufferKilled;
+    Ed.hooks.fileBufferDirty = (b: EdBuffer) => this.ofEd(b)?.modified;
+    Ed.hooks.beforeBufferKill = (b: EdBuffer) => {
+      before?.(b);
+      const sb = this.ofEd(b);
+      if (sb) { sb.checkJournal(); this.hooks.beforeKill?.(sb); }
     };
-    Object.assign(wrapped, { procName: orig.procName, doc: orig.doc, interactive: orig.interactive, arity: orig.arity, rest: orig.rest, optional: orig.optional, params: orig.params, props: orig.props });
-    L.set('kill-buffer', wrapped);
+    Ed.hooks.bufferKilled = (b: EdBuffer) => {
+      const sb = this.ofEd(b);
+      if (sb) this.forget(sb);
+      killed?.(b);
+    };
   }
   all(): SBuf[] { return [...this.byJid.values()]; }
   /* The loaded buffer ID names, or the one it was renamed to (an edit, sel or close sent before the client
@@ -610,9 +610,10 @@ export class Buffers {
   create({ id, jid, name, file, text, fileState, special = false }: CreateInit): SBuf {
     const Ed = this.Ed;
     let ed = special ? Ed.getBuffer(name) : null;
+    const fresh = !ed;
     if (!ed) {
-      const uniq = Ed.getBuffer(name) ? (globalThis as unknown as { L: Lisp }).L.call('generate-new-buffer-name', [name]) : name;
-      ed = Ed.getBufferCreate(uniq);
+      ed = Ed.newFileBuffer(name);
+      Ed.registerBuffer(ed);
       ed.file = file; ed.mode = Ed.modeFor(file ? path.basename(file) : name);
       if (file) ed.fileFormat = (fileState ??= newFileState()).disk.format;
       Ed.withOrigin('disk', () => { ed.text = text; });
@@ -628,6 +629,7 @@ export class Buffers {
     sb.savedText = text; sb.savedHash = sha256(text);
     this.byId.set(id, sb); this.byJid.set(jid, sb);
     this.byEd.set(ed, sb);
+    if (fresh && Ed.E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     this.emit('created', sb);
     return sb;
   }
@@ -1129,6 +1131,34 @@ export class Buffers {
       return this.checkpointSave(sb, sb.saveCheckpoint = { file, text, state, staged: false });
     });
   }
+  prepareRevert(sb: SBuf, frame: EditorFrame, grant: SourceGrant, target: Omit<ProjectedSave, 'client'>, coding?: EdFileCoding) {
+    return sb.runFileOp(async () => {
+      const { file, base, incarnation, buf } = target, state = sb.fileState, readOnly = sb.readOnly, saved = sb.savedVer;
+      const check = () => {
+        this.checkGrant(sb, grant);
+        const path = this.auth.parseId(file);
+        if (frame.closed || frame.client !== grant.client || sb.id !== buf || sb.file !== file || sb.incarnation !== incarnation ||
+            sb.ver !== base || sb.savedVer !== saved || sb.fileState !== state || sb.readOnly !== readOnly ||
+            sb.hold || sb.history.entries.get(base)?.pending || path.kind !== 'file' || path.real !== file)
+          throw new ProtoError('stale_base', `${file}: revert target changed`);
+      };
+      check();
+      const { disk } = this.readVisited(file, coding, state?.disk);
+      if (!disk.revision?.entry || !disk.revision.content || !state?.disk.revision || state.disk.revision.parent !== disk.revision.parent)
+        throw new ProtoError('refused_path', `${file}: cannot verify the visited file and parent directory`);
+      const permit = randomId();
+      sb.revertReviews.set(frame, { coding, disk, permit, check });
+      return { permit, dirty: sb.modified };
+    });
+  }
+  commitRevert(sb: SBuf, frame: EditorFrame, grant: SourceGrant, permit: string, coding?: EdFileCoding) {
+    const review = sb.revertReviews.get(frame);
+    if (!review || permit !== review.permit) throw new ProtoError('stale_base', 'No current revert receipt from this frame');
+    sb.revertReviews.delete(frame);
+    if (coding !== review.coding) throw new ProtoError('stale_base', 'Revert coding does not match the reviewed operation');
+    review.check();
+    return this.revert(sb, review.coding, grant, review);
+  }
   /* Reload the file as one batch by disk (R6.23). A coding override decodes the bytes again, never
      transcodes the text in the buffer or writes the original. */
   revert(sb: SBuf, coding?: EdFileCoding, grant?: SourceGrant, review?: SaveReview): Promise<{ buf: string; ver: number; saved: true }> {
@@ -1148,7 +1178,6 @@ export class Buffers {
       try { r = this.readVisited(sb.file, coding, sb.saveCheckpoint?.state.disk ?? sb.fileState!.disk); }
       catch (e) { throw new ProtoError(e.code || 'refused_path', e.message); }
       if (review && JSON.stringify(review.disk.revision) !== JSON.stringify(r.disk.revision)) {
-        this.watcher.check(sb, true);
         throw new ProtoError('stale_base', `${sb.file}: changed on disk since review; not reverted`);
       }
       await this.takeDisk(sb, r, r.text, sha256(r.text), undefined, true);
@@ -1484,8 +1513,7 @@ export class Buffers {
   /* ---------- kill (R6.3) ---------- */
   kill(sb: SBuf): void {
     sb.checkJournal();
-    const L = (globalThis as unknown as { L: Lisp }).L;
-    if (this.Ed.E.buffers.includes(sb.ed)) L.call('kill-buffer', [sb.ed]);
+    if (this.Ed.bufferLive(sb.ed)) this.Ed.closeServerBuffer(sb.ed);
     else { if (this.hooks.beforeKill) this.hooks.beforeKill(sb); this.forget(sb); }
   }
   /* The Edwin buffer is gone: tell the clients, drop the journal. */

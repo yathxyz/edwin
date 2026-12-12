@@ -77,6 +77,19 @@ class Buffer {
   private _mode: string;
   private _evilState: EdEvilState | undefined;
   private point = 0;
+  private dirty = false;
+  dirtyGeneration = 0;
+  private label = '';
+  private path: string | null = null;
+  private baseline?: EdBuffer['disk'];
+  get name() { return this.label; }
+  set name(next: string) { reindex(this, byLabel, this.label, next); this.label = next; }
+  get file() { return this.path; }
+  set file(next: string | null) { reindex(this, byPath, this.path, next); this.path = next; }
+  get disk() { return this.baseline; }
+  set disk(next: EdBuffer['disk']) { reindex(this, byLocation, this.baseline?.revision?.parent, next?.revision?.parent); this.baseline = next; }
+  get modified() { return this.dirty; }
+  set modified(value: boolean) { if (value !== this.dirty) { this.dirty = value; this.dirtyGeneration++; } }
   get pt() { return this.point; }
   set pt(p: number) { checkedTransaction?.coordinates(this); this.point = p; }
   keyModeVersion = 0;
@@ -200,12 +213,40 @@ const isLisp = (b: EdBuffer) => lispDialect(b) !== null;
 // The list supplies MRU order; membership must not depend on scanning it.
 const bufferOrder: EdBuffer[] = [], liveBuffers = new Set<EdBuffer>();
 const bufferLive = (b: EdBuffer) => liveBuffers.has(b);
-function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); }
+type Owners = Map<string, Set<EdBuffer>>;
+const byLabel: Owners = new Map(), byPath: Owners = new Map(), byLocation: Owners = new Map();
+function reindex(b: EdBuffer, index: Owners, before?: string | null, after?: string | null) {
+  if (before === after || !bufferLive(b)) return;
+  if (before != null) {
+    const old = index.get(before);
+    if (old?.delete(b) && !old.size) index.delete(before);
+  }
+  if (after != null) {
+    let group = index.get(after); if (!group) index.set(after, group = new Set());
+    group.add(b);
+  }
+}
+function membership(b: EdBuffer, add: boolean) {
+  const member = (index: Owners, key?: string | null) => reindex(b, index, add ? null : key, add ? key : null);
+  member(byLabel, b.name); member(byPath, b.file); member(byLocation, b.disk?.revision?.parent);
+}
+function bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string) {
+  const match = (group?: Set<EdBuffer>) => {
+    if (group) for (const b of group) if (b !== except && !!b.shared === shared) return b;
+    return null;
+  };
+  return match(byPath.get(path)) ?? (diskLocation ? match(byLocation.get(diskLocation)) : null);
+}
+function registerBuffer(b: EdBuffer) { bufferOrder.push(b); liveBuffers.add(b); membership(b, true); }
 function unregisterBuffer(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot kill a buffer inside a checked change hook');
+  membership(b, false);
   if (liveBuffers.delete(b)) bufferOrder.splice(bufferOrder.indexOf(b), 1);
 }
-function resetBuffers(next: EdBuffer[]) { bufferOrder.length = 0; liveBuffers.clear(); for (const b of next) registerBuffer(b); }
+function resetBuffers(next: EdBuffer[]) {
+  bufferOrder.length = 0; liveBuffers.clear(); byLabel.clear(); byPath.clear(); byLocation.clear();
+  for (const b of next) registerBuffer(b);
+}
 
 /* E.headless: no page to draw on (edwind, tests), as the host says. Redisplay and the browser wiring are
    then skipped, and everything else runs as in the page. */
@@ -228,7 +269,12 @@ function yankState(b = E.current): EdYankState { return privateYanks.get(b) ?? E
 /* The minibuffer, the echo area and the window tree are per frame (R9.2): E.minibuf, E.mini, E.echo,
    E.root, E.sel and the rest are accessors onto the selected frame (below, after Window). */
 
-function getBuffer(name: string) { return E.buffers.find(b => b.name === name) || null; }
+function getBuffer(name: string) {
+  const owners = byLabel.get(name);
+  if (!owners) return null;
+  // Only legacy duplicate labels need the old MRU tie-break.
+  return owners.size === 1 ? owners.values().next().value! : E.buffers.find(b => b.name === name) ?? null;
+}
 function getBufferCreate(name: string) {
   let b = getBuffer(name);
   if (!b) { b = new Buffer(name); registerBuffer(b); if (E.booted) runHookSafely('buffer-list-update-hook', []); }
@@ -3213,12 +3259,12 @@ function backupSource(b: EdBuffer): CheckedSource {
   // Appends need only a length checkpoint unless hard trimming evicts the prefix.
   let log: EdLogEntry[] | undefined;
   const preserveLog = () => { log ??= b.log.slice(0, length); };
-  const { folds, _ownerFolds, _foldVer, _foldPre } = b;
+  const { dirtyGeneration, folds, _ownerFolds, _foldVer, _foldPre } = b;
   const rollback = () => {
     if (log) { b.log.length = 0; b.log.push(...log); }
     else b.log.length = length;
     (b as Buffer)._logUnits = units;
-    b.ver = before.ver; b.modified = before.modified;
+    b.ver = before.ver; b.modified = before.modified; b.dirtyGeneration = dirtyGeneration;
     Object.assign(b, { folds, _ownerFolds, _foldVer, _foldPre });
     invalidateExcerptSyntax(b);
   };
@@ -5416,7 +5462,9 @@ async function yieldCommand() {
 const commandInterrupted = () => new SchemeError('command-interrupted', 'Scheme command interrupted', []);
 // Consume the key only when the runner is about to throw it into the command.
 function takeCommandInterrupt(state: SchemeThreadState) {
-  return !state.inCommandQuitCleanup && takeQueuedQuit(state.viewFrame) ? commandInterrupted() : undefined;
+  if (state.inCommandQuitCleanup || !takeQueuedQuit(state.viewFrame)) return;
+  globalThis.Ed.cancelLifecycleTask?.(state);
+  return commandInterrupted();
 }
 async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadState, input?: InputTarget) {
   if (state.inCommandQuitCleanup) return pending;
@@ -5428,6 +5476,7 @@ async function waitForCommand(pending: Promise<unknown>, state: SchemeThreadStat
     // Recursive readers own input, including C-g, while their prompt is open.
     if (interrupted || !acceptsQuit()) return false;
     interrupted = true;
+    globalThis.Ed.cancelLifecycleTask?.(state);
     hooks.cancelFileNameStart?.(owner);
     reject(commandInterrupted());
     return true;
@@ -5953,16 +6002,21 @@ async function specArgs(spec: string, typed?: (text: string) => void) {
 }
 /* Only Scheme command bodies/specs need slices. In particular don't turn a primitive
    command's synchronous return into a generator or make all commands blocking-I/O contexts. */
-function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean) {
-  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait);
+function commandProcedure(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, lifecycle?: EdLifecycleIssue) {
+  if (canWait || L.S.mode === 'gen' && (f.scope || f.slicesCalls)) return runCooperativeCommand(f, args, canWait, undefined, lifecycle);
+  if (lifecycle) {
+    const leave = lifecycle.bind(L.S.threadState!);
+    try { return L.callProc(f, args); } finally { leave(); }
+  }
   if (!inBufferEditPlan() || ownsEditReplay()) return L.callProc(f, args);
   const { threads } = editReplay!, thread = L.S.threadState!;
   threads.add(thread);
   try { return L.callProc(f, args); } finally { threads.delete(thread); }
 }
-async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background'): Promise<SchemeValue> {
+async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], canWait: boolean, owner?: 'background', lifecycle?: EdLifecycleIssue): Promise<SchemeValue> {
   const S = L.S, state = new S.ThreadState(L.cmdName(f)), gen = S.applyG(f, args);
   state.canSuspend = canWait;
+  lifecycle?.bind(state); // private thread; never reused by a subsequent command
   state.slicesOnly = !canWait;
   let value: unknown, rejected = false;
   // Avoid a timer turn in ordinary commands. Once a command is long enough to
@@ -5971,7 +6025,8 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
   // An idle read owns its document lease, not the command that happened to be
   // waiting when its timer fired. Never lend it that command's replay authority.
   const target = !owner && inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
-  const check = owner ? null : pendingFenceInput(), input = owner ? undefined : commandInput;
+  let check = owner ? null : pendingFenceInput();
+  const input = owner ? undefined : commandInput;
   const replay = !owner && inBufferEditPlan() ? editReplay : undefined;
   replay?.threads.add(state);
   let resumed = false, inputFailure: unknown;
@@ -5985,7 +6040,9 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
       if (!resumed) throw error;
       // Unwind the suspended Scheme reader before denying the command. The
       // cancellation still reaches the caller even if Scheme catches it.
-      value = inputFailure = error;
+      globalThis.Ed.cancelLifecycleTask?.(state);
+      // Preserve the owner's actual refusal (including partially completed list saves).
+      value = inputFailure = rejected && lifecycle?.savingProjection ? value : error;
       rejected = true;
     }
     resumed = true;
@@ -6019,8 +6076,20 @@ async function runCooperativeCommand(f: SchemeProcedure, args: SchemeValue[], ca
         rejected = true;
         continue;
       }
-      try { value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false; }
-      catch (error) { value = error; rejected = true; }
+      // A checked whole-source save can legitimately advance the displayed projection.
+      // Only its own commit renews the lease, and only on the same live occurrence.
+      const projection = lifecycle?.savingProjection && step.value.what === 'buffer-lifecycle-commit!' ? E.current : undefined;
+      const window = projection && captureListWindow(projection), point = projection?.pt,
+        occurrence = projection?.excerptList && listOccurrence(projection)?.id, excerpt = projection?.excerpt;
+      try {
+        value = await (owner ? step.value.promise : waitForCommand(step.value.promise, state, input)); rejected = false;
+        if (projection && window?.() && E.current === projection && point === projection.pt && excerpt === projection.excerpt &&
+            (!projection.excerptList || listOccurrence(projection)?.id === occurrence)) check = pendingFenceInput();
+      }
+      catch (error) {
+        if (L.isQuit(error)) globalThis.Ed.cancelLifecycleTask?.(state);
+        value = error; rejected = true;
+      }
     } else signal('error', 'Unexpected suspension in a cooperative command');
   }
 }
@@ -6037,15 +6106,19 @@ async function callInteractively(cmd: SchemeValue) {
   const keysOnly = !!policy && policy === intern('key-snapshot');
   const input = keysOnly ? captureKeyOrigin() : policy || listSearch ?
     captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
-  if (!input && !previous) return invokeInteractive(cmd, f);
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true);
+  if (!input && !previous) {
+    const r = invokeInteractive(cmd, f, input, lifecycle);
+    return lifecycle?.end ? r.finally(lifecycle.end) : r;
+  }
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   const previousKeys = keyInput;
   if (keysOnly) keyInput = bothInputs(keyInput, input);
   commandInput = keysOnly ? undefined : input ?? (inBufferEditPlan() || motion ? previous : undefined);
-  try { return await invokeInteractive(cmd, f, input); }
-  finally { commandInput = previous; keyInput = previousKeys; }
+  try { return await invokeInteractive(cmd, f, input, lifecycle); }
+  finally { commandInput = previous; keyInput = previousKeys; lifecycle?.end?.(); }
 }
-async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget) {
+async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue) {
   const target = inlineRunning && inlineRunning.view === E.current ? inlineRunning : null;
   const listCheck = E.current.excerptList && pendingFenceInput();
   const occurrence = !target && E.current.excerpt && excerptCommands.get(E.current);
@@ -6063,7 +6136,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
-      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait);
+      spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
     if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
@@ -6080,8 +6153,11 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   }
   /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
      came to is said after it. Null, at once, for every other command. */
-  const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args) : null;
+  lifecycle?.doneReading();
+  lifecycle?.check();
+  const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args, lifecycle?.formatting) : null;
   const said = fos ? await fos : null;
+  if (fos) lifecycle?.check();
   if (localAi && (E.frame !== initiatingFrame || !initiatingFrame || !E.frames.includes(initiatingFrame)))
     signal('quit', 'The calling editor frame closed or changed');
   listCheck?.();
@@ -6089,7 +6165,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (choosing) checkInlineTarget(choosing);
   requireInputTarget(input);
   L.resetOps();
-  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait);
+  const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
   return v;
@@ -6111,17 +6187,21 @@ type LocalHistory = {
   tree: UndoTree<LocalEdge> | null; ver: number; typeRun: number;
   saved: number | null; savedVer: number;
 };
+function emptyHistory(ver: number, savedVer: number): LocalHistory {
+  return { tree: null, ver, typeRun: 0, saved: null, savedVer };
+}
 const SELF_INSERT_LIMIT = 20;
 function clearUndo(b: EdBuffer) {
   checkedTransaction?.refuse('Cannot clear undo history inside a checked change hook');
   if (b.excerpt || b.excerptList) return;
   b.pendingUndo = null;
-  (b as Buffer)._history = { tree: null, ver: b.ver, typeRun: 0, saved: null, savedVer: -1 };
+  // Forget undo branches, not the owning store's acceptance of these exact bytes.
+  (b as Buffer)._history = emptyHistory(b.ver, atSavedRevision(b) ? b.ver : -1);
 }
 function historyAt(b: Buffer, base: EdSnap) {
   let h = b._history;
   if (!h || h.ver !== base.ver) {
-    h = b._history = { tree: null, ver: base.ver, typeRun: 0, saved: null, savedVer: h?.savedVer ?? -1 };
+    h = b._history = emptyHistory(base.ver, h?.savedVer ?? -1);
   }
   h.tree ??= new EdUndoTree<LocalEdge>({ mark: base.mark, modified: base.modified, ops: null, initialVersion: base.ver }, e => {
     e.ops = null; e.cursors = undefined; e.link = undefined;
@@ -6757,8 +6837,7 @@ function publishCheckedSource(b: EdBuffer, ops: EdAppliedOp[], pre: number, oldE
 function markSaved(b: EdBuffer) {
   if (b.excerpt || b.excerptList) return;
   b.modified = false;
-  const h = (b as Buffer)._history;
-  if (!h) return;
+  const h = (b as Buffer)._history ??= emptyHistory(b.ver, b.ver);
   h.savedVer = b.ver;
   if (h.ver === b.ver && h.tree) h.saved = h.tree.current.id;
 }
@@ -7009,12 +7088,14 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   const singleSave = b.excerptList && E.thisCommand === intern('save-source-at-point');
   const saveOrigin = singleSave && listLease(b, false);
   const endWriteCommand = hooks.beginWorkspaceCommand?.();
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(def, false);
   E.running++;
   try {
     restoreRowGoal = hooks.resetRowGoal?.(def, b);
     if (hooks.preCommand) hooks.preCommand(def, b);
     try { L.resetOps(); L.runHook('pre-command-hook'); }
     catch (e) { if (excerpt) excerpt.failed = true; if (list) list.failed = true; reportError(e); }
+    lifecycle?.check();
     if (saveOrigin && !saveOrigin()) signal('user-error', 'The save occurrence changed before the command began');
     if (commandGeneration !== selectionGeneration || b !== E.current) checkOutputOrigin(def);
     layout = windowLayout();
@@ -7109,6 +7190,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
     if (list && !outerList) listCommands.delete(b);
     replayRecipe = outerRecipe;
     endWriteCommand?.();
+    lifecycle?.end?.();
     if (!E.running && deferredCommands.length) wakeUp(); // also covers a host invoking runCommand directly
   }
 }
@@ -8783,7 +8865,7 @@ globalThis.Ed = {
   applyBackgroundEdit, applyBackgroundEdits,
   resetLocalText, installDiskFile, fileNotice,
   localized, localize, makeLocal, setLocal, killLocal, localValue, defaultValue, setDefault, minorModes, minorOn, modeParents, modeChain, lighters, LEX_SOURCE, Store, Buffer, Keymap, PREFIX, C, SENTINEL, getBuffer, getBufferCreate, toBuffer, setWindowBuffer, otherBuffer, checkRO,
-  bufferLive, registerBuffer, unregisterBuffer, resetBuffers,
+  bufferLive, bufferAtFile, registerBuffer, unregisterBuffer, resetBuffers,
   physicalContentEnd, textChanges, changedRows,
   makeFenceExcerpt, releaseExcerpt, releaseBufferReferences, excerptBounds, excerptPoint, excerptSourcePoint, fenceBodyContainsPoint, syncExcerpt, checkExcerptSave,
   makeExcerptList, makeTanglePreview, tangleOrigin, excerptSourceToken,

@@ -229,34 +229,33 @@ test('interactive local file reads keep ordinary keys live and cannot replace a 
 test('an asynchronous explicit coding applies only to the disk revision that was read', async () => {
   const fs = host.files as typeof host.files & {
     readForVisit?: ReadForVisit;
-    readDisk?: (name: string, coding?: Coding, known?: ReadCoding) => (Snapshot['format'] & { text: string; revision: string }) | null;
+    diskState?: () => EdDiskFileRevision;
   };
   const name = 'offloaded-coded-visit.txt', revision = 'coded-visit:1';
   const latin = { ...format, encoding: 'latin-1', bom: false } as const;
   let seen: ReadCoding | undefined;
-  fs.readForVisit = async (path, _register, coding) => {
+  const receipt = (revision: string): EdDiskFileRevision => ({ kind: 'file', identity: name, location: name, parent: 'work',
+    links: 1, permissions: '644', stamp: revision, content: revision });
+  fs.diskState = () => receipt('coded-visit:2');
+  fs.readForVisit = async (path, _register, coding, known) => {
     assert.equal(path, resolve(name));
-    assert.equal(coding, 'latin-1');
-    return { rope: new Rope('café\n'), format: latin, revision };
-  };
-  fs.readDisk = (path, coding, known) => {
-    assert.equal(path, resolve(name));
+    if (coding === 'latin-1') return { rope: new Rope('café\n'), format: latin, revision, diskRevision: receipt(revision) };
     assert.equal(coding, undefined);
     seen = known;
-    return { ...format, text: 'changed\n', revision: 'coded-visit:2' };
+    return { rope: new Rope('changed\n'), format, revision: 'coded-visit:2', diskRevision: fs.diskState!() };
   };
   try {
     const b = await Ed.openLocalFile(name, true, undefined, false, 'latin-1');
     assert.deepEqual(b.fileFormat, latin);
-    L.call('revert-buffer', []);
+    await L.call('revert-buffer', []);
     assert.deepEqual(seen, { coding: 'latin-1', revision });
     assert.equal(b.text, 'changed\n');
     assert.deepEqual(b.fileFormat, format);
-    L.call('revert-buffer', []);
+    await L.call('revert-buffer', []);
     assert.equal(seen, undefined);
   } finally {
     delete fs.readForVisit;
-    delete fs.readDisk;
+    delete fs.diskState;
   }
 });
 

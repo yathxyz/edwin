@@ -266,10 +266,10 @@ test('normal Evil and Emacs quit protect a draft in a closed tab', async t => {
 
   ev('(evil-emacs-state)');
   await keys('C-x C-c');
-  assert.match(E.mini.prompt, /Modified buffers exist; exit anyway/);
-  await type('no'); await keys('RET');
+  assert.ok(E.prompt?.includes(`Exit and discard unsaved changes in ${draft.name}`), E.prompt);
+  await type('n');
   assert.deepEqual(exits, []);
-  await keys('C-x C-c'); await type('yes'); await keys('RET');
+  await keys('C-x C-c'); await type('y');
   assert.deepEqual(exits, [0]);
 });
 
@@ -343,7 +343,7 @@ test('grep preview and jump use the actual buffer mirror version scanned by the 
     L.set('project-root', root);
     Ed.Store.del(fresh.file); Ed.Store.del(stale.file);
     frame.destroy();
-    for (const b of [origin, fresh, stale]) call('kill-buffer', b);
+    for (const b of [origin, fresh, stale]) Ed.closeServerBuffer(b);
   });
 
   await keys('SPC p g'); await type('mirror needle'); Ed.feedKey('RET');
@@ -378,7 +378,7 @@ test('a layout prefers the dirty live local file after it was removed from disk'
   const file = 'unlinked-live.txt';
   Ed.Store.set(file, 'disk version');
   const b = await Ed.visit(file);
-  t.after(() => { frame.destroy(); call('kill-buffer', b); });
+  t.after(() => { frame.destroy(); Ed.closeServerBuffer(b); });
   await call('layout-save', 'dirty-unlinked');
   b.pt = 0; Ed.insertText(b, 'unsaved ');
   Ed.Store.del(file);

@@ -990,7 +990,12 @@ D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.'
   const b = cur(); if (b.excerptList) return signal('user-error', 'An excerpt list has no saved revision; visit the source');
   b.modified = truthy(f); return f;
 });
-D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
+function freshName(name: string) {
+  let k = 1, s = name; while (Ed.getBuffer(s)) s = `${name}<${++k}>`; return s;
+}
+D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => freshName(str(n)));
+// No Scheme callback between validating a file receipt and creating its buffer.
+Ed.newFileBuffer = label => new Ed.Buffer(freshName(label));
 Ed.freshBuffer = name => {
   const candidate = L.call('generate-new-buffer-name', [name]);
   if (typeof candidate !== 'string' || Ed.getBuffer(candidate) || (candidate !== name &&
@@ -998,25 +1003,34 @@ Ed.freshBuffer = name => {
     return signal('user-error', `Not a fresh buffer name for ${name}`);
   return new Ed.Buffer(candidate);
 };
-CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
-  const b = Ed.toBuffer(n === undefined ? false : n);
+function checkClose(b: EdBuffer) {
+  if (b.saving) signal('user-error', `${b.name}: ${b.brainBody || b.brainNote ? 'Brain ' : ''}save in progress; not killing buffer`);
+  if ((b.brainBody || b.brainNote) && Ed.lifecycleDirty(b)) signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
+}
+const closing = new WeakSet<EdBuffer>();
+function closeBuffer(b: EdBuffer, check: () => void) {
   if (b.minibuf) return false;
-  if (b.brainBody || b.brainNote) {
-    if (b.saving) return signal('user-error', `${b.name}: Brain save in progress; not killing buffer`);
-    if (b.modified) return signal('user-error', `${b.name}: unsaved Brain draft; not killing buffer`);
-  }
-  if (Ed.bufferLive(b)) {
-    const save = E.current; E.current = b;
-    try { Ed.runHookSafely('kill-buffer-hook', []); } finally { E.current = save; }
+  checkClose(b);
+  if (closing.has(b)) return signal('user-error', `${b.name}: already running its kill hooks`);
+  closing.add(b);
+  try {
+    const saved = E.current;
+    E.current = b;
+    try { Ed.runHookSafely('kill-buffer-hook', []); }
+    finally { if (E.current === b) E.current = saved; }
+    check();
+    checkClose(b);
+    Ed.hooks.beforeBufferKill?.(b);
+    check();
     const windows = Ed.windowList();
     if (windows.length > 1 && windows.some(w => w.buffer === b && w.popup)) Ed.saveWinConfig();
     Ed.unregisterBuffer(b);
-    bareGoals.delete(b);
-    Ed.releaseBufferReferences(b);
-    Ed.jobs.cancelOwner(b);
-    Ed.syntax?.retire(b);
-    Ed.hooks.bufferKilled?.(b);
-  }
+  } finally { closing.delete(b); }
+  bareGoals.delete(b);
+  Ed.releaseBufferReferences(b);
+  Ed.jobs.cancelOwner(b);
+  Ed.syntax?.retire(b);
+  Ed.hooks.bufferKilled?.(b);
   if (!E.buffers.length) Ed.getBufferCreate('*scratch*');
   if (b.shared && Ed.hooks.killShared) Ed.hooks.killShared(b);
   const here = Ed.windowList();
@@ -1035,10 +1049,92 @@ CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffe
   if (E.current === b) E.current = E.mini ? E.minibuf : E.win!;
   Ed.runHookSafely('buffer-list-update-hook', []);
   return T;
-});
-CMD('rename-buffer', 'sRename buffer (to new name): ', 'NEWNAME', 'Change the current buffer’s name.', ([n]) => {
-  if (Ed.getBuffer(str(n))) signal('error', `Buffer name ‘${n}’ is in use`); cur().name = n as string; return n;
-});
+}
+// The daemon's explicit kill RPC already resolved an incarnation. Do not look up
+// a Scheme command (or a name) again. It runs the same cleanup and journal guards.
+Ed.closeServerBuffer = b => {
+  const { ver, dirtyGeneration, file, name, readOnly } = b;
+  const check = () => {
+    if (!Ed.bufferLive(b) || b.ver !== ver || b.dirtyGeneration !== dirtyGeneration ||
+        b.file !== file || b.name !== name || b.readOnly !== readOnly)
+      signal('user-error', `${name}: buffer changed during close`);
+  };
+  check(); closeBuffer(b, check);
+};
+// Scheme can change the displayed modified flag, not the owning store's savepoint.
+Ed.lifecycleDirty = b => {
+  if (b.modified || b.fileCodingVersion !== undefined) return true;
+  if (b.brainNote || b.brainBody)
+    return (b.brainNote?.id === null && !b.brainNote.journal) || !Ed.atSavedRevision(b);
+  if (!b.file) return false;
+  return Ed.hooks.fileBufferDirty?.(b) ?? (b.shared
+    ? b.meta?.modified !== false || !!b.inflight || !!b.queue?.length || b.sync?.replicaVer !== b.ver
+    : !Ed.atSavedRevision(b));
+};
+Ed.lifecycleOps.close = (b, options, ctx) => {
+  if (options !== false) return signal('wrong-type-argument', 'close expects #f');
+  checkClose(b);
+  const file = b.file, dirty = !!file && Ed.lifecycleDirty(b);
+  const ask = dirty || ctx.interactive && b !== ctx.origin;
+  const question = ask ? `Kill buffer “${Stack.displayPath(b.name)}”${file ? ` visiting “${Stack.displayPath(file)}”` : ''}${dirty ? ' and discard its unsaved changes' : ''}?` : undefined;
+  return { question, commit: () => closeBuffer(b, () => {
+    ctx.check();
+    if (file && Ed.lifecycleDirty(b) !== dirty) signal('user-error', 'The reviewed savepoint changed');
+  }) };
+};
+Ed.lifecycleOps.rename = (b, options, ctx) => {
+  const label = b.name;
+  if ((ctx.command === 'rename-buffer' && typeof options !== 'string') ||
+      (ctx.command === 'rename-visited-file' && typeof options === 'string'))
+    return signal('user-error', 'Rename operation does not match the command');
+  if (typeof options === 'string') {
+    const check = () => {
+      if (b.name !== label) signal('user-error', 'The buffer to rename changed');
+      if (Ed.getBuffer(options)) signal('error', `Buffer name ‘${options}’ is in use`);
+    };
+    check();
+    return { commit() { check(); return b.name = options; } };
+  }
+  if (!Array.isArray(options) || options.length !== 2 || options[0] !== intern('file') ||
+      typeof options[1] !== 'string' || !options[1] || options[1].includes('\0'))
+    return signal('wrong-type-argument', 'rename expects a new buffer label or #(file DESTINATION)');
+  const src = b.file, files = host.files, revision = b.disk?.revision;
+  if (!src || b.excerpt || b.excerptList || b.brainBody || b.brainNote || b.directory || b.saveLocalBuffer)
+    return signal('user-error', 'Rename the visited file from its owning file buffer');
+  if (b.shared || Ed.hooks.remoteFiles?.isPath(src) || host.asyncFiles || !files?.renameChecked || !files.renameDestination || !files.diskStateAsync)
+    return signal('file-error', `${src}: this backend cannot rename a visited file with checked identities and no replacement`);
+  if (!revision || revision.kind !== 'file' || revision.location !== revision.parent)
+    return signal('file-error', `${src}: rename requires a visited regular file, not a missing file or symbolic link`);
+  if (Ed.hooks.remoteFiles?.isPath(options[1])) return signal('file-error', 'Cannot rename across file owners');
+  const dst = files.resolve(options[1]);
+  const checkRoute = () => {
+    if (b.file !== src || host.files !== files || b.disk?.revision !== revision || b.saving || b.readOnly ||
+        host.asyncFiles || b.shared || Ed.hooks.servedPath?.(dst) || Ed.hooks.servedPath?.(src))
+      signal('file-error', `${src}: cannot rename across file owners or after the visited file changed`);
+  };
+  checkRoute();
+  const parent = files.renameDestination(dst);
+  const checkDestination = () => {
+    if (Ed.bufferAtFile(dst, false, b, parent))
+      signal('file-error', `${dst}: destination is already visited`);
+  };
+  checkDestination();
+  return { question: `Move visited file “${Stack.displayPath(src)}” to “${Stack.displayPath(dst)}” without replacing anything?`, async commit() {
+    checkRoute();
+    const now = await files.diskStateAsync!(src, undefined, ctx.onCancel);
+    ctx.check();
+    checkRoute();
+    checkDestination();
+    if (now.kind !== 'file' || !sameDiskRevision(now, revision) || now.permissions !== revision.permissions || now.readOnly)
+      return signal('file-error', `${src}: disk contents, identity or permissions changed; not renamed`);
+    const receipt = files.renameChecked!(src, dst, now, parent);
+    retargetLocalFile(b, dst, receipt);
+    const next = fileLabel(dst);
+    if (b.name === label && (label === src || label === fileLabel(src)) && !Ed.getBuffer(next)) b.name = next;
+    Ed.hooks.documentBaselineChanged?.(b);
+    return dst;
+  } };
+};
 CMD('quit-window', '', '', 'Stop showing this buffer: close its window if it was opened for it, else show the previous buffer.', () => {
   const w = E.sel!;
   if (w.popup && Ed.windowList().length > 1) { Ed.deleteWindow(w); return false; }
@@ -1939,7 +2035,7 @@ function visit(name: string, display = true, background = false) {
 }
 function findLocalFile(name: string, listed = false) {
   const file = fileOf(name);
-  return E.buffers.find(b => !b.shared && b.file === file) || (listed ? null : sameFile(file));
+  return Ed.bufferAtFile(file, false) || (listed ? null : sameFile(file));
 }
 const visits = new WeakMap<EdWindow, object>();
 Ed.beginFileVisit = (display, background) => {
@@ -1970,7 +2066,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const diskRevision = typeof snapshot === 'object' && snapshot && 'diskRevision' in snapshot ? snapshot.diskRevision : undefined;
     const content = snapshot && typeof snapshot === 'object' && !('rope' in snapshot || 'text' in snapshot) ? null : snapshot;
     const label = read || host.asyncFiles ? fileLabel(file) : name;
-    const b = Ed.getBuffer(label) ? Ed.freshBuffer(label) : new Ed.Buffer(label);
+    const b = Ed.newFileBuffer(label);
     Ed.registerBuffer(b);
     b.file = file; b.mode = Ed.modeFor(name);
     if (host.asyncFiles) b.browserRevision = revision;
@@ -1984,6 +2080,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     }
     b.pt = 0;
     if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision);
+    if (!host.files && !host.asyncFiles) Ed.noteStoredFile(b, file);
     if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     Ed.hooks.visited?.(b, file, true);
     if (show) {
@@ -2076,13 +2173,14 @@ const readFileName = (prompt: string) => Ed.hooks.readFileName?.(prompt) ?? read
 const readFileNameProc = D<SchemeProcedure>('read-file-name', 'PROMPT [FOR-VISIT?]', 'Read a path. For a visit, retain the authority of a selected entry.', () => cannotBlock('read-file-name'));
 readFileNameProc.gen = function* ([arg, forVisit]) {
   if (!L.S.canSuspendHere()) return cannotBlock('read-file-name');
-  const prompt = str(arg), plan = Ed.hooks.readFileName?.prepare(prompt);
-  if (!plan) return (yield new L.S.Block(readStoredFileName(prompt), 'read-file-name')) as string;
+  const prompt = str(arg), reader = Ed.hooks.readFileName, plan = reader?.prepare?.(prompt);
+  if (!plan) return Ed.rememberLifecyclePath(prompt, (yield new L.S.Block(reader && !reader.prepare
+    ? readFileName(prompt) : readStoredFileName(prompt), 'read-file-name')) as string);
   // The pending listing must not install a recursive prompt after the wait was interrupted.
   try {
     if (plan.initial) yield new L.S.Block(plan.initial, 'read-file-name');
     const text = (yield new L.S.Block(plan.read(), 'read-file-name')) as string;
-    return forVisit === true && plan.selection?.() || text;
+    return forVisit === true && plan.selection?.() || Ed.rememberLifecyclePath(prompt, text);
   } finally { plan.close(); }
 };
 function resolveVisitPath(name: string, background: boolean) {
@@ -2127,57 +2225,123 @@ function fileCoding(value: SchemeValue): EdFileCoding {
 }
 // An explicit read override describes an observed disk revision, not the next save.
 const localReadCoding = new WeakMap<EdBuffer, EdReadCoding>();
-function revertFile(b: EdBuffer, coding?: EdFileCoding) {
-  if (b.excerptList || Ed.listLanguageDisplay(b)) return signal('user-error', 'Visit the source to revert its file');
-  if (b.shared && Ed.hooks.revertShared) return Ed.hooks.revertShared(b, coding) as SchemeValue | Promise<unknown>;
+type RevertSnapshot = EdLocalDiskRead | EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null;
+function staleRevert(name: string): never {
+  return signal('file-error', `${name}: file or directory changed before revert; buffer unchanged`);
+}
+function finishRevert(b: EdBuffer, name: string) {
+  b.fileCodingVersion = undefined; b.marks = {};
+  Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`); return false;
+}
+function acceptReadCoding(b: EdBuffer, coding: EdFileCoding | undefined, revision: string | undefined) {
+  if (coding && revision !== undefined) localReadCoding.set(b, { coding, revision });
+  else if (revision !== localReadCoding.get(b)?.revision) localReadCoding.delete(b);
+}
+type DecodedChunks = { chunks: string[]; newlines: number[]; cr: number[]; length: number; format: EdFileFormat };
+let diskDecoderReady = false;
+Ed.decodeDiskBytes = async (bytes, coding, register) => {
+  if (!diskDecoderReady) {
+    const installFileCodec = EdFileCodec.install;
+    EdPool.define('decode-disk-file', function (input: { bytes: Uint8Array; coding?: EdFileCoding }): DecodedChunks {
+      if (!globalThis.EdFileCodec) installFileCodec();
+      const { text, ...format } = globalThis.EdFileCodec.decode(input.bytes, input.coding);
+      const rope = new globalThis.Rope(text);
+      return { chunks: rope.ch, newlines: rope.nl, cr: rope.cr, length: rope.len, format };
+    }, [installFileCodec]);
+    diskDecoderReady = true;
+  }
+  const work = EdPool.run<DecodedChunks>('decode-disk-file', { bytes, coding }, {
+    priority: 'ui', transfer: [bytes.buffer], timeout: EdPool.JOB_LIMIT,
+  });
+  register?.(() => work.cancel?.({ hard: true }));
+  const { chunks, newlines, cr, length, format } = await work, rope = new globalThis.Rope();
+  rope.ch = chunks; rope.nl = newlines; rope.cr = cr; rope.len = length; rope.flat = null;
+  return { rope, format };
+};
+async function prepareBrowserRevert(files: EdHostAsyncFiles, b: EdBuffer, name: string, coding: EdFileCoding | undefined,
+  ctx: EdLifecycleContext): Promise<EdLifecycleAction> {
+  if (!files.inspectLifecycle || b.browserRevision === undefined || !browserRoot.test(name) || files.resolve(name) !== name)
+    return signal('file-error', `${name}: backend cannot verify the visited file`);
+  const receipt = await files.inspectLifecycle(name, true, ctx);
+  ctx.check();
+  const { bytes, revision } = receipt, known = localReadCoding.get(b);
+  if (!bytes || revision === null) return signal('file-error', `No such file: ${name}`);
+  const selected = coding ?? (known?.revision === revision ? known.coding : undefined);
+  const file = bytes.length < 256 * 1024 ? EdFileCodec.decode(bytes, selected)
+    : { ...await Ed.decodeDiskBytes(bytes, selected, ctx.onCancel), revision };
+  ctx.check();
+  return { async commit() {
+    await receipt.verify();
+    ctx.check();
+    Ed.installDiskFile(b, file);
+    b.browserRevision = revision;
+    acceptReadCoding(b, coding, revision);
+    const result = finishRevert(b, name);
+    await globalThis.EdBrowserRecovery?.discard(b);
+    return result;
+  } };
+}
+function prepareRevert(b: EdBuffer, name: string, coding: EdFileCoding | undefined, ctx: EdLifecycleContext): EdLifecycleAction | Promise<EdLifecycleAction> {
+  const remote = Ed.hooks.remoteFiles;
+  if (b.shared || remote?.isPath(name)) {
+    const backend = b.shared ? Ed.hooks.prepareSharedRevert : remote?.prepareRevert;
+    return backend ? backend(b, coding, ctx) : signal('file-error', `${name}: backend cannot verify a revert`);
+  }
+  if (host.asyncFiles) return prepareBrowserRevert(host.asyncFiles, b, name, coding, ctx);
+  const files = host.files;
+  if (!files) {
+    if (coding && coding !== 'utf-8') return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
+    const storage = host.storage, revision = Ed.Store.revision(name), text = Ed.Store.get(name);
+    const visited = storedFiles.get(b);
+    if (!visited || visited.file !== name || visited.storage !== storage) return staleRevert(name);
+    if (text === null) return signal('file-error', `No such file: ${name}`);
+    return { commit() {
+      if (host.storage !== storage || Ed.Store.revision(name) !== revision || Ed.Store.get(name) !== text) return staleRevert(name);
+      Ed.resetLocalText(b, new globalThis.Rope(text)); Ed.markSaved(b);
+      Ed.noteStoredFile(b, name);
+      return finishRevert(b, name);
+    } };
+  }
+  const previous = b.disk?.revision;
+  if (!previous || files.resolve(name) !== name || !files.diskState && !files.diskStateAsync && !files.readWithRevision)
+    return signal('file-error', `${name}: backend cannot verify the visited file and disk revision`);
+  const plan = (snapshot: RevertSnapshot): EdLifecycleAction => {
+    ctx.check();
+    if (!snapshot || !('text' in snapshot || 'rope' in snapshot)) return signal('file-error', `No such file: ${name}`);
+    const expected = snapshot.diskRevision;
+    if (!expected || !sameDiskLocation(previous, expected)) return staleRevert(name);
+    const install = (now: EdDiskRevision) => {
+      ctx.check();
+      if (now.kind !== 'file' || !sameDiskRevision(expected, now) || expected.permissions !== now.permissions ||
+          expected.stamp !== now.stamp) return staleRevert(name);
+      Ed.installDiskFile(b, snapshot);
+      acceptReadCoding(b, coding, snapshot.revision);
+      noteDisk(b, undefined, now);
+      return finishRevert(b, name);
+    };
+    return { commit: () => files.diskStateAsync ? files.diskStateAsync(name, expected, ctx.onCancel).then(install)
+      : install(files.diskState ? files.diskState(name, false, expected) : files.readWithRevision!(name).diskRevision) };
+  };
+  const known = localReadCoding.get(b);
+  if (files.readForVisit) return Promise.resolve(files.readForVisit(name, ctx.onCancel, coding, known)).then(plan);
+  if (!files.readWithRevision) return signal('file-error', `${name}: backend cannot verify the bytes read`);
+  return plan(files.readWithRevision(name, coding, known));
+}
+Ed.lifecycleOps.revert = (b, option, ctx) => {
+  if (b.excerpt || b.excerptList || Ed.listLanguageDisplay(b)) return signal('user-error', 'Visit the source to revert its file');
+  if (b.brainNote || b.brainBody || b.directory || b.saveLocalBuffer)
+    return signal('user-error', 'This buffer is not an ordinary file visit');
   const name = b.file;
   if (!name) return signal('user-error', 'E32: No file name');
-  if (Ed.hooks.remoteFiles?.isPath(name)) return Ed.hooks.remoteFiles.revert(b, coding);
-  if (host.asyncFiles) return revertBrowserFile(b, name, coding);
-  let stamp: string | null | undefined, diskRevision: EdDiskFileRevision | undefined;
-  try {
-    const files = host.files, known = localReadCoding.get(b);
-    const snapshot = files?.readWithRevision?.(name, coding, known);
-    if (!snapshot) stamp = diskStamp(name);
-    if (snapshot || files?.readDisk) {
-      const disk = snapshot ?? files!.readDisk!(name, coding, known);
-      if (!disk || !('text' in disk)) return signal('file-error', `No such file: ${name}`);
-      if (snapshot && 'text' in snapshot) diskRevision = snapshot.diskRevision;
-      Ed.installDiskFile(b, disk);
-      if (coding && disk.revision !== undefined) localReadCoding.set(b, { coding, revision: disk.revision });
-      else if (disk.revision !== known?.revision) localReadCoding.delete(b);
-    } else {
-      if (coding && coding !== 'utf-8') return signal('user-error', 'This host stores files as Unicode text, not disk bytes');
-      Ed.resetLocalText(b, new globalThis.Rope(Ed.Store.get(name) ?? '')); Ed.markSaved(b);
-    }
-  } catch (e) {
-    if (e instanceof L.SchemeError) throw e;
-    return signal('file-error', `Cannot read ${name}: ${e && e.message ? e.message : e}`);
-  }
-  noteDisk(b, stamp, diskRevision);
-  b.fileCodingVersion = undefined; b.marks = {};
-  Ed.message(Ed.fileNotice(b) ?? `"${name}" reloaded`); return false;
-}
-async function revertBrowserFile(b: EdBuffer, name: string, coding?: EdFileCoding) {
-  try {
-    const snapshot = await host.asyncFiles!.read(name);
-    if (!snapshot) return signal('file-error', `No such file: ${name}`);
-    const known = localReadCoding.get(b);
-    Ed.installDiskFile(b, EdFileCodec.decode(snapshot.bytes, coding ?? (known?.revision === snapshot.revision ? known?.coding : undefined)));
-    b.browserRevision = snapshot.revision;
-    if (coding) localReadCoding.set(b, { coding, revision: snapshot.revision });
-    else if (known?.revision !== snapshot.revision) localReadCoding.delete(b);
-    b.fileCodingVersion = undefined; b.marks = {};
-    await globalThis.EdBrowserRecovery?.discard(b);
-    Ed.message(Ed.fileNotice(b) ?? `"${fileLabel(name)}" reloaded`);
-    return false;
-  } catch (e) {
-    if (e instanceof L.SchemeError) throw e;
-    return signal('file-error', `Cannot read ${fileLabel(name)}: ${Ed.errorText(e)}`);
-  }
-}
-CMD('revert-buffer', '', '', 'Reload the current buffer from disk, dropping changes.', () => revertFile(cur()));
-CMD('revert-buffer-with-coding-system', async () => [await readCoding()], 'CODING', 'Reload the current file using CODING, dropping changes.', ([c]) => revertFile(cur(), fileCoding(c)));
+  const coding = option === false ? undefined : fileCoding(option);
+  const dirty = Ed.lifecycleDirty(b), question = dirty
+    ? `Discard edits to ${Stack.displayPath(b.name)} and reload ${Stack.displayPath(name)}${coding ? ` as ${coding}` : ''}?` : undefined;
+  const action = prepareRevert(b, name, coding, { ...ctx, check() {
+    ctx.check(); if (Ed.lifecycleDirty(b) !== dirty) return staleRevert(name);
+  } });
+  const ready = (action: EdLifecycleAction) => { ctx.check(); return { ...action, question }; };
+  return action instanceof Promise ? action.then(ready) : ready(action);
+};
 CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING', 'Set the encoding used on the next save.', ([c]) => {
   const b = cur(), coding = fileCoding(c);
   if (!b.file) return signal('user-error', 'Not visiting a file');
@@ -2262,44 +2426,88 @@ D('location-missing?', 'FILENAME', 'True when FILENAME is known to be absent; #f
 });
 L.defvar('require-final-newline', false, 'When true, saving a file adds a newline at its end if it has none (the terminal program sets it, as Vim does).');
 const utf8File: EdFileFormat = { encoding: 'utf-8', bom: false, eol: 'lf', binary: false };
+const storedFiles = new WeakMap<EdBuffer, { file: string; storage: EdHost['storage']; revision: number; text: string | null }>();
+Ed.noteStoredFile = (b, file) => {
+  storedFiles.set(b, { file, storage: host.storage, revision: Ed.Store.revision(file), text: Ed.Store.get(file) });
+};
 async function writeBrowserBytes(name: string, text: string, format = utf8File) {
   try { return await host.asyncFiles!.write(name, EdFileCodec.encode(text, format)); }
   catch (e) { return signal('file-error', `Cannot write ${fileLabel(name)}: ${Ed.errorText(e)}`); }
 }
 /* The server owns the target of an attached browser's save-as, and acknowledges
    the save only after receiving the target buffer's edits. */
-async function writeServerFile(source: EdBuffer, name: string, text: string, visit: boolean) {
-  const ver = source.ver, destination = Ed.beginFileVisit(visit, false);
-  const reply = await Ed.sync.call({ cmd: 'fs-stat', args: [{ path: name }] });
-  if (reply.error) return signal('file-error', reply.error.report);
-  const stat = reply.value;
-  const id = stat && typeof stat === 'object' && 'id' in stat && typeof stat.id === 'string' ? stat.id : name;
-  const target = await Ed.sync.open(id, { create: true });
-  if (!target || target.readOnly || (target !== source && target.modified))
+async function prepareServerWrite(source: EdBuffer, name: string, origin: () => void, visit = true, region?: string): Promise<SaveWrite> {
+  const sync = Ed.sync, destination = Ed.beginFileVisit(visit, false);
+  const inspect = async () => {
+    const reply = await sync.call({ cmd: 'fs-stat', args: [{ path: name, parent: true }] });
+    if (reply.error) return signal('file-error', reply.error.report);
+    const s = reply.value as { id?: string; path?: string; identity?: string; entry?: { revision?: string; referent?: string } | null } | null;
+    if (!s?.id || !s.path || !s.identity || s.entry !== null && !s.entry?.revision)
+      return signal('file-error', `Cannot resolve a writable server file for ${name}`);
+    return { id: s.id, path: s.path, parent: s.identity, entry: s.entry?.revision, referent: s.entry?.referent };
+  };
+  const stat = await inspect();
+  origin();
+  const target = await sync.open(stat.id, { create: true });
+  origin();
+  if (!target || target.readOnly || target.modified && target !== source || !target.shared || !target.file || target.meta?.diskChanged)
     return signal('file-error', `Cannot write ${name}: the server buffer is unavailable, read-only or modified`);
-  if (target !== source && target.text !== text) Ed.replaceText(target, 0, target.rope.length, text);
-  if (await Ed.sync.waitForQueuedEdits(target) !== true) return signal('file-error', `Cannot write ${name}: server edits could not be sent`);
-  const saved = await Ed.sync.save(target);
-  if (saved.error) return signal('file-error', saved.error.report);
-  if (visit && !source.shared && !source.file && source.ver === ver) {
-    Ed.markSaved(source);
-    await globalThis.EdBrowserRecovery?.discard(source);
-  }
-  if (destination.current()) Ed.setWindowBuffer(target);
-  Ed.message(`Wrote ${name} [Server]`);
-  return false;
+  const ver = target.ver, incarnation = target.sync?.incarnation, file = target.file;
+  const live = () => sync.buffers.get(stat.id) === target && target.file === file && target.sync?.incarnation === incarnation &&
+    !target.readOnly && !target.meta?.diskChanged && browserFilePath(name, source) === null && Ed.sync === sync;
+  return {
+    question: visit && target !== source && stat.entry ? `${Stack.displayPath(stat.path)} already exists on the server. Overwrite it?` : undefined,
+    async write(check) {
+      const current = await inspect();
+      check();
+      if (!live() || target.ver !== ver || target !== source && target.modified || stat.id !== current.id || stat.parent !== current.parent ||
+          stat.path !== current.path || stat.entry !== current.entry || stat.referent !== current.referent)
+        return signal('file-error', `${name}: server save target changed`);
+      const text = region ?? source.text, sourceVer = source.ver;
+      if (target !== source && target.text !== text) Ed.replaceText(target, 0, target.rope.length, text);
+      const written = target.ver;
+      if (await sync.waitForQueuedEdits(target) !== true) return signal('file-error', `Cannot write ${name}: server edits could not be sent`);
+      check();
+      if (!live() || written !== target.ver) return signal('file-error', `${name}: server buffer changed before saving`);
+      const saved = await sync.save(target);
+      if (saved.error) return signal('file-error', saved.error.report);
+      if (visit && !source.shared && !source.file && source.ver === sourceVer) {
+        Ed.markSaved(source);
+        await globalThis.EdBrowserRecovery?.discard(source);
+      }
+      if (destination.current()) Ed.setWindowBuffer(target);
+      Ed.message(`Wrote ${name} [Server]`);
+      return false;
+    },
+  };
 }
-async function writeBrowserFile(b: EdBuffer, name: string) {
-  if (b.file === name && b.browserRevision !== undefined) {
-    const disk = await host.asyncFiles!.entry(name);
-    const revision = disk?.revision ?? (disk && (await host.asyncFiles!.read(name))?.revision) ?? null;
-    if (revision !== b.browserRevision && !await yesOrNo(`${fileLabel(name)} changed since it was read. Overwrite it?`, undefined, true))
-      return signal('file-error', `${fileLabel(name)} was not saved`);
+async function writeBrowserFile(b: EdBuffer, name: string, permit: EdBrowserLifecycleReceipt, check: () => void) {
+  const { ver, fileFormat: format, file, browserRevision, shared, sync } = b;
+  const destination = Ed.beginFileVisit(true, false);
+  let revision: string;
+  try {
+    const rope = b.rope, size = rope.length, coding = format ?? utf8File, cap = 32 * 1024;
+    let bytes: Uint8Array;
+    if (size <= cap) bytes = EdFileCodec.encode(b.text, coding);
+    else {
+      const parts: Blob[] = [], body = coding.bom ? { ...coding, bom: false } : coding;
+      let until = performance.now() + 4;
+      for (let start = 0, end; start < size; start = end) {
+        end = Math.min(start + cap, size);
+        const c = rope.charCodeAt(end - 1);
+        if (end < size && c >= 0xd800 && c <= 0xdbff) end--;
+        const part = EdFileCodec.encode(rope.slice(start, end), start ? body : coding);
+        parts.push(new Blob([part.buffer as ArrayBuffer]));
+        if (performance.now() >= until) { await Ed.yieldCommand(); check(); until = performance.now() + 4; }
+      }
+      bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
+    }
+    check();
+    revision = await permit.write(bytes, check);
   }
-  const ver = b.ver, format = b.fileFormat;
-  const revision = await writeBrowserBytes(name, b.text, format);
-  if (E.buffers.includes(b)) {
-    if (b.shared) { await visitLocal(name, true); }
+  catch (e) { return checkedWriteError(name, e); }
+  if (Ed.bufferLive(b) && b.file === file && b.browserRevision === browserRevision && b.shared === shared && b.sync === sync) {
+    if (b.shared) { if (destination.current()) await visitLocal(name, true); }
     else {
       b.file = name; b.browserRevision = revision;
       if (b.ver === ver && b.fileFormat === format) {
@@ -2316,11 +2524,12 @@ async function writeBrowserFile(b: EdBuffer, name: string) {
 const refuseExcerptWrite = () => signal('user-error', 'An excerpt cannot visit or write a file; use save-buffer to save its source');
 const refusePrivateListSave = () => signal('user-error', 'Finish the excerpt edit command before saving or writing files');
 type LocalSavePermit = { files: EdHostFiles; revision: EdWritableDiskRevision };
-type ProjectedSave = { permit?: LocalSavePermit; validate: () => void };
 const fileHostError = (e: unknown) =>
   e !== null && typeof e === 'object' && 'message' in e && typeof e.message === 'string' ? e.message : String(e);
 function checkedWriteError(file: string, error: unknown): never {
   const committed = error && typeof error === 'object' && 'published' in error && error.published === true;
+  if (error && typeof error === 'object' && 'unknownAfterDispatch' in error && error.unknownAfterDispatch === true)
+    return signal('file-outcome-unknown', `${file}: ${fileHostError(error)}; inspect the file before saving again`);
   return signal('file-error', `${committed ? file : 'Cannot write ' + file}: ${fileHostError(error)}`);
 }
 function checkedDiskState(files: EdHostFiles, name: string) {
@@ -2341,7 +2550,7 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
   const { file, ver, fileFormat, fileCodingVersion, disk, shared } = b, files = host.files;
   const { frame, sel } = E, shown = sel?.buffer, view = shown?.excerptList, viewPt = shown?.pt, viewVer = shown?.ver, readOnly = b.readOnly;
   const validate = () => {
-    if (E.frame !== frame || E.sel !== sel || sel?.buffer !== shown || !E.buffers.includes(b) ||
+    if (E.frame !== frame || E.sel !== sel || sel?.buffer !== shown || !Ed.bufferLive(b) ||
         host.files !== files || host.asyncFiles || b.shared !== shared || b.file !== file || b.ver !== ver ||
         b.fileFormat !== fileFormat || b.fileCodingVersion !== fileCodingVersion || b.disk !== disk || b.readOnly !== readOnly ||
         (view && (shown!.excerptList !== view || shown!.pt !== viewPt || shown!.ver !== viewVer)))
@@ -2352,115 +2561,190 @@ async function confirmLocalWrite(b: EdBuffer, name: string, reason: string, writ
   validate();
   write();
 }
-function writeTo(b: EdBuffer, given: string, ensureFinalNewline = true, projected?: ProjectedSave, checkpoint?: () => void) {
-  if (b.excerptList || b.excerpt || Ed.listLanguageDisplay(b)) return refuseExcerptWrite();
-  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
-  const remote = Ed.hooks.remoteFiles, ssh = remote?.isPath(given) ? remote : null;
-  const name = ssh ? given : fileOf(given);
-  const finalNewline = ensureFinalNewline && truthy(L.get('require-final-newline'));
-  const prepare = () => {
-    const addNewline = finalNewline && b.modified && b.fileCodingVersion !== b.ver && b.rope.length > 0 && b.rope.charCodeAt(b.rope.length - 1) !== 10;
-    if (addNewline) {
-      Ed.checkRO(b);
-      Ed.editText(b, b.rope.length, 0, '\n');
-    }
-    checkpoint?.();
-    return addNewline;
-  };
-  const write = () => {
-    prepare();
-    if (ssh) return ssh.save(b, name).then(saved => {
-      if (b.file === name) b.disk = undefined;
-      return saved;
-    });
-    if (host.asyncFiles) {
-      const path = browserFilePath(given, b);
-      if (path !== null) return writeBrowserFile(b, path);
-      return writeServerFile(b, given, b.text, true);
-    }
-    let ok: boolean;
-    try { ok = Ed.Store.set(name, b.text, b.fileFormat); }
-    catch (e) { return signal('file-error', `Cannot write ${name}: ${fileHostError(e)}`); }
-    if (!ok) return signal('file-error', `Cannot write ${name}: storage refused the save`);
-    b.file = name; Ed.markSaved(b); noteDisk(b);
-    b.fileCodingVersion = undefined;
-    localReadCoding.delete(b);
-    Ed.hooks.wrote?.(b, name);
-    Ed.message(`Wrote ${fileLabel(name)}`);
-  };
-  if (ssh || host.asyncFiles) return write();
-  const files = host.files, visited = b.file === name;
-  if (projected?.permit || files?.writeChecked) {
-    const permit = projected?.permit ?? { files: files!, revision: checkedDiskState(files!, name) };
-    const { revision } = permit, baseline = visited ? b.disk?.revision : undefined;
+type SaveWrite = {
+  question?: string;
+  hookBase?: string | Rope | false;
+  write(check: () => void): SchemeValue | void | Promise<unknown>;
+};
+let saveHook: { buffer: EdBuffer; old: SaveWrite['hookBase'] } | undefined;
+function runBeforeSave(b: EdBuffer, old?: SaveWrite['hookBase']) {
+  const previous = saveHook;
+  saveHook = { buffer: b, old };
+  try { L.runHook('before-save-hook'); } finally { saveHook = previous; }
+}
+function afterSaveStep<A, B>(value: A | Promise<A>, fn: (a: A) => B): B | Promise<Awaited<B>> {
+  return value instanceof Promise ? value.then(fn) as Promise<Awaited<B>> : fn(value);
+}
+function saveDiskState(files: EdHostFiles, name: string, baseline?: EdWritableDiskRevision, cancel?: EdRegisterCancel) {
+  const hint = baseline?.kind === 'file' ? baseline : undefined;
+  const verify = (r: EdDiskRevision): EdWritableDiskRevision => r.kind === 'other'
+    ? signal('file-error', `${name}: directory entry is not a regular file; not saved`) : r;
+  if (files.diskStateAsync) return files.diskStateAsync(name, hint, cancel).then(verify,
+    e => signal('file-error', `Cannot verify ${name}: ${fileHostError(e)}`));
+  let revision: EdDiskRevision;
+  try { revision = files.diskState!(name, false, hint); }
+  catch (e) { return signal('file-error', `Cannot verify ${name}: ${fileHostError(e)}`); }
+  return verify(revision);
+}
+function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromList: boolean, ctx?: EdLifecycleContext) {
+  if ((!files.writeChecked && !files.writeCheckedAsync) || (!files.diskState && !files.diskStateAsync))
+    return signal('file-error', `${file}: this host cannot verify the save target`);
+  const visited = b.file === file, baseline = visited ? b.disk?.revision : undefined;
+  return afterSaveStep(saveDiskState(files, file, baseline, ctx?.onCancel), (revision): SaveWrite | Promise<SaveWrite> => {
     if (baseline && !sameDiskLocation(baseline, revision))
-      return signal('file-error', `${name}: file identity changed; revisit its source`);
+      return signal('file-error', `${file}: file identity changed; revisit its source`);
     if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
-      return signal('file-error', `${name}: link count changed; revisit its source`);
+      return signal('file-error', `${file}: link count changed; revisit its source`);
+    const changed = baseline ? !sameDiskRevision(baseline, revision) : visited || revision.kind !== 'missing';
+    if (fromList && changed) return signal('file-error',
+      `${file}: ${revision.kind === 'missing' ? 'deleted on disk' :
+        revision.kind === 'file' && revision.stamp === b.disk?.conflict ? 'disk changes conflict with local edits' : 'changed on disk since it was read'}; disk contents kept`);
+    let reason = changed ? baseline ? 'changed on disk' : visited ? 'has no verified disk baseline' : 'already exists' : '';
     const readOnly = revision.kind === 'file' && revision.readOnly === true;
-    const commit = () => {
-      const previous = E.current;
-      E.current = b;
-      try {
-        projected?.validate();
-        const { file, disk, shared } = b;
-        const addedNewline = prepare();
-        if (E.current !== b || !E.buffers.includes(b) || b.file !== file || b.disk !== disk || b.shared !== shared ||
-            host.files !== permit.files || host.asyncFiles || Ed.hooks.remoteFiles?.isPath(name))
-          return signal('user-error', `${name}: save target changed before writing; save again`);
-        if (addedNewline) projected?.validate();
-        writeLocalFile(b, name, permit, readOnly);
-        if (!projected?.permit) Ed.message(`Wrote ${fileLabel(name)}`);
-      } finally { if (E.current === b) E.current = previous; }
+    if (readOnly) reason += (reason ? ' and ' : '') + 'is read-only on disk';
+    const action: SaveWrite = {
+      question: reason ? `${Stack.displayPath(file)} ${reason}; save anyway?` : undefined,
+      write: check => {
+        check();
+        return afterSaveStep(writeLocalFile(b, file, { files, revision }, readOnly, check), () => {
+          if (!fromList) Ed.message(`Wrote ${fileLabel(file)}`);
+          return false;
+        });
+      },
     };
-    const conflict = !projected?.permit && !((baseline && sameDiskRevision(baseline, revision)) || (!visited && revision.kind === 'missing'));
-    if (!conflict && !readOnly) return commit();
-    const reason = conflict ? baseline ? 'changed on disk' : visited ? 'has no verified disk baseline' : 'already exists' : '';
-    return confirmLocalWrite(b, name, reason + (readOnly ? (reason ? ' and ' : '') + 'is read-only on disk' : ''), commit);
+    if (!ctx || !b.file || ctx.command === 'write-file') return action;
+    if (visited && revision.kind === 'missing') action.hookBase = '';
+    else if (visited && !changed && b.disk) action.hookBase = diskBases.get(b.disk)?.text;
+    if (action.hookBase === undefined && files.readForVisit && files.diskStateAsync) {
+      ctx.checkBinding();
+      return files.readForVisit(b.file, ctx.onCancel, undefined, localReadCoding.get(b)).then(r => {
+        if (visited && (!r?.diskRevision || !sameDiskRevision(r.diskRevision, revision)))
+          return signal('file-error', `${file}: changed on disk while preparing save hooks`);
+        action.hookBase = r && 'rope' in r ? r.format.binary ? false : r.rope : '';
+        return action;
+      });
+    }
+    return action;
+  });
+}
+function finishNewline(b: EdBuffer, ensure: boolean, checkpoint?: () => void) {
+  if (ensure && Ed.lifecycleDirty(b) && b.fileCodingVersion !== b.ver &&
+      b.rope.length > 0 && b.rope.charCodeAt(b.rope.length - 1) !== 10) {
+    Ed.checkRO(b);
+    const ver = b.ver, end = b.rope.length;
+    Ed.editText(b, end, 0, '\n');
+    if (b.ver !== ver + 1 || b.rope.length !== end + 1 || b.rope.charCodeAt(end) !== 10)
+      return signal('user-error', 'The source changed while adding its final newline');
   }
-  if (visited && files?.stamp && b.disk && !b.shared) {
-    const stamp = files.stamp(name);
-    if (stamp !== null && stamp !== b.disk.stamp) return confirmLocalWrite(b, name, 'changed on disk', () => {
-      if (files.stamp!(name) !== stamp) return signal('file-error', `${name}: changed during confirmation; not saved`);
-      write();
-    });
+  checkpoint?.();
+}
+function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext): SaveWrite | Promise<SaveWrite> {
+  if (!given) return signal('user-error', 'No file name given');
+  if (b.fileFormat?.binary) return signal('buffer-read-only', b);
+  const remote = Ed.hooks.remoteFiles;
+  if (remote?.isPath(given)) return remote.prepareSave(b, given, ctx).then(action => ({
+    question: action.question, write: async check => {
+      const saved = await action.commit(check);
+      if (b.file === given) b.disk = undefined;
+      return saved;
+    },
+  }));
+  if (remote?.isPath(b.file)) return signal('user-error', 'Choose an explicit SSH destination for this remote buffer');
+  const browser = host.asyncFiles;
+  if (browser) {
+    const path = browserFilePath(given, b);
+    if (host.private) return signal('file-error', 'Private buffers cannot write browser files');
+    if (b.shared && path !== null && !browserRoot.test(given))
+      return signal('file-error', `${given}: the shared buffer has no resolved server destination`);
+    if (path === null) return prepareServerWrite(b, given, ctx.check);
+    if (!browser.inspectLifecycle) return signal('file-error', `${path}: cannot verify its browser save target`);
+    return browser.inspectLifecycle(path, false, ctx).then(permit => ({
+      question: (b.file === path ? b.browserRevision !== permit.revision : permit.revision !== null)
+        ? `${Stack.displayPath(path)} ${b.file === path ? 'changed since it was read' : 'already exists'}. Overwrite it?` : undefined,
+      write: check => writeBrowserFile(b, path, permit, () => {
+        check();
+        if (host.private || host.asyncFiles !== browser || browserFilePath(given, b) !== path)
+          return signal('user-error', `${path}: browser save route changed`);
+      }),
+    }));
   }
-  return write();
+  const file = fileOf(given);
+  if (Ed.sync?.started && (!host.files || Ed.hooks.servedPath?.(file))) {
+    if (!b.shared && b.file === file) return signal('file-error', `${file}: the visited file's backend changed`);
+    return prepareServerWrite(b, file, ctx.check);
+  }
+  if (host.files) return prepareLocalWrite(b, file, host.files, false, ctx);
+  // The headless storage image has no path aliases or filesystem receipts.
+  const storage = host.storage, old = Ed.Store.get(file), revision = Ed.Store.revision(file);
+  const accepted = b.file === file && storedFiles.get(b);
+  const conflict = accepted && accepted.file === file
+    ? accepted.storage !== storage || accepted.revision !== revision || accepted.text !== old : old !== null;
+  return {
+    question: conflict ? `${Stack.displayPath(file)} ${accepted ? 'changed on disk' : 'already exists'}; save anyway?` : undefined,
+    write(check) {
+      check();
+      if (host.storage !== storage || host.files || host.asyncFiles || Ed.Store.revision(file) !== revision || Ed.Store.get(file) !== old)
+        return signal('file-error', `${file}: changed on disk before writing`);
+      let ok: boolean;
+      try { ok = Ed.Store.set(file, b.text, b.fileFormat); }
+      catch (e) { return checkedWriteError(file, e); }
+      if (!ok) return signal('file-error', `Cannot write ${file}: storage refused the save`);
+      b.file = file; Ed.markSaved(b); noteDisk(b); Ed.noteStoredFile(b, file);
+      b.fileCodingVersion = undefined; localReadCoding.delete(b);
+      Ed.hooks.wrote?.(b, file); Ed.message(`Wrote ${fileLabel(file)}`);
+      return false;
+    },
+  };
 }
 
 /* Install the receipt before notifying observers, which may edit or write the source again. */
-function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean) {
+function writeLocalFile(b: EdBuffer, file: string, { files, revision: expected }: LocalSavePermit, allowReadOnly: boolean, check: () => void) {
   const notify = Ed.hooks.filesChanged, watch = looksAt(file);
-  const { file: original, ver, disk, fileFormat: format, text } = b;
-  let revision: EdDiskFileRevision;
-  try { revision = files.writeChecked!(file, text, format, expected, allowReadOnly); }
-  catch (e) { return checkedWriteError(file, e); }
-
-  if (E.buffers.includes(b) && b.file === original && b.disk === disk && !b.shared) {
-    b.file = file;
-    if (b.ver === ver && b.fileFormat === format) {
-      Ed.markSaved(b);
-      b.fileCodingVersion = undefined;
+  const { file: original, ver, disk, fileFormat: format } = b;
+  const rope = b.rope.fork();
+  const dispatch = () => {
+    check();
+    if (b.ver !== ver || b.fileFormat !== format || b.file !== original || b.disk !== disk || !Ed.bufferLive(b) ||
+        host.files !== files || host.asyncFiles || Ed.hooks.remoteFiles?.isPath(file))
+      return signal('user-error', `${file}: save target changed before writing; save again`);
+  };
+  const install = (revision: EdDiskFileRevision) => {
+    if (Ed.bufferLive(b) && b.file === original && b.disk === disk && !b.shared) {
+      b.file = file;
+      if (b.ver === ver && b.fileFormat === format) {
+        Ed.markSaved(b);
+        b.fileCodingVersion = undefined;
+      }
+      recordDisk(b, watch ? revision.stamp : undefined, rope, format, revision);
+      if (watch) armPoll();
+      localReadCoding.delete(b);
     }
-    recordDisk(b, watch ? revision.stamp : undefined, text, format, revision);
-    if (watch) armPoll();
-    localReadCoding.delete(b);
+    try { notify?.([{ path: file, type: expected.kind === 'missing' ? 1 : 2 }]); } catch (e) { Ed.reportError(e); }
+    try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
+  };
+  if (files.writeCheckedAsync) {
+    const result = files.writeCheckedAsync(file, rope, format, expected, allowReadOnly, dispatch)
+      .then(install, e => checkedWriteError(file, e));
+    if (original === file) Ed.hooks.localSavePending?.(b, result);
+    return result;
   }
-  try { notify?.([{ path: file, type: expected.kind === 'missing' ? 1 : 2 }]); } catch (e) { Ed.reportError(e); }
-  try { Ed.hooks.wrote?.(b, file); } catch (e) { Ed.reportError(e); }
+  dispatch();
+  let revision: EdDiskFileRevision;
+  try { revision = files.writeChecked!(file, b.text, format, expected, allowReadOnly); }
+  catch (e) { return checkedWriteError(file, e); }
+  install(revision);
 }
 
 type ListSaveTarget = {
   source: EdBuffer; file: string | null; label: string; token: number; disk: EdBuffer['disk'];
-  format: EdBuffer['fileFormat']; coding: EdBuffer['fileCodingVersion']; canonical?: string;
+  format: EdBuffer['fileFormat']; coding: EdBuffer['fileCodingVersion']; canonical?: string; finalNewline: boolean; dirty: number;
 };
-type ListSaveAuthority = { files: EdHostFiles; file: string; revision: EdWritableDiskRevision };
-function listSaveAuthority(target: ListSaveTarget): ListSaveAuthority {
+function listSaveAuthority(target: ListSaveTarget) {
   const { source: b, file, label, disk } = target, files = host.files;
   if (!file) return signal('user-error', `${label} has no visited file; visit its source to choose a save target`);
-  if (b.file !== file || !E.buffers.includes(b) || b.disk !== disk)
+  if (b.file !== file || !Ed.bufferLive(b) || b.disk !== disk)
     return signal('user-error', `${label}: source or accepted disk revision changed; save again`);
-  if (!files?.writeChecked || !files.diskState || !files.sameFile || host.asyncFiles || b.shared || b.brainNote || b.brainBody || b.saveLocalBuffer ||
+  if (!(files?.writeCheckedAsync || files?.writeChecked) || !(files.diskStateAsync || files.diskState) || !files.sameFile || host.asyncFiles || b.shared || b.brainNote || b.brainBody || b.saveLocalBuffer ||
       fileOf(file) !== file || !disk?.revision || !looksAt(file))
     return signal('user-error', `${label}: cannot verify its save authority from a list; visit its source`);
   if (b.readOnly || b.fileFormat?.binary) return signal('user-error', `${label}: source is read-only`);
@@ -2469,7 +2753,7 @@ function listSaveAuthority(target: ListSaveTarget): ListSaveAuthority {
     return signal('user-error', `${label}: file identity changed; visit its source`);
   target.canonical = canonical;
   checkListWriter(b, file, files, canonical);
-  return { files, file, revision: disk.revision };
+  return files;
 }
 function checkListWriter(source: EdBuffer, file: string, files: EdHostFiles, canonical?: string) {
   for (const other of E.buffers) {
@@ -2480,15 +2764,6 @@ function checkListWriter(source: EdBuffer, file: string, files: EdHostFiles, can
       return signal('user-error', `Ambiguous writers for the same file: ${file} and ${other.file} (${other.name})`);
   }
 }
-function checkListDisk(target: ListSaveTarget): LocalSavePermit {
-  const { files, file, revision } = listSaveAuthority(target);
-  const now = checkedDiskState(files, file);
-  if (now.kind === 'missing' && revision.kind === 'file') return signal('file-error', `${file}: deleted on disk; not saved`);
-  if (!sameDiskRevision(now, revision)) return signal('file-error',
-    now.kind === 'file' && now.stamp === target.disk?.conflict ? `${file}: disk changes conflict with local edits; disk contents kept`
-      : `${file}: changed on disk since it was read; disk contents kept`);
-  return { files, revision: now };
-}
 /* Make the written revision an undo boundary even when saving from another
    buffer. The writer can checkpoint before notifying observers. */
 function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T {
@@ -2496,7 +2771,7 @@ function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T
   Ed.flushPendingUndo(b);
   let base = Ed.snap(b);
   const checkpoint = () => {
-    if (b.ver === base.ver || !E.buffers.includes(b)) return;
+    if (b.ver === base.ver || !Ed.bufferLive(b)) return;
     Ed.recordUndo(b, base, false);
     base = Ed.snap(b);
   };
@@ -2505,7 +2780,7 @@ function withSaveUndo<T>(b: EdBuffer, action: (checkpoint?: () => void) => T): T
   return result instanceof Promise ? result.finally(checkpoint) as T : result;
 }
 function runAfterSave(b: EdBuffer) {
-  if (!E.buffers.includes(b)) return;
+  if (!Ed.bufferLive(b)) return;
   try {
     withSaveUndo(b, () => {
       const previous = E.current; E.current = b;
@@ -2515,7 +2790,7 @@ function runAfterSave(b: EdBuffer) {
 }
 
 function hasUnsavedSourceWork(source: EdBuffer) {
-  return source.modified || !!(source.shared &&
+  return Ed.lifecycleDirty(source) || !!(source.shared &&
     (source.inflight || source.queue?.length || source.saving || source.sync?.opening || source.sync?.guardedPending));
 }
 function checkSharedWriter(source: EdBuffer) {
@@ -2542,34 +2817,39 @@ async function saveSharedProjection(view: EdBuffer, source: EdBuffer, permit: st
   await Ed.sync.saveProjection(source, permit);
   runAfterSave(source);
 }
-async function saveSharedExcerpt(view: EdBuffer, source: EdBuffer) {
+async function prepareSharedExcerpt(view: EdBuffer, source: EdBuffer, ctx: EdLifecycleContext): Promise<EdLifecycleAction> {
   const file = source.file, token = Ed.excerptSourceToken(source), format = source.fileFormat;
   const currentWindow = Ed.captureListWindow(E.sel?.buffer === source ? source : view);
   const validate = () => {
+    ctx.checkBinding();
     if (!currentWindow() || E.current !== view || view.excerpt?.source !== source ||
         !Ed.excerptBounds(view) || source.file !== file || Ed.excerptSourceToken(source) !== token || source.fileFormat !== format)
       return signal('user-error', `${source.name}: selected source changed; save again`);
     Ed.checkExcerptSave(view);
   };
-  if (!hasUnsavedSourceWork(source)) { Ed.message('(No source changes need to be saved)'); return false; }
+  if (!hasUnsavedSourceWork(source)) return { commit() { Ed.message('(No source changes need to be saved)'); return false; } };
   const permit = await prepareSharedProjection(source);
   validate();
-  await saveSharedProjection(view, source, permit, validate);
-  Ed.message(`Wrote ${file}`);
-  return false;
+  return { commit: async () => {
+    validate();
+    await saveSharedProjection(view, source, permit, validate);
+    Ed.message(`Wrote ${file}`); return false;
+  } };
 }
-async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null, permit?: string) {
+async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigin: () => void, atPoint: (() => boolean) | null,
+    approved: EdHostFiles | string, ctx: EdLifecycleContext, personal: boolean, cancel: EdPromptCancel) {
   const b = target.source;
   const unchanged = () => Ed.excerptSourceToken(b) === target.token && b.fileFormat === target.format &&
-    b.fileCodingVersion === target.coding && b.modified;
+    b.fileCodingVersion === target.coding && b.dirtyGeneration === target.dirty && Ed.lifecycleDirty(b);
   const checkSelected = () => {
     checkOrigin();
     if (E.current !== view || !view.excerptList!.sources().includes(b) || (atPoint && !atPoint()) || !unchanged())
       return signal('user-error', `${target.label}: the selected source or its changes are stale; save again`);
   };
   checkSelected();
-  if (permit !== undefined) return saveSharedProjection(view, b, permit, checkSelected);
-  checkListDisk(target);
+  if (typeof approved === 'string') return saveSharedProjection(view, b, approved, checkSelected);
+  const permit = await prepareLocalWrite(b, target.file!, approved, true, ctx);
+  checkSelected();
 
   // Format the approved owner, not the view. Formatting may retire raw
   // occurrences, but cannot select a different owner for the save.
@@ -2579,6 +2859,7 @@ async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigi
       formatted = true;
       target.token = Ed.excerptSourceToken(b);
       target.format = b.fileFormat; target.coding = b.fileCodingVersion;
+      target.dirty = b.dirtyGeneration;
     },
   });
   const reportFormat = formatting ? await formatting : null;
@@ -2589,85 +2870,119 @@ async function saveListSource(view: EdBuffer, target: ListSaveTarget, checkOrigi
       if (E.current !== view || !unchanged()) return signal('user-error', `${target.label}: the source changed after formatting; save again`);
     }
   }
+  if (permit.question) {
+    const check = () => {
+      checkOrigin();
+      if (!unchanged() || E.current !== view) return signal('user-error', `${target.label}: the approved changes are stale`);
+      listSaveAuthority(target);
+    };
+    if (!await Ed.yesOrNo(permit.question, check, true, cancel)) return signal('file-error', `${target.label} not saved`);
+    check();
+  }
 
   await withSaveUndo(b, checkpoint => {
     E.current = b;
     try {
-      L.runHook('before-save-hook');
+      runBeforeSave(b, permit.hookBase);
       checkOrigin();
       if (E.current !== b) return signal('user-error', `${target.label}: save hook changed the current buffer`);
       const validate = () => {
         checkOrigin();
         listSaveAuthority(target);
       };
-      return writeTo(b, target.file!, true, { permit: checkListDisk(target), validate }, checkpoint);
+      if (target.format !== b.fileFormat || target.coding !== b.fileCodingVersion ||
+          (personal || permit.question) && (target.token !== Ed.excerptSourceToken(b) || target.dirty !== b.dirtyGeneration ||
+            target.finalNewline !== truthy(Ed.localValue(b, 'require-final-newline'))))
+        return signal('user-error', `${target.label}: the approved changes are stale; save again`);
+      validate();
+      finishNewline(b, target.finalNewline, checkpoint);
+      return permit.write(validate);
     } finally { if (E.sel?.buffer === view) E.current = view; }
   });
-  if (E.buffers.includes(b)) runAfterSave(b);
+  if (Ed.bufferLive(b)) runAfterSave(b);
   reportFormat?.();
 }
 
-function saveExcerptList(view: EdBuffer, single: boolean) {
-  Ed.checkListSave(view); // Also refuse nested saves synchronously inside a pending write plan.
-  return saveList(view, single);
-}
-async function saveList(view: EdBuffer, single: boolean) {
+function prepareList(view: EdBuffer, single: boolean, ctx: EdLifecycleContext): EdLifecycleAction {
+  Ed.checkListSave(view);
   const list = view.excerptList!, active = single ? Ed.captureListTarget(view) : null, currentWindow = Ed.captureListWindow(view);
   const selected = active && Ed.listOccurrence(view);
   if (single && !selected) return signal('user-error', 'No live source at point to save');
   const sources = (selected ? [selected.source] : list.sources()).filter(hasUnsavedSourceWork);
-  if (!sources.length) { Ed.message('(No source changes need to be saved)'); return false; }
+  if (!sources.length) return { commit() { Ed.message('(No source changes need to be saved)'); return false; } };
   const targets: ListSaveTarget[] = sources.map(source => ({
-    source, file: source.file, label: source.file ?? source.name, token: Ed.excerptSourceToken(source),
-    disk: source.disk, format: source.fileFormat, coding: source.fileCodingVersion,
+    source, file: source.file, label: Stack.displayPath(source.file ?? source.name), token: Ed.excerptSourceToken(source),
+    disk: source.disk, format: source.fileFormat, coding: source.fileCodingVersion, dirty: source.dirtyGeneration,
+    finalNewline: truthy(Ed.localValue(source, 'require-final-newline')),
   }));
   const checkOrigin = () => {
-    if (!currentWindow() || !E.buffers.includes(view))
+    if (!currentWindow() || !Ed.bufferLive(view))
       return signal('user-error', 'The excerpt list window changed; save again');
+    ctx.checkBinding();
     Ed.checkListSave(view);
   };
   const labels = (ts: ListSaveTarget[]) => ts.map(t => t.label).join(', ') || 'none';
   const saved: ListSaveTarget[] = [], skipped: ListSaveTarget[] = [];
-  let i = 0, all = single;
+  let i = 0, all = single && ctx.command === 'save-source-at-point';
   const checkPending = (target: ListSaveTarget, answering = false) => {
     checkOrigin();
     const b = target.source;
     if (E.current !== view) return signal('user-error', 'The excerpt list is no longer current; save again');
     if (!hasUnsavedSourceWork(b) || !list.sources().includes(b) || Ed.excerptSourceToken(b) !== target.token || b.file !== target.file ||
-        b.disk !== target.disk || b.fileFormat !== target.format || b.fileCodingVersion !== target.coding)
+        b.disk !== target.disk || b.fileFormat !== target.format || b.fileCodingVersion !== target.coding || b.dirtyGeneration !== target.dirty)
       return signal('user-error', `${target.label}: changed ${answering ? 'while awaiting confirmation' : 'since the save began'}; save again`);
   };
   const outcome = (reason?: string) =>
     `Saved: ${saved.map(t => t.label + (t.source.modified ? ' (newer changes unsaved)' : '')).join(', ') || 'none'}; ` +
     `Failed: ${reason ? `${targets[i].label} (${reason})` : 'none'}; Skipped: ${labels(skipped)}; ` +
     `Not attempted: ${labels(targets.slice(i + (reason ? 1 : 0)))}`;
+  return { commit: async () => {
   try {
     for (; i < targets.length; i++) {
       const target = targets[i];
       checkPending(target);
-      const permit = target.source.shared ? await prepareSharedProjection(target.source) : undefined;
-      if (permit !== undefined) checkPending(target);
-      if (!all) {
-        // An alias with another dirty writer must not get an approval prompt.
-        if (permit === undefined) listSaveAuthority(target);
-        const point = view.pt, version = view.ver, atPoint = Ed.captureListTarget(view);
-        let answer: string | undefined;
+      const permit = target.source.shared ? await prepareSharedProjection(target.source) : listSaveAuthority(target);
+      checkPending(target);
+      const point = view.pt, version = view.ver, atPoint = Ed.captureListTarget(view);
+      const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+      const abandon = () => { cancel.cancelled = true; cancel.onCancel?.(); };
+      ctx.onCancel(abandon);
+      let work: Promise<boolean> | undefined, asking = false;
+      let open = true, granted = all, grantAll = false, consumed = false, stopped = false;
+      const take = () => {
+        if (!open || consumed) return signal('user-error', 'This source save decision is no longer available');
+        consumed = true; checkPending(target, true);
+      };
+      const choose: SchemeProcedure = async ([decide]) => {
+        if (!open || consumed || granted || asking) return signal('user-error', 'No active source save question');
+        asking = true;
+        const rest = targets.slice(i + 1);
+        const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? ` +
+          `(y, n, !${rest.length ? ' also saves ' + labels(rest) : ''}, or q) `;
         for (;;) {
-          const prompt = `Save whole source file ${target.label} (including changes outside the excerpts)? (y, n, ! or q) `;
-          answer = L.chr(await Ed.readChar(prompt, undefined, undefined, checkOrigin, true))?.toLowerCase();
-          if (answer === 'y' || answer === 'n' || answer === '!' || answer === 'q') break;
+          const key = L.chr(await Ed.readChar(prompt, cancel, undefined, checkOrigin, true))?.toLowerCase();
           checkPending(target, true);
-          Ed.ding();
+          if (!open || consumed || view.pt !== point || view.ver !== version || atPoint && !atPoint())
+            return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
+          if (key !== 'y' && key !== 'n' && key !== '!' && key !== 'q') { Ed.ding(); continue; }
+          granted = key === 'y' || key === '!'; grantAll = key === '!';
+          return L.apply(decide, [key]);
         }
-        if (answer === 'q') { Ed.message(`Save stopped. ${outcome()}`); return false; }
-        checkPending(target, true);
-        if (view.pt !== point || view.ver !== version || atPoint && !atPoint())
-          return signal('user-error', 'The excerpt list or active occurrence changed while awaiting confirmation; save again');
-        if (answer === 'n') { skipped.push(target); continue; }
-        all = answer === '!';
-      }
-      await saveListSource(view, target, checkOrigin, active, permit);
-      saved.push(target);
+      };
+      const write: SchemeProcedure = ([remaining]) => {
+        take();
+        if (!granted || truthy(remaining) && !grantAll) return signal('user-error', 'No approval for this source save');
+        if (truthy(remaining)) all = true;
+        return work = saveListSource(view, target, checkOrigin, active, permit, ctx, !(single && ctx.command === 'save-source-at-point'), cancel)
+          .then(() => { saved.push(target); return false; });
+      };
+      const skip = () => { take(); skipped.push(target); return false; };
+      const stop = () => { take(); stopped = true; return false; };
+      try {
+        await L.call('lifecycle-save--whole-source', [all, choose, write, skip, stop]);
+        if (work) await work;
+      } finally { open = false; abandon(); }
+      if (stopped || !consumed) { Ed.message(`Save stopped. ${outcome()}`); return false; }
     }
   } catch (e) {
     if (L.isQuit(e)) { Ed.message(`Save cancelled. ${outcome()}`); throw e; }
@@ -2676,104 +2991,149 @@ async function saveList(view: EdBuffer, single: boolean) {
   }
   Ed.message(outcome());
   return false;
+  } };
 }
-CMD('save-source-at-point', '', '', 'Save only the whole source at point in an excerpt list, including its changes outside the excerpts.', () => {
+D('%save-needs-path?', '', 'Does the current buffer need an explicit path to be saved?', () => {
+  const b = cur();
   Ed.checkSaveContext();
-  const view = cur();
-  if (Ed.listLanguageDisplay(view)) return refusePrivateListSave();
-  if (!view.excerptList) return signal('user-error', 'This command needs an excerpt list');
-  return saveExcerptList(view, true);
+  if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
+  return !b.excerptList && !b.excerpt && !b.file && !b.shared && !b.brainNote && !b.brainBody && !b.saveLocalBuffer;
 });
 
-Ed.saveLocalFile = (b, ensureFinalNewline) => {
+Ed.saveLocalFile = (b, ensureFinalNewline = true) => {
   Ed.checkSaveContext();
-  if (!b.file || b.shared || Ed.hooks.remoteFiles?.isPath(b.file)) return signal('user-error', 'Not a local file buffer');
-  return writeTo(b, b.file, ensureFinalNewline);
-};
-// The save and write-file commands may finish in another buffer after a shared or remote save.
-function saveCommand(name: string, spec: PrimsSpec, params: string, doc: string,
-    save: (b: EdBuffer, args: SchemeValue[], checkpoint?: () => void, fromExcerpt?: boolean) => SchemeValue | void | Promise<unknown>) {
-  CMD(name, spec, params, doc, args => {
-    Ed.checkSaveContext();
-    const from = cur(), b = from.excerpt?.source ?? from;
-    if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
-    if ((from.excerptList || from.excerpt) && (name !== 'save-buffer' || args.length)) return refuseExcerptWrite();
-    if (from.excerptList) return saveExcerptList(from, false);
-    if (from.excerpt) Ed.checkExcerptSave(from);
-    if (from.excerpt && (!E.buffers.includes(b) || !Ed.excerptBounds(from)))
-      return signal('user-error', 'This excerpt is unavailable; visit its source to save');
-    if (from.excerpt && !b.file && !b.brainBody && !b.brainNote && !b.saveLocalBuffer)
-      return signal('user-error', `Visit ${b.name} (M-x excerpt-visit-source) to choose its save target`);
-    if (from.excerpt && b.shared) return saveSharedExcerpt(from, b);
-    // Both hooks, require-final-newline and the backend see the owner, never the projection.
-    // Do not retain a dynamic current-buffer binding while remote/browser I/O is pending.
-    const result = withSaveUndo(b, checkpoint => {
-      E.current = b;
-      const { file, shared } = b;
-      try {
-        if (name === 'save-buffer') L.runHook('before-save-hook');
-        if (E.current !== b || !E.buffers.includes(b) || b.file !== file || b.shared !== shared)
-          return signal('user-error', 'Source changed during save hook');
-        if (from.excerpt) Ed.checkExcerptSave(from);
-        return save(b, args, checkpoint, !!from.excerpt);
-      } finally { if (from !== b) E.current = from; }
-    });
-    if (result instanceof Promise) return result.then(value => { runAfterSave(b); return value; });
-    runAfterSave(b); return result;
-  });
-}
-// Only the interactive spec can offer review, and only in the window where the
-// conflict was visible when Save began. A script's (save-buffer) is a plain save.
-class SharedConflictOrigin {
-  readonly current: () => boolean;
-  constructor(b: EdBuffer) {
-    const window = Ed.captureListWindow(b), file = b.file, incarnation = b.sync?.incarnation;
-    this.current = () => window() && b.file === file && b.sync?.incarnation === incarnation;
-  }
-  __print() { return '#<shared save origin>'; }
-}
-saveCommand('save-buffer', async () => {
-  const b = cur();
-  if (Ed.listLanguageDisplay(b)) return refusePrivateListSave();
-  if (b.shared && b.file && b.meta?.diskChanged) return [new SharedConflictOrigin(b)];
-  if (b.excerptList || b.excerpt || b.file || b.brainNote || b.brainBody || b.saveLocalBuffer) return [];
-  return [await (Ed.hooks.readFileName?.('File to save in: ') ||
-    Ed.readMini('File to save in: ', b.name.replace(/[*\s]/g, '') || 'untitled', () => Ed.Store.list()))];
-},
-  '&optional FILENAME', 'Save the current buffer. In an excerpt list, ask for each dirty whole source in display order: y saves it, n skips it, ! saves it and the remaining sources, and q stops. A fileless ordinary buffer asks for a file name.', (b, [n], checkpoint, fromExcerpt) => {
-    if (b.saveLocalBuffer && n === undefined) { b.saveLocalBuffer(); return false; }
-    if (b.brainBody) {
-      if (n !== undefined) signal('user-error', 'A Brain body cannot be saved as a file');
-      return b.brainBody.save();
-    }
-    if (b.brainNote) {
-      if (n !== undefined) signal('user-error', 'A brain note cannot be saved as a file');
-      return Brain.saveNote(b);
-    }
-    if (b.shared && Ed.hooks.saveShared) return Ed.hooks.saveShared(b, n instanceof SharedConflictOrigin ? n.current : undefined);
-    if (b.file && !b.modified && b.browserRevision !== null && n === undefined) { Ed.message('(No changes need to be saved)'); return false; }
-    const file = n === undefined ? b.file! : str(n), files = host.files;
-    const projected = fromExcerpt && files?.writeChecked && !host.asyncFiles && !Ed.hooks.remoteFiles?.isPath(file)
-      ? { validate: () => checkListWriter(b, file, files) } : undefined;
-    projected?.validate();
-    return writeTo(b, file, true, projected, checkpoint) ?? false;
-  });
-saveCommand('write-file', async () => cur().excerptList || cur().excerpt || Ed.listLanguageDisplay(cur())
-  ? refuseExcerptWrite() : [await readFileName('Write file: ')], 'FILENAME', 'Save the current buffer to FILENAME and visit that file.', (b, [n], checkpoint) => {
-  if (b.brainBody) signal('user-error', 'A Brain body cannot be saved as a file');
-  if (b.brainNote) signal('user-error', 'A brain note cannot be saved as a file');
-  const name = str(n);
-  const destination = Ed.hooks.remoteFiles?.isPath(name) ? name : host.asyncFiles ? browserFilePath(name, b) : fileOf(name);
-  const finish = () => {
-    const label = host.asyncFiles && b.file ? fileLabel(b.file) : name;
-    if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
-    const mode = Ed.modeFor(name);
-    if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
-    return false;
+  if (!b.file || b.shared || b.fileFormat?.binary || Ed.hooks.remoteFiles?.isPath(b.file) || !host.files)
+    return signal('user-error', 'Not a writable local file buffer');
+  const { file, ver, disk, fileFormat } = b, files = host.files;
+  const check = () => {
+    if (!Ed.bufferLive(b) || b.file !== file || b.disk !== disk || b.readOnly || b.fileFormat !== fileFormat || host.files !== files)
+      return signal('user-error', `${file}: save target changed`);
   };
-  const r = writeTo(b, name, true, undefined, checkpoint);
-  return r instanceof Promise ? r.then(() => destination !== null && b.file === destination && E.buffers.includes(b) ? finish() : false) : finish();
-});
+  return afterSaveStep(prepareLocalWrite(b, file, files, false), w => {
+    check();
+    if (b.ver !== ver || w.question) return signal('file-error', `${file}: changed; visit its source to save`);
+    finishNewline(b, ensureFinalNewline && truthy(Ed.localValue(b, 'require-final-newline')));
+    return w.write(check) as void | Promise<unknown>;
+  });
+};
+
+Ed.lifecycleOps.save = (from, options, ctx) => {
+  if (options === intern('terminal') || ctx.command === 'save-buffers-kill-terminal') {
+    if (options !== intern('terminal') || ctx.command !== 'save-buffers-kill-terminal')
+      return signal('user-error', 'Exit requires its own interactive command');
+    return prepareTerminalExit(ctx);
+  }
+  return prepareBufferSave(from, options, ctx);
+};
+function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycleContext, personal = false): EdLifecycleAction | Promise<EdLifecycleAction> {
+  Ed.checkSaveContext();
+  if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
+  const single = options === intern('at-point'), opt = Array.isArray(options) ? options : undefined;
+  const saveAs = opt?.[0] === intern('write-file');
+  if (!L.absent(options) && options !== NIL && !single && !(opt?.length === 2 && (saveAs || opt[0] === intern('file')) && typeof opt[1] === 'string' && opt[1]))
+    return signal('user-error', 'Invalid save options');
+  if (ctx.command && (single !== (ctx.command === 'save-source-at-point') || saveAs !== (ctx.command === 'write-file') ||
+      opt && opt[1] !== ctx.selectedPath ||
+      ctx.command === 'save-buffer' && opt && (from.file || from.brainBody || from.brainNote || from.saveLocalBuffer || from.shared)))
+    return signal('user-error', 'Save request does not match the issuing command');
+  if ((from.excerptList || from.excerpt) && opt) return refuseExcerptWrite();
+  if (from.excerptList) return prepareList(from, single, ctx);
+  if (single) return signal('user-error', 'This command needs an excerpt list');
+  const b = from.excerpt?.source ?? from;
+  if (from.excerpt) {
+    Ed.checkExcerptSave(from);
+    if (!from.excerpt.source || !Ed.bufferLive(b) || !Ed.excerptBounds(from)) return signal('user-error', 'This excerpt is unavailable; visit its source to save');
+    if (b.shared) return prepareSharedExcerpt(from, b, ctx);
+  }
+  const { file, shared, disk, fileFormat, fileCodingVersion, browserRevision, brainNote, brainBody, saveLocalBuffer, readOnly } = b;
+  const files = host.files, browser = host.asyncFiles, remote = Ed.hooks.remoteFiles, saveShared = Ed.hooks.saveShared;
+  const given = opt ? str(opt[1]) : file;
+  const sourceToken = Ed.excerptSourceToken(b), sourceDirty = b.dirtyGeneration;
+  if (browser && !opt && file && !shared && browserRevision === undefined && !remote?.isPath(file))
+    return signal('file-error', `${file}: this buffer has no browser file receipt`);
+  const binding = () => {
+    if (!Ed.bufferLive(b) || b.file !== file || b.shared !== shared || b.disk !== disk || b.fileFormat !== fileFormat ||
+        b.fileCodingVersion !== fileCodingVersion || b.browserRevision !== browserRevision || b.brainNote !== brainNote ||
+        b.brainBody !== brainBody || b.saveLocalBuffer !== saveLocalBuffer || b.readOnly !== readOnly ||
+        files !== host.files || browser !== host.asyncFiles || remote !== Ed.hooks.remoteFiles || saveShared !== Ed.hooks.saveShared)
+      return signal('user-error', 'Source changed during save hook');
+    ctx.checkBinding();
+    if (from.excerpt) {
+      if (from.excerpt.source !== b || !Ed.excerptBounds(from)) return signal('user-error', 'The excerpt source changed');
+      Ed.checkExcerptSave(from);
+      if (file && files && !browser && !remote?.isPath(file)) checkListWriter(b, file, files);
+    }
+  };
+  let write: SaveWrite | Promise<SaveWrite>;
+  let addNewline = false, noChanges = false;
+  let destination: string | null = null;
+  if (brainBody || brainNote) {
+    if (opt) return signal('user-error', brainBody ? 'A Brain body cannot be saved as a file' : 'A brain note cannot be saved as a file');
+    write = { write: () => brainBody ? brainBody.save() : Brain.saveNote(b) };
+  } else if (saveLocalBuffer && !opt) write = { write: () => { saveLocalBuffer(); return false; } };
+  else if (shared && !saveAs) {
+    if (!saveShared || !file) return signal('user-error', 'No save route for this shared buffer');
+    if (opt) return signal('user-error', 'Use write-file to choose another file');
+    const review = ctx.interactive && b.meta?.diskChanged && Ed.hooks.prepareReviewedSave;
+    write = review ? review(b, ctx) : { write: check => saveShared(b, () => {
+      if (b.meta?.diskChanged) return signal('file-error', `${file}: disk conflict; revert, diff, or review the overwrite before saving`);
+      check(); return true;
+    }) };
+  } else {
+    if (!given) return signal('user-error', from.excerpt
+      ? `Visit ${b.name} (M-x excerpt-visit-source) to choose its save target` : 'A fileless buffer needs an explicit save target');
+    if (saveAs) destination = remote?.isPath(given) ? given : browser ? browserFilePath(given, b) : fileOf(given);
+    noChanges = !opt && !!file && !Ed.lifecycleDirty(b) && browserRevision !== null;
+    write = noChanges ? { write(check) {
+      if (!Ed.lifecycleDirty(b)) { Ed.message('(No changes need to be saved)'); return false; }
+      // A clean buffer may acquire its first edits in before-save-hook. No
+      // approval was requested for an overwrite; never widen this save into one.
+      return afterSaveStep(prepareFileWrite(b, given, { ...ctx, check }), changed => {
+        check();
+        if (changed.question) return signal('file-error', `${given}: changed on disk before writing`);
+        return changed.write(check);
+      });
+    } } : prepareFileWrite(b, given, ctx);
+    addNewline = truthy(Ed.localValue(b, 'require-final-newline'));
+  }
+  return afterSaveStep(write, w => ({
+    question: w.question,
+    commit() {
+      if (sourceToken !== Ed.excerptSourceToken(b) || sourceDirty !== b.dirtyGeneration)
+        return signal('user-error', 'The source bytes changed since the save began');
+      binding();
+      const result = withSaveUndo(b, checkpoint => {
+        const previous = E.current, ver = b.ver, dirty = b.dirtyGeneration;
+        E.current = b;
+        try {
+          if (!saveAs) runBeforeSave(b, w.hookBase ?? (b.disk && diskBases.get(b.disk)?.text));
+          if (E.current !== b) return signal('user-error', 'Source changed during save hook');
+          binding();
+          if ((w.question || personal) && (b.ver !== ver || b.dirtyGeneration !== dirty ||
+              !shared && addNewline !== truthy(Ed.localValue(b, 'require-final-newline'))))
+            return signal('user-error', 'Source bytes or newline policy changed during the reviewed save');
+          if (addNewline) finishNewline(b, addNewline, checkpoint);
+          const ready = b.ver;
+          const check = () => {
+            binding();
+            if (b.ver !== ready) return signal('user-error', 'The save bytes changed before writing');
+          };
+          check();
+          return w.write(check);
+        } finally { if (E.current === b) E.current = previous; }
+      });
+      return afterSaveStep(result, () => {
+        if (saveAs && given && destination !== null && b.file === destination && Ed.bufferLive(b)) {
+          const label = browser ? fileLabel(b.file) : given;
+          if (!Ed.getBuffer(label) && !b.name.startsWith('*')) b.name = label;
+          const mode = Ed.modeFor(given);
+          if (mode !== 'fundamental-mode' && mode !== b.mode) { b.mode = mode; turnOnVisitedMode(b); }
+        }
+        runAfterSave(b); return false;
+      });
+    },
+  }));
+}
 
 /* The lines a save would change in the visited file (Rope.changedLines of the file's text and the buffer's),
    which ws-butler trims (scm/prog.scm). Read from the store, so the file as it is now, not as it was visited. */
@@ -2783,7 +3143,10 @@ D('buffer-changed-lines', '', 'The lines of the current buffer that differ from 
   if (host.asyncFiles) return false; // A synchronous hook cannot read the browser's saved bytes.
   let old: string | null;
   try {
-    if (host.files?.readDisk) {
+    if (saveHook?.buffer === b && saveHook.old !== undefined) {
+      if (saveHook.old === false) return false;
+      old = saveHook.old.toString();
+    } else if (host.files?.readDisk) {
       const disk = host.files.readDisk(b.file);
       if (disk?.binary) return false;
       old = disk?.text ?? null;
@@ -2846,7 +3209,14 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
     if (remote?.isPath(name)) return remote.writeRegion(name, b, from, to);
     if (host.asyncFiles) {
       const path = browserFilePath(name, b), text = b.rope.slice(from, to);
-      if (path === null) return writeServerFile(b, name, text, false);
+      if (path === null) {
+        const ver = b.ver, browser = host.asyncFiles;
+        const check = () => {
+          if (!Ed.bufferLive(b) || b.ver !== ver || b.file !== file || host.asyncFiles !== browser || browserFilePath(name, b) !== null)
+            return signal('user-error', 'The server write target changed');
+        };
+        return prepareServerWrite(b, name, check, false, text).then(w => w.write(check));
+      }
       return writeBrowserBytes(path, text, whole ? b.fileFormat : undefined).then(() => { Ed.message(`Wrote ${fileLabel(path)}`); return false; });
     }
     const files = host.files, format = whole ? b.fileFormat : undefined;
@@ -2870,7 +3240,7 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
   if (!file) return write(false);
   if (host.asyncFiles && !b.shared && !remote?.isPath(name)) return write(browserFilePath(name, b) === file);
   if (file === name || (b.shared && b.id === name)) return write(true);
-  if (remote?.isPath(file)) return remote.isPath(name) ? remote.sameFile(file, name).then(write) : write(false);
+  if (remote?.isPath(file)) return write(false);
   if (remote?.isPath(name)) return write(false);
   if (b.shared && Ed.hooks.saveShared) {
     const target = host.files ? fileOf(name) : name;
@@ -2885,7 +3255,9 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
     return write(false);
   }
   const files = host.files;
-  return write(!!files && (files.truename(file) === files.truename(name) || !!files.sameFile?.(file, name)));
+  if (files && fileOf(name) !== file && (files.truename(file) === files.truename(name) || files.sameFile?.(file, name)))
+    return signal('user-error', `Cannot write a region through an alias of ${file}; use its visited path`);
+  return write(!!files && fileOf(name) === file);
 });
 D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. Browser and SSH paths return an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;
@@ -2942,14 +3314,10 @@ D('%after-file-save', 'RESULT THEN', 'Call THEN after RESULT completes (internal
    sets neither: there the commands below say how to leave instead. */
 const LEAVE_PAGE = 'Edwin runs inside this page; close the tab to quit.';
 const exitCode = (a: SchemeValue) => (a === undefined || a === false || a === NIL ? 0 : a === true ? 1 : num(a) & 255);
-const modifiedFiles = () => E.buffers.filter(b => b.file && b.modified);
-const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && b.modified);
-function saveFrom(b: EdBuffer) {
-  const was = E.current; E.current = b;
-  try { return L.call('save-buffer', []); } finally { E.current = was; }
-}
+const modifiedBuffers = () => E.buffers.filter(b => !b.excerpt && !b.excerptList && Ed.lifecycleDirty(b));
+const modifiedFiles = () => modifiedBuffers().filter(b => b.file);
 function guardBrainDraftsOnExit() {
-  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || b.modified));
+  const b = E.buffers.find(b => (b.brainBody || b.brainNote) && (b.saving || Ed.lifecycleDirty(b)));
   if (b) signal('user-error', `${b.name}: ${b.saving ? 'Brain save in progress' : 'unsaved Brain draft'}; not exiting`);
 }
 D('can-kill-emacs?', '', 'True when this host runs Edwin as a program that kill-emacs can end (the desktop shell); #f in a page.', () => bool(Ed.hooks.killEmacs));
@@ -2957,42 +3325,88 @@ D('display-graphic-p', '&optional FRAME', 'True unless the selected frame is dra
 D('modified-file-buffers', '', 'The buffers that visit a file and have unsaved changes.', () => listOf(modifiedFiles()));
 D('modified-buffers', '', 'All live buffers with unsaved changes, including fileless buffers.', () => listOf(modifiedBuffers()));
 CMD('kill-emacs', '', '&optional ARG', 'End the program with exit status ARG (0 when absent, 1 for #t), dropping unsaved changes.', ([a]) => {
-  if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
-  guardBrainDraftsOnExit();
-  Ed.hooks.killEmacs(exitCode(a)); return false;
+  const exit = Ed.hooks.killEmacs, code = exitCode(a), frame = E.frame ?? E.implicit;
+  if (!exit) { Ed.message(LEAVE_PAGE); return false; }
+  return Ed.afterIssuedSaves(frame, () => {
+    if ((E.frame ?? E.implicit) !== frame || Ed.hooks.killEmacs !== exit) return signal('user-error', 'The exit destination changed');
+    guardBrainDraftsOnExit();
+    exit(code); return false;
+  });
 });
 CMD('suspend-frame', '', '', 'Stop the program until the shell resumes it (C-z in a terminal, then fg).', () => {
   if (!Ed.hooks.suspendFrame) { Ed.message('Nothing to suspend: Edwin runs inside this page'); return false; }
   Ed.hooks.suspendFrame(); return false;
 });
-/* C-x C-c: offer to save each changed file, then confirm leaving with changes still unsaved (Emacs's order).
-   With a prefix argument every changed file is saved without asking. */
-CMD('save-buffers-kill-terminal', async () => {
-  if (!Ed.hooks.killEmacs) return [false];
+/* Freeze every subject before asking, including fileless drafts and the targets
+   covered by '!'. A new edit can stop exit; it cannot join the approved set. */
+function prepareTerminalExit(ctx: EdLifecycleContext): EdLifecycleAction {
+  const exit = Ed.hooks.killEmacs, frame = E.frame ?? E.implicit;
+  if (!exit) return { commit() { Ed.message(LEAVE_PAGE); return false; } };
   guardBrainDraftsOnExit();
-  const all = E.prefixArg !== null && E.prefixArg !== undefined;
-  for (const b of modifiedFiles()) {
-    let save = all;
-    while (!all) {
-      const ch = L.chr(await Ed.readChar(`Save file ${b.file}? (y, n, ! or q) `));
-      if (ch === 'y' || ch === 'Y' || ch === ' ') { save = true; break; }
-      if (ch === 'n' || ch === 'N') break;
-      if (ch === '!') { for (const x of modifiedFiles()) await saveFrom(x); break; }
-      if (ch === 'q' || ch === 'Q') return [false];
-      Ed.ding();
+  const pending = new Map(modifiedBuffers().map(b => [b, ctx.forBuffer(b)]));
+  const files = [...pending.keys()].filter(b => b.file);
+  const label = (b: EdBuffer) => Stack.displayPath(b.file ?? b.name);
+  const checkExit = () => {
+    ctx.checkBinding(); guardBrainDraftsOnExit();
+    if (Ed.hooks.killEmacs !== exit) return signal('user-error', 'The exit destination changed');
+  };
+  const checkPending = () => {
+    checkExit();
+    for (const [b, child] of pending) {
+      child.check();
+      if (!Ed.lifecycleDirty(b)) return signal('user-error', `${label(b)} changed during exit`);
     }
-    if (save) await saveFrom(b);
-  }
-  if (modifiedBuffers().length) {
-    const v = (await Ed.readMini('Modified buffers exist; exit anyway? (yes or no) ', '')).trim();
-    if (v !== 'yes') return [false];
-  }
-  return [true];
-}, '&optional GO', 'Offer to save each changed file, then end the program (C-x C-c). In a page it says how to leave.', ([go]) => {
-  if (!Ed.hooks.killEmacs) { Ed.message(LEAVE_PAGE); return false; }
-  if (truthy(go)) { guardBrainDraftsOnExit(); Ed.hooks.killEmacs(0); }
-  return false;
-});
+    if (modifiedBuffers().some(b => !pending.has(b))) return signal('user-error', 'New unsaved changes; not exiting');
+  };
+  return { async commit() {
+    const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
+    const abandon = () => { cancel.cancelled = true; cancel.onCancel?.(); };
+    ctx.onCancel(abandon);
+    let all = ctx.prefix;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const b = files[i], child = pending.get(b)!;
+        const check = () => { checkExit(); child.check(); };
+        check();
+        if (!all) {
+          let key: string | null = null, active = true, asked = false;
+          const rest = files.slice(i + 1);
+          const prompt = `Save file ${label(b)}? (y, n, !${rest.length ? ' also saves ' + rest.map(label).join(', ') : ''}, or q) `;
+          const choose: SchemeProcedure = async ([policy]) => {
+            if (!active || asked) return signal('user-error', 'No active exit choice');
+            asked = true;
+            for (;;) {
+              const k = L.chr(await Ed.readChar(prompt, cancel, undefined, check, true))?.toLowerCase();
+              check();
+              if (!active) return signal('user-error', 'Exit choice retired');
+              if (k && ['y', ' ', 'n', '!', 'q'].includes(k)) {
+                key = k === ' ' ? 'y' : k;
+                return L.apply(policy, [key]);
+              }
+              Ed.ding();
+            }
+          };
+          let decision: SchemeValue;
+          try { decision = await L.call('lifecycle-save--exit-choice', [choose]); } finally { active = false; }
+          if (decision === intern('stop')) return false;
+          if (decision === intern('skip') && key === 'n') continue;
+          if (decision === intern('all') && key === '!') all = true;
+          else if (decision !== intern('save') || key !== 'y') return signal('user-error', 'No fresh consent for this exit save');
+        }
+        check();
+        const action = await prepareBufferSave(b, false, child, true);
+        check();
+        if (action.question && !await Ed.yesOrNo(action.question, check, true, cancel)) return false;
+        check();
+        await action.commit();
+        pending.delete(b);
+      }
+      checkPending();
+      if (pending.size && !await Ed.yesOrNo(`Exit and discard unsaved changes in ${[...pending.keys()].map(label).join(', ')}?`, checkPending, true, cancel)) return false;
+      return Ed.afterIssuedSaves(frame, () => { checkPending(); exit(0); return false; });
+    } finally { abandon(); }
+  } };
+}
 /* Positional facts for whole-buffer listings, including the final empty line, if any. */
 D('%buffer-lines', '', 'Vector of the full buffer lines, without their newlines, in order.', () => cur().text.split('\n'));
 D('%absolute-line-position', 'LINE [INDENTED [BUFFER]]', 'Position at the start of absolute LINE, or at its first non-blank character when INDENTED is non-#f.', ([n, indented, b]) => {
@@ -3034,7 +3448,6 @@ D('%buffer-definitions', '', 'Vector of #(NAME KIND POSITION) definitions in the
   }
   return out;
 });
-CMD('kill-current-buffer', '', '', 'Kill the current buffer without asking (SPC b k).', () => L.call('kill-buffer', [cur()]));
 
 /* ---------- Scheme-style names for the Emacs predicates ---------- */
 for (const [a, b] of [['bob?', 'bobp'], ['eob?', 'eobp'], ['bol?', 'bolp'], ['eol?', 'eolp'], ['region-active?', 'region-active-p'], ['use-region?', 'use-region-p'],
@@ -3281,10 +3694,10 @@ D('minor-mode-active-p', 'mode [buffer]', '#t if minor MODE is on in BUFFER.', (
    SSH files, edwind's buffers (b.shared: edwind follows their files itself, server/watch.mts), any buffer of a
    --private session (host.private), and files under the system's temporary directory (host.files.temp: sops's
    decrypted copies). The first buffer to follow arms the poll, not boot: the startup snapshot holds the boot. */
-async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false) {
+async function yesOrNo(prompt: string, validate?: () => void, freshInputOnly = false, cancel?: EdPromptCancel) {
   for (;;) {
     const choices = host.asyncFiles ? [['y', 'Yes'], ['n', 'No'], ['C-g', 'Cancel']] as const : undefined;
-    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', undefined, choices, validate, freshInputOnly));
+    const ch = L.chr(await Ed.readChar(prompt + ' (y or n) ', cancel, choices, validate, freshInputOnly));
     if (ch === 'y' || ch === 'Y') return true;
     if (ch === 'n' || ch === 'N') return false;
     Ed.ding();
@@ -3307,11 +3720,11 @@ function diskStamp(file: string) { return looksAt(file) ? host.files!.stamp!(fil
 Ed.diskStamp = diskStamp;
 /* Keep the saved snapshot with its stamp. A rope fork shares immutable chunks without flattening a visit. */
 const diskBases = new WeakMap<NonNullable<EdBuffer['disk']>, { text: Rope | string; format?: EdFileFormat }>();
-function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string, format = b.fileFormat, revision?: EdWritableDiskRevision) {
+function recordDisk(b: EdBuffer, stamp: string | null | undefined, text?: string | Rope, format = b.fileFormat, revision?: EdWritableDiskRevision) {
   if (stamp === undefined && !revision) { b.disk = undefined; return; }
   const state: NonNullable<EdBuffer['disk']> = { stamp: revision?.kind === 'file' ? revision.stamp : stamp ?? null, revision };
   if (stamp === undefined) state.watch = false;
-  else if (Ed.hooks.mergeDisk && !format?.binary)
+  if ((revision || stamp !== undefined && Ed.hooks.mergeDisk) && !format?.binary)
     diskBases.set(state, { text: text ?? b.rope.flat ?? b.rope.fork(), format });
   b.disk = state;
   Ed.hooks.documentBaselineChanged?.(b);
@@ -3325,13 +3738,13 @@ function noteDisk(b: EdBuffer, stamp?: string | null, revision?: EdWritableDiskR
   if (watchStamp !== undefined) armPoll();
 }
 Ed.noteDisk = noteDisk;
-Ed.retargetLocalFile = (b, file) => {
+function retargetLocalFile(b: EdBuffer, file: string, receipt?: EdDiskFileRevision) {
   const state = b.disk, files = host.files;
   b.file = file;
   if (!state) return;
   const watch = looksAt(file);
-  let revision = state.revision;
-  if (revision?.kind === 'file' && files?.diskState) {
+  let revision = receipt ?? state.revision;
+  if (!receipt && revision?.kind === 'file' && files?.diskState) {
     try {
       const now = files.diskState(file);
       // Rebind only the name and parent. Keep the last accepted bytes and polling stamp, even if an
@@ -3343,13 +3756,15 @@ Ed.retargetLocalFile = (b, file) => {
   }
   if (revision === state.revision && watch === (state.watch !== false)) return;
   const next = b.disk = { ...state, revision };
+  if (receipt) next.stamp = receipt.stamp;
+  const base = diskBases.get(state);
+  if (base) diskBases.set(next, base);
   if (watch) {
     delete next.watch;
-    const base = diskBases.get(state);
-    if (base) diskBases.set(next, base);
     armPoll();
   } else next.watch = false;
-};
+}
+Ed.retargetLocalFile = retargetLocalFile;
 L.defvar('auto-revert-interval', 5, 'Seconds between global-auto-revert-mode\'s looks at the visited files; read when the look is armed (the mode turned on, or the first file visited).');
 let poll: ReturnType<typeof setInterval> | null = null;
 function armPoll() {
@@ -3643,6 +4058,8 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],
+  ['buffer-lifecycle.scm', 'after-snapshot'], ['lifecycle-buffers.scm', 'after-snapshot'],
+  ['lifecycle-save.scm', 'after-snapshot'], ['lifecycle-revert.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
@@ -3693,9 +4110,14 @@ function loadConfig(name: string, lazy?: string | boolean) {
   if (orig === null) return missingConfig(name);
   const text = saved ?? orig;
   if (!lazy) {
-    const b = Ed.getBufferCreate(name);
-    b.text = text; b.file = host.files ? null : fileOf(name); b.modified = false; b.pt = 0;
+    const b = Ed.newFileBuffer(name);
+    b.rope.reset(text); b.shippedConfig = name;
+    b.file = host.files ? null : fileOf(name);
+    if (b.file !== null) Ed.markSaved(b);
     if (host.asyncFiles) b.browserRevision = browserConfig.get(name)?.revision ?? null;
+    else if (b.file !== null) Ed.noteStoredFile(b, b.file);
+    Ed.registerBuffer(b);
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
   }
   L.call('provide', [intern(name.replace(/\.scm$/, ''))]);   // Mark as loaded before evaluating the shipped file
   try { evalText(text, `edwin:scm/${name}`); return null; }
@@ -3724,9 +4146,19 @@ function resetConfig() {
   for (const [name] of CONFIG) {
     const orig = shipped(name);
     if (orig === null) continue;
-    if (!host.files && !host.asyncFiles) Ed.Store.del(name);
-    const b = Ed.getBuffer(name);
-    if (b) { b.text = orig; b.pt = 0; Ed.clearUndo(b); Ed.markSaved(b); }
+    const localStore = !host.files && !host.asyncFiles, file = host.files ? null : fileOf(name);
+    if (localStore) Ed.Store.del(name);
+    for (const b of E.buffers) {
+      if (b.shared || b.file !== file) continue;
+      if (file === null) {
+        if (b.shippedConfig !== name) continue;
+      } else if (localStore) {
+        const visit = storedFiles.get(b);
+        if (visit?.file !== file || visit.storage !== host.storage) continue;
+      } else if (b.browserRevision === undefined) continue;
+      b.text = orig; b.pt = 0; Ed.clearUndo(b); Ed.markSaved(b);
+      if (localStore && file !== null) Ed.noteStoredFile(b, file);
+    }
     evalText(orig);
   }
   Ed.message('Restored the shipped configuration'); return false;
@@ -3851,7 +4283,7 @@ function boot(opts: NonNullable<Parameters<EdApi['boot']>[0]> = {}) {
   /* deferUserInit: the host evaluates the user's init later, with Ed.loadUserInit() (the desktop shell boots
      into its startup snapshot first, DT1). */
   const userErr = opts.served || opts.deferUserInit ? null : loadUserInit(); if (userErr) errors.push(userErr);
-  Ed.resetBuffers([scratch, ...CONFIG.filter(c => !c[1] && !servedBoot).map(([n]) => Ed.getBuffer(n)).filter(Boolean) as EdBuffer[], msgs]);
+  Ed.resetBuffers([scratch, ...E.buffers.filter(b => b.shippedConfig !== undefined), msgs]);
   if (opts.frame) Ed.selectFrame(opts.frame);
   E.root = new Ed.Window(scratch); E.sel = null; Ed.selectWindow(E.root);
   if (errors.length) errors.forEach(e => Ed.message(e));
