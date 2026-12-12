@@ -624,7 +624,7 @@ interface LispApi {
   hookFns(name: string): SchemeValue[];
   liveCallback(f: SchemeValue): SchemeValue;
   /* how a buffer-local hook's #t finds the default value (editor-core replaces defaultValue) */
-  hooking: { defaultValue: (name: string) => SchemeValue };
+  hooking: { defaultValue: (name: string) => SchemeValue; invoke(f: SchemeValue, args?: SchemeValue[]): SchemeValue };
   addHook(name: string, f: SchemeValue, append?: boolean): void;
   removeHook(name: string, f: SchemeValue): void;
   /* characters from Chars, code points or one-character strings */

@@ -126,6 +126,8 @@ Ed.callDirectCommand = (proc, args) => {
   } catch (e) { if (direct) retire(direct); throw e; }
   finally { direct = previous; }
 };
+L.hooking.invoke = (f, args) => direct === undefined && L.S.threadState === main
+  ? Ed.callDirectCommand(L.toFn(f), args ?? []) : L.apply(f, args);
 function ticket(p: SchemeValue) {
   const t = p instanceof Plan && plans.get(p);
   if (!t) return fail('Expected an issued lifecycle plan (already used or retired)');

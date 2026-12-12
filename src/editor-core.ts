@@ -2784,7 +2784,7 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
   inChangeHook = true; E.current = b;
   try {
     if (checked) {
-      for (const fn of L.hookFns(name)) if (L.apply(fn, args) instanceof Promise)
+      for (const fn of L.hookFns(name)) if (L.hooking.invoke(fn, args) instanceof Promise)
         signal('user-error', 'A checked change hook must be synchronous');
     } else runHookSafely(name, args);
   }
@@ -2794,7 +2794,7 @@ function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked =
    buffer-local and its default value, so one broken function cannot break every later edit. */
 function runHookSafely(name: string, args?: SchemeValue[]) {
   for (const f of L.hookFns(name)) {
-    try { L.apply(f, args); }
+    try { L.hooking.invoke(f, args); }
     catch (e) {
       if (L.isQuit(e)) throw e;
       removeHookEverywhere(name, f);

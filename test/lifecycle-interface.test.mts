@@ -102,6 +102,19 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.equal(b.name, 'resumed owner');
   });
 
+  test(`${mode}: a synchronous command hook cannot leave a plan on the permanent evaluator`, async t => {
+    const b = select('hook task');
+    ev(`(define late-hook-plan #f)
+        (define-command (do-nothing-for-hook) (interactive) #f)
+        (define (keep-hook-plan)
+          (set! late-hook-plan (buffer-lifecycle-prepare (current-buffer) 'rename "later hook")))
+        (add-hook! 'post-command-hook keep-hook-plan)`);
+    t.after(() => ev("(remove-hook! 'post-command-hook keep-hook-plan)"));
+    await Ed.runCommand(L.intern('do-nothing-for-hook'));
+    assert.throws(() => apply(ev('late-hook-plan')), /retired/);
+    assert.equal(b.name, 'hook task');
+  });
+
   test(`${mode}: a caller outside the issuing command cannot consume its plan while it waits`, async () => {
     const b = select('suspended owner'), parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<false>();
     Ed.blockingEditorPrimitive('pause-issued-plan', '', '', () => { parked.resolve(); return resume.promise; });
