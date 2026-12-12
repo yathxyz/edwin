@@ -1,12 +1,13 @@
 ;;; Buffer lifecycle commands keep the selected object across argument prompts.
 (define (buffer-close--run buffer ask?)
   (if ask? (buffer-lifecycle--run buffer 'close #f)
-      (%buffer-lifecycle-then (buffer-lifecycle-prepare buffer 'close #f)
-        (lambda (plan)
-          (when (%buffer-lifecycle-question plan)
-            (buffer-lifecycle-commit! plan 'cancel)
-            (user-error "~a: unsaved changes or changed backing file; close the buffer interactively" (buffer-name buffer)))
-          (buffer-lifecycle-commit! plan 'apply)))))
+      (%buffer-lifecycle-then
+       (buffer-lifecycle-prepare buffer 'close #f)
+       (lambda (plan)
+         (when (%buffer-lifecycle-question plan)
+           (buffer-lifecycle-commit! plan 'cancel)
+           (user-error "~a: unsaved changes or changed backing file; close the buffer interactively" (buffer-name buffer)))
+         (buffer-lifecycle-commit! plan 'apply)))))
 
 (define-command (kill-buffer #!optional buffer-or-name ask?)
   "Kill BUFFER-OR-NAME (default: current buffer). Ask before discarding unsaved changes."
