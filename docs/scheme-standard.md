@@ -151,7 +151,7 @@ including history, before publication.
 
 ### Language documents
 
-`(document-ref TARGET [POSITION])` pins the attached read document at a
+`(document-ref TARGET [POSITION])` pins the attached language document at a
 one-based UTF-16 gap; the default is target point. `TARGET` is a buffer or
 a live `capture-buffer-edit-target`. A marker must belong to that buffer.
 Lookup uses the document table, active occurrence and sorted attached fences;
@@ -183,6 +183,9 @@ DOCUMENT)` also checks its original caret, window and focus generation.
 | `hover` | `#()` | Bounded, sanitized text parts |
 | `signatureHelp` | `#()` | `#(index fact)` for the default and active signatures; reply also carries the active index. A fact is `#(label local-parameter-advertised? local-parameter global-parameter)` or `#f`. Parameters are bounded labels, UTF-16 spans or `#f`. |
 | `diagnostics`, `projectDiagnostics` | `#()` or `#(scope [checkpoint])`; the buffer kind also accepts `#(scope before)` and `#(scope after)` | `#(path line column heading access severity message source offset-or-#f)` from local publications; no RPC. Directional rows are one indexed neighbor per publication batch. |
+| `formatting`, `rangeFormatting` | `#()` for a fence body; `#(selection-check)` for a continuous selected range in a body or excerpt | One row with the pinned documents, plans and scope |
+| `rename` | `#(new-name)` | One row with the pinned documents, plans, scope and printable name |
+| `codeAction` | `#(selection-check [filter])`, where the filter is `"quickfix"` or `"source.organizeImports"` | Action title, kind and preferred flag. Only the original row can redeem its action; editing its fields cannot change the edit or command. |
 
 A reply is `#(kind rows cursor)` or `#f` if stale. Xref pages append the
 counts of foreign and rejected locations. Displayed lines and columns start
@@ -207,6 +210,39 @@ or queued page; it neither installs a foreground quit handler nor retires
 other tasks on the same connection. Resume with `#(cursor task)`. A foreground
 reader can take over a cursor from its still-live background owner. Display
 code checks its own input/echo ownership before publishing a late page.
+
+The selection check for a range request is issued by
+`(%language-selection-check)` on the original display. A Scheme procedure
+with the same calling convention is not a selection lease.
+
+`(document-edits-apply! DOCUMENTS PLANS)` takes parallel vectors. Each
+document is a `document-ref`, not a path. Each ordinary plan is a vector of
+`#(BEG END TEXT)` replacements, ordered by increasing gap in the original
+logical document. Gaps are one-based; the end is exclusive. A language
+server can also return host-prepared plans tied to its request. Pass their
+document and plan vectors back together; do not rebuild them from URIs.
+
+All destinations must belong to the same live server and workspace. The
+writer checks the original ranges, not just the changed middles left by a
+diff. A fence or excerpt-list write can edit only its pinned occurrence.
+Overlaps, stale sources, inaccessible or protected text and invalid UTF-16
+or CRLF boundaries refuse the whole batch. The writer rechecks after
+before-change hooks. Multiple ordinary buffers publish through the local
+workspace transaction; there is no fallback to editing them one by one.
+The result is `#(EDITS FILES)`. No file is visited, created, renamed,
+deleted or saved. A refused batch contributes no undo group.
+The wire limits are 1,000 documents and 100,000 edits, or 2,048 edits for
+one mapped occurrence. Deleted plus inserted text is limited to 8,388,608
+UTF-16 units (2,097,152 for a mapped write); the undo budget can refuse a
+smaller plan. A raw write cannot parse a cold Markdown buffer to grant
+itself ordinary-file authority. Interactive commands prepare the surface
+before requesting the edit.
+
+An action's server command is separate authority. Only the originating
+server can execute it, only if advertised, and only with the host's
+confirmation. A fence or excerpt cannot authorize a server command.
+An independent `workspace/applyEdit` request never acquires that consent.
+
 ### Brain journal
 
 `(%brain-journal-visit DATE 'day)` resolves the date expression (for example

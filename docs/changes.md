@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Language-server edits check every participating document again after
+  before-change hooks. If a target was edited and undone while the server
+  worked, or a proposed range covers protected text, none of the buffers
+  receives the edit or a new undo step. Successful edits remain unsaved.
 - `compile` and `recompile` leave the previous run and its diagnostics in
   place on preparation refusal. When replacing a running build, Edwin waits
   for its process group to release the workspace before running the new command.

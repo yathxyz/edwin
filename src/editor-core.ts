@@ -1752,7 +1752,7 @@ function checkExcerptLocation(c: EcExcerptCommand) {
   if (c.failed || b.excerpt?.source !== source || b.ver !== c.viewVer ||
       source.ver !== c.ver || source.rope !== c.rope ||
       c.window && (c.generation !== selectionGeneration || c.window !== selWin() || c.window.buffer !== (inlineFacades.has(b) ? source : b) || c.frame !== E.frame) ||
-      (!inlineFacades.has(b) && !E.buffers.includes(b)) || !E.buffers.includes(source))
+      (!inlineFacades.has(b) && !bufferLive(b)) || !bufferLive(source))
     return denyExcerpt(b, `The fence or its source changed during this command. ${visitSource(b)}`);
 }
 function checkedExcerpt(c: EcExcerptCommand): EdFenceBody {
@@ -1812,6 +1812,9 @@ function discardExcerptDraft(c: EcExcerptCommand) {
 }
 function excerptGap(r: EdPhysicalText, pos: number) {
   return !globalThis.EdOT.splitsPair(r, pos) && !(r.charCodeAt(pos - 1) === 13 && r.charCodeAt(pos) === 10);
+}
+function safeJoin(left: number, right: number) {
+  return !(left === 13 && right === 10 || left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff);
 }
 function stageMappedSplice(d: {ops: EdAppliedOp[]; units: number}, rope: Rope | EdRopeWindow, start: number, limit: number,
     pos: number, del: number | string, ins: string, reject: (why: string) => never) {
@@ -1944,6 +1947,7 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[], validate?: () => 
     if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(n) || n < 0 || pos < 0 || pos + n > length)
       return denyExcerpt(b, 'Edit would leave the fence body');
     checkRestriction(b, pos, pos + n);
+    if (validate) checkProtectedText(b, pos, pos + n);
     if (!n && !ins) continue;
     const term = !d.terminator && ins ? (rope.charCodeAt(start - 2) === 13 ? '\r\n' : '\n') : '';
     const removed = projection ? stageProjectedSplice(c, d, pos, del, ins, term)
@@ -1982,16 +1986,89 @@ function stageExcerptOps(c: EcExcerptCommand, ops: EdEditOp[], validate?: () => 
   }
   return out;
 }
+// The mapping operates on private text, but commands also stage point, marks,
+// properties and narrowing on the display. A pin and the source hooks must
+// inspect the actual published document, not that prospective result.
+let validatingMapped: EdBuffer | null = null;
+// Ordinary editing commands may place point after the primitive returns;
+// document requests instead keep the complete request-time selection pinned.
+type MappedCommandPlacement = { finish?: () => void };
+function stageCheckedMapped(c: EcExcerptCommand | EcListCommand, validate: () => void, placement: MappedCommandPlacement | undefined,
+    stage: (guard: () => void) => EdAppliedOp[]) {
+  const { view: b, source } = c;
+  checkReplayWrite(b);
+  if (!placement && (inChangeHook || globalThis.EdCursors?.replaying()))
+    signal('user-error', 'A mapped document edit requires its own local editing context');
+  const selection = (pinCaret = true) => {
+    const { pt, mark, markActive, visual, evilState, restriction: q } = b, s = q?.s, e = q?.e;
+    return () => {
+      if (pinCaret && (b.pt !== pt || b.mark !== mark || b.markActive !== markActive || b.visual !== visual || b.evilState !== evilState) ||
+          b.restriction !== q || q?.s !== s || q?.e !== e)
+        signal('user-error', 'Edit cancelled: the caret or restriction changed, or the selection changed');
+    };
+  };
+  const { pt, mark, markActive, visual, evilState } = b, original = selection();
+  const { restriction: access, mode, file } = source, low = access?.s, high = access?.e;
+  const check = () => {
+    if (!c.window || E.current !== b) signal('user-error', 'The mapped edit is no longer the active editing target');
+    if ('occ' in c) checkedList(c); else checkedExcerpt(c);
+    if (source.restriction !== access || access?.s !== low || access?.e !== high || source.mode !== mode || source.file !== file)
+      signal('user-error', 'The mapped edit source or restriction changed');
+    if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
+  };
+  check(); validate();
+  const logical: EdAppliedOp[] = stage(() => {
+    staged(); check();
+    const d = c.draft!;
+    const resume = excerptCoordinateBackup({ view: b, pt: b.pt, mark: b.mark, active: b.markActive, visual: b.visual });
+    const stagedEvil = b.evilState;
+    let bindings: DraftMarkerBindings | undefined;
+    if (d.markerBindings?.size) {
+      bindings = new Map();
+      for (const m of d.markerBindings.keys())
+        bindings.set(m, { buffer: m.buffer, pos: m.pos, dead: m.dead, binding: m.binding, ver: m.buffer?.ver });
+      restoreDraftMarkers(b, d.markerBindings);
+    }
+    c.draft = undefined;
+    d.rollback();
+    // The command can move to its target before asking for the checked edit.
+    b.pt = pt; b.mark = mark; b.markActive = markActive; b.visual = visual; b.evilState = evilState;
+    const outside = excerptCallbackOutsideCommand, prior = validatingMapped;
+    validatingMapped = b; excerptCallbackOutsideCommand = true;
+    try {
+      const ranges = () => {
+        if (planHitsReadOnlyText(b, logical) || planHitsReadOnlyText(source, d.ops)) signal('text-read-only', 'Text is read-only');
+      };
+      original(); check(); ranges();
+      let first = source.rope.length, last = 0, delta = 0;
+      for (const [pos, del, ins] of d.ops) {
+        first = Math.min(first, pos); last = Math.max(last, pos + del.length - delta);
+        delta += ins.length - del.length;
+        hooks.checkEdit?.(source, pos, del.length, ins);
+      }
+      if (d.ops.length && !inChangeHook && (!placement || !E.inhibitModHooks))
+        runChangeHook(source, 'before-change-functions', [first + 1, last + 1], true);
+      original(); check(); ranges(); validate();
+      original(); check(); ranges();
+    } finally { validatingMapped = prior; excerptCallbackOutsideCommand = outside; }
+    // On refusal leave the published coordinates and the hook's own effects
+    // intact. Only successful validation resumes the proposed coordinates.
+    if (bindings) restoreDraftMarkers(b, bindings);
+    resume(); b.evilState = stagedEvil;
+    if ('occ' in c) c.draft = d as EcListDraft; else c.draft = d as EcExcerptDraft;
+  });
+  placement?.finish?.();
+  const staged = selection(!placement);
+}
 
 // A batch computed against published text cannot consume an earlier private
 // draft. Recheck its external authority after synchronous edit hooks, just
 // before publishing. The mapping, rollback and undo are the ordinary ones.
-function applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void, finish?: () => void) {
+function applyCheckedExcerptOps(b: EdBuffer, ops: EdEditOp[], validate: () => void, placement?: MappedCommandPlacement) {
   if (!b.excerpt || E.editOrigin !== 'local') return signal('user-error', 'Expected a local fence editing command');
   withExcerptCommand(b, c => {
     if (c.draft) denyExcerpt(b, 'A checked edit requires an unchanged fence body');
-    stageExcerptOps(c, ops, validate);
-    finish?.();
+    stageCheckedMapped(c, validate, placement, guard => stageExcerptOps(c, ops, guard));
   });
 }
 function parseExcerptDraft(c: EcExcerptCommand, d: EcExcerptDraft) {
@@ -2164,7 +2241,7 @@ function rawEndpointOK(c: EcListCommand, d: EcListDraft, p: number) {
   if (p !== start && p !== right) return true;
   const leftUnit = p === start ? c.rope.charCodeAt(start - 1) : d.rope.charCodeAt(p - 1);
   const rightUnit = p === right ? c.rope.charCodeAt(end) : d.rope.charCodeAt(p);
-  return !(leftUnit === 13 && rightUnit === 10 || leftUnit >= 0xd800 && leftUnit <= 0xdbff && rightUnit >= 0xdc00 && rightUnit <= 0xdfff);
+  return safeJoin(leftUnit, rightUnit);
 }
 function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, history?: readonly EdLogEntry[]) {
   checkedList(c);
@@ -2177,6 +2254,7 @@ function stageListOps(c: EcListCommand, ops: EdEditOp[], validate?: () => void, 
     const [pos, del, ins] = ops[i];
     const a = occ.start + pos - occ.base, n = typeof del === 'string' ? del.length : del;
     checkRestriction(view, pos, pos + n);
+    if (validate) checkProtectedText(view, pos, pos + n);
     if (!excerptGap(d.reader, pos) || !excerptGap(d.reader, pos + n) || !rawEndpointOK(c, d, a) || !rawEndpointOK(c, d, a + n))
       return denyList(view, 'Edit crosses a CRLF or Unicode scalar boundary in the list');
     const limit = occ.hi + d.rope.length - c.rope.length;
@@ -2280,9 +2358,9 @@ function openListCursorDraft(b: EdBuffer, initial: EdCursorPosition[]): EdListCu
     },
   };
 }
-function applyCheckedListOps(b: EdBuffer, ops: EdEditOp[], validate: () => void, finish?: () => void) {
+function applyCheckedListOps(b: EdBuffer, ops: EdEditOp[], validate: () => void, placement?: MappedCommandPlacement) {
   if (!b.excerptList || E.editOrigin !== 'local') return denyList(b, 'Expected a local excerpt list command');
-  withListCommand(b, c => { stageListOps(c, ops, validate); finish?.(); });
+  withListCommand(b, c => stageCheckedMapped(c, validate, placement, guard => stageListOps(c, ops, guard)));
 }
 function checkListSave(b: EdBuffer) {
   if (listCommands.get(b)?.attempted) denyList(b, 'Cannot save an excerpt in the same command that edits it. Save separately.');
@@ -2398,11 +2476,37 @@ function readOnlyRange(runs: EdTextSpan[], s: number, e: number) {
     if (truthy(runs[i].value)) return true;
   return false;
 }
+function checkProtectedText(b: EdBuffer, from: number, to: number) {
+  const runs = b.textProperties?.get('read-only');
+  if (runs && readOnlyRange(runs, from, to)) signal('text-read-only', 'Text is read-only');
+}
+// Original, untrimmed range. Never consult inhibit-read-only for a document
+// plan. Include any invisible physical prefix between the two mapped gaps.
+function checkDocumentRange(b: EdBuffer, from: number, to: number) {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || from > to || to > b.rope.length ||
+      !excerptGap(b.rope, from) || !excerptGap(b.rope, to))
+    signal('user-error', 'Invalid document range or CRLF/Unicode boundary');
+  checkRestriction(b, from, to);
+  checkProtectedText(b, from, to);
+  if (b.excerpt) {
+    const r = activeExcerpt(b)?.range;
+    if (!r || !b.excerpt.source) return denyExcerpt(b, 'The fence is no longer fully accessible');
+    checkDocumentRange(b.excerpt.source, excerptPhysical(r, from), excerptPhysical(r, to));
+  } else if (b.excerptList) {
+    const occ = listOccurrence(b);
+    if (!occ) return denyList(b, 'No writable live excerpt at point');
+    from += occ.start - occ.base; to += occ.start - occ.base;
+    if (from < occ.lo || to > occ.hi) return denyList(b, 'Edit would leave the accessible excerpt range');
+    checkDocumentRange(occ.source, from, to);
+  }
+}
 /* A remote source plan uses sequential coordinates. Check the real properties, not the
    current origin's inhibit flags. An allowed insertion at either edge stays outside. */
 function planHitsReadOnlyText(b: EdBuffer, ops: readonly EdAppliedOp[]) {
   const original = b.textProperties?.get('read-only');
   if (!original?.length) return false;
+  if (ops.every(([p, del], i) => !i || p + del.length <= ops[i - 1][0]))
+    return ops.some(([p, del, ins]) => !!(del || ins) && readOnlyRange(original, p, p + del.length));
   let runs = original;
   for (let i = 0; i < ops.length; i++) {
     const [pos, del, ins] = ops[i];
@@ -2438,6 +2542,16 @@ function validTextFace(name: string) {
 function setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean) {
   checkReplayWrite(b);
   if (s === e) return false;
+  // A concurrent property edit addresses the published display. Retire a
+  // pending checked projection first; it cannot later overwrite that table
+  // with an older snapshot. A command in draft coordinates must start over.
+  const c = b.excerpt ? excerptCommands.get(b) : b.excerptList ? listCommands.get(b) : undefined;
+  if (c?.draft?.validate) {
+    const staged = markerDraft(b);
+    c.failed = true;
+    if (staged) signal('user-error', 'Cannot mix display property changes with a checked mapped edit');
+    if ('occ' in c) discardListDraft(c); else discardExcerptDraft(c);
+  }
   let spans = b.textProperties?.get(name);
   if (!spans) {
     if (remove) return false;
@@ -2464,6 +2578,7 @@ function setTextProperty(b: EdBuffer, s: number, e: number, name: string, value:
   if (name === 'face' && spans.length - (end - at) + replacement.length > 32768)
     signal('args-out-of-range', 'Too many text face ranges (32768 per buffer)');
   spans.splice(at, end - at, ...replacement);
+  if (validatingMapped === b) failedTextWrite(b); // The staged display property offsets no longer describe the published table.
   if (!spans.length) { b.textProperties!.delete(name); if (!b.textProperties!.size) b.textProperties = undefined; }
   if (name === 'face') {
     b.textFaceTick = (b.textFaceTick ?? 0) + 1;
@@ -2556,10 +2671,15 @@ function changeHooks() {
   const bf = L.get('before-change-functions'), af = L.get('after-change-functions');
   return (bf && bf !== NIL) || (af && af !== NIL) ? true : false;
 }
-function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[]) {
+function runChangeHook(b: EdBuffer, name: string, args: SchemeValue[], checked = false) {
   const save = E.current;
   inChangeHook = true; E.current = b;
-  try { runHookSafely(name, args); }
+  try {
+    if (checked) {
+      for (const fn of L.hookFns(name)) if (L.apply(fn, args) instanceof Promise)
+        signal('user-error', 'A checked before-change hook must be synchronous');
+    } else runHookSafely(name, args);
+  }
   finally { inChangeHook = false; E.current = save; }
 }
 /* Run the hook NAME with ARGS; a function that signals is reported and taken off the hook, both its
@@ -2925,57 +3045,104 @@ function notifySequencedOps(b: EdBuffer, ops: EdAppliedOp[], origin: string) {
   });
 }
 
-/* A server edit targets checked local buffers only. Preflight all ranges and commit all ropes, markers
-   and off-current undo groups without callbacks. Notify observers only when no partial batch is visible.
-   A before-change function could mutate another target, so only a post-change notification is sent. */
-function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null) {
-  let units = 0, count = 0;
-  const seen = new Set<EdBuffer>();
-  for (const { b, ops } of batches) {
+// The common document plan is disjoint and right-to-left. In that case
+// validate directly on the rope, carrying the first already-replaced unit
+// for adjacent ranges. General sequential callers need a private chunk index.
+function workspacePlan(b: EdBuffer, ops: EdEditOp[], budget: { count: number; units: number }) {
+  const { rope, ver, mode, file, restriction: q } = b, low = q?.s, high = q?.e;
+  const identity = () => {
     checkReplayWrite(b);
-    if (b.excerptList) denyList(b, 'Workspace edits may only target a list through its mapped writer');
-    if (b.excerpt) denyExcerpt(b, 'Workspace edits cannot target a fence view');
-    if (b.shared || b.readOnly || seen.has(b) || !E.buffers.includes(b)) signal('user-error', 'Workspace edit target is no longer editable');
-    seen.add(b);
-    let len = b.rope.length;
-    for (const [pos, del, ins] of ops) {
-      const n = typeof del === 'string' ? del.length : del;
-      if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || pos + n > len)
-        signal('user-error', 'Workspace edit range is no longer valid');
-      len += ins.length - n;
-      units += n + ins.length; count++;
-      // Keep every change below the edit log's hard trimming thresholds, even with prior history.
-      if (units > LOG_UNITS / 2 || count > LOG_EDITS / 2) signal('user-error', 'Workspace edit exceeds the undo budget');
-    }
+    if (b.shared || b.readOnly || b.fileFormat?.binary || b.excerpt || b.excerptList || !bufferLive(b) ||
+        b.rope !== rope || b.ver !== ver || b.mode !== mode || b.file !== file ||
+        b.restriction !== q || q?.s !== low || q?.e !== high)
+      signal('user-error', 'Workspace edit target changed or is no longer editable');
+  };
+  identity();
+  let descending = true, edge = rope.length;
+  for (const [pos, del, ins] of ops) {
+    const n = typeof del === 'string' ? del.length : del;
+    if (!Number.isSafeInteger(pos) || pos < 0 || !Number.isSafeInteger(n) || n < 0 || typeof ins !== 'string' || !ins.isWellFormed())
+      signal('user-error', 'Invalid document edit or UTF-16 replacement');
+    if (pos + n > edge) descending = false;
+    edge = pos;
+    budget.units += n + ins.length;
+    if (++budget.count > LOG_EDITS / 2 || budget.units > LOG_UNITS / 2)
+      signal('user-error', 'Workspace edit exceeds the undo budget');
   }
+  const r = descending ? rope : rope.fork(), plan: EdAppliedOp[] = [];
+  edge = rope.length;
+  let next = NaN, delta = 0, first = edge, last = 0;
+  for (const [pos, del, ins] of ops) {
+    const n = typeof del === 'string' ? del.length : del, end = pos + n;
+    if (end > r.length || q && (pos < q.s || end > q.e + delta) || !excerptGap(r, pos) || !excerptGap(r, end))
+      signal('user-error', 'Invalid document edit range or CRLF/Unicode boundary');
+    const right = descending && end === edge ? next : r.charCodeAt(end), left = r.charCodeAt(pos - 1);
+    if (!safeJoin(left, ins.length ? ins.charCodeAt(0) : right) || ins.length && !safeJoin(ins.charCodeAt(ins.length - 1), right))
+      signal('user-error', 'Edit joins across a CRLF or Unicode scalar boundary');
+    const removed = descending ? r.slice(pos, end) : r.splice(pos, n, ins);
+    if (typeof del === 'string' && removed !== del) signal('user-error', 'The text to replace no longer matches');
+    edge = pos; next = ins.length ? ins.charCodeAt(0) : right;
+    first = Math.min(first, pos); last = Math.max(last, end - delta);
+    delta += ins.length - n;
+    plan.push([pos, removed, ins]);
+  }
+  const check = () => {
+    identity();
+    if (!b.textProperties?.has('read-only')) return;
+    if (descending) { for (const [p, del] of plan) checkProtectedText(b, p, p + del.length); }
+    else if (planHitsReadOnlyText(b, plan)) signal('text-read-only', 'Text is read-only');
+  };
+  check();
+  return { b, ops: plan, changed: plan.some(([, del, ins]) => del !== ins), check, first, last };
+}
+function applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null, validate?: () => void) {
+  if (timerActive || excerptCallbackOutsideCommand || inChangeHook || globalThis.EdCursors?.replaying() || E.editOrigin !== 'local')
+    signal('user-error', 'A workspace edit requires its own local editing context');
+  const seen = new Set<EdBuffer>(), budget = { count: 0, units: 0 };
+  const plans = batches.map(({ b, ops }) => {
+    if (seen.has(b)) signal('user-error', 'Duplicate workspace edit target');
+    seen.add(b);
+    return workspacePlan(b, ops, budget);
+  });
+  validate?.();
+  for (const { b, ops, changed, first, last } of plans) {
+    if (!changed) continue;
+    for (const [p, del, ins] of ops) if (del !== ins) hooks.checkEdit?.(b, p, del.length, ins);
+    runChangeHook(b, 'before-change-functions', [first + 1, last + 1], true);
+  }
+  validate?.();
+  for (const p of plans) p.check();
+  if (own && !cursorUndoScope.has(own) && !timerUndo.has(own)) own = null;
   const applied: { b: EdBuffer; out: EdAppliedOp[]; ver: number; pre: number; oldEnd: number; newEnd: number }[] = [];
-  for (const { b, ops } of batches) {
+  for (const { b, ops, changed } of plans) {
+    if (!changed) continue;
     if (b !== own) flushPendingUndo(b);
     const before = b === own ? null : snap(b), oldLen = b.rope.length, out: EdAppliedOp[] = [];
     let pre = oldLen, suf = oldLen;
-    for (const [pos, del, ins] of ops) {
-      const removed = b.rope.splice(pos, typeof del === 'string' ? del.length : del, ins);
-      if (!removed && !ins) continue;
-      const entry = logEdit(b as Buffer, pos, removed, ins, true);
-      shiftMarkers(b, pos, removed.length, ins.length, entry);
+    for (const op of ops) {
+      const [pos, del, ins] = op;
+      if (del === ins) continue;
+      b.rope.splice(pos, del.length, ins);
+      const entry = logEdit(b as Buffer, pos, del, ins, true, true);
+      shiftMarkers(b, pos, del.length, ins.length, entry);
       pre = Math.min(pre, pos);
       suf = Math.min(suf, b.rope.length - pos - ins.length);
-      out.push([pos, removed, ins]);
+      out.push(op);
     }
-    if (!out.length) continue;
     b.modified = true;
     if (b.folds?.length) { b.folds = []; b._ownerFolds = undefined; b._foldVer = (b._foldVer || 0) + 1; }
     if (before) recordUndo(b, before, false);
     applied.push({ b, out, ver: b.ver, pre, oldEnd: oldLen - suf, newEnd: b.rope.length - suf });
   }
   // Reconcile every window's cursors against the complete edit before notifying observers.
+  for (const { b } of applied) globalThis.EdExcerptLists?.pending(b);
   for (const { b } of applied) globalThis.EdCursors?.edited(b);
   const origin = E.editOrigin;
   for (const { b, out, ver, pre, oldEnd, newEnd } of applied) {
     try { hooks.edited?.(b, null, { ops: out, ver }); hooks.excerptChanged?.(b, out); hooks.applied?.(b, out, origin); }
     catch (e) { reportError(e); }
     for (const f of E.frames) if (f.sel && leaves(f.wroot).some(w => w.buffer === b)) frameEvent('edited', f, b);
-    if (changeHooks()) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
+    if (!inChangeHook && !E.inhibitModHooks) try { runChangeHook(b, 'after-change-functions', [pre + 1, newEnd + 1, oldEnd - pre]); }
     catch (e) { reportError(e); }
   }
   if (applied.length) scheduleRender();
@@ -3094,7 +3261,7 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEdi
     pin?.validate();
     const ops = edits.map(({ pos, del, ins }): EdEditOp => [pos, del, ins]).reverse();
     if (!pin) { applyOps(b, ops); finish?.(); return; }
-    applyCheckedListOps(b, ops, () => pin.validate(true), finish);
+    applyCheckedListOps(b, ops, () => pin.validate(true), { finish });
     return;
   }
   if (rawLanguageBuffers.has(b)) {
@@ -3145,7 +3312,7 @@ function applyBufferEdits(b: EdBuffer, edits: EdCursorPatch[], pin?: EdBufferEdi
       checkWritableText(b, pos, pos + del);
       return [pos, del, pin.normalizeNewlines ? fenceNewlines(b, b, bounds, pos, ins) : ins];
     }).reverse();
-    applyCheckedExcerptOps(b, ops, () => pin.validate(true), finish);
+    applyCheckedExcerptOps(b, ops, () => pin.validate(true), { finish });
     return;
   }
   if (b.excerpt || b.excerptList || globalThis.EdCursors?.replaying()) {
@@ -6069,22 +6236,14 @@ function finishExcerptCommand(c: EcExcerptCommand, interactive = false) {
   const next = parseExcerptDraft(c, d);
   if (next.end !== d.body.end || next.terminator !== d.terminator)
     return denyExcerpt(b, `Edit would change the structural line ending. ${visitSource(b)}`);
-  const pt = b.pt, lo = b.restriction?.s, hi = b.restriction?.e;
-  for (const [pos, del, ins] of d.ops) hooks.checkEdit?.(source, pos, del.length, ins);
-  let undoUnits = 0;
-  if (!d.move) {
-    if (source.textProperties?.has('read-only'))
-      for (const change of textChanges(d.ops)) checkWritableText(source, change.oldStart, change.oldEnd);
-    if (d.validate) {
-      for (const [, del, ins] of d.ops) undoUnits += del.length + ins.length + 32;
-      if (undoUnits > LOG_UNITS) return denyExcerpt(b, 'Atomic fence edit exceeds the undo budget');
-    }
-  }
   if (d.validate) {
-    if (b.pt !== pt || b.restriction?.s !== lo || b.restriction?.e !== hi)
-      return denyExcerpt(b, 'Fence edit cancelled: the caret or restriction changed during validation');
-    if (inlineRunning?.view === b) checkInlineTarget(inlineRunning);
+    if (d.ops.reduce((n, [, del, ins]) => n + del.length + ins.length + 32, 0) > LOG_UNITS)
+      return denyExcerpt(b, 'Atomic fence edit exceeds the undo budget');
     d.validate();
+  } else {
+    for (const [pos, del, ins] of d.ops) hooks.checkEdit?.(source, pos, del.length, ins);
+    if (!d.move && source.textProperties?.has('read-only'))
+      for (const change of textChanges(d.ops)) checkWritableText(source, change.oldStart, change.oldEnd);
   }
   checkedExcerpt(c);
   const move = d.move;
@@ -6177,8 +6336,8 @@ function finishListCommand(c: EcListCommand, interactive = false) {
   if (!d) { publishEditEffects(c); return; }
   checkedList(c);
   const pt = b.pt, mark = b.mark, active = b.markActive, visual = b.visual;
-  for (const [p, del, ins] of d.ops) hooks.checkEdit?.(source, p, del.length, ins);
-  d.validate?.();
+  if (d.validate) d.validate();
+  else for (const [p, del, ins] of d.ops) hooks.checkEdit?.(source, p, del.length, ins);
   checkedList(c);
   if (d.ops.length && b.excerptList!.tangle) {
     try { b.excerptList!.tangle.validate(occ, d.rope, d.ops); }
@@ -8251,7 +8410,7 @@ globalThis.Ed = {
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   checkSequencedOps, installSequencedOps, notifySequencedOps,
-  applyCheckedExcerptOps,
+  applyCheckedExcerptOps, checkDocumentRange,
   applyCursorEdits,
   applyBufferEdits,
   validTextFace, getTextProperty, setTextProperty, shiftTextSpans,

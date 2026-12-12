@@ -1593,6 +1593,8 @@ interface EdHooks {
   modeFor?: ((name: string) => string | null | undefined) | null;
   /* Unmasked closed source/data fence at POS (opener or body). A staged text is queried without the live cache. */
   fenceBody?: (b: EdBuffer, pos: number, text?: EdText) => EdFenceBody | null;
+  /* True outside a language body, false inside, undefined if answering would require parsing. */
+  plainWriteSurface?: (b: EdBuffer, pos: number) => boolean | undefined;
   /* Revalidate an unchanged current occurrence after staging only body edits and shifting its closer. */
   fenceDraftBody?: (b: EdBuffer, prev: EdFenceBody, text: EdPhysicalText, close: number, rows: EdChangedSpan[]) => EdFenceBody | null;
   /* Initialize a mode when its buffer is used, rather than at startup. */
@@ -1784,7 +1786,8 @@ interface EdApi {
   inBufferEditPlan(b?: EdBuffer): boolean;
   checkSaveContext(): void;
   requireLocalReplay(cmd: SchemeValue): void;
-  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null): void;
+  checkDocumentRange(b: EdBuffer, from: number, to: number): void;
+  applyWorkspaceOps(batches: { b: EdBuffer; ops: EdEditOp[] }[], own: EdBuffer | null, validate?: () => void): void;
   /* the line diff (Rope.diffLines), and B's text replaced by it: unchanged lines keep point and markers */
   diffLines: RopeConstructor['diffLines'];
   applyLineDiff(b: EdBuffer, text: string, origin?: string, limit?: number): EdAppliedOp[];
@@ -3248,6 +3251,7 @@ interface EdLspApi {
   documentAt(b: EdBuffer, offset: number): EdLanguageDocument;
   documentIfReady(b: EdBuffer): EdLanguageDocument | false;
   prepareDocument(turn: () => Promise<void>, accept: (valid: () => boolean) => boolean): Promise<boolean>;
+  applyDocumentEdits(documents: EdLanguageDocument[], plans: SchemeValue[]): SchemeValue;
   /* the bounds in ms (and restartMax, a count); the suites shorten them */
   timing: { connect: number; shutdown: number; exitWait: number; killWait: number; restartDelay: number; restartMax: number; healthy: number; idle: number; change: number; request: number; eldoc: number; diagnostics: number; completion: number; symbols: number };
   /* a file: URI for an absolute path */

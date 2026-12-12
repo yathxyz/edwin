@@ -109,6 +109,8 @@
   "scm/language-symbols.scm",
   "scm/language-eldoc.scm",
   "scm/language-flymake.scm",
+  "scm/language-format.scm",
+  "scm/language-workspace.scm",
   "scm/compilation.scm",
   "scm/history-report.scm",
   "scm/jobs-report.scm",

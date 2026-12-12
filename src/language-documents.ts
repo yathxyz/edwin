@@ -1,4 +1,4 @@
-/* The Scheme read boundary. Transport data and page cursors never enter Scheme as writable authority. */
+/* The Scheme document boundary. Transport data and page cursors never enter Scheme as writable authority. */
 (function () {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L;
@@ -80,6 +80,14 @@ L.D('document-ref', 'TARGET [POSITION]', 'Pin an attached language document at a
     typeof pos === 'number' && Number.isSafeInteger(pos) ? pos - 1 : null;
   if (p === null || !Number.isSafeInteger(p)) return L.signal('args-out-of-range', 'Expected a position in the target buffer');
   return new DocumentRef(Ed.lsp.documentAt(b, p));
+});
+L.D('document-edits-apply!', 'DOCUMENTS PLANS', 'Apply sorted #(BEG END TEXT) plans to pinned documents as one checked transaction. Return #(EDITS FILES); never save.', (args: SchemeValue[]) => {
+  arity('document-edits-apply!', args, 2);
+  const [documents, plans] = args;
+  if (!Array.isArray(documents) || !Array.isArray(plans) || documents.length !== plans.length)
+    return L.signal('wrong-type-argument', 'Expected parallel vectors of documents and edit plans');
+  if (documents.length > 1000) return L.signal('args-out-of-range', 'Too many documents in workspace edit');
+  return Ed.lsp.applyDocumentEdits(documents.map(asDocument), plans);
 });
 // A real host turn, not a chain of resolved promises that starves input. Quitting the idle wait
 // only rejects it: no send, sync, decode, or cursor advancement is scheduled by the callback.

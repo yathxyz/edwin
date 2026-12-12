@@ -189,6 +189,8 @@ pub const SCM: &[(&str, &str)] = &[
     ("language-symbols.scm", include_str!("../../scm/language-symbols.scm")),
     ("language-eldoc.scm", include_str!("../../scm/language-eldoc.scm")),
     ("language-flymake.scm", include_str!("../../scm/language-flymake.scm")),
+    ("language-format.scm", include_str!("../../scm/language-format.scm")),
+    ("language-workspace.scm", include_str!("../../scm/language-workspace.scm")),
     ("compilation.scm", include_str!("../../scm/compilation.scm")),
     ("history-report.scm", include_str!("../../scm/history-report.scm")),
     ("jobs-report.scm", include_str!("../../scm/jobs-report.scm")),

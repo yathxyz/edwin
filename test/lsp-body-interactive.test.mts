@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bodyProject } from './lsp-body-project.mts';
 
 const mode = process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct';
-const { Ed, E, L, sent, until, command, put, close } = await bodyProject(mode);
+const { Ed, E, L, trace, sent, until, command, put, close } = await bodyProject(mode);
 after(close);
+// Tests drive disk and document changes explicitly. A verified file in the
+// formatting cases has a real stamp, but doesn't need a background poller.
+L.evalText('(global-auto-revert-mode 0)');
 const script = put('interactive.cjs', String.raw`
 const fs = require('node:fs');
 const answers = process.argv[2];
@@ -693,6 +696,104 @@ test('real-file hover refuses unsent changes instead of mixing the caret and did
 });
 
 const FORMAT = 'textDocument/formatting', REGION = 'textDocument/rangeFormatting';
+const formatHistory = (b: unknown) =>
+  (globalThis as typeof globalThis & { EdHistory: { nodes(b: unknown): { id: number }[] } }).EdHistory.nodes(b).map(n => n.id);
+
+test('a late formatting reply cannot write or add undo after its fence reopens', async () => {
+  const { b, note } = await noteCase('format-reopened-fence', true, ['unchanged']);
+  const before = note.text, ver = note.ver, history = formatHistory(note), n = sent(FORMAT).length;
+  answer({ [FORMAT]: 'hold' });
+  Ed.feedKey('<cmd:eglot-format-buffer>');
+  await until(() => sent(FORMAT).length === n + 1, 'held fence formatting request');
+  const s = Ed.lsp.sessionOf(b), uri = sent(FORMAT).at(-1)!.textDocument!.uri;
+  const opens = sent('textDocument/didOpen').length;
+  L.call('eglot-mode', [-1]);
+  L.call('eglot-mode', [1]);
+  assert.equal(Ed.lsp.sessionOf(b), s);
+  assert.equal(sent('textDocument/didClose', uri).length, 1);
+  assert.equal(sent('textDocument/didOpen').length, opens + 1);
+  s.conn.notify('test/reply', { method: FORMAT, index: 0, result: [{ range: range(0, 0, 9), newText: 'wrong' }] });
+  await s.conn.request('test/barrier');
+  await Ed.whenIdle();
+  assert.equal(note.text, before, E.echo);
+  assert.equal(note.ver, ver);
+  assert.deepEqual(formatHistory(note), history);
+});
+
+test('a selection changed while the formatting server starts cannot substitute a larger range', async () => {
+  const { note } = await noteCase('format-startup-selection', false, ['abc']);
+  const before = note.text, history = formatHistory(note), n = sent(REGION).length;
+  note.markActive = true; note.mark = note.pt + 1;
+  answer({ [REGION]: [{ range: range(0, 1, 3), newText: 'BC' }] });
+  let widened = false;
+  trace.onSend = m => {
+    if (m.method === 'initialize') { widened = true; note.mark = note.pt + 3; }
+  };
+  try { await command('eglot-format-region'); }
+  finally { delete trace.onSend; }
+  assert.ok(widened, 'changed the physical mark during on-demand preparation');
+  assert.equal(sent(REGION).length, n, 'the substituted range never goes on the wire');
+  assert.equal(note.text, before, E.echo);
+  assert.deepEqual(formatHistory(note), history);
+});
+
+for (const nested of [false, true]) test(`list formatting edits only the selected ${nested ? 'fence' : 'real file'} range`, async t => {
+  const files = Ed.host.files;
+  const stamp = files.stamp;
+  t.after(() => { files.stamp = stamp; });
+  files.stamp = (file: string) => {
+    const st = statSync(file, { throwIfNoEntry: false });
+    return st && `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  };
+  const note = nested ? (await noteCase('format-list-fence', false, ['abc def'])).note :
+    (await realCase('format-list-file', 'abc def\nother')).b;
+  const before = note.text, start = before.indexOf('abc');
+  const hit = { source: note, start, end: start + 7 };
+  const list = Ed.makeExcerptList('Formatting occurrences', ['hit: ', hit, ' | ', hit]);
+  Ed.setWindowBuffer(list);
+  const select = () => { list.pt = list.text.lastIndexOf('abc') + 1; list.mark = list.pt + 2; list.markActive = true; };
+  select();
+  const whole = sent(FORMAT).length, history = formatHistory(note);
+  await command('eglot-format-buffer');
+  assert.match(E.echo, /format a range in the excerpt/);
+  assert.equal(sent(FORMAT).length, whole);
+  answer({ [REGION]: [{ range: range(0, 0, 3), newText: 'aBC' }] });
+  await command('eglot-format-region');
+  assert.match(E.echo, /outside the accessible fence range/i);
+  assert.deepEqual(formatHistory(note), history);
+  assert.equal(note.text, before);
+  select();
+  answer({ [REGION]: [{ range: range(0, 1, 3), newText: 'BC!' }] });
+  await command('eglot-format-region');
+  assert.deepEqual(sent(REGION).at(-1)?.range, range(0, 1, 3));
+  assert.equal(note.text, before.replace('abc def', 'aBC! def'), E.echo);
+  assert.equal(list.text, 'hit: aBC! def | aBC! def');
+  assert.match(E.echo, /Formatted excerpt; source not saved/);
+  await command('undo');
+  assert.equal(note.text, before, E.echo);
+});
+
+test('formatting honors an inclusive Evil selection without accepting a block as a linear range', async () => {
+  const { note, b } = await noteCase('format-visual', true, ['abc']);
+  const before = note.text;
+  b.pt = 0;
+  await command('evil-visual-block');
+  try {
+    const count = sent(REGION).length, history = formatHistory(note);
+    await command('eglot-format-region');
+    assert.match(E.echo, /select one continuous range of code/i);
+    assert.equal(sent(REGION).length, count);
+    assert.deepEqual(formatHistory(note), history);
+    await key('ESC');
+    await command('evil-visual-char');
+    await key('l'); // both endpoints are selected: a and b
+    answer({ [REGION]: [{ range: range(0, 0, 2), newText: 'AB' }] });
+    await command('eglot-format-region');
+    assert.deepEqual(sent(REGION).at(-1)?.range, range(0, 0, 2));
+    assert.equal(note.text, before.replace('abc', 'ABc'), E.echo);
+  } finally { await key('ESC'); }
+});
+
 for (const focused of [false, true]) {
   const surface = focused ? 'focused' : 'inline';
   test(`${surface}: LSP formatting preserves the note's actual CRLF and nonuniform quote/list prefixes`, async () => {
@@ -785,6 +886,7 @@ for (const focused of [false, true]) {
       note.pt = note.text.indexOf('abc');
     }
     const original = note.text, ver = note.ver, prev = Ed.hooks.checkEdit;
+    const history = formatHistory(note);
     answer({ [FORMAT]: [{ range: range(0, 0, 3), newText: 'ABC' }] });
     let hooks = 0;
     Ed.hooks.checkEdit = (owner: unknown, _pos: number, _del: number, ins: string) => {
@@ -798,7 +900,21 @@ for (const focused of [false, true]) {
     assert.equal(hooks, 1, E.echo);
     assert.equal(note.text, original, E.echo);
     assert.equal(note.ver, ver);
+    assert.deepEqual(formatHistory(note), history);
     assert.match(E.echo, /changed|cancelled/i);
+  });
+
+  test(`format publication checks the ${focused ? 'focused' : 'inline'} range after edit hooks`, async () => {
+    const { note, b } = await noteCase('format-commit-selection-' + focused, focused, ['abc']);
+    const before = note.text, history = formatHistory(note), prev = Ed.hooks.checkEdit;
+    b.pt = b.text.indexOf('abc'); b.mark = b.pt + 3; b.markActive = true;
+    answer({ [REGION]: [{ range: range(0, 0, 3), newText: 'ABC' }] });
+    Ed.hooks.checkEdit = (owner: unknown) => { if (owner === note) b.mark = b.pt + 1; };
+    try { await command('eglot-format-region'); }
+    finally { Ed.hooks.checkEdit = prev; }
+    assert.equal(note.text, before, E.echo);
+    assert.deepEqual(formatHistory(note), history);
+    assert.match(E.echo, /selection changed/);
   });
 }
 

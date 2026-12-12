@@ -1640,3 +1640,33 @@ Native startup loads the three report modules and `next-error.scm` after
 snapshot restore, before user init. With the new `next-error` state baked
 in, one Linux build measured 12,451,882 bytes against the unchanged
 12,451,840-byte budget. The reserved Windows margin is unchanged.
+
+## Checked language-document writes
+
+Independent p95s in milliseconds, **direct / generator**. Four warmups and
+21 samples per command per evaluator. Wall includes prompt keys and rendering
+through command completion, but not human think time. RPC is pipe write through
+receipt and parsing of the reply; file I/O is measured separately. Loop delay
+samples the foreground event loop with a 1 ms timer. These columns are not
+additive.
+
+| Eglot command | Wall | Key to send | RPC | File I/O | Loop delay | Render |
+|---|---:|---:|---:|---:|---:|---:|
+| Format buffer | 6.96 / 6.38 | 1.82 / 1.50 | 0.42 / 0.41 | 0.14 / 0.10 | 3.87 / 2.66 | 2.26 / 2.14 |
+| Format region | 5.60 / 5.78 | 1.79 / 1.57 | 0.33 / 0.42 | 0.36 / 0.38 | 2.56 / 2.81 | 1.76 / 2.01 |
+| Rename | 15.07 / 15.16 | 9.27 / 9.45 | 0.47 / 0.57 | 0.22 / 0.28 | 6.40 / 6.59 | 10.62 / 10.87 |
+| Code actions | 6.80 / 6.21 | 1.70 / 2.09 | 0.50 / 0.49 | 0.33 / 0.26 | 2.00 / 2.04 | 1.66 / 1.76 |
+| Quick fix | 6.06 / 5.60 | 1.64 / 1.69 | 0.39 / 0.38 | 0.16 / 0.19 | 2.26 / 2.93 | 2.53 / 1.98 |
+| Organize imports | 4.71 / 4.68 | 1.66 / 1.48 | 0.38 / 0.32 | 0.10 / 0.08 | 1.34 / 1.08 | 0.94 / 0.59 |
+
+Headless Node 24.22.3 on Linux, two CPUs, a real child pipe and canned
+server replies. Formatting edited a quoted Markdown fence; ordinary
+workspace operations edited two open files. The benchmark checks the
+published text, displayed model, unchanged disk contents and source undo.
+These are not screen-paint times or worst-case server latency.
+
+```sh
+for m in direct gen; do
+  taskset -c 4,5 node --random-seed=1 --no-concurrent-recompilation test/lsp-writes-bench.mts "$m"
+done
+```

@@ -16,7 +16,7 @@ import type { FakeProc } from './fake-proc.mts';
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: Record<string, unknown> & { truename(p: string): string; stamp(p: string): string | null; resolve(p: string): string } };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -341,9 +341,8 @@ test('a document closed while the server worked is refused even if reopened with
   done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 2, 'the second request');
   b2.modified = false; L.call('kill-buffer', [b2]);
-  const b3 = L.call('find-file', [pr['b.fake']]) as Buf;  /* while the command waits: not open(), which waits for it */
+  const b3 = Ed.visit(pr['b.fake'], false) as Buf; // Reopen without invalidating the rename's original window.
   b3.pt = 0; Ed.insertText(b3, 'XX'); Ed.lsp.flush(b3);
-  Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
   f.release();
   await done;
@@ -365,9 +364,8 @@ test('B6: unopened targets are never visited by an edit, and opening one after t
   f.answer({ 'textDocument/rename': { hold: true, result } });
   const done = rename('Two');
   await until(() => f.of('textDocument/rename').length === 2, 'the request');
-  const c = L.call('find-file', [pr['c.fake']]) as Buf;  /* while the command waits: not open(), which waits for it */
+  const c = Ed.visit(pr['c.fake'], false) as Buf; // The window stays current; only the held-document check can refuse this.
   c.pt = 0; Ed.insertText(c, 'XX'); Ed.lsp.flush(c);
-  Ed.setWindowBuffer(a);
   assert.ok(E.running > 0, 'the rename still waits for its answer');
   f.release();
   await done;
@@ -446,6 +444,35 @@ test('the answer to a rename asked from a buffer no longer current is dropped wi
   assert.equal(a.modified, false); assert.equal(b.modified, false);
 });
 
+test('a rename prompt cannot be transferred to another window showing the original file', async () => {
+  const f = fake(), pr = project('name-window', { 'a.fake': 'thing\n' });
+  const b = await open(pr['a.fake']), here = E.sel, there = Ed.splitWindow(here, 'below');
+  f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 5, 'other')] } } } });
+  Ed.feedKey('<cmd:eglot-rename>');
+  await until(() => E.mini?.prompt === 'Rename thing to: ', 'the name prompt');
+  Ed.selectWindow(there); Ed.selectWindow(here);
+  type('Two'); Ed.feedKey('RET');
+  await until(() => E.running === 0, 'the rename to end');
+  assert.match(E.echo, /window.*changed/i);
+  assert.equal(f.of('textDocument/rename').length, 0);
+  assert.equal(b.text, 'thing\n');
+  await keys('u'); assert.match(E.echo, /Already at oldest change/);
+});
+
+test('a programmatic Scheme rename needs no minibuffer and makes one undo group', async () => {
+  const f = fake(), pr = project('scheme-rename', { 'a.fake': 'old + old\n' });
+  const a = await open(pr['a.fake']);
+  f.answer({ 'textDocument/rename': { result: { changes: { [uri(pr['a.fake'])]: [
+    edit(0, 0, 0, 3, 'new'), edit(0, 6, 0, 9, 'new'),
+  ] } } } });
+  L.evalText('(eglot-rename "new")');
+  await until(() => a.text === 'new + new\n', 'the programmatic rename');
+  assert.equal(E.mini, null);
+  assert.equal(f.of('textDocument/rename')[0].newName, 'new');
+  await keys('u'); assert.equal(a.text, 'old + old\n');
+  await keys('u'); assert.match(E.echo, /Already at oldest change/);
+});
+
 test('refusals of the edit itself: a resource operation, another scheme, a file out of the project, a missing file, a directory, a range backwards, two overlapping, a read-only buffer, a file twice, a malformed edit', async () => {
   const f = fake();
   const pr = project('bad', { 'a.fake': 'abc\ndef\n', 'b.fake': 'b\n', 'sub/x.fake': 'x\n' });
@@ -459,7 +486,8 @@ test('refusals of the edit itself: a resource operation, another scheme, a file 
     [{ documentChanges: [ok, { kind: 'rename', oldUri: uri(pr['b.fake']), newUri: uri(path.join(pr.dir, 'c.fake')) }] }, /it would rename a file/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 1, 'A')], 'untitled:x': [edit(0, 0, 0, 0, 'y')] } }, /untitled:x is not a file/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 1, 'A')], [uri(outside)]: [edit(0, 0, 0, 1, 'O')] } }, /outside\.fake is not in .*bad/],
-    [{ changes: { [uri(path.join(pr.dir, 'link', 'outside.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /link\/outside\.fake is not in .*bad/],
+    // Even a symlink is rejected as unheld before probing the server-supplied path.
+    [{ changes: { [uri(path.join(pr.dir, 'link', 'outside.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /link\/outside\.fake was not synced/],
     [{ changes: { [uri(path.join(pr.dir, 'gone.fake'))]: [edit(0, 0, 0, 1, 'O')] } }, /gone\.fake was not synced/],
     [{ changes: { [uri(path.join(pr.dir, 'sub'))]: [edit(0, 0, 0, 1, 'O')] } }, /sub was not synced/],
     [{ changes: { [uri(pr['a.fake'])]: [edit(1, 2, 0, 1, 'A')] } }, /an edit of a\.fake ends before it starts/],

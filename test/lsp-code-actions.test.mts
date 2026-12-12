@@ -17,7 +17,7 @@ import type { FakeProc } from './fake-proc.mts';
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: { truename: (p: string) => string; [k: string]: unknown } };
 host.proc = proc;
-const Ed: Edwin = loadEdwin(host);
+const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
@@ -349,6 +349,21 @@ test("a command: refused when unlisted, n sends nothing, y applies only the atta
   assert.equal(a.text, 'b\na\n');
 });
 
+test('a command error after an attached edit reports the published edit and does not retry', async () => {
+  const f = fake(), pr = project('partial', { 'a.fake': 'one\n' });
+  const a = await open(pr['a.fake']);
+  f.answer({ 'textDocument/codeAction': { result: [{ title: 'Both', kind: 'quickfix',
+    edit: changes(pr['a.fake'], edit(0, 0, 0, 3, 'two')), command: { command: 'fake.fail' } }] },
+    'workspace/executeCommand': { error: { code: -32603, message: 'boom' } } });
+  mx('eglot-code-action-quickfix');
+  await question('Both: let fake run its command fake.fail?');
+  Ed.feedKey('y'); await done();
+  assert.match(E.echo, /edit applied, not saved; fake\.fail sent; execution not confirmed .*boom/);
+  assert.equal(f.of('workspace/executeCommand').length, 1);
+  assert.equal(a.text, 'two\n');
+  await keys('u'); assert.equal(a.text, 'one\n');
+});
+
 test("the action's edit of another open file is sent before the command; repeated independent edits never open or change a buffer", async () => {
   const f = fake();
   const pr = project('twice', { 'a.fake': 'b\na\n', 'b.fake': 'one\n', 'c.fake': 'c\n' });
@@ -448,6 +463,60 @@ test('an edit refused as the text changed while the server worked or the action 
   await done();
   assert.equal(E.echo, 'Both: 2 edits in 2 files, not saved');
   assert.equal(a.text, 'other\n'); assert.equal(b.text, 'other\n');
+});
+
+test('a late multi-file action refuses a second target edited and undone without a didChange', async () => {
+  const f = fake(), pr = project('second-aba', { 'a.fake': 'one\n', 'b.fake': 'two\n' });
+  const b = await open(pr['b.fake']), a = await open(pr['a.fake']);
+  Ed.lsp.timing.change = 60_000;
+  f.answer({ 'textDocument/codeAction': { hold: true, result: [{
+    title: 'Both', kind: 'quickfix', command: { title: 'Both', command: 'fake.organize' },
+    edit: { changes: { [uri(pr['a.fake'])]: [edit(0, 0, 0, 3, 'A')], [uri(pr['b.fake'])]: [edit(0, 0, 0, 3, 'B')] } },
+  }] } });
+  mx('eglot-code-action-quickfix');
+  await until(() => f.of('textDocument/codeAction').length === 1, 'held action request');
+  Ed.applyWorkspaceOps([{ b, ops: [[0, 0, 'intervening']] }], null); Ed.undoStep(b);
+  assert.equal(b.text, 'two\n');
+  f.release();
+  await question('Both: let fake run its command fake.organize?');
+  Ed.feedKey('y'); await done();
+  assert.match(E.echo, /b\.fake has changed/);
+  assert.equal(a.text, 'one\n'); assert.equal(b.text, 'two\n');
+  assert.equal(f.of('workspace/executeCommand').length, 0);
+  for (const buf of [a, b]) {
+    Ed.setWindowBuffer(buf); await keys('u');
+    assert.match(E.echo, /Already at oldest change/, `${buf.name}: no action undo group`);
+  }
+});
+
+test('only an issued action row can request consent; denying it consumes the entire reply', async () => {
+  const f = fake(), pr = project('receipts', { 'a.fake': 'one\n' });
+  const b = await open(pr['a.fake']);
+  const action = { title: 'Organize', command: { command: 'fake.organize' },
+    edit: changes(pr['a.fake'], edit(0, 0, 0, 3, 'two')) };
+  f.answer({ 'textDocument/codeAction': { result: [action, { ...action, title: 'Another' }] } });
+  const doc = L.evalText('(document-ref (current-buffer))');
+  const original = L.call('%language-selection-check', []);
+  const stale = Ed.callWithEditorIO(L.intern('language-request'), [doc, L.intern('codeAction'), [original]]);
+  b.mark = 1;
+  await assert.rejects(stale, /selection changed/i);
+  assert.equal(f.of('textDocument/codeAction').length, 0, 'selection changed before the input turn, never sent');
+  const lease = L.call('%language-selection-check', []);
+  const page = await Ed.callWithEditorIO(L.intern('language-request'), [doc, L.intern('codeAction'), [lease]]);
+  const [row, sibling] = page[1], select = (value: unknown) =>
+    Ed.callWithEditorIO(L.intern('%workspace-select-action'), [value]);
+  await assert.rejects(select([...row]), /invalid or already used code action/i);
+  row[0] = 'Forged consent'; row.push('fake.fail');
+  L.set('test-action-row', row);
+  L.evalText(`(define-command (test-deny-action) (%workspace-select-action test-action-row))
+              (set-command-cooperative! 'test-deny-action)`);
+  mx('test-deny-action'); // Recursive input must be owned by the command loop.
+  await question('Organize: let fake run its command fake.organize?');
+  Ed.feedKey('n'); await done();
+  await assert.rejects(select(row), /already used/i);
+  await assert.rejects(select(sibling), /already used/i);
+  assert.equal(b.text, 'one\n');
+  assert.equal(f.of('workspace/executeCommand').length, 0);
 });
 
 test('the answer to a buffer no longer current dropped with a message; no capability, not asked; an error answer; at most 500 actions', async () => {
