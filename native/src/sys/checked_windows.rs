@@ -268,8 +268,11 @@ fn link_target(file: &File) -> Option<std::ffi::OsString> {
 
 impl Dir {
     pub(super) fn dired_stamp(&self) -> io::Result<String> { Ok(revision(&file_info(&self.file)?)) }
+    pub(super) fn pin_entry(&self, name: &OsStr) -> io::Result<File> {
+        self.open_at(name, FILE_READ_ATTRIBUTES, false, FILE_OPEN_REPARSE_POINT)
+    }
     pub(super) fn listed_stamp(&self, name: &OsStr) -> io::Result<String> {
-        Ok(revision(&file_info(&self.open_at(name, FILE_READ_ATTRIBUTES, false, FILE_OPEN_REPARSE_POINT)?)?))
+        Ok(revision(&file_info(&self.pin_entry(name)?)?))
     }
     pub(super) fn rename_listed(&self, name: &OsStr, expected: &str, dst: &Path) -> io::Result<()> {
         let target = Dir::open(dst.parent().ok_or_else(super::changed)?)?;

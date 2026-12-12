@@ -1,9 +1,18 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { BigIntStats, PathLike } from 'node:fs';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 
 const id = (s: BigIntStats) => `${s.dev}:${s.ino}`;
+// Match the test backend's polling and opened-file stamps without synchronous path lookups.
+export function diagnosticProbe(stamp: (s: BigIntStats) => string, revision = stamp) {
+  return async (name: string, register: (cancel: () => void) => void) => {
+    let cancelled = false; register(() => { cancelled = true; });
+    const [real, entry, referent] = await Promise.all([realpath(name), lstat(name, { bigint: true }), stat(name, { bigint: true })]);
+    return cancelled || !referent.isFile() ? null : { real, entry: revision(entry), referent: revision(referent), stamp: stamp(referent) };
+  };
+}
 function directEntry(name: PathLike) {
   const entry = lstatSync(name, { bigint: true, throwIfNoEntry: false });
   if (entry && !entry.isFile()) throw new Error('Linked or non-regular file');
