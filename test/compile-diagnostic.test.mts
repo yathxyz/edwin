@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { freshFrame } from './frame-runtime.mts';
 import { fakeProc, type ProcHandler } from './fake-proc.mts';
+import { diagnosticProbe } from './checked-local-files.mts';
 
 for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targets (${mode})`, async t => {
   const { Ed, L, EdHost: host } = freshFrame(mode);
@@ -26,6 +27,7 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
   };
   const files = host.files = { cwd: dir, exists: fs.existsSync, resolve: (p: string) => path.resolve(dir, p), truename: fs.realpathSync,
     label: path.basename, stamp: (p: string) => stamp(fs.statSync(p, { bigint: true })),
+    diagnosticIdentity: diagnosticProbe(stamp, revision),
     tree: { entry: (p: string) => ({ kind: 'file', revision: revision(fs.statSync(p, { bigint: true })) }) },
     readForVisit: checkedRead as typeof checkedRead | undefined };
   let event!: ProcHandler;
@@ -97,6 +99,27 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     assert.equal(Ed.E.current, origin); assert.equal(index(), false);
   });
 
+  await t.test('replacing a sampled symlink refuses its diagnostic even when the new link names the same file', async () => {
+    const alias = at('diagnosed-link.c');
+    fs.symlinkSync('x.c', alias); await report(alias);
+    fs.renameSync(alias, alias + '.old'); fs.symlinkSync('x.c', alias);
+    await assert.rejects(visit(), /diagnosed-link\.c/);
+    assert.equal(Ed.E.current, origin); assert.equal(index(), false);
+  });
+
+  await t.test('a source replaced by a file-visit hook is not a valid diagnostic jump', async () => {
+    const file = at('hook.c'); fs.writeFileSync(file, 'original\n'); await report(file);
+    const visited = Ed.hooks.visited;
+    Ed.hooks.visited = (b: unknown, p: string, fresh: boolean, display: boolean) => {
+      visited?.(b, p, fresh, display);
+      if (p === file && fresh) { fs.renameSync(file, file + '.old'); fs.writeFileSync(file, 'replacement\n'); }
+    };
+    try {
+      await assert.rejects(visit(), /hook\.c/);
+      assert.equal(Ed.E.current, origin); assert.equal(index(), false);
+    } finally { Ed.hooks.visited = visited; }
+  });
+
   await t.test('a later diagnostic can refer to a new revision without retargeting the first row', async () => {
     const f = at('two-versions.c'); fs.writeFileSync(f, 'old');
     const r = await start(); emit('two-versions.c');
@@ -130,15 +153,21 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
     } finally { files.readForVisit = checkedRead; }
   });
 
-  await t.test('a page of distinct diagnostics leaves time for pending input while metadata is gathered',
-    { skip: 'No asynchronous host receipt combines route, polling stamp and opened-file guard; scheduling synchronous lookups still stalls input.' }, async () => {
+  await t.test('a page of distinct diagnostics leaves time for pending input while metadata is gathered', async () => {
     const names = Array.from({ length: 16 }, (_, i) => `latency-${i}.c`);
     for (const n of names) fs.writeFileSync(at(n), 'line');
-    const original = files.stamp, slow = new Int32Array(new SharedArrayBuffer(4));
-    let input: 'idle' | 'pending' | 'delivered' = 'idle', ahead = 0;
+    const original = files.stamp, probe = files.diagnosticIdentity, slow = new Int32Array(new SharedArrayBuffer(4));
+    let input: 'idle' | 'pending' | 'delivered' = 'idle', ahead = 0, blocking = 0;
+    const scheduleInput = () => {
+      if (input === 'idle') { input = 'pending'; setTimeout(() => { input = 'delivered'; }, 0); }
+    };
+    files.diagnosticIdentity = async (p, register) => {
+      scheduleInput(); await delay(4);
+      return probe(p, register);
+    };
     files.stamp = p => {
       if (path.basename(p).startsWith('latency-')) {
-        if (input === 'idle') { input = 'pending'; setTimeout(() => { input = 'delivered'; }, 0); }
+        blocking++; scheduleInput();
         if (input === 'pending') ahead++;
         Atomics.wait(slow, 0, 0, 3); // Slow filesystem metadata, without depending on the actual disk.
       }
@@ -148,6 +177,38 @@ for (const mode of ['direct', 'gen'] as const) test(`compilation diagnostic targ
       const r = await start(); event('out', names.map(n => `${n}:1:1: error: latency\n`).join('')); finish(); await r.exit;
       assert.equal(count(), names.length); assert.ok(ahead < names.length, `${ahead} slow path lookups before input could run`);
       await visit(names.length); assert.equal(Ed.E.current.file, at(names.at(-1)!));
-    } finally { files.stamp = original; }
+      assert.equal(input, 'delivered');
+      assert.equal(blocking, 0, 'neither consuming the page nor visiting its row can call the blocking stamp');
+    } finally { files.stamp = original; files.diagnosticIdentity = probe; }
+  });
+
+  for (const action of ['close', 'rerun']) await t.test(`${action} cancels pending metadata and drops its late diagnostic`, async () => {
+    const old = 'late.c', next = 'next.c';
+    fs.writeFileSync(at(old), 'old'); fs.writeFileSync(at(next), 'new');
+    const probe = files.diagnosticIdentity, entered = Promise.withResolvers<void>(), finishProbe = Promise.withResolvers<void>();
+    let cancelled = false;
+    files.diagnosticIdentity = async (p, register) => {
+      if (p === at(old)) {
+        register(() => { cancelled = true; }); entered.resolve(); await finishProbe.promise;
+        // Model a completed OS lookup whose reply is already in transit.
+        return probe(p, () => {});
+      }
+      return probe(p, register);
+    };
+    try {
+      const run = await start(); emit(old); finish();
+      await Promise.race([entered.promise, run.exit.then(() => assert.fail('report finished before pending metadata'))]);
+      if (action === 'close') L.call('kill-buffer', [run.buffer]);
+      else {
+        await Ed.callWithEditorIO(L.intern('recompile'), []);
+        emit(next); finish();
+      }
+      assert.equal(cancelled, true); finishProbe.resolve(); await run.exit;
+      if (action === 'rerun') {
+        const signal = AbortSignal.timeout(2000);
+        while (count() !== 1) await delay(1, undefined, { signal });
+        await visit(); assert.equal(Ed.E.current.file, at(next));
+      } else assert.equal(Ed.bufferLive(run.buffer), false);
+    } finally { finishProbe.resolve(); files.diagnosticIdentity = probe; }
   });
 });

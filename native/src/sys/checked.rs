@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg_attr(unix, path = "checked_unix.rs")]
 #[cfg_attr(windows, path = "checked_windows.rs")]
@@ -493,6 +493,78 @@ pub(crate) fn read_checked_disk<T>(
     read_checked_target(Target::pin(path, for_export)?, follow_links, None, read)
 }
 
+pub(crate) struct DiagnosticIdentity {
+    pub(crate) real: PathBuf,
+    pub(crate) stamp: String,
+    pub(crate) entry: String,
+    pub(crate) referent: String,
+}
+
+fn diagnostic_real(path: &Path) -> io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let real = {
+        // Check and return the spelling the editor actually uses, not just its \\?\ equivalent.
+        use std::{ffi::OsString, path::{Component, Prefix}};
+        let mut parts = real.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else { return Err(changed()) };
+        let mut label = match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut unc = OsString::from("//"); unc.push(server); unc.push("/"); unc.push(share); unc
+            }
+            _ => return Err(changed()),
+        };
+        for part in parts {
+            match part {
+                Component::RootDir => {}
+                Component::Normal(name) => { label.push("/"); label.push(name); }
+                _ => return Err(changed()),
+            }
+        }
+        PathBuf::from(label)
+    };
+    Ok(real)
+}
+
+/// Keep both the leaf (possibly a link) and its regular referent alive across canonicalization.
+/// A textual realpath by itself cannot establish which opened file supplied the metadata.
+pub(crate) fn diagnostic_identity(path: &Path, excluded: Option<&Path>, check: impl Fn() -> io::Result<()>) -> io::Result<DiagnosticIdentity> {
+    let parent_path = path.parent().ok_or_else(changed)?;
+    let parent = Dir::open(parent_path)?;
+    let name = path.file_name().ok_or_else(changed)?;
+    let leaf = parent.pin_entry(name)?;
+    let link = leaf.metadata()?.file_type().is_symlink();
+    let followed = if link { Some(parent.open_file(name, Access::Metadata, true)?) } else { None };
+    let meta = metadata(followed.as_ref().unwrap_or(&leaf))?;
+    let entry = if link { super::file_revision(&leaf)? } else { meta.revision.clone() };
+    check()?;
+    if let Some(excluded) = excluded { check_excluded(&meta.identity, excluded)?; }
+    let real = diagnostic_real(path)?;
+    check()?;
+    let canonical_parent = Dir::open(real.parent().ok_or_else(changed)?)?;
+    let canonical = canonical_parent.open_file(real.file_name().ok_or_else(changed)?, Access::Metadata, false)?;
+    if !metadata(&canonical)?.same_version(&meta) || diagnostic_real(path)? != real ||
+        Dir::open(parent_path)?.identity != parent.identity || super::file_revision(&parent.pin_entry(name)?)? != entry ||
+        (link && !metadata(&parent.open_file(name, Access::Metadata, true)?)?.same_version(&meta)) {
+        return Err(changed());
+    }
+    Ok(DiagnosticIdentity { real, stamp: meta.stamp, entry, referent: meta.revision })
+}
+
+fn check_excluded(identity: &str, excluded: &Path) -> io::Result<()> {
+    match std::fs::canonicalize(excluded) {
+        Ok(p) if entry_identity(&p)?.as_deref() == Some(identity) => Err(Error::other("Private file: access refused")),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn check_visit_access(file: &File, excluded: &Path) -> io::Result<()> {
+    check_excluded(&metadata(file)?.identity, excluded)
+}
+
 /// Read-only metadata needs no save receipt, hash or writable-handle probe. Check the
 /// no-follow leaf on the pinned parent and the version that actually supplied the bytes.
 pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
@@ -508,14 +580,7 @@ pub(crate) fn read_regular_snapshot<T>(path: &Path, excluded: Option<&Path>,
     }
     let file = target.dir.open_file(target.name, Access::Read, false)?;
     let before = metadata(&file)?;
-    if let Some(excluded) = excluded {
-        match std::fs::canonicalize(excluded) {
-            Ok(p) if entry_identity(&p)?.as_ref() == Some(&before.identity) => return Err(Error::other("Private file: access refused")),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
+    if let Some(excluded) = excluded { check_excluded(&before.identity, excluded)?; }
     let data = read(&file)?;
     if !metadata(&file)?.same_version(&before) ||
         !metadata(&target.dir.open_file(target.name, Access::Metadata, false)?)?.same_version(&before) {
@@ -677,6 +742,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("edwin-checked-save-{}-{name}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_receipt_distinguishes_replaced_links_to_the_same_inode() {
+        use std::os::unix::fs::symlink;
+        let dir = test_directory("diagnostic-replaced-link");
+        let path = dir.join("link");
+        fs::write(dir.join("a"), b"a").unwrap();
+        fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        symlink("a", &path).unwrap();
+        let before = diagnostic_identity(&path, None, || Ok(())).unwrap();
+        symlink("b", dir.join("replacement")).unwrap();
+        // Retarget after the worker pins the original entry. Both paths lead to exactly the
+        // same regular-file revision, but neither a mixed nor the old receipt is valid.
+        let swap = std::cell::Cell::new(true);
+        assert!(diagnostic_identity(&path, None, || {
+            if swap.replace(false) { fs::rename(dir.join("replacement"), &path)?; }
+            Ok(())
+        }).is_err());
+        let after = diagnostic_identity(&path, None, || Ok(())).unwrap();
+        assert_eq!(before.stamp, after.stamp);
+        assert_eq!(before.referent, after.referent);
+        assert_ne!(before.entry, after.entry);
+        assert_eq!(before.real, dir.join("a").canonicalize().unwrap());
+        assert_eq!(after.real, dir.join("b").canonicalize().unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

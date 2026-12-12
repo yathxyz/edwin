@@ -24,6 +24,10 @@
 - Opening a Jujutsu log no longer snapshots the working copy. The log shows
   the last recorded JJ operation; run `jj status` to record working-copy edits,
   then refresh. A row whose commit or operation changed cannot authorize a write.
+- Compilation checks diagnostic files without blocking input on disk metadata.
+  Closing or rerunning the compilation cancels outstanding checks. `next-error`
+  names the file and refuses the jump if its identity changed since Edwin read
+  the diagnostic page. Plain compiler output cannot identify an earlier version.
 
 ## 0.10.1
 
