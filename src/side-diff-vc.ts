@@ -47,6 +47,7 @@ async function gitSnapshot(repo: VcRepo, path: string, source: Exclude<Source, {
   if (source.kind === 'index') {
     const listing = fields(await output(repo, ['ls-files', '--stage', '-z', '--', path]));
     const item = listing.find(s => s.slice(s.indexOf('\t') + 1) === path);
+    if (source.entry !== undefined && (item ?? '') !== source.entry) return fail('The Git index entry changed; refresh status');
     if (!item) return '';
     const m = /^(\d{6}) ([a-f0-9]+) ([0-3])\t/.exec(item);
     if (!m) return fail('Malformed Git index entry');
@@ -109,18 +110,23 @@ function workingPath(repo: VcRepo, path: string) {
   }
   return join(repo.root, path);
 }
-async function compare(repo: VcRepo, path: string, source: Source, originalPath = path): Promise<false> {
+async function compare(repo: VcRepo, path: string, source: Source, originalPath = path, selection?: SideDiffSelection): Promise<false> {
   const absolute = workingPath(repo, path);
   const original = source.kind === 'missing' ? '' : await (repo.vcs === 'git' ? gitSnapshot : jjSnapshot)(repo, validPath(originalPath), source);
-  const buffer = await working(absolute);
+  selection?.check();
+  const buffer = selection ? await Ed.worktreeFile(absolute, selection.listed, selection.check, FILE_LIMIT) : await working(absolute);
+  if (selection && (buffer.fileFormat?.binary || buffer.rope.indexOf('\0') >= 0)) return fail(`Cannot compare binary file ${shown(path)}`);
+  selection?.check();
   const label = source.kind === 'index' ? 'index' : source.kind === 'missing' ? source.label : source.label ?? source.rev;
-  await EdSideDiff.open([{ name: `${shown(path)} (${shown(label)})`, text: original }, { buffer }], { focus: 1 });
+  await EdSideDiff.open([{ name: `${shown(path)} (${shown(label)})`, text: original }, { buffer }], { focus: 1, validate: selection?.check });
   return false;
 }
 
-async function openConflict(path: string): Promise<false> {
-  const buffer = await working(path);
-  await EdSideDiff.openConflict(buffer, shown(buffer.name));
+async function openConflict(path: string, selection?: SideDiffSelection): Promise<false> {
+  const buffer = selection ? await Ed.worktreeFile(path, selection.listed, selection.check, FILE_LIMIT) : await working(path);
+  if (selection && (buffer.fileFormat?.binary || buffer.rope.indexOf('\0') >= 0)) return fail(`Cannot compare binary file ${shown(path)}`);
+  selection?.check();
+  await EdSideDiff.openConflict(buffer, shown(buffer.name), selection?.check);
   return false;
 }
 
@@ -129,12 +135,6 @@ function currentFile() {
   return E.current.file;
 }
 const pickFile = async () => currentFile() || await (Ed.hooks.readFileName?.('Compare file: ') ?? Ed.readMini('Compare file: ', ''));
-CMD('vc-log', '', '', 'Show the Git or Jujutsu log for the current repository.', () => {
-  const b = E.current, view = b.gitView as { repo: VcRepo } | undefined, dir = Ed.compile.directory(b);
-  const repo = view?.repo ?? (dir ? Vc.repo(dir) : null);
-  if (!repo) return fail('Not in a local repository');
-  return L.call(repo.vcs === 'git' ? 'git-log' : 'jj-log', []);
-});
 CMD('diff-file-revision', async () => {
   const file = await pickFile(), f = fileInRepo(file);
   return [file, await Ed.readMini('Compare with revision: ', f.repo.vcs === 'git' ? 'HEAD' : 'first_parent(@)')];
@@ -148,7 +148,7 @@ CMD('diff-file-index', async () => [await pickFile()], '&optional FILE', 'Compar
   return compare(f.repo, f.path, index);
 });
 CMD('diff-file-conflict', async () => [await pickFile()], '&optional FILE', 'Open a local conflicted file with ours, the live result, and theirs.', ([file]: SchemeValue[]) => openConflict(file ? String(file) : currentFile() || fail('No file to compare')));
-for (const command of ['vc-log', 'diff-file-revision', 'diff-file-index', 'diff-file-conflict'])
+for (const command of ['diff-file-revision', 'diff-file-index', 'diff-file-conflict'])
   L.put(intern(command), 'evil-repeat', intern('abort'));
-globalThis.EdSideDiffVc = { compare, conflict: (repo, path) => openConflict(workingPath(repo, path)) };
+globalThis.EdSideDiffVc = { compare, conflict: (repo, path, selection) => openConflict(workingPath(repo, path), selection) };
 })();

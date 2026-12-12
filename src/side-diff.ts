@@ -455,12 +455,12 @@ function parseConflicts(text: string): { conflicts: SideDiffConflict[]; ours: st
 }
 
 const MAX_CONFLICT = 4 << 20;
-function openConflict(b: EdBuffer, label: string) {
+function openConflict(b: EdBuffer, label: string, validate?: () => void) {
   if (b.rope.length > MAX_CONFLICT) return fail('Conflict text exceeds the comparison size limit');
   const parsed = parseConflicts(b.text);
   if (!parsed.conflicts.length) return fail('No two-sided text conflict markers in the working buffer');
   return open([{ name: `${label} (ours)`, text: parsed.ours }, { buffer: b },
-    { name: `${label} (theirs)`, text: parsed.theirs }], { focus: 1 }, { version: b.ver, ranges: parsed.conflicts });
+    { name: `${label} (theirs)`, text: parsed.theirs }], { focus: 1, validate }, { version: b.ver, ranges: parsed.conflicts });
 }
 
 function lineRange(b: EdBuffer, from: number, to: number): [number, number] { return [start(b, from), start(b, to)]; }

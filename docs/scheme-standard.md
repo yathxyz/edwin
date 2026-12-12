@@ -347,6 +347,24 @@ returning a partial page. A different frame cannot read or close it. Selecting
 another frame does not cancel a pending pull or redirect its reply; `C-g`
 interrupts the foreground wait in the frame it was addressed to.
 
+`(worktree-open root backend)` opens the local repository discovered for the
+issuing window. A literal root must resolve to that repository; `git`, `jj`
+and `auto` do not confer permission to run processes. The handle pins the
+worktree and its administration directories. `(worktree-snapshot repo kind
+filter)` returns a view stream, not text or a shell command. `status`, `log`,
+`blame` and `diff` support only their backend's enumerated queries. False
+selects the default where supported. Closing a snapshot cancels its own
+children; `(worktree-close! repo)` also closes its outstanding snapshots.
+Command entry points capture a narrower, single-use origin, kind and filter
+before suspending. A publication must match that exact request.
+
+`(worktree-apply! token operations consent)` requires a selection issued for
+the current status row, a one-element vector (`stage` or `unstage`), and
+explicit true consent. It rechecks the file, patch, repository and index;
+consent cannot bypass replay or project policy. Git builds a candidate index
+under its normal writer lock and only publishes it if verification succeeds.
+No procedure accepts argv, an arbitrary patch, or an alternate index path.
+
 `(visit-buffer-location buffer line [column [unit]])` places point in an
 already live, widened buffer. It neither looks up a filename nor reopens a
 killed buffer. Line and column are positive exact integers, counted from one

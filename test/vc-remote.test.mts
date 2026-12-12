@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -50,6 +50,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {

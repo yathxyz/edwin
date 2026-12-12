@@ -1,3 +1,4 @@
+/// <reference path="../../src/worktree-apply.d.ts" />
 /* The native host (DT1): the same names as host-browser.ts and host-node.cts (R4.1), for Edwin's core inside
    the desktop shell (native, a Rust program with V8 in it). The shell gives it __n, its natives:
    files, the terminal, sockets, child processes (host.proc), the environment, exit. Unlike the page and edwind, this host has a file
@@ -393,6 +394,9 @@ const deliver: EdNativeProcHandler = (id, kind, data) => {
 const proc: EdHostProc = {
   pinnedLaunches: N.procPinsAvailable?.() === true,
   supportsStartGate: N.procStartGateAvailable?.() === true,
+  ...(N.gitIndex ? { gitIndex: (action: EdIndexAction, path: string, revision: string) =>
+    fileIo<string | null>((done, fail) => N.gitIndex!(action, path, revision, (value, error) =>
+      error ? fail(new Error(error)) : done(value))) } : {}),
   ...(N.procOpenCwd && N.procCwdValid && N.procCloseCwd ? { openCwd(name: string | null): EdCheckedCwd {
     const path = resolve(name ?? CWD), real = N.realpath(path);
     if (!real) throw new Error('Cannot resolve compile directory');

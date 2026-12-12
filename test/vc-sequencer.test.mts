@@ -12,7 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -91,7 +92,7 @@ const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
   if (a[0] !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
-  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  if (READS.has(sub)) return [];
   return [sub];
 });
 const callOf = (sub: string) => proc.calls.filter(x => x.argv.includes(sub)).at(-1)!;

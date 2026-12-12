@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -89,7 +90,7 @@ const READS = new Set(['status', 'diff', 'log', 'config', 'rev-parse', 'for-each
 const writes = (n: number) => proc.calls.slice(n).flatMap(({ argv: a }) => {
   if (a[0] !== 'git') return [];
   const i = a.findIndex((x, k) => k > 0 && !x.startsWith('-') && a[k - 1] !== '-c'), sub = a[i];
-  if (READS.has(sub) || sub === 'hash-object' && a.length === i + 3 && a[i + 1] === '--no-filters' && a[i + 2] === '--stdin-paths') return [];
+  if (READS.has(sub)) return [];
   return [sub];
 });
 const argvOf = (sub: string) => { const c = proc.calls.filter(x => x.argv.includes(sub)).at(-1)!.argv; return c.slice(c.indexOf(sub)); };
@@ -545,13 +546,14 @@ test('z z and z i stash; z a applies the stash at point with its index; z p with
   assert.deepEqual(stashes(work), ['stash@{0} On main: index', 'stash@{1} On main: both']);
   assert.deepEqual(porcelain(work), [' M c.txt']);
   git(work, 'checkout', '-q', '--', 'c.txt');
-  /* a stash line whose name now stands for another stash (as after a push or drop elsewhere, made so here by its
-     recorded commit): refused, nothing popped */
+  /* Push a different commit into stash@{0} without refreshing the displayed row. */
   await until(() => !proc.running().length, 'the refresh');
-  const b = E.current, row = b.gitView.rows.find((r: { stash?: unknown }) => r.stash);
-  assert.ok(row, 'a stash line');
-  row.stash = { ...row.stash, oid: '0'.repeat(40) };
-  b.pt = Ed.lineStartB(b, b.gitView.rows.indexOf(row) + 1); m = marked(); await keys('z p'); await done(m); assert.match(lastMessage(), /^The stashes changed since stash@\{\d\} was shown: g r reads them again$/);
+  goTo('stash@{0} On main: index');
+  git(work, 'stash', 'store', '-m', 'moved since display', rev(work, 'stash@{1}'));
+  m = marked(); await keys('z p'); await done(m);
+  assert.match(lastMessage(), /^The stashes changed since stash@\{\d\} was shown: g r reads them again$/);
+  assert.equal(stashes(work)[0], 'stash@{0} moved since display');
+  git(work, 'stash', 'drop', '-q', 'stash@{0}');
   /* z p of stash@{1} ("both") with a.txt changed and committed since: a conflict, the stash kept */
   write(path.join(work, 'a.txt'), 'conflicting\n');
   git(work, 'commit', '-q', '-am', 'fourth');
@@ -813,4 +815,45 @@ test('fully qualified checkout candidates keep a branch and tag of the same shor
   await keys('b b'); await answer('refs/tags/same'); await done(m);
   assert.equal(headName(dir), '');
   assert.equal(rev(dir, 'HEAD'), tag);
+});
+
+test('a branch command keeps its issued commit and repository across log publication', { timeout: 8000 }, async t => {
+  const repo = mkdir('refresh-while-branching'), file = path.join(repo, 'f');
+  git(repo, 'init', '-q', '-b', 'main');
+  write(file, 'one\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'one');
+  const first = rev(repo, 'HEAD');
+  write(file, 'two\n'); git(repo, 'commit', '-qam', 'two');
+  visit(file); await keys('SPC g g'); await keys('l l');
+  await until(() => E.current.mode === 'git-log-mode' && lines().some(l => l.startsWith(first.slice(0, 7))) &&
+    !E.current.text.includes('(reading'), 'both commits');
+  const log = E.current;
+  goTo(lines().find(l => l.startsWith(first.slice(0, 7)))!);
+  const spawn = proc.spawn;
+  const refresh = Promise.withResolvers<void>(), finishRefresh = Promise.withResolvers<void>();
+  const refs = Promise.withResolvers<void>(), finishRefs = Promise.withResolvers<void>();
+  const release = () => { refresh.resolve(); finishRefresh.resolve(); refs.resolve(); finishRefs.resolve(); };
+  t.signal.addEventListener('abort', release, { once: true });
+  proc.spawn = (argv, options, on) => {
+    const gate = argv.includes('--skip=0') ? [refresh, finishRefresh] : argv.includes('for-each-ref') ? [refs, finishRefs] : null;
+    return spawn(argv, options, (k, value) => {
+      if (gate && k === 'exit') { gate[0].resolve(); void gate[1].promise.then(() => on(k, value)); }
+      else on(k, value);
+    });
+  };
+  try {
+    await keys('g r'); await refresh.promise;
+    const m = marked();
+    const keypress = keys('b n');
+    await refs.promise;
+    // A redraw and a move of point after admission must not redirect the command.
+    finishRefresh.resolve();
+    // The branch command is deliberately suspended; Ed.whenIdle() would wait for it too.
+    while (log.text.includes('(reading')) { t.signal.throwIfAborted(); await new Promise(r => setTimeout(r, 1)); }
+    goTo(lines().find(l => l.includes(' two '))!);
+    finishRefs.resolve();
+    await keypress; await asked(`Create branch starting at (${first.slice(0, 7)}): `);
+    await keys('RET'); await asked('Name for new branch: ');
+    await answer('issued-commit'); await done(m);
+    assert.equal(rev(repo, 'issued-commit'), first);
+  } finally { release(); proc.spawn = spawn; t.signal.removeEventListener('abort', release); }
 });

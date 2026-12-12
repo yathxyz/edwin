@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gitIndexHost } from './index-host.mts';
 
 const keeper = fileURLToPath(new URL('./proc-group.mts', import.meta.url));
 const signals = new Set(['TERM', 'KILL', 'INT', 'HUP', 'QUIT', 'STOP', 'CONT', 'USR1', 'USR2']);
@@ -20,6 +21,7 @@ export type ProcHandler = (kind: 'prepared' | 'out' | 'err' | 'exit', data: stri
 export interface SpawnOptions { cwd?: string; cwdHandle?: number; startGate?: boolean; waitGroup?: boolean; pin?: { executable: string; cwd: string }; env?: Record<string, string | null>; clearEnv?: boolean; timeout?: number; maxBytes?: number; lossy?: boolean; rawStdout?: boolean; merge?: boolean; pty?: [number, number] }
 export interface FakeProc {
   supportsStartGate: true;
+  gitIndex: ReturnType<typeof gitIndexHost>;
   openCwd(path: string | null): { path: string; id: number; valid(): boolean; close(): void };
   environment(key: string): string | undefined;
   executable(file: string): string | null;
@@ -105,6 +107,7 @@ export function fakeProc(): FakeProc {
   const calls: FakeProc['calls'] = [];
   return {
     calls,
+    gitIndex: gitIndexHost(),
     supportsStartGate: true,
     openCwd(name) {
       if (process.platform !== 'linux' && process.platform !== 'darwin') throw new Error('No checked process directory on this platform');

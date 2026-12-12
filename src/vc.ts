@@ -167,7 +167,6 @@ const GIT_WRITE = new Set([...GIT_HOOKED, 'add', 'apply', 'bisect', 'branch', 'c
 /* Existing read-only calls to the mixed-purpose builtins. */
 function gitWrite(args: string[]): boolean {
   const [sub, a, b, c, d] = args;
-  if (sub === 'hash-object' && args.length === 3 && a === '--no-filters' && b === '--stdin-paths') return false;
   if (sub === 'reflog' && (!a || a === 'show' || args.length === 2 && a === '-p')) return false;
   if (sub === 'symbolic-ref' && a === '--quiet' &&
       (args.length === 3 && b === 'HEAD' || args.length === 4 && b === '--no-recurse' && c === 'HEAD')) return false;
@@ -319,18 +318,33 @@ function progressLog() {
    the repository as unsafe (safe.directory): that is shown as it is, never retried. */
 /* (WRAP: what starts ARGV, left out of the log) */
 function spawnLogged(r: VcRepo, argv: string[], env: Record<string, string | null>, opts: VcRunOptions, wrap: string[] = []): EdProc {
-  const { onErr, progress, ...rest } = opts;
+  const { onErr, onOut, progress, ...rest } = opts;
+  const scope = Vc.worktreeScopeOf?.(r);
   let err = '';
   const live = progress ? progressLog() : null;
+  scope?.check();
+  if (scope && r.vcs === 'git') {
+    // A malformed .git in this directory must not make Git silently discover an ancestor.
+    const ceiling = parentOf(r.root);
+    if (!ceiling.includes(':')) env = { ...env, GIT_CEILING_DIRECTORIES: ceiling };
+  }
   const p = Ed.proc.spawn([...wrap, ...argv], {
-    ...rest, cwd: r.root, env,
-    onErr: s => { if (err.length < ERR_KEPT) err += s; if (live) live.feed(s); if (onErr) onErr(s); },
+    ...rest, ...(scope ? { cwdHandle: scope.cwd.id } : { cwd: r.root }), env,
+    onOut: onOut && (s => { if (!scope?.closed) onOut(s); }),
+    onErr: s => {
+      if (scope?.closed) return;
+      if (err.length < ERR_KEPT) err += s.slice(0, ERR_KEPT + 1 - err.length);
+      if (live) live.feed(s); if (onErr) onErr(s);
+    },
   });
+  if (scope?.closed) p.kill('KILL'); else scope?.children.add(p);
   log(`$ ${argv.map(shownArg).join(' ')}\n  [${p.id}] in ${r.root}\n`);
   const exit = p.exit.then(x => {
+    scope?.children.delete(p);
     const e = live ? '' : err.length > ERR_KEPT ? err.slice(0, ERR_KEPT) + '\n…' : err;
     if (live) live.end();
     log(`${e ? e.replace(/\n?$/, '\n') : ''}  [${p.id}] ${ending(x)}\n`);
+    scope?.check();
     if (argv[0] === 'git' && x.code === 128 && UNSAFE.test(err)) {
       const why = `git refuses ${r.root} as unsafe: it belongs to another user (safe.directory); see ${LOG}`;
       Ed.message(why);
@@ -377,11 +391,12 @@ const NO_HOOKS = NO_HOOK_SETTINGS.flatMap(([key, value]) => ['-c', `${key}=${val
 
 interface GitPlace { root: string; gitDir: string; commonDir: string; hooks: string }
 async function gitPlace(r: VcRepo): Promise<GitPlace> {
-  const root = onDisk(r.root);
+  const root = Vc.worktreeScopeOf?.(r) ? r.root : onDisk(r.root);
   const mismatch = () => signal('user-error', `Git's effective worktree does not match ${r.root}; not written`);
   if (!Ed.host.files || /[\r\n]/.test(root) || !entryOf(inDir(root, '.git'))) mismatch();
   /* Use ordinary discovery for this probe: supplying --git-dir would bypass Git's safe.directory check. */
-  const out = await gitProbe({ vcs: 'git', root }, ['--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
+  const discovery = root === r.root ? r : { vcs: r.vcs, root };
+  const out = await gitProbe(discovery, ['--no-lazy-fetch', 'rev-parse', '--path-format=absolute',
     '--is-inside-work-tree', '--show-toplevel', '--absolute-git-dir', '--git-common-dir', '--git-path', 'hooks'], 'identify the worktree');
   const fields = out.split('\n'), [inside, top, gitDir, commonDir, hooks] = fields;
   if (fields.length !== 6 || fields[5] !== '' || inside !== 'true' ||
@@ -426,7 +441,9 @@ async function gitWriteTrust(r: VcRepo, hooksPath: string, sub: string, pin: str
    own drivers (git-lfs) stay. The mailmap.file it names, a file blame and log read (a FIFO there hangs them),
    is set back to the user's too (none when they name none). */
 async function repoOverrides(r: VcRepo): Promise<string[]> {
-  const settings = await gitConfig(r, '^(filter|merge|diff|gpg|mailmap|hook)\\.', 'read drivers and signature programs');
+  const scope = Vc.worktreeScopeOf?.(r);
+  const keys = '^(filter|merge|diff|gpg|mailmap|hook)\\.';
+  const settings = await gitConfig(r, scope ? keys + '|^core\\.worktree$' : keys, 'read drivers and signature programs');
   const filters = new Set<string>(), merges = new Set<string>(), diffs = new Set<string>(), repoGpg = new Set<string>(), userGpg: Record<string, string> = {};
   let repoMailmap = false, userMailmap = '';
   for (const { key, value, local: ofRepo } of settings) {
@@ -459,6 +476,14 @@ async function repoOverrides(r: VcRepo): Promise<string[]> {
     if (repoGpg.has(format)) c.push('-c', `${key}=${userGpg[format] ?? GPG_DEFAULT[format]}`);
   if (repoMailmap) c.push('-c', `mailmap.file=${userMailmap}`);
   if (settings.some(({ key }) => key.startsWith('hook.'))) c.push(...NO_HOOKS.slice(2));
+  if (scope?.gitDir) {
+    const claim = settings.findLast(s => s.key === 'core.worktree');
+    if (claim && (!claim.value || onDisk(claim.value.startsWith('/') ? claim.value : inDir(scope.gitDir, claim.value)) !== r.root))
+      signal('user-error', `Git's effective worktree does not match ${r.root}; not read`);
+    // Keep ordinary .git discovery (and Git's safe.directory refusal), but don't let a changed
+    // core.worktree redirect the read after the configuration probe.
+    c.push('-c', `core.worktree=${r.root}`);
+  }
   return c;
 }
 
@@ -700,17 +725,22 @@ function editing(start: (opts: VcRunOptions) => EdProc, opts: VcRunOptions): EdP
    Ed.proc.spawn gives it, its argv and environment fixed here. A jj repository that brings settings of its own
    is refused. */
 async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Promise<EdProc> {
-  const { keepMessage, beforeWrite, literalPaths, ...opts } = allOpts;
+  const { keepMessage, beforeWrite, checkedIndex, literalPaths, ...opts } = allOpts;
   // A detached Git operation must let the command loop own the trust question.
   const command = E.running ? E.cmdSeq : -1;
   checkStart(r, args);
+  const scope = Vc.worktreeScopeOf?.(r);
+  scope?.check();
+  if (checkedIndex && (!scope?.gitDir || r.vcs !== 'git' || args[0] !== 'apply' ||
+      args.includes('--') || !args.includes('--cached') || checkedIndex.dir !== scope.gitDir))
+    signal('process-error', 'A checked index is only for git apply --cached on its pinned worktree');
   if (opts.edit && (r.vcs !== 'git' || args[0] !== 'rebase')) signal('process-error', 'Vc gives an editor to git rebase alone');
   args = args.slice();
   let argv: string[], env = ENV[r.vcs];
   let trustedWrite = false;
   if (r.vcs === 'jj') {
     const transport = args[0] === 'git' && JJ_TRANSPORT.has(args[1]);
-    if (transport) r = { vcs: 'jj', root: onDisk(r.root) };
+    if (transport && !scope) r = { vcs: 'jj', root: onDisk(r.root) };
     const conf = jjAdopts(r);
     if (conf) signal('user-error', `jj not run in ${r.root}: ${conf} is jj settings the repository brings, which jj would take as yours for good (they may run programs). Look at them, then run jj there once in a terminal to take them`);
     if (transport) {
@@ -730,10 +760,15 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
       pre.push('-c', 'core.hooksPath=/dev/null');
       /* (a git too old to know --no-lazy-fetch refuses it, and so runs nothing) */
       pre.splice(1, 0, '--no-lazy-fetch');
+      // POSIX Git has no escape for ':' in a discovery ceiling. Verify the worktree explicitly there.
+      if (scope && parentOf(r.root).includes(':') && (await gitPlace(r)).gitDir !== scope.gitDir)
+        signal('user-error', `Git's effective repository does not match ${r.root}; not read`);
       pre.push('-c', 'protocol.allow=never', '-c', 'log.showSignature=false', ...await repoOverrides(r));
     } else {
       const git = await gitPlace(r);
-      r = { vcs: 'git', root: git.root };
+      if (git.root !== r.root) r = { vcs: 'git', root: git.root };
+      if (scope && git.gitDir !== scope.gitDir) signal('user-error', 'Git worktree administration directory changed; not written');
+      if (checkedIndex) pre.push('-c', 'core.splitIndex=false');
       const pin = [`--git-dir=${git.gitDir}`, `--work-tree=${git.root}`];
       env = { ...env, GIT_COMMON_DIR: git.commonDir };
       const trusted = await gitWriteTrust(r, git.hooks, sub, pin, command, env);
@@ -757,8 +792,20 @@ async function start(r: VcRepo, args: string[], allOpts: VcRunOptions = {}): Pro
     argv = ['git', ...pre, sub, ...(GIT_AFTER[sub] || []), ...args.slice(1)];
   }
   if (beforeWrite) await beforeWrite();
-  if (trustedWrite && !Ed.proc.projectTrusted(r.root))
-    signal('user-error', `Project trust was revoked for ${r.root}; not written`);
+  const checkTrust = () => {
+    if (trustedWrite && !Ed.proc.projectTrusted(r.root))
+      signal('user-error', `Project trust was revoked for ${r.root}; not written`);
+  };
+  if (checkedIndex) {
+    const check = () => { scope!.check(); checkTrust(); };
+    check();
+    const index = await checkedIndex.prepare(check);
+    const dir = inDir(scope!.gitDir!, '');
+    if (!index.startsWith(dir) || !/^\.edwin-index-[a-f0-9]{16}\/index$/.test(index.slice(dir.length)))
+      signal('process-error', 'Invalid private index in checked Git transaction');
+    env = { ...env, GIT_INDEX_FILE: index };
+  }
+  checkTrust();
   return opts.edit ? editing(o => spawnLogged(r, argv, env, o, EDIT_WRAP), opts) : spawnLogged(r, argv, env, opts);
 }
 
@@ -769,9 +816,9 @@ async function run(r: VcRepo, args: string[], opts: VcRunOptions & { input?: str
   const out: string[] = [], err: string[] = [];
   const p = await start(r, args, { ...rest, onOut: s => { out.push(s); if (onOut) onOut(s); }, onErr: s => { err.push(s); if (onErr) onErr(s); } });
   try {
-    if (input) p.write(input);
+    if (input) { Vc.worktreeScopeOf?.(r)?.check(); p.write(input); }
     p.closeStdin();
-  } catch (e) { p.kill('KILL'); throw e; }
+  } catch (e) { p.kill('KILL'); await p.exit.catch(() => {}); throw e; }
   const x = await p.exit;
   return { ...x, out: out.join(''), err: err.join('') };
 }

@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -225,7 +226,7 @@ test('x asks first: n keeps everything; y discards an unstaged hunk, lines, a fi
   await keys('n');
   assert.equal(lastMessage(), 'Nothing discarded');
   assert.equal(read(path.join(work, 'a.txt')), A, 'n: the work tree as it was');
-  const reads = ['status', 'diff', 'log', 'config', 'rev-parse', 'grep', 'ls-files', 'hash-object'];
+  const reads = ['status', 'diff', 'log', 'config', 'rev-parse', 'grep', 'ls-files'];
   assert.equal(proc.calls.filter((c, i) => i >= n && !reads.some(s => c.argv.includes(s))).length, 0, 'n: no write ran');
   goTo('+L2');
   await keys('x');

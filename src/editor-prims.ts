@@ -3642,6 +3642,7 @@ const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
   ['language-format.scm', 'after-snapshot'], ['language-workspace.scm', 'after-snapshot'],
   ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
+  ['worktree-status.scm', 'after-snapshot'], ['worktree-jj.scm', 'after-snapshot'], ['worktree-history.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';

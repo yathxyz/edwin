@@ -1,5 +1,8 @@
 /// <reference path="./window-state.d.ts" />
 /// <reference path="./view-stream.d.ts" />
+/// <reference path="./worktree.d.ts" />
+/// <reference path="./worktree-apply.d.ts" />
+/// <reference path="./worktree-history.d.ts" />
 /// <reference path="./fuzzy.d.ts" />
 /// <reference path="./jobs.d.ts" />
 /// <reference path="./job-activity.d.ts" />
@@ -3082,6 +3085,14 @@ interface VcRepo {
   vcs: VcTool;
   root: string;
 }
+/* Private to the Vc runner. Only repo objects issued by worktree-repo.ts carry this association. */
+interface VcWorktreeScope {
+  readonly cwd: EdCheckedCwd;
+  readonly gitDir?: string;
+  readonly closed: boolean;
+  readonly children: Set<EdProc>;
+  check(): void;
+}
 /* progress: the child's error output goes to *vc-process* as it comes, a run of progress updates (each ended by a
    carriage return) shown as its latest, rather than its head once it has ended (fetch, pull and push);
    keepMessage: for merge, cherry-pick, revert and rebase alone, git's editor is `:`, so a commit git makes going
@@ -3089,9 +3100,11 @@ interface VcRepo {
    sequence editor and editor: each file git gives it to edit (its absolute path) goes to edit, whose true hands
    it back as it is then, false aborts it, and null leaves it unanswered (not a file it asked for); the timeout
    counts only while no file is being edited, and the child's input stays open */
-type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'env' | 'clearEnv'> & {
+type VcRunOptions = Omit<EdProcOptions, 'cwd' | 'cwdHandle' | 'env' | 'clearEnv'> & {
   progress?: boolean; keepMessage?: boolean; literalPaths?: boolean; edit?: (file: string) => Promise<boolean | null>;
   beforeWrite?: () => Promise<void>;
+  /* Only apply --cached: its transaction owns a private index in the validated Git directory. */
+  checkedIndex?: { dir: string; prepare(checkTrust: () => void): Promise<string> };
 };
 interface VcApi {
   message(opts: VcMessageOptions): Promise<string | null>;
@@ -3099,6 +3112,7 @@ interface VcApi {
   /* the repository an absolute directory is in (jj first; with 'git', git's alone), from the file system;
      null outside one */
   repo(dir: string, only?: 'git'): VcRepo | null;
+  worktreeScopeOf?(r: VcRepo): VcWorktreeScope | undefined;
   start(r: VcRepo, args: string[], opts?: VcRunOptions): Promise<EdProc>;
   run(r: VcRepo, args: string[], opts?: VcRunOptions & { input?: string }): Promise<EdProcResult>;
   /* ask once whether to save the changed buffers visiting files in the repository before DOING, and save them on y */
@@ -3337,10 +3351,6 @@ interface VcViewApi {
   fileHeading(label: string, path: string, orig: string | null): { text: string; spans: VcSpans };
   /* a name as a line shows it: control characters as ? */
   shown(s: string): string;
-}
-/* vc-jj.ts: a jj workspace's log, the status view SPC g g shows there */
-interface VcJjApi {
-  log(r: VcRepo): Promise<false>;
 }
 
 /* ---------- native: desktop Edwin (native/js) ---------- */
@@ -3709,7 +3719,6 @@ declare var Brain: BrainApi;
 declare var Vc: VcApi;
 declare var VcDiff: VcDiffApi;
 declare var VcView: VcViewApi;
-declare var VcJj: VcJjApi;
 /* lsp-rpc.ts */
 declare var LspRpc: LspRpcApi;
 /* editorconfig.ts */

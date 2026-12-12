@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -449,11 +450,10 @@ test('refused: outside a repository, a jj workspace, an unknown revision; under 
   for (const p of ps) assert.match(String(await errorOf(p)), /while the image replays/);
   await afterReplay(Ed.proc);
   assert.equal(proc.calls.length, k, 'no child started');
-  /* an unknown revision is refused */
-  const shown: Promise<unknown>[] = [];
-  E.current.gitView.rows[1].show = '--output=/tmp/x';
-  shown.push(Promise.resolve().then(() => L('git-status-visit')));
-  assert.match(String(await errorOf(shown[0])), /Not a commit: --output=\/tmp\/x/);
+  /* Even another real commit is not the one the displayed line issued. */
+  E.current.gitView.rows[1].show = git(small, 'rev-parse', 'HEAD~').trim();
+  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /Not the issued commit row/);
+  assert.equal(proc.calls.length, k, 'a forged row starts no Git process');
 });
 
 test('a repository whose own configuration names programs runs none of them for its log and for a merge\'s revision buffer', async () => {
@@ -486,4 +486,21 @@ test('a repository whose own configuration names programs runs none of them for 
   await keys('RET');
   assert.match(E.current.text, /^new file   b\.txt$/m);
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
+});
+
+test('a direct log cursor reads only the requested prefix and cannot impersonate a display request', async () => {
+  const src = from(path.join(big, 'n.txt')), id = git(big, 'rev-parse', 'HEAD').trim();
+  const gitSym = ed.L.intern('git'), log = ed.L.intern('log');
+  const origin = L('%worktree-origin', gitSym, log, false);
+  const repo = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [origin, gitSym]);
+  const stream = L('worktree-snapshot', repo, log, false);
+  try {
+    const [rows, cont] = await Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+    assert.equal(rows[0][0], id); assert.equal(rows[0][1], id);
+    assert.equal(rows[0][2][0], short(big, 'HEAD')); assert.equal(cont, stream);
+    assert.ok(pageReads().at(-1)!.argv.includes('--max-count=2'));
+    rows[0][0] = git(big, 'rev-parse', 'HEAD~').trim();
+    assert.throws(() => L('%worktree-publish!', origin, repo, stream, 1));
+    assert.equal(E.current, src);
+  } finally { L('view-stream-close!', stream); }
 });

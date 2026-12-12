@@ -14,8 +14,9 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
+import { readRegular } from './checked-local-files.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -41,6 +42,7 @@ const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
+  readRegular,
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
   write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,
@@ -162,6 +164,12 @@ test('RET on a change shows it: its header, description and diff by file and hun
   assert.equal(b.mode, 'jj-change-mode');
   assert.equal(Ed.MODE_NAMES['jj-change-mode'], 'jj Change');
   const commit = commitOf(ws, `change_id(${B})`), parent = commitOf(ws, `change_id(${A})`), pch = changeOf(ws, `change_id(${A})`).slice(0, 8);
+  // Some jj versions include function context after the second @@. It belongs
+  // to the displayed hunk, including when section motion puts point on it.
+  const headers = jj(ws, 'diff', '--ignore-working-copy', '--git', '-r', `commit_id(${commit})`).split('\n').filter(l => l.startsWith('@@'));
+  assert.equal(headers.length, 2);
+  assert.match(headers[0], /^@@ -1,1 \+1,1 @@(?: |$)/);
+  assert.match(headers[1], /^@@ -0,0 \+1,2 @@(?: |$)/);
   assert.equal(b.text, [
     `Change:    ${B}`,
     `Commit:    ${commit}`,
@@ -171,11 +179,11 @@ test('RET on a change shows it: its header, description and diff by file and hun
     '    second',
     '',
     'modified   a.txt',
-    '@@ -1,1 +1,1 @@',
+    headers[0],
     '-one',
     '+two',
     'new file   b.txt',
-    '@@ -0,0 +1,2 @@',
+    headers[1],
     '+b',
     '+added',
     '',
@@ -201,7 +209,7 @@ test('RET on a change shows it: its header, description and diff by file and hun
   await keys('C-j');
   assert.equal(lineAtPoint(), 'new file   b.txt');
   await keys('C-j');
-  assert.equal(lineAtPoint(), '@@ -0,0 +1,2 @@');
+  assert.equal(lineAtPoint(), headers[1]);
   await keys('j j');
   assert.equal(lineAtPoint(), '+added');
   await keys('RET');
@@ -383,10 +391,14 @@ test('+ reads more changes, the log read again with a larger limit; at the end i
   await keys('g r');
   assert.deepEqual(sub(proc.calls[k].argv).slice(0, 4), ['log', '--no-graph', '--limit', '257']);
   assert.deepEqual(shownIds(), all.slice(0, 256));
+  // An unchanged commit in the previous page can acquire a bookmark.
+  const tip = all[10];
+  jj(long, 'bookmark', 'create', '-r', tip, 'page-marker');
   const n = proc.calls.length;
   await keys('+');
   assert.deepEqual(sub(proc.calls[n].argv).slice(0, 4), ['log', '--no-graph', '--limit', '513']);
   assert.deepEqual(shownIds(), all);
+  assert.ok(lines().some(l => l.includes(` ${tip} `) && l.includes(' page-marker ')));
   assert.ok(!lines().some(l => l.startsWith('(more')));
   await keys('+');
   assert.equal(lastMessage(), 'No more changes');
@@ -449,4 +461,66 @@ test('a log line jj prints that is not the template\'s shape is refused whole, n
     assert.equal(lastMessage(), 'process-error: jj log printed what Edwin cannot read (see *vc-process*)');
     assert.equal(E.current.text, text, 'the buffer keeps what it showed');
   } finally { fs.writeFileSync(cfg, was); }
+});
+
+test('a jj log publishes only issued rows in order, never mutated fields or a copied receipt', async () => {
+  const dir = mkdir('receipts');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'issued subject');
+  const file = from(path.join(dir, 'f'));
+  const collision = Ed.getBufferCreate('*jj-log: receipts*');
+  collision.text = 'not a jj view';
+  const kind = ed.L.intern('log'), backend = ed.L.intern('jj'), origin = L('%worktree-origin', backend, kind, false);
+  const call = (name: string, ...args: unknown[]) => Ed.callWithEditorIO(ed.L.intern(name), args);
+  const repo = await call('worktree-open', origin, backend);
+  const s = L('worktree-snapshot', repo, kind, false);
+  try {
+    const rows = [];
+    for (;;) {
+      const [batch, again] = await call('view-stream-next', s, 1, 4);
+      rows.push(...batch); if (!again) break;
+    }
+    const plans = L('worktree--jj-plan', rows);
+    const publish = () => L('%worktree-publish!', origin, repo, s, plans);
+    const real = plans[0][0];
+    plans[0][0] = real.slice();
+    assert.throws(publish, /issued jj log row/);
+    plans[0][0] = real;
+    const was = real[2][13];
+    real[2][13] = 'forged subject';
+    assert.throws(publish, /issued jj log row/);
+    real[2][13] = was;
+    plans.reverse();
+    assert.throws(publish, /issued jj log row/);
+    assert.equal(E.current, file);
+    plans.reverse();
+    const b = publish();
+    assert.notEqual(b, collision);
+    assert.equal(collision.text, 'not a jj view');
+    assert.match(b.text, /issued subject/);
+    b.pt = Ed.lineStartB(b, 2);
+    const n = proc.calls.length;
+    b.text = b.text.replace('issued subject', 'wrong change');
+    await keys('o');
+    assert.match(lastMessage(), /unchanged jj log|Stale version control display/);
+    assert.equal(proc.calls.length, n, 'no preflight or write for an edited display');
+  } finally { L('view-stream-close!', s); }
+});
+
+test('abandon refuses a rewrite of the selected change during confirmation', async () => {
+  const dir = mkdir('recheck');
+  jj(dir, 'git', 'init');
+  jj(dir, 'describe', '-m', 'first description');
+  from(path.join(dir, 'f')); await keys('SPC g J');
+  E.current.pt = Ed.lineStartB(E.current, 2);
+  const id = changeOf(dir, '@');
+  const n = proc.calls.length;
+  await keys('x');
+  assert.match(E.prompt, /Abandon .*first description/);
+  jj(dir, 'describe', '-m', 'replacement');
+  await keys('y');
+  assert.match(lastMessage(), /rewritten; refresh/);
+  assert.equal(changeOf(dir, '@'), id);
+  assert.equal(of(dir, '@', 'description.first_line()'), 'replacement');
+  assert.ok(jjCalls(n).every(argv => sub(argv)[0] !== 'abandon'), 'nothing dispatched');
 });

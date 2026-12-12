@@ -1671,3 +1671,52 @@ for m in direct gen; do
   taskset -c 4,5 node --random-seed=1 --no-concurrent-recompilation test/lsp-writes-bench.mts "$m"
 done
 ```
+
+## Worktree streams: Git and Jujutsu
+
+Linux x64, Node 24.22.3, Git 2.56.1, jj 0.47.1. Four warmups and 21 measured
+commands per cell. Figures are independent p95 **wall / source / maximum
+1-ms timer delay**, in milliseconds. Wall ends when the requested page is
+visible, not when the command first yields. Source is the union of provider
+and supervised child intervals; it is not subtracted. These are headless
+editor timings with real repositories and subprocesses, not native frame times.
+
+| Command | Direct | Generator |
+|---|---:|---:|
+| Git status open | 670.45 / 653.65 / 15.19 | 661.60 / 651.83 / 9.01 |
+| Git status refresh | 682.83 / 659.83 / 21.28 | 654.39 / 645.16 / 20.77 |
+| Unfold file | 1.79 / 0.00 / 0.79 | 2.76 / 0.00 / 1.76 |
+| Fold file | 1.32 / 0.00 / 0.32 | 1.89 / 0.00 / 0.89 |
+| Next file page | 552.31 / 540.81 / 10.22 | 549.01 / 539.92 / 7.61 |
+| JJ status/log open | 110.64 / 89.15 / 7.83 | 95.07 / 77.63 / 5.40 |
+| JJ refresh | 104.38 / 92.75 / 19.57 | 97.62 / 84.78 / 15.40 |
+| JJ next page (`+`) | 124.30 / 95.68 / 11.35 | 118.27 / 84.98 / 22.10 |
+| JJ final page (`RET`) | 131.70 / 96.26 / 13.10 | 114.70 / 86.00 / 16.13 |
+| Git log open | 241.32 / 231.29 / 1.74 | 242.20 / 225.36 / 7.34 |
+| Git log refresh | 248.51 / 239.40 / 6.53 | 234.22 / 221.56 / 17.02 |
+| Git log next page (`+`) | 130.87 / 122.12 / 3.26 | 122.34 / 115.10 / 3.39 |
+| Git log final page (`RET`) | 122.79 / 113.74 / 3.54 | 120.60 / 114.42 / 3.10 |
+| Git blame open through last line | 1250.13 / 1218.01 / 33.83 | 570.00 / 552.16 / 13.23 |
+| Git blame refresh through last line | 1220.63 / 1190.41 / 10.75 | 575.88 / 547.78 / 17.91 |
+| Stage one of two hunks | 1248.38 / 1236.12 / 19.24 | 1252.86 / 1241.31 / 23.52 |
+| Unstage same hunk | 1159.25 / 1145.41 / 6.32 | 1144.58 / 1135.96 / 7.71 |
+
+Git status used 160 modified files. Porcelain has no cursor: open/refresh
+read a capped inventory; `+` adds identities and patches for another page.
+The histories contained 640 imported commits; JJ also had its working change
+and root. JJ lacks a topological offset, so `+` reads a bounded prefix again
+(at most 4,096 changes, 16 MiB). Blame used 384 lines over three revisions.
+Git log reads the next range from its opening commit; blame reads its file
+once and passes the checked contents to Git. No provider batch exceeded 64
+rows. Hunk timings exercise the existing native commands, their checked
+index writes and the resulting status refresh, not a Scheme command migration.
+
+**The 16-ms timer-delay target was not consistently met.** Both evaluators
+exceeded it on Git status refresh and staging. Delay sampling found gaps
+overlapping source work; subprocess wait time alone does not explain an
+editor-thread delay. Local file folding took under 3 ms without VCS I/O.
+
+Reproduce: `node --random-seed=1 --no-concurrent-recompilation
+test/worktree-commands-bench.mts MODE FAMILY scale`, with `direct` and `gen`
+and families `git-status`, `jj-status`, `git-log`, `git-blame`, `git-apply`.
+`VC_BENCH_DELAYS=1` also samples the editor thread during stalls.

@@ -7,6 +7,11 @@
   if another buffer has moved on, Edwin names it and changes nothing.
   Edits remain unsaved. A server command requires an answer typed after the
   confirmation appears; typeahead cannot authorize it.
+- Git status shows files in pages; `+` loads more. Status, log and blame
+  refuse to replace a buffer created for another purpose. Refresh before
+  acting on a file that has been replaced, or staging a hunk after another
+  program has changed the index.
+  Git blame refuses binary files and text whose bytes cannot be sent to Git unchanged as UTF-8.
 - `compile` and `recompile` leave the previous run and its diagnostics in
   place on preparation refusal. When replacing a running build, Edwin waits
   for its process group to release the workspace before running the new command.

@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
+import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -38,6 +39,7 @@ host.proc = proc;
    name (path.resolve does so), and the true name the real path of that. */
 const named = (n: string) => path.resolve(root, n);
 host.files = {
+  readRegular,
   read(n: string) { try { return fs.readFileSync(named(n), 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(named(n)), resolve: named, label: (n: string) => n,
   truename: (n: string) => { try { return fs.realpathSync(named(n)); } catch (e) { return named(n); } },
@@ -647,7 +649,15 @@ test('a git_target or .jj/repo with a blank at an end or a control character: re
     if (!fs.existsSync(path.join(store, t))) fs.cpSync(path.join(store, 'git '), path.join(store, t), { recursive: true });
     fs.writeFileSync(target, t);
     const n = proc.calls.length;
-    assert.match(String(await errorOf(L('jj-git-push'))), /'s jj repository names no git repository it keeps its commits in that Edwin reads as jj does/, JSON.stringify(t));
+    if (t === 'git ') {
+      assert.match(String(await errorOf(L('jj-git-push'))), /'s jj repository names no git repository it keeps its commits in that Edwin reads as jj does/);
+    } else {
+      assert.match(String(await errorOf(L('jj-git-push'))), /Worktree repository identity changed or was closed/, JSON.stringify(t));
+      assert.equal(proc.calls.length, n, 'the old view cannot be used with the replacement store');
+      // The transport policy still refuses this spelling independently of a stale display.
+      assert.match(String(await errorOf(Vc.run(Vc.repo(pad), ['git', 'push', '--deleted']))),
+        /'s jj repository names no git repository it keeps its commits in that Edwin reads as jj does/, JSON.stringify(t));
+    }
     assert.equal(ops(n, 'git').length, 0, `no jj git run for ${JSON.stringify(t)}`);
     assert.ok(!proc.calls.slice(n).some(c => c.argv[0] === 'git'), `no git configuration read for ${JSON.stringify(t)}`);
   }

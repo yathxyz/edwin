@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
+import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -34,6 +35,7 @@ const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
+  readRegular,
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n), truename: (n: string) => n, label: (n: string) => n,
   write(n: string, text: string) { fs.writeFileSync(n, text); return true; }, remove() { throw new Error('not here'); }, list: () => [] as string[], cwd: root,

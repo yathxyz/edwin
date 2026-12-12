@@ -6,6 +6,11 @@ pub mod os_string;
 #[path = "directory_io.rs"]
 mod directory_io;
 use directory_io::{tree_mtime, tree_probe, tree_rows, tree_scan};
+#[cfg(unix)]
+#[path = "worktree_index.rs"]
+mod worktree_index;
+#[cfg(unix)]
+use worktree_index::git_index;
 
 use crate::ai_http::{http_cancel, http_poll, http_start, http_url};
 use crate::module_jobs::{
@@ -964,6 +969,8 @@ enum FileWork {
     Preview(PathBuf),
     Visit(PathBuf, Option<ReadGuard>),
     Directory(directory_io::Work),
+    #[cfg(unix)]
+    Index(worktree_index::Work),
     Inventory { start: PathBuf, home: PathBuf, discover: bool, checked: bool, excluded: Option<PathBuf> },
 }
 
@@ -973,6 +980,8 @@ impl FileWork {
             Self::Preview(_) => FileReply::Preview(None),
             Self::Visit(..) => FileReply::Visit(Err(error)),
             Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
+            #[cfg(unix)]
+            Self::Index(_) => FileReply::Index(Err(error)),
             Self::Inventory { .. } => FileReply::InventoryDone(Err(error)),
         }
     }
@@ -984,6 +993,8 @@ enum FileReply {
     Names(Vec<(PathBuf, Option<String>)>, usize),
     DirectoryBatch(directory_io::Batch),
     DirectoryDone(Result<directory_io::Status, String>),
+    #[cfg(unix)]
+    Index(Result<worktree_index::Reply, String>),
     InventoryDone(Result<ProjectInventory, String>),
 }
 
@@ -1004,6 +1015,8 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 let completion = match &work {
                     FileWork::Visit(..) => Some(FileReply::Visit(Ok(None))),
                     FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
+                    #[cfg(unix)]
+                    FileWork::Index(_) => Some(FileReply::Index(Err("cancelled".into()))),
                     FileWork::Inventory { .. } => Some(FileReply::InventoryDone(Ok(ProjectInventory::default()))),
                     FileWork::Preview(_) => None,
                 };
@@ -1028,6 +1041,10 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 FileWork::Directory(work) => {
                     let result = work.run(&cancelled, |batch| send(FileReply::DirectoryBatch(batch)));
                     let _ = reply.send((id, FileReply::DirectoryDone(result.map_err(|e| sys_msg(&e)))));
+                }
+                #[cfg(unix)]
+                FileWork::Index(work) => {
+                    let _ = reply.send((id, FileReply::Index(work.run().map_err(|e| sys_msg(&e)))));
                 }
                 FileWork::Inventory { start, home, discover, checked, excluded } => {
                     let result = scan_inventory(&start, &home, discover, &cancelled, checked, excluded.as_deref(), |batch, count| {
@@ -1174,6 +1191,14 @@ impl FileIo {
                 self.directories.queued.push_back(request);
                 self.directories.dispatch(&self.reply);
             }
+            #[cfg(unix)]
+            FileWork::Index(_) => {
+                if self.directories.queued.len() >= INVENTORY_QUEUE_LIMIT {
+                    return Err(std::io::Error::other("directory I/O queue is full"));
+                }
+                self.directories.queued.push_back(request);
+                self.directories.dispatch(&self.reply);
+            }
             FileWork::Inventory { .. } => {
                 if self.inventory.queued.len() == INVENTORY_QUEUE_LIMIT {
                     return Err(std::io::Error::other("project inventory queue is full"));
@@ -1210,6 +1235,8 @@ pub struct FileIoRuntime;
 impl Drop for FileIoRuntime {
     fn drop(&mut self) {
         FILE_IO.with(|io| drop(io.borrow_mut().take()));
+        #[cfg(unix)]
+        worktree_index::clear();
     }
 }
 
@@ -1295,6 +1322,8 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     FileReply::Visit(_) => Some(&mut io.visits),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
                     FileReply::DirectoryDone(_) => Some(&mut io.directories),
+                    #[cfg(unix)]
+                    FileReply::Index(_) => Some(&mut io.directories),
                     _ => None,
                 };
                 if let Some(lane) = lane {
@@ -1352,6 +1381,14 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
                 3
+            }
+            #[cfg(unix)]
+            FileReply::Index(result) => {
+                match result {
+                    Ok(value) => args[0] = value.into_js(tc),
+                    Err(error) => args[1] = v8::String::new(tc, &error).unwrap().into(),
+                }
+                2
             }
             FileReply::Names(batch, count) => {
                 let names = v8::Array::new(tc, batch.len() as i32);
@@ -3202,6 +3239,7 @@ macro_rules! natives {
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
             #[cfg(any(target_os = "linux", target_os = "macos"))] "procStartGateAvailable" proc_start_gate_available,
+            #[cfg(unix)] "gitIndex" git_index,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,

@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
-import { afterReplay } from './vc-test-helpers.mts';
+import { afterReplay, installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +47,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures and to look at the result: a failure gives ''. */
 const git = (cwd: string, ...args: string[]) => {
@@ -137,10 +138,9 @@ test('SPC g b blames the file beside it, in the background: a line for each of i
   assert.deepEqual(b.gitView.rows.map((r: { show: string }) => r.show), gitBlame(hist, 'f.txt'));
   /* point on the line point was on in the file */
   assert.equal(lineNo(), 3);
-  /* the buffer has no change: the file on disk, the path after --, a read: the hooks off, no textconv, no
-     ignore-revs file */
+  /* The checked file contents, never reopened by git; hooks, textconv and ignore-revs disabled. */
   const c = blames().at(-1)!;
-  assert.deepEqual(tail(c.argv), ['blame', '--no-textconv', '--no-ignore-revs-file', '--porcelain', '--', 'f.txt']);
+  assert.deepEqual(tail(c.argv), ['blame', '--no-textconv', '--no-ignore-revs-file', '--porcelain', '-L', '1,+257', '--contents', '-', '--', 'f.txt']);
   assert.ok(c.argv.includes('core.hooksPath=/dev/null'));
   /* faces: the hash, then the author and day dim, the text plain */
   const cls = classes(b, 2), head = `${s8(C2)} ${BART} 2026-02-03`;
@@ -227,8 +227,7 @@ test('the file on disk when no buffer visits it: g r after the file\'s buffer is
   await keys('g r'); await settled();
   assert.equal(lines().length, 2);
   const t = tail(blames().at(-1)!.argv);
-  assert.ok(!t.includes('--contents'), 'no buffer: the file as it is on disk');
-  assert.deepEqual(t.slice(-2), ['--', 'sub/-x y.txt']);
+  assert.deepEqual(t.slice(-4), ['--contents', '-', '--', 'sub/-x y.txt']);
 });
 
 test('refused: an untracked file (said in the blame buffer too), a buffer that visits no file, outside a repository, the image\'s replay', async () => {
@@ -326,18 +325,50 @@ test('a repository whose own configuration names programs runs none of them for 
   assert.equal(fs.existsSync(marker), false, 'nothing of the repository\'s ran');
 });
 
-test('an unchanged buffer of a file that is not UTF-8 is blamed from the file\'s bytes: its lines committed', async () => {
+test('a non-UTF-8 file is refused rather than attributing transcoded bytes to an uncommitted line', async () => {
   const file = path.join(hist, 'latin1.txt');
   fs.writeFileSync(file, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x78, 0x0a]));
-  const C = commitAs(hist, 'Fay', '2026-06-01T00:00:00+0000', 'latin1');
+  commitAs(hist, 'Fay', '2026-06-01T00:00:00+0000', 'latin1');
   const src = visit(file);
   assert.ok(!src.modified);
   await keys('SPC g b'); await settled();
-  assert.deepEqual(lines(), [`${s8(C)} Fay 2026-06-01 caf�`, `${s8(C)} Fay 2026-06-01 x`]);
-  assert.deepEqual(E.current.gitView.rows.map((r: { show: string }) => r.show), gitBlame(hist, 'latin1.txt'));
-  await keys('RET');
-  assert.equal(E.current.name, '*git-revision: hist*');
-  await keys('q');
+  assert.match(lastMessage(), /Cannot blame this file losslessly/);
+  assert.equal(E.current.gitView.rows[0].show, undefined);
+});
+
+test('BOM and CRLF remain the committed bytes across a working-directory entry swap at child launch', async () => {
+  const dir = path.join(hist, 'inputs'), original = dir + '-held', other = dir + '-other';
+  const file = path.join(dir, 'source.txt');
+  write(file, '\ufeffissued\r\nsecond\r\n');
+  const oid = commitAs(hist, 'Test', '2026-06-02T00:00:00Z', 'checked CRLF bytes');
+  write(path.join(other, 'source.txt'), 'unissued\n');
+  visit(file);
+  const spawn = proc.spawn;
+  let swapped = false, ran = false;
+  const restore = () => {
+    if (swapped) { fs.renameSync(dir, other); fs.renameSync(original, dir); swapped = false; }
+  };
+  proc.spawn = (argv, options, on) => {
+    if (!argv.includes('blame')) return spawn(argv, options, on);
+    fs.renameSync(dir, original); fs.renameSync(other, dir); swapped = ran = true;
+    return spawn(argv, options, (k, data) => { if (k === 'exit') restore(); on(k, data); });
+  };
+  try {
+    await keys('SPC g b'); await settled();
+    assert.ok(ran);
+    assert.deepEqual(E.current.gitView.rows.map((r: { show: string }) => r.show), [oid, oid]);
+    assert.ok(lines()[0].endsWith('\ufeffissued'));
+  } finally { proc.spawn = spawn; restore(); }
+});
+
+test('a replaced file cannot be blamed as the original visiting buffer', async () => {
+  const file = path.join(hist, 'before-open.txt');
+  write(file, 'original\n'); commitAs(hist, 'Test', '2026-06-02T00:00:00Z', 'visited');
+  visit(file); fs.renameSync(file, file + '.old'); write(file, 'another!\n');
+  const n = blames().length;
+  await keys('SPC g b'); await settled();
+  assert.match(lastMessage(), /visited file changed on disk/);
+  assert.equal(blames().length, n);
 });
 
 test('a file visited through a symbolic link is blamed by its true name: its blame buffer selected, its changes read', async () => {
@@ -369,4 +400,54 @@ test('an empty file says so', async () => {
   await keys('SPC g b'); await settled();
   assert.equal(E.current.name, '*git-blame: empty.txt*');
   assert.equal(E.current.text, '(the file is empty)\n');
+});
+
+test('a replaced working input cannot redirect an uncommitted blame row', async () => {
+  const file = path.join(hist, 'replacement.txt');
+  write(file, 'original\n'); commitAs(hist, 'Dee', '2026-07-01T00:00:00Z', 'tracked');
+  write(file, 'changed\n');
+  visit(file); await keys('SPC g b'); await settled();
+  const view = E.current;
+  assert.match(lines()[0], /^00000000 /);
+  fs.renameSync(file, file + '.old'); write(file, 'changed\n');
+  assert.match(String(await errorOf(Promise.resolve().then(() => L('git-status-visit')))), /Stale blamed file/);
+  assert.equal(E.current, view);
+});
+
+test('a late blame reply cannot install rows for an earlier source revision', { timeout: 5000 }, async t => {
+  const file = path.join(hist, 'late.txt');
+  write(file, 'original\n'); commitAs(hist, 'Dee', '2026-07-02T00:00:00Z', 'late');
+  const src = visit(file), spawn = proc.spawn;
+  const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const stop = () => { waiting.resolve(); release.resolve(); };
+  t.signal.addEventListener('abort', stop, { once: true });
+  proc.spawn = (argv, options, on) => spawn(argv, options, argv.includes('blame') ? (kind, data) => {
+    if (kind === 'exit') { waiting.resolve(); void release.promise.then(() => on(kind, data)); }
+    else on(kind, data);
+  } : on);
+  try {
+    await keys('SPC g b'); await waiting.promise;
+    Ed.editText(src, 0, 0, 'later\n'); src.modified = true;
+    release.resolve(); await settled();
+    assert.equal(E.current.text, '(the blame could not be read: see *vc-process*)\n');
+    assert.match(lastMessage(), /Stale blamed file/);
+    assert.equal(E.current.gitView.rows[0].show, undefined);
+  } finally { stop(); proc.spawn = spawn; t.signal.removeEventListener('abort', stop); }
+});
+
+test('a direct blame cursor bounds the Git line range and rejects later pages after the source changes', async () => {
+  const src = visit(F), gitSym = ed.L.intern('git'), kind = ed.L.intern('blame');
+  const origin = L('%worktree-origin', gitSym, kind, false);
+  const repo = await Ed.callWithEditorIO(ed.L.get('worktree-open'), [origin, gitSym]);
+  const stream = L('worktree-snapshot', repo, kind, false);
+  const next = () => Ed.callWithEditorIO(ed.L.get('view-stream-next'), [stream, 1, 4]);
+  try {
+    const [rows, cont] = await next();
+    assert.equal(cont, stream); assert.equal(rows[0][0], 1); assert.equal(rows[0][1][0], C1);
+    assert.deepEqual(rows[0][2], ['Alice', '2026-01-01', 'one']);
+    assert.deepEqual(tail(blames().at(-1)!.argv).slice(-6), ['-L', '1,+2', '--contents', '-', '--', 'f.txt']);
+    Ed.editText(src, 0, 0, 'later\n'); src.modified = true;
+    await assert.rejects(next(), /Stale blamed file/);
+    assert.equal(E.current, src);
+  } finally { L('view-stream-close!', stream); }
 });

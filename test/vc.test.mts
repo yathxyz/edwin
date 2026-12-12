@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
 import { afterReplay } from './vc-test-helpers.mts';
+import { readRegular } from './checked-local-files.mts';
 
 const ed = await startEdwin();
 const { Ed, E } = ed;
@@ -165,13 +166,14 @@ Object.assign(process.env, {
   GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
   JJ_USER: 'Test', JJ_EMAIL: 'test@example.invalid',
 });
-for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'JJ_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_PARAMETERS']) delete process.env[k];
+for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'JJ_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_PARAMETERS', 'GIT_PAGER']) delete process.env[k];
 after(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const proc = fakeProc();
 const host = ed.host as NodeHost & { proc?: FakeProc; files?: Edwin };
 host.proc = proc;
 host.files = {
+  readRegular,
   read(n: string) { try { return fs.readFileSync(n, 'utf8'); } catch (e) { return null; } },
   exists: (n: string) => fs.existsSync(n), resolve: (n: string) => path.resolve(root, n),
   truename: (n: string) => { try { return fs.realpathSync(n); } catch (e) { return n; } },
@@ -240,6 +242,120 @@ test('Vc.repo: the nearest repository up from a directory, .jj first; none outsi
   const files = host.files; host.files = undefined;
   try { assert.equal(Vc.repo(gitDir), null, 'no file tree (a web frame, edwind): no repository'); }
   finally { host.files = files; }
+});
+
+test('worktree scope pins Git discovery, config and final reads; replacement or explicit close permanently revokes the handle', async () => {
+  const dir = mkdir('scoped-git'), admin = path.join(dir, '.git');
+  direct(dir, 'git', 'init', '-q');
+  let close!: () => void;
+  const r = await Ed.openWorktreeRepo(dir, 'auto', (f: () => void) => { close = f; });
+  const stale = (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e));
+  try {
+    assert.equal(Ed.worktreeGitDir(r), admin);
+    const n = proc.calls.length, x = await Vc.run(r, ['status', '--porcelain'], T);
+    assert.equal(x.code, 0, x.err);
+    const calls = callsSince(n);
+    assert.ok(calls.some(c => c.argv.includes('config')) && calls.some(c => c.argv.includes('status')));
+    assert.ok(calls.every(c => c.opts.cwd === undefined && typeof c.opts.cwdHandle === 'number' && c.opts.cwdHandle === calls[0].opts.cwdHandle));
+    fs.renameSync(admin, admin + '.old'); direct(dir, 'git', 'init', '-q');
+    const after = proc.calls.length;
+    await assert.rejects(Vc.run(r, ['status'], T), stale);
+    assert.equal(proc.calls.length, after, 'no preflight or command ran in the replacement');
+    fs.renameSync(admin, admin + '.new'); fs.renameSync(admin + '.old', admin);
+    assert.throws(() => Ed.checkWorktreeRepo(r), stale, 'the revoked request cannot be revived');
+    assert.throws(() => Ed.checkWorktreeRepo({ ...r }), stale, 'a pathname is not an issued handle');
+  } finally { close(); }
+});
+
+test('Git linked worktree and jj secondary workspace receipts include the target of an administrative pointer', async () => {
+  const stale = (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e));
+  const wt = path.join(root, 'scoped-linked');
+  direct(gitDir, 'git', 'worktree', 'add', '-q', '--detach', wt);
+  const second = path.join(root, 'scoped-secondary');
+  direct(jjDir, 'jj', 'workspace', 'add', second);
+  for (const [dir, tool, marker] of [[wt, 'git', '.git'], [second, 'jj', '.jj/repo']]) {
+    const src = path.join(dir, marker), before = fs.readFileSync(src, 'utf8');
+    let close!: () => void;
+    const r = await Ed.openWorktreeRepo(dir, tool, (f: () => void) => { close = f; });
+    try {
+      assert.equal(r.vcs, tool);
+      // Same pointer file, same size and timestamp; changing its contents still revokes the handle.
+      const st = fs.statSync(src);
+      fs.writeFileSync(src, before.replace(/\S(?=\s*$)/, c => c === 'X' ? 'Y' : 'X'));
+      fs.utimesSync(src, st.atime, st.mtime);
+      assert.throws(() => Ed.checkWorktreeRepo(r), stale);
+    } finally { close(); fs.writeFileSync(src, before); }
+  }
+});
+
+test('revoking a worktree while a config preflight runs kills the child and never dispatches the requested read', async () => {
+  let close!: () => void;
+  const r = await Ed.openWorktreeRepo(gitDir, 'git', (f: () => void) => { close = f; });
+  const n = proc.calls.length, killed: number[] = [], kill = proc.kill;
+  proc.kill = (id, sig) => { if (sig === 'KILL') killed.push(id); return kill(id, sig); };
+  try {
+    const result = Vc.run(r, ['status'], T);
+    const calls = callsSince(n); assert.equal(calls.length, 1); assert.ok(calls[0].argv.includes('config'));
+    close();
+    await assert.rejects(result, (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e)));
+    assert.deepEqual(killed, [calls[0].id]);
+    assert.equal(proc.calls.length, n + 1);
+    assert.ok(!proc.running().includes(calls[0].id));
+  } finally { proc.kill = kill; close(); }
+});
+
+test('forked worktree reads share the original pin, but cancelling one does not cancel its sibling', async () => {
+  let closeRoot!: () => void, closeA!: () => void, closeB!: () => void;
+  const root = await Ed.openWorktreeRepo(gitDir, 'git', (f: () => void) => { closeRoot = f; });
+  const a = Ed.forkWorktreeRepo(root, (f: () => void) => { closeA = f; });
+  const b = Ed.forkWorktreeRepo(root, (f: () => void) => { closeB = f; });
+  const stale = (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e));
+  try {
+    const n = proc.calls.length, first = Vc.run(a, ['status', '--porcelain'], T), second = Vc.run(b, ['status', '--porcelain'], T);
+    closeA();
+    const [, ok] = await Promise.all([assert.rejects(first, stale), second]);
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.out, /new\.txt/);
+    const calls = callsSince(n);
+    assert.ok(calls[0].opts.cwdHandle !== undefined && calls.every(c => c.opts.cwdHandle === calls[0].opts.cwdHandle));
+    const pending = Vc.run(b, ['status'], T);
+    closeRoot(); // revocation of the directory owner stops even a still-open borrower
+    await assert.rejects(pending, stale);
+    assert.throws(() => Ed.forkWorktreeRepo(b, () => {}), stale);
+  } finally { closeA(); closeB(); closeRoot(); }
+});
+
+test('a late successful Git result is refused after the repository that supplied it has been replaced', async () => {
+  const dir = mkdir('scoped-late'), admin = path.join(dir, '.git');
+  direct(dir, 'git', 'init', '-q');
+  let close!: () => void;
+  const r = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { close = f; });
+  const spawn = proc.spawn;
+  proc.spawn = (argv, opts, on) => spawn(argv, opts, (kind, data) => {
+    if (kind === 'exit' && argv.includes('status')) {
+      fs.renameSync(admin, admin + '.old'); fs.mkdirSync(admin);
+    }
+    on(kind, data);
+  });
+  try {
+    await assert.rejects(Vc.run(r, ['status', '--porcelain'], T),
+      (e: unknown) => /repository identity changed or was closed/.test(Ed.errorText(e)));
+  } finally { proc.spawn = spawn; close(); }
+});
+
+test('a pinned Git read cannot use its parent repository or a configured substitute worktree', async () => {
+  const dir = path.join(gitDir, 'claimed');
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true }); // invalid admin directory inside a valid repo
+  let close!: () => void;
+  const nested = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { close = f; });
+  try { assert.notEqual((await Vc.run(nested, ['status', '--porcelain'], T)).code, 0); }
+  finally { close(); }
+  direct(dir, 'git', 'init', '-q'); direct(dir, 'git', 'config', 'core.worktree', gitDir);
+  const claimed = await Ed.openWorktreeRepo(dir, 'git', (f: () => void) => { close = f; });
+  try {
+    await assert.rejects(Vc.run(claimed, ['status', '--porcelain'], T),
+      (e: unknown) => /effective worktree does not match/.test(Ed.errorText(e)));
+  } finally { close(); fs.rmSync(dir, { recursive: true }); }
 });
 
 test('status of a git and a jj repository, in the root, with the fixed argv and environment', async () => {
@@ -383,7 +499,7 @@ test('a repository whose own configuration names programs runs none of them thro
   });
 });
 
-test('untrusted Git writes require trust for configured drivers, not for a raw blob read', async () => {
+test('untrusted Git writes require trust for configured drivers', async () => {
   const dir = mkdir('trust-drivers'), alias = path.join(root, 'trust-alias');
   direct(dir, 'git', 'init', '-q', '-b', 'main');
   fs.symlinkSync(dir, alias);
@@ -393,9 +509,6 @@ test('untrusted Git writes require trust for configured drivers, not for a raw b
   Ed.proc.requestProjectTrust = async (d: string) => { asked.push(d); return false; };
   try {
     const n = proc.calls.length;
-    const read = await Vc.run(g, ['hash-object', '--no-filters', '--stdin-paths'], { ...T, input: 'new.txt\n' });
-    assert.match(read.out, /^[0-9a-f]{40}\n$/);
-    assert.deepEqual(asked, [], 'a read never requests trust');
     await assert.rejects(Vc.run(g, ['add', '--', 'new.txt'], T), (e: unknown) => /needs project trust.*configured drivers/.test(Ed.errorText(e)));
     assert.deepEqual(asked, [dir], 'one request, keyed by the canonical root');
     assert.ok(callsSince(n).every(c => !c.argv.includes('add')), 'does not spawn the write');

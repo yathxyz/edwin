@@ -351,6 +351,21 @@ fn read(p: impl AsRef<Path>) -> String {
 }
 
 #[test]
+fn restored_editor_publishes_checked_git_status() {
+    let d = workdir("scheme-worktree");
+    let run = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&d)
+        .args(args).status().unwrap().success());
+    run(&["init", "-q"]);
+    std::fs::write(d.join("tracked.txt"), "staged\n").unwrap();
+    run(&["add", "--", "tracked.txt"]);
+    std::fs::write(d.join("tracked.txt"), "working\n").unwrap();
+    let mut t = Pty::spawn(&d, &["-nw", "tracked.txt"], &[]);
+    t.ready().keys_until(" gg", b"Unstaged changes");
+    t.keys(":qa\r");
+    assert_eq!(t.exit(), 0);
+}
+
+#[test]
 fn scheme_fold_hides_and_reveals_terminal_rows() {
     let d = workdir("scheme-fold");
     std::fs::write(d.join("view.txt"), "header\nsecret detail\nvisible\n").unwrap();

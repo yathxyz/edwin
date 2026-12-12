@@ -13,8 +13,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startEdwin, type Edwin, type NodeHost } from './headless.mts';
 import { fakeProc, type FakeProc } from './fake-proc.mts';
+import { installVcPathIdentities } from './vc-test-helpers.mts';
 
-const ed = await startEdwin();
+const ed = await startEdwin({ mode: process.env.EDWIN_SCHEME_MODE === 'gen' ? 'gen' : 'direct' });
 const { Ed, E } = ed;
 ed.eval('(set! corfu-auto #f)');
 const lastMessage = (): string => { const t: string = Ed.getBuffer('*Messages*').text.replace(/\n+$/, ''); return t.slice(t.lastIndexOf('\n') + 1); };
@@ -47,6 +48,7 @@ host.files = {
     },
   },
 };
+installVcPathIdentities(host.files, Ed);
 
 /* git run directly (not through Vc), for the fixtures: a failure throws. */
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, encoding: 'utf8' });
@@ -136,7 +138,8 @@ test('SPC g g lists the TODO and FIXME lines of the tracked files last, by one g
   assert.deepEqual(argv.slice(at), ['grep', '--no-textconv', '--no-recurse-submodules', '--no-color', '--no-column', '--full-name', '-n', '-z', '-I', '-E', '-e',
     '(^|[^[:alnum:]_])(TODO|FIXME)(\\([^)]*\\))?:', '--']);
   for (const s of ['core.hooksPath=/dev/null', 'core.fsmonitor=false', '--no-lazy-fetch', 'filter.mark.clean=', 'diff.mark.textconv=']) assert.ok(argv.includes(s), s);
-  assert.equal(g[0].opts.cwd, work);
+  assert.equal(g[0].opts.cwd, undefined);
+  assert.equal(typeof g[0].opts.cwdHandle, 'number', 'grep uses the opened worktree, not a rediscovered pathname');
   assert.equal(fs.existsSync(mark), false, 'no program of the repository ran');
   /* faces: the heading, a keyword, the place */
   const l = lineOf('FIXME a.c:2 broken');
@@ -248,7 +251,7 @@ test('refused under the image\'s replay: no git grep', async () => {
   from(path.join(work, 'a.c'));
   const n = proc.calls.length;
   const ps: Promise<unknown>[] = [];
-  Ed.proc.replay(() => { ps.push(ed.L.call('vc-status', [])); });
+  Ed.proc.replay(() => { ps.push(Ed.callWithEditorIO(ed.L.intern('vc-status'), [])); });
   for (const p of ps) { let err: unknown = null; try { await p; } catch (e) { err = e; } assert.match(String(Ed.errorText(err)), /while the image replays/); }
   assert.equal(greps(n).length, 0);
 });
