@@ -132,7 +132,7 @@ for (const mode of ['direct', 'gen'] as const) test(`an issued hunk compares the
 });
 
 for (const mode of ['direct', 'gen'] as const) test(`checked hunk publication evidence (${mode})`, async t => {
-  const { Ed, EdHost, VcDiff, L } = freshFrame(mode);
+  const { Ed, EdHost, Vc, VcDiff, L } = freshFrame(mode);
   Ed.boot({ host: EdHost }); await Ed.whenIdle();
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-publish-')));
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
@@ -155,7 +155,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked hunk publication ev
   git(repo, 'add', '--', 'a'); fs.writeFileSync(other, 'two\n'); git(repo, 'add', '--', 'other');
   const extra = fs.readFileSync(index); git(repo, 'reset', '-q', 'HEAD', '--', 'a', 'other');
   const unchanged = fs.readFileSync(index);
-  const proc = EdHost.proc = fakeProc(), spawn = proc.spawn, io = proc.gitIndex;
+  const proc = EdHost.proc = fakeProc(), spawn = proc.spawn, io = proc.gitIndex, write = proc.write, runIndexProof = Vc.runIndexProof;
   EdHost.files = { cwd: repo, truename: fs.realpathSync, resolve: (p: string) => path.resolve(repo, p),
     exists: fs.existsSync, tree: { names: fs.readdirSync, entry(p: string) {
       const st = fs.lstatSync(p, { throwIfNoEntry: false });
@@ -165,18 +165,36 @@ for (const mode of ['direct', 'gen'] as const) test(`checked hunk publication ev
   const head = path.join(admin, 'HEAD'), branch = git(repo, 'symbolic-ref', 'HEAD').trim();
   const oid = git(repo, 'rev-parse', 'HEAD').trim(), ref = path.join(main, '.git', branch);
   const branchHead = fs.readFileSync(head), pointer = fs.readFileSync(gitfile), refBytes = fs.readFileSync(ref);
-  for (const change of ['missing group receipt', 'extra entry', 'wrong blob', 'published bytes', 'selected file', 'symbolic HEAD', 'branch tip', 'gitfile'] as const) {
+  for (const change of ['missing group receipt', 'extra entry', 'wrong blob', 'quit at manifest', 'blob write failed', 'blob budget',
+    'published bytes', 'selected file', 'symbolic HEAD', 'branch tip', 'gitfile'] as const) {
     await t.test(change, async () => {
       const r = await Ed.openWorktreeRepo(repo, 'git', (close: () => void) => t.after(close));
       const revision = await Ed.worktreeIndexRevision(r);
       const token = Ed.issueWorktreeApply({ operation: 'stage', repo: r, origin: Ed.E.current, frame: Ed.E.implicit,
         win: Ed.E.sel, path: 'a', revision, diffRevision: '', file, hunk: 0, patch: () => patch, check() {}, async verify() {} });
       let candidate: string | null = null, reached = false;
+      const start = proc.calls.length;
+      if (change === 'blob budget') {
+        // Leave room for the sealed manifest and only one byte of object data.
+        // Each read by itself would fit the cap if the second forgot the first.
+        Vc.runIndexProof = (repoHandle: unknown, proof: string, _max: number, select: Function) => {
+          const bytes = execFileSync('git', ['ls-files', '--stage', '-v', '-z', '--debug'], { cwd: repo, env: { ...env, GIT_INDEX_FILE: proof } });
+          return runIndexProof(repoHandle, proof, bytes.length + 1, select);
+        };
+      }
+      if (change === 'blob write failed') proc.write = (id, text) => {
+        if (proc.calls.some(c => c.id === id && c.argv.includes('--batch'))) { reached = true; throw Error('cannot send proof query'); }
+        return write(id, text);
+      };
       proc.spawn = (args, opts, on) => spawn(args, opts, (kind, data) => {
         if (kind === 'exit' && candidate && args.includes('--cached') && args.includes('apply') && typeof data !== 'string') {
           if (change === 'extra entry' || change === 'wrong blob') { fs.writeFileSync(candidate, change === 'extra entry' ? extra : unchanged); reached = true; }
           if (change === 'missing group receipt') { data = { ...data }; delete data.groupComplete; reached = true; }
         }
+        if (kind === 'exit' && change === 'quit at manifest' && opts.env?.GIT_INDEX_FILE?.endsWith('/proof') && args.includes('ls-files')) {
+          Ed.cancelWorktreeApply(token); reached = true;
+        }
+        if (kind === 'exit' && change === 'blob budget' && args.includes('--batch') && typeof data !== 'string') reached = data.truncated;
         on(kind, data);
       });
       proc.gitIndex = async (...args: Parameters<typeof io>) => {
@@ -194,8 +212,11 @@ for (const mode of ['direct', 'gen'] as const) test(`checked hunk publication ev
         assert.ok(reached, 'exercised the requested boundary');
         assert.equal(outcome, 'refused'); assert.deepEqual(fs.readFileSync(index), unchanged);
         assert.equal(fs.existsSync(index + '.lock'), false);
+        if (change === 'quit at manifest' || change === 'extra entry')
+          assert.ok(!proc.calls.slice(start).some(c => c.argv.includes('--batch')), 'no object query for a refused manifest');
+        assert.deepEqual(proc.running(), [], 'proof reads drained before refusal');
       } finally {
-        proc.spawn = spawn; proc.gitIndex = io;
+        proc.spawn = spawn; proc.gitIndex = io; proc.write = write; Vc.runIndexProof = runIndexProof;
         fs.writeFileSync(a, 'after\n'); fs.writeFileSync(head, branchHead); fs.writeFileSync(ref, refBytes);
         fs.writeFileSync(gitfile, pointer); fs.writeFileSync(index, unchanged);
       }

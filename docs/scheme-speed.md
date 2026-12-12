@@ -2056,3 +2056,52 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 - Status open used 13 Git children across publication and verification versus 8 before: effective repository discovery, exact symbolic HEAD, and a second bounded porcelain inventory. Log open used 6 versus 2, including the decoration snapshot. Blame used 11 versus 8. JJ used one log plus two operation reads versus just the log; it no longer snapshots the dirty working copy. A direct JJ operation read averaged 34 ms supervised.
 - Stage used 37 Git children across verification, install and display refresh versus 15 before. In direct mode the two complete index manifests averaged 24 ms each, the selected blob read 23 ms, and the two private applies 24 ms each. These verify the selected change and the rest of the candidate, including opaque extensions. Repository binding and symbolic HEAD are checked again. The native-style prepare/seal/install operations in the headless fixture averaged 1/1/3 ms. Concurrent steps overlap; adding child times does not give command latency.
 - Folding still performs no source work. The largest p95 timer delay in this run was 14.60 ms (generator unstage); the additional latency is principally waiting for checked I/O, not time in a key handler.
+
+### Native terminal: key to visible Git result
+
+These are **native Edwin**, not the Node host above. Linux x86-64, i5-13500,
+CPUs 4,6,8,10, Git 2.56.1, release terminal build, shipped generator
+evaluator, 120×32 PTY. Each cell is **p95 wall ms / Git children**. Time
+runs from input dispatch on the live frame until the result has been drawn
+and flushed to the PTY, not until the terminal emulator presents pixels.
+Counts include children of the command that run after publication; they were
+constant across samples. The last column times action eligibility separately.
+
+| Action | Before streams (`fc61165`) | Merged streams (`07138e9`) | After optimization | Eligible p95 ms, before / merged / after |
+|---|---:|---:|---:|---:|
+| Status open, 160 modified files | 25.7 / 14 | 77.7 / 13 | 71.9 / 13 | 25.5 / 92.8 / 87.0 |
+| Blame open, all 384 lines | 12.3 / 2 | 31.2 / 11 | 26.9 / 11 | 11.5 / 36.5 / 39.8 |
+| Log open, first 256 of 640 commits | 14.5 / 4 | 14.6 / 6 | 17.4 / 6 | 14.0 / 13.4 / 16.9 |
+| Stage one of two hunks | 35.9 / 23 | 190.0 / 37 | 87.2 / 35 | 35.9 / 200.6 / 98.4 |
+| Unstage that hunk | 36.0 / 23 | 185.2 / 36 | 87.7 / 34 | 36.0 / 196.6 / 99.8 |
+
+Four warmups, then 21 samples per command per image; nearest-rank p95.
+Status used to show 160 files at once; the merged command shows 64 and a
+continuation. Blame, log and status opens check the entire result, not a
+loading buffer. Stage/unstage start on the same hunk and include repaint of
+the updated status. Independent Git reads verify the exact indexed blob and
+the unchanged worktree bytes outside each timed interval. Repeating the hunk
+measurements in reverse image order gave stage/unstage p95 **84.2/88.3 ms**
+after versus **189.3/188.4 ms** on merged main.
+
+Two private `git apply` children are still required: the replay proves the
+opaque index extensions, which `ls-files` cannot. Native Edwin now wakes
+when the group observer finishes rather than collecting its answer on the
+next 20 ms timer. Across the stage samples, supervised `apply` child p95
+fell from 23.5 to 2.2 ms. The two index manifests describe **different**
+indexes (locked original and sealed candidate); both remain. Reading the
+sealed manifest and looking up the selected immutable blob IDs now use one
+repository/configuration preflight instead of two. There is still one
+bounded `cat-file --batch` for both blobs, and publication still rechecks the
+selected preimage, repository binding and lock. No write check runs after
+the write it protects.
+
+To reproduce, append `tools/native-worktree-cases.js` and then
+`tools/native-worktree-bench.js` to `src/vc.ts` **in a disposable source
+tree** before stripping/building the terminal binary (as in
+`tools/native-proc-bench.js`). For each `EDWIN_VC_FAMILY` (`status`, `blame`,
+`log`, `apply`), set `EDWIN_VC_REPO` to a new absolute path and `EDWIN_VC_FILE`
+to the path printed by `python3 tools/native-worktree-fixture.py "$EDWIN_VC_FAMILY" "$EDWIN_VC_REPO"`.
+Export those three variables and `EDWIN_LOG`, use an isolated home, and run
+`edwin -nw -f native-worktree-bench` on a PTY. The log contains individual
+samples, child commands and the publication, paint and eligibility clocks.

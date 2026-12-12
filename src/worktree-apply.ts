@@ -53,14 +53,13 @@ Ed.cancelWorktreeApply = key => {
   s.cancelled = true; s.stop?.(); return s.dispatched === true;
 };
 const PROOF_BYTES = 64 << 20;
-async function output(repo: VcRepo, args: string[], maxBytes: number, proofIndex?: string, input?: string) {
-  if (maxBytes <= 0) return refuse('Git index proof exceeds the byte limit');
-  const x = await Vc.run(repo, args, { timeout: 120000, maxBytes, rawStdout: true, proofIndex, input });
+function proofOutput(x: EdProcResult) {
   if (x.code !== 0 || x.signal || x.error || x.timedOut || x.truncated || x.stdoutComplete === false) return stale();
   return x.out;
 }
 const raw = (s: string) => encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
-const manifest = (repo: VcRepo, maxBytes = PROOF_BYTES, proof?: string) => output(repo, ['ls-files', '--stage', '-v', '-z', '--debug'], maxBytes, proof);
+const manifest = async (repo: VcRepo) => proofOutput(await Vc.run(repo, ['ls-files', '--stage', '-v', '-z', '--debug'],
+  { timeout: 120000, maxBytes: PROOF_BYTES, rawStdout: true }));
 type Entry = { mode: string; oid: string; flags: number };
 // Paths are raw bytes, NUL-terminated (tabs/newlines are valid). Compare every
 // unrelated entry, including stage, flags and cached stat; only the split-index
@@ -84,9 +83,7 @@ function* entries(list: string, selected: Map<string, Entry | null>) {
 // Each object is looked up by its full ID, never by a mutable :path or ref.
 // Batch framing counts bytes; fail closed on missing objects, truncation,
 // another type, or a size inconsistent with the bounded raw response.
-async function blobs(repo: VcRepo, entries: (Entry | null)[], maxBytes: number) {
-  const ids = new Set(entries.filter((e): e is Entry => !!e && e.mode !== '160000').map(e => e.oid));
-  const data = ids.size ? await output(repo, ['cat-file', '--batch'], maxBytes, undefined, [...ids].join('\n') + '\n') : '';
+function blobs(entries: (Entry | null)[], ids: string[], data: string) {
   const contents = new Map<string, string>(); let at = 0;
   for (const id of ids) {
     const nl = data.indexOf('\n', at);
@@ -100,24 +97,16 @@ async function blobs(repo: VcRepo, entries: (Entry | null)[], maxBytes: number) 
   if (at !== data.length) return stale();
   return entries.map(e => !e ? '' : e.mode === '160000' ? `Subproject commit ${e.oid}\n` : contents.get(e.oid)!);
 }
-// Do not accept the blob Git produced merely because Git succeeded. Compare
-// prefix, changed span at its issued offset, and suffix to immutable blob data.
-async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean, before: string, proof: string) {
+async function compareManifests(patch: VcDiffFile, reverse: boolean, before: string, after: string, tick: () => Promise<void> | undefined) {
   const from = reverse ? patch.newPath : patch.oldPath, to = reverse ? patch.oldPath : patch.newPath;
   const paths = [from, to].filter((p): p is string => p !== null).map(raw);
   const old = new Map(paths.map(k => [k, null] as [string, Entry | null])), next = new Map(old);
-  const after = await manifest(repo, PROOF_BYTES - before.length, proof);
   const a = entries(before, old), b = entries(after, next);
-  let deadline = performance.now() + 4;
-  const turn = async () => {
-    const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
-    Vc.worktreeScopeOf?.(repo)?.check(); deadline = performance.now() + 4;
-  };
   for (;;) {
     const x = a.next(), y = b.next();
     if (x.value !== y.value || x.done !== y.done) return stale();
     if (x.done) break;
-    if (performance.now() >= deadline) await turn();
+    const turn = tick(); if (turn) await turn;
   }
   const get = (m: typeof old, p: string | null) => p === null ? null : m.get(raw(p))!;
   const src = get(old, from), dst = get(next, to);
@@ -130,7 +119,26 @@ async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean
     if (from && (copy && !reverse ? !retained(src, get(next, from)) : !!get(next, from)) ||
         to && (copy && reverse ? !retained(dst, priorTo) : priorTo && !(from === null && priorTo.flags & 0x20000000))) return stale();
   }
-  const [base, result] = await blobs(repo, [src, dst], PROOF_BYTES - before.length - after.length);
+  return [src, dst];
+}
+// Do not accept the blob Git produced merely because Git succeeded. Compare
+// prefix, changed span at its issued offset, and suffix to immutable blob data.
+async function verifyCandidate(repo: VcRepo, patch: VcDiffFile, reverse: boolean, before: string, proof: string) {
+  const maxBytes = PROOF_BYTES - before.length;
+  if (maxBytes <= 0) return refuse('Git index proof exceeds the byte limit');
+  let deadline = performance.now() + 4;
+  const turn = async () => {
+    const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, 0); await promise;
+    Vc.worktreeScopeOf?.(repo)?.check(); deadline = performance.now() + 4;
+  };
+  let pair!: (Entry | null)[], ids!: string[];
+  const response = await Vc.runIndexProof(repo, proof, maxBytes, async manifest => {
+    deadline = performance.now() + 4;
+    pair = await compareManifests(patch, reverse, before, proofOutput(manifest), () => performance.now() >= deadline ? turn() : undefined);
+    ids = [...new Set(pair.filter((e): e is Entry => !!e && e.mode !== '160000').map(e => e.oid))];
+    return ids;
+  });
+  const [base, result] = blobs(pair, ids, response ? proofOutput(response) : '');
   const h = patch.hunks[0], count = reverse ? h.newLines : h.oldLines, start = reverse ? h.newStart : h.oldStart;
   let at = 0;
   for (let i = 0; i < start - (count ? 1 : 0); i++) {
