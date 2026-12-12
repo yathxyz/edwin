@@ -68,7 +68,7 @@
             (windows (if (and b keep?)
                          (with-current-buffer b
                            (filter-map (lambda (w) (and (eq? b (window-buffer w))
-                                                       (cons w (jobs--mark (window-point w))))) (window-list))) '()))
+                                                        (cons w (jobs--mark (window-point w))))) (window-list))) '()))
             (header (string-append "Jobs — c cancel, RET show output, q close"
                                    (if (pair? back) ", [ previous" "") (if more? ", ] next" "")))
             (report (%jobs-publish! s rows header lines show?)))
@@ -128,7 +128,7 @@
 
 (for-each set-command-cooperative! '(list-jobs jobs-refresh jobs-next-page jobs-previous-page jobs-show-output))
 (for-each (lambda (binding) (define-key jobs-mode-map (car binding) (cdr binding))
-                            (evil-define-key '(motion normal) 'jobs-mode (car binding) (cdr binding)))
+                  (evil-define-key '(motion normal) 'jobs-mode (car binding) (cdr binding)))
           '(("c" . jobs-cancel-at-point) ("RET" . jobs-show-output) ("q" . jobs-quit)
             ("g" . jobs-refresh) ("]" . jobs-next-page) ("[" . jobs-previous-page)))
 (for-each (lambda (c) (put c 'multiple-cursors 'once)) '(jobs-next-page jobs-previous-page jobs-refresh))

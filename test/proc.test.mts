@@ -131,6 +131,18 @@ const withFiles = async (fn: () => Promise<void>) => {
     stamp: (p: string) => { try { const s = fs.statSync(p); return s.isFile() ? `${s.ino}:${s.mtimeMs}:${s.size}` : null; } catch { return null; } } };
   try { await fn(); } finally { delete host.files; }
 };
+/* Use the attached desktop's notes/local routing distinction and an actual
+   local source window. An explicit cwd doesn't make shared scratch local. */
+async function localBuild(command: string, cwd: string) {
+  const source = Ed.E.current, oldRoute = Ed.hooks.servedPath, notes = fs.realpathSync(dir.dirs.notes);
+  Ed.hooks.servedPath = (p: string, canonical = false) => {
+    const actual = canonical ? p : Ed.host.files.truename(p);
+    return actual === notes || actual.startsWith(notes + path.sep);
+  };
+  Ed.setWindowBuffer(Ed.getBufferCreate('local build source'));
+  try { const c = await Ed.compile.start(command, cwd); await c.exit; return c; }
+  finally { Ed.hooks.servedPath = oldRoute; Ed.setWindowBuffer(source); }
+}
 const direnvCalls = () => proc.calls.filter(c => c.argv[0] === 'direnv');
 /* A project under ROOT/NAME: its .envrc, a program only its bin has, and a directory below it. */
 function project(name: string, allowed: boolean) {
@@ -159,17 +171,7 @@ test('envFor: an allowed .envrc changes PATH for a child, in compile as well; no
     const r = await Ed.proc.run([p.tool], { cwd: p.deep, env });
     assert.equal(r.out, 'ran from allowed PATH_add bin # allowed\n');
     assert.throws(() => Ed.proc.spawn([p.tool], { cwd: p.deep }), (e: unknown) => L.S.conditionIs(e, 'process-error'), 'not on the plain PATH');
-    /* A desktop attached to edwind authorizes local process cwd outside its notes
-       root. Its shared scratch is not a local build source. */
-    const source = Ed.E.current, oldRoute = Ed.hooks.servedPath, notes = fs.realpathSync(dir.dirs.notes);
-    Ed.hooks.servedPath = (p: string, canonical = false) => {
-      const actual = canonical ? p : Ed.host.files.truename(p);
-      return actual === notes || actual.startsWith(notes + '/');
-    };
-    const local = Ed.getBufferCreate('local build source'); Ed.setWindowBuffer(local);
-    let c;
-    try { c = await Ed.compile.start(p.tool, p.deep); await c.exit; }
-    finally { Ed.hooks.servedPath = oldRoute; Ed.setWindowBuffer(source); }
+    const c = await localBuild(p.tool, p.deep);
     assert.equal((await c.exit).code, 0);
     assert.match(c.buffer.text, /ran from allowed PATH_add bin # allowed\n/);
     assert.equal(direnvCalls().length, n + 2, 'compile revalidated the environment');
@@ -256,7 +258,7 @@ test('envFor: a blocked .envrc is said and gives the plain environment, and is a
     Ed.message('');
     assert.deepEqual(await Ed.proc.envFor(p.deep), {}, 'not even direnv\'s own variables');
     assert.equal(Ed.E.echo, `direnv: error ${path.join(p.root, '.envrc')} is blocked. Run \`direnv allow\` to approve its content; the plain environment is used`);
-    const c = await Ed.compile.start(p.tool, p.deep);
+    const c = await localBuild(p.tool, p.deep);
     assert.notEqual((await c.exit).code, 0, 'the program on the .envrc\'s PATH is not found');
     assert.equal(direnvCalls().length, n + 2, 'compile asked again: nothing blocked is kept');
     /* the user allows it in a shell, the .envrc as it was */

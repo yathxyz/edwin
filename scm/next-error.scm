@@ -63,7 +63,7 @@ All of ENTRIES is checked before the list is replaced, so a refused list leaves 
     (error "next-error-set-list!: not a list:" entries))
   (let ((v (list->vector (map next-error--entry entries))))
     (next-error--publish! v #f (and (pair? owner) (car owner))
-                         (and (pair? owner) (pair? (cdr owner)) (cadr owner)))))
+                          (and (pair? owner) (pair? (cdr owner)) (cadr owner)))))
 
 (define (next-error-add-to-list! owner entries)
   "Add ENTRIES (as next-error-set-list! takes them) to the end of the error list when it is still the one OWNER
@@ -114,9 +114,9 @@ another's. All of ENTRIES is checked first."
          (i (next-error--index s)))
     (and owner (equal? owner (vector-ref s 3))
          (next-error--publish! new
-           (and i (let ((k (next-error--place-in new (vector-ref (vector-ref s 0) i))))
-                    (and k (>= k 0) k)))
-           owner (vector-ref s 4)))))
+                               (and i (let ((k (next-error--place-in new (vector-ref (vector-ref s 0) i))))
+                                        (and k (>= k 0) k)))
+                               owner (vector-ref s 4)))))
 
 (define (next-error--go i)
   "Visit error I (from 0) of the list and save point in the window's jump list.

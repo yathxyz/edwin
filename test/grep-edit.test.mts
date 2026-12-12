@@ -356,12 +356,12 @@ test('no editing while the grep runs, nor in *compilation*; C-c C-c with no chan
   tree();
   Ed.deleteOtherWindows(); Ed.setWindowBuffer(Ed.getBufferCreate('*scratch-grep*'));
   const c = await Ed.compile.grep(`sleep 0.5; ${CMD}`, T);
-  E.current = gbuf();
+  Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await assert.rejects(Promise.resolve().then(() => L.call('grep-change-to-grep-edit-mode', [])), (e: unknown) => /still running/.test(Ed.errorText(e)));
   assert.equal(gbuf().readOnly, true);
   await c.exit;
   const k = await Ed.compile.start('true', T); await k.exit;
-  E.current = Ed.getBuffer('*compilation*');
+  Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === k.buffer));
   assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), (e: unknown) => /Not a grep's output/.test(Ed.errorText(e)));
   await grep();
   await keys('C-c C-p'); writes.length = 0;

@@ -50,9 +50,9 @@
 ;; latest/time query must be rebased on its answer, not on the old preview.
 (define (history--stream s req)
   (let ((a (car req)))
-    (view-stream-open (if (history--shown s) (selected-frame) (current-buffer)) (vector 'history (history--route s) 'version
-                                               (vector-ref a 0) (vector-ref a 1) (vector-ref a 2)
-                                               (if (vector-ref a 1) 0 (cdr req))))))
+    (view-stream-open (if (history--shown s) (selected-frame) (current-buffer))
+                      (vector 'history (history--route s) 'version
+                              (vector-ref a 0) (vector-ref a 1) (vector-ref a 2) (if (vector-ref a 1) 0 (cdr req))))))
 (define (history--version-label row)
   (let ((d (vector-ref row 2)))
     (format "Version ~a · ~a–~a retained · ~a · ~a" (vector-ref row 0) (vector-ref d 0) (vector-ref d 1) (vector-ref d 2) (vector-ref d 3))))
