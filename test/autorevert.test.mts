@@ -162,7 +162,7 @@ test('a file gone from disk is no change: the buffer stays, saving makes the fil
 test('revert-buffer takes the stamp again: the next save does not ask', async () => {
   const b = visit(at('r.txt'), 'r\n');
   await keys('x');
-  replace(at('r.txt'), 'outside\n');
+  writeInPlace(at('r.txt'), 'outside\n');
   await keys('<cmd:revert-buffer>'); assert.match(E.prompt, /Discard edits/);
   await keys('y');
   assert.equal(b.text, 'outside\n');
@@ -308,11 +308,11 @@ test('visiting takes the stamp before reading: a write between the read and the 
 
 test('a poll preserves explicit decoding for the observed revision, not its replacement', () => {
   const file = at('coding-race.txt'), text = 'café\n';
-  let replaceOnRead = false;
+  let writeOnRead = false;
   host.files = {
     ...files,
     readWithRevision(n: string, coding?: EdFileCoding, known?: { coding: EdFileCoding; revision: string }) {
-      if (replaceOnRead) { replaceOnRead = false; replace(checked.resolve(n), text); }
+      if (writeOnRead) { writeOnRead = false; writeInPlace(checked.resolve(n), text); }
       const disk = checked.readWithRevision(n, coding);
       if (!('text' in disk)) return disk;
       const revision = disk.diskRevision.stamp;
@@ -323,7 +323,7 @@ test('a poll preserves explicit decoding for the observed revision, not its repl
   let b: EdwinCore = null;
   try {
     b = visit(file, 'original\n');
-    replaceOnRead = true;
+    writeOnRead = true;
     L.call('revert-buffer-with-coding-system', ['latin-1']);
     assert.equal(b.text, 'cafÃ©\n');
     look();
@@ -332,7 +332,7 @@ test('a poll preserves explicit decoding for the observed revision, not its repl
     assert.equal(look(), 1);
     assert.equal(b.text, text);
   } finally {
-    if (b) L.call('kill-buffer', [b]);
+    if (b) Ed.closeServerBuffer(b);
     host.files = files;
   }
 });
