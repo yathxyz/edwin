@@ -159,8 +159,17 @@ test('envFor: an allowed .envrc changes PATH for a child, in compile as well; no
     const r = await Ed.proc.run([p.tool], { cwd: p.deep, env });
     assert.equal(r.out, 'ran from allowed PATH_add bin # allowed\n');
     assert.throws(() => Ed.proc.spawn([p.tool], { cwd: p.deep }), (e: unknown) => L.S.conditionIs(e, 'process-error'), 'not on the plain PATH');
-    /* compile asks envFor for its directory: the program on the .envrc's PATH runs */
-    const c = await Ed.compile.start(p.tool, p.deep);
+    /* A desktop attached to edwind authorizes local process cwd outside its notes
+       root. Its shared scratch is not a local build source. */
+    const source = Ed.E.current, oldRoute = Ed.hooks.servedPath, notes = fs.realpathSync(dir.dirs.notes);
+    Ed.hooks.servedPath = (p: string, canonical = false) => {
+      const actual = canonical ? p : Ed.host.files.truename(p);
+      return actual === notes || actual.startsWith(notes + '/');
+    };
+    const local = Ed.getBufferCreate('local build source'); Ed.setWindowBuffer(local);
+    let c;
+    try { c = await Ed.compile.start(p.tool, p.deep); await c.exit; }
+    finally { Ed.hooks.servedPath = oldRoute; Ed.setWindowBuffer(source); }
     assert.equal((await c.exit).code, 0);
     assert.match(c.buffer.text, /ran from allowed PATH_add bin # allowed\n/);
     assert.equal(direnvCalls().length, n + 2, 'compile revalidated the environment');

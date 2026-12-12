@@ -1,20 +1,8 @@
-/* compile (docs/steps.md, "compile"): a shell command run in the project, its output streamed into the
-   *compilation* buffer, then a line that says how it ended. recompile runs the same command in the same
-   directory again; kill-compilation interrupts it.
-
-   The child is Ed.proc's (src/proc.ts), so the desktop program alone runs one, on its own machine, and never
-   while the image replays: start asks Ed.proc for the environment before its first wait, which refuses then,
-   and after that wait kills the old child and spawns the new one in one run, with no wait between them. The
-   command is a shell line, run as sh -c COMMAND with sh from PATH.
-
-   The buffer keeps at most MAX_LINES lines and MAX_CHARS characters of output: past them the oldest go, below
-   the header, and a line there says output was dropped. Output is taken in batches, every FLUSH_MS or at
-   MAX_CHARS, so a flood is a few edits a second, not one per chunk, and neither the batch nor the buffer's edit
-   log grows with it.
-
-   Each line of output is read for the places errors name (file, line, column) in the shapes rustc, tsc, gcc,
-   nix and python print, and those become the frame's error list (scm/next-error.scm), added to as they come, so
-   M-g n steps through them while the command still runs.
+/* The compilation stream pins the approved directory, supervises the process group and
+   issues bounded pages. scm/compilation.scm consumes them and owns the displayed run.
+   The host commits output only to its unchanged report, and retains the actual parsed
+   places separately from their Scheme presentation. */
+/*
 
    grep (M-s g) is the same with its own buffer and run. Supported literal ripgrep commands supply JSON match
    records; other shell commands supply navigation rows FILE:LINE:[COLUMN:]TEXT but cannot write back. The
@@ -43,10 +31,7 @@ const LINE_SLACK = 64 * 1024;
 const DEV_NULL = 'exec </dev/null\n';
 const DROPPED = `[Earlier output dropped: the last ${MAX_LINES} lines and ${MAX_CHARS / 1024 / 1024} MiB are kept]\n`;
 
-L.defvar('compile-command', 'make -k ', 'The command compile offers: the last one it ran.');
 L.defvar('grep-command', 'rg -nSH --no-heading --column ', 'The command grep (M-s g) offers.');
-Ed.MODE_NAMES['compilation-mode'] = 'Compilation';
-Ed.modeParents.set('compilation-mode', 'special-mode');
 Ed.MODE_NAMES['grep-mode'] = 'Grep';
 Ed.modeParents.set('grep-mode', 'compilation-mode');
 
@@ -70,7 +55,8 @@ interface GrepStream {
   nextLine: number; skipping: boolean; invalid: boolean; summary: boolean;
 }
 /* The run of a kind its output buffer shows now. */
-interface Run { kind: Kind; buffer: EdBuffer; proc: EdProc | null; started: number; head: number; lines: number; cut: boolean; pending: string; carry: string; timer: number | null; ended: boolean; parse: Parse; owner: string; grep: GrepStream | null }
+interface Output { buffer: EdBuffer; head: number; lines: number; cut: boolean }
+interface Run extends Output { kind: Kind; proc: EdProc | null; started: number; pending: string; carry: string; timer: number | null; ended: boolean; parse: Parse; owner: string; grep: GrepStream | null }
 const runs = new Map<Kind, Run>();
 let gens = 0;
 /* The last command of each kind and its directory, for recompile. */
@@ -78,12 +64,24 @@ const last = new Map<Kind, { command: string; dir: string | null }>();
 /* A name or mode alone never proves ownership: users can create or repurpose output buffers. */
 const ownedOutput = new WeakMap<EdBuffer, { name: string; ver: number }>();
 const outputBuffers = new Map<string, EdBuffer>();
-function outputBuffer(name: string) {
+function freshOutput(name: string) {
+  const candidate = L.call('generate-new-buffer-name', [name]);
+  if (typeof candidate !== 'string' || Ed.getBuffer(candidate) || (candidate !== name &&
+      !(candidate.startsWith(name) && /^<\d+>$/.test(candidate.slice(name.length)))))
+    return signal('user-error', 'Not a fresh compilation output buffer');
+  return new Ed.Buffer(candidate);
+}
+function chooseOutput(name: string) {
   const b = outputBuffers.get(name);
-  if (b && reusableOutput(b) && !b.grepEdit?.writing) return b;
-  const fresh = Ed.getBufferCreate(L.call('generate-new-buffer-name', [name]) as string);
-  ownedOutput.set(fresh, { name, ver: fresh.ver }); outputBuffers.set(name, fresh);
-  return fresh;
+  return b && reusableOutput(b) && !b.grepEdit?.writing ? b : freshOutput(name);
+}
+function publishOutput(name: string, b: EdBuffer) {
+  if (!Ed.bufferLive(b)) Ed.registerBuffer(b);
+  ownedOutput.set(b, { name, ver: b.ver }); outputBuffers.set(name, b);
+  return b;
+}
+function outputBuffer(name: string) {
+  return publishOutput(name, chooseOutput(name));
 }
 function reusableOutput(b: EdBuffer) {
   return !b.modified && !b.file && !b.shared && ownedOutput.get(b)?.ver === b.ver && E.buffers.includes(b);
@@ -147,7 +145,7 @@ function checkLocalDirectory(dir: string | null) {
    whether its first line starts the buffer's last line again. */
 const ESC = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const ESC_START = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/;
-function clean(r: Run, text: string, final: boolean) {
+function clean(r: { carry: string; kind: Pick<Kind, 'restarts'> }, text: string, final: boolean) {
   let s = r.carry + text; r.carry = '';
   const k = s.lastIndexOf('\x1b');
   if (!final && k >= 0 && s.length - k < 4096 && !ESC_START.test(s.slice(k))) { r.carry = s.slice(k); s = s.slice(0, k); }
@@ -504,7 +502,8 @@ function scan(p: Parse, text: string, restart: boolean, final: boolean) {
   if (final && p.carry) { if (p.found < MAX_ERRORS) p.read(p, p.carry, out); p.carry = ''; }
   return out;
 }
-const toList = (out: Place[]) => listOf(out.map(([f, l, c, m, u]) => L.list(f, l, c === null ? false : c, m === null ? false : m, u === null ? false : intern(u))));
+const placeList = ([file, line, col, msg, unit]: Place) => L.list(file, line, col ?? false, msg ?? false, unit === null ? false : intern(unit));
+const toList = (out: Place[]) => listOf(out.map(placeList));
 
 const current = (r: Run) => runs.get(r.kind) === r;
 const live = (r: Run) => current(r) && reusableOutput(r.buffer);
@@ -557,23 +556,23 @@ function flush(r: Run, final = false) {
   if (found.length) { try { L.call('next-error-add-to-list!', [r.owner, toList(found)]); } catch (e) { Ed.reportError(e); } }
 }
 /* TEXT into the buffer (in place of its last line when RESTART), then the bounds. */
-function output(r: Run, text: string, restart: boolean) {
+function output(r: Output, text: string, restart: boolean) {
   const b = r.buffer;
   append(b, text, restart ? Math.max(r.head, b.rope.lastIndexOf('\n', b.rope.length - 1) + 1) : b.rope.length);
   r.lines += countLines(text);
   let end = r.head;
   if (r.lines > MAX_LINES) {
-    for (let i = r.lines - MAX_LINES; i > 0; i--) end = b.rope.indexOf('\n', end) + 1;
+    end = b.rope.lineStart(b.rope.lineOf(end) + r.lines - MAX_LINES);
     r.lines = MAX_LINES;
   }
   /* Output with few newlines is bounded too: cut at the first line start past the bound when it is near,
      else mid-line (not inside a surrogate pair). */
   if (b.rope.length - end > MAX_CHARS) {
     let at = b.rope.length - MAX_CHARS;
-    const nl = b.rope.indexOf('\n', at);
-    if (nl >= 0 && nl - at < LINE_SLACK) at = nl + 1;
+    const next = b.rope.lineStart(b.rope.lineOf(at) + 1);
+    if (next > at && next - at <= LINE_SLACK) at = next;
     else if (isLow(b.rope.charCodeAt(at))) at++;
-    r.lines -= countLines(b.rope.slice(end, at));
+    r.lines -= b.rope.lineOf(at) - b.rope.lineOf(end);
     end = at;
   }
   const cuts = end > r.head;
@@ -611,12 +610,12 @@ function grepEnding(x: EdProcExit, r: Run) {
   if (x.code === 127 && r.parse.missing) return `Grep failed: ${r.parse.missing} is not on PATH (exit 127)`;
   return `Grep exited abnormally with code ${x.code}`;
 }
-const COMPILATION: Kind = { buffer: '*compilation*', mode: 'compilation-mode', word: 'compilation', label: 'Compilation', owner: 'compile', read: parseLine, restarts: true, errors: true, header: true, devNull: false, ending: ending('Compilation') };
+const COMPILATION = { buffer: '*compilation*', mode: 'compilation-mode', restarts: true, devNull: false };
 const GREP_KIND: Kind = { buffer: '*grep*', mode: 'grep-mode', word: 'grep', label: 'Grep', owner: 'grep', read: grepLine, restarts: false, errors: true, header: true, devNull: true, ending: grepEnding };
 /* M-&: a shell command's output as it comes, with no header and no error list. */
 const ASYNC: Kind = { buffer: '*Async Shell Command*', mode: 'async-shell-command-mode', word: 'shell command', label: 'Shell command', owner: 'shell', read: parseLine, restarts: true, errors: false, header: false, devNull: true, ending: ending('Shell command') };
 /* The kind buffer B shows: grep's for *grep*, the shell command's for *Async Shell Command*, else compile's. */
-const kindOf = (b: EdBuffer) => ownedOutput.get(b)?.name === GREP_KIND.buffer ? GREP_KIND : ownedOutput.get(b)?.name === ASYNC.buffer ? ASYNC : COMPILATION;
+const kindOf = (b: EdBuffer) => ownedOutput.get(b)?.name === GREP_KIND.buffer ? GREP_KIND : ownedOutput.get(b)?.name === ASYNC.buffer ? ASYNC : null;
 function finish(r: Run, x: EdProcExit) {
   r.ended = true;
   flush(r, true);
@@ -649,7 +648,7 @@ function commandEnv(where: string | null) {
   checkLocalDirectory(where);
   return Ed.proc.envFor(boundedDirectory(where || Ed.host.files?.cwd || '/')!);
 }
-function startChild(kind: Kind, command: string, where: string | EdCheckedCwd | null, env: Record<string, string | null>,
+function startChild(kind: Pick<Kind, 'devNull'>, command: string, where: string | EdCheckedCwd | null, env: Record<string, string | null>,
                     rg: GrepCommand | null, onOut: (s: string) => void, onErr: (s: string) => void) {
   /* The shell only opens /dev/null and execs literal argv in structured mode; it never sees command text. */
   const argv = rg ? ['sh', '-c', DEV_NULL + 'exec "$@"', 'sh', ...rg.args] : ['sh', '-c', kind.devNull ? DEV_NULL + command : command];
@@ -657,88 +656,170 @@ function startChild(kind: Kind, command: string, where: string | EdCheckedCwd | 
     env: { ...env, TERM: 'dumb' }, merge: !rg, lossy: !rg, onOut, onErr });
 }
 
-/* #(compile COMMAND): the same native shell route as (compile COMMAND), not access to a PID,
-   an argv, a caller-supplied cwd or the compile buffer. The open I/O turn checks the source
-   and pins the project directory; only the first pull starts a child. */
+/* The extra display recipe lives outside the mutable Scheme request. Only the trusted
+   JS API can specify a directory; a repeat shares the original descriptor, not a path. */
+interface Pin { cwd: EdCheckedCwd; refs: number }
+interface Recipe { command: string; dir?: string | null; repeat?: SchemeValue }
+const recipes = new WeakMap<SchemeValue[], Recipe>();
+function request(command: string, dir?: string | null, repeat?: SchemeValue) {
+  const spec = [intern('compile'), command]; recipes.set(spec, { command, dir, repeat }); return spec;
+}
+interface Report {
+  command: string; started: number; pin?: Pin; output?: Output; api?: EdCompilation;
+  files?: EdHostFiles; targets: Map<string, DiagnosticTarget>; readers: Set<() => void>;
+  running: boolean; places: Place[]; consume(rows: SchemeValue): SchemeValue;
+  interrupt(sig: EdProcSignal): boolean; install(stream: SchemeValue, header: string, display: SchemeValue): EdBuffer;
+  finish(footer: string): void; route(): void;
+}
+interface DiagnosticTarget { path: string; revision: string | number | null; referent?: string; buffer?: WeakRef<EdBuffer>; ver?: number }
+function diagnosticPath(file: string, files?: EdHostFiles) {
+  const nonlocal = (p: string) => p.startsWith('/ssh:') || H.remoteFiles?.isPath(p);
+  if (file.includes('\0') || nonlocal(file)) return null;
+  const path = files ? files.resolve(file) : file;
+  return path.length > MAX_PATH || nonlocal(path) || (Ed.sync?.started && (!H.servedPath || H.servedPath(path))) ? null : path;
+}
+const reports = new WeakMap<EdViewSource, Report>();
+const bufferStreams = new WeakMap<EdBuffer, SchemeValue>();
+const reportOf = (s: SchemeValue) => reports.get(Ed.viewStreams.check(s)) ?? signal('user-error', 'Not a compilation report');
+function reportBuffer(b: EdBuffer) {
+  const r = liveReports.get(b);
+  return reusableOutput(b) && b.mode === 'compilation-mode' && b.readOnly &&
+    !b.restriction && !b.directory && !b.excerpt && !b.excerptList && !!r && b.compile?.dir === r.api?.dir && b.compile?.command === r.command;
+}
 Ed.compileView = (spec, owner) => {
-  const command = spec[1], b = cur();
+  const recipe = recipes.get(spec), command = recipe?.command ?? spec[1], b = cur();
   if (owner !== b) return signal('user-error', 'A compilation view needs its current source buffer');
   if (spec.length !== 2 || typeof command !== 'string' || command.length > 16384 || !command.trim() || command.includes('\0'))
-    return signal('user-error', 'Expected #(compile COMMAND) with a nonempty shell command of at most 16384 characters');
-  const file = b.file, listing = b.directory?.dir, ran = b.compile?.dir, at = ran ?? listing ?? file;
+    return signal('user-error', 'No command to run: expected #(compile COMMAND) with a nonempty shell command of at most 16384 characters');
+  let previous = recipe?.repeat ? reportOf(recipe.repeat) : undefined;
+  const initiatingFrame = E.frame ?? E.implicit, window = E.sel;
+  const file = b.file, listing = b.directory?.dir, ran = b.compile?.dir, at = recipe?.dir !== undefined ? recipe.dir : ran ?? listing ?? file;
   const files = Ed.host.files, backend = Ed.host.proc, cwd = files?.cwd;
   const served = H.servedPath, synced = Ed.sync?.started, remote = H.remoteFiles;
   const ssh = (p: string | null | undefined) => p?.startsWith('/ssh:') || remote?.isPath(p ?? null);
-  const valid = () => Ed.host.proc === backend && !!backend?.openCwd && Ed.proc.available() && Ed.host.files === files && files?.cwd === cwd &&
-    b.file === file && b.directory?.dir === listing && b.compile?.dir === ran && !b.shared && !b.directory?.served &&
+  const sourceLocal = () => b.file === file && b.directory?.dir === listing && b.compile?.dir === ran && !b.shared && !b.directory?.served;
+  const valid = () => Ed.host.proc === backend && !!backend?.openCwd && Ed.host.kind !== 'browser' && Ed.host.files === files &&
+    (report?.output ? reportBuffer(report.output.buffer) : files?.cwd === cwd && sourceLocal() &&
+      (!recipe || (initiatingFrame.sel === window && window?.buffer === b && !initiatingFrame.mini))) &&
     remote === H.remoteFiles && H.servedPath === served && Ed.sync?.started === synced;
   const deny = (): never => signal('process-error', Ed.proc.refusal() ?? 'No approved local route for this compile job');
-  if (!valid() || (synced && !served) || (at && !files) || ssh(file) || ssh(listing) || ssh(ran) || (!at && ssh(cwd))) return deny();
+  let report: Report | undefined;
+  if (ssh(file) || ssh(listing) || ssh(ran) || ssh(at) || (!at && ssh(cwd))) return signal('process-error', 'Local commands cannot run in an SSH directory');
+  if (!valid() || (synced && !served) || (at && !files && recipe?.dir === undefined && !previous)) return deny();
+  const aux = kindOf(b);
+  if ((b.compile || b.mode === 'compilation-mode') && !(frameOutputs.get(initiatingFrame)?.deref() === b && reportBuffer(b)) &&
+      !(aux && reusableOutput(b) && outputBuffers.get(aux.buffer) === b && last.get(aux)?.dir === ran && last.get(aux)?.command === b.compile?.command))
+    return signal('user-error', 'Not an owned compilation output buffer');
   boundedDirectory(file); boundedDirectory(listing ?? null); boundedDirectory(ran ?? null); boundedDirectory(cwd ?? null);
-  let directory: EdCheckedCwd | undefined;
+  let pin: Pin | undefined;
   const cancel: EdPromptCancel = { cancelled: false, onCancel: null };
   let proc: EdProc | null = null, exit: EdProcExit | null = null, wake: (() => void) | null = null;
+  let timer: number | undefined, interrupted: EdProcSignal | false = false;
+  const complete = Promise.withResolvers<EdProcExit>();
   let chunks: string[] = [], head = 0, pos = 0, units = 0, partial = '', dropped = 0, id = 0;
+  let gapAtLineStart = false;
   const revision = ++gens, fragment = 2048;
   const notify = () => { if (wake) { const fn = wake; wake = null; fn(); } };
   /* Enqueue, don't scan the log on the producer callback. A slow reader receives an explicit gap.
      Bound the number of unconsumed allocations as well as their combined text. */
   const take = (s: string) => {
-    if (!s || cancel.cancelled || exit) return;
+    if (!s || cancel.cancelled || interrupted || exit) return;
     if (units + partial.length + s.length > MAX_CHARS || chunks.length - head >= 1024) {
-      let cut = Math.max(0, s.length - MAX_CHARS);
-      if (cut && isLow(s.charCodeAt(cut))) cut++;
-      dropped += units + partial.length + cut;
-      chunks = []; head = pos = units = 0; partial = ''; if (cut) s = s.slice(cut);
+      dropped += partial.length; partial = '';
+      // Discard only the excess. In particular retain the tail of a single wide line.
+      while (units && (units + s.length > MAX_CHARS || chunks.length - head >= 1024)) {
+        const old = chunks[head], cut = Math.min(old.length - pos,
+          Math.max(chunks.length - head >= 1024 ? old.length - pos : 1, units + s.length - MAX_CHARS));
+        pos += cut; units -= cut; dropped += cut;
+        if (pos < old.length && isLow(old.charCodeAt(pos))) { pos++; units--; dropped++; }
+        gapAtLineStart = old.charCodeAt(pos - 1) === 10;
+        if (pos === old.length) { chunks[head++] = ''; pos = 0; }
+      }
+      if (s.length > MAX_CHARS) {
+        let cut = s.length - MAX_CHARS; if (isLow(s.charCodeAt(cut))) cut++;
+        dropped += cut; gapAtLineStart = s.charCodeAt(cut - 1) === 10; s = s.slice(cut);
+      }
+      if (head >= 256) { chunks = chunks.slice(head); head = 0; }
     }
     chunks.push(s); units += s.length; notify();
   };
   const requireRoute = () => {
     if (cancel.cancelled || !valid()) signal('stale-view-stream', 'Compile job route changed');
-    // Only on the I/O turn: an attached local daemon canonicalizes names through native realpath.
     if (synced && served && ((file && served(file)) || (listing && served(listing)) || (ran && served(ran)) ||
-        (directory && served(directory.path, true)))) deny();
-    if (directory && !directory.valid()) signal('process-error', 'Compile directory changed');
+        (pin && served(pin.cwd.path, true)))) deny();
+    if (pin && !pin.cwd.valid()) signal('process-error', 'Compile directory changed');
   };
-  return {
+  const issued = new WeakMap<EdViewRow, { seq: number; data: SchemeValue[] }>();
+  const source: EdViewSource = {
     valid,
     admit() {
-      const source = at ? boundedDirectory(files!.resolve(at)) : cwd ?? null;
-      if (ssh(source) || (source && source !== at && synced && served?.(source))) deny();
+      if (previous) {
+        requireRoute();
+        previous.route();
+        if (!previous.pin) return deny();
+        pin = previous.pin; pin.refs++; previous = undefined;
+      } else {
+        const explicit = recipe?.dir !== undefined;
+        const resolved = at ? boundedDirectory(files ? files.resolve(at) : at) : explicit ? null : cwd ?? null;
+        if (ssh(resolved) || (resolved && resolved !== at && synced && served?.(resolved))) deny();
+        requireRoute();
+        const where = resolved && at && !explicit ? projectDirectory(files!, ran != null || listing != null ? resolved : parentOf(resolved)) : resolved;
+        if (where && synced && served?.(where)) deny();
+        try { pin = { cwd: backend!.openCwd!(where), refs: 1 }; }
+        catch (e) { signal('process-error', Ed.errorText(e)); }
+      }
+      if (ssh(boundedDirectory(pin!.cwd.path))) deny();
       requireRoute();
-      const where = source && at ? projectDirectory(files!, ran != null || listing != null ? source : parentOf(source)) : source;
-      if (where && where !== source && synced && served?.(where)) deny();
-      try { directory = backend!.openCwd!(where); }
-      catch (e) { signal('process-error', Ed.errorText(e)); }
-      if (ssh(boundedDirectory(directory!.path))) deny();
-      requireRoute();
+      if (report) report.pin = pin;
     },
     async read(limit, ms) {
       if (!proc && !exit) {
         requireRoute();
-        const checked = directory!;
+        const checked = pin!.cwd;
         const env = await Ed.proc.envFor(checked.path, { cancel, checkedCwd: checked });
         requireRoute();
         proc = startChild(COMPILATION, command, checked, env, null, take, take);
-        checked.close(); directory = undefined;
-        proc.exit.then(x => { if (!cancel.cancelled) { exit = x; proc = null; notify(); } });
+        proc.exit.then(x => {
+          clearTimeout(timer);
+          exit = x; proc = null;
+          if (cancel.cancelled) complete.resolve(x); else notify();
+        });
         proc.closeStdin();
+        if (report) { report.started = Date.now(); return { rows: [], done: false }; }
+        checked.close(); pin = undefined;
       }
       if (!units && !exit && !cancel.cancelled) {
         const ready = Promise.withResolvers<void>();
         wake = ready.resolve; await ready.promise;
       }
+      // An already launched job outlives a replay refusal. Resume its report on a local
+      // turn rather than letting an image's transient process gate revoke the real child.
+      while (report && Ed.proc.replaying() && !cancel.cancelled) await Ed.yieldCommand();
       if (cancel.cancelled) return signal('stale-view-stream', 'Compile job cancelled');
       const end = performance.now() + ms, rows: EdViewRow[] = [];
-      const emit = (data: SchemeValue[]) => rows.push([id++, revision, data]);
+      const emit = (data: SchemeValue[]) => {
+        const seq = id++, row: EdViewRow = [seq, revision, data];
+        if (report) issued.set(row, { seq, data: data.slice() });
+        rows.push(row);
+      };
       const line = (newline: boolean) => { emit(['output', partial, newline]); partial = ''; };
-      if (dropped) { emit(['gap', dropped]); dropped = 0; }
-      while (units && rows.length < limit) {
+      if (dropped) { emit(report ? ['gap', dropped, gapAtLineStart] : ['gap', dropped]); dropped = 0; }
+      // One publication per event-loop turn. Bound terminal/parser work by actual
+      // lines as well as units: a 2 KiB fragment can name hundreds of tiny errors.
+      let chars = report ? 8192 : Infinity, lines = report && report.places.length < MAX_ERRORS ? limit : Infinity;
+      while (units && rows.length < limit && chars > 1 && lines > 0) {
         const s = chunks[head];
-        let stop = Math.min(s.length, pos + fragment - partial.length);
+        let stop = Math.min(s.length, pos + Math.min(chars, fragment - partial.length));
         if (stop < s.length && isLow(s.charCodeAt(stop))) stop--;
-        const span = s.slice(pos, stop), nl = span.indexOf('\n');
-        if (nl >= 0) { partial += span.slice(0, nl); line(true); pos += nl + 1; units -= nl + 1; }
+        let span = s.slice(pos, stop);
+        const nl = span.indexOf('\n');
+        if (report) {
+          if (lines !== Infinity) for (let k = nl; k >= 0; k = span.indexOf('\n', k + 1)) {
+            if (--lines === 0) { span = span.slice(0, k + 1); stop = pos + span.length; break; }
+          }
+          emit(['output', span, false]); chars -= span.length; units -= span.length; pos = stop;
+        }
+        else if (nl >= 0) { partial += span.slice(0, nl); line(true); pos += nl + 1; units -= nl + 1; }
         else {
           partial += span; pos = stop; units -= span.length;
           if (stop < s.length || partial.length === fragment) line(false);
@@ -762,49 +843,246 @@ Ed.compileView = (spec, owner) => {
     close() {
       if (cancel.cancelled) return;
       cancel.cancelled = true; chunks = []; partial = ''; notify();
-      directory?.close(); directory = undefined;
-      cancel.onCancel?.(); proc?.kill('KILL'); proc = null;
+      if (pin && !--pin.refs) pin.cwd.close(); pin = undefined;
+      if (report) {
+        report.targets.clear();
+        for (const stop of report.readers) stop();
+        report.readers.clear();
+        report.pin = undefined; report.running = false; report.places.length = 0;
+      }
+      cancel.onCancel?.(); clearTimeout(timer); proc?.kill('KILL');
+      if (exit) complete.resolve(exit);
     },
   };
+  if (recipe) {
+    let seq = 0, skipPartial = false, consumedExit = false;
+    const parse = newParse(null), terminal = { carry: '', kind: COMPILATION };
+    const r: Report = {
+      command, started: 0, running: false, places: [], route: requireRoute, files, targets: new Map(), readers: new Set(),
+      interrupt(sig) {
+        if (!r.running || !proc) return false;
+        const sent = proc.kill(sig);
+        if (sent && (sig === 'INT' || sig === 'KILL')) {
+          interrupted = sig; chunks = []; units = pos = head = dropped = 0; partial = '';
+          // A shell may ignore INT, as may a redirected background descendant.
+          if (sig === 'INT' && !timer) timer = setTimeout(() => proc?.kill('KILL'), 500);
+        }
+        return sent;
+      },
+      install(stream, header, display) {
+        requireRoute();
+        if (!r.started || r.output || cur() !== b || header.length > 32768) return deny();
+        const frame = E.frame ?? E.implicit, last = frameOutputs.get(frame)?.deref();
+        const other = display === intern('other-window');
+        if (!other && display !== intern('current-window')) return signal('user-error', 'Invalid compilation popup policy');
+        let buf = last && reportBuffer(last) ? last : undefined;
+        if (!other && E.sel!.dedicated && E.sel!.buffer !== buf) return signal('dedicated-window', 'Cannot rebind a dedicated window');
+        if (!buf) {
+          buf = freshOutput(COMPILATION.buffer);
+          requireRoute();
+          Ed.viewStreams.tie(stream, buf);
+          // A fresh ordinary buffer, or an owned live report: popToBuffer can always
+          // use an existing window or split the initiating window; no user callbacks
+          // while choosing or registering the destination.
+          Ed.registerBuffer(buf);
+        } else Ed.viewStreams.tie(stream, buf);
+        const w = other ? Ed.popToBuffer(buf, false) : E.sel!;
+        if (!other && w.buffer !== buf) Ed.setWindowBuffer(buf, w);
+        w.start = w.pt = 0;
+        const old = last && bufferStreams.get(last);
+        if (old) Ed.viewStreams.release(old);
+        frameOutputs.set(frame, new WeakRef(buf)); bufferStreams.set(buf, stream); liveReports.set(buf, r);
+        buf.mode = COMPILATION.mode; buf.readOnly = true; buf.evilState = 'motion';
+        Ed.resetLocalText(buf, new globalThis.Rope(header)); buf.pt = 0; buf.modified = false;
+        ownedOutput.set(buf, { name: COMPILATION.buffer, ver: buf.ver });
+        const dir = pin!.cwd.path;
+        buf.compile = { command, dir }; parse.dir = dir;
+        r.output = { buffer: buf, head: header.length, lines: 0, cut: false }; r.running = true;
+        r.api = { command, dir, buffer: buf, exit: complete.promise, kill: (sig = 'INT') => r.interrupt(sig) };
+        return buf;
+      },
+      consume(rows) {
+        if (!Array.isArray(rows) || rows.length > 64 || !r.output || !r.running || consumedExit) return deny();
+        // Validate the entire issued range before touching parser or buffer. Its editable presentation
+        // is not input to the parser, including the path, the textual exit status, or a gap.
+        const data = rows.map((row, i) => {
+          const item = issued.get(row as EdViewRow);
+          if (!item || item.seq !== seq + i) return signal('stale-view-stream', 'Unissued or out-of-order compilation page');
+          return item.data;
+        });
+        seq += data.length;
+        let raw = '';
+        for (const [tag, part, boundary] of data) {
+          if (tag === 'gap') {
+            const out = r.output, buf = out.buffer;
+            append(buf, out.cut ? '' : DROPPED, out.head);
+            if (!out.cut) out.head += DROPPED.length;
+            out.lines = 0; out.cut = true; Ed.clearEditLog(buf);
+            terminal.carry = parse.carry = ''; parse.msg = null; parse.info = false; parse.dirs.length = 0; skipPartial = !boundary;
+          } else if (tag === 'exit') consumedExit = true;
+          else if (!interrupted) raw += part as string;
+        }
+        const { text, restart } = clean(terminal, raw, consumedExit);
+        if (text || restart) output(r.output, text, restart);
+        let parsed = text;
+        if (skipPartial) {
+          const nl = text.indexOf('\n'); parsed = nl < 0 ? '' : text.slice(nl + 1);
+          if (nl >= 0) skipPartial = false;
+        }
+        const found = scan(parse, parsed, restart, consumedExit);
+        let visitors: Map<string, EdBuffer> | undefined;
+        for (const p of found) {
+          if (!r.targets.has(p[0])) {
+            const path = diagnosticPath(p[0], files);
+            if (path) {
+              // Metadata once per distinct diagnosed file, never file contents.
+              if (!visitors) { visitors = new Map(); for (const v of E.buffers) if (v.file) visitors.set(v.file, v); }
+              const v = visitors.get(path);
+              const revision = files ? stampOf(path) : Ed.Store.revision(path);
+              const entry = files?.readForVisit ? files.tree?.entry(path) : undefined;
+              const referent = entry?.kind === 'file' ? entry.revision : entry?.referent;
+              r.targets.set(p[0], { path, revision, referent, buffer: v && new WeakRef(v), ver: v?.ver });
+            }
+          }
+          r.places.push(p);
+        }
+        Ed.scheduleRender();
+        const now = Date.now();
+        return [found.map(placeList), consumedExit && [exit!.code ?? false, exit!.signal ?? false, stamp(now),
+          ((now - r.started) / 1000).toFixed(2), exit!.error?.slice(0, fragment) ?? false, interrupted]];
+      },
+      finish(footer) {
+        if (!consumedExit || !r.running || !r.output || footer.length > 4096) return deny();
+        const buf = r.output.buffer;
+        append(buf, (buf.rope.at(buf.rope.length - 1) === '\n' ? '' : '\n') + footer);
+        r.running = false; Ed.scheduleRender(); complete.resolve(exit!);
+      },
+    };
+    report = r; reports.set(source, r);
+  }
+  return source;
 };
+const frameOutputs = new WeakMap<EdFrameState, WeakRef<EdBuffer>>();
+D('%compilation-request', 'COMMAND', 'Prepare a compilation report request for this buffer.', ([command]: SchemeValue[]) => {
+  if (typeof command !== 'string') return signal('wrong-type-argument', 'Expected a compile command');
+  return request(command);
+});
+D('%compilation-repeat', 'STREAM', 'Repeat the issued command using its original directory handle.', ([s]: SchemeValue[]) => {
+  const r = reportOf(s); return request(r.command, undefined, s);
+});
+D('%compilation-info', 'STREAM', 'Command, quoted display directory and start time for the launched report.', ([s]: SchemeValue[]) => {
+  const r = reportOf(s);
+  if (!r.started || !r.pin) return signal('user-error', 'Compilation has not started');
+  return [r.command, JSON.stringify(abbr(r.pin.cwd.path).replace(/\/?$/, '/')), stamp(r.started)];
+});
+D('%compilation-install!', 'STREAM HEADER DISPLAY', 'Bind a launched stream to its own unmodified compilation output.', ([s, header, display]: SchemeValue[]) =>
+  typeof header === 'string' ? reportOf(s).install(s, header, display) : signal('wrong-type-argument', 'Expected a compilation header'));
+D('%compilation-read-in-background', 'STREAM', 'Run the page consumer on a background editor thread owned by STREAM.', ([s]: SchemeValue[]) => {
+  const r = reportOf(s);
+  if (!r.running) return signal('user-error', 'No compilation is running');
+  void Ed.callWithEditorIO(intern('compilation--read'), [s], 'background').catch(e => {
+    if (r.running) { Ed.viewStreams.release(s); Ed.reportError(e); }
+  });
+  return false;
+});
+D('%compilation-consume!', 'STREAM ROWS', 'Append an issued page and return its checked diagnostic labels and exit facts.', ([s, rows]: SchemeValue[]) => reportOf(s).consume(rows));
+D('%compilation-finish!', 'STREAM FOOTER', 'Finish the bound report after its exit row.', ([s, footer]: SchemeValue[]) => {
+  if (typeof footer !== 'string') return signal('wrong-type-argument', 'Expected a compilation footer');
+  reportOf(s).finish(footer); return false;
+});
+const location = D<SchemeProcedure>('%compilation-location', 'STREAM INDEX LIST', 'Read only the issued local target and resolve its original buffer, file revision and coordinates.', () =>
+  signal('cannot-block', 'Resolving a compilation diagnostic needs a suspending editor thread'));
+location.gen = function* ([s, i, current]) {
+  if (!L.S.canSuspendHere()) return location([s, i, current]) as SchemeValue;
+  const r = reportOf(s), p = typeof i === 'number' && Number.isSafeInteger(i) && r.places[i];
+  const t = p && r.targets.get(p[0]);
+  const stale = (): never => signal('user-error', 'Compilation diagnostic changed, missing or no longer local');
+  if (!p || !t || (!t.revision && !t.buffer)) return stale();
+  const frame = E.frame ?? E.implicit, window = E.sel, origin = cur(), pt = origin.pt, files = r.files;
+  const check = () => {
+    reportOf(s).route();
+    if (Ed.host.files !== files || diagnosticPath(p[0], files) !== t.path ||
+        (files ? stampOf(t.path) : Ed.Store.revision(t.path)) !== t.revision ||
+        cur() !== origin || E.sel !== window || origin.pt !== pt || E.mini || L.call('next-error--state', []) !== current) stale();
+    const b = E.buffers.find(b => b.file === t.path);
+    if ((t.buffer && (!b || t.buffer.deref() !== b || t.ver !== b.ver)) ||
+        (b && (b.shared || b.modified || b.restriction || b.excerpt || b.excerptList || b.directory || b.fileFormat?.binary ||
+          b.minibuf || (b.disk && b.disk.stamp !== t.revision))) || (window?.dedicated && window.buffer !== b)) stale();
+    return b;
+  };
+  let b = check();
+  if (!b) {
+    if (!t.revision) return stale();
+    let data: EdLocalFileSnapshot | EdDecodedFile | string | null;
+    if (files?.readForVisit) {
+      if (!t.referent) return stale();
+      L.S.threadState!.viewFrame = frame;
+      const actions = new Set<() => void>(); let stopped = false;
+      const stop = () => { stopped = true; for (const f of actions) f(); actions.clear(); };
+      r.readers.add(stop);
+      try {
+        const reading = files.readForVisit(t.path, f => { if (stopped) f(); else actions.add(f); }, undefined, undefined, { revision: t.referent });
+        const got = (yield new L.S.Block(reading, 'compilation diagnostic')) as EdLocalFileSnapshot | EdLocalMissingFileSnapshot | null;
+        actions.clear();
+        if (!got || !('rope' in got) || got.diskStamp !== t.revision || got.format.binary) return stale();
+        data = got;
+      } finally { r.readers.delete(stop); stop(); }
+    } else data = files?.readDisk ? files.readDisk(t.path) : Ed.Store.get(t.path);
+    if (data === null || (typeof data === 'object' && 'binary' in data && data.binary)) return stale();
+    b = check() ?? Ed.openLocalFile(t.path, false, () => data, false, undefined, true) ?? undefined;
+    if (!b || (typeof t.revision === 'string' && b.disk && b.disk.stamp !== t.revision)) return stale();
+    t.buffer = new WeakRef(b); t.ver = b.ver;
+    check();
+  }
+  return L.list(b, p[1], p[2] ?? false, p[4] ? intern(p[4]) : false);
+};
+D('%compilation-control-kind', '', 'Check the current output identity before dispatching a process control.', () => {
+  const b = cur(), kind = kindOf(b);
+  if (!kind && (b.compile || b.mode === COMPILATION.mode) &&
+      (frameOutputs.get(E.frame ?? E.implicit)?.deref() !== b || !reportBuffer(b)))
+    return signal('user-error', 'Not an owned compilation output buffer');
+  return !kind ? intern('compile') : kind === GREP_KIND ? intern('grep') : intern('shell');
+});
+D('%compilation-can-start', '', 'Refuse before prompting in a frame without a process route.', () => {
+  if (Ed.proc.replaying() || globalThis.EdCursors?.replaying()) return signal('process-error', Ed.proc.refusal()!);
+  needProc('compile'); return true;
+});
+D('%compilation-running?', '', 'Is this frame’s published compilation still running?', () => {
+  const b = frameOutputs.get(E.frame ?? E.implicit)?.deref();
+  return !!(b && liveReports.get(b)?.running);
+});
+D('%compilation-interrupt!', 'STREAM', 'Interrupt only this report’s live process group.', ([s]: SchemeValue[]) => {
+  if (!reportOf(s).interrupt('INT')) return signal('user-error', 'No compilation is running');
+  return false;
+});
+const liveReports = new WeakMap<EdBuffer, Report>();
 
-/* Run COMMAND (a shell line) in DIR (absent: the project of the current buffer, for a grep its directory) into
-   KIND's buffer, which is shown in another window. A run of the same kind still running is killed first. Gives
-   the run once its child has started: its exit is a promise. */
+/* Grep and async shell retain their own process ownership. Prepare an unpublished
+   candidate, then commit the replacement only when spawn has succeeded. */
 async function start(kind: Kind, command: string, dir?: string | null): Promise<EdCompilation> {
   if (typeof command !== 'string' || !command.trim()) signal('user-error', 'No command to run');
-  const where = dir === undefined ? directoryFor(cur(), kind === COMPILATION) : dir;
+  const where = dir === undefined ? directoryFor(cur(), false) : dir;
   /* Asked before the first wait, so that a replayed form is refused here (Ed.proc's gate, R16.15). */
   const env = await commandEnv(where);
-  /* From here to the spawn nothing waits. */
-  stop(kind, 'KILL');
-  const b = outputBuffer(kind.buffer);
-  editDone(b); delete b.grepRows; grepExcerpts.delete(b);
-  b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
+  const b = chooseOutput(kind.buffer);
   const header = !kind.header ? '' : `-*- mode: ${kind.word}; default-directory: ${JSON.stringify(where ? abbr(where).replace(/\/?$/, '/') : './')} -*-\n${kind.label} started at ${stamp(Date.now())}\n\n${command}\n`;
-  b.text = header; b.pt = 0; b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
-  ownedOutput.get(b)!.ver = b.ver;
-  b.compile = { command, dir: where };
   const rg = kind === GREP_KIND ? structuredGrep(command) : null;
   const grep: GrepStream | null = rg && { cmd: rg, rows: [], stamps: new Map(), hits: [], hitCount: 0, carry: '', err: '', nextLine: countLines(header), skipping: false, invalid: false, summary: false };
   const r: Run = { kind, buffer: b, proc: null, started: Date.now(), head: header.length, lines: 0, cut: false, pending: '', carry: '', timer: null, ended: false, parse: newParse(where, rg ? (p, line) => { const m = NOT_FOUND.exec(line); if (m) p.missing = m[1]; } : kind.read, kind === GREP_KIND && !rg && GREP_COLUMNS.test(command)), owner: `${kind.owner} ${++gens}`, grep };
-  let settle: (x: EdProcExit) => void;
-  const exit = new Promise<EdProcExit>(res => { settle = res; });
-  let p: EdProc;
-  try {
-    p = startChild(kind, command, where, env, rg, s => take(r, s), s => take(r, s, true));
-  } catch (e) {
-    append(b, `\n${kind.label} failed to start at ${stamp(Date.now())}: ${Ed.errorText(e)}\n`);
-    show(b);
-    throw e;
-  }
+  const p = startChild(kind, command, where, env, rg, s => take(r, s), s => take(r, s, true));
+  stop(kind, 'KILL');
+  publishOutput(kind.buffer, b);
+  editDone(b); delete b.grepRows; grepExcerpts.delete(b);
+  b.mode = kind.mode; b.readOnly = true; b.evilState = 'motion';
+  Ed.resetLocalText(b, new globalThis.Rope(header)); b.pt = 0; b.modified = false;
+  ownedOutput.get(b)!.ver = b.ver;
+  b.compile = { command, dir: where };
   r.proc = p; runs.set(kind, r); last.set(kind, { command, dir: where });
-  p.exit.then(x => { if (current(r)) { finish(r, x); runs.delete(kind); } settle(x); });
+  const exit = p.exit.then(x => { if (current(r)) { finish(r, x); runs.delete(kind); } return x; });
   p.closeStdin();
   /* The error list is this run's from now on, empty until its output names places. A refusal is reported, not
      thrown: the child runs and is watched, so the caller is told it started and sees the buffer. */
   if (kind.errors) try { L.call('next-error-set-list!', [L.list(), r.owner]); } catch (e) { Ed.reportError(e); }
-  if (kind === COMPILATION) L.set('compile-command', command);
   show(b);
   return { command, dir: where, buffer: b, exit, kill: (sig?: EdProcSignal) => (current(r) && !r.ended ? p.kill(sig || 'INT') : false) };
 }
@@ -814,9 +1092,12 @@ function show(b: EdBuffer) {
   Ed.scheduleRender();
 }
 
-/* KIND's command its buffer shows (else the last one) again, in its directory. */
+/* Repeat the authorized auxiliary run, not a mutable buffer's claimed command/cwd. */
 async function again(kind: Kind): Promise<EdCompilation> {
-  const b = cur(), at = (ownedOutput.get(b)?.name === kind.buffer ? b.compile : undefined) ?? last.get(kind);
+  const refusal = Ed.proc.refusal(); if (refusal) return signal('process-error', refusal);
+  const b = cur(), at = last.get(kind);
+  if (ownedOutput.get(b)?.name === kind.buffer && (outputBuffers.get(kind.buffer) !== b || !at || b.compile?.dir !== at.dir || b.compile?.command !== at.command))
+    return signal('user-error', 'The output buffer no longer identifies this run');
   if (!at) signal('user-error', kind === GREP_KIND ? 'No grep to run again: run grep first' : 'No compilation to run again: run compile first');
   return start(kind, at!.command, at!.dir);
 }
@@ -831,13 +1112,6 @@ async function confirmKill(kind: Kind) {
 /* No child where none can start: said before the command is read. */
 function needProc(what: string) { if (!Ed.proc.available()) signal('process-error', `No process here: ${what} runs commands in the desktop program (edwin, edwinclient)`); }
 
-CMD('compile', async () => {
-  needProc('compile');
-  const command = await Ed.readMini('Compile command: ', String(L.get('compile-command') || ''), null, { kind: 'compile' });
-  await confirmKill(COMPILATION);
-  return [command];
-}, 'COMMAND', 'Run the shell command COMMAND in the project (the nearest directory up with a .git or a .jj, else the buffer\'s) and show its output in *compilation* (SPC c c). recompile runs it again.',
-  async ([command]: SchemeValue[]) => { if (typeof command !== 'string') signal('wrong-type-argument', 'expected a string, got', command); await start(COMPILATION, command as string); return false; });
 CMD('grep', async () => {
   needProc('grep');
   const command = await Ed.readMini('Run grep (like this): ', String(L.get('grep-command') || ''), null, { kind: 'grep-command' });
@@ -845,16 +1119,20 @@ CMD('grep', async () => {
   return [command];
 }, 'COMMAND', 'Search the buffer\'s directory and show the results in *grep* (M-s g); M-g n visits them, g r runs it again. Only supported literal rg commands produce editable results.',
   async ([command]: SchemeValue[]) => { if (typeof command !== 'string') signal('wrong-type-argument', 'expected a string, got', command); await start(GREP_KIND, command as string); return false; });
-/* In *grep*, recompile and kill-compilation act on the grep, as in Emacs's grep-mode. */
-CMD('recompile', async () => { needProc('recompile'); await confirmKill(kindOf(cur())); return []; }, '', 'Run the last compile command again, in the same directory (g r in *compilation*); in *grep*, the grep.',
-  async () => { await again(kindOf(cur())); return false; });
-CMD('kill-compilation', '', '', 'Interrupt the running compilation (C-c C-k in *compilation*); in *grep*, the grep.', () => {
-  const kind = kindOf(cur()), r = runs.get(kind);
-  if (!r || r.ended || !r.proc || (ownedOutput.get(cur())?.name === kind.buffer && cur() !== r.buffer)) signal('user-error', `No ${kind.word} is running`);
+/* The structured grep and async-shell backends retain their own process ownership. */
+const auxiliaryKind = () => {
+  const kind = kindOf(cur());
+  if (!kind) return signal('user-error', 'Not a grep or async shell output');
+  return kind;
+};
+Ed.blockingEditorPrimitive('%output-confirm-restart', '', 'Confirm replacing this grep or shell process.', async () => { await confirmKill(auxiliaryKind()); return false; });
+Ed.blockingEditorPrimitive('%output-repeat!', '', 'Repeat this grep or shell run.', async () => { await again(auxiliaryKind()); return false; });
+D('%output-interrupt!', '', 'Interrupt this grep or shell run.', () => {
+  const kind = auxiliaryKind(), r = runs.get(kind);
+  if (!r || r.ended || !r.proc || cur() !== r.buffer) signal('user-error', `No ${kind.word} is running`);
   r!.proc!.kill('INT');
   return false;
 });
-CMD('compilation-mode', '', '', 'Switch the current buffer to Compilation mode.', () => Ed.switchMajorMode(cur(), 'compilation-mode'));
 CMD('grep-mode', '', '', 'Switch the current buffer to Grep mode.', () => Ed.switchMajorMode(cur(), 'grep-mode'));
 /* grep-mode's own keys, outside Evil and in Emacs state (scm/emacs.scm binds C-c C-p there). */
 L.set('grep-mode-map', new Ed.Keymap('grep-mode-map'));
@@ -1370,7 +1648,20 @@ CMD('evil-ex-shell-command', async () => {
   });
 L.put(intern('evil-ex-shell-command'), 'evil-repeat', intern('abort'));
 
-Ed.compile = { start: (command, dir) => start(COMPILATION, command, dir), recompile: () => again(COMPILATION), running: () => running(COMPILATION),
+/* Noninteractive native callers use the same Scheme consumer and checked publication. */
+async function compiled(spec: SchemeValue[]) {
+  const refused = Ed.proc.refusal();
+  if (refused) return signal('process-error', refused);
+  const frame = E.frame ?? E.implicit;
+  const s = await Ed.callWithEditorIO(intern('compilation--start'), [spec]);
+  return Ed.withCommandFrame(frame, () => reportOf(s).api!);
+}
+Ed.compile = { start: (command, dir) => compiled(request(command, dir)),
+  recompile: async () => {
+    const refused = Ed.proc.refusal(); if (refused) return signal('process-error', refused);
+    return compiled(L.call('compilation--repeat-request', []) as SchemeValue[]);
+  },
+  running: () => !!L.call('%compilation-running?', []),
   grep: (command, dir) => start(GREP_KIND, command, dir), regrep: () => again(GREP_KIND), grepping: () => running(GREP_KIND),
   errors: (text: string, dir: string | null) => scan(newParse(dir), text, false, true), directory: b => directoryFor(b, false) };
 })();

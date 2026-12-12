@@ -2,13 +2,31 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, E = Ed.E, L = globalThis.L;
-const { D, CMD, intern, signal } = L;
+const { D, intern, signal } = L;
 const HISTORY_MS = 60_000, HISTORY_LIMIT = 32, OUTPUT_LIMIT = 64 << 10;
 const running = new Map<number, EdJob<unknown> & { workFinished?: Promise<void> }>(), finished: EdJob<unknown>[] = [];
-// A public cursor must not reveal private work through skipped slots or page counts.
-const visibleRunning = new Set<EdJob<unknown>>();
+// Ordered indexes allow a page to restart at a surviving job after a catalogue change.
+// The private running registry is never used as a report cursor.
+class Listed {
+  head?: EdJob<unknown>;
+  tail?: EdJob<unknown>;
+  readonly links = new Map<number, { job: EdJob<unknown>; before?: EdJob<unknown>; after?: EdJob<unknown> }>();
+  add(job: EdJob<unknown>) {
+    if (this.tail) this.links.get(this.tail.id)!.after = job;
+    else this.head = job;
+    this.links.set(job.id, { job, before: this.tail });
+    this.tail = job;
+  }
+  delete(job: EdJob<unknown>) {
+    const { before, after } = this.links.get(job.id)!;
+    if (before) this.links.get(before.id)!.after = after; else this.head = after;
+    if (after) this.links.get(after.id)!.before = before; else this.tail = before;
+    this.links.delete(job.id);
+  }
+}
+const visibleRunning = new Listed(), visibleMirrors = new Listed();
 const listeners = new Set<() => void>(), cleaning = new Set<Promise<void>>();
-const mirrored = new Map<number, RemoteJob>();
+const mirrors = new WeakMap<EdJobPeer, Map<number, RemoteJob>>();
 const announced = new WeakSet<object>();
 let lastID = 0, jobsRevision = 0, closing: Promise<void> | null = null;
 let expiry: (number & { unref?: () => void }) | undefined, expiryAt = Infinity;
@@ -203,15 +221,17 @@ class RemoteJob implements EdJob<undefined> {
     const o = this.row.owner;
     return typeof o === 'object' && o ? this.peer.buffer(o.buffer) ?? null : o;
   }
-  get ownerLabel() {
-    const o = this.row.owner;
-    return typeof o === 'string' ? `project ${o} on edwind` : o ? `buffer ${o.name} on edwind` : 'edwind';
-  }
   get reportOwner() { return reportOwner(this.row.owner); }
   get placeholder(): EdJobPlaceholder | undefined {
     const p = this.row.placeholder, buffer = p && this.peer.buffer(p.buffer);
     if (!p || !buffer) return undefined;
     return { buffer, position: () => buffer.sver === p.ver && !buffer.inflight && !buffer.queue?.length ? p.pos : -1 };
+  }
+  corresponds(row: EdJobWire) {
+    const old = this.row, a = old.owner, b = row.owner;
+    return old.name === row.name && old.kind === row.kind && old.foreground === row.foreground &&
+      (old.state === 'running' || old.state === row.state) &&
+      (a === b || (a !== null && b !== null && typeof a === 'object' && typeof b === 'object' && a.buffer === b.buffer));
   }
   update(row: EdJobWire) {
     this.row = row;
@@ -224,47 +244,58 @@ class RemoteJob implements EdJob<undefined> {
     }
   }
   detach() { if (this.state === 'running') this.update({ ...this.row, state: 'cancelled', elapsed: performance.now() - this.startedAt }); }
+  private check() {
+    if (mirrors.get(this.peer)?.get(this.row.id) !== this) return signal('user-error', 'This edwind job is no longer available');
+  }
   cancel() {
-    if (this.state !== 'running') return;
-    void this.peer.request('cancel', this.row.id).catch(Ed.reportError);
+    this.check();
+    if (this.state === 'running') void this.peer.request('cancel', this.row.id).catch(Ed.reportError);
   }
   async readOutput() {
+    this.check();
     const output = await this.peer.request('output', this.row.id);
-    return typeof output === 'string' ? output : '';
+    this.check();
+    return typeof output === 'string' ? output.slice(-OUTPUT_LIMIT) : '';
   }
   __print() { return `#<job ${this.id} ${this.state} edwind>`; }
 }
 
 const validWire = (row: EdJobWire) => Number.isSafeInteger(row.id) && typeof row.name === 'string' && Number.isFinite(row.elapsed);
 function syncPeer(rows: readonly EdJobWire[], peer: EdJobPeer, retired: readonly EdJobWire[] = []) {
-  if (!rows.length && !mirrored.size) return;
+  let mirrored = mirrors.get(peer);
+  if (!mirrored) {
+    if (!rows.length) return;
+    mirrors.set(peer, mirrored = new Map());
+  }
   const visible = new Set<number>();
   for (const row of rows) {
     if (!validWire(row)) continue;
     visible.add(row.id);
     const view = mirrored.get(row.id);
-    if (view) view.update(row);
-    else mirrored.set(row.id, new RemoteJob(row, peer));
+    if (view?.corresponds(row)) view.update(row);
+    else {
+      if (view) { view.detach(); visibleMirrors.delete(view); }
+      const next = new RemoteJob(row, peer);
+      mirrored.set(row.id, next); visibleMirrors.add(next);
+    }
   }
   for (const row of retired) {
     if (row.state === 'running' || !validWire(row) || visible.has(row.id)) continue;
-    mirrored.get(row.id)?.update(row);
+    const view = mirrored.get(row.id);
+    if (view?.corresponds(row)) view.update(row);
   }
   // The wire snapshot is capped. Omission alone cannot settle an active handle.
   for (const [id, view] of mirrored) {
-    if (view.state !== 'running' && !visible.has(id)) mirrored.delete(id);
+    if (view.state !== 'running' && !visible.has(id)) { mirrored.delete(id); visibleMirrors.delete(view); }
   }
   publish();
 }
 function disconnectPeer(peer: EdJobPeer) {
-  let changed = false;
-  for (const [id, view] of mirrored) {
-    if (view.peer !== peer) continue;
-    view.detach();
-    mirrored.delete(id);
-    changed = true;
-  }
-  if (changed) publish();
+  const mirrored = mirrors.get(peer);
+  if (!mirrored) return;
+  mirrors.delete(peer);
+  for (const view of mirrored.values()) { view.detach(); visibleMirrors.delete(view); }
+  if (mirrored.size) publish();
 }
 
 const jobs: EdJobs = {
@@ -276,7 +307,12 @@ const jobs: EdJobs = {
     else { job.launch(work); if (job.listed) publish(); }
     return job;
   },
-  list() { return Array.from(candidates()); },
+  list(limit = Infinity) {
+    const result: EdJob<unknown>[] = [];
+    for (let j = firstJob(); j && result.length < limit; j = nextJob(j)) result.push(j);
+    return result;
+  },
+  listed: listedJob,
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   wait<T>(job: EdJob<T>) {
     const value = job.promise.catch(e => {
@@ -329,37 +365,65 @@ const reportLabel = (s: string) => singleLine(s.slice(0, 96).replace(/[\uD800-\u
 function reportOwner(o: EdJobOwner | EdJobWire['owner']) {
   return typeof o === 'string' ? ['project', reportLabel(o)] : o ? ['buffer', reportLabel(o.name)] : ['editor', false];
 }
-function* candidates() {
-  yield* visibleRunning;
-  yield* mirrored.values();
-  for (let i = finished.length - 1; i >= 0; i--) yield finished[i];
+function firstJob() { return visibleRunning.head ?? visibleMirrors.head ?? finished.at(-1); }
+function listedJob(id: number) {
+  return visibleRunning.links.get(id)?.job ?? visibleMirrors.links.get(id)?.job ?? finished.find(j => j.id === id);
+}
+function nextJob(j: EdJob<unknown>) {
+  const a = visibleRunning.links.get(j.id);
+  if (a) return a.after ?? visibleMirrors.head ?? finished.at(-1);
+  const b = visibleMirrors.links.get(j.id);
+  if (b) return b.after ?? finished.at(-1);
+  return finished[finished.indexOf(j) - 1]; // at most HISTORY_LIMIT entries
+}
+const frame = () => E.frame ?? E.implicit;
+class JobsSource implements EdViewSource {
+  readonly revision = jobsRevision;
+  readonly now = performance.now();
+  receipts?: WeakMap<EdViewRow, EdJob<unknown>>;
+  readonly owner: EdViewOwner;
+  readonly origin = E.current;
+  readonly window = E.sel;
+  readonly tab = frame().tab;
+  readonly prior = currentReport();
+  readonly version = this.prior?.version;
+  private next?: EdJob<unknown>;
+  constructor(owner: EdViewOwner, anchor?: number) {
+    this.owner = owner;
+    this.next = (anchor && listedJob(anchor)) || firstJob();
+  }
+  valid() { return jobsRevision === this.revision; }
+  async read(limit: number, ms: number) {
+    const end = performance.now() + ms, rows: EdViewRow[] = [];
+    for (let i = 0; this.next && i < limit && rows.length < 16; i++) {
+      const j = this.next; this.next = nextJob(j);
+      if (!(this.owner instanceof Ed.Buffer) || j.owner === this.owner) {
+        const p = j.progress, remote = j instanceof RemoteJob;
+        const row: EdViewRow = [j.id, this.revision, [reportLabel(j.name), j.state, j.kind, remote ? j.reportOwner : reportOwner(j.owner),
+          remote, j.foreground, Math.round((j.finishedAt ?? this.now) - j.startedAt),
+          p ? [p.fraction ?? false, p.count ?? false, p.total ?? false, p.message ? reportLabel(p.message) : false] : false]];
+        this.receipts?.set(row, j); rows.push(row);
+      }
+      if (performance.now() >= end) break;
+    }
+    return { rows, done: !this.next };
+  }
+  token?: SchemeValue;
+  close() {
+    this.next = undefined;
+    if (this.prior && this.token && this.prior.reading === this.token) {
+      this.prior.reading = undefined;
+      if (this.prior.dirty) wake(this.prior);
+    }
+  }
 }
 Ed.jobsView = (spec, owner) => {
-  if (spec.length !== 1 || spec[0] !== intern('jobs')) return signal('user-error', 'Expected #(jobs)');
-  const buffer = owner instanceof Ed.Buffer ? owner : null;
-  if (buffer ? buffer !== E.current : owner !== (E.frame || E.implicit)) return signal('user-error', 'Expected current buffer or selected frame');
-  const revision = jobsRevision, now = performance.now(), it = candidates();
-  return {
-    valid: () => jobsRevision === revision,
-    async read(limit, ms) {
-      const end = performance.now() + ms, rows: EdViewRow[] = [];
-      // 16 bounded labels/owner/progress tuples stay inside the byte cap even for wide text.
-      for (let i = 0; i < limit && rows.length < 16; i++) {
-        const n = it.next();
-        if (n.done) return { rows, done: true };
-        const j = n.value;
-        if (!buffer || j.owner === buffer) {
-          const p = j.progress, remote = j instanceof RemoteJob;
-          rows.push([j.id, revision, [reportLabel(j.name), j.state, j.kind, remote ? j.reportOwner : reportOwner(j.owner),
-            remote, j.foreground, Math.round((j.finishedAt ?? now) - j.startedAt),
-            p ? [p.fraction ?? false, p.count ?? false, p.total ?? false, p.message ? reportLabel(p.message) : false] : false]]);
-        }
-        if (performance.now() >= end) break;
-      }
-      return { rows, done: false };
-    },
-    close() { it.return(undefined); },
-  };
+  const anchor = spec[1];
+  if (spec[0] !== intern('jobs') || spec.length > 2 || (spec.length === 2 &&
+      (owner instanceof Ed.Buffer || anchor !== false && (typeof anchor !== 'number' || !Number.isSafeInteger(anchor) || anchor < 1))))
+    return signal('user-error', 'Expected #(jobs) or a frame jobs page anchor');
+  if (owner instanceof Ed.Buffer ? owner !== E.current : owner !== frame()) return signal('user-error', 'Expected current buffer or selected frame');
+  return new JobsSource(owner, typeof anchor === 'number' ? anchor : undefined);
 };
 
 /* A Scheme job is a cancellable worker future with the editor lifetime and progress policy above. */
@@ -390,89 +454,191 @@ D('job-output', 'JOB', 'JOB’s captured output. On a connected frame this may f
 });
 D('background-jobs', '', 'List the active and recently finished editor jobs.', () => L.listOf([...jobs.list()]));
 
-/* The jobs buffer preserves the job under point, even if rows above it disappear. */
-const MODE = 'jobs-mode', LIST = '*Jobs*';
-let jobBuffer: EdBuffer | null = null, rows: EdJob<unknown>[] = [], rendered = '';
-let tick: number | undefined, queued = false;
-const elapsed = (ms: number) => ms < 60_000 ? (ms / 1000).toFixed(1) + 's' : Math.floor(ms / 60_000) + 'm';
-function progressText(p: EdJobProgress | null) {
-  if (!p) return '';
-  const value = p.count !== undefined ? `${p.count}${p.total === undefined ? '' : '/' + p.total}`
-    : p.fraction !== undefined ? Math.round(p.fraction * 100) + '%' : '';
-  return [value, p.message].filter(Boolean).join(' ');
+/* Publication, not the public row id (or a writable buffer local), binds a
+   displayed line to its job. A copied buffer or another frame cannot act on it. */
+interface Report {
+  frame: EdFrameState; buffer: EdBuffer; version: number; revision: number;
+  slots: EdJob<unknown>[]; queued?: boolean; dirty?: boolean; elapsed?: boolean; timer?: number; reading?: SchemeValue;
 }
-function ownerText(owner: EdJobOwner) {
-  return owner === null ? 'editor' : typeof owner === 'string' ? `project ${owner}` : `buffer ${owner.name}`;
+const reports = new WeakMap<EdFrameState, WeakRef<Report>>();
+const byBuffer = new WeakMap<EdBuffer, Report>();
+const watching = new Set<WeakRef<Report>>();
+function currentReport() {
+  const r = reports.get(frame())?.deref();
+  return r && Ed.bufferLive(r.buffer) ? r : undefined;
 }
-function refresh(force = false) {
-  clearTimeout(tick); tick = undefined;
-  const b = jobBuffer;
-  if (!b || !E.buffers.includes(b)) return;
-  const windows = E.frames.flatMap(f => Ed.leaves(Ed.displayRoot(f))).filter(w => w.buffer === b);
-  if (!force && !windows.length) return;
-  const now = performance.now(), fresh = jobs.list();
-  const text = 'Jobs — c cancel, RET show output, q close\n\n' + fresh.map(job =>
-    `${job.id}  ${singleLine(job.name)}  [${singleLine(job instanceof RemoteJob ? job.ownerLabel : ownerText(job.owner))}]  ${job.state}  ${elapsed((job.finishedAt ?? now) - job.startedAt)}  ${progressText(job.progress)}`.trimEnd()
-  ).join('\n') + '\n';
-  if (text !== rendered || b.text !== text) {
-    const marks = [b.pt, ...windows.map(w => w.pt)].map(p => { const n = Ed.lineNoB(b, p); return { n, id: rows[n - 3]?.id }; });
-    b.text = text; b.modified = false;
-    Ed.clearUndo(b); Ed.clearEditLog(b);
-    const positions = marks.map(({ n, id }) => {
-      const i = id === undefined ? -1 : fresh.findIndex(j => j.id === id);
-      return Ed.lineStartB(b, i < 0 ? Math.min(n, Ed.lineCountB(b)) : i + 3);
-    });
-    b.pt = positions[0];
-    windows.forEach((w, i) => { w.pt = positions[i + 1]; });
-    rendered = text;
-    Ed.scheduleRender();
-  }
-  rows = [...fresh];
-  if (windows.length && fresh.some(job => job.state === 'running')) tick = setTimeout(refresh, 1000);
+function privateBuffer(b: EdBuffer) {
+  return Ed.bufferLive(b) && !b.file && !b.shared && !b.excerpt && !b.excerptList && !b.restriction;
 }
-jobs.subscribe(() => {
-  if (!jobBuffer || queued) return;
-  queued = true;
-  void Promise.resolve().then(() => { queued = false; refresh(); });
-});
-function atPoint() {
-  if (E.current !== jobBuffer || !jobBuffer) return signal('user-error', 'Not in the jobs buffer');
-  const job = rows[Ed.lineNoB(jobBuffer, jobBuffer.pt) - 3];
-  if (!job) return signal('user-error', 'No job at point');
-  return job;
-}
-CMD('list-jobs', '', '', 'Show running and recently finished background jobs.', () => {
-  const b = Ed.getBufferCreate(LIST);
-  if (jobBuffer !== b) { jobBuffer = b; rows = []; rendered = ''; b.mode = MODE; b.evilState = 'motion'; b.readOnly = true; }
-  Ed.setWindowBuffer(b);
-  refresh(true);
-  if (b.pt === 0 && rows.length) b.pt = Ed.lineStartB(b, 3);
+function newBuffer(name: string) {
+  let label = name, n = 1;
+  while (Ed.getBuffer(label)) label = `${name}<${++n}>`;
+  const b = Ed.getBufferCreate(label);
+  if (b.ver || !privateBuffer(b)) return signal('user-error', 'The report buffer was repurposed during creation');
   return b;
+}
+function checked(r: Report | undefined): Report {
+  if (!r || r !== currentReport() || !privateBuffer(r.buffer) || r.buffer.mode !== 'jobs-mode' ||
+      r.buffer.ver !== r.version || !r.buffer.readOnly) return signal('user-error', 'Not the unchanged jobs report of this frame');
+  return r;
+}
+function writeText(b: EdBuffer, text: string) {
+  if (b.text === text) return;
+  const saved = E.inhibitModHooks;
+  E.inhibitModHooks = true;
+  try { b.text = text; } finally { E.inhibitModHooks = saved; }
+  b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b); Ed.scheduleRender();
+}
+D('%jobs-report', '', 'Return this frame’s published buffer, if live.', () => currentReport()?.buffer ?? false);
+D('%jobs-check!', '', 'Check the selected window and report before an explicit command.', () => {
+  const r = checked(currentReport());
+  if (r.buffer !== E.current || E.sel?.buffer !== E.current) return signal('user-error', 'Not in this jobs report');
+  return r.buffer;
 });
-CMD('jobs-cancel-at-point', '', '', 'Cancel the job on this line.', () => {
-  const job = atPoint();
-  if (job.committing) Ed.message('Commit already authorized; waiting for the outcome');
-  else job.cancel();
-  refresh(true);
+D('%jobs-current?', 'BUFFER', 'Is this the unchanged report of the current catalogue?', ([b]: SchemeValue[]) => {
+  const r = currentReport();
+  return !!r && b === r.buffer && r.revision === jobsRevision && r.version === r.buffer.ver;
+});
+D('%jobs-bind-stream!', 'STREAM', 'Begin staging new rows for this frame’s jobs report and tie its lifetime to the report.', ([s]: SchemeValue[]) => {
+  const src = Ed.viewStreams.check(s);
+  if (!(src instanceof JobsSource) || src.owner !== frame() || src.prior !== currentReport()) return signal('user-error', 'Expected a frame jobs stream');
+  if (src.prior) {
+    const r = checked(src.prior);
+    Ed.viewStreams.tie(s, r.buffer);
+    const old = r.reading;
+    r.reading = src.token = s;
+    if (old && old !== s) Ed.viewStreams.release(old);
+  }
+  src.receipts = new WeakMap();
   return false;
 });
-CMD('jobs-show-output', '', '', 'Show the output, error or textual result of the job on this line.', () => {
-  const j = atPoint(), b = Ed.getBufferCreate(`*Job ${j.id}*`);
-  const fill = (text: string) => {
-    b.text = `${singleLine(j.name)} (${j.state})\n\n${text}${j.error ? (text ? '\n\n' : '') + errorText(j.error) : ''}`;
-    b.modified = false; Ed.clearUndo(b); Ed.clearEditLog(b);
-  };
-  fill(j.output || (typeof j.result === 'string' ? j.result : ''));
-  if (j instanceof RemoteJob) void j.readOutput().then(text => {
-    if (E.buffers.includes(b)) { fill(text); Ed.scheduleRender(); }
-  }, Ed.reportError);
-  b.pt = 0; b.mode = 'special-mode'; b.evilState = 'motion'; b.readOnly = true;
-  Ed.setWindowBuffer(b);
+D('%jobs-listed?', 'STREAM ID', 'Whether the public anchor still exists in this frame jobs snapshot.', ([s, id]: SchemeValue[]) => {
+  const src = Ed.viewStreams.check(s);
+  return src instanceof JobsSource && src.owner === frame() && typeof id === 'number' && !!listedJob(id);
+});
+D('%jobs-publish!', 'STREAM ROWS HEADER LINES SHOW?', 'Install one bounded, checked page with its immutable line identities.', ([s, rows, header, lines, show]: SchemeValue[]) => {
+  const src = Ed.viewStreams.check(s);
+  if (!(src instanceof JobsSource) || !src.receipts || src.owner !== frame() || src.prior !== currentReport() || src.version !== src.prior?.version)
+    return signal('user-error', 'Jobs report changed while reading');
+  if (show ? E.current !== src.origin || E.sel !== src.window || frame().tab !== src.tab :
+      !src.prior || !Ed.windowList().some(w => w.buffer === src.prior!.buffer)) return signal('user-error', 'Jobs report window changed');
+  if (show && E.sel?.dedicated && E.sel.buffer !== src.prior?.buffer) return signal('dedicated-window', 'Cannot rebind a dedicated window');
+  if (!Array.isArray(rows) || rows.length > 16 || !Array.isArray(lines) || rows.length !== lines.length ||
+      [header, ...lines].some(x => typeof x !== 'string' || x.length > 1024 || /[\r\n]/.test(x)))
+    return signal('user-error', 'Expected one bounded jobs line per row');
+  const slots = rows.map(row => {
+    if (!Array.isArray(row)) return signal('user-error', 'Not an issued job row');
+    const j = src.receipts!.get(row as EdViewRow);
+    if (!j || row[0] !== j.id || row[1] !== src.revision) return signal('user-error', 'Not an issued job row');
+    return j;
+  });
+  const r: Report = src.prior ? checked(src.prior) : { frame: frame(), buffer: newBuffer('*Jobs*'), version: 0, revision: 0, slots: [] };
+  if (!src.valid()) return signal('stale-view-stream', 'Jobs changed while publishing');
+  writeText(r.buffer, `${header}\n\n${lines.join('\n')}${lines.length ? '\n' : ''}`);
+  if (!src.prior) { r.buffer.mode = 'jobs-mode'; r.buffer.evilState = 'motion'; r.buffer.readOnly = true; }
+  // Elapsed/progress updates leave a pending explicit read attached to the
+  // same selection. A different page, tampered report or retired job does not.
+  if (slots.length !== r.slots.length || slots.some((j, i) => j !== r.slots[i])) r.slots = slots;
+  r.version = r.buffer.ver; r.revision = src.revision;
+  if (!src.prior) {
+    const ref = new WeakRef(r);
+    reports.set(frame(), ref); byBuffer.set(r.buffer, r); watching.add(ref);
+  }
+  return r.buffer;
+});
+function liveReport(r: Report) { return Ed.bufferLive(r.buffer) && (r.frame === E.implicit || Ed.frameLive(r.frame)); }
+function wake(r: Report, elapsed = false) {
+  if (!liveReport(r)) return;
+  r.dirty = true; r.elapsed ||= elapsed;
+  if (r.queued || r.reading) return;
+  r.queued = true;
+  void Promise.resolve().then(async () => {
+    if (r.reading) return;
+    r.dirty = false;
+    if (!liveReport(r) || r.version !== r.buffer.ver) return;
+    const tick = !!r.elapsed; r.elapsed = false;
+    await Ed.withCommandFrame(r.frame, () => Ed.callWithEditorIO(intern('jobs--changed'), [r.buffer, tick], 'background'));
+  }).catch(e => {
+    if (liveReport(r)) Ed.withCommandFrame(r.frame, () => Ed.reportError(e));
+  }).finally(() => {
+    r.queued = false;
+    if (r.dirty && !r.reading) wake(r);
+  });
+}
+jobs.subscribe(() => {
+  for (const ref of watching) {
+    const r = ref.deref();
+    if (!r || !liveReport(r)) watching.delete(ref); else wake(r);
+  }
+});
+D('%jobs-wake!', 'BUFFER', 'Deliver a coalesced catalogue or timer notification to its original frame.', ([b]: SchemeValue[]) => {
+  const r = b instanceof Ed.Buffer && byBuffer.get(b);
+  if (r) wake(r);
+  return false;
+});
+D('%jobs-alarm!', 'BUFFER SECONDS', 'Replace the report’s elapsed-time wakeup; #f disarms it.', ([b, seconds]: SchemeValue[]) => {
+  const r = checked(currentReport());
+  if (r.buffer !== b || seconds !== false && (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60))
+    return signal('user-error', 'Expected the jobs report and a bounded timer interval');
+  clearTimeout(r.timer);
+  r.timer = seconds === false ? undefined : setTimeout(() => wake(r, true), (seconds as number) * 1000);
+  return false;
+});
+class Selection {
+  readonly report = checked(currentReport());
+  readonly window = E.sel;
+  readonly slots = this.report.slots;
+  readonly tab = frame().tab;
+  readonly job: EdJob<unknown>;
+  readonly state: EdJobState;
+  constructor() {
+    const b = this.report.buffer;
+    if (E.current !== b || E.sel?.buffer !== b) signal('user-error', 'Not in this jobs report');
+    this.job = this.slots[Ed.lineNoB(b, b.pt) - 3];
+    if (!this.job) signal('user-error', 'No job at point');
+    this.state = this.job.state;
+    this.check();
+  }
+  check() {
+    const r = checked(this.report), b = r.buffer;
+    if (r.slots !== this.slots || frame().tab !== this.tab || E.sel !== this.window || E.current !== b ||
+        this.job.state !== this.state || this.job !== r.slots[Ed.lineNoB(b, b.pt) - 3] || listedJob(this.job.id) !== this.job)
+      return signal('user-error', 'No current job at point');
+    return this.job;
+  }
+  __print() { return '#<selected-job-row>'; }
+}
+D('%jobs-selection', '', 'Pin the genuine line at point for an explicit jobs command.', () => new Selection());
+function selection(pin: SchemeValue) {
+  if (!(pin instanceof Selection)) return signal('user-error', 'Expected an explicit jobs selection');
+  return pin.check();
+}
+D('%jobs-cancel!', 'SELECTION', 'Cancel the still-selected job, unless it has committed.', ([pin]: SchemeValue[]) => {
+  const j = selection(pin);
+  if (j.committing) return false;
+  j.cancel(); return true;
+});
+Ed.blockingEditorPrimitive('%jobs-output', 'SELECTION', 'Fetch only the bounded output of the still-selected job.', async ([pin]) => {
+  const j = selection(pin), owner = frame();
+  L.S.threadState!.viewFrame = owner;
+  const text = j instanceof RemoteJob ? await j.readOutput() : j.output || (typeof j.result === 'string' ? j.result.slice(-OUTPUT_LIMIT) : '');
+  Ed.withCommandFrame(owner, () => selection(pin));
+  return [reportLabel(j.name), j.state, text, j.error ? errorText(j.error).slice(0, OUTPUT_LIMIT) : false];
+});
+const outputs = new WeakMap<EdJob<unknown>, WeakMap<EdFrameState, { b: EdBuffer; ver: number }>>();
+D('%jobs-output-publish!', 'SELECTION TEXT', 'Publish to the private output buffer only while the original line is still selected.', ([pin, text]: SchemeValue[]) => {
+  const j = selection(pin);
+  if (typeof text !== 'string' || text.length > 2 * OUTPUT_LIMIT + 256) return signal('user-error', 'Job output too long');
+  let pages = outputs.get(j);
+  if (!pages) outputs.set(j, pages = new WeakMap());
+  const old = pages.get(frame());
+  if (E.sel?.dedicated) return signal('dedicated-window', 'Cannot rebind a dedicated window');
+  const b = old && Ed.bufferLive(old.b) ? old.b : newBuffer(`*Job ${j.id}*`);
+  if (!privateBuffer(b) || old?.b === b && (old.ver !== b.ver || !b.readOnly || b.mode !== 'special-mode'))
+    return signal('user-error', 'The job output buffer changed');
+  selection(pin);
+  writeText(b, text); b.readOnly = true; b.mode = 'special-mode'; b.evilState = 'motion'; b.pt = 0;
+  pages.set(frame(), { b, ver: b.ver });
   return b;
 });
-CMD('jobs-quit', '', '', 'Close the jobs list.', () => L.call('kill-buffer', [E.current]));
-const map = new Ed.Keymap(MODE + '-map');
-Ed.modeParents.set(MODE, 'special-mode'); Ed.MODE_NAMES[MODE] = 'Jobs';
-L.set(MODE + '-map', map); E.aux.set(MODE + ':motion', map); E.aux.set(MODE + ':normal', map);
-for (const [key, cmd] of [['c', 'jobs-cancel-at-point'], ['RET', 'jobs-show-output'], ['q', 'jobs-quit']]) Ed.defineKey(map, key, intern(cmd));
 })();

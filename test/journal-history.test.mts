@@ -213,13 +213,14 @@ test('100k retained journal batches support random and time seeks across compact
         Ed.selectWindow(inputWindow);
         return false;
       });
+      Ed.feedKey('<cmd:buffer-history>'); await Ed.whenIdle();
       const focusStart = performance.now();
-      for (const key of ['<cmd:buffer-history>', '<cmd:history-test-focus-input>', 'i', '!', 'ESC']) Ed.feedKey(key);
+      for (const key of ['<cmd:history-view-latest>', '<cmd:history-test-focus-input>', 'i', '!', 'ESC']) Ed.feedKey(key);
       await Ed.whenIdle();
       assert.ok(loading, 'the next command ran before the real journal reply');
       assert.equal(input.text, '!');
       assert.equal(source.text, body(latest));
-      t.diagnostic(`At 100k batches, open journal and type in another window: ${(performance.now() - focusStart).toFixed(1)} ms to command idle`);
+      t.diagnostic(`At 100k batches, refresh journal and type in another window: ${(performance.now() - focusStart).toFixed(1)} ms to command idle`);
     } finally { sync.shutdown(); }
     const checkVersion = async (version: number) => {
       const p = await inspect(c, BUF, { version });

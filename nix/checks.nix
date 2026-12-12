@@ -144,6 +144,7 @@ in
   edwin-history = suite "history" [
     "undo-tree.test.mts"
     "history-view.test.mts"
+    "history-report.test.mts"
     "report-streams.test.mts"
     "journal-history.test.mts"
     "history-compaction-review.test.mts"
@@ -234,7 +235,7 @@ in
 
   # The worker pool's Node host (E2): jobs on worker_threads, the main-thread fallback, cancellation.
   edwin-pool = suite "pool" [ "pool.test.mts" ];
-  edwin-jobs = suite "jobs" [ "jobs.test.mts" ];
+  edwin-jobs = suite "jobs" [ "jobs.test.mts" "jobs-report.test.mts" ];
 
   # The OT properties (R16.1–R16.4): fast-check over random sessions, plus the undo properties and the
   # wire checks (R7.7, R7.8, R7.14, R6.16, R6.17). OT_RUNS raises the run count; the check uses the default.
@@ -432,7 +433,7 @@ in
   # kill-compilation, the line cap, and no compilation in a web frame, with no host.proc or while the image replays;
   # the error places in each tool's log (test/fixtures/compile) fed to next-error as they come, and linear parse work;
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
-  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" ];
+  edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" ];
 
   # Editing *grep* (src/compile.ts, grep-edit-mode) with a real rg over a throwaway tree: changed rows of three
   # files written back, a file changed since the search refused with nothing of it written, a drifted line, a

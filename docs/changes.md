@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `compile` and `recompile` leave the previous run and its diagnostics in
+  place if the new build cannot start. A rerun uses the original project's
+  directory; replacing that directory is not permission to run in its replacement.
+  `M-g n` and `M-g p` keep a separate error list and position in each frame.
+- `list-jobs` shows 16 jobs at a time. Use `]` and `[` to turn the page,
+  `g` to refresh, `RET` for the selected job's output and `c` to cancel it.
+  Opening the report does not fetch job output.
+- Undo-tree navigation reads one page of nodes at a time. `buffer-history`
+  still previews a single retained version; closing the view cancels a
+  pending inspection without touching the source or a sibling frame's report.
+  Update edwind as well as the frame for cancellable journal reads; browsing
+  the session undo tree does not need the new daemon capability.
+
 ## 0.10.0
 
 - **Page through language-server references.** `g r` and `M-?` show one

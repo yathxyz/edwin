@@ -343,7 +343,7 @@ Ed.onFrameEvent(({ type, frame: f }) => {
   }
 });
 
-async function open(inputs: SideDiffInput[], options: { focus?: number } = {}, conflict?: Session['conflict']) {
+async function open(inputs: SideDiffInput[], options: { focus?: number; validate?: () => void } = {}, conflict?: Session['conflict']) {
   const f = frame(), tab = f.tab;
   const focus = options.focus ?? 0;
   if ((inputs.length !== 2 && inputs.length !== 3) || !Number.isInteger(focus) || focus < 0 || focus >= inputs.length) return fail('Expected two or three comparison panes');
@@ -373,6 +373,7 @@ async function open(inputs: SideDiffInput[], options: { focus?: number } = {}, c
     requireSingleCursor(f.sel);
     if (!buffers.every(b => E.buffers.includes(b))) fail('Cannot compare a killed buffer');
     if (s.error || !s.projection || !fresh(s)) fail(s.error || 'A buffer changed while opening the comparison');
+    options.validate?.(); // The caller's source/selection must still authorize this tab.
     for (const [i, b] of buffers.entries()) {
       panes.set(windows[i], { session: s, column: i });
       let seen = watches.get(b);

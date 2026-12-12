@@ -1572,11 +1572,12 @@ interface EdRetainedVersion {
 }
 interface EdHistoryOwner {
   title: string;
-  inspect(request: EdHistoryInspect): Promise<EdRetainedVersion>;
-  restore(version: EdRetainedVersion): Promise<void>;
+  valid?(): boolean;
+  inspect(request: EdHistoryInspect, cancel?: EdPromptCancel): Promise<EdRetainedVersion>;
+  restore(version: EdRetainedVersion, abort?: { readonly aborted: boolean }): Promise<void>;
   writerLabel(by: unknown): string;
   writers?(): string[];
-  undoWriter?(writer: string): { version: number; partial: boolean } | null;
+  undoWriter?(writer: string, preview?: EdRetainedVersion): { version: number; partial: boolean } | null;
 }
 
 /* ---------- editor: hooks (Ed.hooks) ----------
@@ -2296,7 +2297,7 @@ interface EdSyncApi {
   visit(id: string, display?: boolean, background?: boolean): EdBuffer | null | Promise<EdBuffer | false>;
   close(id: string): unknown;
   shutdown(): void;
-  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null }): Promise<EdServerReply>;
+  call(opts: { cmd?: string; form?: string; args?: unknown[]; buf?: string; ctx?: unknown; frame?: EdFrame | null; cancel?: EdPromptCancel }): Promise<EdServerReply>;
   waitForQueuedEdits(b: EdBuffer): boolean | Promise<boolean | 'timeout'>;
   /* FN is called on EV: 'state' with the new state, 'welcome' on receipt, 'tasks' when a task changed in brain. The result removes it. */
   on(ev: string, fn: (...args: unknown[]) => unknown): () => void;

@@ -888,14 +888,14 @@ test('several pages with no file locations refuse without changing layout or eit
   const f = fake(), p = project('empty-pages', { 'a.fake': 'a\nbinding\n' }), a = await open(p['a.fake']);
   const w = E.sel, jumps = w.jumps.length, history = L.get('xref--history');
   L.evalText(`(next-error-set-list! '(("unchanged" 1)) "before-empty")`);
-  const errors = L.get('next-error--errors');
+  const errors = L.call('next-error--state', []);
   const foreign = { uri: 'untitled:elsewhere', range: loc(p['a.fake'], 0, 0).range };
   f.answer({ 'textDocument/definition': { result: Array(33).fill(foreign) } });
   await keys('g d');
   assert.match(E.echo, /No definitions in a file: the server names 33 elsewhere/);
   assert.equal(E.current, a); assert.equal(E.sel, w); assert.equal(Ed.windowList().length, 1);
   assert.equal(w.jumps.length, jumps); assert.equal(L.get('xref--history'), history);
-  assert.equal(L.get('next-error--errors'), errors);
+  assert.equal(L.call('next-error--state', []), errors);
   f.answer({ 'textDocument/definition': { result: [...Array(32).fill(foreign), loc(p['a.fake'], 1, 0)] } });
   await keys('g d');
   assert.equal(E.current, a); assert.equal(a.pt, 2, E.echo);
@@ -914,10 +914,10 @@ test('next page edited between decoding and presentation does not publish', asyn
     return doc;
   });
   await keys('g r');
-  const list = E.current, text = list.text, pt = list.pt, ver = list.ver, errors = L.get('next-error--errors');
+  const list = E.current, text = list.text, pt = list.pt, ver = list.ver, errors = L.call('next-error--state', []);
   await keys('<cmd:xref-next-page>');
   assert.equal(b.text[0], '!'); assert.equal(list.text, text); assert.equal(list.ver, ver);
-  assert.equal(list.pt, pt); assert.equal(L.get('next-error--errors'), errors);
+  assert.equal(list.pt, pt); assert.equal(L.call('next-error--state', []), errors);
   await keys('<cmd:xref-next-page>'); assert.match(E.echo, /No more reference pages/);
 });
 

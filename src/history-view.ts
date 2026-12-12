@@ -3,32 +3,34 @@
 (function () {
 'use strict';
 const Ed = globalThis.Ed, L = globalThis.L, E = Ed.E;
-const { CMD, D, intern, signal } = L;
+const { intern, signal } = L, D = L.D<SchemeProcedure>;
 const SIDE_MODE = 'history-view-mode', PREVIEW_MODE = 'history-preview-mode';
 const LOCAL_SIDE_MODE = 'history-local-view-mode';
-const PAGE = 160;
+const PAGE = 64;
 
-interface Target { anchor: Omit<EdHistoryInspect, 'offset'>; offset: number }
-interface Journal {
-  kind: 'journal';
-  owner: EdHistoryOwner;
-  wanted: Target | null;
-  shown: EdRetainedVersion | null;
-  writer?: string;
-  running: boolean;
-  restoring: boolean;
-}
-interface Tree {
-  kind: 'tree';
-  rows: UndoNodeInfo[];
-  lanes: Uint8Array;
-  indices: Map<number, number>;
-  opening: number;
-  index: number;
-  page: number;
-  shown: number | null;
-  running: boolean;
-  checkout?: { aborted: boolean };
+/** Not a row or a node ID. Captures the route, window and backend before reading. */
+class Route {
+  __print() { return '#<history-route>'; }
+  readonly frame = frame();
+  readonly tab = this.frame.tab;
+  readonly win = E.sel!;
+  readonly origin = E.current;
+  old = ofBuffer.get(this.origin);
+  readonly source = this.old?.source ?? this.origin;
+  readonly file = this.source.file;
+  readonly id = this.source.id;
+  readonly shared = this.source.shared;
+  readonly sync = this.source.sync;
+  readonly incarnation = this.sync?.incarnation;
+  readonly endpoint = this.sync?.owner;
+  readonly socket = Ed.sync?.sock;
+  readonly fileIdentity = this.source.meta?.fileIdentity;
+  readonly epoch = connection;
+  readonly ver = this.source.ver;
+  readonly journal = journalOwner(this.source);
+  tree?: UndoMetadataCursor;
+  view?: View;
+  closed = false;
 }
 interface View {
   frame: EdFrameState;
@@ -44,8 +46,20 @@ interface View {
   diff: boolean;
   diffReady: boolean;
   diffTimer?: number;
+  diffQuit?: () => void;
   status: string;
-  state: Tree | Journal;
+  route: Route;
+  sideVer: number;
+  previewVer: number;
+  first: number;
+  ids: number[];
+  rank: number;
+  shown?: number | EdRetainedVersion;
+  request?: object;
+  busy?: { aborted: boolean };
+  journalRead?: Issued;
+  replaying?: boolean;
+  stop?: () => void;
 }
 
 const views = new Set<View>();
@@ -56,21 +70,107 @@ const line = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
 const fail = (s: string): never => signal('user-error', s);
 const clock = (at: number | null) => at === null ? 'unknown time' : new Date(at).toISOString();
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : Ed.errorText(e);
+let connection = 0, online = Ed.sync?.state === 'online';
+Ed.sync?.on('state', state => {
+  if (state === 'online') online = true;
+  else if (online && state === 'offline') {
+    online = false; connection++;
+    for (const v of views) {
+      cancelDiff(v); v.stop?.(); v.stop = undefined; v.request = undefined;
+      if (v.busy) v.busy.aborted = true;
+    }
+  }
+});
+function widened(b: EdBuffer) {
+  return !b.minibuf && !b.excerpt && !b.excerptList && !b.restriction && !b.pendingUndo;
+}
+function sameRoute(r: Route) {
+  const b = r.source;
+  return !r.closed && r.epoch === connection && liveFrame(r.frame) && r.frame.tabs.includes(r.tab) && E.buffers.includes(b) && widened(b)
+    && b.file === r.file && b.id === r.id && b.shared === r.shared && b.sync === r.sync
+    && b.meta?.fileIdentity === r.fileIdentity
+    && (r.tree || !r.journal?.valid || r.journal.valid())
+    && (!r.shared || (Ed.sync.state === 'online' && Ed.sync.sock === r.socket &&
+      !!b.sync && b.sync.owner === r.endpoint && b.sync.incarnation === r.incarnation &&
+      !b.sync.opening && !b.sync.snap && Ed.sync.buffers.get(r.id as string) === b))
+    && (!r.tree || (r.tree.valid() && b.ver === r.ver));
+}
+function intact(v: View) {
+  return alive(v) && sameRoute(v.route) && v.side.ver === v.sideVer && v.preview.ver === v.previewVer &&
+    !v.side.restriction && !v.preview.restriction;
+}
+function checked(raw: SchemeValue): Route {
+  if (Ed.proc?.replaying() || globalThis.EdCursors?.replaying()) return fail('Cannot use a history report during replay');
+  if (!(raw instanceof Route) || raw.frame !== frame() || !(raw.view ? intact(raw.view) : sameRoute(raw)))
+    return fail('History source or report changed; reopen history');
+  if (!raw.view && (raw.frame.tab !== raw.tab || E.current !== raw.origin || E.sel !== raw.win ||
+      raw.win.buffer !== raw.origin || (raw.old && !alive(raw.old)))) return fail('History window changed while reading');
+  return raw;
+}
+interface Issued { route: Route; first: number; ids: number[]; generation?: object; hit?: EdRetainedVersion }
+const issued = new WeakMap<EdViewSource, Issued>();
+const integer = (x: SchemeValue): x is number => typeof x === 'number' && Number.isSafeInteger(x);
 
-/* Metadata only: the replica tree is already local. Neither replay nor journal inspection
-   (which returns the entire text at a version) belongs on the page-read path. */
+/* Tree pages inspect only indexed metadata. A journal stream inspects exactly
+   one version; its text and restore receipt never enter the Scheme row. */
 Ed.historyView = (spec, b) => {
+  if (spec.length > 1) {
+    const r = checked(spec[1]), j = r.journal, tree = r.tree;
+    if (b !== (r.view ? r.frame : r.origin)) return fail('History report belongs to another window or frame');
+    let start = 0, end = 0, request: EdHistoryInspect | undefined;
+    if (spec[2] === intern('page') && spec.length === 4 && tree && integer(spec[3]) && spec[3] >= 0 && spec[3] < tree.size) {
+      start = spec[3]; end = Math.min(tree.size, start + PAGE);
+    } else if (spec[2] === intern('version') && spec.length === 7 && j && !tree) {
+      const [, , , version, time, writer, offset] = spec;
+      if (!(version === false || integer(version) && version >= 0) || !(time === false || integer(time)) ||
+          !(writer === false || typeof writer === 'string' && writer.length <= 256 && j.writers) || !integer(offset)) return fail('Invalid journal seek');
+      request = { ...(typeof version === 'number' ? { version } : {}), ...(typeof time === 'number' ? { time } : {}),
+        ...(typeof writer === 'string' ? { writer } : {}), ...(offset ? { offset } : {}) };
+    } else return fail('Invalid history report page');
+    const receipt: Issued = { route: r, first: start, ids: [] };
+    const cancel: EdPromptCancel | undefined = request && { cancelled: false, onCancel: null };
+    let pos = start, closed = false;
+    const source: EdViewSource = {
+      valid: () => !closed && (r.view ? intact(r.view) : sameRoute(r)),
+      async read(n, ms) {
+        if (request) {
+          if (r.view && !receipt.generation) return fail('Journal refresh requires an owned pull');
+          const ver = r.source.ver;
+          let hit: EdRetainedVersion;
+          try { hit = await j!.inspect(request, cancel); }
+          catch (error) { return fail(errorMessage(error)); }
+          if (closed || !sameRoute(r) || r.source.ver !== ver) return fail('Journal source changed during inspection');
+          receipt.hit = hit;
+          return { rows: [[hit.version, hit.incarnation, [hit.oldest, hit.latest, clock(hit.at), hit.by === null ? 'unknown writer' : line(j!.writerLabel(hit.by))]]], done: true };
+        }
+        const rows: EdViewRow[] = [], until = performance.now() + ms;
+        do {
+          const node = tree!.at(pos++);
+          receipt.ids.push(node.id);
+          rows.push([node.id, r.ver, [node.parent ?? false, node.preferred ?? false, clock(node.at), node.id === tree!.current, node.lane]]);
+        } while (pos < end && rows.length < n && performance.now() < until);
+        return { rows, done: pos === end };
+      },
+      close() {
+        closed = true; receipt.hit = undefined; receipt.ids = [];
+        if (cancel) { cancel.cancelled = true; cancel.onCancel?.(); cancel.onCancel = null; }
+      },
+    };
+    issued.set(source, receipt);
+    return source;
+  }
   if (spec.length !== 1 || spec[0] !== intern('history')) return fail('Expected #(history)');
-  if (!(b instanceof Ed.Buffer) || b !== E.current || b.minibuf || b.excerpt || b.excerptList || b.restriction)
+  if (!(b instanceof Ed.Buffer) || b !== E.current || !widened(b))
     return fail('History requires the current, widened source buffer');
-  if (b.pendingUndo) return fail('Finish the pending edit before reading history');
+  const file = b.file, id = b.id, shared = b.shared, sync = b.sync;
   const online = () => !b.shared || (!!b.sync && Ed.sync.state === 'online' && !!globalThis.EdSharedHistory);
   if (!online()) return fail('Shared history is not connected');
   const ver = b.ver;
   let cursor: UndoMetadataCursor | null = EdHistory.entries(b);
   const opening = cursor.current, revision = `${opening}:${ver}:${b.sync?.historyEpoch ?? 0}`;
   return {
-    valid: () => !!cursor && ver === b.ver && !b.restriction && online() && cursor.valid(),
+    valid: () => !!cursor && ver === b.ver && widened(b) && online() && b.file === file && b.id === id &&
+      b.shared === shared && b.sync === sync && cursor.valid(),
     async read(limit, ms) {
       const rows: EdViewRow[] = [], end = performance.now() + ms;
       do {
@@ -96,11 +196,10 @@ function close(v: View, focus = false) {
   cancelDiff(v);
   ofBuffer.delete(v.side); ofBuffer.delete(v.preview);
   v.opening = ''; v.selected = null;
-  if (v.state.kind === 'tree') {
-    if (v.state.checkout) v.state.checkout.aborted = true;
-    v.state.rows.length = 0; v.state.indices.clear();
-  }
-  else { v.state.wanted = null; v.state.shown = null; }
+  v.route.closed = true; v.route.tree = undefined; v.route.view = undefined;
+  v.request = undefined; v.shown = undefined; v.ids = [];
+  v.stop?.(); v.stop = undefined;
+  if (v.busy) v.busy.aborted = true;
   if (liveFrame(v.frame) && v.frame.tab === v.tab) {
     const current = E.current, active = v.frame === frame();
     try {
@@ -145,53 +244,6 @@ function temp(name: string, mode: string) {
   return b;
 }
 
-/* Stack-based preorder. A single-child edge does not widen the layout; even deeply nested forks
-   have bounded indentation. Explicit links disambiguate forks below the indentation limit. */
-function makeTree(b: EdBuffer): Tree {
-  const nodes = EdHistory.nodes(b), opening = EdHistory.current(b), n = nodes.length;
-  const indices = new Map<number, number>();
-  for (let i = 0; i < n; i++) indices.set(nodes[i].id, i);
-  const first = new Int32Array(n).fill(-1), next = new Int32Array(n).fill(-1), stack: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const p = nodes[i].parent, j = p === null ? undefined : indices.get(p);
-    if (j === undefined) stack.push(i);
-    else { next[i] = first[j]; first[j] = i; }
-  }
-  indices.clear();
-  const rows: UndoNodeInfo[] = [], depths = new Uint8Array(n), lanes = new Uint8Array(n);
-  while (stack.length) {
-    const i = stack.pop()!, node = nodes[i], j = rows.length;
-    rows.push(node); lanes[j] = depths[i]; indices.set(node.id, j);
-    const child = first[i], depth = Math.min(5, depths[i] + Number(child !== -1 && next[child] !== -1));
-    for (let k = child; k !== -1; k = next[k]) { depths[k] = depth; stack.push(k); }
-  }
-  return { kind: 'tree', rows, lanes, indices, opening, index: indices.get(opening) ?? 0, page: -1, shown: null, running: false };
-}
-
-function treeLine(t: Tree, i: number) {
-  const { id, parent, preferred } = t.rows[i];
-  const star = id === t.opening ? '*' : ' ';
-  const edge = parent === null ? 'root' : `← #${parent}`;
-  return `${star} ${'  '.repeat(t.lanes[i])}#${id}  ${edge}${preferred === null ? '' : `  → #${preferred}`}\n`;
-}
-
-function drawSide(v: View) {
-  const t = v.state, title = t.kind === 'tree' ? 'Undo Tree' : t.owner.title;
-  const swap = t.kind === 'tree' && (v.source.shared || Ed.hooks.retainedHistory?.(v.source)) ? ' · H journal' : '';
-  const help = t.kind === 'tree' ? `n/p rows · [/] parent/redo · v node · d diff · R checkout · q quit${swap}`
-    : 'n/p older/newer · v version · t time · G latest · d diff · R restore · q quit';
-  const out = [`${title}: ${line(v.source.name)}\n${help}\n${v.status}\n`];
-  if (t.kind === 'journal' && t.owner.writers) out.push('w filter by writer · U undo newest edit by selected writer\n');
-  if (t.kind === 'tree') {
-    t.page = Math.floor(t.index / PAGE) * PAGE;
-    const end = Math.min(t.rows.length, t.page + PAGE);
-    out.push(`Rows ${t.page + 1}–${end} of ${t.rows.length}  (* opening, → preferred redo)\n`);
-    for (let i = t.page; i < end; i++) out.push(treeLine(t, i));
-  }
-  generated(v.side, out.join(''));
-  if (t.kind === 'tree') pointTree(v, t);
-  else { v.side.pt = v.sideWin.pt = 0; v.sideWin.start = 0; }
-}
 
 function status(v: View, text: string) {
   text = line(text);
@@ -199,14 +251,10 @@ function status(v: View, text: string) {
   const p = Ed.lineStartB(v.side, 3);
   Ed.editText(v.side, p, v.status.length, text);
   Ed.clearUndo(v.side); Ed.clearEditLog(v.side);
+  v.sideVer = v.side.ver;
   v.status = text;
 }
 
-function pointTree(v: View, t: Tree) {
-  const p = Ed.lineStartB(v.side, t.index - t.page + 5);
-  v.sideWin.pt = p;
-  if (v.frame.sel === v.sideWin) v.side.pt = p;
-}
 
 type Hunk = { a: number; b: number; old: number; next: number };
 const DIFF_SLICE = 16 * 1024, DIFF_CHARS = 64 * 1024, DIFF_ROWS = 1000, DIFF_LINE = 1024;
@@ -372,6 +420,7 @@ function showPreview(v: View, text: string, reset = false) {
   const point = reset ? (v.diff ? 0 : v.source.pt) : v.frame.sel === w ? b.pt : w.pt;
   const start = reset ? (v.diff ? 0 : v.sourceStart) : w.start;
   generated(b, text);
+  v.previewVer = b.ver;
   b.pt = w.pt = Math.min(point, b.rope.length);
   w.start = Math.min(start, b.rope.length);
   Ed.scheduleRender();
@@ -380,6 +429,7 @@ function showPreview(v: View, text: string, reset = false) {
 function cancelDiff(v: View) {
   clearTimeout(v.diffTimer);
   v.diffTimer = undefined;
+  v.diffQuit?.(); v.diffQuit = undefined;
 }
 
 function previewError(v: View, e: unknown) {
@@ -388,14 +438,14 @@ function previewError(v: View, e: unknown) {
 }
 
 function refreshPreview(v: View, reset = false) {
-  const text = v.selected, s = v.state;
+  const text = v.selected;
   if (!v.diff) {
     if (text !== null) showPreview(v, text, reset);
     return;
   }
   if (v.diffReady || v.diffTimer !== undefined) return;
-  if (reset && (s.kind === 'tree' ? s.shown !== s.rows[s.index].id : s.wanted !== null || s.shown === null)) {
-    showPreview(v, s.running ? 'Loading history…\n' : 'No history diff available.\n', true);
+  if (reset && v.request) {
+    showPreview(v, 'Loading history…\n', true);
     return;
   }
   if (text === null) return;
@@ -403,6 +453,7 @@ function refreshPreview(v: View, reset = false) {
   function advance() {
     const result = work.next();
     if (result.done) {
+      v.diffQuit?.(); v.diffQuit = undefined;
       showPreview(v, result.value, reset);
       v.diffReady = true;
       return;
@@ -410,14 +461,21 @@ function refreshPreview(v: View, reset = false) {
     const timer = setTimeout(() => {
       if (v.diffTimer !== timer) return;
       v.diffTimer = undefined;
-      if (!alive(v)) { close(v); return; }
-      try { advance(); } catch (e) { previewError(v, e); }
+      if (!intact(v)) { cancelDiff(v); return; }
+      try { advance(); } catch (e) { cancelDiff(v); previewError(v, e); }
     }, 0);
     v.diffTimer = timer;
   }
   // Tiny diffs fit in one slice. Long ones give a turn to input and redisplay between slices.
   advance();
-  if (v.diffTimer !== undefined) showPreview(v, 'Computing history diff…\n', reset);
+  if (v.diffTimer !== undefined) {
+    showPreview(v, 'Computing history diff…\n', reset);
+    v.diffQuit = Ed.onForegroundQuit(() => {
+      cancelDiff(v);
+      if (intact(v)) showPreview(v, 'History diff cancelled.\n', true);
+      return true;
+    }, v.frame);
+  }
 }
 
 function present(v: View, text: string) {
@@ -426,60 +484,19 @@ function present(v: View, text: string) {
   refreshPreview(v);
 }
 
-function presentTree(v: View, t: Tree, node: UndoNodeInfo, text?: string) {
-  status(v, `Node #${node.id} · ${clock(node.at)}${node.id === t.opening ? ' · opening state' : ''}`);
-  if (text !== undefined) { present(v, text); t.shown = node.id; }
-}
-
-async function pumpTree(v: View, t: Tree) {
-  t.running = true;
-  try {
-    while (alive(v)) {
-      const node = t.rows[t.index];
-      if (t.shown === node.id) return;
-      try {
-        const text = await EdHistory.text(v.source, node.id);
-        if (!alive(v)) { close(v); return; }
-        if (t.rows[t.index] !== node) continue;
-        presentTree(v, t, node, text);
-      } catch (e) {
-        if (!alive(v)) { close(v); return; }
-        if (t.rows[t.index] !== node) continue;
-        previewError(v, e);
-      }
-      return;
-    }
-  } finally { t.running = false; }
-}
-
-function chooseTree(v: View, t: Tree, index: number) {
-  if (t.checkout) fail('An undo checkout is already in progress');
-  t.index = Math.max(0, Math.min(index, t.rows.length - 1));
-  if (t.index < t.page || t.index >= t.page + PAGE) drawSide(v); else pointTree(v, t);
-  const node = t.rows[t.index];
-  if (t.shown === node.id) { presentTree(v, t, node); if (v.diff) refreshPreview(v); return; }
-  cancelDiff(v);
-  status(v, `Loading node #${node.id}…`);
-  if (!t.running) void pumpTree(v, t);
-}
-
-function selectedRow(v: View, t: Tree) {
-  const pos = v.frame.sel === v.sideWin ? v.side.pt : v.sideWin.pt;
-  const row = Ed.lineNoB(v.side, pos) - 5;
-  return row >= 0 && row < PAGE && t.page + row < t.rows.length ? t.page + row : t.index;
-}
 
 function journalOwner(b: EdBuffer): EdHistoryOwner | null {
   if (!b.shared) return Ed.hooks.retainedHistory?.(b) ?? null;
-  const rpc = async (request: unknown) => {
-    const reply = await Ed.sync.call({ cmd: 'buffer-history', buf: b.id as string, args: [request] });
+  const rpc = async (request: unknown, cancel?: EdPromptCancel) => {
+    const reply = await Ed.sync.call({ cmd: 'buffer-history', buf: b.id as string, args: [request], cancel });
+    if (!b.shared || Ed.sync.state !== 'online' || Ed.sync.buffers.get(b.id as string) !== b) fail('Journal source disconnected');
     if (reply.error) throw new Error(reply.error.report);
     return reply.value;
   };
   return {
     title: 'Daemon Journal',
     writerLabel: by => Ed.sync.writerLabel(by),
-    async inspect(request) { return await rpc({ action: 'inspect', ...request }) as EdRetainedVersion; },
+    async inspect(request, cancel) { return await rpc({ action: 'inspect', ...request }, cancel) as EdRetainedVersion; },
     async restore({ version, latest, incarnation }) {
       if (b.inflight || b.queue?.length) fail('Wait for the source buffer’s edits to reach edwind');
       if (b.sver !== latest) fail('The journal has advanced; re-inspect before restoring');
@@ -488,254 +505,240 @@ function journalOwner(b: EdBuffer): EdHistoryOwner | null {
   };
 }
 
-async function pumpJournal(v: View, j: Journal) {
-  j.running = true;
-  try {
-    while (alive(v) && j.wanted) {
-      const target = j.wanted, { anchor, offset } = target;
-      const request: EdHistoryInspect = anchor.time !== undefined ? { time: anchor.time }
-        : { ...anchor, ...(offset ? { offset } : {}) };
-      try {
-        const hit = await j.owner.inspect(request);
-        if (!alive(v)) { close(v); return; }
-        const want = j.wanted;
-        if (want && want.anchor === anchor && (anchor.time !== undefined ? want.offset !== 0 : anchor.version === undefined && want !== target)) {
-          // A counted step after an unresolved time/latest starts from the response's anchor.
-          j.wanted = { anchor: { ...anchor, time: undefined, version: anchor.time === undefined ? hit.latest : hit.version }, offset: want.offset };
-          continue;
-        }
-        if (want !== target) continue;
-        status(v, `Version ${hit.version} · ${hit.oldest}–${hit.latest} retained · ${clock(hit.at)} · ${hit.by === null ? 'unknown writer' : j.owner.writerLabel(hit.by)}`);
-        present(v, hit.text);
-        j.shown = hit; j.wanted = null;
-      } catch (e) {
-        if (!alive(v)) { close(v); return; }
-        if (j.wanted !== target) continue;
-        j.wanted = null; j.shown = null;
-        previewError(v, e);
-      }
-    }
-  } finally { j.running = false; }
-}
-
-function ask(v: View, j: Journal, target: Target) {
-  if (j.restoring) fail('A journal restore is already in progress');
-  cancelDiff(v);
-  j.wanted = target;
-  j.writer = target.anchor.writer;
-  status(v, 'Loading journal…');
-  if (!j.running) void pumpJournal(v, j);
-}
-
-function step(v: View, delta: number) {
-  if (!delta) return;
-  const s = v.state;
-  if (s.kind === 'tree') chooseTree(v, s, selectedRow(v, s) + delta);
-  else {
-    const base = s.wanted || { anchor: { version: s.shown?.version, writer: s.writer }, offset: 0 };
-    const offset = Math.max(-Number.MAX_SAFE_INTEGER, Math.min(Number.MAX_SAFE_INTEGER, base.offset - delta));
-    ask(v, s, { anchor: base.anchor, offset });
-  }
-}
-
-async function checkoutTree(v: View, t: Tree, node: UndoNodeInfo) {
-  const abort = t.checkout = { aborted: false };
-  status(v, `Checking out node #${node.id}…`);
-  try {
-    await EdHistory.checkout(v.source, node.id, abort);
-    if (!alive(v)) { close(v); return; }
-    t.checkout = undefined;
-    close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
-  } catch (e) {
-    if (!alive(v)) { close(v); return; }
-    status(v, errorMessage(e));
-  } finally { t.checkout = undefined; }
-}
-
-async function restoreJournal(v: View, j: Journal, hit: EdRetainedVersion) {
-  j.restoring = true;
-  status(v, `Restoring journal version ${hit.version}…`);
-  try {
-    await j.owner.restore(hit);
-    if (!alive(v)) { close(v); return; }
-    close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
-    if (v.frame === frame()) Ed.message(`Restored journal version ${hit.version}`);
-  } catch (e) {
-    if (!alive(v)) { close(v); return; }
-    status(v, errorMessage(e));
-  } finally { j.restoring = false; }
-}
-
-function currentView() {
+function current() {
+  if (Ed.proc?.replaying() || globalThis.EdCursors?.replaying()) return fail('Cannot use a history report during replay');
   const v = ofBuffer.get(E.current);
-  return v && alive(v) ? v : fail('This is not an open history view');
+  if (!v || !alive(v) || frame() !== v.frame || v.frame.tab !== v.tab ||
+      !(E.sel === v.sideWin && E.current === v.side || E.sel === v.sourceWin && E.current === v.preview))
+    return fail('This is not the selected history view');
+  return v;
 }
-
-function open(kind: 'tree' | 'journal') {
-  let b = E.current, w = E.sel!;
-  const candidate = ofBuffer.get(b), old = candidate && alive(candidate) ? candidate : undefined;
-  const owner = kind === 'journal' ? journalOwner(old?.source ?? b) : null;
-  if (!owner) kind = 'tree';
-  if (old) {
-    if (old.state.kind === kind) { Ed.selectWindow(old.sideWin); return false; }
-    close(old, true); b = E.current; w = E.sel!;
-  }
-  if (!w || w.buffer !== b || b.minibuf) return fail('Open history from a window showing the source buffer');
-  const state: Tree | Journal = owner ? { kind: 'journal', owner, wanted: null, shown: null, running: false, restoring: false } : makeTree(b);
-  const opening = b.text, sourceStart = w.start;
-  const side = temp(' *History*', owner?.writers ? LOCAL_SIDE_MODE : SIDE_MODE), preview = temp(' *History Preview*', PREVIEW_MODE);
+function installed(raw: SchemeValue) {
+  return checked(raw).view ?? fail('History report is no longer available');
+}
+function active(raw: SchemeValue) {
+  const v = current();
+  return v === installed(raw) ? v : fail('History selection changed');
+}
+function install(r: Route) {
+  if (r.view) return active(r);
+  if (r.old) { close(r.old, true); r.old = undefined; }
+  const w = E.sel!, b = r.source, sourceStart = w.start, opening = b.text;
+  if (w.buffer !== b || !widened(b)) return fail('History source window changed');
   const sideWin = Ed.splitWindow(w, 'right'); sideWin.popup = true;
-  const f = frame();
-  const v: View = { frame: f, tab: f.tab, source: b, sourceWin: w, sourceStart, side, sideWin, preview, opening, selected: null,
-    diff: false, diffReady: false, status: '', state };
+  const side = temp(' *History*', !r.tree && r.journal?.writers ? LOCAL_SIDE_MODE : SIDE_MODE);
+  const preview = temp(' *History Preview*', PREVIEW_MODE);
   Ed.setWindowBuffer(side, sideWin); Ed.selectWindow(sideWin); Ed.setWindowBuffer(preview, w);
-  views.add(v); ofBuffer.set(side, v); ofBuffer.set(preview, v);
-  drawSide(v);
-  if (state.kind === 'tree') {
-    presentTree(v, state, state.rows[state.index], opening);
-    preview.pt = w.pt = Math.min(b.pt, preview.rope.length);
-    w.start = Math.min(sourceStart, preview.rope.length);
-  } else {
-    showPreview(v, 'Loading journal…\n');
-    ask(v, state, { anchor: {}, offset: 0 });
-  }
-  return false;
+  const v: View = { route: r, frame: r.frame, tab: r.tab, source: b, sourceWin: w, sourceStart, side, sideWin,
+    preview, opening, selected: null, diff: false, diffReady: false, status: '', sideVer: side.ver,
+    previewVer: preview.ver, ids: [], first: 0, rank: 0 };
+  views.add(v); ofBuffer.set(side, v); ofBuffer.set(preview, v); r.view = v;
+  return v;
 }
-
-CMD('undo-tree-visualize', '', '', 'Open a read-only side window for the buffer’s branching undo history.', () => open('tree'));
-CMD('buffer-history', '', '', 'Browse the retained journal when the buffer’s owner keeps one, or this session’s branching undo history otherwise, without changing the buffer.', () => open('journal'));
-
-for (const [name, direction] of [['next', 1], ['previous', -1]] as const) {
-  CMD(`history-view-${name}`, 'p', '&optional COUNT', 'Preview COUNT rows away in the tree, or COUNT batches away in the journal.', ([n]: SchemeValue[]) => {
-    step(currentView(), direction * Number(n === undefined ? 1 : n)); return false;
-  });
+function selectedRank(v: View) {
+  const p = v.frame.sel === v.sideWin ? v.side.pt : v.sideWin.pt, row = Ed.lineNoB(v.side, p) - 5;
+  return row >= 0 && row < v.ids.length ? v.first + row : v.rank;
 }
-for (const [name, edge] of [['parent', 'parent'], ['preferred', 'preferred']] as const) {
-  CMD(`history-view-${name}`, 'p', '&optional COUNT', 'Preview COUNT edges along the parent or preferred redo branch.', ([n]: SchemeValue[]) => {
-    const v = currentView(), t = v.state;
-    if (t.kind !== 'tree') return fail('This view does not have branches');
-    let i = selectedRow(v, t), count = Number(n === undefined ? 1 : n);
-    const relation = count < 0 ? (edge === 'parent' ? 'preferred' : 'parent') : edge;
-    for (count = Math.abs(count); count > 0; count--) {
-      const id = t.rows[i][relation], j = id === null ? undefined : t.indices.get(id);
-      if (j === undefined) break;
-      i = j;
-    }
-    chooseTree(v, t, i); return false;
-  });
+function safeText(value: SchemeValue, max: number) {
+  return typeof value === 'string' && value.length <= max ? value : fail('Invalid history presentation');
 }
-CMD('history-view-preview', '', '', 'Preview the tree row at point or re-inspect the current journal version.', () => {
-  const v = currentView(), s = v.state;
-  if (s.kind === 'tree') chooseTree(v, s, selectedRow(v, s));
-  else if (!s.wanted) ask(v, s, { anchor: { version: s.shown?.version, writer: s.writer }, offset: 0 });
-  return false;
+D('%history-capture', '', 'Capture the current source, its window and its retained journal owner.', () => {
+  const r = new Route();
+  if (r.old) active(r.old.route);
+  if (!r.win || !widened(r.source)) return fail('History requires a window showing a widened source buffer');
+  checked(r);
+  return [r, line(r.source.name), r.journal ? line(r.journal.title) : false, !!r.journal?.writers,
+    r.old?.route ?? false];
 });
-CMD('history-view-goto', 'sNode or version number: ', 'NUMBER', 'Preview a tree node or journal version by number.', ([arg]: SchemeValue[]) => {
-  const v = currentView(), s = v.state, raw = String(arg).trim(), id = Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(id)) return fail('Enter a non-negative integer');
-  if (s.kind === 'tree') {
-    const i = s.indices.get(id);
-    if (i === undefined) return fail(`No retained undo node #${id}`);
-    chooseTree(v, s, i);
-  } else ask(v, s, { anchor: { version: id }, offset: 0 });
-  return false;
+D('%history-current', '', 'The history route in the selected window only.', () => current().route);
+D('%history-focus!', 'ROUTE', 'Select the controls in a live history view.', ([r]) => { Ed.selectWindow(active(r).sideWin); return false; });
+D('%history-index', 'ROUTE', 'Pin the retained preorder index and its opening node; read only rank and size.', ([raw]) => {
+  const r = checked(raw);
+  if (r.view || r.ver !== r.source.ver) return fail('Undo tree changed while opening');
+  r.tree = EdHistory.entries(r.source);
+  return [r.tree.rank(r.tree.current), r.tree.size];
 });
-const agoUnits: Record<string, number> = { second: 1000, minute: 60_000, hour: 3_600_000, day: 86_400_000 };
-CMD('history-view-time', 'sJournal time (ISO, epoch ms, or e.g. 5 minutes ago): ', 'TIME', 'Preview the version at TIME (ISO 8601, epoch milliseconds, or a relative duration such as 5 minutes ago).', ([arg]: SchemeValue[]) => {
-  const v = currentView(), s = v.state, raw = String(arg).trim();
-  if (s.kind !== 'journal') return fail('This is not a retained journal');
-  const relative = /^(\d+)\s+(second|minute|hour|day)s?\s+ago$/i.exec(raw);
-  const time = relative ? Date.now() - Number(relative[1]) * agoUnits[relative[2].toLowerCase()]
-    : /^-?\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
-  if (!Number.isSafeInteger(time)) return fail('Enter an ISO 8601 time, epoch milliseconds, or a duration such as 5 minutes ago');
-  ask(v, s, { anchor: { time }, offset: 0 }); return false;
+D('%history-rank', 'ROUTE NODE', 'Seek to a retained ID in the pinned index.', ([raw, id]) => {
+  const r = checked(raw);
+  if (!integer(id) || !r.tree) return fail('Expected a retained undo node number');
+  return r.tree.rank(id);
 });
-CMD('history-view-latest', '', '', 'Preview the latest retained journal version.', () => {
-  const v = currentView(), s = v.state;
-  if (s.kind !== 'journal') return fail('This is not a retained journal');
-  ask(v, s, { anchor: {}, offset: 0 }); return false;
+D('%history-edge', 'ROUTE RANK EDGE COUNT', 'Follow bounded parent/preferred edges on this exact index.', ([raw, rank, edge, n]) => {
+  const t = checked(raw).tree;
+  if (!t || !integer(rank) || rank < 0 || rank >= t.size || !integer(n) || n < 0 ||
+      !(edge === intern('parent') || edge === intern('preferred'))) return fail('Invalid undo branch seek');
+  return t.follow(rank, edge === intern('parent'), n);
 });
-CMD('history-view-writer', async () => {
-  const { state: s } = currentView();
-  if (s.kind !== 'journal' || !s.owner.writers) return fail('This history does not support filtering by writer');
-  return [await Ed.readMini('History writer (empty for all): ', '', () => s.owner.writers!())];
-}, 'WRITER', 'Preview the newest retained local version by WRITER and step between that writer’s versions. An empty writer clears the filter.', ([arg]: SchemeValue[]) => {
-  const v = currentView(), s = v.state, writer = String(arg);
-  if (s.kind !== 'journal' || !s.owner.writers) return fail('This history does not support filtering by writer');
-  if (writer && !s.owner.writers().includes(writer)) return fail('Choose a recorded writer');
-  ask(v, s, { anchor: { writer: writer || undefined }, offset: 0 });
-  return false;
-});
-CMD('history-view-undo-writer', '', '', 'Undo the newest retained local edit group by the writer of the selected version.', () => {
-  const v = currentView(), s = v.state;
-  if (s.kind !== 'journal' || !s.owner.undoWriter) return fail('This history does not support undo by writer');
-  if (s.restoring || s.wanted || !s.shown) return fail('Wait for a journal preview before undoing');
-  const writer = s.shown.by;
-  if (typeof writer !== 'string') return fail('The selected version has no recorded writer');
-  const result = s.owner.undoWriter(writer);
-  if (result) {
-    close(v, true);
-    Ed.message(`Undo ${s.owner.writerLabel(writer)}${result.partial ? ' (partial)' : ''}`);
-  } else status(v, 'No further undo information for that writer');
-  return false;
-});
-CMD('history-view-diff', '', '', 'Toggle the diff from the text as it was when this view opened.', () => {
-  const v = currentView();
-  cancelDiff(v);
-  v.diff = !v.diff;
-  v.diffReady = false;
-  refreshPreview(v, true);
-  return false;
-});
-CMD('history-view-compare', '', '', 'Compare the selected historical version with the live buffer side by side.', async () => {
-  const v = currentView(), s = v.state;
-  let text: string, label: string;
-  if (s.kind === 'tree') {
-    const node = s.rows[selectedRow(v, s)];
-    text = await EdHistory.text(v.source, node.id); label = `undo #${node.id}`;
-  } else {
-    if (!s.shown || s.wanted) return fail('Wait for a journal preview before comparing');
-    text = s.shown.text; label = `version ${s.shown.version}`;
+D('%history-point-row', 'ROUTE', 'Read the row under point in its unchanged report.', ([raw]) => selectedRank(active(raw)));
+D('%history-publish!', 'ROUTE STREAM HEADER STATUS RANGE LINES', 'Bind lines to the private identities issued for this page.', ([raw, stream, header, label, range, lines]) => {
+  const r = checked(raw);
+  if (r.view && active(raw).busy) return fail('History update in progress');
+  const top = safeText(header, 8192), statusLine = line(safeText(label, 8192)), detail = line(safeText(range, 8192));
+  if (top.split('\n').length !== 2 || !Array.isArray(lines) || lines.length > PAGE) return fail('Invalid report header or page');
+  const p = issued.get(Ed.viewStreams.check(stream));
+  if (!p || p.route !== r || (r.tree ? p.ids.length !== Math.min(PAGE, r.tree.size - p.first) || p.ids.length !== lines.length :
+      !r.journal || r.view || lines.length !== 0 || !p.hit || r.source.ver !== r.ver ||
+      Number(/^Version (\d+) ·/.exec(statusLine)?.[1]) !== p.hit.version)) return fail('Expected this route’s issued page');
+  for (let i = 0; i < lines.length; i++) {
+    const text = safeText(lines[i], 256);
+    if (text !== line(text) || Number(/^[* ] +#([0-9]+) /.exec(text)?.[1]) !== p.ids[i]) return fail('Row no longer matches the issued node');
   }
-  if (!alive(v) || frame() !== v.frame || E.sel !== v.sideWin) return fail('History view changed while reading');
-  await EdSideDiff.open([{ name: `${v.source.name} ${label}`, text }, { buffer: v.source }], { focus: 1 });
+  // Switching away from an old report can retire its stream as the owner
+  // buffer dies. Hold only the already-verified snapshot for this publication.
+  const { ids, hit } = p, v = install(r);
+  v.first = p.first; v.ids = ids;
+  generated(v.side, `${top}\n${statusLine}\n${detail ? detail + '\n' : ''}${lines.length ? lines.join('\n') + '\n' : ''}`);
+  v.status = statusLine; v.sideVer = v.side.ver;
+  if (hit) { v.shown = hit; v.selected = hit.text; showPreview(v, hit.text, true); }
   return false;
 });
-CMD('history-view-restore', '', '', 'Explicitly check out the previewed undo node or restore the previewed journal version.', () => {
-  const v = currentView(), s = v.state, b = v.source;
-  Ed.checkRO(b);
-  if (s.kind === 'tree') {
-    if (s.checkout) return fail('An undo checkout is already in progress');
-    const node = s.rows[selectedRow(v, s)];
-    if (s.shown !== node.id) return fail('Preview this node before checkout (RET)');
-    void checkoutTree(v, s, node);
-  } else {
-    if (s.restoring) return fail('A journal restore is already in progress');
-    const hit = s.shown;
-    if (s.wanted || !hit) return fail('Wait for a journal preview before restoring');
-    void restoreJournal(v, s, hit);
+interface TreeRequest { id: number; label: string }
+function choose(v: View, rank: number, label: string, loading: string) {
+  if (v.busy) return fail('An undo checkout is in progress');
+  const id = v.ids[rank - v.first];
+  if (id === undefined) return fail('Node is not on the published page');
+  if (Number(/^Node #(\d+) ·/.exec(label)?.[1]) !== id) return fail('Node label does not match the published row');
+  const point = Ed.lineStartB(v.side, rank - v.first + 5);
+  v.rank = rank; v.sideWin.pt = point;
+  if (v.frame.sel === v.sideWin) v.side.pt = point;
+  const initial = v.shown === undefined && id === v.route.tree!.current;
+  if (initial || id === v.shown) {
+    v.request = undefined; status(v, label);
+    if (initial) { v.shown = id; v.selected = v.opening; refreshPreview(v, true); }
+    else refreshPreview(v);
+    return;
   }
-  return false;
-});
-CMD('history-view-quit', '', '', 'Close the history view and return to the live source buffer.', () => { close(currentView(), true); return false; });
-
-for (const [mode, label] of [[SIDE_MODE, 'History'], [LOCAL_SIDE_MODE, 'History'], [PREVIEW_MODE, 'History Preview']]) {
-  Ed.modeParents.set(mode, 'special-mode'); Ed.MODE_NAMES[mode] = label;
-  const map = new Ed.Keymap(mode + '-map');
-  L.set(mode + '-map', map); E.aux.set(mode + ':motion', map); E.aux.set(mode + ':normal', map);
-  Ed.defineKey(map, 'q', intern('history-view-quit'));
-  if (mode !== PREVIEW_MODE) for (const [key, command] of [
-    ['n', 'next'], ['j', 'next'], ['<down>', 'next'], ['C-n', 'next'],
-    ['p', 'previous'], ['k', 'previous'], ['<up>', 'previous'], ['C-p', 'previous'],
-    ['[', 'parent'], [']', 'preferred'], ['RET', 'preview'], ['v', 'goto'],
-    ['t', 'time'], ['G', 'latest'], ['d', 'diff'], ['D', 'compare'], ['R', 'restore'],
-  ]) Ed.defineKey(map, key, intern(`history-view-${command}`));
-  if (mode !== PREVIEW_MODE) Ed.defineKey(map, 'H', intern('buffer-history'));
-  if (mode === LOCAL_SIDE_MODE) {
-    Ed.defineKey(map, 'w', intern('history-view-writer'));
-    Ed.defineKey(map, 'U', intern('history-view-undo-writer'));
-  }
+  cancelDiff(v); status(v, loading);
+  v.request = { id, label } satisfies TreeRequest;
+  if (v.replaying) return;
+  v.replaying = true;
+  const off = Ed.onForegroundQuit(() => {
+    if (!v.request) return false;
+    v.request = undefined;
+    if (intact(v)) status(v, 'History preview cancelled');
+    return true;
+  }, v.frame);
+  v.stop = off;
+  void (async () => {
+    try {
+      while (v.request && intact(v)) {
+        const request = v.request as TreeRequest;
+        try {
+          const text = await EdHistory.text(v.source, request.id);
+          if (!intact(v) || v.request !== request) continue;
+          v.request = undefined; v.shown = request.id; status(v, request.label); present(v, text);
+        } catch (error) {
+          if (!intact(v) || v.request !== request) continue;
+          v.request = undefined; previewError(v, error);
+        }
+      }
+    } finally { off(); if (v.stop === off) v.stop = undefined; v.replaying = false; }
+  })();
 }
-for (const command of ['undo-tree-visualize', 'buffer-history', 'history-view-next', 'history-view-previous', 'history-view-parent', 'history-view-preferred', 'history-view-preview', 'history-view-goto', 'history-view-time', 'history-view-latest', 'history-view-writer', 'history-view-undo-writer', 'history-view-diff', 'history-view-compare', 'history-view-restore', 'history-view-quit'])
-  L.put(intern(command), 'evil-repeat', intern('abort'));
+D('%history-select!', 'ROUTE RANK STATUS LOADING', 'Preview a position in the bound page without editing the source.', ([raw, rank, label, loading]) => {
+  const v = active(raw);
+  if (!v.route.tree || !integer(rank)) return fail('Expected a tree row');
+  choose(v, rank, safeText(label, 2048), safeText(loading, 256)); return false;
+});
+D('%history-journal-begin!', 'ROUTE', 'Mark a journal navigation pending; no earlier preview authorizes a restore.', ([raw]) => {
+  const v = installed(raw);
+  if (v.route.tree || v.busy) return fail('Journal unavailable or restore in progress');
+  v.request = {}; cancelDiff(v); status(v, 'Loading journal…'); return false;
+});
+D('%history-background!', 'ROUTE STREAM REQUEST', 'Start the report’s single background inspection without blocking other keys.', ([raw, stream, req]) => {
+  const v = installed(raw);
+  const p = issued.get(Ed.viewStreams.check(stream));
+  if (!p || p.route !== v.route || v.route.tree || !v.request || p.generation) return fail('Invalid journal stream');
+  p.generation = v.request; v.journalRead = p;
+  Ed.viewStreams.tie(stream, v.side);
+  const off = Ed.onForegroundQuit(() => { Ed.viewStreams.release(stream); return true; }, v.frame);
+  const stop = () => { off(); Ed.viewStreams.release(stream); };
+  v.stop = stop;
+  void Ed.callWithEditorIO(intern('history--pull'), [raw, stream, req], 'background').catch(err => {
+    if (intact(v) && v.stop === stop) { v.request = undefined; previewError(v, err); }
+  }).finally(() => { stop(); if (v.stop === stop) v.stop = undefined; });
+  return false;
+});
+D('%history-journal-present!', 'ROUTE STREAM STATUS', 'Install only the inspected version belonging to this route and pull.', ([raw, stream, label]) => {
+  const v = installed(raw), p = issued.get(Ed.viewStreams.check(stream));
+  if (!p || p !== v.journalRead || p.route !== v.route || !p.hit || p.generation !== v.request) return fail('Journal version expired');
+  const s = safeText(label, 8192);
+  if (Number(/^Version (\d+) ·/.exec(s)?.[1]) !== p.hit.version) return fail('Journal label does not match the inspected version');
+  v.shown = p.hit; v.request = undefined; v.journalRead = undefined;
+  status(v, s); present(v, p.hit.text); return false;
+});
+D('%history-journal-error!', 'ROUTE MESSAGE', 'Finish a refused pull without replacing the old version.', ([raw, msg]) => {
+  const v = installed(raw); v.request = undefined; status(v, safeText(msg, 8192)); return false;
+});
+D('%history-writers', 'ROUTE', 'Recorded writer names from the selected local journal.', ([raw]) => {
+  const r = active(raw).route;
+  if (r.tree || !r.journal?.writers) return fail('This history does not support filtering by writer');
+  return L.listOf(r.journal.writers());
+});
+D('%history-iso-time', 'TEXT', 'Parse an absolute journal timestamp using the host clock’s ISO and zone rules.', ([arg]) => {
+  const time = Date.parse(safeText(arg, 256));
+  return Number.isSafeInteger(time) ? time : false;
+});
+D('%history-diff!', 'ROUTE ENABLED', 'Render a bounded diff of privately held preview text or restore the plain preview.', ([r, on]) => {
+  const v = active(r);
+  cancelDiff(v); v.diff = on === true; v.diffReady = false; refreshPreview(v, true); return false;
+});
+const compare = D('%history-compare!', 'ROUTE', 'Compare the live source with the issued version or node under point.',
+  () => signal('cannot-block', 'History comparison needs a suspending editor thread'));
+compare.gen = function* ([raw]) {
+  if (!L.S.canSuspendHere()) return compare([raw]) as SchemeValue;
+  const v = active(raw), r = v.route;
+  if (v.frame.sel !== v.sideWin) return fail('Select a history row to compare');
+  const rank = selectedRank(v), id = v.ids[rank - v.first], hit = v.shown;
+  if (!r.tree && (!hit || typeof hit !== 'object' || v.request)) return fail('Wait for a journal preview before comparing');
+  L.S.threadState!.viewFrame = v.frame;
+  const text = r.tree ? hit === id && v.selected !== null ? v.selected :
+    (yield new L.S.Block(EdHistory.text(v.source, id), 'history text')) as string : (hit as EdRetainedVersion).text;
+  let cancelled = false;
+  const validate = () => {
+    if (cancelled || active(raw) !== v || v.frame.sel !== v.sideWin || rank !== selectedRank(v) ||
+        (!r.tree && (v.shown !== hit || v.request))) fail('History selection changed while comparing');
+  };
+  validate();
+  try {
+    yield new L.S.Block(EdSideDiff.open([{ name: `${v.source.name} ${r.tree ? 'undo #' + id : 'version ' + (hit as EdRetainedVersion).version}`,
+      text }, { buffer: v.source }], { focus: 1, validate }), 'history comparison');
+    return false;
+  } finally { cancelled = true; }
+};
+D('%history-apply!', 'ROUTE ACTION', 'Apply only the previewed private node or retained version at the current, unchanged report row.', ([raw, action]) => {
+  const v = active(raw), r = v.route, hit = v.shown;
+  if (v.frame.sel !== v.sideWin || v.busy || v.request || hit === undefined) return fail('Wait for a history preview before restoring');
+  Ed.checkRO(v.source);
+  if (r.tree && (typeof hit !== 'number' || hit !== v.ids[selectedRank(v) - v.first])) return fail('Preview this node before checkout (RET)');
+  if (!r.tree && typeof hit !== 'object') return fail('No inspected journal version');
+  if (action === intern('writer')) {
+    if (!r.journal?.undoWriter || typeof hit !== 'object' || typeof hit.by !== 'string') return fail('No previewed writer in this journal');
+    const result = r.journal.undoWriter(hit.by, hit);
+    if (result) { close(v, true); Ed.message(`Undo ${r.journal.writerLabel(hit.by)}${result.partial ? ' (partial)' : ''}`); }
+    else status(v, 'No further undo information for that writer');
+    return false;
+  }
+  if (action !== intern('restore')) return fail('Unknown history action');
+  const busy = { aborted: false }; v.busy = busy;
+  status(v, typeof hit === 'number' ? `Checking out node #${hit}…` : `Restoring journal version ${hit.version}…`);
+  const abort = { get aborted() { return busy.aborted || !alive(v) || !widened(v.source) || v.source.file !== r.file ||
+    v.source.id !== r.id || v.source.shared !== r.shared || v.source.meta?.fileIdentity !== r.fileIdentity ||
+    v.source.sync !== r.sync || v.source.sync?.incarnation !== r.incarnation || connection !== r.epoch ||
+    v.side.ver !== v.sideVer || v.preview.ver !== v.previewVer || !!v.side.restriction || !!v.preview.restriction; } };
+  const off = Ed.onForegroundQuit(() => { busy.aborted = true; return true; }, v.frame);
+  void (async () => {
+    try {
+      if (typeof hit === 'number') await EdHistory.checkout(v.source, hit, abort);
+      else await r.journal!.restore(hit, abort);
+      if (!abort.aborted) {
+        close(v, v.frame.sel === v.sideWin || v.frame.sel === v.sourceWin);
+        if (typeof hit !== 'number' && frame() === v.frame) Ed.message(`Restored journal version ${hit.version}`);
+      }
+    } catch (err) { if (!abort.aborted) status(v, errorMessage(err)); }
+    finally { off(); v.busy = undefined; }
+  })();
+  return false;
+});
+D('%history-dismiss!', '', 'Release only this window’s history report and pending work.', () => { close(current(), true); return false; });
 })();

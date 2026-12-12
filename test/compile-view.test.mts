@@ -39,7 +39,7 @@ for (const mode of ['direct', 'gen'] as const) test(`native compilation view (${
     }
   };
   const close = (s: Edwin) => L.call('view-stream-close!', [s]);
-  const state = () => [owner.text, owner.ver, Ed.E.current, Ed.E.sel, L.get('compile-command'), L.get('next-error--errors'), Ed.getBuffer('*compilation*')];
+  const state = () => [owner.text, owner.ver, Ed.E.current, Ed.E.sel, L.get('compile-command'), L.call('next-error--state', []), Ed.getBuffer('*compilation*')];
   const before = state();
   t.after(() => { for (const id of proc.running()) proc.kill(id, 'KILL'); });
 
@@ -174,7 +174,8 @@ for (const mode of ['direct', 'gen'] as const) test(`native compilation view (${
       Ed.selectFrame(ours);
       const pending = assert.rejects(next(s)); close(s); await pending;
       await stopped(descendant);
-      assert.equal(Ed.compile.running(), true);
+      Ed.selectFrame(peer); assert.equal(Ed.compile.running(), true);
+      Ed.selectFrame(ours);
     } finally { close(s); other.kill('KILL'); await other.exit; ours.destroy(); peer.destroy(); }
   });
 
@@ -219,6 +220,33 @@ for (const mode of ['direct', 'gen'] as const) test(`native compilation view (${
         other.kill('KILL'); await other.exit;
         ours.destroy(); peer.destroy();
       }
+    });
+  }
+
+  for (const action of ['C-c C-k', 'kill-buffer', 'disconnect']) {
+    await t.test(`the ${action} command path kills its redirected descendant but not another group`, async () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ed-build-group-')), pid = path.join(tmp, 'pid');
+      const independent = Promise.withResolvers<string>();
+      const other = Ed.proc.spawn(['sh', '-c', 'echo $$; exec sleep 15'], { onOut: independent.resolve });
+      try {
+        const peerPid = Number(await independent.promise);
+        const command = `sh -c 'echo $$ > \"$1\"; exec sleep 20' sh '${pid}' </dev/null >/dev/null 2>&1 & wait`;
+        await Ed.callWithEditorIO(L.intern('compile'), [command]);
+        const buf = Ed.windowList().find((w: { buffer: { compile?: { command: string } } }) => w.buffer.compile?.command === command).buffer;
+        const end = Date.now() + 2000;
+        while (!fs.existsSync(pid) || !fs.readFileSync(pid, 'ascii').trim()) { assert.ok(Date.now() < end); await delay(5); }
+        const child = Number(fs.readFileSync(pid, 'ascii'));
+        assert.ok(running(child));
+        if (action === 'kill-buffer') L.call('kill-buffer', [buf]);
+        else if (action === 'disconnect') { Ed.sync.emit('state', 'online'); Ed.sync.emit('state', 'offline'); }
+        else {
+          Ed.selectWindow(Ed.windowList().find((w: {buffer: unknown}) => w.buffer === buf));
+          for (const k of Ed.kbd(action).split(' ')) Ed.feedKey(k);
+          await Ed.whenIdle();
+        }
+        await stopped(child); assert.ok(running(peerPid));
+        Ed.setWindowBuffer(owner);
+      } finally { other.kill('KILL'); await other.exit; fs.rmSync(tmp, { recursive: true, force: true }); }
     });
   }
 

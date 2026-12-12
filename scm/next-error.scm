@@ -10,15 +10,20 @@
 ;;; error's file with point on its line and column; :cc N goes to the Nth. The list lives in this frame only.
 ;;; Loads after evil.scm (its ex commands) and before init.scm, so init.scm can rebind the keys.
 
-(define next-error--errors (vector)
-  "The error list: a vector of (FILE LINE COLUMN MESSAGE UNIT), COLUMN and MESSAGE #f where the producer gave none,
-UNIT the unit COLUMN counts in (visit-location's), #f for characters.")
-(define next-error--index #f
-  "The index in next-error--errors of the error last visited, #f before the first.")
-(define next-error--owner #f
-  "The OWNER next-error-set-list! was given with the list, #f for none.")
-(define next-error--visitor #f
-  "An optional visitor of FILE LINE COLUMN, or (prepare . PROC) where (PROC INDEX) resolves before any jump.")
+;; Frame => #(storage count index owner visitor). Grow storage geometrically:
+;; a compiler page never has to append a copy of every preceding page.
+(define next-error--lists (make-weak-hash-table))
+(define next-error--implicit (vector))
+(define next-error--empty (vector (vector) 0 #f #f #f))
+(define (next-error--key) (or (selected-frame) next-error--implicit))
+(define (next-error--state)
+  (hash-table-ref/default next-error--lists (next-error--key) next-error--empty))
+(define (next-error--count s) (vector-ref s 1))
+(define (next-error--index s) (vector-ref s 2))
+(define (next-error--publish! v i owner visitor)
+  (hash-table-set! next-error--lists (next-error--key)
+                   (vector v (vector-length v) i owner visitor))
+  (vector-length v))
 
 (define (next-error--entry e)
   "E, one of next-error-set-list!'s entries, as (FILE LINE COLUMN MESSAGE UNIT); an error naming E when it is not one."
@@ -57,11 +62,8 @@ All of ENTRIES is checked before the list is replaced, so a refused list leaves 
   (unless (list? entries)
     (error "next-error-set-list!: not a list:" entries))
   (let ((v (list->vector (map next-error--entry entries))))
-    (set! next-error--errors v)
-    (set! next-error--index #f)
-    (set! next-error--owner (and (pair? owner) (car owner)))
-    (set! next-error--visitor (and (pair? owner) (pair? (cdr owner)) (cadr owner)))
-    (vector-length v)))
+    (next-error--publish! v #f (and (pair? owner) (car owner))
+                         (and (pair? owner) (pair? (cdr owner)) (cadr owner)))))
 
 (define (next-error-add-to-list! owner entries)
   "Add ENTRIES (as next-error-set-list! takes them) to the end of the error list when it is still the one OWNER
@@ -69,11 +71,22 @@ set (equal?), keeping the error last visited; gives the list's new length, or #f
 is another's. All of ENTRIES is checked before any is added."
   (unless (list? entries)
     (error "next-error-add-to-list!: not a list:" entries))
-  (let ((new (list->vector (map next-error--entry entries))))
-    (cond ((not (and owner (equal? owner next-error--owner))) #f)
-          (else (unless (= (vector-length new) 0)
-                  (set! next-error--errors (vector-append next-error--errors new)))
-                (vector-length next-error--errors)))))
+  (next-error--append! owner (list->vector (map next-error--entry entries))))
+
+;; The compilation parser already returns normalized five-field lists in a
+;; bounded page vector. Reuse those display rows; its visit receipt is private.
+(define (next-error--append! owner new)
+  (let* ((s (next-error--state)) (used (next-error--count s)) (len (+ used (vector-length new))))
+    (and owner (equal? owner (vector-ref s 3))
+         (begin
+           (when (> len used)
+             (let* ((old (vector-ref s 0))
+                    (v (if (> len (vector-length old))
+                           (vector-grow old (max len (* 2 used))) old)))
+               (vector-copy! v used new)
+               (vector-set! s 0 v)
+               (vector-set! s 1 len)))
+           len))))
 
 (define (next-error--place-in v e)
   "The index in V, a vector of entries grouped by file and ordered by line and column in each, of the last entry of
@@ -97,41 +110,41 @@ first entry when that file has none. Gives the list's new length, or #f, replaci
 another's. All of ENTRIES is checked first."
   (unless (list? entries)
     (error "next-error-replace-list!: not a list:" entries))
-  (let ((new (list->vector (map next-error--entry entries))))
-    (cond ((not (and owner (equal? owner next-error--owner))) #f)
-          (else (let ((i next-error--index) (old next-error--errors))
-                  (set! next-error--errors new)
-                  (set! next-error--index
-                        (and i (< i (vector-length old))
-                             (let ((k (next-error--place-in new (vector-ref old i))))
-                               (and k (>= k 0) k)))))
-                (vector-length new)))))
+  (let* ((new (list->vector (map next-error--entry entries))) (s (next-error--state))
+         (i (next-error--index s)))
+    (and owner (equal? owner (vector-ref s 3))
+         (next-error--publish! new
+           (and i (let ((k (next-error--place-in new (vector-ref (vector-ref s 0) i))))
+                    (and k (>= k 0) k)))
+           owner (vector-ref s 4)))))
 
 (define (next-error--go i)
   "Visit error I (from 0) of the list and save point in the window's jump list.
 For an ordinary visit a missing file still advances the index so the next step can go past it."
-  (let* ((e (vector-ref next-error--errors i))
+  (let* ((s (next-error--state)) (e (vector-ref (vector-ref s 0) i))
          (file (car e)) (line (cadr e)) (col (caddr e)) (msg (cadddr e)) (unit (list-ref e 4))
-         (visit (and (pair? next-error--visitor) ((cdr next-error--visitor) i))))
-    (when (and (pair? next-error--visitor) (not (procedure? visit)))
+         (visitor (vector-ref s 4))
+         (visit (and (pair? visitor) ((cdr visitor) i))))
+    (when (and (pair? visitor) (not (procedure? visit)))
       (error "next-error: prepared visitor did not return a visit thunk"))
-    (set! next-error--index i)
+    (unless (eq? s (next-error--state)) (user-error "The error list changed"))
+    (vector-set! s 2 i)
     ;; A note edwind opens is not asked (location-missing? gives #f): a gone one opens empty, as find-file opens it.
-    (when (and (not next-error--visitor) (location-missing? file))
-      (user-error "(~a of ~a) ~a: no such file" (+ i 1) (vector-length next-error--errors) file))
+    (when (and (not visitor) (location-missing? file))
+      (user-error "(~a of ~a) ~a: no such file" (+ i 1) (next-error--count s) file))
     ;; Recorded here, not by the evil-jump property: an ex command runs inside evil-ex, which has none.
     (evil-set-jump)
-    (message "(~a of ~a) ~a" (+ i 1) (vector-length next-error--errors)
+    (message "(~a of ~a) ~a" (+ i 1) (next-error--count s)
              (or msg (string-append file ":" (number->string line))))
     ;; A promise when the visit waits for edwind; the command loop waits on it.
     (cond (visit (visit))
-          (next-error--visitor (next-error--visitor file line col))
+          (visitor (visitor file line col))
           (else (visit-location file line col unit)))))
 
 (define (next-error--move n)
   "Go N errors on from the current one (back when N is negative); refuse to go past either end of the list."
-  (let ((len (vector-length next-error--errors))
-        (i (+ (or next-error--index -1) n)))
+  (let* ((s (next-error--state)) (len (next-error--count s))
+         (i (+ (or (next-error--index s) -1) n)))
     (cond ((= len 0) (user-error "No error list"))
           ((>= i len) (user-error "No more errors"))
           ((< i 0) (user-error "No previous error"))
@@ -139,7 +152,7 @@ For an ordinary visit a missing file still advances the index so the next step c
 
 (define (next-error--nth n)
   "Go to error N (from 1) of the list."
-  (let ((len (vector-length next-error--errors)))
+  (let ((len (next-error--count (next-error--state))))
     (cond ((= len 0) (user-error "No error list"))
           ((or (< n 1) (> n len)) (user-error "No error ~a: the list has ~a" n len))
           (else (next-error--go (- n 1))))))
@@ -186,7 +199,12 @@ For an ordinary visit a missing file still advances the index so the next step c
   #:no-repeat
   (interactive "<a>")
   (let ((n (next-error--ex-count arg)))
-    (next-error--nth (or n (+ (or next-error--index 0) 1)))))
+    (next-error--nth (or n (+ (or (next-error--index (next-error--state)) 0) 1)))))
+
+;; A compilation diagnostic may need a checked, asynchronous read before a
+;; jump can be recorded. Ex dispatch uses the same interactive command bridge.
+(for-each set-command-cooperative!
+          '(next-error previous-error first-error evil-next-error evil-previous-error evil-goto-error))
 
 (for-each (lambda (c) (evil-ex-define-cmd (car c) (cdr c)))
           '(("cn[ext]" . evil-next-error) ("cp[revious]" . evil-previous-error) ("cN[ext]" . evil-previous-error)

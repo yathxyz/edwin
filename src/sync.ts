@@ -71,7 +71,7 @@ type SyncSnap = { rid?: string; ver: number; text: string; meta: SyncMeta };
 type SyncTimer = number & { unref?: () => void };
 type SyncAsk = { rid: string; kind: string; prompt: string; init: unknown; table: string[] | null; frame: EdFrame | null; preview?: string; launch?: FrameAiProcess };
 type SyncCtx = { point?: number; mark?: number; buffer?: string | number; ver?: number; prefix?: SchemeValue };
-type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease };
+type SyncCallOpts = { cmd?: string; form?: string; args?: unknown[]; buf?: string | EdBuffer | null; ctx?: unknown; frame?: EdFrame | null; rid?: string; tangle?: TangleLease; cancel?: EdPromptCancel };
 type SyncPending = { buf: string; sver: number; incarnation?: string; sverText: string; seq: number; inflight: SyncInflight | null; queue: SyncBatch[] };
 type SyncTransfer = { buffers: SyncPending[]; writer: string; resume: string; guardHigh: number };
 type SyncListener = (...args: unknown[]) => unknown;
@@ -283,7 +283,7 @@ function connect() {
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true,
-      tangleReview: true,
+      tangleReview: true, historyReadCancel: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -1542,12 +1542,15 @@ function pinTangle(frame: EdFrame | null): TangleLease | undefined {
     (!plan || plan.source === id && plan.incarnation === incarnation && plan.ver === b.sver &&
       !b.inflight && !b.queue.length && b.sync.replicaVer === ver);
 }
-function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tangle }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tangle, cancel }: SyncCallOpts = {}, live?: SyncLiveEval): Promise<SyncReply> {
+  if (cancel?.cancelled) return Promise.resolve({ error: { condition: 'quit', report: 'Journal inspection cancelled' } });
   if (!sync.started && !live && form === undefined && typeof cmd === 'string') {
     const local = H.localBoard?.(cmd, args ?? []);
     if (local) return local;
   }
   if (sync.state !== 'online') return Promise.resolve({ error: { condition: 'offline', report: 'edwind is not connected' } });
+  if (cancel && cmd === 'buffer-history' && sync.welcome?.caps.historyReadCancel !== true)
+    return Promise.resolve({ error: { condition: 'user-error', report: 'Update edwind to browse its journal with cancellable reads' } });
   if (cmd === 'babel-tangle' && sync.welcome?.caps.tangleReview !== true)
     return Promise.resolve({ error: { condition: 'user-error', report: 'This edwind cannot review export targets; update it before tangling' } });
   const rid = requestId ?? live?.rid ?? newRid();
@@ -1561,7 +1564,12 @@ function call({ cmd, form, args, buf, ctx, frame = E.frame, rid: requestId, tang
   if (!tangle && (cmd === 'babel-tangle' || form !== undefined)) tangle = pinTangle(frame);
   return new Promise(resolve => {
     if (live) sync.liveRid = rid;
-    sync.calls.set(rid, { resolve, frame, frameId, at: Date.now(), rid, live, inlineEpoch, tangle });
+    const request = { resolve: cancel ? (reply: SyncReply) => { cancel.onCancel = null; resolve(reply); } : resolve,
+      frame, frameId, at: Date.now(), rid, live, inlineEpoch, tangle };
+    sync.calls.set(rid, request);
+    if (cancel) cancel.onCancel = () => {
+      if (sync.calls.get(rid) === request) send({ t: 'interrupt', rid, frame: frameId });
+    };
     if (!send(m)) onError({ t: 'error', rid, code: 'disconnected', msg: 'could not send to edwind' });
   });
 }

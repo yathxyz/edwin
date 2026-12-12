@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startEdwin } from './headless.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 const ed = await startEdwin();
 const ev = (src: string) => ed.eval(src);
@@ -28,6 +29,20 @@ async function from(keys: string) {
   await ed.keys(keys);
 }
 const isOpen = (name: string) => ed.E.buffers.some((b: { file: string | null }) => b.file === name);
+
+for (const mode of ['direct', 'gen'] as const) test(`a checked location visits the issued buffer, never a reused name (${mode})`, async () => {
+  const { Ed, EdHost, L } = freshFrame(mode); Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const origin = Ed.E.current, old = Ed.getBufferCreate('target');
+  L.call('kill-buffer', [old]);
+  const target = Ed.getBufferCreate('target'); target.text = 'heading\n界ab\n'; target.pt = 0;
+  const visit = (...args: unknown[]) => L.call('visit-buffer-location', args);
+  for (const bad of [[old, 1], ['target', 1], [target, 1.5], [target, 0n], [target, 1, -1],
+    [target, 1, 1, L.intern('bytes')], [target, 1, 1, false, false]]) {
+    assert.throws(() => visit(...bad)); assert.equal(Ed.E.current, origin); assert.equal(target.pt, 0);
+  }
+  assert.equal(visit(target, 2n, 4n, L.intern('byte')), target);
+  assert.equal(Ed.E.current, target); assert.equal(target.pt, 'heading\n界'.length);
+});
 
 test('a seeded list across three files: M-g n, :cn, :cp, M-g p and :cc step through it, each showing its message', async () => {
   ed.Ed.setWindowBuffer(ed.Ed.getBufferCreate('*ne-scratch*'));
@@ -145,13 +160,13 @@ test('next-error-add-to-list! adds to the list its owner set, keeping the place;
   assert.equal(lastMessage(), '(2 of 3) two');
   /* A bad entry adds none of them. */
   assert.throws(() => ev(`(next-error-add-to-list! "producer 1" '(("ne-a.rs" 1) ("ne-a.rs" 0)))`), /next-error/);
-  assert.equal(ev('(vector-length next-error--errors)'), 3);
+  assert.equal(ev('(next-error--count (next-error--state))'), 3);
   /* Another owner, no owner, and a list set with no owner take nothing. */
   assert.equal(ev(`(next-error-add-to-list! "producer 2" '(("ne-a.rs" 1)))`), false);
   ev(`(next-error-set-list! '(("ne-a.rs" 4 5)))`);
   assert.equal(ev(`(next-error-add-to-list! "producer 1" '(("ne-a.rs" 1)))`), false);
   assert.equal(ev(`(next-error-add-to-list! #f '(("ne-a.rs" 1)))`), false);
-  assert.equal(ev('(vector-length next-error--errors)'), 1);
+  assert.equal(ev('(next-error--count (next-error--state))'), 1);
 });
 
 test('next-error-replace-list! replaces the list its owner set, keeping the place by file, line and column; nothing once another list replaced it', async () => {
@@ -184,13 +199,25 @@ test('next-error-replace-list! replaces the list its owner set, keeping the plac
   assert.equal(lastMessage(), '(1 of 2) c2');
   /* A bad entry replaces nothing; another owner, no owner, and a list of another's take nothing. */
   assert.throws(() => ev(`(next-error-replace-list! "lsp" '(("ne-a.rs" 0)))`), /next-error/);
-  assert.equal(ev('(vector-length next-error--errors)'), 2);
+  assert.equal(ev('(next-error--count (next-error--state))'), 2);
   assert.equal(ev(`(next-error-replace-list! "other" '(("ne-a.rs" 1)))`), false);
   assert.equal(ev(`(next-error-replace-list! #f '(("ne-a.rs" 1)))`), false);
   ev(`(next-error-set-list! '(("ne-a.rs" 4 5 "compiler")) "compile")`);
   assert.equal(ev(`(next-error-replace-list! "lsp" '(("ne-a.rs" 1)))`), false);
   await from('M-g n');
   assert.equal(lastMessage(), '(1 of 1) compiler');
+});
+
+test('a producer replaced while preparing a visit cannot advance the new list or visit a withdrawn error', async () => {
+  const before = ed.Ed.getBufferCreate('*ne-scratch*'); ed.Ed.setWindowBuffer(before);
+  ev(`(next-error-set-list! '(("ne-a.rs" 1)) 'before
+        (cons 'prepare (lambda (i)
+          (next-error-set-list! '(("ne-b.nix" 2)) 'after)
+          (lambda () (visit-location "ne-a.rs" 1 #f #f)))))`);
+  await from('M-g n');
+  assert.equal(ed.E.current === before, true, 'the withdrawn error was not visited');
+  await from('M-g n');
+  assert.deepEqual(here(), ['ne-b.nix', 2, 1], 'new producer still starts at its first entry');
 });
 
 test('a step is a jump, by key and by ex command: C-o goes back to where point was in that buffer', async () => {

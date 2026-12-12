@@ -10,6 +10,7 @@ import { Server, loadConfig, makeLog } from '../server/main.mts';
 import { Buffers, type SBuf } from '../server/buffers.mts';
 import { Client } from '../server/session.mts';
 import { CLIENT_QUEUE_CAP, encode, type GuardedEditMsg, type Op } from '../server/proto.mts';
+import { RetainedHistory, type HistoryBatch } from '../src/retained-history.mts';
 
 let Ed: Edwin;
 before(async () => { ({ Ed } = await startEdwin({ mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct', workers: false })); });
@@ -57,6 +58,35 @@ for (const kind of ['ordinary', 'guarded'] as const) test(`12: ${kind} held edit
   assert.equal(outcome(), 'no_buffer');
   sb.hold = null; buffers.seq.drainHeld(sb); await turn();
   assert.equal(sb.ver, 0); assert.equal(sb.text, '');
+});
+
+test('cancelling while reconstructing one large journal batch discards the preview', async t => {
+  const { sb } = local(t), batch = Array.from({ length: 1024 }, (_, i): Op => [i, '', 'x']);
+  let closed = false;
+  const log = new RetainedHistory<string, HistoryBatch<string>>(() => new Error('lost'), async () => { closed = true; });
+  log.start(0, '', { at: 0, by: null });
+  sb.ed.text = 'next' + 'x'.repeat(batch.length);
+  log.push({ ops: batch, ver: 1, bytes: 32 * batch.length, at: 1, by: 'me' }, sb.ed.rope);
+  log.push({ ops: [[0, '', 'next']], ver: 2, bytes: 36, at: 2, by: 'me' }, sb.ed.rope);
+  await assert.rejects(log.text(1, 2, sb.ed.rope, () => { if (closed) throw new Error('closed'); }), /closed/);
+  assert.equal(sb.text, 'next' + 'x'.repeat(batch.length));
+});
+
+test('cancelling a journal inspection releases its held read, not another frame or connection', async t => {
+  const { sb, buffers, client } = local(t), left: Msg[] = [], right: Msg[] = [];
+  const a = client(m => left.push(m)), b = client(m => right.push(m));
+  for (const c of [a, b]) await buffers.open(c, { buf: sb.id }, {});
+  hold(sb);
+  const read = { t: 'call', rid: 'read-page', frame: 1, cmd: 'buffer-history', buf: sb.id, args: [{ action: 'inspect' }] };
+  a.onLine(JSON.stringify(read), 128); b.onLine(JSON.stringify(read), 128);
+  const result = (messages: Msg[]) => messages.find(m => m.rid === read.rid);
+  a.dispatch({ t: 'interrupt', rid: read.rid, frame: 2 }); await turn();
+  assert.equal(result(left), undefined);
+  a.dispatch({ t: 'interrupt', rid: read.rid, frame: 1 }); await turn();
+  assert.match(result(left)?.error?.report ?? '', /cancelled/i, 'read ended before the source was released');
+  assert.equal(result(right), undefined, 'the same rid on the other connection still waits');
+  sb.hold = null; buffers.seq.drainHeld(sb); await turn();
+  assert.equal(result(right)?.value?.version, 0); assert.equal(sb.ver, 0);
 });
 
 test('12: held ordinary and guarded requests share a bounded retained-byte budget', async t => {

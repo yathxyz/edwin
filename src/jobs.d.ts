@@ -62,7 +62,8 @@ interface EdJob<T> {
 interface EdJobs {
   start<T>(options: EdJobOptions, work: (ctx: EdJobContext) => T | PromiseLike<T>): EdJob<T>;
   // Local active jobs are in launch order; they precede the bounded local history.
-  list(): readonly EdJob<unknown>[];
+  list(limit?: number): readonly EdJob<unknown>[];
+  listed(id: number): EdJob<unknown> | undefined;
   subscribe(fn: () => void): () => void;
   wait<T>(job: EdJob<T>): Promise<T>;
   /** Interrupt a foreground wait on untracked I/O. Only that caller may opt in to aborting its request. */

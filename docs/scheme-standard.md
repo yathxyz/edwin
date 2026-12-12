@@ -248,6 +248,9 @@ Output data is `#("output" text newline?)`; fragments can be shorter than
 a line. A slow reader receives `#("gap" discarded-UTF-16-units)` if the
 bounded queue overflows. The last row reports `"exit"`, code or `#f`, signal
 or `#f`, timeout, truncation, stdout completeness and error text or `#f`.
+The interactive compilation consumer requests a launch acknowledgement before
+publishing its output buffer. It then pulls in the background, including while
+the user scrolls. Rerun uses the original checked directory handle.
 
 The read-only `#(history)` request accepts the current widened source buffer.
 It reads retained **undo tree metadata**, not version text or the journal.
@@ -258,6 +261,19 @@ owner remote? foreground? elapsed-ms progress)`; owner is a kind/name pair
 in a vector and progress is `#f` or `#(fraction count total message)`.
 Neither request supplies an action handle. Changes to the tree or job
 catalogue invalidate the corresponding read instead of silently shifting rows.
+
+For the interactive reports, `#(history route page first)` seeks into the
+retained tree's preorder index (zero-based). `route` is captured from the
+source, tab and frame, not constructed from a buffer name. `#(history route
+version version-or-#f time-or-#f writer-or-#f offset)` inspects one journal
+version. Its text stays with the host for the preview; the returned metadata
+is not permission to restore. Writer filtering requires owner support.
+An attached frame negotiates `historyReadCancel` before inspecting a journal.
+During replay or a pending write, closing a stream interrupts only its own
+inspection, not the writer or a read on another frame or connection.
+`#(jobs anchor)` takes `#f` or a positive job id in the selected frame's
+public catalogue. It starts at the anchor if retained, otherwise the first
+row. An anchor cannot select an owner or authorize an output read or cancel.
 
 `(view-stream-next stream limit ms)` waits on a cooperative editor thread.
 It returns `#(rows continuation)`; use the continuation as the next stream,
@@ -277,6 +293,14 @@ pages and stop the source. A source error terminates that stream without
 returning a partial page. A different frame cannot read or close it. Selecting
 another frame does not cancel a pending pull or redirect its reply; `C-g`
 interrupts the foreground wait in the frame it was addressed to.
+
+`(visit-buffer-location buffer line [column [unit]])` places point in an
+already live, widened buffer. It neither looks up a filename nor reopens a
+killed buffer. Line and column are positive exact integers, counted from one
+and clamped at the end. An omitted or false column means the line start.
+The default unit counts characters; `screen`, `utf-16` and `byte` use the
+same coordinates as `visit-location`. A checked diagnostic can use this
+after resolving a file once, without a second pathname lookup.
 
 ## Running the contract
 

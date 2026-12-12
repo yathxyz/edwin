@@ -295,6 +295,7 @@ interface CompactionJob { recover: boolean; done: Promise<void> }
 export class Buffers {
   declare Ed: Edwin; declare auth: Authority; declare stateDir: string; declare log: Log;
   declare byId: Map<string, SBuf>; declare byJid: Map<string, SBuf>;
+  private readonly byEd = new WeakMap<EdBuffer, SBuf>();
   declare index: Index; declare seq: Sequencer; declare watcher: Watcher;
   declare moved: Map<string, MovedRecord>;
   private compacting = new Map<SBuf, CompactionJob>();
@@ -375,7 +376,10 @@ export class Buffers {
     return to && !this.fileExists(id) ? this.byId.get(to) || null : null;
   }
   byFile(real: string): SBuf | null { for (const sb of this.byJid.values()) if (sb.file === real) return sb; return null; }
-  ofEd(ed: EdBuffer): SBuf | null { for (const sb of this.byJid.values()) if (sb.ed === ed) return sb; return null; }
+  ofEd(ed: EdBuffer): SBuf | null {
+    const sb = this.byEd.get(ed);
+    return sb && this.byId.get(sb.id) === sb && this.byJid.get(sb.jid) === sb ? sb : null;
+  }
   autosaves(sb: SBuf): boolean {
     if (!sb.file || sb.special) return false;
     const root = this.auth.realNotesDir();
@@ -623,6 +627,7 @@ export class Buffers {
     if (this.moved.delete(id)) this.index.schedule();
     sb.savedText = text; sb.savedHash = sha256(text);
     this.byId.set(id, sb); this.byJid.set(jid, sb);
+    this.byEd.set(ed, sb);
     this.emit('created', sb);
     return sb;
   }
@@ -1489,6 +1494,7 @@ export class Buffers {
     if (sb.autosave) clearTimeout(sb.autosave);
     if (sb.journal) { sb.journal.close(); for (const ext of ['.jsonl', '.snap', SNAP_NEW, '.saved', MIXED_SAVED, SAVE_CHECKPOINT]) { try { fs.unlinkSync(jidPath(this.stateDir, sb.jid, ext)); } catch (e) { /* gone */ } } }
     this.byId.delete(sb.id); this.byJid.delete(sb.jid); this.index.delete(sb.jid);
+    if (this.byEd.get(sb.ed) === sb) this.byEd.delete(sb.ed);
     if (sb.serverEdit) { for (const w of sb.serverEdit.waiters) w(sb.serverEdit.saved ? 0 : 1); sb.serverEdit = null; }
     if (this.hooks.killed) this.hooks.killed(sb);
     this.emit('killed', sb);

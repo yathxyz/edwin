@@ -1865,11 +1865,6 @@ FILES    Files are kept in this browser's storage.  emacs.scm, evil.scm
   "g k" 'git-status-previous-sibling
   "q" 'quit-window)
 
-;; *compilation*, as evil-collection binds it; q and SPC come from special-mode.
-(evil-define-key 'motion 'compilation-mode
-  "g r" 'recompile
-  "C-c C-k" 'kill-compilation)
-
 ;; *Async Shell Command* (M-&): C-c C-k interrupts its command; q and SPC come from special-mode.
 (evil-define-key 'motion 'async-shell-command-mode "C-c C-k" 'kill-compilation)
 

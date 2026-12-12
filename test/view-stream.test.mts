@@ -92,6 +92,23 @@ for (const mode of ['direct', 'gen'] as const) {
     } finally { L.call('view-stream-close!', [stream]); }
   });
 
+  test(`buffered rows do not starve a queued close between byte-limited pages (${mode})`, async () => {
+    const { Ed, L, EdHost } = freshFrame(mode);
+    Ed.boot({ host: EdHost }); await Ed.whenIdle();
+    const f = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    Ed.selectFrame(f);
+    Ed.jobsView = () => ({ async read() {
+      return { rows: Array.from({ length: 10 }, (_, i) => [i, 1, '界'.repeat(2048)]), done: true };
+    }, close() {} });
+    const stream = L.call('view-stream-open', [f, [L.intern('jobs')]]);
+    const next = () => Ed.callWithEditorIO(L.intern('view-stream-next'), [stream, 10, 4]);
+    try {
+      const [rows, more] = await next(); assert.equal(more, stream); assert.ok(rows.length < 10);
+      setTimeout(() => f.destroy(), 0);
+      await assert.rejects(next(), /closed|live|current/i);
+    } finally { if (Ed.frameLive(f)) f.destroy(); }
+  });
+
   test(`a suspended page finishes in its frame without selecting it (${mode})`, async () => {
     const { Ed, L, EdHost } = freshFrame(mode);
     Ed.boot({ host: EdHost }); await Ed.whenIdle();
@@ -100,7 +117,7 @@ for (const mode of ['direct', 'gen'] as const) {
     const a = make('frame A page'), b = make('frame B page');
     const read = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
     let closed = 0;
-    Ed.jobsView = () => ({ async read() { read.resolve(); await finish.promise;
+    Ed.jobsView = () => ({ valid: () => Ed.E.frame === a, async read() { read.resolve(); await finish.promise;
       return { rows: [[1, 1, 'A']], done: true }; }, close() { closed++; } });
     L.evalText('(define (read-in-owner s) (let ((p (view-stream-next s 1 4))) (message "Page A") (vector (selected-frame) (current-buffer) p)))');
     try {

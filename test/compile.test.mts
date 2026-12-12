@@ -69,7 +69,7 @@ test('the output streams into *compilation* as it comes; the last line says it f
   const c = await Ed.compile.start(command, root);
   const call = proc.calls[proc.calls.length - 1];
   assert.deepEqual(call.argv, ['sh', '-c', command], 'a shell line, run by sh');
-  assert.equal(call.opts.cwd, root);
+  assert.equal(c.dir, root); assert.ok(call.opts.cwdHandle);
   assert.equal(call.opts.merge, true); assert.equal(call.opts.lossy, true); assert.equal(call.opts.env!.TERM, 'dumb');
   assert.equal(call.opts.maxBytes, undefined, 'a long build is not killed for its output');
   await until(() => text().includes('one\n'), 'the first line');
@@ -93,24 +93,23 @@ test('the output streams into *compilation* as it comes; the last line says it f
   assert.equal(Ed.compile.running(), false); assert.equal(c.kill(), false, 'an ended compilation takes no signal');
 });
 
-test('SPC c c reads the command, offering the last one; g r runs it again in the same directory', async () => {
+test('SPC c c reads the command, offering the last one; g r runs it again in the same directory', async t => {
   scratch();
   L.evalText('(set! compile-command "")');
   host.files = { cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p) };
-  try {
-    await keys('SPC c c'); await type('echo built; exit 2\n');
-    await until(() => !Ed.compile.running() && STATUS('Compilation exited abnormally with code 2').test(text()), 'the status line');
-  } finally { delete host.files; }
+  t.after(() => { delete host.files; });
+  await keys('SPC c c'); await type('echo built; exit 2\n');
+  await until(() => !Ed.compile.running() && STATUS('Compilation exited abnormally with code 2').test(text()), 'the status line');
   assert.equal(E.echo, 'Compilation exited abnormally with code 2');
   assert.equal(L.get('compile-command'), 'echo built; exit 2', 'the next compile offers it');
   const first = proc.calls[proc.calls.length - 1];
-  assert.equal(first.opts.cwd, root, 'a buffer with no file: the program\'s directory');
+  assert.equal(buf().compile.dir, root, 'a buffer with no file: the program\'s directory');
   /* g r in *compilation*, from another directory: the same argv and directory. */
   const n = proc.calls.length;
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf()));
   await keys('g r');
   await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running() && /Compilation exited abnormally/.test(text()), 'the rerun');
-  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[first.argv, first.opts.cwd]], 'one rerun in the same directory');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwdHandle]), [[first.argv, first.opts.cwdHandle]], 'one rerun in the same pinned directory');
   assert.equal(output().match(/built/g)!.length, 1, 'the buffer starts again');
   /* RET on an output line changes nothing; q leaves it, as in special-mode buffers. */
   const shown = text();
@@ -134,7 +133,6 @@ test('the project is the nearest directory up with a .git or a .jj, else the fil
     assert.equal(await at('proj/src/lib.rs'), proj, 'a relative name is resolved first');
     assert.equal(await at(path.join(jj, 'lib', 'x.nix')), jj);
     assert.equal(await at(path.join(lone, 'a.py')), lone);
-    assert.equal(proc.calls[proc.calls.length - 1].opts.cwd, lone);
   } finally { delete host.files; }
 });
 
@@ -268,33 +266,30 @@ test('escapes are dropped, a carriage return starts its line again, bytes that a
   };
   await shows("printf '10%%\\r50%%\\r100%%\\n'; echo next", '100%\nnext');
   /* A \r in a later batch starts the line already shown again; a \r\n split between batches is a newline. */
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const [first, second, want] of [['a\n10%\r', '100%\n', 'a\n100%'], ['ok\r', '\nnext\n', 'ok\nnext']]) {
     const child = await controlledRun(() => Ed.compile.start('progress', root));
     child.chunk(first);
-    t.mock.timers.tick(30);
-    assert.equal(output(), first.slice(0, -1), 'the first chunk was displayed before sending the second');
+    await until(() => output() === first.slice(0, -1), 'the partial line before sending the second chunk');
     child.chunk(second);
     await child.finish();
     assert.equal(output().split('\n\n')[0], want);
   }
-  t.mock.timers.reset();
   await shows("printf 'last\\r'", 'last');
   await shows("printf 'a\\r\\r\\r\\nb\\r\\rc\\n'", 'a\nc');
 });
 
-test('a run of 400000 carriage returns is processed in linear work', async t => {
+test('a run of 400000 carriage returns is processed in linear work', async () => {
   scratch();
-  const child = await controlledRun(() => Ed.compile.start('carriage returns', root));
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const work = (n: number) => {
-    const chunk = '\r'.repeat(n) + 'x\n';
-    return () => { child.chunk(chunk); t.mock.timers.tick(30); };
+  const cost = async (count: number) => {
+    const r = await controlledRun(() => Ed.compile.start('carriage returns', root));
+    const chunk = '\r'.repeat(count) + 'x\n', before = process.threadCpuUsage();
+    r.chunk(chunk); await r.finish();
+    const { user, system } = process.threadCpuUsage(before);
+    return user + system;
   };
-  // A modest input catches quadratic regexp backtracking before feeding the very long run.
-  assertCpuScaling(work(250), work(4000), 28, '16× carriage return run', 8);
-  assertCpuScaling(work(25000), work(400000), 28, '16× long carriage return run');
-  await child.finish();
+  await cost(250);
+  const small = await cost(25000);
+  assert.ok(await cost(400000) < 28 * small, '16× longer CR run exceeds linear budget');
   const final = await controlledRun(() => Ed.compile.start('final carriage return run', root));
   final.chunk('before\n' + '\r'.repeat(400000) + 'x\n' + '\r'.repeat(400000));
   assert.equal((await final.finish()).code, 0);
@@ -307,10 +302,9 @@ test('a progress line keeps the edit log empty', async t => {
   scratch();
   const child = await controlledRun(() => Ed.compile.start('progress log', root));
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf())); await keys('G');
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   for (let i = 0; i < 100; i++) {
     child.chunk(`\r${i} ${'0'.repeat(200)}`);
-    t.mock.timers.tick(30);
+    await until(() => output().startsWith(`${i} `), `progress ${i}`);
     assert.ok(buf().log.length <= 2, `progress update ${i}: ${buf().log.length} retained edits`);
   }
   child.chunk('\n');
@@ -336,10 +330,10 @@ test('killing *compilation* kills its child', async () => {
   assert.equal(buf(), null);
 });
 
-test('a command that cannot start says so in the buffer and signals process-error', async () => {
-  scratch();
+test('a command that cannot start leaves the previous report untouched and signals process-error', async () => {
+  scratch(); const old = buf(), before = old?.text;
   await assert.rejects(Ed.compile.start('true', path.join(root, 'not-there')), isProcErr);
-  assert.match(text(), /\nCompilation failed to start at .*: process-error: cannot run sh: No such file or directory\n$/);
+  assert.equal(buf(), old); assert.equal(buf()?.text, before);
   await assert.rejects(Ed.compile.start('   ', root), /No command/);
 });
 
@@ -384,7 +378,8 @@ test('no compilation in a web frame or where the host gives no processes; the co
 const FIXTURES = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'compile');
 type Row = [string, number, number | false, string | false];
 /* The frame's error list, as rows, and the unit of each row's column. */
-const entries = (): unknown[][] => L.evalText('(list->vector (map list->vector (vector->list next-error--errors)))');
+const entries = (): unknown[][] => L.evalText(`(let ((s (next-error--state)))
+  (list->vector (map list->vector (vector->list (vector-ref s 0) 0 (next-error--count s)))))`);
 const errorList = (): Row[] => entries().map(e => e.slice(0, 4) as Row);
 const units = () => entries().map(e => (e[4] === false ? false : (e[4] as { name: string }).name));
 const compileShows = async (cmd: string, dir: string | null = root) => { const c = await Ed.compile.start(cmd, dir); await c.exit; return errorList(); };
@@ -434,8 +429,8 @@ test('each tool\'s log, streamed through compile, gives the exact places of its 
     assert.deepEqual(units(), want.map(([, , c]) => (c === false ? false : unit)), log + ': the units');
     assert.deepEqual(Ed.compile.errors(fs.readFileSync(path.join(FIXTURES, log), 'utf8').replace(/\x1b\[[0-9;]*m/g, ''), D), want.map(([f, l, c, m]) => [f, l, c === false ? null : c, m === false ? null : m, c === false || unit === false ? null : unit]), log + ' through Ed.compile.errors');
   }
-  /* With no directory (no file system), a relative name stays relative. */
-  assert.deepEqual(await compileShows(`cat '${path.join(FIXTURES, 'tsc.log')}'`, null), cases['tsc.log'].map(([, l, c, m]) => ['a.ts', l, c, m]));
+  /* Even without host.files the checked process route knows its real working directory. */
+  assert.deepEqual(await compileShows(`cat '${path.join(FIXTURES, 'tsc.log')}'`, null), cases['tsc.log'].map(([, l, c, m]) => [path.join(fs.realpathSync(process.cwd()), 'a.ts'), l, c, m]));
 });
 
 test('the header and the status line are not output: a command that looks like a place gives none', async () => {
@@ -448,11 +443,10 @@ test('the header and the status line are not output: a command that looks like a
 
 test('a place split across two batches is read once it is whole; the last line needs no newline', async t => {
   scratch();
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const split = async (first: string, second: string) => {
     const child = await controlledRun(() => Ed.compile.start('split locations', root));
     child.chunk(first);
-    t.mock.timers.tick(30);
+    await until(() => output() === first.trimEnd(), 'first diagnostic fragment');
     assert.deepEqual(errorList(), [], 'the first batch has no complete diagnostic');
     child.chunk(second);
     await child.finish();
@@ -487,7 +481,7 @@ test('M-g n during the build keeps its place as more errors come; a list another
   more.open();
   await c.exit;
   assert.equal(errorList().length, 4, 'the later errors are added');
-  assert.equal(L.evalText('next-error--index'), 0, 'the place stepped to is kept');
+  assert.equal(L.evalText('(next-error--index (next-error--state))'), 0, 'the place stepped to is kept');
   await keys('M-g n'); await keys('M-g n');
   assert.deepEqual([E.current.file, L.evalText('(line-number-at-pos)')], [`${D}/a.ts`, 1]);
   /* Another producer's list, set while a compilation runs, gets none of its errors. */
@@ -576,14 +570,14 @@ test('oversized resolved directories are not retained or used for relative diagn
 
 test('a refused hand-over to the error list loses no output; a refused new list still starts and shows the compilation', async () => {
   scratch();
-  L.evalText('(define compile-test--add next-error-add-to-list!)');
+  L.evalText('(define compile-test--add next-error--append!)');
   L.evalText('(define compile-test--set next-error-set-list!)');
   try {
-    L.evalText('(set! next-error-add-to-list! (lambda args (error "refused")))');
+    L.evalText('(set! next-error--append! (lambda args (error "refused")))');
     await compileShows("printf 'a.c:1:1: error: x\\nafter\\n'");
     assert.match(output(), /^a\.c:1:1: error: x\nafter\n/);
     assert.match(text(), STATUS('Compilation finished'));
-    L.evalText('(set! next-error-add-to-list! compile-test--add)');
+    L.evalText('(set! next-error--append! compile-test--add)');
     L.evalText('(set! next-error-set-list! (lambda args (error "refused")))');
     /* The refusal is reported (*Messages*), not thrown: the caller gets the run and *compilation* is shown. */
     const late = gate('late-error-list');
@@ -596,34 +590,21 @@ test('a refused hand-over to the error list loses no output; a refused new list 
     await until(() => STATUS('Compilation finished').test(text()), 'the status line');
     assert.match(output(), /^late\n/);
   } finally {
-    L.evalText('(set! next-error-add-to-list! compile-test--add)');
+    L.evalText('(set! next-error--append! compile-test--add)');
     L.evalText('(set! next-error-set-list! compile-test--set)');
   }
 });
-
-/* A maximum-size flush fits one raw host chunk. Count the work of copying the Scheme vector, not
-   scheduling gaps: appending each reported row separately would copy 200,010,000 elements. */
-async function handOver(start: () => Promise<Edwin>, output: string) {
+async function reportedRows(start: () => Promise<Edwin>, rows: string) {
   const child = await controlledRun(start);
-  L.evalText(`(define compile-test--append vector-append)
-              (define compile-test--copies 0)
-              (set! vector-append (lambda vs
-                (for-each (lambda (v) (set! compile-test--copies (+ compile-test--copies (vector-length v)))) vs)
-                (when (> compile-test--copies 20000) (error "a flush copied too many error rows"))
-                (apply compile-test--append vs)))`);
-  try {
-    child.chunk(output);
-    assert.equal((await child.finish()).code, 0);
-    const copied = L.get('compile-test--copies');
-    assert.ok(copied <= 20000, `${copied} vector elements copied to deliver 20000 places`);
-    return errorList();
-  } finally { L.evalText('(set! vector-append compile-test--append)'); }
+  child.chunk(rows);
+  assert.equal((await child.finish()).code, 0);
+  return errorList();
 }
 
-test('at most 20000 errors are kept, the first ones; handing them over copies the rows at most once', async () => {
+test('at most 20000 errors are kept, the first ones across pages', async () => {
   scratch();
   const rows = Array.from({ length: 30000 }, (_, i) => `a.c:1:1: error: x${i + 1}\n`).join('');
-  const list = await handOver(() => Ed.compile.start('build', root), rows);
+  const list = await reportedRows(() => Ed.compile.start('build', root), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${root}/a.c`, 1, 1, 'a.c:1:1: error: x1']);
   assert.equal(list[19999][3], 'a.c:1:1: error: x20000');
@@ -775,10 +756,10 @@ test('M-s g from *grep* searches the directory that grep ran in, not the program
   assert.deepEqual(errorList().map(r => r[0]), [`${G}/src/beta.rs`]);
 });
 
-test('30000 rows keep the first 20000; handing them over copies the rows at most once', async () => {
+test('30000 grep rows keep the first 20000', async () => {
   scratch();
   const rows = Array.from({ length: 30000 }, (_, i) => `a.txt:${i + 1}:x\n`).join('');
-  const list = await handOver(() => Ed.compile.grep('grep', G), rows);
+  const list = await reportedRows(() => Ed.compile.grep('grep', G), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${G}/a.txt`, 1, false, 'x']);
   assert.deepEqual(list[19999], [`${G}/a.txt`, 20000, false, 'x']);

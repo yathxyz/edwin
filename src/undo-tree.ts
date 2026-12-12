@@ -8,10 +8,18 @@ interface UndoNode<T> {
   data: T;
   units: number;
   edits: number;
+  /** Position in retained preorder, depth and number of branching ancestors. */
+  ordinal: number;
+  depth: number;
+  lane: number;
 }
 interface UndoNodeInfo { id: number; parent: number | null; preferred: number | null; at: number }
 interface UndoMetadataCursor {
   current: number;
+  size: number;
+  rank(id: number): number;
+  follow(rank: number, parent: boolean, count: number): number;
+  at(rank: number): UndoNodeInfo & { lane: number };
   next(): UndoNodeInfo | null;
   valid(): boolean;
 }
@@ -47,36 +55,70 @@ class Tree<T> implements UndoTree<T> {
   root: UndoNode<T>;
   current: UndoNode<T>;
   private index = new Map<number, UndoNode<T>>();
+  private order: UndoNode<T>[] = [];
+  private base = 0;
+  private generation = 0;
   private edits = 0;
   private units = 0;
   private forgetEdge: (data: T) => void;
   constructor(data: T, forgetEdge: (data: T) => void) {
     this.forgetEdge = forgetEdge;
     this.current = this.root = this.make(null, data);
+    this.order.push(this.root);
   }
   private make(parent: UndoNode<T> | null, data: T) {
-    const n: UndoNode<T> = { id: ++next, parent, children: [], preferred: null, at: Date.now(), data, units: 0, edits: 0 };
+    const n: UndoNode<T> = { id: ++next, parent, children: [], preferred: null, at: Date.now(), data, units: 0, edits: 0,
+      ordinal: this.base + this.order.length, depth: parent ? parent.depth + 1 : 0, lane: parent?.lane ?? 0 };
     this.index.set(n.id, n);
     return n;
   }
   get(id: number) { return this.index.get(id) ?? L.signal('user-error', 'Undo state is no longer available') as never; }
   nodes() { return Array.from(this.index.values(), info); }
   entries(attached: () => boolean): UndoMetadataCursor {
-    const it = this.index.values(), head = this.current;
+    const it = this.index.values(), generation = this.generation;
     return {
-      current: head.id,
-      valid: () => this.current === head && attached(),
+      current: this.current.id, size: this.order.length,
+      rank: id => this.get(id).ordinal - this.base,
+      follow: (rank, parent, count) => {
+        let n = this.order[rank];
+        for (let k = Math.min(count, this.order.length); k > 0; k--) {
+          const next = parent ? n.parent : n.preferred;
+          if (!next) break;
+          n = next;
+        }
+        return n.ordinal - this.base;
+      },
+      at: rank => { const n = this.order[rank]; return { ...info(n), lane: n.lane }; },
+      valid: () => this.generation === generation && attached(),
       next() { const n = it.next(); return n.done ? null : info(n.value); },
     };
+  }
+  // Only for a fork or a pruned sibling. Extending a linear history takes
+  // constant work, and page reads never have to traverse any preceding nodes.
+  private reindex(start: number) {
+    for (let i = start; i < this.order.length; i++) {
+      const n = this.order[i];
+      n.ordinal = this.base + i;
+      n.lane = n.parent ? n.parent.lane + Number(n.parent.children.length > 1) : 0;
+    }
   }
   append(data: T) {
     const n = this.make(this.current, data);
     this.current.children.push(n);
+    if (this.order.at(-1) === this.current) this.order.push(n);
+    else {
+      const start = this.current.ordinal - this.base + 1;
+      let end = start;
+      while (end < this.order.length && this.order[end].depth > this.current.depth) end++;
+      this.order.splice(end, 0, n);
+      this.reindex(this.current.children.length === 2 ? start : end);
+    }
     this.move(n);
     return n;
   }
   /* Preferred edges above current always point towards it. Undo makes the departed child the default redo. */
   move(node: UndoNode<T>) {
+    this.generation++;
     if (node.parent === this.current) this.current.preferred = node;
     else if (this.current.parent === node) node.preferred = this.current;
     this.current = node;
@@ -112,11 +154,15 @@ class Tree<T> implements UndoTree<T> {
       const other = old.children.find(child => child !== keep);
       if (other) {
         old.children.splice(old.children.indexOf(other), 1);
+        const i = other.ordinal - this.base;
         this.drop(other);
+        this.order.splice(i, this.order.length - this.index.size);
+        this.reindex(1); this.generation++;
         continue;
       }
       this.index.delete(old.id);
       this.release(keep); keep.parent = null; this.root = keep;
+      this.order.shift(); this.base++; this.generation++;
     }
   }
 }

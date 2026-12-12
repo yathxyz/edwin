@@ -2172,11 +2172,11 @@ CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING',
    placed here, once the buffer is there, and the command that called this waits on the promise it returns.
    A line or column too big for a number (a bignum) is clamped like any other past the end. */
 const whole = (x: SchemeValue) => (typeof x === 'bigint' ? Number(x) : num(x));
-D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and put point on LINE at COLUMN (both from 1, the line start when COLUMN is absent), each clamped to the text. COLUMN counts characters, or with UNIT screen display columns (a tab to the next multiple of 8, a wide character 2, as gcc counts), with UNIT utf-16 UTF-16 units (as tsc counts), with UNIT byte UTF-8 bytes (as nix counts). Gives the buffer, or #f when the visit failed.', ([n, l, c, u]) => {
+function locationPlacement(l: SchemeValue, c: SchemeValue, u: SchemeValue) {
   const line = whole(l), col = L.absent(c) || c === false ? 1 : whole(c);
   const unit = L.absent(u) || u === false ? null : symName(u, 'visit-location');
   if (unit !== null && unit !== 'screen' && unit !== 'utf-16' && unit !== 'byte') signal('wrong-type-argument', 'visit-location: the unit is not screen, utf-16 or byte:', u);
-  const place = (b: unknown) => {
+  return (b: unknown) => {
     if (!(b instanceof Ed.Buffer)) return false;
     /* The empty line after a final newline is no line of the file. */
     const t = b.rope, ls = Ed.lastLineStart(t), last = Ed.lineNo(t, ls) - (ls > 0 && ls === t.length ? 1 : 0);
@@ -2204,6 +2204,20 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
     b.pt = p;
     return b;
   };
+}
+D('visit-buffer-location', 'BUFFER LINE &optional COLUMN UNIT', 'Visit a location in an already live, widened buffer. Same coordinates as visit-location; never resolves a filename or opens a file.', (args) => {
+  const [b, l, c, u] = args;
+  const positive = (v: SchemeValue) => typeof v === 'bigint' ? v > 0n : typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+  if (args.length < 2 || args.length > 4) return signal('wrong-number-of-arguments', 'visit-buffer-location', args.length);
+  if (!positive(l) || !(c === undefined || c === false || positive(c))) return signal('args-out-of-range', 'Expected a positive line and optional positive column');
+  if (!(b instanceof Ed.Buffer) || !Ed.bufferLive(b) || b.minibuf || b.restriction || E.mini)
+    return signal('user-error', 'Visit requires a live, widened buffer and an ordinary window');
+  const place = locationPlacement(l, c, u);
+  Ed.setWindowBuffer(b);
+  return place(b);
+});
+D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and put point on LINE at COLUMN (both from 1, the line start when COLUMN is absent), each clamped to the text. COLUMN counts characters, or with UNIT screen display columns (a tab to the next multiple of 8, a wide character 2, as gcc counts), with UNIT utf-16 UTF-16 units (as tsc counts), with UNIT byte UTF-8 bytes (as nix counts). Gives the buffer, or #f when the visit failed.', ([n, l, c, u]) => {
+  const place = locationPlacement(l, c, u);
   const name = str(n), r = resolveVisitPath(name, false);
   const finish = (target: Awaited<typeof r>) => Array.isArray(target)
     ? Ed.callWithEditorIO(intern('dired-show'), target) : target ? target() ?? false : visit(name, true);
@@ -3600,6 +3614,7 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
 const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
+  ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';
