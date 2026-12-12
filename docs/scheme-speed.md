@@ -2059,10 +2059,26 @@ Same headless host, CPU affinity, versions, flags, warmups, 21 samples and scale
 
 ## Saving a visited local file
 
-**Final result: all six save-command p95s were within the 10% limit** on
-`e9e70ace02` versus `07138e9`. The largest increase was 2.5% for headless
-direct at 1 MB. The table shows wall-clock milliseconds, with the range of
-individual trial p95s in brackets. None of the samples were dropped.
+**All six save-command p95s passed on the final release `da7a024f68`**,
+against fresh measurements of the unmodified `07138e9`. The comparison
+uses the same six pairs of editors × 41 measured saves per variant per
+cell as the previous paired run. No samples were dropped. Times are
+wall-clock milliseconds; brackets give the range of individual trial p95s.
+
+| Editor | File | Before p95 [range] | After p95 [range] | Change |
+|---|---:|---:|---:|---:|
+| Standalone terminal | 1 MB | 40.47 [12.04–69.82] | 39.88 [12.47–54.73] | −1.4% |
+| Standalone terminal | 20 MB | 145.92 [118.40–162.64] | 121.11 [99.85–130.53] | −17.0% |
+| Headless direct | 1 MB | 12.47 [4.11–13.40] | 11.78 [4.10–13.83] | −5.5% |
+| Headless direct | 20 MB | 90.13 [88.57–93.53] | 66.75 [57.75–78.10] | −25.9% |
+| Headless generator | 1 MB | 11.34 [5.32–13.87] | 8.63 [4.41–13.40] | −23.9% |
+| Headless generator | 20 MB | 92.61 [86.95–94.26] | 70.26 [68.41–70.51] | −24.1% |
+
+### Previous paired comparison
+
+Before the dispatch and buffer-cleanup fixes, `e9e70ace02` also met the
+10% limit against `07138e9` in all six cells. These are the original
+results, not combined with or substituted for the final run.
 
 | Editor | File | Before p95 [range] | After p95 [range] | Change |
 |---|---:|---:|---:|---:|
@@ -2082,7 +2098,7 @@ not from pairwise ratios. This ordering, sample count and threshold were
 fixed before timing the final binary: it exposes the two editors to
 more nearly the same disk load, but does not eliminate variability.
 
-The final product also stopped serializing and copying the unchanged base
+`e9e70ace02` stopped serializing and copying the unchanged base
 of a retained history record on every save. The standalone host writes
 the same durable bytes; fsyncs remain inside the clock. In a separate
 native 1 MB run (two pairs of fresh processes, 41 samples per pair),
@@ -2178,7 +2194,7 @@ releases, not Rust tests or builds with checks disabled.
 d=$(mktemp -d)
 mkdir "$d/before" "$d/after"
 git archive 07138e9 | tar xf - -C "$d/before"
-git archive e9e70ace02 | tar xf - -C "$d/after"
+git archive da7a024f68 | tar xf - -C "$d/after"
 (cd "$d/before" && nix build .#edwin --max-jobs 1 --cores 4 -o "$d/old")
 (cd "$d/after" && nix build .#edwin --max-jobs 1 --cores 4 -o "$d/new")
 (cd "$d/before" && nix build --inputs-from . nixpkgs#nodejs_24 \
@@ -2195,7 +2211,8 @@ measure. The JSON files preserve every timed observation and run settings;
 recomputes the gate and exits nonzero if any p95 is more than 10% slower.
 To reproduce the earlier grouped table, archive `d628d7f090` for the
 after image and omit `--interleave-saves`. Do not mix the two protocols'
-JSON. The final time-matched run used these release outputs (store hash):
-`knl4rkrai5q6xw9iibds3qxi7yrwrb1l` before,
-`6rixgx2v8z25a5sr3nf3l2c2477lvqi7` after, and Node 24.21.0
-`gxq2cd70i077rah1d4hkzc1lpq8q4pv8`.
+JSON. The time-matched runs used the following release outputs (store
+hash): `knl4rkrai5q6xw9iibds3qxi7yrwrb1l` for `07138e9`,
+`6rixgx2v8z25a5sr3nf3l2c2477lvqi7` for `e9e70ace02`,
+`xn749n3rj1i1fcwqlkfn4hxblq2qn972` for `da7a024f68`, and
+`gxq2cd70i077rah1d4hkzc1lpq8q4pv8` for Node 24.21.0.
