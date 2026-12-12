@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { checkedLocalFiles } from './checked-local-files.mts';
+import { checkedLocalFiles, type CheckedProjectFile } from './checked-local-files.mts';
 import { freshFrame } from './frame-runtime.mts';
 
 async function fixture(t: TestContext, mode: 'direct' | 'gen') {
@@ -15,7 +15,7 @@ async function fixture(t: TestContext, mode: 'direct' | 'gen') {
   const version = (f: EdDiskFileRevision) => `${f.identity}:${f.stamp}:${f.permissions}`;
   const files = {
     ...backing,
-    async readForVisit(file: string, _register: unknown, coding?: EdFileCoding, _known?: unknown, guard?: EdLocalReadGuard) {
+    async readForVisit(file: string, _register: unknown, coding?: EdFileCoding, _known?: unknown, guard?: CheckedProjectFile) {
       const found = backing.readWithRevision(file, coding);
       if (!('text' in found)) return found;
       const { diskRevision, text, revision: _revision, ...format } = found;
@@ -41,7 +41,7 @@ for (const mode of ['direct', 'gen'] as const) {
   test(`grep refuses a local source changed during confirmation (${mode})`, async t => {
     const { Ed, file, proof, ctx } = await fixture(t, mode);
     const action = await Ed.prepareGrepPublication(ctx.origin, [{
-      file, proof: { prepare: (scope: EdLifecycleContext) => Ed.prepareLocalGrepSource(proof, scope) },
+      file, proof: { prepare: (scope: typeof ctx) => Ed.prepareLocalGrepSource(proof, scope) },
       lines: [{ n: 1, text: 'old needle', replacement: 'new needle', eol: '\r\n', raw: true }],
     }], ctx, () => assert.fail('stale plan was published'));
     assert.match(action.question, /Save 1 edited grep line/);

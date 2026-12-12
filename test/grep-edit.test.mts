@@ -10,7 +10,7 @@ import { createHost, loadEdwin } from './headless.mts';
 import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc, ProcHandler } from './fake-proc.mts';
-import { checkedLocalFiles } from './checked-local-files.mts';
+import { checkedLocalFiles, type CheckedProjectFile } from './checked-local-files.mts';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'edwin-grep-edit-')));
 const T = path.join(root, 'tree');
@@ -52,7 +52,7 @@ const files = {
     try { return (fs.statSync(rawName(a), { bigint: true }).ino === fs.statSync(rawName(b), { bigint: true }).ino); }
     catch { return false; }
   },
-  async projectFiles(dir: string, publish: EdProjectPublish) {
+  async projectFiles(dir: string, publish: (names: string[], count: number, revisions: string[]) => void) {
     const root = fs.realpathSync(dir), names: string[] = [], revisions: string[] = [];
     function scan(d: string) {
       for (const raw of fs.readdirSync(d, { encoding: 'buffer' })) {
@@ -70,7 +70,7 @@ const files = {
     scan(root); publish(names, names.length, revisions);
     return { root, rootIdentity: rootId(root) };
   },
-  async readForVisit(p: string, _register: EdRegisterCancel, coding?: EdFileCoding, _known?: EdReadCoding, guard?: EdLocalReadGuard) {
+  async readForVisit(p: string, _register: unknown, coding?: EdFileCoding, _known?: unknown, guard?: CheckedProjectFile) {
     const raw = p.includes('\udcff'), disk = raw ? (() => {
       const { data, diskRevision } = rawReceipt(p);
       return { ...EdFileCodec.decode(data, coding), diskRevision };
@@ -106,6 +106,7 @@ host.proc = proc;
 host.files = files;
 host.dirs = { home: root, cwd: T, config: path.join(root, '.config/edwin'), state: path.join(root, '.local/state/edwin') };
 const Ed: Edwin = loadEdwin(host, { mode: process.env.EDWIN_TEST_MODE === 'gen' ? 'gen' : 'direct' });
+const { Rope } = globalThis as unknown as { Rope: new (s: string) => Edwin };
 checked = checkedLocalFiles(T, EdFileCodec);
 Ed.boot({ host });
 await Ed.whenIdle();

@@ -1261,15 +1261,17 @@ y saves it, n skips it, ! saves it and the remaining sources, and q stops."
 (defvar-local excerpt-list--search-page #f)
 (defvar excerpt-list--draft '())
 
+(define (excerpt-list--display view grep-page offset search-page)
+  (with-current-buffer view
+    (excerpt-list-mode)
+    (setq-local excerpt-list--grep-page grep-page)
+    (setq-local excerpt-list--search-page search-page))
+  (switch-to-buffer view)
+  (goto-char (+ (point-min) offset))
+  view)
+
 (define (excerpt-list--show name pieces grep-page offset #!optional search-page)
-  (let ((view (compose-excerpts name pieces)))
-    (with-current-buffer view
-      (excerpt-list-mode)
-      (setq-local excerpt-list--grep-page grep-page)
-      (setq-local excerpt-list--search-page search-page))
-    (switch-to-buffer view)
-    (goto-char (+ (point-min) offset))
-    view))
+  (excerpt-list--display (compose-excerpts name pieces) grep-page offset search-page))
 
 (define-command (excerpt-list-go-to-origin)
   "Visit the live source character at point. Labels, separators and unavailable ranges have no origin."
@@ -1292,12 +1294,9 @@ y saves it, n skips it, ! saves it and the remaining sources, and q stops."
                          "No recorded hits. C-c C-r reruns grep.\n"
                          (format "Hits ~a-~a of ~a. RET visits a hit; C-c C-r reruns grep.\n"
                                  (+ start 1) end total)))
-             (hits (%grep-excerpt-pieces page))
-             (pieces (cons header (if (< end total)
-                                      (append hits (list "\nC-c C-l loads the next page.\n"))
-                                      hits)))
-             (view (excerpt-list--show "*Grep Excerpts*" pieces (vector search end total)
-                                       (if (= total 0) 0 (string-length header)))))
+             (view (%grep-excerpt-compose page "*Grep Excerpts*" header
+                                          (and (< end total) "\nC-c C-l loads the next page.\n"))))
+        (excerpt-list--display view (vector search end total) (if (= total 0) 0 (string-length header)) #f)
         (when replace? (kill-buffer from))
         view))))
 

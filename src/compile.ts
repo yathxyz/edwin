@@ -1671,7 +1671,7 @@ Ed.lifecycleOps['grep-edit'] = (b, options, ctx) => {
   if (options !== false) return signal('user-error', 'Grep finish does not take paths, rows or receipts');
   return Ed.grepEdits.prepare(b, ctx);
 };
-D('%grep-edit-set!', 'ON?', 'Enter the owned grep draft, or discard it when turning off the mode.', ([on]) => {
+D('%grep-edit-set!', 'ON?', 'Enter the owned grep draft, or discard it when turning off the mode.', ([on]: SchemeValue[]) => {
   const b = cur();
   try { if (on === true) editBegin(b); else if (grepDrafts.has(b)) editAbort(b); }
   finally { editMode(b, grepDrafts.has(b)); }
@@ -1742,10 +1742,10 @@ Ed.blockingEditorPrimitive('%grep-excerpt-fetch', 'SEARCH FROM COUNT', 'Prepare 
       visitors.set(file, 'file changed, missing, or not verifiable'); continue;
     }
     try {
-      const b = await Ed.openLocalFile(file, false);
-      visitors.set(file, b || 'file is unavailable');
+      const source = Ed.openLocalFile(file, false);
+      visitors.set(file, (source instanceof Promise ? await source : source) || 'file is unavailable');
     } catch (e) {
-      visitors.set(file, `cannot visit file: ${displayGrep(clip(thrown(e)))}`);
+      visitors.set(file, `cannot visit file: ${displayGrep(clip(Ed.errorText(e)))}`);
     }
   }
   const page: SchemeValue[] = [to, search.count];
@@ -1788,14 +1788,19 @@ function verifiedHitLine(b: EdBuffer, { row, latin }: GrepHitLine): { start: num
   return { start, bom };
 }
 
-D('%grep-excerpt-pieces', 'PAGE', 'Revalidate PAGE just before composing it; return checked source ranges and literal labels or unavailable rows.', ([ticket]: SchemeValue[]) => {
+D('%grep-excerpt-compose', 'PAGE NAME HEADER FOOTER', 'Revalidate PAGE and compose the checked ranges without a suspension. HEADER and FOOTER are literal text.', ([ticket, name, header, footer]: SchemeValue[]) => {
   const page = Array.isArray(ticket) ? grepPages.get(ticket) : undefined;
   if (!page || !Array.isArray(ticket)) return signal('user-error', 'Not a prepared grep excerpt page');
   grepPages.delete(ticket);
+  if (typeof name !== 'string' || typeof header !== 'string' || (footer !== false && typeof footer !== 'string'))
+    return signal('wrong-type-argument', 'Expected literal grep excerpt labels');
+  if (!globalThis.EdExcerptLists) return signal('user-error', 'Excerpt lists are not available in this host');
   const { search, from, to, first, visitors } = page;
   if (checkedGrepOutput(search.output.deref()) !== search) return signal('user-error', 'These grep results have changed; refresh the live excerpts');
   for (const [file, b] of visitors) visitors.set(file, verifiedVisitor(search, file, b));
-  const pieces: SchemeValue[] = [];
+  // No suspension or Scheme callback between verifying the visitors and
+  // constructing the checked source ranges.
+  const pieces: EdExcerptPiece[] = [header];
   for (let i = first; i < search.lines.length && search.lines[i].first < to; i++) {
     const hit = search.lines[i], { row, label, first, ranges } = hit;
     const visitor = visitors.get(row.file)!;
@@ -1810,13 +1815,14 @@ D('%grep-excerpt-pieces', 'PAGE', 'Revalidate PAGE just before composing it; ret
         const start = loc.start + a - loc.bom, end = loc.start + z - loc.bom;
         const rest = visitor.restriction;
         if (rest && (start < rest.s || end > rest.e)) why = 'match is outside source narrowing';
-        else pieces.push([visitor, start + 1, end + 1, Ed.excerptSourceToken(visitor)]);
+        else pieces.push({ source: visitor, start, end });
       }
       if (why) pieces.push(`[Unavailable: ${why}]`);
       pieces.push(`   — ${label}:${row.n}\n`);
     }
   }
-  return listOf(pieces);
+  if (typeof footer === 'string') pieces.push(footer);
+  return Ed.makeExcerptList(name, pieces);
 });
 
 Ed.blockingEditorPrimitive('%grep-excerpt-refresh', 'SEARCH', 'Run the exact search again in its original directory, and wait for complete results.', async ([token]) => {

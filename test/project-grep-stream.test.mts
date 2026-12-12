@@ -198,6 +198,23 @@ test('listed browser reads check the file handle before accessing file bytes', a
   } finally { L.call('view-stream-close!', [stream]); }
 });
 
+test('literal project grep keeps exact preview prefixes on both sides of a search slice boundary', async () => {
+  const { Ed, EdHost, L } = freshFrame();
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const name = 'project/edges.txt', early = 'needle-' + 'Q'.repeat(250), carry = 'P'.repeat(16384);
+  Ed.Store.set(name, 'x'.repeat(16384 - 7) + '\n' + early + '\n' + carry + 'needle');
+  L.set('project-root', 'project');
+  const stream = L.call('view-stream-open', [Ed.E.current, [L.intern('project-grep'), 'needle']]);
+  try {
+    const [page, next] = await Ed.callWithEditorIO(L.intern('view-stream-next'), [stream, 8, 4]);
+    assert.equal(next, false);
+    assert.deepEqual(Array.from(page, (r: Edwin) => Array.from(r[2])), [
+      [name, 2, 0, `"${name}":2: ${early.slice(0, 200)}`],
+      [name, 3, 16384, `"${name}":3: ${carry.slice(0, 200)}`],
+    ]);
+  } finally { L.call('view-stream-close!', [stream]); }
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`checked project grep results can be edited (${mode})`, async t => {
   const { Ed, L, EdHost, EdFileCodec, Rope } = freshFrame(mode);
   Ed.boot({ host: EdHost }); await Ed.whenIdle();
@@ -216,7 +233,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
       publish([name], 1, [base.stamp(name)]);
       return { root, rootIdentity: 'project' };
     },
-    async readForVisit(p: string, register: (stop: () => void) => void, _coding: unknown, _known: unknown, guard: EdLocalReadGuard) {
+    async readForVisit(p: string, register: (stop: () => void) => void, _coding: unknown, _known: unknown, guard: import('./checked-local-files.mts').CheckedProjectFile) {
       assert.equal(p, name);
       if (guard?.root !== root || guard.rootIdentity !== 'project' || guard.revision !== base.stamp(p)) return null;
       if (pause) {
@@ -224,7 +241,9 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
         register(closed.resolve);
         await Promise.race([pause(), closed.promise]);
       }
-      const { text, diskRevision, ...format } = base.readWithRevision(p);
+      const file = base.readWithRevision(p);
+      if (!('text' in file) || file.text === undefined) return null;
+      const { text, diskRevision, revision: _contentRevision, ...format } = file;
       return { rope: new Rope(text), format, revision: guard.revision, diskRevision };
     },
   };
@@ -232,7 +251,9 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
   const origin = Ed.getBufferCreate('project origin');
   Ed.setWindowBuffer(origin);
   const run = (fn: string, ...args: Edwin[]) => Ed.callWithEditorIO(L.intern(fn), args);
-  const open = () => L.call('view-stream-open', [Ed.E.current, [L.intern('project-grep'), 'needle']]);
+  const open = (editable = true) => L.call('view-stream-open', [
+    Ed.E.current, [L.intern('project-grep'), 'needle', ...(editable ? [L.intern('editable')] : [])],
+  ]);
   const next = (s: Edwin) => run('view-stream-next', s, 1, 4);
   const edit = (s: Edwin) => run('%project-grep-edit-results!', s);
   const report = () => Ed.getBuffer('*Project Grep*');
@@ -243,7 +264,7 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
     await keys('y');
   };
   const visit = async () => {
-    const stream = open();
+    const stream = open(false);
     const [[r]] = await next(stream);
     await run('%project-grep-visit!', stream, r[0], r[1]);
     L.call('view-stream-close!', [stream]);

@@ -2390,3 +2390,56 @@ hash): `knl4rkrai5q6xw9iibds3qxi7yrwrb1l` for `07138e9`,
 `6rixgx2v8z25a5sr3nf3l2c2477lvqi7` for `e9e70ace02`,
 `xn749n3rj1i1fcwqlkfn4hxblq2qn972` for `da7a024f68`, and
 `gxq2cd70i077rah1d4hkzc1lpq8q4pv8` for Node 24.21.0.
+
+## Editable grep results
+
+Headless Node 24, Linux, real ripgrep and local files. The opening workload
+has 2,048 matching lines in 32 files; live excerpts display 80 hits per page.
+Times include the visible render, and for `rg` include process startup and
+reading its output. Two warm processes on the same CPU alternated AB/BA for
+each repetition, with 16 warmups and 81 measured pairs per evaluator.
+
+| Open or page (p95 ms) | Direct, `f3be3b6` → editable | Generator, `f3be3b6` → editable |
+|---|---:|---:|
+| `rg` through complete results | 64.703 → 67.881 | 68.866 → 69.498 |
+| Live excerpts, first page | 2.706 → 2.136 | 2.161 → 2.151 |
+| Live excerpts, next page | 3.388 → 2.689 | 2.995 → 3.226 |
+| Project picker, first page | 7.357 → 7.307 | 7.513 → 8.261 |
+| Project picker, More | 2.281 → 2.147 | 2.094 → 2.067 |
+
+Largest observed p95 increase: 9.95%, generator project picker first page.
+Its median went from 2.441 to 2.393 ms; the median within-pair increase was
+0.52%. First-page timings include I/O and scheduling; separate baseline-only
+runs swung from −41.4% to +30.4% at p95. These are measurements, not a latency
+guarantee. The new opt-in editable project report has no baseline: publishing
+all 2,048 checked rows took 196.85 / 212.18 ms p95 (direct / generator).
+
+| Apply one changed line per file (ms, median / p95) | Direct | Generator |
+|---|---:|---:|
+| 1 unopened, conditional save | 2.55 / 5.59 | 2.12 / 5.03 |
+| 1 open, unsaved | 1.65 / 2.77 | 1.60 / 2.67 |
+| 100 open, unsaved | 34.72 / 45.87 | 34.35 / 42.86 |
+| 1,000 open, unsaved | 1,043.58 / 1,082.76 | 1,048.59 / 1,082.91 |
+
+Five warmups, 21 samples. From `C-c C-c` to the question, plus fresh `y` to
+completed publication; excludes human think time. At 1,000 files, preparation
+and revalidation/publication each took about half the time. The fixture checks
+every buffer and disk file and undoes the entire batch from one visitor.
+Unopened batches of 100 or 1,000 were refused, not counted as edits.
+In four separate 1,000-buffer samples the final synchronous transaction
+peaked at 25.30 / 21.81 ms. Disk verification is asynchronous; publishing
+the linked text changes cannot yield midway.
+
+To reproduce, archive `f3be3b6137` into `$BASE`, choose an available `$CPU`,
+and run from this checkout:
+
+```sh
+for m in direct gen; do
+  GREP_BENCH_WARMUP=16 GREP_BENCH_SAMPLES=81 taskset -c "$CPU" node \
+    --random-seed=1 --no-concurrent-recompilation test/editable-grep-pair.mts "$m" "$BASE"
+  for workload in project-report edits; do
+    GREP_BENCH_WARMUP=5 GREP_BENCH_SAMPLES=21 taskset -c "$CPU" node \
+      --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts "$m" "$workload"
+  done
+done
+```

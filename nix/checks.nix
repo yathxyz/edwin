@@ -450,9 +450,12 @@ in
   edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" "compile-review.test.mts" "compile-diagnostic.test.mts" ];
 
   # Checked result rows, native/SSH conditional saves and linked, unsaved buffer edits.
-  edit-grep = suiteWith [ pkgs.ripgrep pkgs.python3 ] "grep-edit" [
-    "grep-edit.test.mts" "grep-publication.test.mts" "grep-edit-local.test.mts" "grep-edit-ssh.test.mts"
-  ];
+  edit-grep = pkgs.runCommand "edwin-grep-edit" { nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep pkgs.python3 ]; } ''
+    export HOME=$TMPDIR
+    node --test ${edwin}/edwin/test/{grep-edit,grep-publication,grep-edit-local,grep-edit-ssh}.test.mts
+    EDWIN_TEST_MODE=gen node --test ${edwin}/edwin/test/grep-edit.test.mts
+    touch $out
+  '';
 
   # The shell commands (src/compile.ts; the ! operator in src/evil-ex.ts) with host.proc stood in by
   # test/fake-proc.mts: M-! in the echo area or *Shell Command Output*, C-u M-! at point, M-& into *Async Shell

@@ -314,6 +314,10 @@ resolves a fresh one. The name is not an action capability.
 another search root. The nonblank pattern is at most 4,096 UTF-16 units.
 Use `%project-grep-visit!` with the stream and the issued id and revision;
 the editable display fields are not used to resolve the target.
+`#(project-grep pattern editable)` explicitly requests complete, checked
+matches for a local or SSH results buffer. `(%project-grep-edit-results! stream)`
+publishes the retained rows and closes the stream. It accepts neither rows
+returned to Scheme nor a read-only navigation stream as edit authority.
 
 `#(compile command)` requires a local source buffer and the native compile
 backend. The command is nonblank, NUL-free and at most 16,384 UTF-16 units.

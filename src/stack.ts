@@ -643,8 +643,18 @@ async function* literalBatches(name: string, text: Pick<Rope, 'length' | 'slice'
       while (nl >= 0 && nl < m.index) { line++; start = at + nl + 1; nl = chunk.indexOf('\n', nl + 1); }
       if (last !== line) {
         last = line;
-        const excerpt = text.slice(start, start + 200), cut = excerpt.indexOf('\n');
-        hits.push({ name, line, col: at + m.index - start, text: cut < 0 ? excerpt : excerpt.slice(0, cut), source });
+        const from = start - at, to = from + 200;
+        // Most rows are entirely in this search slice. Only lines crossing
+        // its edges need a separate bounded read of their leading text.
+        let excerpt: string;
+        if (from >= 0 && (nl >= 0 || to <= chunk.length || at + chunk.length >= text.length)) {
+          excerpt = chunk.slice(from, nl < 0 ? to : Math.min(nl, to));
+        } else {
+          excerpt = text.slice(start, start + 200);
+          const cut = excerpt.indexOf('\n');
+          if (cut >= 0) excerpt = excerpt.slice(0, cut);
+        }
+        hits.push({ name, line, col: at + m.index - start, text: excerpt, source });
         if (++count === 2000) { yield hits; return; }
         if (hits.length === 64) { yield hits; hits = []; check(); }
       }
@@ -657,7 +667,7 @@ async function* literalBatches(name: string, text: Pick<Rope, 'length' | 'slice'
 }
 
 async function* grepBatches(scope: EdProjectScope, pat: string, stop: ProjectCancel,
-    pattern: GrepPattern): AsyncGenerator<GrepMatch[]> {
+    pattern: GrepPattern, editable: boolean): AsyncGenerator<GrepMatch[]> {
   const { src, flags } = pattern, files = host.files, browser = host.asyncFiles;
   const ctx = { throwIfCancelled: stop.check, onCancel: stop.register };
   let { kind, root } = scope;
@@ -705,10 +715,11 @@ async function* grepBatches(scope: EdProjectScope, pat: string, stop: ProjectCan
     if (performance.now() >= deadline) { await tick(); stop.check(); deadline = performance.now() + 3; }
     if (!b.file || b.name.startsWith(' ') || b.mode === 'special-mode' || b.directory || b.fileFormat?.binary || !liveStore(b, kind)) continue;
     const name = b.file, key = kind === 'local' ? files!.resolve(name) : name;
-    const receipt = disk.get(key);
-    if (kind === 'served' ? root && !beneath(key, root) : !receipt) continue;
+    if (kind === 'served' ? root && !beneath(key, root) : !disk.has(key)) continue;
     if (key.includes('\0') || key.split('/').some(s => s === '.' || s === '..') || seen.has(key)) continue;
-    seen.add(key); targets.push({ name, b, receipt: receipt?.kind === 'local' ? receipt : undefined });
+    seen.add(key);
+    if (editable && kind === 'local') targets.push({ name, b, receipt: disk.get(key) });
+    else targets.push({ name, b });
   }
   for (const [name, receipt] of disk) if (!seen.has(name)) targets.push({ name, receipt });
   const running = new Set<ProjectCancel>();
@@ -726,9 +737,12 @@ async function* grepBatches(scope: EdProjectScope, pat: string, stop: ProjectCan
       }
       stop.check();
       if (b && !live()) return;
-      const source: GrepSource = b ? { buffer: b, version: b.ver, store: kind, receipt: receipt?.kind === 'local' ? receipt : undefined }
-        : { receipt, revision: receipt?.kind === 'saved' ? receipt.version : grepRevision(file as Exclude<GrepFile, string>),
-            diskRevision: file && typeof file !== 'string' ? file.diskRevision : undefined };
+      const source: GrepSource = b ? { buffer: b, version: b.ver, store: kind }
+        : { receipt, revision: receipt?.kind === 'saved' ? receipt.version : grepRevision(file as Exclude<GrepFile, string>) };
+      if (editable && receipt?.kind === 'local') {
+        if ('buffer' in source) source.receipt = receipt;
+        else if (file && typeof file !== 'string') source.diskRevision = file.diskRevision;
+      }
       if (pattern.literal && !EdPool.ok) {
         const text = b ? b.rope : typeof file === 'string' ? file : 'rope' in file! ? file.rope : file!.text;
         yield* literalBatches(name, text, pat, src, flags, source, () => {
@@ -823,7 +837,8 @@ async function* sshGrep(remote: EdRemoteFiles, root: string, pat: string, stop: 
     stop.check();
     if (finished) await pending;
     if (offset < queue.length) {
-      yield queue[offset++].map(({ name, line, col, text, revision, edit }) => ({ name, line, col, text, source: { revision, edit } }));
+      yield queue[offset++].map(({ name, line, col, text, revision, edit }) =>
+        ({ name, line, col, text, source: edit && editable ? { revision, edit } : { revision } }));
       if (offset === queue.length) offset = queue.length = 0;
     } else if (finished) return;
     else { wake = Promise.withResolvers<void>(); await wake.promise; }
@@ -863,7 +878,7 @@ Ed.grepView = spec => {
   } else if (!pattern.literal && !EdPool.ok)
     return signal('user-error', 'Regular expressions require a search worker; literal project search is available');
   const frame = E.frame, owner = frame || E.implicit, w = E.sel!, pushJump = EC.prepareJump(w, searched, searched.pt);
-  const stop = new ProjectCancel(), scan = ssh ? sshGrep(remote!, dir!, pat, stop, editable) : grepBatches(scope, pat, stop, pattern);
+  const stop = new ProjectCancel(), scan = ssh ? sshGrep(remote!, dir!, pat, stop, editable) : grepBatches(scope, pat, stop, pattern, editable);
   const issued: GrepMatch[] = [];
   let batch: GrepMatch[] = [], offset = 0, eof = false;
   const row = (id: SchemeValue, rev: SchemeValue) => {
@@ -955,7 +970,7 @@ Ed.grepView = spec => {
     try {
       check(); clear();
       if (searched !== orig.b) return grepStale();
-      if (ssh && !editable) return signal('user-error', 'Use project-find-regexp-editable for SSH results');
+      if (!editable) return signal('user-error', 'Use project-find-regexp-editable to collect checked results');
       if (!ssh && scope.kind !== 'local') return signal('user-error', 'This project backend does not support editable grep results');
       // Discard the presentation pages, not the retained provider rows. A
       // caller may have already read pages and mutated even their IDs.
@@ -1029,6 +1044,7 @@ Ed.grepView = spec => {
         demand = Promise.withResolvers<Demand | null>();
         const rows: EdViewRow[] = [];
         let deadline = performance.now() + req.ms;
+        let labelSource: GrepSource | undefined, labelPath: string | undefined, labelPrefix = '';
         while (!eof) {
           if (performance.now() >= deadline) { await tick(); stop.check(); deadline = performance.now() + req.ms; }
           if (offset === batch.length) {
@@ -1039,7 +1055,12 @@ Ed.grepView = spec => {
           }
           // Offer More only when another hit exists, even on an exact page boundary.
           if (rows.length === req.limit) break;
-          const x = batch[offset++], id = issued.length, label = `${grepSnapshot(x.source) ? '[read-only snapshot] ' : ''}${quoteGrepField(x.name)}:${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`;
+          const x = batch[offset++], id = issued.length;
+          if (x.source !== labelSource || x.name !== labelPath) {
+            labelSource = x.source; labelPath = x.name;
+            labelPrefix = `${grepSnapshot(x.source) ? '[read-only snapshot] ' : ''}${quoteGrepField(x.name)}:`;
+          }
+          const label = `${labelPrefix}${x.line}: ${quoteGrepField(x.text).slice(1, -1)}`;
           issued.push(x); rows.push([id, revisionOf(x), [x.name, x.line, x.col, label]]);
           eof = issued.length >= MAX_PROJECT_HITS;
         }
