@@ -90,9 +90,11 @@ impl Dir {
         Err(Error::last_os_error())
     }
     pub(super) fn move_file(&self, name: &OsStr, expected: &super::Meta, target: &Dir, dest: &OsStr) -> io::Result<()> {
-        if !metadata(&self.open_file(name, Access::Metadata, false)?)?.same_version(expected) { return Err(super::changed()) }
         let (src, dst) = (c_name(name)?, c_name(dest)?);
+        if !metadata(&self.open_file(name, Access::Metadata, false)?)?.same_version(expected) { return Err(super::changed()) }
         // Both parents are pinned descriptors. Never emulate no-replace with check-then-rename.
+        #[cfg(test)]
+        super::tests::BEFORE_RENAME.with_borrow_mut(|hook| if let Some(hook) = hook.take() { hook() });
         #[cfg(target_os = "linux")]
         let result = unsafe { libc::syscall(libc::SYS_renameat2, self.file.as_raw_fd(), src.as_ptr(),
             target.file.as_raw_fd(), dst.as_ptr(), libc::RENAME_NOREPLACE) };
@@ -263,12 +265,25 @@ impl Dir {
         Ok(owner == unsafe { (libc::geteuid(), libc::getegid()) } && self.file.metadata()?.gid() == owner.1)
     }
 
-    pub(super) fn prepare_sync(&self) -> io::Result<File> {
+    fn open_for_sync(&self) -> io::Result<File> {
         let fd = rustix::fs::openat(&self.file, c".", rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY |
             rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
-        let dir = File::from(fd);
+        Ok(File::from(fd))
+    }
+
+    pub(super) fn prepare_sync(&self) -> io::Result<File> {
+        let dir = self.open_for_sync()?;
         dir.sync_all()?;
         Ok(dir)
+    }
+
+    pub(super) fn sync_rename(&self) -> io::Result<()> {
+        #[cfg(test)]
+        super::tests::RENAME_SYNC.with_borrow_mut(|hook| {
+            if let Some(hook) = hook { hook(&self.identity)?; }
+            Ok::<_, Error>(())
+        })?;
+        self.open_for_sync()?.sync_all()
     }
 }
 
@@ -326,6 +341,8 @@ impl Stage {
             return Ok(());
         }
         // SAFETY: both names are NUL terminated, relative to the live directory descriptor.
+        #[cfg(test)]
+        super::tests::BEFORE_REPLACE.with_borrow_mut(|hook| if let Some(hook) = hook.take() { hook() });
         if unsafe { libc::renameat(src, DATA.as_ptr(), dir, dest.as_ptr()) } != 0 {
             return Err(Error::last_os_error());
         }

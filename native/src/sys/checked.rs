@@ -375,6 +375,24 @@ impl<'a> Target<'a> {
         }
     }
 
+    fn open_bound(&self, link: bool, expected: &Meta) -> io::Result<File> {
+        let file = self.dir.open_file(self.name, Access::Metadata, link).map_err(missing_or_switched)?;
+        if !metadata(&file)?.same_version(expected) { return Err(changed()) }
+        Ok(file)
+    }
+
+    fn bound_writable(&self, link: bool, meta: &Meta, location: &str) -> io::Result<bool> {
+        // A successful writable probe proves the leaf version. A denied probe proves nothing
+        // about which file occupies the name, so verify it separately without writing access.
+        let writable = self.writable(link, meta)?.is_some();
+        if !writable { self.open_bound(link, meta)?; }
+        if link && (self.dir.entry(self.name, false)? != Entry::Link || self.location(true, meta)? != location) {
+            return Err(changed());
+        }
+        self.verify_parent()?;
+        Ok(writable)
+    }
+
     fn stage_candidate<T>(&self, mut random: impl FnMut() -> io::Result<u64>,
         mut create: impl FnMut(&OsStr) -> io::Result<T>) -> io::Result<T> {
         loop {
@@ -435,38 +453,50 @@ impl<'a> Target<'a> {
             let staged = metadata(&file)?;
             recheck()?;
             self.check_spelling()?;
-            if self.for_export {
-                // Enumeration can take time. Revalidate the actual parent and leaf after it.
-                self.verify_parent()?;
-                if let Some(original) = original {
-                    if !original.same_version(&metadata(&self.dir.open_file(self.name, Access::Read, false)?)?) {
-                        return Err(changed());
-                    }
-                }
-            }
             let final_stage = metadata(&file)?;
             #[cfg(unix)]
             if final_stage.mode != intended_mode || (!replacing && final_stage.mode & !mode != 0) {
                 return Err(Error::other("staged file permissions changed"));
             }
             if final_stage.links != 1 || !staged.same_version(&final_stage) { return Err(changed()) }
-            // No portable replace-if-same-inode rename; the last existing-entry check is
-            // optimistic. Creation never replaces another entry.
+            #[cfg(windows)]
+            stage.prepare_publish(&file)?;
+            // Keep the last destination check next to publication, after spelling enumeration
+            // and staging work. Creation is exclusive; replacement is not conditional.
+            self.verify_parent()?;
+            let approved = original.map(|meta| self.open_bound(false, meta)).transpose()?;
+            #[cfg(windows)]
+            let approved = {
+                // Some Windows filesystems won't replace an open destination.
+                drop(approved);
+                None::<File>
+            };
             stage.publish(&self.dir, &file, self.name, replacing).map_err(missing_or_switched)?;
-            Ok(content)
+            Ok((content, approved))
         })();
         #[cfg(all(test, unix))]
         if result.is_ok() {
             tests::AFTER_COMMIT.with_borrow_mut(|hook| { if let Some(hook) = hook.take() { hook() } });
         }
-        let content = match result {
-            Ok(content) => content,
+        let (content, approved) = match result {
+            Ok(committed) => committed,
             Err(e) => { stage.discard(&self.dir, file)?; return Err(e) }
         };
         stage.cleanup(&self.dir, &file).map_err(published("staging cleanup failed"))?;
         let written = finish_write(file).map_err(published("could not finish the written file"))?;
         #[cfg(unix)]
         sync_dir.sync_all().map_err(published("directory durability unconfirmed"))?;
+        #[cfg(unix)]
+        if let Some(approved) = approved {
+            // Ordinary replacement consumes the approved inode's sole link. This detects some
+            // races without moving aside or attempting to restore any unapproved occupant.
+            let prior = metadata(&approved).map_err(published("replaced entry could not be verified"))?;
+            if prior.links != 0 {
+                return Err(published("destination displacement detected")(Error::other("the approved file still has a name")));
+            }
+        }
+        #[cfg(windows)]
+        let _ = approved;
         Ok((written, content))
     }
 
@@ -475,6 +505,15 @@ impl<'a> Target<'a> {
             parent: self.parent.clone(), location, content, read_only: meta.read_only || !writable,
             permissions: meta.permission_version(writable), links: meta.links, identity: meta.identity, stamp: meta.stamp,
         }
+    }
+
+    fn written_revision(&self, file: &File, location: String, content: String, link: bool, links: u64) -> io::Result<DiskFileRevision> {
+        // The receipt describes our handle, never a later occupant of the destination.
+        let meta = committed_meta(file, links)?;
+        let writable = self.bound_writable(link, &meta, &location).map_err(|_| {
+            published("destination could not be verified")(Error::other("file access or binding changed"))
+        })?;
+        Ok(self.revision(location, meta, content, writable))
     }
 }
 
@@ -648,7 +687,10 @@ fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Opti
     target.check_private_slot(excluded)?;
     target.check_spelling()?;
     let link = match target.dir.entry(target.name, false)? {
-        Entry::Missing => return Ok(DiskRead::Missing(target.parent)),
+        Entry::Missing => {
+            target.verify_parent()?;
+            return Ok(DiskRead::Missing(target.parent));
+        }
         Entry::Other(reason) => return Ok(DiskRead::Other(reason)),
         Entry::Link if for_export => return Err(Error::other("export target is a symbolic link")),
         Entry::Link if !follow_links => return Ok(DiskRead::Other("not a regular file")),
@@ -671,10 +713,10 @@ fn read_checked_target<T>(target: Target<'_>, follow_links: bool, expected: Opti
     let location = target.location(link, &before)?;
     let (data, content) = read(&file)?;
     let after = metadata(&file)?;
-    let writable = target.writable(link, &after)?.is_some();
     if !before.same_version(&after) {
         return Err(Error::other("file changed while reading"));
     }
+    let writable = target.bound_writable(link, &after, &location)?;
     let revision = after.revision.clone();
     let disk = target.revision(location, after, content, writable);
     Ok(DiskRead::File { data, revision, disk })
@@ -732,9 +774,7 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
                 return Err(changed());
             }
             let (written, content) = target.stage(chunks, None, || { target.verify_parent()?; target.check_private_slot(excluded) })?;
-            let meta = committed_meta(&written, 1)?;
-            let writable = !meta.read_only;
-            Ok(target.revision(target.parent.clone(), meta, content, writable))
+            target.written_revision(&written, target.parent.clone(), content, false, 1)
         }
         ExpectedDisk::File { parent, location, identity, content, permissions, links } => {
             if parent != target.parent {
@@ -755,14 +795,14 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
                 return Err(changed());
             }
             // Directory permission to rename over an existing file is not authority to write it.
-            // Open without truncating, and bind an explicit override to the observed permission.
+            // Open without truncating, and bind every write to the observed permission.
             let writable = target.writable(link, &accepted)?;
             let can_write = writable.is_some();
             let read_only = accepted.read_only || !can_write;
-            if (allow_read_only || for_export) && accepted.permission_version(can_write) != permissions {
-                return Err(changed());
-            }
             let denied = || Error::new(ErrorKind::PermissionDenied, "Permission denied: existing file is read-only");
+            if accepted.permission_version(can_write) != permissions {
+                return Err(if read_only && !allow_read_only && !for_export { denied() } else { changed() });
+            }
             if read_only && (!allow_read_only || for_export) {
                 return Err(denied());
             }
@@ -814,10 +854,7 @@ fn write_checked_chunks<'a>(path: &Path, chunks: impl Iterator<Item = &'a [u8]> 
                 drop(writable);
                 target.stage(chunks, Some(&accepted), recheck)?
             };
-            // Do not look up the path here. An intervening replacement isn't our written object.
-            let meta = committed_meta(&written, links)?;
-            let writable = !meta.read_only;
-            Ok(target.revision(location.to_owned(), meta, written_content, writable))
+            target.written_revision(&written, location.to_owned(), written_content, link, links)
         }
     }
 }
@@ -917,12 +954,67 @@ mod tests {
         fs::write(&src, b"visited").unwrap();
         assert!(rename_visited(&src, &dst, &parent, stale, None).is_err());
         assert!(!dst.exists());
-        let disk = rename_visited(&src, &dst, &parent, revision(&src), None).unwrap();
+        let outcome = rename_visited(&src, &dst, &parent, revision(&src), None).unwrap();
+        assert!(outcome.durability_warning.is_none());
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"visited");
-        write_checked_disk(&dst, b"next save", expected(&disk), 1024, false, false).unwrap();
+        write_checked_disk(&dst, b"next save", expected(&outcome.revision), 1024, false, false).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"next save");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn visited_rename_reports_a_late_source_parent_switch_without_rollback() {
+        let root = test_directory("rename-late-parent");
+        let (source_dir, displaced) = (root.join("from"), root.join("old-from"));
+        fs::create_dir(&source_dir).unwrap();
+        let (src, dst) = (source_dir.join("note"), root.join("destination"));
+        fs::write(&src, b"visited").unwrap();
+        let parent = rename_destination(&dst, None).unwrap();
+        let old = src.clone();
+        BEFORE_RENAME.set(Some(Box::new(move || {
+            fs::rename(&source_dir, &displaced).unwrap();
+            fs::create_dir(&source_dir).unwrap();
+            fs::write(old, b"external").unwrap();
+        })));
+        let moved = rename_visited(&src, &dst, &parent, revision(&src), None);
+        assert_eq!(fs::read(&dst).unwrap(), b"visited");
+        assert_eq!(fs::read(&src).unwrap(), b"external");
+        assert!(matches!(moved, Err(e) if e.to_string().contains("File moved")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn visited_rename_flushes_each_parent_even_if_one_sync_fails() {
+        use std::{cell::RefCell, rc::Rc};
+        for cross_directory in [false, true] {
+            let root = test_directory(if cross_directory { "rename-two-syncs" } else { "rename-one-sync" });
+            let to_dir = if cross_directory { root.join("to") } else { root.clone() };
+            if cross_directory { fs::create_dir(&to_dir).unwrap(); }
+            let (src, dst) = (root.join("source"), to_dir.join("destination"));
+            fs::write(&src, b"visited").unwrap();
+            let parent = rename_destination(&dst, None).unwrap();
+            let from_id = Dir::open(&root).unwrap().identity;
+            let to_id = Dir::open(&to_dir).unwrap().identity;
+            let synced = Rc::new(RefCell::new(Vec::new()));
+            let calls = Rc::clone(&synced);
+            RENAME_SYNC.set(Some(Box::new(move |id| {
+                let mut calls = calls.borrow_mut();
+                calls.push(id.to_owned());
+                if calls.len() == 1 { Err(Error::other("test directory flush failed")) } else { Ok(()) }
+            })));
+            let moved = rename_visited(&src, &dst, &parent, revision(&src), None);
+            RENAME_SYNC.set(None);
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dst).unwrap(), b"visited");
+            assert_eq!(*synced.borrow(), if cross_directory { vec![to_id, from_id] } else { vec![to_id] });
+            let moved = moved.unwrap();
+            assert!(moved.durability_warning.as_deref().is_some_and(|s| s.contains("File moved, durability unconfirmed")));
+            assert!(moved.revision == revision(&dst));
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -985,6 +1077,62 @@ mod tests {
         assert!(matches!(failed, Err(e) if e.to_string().contains("changed on disk")));
         assert_eq!(fs::read(&path).unwrap(), b"external");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_replacing_save_reports_a_displaced_destination_after_commit() {
+        let root = test_directory("replace-late-entry");
+        let (path, old) = (root.join("note"), root.join("moved"));
+        fs::write(&path, b"visited").unwrap();
+        let visit = revision(&path);
+        let (target, keep) = (path.clone(), old.clone());
+        BEFORE_REPLACE.set(Some(Box::new(move || {
+            fs::rename(&target, keep).unwrap();
+            fs::write(target, b"external").unwrap();
+        })));
+        let saved = write_checked_disk(&path, b"draft", expected(&visit), 1024, false, false);
+        assert_eq!(fs::read(&path).unwrap(), b"draft");
+        assert_eq!(fs::read(&old).unwrap(), b"visited");
+        assert!(matches!(saved, Err(e) if e.get_ref().is_some_and(|e| e.is::<PublishedError>())));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checked_read_refuses_an_old_pinned_parent_after_reading_its_bytes() {
+        let root = test_directory("read-late-parent");
+        let (parent, old) = (root.join("sub"), root.join("old"));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("note");
+        fs::write(&path, b"visited").unwrap();
+        let read = read_checked_disk(&path, true, false, |file| {
+            let digest = digest_file(file, 1024)?;
+            fs::rename(&parent, &old)?;
+            fs::create_dir(&parent)?;
+            fs::write(&path, b"replacement")?;
+            Ok(((), digest))
+        });
+        assert!(read.is_err(), "bytes from the old parent are no longer the visited file");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_read_refuses_a_late_symlink_retarget_to_the_same_inode() {
+        use std::os::unix::fs::symlink;
+        let root = test_directory("read-retarget-link");
+        let (path, original, alternate) = (root.join("alias"), root.join("first"), root.join("second"));
+        fs::write(&original, b"visited").unwrap();
+        fs::hard_link(&original, &alternate).unwrap();
+        symlink(&original, &path).unwrap();
+        let read = read_checked_disk(&path, true, false, |file| {
+            let digest = digest_file(file, 1024)?;
+            fs::remove_file(&path)?;
+            symlink(&alternate, &path)?;
+            Ok(((), digest))
+        });
+        assert!(read.is_err(), "a matching inode does not validate the retargeted alias");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1213,6 +1361,9 @@ mod tests {
     thread_local! {
         pub(super) static AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         pub(super) static LINK_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_REPLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static RENAME_SYNC: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> io::Result<()>>>> = const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(unix)]
@@ -1301,6 +1452,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn checked_existing_writable_save_requires_the_observed_permission_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_directory("widened-permission");
+        let path = root.join("note");
+        fs::write(&path, b"visited").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let visit = revision(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let save = write_checked_disk(&path, b"draft", expected(&visit), 1024, false, false);
+        assert!(save.is_err(), "widened permissions must not publish the text");
+        assert_eq!(fs::read(&path).unwrap(), b"visited");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn checked_permission_requires_matching_consent_and_preserves_mode() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_directory("read-only");
@@ -1314,7 +1481,8 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"original");
         let observed = revision(&path);
         assert!(observed.read_only);
-        write_checked_disk(&path, b"approved edit", expected(&observed), 1024, false, true).unwrap();
+        let saved = write_checked_disk(&path, b"approved edit", expected(&observed), 1024, false, true).unwrap();
+        assert!(saved == revision(&path), "the next save must see the actual writable state");
         assert_eq!(fs::read(&path).unwrap(), b"approved edit");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o444);
         fs::remove_dir_all(dir).unwrap();

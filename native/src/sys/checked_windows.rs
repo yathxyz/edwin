@@ -449,11 +449,14 @@ impl Stage {
         Ok(())
     }
 
-    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
+    pub(super) fn prepare_publish(&self, stage: &File) -> io::Result<()> {
         // Never put a deny-all object at the public name, even for one syscall.
         set_dacl(stage, self.final_dacl.0.as_ptr().cast(), self.final_dacl.header().Control)?;
         self.final_dacl.verify(stage)?;
-        stage.sync_all()?;
+        stage.sync_all()
+    }
+
+    pub(super) fn publish(&self, parent: &Dir, stage: &File, dest: &OsStr, replacing: bool) -> io::Result<()> {
         parent.rename_handle(stage, dest, replacing)
     }
 }

@@ -42,6 +42,32 @@ signals and waits. `list-processes` shows their status. `call-process :size
 cleans up its sessions when it exits normally. Attached frames use the
 server's hub registry for these Scheme process commands.
 
+Local saves check the approved file and its permissions before writing. A save
+to a new name never replaces an existing entry. A replacing save checks the
+destination immediately before publishing, but Linux, macOS and Windows do not
+make that rename conditional on the checked destination still being there.
+Another writer can replace the entry in that gap. On Linux and macOS, Edwin can
+detect some displacements after publication, such as when the approved
+single-link file still has a name. It cannot tell when another application
+unlinks the approved file and briefly puts its own file in that slot.
+
+Renaming a visited file never overwrites the destination. On Linux and macOS,
+another process can still change the source name between the final check and
+the move. Windows renames the open source file by handle; it does not depend on
+another lookup of the source leaf. On all three platforms, a directory or an
+alias in the path can be redirected after a check; pinning the parent keeps the
+operation in that directory, which may no longer be reachable at the same path.
+Saving through symbolic or hard links writes the open file in place, not a
+replacement entry. The write still reaches that file if its name changes, and
+concurrent writers to the same inode are not locked out.
+
+Edwin checks the resulting bindings and reports changes it can detect without
+trying to undo another process's work. On Linux and macOS a visited-file move
+also flushes both affected directories (once when they are the same). “File
+moved, durability unconfirmed” means the move happened but the directory
+changes might not survive a crash. After a post-write or post-move warning,
+inspect the paths before retrying.
+
 Standalone Edwin checkpoints unsaved local edits under `$XDG_STATE_HOME/edwin/recovery` (default `~/.local/state/edwin/recovery`). It batches edits for about 200 ms. If a checked save of those exact bytes is already in flight, it keeps the previous recovery record and waits at most one more interval. A failed save keeps the draft; a successful save or deliberate discard removes the record. After a crash it offers to recover; `M-x recover-unsaved-edits` reopens the offer. If the backing file changed, recovery opens a separate buffer rather than overwriting disk. Set `local-recovery-enabled` to `#f` to opt out.
 
 Standalone `buffer-history` retains local text-file edits across sessions in
