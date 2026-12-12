@@ -131,8 +131,8 @@ test('named restore keeps live leaves, points, scroll and selection, pruning mis
   await Ed.visit(path); file.pt = 40; E.sel.start = 20;
   await call('tab-rename', 'Selected');
   await call('layout-save', 'work / notes');
-  Ed.Store.del(gone);
   await call('kill-buffer', Ed.getBuffer(gone));
+  Ed.Store.del(gone);
   await call('tab-close');
   ev('(evil-emacs-state)');
   await keys('M-x'); await type('layout-restore'); await keys('RET');
@@ -253,7 +253,7 @@ test('normal Evil and Emacs quit protect a draft in a closed tab', async t => {
   Ed.hooks.killEmacs = (code: number) => exits.push(code);
   await call('tab-new');
   const draft = E.current;
-  t.after(() => { Ed.hooks.killEmacs = prev; call('kill-buffer', draft); frame.destroy(); });
+  t.after(() => { Ed.hooks.killEmacs = prev; Ed.closeServerBuffer(draft); frame.destroy(); });
   ev('(evil-insert-state)');
   await type('unwritten draft'); await keys('ESC');
   await call('tab-close');
@@ -277,7 +277,7 @@ test('a file or grep minibuffer cannot switch tabs or replace its window tree', 
   const { frame } = modelFrame();
   const a = Ed.getBufferCreate('prompt-tab-a'), b = Ed.getBufferCreate('prompt-tab-b');
   a.text = 'A'; b.text = 'B';
-  t.after(() => { frame.destroy(); call('kill-buffer', a); call('kill-buffer', b); });
+  t.after(() => { frame.destroy(); Ed.closeServerBuffer(a); Ed.closeServerBuffer(b); });
   Ed.setWindowBuffer(a);
   await call('tab-new');
   Ed.setWindowBuffer(b);
@@ -484,7 +484,7 @@ test('evicting empty tabs collects only their generated buffers; an all-missing 
   assert.deepEqual(E.buffers.filter((b: Edwin) => !before.has(b)).map((b: Edwin) => b.file), [file]);
   await call('tab-new');
   const dirty = E.current;
-  t.after(() => call('kill-buffer', dirty));
+  t.after(() => Ed.closeServerBuffer(dirty));
   Ed.insertText(dirty, 'draft kept after eviction');
   await call('tab-close');
   let evicted: Edwin;
