@@ -1783,6 +1783,24 @@ fn side_diff_preserves_symlink_target_format_on_save() {
     assert_eq!(t.exit(), 0);
 }
 
+/// An allowed ordinary pipe launch (including one relaying untrusted stdin) cannot use
+/// the internal helper as a new way to execute a command. It needs the private offer socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_gate_cli_rejects_an_unbound_offer() {
+    let d = workdir("compile-gate-unbound");
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let record = b"/bin/sh\0: > unapproved\0";
+    writer.write_all(&(record.len() as u32).to_be_bytes()).unwrap();
+    writer.write_all(record).unwrap();
+    writer.write_all(b"go\n").unwrap();
+    drop(writer);
+    let output = std::process::Command::new(BIN).arg("--edwin-compile-gate").current_dir(&d)
+        .stdin(std::process::Stdio::from(reader)).output().unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(!d.join("unapproved").exists());
+}
+
 #[test]
 fn side_diff_cli_has_help_and_rejects_invalid_arity() {
     let d = workdir("side-diff-arity");

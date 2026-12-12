@@ -130,11 +130,16 @@ test('C-c C-p makes *grep* editable; C-c C-c writes the changed rows of three fi
 });
 
 test('stamping 3000 grep files does one stamp per file as each batch arrives', async t => {
+  tree();
   const paths = Array.from({ length: 3000 }, (_, i) => `f${i}.txt`);
   const chunk = (names: string[]) => names.flatMap(name => [1, 2].map(line =>
     JSON.stringify({ type: 'match', data: { path: { text: name }, lines: { text: 'a needle\n' }, line_number: line, submatches: [{ start: 2, end: 8 }] } }))).join('\n') + '\n';
   let event!: ProcHandler, stamps = 0;
-  const spawn = t.mock.method(proc, 'spawn', (_argv: string[], _opts: unknown, on: ProcHandler) => { event = on; return -1; });
+  const actual = proc.spawn;
+  const spawn = t.mock.method(proc, 'spawn', (...args: Parameters<FakeProc['spawn']>) => {
+    if (args[0][0] !== 'sh') return actual(...args); // Pinned direnv lookup is a separate process.
+    event = args[2]; return -1;
+  });
   stampFor = p => p.endsWith('/.envrc') ? null : `stamp-${++stamps}`;
   try {
     const run = await Ed.compile.grep(CMD, T);
@@ -356,12 +361,12 @@ test('no editing while the grep runs, nor in *compilation*; C-c C-c with no chan
   tree();
   Ed.deleteOtherWindows(); Ed.setWindowBuffer(Ed.getBufferCreate('*scratch-grep*'));
   const c = await Ed.compile.grep(`sleep 0.5; ${CMD}`, T);
-  E.current = gbuf();
+  Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await assert.rejects(Promise.resolve().then(() => L.call('grep-change-to-grep-edit-mode', [])), (e: unknown) => /still running/.test(Ed.errorText(e)));
   assert.equal(gbuf().readOnly, true);
   await c.exit;
   const k = await Ed.compile.start('true', T); await k.exit;
-  E.current = Ed.getBuffer('*compilation*');
+  Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === k.buffer));
   assert.throws(() => L.call('grep-change-to-grep-edit-mode', []), (e: unknown) => /Not a grep's output/.test(Ed.errorText(e)));
   await grep();
   await keys('C-c C-p'); writes.length = 0;
@@ -505,19 +510,16 @@ test('C-c C-c over many slow files bounds the writes per turn; *grep* is read-on
   assert.ok(!b.grepEdit && b.readOnly, 'read-only, the editing over');
 });
 
-test('rerunning a grep preserves unsaved rows in its old buffer', async () => {
+test('rerunning a grep refuses an output buffer with unsaved rows', async () => {
   tree(); await grep();
   const before = gbuf();
   await keys('C-c C-p');
   before.pt = before.text.indexOf('old needle one');
   Ed.insertText(before, 'unsaved edition: ');
   assert.equal(before.modified, true);
-  const oldText = before.text;
+  const oldText = before.text, calls = proc.calls.length;
   await keys('g r');
-  const end = Date.now() + 5000;
-  while (Ed.compile.grepping() && Date.now() < end) await new Promise(r => setTimeout(r, 10));
-  const newer = Ed.getBuffer('*grep*<2>');
-  assert.ok(newer && newer.readOnly && newer.text.includes('alpha.txt:2:5:old needle one'));
+  assert.match(E.echo, /owned|changed|output/i); assert.equal(proc.calls.length, calls);
   assert.equal(before.text, oldText);
   assert.equal(before.modified, true);
   assert.ok(before.grepEdit);

@@ -1528,3 +1528,115 @@ TMPDIR="$D" taskset -c 2,4,6,8 python3 "$D/prompt.py" \
 ```
 
 </details>
+
+## Paged views: compilation, undo history, the journal and jobs
+
+Linux x64, Core i5-13500, Node 24.22.3. Four warmups and 21 samples per
+action. Each cell gives three **independent p95s in milliseconds**: key to
+completed action / time in the source, including waits / worst editor-loop
+delay during the action. That delay is the lateness of a 1 ms timer, including
+the final gap before completion. It is not physical key-to-paint latency.
+`0.00` includes times below 0.005 ms. The command loop receives real keys;
+async actions wait for a visible result or cancellation, not just dispatch.
+
+| Compilation (default V8 compilation concurrency) | Direct: wall / source / delay | Generator: wall / source / delay |
+|---|---:|---:|
+| `RET`, start to first 64 diagnostic lines | 116.69 / 110.24 / 1.04 | 120.59 / 114.31 / 1.27 |
+| `g r`, `y`, live rerun to new first page | 117.11 / 107.97 / 1.93 | 116.81 / 111.53 / 1.33 |
+| `C-c C-k` to child exit and footer | 5.29 / 3.17 / 1.31 | 5.37 / 3.28 / 1.27 |
+| Settled `SPC` forward | 0.56 / 0.00 / 0.00 | 0.57 / 0.00 / 0.00 |
+| Settled `PageUp` backward | 0.56 / 0.00 / 0.00 | 0.59 / 0.00 / 0.00 |
+| `M-g n` next error | 0.81 / 0.00 / 0.00 | 0.63 / 0.01 / 0.00 |
+| `M-g p` previous error | 0.66 / 0.00 / 0.00 | 0.64 / 0.00 / 0.00 |
+
+The Node process host starts a real POSIX process group and reads a **100,000-line,
+2,600,000-byte** diagnostic log. A settled run kept 20,000 output lines and
+20,000 locations (520,268 UTF-16 units, 20,007 lines with headers and footer).
+The live buffer fills from bounded background pulls. Showing the first screen
+doesn't wait for EOF. Scrolling uses the indexed buffer; stepping checked the
+real file stamps and visited different lines of an already-open source. Start
+and rerun require 64 lines from a **new PID**; interrupt requires its exit.
+These are 100×24 grid-model draws, not a native terminal or GPU measurement.
+These figures precede checked replacement and use a local test filesystem.
+They do not bound slow filesystems: diagnostic identity is sampled when a
+page is consumed, and metadata checks for distinct files can delay input.
+
+For comparison with the older benches, **forcing synchronous V8 optimization**
+(`--no-concurrent-recompilation`) produced the following results on the same
+log. Rerun **exceeded 16 ms** of loop delay in the generator with this flag. In a
+separate 5,000-line trace TurboFan compiled `drawWindow` in 18.9 and 18.7 ms
+and `renderText` in 19.6 ms on the foreground thread. The production-style
+run above does not force that work onto the thread.
+
+| Compilation (serialized V8 optimization) | Direct: wall / source / delay | Generator: wall / source / delay |
+|---|---:|---:|
+| Start | 122.29 / 115.80 / 2.18 | 119.31 / 112.14 / 2.19 |
+| Live rerun | 115.87 / 108.55 / 14.70 | 116.76 / 109.58 / 17.93 |
+| Interrupt | 5.37 / 3.21 / 1.33 | 5.33 / 3.31 / 1.37 |
+| Page forward | 1.76 / 0.00 / 0.76 | 1.85 / 0.00 / 0.85 |
+| Page backward | 1.09 / 0.00 / 0.09 | 1.09 / 0.00 / 0.09 |
+| Next error | 1.84 / 0.01 / 0.84 | 1.33 / 0.01 / 0.33 |
+| Previous error | 1.43 / 0.01 / 0.43 | 1.03 / 0.00 / 0.03 |
+
+| Report command (serialized V8 optimization) | Direct: wall / source / delay | Generator: wall / source / delay |
+|---|---:|---:|
+| Undo tree `g z`, including head preview | 3.00 / 0.08 / 1.38 | 2.80 / 0.07 / 0.85 |
+| `80 p` across a page, including preview | 13.66 / 0.56 / 11.34 | 2.70 / 0.58 / 0.72 |
+| `[` parent preview | 0.54 / 0.27 / 0.00 | 0.49 / 0.09 / 0.00 |
+| Tree `R`, through checkout | 0.69 / 0.13 / 0.00 | 0.71 / 0.13 / 0.00 |
+| Journal `g H`, `C-g` during initial inspection | 6.25 / 0.90 / 0.72 | 3.83 / 0.75 / 0.95 |
+| Journal `g H`, through latest preview | 3.56 / 0.66 / 1.71 | 3.88 / 0.50 / 1.42 |
+| `80 n`, through older journal preview | 3.51 / 0.49 / 0.81 | 3.38 / 0.44 / 0.75 |
+| `RET`, through journal reinspection | 3.35 / 0.52 / 0.76 | 3.36 / 0.47 / 0.89 |
+| Journal `R`, through replicated restore | 11.43 / 9.91 / 1.46 | 12.12 / 10.19 / 1.30 |
+| `list-jobs`, first page | 5.92 / 0.13 / 2.54 | 6.87 / 0.10 / 3.38 |
+| Jobs `]`, next | 8.17 / 0.10 / 4.71 | 4.47 / 0.09 / 1.37 |
+| Jobs `[`, previous | 5.04 / 0.09 / 1.16 | 5.26 / 0.08 / 1.64 |
+| Jobs `g`, refresh | 4.79 / 0.08 / 1.18 | 4.96 / 0.09 / 2.09 |
+| Jobs `RET`, local output | 1.21 / 0.00 / 0.21 | 1.77 / 0.00 / 0.77 |
+| Jobs `RET`, 16 KiB edwind result | 1.59 / 0.58 / 0.14 | 0.74 / 0.31 / 0.00 |
+| Jobs `c`, through refreshed selection | 12.39 / 0.29 / 3.87 | 8.53 / 0.37 / 2.65 |
+| `first-error`, from the second diagnostic (5,000-line log) | 1.05 / 0.00 / 0.05 | 0.92 / 0.01 / 0.00 |
+| Tree `]`, preferred child | 0.57 / 0.25 / 0.00 | 0.61 / 0.04 / 0.00 |
+| Tree `v`, cross-page goto by node id | 13.03 / 1.03 / 10.63 | 3.88 / 1.06 / 1.30 |
+| Tree `d`, show unified diff | 0.36 / 0.00 / 0.00 | 0.47 / 0.00 / 0.00 |
+| Tree `d`, return to plain preview | 0.29 / 0.00 / 0.00 | 0.32 / 0.00 / 0.00 |
+| Tree `D`, compare selected node to live source | 0.54 / 0.00 / 0.00 | 0.47 / 0.00 / 0.00 |
+| `C-c C-q`, restore original report panes | 0.52 / 0.00 / 0.00 | 0.65 / 0.00 / 0.00 |
+| Tree `q`, dismiss | 0.65 / 0.00 / 0.00 | 0.75 / 0.00 / 0.00 |
+| edwind journal `v`, goto by version | 3.30 / 0.35 / 0.75 | 4.02 / 0.56 / 0.95 |
+| edwind journal `t`, goto by timestamp | 3.17 / 0.34 / 0.84 | 3.56 / 0.56 / 1.04 |
+| edwind journal `G`, latest | 3.01 / 0.87 / 0.65 | 3.07 / 0.60 / 0.83 |
+| Local journal `w`, filter writer | 2.89 / 0.10 / 0.93 | 2.80 / 0.10 / 0.82 |
+| Local journal `U`, through visible selective undo | 0.64 / 0.16 / 0.00 | 0.76 / 0.14 / 0.00 |
+| Same `U`, through durable sidecar checkpoint | 266.06 / 15.03 / 15.12 | 257.15 / 7.04 / 7.18 |
+| Jobs `q`, dismiss | 0.35 / 0.00 / 0.00 | 0.37 / 0.00 / 0.00 |
+
+The local tree had 384 retained nodes and displays 64 metadata rows per
+page. Journal browsing started with 97 versions after 96 edits on a separate
+edwind. It reconstructed only the selected version, not a list of version
+texts. Cancellation was fenced on the actual outstanding inspection RPC.
+There were 96 real local jobs, 16 displayed rows and one row of lookahead.
+Only explicit `RET` fetched remote output. Cancellation includes the existing
+activity indicator's scan of running jobs; the timing is not evidence that
+all work triggered by cancellation is constant-time.
+The comparison used a 16-character historical selection and a 383-character
+live source. The local journal fixture used the native retained-history code
+and a fresh 97-version sidecar with alternating writers per sample. `U`
+removed version 95, kept the next writer's edit, and recorded the undo on
+disk. The separate durable measurement includes the existing 250 ms deferred
+checkpoint, atomic rename, and file and directory `fsync`.
+
+Reproduce: `node --random-seed=1 test/report-commands-bench.mts MODE compile`
+with `MODE` `direct` and `gen`. Add `--no-concurrent-recompilation` before the
+script for the comparison and for the `history`, `journal`, `jobs`, `compile-first`,
+`history-extra`, `journal-extra`, `local-journal` and `jobs-extra` families.
+Source time is the union of overlapping measured intervals (admission, page
+reads, file checks, undo replay/checkout or explicit RPCs). No time is
+subtracted from wall. Setup, prompt preparation, resets between samples and
+human think time are excluded.
+
+Native startup loads the three report modules and `next-error.scm` after
+snapshot restore, before user init. With the new `next-error` state baked
+in, one Linux build measured 12,451,882 bytes against the unchanged
+12,451,840-byte budget. The reserved Windows margin is unchanged.

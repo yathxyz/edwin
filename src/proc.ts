@@ -44,14 +44,17 @@ function checkArgv(argv: unknown): string[] {
 
 function spawn(argv: string[], opts: EdProcOptions = {}): EdProc {
   const host = allowed();
+  if (opts.startGate && host.supportsStartGate !== true) return signal('process-error', 'This backend cannot stage a gated process launch');
   argv = checkArgv(argv);
   const { onOut, onErr, ...spawnOpts } = opts;
   let settle: (x: EdProcExit) => void;
   const exit = new Promise<EdProcExit>(r => { settle = r; });
+  const preparation = opts.startGate ? Promise.withResolvers<boolean>() : undefined;
   let id: number;
   try {
     id = host.spawn(argv, spawnOpts, (kind, data) => {
-      if (kind === 'exit') settle(data as EdProcExit);
+      if (kind === 'prepared') preparation?.resolve(data === 'ready');
+      else if (kind === 'exit') { preparation?.resolve(false); settle(data as EdProcExit); }
       else {
         const f = kind === 'out' ? onOut : onErr;
         if (f) try { f(data as string); } catch (e) { Ed.reportError(e); }
@@ -59,7 +62,7 @@ function spawn(argv: string[], opts: EdProcOptions = {}): EdProc {
     });
   } catch (e) { return signal('process-error', e && (e as Error).message ? (e as Error).message : String(e)) as never; }
   return {
-    id, argv, exit,
+    id, argv, exit, ...(preparation && { prepared: preparation.promise }),
     write: text => host.write(id, String(text)),
     closeStdin: () => host.closeStdin(id),
     kill: sig => host.kill(id, sig),

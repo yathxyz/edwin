@@ -48,6 +48,10 @@ static SNAPSHOT: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin")));
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(proc::compile_gate::MODE)) {
+        std::process::exit(proc::compile_gate::run());
+    }
     #[cfg(feature = "gui")]
     gui::run_clipboard_helper();
 

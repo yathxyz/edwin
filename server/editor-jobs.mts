@@ -14,17 +14,16 @@ export async function install(server: Server) {
   let timer: NodeJS.Timeout | undefined;
   function snapshot() {
     // Active jobs are listed oldest first. New work cannot evict an announced active.
-    const visible = jobs.list().slice(0, WIRE_LIMIT), now = performance.now();
-    const idOf = new Map([...server.buffers.byId.values()].map(sb => [sb.ed, sb]));
+    const visible = jobs.list(WIRE_LIMIT), now = performance.now();
     function rowOf(job: EdJob<unknown>): EdJobWire {
-      const b = job.owner && typeof job.owner !== 'string' ? idOf.get(job.owner) : undefined;
+      const b = job.owner && typeof job.owner !== 'string' ? server.buffers.ofEd(job.owner) : null;
       const p = job.state === 'running' ? job.placeholder : undefined;
-      const target = p && idOf.get(p.buffer), pos = p?.position();
+      const target = p && server.buffers.ofEd(p.buffer), pos = target ? p!.position() : undefined;
       return {
         id: job.id, name: job.name.slice(0, 256), state: job.state, kind: job.kind, progress: job.progress,
         foreground: job.foreground,
         elapsed: (job.finishedAt ?? now) - job.startedAt,
-        owner: b ? { buffer: b.id, name: b.name.slice(0, 256) } : typeof job.owner === 'string' ? job.owner.slice(0, 512) : null,
+        owner: b ? { buffer: b.id, name: b.name.slice(0, 256), incarnation: b.incarnation } : typeof job.owner === 'string' ? job.owner.slice(0, 512) : null,
         error: job.state === 'failed' && job.error ? String(job.error instanceof Error ? job.error.message : job.error).slice(0, 1024) : undefined,
         placeholder: target && pos !== undefined && Number.isSafeInteger(pos) ? { buffer: target.id, ver: target.ver, pos } : undefined,
       };
@@ -55,10 +54,11 @@ export async function install(server: Server) {
     const next = snapshot();
     for (const [c, last] of clients) send(c, next, last);
   }
-  const stop = jobs.subscribe(() => {
+  function changed() {
     if (clients.size && !timer) timer = setTimeout(flush, 125);
-  });
-  unsubscribers.set(server, () => { stop(); clearTimeout(timer); clients.clear(); });
+  }
+  const stop = jobs.subscribe(changed), stopRenames = server.buffers.on('renamed', changed);
+  unsubscribers.set(server, () => { stop(); stopRenames(); clearTimeout(timer); clients.clear(); });
   server.onDisconnect(c => { clients.delete(c); if (!clients.size) { clearTimeout(timer); timer = undefined; } });
   server.onMessage('editor-jobs-subscribe', c => {
     if (!eligible(c)) return;
@@ -66,10 +66,10 @@ export async function install(server: Server) {
   });
   for (const action of ['cancel', 'output'] as const) server.defineCommand(`editor-job-${action}`, (c, args) => {
     if (!eligible(c) || !Number.isSafeInteger(args[0])) throw new ProtoError('bad_request', 'Invalid editor job request');
-    const job = jobs.list().find(j => j.id === args[0]);
+    const job = jobs.listed(args[0] as number);
     if (!job) throw new ProtoError('bad_request', 'Editor job is no longer in the list');
     if (action === 'cancel') { job.cancel(); return { value: true }; }
-    return { value: job.output || (typeof job.result === 'string' ? job.result : '') };
+    return { value: job.output || (typeof job.result === 'string' ? job.result.slice(-(64 << 10)) : '') };
   });
 }
 

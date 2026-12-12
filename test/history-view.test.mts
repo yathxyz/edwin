@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHost, loadEdwin, memoryStorage, type Edwin } from './headless.mts';
 import { EditClient, makeDir, startEdwind, stopEdwind, transport, type EdwindChild, type TestDir } from './edit-client.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 let dir: TestDir, daemon: EdwindChild, Ed: Edwin, E: Edwin, L: Edwin;
 const globals = globalThis as unknown as { EdHistory: Edwin; L: Edwin };
@@ -34,6 +35,34 @@ after(async () => {
   if (dir) fs.rmSync(dir.root, { recursive: true, force: true });
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`C-g cancels the attached initial journal inspection (${mode})`, { timeout: 5000 }, async t => {
+  const { Ed: editor } = freshFrame(mode), file = `journal-cancel-${mode}.txt`;
+  fs.writeFileSync(path.join(dir.dirs.notes, file), 'source');
+  const connected = transport(dir.cfg.socket), inspecting = Promise.withResolvers<{ rid: string; frame: number }>();
+  const interrupts: { rid: string; frame: number }[] = [];
+  t.after(() => editor.sync.shutdown());
+  await editor.bootServed({ device: `journal-cancel-${mode}`, transport: () => {
+    const socket = connected(), send = socket.send.bind(socket);
+    socket.send = (text: string) => {
+      send(text);
+      const m = JSON.parse(text);
+      if (m.t === 'call' && m.cmd === 'buffer-history' && m.args[0].action === 'inspect') inspecting.resolve(m);
+      if (m.t === 'interrupt') interrupts.push(m);
+    };
+    return socket;
+  } });
+  const b = await editor.sync.open(file); editor.setWindowBuffer(b);
+  const windows = editor.windowList(), helpers = () => editor.E.buffers.filter((buf: Edwin) => buf.mode.startsWith('history-'));
+  editor.feedKey('<cmd:buffer-history>', true);
+  const sent = await inspecting.promise;
+  assert.equal(editor.E.current.name, b.name); assert.equal(helpers().length, 0);
+  editor.feedKey('C-g', true); await editor.whenIdle();
+  assert.ok(interrupts.some(m => m.rid === sent.rid && m.frame === sent.frame));
+  await until(() => !editor.sync.calls.has(sent.rid), 'reply after journal cancellation');
+  assert.equal(editor.E.current, b); assert.deepEqual(editor.windowList(), windows);
+  assert.equal(helpers().length, 0); assert.equal(b.text, 'source');
+});
+
 test('undo tree previews another branch without touching the source, then explicitly checks it out', async () => {
   const source = use(Ed.getBufferCreate('history-local.txt'));
   await type('iBase'); await keys('ESC');
@@ -51,6 +80,11 @@ test('undo tree previews another branch without touching the source, then explic
   assert.match(side.text, /^Undo Tree: history-local.txt/m);
   assert.match(side.text, new RegExp(`#${fork}.*→ #${right}`));
   assert.match(side.text, new RegExp(`^\\*\\s+#${right}`, 'm'));
+  const rows = [...String(side.text).matchAll(/^[* ]( +)#(\d+) /gm)];
+  const i = rows.findIndex(row => Number(row[2]) === fork);
+  assert.deepEqual(rows.slice(i + 1, i + 3).map(row => Number(row[2])), [left, right]);
+  assert.equal(rows[i + 1][1].length, rows[i + 2][1].length);
+  assert.ok(rows[i + 1][1].length > rows[i][1].length, 'both children of a fork occupy the deeper lane');
   assert.ok(side.readOnly && p.readOnly);
   assert.notEqual(p, source);
   assert.equal(p.text, 'Base-Right');
@@ -228,19 +262,20 @@ test('journal steps, shows the author and opening diff, accepts relative time, a
   let queries = 0, restores = 0;
   t.mock.method(Ed.sync, 'call', (opts: Edwin) => {
     if (opts.cmd !== 'buffer-history') return real(opts);
-    if (opts.args[0].action === 'inspect' && ++queries === 1) return real(opts).then(async (reply: unknown) => { await releaseInspect.promise; return reply; });
+    if (opts.args[0].action === 'inspect' && ++queries === 2) return real(opts).then(async (reply: unknown) => { await releaseInspect.promise; return reply; });
     if (opts.args[0].action === 'restore' && ++restores === 1) return releaseRestore.promise.then(() => real(opts));
     return real(opts);
   });
   await keys('g H');
   const side = E.current, p = preview();
   assert.match(side.text, /^Daemon Journal:/);
-  assert.match(p.text, /Loading journal/);
+  assert.equal(p.text, 'two\n');
+  await keys('G'); await until(() => queries === 2, 'latest inspect in flight');
   await keys('2 n');
-  assert.equal(queries, 1, 'opening does not block the command loop or flood requests');
+  assert.equal(queries, 2, 'a seek does not block the command loop or flood requests');
   releaseInspect.resolve();
-  await until(() => p.text === 'zero\n', 'counted journal step overtaking opening response');
-  assert.equal(queries, 2);
+  await until(() => p.text === 'zero\n', 'counted journal step overtaking latest response');
+  assert.equal(queries, 3);
   await keys('d'); assert.match(p.text, /-two\n\+zero\n/);
   await keys('d');
   await keys('v'); await type(String(second.ver)); await keys('RET');

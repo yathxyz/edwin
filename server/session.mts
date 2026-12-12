@@ -63,6 +63,7 @@ export class Client {
   declare bulk: string[];
   declare selTimes: number[];
   private readonly calls = new Set<string>();
+  private readonly historyCalls = new Map<string, { frame?: number; cancel(): void }>();
   private readonly frames = new Map<number, EditorFrame>();
   private frameHigh = 0;
   private liveRid: string | null = null;
@@ -148,6 +149,7 @@ export class Client {
     if (this.detached) return;
     this.detached = true;
     this.closed = true; clearTimeout(this.helloTimer); clearInterval(this.pinger);
+    for (const call of this.historyCalls.values()) call.cancel();
     this.server.buffers.seq.cancelHeld(this);
     for (const frame of this.frames.values()) frame.close();
     this.frames.clear();
@@ -206,6 +208,10 @@ export class Client {
         }
         case 'image?': return this.onImageQuery(msg);
         default: {
+          if (msg.t === 'interrupt' && typeof msg.rid === 'string') {
+            const call = this.historyCalls.get(msg.rid);
+            if (call) { if (msg.frame === call.frame) call.cancel(); return; }
+          }
           /* The E2 modules' message types (sample, tool_result, answer, interrupt, …); an unknown t is
              ignored (R7.4). */
           const h = this.server.handlers.get(msg.t);
@@ -241,6 +247,8 @@ export class Client {
     if ((kind === 'frame' || kind === 'cli') && this.caps.tangleReview === true) caps.tangleReview = true;
     if (kind === 'frame' && this.caps.boundedOpen === true) caps.boundedOpen = true;
     if (kind === 'frame' && this.caps.editorJobs === true) caps.editorJobs = true;
+    if (kind === 'frame' && this.caps.historyReadCancel === true) caps.historyReadCancel = true;
+    if (kind === 'frame' && this.caps.historyRestoreCancel === true) caps.historyRestoreCancel = true;
     if (this.guardedEdits) caps.guardedEdit = true;
     this.send({ t: 'welcome', proto: PROTO, ...identity, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid: this.cid, kind, device: this.device });
@@ -385,15 +393,29 @@ export class Client {
       this.liveRid = rid;
     }
     this.calls.add(rid);
+    let history: AbortController | undefined, unlisten: (() => void) | undefined;
     try {
       let out: CallResult | undefined;
       if (typeof msg.form === 'string') out = await this.server.evalForm(this, msg.form, ctx, buf, evaluation);
       else if (typeof msg.cmd === 'string') {
         if (typeof args[0] === 'string' && ['kill-buffer', 'server-edit'].includes(msg.cmd)) this.server.debugger?.checkViewAccess(this, args[0]);
-        out = await this.server.command(this, msg.cmd, args, ctx, buf);
+        if (msg.cmd === 'buffer-history' && isObj(args[0]) && (args[0].action === 'inspect' || args[0].action === 'restore')) {
+          if (this.historyCalls.size >= 128) throw new ProtoError('too_large', 'Too many concurrent history requests');
+          const controller = history = new AbortController();
+          const report = args[0].action === 'restore' ? 'Journal restore cancelled' : 'Journal inspection cancelled';
+          const cancel = () => controller.abort(new ProtoError('bad_request', report));
+          this.historyCalls.set(rid, { frame: ctx.editorFrame?.id, cancel });
+          unlisten = ctx.editorFrame?.onClose(cancel);
+        }
+        out = await this.server.command(this, msg.cmd, args, ctx, buf, history?.signal);
       } else throw new ProtoError('bad_request', 'call needs cmd or form');
       if (out !== undefined) this.send({ t: 'result', rid, ...out });
+    } catch (e) {
+      // An interrupt during the durable write must not mask its actual failure.
+      if (!history?.signal.aborted || e !== history.signal.reason) throw e;
+      this.send({ t: 'result', rid, error: { condition: 'quit', report: history.signal.reason.message, restarts: [], backtrace: [] } });
     } finally {
+      if (history) { unlisten?.(); this.historyCalls.delete(rid); }
       this.calls.delete(rid);
       if (evaluation) this.liveRid = null;
     }

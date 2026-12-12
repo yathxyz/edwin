@@ -2021,6 +2021,15 @@ fn proc_pins_available(
     rv.set(v8::Boolean::new(scope, true).into());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_start_gate_available(
+    scope: &mut v8::HandleScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
 /// An opaque version stamp for a regular file (or a directory when requested).
 fn file_stamp(
     scope: &mut v8::HandleScope,
@@ -2493,6 +2502,11 @@ fn proc_spec<'s>(
     spec.lossy = get(scope, "lossy")?.is_some_and(|v| v.boolean_value(scope));
     spec.raw_stdout = get(scope, "rawStdout")?.is_some_and(|v| v.boolean_value(scope));
     spec.merge = get(scope, "merge")?.is_some_and(|v| v.boolean_value(scope));
+    if let Some(v) = get(scope, "startGate")? {
+        if !v.is_boolean() { return Err("procSpawn: startGate must be boolean".into()) }
+        spec.start_gate = v.boolean_value(scope);
+    }
+    spec.wait_group = get(scope, "waitGroup")?.is_some_and(|v| v.boolean_value(scope));
     Ok(spec)
 }
 
@@ -2797,6 +2811,7 @@ pub fn proc_event<'s>(
     ev: proc::Event,
 ) -> [v8::Local<'s, v8::Value>; 3] {
     let (id, kind, data): (u32, &str, v8::Local<v8::Value>) = match ev {
+        proc::Event::Prepared(id, ok) => (id, "prepared", v8::String::new(scope, if ok { "ready" } else { "failed" }).unwrap().into()),
         proc::Event::Out(id, t) => (id, "out", v8::String::new(scope, &t).unwrap().into()),
         proc::Event::Err(id, t) => (id, "err", v8::String::new(scope, &t).unwrap().into()),
         proc::Event::Exit(id, x) => {
@@ -2821,6 +2836,10 @@ pub fn proc_event<'s>(
             set(scope, o, "truncated", v);
             let v = v8::Boolean::new(scope, x.stdout_complete).into();
             set(scope, o, "stdoutComplete", v);
+            if let Some(complete) = x.group_complete {
+                let v = v8::Boolean::new(scope, complete).into();
+                set(scope, o, "groupComplete", v);
+            }
             if let Some(e) = &x.error {
                 let v = v8::String::new(scope, e).unwrap().into();
                 set(scope, o, "error", v);
@@ -3182,6 +3201,7 @@ macro_rules! natives {
             "fileStamp" file_stamp, "sameFile" same_file, "realpath" realpath, "readDir" read_dir,
             "aiFileIdentity" ai_file_identity, "aiSha256" ai_sha256,
             #[cfg(target_os = "linux")] "procPinsAvailable" proc_pins_available,
+            #[cfg(any(target_os = "linux", target_os = "macos"))] "procStartGateAvailable" proc_start_gate_available,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,

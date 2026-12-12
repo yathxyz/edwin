@@ -425,7 +425,7 @@ export class Server {
   }
 
   /* ---------- the E1 server commands (§4.6, §6.5, §13.1) ---------- */
-  async command(client: Client, cmd: string, args: unknown[], ctx: CallCtx, buf: string | undefined): Promise<CallResult | undefined> {
+  async command(client: Client, cmd: string, args: unknown[], ctx: CallCtx, buf: string | undefined, inspect?: AbortSignal): Promise<CallResult | undefined> {
     const B = this.buffers;
     switch (cmd) {
       case 'buffer-list': return { value: B.list() };
@@ -458,7 +458,7 @@ export class Server {
       }
       case 'buffer-history': {
         if (typeof buf !== 'string' || args.length !== 1) throw new ProtoError('bad_request', 'buffer-history needs a buffer id and one request');
-        return { value: await bufferHistory(client, B.get(buf), args[0]) };
+        return { value: await bufferHistory(client, B.get(buf), args[0], inspect) };
       }
       case 'undo': case 'undo-global': case 'undo-writer': {
         const sb = B.get((buf || args[0]) as string);

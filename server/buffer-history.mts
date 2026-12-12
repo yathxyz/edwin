@@ -25,7 +25,7 @@ function optionalInt(value: unknown, key: string, signed = false): number | unde
   return value;
 }
 
-export async function bufferHistory(client: Client, sb: SBuf, request: unknown): Promise<unknown> {
+export async function bufferHistory(client: Client, sb: SBuf, request: unknown, signal?: AbortSignal): Promise<unknown> {
   if (!isObj(request) || (request.action !== 'inspect' && request.action !== 'restore')) {
     throw new ProtoError('bad_request', 'buffer-history requires an inspect or restore request');
   }
@@ -44,13 +44,23 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   owner.checkHistoryWrite(sb);
   const { seq } = owner;
   const ensureLive = () => {
+    signal?.throwIfAborted();
     if (owner.byJid.get(sb.jid) !== sb) throw restore ? stale() : new ProtoError('no_buffer', 'The buffer no longer exists');
   };
   // An uncommitted version can disappear on a write failure. Do not hand it out as a cursor or
   // let a restore race it. A thread may also have unsequenced edits in the live rope while held.
+  signal?.throwIfAborted();
   for (let pending; sb.hold || (pending = history.entries.get(sb.ver)?.pending);) {
-    if (sb.hold) await seq.waitHeld(sb, client);
-    else { try { await pending; } catch { /* The sequencer rolled the group back. */ } }
+    if (sb.hold) await seq.waitHeld(sb, client, 0, signal);
+    else {
+      // The write belongs to its writer: detach this read, never cancel the commit.
+      const wake = signal ? Promise.withResolvers<void>() : undefined;
+      const stop = () => wake!.resolve();
+      signal?.addEventListener('abort', stop, { once: true });
+      try { await (wake ? Promise.race([pending, wake.promise]) : pending); }
+      catch { /* The sequencer rolled the group back. */ }
+      finally { signal?.removeEventListener('abort', stop); }
+    }
     ensureLive();
   }
   const latest = sb.ver, oldest = history.oldest.ver, incarnation = sb.jid;
@@ -61,7 +71,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   else if (time === undefined) selected = Math.max(oldest, Math.min(latest, (version ?? latest) + (offset ?? 0)));
   else selected = history.atTime(time, latest);
   const stamp = history.stamp(selected);
-  const text = await history.text(selected, latest, sb.ed.rope);
+  const text = await history.text(selected, latest, sb.ed.rope, ensureLive);
   ensureLive();
   owner.checkHistoryWrite(sb);
   if (!restore) {
@@ -82,6 +92,7 @@ export async function bufferHistory(client: Client, sb: SBuf, request: unknown):
   if (JSON.stringify({ t: 'edits', buf: sb.id, ver: latest + 1, by, ops, undo }).length > CLIENT_QUEUE_CAP - 32) {
     throw new ProtoError('too_large', 'The restore diff is too large for a single edits batch');
   }
+  signal?.throwIfAborted(); // After applying the batch, finish the journal write and return its real outcome.
   const entry = seq.applySourceBatch(sb, ops, by, { cid: client.cid, undo }, grant);
   await seq.commit(sb, entry, null);
   return { version: entry.ver };

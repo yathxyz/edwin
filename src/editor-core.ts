@@ -5795,7 +5795,7 @@ function replayListOccurrence(b: EdBuffer, up: UndoNode<LocalEdge>[], down: Undo
   }
   return id;
 }
-function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout) {
+function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | CheckedListCheckout, abort?: { readonly aborted: boolean }) {
   checkReplayWrite(b);
   const { h, tree } = localTree(b), to = tree.get(id);
   if (to === tree.current) return;
@@ -5822,6 +5822,7 @@ function checkoutLocal(b: EdBuffer, id: number, draft?: EcExcerptDraft | Checked
       if (b.ver !== ver) signal('user-error', 'A change hook modified the buffer before undo');
     }
   }
+  if (abort?.aborted) L.quit(true); // A before-change hook can deliver quit before the first replayed edit.
   // An attached view needs the actual replay to rebase its anchors. Ordinary
   // buffers still change the combined span once.
   const out: EdAppliedOp[] | null = draft || sourceExcerpts.has(b) || globalThis.EdExcerptLists?.has(b) ? [] : null;
@@ -6315,7 +6316,7 @@ globalThis.EdHistory = {
     const { tree } = localTree(b), { ops } = localPath(tree, tree.get(id));
     return replayHistory(b.text, ops.map(({ entry: e, undo }) => undo ? [e.pos, e.ins.length, e.del] : [e.pos, e.del.length, e.ins]));
   },
-  checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id)),
+  checkout: (b, id, abort) => (b.shared && globalThis.EdSharedHistory ? globalThis.EdSharedHistory.checkout(b, id, abort) : checkoutLocal(b, id, undefined, abort)),
 };
 
 /* ---------- the command loop ---------- */

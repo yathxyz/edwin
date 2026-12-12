@@ -23,7 +23,7 @@ async function jobFeed(t: TestContext, daemonJobs: EdJobs) {
   let subscribe!: (c: Client) => void;
   const server = {
     Ed: { jobs: daemonJobs },
-    buffers: { byId: new Map() },
+    buffers: { ofEd: () => null, on: () => () => {} },
     onDisconnect() {},
     onMessage(_type: string, receive: typeof subscribe) { subscribe = receive; },
     defineCommand() {},
@@ -334,6 +334,27 @@ test('bounded job snapshots deliver terminal updates to frames that saw the runn
   }
 });
 
+test('daemon output is bounded before transport and explicit actions exclude private jobs', async t => {
+  const actions = new Map<string, (client: Client, args: unknown[]) => { value: unknown }>();
+  const server = {
+    Ed: { jobs }, buffers: { on: () => () => {} }, onDisconnect() {}, onMessage() {},
+    defineCommand(name: string, fn: (client: Client, args: unknown[]) => { value: unknown }) { actions.set(name, fn); },
+  } as unknown as Server;
+  await installEditorJobs(server); t.after(() => stopEditorJobs(server));
+  const eligible = { kind: 'frame', caps: { editorJobs: true } } as unknown as Client;
+  const get = actions.get('editor-job-output')!, stop = actions.get('editor-job-cancel')!;
+  const held = Promise.withResolvers<string>();
+  const secret = jobs.start({ name: 'not public', private: true }, () => held.promise);
+  t.after(() => held.resolve('hidden result'));
+  const long = jobs.start({ name: 'long result' }, () => 'prefix' + 'x'.repeat(64 << 10));
+  await long.promise;
+  assert.throws(() => get({ ...eligible, caps: {} } as Client, [long.id]), /Invalid/);
+  assert.throws(() => get(eligible, [secret.id]), /no longer/);
+  assert.throws(() => stop(eligible, [secret.id]), /no longer/);
+  assert.equal(secret.state, 'running');
+  assert.equal(get(eligible, [long.id]).value, 'x'.repeat(64 << 10));
+});
+
 // Start the redraw fixture on the controlled clock too: boot may queue a render unrelated to jobs.
 async function clockedEdwin(clockFrames = false) {
   let now = 1000, clocked = clockFrames;
@@ -344,7 +365,8 @@ async function clockedEdwin(clockFrames = false) {
   const ctx = vm.createContext({
     EdHost: host, console, performance: { now: () => now }, queueMicrotask, TextEncoder, TextDecoder,
     setTimeout(run: () => void, ms: number) {
-      if (!clocked) return setTimeout(run, ms);
+      // Page reads yield to input; only wall-clock deadlines use the controlled clock.
+      if (!clocked || !ms) return setTimeout(run, ms);
       const token = Symbol();
       pending.set(token, { at: now + ms, run });
       return token;
@@ -390,7 +412,7 @@ test('one retention timer removes idle jobs from the open list and daemon feed',
   assert.deepEqual(Array.from(pending.values(), timer => timer.at), [61_000]);
 
   advance(61_000);
-  await Promise.resolve(); // Refresh from the expiry publication, without reading the registry.
+  await until(() => !list.text.includes('old result'));
   assert.doesNotMatch(list.text, /old result/);
   assert.match(list.text, /new result/);
   assert.deepEqual(Array.from(pending.values(), timer => timer.at), [62_000]);
@@ -398,7 +420,7 @@ test('one retention timer removes idle jobs from the open list and daemon feed',
   assert.deepEqual(Array.from(messages[1].rows, row => row.name), ['new result']);
 
   advance(62_000);
-  await Promise.resolve();
+  await until(() => !list.text.includes('new result'));
   assert.doesNotMatch(list.text, /new result/);
   assert.equal(pending.size, 0, 'no retention timer remains with empty history');
   await until(() => messages.length === 3);

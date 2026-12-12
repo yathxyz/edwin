@@ -991,6 +991,13 @@ D('set-buffer-modified-p', 'FLAG', 'Mark the current buffer as modified or not.'
   b.modified = truthy(f); return f;
 });
 D('generate-new-buffer-name', 'NAME', 'A buffer name based on NAME that is not in use.', ([n]) => { let k = 1, s = str(n); while (Ed.getBuffer(s)) s = `${n}<${++k}>`; return s; });
+Ed.freshBuffer = name => {
+  const candidate = L.call('generate-new-buffer-name', [name]);
+  if (typeof candidate !== 'string' || Ed.getBuffer(candidate) || (candidate !== name &&
+      !(candidate.startsWith(name) && /^<\d+>$/.test(candidate.slice(name.length)))))
+    return signal('user-error', `Not a fresh buffer name for ${name}`);
+  return new Ed.Buffer(candidate);
+};
 CMD('kill-buffer', 'bKill buffer: ', '&optional BUFFER-OR-NAME', 'Kill the buffer.', ([n]) => {
   const b = Ed.toBuffer(n === undefined ? false : n);
   if (b.minibuf) return false;
@@ -1193,7 +1200,16 @@ function immediateSpec(f: SchemeProcedure) {
       && !(f.where === 'server' && (Ed.hooks.serverCommand || Ed.hooks.localAi)) ? syncSpec(spec as string) : null;
 }
 function deferEditorIO(run: () => Promise<unknown>) {
-  Ed.deferCommand(async () => { await run(); }); // commandLoop reports deferred errors.
+  const frame = E.frame ?? E.implicit, { tab, sel, mini } = frame, buffer = E.current;
+  const binding = sel?.displayBinding, { file, id } = buffer, generation = Ed.inputGeneration();
+  Ed.deferCommand(async () => {
+    // A cooperative interactive spec can itself wait for keyboard input.
+    // Do not invoke it (even to read arguments) in a replacement context.
+    if ((E.frame ?? E.implicit) !== frame || frame.tab !== tab || E.sel !== sel || sel?.displayBinding !== binding ||
+        E.mini !== mini || E.current !== buffer || buffer.file !== file || buffer.id !== id || generation !== Ed.inputGeneration())
+      return signal('user-error', 'Deferred command cancelled: its source or window changed');
+    await run();
+  });
   return L.UNSPEC;
 }
 const interactiveCall = D<SchemeProcedure>('call-interactively', 'COMMAND', 'Call COMMAND, reading its arguments as if invoked by a key.', ([c]) => {
@@ -1947,7 +1963,8 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     const diskRevision = typeof snapshot === 'object' && snapshot && 'diskRevision' in snapshot ? snapshot.diskRevision : undefined;
     const content = snapshot && typeof snapshot === 'object' && !('rope' in snapshot || 'text' in snapshot) ? null : snapshot;
     const label = read || host.asyncFiles ? fileLabel(file) : name;
-    const b = Ed.getBufferCreate(Ed.getBuffer(label) ? L.call('generate-new-buffer-name', [label]) as string : label);
+    const b = Ed.getBuffer(label) ? Ed.freshBuffer(label) : new Ed.Buffer(label);
+    Ed.registerBuffer(b);
     b.file = file; b.mode = Ed.modeFor(name);
     if (host.asyncFiles) b.browserRevision = revision;
     if (typeof content === 'string' || content === null) {
@@ -1960,6 +1977,7 @@ function visitLocal(name: string, display: boolean, read?: (file: string) => EdD
     }
     b.pt = 0;
     if (stamp !== undefined || diskRevision) noteDisk(b, stamp, diskRevision);
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
     Ed.hooks.visited?.(b, file, true);
     if (show) {
       Ed.setWindowBuffer(b);
@@ -2172,11 +2190,11 @@ CMD('set-buffer-file-coding-system', async () => [await readCoding()], 'CODING',
    placed here, once the buffer is there, and the command that called this waits on the promise it returns.
    A line or column too big for a number (a bignum) is clamped like any other past the end. */
 const whole = (x: SchemeValue) => (typeof x === 'bigint' ? Number(x) : num(x));
-D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and put point on LINE at COLUMN (both from 1, the line start when COLUMN is absent), each clamped to the text. COLUMN counts characters, or with UNIT screen display columns (a tab to the next multiple of 8, a wide character 2, as gcc counts), with UNIT utf-16 UTF-16 units (as tsc counts), with UNIT byte UTF-8 bytes (as nix counts). Gives the buffer, or #f when the visit failed.', ([n, l, c, u]) => {
+function locationPlacement(l: SchemeValue, c: SchemeValue, u: SchemeValue) {
   const line = whole(l), col = L.absent(c) || c === false ? 1 : whole(c);
   const unit = L.absent(u) || u === false ? null : symName(u, 'visit-location');
   if (unit !== null && unit !== 'screen' && unit !== 'utf-16' && unit !== 'byte') signal('wrong-type-argument', 'visit-location: the unit is not screen, utf-16 or byte:', u);
-  const place = (b: unknown) => {
+  return (b: unknown) => {
     if (!(b instanceof Ed.Buffer)) return false;
     /* The empty line after a final newline is no line of the file. */
     const t = b.rope, ls = Ed.lastLineStart(t), last = Ed.lineNo(t, ls) - (ls > 0 && ls === t.length ? 1 : 0);
@@ -2204,6 +2222,20 @@ D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and p
     b.pt = p;
     return b;
   };
+}
+D('visit-buffer-location', 'BUFFER LINE &optional COLUMN UNIT', 'Visit a location in an already live, widened buffer. Same coordinates as visit-location; never resolves a filename or opens a file.', (args) => {
+  const [b, l, c, u] = args;
+  const positive = (v: SchemeValue) => typeof v === 'bigint' ? v > 0n : typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+  if (args.length < 2 || args.length > 4) return signal('wrong-number-of-arguments', 'visit-buffer-location', args.length);
+  if (!positive(l) || !(c === undefined || c === false || positive(c))) return signal('args-out-of-range', 'Expected a positive line and optional positive column');
+  if (!(b instanceof Ed.Buffer) || !Ed.bufferLive(b) || b.minibuf || b.restriction || E.mini)
+    return signal('user-error', 'Visit requires a live, widened buffer and an ordinary window');
+  const place = locationPlacement(l, c, u);
+  Ed.setWindowBuffer(b);
+  return place(b);
+});
+D('visit-location', 'FILENAME LINE &optional COLUMN UNIT', 'Visit FILENAME and put point on LINE at COLUMN (both from 1, the line start when COLUMN is absent), each clamped to the text. COLUMN counts characters, or with UNIT screen display columns (a tab to the next multiple of 8, a wide character 2, as gcc counts), with UNIT utf-16 UTF-16 units (as tsc counts), with UNIT byte UTF-8 bytes (as nix counts). Gives the buffer, or #f when the visit failed.', ([n, l, c, u]) => {
+  const place = locationPlacement(l, c, u);
   const name = str(n), r = resolveVisitPath(name, false);
   const finish = (target: Awaited<typeof r>) => Array.isArray(target)
     ? Ed.callWithEditorIO(intern('dired-show'), target) : target ? target() ?? false : visit(name, true);
@@ -3598,8 +3630,9 @@ D('frame-released-key', '', 'Key the frame releases to the containing applicatio
 /* ---------- configuration files: emacs.scm, evil.scm, ai.scm and init.scm ---------- */
 /* "lazy" keeps shipped config out of the buffer list. "after-snapshot" also leaves it out of the
    native startup heap; it loads before the user's init. Markdown loads its main mode on first use. */
-const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'lazy'], ['lsp.scm', 'lazy'],
+const CONFIG = [['emacs.scm'], ['kill-ring.scm', 'after-snapshot'], ['appearance.scm', 'lazy'], ['pickers.scm', 'lazy'], ['evil.scm'], ['evil-edit.scm', 'after-snapshot'], ['evil-registers.scm', 'lazy'], ['evil-ex-local.scm', 'after-snapshot'], ['help.scm', 'after-snapshot'], ['calc.scm', 'lazy'], ['dired-view.scm', 'lazy'], ['dired.scm', 'lazy'], ['markdown.scm', 'lazy'], ['markdown-edit.scm', 'after-snapshot'], ['prog.scm', 'lazy'], ['syntax-motion.scm', 'lazy'], ['snippets.scm', 'lazy'], ['next-error.scm', 'after-snapshot'], ['lsp.scm', 'lazy'],
   ['language-symbols.scm', 'after-snapshot'], ['language-eldoc.scm', 'after-snapshot'], ['language-flymake.scm', 'after-snapshot'],
+  ['compilation.scm', 'after-snapshot'], ['history-report.scm', 'after-snapshot'], ['jobs-report.scm', 'after-snapshot'],
   ['lispy.scm', 'after-snapshot'], ['ai.scm', 'lazy'], ['debug.scm', 'lazy'], ['window-commands.scm', 'after-snapshot'], ['saved-layouts.scm', 'after-snapshot'], ['cursor-commands.scm', 'after-snapshot'], ['search.scm', 'after-snapshot'], ['ex-editing.scm', 'after-snapshot'], ['init.scm']];
 let deferredConfig: string[] | undefined;
 const markdownConfig = 'markdown.scm', markdownMode = 'markdown-mode';

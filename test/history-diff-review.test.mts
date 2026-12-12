@@ -63,7 +63,6 @@ function previewClock(t: TestContext) {
 function line(v: string, tag: string) { return v.split('\n').find(s => s.startsWith(tag)); }
 
 test('review 9: keys navigate while a million-line diff is in progress; dense output is bounded', { timeout: 25_000 }, async t => {
-  const clock = previewClock(t);
   const lines = 1_000_000, base = 'a\n'.repeat(lines), middle = 'b\n'.repeat(lines - 2);
   const source = seed('history-diff-million.txt', base);
   await record('history-diff-million-replace', () => { source.text = 'L\n' + middle + 'R\n'; });
@@ -77,6 +76,7 @@ test('review 9: keys navigate while a million-line diff is in progress; dense ou
   assert.equal(history.nodes(source).length, 3);
 
   const { side, preview } = await openTree(t);
+  const clock = previewClock(t);
   await keys('2 [');
   await clock.until(() => preview.text === base, 'the million-line root in text mode');
   await keys('d');
@@ -116,13 +116,13 @@ test('review 9: keys navigate while a million-line diff is in progress; dense ou
 });
 
 test('review 9: giant changed and context lines are clipped without cutting UTF-16 pairs', { timeout: 15_000 }, async t => {
-  const clock = previewClock(t);
   const context = 's'.repeat(1024 * 1024) + '\n';
   const tail = 'x'.repeat(1022) + '🌱' + 'y'.repeat(1024 * 1024) + 'hidden tail';
   const older = context + 'A' + tail;
   const source = seed('history-diff-giant-line.txt', older);
   await record('history-diff-giant-line-change', () => { Ed.editText(source, context.length, 1, 'B'); });
   const { preview } = await openTree(t);
+  const clock = previewClock(t);
   await keys('[');
   await clock.until(() => preview.text === older, 'unabridged parent preview');
 
@@ -142,12 +142,12 @@ test('review 9: giant changed and context lines are clipped without cutting UTF-
 });
 
 test('review 9: diff length is bounded even when no line exceeds the per-line limit', { timeout: 10_000 }, async t => {
-  const clock = previewClock(t);
   const old = ('a'.repeat(1024) + '\n').repeat(100);
   const next = ('b'.repeat(1024) + '\n').repeat(100);
   const source = seed('history-diff-unit-limit.txt', old);
   await record('history-diff-unit-limit-replace', () => { source.text = next; });
   const { preview } = await openTree(t);
+  const clock = previewClock(t);
   await keys('d [');
   await clock.until(() => truncated.test(preview.text), 'UTF-16 preview cap');
   const shown = String(preview.text);

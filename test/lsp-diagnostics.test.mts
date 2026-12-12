@@ -368,7 +368,7 @@ test('a listed symlink cannot authorize a different in-project destination, even
     assert.match(E.echo, /target changed/);
     assert.equal(E.current, list); assert.equal(E.sel, window); assert.equal(list.pt, pt);
     assert.equal(Ed.windowList().length, windows);
-    assert.equal(L.evalText('next-error--index'), false);
+    assert.equal(L.evalText('(next-error--index (next-error--state))'), false);
     assert.ok(!E.buffers.some((b: Buf) => b.file === alias || b.file === pr['c.fake']));
   }
 });

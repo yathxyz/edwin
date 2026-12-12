@@ -10,7 +10,7 @@ interface SideDiffViewport {
 }
 type SideDiffDiskRead = 'visit' | 'visit-no-follow' | 'snapshot';
 interface SideDiffApi {
-  open(inputs: SideDiffInput[], options?: { focus?: number }): Promise<EdBuffer[]>;
+  open(inputs: SideDiffInput[], options?: { focus?: number; validate?: () => void }): Promise<EdBuffer[]>;
   openConflict(buffer: EdBuffer, label: string): Promise<EdBuffer[]>;
   openFiles(left: string, right: string, readOnly?: boolean): Promise<EdBuffer[]>;
   readLocal(path: string, maxBytes: number, mode?: SideDiffDiskRead): EdDecodedFile | string | null;

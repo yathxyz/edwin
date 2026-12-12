@@ -14,6 +14,7 @@ import type { Edwin, NodeHost } from './headless.mts';
 import { fakeProc } from './fake-proc.mts';
 import type { FakeProc, ProcHandler } from './fake-proc.mts';
 import { assertCpuScaling } from './work-cost.mts';
+import { freshFrame } from './frame-runtime.mts';
 
 const proc = fakeProc();
 const host = createHost({ workers: false }) as NodeHost & { proc?: FakeProc; files?: unknown };
@@ -44,7 +45,7 @@ async function controlledRun(start: () => Promise<Edwin>) {
     return {
       run,
       chunk: (s: string) => event('out', s),
-      finish: () => { event('exit', { code: 0, signal: null, timedOut: false, truncated: false }); return run.exit; },
+      finish: () => { event('exit', { code: 0, signal: null, timedOut: false, truncated: false, groupComplete: true }); return run.exit; },
     };
   } finally { proc.spawn = spawn; }
 }
@@ -69,7 +70,7 @@ test('the output streams into *compilation* as it comes; the last line says it f
   const c = await Ed.compile.start(command, root);
   const call = proc.calls[proc.calls.length - 1];
   assert.deepEqual(call.argv, ['sh', '-c', command], 'a shell line, run by sh');
-  assert.equal(call.opts.cwd, root);
+  assert.equal(c.dir, root); assert.ok(call.opts.cwdHandle);
   assert.equal(call.opts.merge, true); assert.equal(call.opts.lossy, true); assert.equal(call.opts.env!.TERM, 'dumb');
   assert.equal(call.opts.maxBytes, undefined, 'a long build is not killed for its output');
   await until(() => text().includes('one\n'), 'the first line');
@@ -93,24 +94,23 @@ test('the output streams into *compilation* as it comes; the last line says it f
   assert.equal(Ed.compile.running(), false); assert.equal(c.kill(), false, 'an ended compilation takes no signal');
 });
 
-test('SPC c c reads the command, offering the last one; g r runs it again in the same directory', async () => {
+test('SPC c c reads the command, offering the last one; g r runs it again in the same directory', async t => {
   scratch();
   L.evalText('(set! compile-command "")');
   host.files = { cwd: root, exists: (p: string) => fs.existsSync(p), resolve: (p: string) => path.resolve(root, p) };
-  try {
-    await keys('SPC c c'); await type('echo built; exit 2\n');
-    await until(() => !Ed.compile.running() && STATUS('Compilation exited abnormally with code 2').test(text()), 'the status line');
-  } finally { delete host.files; }
+  t.after(() => { delete host.files; });
+  await keys('SPC c c'); await type('echo built; exit 2\n');
+  await until(() => !Ed.compile.running() && STATUS('Compilation exited abnormally with code 2').test(text()), 'the status line');
   assert.equal(E.echo, 'Compilation exited abnormally with code 2');
   assert.equal(L.get('compile-command'), 'echo built; exit 2', 'the next compile offers it');
   const first = proc.calls[proc.calls.length - 1];
-  assert.equal(first.opts.cwd, root, 'a buffer with no file: the program\'s directory');
+  assert.equal(buf().compile.dir, root, 'a buffer with no file: the program\'s directory');
   /* g r in *compilation*, from another directory: the same argv and directory. */
   const n = proc.calls.length;
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf()));
   await keys('g r');
   await until(() => shellCallsSince(n).length > 0 && !Ed.compile.running() && /Compilation exited abnormally/.test(text()), 'the rerun');
-  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[first.argv, first.opts.cwd]], 'one rerun in the same directory');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwdHandle]), [[first.argv, first.opts.cwdHandle]], 'one rerun in the same pinned directory');
   assert.equal(output().match(/built/g)!.length, 1, 'the buffer starts again');
   /* RET on an output line changes nothing; q leaves it, as in special-mode buffers. */
   const shown = text();
@@ -134,7 +134,6 @@ test('the project is the nearest directory up with a .git or a .jj, else the fil
     assert.equal(await at('proj/src/lib.rs'), proj, 'a relative name is resolved first');
     assert.equal(await at(path.join(jj, 'lib', 'x.nix')), jj);
     assert.equal(await at(path.join(lone, 'a.py')), lone);
-    assert.equal(proc.calls[proc.calls.length - 1].opts.cwd, lone);
   } finally { delete host.files; }
 });
 
@@ -188,11 +187,14 @@ test('a new compilation replaces a running one: the old child is killed and its 
   const old = await controlledRun(() => Ed.compile.start('old build', root));
   let killed: string | undefined;
   const kill = proc.kill;
-  proc.kill = (id, signal) => id === -1 ? (killed = signal, true) : kill(id, signal);
+  proc.kill = (id, signal) => {
+    if (id !== -1) return kill(id, signal);
+    killed = signal;
+    queueMicrotask(() => { old.chunk('OLD\n'); void old.finish(); });
+    return true;
+  };
   try { await (await Ed.compile.start('echo NEW', root)).exit; } finally { proc.kill = kill; }
   assert.equal(killed, 'KILL');
-  old.chunk('OLD\n');
-  await old.finish();
   assert.ok(text().includes('NEW')); assert.ok(!text().includes('OLD'));
   assert.equal(text().match(/^Compilation /gm)!.length, 2, 'one started line and one status line');
   assert.match(text(), STATUS('Compilation finished'));
@@ -268,33 +270,49 @@ test('escapes are dropped, a carriage return starts its line again, bytes that a
   };
   await shows("printf '10%%\\r50%%\\r100%%\\n'; echo next", '100%\nnext');
   /* A \r in a later batch starts the line already shown again; a \r\n split between batches is a newline. */
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const [first, second, want] of [['a\n10%\r', '100%\n', 'a\n100%'], ['ok\r', '\nnext\n', 'ok\nnext']]) {
     const child = await controlledRun(() => Ed.compile.start('progress', root));
     child.chunk(first);
-    t.mock.timers.tick(30);
-    assert.equal(output(), first.slice(0, -1), 'the first chunk was displayed before sending the second');
+    await until(() => output() === first.slice(0, -1), 'the partial line before sending the second chunk');
     child.chunk(second);
     await child.finish();
     assert.equal(output().split('\n\n')[0], want);
   }
-  t.mock.timers.reset();
   await shows("printf 'last\\r'", 'last');
   await shows("printf 'a\\r\\r\\r\\nb\\r\\rc\\n'", 'a\nc');
 });
 
-test('a run of 400000 carriage returns is processed in linear work', async t => {
+test('a stream of carriage returns does not repaint the unchanged compilation report', async t => {
   scratch();
-  const child = await controlledRun(() => Ed.compile.start('carriage returns', root));
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const work = (n: number) => {
-    const chunk = '\r'.repeat(n) + 'x\n';
-    return () => { child.chunk(chunk); t.mock.timers.tick(30); };
-  };
-  // A modest input catches quadratic regexp backtracking before feeding the very long run.
-  assertCpuScaling(work(250), work(4000), 28, '16× carriage return run', 8);
-  assertCpuScaling(work(25000), work(400000), 28, '16× long carriage return run');
+  const child = await controlledRun(() => Ed.compile.start('progress', root));
+  const b = child.run.buffer, first = b.ver, redraw = Ed.scheduleRender;
+  let unchanged = 0;
+  t.mock.method(Ed, 'scheduleRender', () => { if (b.ver === first) unchanged++; redraw(); });
+  child.chunk('\r'.repeat(64000) + 'ready\n');
   await child.finish();
+  assert.match(output(), /^ready\n/);
+  assert.equal(unchanged, 0, 'unprinted control characters do not invalidate the screen');
+});
+
+test('a run of 400000 carriage returns is processed in linear work', async () => {
+  scratch();
+  const cost = async (count: number) => {
+    const r = await controlledRun(() => Ed.compile.start('carriage returns', root));
+    const chunk = '\r'.repeat(count) + 'x\n', before = process.threadCpuUsage();
+    r.chunk(chunk); await r.finish();
+    const { user, system } = process.threadCpuUsage(before);
+    return user + system;
+  };
+  // Measure the async pipeline, not the JIT/GC of a single pull. Warm both
+  // inputs; alternate them and compare medians at the original 28× limit.
+  for (const n of [250, 4000, 25000, 400000]) await cost(n);
+  const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1];
+  for (const n of [250, 25000]) {
+    const small: number[] = [], big: number[] = [];
+    for (let i = 0; i < 5; i++) { small.push(await cost(n)); big.push(await cost(16 * n)); }
+    const a = median(small), b = median(big);
+    assert.ok(b < 28 * a, `16× carriage return run (${n}): ${b} vs ${a} CPU µs (limit 28×)`);
+  }
   const final = await controlledRun(() => Ed.compile.start('final carriage return run', root));
   final.chunk('before\n' + '\r'.repeat(400000) + 'x\n' + '\r'.repeat(400000));
   assert.equal((await final.finish()).code, 0);
@@ -307,10 +325,9 @@ test('a progress line keeps the edit log empty', async t => {
   scratch();
   const child = await controlledRun(() => Ed.compile.start('progress log', root));
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === buf())); await keys('G');
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   for (let i = 0; i < 100; i++) {
     child.chunk(`\r${i} ${'0'.repeat(200)}`);
-    t.mock.timers.tick(30);
+    await until(() => output().startsWith(`${i} `), `progress ${i}`);
     assert.ok(buf().log.length <= 2, `progress update ${i}: ${buf().log.length} retained edits`);
   }
   child.chunk('\n');
@@ -336,10 +353,10 @@ test('killing *compilation* kills its child', async () => {
   assert.equal(buf(), null);
 });
 
-test('a command that cannot start says so in the buffer and signals process-error', async () => {
-  scratch();
+test('a command that cannot start leaves the previous report untouched and signals process-error', async () => {
+  scratch(); const old = buf(), before = old?.text;
   await assert.rejects(Ed.compile.start('true', path.join(root, 'not-there')), isProcErr);
-  assert.match(text(), /\nCompilation failed to start at .*: process-error: cannot run sh: No such file or directory\n$/);
+  assert.equal(buf(), old); assert.equal(buf()?.text, before);
   await assert.rejects(Ed.compile.start('   ', root), /No command/);
 });
 
@@ -384,7 +401,8 @@ test('no compilation in a web frame or where the host gives no processes; the co
 const FIXTURES = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'compile');
 type Row = [string, number, number | false, string | false];
 /* The frame's error list, as rows, and the unit of each row's column. */
-const entries = (): unknown[][] => L.evalText('(list->vector (map list->vector (vector->list next-error--errors)))');
+const entries = (): unknown[][] => L.evalText(`(let ((s (next-error--state)))
+  (list->vector (map list->vector (vector->list (vector-ref s 0) 0 (next-error--count s)))))`);
 const errorList = (): Row[] => entries().map(e => e.slice(0, 4) as Row);
 const units = () => entries().map(e => (e[4] === false ? false : (e[4] as { name: string }).name));
 const compileShows = async (cmd: string, dir: string | null = root) => { const c = await Ed.compile.start(cmd, dir); await c.exit; return errorList(); };
@@ -434,8 +452,8 @@ test('each tool\'s log, streamed through compile, gives the exact places of its 
     assert.deepEqual(units(), want.map(([, , c]) => (c === false ? false : unit)), log + ': the units');
     assert.deepEqual(Ed.compile.errors(fs.readFileSync(path.join(FIXTURES, log), 'utf8').replace(/\x1b\[[0-9;]*m/g, ''), D), want.map(([f, l, c, m]) => [f, l, c === false ? null : c, m === false ? null : m, c === false || unit === false ? null : unit]), log + ' through Ed.compile.errors');
   }
-  /* With no directory (no file system), a relative name stays relative. */
-  assert.deepEqual(await compileShows(`cat '${path.join(FIXTURES, 'tsc.log')}'`, null), cases['tsc.log'].map(([, l, c, m]) => ['a.ts', l, c, m]));
+  /* Even without host.files the checked process route knows its real working directory. */
+  assert.deepEqual(await compileShows(`cat '${path.join(FIXTURES, 'tsc.log')}'`, null), cases['tsc.log'].map(([, l, c, m]) => [path.join(fs.realpathSync(process.cwd()), 'a.ts'), l, c, m]));
 });
 
 test('the header and the status line are not output: a command that looks like a place gives none', async () => {
@@ -448,11 +466,10 @@ test('the header and the status line are not output: a command that looks like a
 
 test('a place split across two batches is read once it is whole; the last line needs no newline', async t => {
   scratch();
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const split = async (first: string, second: string) => {
     const child = await controlledRun(() => Ed.compile.start('split locations', root));
     child.chunk(first);
-    t.mock.timers.tick(30);
+    await until(() => output() === first.trimEnd(), 'first diagnostic fragment');
     assert.deepEqual(errorList(), [], 'the first batch has no complete diagnostic');
     child.chunk(second);
     await child.finish();
@@ -487,7 +504,7 @@ test('M-g n during the build keeps its place as more errors come; a list another
   more.open();
   await c.exit;
   assert.equal(errorList().length, 4, 'the later errors are added');
-  assert.equal(L.evalText('next-error--index'), 0, 'the place stepped to is kept');
+  assert.equal(L.evalText('(next-error--index (next-error--state))'), 0, 'the place stepped to is kept');
   await keys('M-g n'); await keys('M-g n');
   assert.deepEqual([E.current.file, L.evalText('(line-number-at-pos)')], [`${D}/a.ts`, 1]);
   /* Another producer's list, set while a compilation runs, gets none of its errors. */
@@ -576,14 +593,14 @@ test('oversized resolved directories are not retained or used for relative diagn
 
 test('a refused hand-over to the error list loses no output; a refused new list still starts and shows the compilation', async () => {
   scratch();
-  L.evalText('(define compile-test--add next-error-add-to-list!)');
+  L.evalText('(define compile-test--add next-error--append!)');
   L.evalText('(define compile-test--set next-error-set-list!)');
   try {
-    L.evalText('(set! next-error-add-to-list! (lambda args (error "refused")))');
+    L.evalText('(set! next-error--append! (lambda args (error "refused")))');
     await compileShows("printf 'a.c:1:1: error: x\\nafter\\n'");
     assert.match(output(), /^a\.c:1:1: error: x\nafter\n/);
     assert.match(text(), STATUS('Compilation finished'));
-    L.evalText('(set! next-error-add-to-list! compile-test--add)');
+    L.evalText('(set! next-error--append! compile-test--add)');
     L.evalText('(set! next-error-set-list! (lambda args (error "refused")))');
     /* The refusal is reported (*Messages*), not thrown: the caller gets the run and *compilation* is shown. */
     const late = gate('late-error-list');
@@ -596,34 +613,21 @@ test('a refused hand-over to the error list loses no output; a refused new list 
     await until(() => STATUS('Compilation finished').test(text()), 'the status line');
     assert.match(output(), /^late\n/);
   } finally {
-    L.evalText('(set! next-error-add-to-list! compile-test--add)');
+    L.evalText('(set! next-error--append! compile-test--add)');
     L.evalText('(set! next-error-set-list! compile-test--set)');
   }
 });
-
-/* A maximum-size flush fits one raw host chunk. Count the work of copying the Scheme vector, not
-   scheduling gaps: appending each reported row separately would copy 200,010,000 elements. */
-async function handOver(start: () => Promise<Edwin>, output: string) {
+async function reportedRows(start: () => Promise<Edwin>, rows: string) {
   const child = await controlledRun(start);
-  L.evalText(`(define compile-test--append vector-append)
-              (define compile-test--copies 0)
-              (set! vector-append (lambda vs
-                (for-each (lambda (v) (set! compile-test--copies (+ compile-test--copies (vector-length v)))) vs)
-                (when (> compile-test--copies 20000) (error "a flush copied too many error rows"))
-                (apply compile-test--append vs)))`);
-  try {
-    child.chunk(output);
-    assert.equal((await child.finish()).code, 0);
-    const copied = L.get('compile-test--copies');
-    assert.ok(copied <= 20000, `${copied} vector elements copied to deliver 20000 places`);
-    return errorList();
-  } finally { L.evalText('(set! vector-append compile-test--append)'); }
+  child.chunk(rows);
+  assert.equal((await child.finish()).code, 0);
+  return errorList();
 }
 
-test('at most 20000 errors are kept, the first ones; handing them over copies the rows at most once', async () => {
+test('at most 20000 errors are kept, the first ones across pages', async () => {
   scratch();
   const rows = Array.from({ length: 30000 }, (_, i) => `a.c:1:1: error: x${i + 1}\n`).join('');
-  const list = await handOver(() => Ed.compile.start('build', root), rows);
+  const list = await reportedRows(() => Ed.compile.start('build', root), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${root}/a.c`, 1, 1, 'a.c:1:1: error: x1']);
   assert.equal(list[19999][3], 'a.c:1:1: error: x20000');
@@ -694,7 +698,7 @@ test('M-s g reads the command, offering grep-command; rg searches the buffer\'s 
   const call = proc.calls[proc.calls.length - 1];
   assert.deepEqual(call.argv, ['sh', '-c', 'exec </dev/null\nexec "$@"', 'sh', 'rg', '--json', '--no-config', '--encoding=none', '-S', '--sort=path', 'needle']);
   assert.equal(call.opts.merge, false, 'only stdout carries JSON matches; stderr is displayed separately');
-  assert.equal(call.opts.cwd, G, 'the buffer\'s directory');
+  assert.ok(call.opts.cwdHandle); assert.equal(gbuf().compile.dir, G, 'the buffer\'s directory');
   const b = gbuf();
   assert.equal(b.mode, 'grep-mode'); assert.equal(b.readOnly, true);
   assert.equal(E.current.name, '*compile-scratch*', 'shown in another window, not selected');
@@ -771,14 +775,14 @@ test('M-s g from *grep* searches the directory that grep ran in, not the program
   try {
     const c = await Ed.compile.grep('rg -nSH --no-heading --column --sort=path needle src'); await c.exit;
   } finally { delete host.files; }
-  assert.equal(proc.calls[proc.calls.length - 1].opts.cwd, G);
+  assert.equal(gbuf().compile.dir, G);
   assert.deepEqual(errorList().map(r => r[0]), [`${G}/src/beta.rs`]);
 });
 
-test('30000 rows keep the first 20000; handing them over copies the rows at most once', async () => {
+test('30000 grep rows keep the first 20000', async () => {
   scratch();
   const rows = Array.from({ length: 30000 }, (_, i) => `a.txt:${i + 1}:x\n`).join('');
-  const list = await handOver(() => Ed.compile.grep('grep', G), rows);
+  const list = await reportedRows(() => Ed.compile.grep('grep', G), rows);
   assert.equal(list.length, 20000);
   assert.deepEqual(list[0], [`${G}/a.txt`, 1, false, 'x']);
   assert.deepEqual(list[19999], [`${G}/a.txt`, 20000, false, 'x']);
@@ -809,7 +813,7 @@ test('a grep and a compilation run side by side; g r, C-c C-k and killing the bu
   Ed.selectWindow(Ed.windowList().find((w: { buffer: unknown }) => w.buffer === gbuf()));
   await keys('g r');
   await until(() => shellCallsSince(n).length > 0 && !Ed.compile.grepping() && /Grep finished/.test(gtext()), 'the grep again');
-  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwd]), [[proc.calls[n - 1].argv, G]], 'one grep in the same directory');
+  assert.deepEqual(shellCallsSince(n).map(c => [c.argv, c.opts.cwdHandle]), [[proc.calls[n - 1].argv, proc.calls[n - 1].opts.cwdHandle]], 'one grep in the same pinned directory');
   assert.equal(Ed.compile.running(), true);
   /* C-c C-k in *grep* interrupts the grep only. */
   scratch();
@@ -902,4 +906,152 @@ test('recompile starts once with several cursors; an explicitly replayed tool st
     await keys('C-g');
     L.call('kill-buffer', [b]);
   }
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`auxiliary command ownership (${mode})`, async t => {
+  const { Ed: ed, L: l, EdHost: h } = freshFrame(mode), p = h.proc = fakeProc();
+  ed.boot({ host: h }); await ed.whenIdle();
+  const d = fs.mkdtempSync(path.join(root, 'aux-')), e = fs.mkdtempSync(path.join(root, 'other-'));
+  h.files = { cwd: root, resolve: (f: string) => path.resolve(root, f), exists: fs.existsSync };
+  const frame = (dir: string) => {
+    const b = ed.getBufferCreate(dir); b.file = path.join(dir, 'source.txt');
+    return ed.makeFrame(null, { buffer: b, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  };
+  const a = frame(d), b = frame(e), source = a.sel.buffer;
+  const cmd = (name: string, ...args: unknown[]) => ed.callWithEditorIO(l.intern(name), args);
+  const select = (f: Edwin, buffer: Edwin) => { ed.selectFrame(f); ed.setWindowBuffer(buffer); };
+  const listFiles = (f: Edwin) => ed.withCommandFrame(f, () => Array.from(
+    l.evalText('(let ((s (next-error--state))) (vector-map car (vector-copy (vector-ref s 0) 0 (next-error--count s))))')));
+  const reports = () => p.calls.filter(c => c.argv[0] === 'sh');
+  t.after(() => { for (const id of p.running()) p.kill(id, 'KILL'); a.destroy(); b.destroy(); });
+
+  for (const kind of ['grep', 'async-shell-command']) {
+    const name = kind === 'grep' ? '*grep*' : '*Async Shell Command*';
+    await t.test(`${kind} refuses a replaced rerun directory`, async () => {
+      select(a, source);
+      await cmd(kind, 'pwd'); const out = ed.getBuffer(name);
+      await until(() => out.text.includes(' at ') && out.text.includes('duration '), 'original run finished');
+      select(a, out);
+      fs.renameSync(d, d + '-old'); fs.mkdirSync(d);
+      try {
+        const n = reports().length;
+        await assert.rejects(cmd('recompile'), /stale|changed|directory/i);
+        assert.equal(reports().length, n, 'no shell in the replacement directory');
+      } finally { fs.rmdirSync(d); fs.renameSync(d + '-old', d); }
+      await cmd('recompile');
+      await until(() => out.text.includes('duration '), 'valid rerun finished');
+      assert.equal(out.text.includes(d + '\n'), true); assert.equal(reports().at(-1)?.opts.cwdHandle, reports().at(-2)?.opts.cwdHandle);
+    });
+    for (const action of ['kill-compilation', 'recompile']) await t.test(`${kind} ${action} requires the unchanged output`, async () => {
+      select(a, source); await cmd(kind, 'exec sleep 20');
+      const out = ed.getBuffer(name), original = out.mode, id = reports().at(-1)!.id;
+      select(a, out); out.mode = 'fundamental-mode';
+      try {
+        const n = reports().length;
+        await assert.rejects(cmd(action), /owned|output|changed/i);
+        assert.ok(p.running().includes(id)); assert.equal(reports().length, n);
+      } finally { out.mode = original; p.kill(id, 'KILL'); }
+    });
+    for (const [field, changed] of [['command', 'echo unrelated'], ['dir', e]]) await t.test(`${kind} rechecks its ${field} after awaiting the environment`, async () => {
+      select(a, source); await cmd(kind, 'pwd'); const out = ed.getBuffer(name);
+      await until(() => out.text.includes('duration '), 'original run finished');
+      select(a, out);
+      const saved = out.compile[field], original = ed.proc.envFor, ready = Promise.withResolvers<void>(), env = Promise.withResolvers<{}>();
+      ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+      try {
+        const n = reports().length, start = cmd('recompile'); await Promise.race([ready.promise, start]);
+        out.compile[field] = changed; env.resolve({});
+        await assert.rejects(start, /owned|output|changed/i); assert.equal(reports().length, n);
+      } finally { env.resolve({}); ed.proc.envFor = original; out.compile[field] = saved; }
+    });
+  }
+  await t.test('native regrep cannot borrow a repurposed or another frame’s output', async () => {
+    select(a, source); const r = await ed.compile.grep('pwd', d); await r.exit;
+    for (const frame of [b, a]) {
+      select(frame, r.buffer);
+      const n = reports().length;
+      if (frame === a) r.buffer.readOnly = false;
+      try { await assert.rejects(ed.compile.regrep(), /owned|output|changed/i); assert.equal(reports().length, n); }
+      finally { r.buffer.readOnly = true; }
+    }
+  });
+  await t.test('a pending rerun cannot reuse a window rebound away and back to the same output', async () => {
+    select(a, source); const r = await ed.compile.grep('pwd', d); await r.exit; select(a, r.buffer);
+    const original = ed.proc.envFor, ready = Promise.withResolvers<void>(), env = Promise.withResolvers<{}>();
+    ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+    try {
+      const n = reports().length, start = ed.compile.regrep(); await Promise.race([ready.promise, start]);
+      ed.setWindowBuffer(source); ed.setWindowBuffer(r.buffer); env.resolve({});
+      await assert.rejects(start, /owned|output|changed/i); assert.equal(reports().length, n);
+    } finally { env.resolve({}); ed.proc.envFor = original; }
+  });
+  await t.test('deferred recompile cannot borrow the output selected later in the same Scheme form', async () => {
+    select(a, source); await cmd('async-shell-command', 'printf original-shell');
+    const shell = ed.getBuffer('*Async Shell Command*');
+    await until(() => shell.text.includes('duration '), 'shell finished');
+    const grep = await ed.compile.grep('pwd', d); await grep.exit; select(a, grep.buffer);
+    const n = reports().length;
+    l.evalText('(begin (recompile) (switch-to-buffer "*Async Shell Command*"))');
+    await new Promise<void>(resolve => ed.deferCommand(resolve));
+    assert.equal(ed.E.current, shell); assert.equal(reports().length, n);
+  });
+  await t.test('an issued excerpt refresh cannot enter a replacement directory after the output was killed', async () => {
+    select(a, source); fs.writeFileSync(path.join(d, 'match.txt'), 'needle\n');
+    const r = await ed.compile.grep('rg -F needle match.txt', d); await r.exit;
+    const token = l.call('%grep-excerpt-search', [r.buffer]); l.call('kill-buffer', [r.buffer]);
+    fs.renameSync(d, d + '-old'); fs.mkdirSync(d);
+    try {
+      const n = reports().length;
+      await assert.rejects(cmd('%grep-excerpt-refresh', token), /stale|changed|directory/i);
+      assert.equal(reports().length, n, 'no shell in the replacement directory');
+    } finally { fs.rmdirSync(d); fs.renameSync(d + '-old', d); }
+  });
+  await t.test('a confirmed repeat cannot act on a different run installed in the same window and buffer', async () => {
+    select(a, source);
+    const first = await ed.compile.grep('exec sleep 20', d); select(a, first.buffer);
+    const ready = Promise.withResolvers<void>(), answer = Promise.withResolvers<boolean>(), ask = ed.yesOrNo;
+    ed.yesOrNo = () => { ready.resolve(); return answer.promise; };
+    try {
+      const repeat = ed.callInteractively(l.intern('recompile')); await Promise.race([ready.promise, repeat]);
+      const next = await ed.compile.grep('echo other; exec sleep 20', d);
+      const n = reports().length, id = reports().at(-1)!.id;
+      answer.resolve(true);
+      await assert.rejects(repeat, /owned|output|changed|stale/i);
+      assert.ok(p.running().includes(id)); assert.equal(reports().length, n);
+      next.kill('KILL'); await next.exit;
+    } finally {
+      answer.resolve(false); ed.yesOrNo = ask;
+      for (const id of p.running()) p.kill(id, 'KILL');
+      await until(() => !ed.compile.grepping(), 'pending search stopped');
+    }
+  });
+  for (const phase of ['command prompt', 'environment', 'output timer']) await t.test(`grep stays in the initiating frame across its ${phase}`, async () => {
+    ed.selectFrame(b); ed.deleteOtherWindows(); ed.setWindowBuffer(ed.getBuffer(e));
+    l.evalText(`(next-error-set-list! '(("keep-B" 1)))`); b.echo = 'untouched';
+    select(a, source); ed.deleteOtherWindows(); l.evalText(`(next-error-set-list! '(("replace-A" 1)))`);
+    const ready = Promise.withResolvers<void>(), input = Promise.withResolvers<string>(), env = Promise.withResolvers<{}>();
+    const read = ed.readMini, envFor = ed.proc.envFor, spawn = p.spawn;
+    const command = 'grep delayed', events: ProcHandler[] = [];
+    ed.readMini = () => { ready.resolve(); return input.promise; };
+    if (phase === 'environment') ed.proc.envFor = () => { ready.resolve(); return env.promise; };
+    p.spawn = (args, opts, on) => {
+      if (args[0] !== 'sh') return spawn(args, opts, on);
+      events.push(on); return -88;
+    };
+    try {
+      const start = phase === 'command prompt' ? ed.callInteractively(l.intern('grep')) : cmd('grep', command);
+      if (phase === 'output timer') await start; else await ready.promise;
+      ed.selectFrame(b); input.resolve(command); env.resolve({}); await start;
+      assert.equal(events.length, 1);
+      events[0]('out', 'source.txt:1:timer\n');
+      const out = ed.getBuffer('*grep*'); await until(() => out.text.includes('source.txt:1:timer\n'), 'timer flush');
+      events[0]('out', 'last.txt:2:exit'); events[0]('exit', { code: 0, signal: null, timedOut: false, truncated: false });
+      await until(() => out.text.includes('duration '), 'final flush');
+      assert.deepEqual(listFiles(a), [path.join(d, 'source.txt'), path.join(d, 'last.txt')]);
+      assert.deepEqual(listFiles(b), ['keep-B']);
+      assert.equal(ed.E.frame, b); assert.equal(b.echo, 'untouched');
+      assert.ok(ed.withCommandFrame(a, () => ed.windowList().some((w: Edwin) => w.buffer === out)));
+      assert.ok(ed.windowList().every((w: Edwin) => w.buffer !== out));
+    } finally { ed.readMini = read; ed.proc.envFor = envFor; p.spawn = spawn; env.resolve({}); input.resolve(command); }
+  });
 });

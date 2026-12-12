@@ -397,6 +397,74 @@ for (const mode of ['direct', 'gen'] as const) test(`saved layouts and chooser-t
   assert.equal(await serverText(id), contents);
 });
 
+for (const mode of ['direct', 'gen'] as const) test(`next-error keeps the producer and cursor of each attached frame (${mode})`, async t => {
+  const { Ed: core, L: scheme } = freshFrame(mode);
+  const left = note(`left-error-${mode}.txt`, 'left\n'), right = note(`right-error-${mode}.txt`, 'right\n');
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const frame = () => {
+    const f = core.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    t.after(() => f.destroy()); return f;
+  };
+  const a = frame(), b = frame();
+  const seed = (file: string) => scheme.evalText(`(next-error-set-list! '((${JSON.stringify(file)} 1)) 'compile)`);
+  const step = async () => { core.feedKey('M-g'); core.feedKey('n'); await core.whenIdle(); };
+  core.selectFrame(a); seed(left);
+  core.selectFrame(b); seed(right);
+  core.selectFrame(a); await step();
+  assert.equal(core.E.current.id, left, 'selecting a sibling must not substitute its diagnostics');
+  core.selectFrame(b); await step();
+  assert.equal(core.E.current.id, right, 'visiting in the first frame must not advance the second');
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`a jobs page completes beside a second attached frame's history report (${mode})`, async t => {
+  const { Ed: core, L: scheme } = freshFrame(mode);
+  const id = note(`report-frames-${mode}.txt`, 'source\n');
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const source = await core.sync.open(id);
+  const frame = () => {
+    const f = core.makeFrame(null, { buffer: source, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    t.after(() => f.destroy()); return f;
+  };
+  const jobs = frame(), history = frame();
+  const call = (name: string) => core.callWithEditorIO(scheme.intern(name), []);
+  core.selectFrame(history); await call('undo-tree-visualize');
+  const tree = core.E.current;
+  assert.match(tree.text, /Undo Tree:/);
+  const unchanged = [tree.ver, tree.text, tree.pt], hold = Promise.withResolvers<void>();
+  const job = core.jobs.start({ name: 'Pending frame report' }, () => hold.promise);
+  t.after(() => { hold.resolve(); return job.promise; });
+
+  core.selectFrame(jobs);
+  const gate = Promise.withResolvers<void>(), reading = Promise.withResolvers<void>(), factory = core.jobsView;
+  core.jobsView = (...args: unknown[]) => {
+    const s = factory(...args), read = s.read.bind(s);
+    s.read = async (...args: unknown[]) => { const p = await read(...args); reading.resolve(); await gate.promise; return p; };
+    return s;
+  };
+  const opening = call('list-jobs');
+  await Promise.race([reading.promise, opening.then(() => assert.fail('list-jobs bypassed its stream'))]);
+  core.selectFrame(history); gate.resolve(); await opening;
+  assert.equal(core.E.frame, history); assert.equal(core.E.current, tree);
+  assert.deepEqual([tree.ver, tree.text, tree.pt], unchanged);
+  assert.match(jobs.sel.buffer.text, /Pending frame report/);
+  assert.equal(source.text, 'source\n');
+});
+
+test('a frame does not start a journal read on an edwind that cannot cancel it', async t => {
+  const { Ed: core } = freshFrame();
+  await core.bootServed({ transport: transport(dir.cfg.socket) });
+  t.after(() => core.sync.shutdown());
+  const source = await core.sync.open(note('older-history.txt', 'unchanged'));
+  delete core.sync.welcome.caps.historyReadCancel;
+  const send = t.mock.method(core.sync.sock as { send: (msg: string) => void }, 'send');
+  const reply = await core.sync.call({ cmd: 'buffer-history', args: [{ action: 'inspect' }],
+    buf: source.id, cancel: { cancelled: false, onCancel: null } });
+  assert.match(reply.error?.report ?? '', /update.*edwind/i);
+  assert.ok(!send.mock.calls.some(c => JSON.parse(c.arguments[0]).cmd === 'buffer-history'));
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`view page cannot publish across a daemon disconnect (${mode})`, { timeout: 20000 }, async t => {
   const contents = 'previous complete report\n', id = note(`stream-${mode}.txt`, contents);
   const attach = async (device: string) => {

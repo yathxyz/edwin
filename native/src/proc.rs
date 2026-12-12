@@ -4,16 +4,18 @@
 //! A child is an argv run as it is, never through a shell. Its standard IO uses pipes (output and error
 //! one pipe when merged) or a PTY. sys::wait polls them with everything else so a child never blocks the loop:
 //! what it writes reaches JS as text as it comes, what JS writes is queued and sent as the descriptor takes it.
-//! SIGCHLD wakes the loop. Each child's exit is observed without reaping its PID until its process group
-//! has been cleaned up. Exit is delivered after a bounded output drain, with stdout marked complete only
-//! on EOF. At most MAX_CHILDREN run at once; at editor exit TERM then KILL ends their process groups.
+//! SIGCHLD wakes the loop. Each leader's PID stays unreaped until after the final group signal.
+//! Exit follows a bounded output drain (complete only on EOF). For wait_group, exit also reports
+//! whether the group's quiescence was verified. MAX_CHILDREN includes these finishing groups.
 //!
 //! The child starts in a session of its own (setsid), with no controlling terminal unless given a PTY.
 //! A pipe child asking for /dev/tty fails instead of fighting Edwin's terminal. A signal sent to the child's
 //! process group reaches descendants in that group too; the child inherits no descriptor but its three.
 
+#[path = "compile_gate.rs"]
+pub(crate) mod compile_gate;
+
 use crate::program::Pipes;
-#[cfg(target_os = "linux")]
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -28,6 +30,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Command, Stdio};
 use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 /// Children running at once (counted until reaped): a spawn past it is refused.
 pub const MAX_CHILDREN: usize = 64;
@@ -51,6 +54,8 @@ pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: Option<OsString>,
     pub cwd_handle: Option<u32>,
+    /// Delay this checked compile until its supervisor writes the approval and closes input.
+    pub start_gate: bool,
     /// Both are required for a reviewed launch; argv[0] and cwd are the paths to open and check.
     #[cfg(target_os = "linux")]
     pub pin: Option<PathStamps>,
@@ -71,6 +76,8 @@ pub struct Spec {
     pub merge: bool,
     /// Attach all three standard streams to a new controlling terminal with [columns, rows].
     pub pty: Option<[u16; 2]>,
+    /// Withhold exit until even redirected members have finished releasing their resources.
+    pub wait_group: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -90,12 +97,14 @@ pub struct Exit {
     pub truncated: bool,
     /// The actual end of stdout was read, rather than dropping the pipe or encountering an error.
     pub stdout_complete: bool,
+    pub group_complete: Option<bool>,
     /// Why Edwin stopped it or stopped reading it (output that is not UTF-8).
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    Prepared(u32, bool),
     Out(u32, String),
     Err(u32, String),
     Exit(u32, Exit),
@@ -107,6 +116,7 @@ pub enum Pipe {
     In,
     Out,
     Err,
+    Offer,
 }
 
 #[derive(Default)]
@@ -122,6 +132,8 @@ struct Proc {
     argv: Vec<OsString>,
     stdin: Option<PipeWriter>,
     inq: VecDeque<u8>,
+    offer: Option<compile_gate::Offer>,
+    gate_approved: Option<bool>,
     /// Close standard input once the queue is written (sending Ctrl-D for a PTY).
     close_stdin: bool,
     pty: bool,
@@ -135,6 +147,8 @@ struct Proc {
     deadline: Option<Instant>,
     /// Present after observing the leader exit with WNOWAIT; the PID is still owned.
     drain_deadline: Option<Instant>,
+    wait_group: bool,
+    group_check: Option<GroupCheck>,
     terminating: bool,
     timed_out: bool,
     truncated: bool,
@@ -233,6 +247,21 @@ fn configure_cwd(cmd: &mut Command, id: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn environment(spec: &Spec) -> BTreeMap<Cow<'_, OsStr>, Cow<'_, OsStr>> {
+    let mut env = BTreeMap::new();
+    if !spec.clear_env {
+        env.extend(std::env::vars_os().map(|(k, v)| (Cow::Owned(k), Cow::Owned(v))));
+    }
+    for (k, v) in &spec.env {
+        if let Some(v) = v {
+            env.insert(Cow::Borrowed(k.as_os_str()), Cow::Borrowed(v.as_os_str()));
+        } else {
+            env.remove(k.as_os_str());
+        }
+    }
+    env
+}
+
 #[cfg(target_os = "linux")]
 struct PinnedPaths {
     executable: std::fs::File,
@@ -258,19 +287,8 @@ impl PinnedPaths {
             spec.argv.iter().map(|a| CString::new(a.as_bytes())).collect::<Result<_, _>>()?,
         );
         // Command's pre-exec hooks run before it installs the requested environment.
-        let mut env = BTreeMap::new();
-        if !spec.clear_env {
-            env.extend(std::env::vars_os().map(|(k, v)| (Cow::Owned(k), Cow::Owned(v))));
-        }
-        for (k, v) in &spec.env {
-            if let Some(v) = v {
-                env.insert(Cow::Borrowed(k.as_os_str()), Cow::Borrowed(v.as_os_str()));
-            } else {
-                env.remove(k.as_os_str());
-            }
-        }
         let envp = ExecStrings::new(
-            env.into_iter().map(|(k, v)| {
+            environment(spec).into_iter().map(|(k, v)| {
                 let mut kv = Vec::with_capacity(k.len() + v.len() + 2);
                 kv.extend_from_slice(k.as_bytes());
                 kv.push(b'=');
@@ -344,6 +362,7 @@ pub fn spawn(spec: Spec) -> Result<u32, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        if spec.start_gate && spec.pin.is_some() { return Err("conflicting process launch modes".into()) }
         let pinned = spec.pin.as_ref()
             .map(|stamps| PinnedPaths::open(&spec.argv[0], spec.cwd.as_deref(), stamps))
             .transpose()?;
@@ -416,12 +435,16 @@ fn spawn_opened(
     #[cfg(target_os = "macos")]
     let reviewed = false;
     // A reviewed hook always execs by descriptor or reports an error, never invokes the dummy program.
-    let mut cmd = Command::new(if reviewed { OsStr::new("/") } else { program });
+    let regular = || Command::new(if reviewed { OsStr::new("/") } else { program });
+    let (mut cmd, record) = if spec.start_gate {
+        let (runner, record) = compile_gate::prepare(&spec).map_err(err)?;
+        (runner, Some(record))
+    } else { (regular(), None) };
     if let Some(id) = spec.cwd_handle {
         if reviewed || spec.cwd.is_some() { return Err("conflicting process working directories".into()) }
         configure_cwd(&mut cmd, id).map_err(|e| format!("cannot use checked directory: {}", os_msg(&e)))?;
     }
-    if !reviewed {
+    if !reviewed && !spec.start_gate {
         cmd.args(&spec.argv[1..]);
         if let Some(d) = &spec.cwd {
             cmd.current_dir(d);
@@ -440,6 +463,7 @@ fn spawn_opened(
         Some(size) => pty_stdio(&mut cmd, size),
         None => Pipes::new(&mut cmd, true, spec.merge),
     }.map_err(err)?;
+    let offer = record.map(|r| compile_gate::Offer::bind(&mut cmd, r)).transpose().map_err(err)?;
     #[cfg(target_os = "linux")]
     crate::sys::configure_child_session(&mut cmd, true);
     #[cfg(target_os = "macos")]
@@ -476,6 +500,8 @@ fn spawn_opened(
         argv: spec.argv,
         stdin,
         inq: VecDeque::new(),
+        offer,
+        gate_approved: spec.start_gate.then_some(false),
         close_stdin: false,
         pty: spec.pty.is_some(),
         out: Stream {
@@ -492,18 +518,21 @@ fn spawn_opened(
         raw_stdout: spec.raw_stdout,
         deadline: spec.timeout.and_then(|t| Instant::now().checked_add(t)),
         drain_deadline: None,
+        wait_group: spec.wait_group,
+        group_check: None,
         terminating: false,
         timed_out: false,
         truncated: false,
         error: None,
     };
-    Ok(ST.with(|st| {
+    let id = ST.with(|st| {
         let mut st = st.borrow_mut();
         st.next += 1;
         let id = st.next;
         st.procs.insert(id, p);
         id
-    }))
+    });
+    Ok(id)
 }
 
 impl Proc {
@@ -511,6 +540,21 @@ impl Proc {
     /// cannot have been given to another process.
     fn signal(&self, sig: libc::c_int) -> bool {
         crate::sys::signal_process_group(self.child.id(), sig)
+    }
+    fn offer_result(&mut self, id: u32, result: io::Result<bool>, ev: &mut Vec<Event>) {
+        let ok = match result {
+            Ok(false) => return,
+            Ok(true) => !self.close_stdin,
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => return,
+            Err(e) => {
+                self.error = Some(format!("compile gate did not become ready: {}", os_msg(&e)));
+                self.stdin = None;
+                self.signal(libc::SIGKILL);
+                false
+            }
+        };
+        self.offer = None;
+        ev.push(Event::Prepared(id, ok));
     }
     /// Write what the descriptor takes now; a child that closed its input gets no more.
     fn flush(&mut self) {
@@ -675,6 +719,123 @@ fn leader_exited(child: &StdChild) -> io::Result<bool> {
     }
 }
 
+/// An observer, never a signal handle. The editor keeps the WNOWAIT leader until it has the
+/// result. Dropping the owner on editor shutdown also stops the worker. Table walks and waits
+/// for a task in kernel exit must not block the editor.
+struct GroupCheck {
+    result: Receiver<io::Result<()>>,
+    _owner: Sender<()>,
+}
+
+impl GroupCheck {
+    fn start(group: u32) -> io::Result<Self> {
+        let (send, result) = mpsc::channel();
+        let (owner, cancel) = mpsc::channel();
+        std::thread::Builder::new().name("compile-exit".into()).spawn(move || {
+            let check = (|| {
+                #[cfg(target_os = "linux")]
+                check_proc_visibility()?;
+                let mut delay = Duration::from_millis(5);
+                while group_active(group)? {
+                    if cancel.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) { break; }
+                    delay = (delay * 2).min(Duration::from_millis(250));
+                }
+                Ok(())
+            })();
+            let _ = send.send(check);
+        })?;
+        Ok(Self { result, _owner: owner })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_proc_visibility() -> io::Result<()> {
+    // Enumerating a partial PID namespace or a hidepid mount cannot certify an empty group.
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    let full = mounts.split(|&b| b == b'\n').filter_map(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        let root = fields.nth(3)?;
+        if fields.next()? != b"/proc" { return None }
+        fields.find(|f| *f == b"-")?;
+        if root != b"/" || fields.next()? != b"proc" { return Some(false) }
+        let opts = fields.nth(1)?;
+        Some(!opts.split(|&b| b == b',').any(|o|
+            o.starts_with(b"hidepid=") && o != b"hidepid=0" && o != b"hidepid=off"))
+    }).last().unwrap_or(false);
+    let status = std::fs::read("/proc/self/status")?;
+    let pid = std::process::id().to_string();
+    let ns_pid = status.split(|&b| b == b'\n').find_map(|s| s.strip_prefix(b"NSpid:"));
+    if !full || std::fs::read_link("/proc/self")? != Path::new(&pid) ||
+        ns_pid.is_some_and(|p| p.trim_ascii() != pid.as_bytes()) {
+        return Err(io::Error::other("cannot inspect all process group members"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn group_active(group: u32) -> io::Result<bool> {
+    let belongs = |pid| {
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) { return Err(e) }
+        }
+        Ok(pgid == group as i32)
+    };
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else { continue };
+        // SAFETY: getpgid is a read-only query. No observed PID is ever signalled.
+        if pid == group as i32 || !belongs(pid)? { continue }
+        // A zombie leader can still have live threads. Linux makes its pidfd readable only
+        // after the entire thread group exits, independently of whether init reaps zombies.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) { continue }
+            return Err(e);
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if !belongs(pid)? { continue }
+        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let n = unsafe { libc::poll(&mut poll, 1, 0) };
+        if n < 0 { return Err(io::Error::last_os_error()) }
+        if poll.revents & (libc::POLLIN | libc::POLLHUP) == 0 { return Ok(true) }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn group_active(group: u32) -> io::Result<bool> {
+    let mut pids = vec![0 as libc::pid_t; 32];
+    let count = loop {
+        let bytes = i32::try_from(size_of_val(pids.as_slice())).map_err(io::Error::other)?;
+        // libproc returns a PID count; a full buffer may have omitted a live member.
+        unsafe { *libc::__error() = 0 };
+        let n = unsafe { libc::proc_listpgrppids(group as _, pids.as_mut_ptr().cast(), bytes) };
+        if n <= 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(0) { Ok(false) } else { Err(e) };
+        }
+        if (n as usize) < pids.len() { break n as usize }
+        pids.resize(pids.len() * 2, 0);
+    };
+    for &pid in &pids[..count] {
+        if pid == group as i32 { continue }
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let bytes = size_of_val(&info) as i32;
+        let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast(), bytes) };
+        if n != bytes {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) { continue }
+            return Err(e);
+        }
+        if info.pbsi_pgid == group && info.pbsi_status != libc::SZOMB { return Ok(true) }
+    }
+    Ok(false)
+}
+
 /// The process API's opt-in lossy mode replaces malformed bytes, unlike terminal input.
 fn decode_lossy(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
     carry.extend_from_slice(bytes);
@@ -710,8 +871,13 @@ pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
         let Some(p) = st.procs.get_mut(&id) else {
             return Ok(false);
         };
-        if p.stdin.is_none() || p.close_stdin {
+        if p.stdin.is_none() || p.close_stdin || p.offer.is_some() {
             return Ok(false);
+        }
+        if let Some(approved) = &mut p.gate_approved {
+            if *approved || bytes != compile_gate::GO { return Ok(false) }
+            *approved = true;
+            return Ok(true);
         }
         if bytes.len() > STDIN_MAX - p.inq.len() {
             return Err(format!(
@@ -728,6 +894,7 @@ pub fn write(id: u32, bytes: &[u8]) -> Result<bool, String> {
 pub fn close_stdin(id: u32) {
     ST.with(|st| {
         if let Some(p) = st.borrow_mut().procs.get_mut(&id) {
+            if p.gate_approved.take() == Some(true) { p.inq.extend(compile_gate::GO); }
             p.close_stdin = true;
             if p.inq.is_empty() && !p.pty {
                 p.stdin = None;
@@ -776,7 +943,11 @@ fn signal_name(sig: libc::c_int) -> String {
 
 /// SIG to the child ID and what it started. false: no such child running.
 pub fn kill(id: u32, sig: libc::c_int) -> bool {
-    ST.with(|st| st.borrow().procs.get(&id).is_some_and(|p| p.signal(sig)))
+    ST.with_borrow_mut(|st| st.procs.get_mut(&id).is_some_and(|p| {
+        let sent = p.signal(sig);
+        if sent && sig == libc::SIGKILL && p.offer.take().is_some() { p.stdin = None; }
+        sent
+    }))
 }
 
 /// The OS PID of a child that has not been reaped; no allocation or argv copy.
@@ -808,7 +979,7 @@ pub fn until_deadline() -> Option<Duration> {
             .values()
             .flat_map(|p| {
                 // If TERM was sent, do not wake just for a drain deadline until after KILL.
-                [p.deadline, p.drain_deadline.filter(|_| !p.terminating || p.deadline.is_none())]
+                [p.offer.as_ref().map(|o| o.deadline), p.deadline, p.drain_deadline.filter(|_| !p.terminating || p.deadline.is_none())]
                     .into_iter().flatten()
             })
             .min()
@@ -834,6 +1005,10 @@ pub fn poll_fds(mut add: impl FnMut(RawFd, i16)) {
 fn each_pipe(mut add: impl FnMut(RawFd, i16, u32, Pipe)) {
     ST.with(|st| {
         for (&id, p) in &st.borrow().procs {
+            if let Some(offer) = &p.offer {
+                let (fd, events) = offer.poll();
+                add(fd, events, id, Pipe::Offer);
+            }
             if let Some(f) = p.stdin.as_ref().filter(|_| !p.inq.is_empty() || (p.pty && p.close_stdin)) {
                 add(f.as_raw_fd(), libc::POLLOUT, id, Pipe::In);
             }
@@ -861,11 +1036,20 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
             };
             match which {
                 Pipe::In => p.flush(),
+                Pipe::Offer => {
+                    if let Some(offer) = &mut p.offer {
+                        let result = offer.advance();
+                        p.offer_result(id, result, ev);
+                    }
+                }
                 _ => p.pull(id, which, 1, ev),
             }
         }
         let now = Instant::now();
         st.procs.retain(|&id, p| {
+            if p.offer.as_ref().is_some_and(|o| o.deadline <= now) {
+                p.offer_result(id, Err(io::ErrorKind::TimedOut.into()), ev);
+            }
             if p.drain_deadline.is_none() {
                 match leader_exited(&p.child) {
                     Ok(true) => {
@@ -883,6 +1067,7 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                             timed_out: p.timed_out,
                             truncated: p.truncated,
                             stdout_complete: p.out.eof,
+                            group_complete: p.wait_group.then_some(false),
                             error: Some(format!("its exit status was lost: {}", os_msg(&e))),
                             ..Exit::default()
                         }));
@@ -914,8 +1099,30 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                 p.pull(id, Pipe::Err, DRAIN_READS, ev);
             }
             // Also clean up descendants that closed both pipes. Never signal after reaping the leader.
-            if !p.terminating {
+            if !p.terminating && p.group_check.is_none() {
                 p.signal(libc::SIGKILL);
+            }
+            let mut group_complete = None;
+            if p.wait_group {
+                p.out.file = None;
+                p.err.file = None;
+                let result = match &p.group_check {
+                    Some(check) => match check.result.try_recv() {
+                        Ok(done) => Some(done),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("group observer stopped"))),
+                    },
+                    None => match GroupCheck::start(p.child.id()) {
+                        Ok(check) => { p.group_check = Some(check); None }
+                        Err(e) => Some(Err(e)),
+                    },
+                };
+                let Some(result) = result else {
+                    p.drain_deadline = Some(now + Duration::from_millis(20));
+                    return true;
+                };
+                group_complete = Some(result.is_ok());
+                if let Err(e) = result { p.error = Some(format!("cannot verify process group exit: {e}")); }
             }
             let status = p.child.wait();
             let signal_number = status.as_ref().ok().and_then(|s| s.signal());
@@ -926,6 +1133,7 @@ pub fn service(fds: &[libc::pollfd], tags: &[(u32, Pipe)], ev: &mut Vec<Event>) 
                 timed_out: p.timed_out,
                 truncated: p.truncated,
                 stdout_complete: p.out.eof,
+                group_complete: group_complete.map(|ok| ok && status.is_ok()),
                 error: p.error.take().or_else(|| status.err().map(|e| format!("its exit status was lost: {}", os_msg(&e)))),
             };
             ev.push(Event::Exit(id, exit));
@@ -963,7 +1171,7 @@ pub fn kill_all() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sys;
     #[cfg(target_os = "linux")]
@@ -984,6 +1192,20 @@ mod tests {
         };
         f(&mut spec);
         spawn(spec).unwrap()
+    }
+
+    fn wait_ready(id: u32) {
+        let end = Instant::now() + LONG;
+        while Instant::now() < end {
+            for event in sys::wait(100).procs {
+                match event {
+                    Event::Prepared(i, ok) if i == id => { assert!(ok); return; }
+                    Event::Exit(i, x) if i == id => panic!("compile gate exited before readiness: {x:?}"),
+                    _ => {}
+                }
+            }
+        }
+        panic!("no preparation acknowledgement from {id}");
     }
 
     /// Run the loop until ID's exit (at most LIMIT): its output, error and exit.
@@ -1155,6 +1377,54 @@ mod tests {
         assert_eq!(finish(other, LONG).0, "still running\n");
     }
 
+    // Both POSIX backends must include a redirected, INT-ignoring grandchild in their
+    // completion receipt. On Linux, hold it in the kernel exit stop to distinguish delivery
+    // of SIGKILL from actual resource release, even on a lightly loaded test machine.
+    #[test]
+    fn compile_group_exit_waits_for_redirected_member_to_finish_dying() {
+        let _g = serial();
+        let other = run(&["cat"], |s| s.timeout = Some(LONG));
+        let id = run(&["sh", "-c", "trap '' INT; sleep 10 </dev/null >/dev/null 2>&1 & \
+            trap 'exit 23' INT; echo $!; wait"], |s| s.wait_group = true);
+        let member = read_pid(id) as libc::pid_t;
+        assert!(kill(id, libc::SIGINT));
+        #[cfg(target_os = "linux")]
+        {
+            // Observe the shell exit without servicing (and therefore cleaning) this group yet.
+            let deadline = Instant::now() + LONG;
+            while !ST.with_borrow(|st| leader_exited(&st.procs[&id].child)).unwrap() {
+                assert!(Instant::now() < deadline, "the interrupted shell did not exit");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: seize only our fixture's own descendant; read/write no tracee memory.
+            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, member, 0, libc::PTRACE_O_TRACEEXIT) } == 0 {
+                let mut early = false;
+                loop {
+                    early |= sys::wait(10).procs.iter().any(|e| matches!(e, Event::Exit(i, _) if *i == id));
+                    let mut status = 0;
+                    if unsafe { libc::waitpid(member, &mut status, libc::__WALL | libc::WNOHANG) } == member {
+                        assert_eq!(status >> 16, libc::PTRACE_EVENT_EXIT);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the supervisor did not kill the redirected member");
+                }
+                assert_eq!(unsafe { libc::ptrace(libc::PTRACE_DETACH, member, 0, 0) }, 0);
+                assert!(!early, "reported completion while a SIGKILLed group member still owned its files");
+            } else {
+                let e = io::Error::last_os_error();
+                assert_eq!(e.raw_os_error(), Some(libc::EPERM), "cannot trace test fixture: {e}");
+                eprintln!("sandbox forbids tracing: exercising the redirected group without an exit stop");
+            }
+        }
+        let exit = finish(id, LONG).2;
+        assert_eq!((exit.code, exit.group_complete), (Some(23), Some(true)), "{exit:?}");
+        assert!(!running(member as u32));
+        assert!(!kill(id, libc::SIGKILL));
+        assert!(write(other, b"still running\n").unwrap());
+        close_stdin(other);
+        assert_eq!(finish(other, LONG).0, "still running\n");
+    }
+
     #[test]
     fn echo_gives_its_output_then_its_exit() {
         let _g = serial();
@@ -1180,10 +1450,10 @@ mod tests {
         assert_eq!(finish(id, LONG).0, "$HOME; touch x `id`\n");
     }
 
-    struct PinTestDir(std::path::PathBuf);
+    pub(super) struct PinTestDir(pub(super) PathBuf);
 
     impl PinTestDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join("edwin-proc-pin.XXXXXXXX");
             let mut name = path.as_os_str().as_bytes().to_vec();
             name.push(0);
@@ -1198,6 +1468,93 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn compile_gate_holds_command_and_environment_until_released() {
+        let _g = serial();
+        let root = PinTestDir::new();
+        let dir = root.0.canonicalize().unwrap();
+        let pin = open_cwd(&dir, &dir).unwrap();
+        std::fs::create_dir(dir.join("tools")).unwrap();
+        std::os::unix::fs::symlink(test_shell(), dir.join("tools/sh")).unwrap();
+        let marker = dir.join("private-command-marker");
+        let value = "a ' \" $HOME\n$(exit 22)\\";
+        let spec = || Spec {
+            argv: vec!["sh".into(), "-c".into(),
+                r#"printf '%s\n%s\n%s' "$$" "${HOME-unset}" "$VALUE" > private-command-marker; if IFS= read -r unexpected; then exit 23; fi"#.into()],
+            env: vec![("PATH".into(), Some("tools".into())), ("HOME".into(), None), ("VALUE".into(), Some(value.into()))],
+            cwd_handle: Some(pin), start_gate: true, merge: true, lossy: true, wait_group: true,
+            ..Spec::default()
+        };
+        let id = spawn(spec()).unwrap();
+        wait_ready(id);
+        assert!(!write(id, b"wrong\n").unwrap());
+        close_stdin(id);
+        assert_eq!(finish(id, LONG).2.code, Some(125));
+        assert!(!marker.exists());
+
+        let id = spawn(spec()).unwrap();
+        wait_ready(id);
+        let leader = pid(id).unwrap();
+        #[cfg(target_os = "linux")]
+        for name in ["cmdline", "environ"] {
+            let bytes = std::fs::read(format!("/proc/{leader}/{name}")).unwrap();
+            for private in [value.as_bytes(), b"private-command-marker", b"PATH=tools"] {
+                assert!(!bytes.windows(private.len()).any(|s| s == private), "gate leaked {name}");
+            }
+        }
+        assert!(write(id, b"go\n").unwrap());
+        assert!(!write(id, b"go\n").unwrap());
+        assert!(!marker.exists());
+        close_stdin(id);
+        let (out, _, exit) = finish(id, LONG);
+        assert_eq!((exit.code, exit.group_complete), (Some(0), Some(true)), "{out} {exit:?}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{leader}\nunset\n{value}"));
+        std::fs::remove_file(&marker).unwrap();
+        let id = spawn(spec()).unwrap();
+        wait_ready(id);
+        assert!(write(id, b"go\n").unwrap());
+        assert!(kill(id, libc::SIGKILL));
+        assert_eq!(finish(id, LONG).2.signal_number, Some(libc::SIGKILL));
+        assert!(!marker.exists());
+
+        let mut bad = spec();
+        bad.env[0].1 = Some("missing".into());
+        assert!(spawn(bad).is_err(), "missing sh admitted a replacement");
+        let mut bad = spec();
+        bad.argv[0] = "/bin/sh".into();
+        assert!(spawn(bad).is_err(), "not the compile argv");
+        let mut bad = spec();
+        bad.pty = Some([80, 24]);
+        assert!(spawn(bad).is_err(), "gate accepted an interactive terminal");
+        let mut bad = spec();
+        bad.env.push(("NOT_VALID".into(), Some("a\0b".into())));
+        assert!(spawn(bad).is_err(), "NUL in environment silently changed the launch");
+        close_cwd(pin);
+        assert!(spawn(spec()).is_err());
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn compile_gate_timeout_refuses_release_and_reaps_the_stalled_helper() {
+        let _g = serial();
+        let root = PinTestDir::new();
+        let dir = root.0.canonicalize().unwrap();
+        let cwd = open_cwd(&dir, &dir).unwrap();
+        let id = run(&["sh", "-c", ": > released"], |s| {
+            s.cwd_handle = Some(cwd); s.start_gate = true; s.wait_group = true; s.merge = true; s.lossy = true;
+        });
+        close_cwd(cwd);
+        assert!(kill(id, libc::SIGSTOP));
+        // Expire the offer without a three-second wall-clock sleep.
+        ST.with_borrow_mut(|s| s.procs.get_mut(&id).unwrap().offer.as_mut().unwrap().deadline = Instant::now());
+        assert!(sys::wait(0).procs.contains(&Event::Prepared(id, false)));
+        assert!(!write(id, b"go\n").unwrap());
+        let (out, err, exit) = finish(id, LONG);
+        assert_eq!(exit.group_complete, Some(true));
+        assert!(exit.error.as_deref().is_some_and(|e| e.contains("did not become ready")));
+        assert!(!out.contains('\x01') && err.is_empty() && !dir.join("released").exists());
     }
 
     #[test]
@@ -1226,7 +1583,7 @@ mod tests {
         assert!(result.status.success()); assert_eq!(result.stdout, b"original");
     }
 
-    fn test_shell() -> std::path::PathBuf {
+    pub(super) fn test_shell() -> PathBuf {
         std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("sh"))
             .find(|path| path.is_file())

@@ -70,6 +70,22 @@ test('history previews durable text; restore is selective, append-only and guard
     const target = await inspect(a, BUF, { offset: -99 });
     assert.deepEqual(target, { ...genesis, latest: 2 }, 'positions clamp at the base');
     const file = journal(dir), prefix = fs.readFileSync(file, 'utf8');
+    // One socket read admits the Scheme holder and our restore before either can finish.
+    // The holder only reads; releasing it cannot invalidate the restore by advancing the version.
+    const holder = a.newRid(), restoring = a.newRid(), listing = a.newRid();
+    a.sock.write([
+      { t: 'call', rid: holder, frame: 1, form: '(buffer-string)', buf: BUF },
+      { t: 'call', rid: restoring, frame: 1, cmd: 'buffer-history', buf: BUF, args: [restoreRequest(target)] },
+      { t: 'call', rid: listing, frame: 1, cmd: 'thread-list' },
+      { t: 'interrupt', rid: restoring, frame: 1 },
+    ].map(m => JSON.stringify(m) + '\n').join(''));
+    const threads = await a.next(m => m.rid === listing);
+    assert.deepEqual(threads.value.find((row: { rid: string }) => row.rid === holder)?.held, [BUF]);
+    await a.next(m => m.rid === holder);
+    const cancelled = await a.next(m => m.rid === restoring);
+    assert.equal(cancelled.error?.condition, 'quit', JSON.stringify(cancelled));
+    assert.deepEqual(await inspect(a, BUF), two);
+    assert.equal(fs.readFileSync(file, 'utf8'), prefix, 'cancellation did not append a restore');
     const restores = await Promise.all([command(a, BUF, restoreRequest(target)), command(b, BUF, restoreRequest(target))]);
     assert.equal(restores.filter(r => r.code === 'stale_base').length, 1);
     assert.deepEqual(restores.find(r => r.t === 'result')?.value, { version: 3 });
@@ -213,13 +229,14 @@ test('100k retained journal batches support random and time seeks across compact
         Ed.selectWindow(inputWindow);
         return false;
       });
+      Ed.feedKey('<cmd:buffer-history>'); await Ed.whenIdle();
       const focusStart = performance.now();
-      for (const key of ['<cmd:buffer-history>', '<cmd:history-test-focus-input>', 'i', '!', 'ESC']) Ed.feedKey(key);
+      for (const key of ['<cmd:history-view-latest>', '<cmd:history-test-focus-input>', 'i', '!', 'ESC']) Ed.feedKey(key);
       await Ed.whenIdle();
       assert.ok(loading, 'the next command ran before the real journal reply');
       assert.equal(input.text, '!');
       assert.equal(source.text, body(latest));
-      t.diagnostic(`At 100k batches, open journal and type in another window: ${(performance.now() - focusStart).toFixed(1)} ms to command idle`);
+      t.diagnostic(`At 100k batches, refresh journal and type in another window: ${(performance.now() - focusStart).toFixed(1)} ms to command idle`);
     } finally { sync.shutdown(); }
     const checkVersion = async (version: number) => {
       const p = await inspect(c, BUF, { version });

@@ -101,7 +101,8 @@ export class RetainedHistory<Writer, Entry extends HistoryBatch<Writer>> {
     return oldest;
   }
 
-  async text(ver: number, latest: number, live: HistoryRope): Promise<string> {
+  async text(ver: number, latest: number, live: HistoryRope, check?: () => void): Promise<string> {
+    check?.();
     if (!this.base || ver < this.oldest.ver || ver > latest) throw this.lost();
     if (ver === latest) return live.toString();
     let from = this.oldest.ver;
@@ -124,12 +125,13 @@ export class RetainedHistory<Writer, Entry extends HistoryBatch<Writer>> {
     for (let v = from; v !== ver;) {
       const entry = this.entries.get(forward ? ++v : v--);
       if (!entry) throw this.lost();
-      if (forward) for (const [pos, del, ins] of entry.ops) rope.splice(pos, del.length, ins);
-      else for (let i = entry.ops.length - 1; i >= 0; i--) {
-        const [pos, del, ins] = entry.ops[i]; rope.splice(pos, ins.length, del);
+      for (let i = forward ? 0 : entry.ops.length - 1; forward ? i < entry.ops.length : i >= 0; forward ? i++ : i--) {
+        const [pos, del, ins] = entry.ops[i];
+        if (forward) rope.splice(pos, del.length, ins); else rope.splice(pos, ins.length, del);
+        budget -= 1 + Math.floor((del.length + ins.length) / 1024);
+        if (budget <= 0) { await this.nextTurn(); check?.(); budget = STEP; }
       }
-      budget -= 1 + entry.ops.length + Math.floor(entry.bytes / 2048);
-      if (budget <= 0 && v !== ver) { await this.nextTurn(); budget = STEP; }
+      if (--budget <= 0 && v !== ver) { await this.nextTurn(); check?.(); budget = STEP; }
     }
     return rope.toString();
   }

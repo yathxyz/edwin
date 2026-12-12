@@ -160,10 +160,11 @@ export class Sequencer {
   }
   /* Bound the whole daemon's waiting commands, not just one client's share of
      one source. A held request retains the incoming frame until dispatch ends. */
-  async waitHeld(sb: SBuf, client: Client, bytes = 0): Promise<void> {
+  async waitHeld(sb: SBuf, client: Client, bytes = 0, signal?: AbortSignal): Promise<void> {
     const until = performance.now() + 5000;
     const timedOut = () => new ProtoError('bad_request', 'timed out waiting for the held source');
     while (sb.hold) {
+      signal?.throwIfAborted();
       if (client.closed) throw unsubscribed(sb.id);
       const remaining = until - performance.now();
       if (remaining <= 0) throw timedOut();
@@ -172,11 +173,14 @@ export class Sequencer {
       await new Promise<void>((resolve, reject) => {
         const waiter = { sb, client, settle: (error?: ProtoError) => {
           clearTimeout(timer);
+          signal?.removeEventListener('abort', stop);
           this.held.delete(waiter); this.heldBytes -= bytes;
           if (error) reject(error); else resolve();
         } };
+        const stop = () => waiter.settle(signal!.reason);
         const timer = setTimeout(() => waiter.settle(timedOut()), remaining);
         timer.unref();
+        signal?.addEventListener('abort', stop, { once: true });
         this.held.add(waiter); this.heldBytes += bytes;
       });
     }

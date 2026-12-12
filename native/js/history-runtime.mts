@@ -35,6 +35,7 @@ interface Tracked {
   ver: number;
   editorVer: number;
   history: RetainedHistory<string, Batch>;
+  writers: Map<string, number[]>;
   head: Rope;
   pending?: Pending;
   undoing?: Of;
@@ -51,7 +52,18 @@ function append(s: Tracked, p: Pending) {
   const undo = of ? { g, ofCid: of[0], of: of[1] } : { g };
   const history = s.history;
   history.push({ ver: g, at, by, bytes, ops, cid: by, undo }, s.head);
-  while (history.entries.size > MAX_BATCHES || history.bytes > MAX_DELTAS) history.drop(history.entries.get(history.oldest.ver + 1)!);
+  let versions = s.writers.get(by);
+  if (!versions) s.writers.set(by, versions = []);
+  versions.push(g);
+  while (history.entries.size > MAX_BATCHES || history.bytes > MAX_DELTAS) {
+    const old = history.oldest;
+    if (old.by !== null) {
+      const retained = s.writers.get(old.by)!;
+      retained.shift();
+      if (!retained.length) s.writers.delete(old.by);
+    }
+    history.drop(history.entries.get(old.ver + 1)!);
+  }
 }
 
 // A saved sidecar is independent of the file; replay validates the chain before any part is used.
@@ -64,6 +76,7 @@ function load(s: Tracked, text: string) {
       by !== null && !validWriter(by) || typeof base !== 'string' || base.length > MAX_TEXT) throw invalid();
   s.incarnation = rec.incarnation; s.ver = ver;
   s.history = startHistory({ ver, at, by, text: base }); s.head = new globalThis.Rope(base);
+  s.writers.clear(); if (by !== null) s.writers.set(by, [ver]);
   for (const raw of rec.batches as unknown[]) {
     if (!obj(raw) || !timestamp(raw.at) || !validWriter(raw.by) || !Array.isArray(raw.ops)) throw invalid();
     const of = raw.of;
@@ -171,7 +184,7 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     const path = H.join(root, `${N.aiSha256(JSON.stringify(file))}.json`), text = b.text;
     const base = { ver: 0, at: Date.now(), by: null, text };
     const fresh = (): Tracked => ({ file, path, name, stamp: null, durable: true, incarnation: crypto.randomUUID(),
-      editorVer: b.ver, ver: 0, history: startHistory(base), head: new globalThis.Rope(text) });
+      editorVer: b.ver, ver: 0, history: startHistory(base), writers: new Map(), head: new globalThis.Rope(text) });
     let s = fresh();
     try {
       const stamp = N.fileStamp(path);
@@ -282,39 +295,52 @@ export function installStandaloneHistory(protectedPath: (file: string) => boolea
     if (!s || !enabled() || !eligible(b) || localRename(s, b) || b.rope.length > MAX_TEXT) return null;
     return {
       get title() { return s.durable ? 'Local History' : 'Local History (session only)'; },
+      valid: () => tracked.get(b) === s && enabled() && !!eligible(b) && !localRename(s, b) && b.rope.length <= MAX_TEXT,
       writerLabel,
       writers() {
         current(b, s);
-        const values = new Set<string>();
-        if (s.history.oldest.by !== null) values.add(s.history.oldest.by);
-        for (const e of s.history.entries.values()) values.add(e.by);
-        return [...values].sort();
+        return [...s.writers.keys()].sort();
       },
-      async inspect({ version, offset = 0, time, writer }) {
+      async inspect({ version, offset = 0, time, writer }, cancel) {
         current(b, s);
         const latest = s.ver, { history, incarnation } = s, oldest = history.oldest.ver;
         let selected = time === undefined ? Math.max(oldest, Math.min(latest, (version ?? latest) + offset)) : history.atTime(time, latest);
         if (writer !== undefined) {
-          const matches = [];
-          if (history.oldest.by === writer) matches.push(oldest);
-          for (const e of history.entries.values()) if (e.by === writer) matches.push(e.ver);
-          if (!matches.length) throw new Error('That writer has no retained versions');
-          const at = matches.findLastIndex(ver => ver <= (version ?? latest));
-          selected = matches[Math.max(0, Math.min(matches.length - 1, Math.max(at, 0) + offset))];
+          const matches = s.writers.get(writer);
+          if (!matches) throw new Error('That writer has no retained versions');
+          const anchor = version ?? latest;
+          let lo = 0, hi = matches.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (matches[mid] <= anchor) lo = mid + 1; else hi = mid;
+          }
+          selected = matches[Math.max(0, Math.min(matches.length - 1, Math.max(0, lo - 1) + offset))];
         }
-        const stamp = history.stamp(selected), text = await history.text(selected, latest, s.head);
+        const check = () => { if (cancel?.cancelled) throw new Error('Journal inspection cancelled'); };
+        check();
+        const stamp = history.stamp(selected), text = await history.text(selected, latest, s.head, check);
+        check(); current(b, s);
+        if (s.ver !== latest || s.incarnation !== incarnation) throw stale();
         return { version: selected, latest, oldest, ...stamp, text, incarnation };
       },
-      async restore(hit) {
+      async restore(hit, cancel) {
         current(b, s);
         Ed.checkRO(b);
         if (s.ver !== hit.latest || s.incarnation !== hit.incarnation) throw stale();
-        const editorVer = b.ver, text = await s.history.text(hit.version, hit.latest, s.head);
+        const check = () => { if (cancel?.cancelled) L.quit(true); };
+        check();
+        const editorVer = b.ver, text = await s.history.text(hit.version, hit.latest, s.head, check);
         current(b, s);
-        if (s.ver !== hit.latest || b.ver !== editorVer) throw stale();
+        check();
+        if (s.ver !== hit.latest || b.ver !== editorVer || b.restriction || b.excerpt || b.excerptList) throw stale();
         edit(b, () => { Ed.applyLineDiff(b, text, 'local'); });
       },
-      undoWriter: writer => undo(s, b, writer),
+      undoWriter(writer, preview) {
+        current(b, s);
+        if (preview && (preview.latest !== s.ver || preview.incarnation !== s.incarnation || preview.by !== writer ||
+            b.restriction || b.excerpt || b.excerptList)) throw stale();
+        return undo(s, b, writer);
+      },
     };
   }
 

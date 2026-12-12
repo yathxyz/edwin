@@ -252,7 +252,7 @@ test('C-g stops a command waited for and kills its child', async () => {
 test('M-& streams into *Async Shell Command*, leaving compile\'s error list and command alone; a trailing & in M-! does the same', async t => {
   fresh('x\n');
   L.evalText('(set! compile-command "make -k ")');
-  const errorsBefore = L.evalText('next-error--errors');
+  const errorsBefore = L.call('next-error--state', []);
   const release = shellGate(t, 'stream-gate'), command = 'echo first; read -r gate < stream-gate; echo second';
   await keys('M-&'); await type(command + '\n');
   const a = () => Ed.getBuffer('*Async Shell Command*');
@@ -265,7 +265,7 @@ test('M-& streams into *Async Shell Command*, leaving compile\'s error list and 
   assert.match(a().text, /^first\nsecond\n\nShell command finished at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d, duration \d+\.\d\d s\n$/, 'no header');
   assert.deepEqual(lastCall().argv, ['sh', '-c', 'exec </dev/null\n' + command]);
   assert.equal(L.get('compile-command'), 'make -k ');
-  assert.equal(L.evalText('next-error--errors'), errorsBefore);
+  assert.equal(L.call('next-error--state', []), errorsBefore);
   /* M-! with a trailing &. */
   await keys('M-!'); await type('echo bg &\n');
   await until(() => /^bg\n\nShell command finished/.test(a().text), 'the async run');

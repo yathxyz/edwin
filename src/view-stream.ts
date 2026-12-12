@@ -60,7 +60,9 @@ function cursor(s: Stream) {
 }
 function live(s: Stream, c: Cursor) {
   if (active.get(s) !== c) throw stale();
-  if (c.source.valid && !c.source.valid()) { dispose(s, c); throw stale(); }
+  if (c.source.valid && !Ed.withCommandFrame(c.frame, () => c.source.valid!())) {
+    dispose(s, c); throw stale();
+  }
   return c;
 }
 function close(v: SchemeValue): false {
@@ -94,12 +96,14 @@ function next(v: SchemeValue, n: SchemeValue, time: SchemeValue): Promise<Page> 
   const reply = Promise.withResolvers<Page>();
   c.pending = reply.reject;
   async function pull(): Promise<Page> {
-    if (c.offset === c.batch.length && !c.end) {
-      // A cooperative Scheme call must unwind the key handler before starting
-      // I/O (some desktop host operations can complete synchronously).
+    if (!c.end || c.batch.length) {
+      // One input turn per published page, even when the previous source read
+      // supplied enough rows for several byte-limited Scheme renders.
       const turn = Promise.withResolvers<void>();
       setTimeout(turn.resolve, 0); await turn.promise;
       live(s, c);
+    }
+    if (c.offset === c.batch.length && !c.end) {
       const page = await Ed.withCommandFrame(c.frame, () => c.source.read(limit, ms));
       live(s, c);
       if (page.rows.length > limit) return refuse('Provider exceeded its row budget');
@@ -141,6 +145,7 @@ Ed.sync?.on('state', state => {
 });
 Ed.viewStreams = { owner, open, next, close, shutdown, check: v => cursor(token(v)).source,
   retire: b => disposeMatching(c => c.owner === b || c.buffer === b),
+  releaseSource: source => disposeMatching(c => c.source === source),
   tie: (v, b) => {
     const c = cursor(token(v));
     if (c.buffer && c.buffer !== b) refuse('Cannot transfer a view stream to another buffer');
