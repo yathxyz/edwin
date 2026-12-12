@@ -2586,11 +2586,16 @@ function saveDiskState(files: EdHostFiles, name: string, baseline?: EdWritableDi
   catch (e) { return signal('file-error', `Cannot verify ${name}: ${fileHostError(e)}`); }
   return verify(revision);
 }
-function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromList: boolean, ctx?: EdLifecycleContext) {
+// A named whole-buffer write through another directory entry saves the
+// visited object. Keep the extra entry as a condition, never a new destination.
+const saveAliases = new WeakMap<object, { source: EdBuffer; identity: string; check(): void }>();
+function prepareLocalWrite(b: EdBuffer, file: string, files: EdHostFiles, fromList: boolean, ctx?: EdLifecycleContext, identity?: string) {
   if ((!files.writeChecked && !files.writeCheckedAsync) || (!files.diskState && !files.diskStateAsync))
     return signal('file-error', `${file}: this host cannot verify the save target`);
   const visited = b.file === file, baseline = visited ? b.disk?.revision : undefined;
   return afterSaveStep(saveDiskState(files, file, baseline, ctx?.onCancel), (revision): SaveWrite | Promise<SaveWrite> => {
+    if (identity !== undefined && (revision.kind !== 'file' || revision.identity !== identity))
+      return signal('file-error', `${file}: visited file identity changed; not writing through an alias`);
     if (baseline && !sameDiskLocation(baseline, revision))
       return signal('file-error', `${file}: file identity changed; revisit its source`);
     if (baseline?.kind === 'file' && revision.kind === 'file' && baseline.links !== revision.links)
@@ -2638,7 +2643,7 @@ function finishNewline(b: EdBuffer, ensure: boolean, checkpoint?: () => void) {
   }
   checkpoint?.();
 }
-function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext): SaveWrite | Promise<SaveWrite> {
+function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext, identity?: string): SaveWrite | Promise<SaveWrite> {
   if (!given) return signal('user-error', 'No file name given');
   if (b.fileFormat?.binary) return signal('buffer-read-only', b);
   const remote = Ed.hooks.remoteFiles;
@@ -2673,7 +2678,7 @@ function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext): 
     if (!b.shared && b.file === file) return signal('file-error', `${file}: the visited file's backend changed`);
     return prepareServerWrite(b, file, ctx.check);
   }
-  if (host.files) return prepareLocalWrite(b, file, host.files, false, ctx);
+  if (host.files) return prepareLocalWrite(b, file, host.files, false, ctx, identity);
   // The headless storage image has no path aliases or filesystem receipts.
   const storage = host.storage, old = Ed.Store.get(file), revision = Ed.Store.revision(file);
   const accepted = b.file === file && storedFiles.get(b);
@@ -3033,6 +3038,14 @@ Ed.lifecycleOps.save = (from, options, ctx) => {
 function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycleContext, personal = false): EdLifecycleAction | Promise<EdLifecycleAction> {
   Ed.checkSaveContext();
   if (Ed.listLanguageDisplay(from)) return refusePrivateListSave();
+  const alias = options && typeof options === 'object' ? saveAliases.get(options) : undefined;
+  if (alias) {
+    saveAliases.delete(options as object);
+    if (alias.source !== from) return signal('user-error', 'The visited alias belongs to a different source');
+    const owner = ctx;
+    ctx = { ...owner, checkBinding() { owner.checkBinding(); alias.check(); }, check() { owner.check(); alias.check(); } };
+    ctx.check(); options = false;
+  }
   const single = options === intern('at-point'), opt = Array.isArray(options) ? options : undefined;
   const saveAs = opt?.[0] === intern('write-file');
   if (!L.absent(options) && options !== NIL && !single && !(opt?.length === 2 && (saveAs || opt[0] === intern('file')) && typeof opt[1] === 'string' && opt[1]))
@@ -3093,12 +3106,12 @@ function prepareBufferSave(from: EdBuffer, options: SchemeValue, ctx: EdLifecycl
       if (!Ed.lifecycleDirty(b)) { Ed.message('(No changes need to be saved)'); return false; }
       // A clean buffer may acquire its first edits in before-save-hook. No
       // approval was requested for an overwrite; never widen this save into one.
-      return afterSaveStep(prepareFileWrite(b, given, { ...ctx, check }), changed => {
+      return afterSaveStep(prepareFileWrite(b, given, { ...ctx, check }, alias?.identity), changed => {
         check();
         if (changed.question) return signal('file-error', `${given}: changed on disk before writing`);
         return changed.write(check);
       });
-    } } : prepareFileWrite(b, given, ctx);
+    } } : prepareFileWrite(b, given, ctx, alias?.identity);
     addNewline = truthy(Ed.localValue(b, 'require-final-newline'));
   }
   return afterSaveStep(write, w => ({
@@ -3260,9 +3273,21 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
     return write(false);
   }
   const files = host.files;
-  if (files && fileOf(name) !== file && (files.truename(file) === files.truename(name) || files.sameFile?.(file, name)))
-    return signal('user-error', `Cannot write a region through an alias of ${file}; use its visited path`);
-  return write(!!files && fileOf(name) === file);
+  if (!files) return write(false);
+  const path = fileOf(name);
+  if (path === file) return write(true);
+  const resolved = files.truename(path);
+  if (files.truename(file) !== resolved && !files.sameFile?.(file, path)) return write(false);
+  if (!whole) return signal('user-error', `Cannot write only a region through an alias of ${file}`);
+  const revision = b.disk?.revision, entry = files.sameFile;
+  if (!entry || revision?.kind !== 'file') return signal('file-error', `${path}: cannot verify its visited file identity`);
+  const token = Object.freeze({});
+  saveAliases.set(token, { source: b, identity: revision.identity, check() {
+    if (host.files !== files || b.file !== file || b.disk?.revision !== revision || fileOf(name) !== path ||
+        files.truename(path) !== resolved || !entry.call(files, file, path))
+      return signal('file-error', `${path}: alias of the visited file changed before writing`);
+  } });
+  return L.call('buffer-lifecycle--run', [b, intern('save'), token]);
 });
 D('file-exists-p', 'FILENAME', 'Non-nil if FILENAME exists. Browser and SSH paths return an asynchronous result.', ([n]) => {
   const name = str(n), remote = Ed.hooks.remoteFiles;

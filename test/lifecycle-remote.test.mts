@@ -21,7 +21,10 @@ function transport(image: vm.Context) {
   image.__n = {
     load: () => vm.runInContext(coreSource('remote-helper', native).text, image),
     sshInputCreate() { inputs.set(++next, []); return next; },
-    sshInputAppend(id: number, part: Uint8Array) { inputs.get(id)!.push(Buffer.from(part)); },
+    sshInputAppend(id: number, part: Uint8Array) {
+      assert.ok(part.byteLength <= 65536, 'native SSH input rejects appends larger than 64 KiB');
+      inputs.get(id)!.push(Buffer.from(part));
+    },
     sshInputDrop(id: number) { inputs.delete(id); },
   };
   image.EdNativeHost = {
@@ -93,6 +96,18 @@ for (const mode of ['direct', 'gen'] as const) {
     assert.deepEqual(await readFile(data + '~'), original); assert.ok((await lstat(alias)).isSymbolicLink());
     await writeFile(data, Buffer.from('r\xe9vis\xe9\r\n', 'latin1'));
     await L.call('revert-buffer', []); assert.equal(b.text, 'révisé\n'); assert.equal(b.modified, false);
+  });
+
+  test(`${mode}: a multi-frame SSH upload preserves bytes across 64 KiB boundaries`, opt, async t => {
+    const root = await dir(t), data = path.join(root, 'multi-frame');
+    const text = ('x'.repeat(65531) + '\u{1d11e}\r\n').repeat(17);
+    await writeFile(data, '\uFEFF' + text);
+    const b = await visit(data); Ed.insertText(b, '!');
+    const grants = trace.authorized;
+    await L.call('save-buffer', []);
+    assert.equal(trace.authorized, grants + 1);
+    assert.deepEqual(await readFile(data), Buffer.from('\uFEFF!' + text));
+    assert.equal(b.modified, false);
   });
 
   test(`${mode}: a missing SSH leaf is not authority to create it through a replacement directory alias`, opt, async t => {

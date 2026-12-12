@@ -251,14 +251,16 @@ fn ssh_save_never_retries_and_requires_a_new_confirmation_after_disconnect() {
     let f = Fixture::new("ssh-save");
     let disk = f.file("save.txt");
     fs::write(&disk, "first\n").unwrap();
-    let mut t = f.start(&[&f.name("fake", "save.txt")]);
-    t.ready().wait_for(0, b"first");
+    let remote = f.name("fake", "save.txt");
+    let mut t = f.start(&[&remote]);
+    t.ready().resize((remote.len() + 48) as u16, 24);
+    t.wait_for(0, b"first");
     t.keys("A my-edit").esc();
     fs::write(&disk, "other writer\n").unwrap();
     ex(&mut t, "(verify-visited-file-modtime)", "#f");
     let from = t.out.len();
     t.keys(":w\r");
-    t.wait_for(from, b"Overwrite?");
+    t.wait_for(from, b" (y or n)");
     t.keys("n");
     t.wait_for(from, b"not saved");
     assert_eq!(read(&disk), "other writer\n");
@@ -268,7 +270,7 @@ fn ssh_save_never_retries_and_requires_a_new_confirmation_after_disconnect() {
     fs::write(f.0.join(".drops"), "1").unwrap();
     let from = t.out.len();
     t.keys(":w\r");
-    t.wait_for(from, b"Overwrite?");
+    t.wait_for(from, b" (y or n)");
     t.keys("y");
     t.wait_for(from, b"disconnected");
     assert_eq!(f.calls("write ").len(), 1);
@@ -278,7 +280,7 @@ fn ssh_save_never_retries_and_requires_a_new_confirmation_after_disconnect() {
     // Confirmation belongs to one attempted save only; the next save still asks.
     let from = t.out.len();
     t.keys(":wq\r");
-    t.wait_for(from, b"Overwrite?");
+    t.wait_for(from, b" (y or n)");
     t.keys("y");
     assert_eq!(t.exit(), 0);
     assert_eq!(read(&disk), "first my-edit\n");
@@ -316,8 +318,8 @@ fn ssh_detached_save_ack_cannot_mark_newer_bytes_saved_or_spill_them_locally() {
     fs::remove_file(hold_ack).unwrap();
     t.wait_for(from, b"Wrote /ssh:fake:");
     ex(&mut t, "(job-status pending-save)", "done");
-    ex(&mut t, &format!("(string=? (buffer-file-name) {remote:?})"), "#t");
-    ex(&mut t, "(buffer-modified-p)", "#t");
+    // One result: identical successive "#t" echoes need not repaint the terminal.
+    ex(&mut t, &format!("(list (string=? (buffer-file-name) {remote:?}) (buffer-modified-p))"), "(#t #t)");
     assert!(!local.exists());
     assert_eq!(read(&disk), "original pending\n");
     assert_eq!(t.keys(":q!\r").exit(), 0);
@@ -485,14 +487,18 @@ fn ssh_rejects_a_false_save_confirmation_and_truncated_read() {
     let f = Fixture::new("ssh-reply");
     let file = f.file("reply.txt");
     fs::write(&file, "original\n").unwrap();
-    let mut t = f.start(&[&f.name("fake", "reply.txt")]);
-    t.ready().wait_for(0, b"original");
+    let remote = f.name("fake", "reply.txt");
+    let mut t = f.start(&[&remote]);
+    // The failed job prefixes the protocol error with its full SSH path.
+    // Keep the asserted error and the confirmation visible as complete PTY strings.
+    t.ready().resize((remote.len() + 128) as u16, 24);
+    t.wait_for(0, b"original");
     t.keys("A unsaved edit").esc();
     fs::write(&file, "external editor\n").unwrap();
     for bad in [".banner", ".extra"] {
         fs::write(f.0.join(bad), "").unwrap();
         let from = t.out.len();
-        t.keys(":w\r").wait_for(from, b"Overwrite?");
+        t.keys(":w\r").wait_for(from, b" (y or n)");
         t.keys("y").wait_for(from, b"Invalid SSH reply");
         assert_eq!(read(&file), "external editor\n");
         ex(&mut t, "(buffer-modified-p)", "#t");

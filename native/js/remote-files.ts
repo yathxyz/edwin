@@ -83,6 +83,7 @@ const writeToken = (meta: unknown): meta is { token: string } => !!meta && typeo
   'token' in meta && typeof meta.token === 'string' && Object.keys(meta).length === 1;
 
 const SSH_HEADER_LIMIT = 64 << 10;
+const SSH_INPUT_CHUNK = 64 << 10; // Per-append byte limit of the native SSH input handle.
 const SEARCH_FRAME = 16 << 10, SEARCH_BATCH = 64, SEARCH_LIMIT = 5000;
 const DIRECTORY_LIMIT = 10000;
 const directoryOp = (op: string) => op === 'list-index' || op === 'list-rows';
@@ -298,8 +299,12 @@ async function prepare(ctx: EdJobContext, b: EdBuffer, from: number, to: number,
       const check = () => { ctx.throwIfCancelled(); if (b.ver !== ver) signal('file-error', 'Buffer changed while encoding SSH upload'); };
       let copied = 0;
       for (const chunk of await EdNativeHost.encodeFile(b.rope.fork(), format, check)) {
-        check(); N.sshInputAppend(id, chunk);
-        if ((copied += chunk.byteLength) >= 1 << 20) { copied = 0; await tick(); }
+        check();
+        for (let at = 0; at < chunk.length; at += SSH_INPUT_CHUNK) {
+          const part = chunk.length <= SSH_INPUT_CHUNK ? chunk : chunk.subarray(at, at + SSH_INPUT_CHUNK);
+          N.sshInputAppend(id, part);
+          if ((copied += part.length) >= 1 << 20) { copied = 0; await tick(); check(); }
+        }
       }
       return id;
     } catch (e) { N.sshInputDrop(id); throw e; }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { excerptFixture } from './excerpt-fixture.mts';
 
@@ -92,4 +92,26 @@ test('a replaced write-file body cannot substitute a different path for the host
   assert.equal(answers, 1); assert.match(E.echo, /does not match the issuing command/);
   assert.equal(existsSync(chosen), false); assert.equal(existsSync(substitute), false);
   assert.ok(b.modified); assert.equal(b.file, null);
+});
+
+test('named whole-buffer writes save the visited hard link and keep its UTF-16 coding; partial writes refuse', () => {
+  const original = files.resolve('wide-original.txt'), alias = files.resolve('wide-alias.txt');
+  const bytes = (s: string) => Buffer.from('\ufeff' + s + '\r\n', 'utf16le');
+  writeFileSync(original, bytes('one')); linkSync(original, alias);
+  const b = visit(original);
+  assert.throws(() => L.call('write-region', [1, 2, alias]), /only a region/);
+  assert.deepEqual(readFileSync(original), bytes('one'));
+  L.call('evil-write', [alias, false]);
+  assert.deepEqual(readFileSync(alias), bytes('local one')); assert.deepEqual(readFileSync(original), bytes('local one'));
+  assert.equal(b.file, original); assert.equal(b.modified, false);
+});
+
+test('a symlink retargeted by before-save-hook authorizes neither a write to its old owner nor to its new one', { skip: process.platform === 'win32' }, () => {
+  const original = files.resolve('alias-owner'), other = files.resolve('alias-replacement'), alias = files.resolve('alias-input');
+  writeFileSync(original, 'original'); writeFileSync(other, 'replacement'); symlinkSync(original, alias);
+  const b = visit(original);
+  L.D('retarget-write-alias', '', '', () => { unlinkSync(alias); symlinkSync(other, alias); return false; });
+  ev('(setq-local before-save-hook (list retarget-write-alias))');
+  assert.throws(() => L.call('evil-write', [alias, false]), /alias.*changed/);
+  assert.equal(readFileSync(original, 'utf8'), 'original'); assert.equal(readFileSync(other, 'utf8'), 'replacement'); assert.ok(b.modified);
 });

@@ -3228,8 +3228,8 @@ fn scheme_repl_reads_multiline_forms_streams_and_recalls_history() {
     t.keys("\x1bp");
     t.wait_for(recalled, b"123000");
     t.keys("\x18\x03");
-    t.wait_for(recalled, b"Modified buffers exist; exit anyway?");
-    t.keys("yes\r");
+    t.wait_for(recalled, b"Exit and discard unsaved changes in *Scheme REPL*?");
+    t.keys("y");
     assert_eq!(t.exit(), 0);
 }
 
