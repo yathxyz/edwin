@@ -548,13 +548,14 @@ struct ReadGuard {
 }
 
 fn read_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool, for_export: bool) -> std::io::Result<VisitSnapshot> {
-    read_guarded_visit(path, cancelled, max_bytes, follow_links, for_export, None)
+    read_guarded_visit(path, cancelled, max_bytes, follow_links, for_export, None, None)
 }
 
 fn read_guarded_visit(path: &Path, cancelled: &AtomicBool, max_bytes: u64, follow_links: bool,
-    for_export: bool, guard: Option<&ReadGuard>) -> std::io::Result<VisitSnapshot> {
+    for_export: bool, guard: Option<&ReadGuard>, excluded: Option<&Path>) -> std::io::Result<VisitSnapshot> {
     check_read_cancelled(cancelled)?;
     let read = |file: &std::fs::File| {
+        if let Some(excluded) = excluded { sys::check_visit_access(file, excluded)?; }
         if let Some(guard) = guard {
             if guard.project.is_none() {
                 if let Some((parent, entry)) = &guard.listed { sys::check_listed(path, parent, entry)?; }
@@ -982,7 +983,8 @@ fn scan_inventory(
 
 enum FileWork {
     Preview(PathBuf),
-    Visit(PathBuf, Option<ReadGuard>, u64),
+    Visit(PathBuf, Option<ReadGuard>, u64, Option<PathBuf>),
+    Diagnostic(PathBuf, Option<PathBuf>),
     Regular(PathBuf, u64, Option<PathBuf>),
     Directory(directory_io::Work),
     #[cfg(unix)]
@@ -995,6 +997,7 @@ impl FileWork {
         match self {
             Self::Preview(_) => FileReply::Preview(None),
             Self::Visit(..) => FileReply::Visit(Err(error)),
+            Self::Diagnostic(..) => FileReply::Diagnostic(None),
             Self::Regular(..) => FileReply::Regular(Err(error)),
             Self::Directory(_) => FileReply::DirectoryDone(Err(error)),
             #[cfg(unix)]
@@ -1007,6 +1010,7 @@ impl FileWork {
 enum FileReply {
     Preview(Option<Vec<u8>>),
     Visit(Result<Option<VisitSnapshot>, String>),
+    Diagnostic(Option<sys::DiagnosticIdentity>),
     Regular(Result<Option<Vec<u8>>, String>),
     Names(Vec<(PathBuf, Option<String>)>, usize),
     DirectoryBatch(directory_io::Batch),
@@ -1067,6 +1071,7 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
                 // Even a request cancelled before it starts has to free the lane.
                 let completion = match &work {
                     FileWork::Visit(..) => Some(FileReply::Visit(Ok(None))),
+                    FileWork::Diagnostic(..) => Some(FileReply::Diagnostic(None)),
                     FileWork::Regular(..) => Some(FileReply::Regular(Ok(None))),
                     FileWork::Directory(_) => Some(FileReply::DirectoryDone(Ok(directory_io::Status::Rows))),
                     #[cfg(unix)]
@@ -1083,14 +1088,21 @@ fn file_worker(name: &str, reply: FileReplies) -> std::io::Result<mpsc::Sender<F
             match work {
                 FileWork::Preview(path) => { send(FileReply::Preview(read_preview(&path))); }
                 // The lane needs completion even after the editor has dropped the callback.
-                FileWork::Visit(path, guard, limit) => {
-                    let result = read_guarded_visit(&path, &cancelled, limit, true, false, guard.as_ref());
+                FileWork::Visit(path, guard, limit, excluded) => {
+                    let result = read_guarded_visit(&path, &cancelled, limit, true, false, guard.as_ref(), excluded.as_deref());
                     let result = if cancelled.load(Ordering::Relaxed) {
                         Ok(None)
                     } else {
                         result.map(Some).map_err(|e| sys_msg(&e))
                     };
                     reply.send(id, FileReply::Visit(result));
+                }
+                FileWork::Diagnostic(path, excluded) => {
+                    let receipt = sys::diagnostic_identity(&path, excluded.as_deref(), || check_read_cancelled(&cancelled)).ok().filter(|id| {
+                        let name = id.real.as_os_str();
+                        name.as_encoded_bytes().len() <= DIAGNOSTIC_PATH_LIMIT || os_string::to_utf16(name).len() <= DIAGNOSTIC_PATH_LIMIT
+                    });
+                    let _ = reply.send((id, FileReply::Diagnostic(receipt)));
                 }
                 FileWork::Regular(path, limit, excluded) => {
                     let result = sys::read_regular_snapshot(&path, excluded.as_deref(), |file|
@@ -1245,7 +1257,7 @@ impl FileIo {
                 self.visits.queued.push_back(request);
                 self.visits.dispatch(&self.reply);
             }
-            FileWork::Directory(_) => {
+            FileWork::Directory(_) | FileWork::Diagnostic(..) => {
                 if self.directories.queued.len() == INVENTORY_QUEUE_LIMIT {
                     return Err(std::io::Error::other("directory I/O queue is full"));
                 }
@@ -1335,7 +1347,24 @@ fn visit_file(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, 
     let limit = if args.get(7).is_undefined() { MAX_FILE_BYTES }
         else if let Some(limit) = file_byte_limit(args.get(7)) { limit.min(MAX_FILE_BYTES) }
         else { return throw(scope, "invalid file byte limit") };
-    queue_file(scope, args.get(1), rv, FileWork::Visit(path.into(), guard, limit));
+    let excluded = if args.get(8).is_undefined() { None } else {
+        let Some(p) = arg_os(scope, &args, 8) else { return }; Some(p.into())
+    };
+    queue_file(scope, args.get(1), rv, FileWork::Visit(path.into(), guard, limit, excluded));
+}
+
+const DIAGNOSTIC_PATH_LIMIT: usize = 4096; // UTF-16 units, like the compiler's location parser.
+fn diagnostic_identity(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
+    let bounded_path = |scope: &mut v8::HandleScope, i| {
+        let Ok(s) = args.get(i).try_cast::<v8::String>() else { throw(scope, "expected diagnostic path"); return None };
+        if s.length() > DIAGNOSTIC_PATH_LIMIT { throw(scope, "diagnostic path is too long"); return None }
+        arg_os(scope, &args, i).map(PathBuf::from)
+    };
+    let Some(path) = bounded_path(scope, 0) else { return };
+    let excluded = if args.get(2).is_undefined() { None } else {
+        let Some(p) = bounded_path(scope, 2) else { return }; Some(p)
+    };
+    queue_file(scope, args.get(1), rv, FileWork::Diagnostic(path, excluded));
 }
 
 fn read_regular_file_async(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
@@ -1407,7 +1436,7 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                 let lane = match &reply {
                     FileReply::Visit(_) | FileReply::Regular(_) => Some(&mut io.visits),
                     FileReply::InventoryDone(_) => Some(&mut io.inventory),
-                    FileReply::DirectoryDone(_) => Some(&mut io.directories),
+                    FileReply::DirectoryDone(_) | FileReply::Diagnostic(_) => Some(&mut io.directories),
                     #[cfg(unix)]
                     FileReply::Index(_) => Some(&mut io.directories),
                     _ => None,
@@ -1455,6 +1484,18 @@ pub fn pump_file_io(scope: &mut v8::HandleScope) {
                     Err(error) => args[2] = v8::String::new(tc, &error).unwrap().into(),
                 }
                 argc
+            }
+            FileReply::Diagnostic(id) => {
+                if let Some(id) = id {
+                    let obj = v8::Object::new(tc);
+                    let real = os_string::to_js(tc, id.real.as_os_str()).unwrap();
+                    set(tc, obj, "real", real.into());
+                    set_text(tc, obj, "stamp", &id.stamp);
+                    set_text(tc, obj, "entry", &id.entry);
+                    set_text(tc, obj, "referent", &id.referent);
+                    args[0] = obj.into();
+                }
+                1
             }
             FileReply::Regular(result) => {
                 match result {
@@ -1702,6 +1743,25 @@ mod file_io_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn diagnostic_worker_observes_metadata_even_when_the_file_is_too_large_to_visit() {
+        let path = std::env::temp_dir().join(format!("edwin-diagnostic-metadata-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        let (reply, completion) = mpsc::channel();
+        let worker = file_worker("edwin-test-diagnostic", reply).unwrap();
+        worker.send(FileRequest { id: 1, work: FileWork::Diagnostic(path.clone(), None),
+            cancelled: Arc::new(AtomicBool::new(false)) }).unwrap();
+        let (_, FileReply::Diagnostic(Some(id))) = completion.recv_timeout(Duration::from_secs(5)).unwrap()
+            else { panic!("no diagnostic receipt") };
+        assert_eq!(id.real.canonicalize().unwrap(), path.canonicalize().unwrap());
+        #[cfg(windows)]
+        assert!(!id.real.as_os_str().as_encoded_bytes().contains(&b'\\'), "expected editor path spelling");
+        assert_eq!(Some(id.stamp), sys::file_stamp(&path));
+        assert_eq!(id.entry, sys::dired_entry(&path).unwrap().revision);
+        assert_eq!(id.referent, sys::file_revision(&std::fs::File::open(&path).unwrap()).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn preview_rejects_a_fifo_even_after_open() {
@@ -1748,7 +1808,7 @@ mod file_io_tests {
         let worker = file_worker("edwin-test-read", reply).unwrap();
         worker.send(FileRequest {
             id: 0,
-            work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES),
+            work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None),
             cancelled: Arc::new(AtomicBool::new(true)),
         }).unwrap();
         let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1757,7 +1817,7 @@ mod file_io_tests {
         let read = || {
             worker.send(FileRequest {
                 id: 1,
-                work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES),
+                work: FileWork::Visit(path.clone(), None, MAX_FILE_BYTES, None),
                 cancelled: Arc::new(AtomicBool::new(false)),
             }).unwrap();
             let (id, event) = completion.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3516,6 +3576,7 @@ macro_rules! natives {
             #[cfg(unix)] "jjViewOpen" jj_view_open, #[cfg(unix)] "jjViewClose" jj_view_close,
             #[cfg(unix)] "vcProgram" vc_program,
             "previewFile" preview_file, "visitFile" visit_file, "inventoryFiles" inventory_files, "cancelFileIo" cancel_file_io,
+            "diagnosticIdentity" diagnostic_identity,
             "readFileBytes" read_file_bytes, "readRegularFileBytes" read_regular_file_bytes,
             "readRegularFileAsync" read_regular_file_async,
             "diskState" disk_state, "readCheckedDisk" read_checked_disk, "writeCheckedDisk" write_checked_disk,
@@ -3682,6 +3743,13 @@ mod tests {
                         out[i + 4] = err || (bytes === null ? 'missing' : bytes.join());
                     });
                 __n.readRegularFileAsync(file, 4, (_bytes, err) => { out[8] = err; }, file);
+                __n.diagnosticIdentity(alias, id => {
+                    out[9] = id.real === file && id.entry === entry.revision && id.referent === regular.revision &&
+                        id.stamp === __n.fileStamp(file);
+                    __n.visitFile(alias, (_bytes, _rev, err) => { out[10] = err; },
+                        id.referent, undefined, undefined, undefined, undefined, undefined, file);
+                });
+                __n.diagnosticIdentity(alias, id => { out[11] = id === null; }, file);
             "#).unwrap();
             v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3694,7 +3762,7 @@ mod tests {
             v8::Script::compile(scope, js, None).unwrap().run(scope).unwrap().to_rust_string_lossy(scope)
         });
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused");
+        assert_eq!(outcome, "file exceeds 3 bytes|97,98,99,100|97,98,99,100|refused|file exceeds 3 bytes|97,98,99,100|not a regular file|missing|Private file: access refused|true|Private file: access refused|true");
     }
 
     #[cfg(unix)]
@@ -4900,7 +4968,7 @@ mod visit_cancellation_tests {
         for id in 1..=FILE_LANE_WORKERS as u32 + 1 {
             visits.queued.push_back(FileRequest {
                 id,
-                work: FileWork::Visit(PathBuf::new(), None, MAX_FILE_BYTES),
+                work: FileWork::Visit(PathBuf::new(), None, MAX_FILE_BYTES, None),
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
         }

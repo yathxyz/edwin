@@ -13,8 +13,7 @@
 (define (compilation--last) (hash-table-ref/default compilation--views (compilation--frame) #f))
 
 (define (compilation--prepare stream i)
-  (let ((place (%compilation-location stream i (next-error--state))))
-    (lambda () (apply visit-buffer-location place))))
+  (%compilation-location stream i (next-error--state)))
 
 (define (compilation--status x)
   (let ((sig (or (vector-ref x 5) (vector-ref x 1))) (code (vector-ref x 0)))
