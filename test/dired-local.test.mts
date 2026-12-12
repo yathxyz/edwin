@@ -871,7 +871,7 @@ test('write-file to SSH leaves local file tracking behind and turns on the new m
     assert.equal(localSshProbes, 0);
   } finally {
     complete();
-    L.call('kill-buffer', [b]);
+    Ed.closeServerBuffer(b); // The fake SSH backend supplies save, not close receipts.
     Ed.hooks.remoteFiles = origRemote;
     Ed.setWindowBuffer(prev);
   }

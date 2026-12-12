@@ -45,7 +45,7 @@ function shellGate(t: TestContext, name: string) {
 const fresh = (text: string) => {
   Ed.deleteOtherWindows();
   const old = Ed.getBuffer('*shell-scratch*');
-  if (old) L.call('kill-buffer', [old]);
+  if (old) Ed.closeServerBuffer(old);
   const b = Ed.getBufferCreate('*shell-scratch*');
   Ed.setWindowBuffer(b);
   b.text = text; b.pt = 0; b.mark = null; b.modified = false; Ed.clearUndo(b);
@@ -145,7 +145,7 @@ test('a failing filter, a cut or non-UTF-8 output, a buffer changed meanwhile: t
   Ed.setWindowBuffer(o); o.text = 'keep\n';
   await keys(':'); await type('%!echo gone; exit 1\n'); await settled();
   assert.equal(o.text, 'keep\n'); assert.match(E.echo, /code 1; the text is left as it was/);
-  L.call('kill-buffer', [o]);
+  Ed.closeServerBuffer(o);
 });
 
 test('a zero exit with explicitly incomplete stdout cannot replace or insert text', async () => {
