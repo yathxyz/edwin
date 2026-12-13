@@ -2401,34 +2401,57 @@ each repetition, with 16 warmups and 81 measured pairs per evaluator.
 
 | Open or page (p95 ms) | Direct, `f3be3b6` → editable | Generator, `f3be3b6` → editable |
 |---|---:|---:|
-| `rg` through complete results | 64.703 → 67.881 | 68.866 → 69.498 |
-| Live excerpts, first page | 2.706 → 2.136 | 2.161 → 2.151 |
-| Live excerpts, next page | 3.388 → 2.689 | 2.995 → 3.226 |
-| Project picker, first page | 7.357 → 7.307 | 7.513 → 8.261 |
-| Project picker, More | 2.281 → 2.147 | 2.094 → 2.067 |
+| `rg` through complete results | 68.644 → 69.900 | 62.482 → 65.723 |
+| Live excerpts, first page | 3.070 → 1.904 | 2.207 → 1.758 |
+| Live excerpts, next page | 2.956 → 3.094 | 2.838 → 2.863 |
+| Project picker, first page | 7.943 → 8.250 | 7.118 → 7.187 |
+| Project picker, More | 2.251 → 2.097 | 1.899 → 1.829 |
 
-Largest observed p95 increase: 9.95%, generator project picker first page.
-Its median went from 2.441 to 2.393 ms; the median within-pair increase was
-0.52%. First-page timings include I/O and scheduling; separate baseline-only
-runs swung from −41.4% to +30.4% at p95. These are measurements, not a latency
-guarantee. The new opt-in editable project report has no baseline: publishing
+Largest observed p95 increase: 5.19%, generator `rg` through complete
+results (median within-pair increase 3.62%). These are measurements, not
+a latency guarantee. The opt-in editable project report has no baseline:
+in the original measurement (`87570c1a65`), publishing
 all 2,048 checked rows took 196.85 / 212.18 ms p95 (direct / generator).
 
-| Apply one changed line per file (ms, median / p95) | Direct | Generator |
-|---|---:|---:|
-| 1 unopened, conditional save | 2.55 / 5.59 | 2.12 / 5.03 |
-| 1 open, unsaved | 1.65 / 2.77 | 1.60 / 2.67 |
-| 100 open, unsaved | 34.72 / 45.87 | 34.35 / 42.86 |
-| 1,000 open, unsaved | 1,043.58 / 1,082.76 | 1,048.59 / 1,082.91 |
+Applying edits leaves **all** changed buffers unsaved. Linux, Node 24.22.3
+on one CPU, real `rg` 15.1.0, one changed line in each 2,939-byte file.
+Each sample used fresh paths. Times cover `C-c C-c` to the question plus a
+fresh `y` to publication, excluding think time. Heap is retained growth
+after GC relative to the prepared draft; sampled peak RSS is growth over
+that same baseline, measured every 10 ms and at phase ends before GC.
 
-Five warmups, 21 samples. From `C-c C-c` to the question, plus fresh `y` to
-completed publication; excludes human think time. At 1,000 files, preparation
-and revalidation/publication each took about half the time. The fixture checks
-every buffer and disk file and undoes the entire batch from one visitor.
-Unopened batches of 100 or 1,000 were refused, not counted as edits.
-In four separate 1,000-buffer samples the final synchronous transaction
-peaked at 25.30 / 21.81 ms. Disk verification is asynchronous; publishing
-the linked text changes cannot yield midway.
+| Files | Previously | Direct ms, median / p95 | Generator ms, median / p95 | Retained heap MiB, direct / gen (median) | Peak RSS growth MiB, direct / gen (p95) |
+|---:|---|---:|---:|---:|---:|
+| 1 | Unopened | 8.5 / 10.9 | 8.7 / 15.3 | 0.05 / 0.05 | 0.16 / 0.16 |
+| 1 | Open | 6.7 / 9.9 | 7.1 / 11.0 | −0.02 / −0.02 | 0 / 0 |
+| 100 | Unopened | 118.0 / 136.2 | 119.1 / 160.2 | 1.05 / 1.07 | 9.53 / 16.56 |
+| 100 | Open | 49.9 / 58.3 | 49.8 / 57.8 | 0.19 / 0.20 | 0.16 / 0.16 |
+| 1,000 | Unopened | 2,104.8 / 2,105.8 | 2,104.6 / 2,159.6 | 10.12 / 10.09 | 10.00 / 6.72 |
+| 1,000 | Open | 1,187.3 / 1,190.4 | 1,184.0 / 1,194.1 | −0.46 / −0.41 | 0 / 0 |
+
+Two warmups and nine samples at 1 and 100; one warmup and three samples at
+1,000. At these counts p95 is the observed maximum. Peak RSS can miss a spike
+within one synchronous turn; the heap delta is net of temporary data released.
+The benchmark checks every buffer and disk file and undoes the entire batch
+from one visitor. At 1,000 unopened files the question preceded per-file I/O
+(p95 **10.6 / 8.0 ms** direct / gen). A separate cold direct sample spent
+35 ms in the synchronous linked transaction out of 2.16 s after consent.
+Most elapsed time was in staging and checking the visits.
+
+The SSH test transport runs the real Python helper locally, starting a
+subprocess for each request; there is no network latency. One direct-mode
+sample per size, fresh process, 13–15 UTF-8 bytes per file, all previously
+unopened. Every edited buffer was dirty and no write request was sent.
+
+| SSH files | Finish → question | Yes → publication | Retained Node heap Δ | Sampled peak Node RSS Δ |
+|---:|---:|---:|---:|---:|
+| 100 | 9.540 s | 28.511 s | +2.21 MiB | +1.09 MiB |
+| 1,000 | 0.005 s | 382.966 s | +1.18 MiB | +111.85 MiB |
+
+Memory is relative to the draft immediately before finish; it excludes helper
+processes and is not a per-file footprint. Large SSH batches take minutes
+even without network latency. Above 100 unopened files Edwin asks *before*
+per-file verification; declining at that point starts no visits or file reads.
 
 To reproduce, archive `f3be3b6137` into `$BASE`, choose an available `$CPU`,
 and run from this checkout:
@@ -2437,9 +2460,12 @@ and run from this checkout:
 for m in direct gen; do
   GREP_BENCH_WARMUP=16 GREP_BENCH_SAMPLES=81 taskset -c "$CPU" node \
     --random-seed=1 --no-concurrent-recompilation test/editable-grep-pair.mts "$m" "$BASE"
-  for workload in project-report edits; do
-    GREP_BENCH_WARMUP=5 GREP_BENCH_SAMPLES=21 taskset -c "$CPU" node \
-      --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts "$m" "$workload"
+  GREP_BENCH_WARMUP=5 GREP_BENCH_SAMPLES=21 taskset -c "$CPU" node \
+    --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts "$m" project-report
+  for files in 1 100 1000; do
+    w=2; n=9; if [ "$files" = 1000 ]; then w=1; n=3; fi
+    GREP_BENCH_FILES=$files GREP_BENCH_WARMUP=$w GREP_BENCH_SAMPLES=$n taskset -c "$CPU" node \
+      --expose-gc --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts "$m" edits
   done
 done
 ```
