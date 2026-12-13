@@ -12,6 +12,72 @@
 (define (%backtrace-frame)
   (or (%number-at-line-start) (user-error "Point is not on a stack frame")))
 
+;; Layout consumes only bounded copies. A child or continuation is a read of
+;; this invocation's page, not a way to select a frame, restart or evaluation.
+(define (%debug-local-lines handle separator assignment)
+  (let* ((page (debugger-page handle))
+         (parts (vector-map
+                 (lambda (row)
+                   (let* ((fields (vector-ref row 0)) (name (vector-ref fields 0)) (value (vector-ref fields 1)))
+                     (if value (string-append name assignment value) name)))
+                 (vector-ref page 0))))
+    (let ((text (string-join (vector->list parts) separator)))
+      (cond ((> (string-length text) 4000) (string-append (substring text 0 4000) "…"))
+            ((vector-ref page 1) (string-append text " …"))
+            (else text)))))
+
+(define (%debug-frame-lines style handle)
+  (let ((local? (string=? style "local")))
+    (vector-map
+     (lambda (row)
+       (let* ((f (vector-ref row 0)) (n (vector-ref f 0)) (file (vector-ref f 2))
+              (line (vector-ref f 3)) (col (vector-ref f 4))
+              (prefix (format "~a:" n)))
+         (if (and local? (vector-ref f 5))
+             (format "  ~a  ~a:~a:~a" prefix (or file "<input>") (or line 1) (or col 0))
+             (let ((args (%debug-local-lines (vector-ref row 1) " " "=")))
+               (format "  ~a(~a~a)~a"
+                       (if local? (string-append prefix "  ")
+                           (string-append prefix (make-string (max 0 (- 4 (string-length prefix))) #\space)))
+                       (vector-ref f 1) (if (string=? args "") "" (string-append " " args))
+                       (if file (string-append (format " at ~a:~a" file line)
+                                               (if (and (not local?) col) (format ":~a" col) "")) ""))))))
+     (vector-ref (debugger-page handle) 0))))
+
+(define (%debug-local-header error reason)
+  (format "~a\n\nRET locals, e evaluate, v inspect, s step, n over, o out, c continue, q abort, [/] frame pages\n\n"
+          (if error (string-append "Debugger entered: " error) (string-append "Stopped: " reason))))
+
+(define (%debug-daemon-header kind condition report id name type client continuable? restarts frames?)
+  (let ((step? (string=? kind "step")) (saved? (string=? kind "saved")))
+    (string-append
+     (format "Debugger ~a: ~a\n~a\n\nThread ~a (~a, ~a~a) ~a~a.\n\n"
+             (if step? "stopped" "entered") condition report id name type
+             (if client (string-append ", for " client) "") (if saved? "has ended" "is suspended")
+             (if continuable? "; the condition is continuable (c)" ""))
+     (if (zero? (vector-length restarts)) ""
+         (string-append "Restarts:\n" (string-join
+          (vector->list (vector-map (lambda (r) (apply format "  ~a: [~a] ~a" (vector->list r))) restarts)) "\n") "\n\n"))
+     "Backtrace (innermost first; RET locals, e eval, v inspect, [/] frame pages, "
+     (cond (step? "s/n/o step, c continue, q abort") (saved? "q dismiss") (else "r restart, c continue, q abort"))
+     "):\n" (if frames? "" "  (no Scheme frames)\n"))))
+
+(define (%debug-prompt action)
+  (cond ((string=? action "eval") "Eval in frame: ")
+        ((string=? action "inspect") "Inspect local: ")
+        ((string=? action "restart") "Restart number: ")
+        (else (user-error "Unknown debugger action"))))
+
+(define (%scheme-help-text signature body file line)
+  (string-append signature "\n\n" (or body "Not documented.") "\n"
+                 (if file (format "\n~a:~a\n" file line) "")))
+
+;; Named dispatch binds the displayed stop before command lookup, like step.
+(define-command (debugger-next-page) "Next page of stack frames." (interactive) (:where 'server)
+  (user-error "Select a displayed debugger stop"))
+(define-command (debugger-previous-page) "Previous page of stack frames." (interactive) (:where 'server)
+  (user-error "Select a displayed debugger stop"))
+
 (define-derived-mode backtrace-mode special-mode "Backtrace"
   "Inspect Scheme call frames, resume or abort the evaluation.")
 (define-key backtrace-mode-map (kbd "RET") 'debugger-show-locals)
@@ -23,6 +89,8 @@
 (define-key backtrace-mode-map (kbd "s") 'debugger-step-into)
 (define-key backtrace-mode-map (kbd "n") 'debugger-step-over)
 (define-key backtrace-mode-map (kbd "o") 'debugger-step-out)
+(define-key backtrace-mode-map (kbd "]") 'debugger-next-page)
+(define-key backtrace-mode-map (kbd "[") 'debugger-previous-page)
 
 ;; Evil state maps precede major mode maps; otherwise Special's RET and q win.
 (unless (memq 'backtrace-mode evil-motion-state-modes)
@@ -30,6 +98,7 @@
 (evil-define-key 'motion 'backtrace-mode
   "RET" 'debugger-show-locals "e" 'debugger-eval-in-frame "v" 'debugger-inspect-local
   "r" 'debugger-restart "c" 'debugger-continue-command "q" 'debugger-abort-command
+  "]" 'debugger-next-page "[" 'debugger-previous-page
   "s" 'debugger-step-into "n" 'debugger-step-over "o" 'debugger-step-out)
 
 (define-command (debugger-show-locals)
@@ -134,10 +203,18 @@
   (interactive) (:where 'server)
   (%inspect-prev))
 
+(define (%local-threads-report status)
+  (let ((busy (vector-ref status 4)))
+    (string-append
+     (format "Local Scheme evaluator: ~a\nWorker pool: ~a/~a workers, ~a jobs queued\n"
+             (vector-ref status 0) (vector-ref status 1) (vector-ref status 2) (vector-ref status 3))
+     (if (zero? (vector-length busy)) ""
+         (format "Busy worker slots: ~a\n" (string-join (map number->string (vector->list busy)) ", "))))))
+
 (define-command (list-threads)
   "Show evaluator and worker status in *Threads*; in edwind, list the shared image's threads."
   (interactive) (:where 'server)
-  (%show-special "*Threads*" (%threads-text)))
+  (%show-special "*Threads*" (if (bound? '%threads-text) (%threads-text) (%local-threads-report (%local-thread-status)))))
 
 (define-command (list-clients)
   "Show every connected client in *Clients* (R4.50)."

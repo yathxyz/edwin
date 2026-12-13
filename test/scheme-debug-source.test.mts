@@ -189,3 +189,65 @@ for (const mode of ['direct', 'gen'] as const) test(`attached source visits use 
   assert.equal(frame.sel.buffer, shipped.trace);
   dev.interrupt(); assert.equal((await shipped.done).quit, true);
 });
+
+for (const mode of ['direct', 'gen'] as const) test(`debugger pages are bounded reads for one checked layout (${mode})`, () => {
+  const { L, EdSchemeDev: dev } = freshFrame(mode), S = L.S;
+  const page = (key: unknown) => L.call('debugger-page', [key]);
+  let generated = 0, current = true, retained: unknown;
+  function* rows() {
+    for (let i = 0; i < 1_000_000; i++) {
+      generated++;
+      yield { fields: [i, 'multi\nline' + 'x'.repeat(300)], children: rows };
+    }
+  }
+  const check = () => { if (!current) throw Error('stop retired'); };
+  dev.withDebugPage(rows(), (key: object) => {
+    assert.throws(() => page(Object.create(Object.getPrototypeOf(key))), /Invalid/);
+    const previous = S.switchTo(new S.ThreadState('different owner'));
+    try { assert.throws(() => page(key), /another layout/); } finally { S.switchTo(previous); }
+    let [first, next] = page(key);
+    assert.equal(first.length, 32);
+    assert.equal(generated, 33);
+    assert.equal(first[31][0][0], 31);
+    assert.equal(first[0][0][1].length, 256);
+    assert.doesNotMatch(first[0][0][1], /\n/);
+    assert.throws(() => page(key), /Invalid/);
+    const [second] = page(next);
+    assert.equal(second[0][0][0], 32);
+    assert.equal(generated, 65);
+    for (let depth = 1; depth <= 8; ++depth) [first, next] = page(first[0][1]);
+    assert.equal(first[0][1], false);
+    retained = next;
+    current = false;
+    assert.throws(() => page(next), /retired/);
+    current = true;
+  }, check);
+  assert.throws(() => page(retained), /No active/);
+  dev.withDebugPage(rows(), () => assert.throws(() => page(retained), /Invalid/), check);
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`preview pages never call getters, proxy traps, record printers or object hooks (${mode})`, () => {
+  const { L, EdSchemeDev: dev } = freshFrame(mode), S = L.S;
+  let calls = 0;
+  const trap = () => { ++calls; throw Error('preview executed inspected code'); };
+  const proxy = new Proxy({}, { get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap, ownKeys: trap });
+  const parts = (x: unknown) => Array.from(S.debugParts(x));
+  assert.equal(S.debugText(proxy, 64), '#<object>');
+  assert.deepEqual(parts(proxy), []);
+  assert.deepEqual(parts({ get __inspect() { return trap(); } }), []);
+  assert.match(S.liveErrorMessage(new S.Raise(proxy, false)), /Uncaught exception: #<object>/);
+  assert.throws(() => dev.debugLines(proxy, 1), /Invalid/);
+  const vector = L.call('vector', [proxy]);
+  Object.defineProperty(vector, '0', { get: trap });
+  assert.equal(S.debugText(vector, 64), '#(#<object>)');
+  assert.throws(() => dev.debugLines(vector, 1), /Invalid/);
+  const pair = S.cons(proxy, false); pair.cdr = pair;
+  assert.match(S.debugText(pair, 64), /#<cycle>/);
+  const rec = S.evalString(`(begin (define preview-calls 0)
+    (define-record-type (sample :printer (lambda args (set! preview-calls (+ 1 preview-calls))))
+      (make-sample v) sample? (v sample-v)) (make-sample 17))`);
+  assert.equal(S.debugText(rec, 64), '#<record sample>');
+  assert.deepEqual(Array.from(parts(rec)[0] as unknown[]), ['v', 17]);
+  assert.equal(S.evalString('preview-calls'), 0);
+  assert.equal(calls, 0);
+});

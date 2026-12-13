@@ -10,6 +10,8 @@
   or replaced source instead of jumping to a buffer of the same name.
   Command-line debugger clients also need their own display receipt; a
   thread number no longer grants control over a paused evaluation.
+- `[` and `]` page through long Scheme backtraces. Their layout and prompt
+  wording can be customized without giving the layout control of the stop.
 
 ## 0.12.2
 

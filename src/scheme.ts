@@ -61,7 +61,12 @@ interface SchHooks {
 
 /* ---------- data ---------- */
 interface Sym extends SchemeSym {}
-class Sym { constructor(name: string) { this.name = name; } toString() { return this.name; } }
+class Sym {
+  static #symbols = new WeakSet<object>();
+  static has(x: object) { return Sym.#symbols.has(x); }
+  constructor(name: string) { this.name = name; Sym.#symbols.add(this); }
+  toString() { return this.name; }
+}
 interface Alias { sym: SchId; scope: Scope | null; id: number; name: string; binding: SchLookup | null; top?: Box | SchMacro }
 class Alias {
   constructor(sym: SchId, scope: Scope | null, id: number) {
@@ -70,9 +75,9 @@ class Alias {
   }
 }
 interface Pair extends SchemePair {}
-class Pair { constructor(car: SchemeValue, cdr: SchemeValue) { this.car = car; this.cdr = cdr; } }
+class Pair { #pair() {} static has(x: object) { return #pair in x; } constructor(car: SchemeValue, cdr: SchemeValue) { this.car = car; this.cdr = cdr; } }
 interface Char extends SchemeChar {}
-class Char { constructor(code: number) { this.code = code; } }
+class Char { #char() {} static has(x: object) { return #char in x; } constructor(code: number) { this.code = code; } }
 class Nil { toString() { return '()'; } }
 class Unspecified { toString() { return '#<unspecified>'; } }
 class Eof { toString() { return '#<eof>'; } }
@@ -91,6 +96,29 @@ class Box { constructor(name: string, value: SchemeValue) { this.name = name; th
 /* LOC: where the tail call is (by default the call site in progress), for the shadow stack. */
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
+// Only inspect known allocations. Even getOwnPropertyDescriptor can run a trap on a foreign Proxy.
+const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string | null>();
+function allocatedVector(xs: SchemeValue[]) { debugVectors.add(xs); return xs; }
+function debugVector(x: unknown): x is SchemeValue[] { return debugVectors.has(x as SchemeValue[]); }
+const opaque = Object.freeze(Object.create(null));
+function dataSlot(x: object, key: PropertyKey): SchemeValue {
+  const d = Object.getOwnPropertyDescriptor(x, key);
+  return d && 'value' in d ? d.value : opaque;
+}
+// Only Scheme constructors register records. An embedder can construct a Record
+// with a proxy for its field array; its parts must not be used by a preview.
+const debugRecordTypes = new WeakMap<SchemeRecordType, string[]>();
+const debugRecords = new WeakMap<object, { labels: string[]; fields: SchemeValue[]; name: string }>();
+function schemeRecord(type: RecordType, fields: SchemeValue[]) {
+  const record = new Record(type, fields), name = dataSlot(type, 'name');
+  debugRecords.set(record, { labels: debugRecordTypes.get(type)!, fields, name: typeof name === 'string' ? name : '' });
+  return record;
+}
+function debugProcName(x: unknown): string {
+  if (typeof x !== 'function') return 'anonymous';
+  const n = debugNames.get(x), label = n === null ? dataSlot(x, 'procName') : n;
+  return typeof label === 'string' && label ? label.slice(0, 128) : 'anonymous';
+}
 /* Plain cooperative code can gain a stepper while a nested call is stopped. Preserve the
    tail site's lexical environment on the transfer, without keeping the frame after it. */
 class LiveTailCall {
@@ -297,11 +325,11 @@ function liveErrorMessage(error: unknown): string {
   const limit = 512;
   const clip = (s: string) => s.length <= limit ? s : s.slice(0, limit - 1) + '…';
   try {
-    if (error instanceof Raise) return 'Uncaught exception: ' + writePreview(error.obj, limit - 20);
+    if (error instanceof Raise) return 'Uncaught exception: ' + debugText(error.obj, limit - 20);
     if (error instanceof SchemeError) {
       let message = clip(error.message);
       if (error.kind === 'error') for (let i = 0; i < error.irritants.length && message.length < limit; i++)
-        message += ' ' + writePreview(error.irritants[i], limit - message.length - 1);
+        message += ' ' + debugText(error.irritants[i], limit - message.length - 1);
       return message;
     }
     if (error instanceof Escape) return 'Escape procedure called outside its extent';
@@ -567,7 +595,7 @@ function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase
     if (c === '#') {
       const d = src[i + 1];
       if (d === undefined) eof();
-      if (d === '(') { i++; return arr(readList(')')); }
+      if (d === '(') { i++; return allocatedVector(arr(readList(')'))); }
       if (d === '\\') return readChar();
       if (d === 't' || d === 'f') { let j = i + 1; while (j < src.length && !DELIM.test(src[j])) j++; const tok = src.slice(i + 1, j); i = j; if (tok === 't' || tok === 'true') return true; if (tok === 'f' || tok === 'false') return false; throw new SchemeError('read-error', 'Bad # syntax: #' + tok); }
       if (d === ':') { i += 2; let j = i; while (j < src.length && !DELIM.test(src[j])) j++; const name = src.slice(i, j); i = j; return intern(':' + name); }
@@ -814,6 +842,54 @@ function writePreview(x: SchemeValue, limit = 240): string {
   return truncated ? out.slice(0, limit - 1) + '…' : out;
 }
 const PREVIEW_BIGINT_LIMIT = 10n ** 128n;
+
+/* Shallow data children for debugger pages. No user printer, __inspect, property lookup
+   on a foreign value, or user iterator. The explicit inspector is a separate operation. */
+function* debugParts(x: SchemeValue): Generator<[string, SchemeValue]> {
+  if (x === null || typeof x !== 'object') return;
+  if (Pair.has(x)) { yield ['car', dataSlot(x, 'car')]; yield ['cdr', dataSlot(x, 'cdr')]; }
+  else if (debugVector(x)) {
+    for (let i = 0; i < x.length; ++i) yield [String(i), dataSlot(x, i)];
+  } else if (debugRecords.has(x)) {
+    const { labels, fields } = debugRecords.get(x)!;
+    for (let i = 0; i < labels.length; ++i) {
+      const label = dataSlot(labels, i);
+      if (typeof label === 'string') yield [label, dataSlot(fields, i)];
+    }
+  } else {
+    let entries: MapIterator<[SchemeValue, SchemeValue]>;
+    try { entries = Map.prototype.entries.call(x); } catch { return; } // intrinsic brand check
+    for (const [k, v] of entries) yield [debugText(k, 64), v];
+  }
+}
+function debugText(value: SchemeValue, limit: number): string {
+  // Copy only a bounded prefix into trusted printer data. Never print the foreign object itself.
+  let left = Math.min(256, limit);
+  const copies = new Map<object, SchemeValue>();
+  function copy(x: SchemeValue, depth: number): SchemeValue {
+    if (--left < 0 || depth > 8) return intern('…');
+    if (typeof x === 'function') return opaque;
+    if (x === null || typeof x !== 'object' || x === NIL || x === UNSPEC || x === EOF) return x;
+    if (Sym.has(x)) { const n = dataSlot(x, 'name'); return typeof n === 'string' ? new Sym(n.slice(0, limit)) : opaque; }
+    if (Char.has(x)) { const c = dataSlot(x, 'code'); return typeof c === 'number' ? new Char(c) : opaque; }
+    if (copies.has(x)) return copies.get(x)!;
+    if (Pair.has(x)) {
+      const pair = new Pair(false, false); copies.set(x, pair);
+      pair.car = copy(dataSlot(x, 'car'), depth + 1); pair.cdr = copy(dataSlot(x, 'cdr'), depth + 1); return pair;
+    }
+    if (debugVector(x)) {
+      const xs: SchemeValue[] = []; copies.set(x, xs);
+      for (let i = 0; i < x.length && left > 0; i++) xs.push(copy(dataSlot(x, i), depth + 1));
+      if (xs.length < x.length) xs.push(intern('…'));
+      return xs;
+    }
+    return opaque;
+  }
+  if (typeof value === 'function') return `#<procedure ${debugProcName(value)}>`.slice(0, limit);
+  const record = value && typeof value === 'object' && debugRecords.get(value);
+  if (record) return `#<record ${record.name.slice(0, limit)}>`.slice(0, limit);
+  return writePreview(copy(value, 0), limit);
+}
 
 /* ---------- equality ---------- */
 function eqv(a: SchemeValue, b: SchemeValue) { return a === b || (a instanceof Char && b instanceof Char && a.code === b.code) || (typeof a === 'number' && typeof b === 'number' && (a === b || (a !== a && b !== b))); }
@@ -1093,7 +1169,7 @@ const baseName = <T extends SchemeValue>(id: T): Exclude<T, Alias> | Sym => id i
 function strip(x: SchemeValue): SchemeValue {
   if (x instanceof Alias) return strip(x.sym);
   if (x instanceof Pair) { const out: SchemeValue[] = []; let c: SchemeValue = x; while (c instanceof Pair) { out.push(strip(c.car)); c = c.cdr; } return listOf(out, strip(c)); }
-  if (Array.isArray(x)) return x.map(strip);
+  if (Array.isArray(x)) return allocatedVector(Array.from(x, strip));
   return x;
 }
 function isId(x: SchemeValue): x is SchId { return x instanceof Sym || x instanceof Alias; }
@@ -1333,6 +1409,7 @@ function compiledRecord(x: Pair, name: string, fields: string[]) {
   const recipe = livePass?.recipe, prev = livePass?.replay ? recipe?.types?.get(x) : undefined;
   if (prev) return prev;
   const type = new RecordType(name, fields); type.src = strip(x);
+  debugRecordTypes.set(type, fields);
   if (recipe) (recipe.types ??= new WeakMap()).set(x, type);
   return type;
 }
@@ -1526,6 +1603,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       const f = function (args: SchemeValue[]) { const t = sp; const frame = enterFrame(f, args); const r: SchemeValue = run.d ? run(frame) : driveSync(run(frame)); sp = t; return r; };
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
       f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc; f.gbody = run;
+      debugNames.set(f, null);
       return f;
     };
   }
@@ -1575,6 +1653,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
     } as SchClosure;
     f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
     f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc;
+    debugNames.set(f, null);
     return f;
   };
 }
@@ -1933,8 +2012,8 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       if (ctorSpec instanceof Pair) {
         const ctorName = ctorSpec.car, ctorFields = arr(ctorSpec.cdr).map(baseName);
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
-        defs.push([ctorName, K(tag(named(arity(args => { const r = new Record(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
-      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => new Record(rt, args.slice()), baseName(ctorSpec).name)))]);
+        defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
+      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
       defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
@@ -2911,8 +2990,8 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       if (ctorSpec instanceof Pair) {
         const ctorName = ctorSpec.car, ctorFields = arr(ctorSpec.cdr).map(baseName);
         const idx = ctorFields.map(f => fieldNames.indexOf(f as Sym));
-        defs.push([ctorName, K(tag(named(arity(args => { const r = new Record(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
-      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => new Record(rt, args.slice()), baseName(ctorSpec).name)))]);
+        defs.push([ctorName, K(tag(named(arity(args => { const r = schemeRecord(rt, new Array(fieldNames.length).fill(false)); idx.forEach((k, i) => { r.fields[k] = args[i]; }); return r; }, idx.length), baseName(ctorName as SchId).name)))]);
+      } else if (isId(ctorSpec)) defs.push([ctorSpec, K(tag(named(args => schemeRecord(rt, [...args]), baseName(ctorSpec).name)))]);
       defs.push([predName, K(tag(named(arity(args => args[0] instanceof Record && args[0].type === rt, 1), baseName(predName as SchId).name)))]);
       fields.forEach((f, k) => {
         if (f[1]) defs.push([f[1], K(tag(named(arity(args => { if (!(args[0] instanceof Record) || args[0].type !== rt) throw typeErr(rt.name, args[0], baseName(f[1] as SchId).name); return args[0].fields[k]; }, 1), baseName(f[1] as SchId).name)))]);
@@ -3074,6 +3153,7 @@ interface SchDefOpts { args?: string; doc?: string; interactive?: SchemeProcedur
 interface SchV8ErrorConstructor extends ErrorConstructor { captureStackTrace(o: object, f?: Function): void }
 function def<F extends SchemeProcedure>(name: string, fn: F, opts?: SchDefOpts): F {
   fn.procName = name;
+  debugNames.set(fn, name);
   if (opts) { if (opts.doc) fn.doc = opts.doc; if (opts.args) fn.params = opts.args; if (opts.interactive !== undefined) fn.interactive = opts.interactive; }
   /* The server image records each primitive's definer (file:line) for the registry (R4.48); frames skip the
      stack capture. The caller of def (D, CMD, pred, a loop) is the first frame after def itself. */
@@ -3584,8 +3664,8 @@ D('number->padded-string', 'n width', 'N padded with zeros to WIDTH.', ([n, w]) 
 
 /* vectors */
 pred('vector?', x => Array.isArray(x));
-D('vector', '. xs', 'A vector of the arguments.', a => a.slice());
-D('make-vector', 'n [fill]', 'A vector of N copies of FILL.', ([n, f]) => new Array<SchemeValue>(int(n, 'make-vector')).fill(opt(f, false)));
+D('vector', '. xs', 'A vector of the arguments.', a => allocatedVector([...a]));
+D('make-vector', 'n [fill]', 'A vector of N copies of FILL.', ([n, f]) => allocatedVector(new Array<SchemeValue>(int(n, 'make-vector')).fill(opt(f, false))));
 D('vector-length', 'v', 'Number of elements.', ([v]) => vec(v, 'vector-length').length);
 D('vector-ref', 'v k', 'Element K.', ([v, k]) => { vec(v, 'vector-ref'); int(k, 'vector-ref'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-ref: index ${k} out of range`); return (v as SchemeValue[])[k as number]; });
 D('vector-set!', 'v k x', 'Set element K.', ([v, k, x]) => { vec(v, 'vector-set!'); int(k, 'vector-set!'); if ((k as number) < 0 || (k as number) >= (v as SchemeValue[]).length) throw new SchemeError('range-error', `vector-set!: index ${k} out of range`); (v as SchemeValue[])[k as number] = x; return UNSPEC; });
@@ -3599,14 +3679,14 @@ D('vector->string', 'v [start end]', 'The characters between START and END as a 
   let out = ''; for (let i = start; i < end; i++) out += cs(xs[i]);
   return out;
 });
-D('list->vector', 'list', 'The elements as a vector.', ([l]) => arr(l));
+D('list->vector', 'list', 'The elements as a vector.', ([l]) => allocatedVector(arr(l)));
 function shortestVector(vs: SchemeValue[], who: string) {
   if (!vs.length) throw err(who + ': needs at least one vector');
   let n = Infinity; for (const v of vs) n = Math.min(n, vec(v, who).length);
   return n;
 }
 const vectorRow = (vs: SchemeValue[], i: number) => vs.map(v => (v as SchemeValue[])[i]);
-D('vector-map', 'f v . vectors', 'Vector of F applied to corresponding elements.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, vectorRow(vs, i)); return out; });
+D('vector-map', 'f v . vectors', 'Vector of F applied to corresponding elements.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = callProc(f, vectorRow(vs, i)); return allocatedVector(out); });
 D('vector-for-each', 'f v . vectors', 'Apply F to corresponding elements for effect.', ([f, ...vs]) => { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) callProc(f, vectorRow(vs, i)); return UNSPEC; });
 D('vector-fill!', 'v x [start end]', 'Set elements between START and END to X.', ([v, x, a, b]) => {
   const xs = vec(v, 'vector-fill!'), start = seqStart(a, xs.length, 'vector-fill!');
@@ -4132,7 +4212,7 @@ G('count', function* ([p, l]) { let n = 0; for (const x of arr(l)) if ((yield* a
 G('take-while', function* ([p, l]) { const out: SchemeValue[] = []; for (const x of arr(l)) { if ((yield* applyG(p, [x])) === false) break; out.push(x); } return listOf(out); });
 G('drop-while', function* ([p, l]) { let c = l; while (c instanceof Pair && (yield* applyG(p, [c.car])) !== false) c = c.cdr; return c; });
 G('apply', function* ([f, ...a]) { return new TailCall(f, a.length ? a.slice(0, -1).concat(arr(a[a.length - 1])) : []); });
-G('vector-map', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, vectorRow(vs, i)); return out; });
+G('vector-map', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-map'), out = new Array(n); for (let i = 0; i < n; i++) out[i] = yield* applyG(f, vectorRow(vs, i)); return allocatedVector(out); });
 G('vector-for-each', function* ([f, ...vs]) { const n = shortestVector(vs, 'vector-for-each'); for (let i = 0; i < n; i++) yield* applyG(f, vectorRow(vs, i)); return UNSPEC; });
 G('string-for-each', function* ([f, ...ss]) { for (const row of stringRows(ss, 'string-for-each')) yield* applyG(f, row); return UNSPEC; });
 G('string-map', function* ([f, ...ss]) { let out = ''; for (const row of stringRows(ss, 'string-map')) out += mappedText(yield* applyG(f, row)); return out; });
@@ -4278,6 +4358,7 @@ const Scheme = {
   Sym, Alias, Pair, Char, Nil, Param, Record, RecordType, Values, Box, SchemeError, Raise, Escape, TailCall, Unspecified,
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
+  debugText, debugProcName, debugParts, debugVector,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)

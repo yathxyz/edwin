@@ -651,6 +651,99 @@ test('named debugger actions ignore image redefinitions and a late prompt cannot
   }
 });
 
+test('daemon layout only sees its client and current page; its text cannot select or consume a stop', async () => {
+  const a = await client({ kind: 'frame' }), b = await client({ kind: 'frame' }), op = await client();
+  try {
+    const br = b.newRid();
+    b.send({ t: 'call', rid: br, form: '(begin (break) 22)', evaluation: {} });
+    const bv = await stopped(b, br), bc = await receipt(b, bv.buf);
+    await value(op, `(begin
+      (define original-daemon-frame-lines %debug-frame-lines)
+      (define original-daemon-prompt %debug-prompt)
+      (set! %debug-prompt (lambda (action) (guard (e (else "Custom frame query: ")) (debugger-continue))))
+      (define retained-daemon-page #f)
+      (define daemon-layout-state #f)
+      (set! %debug-frame-lines
+        (lambda (style page)
+          (set! daemon-layout-state
+            (list (debugger-sessions)
+                  (get-buffer ${JSON.stringify(bv.buf.slice(5))})
+                  (guard (e (else 'refused-abort)) (debugger-abort))
+                  (guard (e (else 'refused-continue)) (debugger-continue))
+                  (guard (e (else 'refused-step)) (debugger-step-mode 'into))
+                  (if retained-daemon-page
+                    (guard (e (else 'stale)) (debugger-page retained-daemon-page))
+                    'first)))
+          (set! retained-daemon-page page)
+          (let ((lines (original-daemon-frame-lines style page)))
+            (vector-set! lines 0 "  999: fabricated frame")
+            lines))))`);
+    const ar = a.newRid();
+    a.send({ t: 'call', rid: ar, form: '(let ((x 13)) (break) (break) x)', evaluation: {} });
+    const av = await stopped(a, ar), shown = await display(a, av.buf);
+    const aId = (await a.call('debugger-state')).value.current;
+    assert.equal(await value(op, 'daemon-layout-state'), `((${aId}) #f refused-abort refused-continue refused-step first)`);
+    assert.equal(await value(b, "(guard (e (else 'stale)) (debugger-page retained-daemon-page))"), 'stale');
+    assert.match((await a.open(av.buf)).text!, /999: fabricated frame/);
+    const ac = debugCtx(shown.debugger, shown.point + 1);
+    assert.match((await a.call('debugger-show-locals', [], ac, av.buf)).msg, /x = 13/);
+    const ask = a.newRid();
+    a.send({ t: 'call', rid: ask, cmd: 'debugger-eval-in-frame', buf: av.buf, ctx: ac });
+    assert.equal((await a.next(m => m.rid === ask && ['ask', 'result', 'error'].includes(m.t))).prompt, 'Custom frame query: ');
+    a.send({ t: 'answer', rid: ask, value: 'x' });
+    assert.equal((await result(a, ask)).value, '13');
+    assert.equal((await a.call('debugger-continue-command', [], ac, av.buf)).msg, 'Continued');
+    await stopped(a, ar);
+    const next = await display(a, av.buf), nc = debugCtx(next.debugger);
+    assert.equal(await value(op, 'daemon-layout-state'), `((${aId}) #f refused-abort refused-continue refused-step stale)`);
+
+    await value(op, `(set! %debug-frame-lines
+      (lambda (style page) (vector "forged\\nextra row")))`);
+    assert.equal((await a.call('debugger-show', [], nc, av.buf)).value.buf, av.buf);
+    const fallback = await display(a, av.buf), fc = debugCtx(fallback.debugger, 1);
+    assert.match((await a.open(av.buf)).text!, /layout unavailable/);
+    assert.match(report(await a.call('debugger-show-locals', [], fc, av.buf)), /stack frame/i);
+    assert.match(report(await a.call('debugger-continue-command', [], nc, av.buf)), /stop receipt/i);
+    assert.equal((await a.call('debugger-continue-command', [], fc, av.buf)).msg, 'Continued');
+    assert.equal((await result(a, ar)).value, '13');
+    assert.equal((await b.call('debugger-continue-command', [], bc, bv.buf)).msg, 'Continued');
+    assert.equal((await result(b, br)).value, '22');
+  } finally {
+    await op.form('(set! %debug-frame-lines original-daemon-frame-lines) (set! %debug-prompt original-daemon-prompt) (set! retained-daemon-page #f)');
+    a.close(); b.close(); op.close();
+  }
+});
+
+test('daemon backtrace pages cover the stack and actions use the displayed page’s absolute frame', async () => {
+  const f = await client({ kind: 'frame' });
+  try {
+    const rid = f.newRid();
+    f.send({ t: 'call', rid, form: '(define (daemon-deep n) (if (= n 0) (begin (break) 0) (+ 1 (daemon-deep (- n 1))))) (daemon-deep 96)', evaluation: {} });
+    const { buf } = await stopped(f, rid);
+    const { frames: total } = (await f.call('debugger-state')).value.sessions[0];
+    assert.ok(total > 96);
+    let view = await display(f, buf);
+    const first = debugCtx(view.debugger);
+    for (let start = 0; start < total; start += 32) {
+      const ctx = debugCtx(view.debugger, view.point + 1);
+      const { value: rows } = await f.call('debugger-frames', [], ctx, buf);
+      assert.deepEqual(rows.map((r: Msg) => r.index), Array.from({ length: Math.min(32, total - start) }, (_, i) => start + i));
+      if (start === 32) {
+        assert.match(report(await f.call('debugger-show-locals', [], { ...first, point: view.point + 1 }, buf)), /stop receipt/i);
+        assert.equal((await f.call('debugger-eval-in-frame', ['n'], ctx, buf)).value, rows[0].locals.n);
+      }
+      const next = await f.call('debugger-next-page', [], ctx, buf);
+      assert.equal(next.error, undefined);
+      if (start + 32 < total) view = await display(f, buf);
+      else assert.match(next.msg, /no more/i);
+    }
+    assert.equal((await f.call('debugger-previous-page', [], debugCtx(view.debugger), buf)).error, undefined);
+    const prior = await receipt(f, buf);
+    assert.equal((await f.call('debugger-continue-command', [], prior, buf)).msg, 'Continued');
+    assert.equal((await result(f, rid)).value, '96');
+  } finally { f.close(); }
+});
+
 test('a CLI can act only on its own displayed stop, and cannot replay a continue at the next pause', async () => {
   const a = await client(), b = await client();
   try {
@@ -702,14 +795,20 @@ test('a host evaluation without an RPC id publishes a usable debugger stop', asy
   const owner = [...server.clients].find(c => c.cid === f.cid);
   assert.ok(owner);
 
-  const live = server.evalForm(owner, '(let ((x 41)) (break) (+ x 1))', {}, undefined, {});
+  let getterCalls = 0;
+  const foreignProc = Object.defineProperty(() => false, 'procName', { get() { getterCalls++; return 'getter-name'; } });
+  server.L.S.gdef('daemon-foreign-debug-value', foreignProc);
+  const live = server.evalForm(owner, '(let ((x 41) (y daemon-foreign-debug-value)) (break) (+ x 1))', {}, undefined, {});
   const shown = await f.next(m => m.t === 'display' && m.buf.startsWith('name:*Backtrace '));
   assert.equal(typeof shown.debugger, 'object', 'a host evaluation without a request id still issues a receipt');
   const ctx = debugCtx(shown.debugger, shown.point + 1);
   const paused = await f.next(m => m.t === 'scheme-stop' && m.stopped && m.buf === shown.buf);
   assert.equal(paused.rid, undefined);
   assert.equal(ctx.debugStop.rid, paused.evaluation);
-  assert.match((await f.call('debugger-show-locals', [], ctx, paused.buf)).msg, /x = 41/);
+  const locals = (await f.call('debugger-show-locals', [], ctx, paused.buf)).msg;
+  assert.match(locals, /x = 41/);
+  assert.match(locals, /y = #<procedure anonymous>/);
+  assert.equal(getterCalls, 0, 'rendering a local must not read its custom procedure name');
   assert.equal((await f.call('debugger-continue', [], ctx, paused.buf)).value, true);
   assert.equal((await live).value, '42');
   const cleared = await f.next(m => m.t === 'scheme-stop' && !m.stopped);

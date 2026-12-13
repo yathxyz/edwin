@@ -32,6 +32,10 @@ interface SchemeApi {
   reader(src: string, opts: SchemeSourceOrigin): SchemeReader;
   readInput(src: string): SchemeInputStatus;
   writePreview(value: SchemeValue, limit?: number): string;
+  debugText(value: SchemeValue, limit: number): string;
+  debugProcName(value: SchemeValue): string;
+  debugParts(value: SchemeValue): Iterable<[string, SchemeValue]>;
+  debugVector(value: unknown): value is SchemeValue[];
   createStepper(mode?: SchemeStepMode): SchemeStepper;
   liveErrorMessage(error: unknown): string;
   withThreadDynamics<T>(source: SchemeThreadState, run: () => SchemeGen<T>): SchemeGen<T>;

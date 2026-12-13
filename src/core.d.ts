@@ -2308,7 +2308,11 @@ interface EdSchemeResult {
   debug?: () => void;
 }
 interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number; binding?: SchemeSourceBinding }
+interface EdDebugFact { fields: (string | number | boolean)[]; children?: () => Iterable<EdDebugFact> }
 interface EdSchemeDevelopment {
+  withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (handle: SchemeValue) => T, check: () => void): T;
+  debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
+  debugLines(value: SchemeValue, count: number): string[];
   evaluate(req: EdSchemeRequest): boolean;
   callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;

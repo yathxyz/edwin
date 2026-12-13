@@ -29,6 +29,12 @@ import type { Ed as Edwin, Lisp, Log, SchemeValue, Server } from './main.mts';
 
 /* The evaluator S of src (scheme.ts), outside this program's types like the rest of L. */
 type Scheme = Lisp['S'];
+interface EdDebugFact { fields: (string | number | boolean)[]; children?: () => Iterable<EdDebugFact> }
+interface DebugPages {
+  withDebugPage<T>(rows: Iterable<EdDebugFact>, render: (page: SchemeValue) => T, check: () => void): T;
+  debugLocal(name: string, value: SchemeValue, limit: number): EdDebugFact;
+  debugLines(value: SchemeValue, count: number): string[];
+}
 export type SourceLoc = SchemeLocation;
 function sourceFor(owner: Client, loc: SourceLoc | null) {
   return loc?.binding && loc.binding.owner !== owner.sourceOwner ? { ...loc, binding: undefined } : loc;
@@ -130,6 +136,8 @@ const inline = (s: string, n: number) => clip(s, n).replace(/[\r\n]/g, ' ');
 const viewId = (name: string) => 'name:' + name;
 const privateView = /^name:\*(?:Backtrace (?:error )?|Inspector )\d+\*$/;
 const backtraceView = (id: string | undefined): id is string => !!id?.startsWith('name:*Backtrace ') && privateView.test(id);
+const FRAME_PAGE = 32;
+const LAYOUT_THREAD = 'debugger-layout';
 const noReceipt = () => new ProtoError('bad_request', 'This action requires the current debugger stop receipt');
 const interactiveActions = [
   ['debugger-show-locals', 'locals'], ['debugger-eval-in-frame', 'eval'],
@@ -137,8 +145,9 @@ const interactiveActions = [
   ['debugger-continue-command', 'continue'],
   ['debugger-abort-command', 'abort'], ['debugger-step-into', 'into'],
   ['debugger-step-over', 'over'], ['debugger-step-out', 'out'],
+  ['debugger-next-page', 'next'], ['debugger-previous-page', 'previous'],
 ] as const;
-interface DebugView { sb: SBuf; ver: number; point: number; receipt: DebugStopReceipt }
+interface DebugView { sb: SBuf; ver: number; point: number; start: number; count: number; receipt: DebugStopReceipt }
 interface BoundView { s: Session; view: DebugView; check(): void }
 
 /* Debugger views are transient, not part of the daemon's saved image or buffer journals. */
@@ -205,25 +214,27 @@ class Session {
   }
   report(): string {
     if (this.pause) return `Stopped at ${clip(this.pause.loc?.file || '<input>', 512)}:${this.pause.loc?.line ?? '?'}`;
-    if (this.thread.evaluation) return this.S.liveErrorMessage(this.cond);
-    return this.dbg.Ed.errorText(this.cond);
+    return this.S.liveErrorMessage(this.cond);
   }
   conditionName(): string { const c = this.cond; return this.pause?.reason ?? (c instanceof this.S.SchemeError ? c.kind : c instanceof this.S.Raise ? 'raise' : 'error'); }
   frame(n: number): StackFrame { const f = this.frames[n]; if (!f) this.dbg.fail(`No stack frame ${n}`); return f; }
   /* The locals of frame N: [[name, value], ...] by parameter name (R4.35). */
-  locals(n: number): [string, SchemeValue][] {
-    const f = this.frame(n), out: [string, SchemeValue][] = [];
-    if (n === 0 && this.pause) return [...this.pause.locals];
-    const scope = f.scope ?? f.proc?.scope;
+  *locals(n: number, limit = Infinity): IterableIterator<[string, SchemeValue]> {
+    const f = this.frame(n);
+    if (n === 0 && this.pause) {
+      for (const local of this.pause.locals) { if (!limit--) break; yield local; }
+      return;
+    }
+    const scope = f.scope ?? (f.frame && f.proc && Object.getOwnPropertyDescriptor(f.proc, 'scope')?.value);
     let values = f.frame;
     const seen = new Set<string>();
     for (let s: FrameScope | null | undefined = scope; s && values; s = s.parent, values = values[0]) {
       for (const [sym, k] of s.names) if (typeof sym.name === 'string' && Object.hasOwn(values, k) && !seen.has(sym.name)) {
         seen.add(sym.name);
-        out.push([sym.name, values[k]]);
+        yield [sym.name, values[k]];
+        if (!--limit) return;
       }
     }
-    return out;
   }
   environment(n: number): SchemeValue | null {
     if (n === 0 && this.pause) return this.pause.environment;
@@ -231,31 +242,32 @@ class Session {
     const scope = f.scope ?? f.proc?.scope;
     return scope && f.frame ? new this.S.Environment(scope, f.frame) : null;
   }
-  render(): { text: string; point: number } {
-    const S = this.S, t = this.thread;
-    const out = [`${this.pause ? 'Debugger stopped' : 'Debugger entered'}: ${inline(this.conditionName(), 128)}`, clip(this.report(), 4096), ''];
-    out.push(`Thread ${t.id} (${inline(t.name, 128)}, ${t.kind}${t.client ? ', for ' + t.client.kind + ' ' + t.client.cid!.slice(0, 8) : ''}) ${this.active ? 'is suspended' : 'has ended'}${this.continuable ? '; the condition is continuable (c)' : ''}.`, '');
-    if (this.restarts.length) {
-      out.push('Restarts:');
-      this.restarts.forEach((r, i) => out.push(`  ${i}: [${inline(r.name ? r.name.name : 'anonymous', 80)}] ${inline(S.restartReport(r), 512)}`));
-      out.push('');
+  header(): SchemeValue[] {
+    const t = this.thread;
+    const restarts = this.restarts.slice(0, FRAME_PAGE).map((r, i) =>
+      [i, inline(r.name ? r.name.name : 'anonymous', 80), inline(this.S.restartReport(r), 512)]);
+    return [this.pause ? 'step' : this.active ? 'condition' : 'saved', inline(this.conditionName(), 128),
+      clip(this.report(), 4096), t.id, inline(t.name, 128), t.kind,
+      t.client ? `${t.client.kind} ${t.client.cid!.slice(0, 8)}` : false, this.continuable, restarts, !!this.frames.length];
+  }
+  *frameFacts(start: number): IterableIterator<EdDebugFact> {
+    for (let i = start; i < this.frames.length; i++) {
+      const { proc, loc } = this.frames[i];
+      yield { fields: [i, inline(this.S.debugProcName(proc), 80), loc ? inline(loc.file || '', 256) : false,
+        loc?.line ?? false, loc?.col ?? false, i === 0 && !!this.pause], children: () => this.localFacts(i, 40) };
     }
-    const controls = this.pause ? ', s/n/o step, c continue, q abort' : this.active ? ', r restart, c continue, q abort' : ', q dismiss';
-    out.push(`Backtrace (innermost first; RET locals, e eval, v inspect${controls}):`);
-    const header = out.join('\n') + '\n';
-    out.length = 0;
-    this.frames.forEach((f, i) => {
-      const nm = inline(f.proc?.procName || 'anonymous', 80);
-      const args = this.locals(i).map(([k, v]) => v === undefined ? inline(k, 64) : `${inline(k, 64)}=${inline(S.writePreview(v, 40), 40)}`);
-      const loc = f.loc ? ` at ${inline(f.loc.file || '', 256)}:${f.loc.line}${f.loc.col !== undefined ? ':' + f.loc.col : ''}` : '';
-      out.push(`  ${pad(i + ':', 4)}(${[nm, ...args].join(' ')})${loc}`);
-    });
-    if (!this.frames.length) out.push('  (no Scheme frames)');
-    return { text: header + out.join('\n') + '\n', point: this.frames.length ? header.length : 0 };
+  }
+  *localFacts(n: number, limit: number): IterableIterator<EdDebugFact> {
+    for (const [k, v] of this.locals(n)) {
+      if (limit === 40 && v === undefined) yield { fields: [inline(k, 64), false] };
+      else yield this.dbg.pages.debugLocal(limit === 40 ? inline(k, 64) : k, v === undefined ? false : v, limit);
+    }
   }
 }
 
 export class Debugger {
+  // host-node.cts loads scheme-dev in this process with vm.runInThisContext.
+  readonly pages = (globalThis as typeof globalThis & { EdSchemeDev: DebugPages }).EdSchemeDev;
   declare server: Server;
   declare S: Scheme;
   declare L: Lisp;
@@ -299,12 +311,7 @@ export class Debugger {
       void t.done.then(close, close).catch(e => this.log.error('debugger', { error: e.message }));
     }
     this.log.info('debugger', { thread: t.id, condition: s.conditionName(), frames: s.frames.length });
-    const { sb, point, ver } = await this.renderSession(s);
-    if (!this.viewIsCurrent(s, sb) || sb.ed.ver !== ver) return;
-    if (s.generation && pause && s.owner)
-      s.owner.send({ t: 'scheme-stop', evaluation: s.evaluation, rid: t.rid ?? undefined,
-        loc: sourceFor(s.owner, pause.loc), buf: sb.id, stop: s.generation, stopped: true });
-    this.displaySession(s, sb, point);
+    await this.showSession(s);
   }
   visitSource(owner: Client, loc: SourceLoc | null, frame?: CallCtx['editorFrame']): boolean {
     const source = sourceFor(owner, loc);
@@ -345,34 +352,61 @@ export class Debugger {
     this.savedViews.set(client, saved);
     return this.showSession(saved);
   }
-  private async renderSession(s: Session): Promise<{ sb: SBuf; point: number; ver: number }> {
-    const id = viewId(s.viewName);
+  private renderPolicy<T>(s: Session, check: () => void,
+      render: (call: (name: string, ...args: SchemeValue[]) => SchemeValue) => T): Promise<T | undefined> {
+    const { S, L, server: { threads: sched } } = this;
+    if (!s.owner) return Promise.resolve(undefined);
+    return sched.spawn(function* () {
+      check();
+      let output: T | undefined;
+      try { output = render((name, ...args) => S.driveSync(S.applyG(L.get(name), args))); }
+      catch { /* A broken layout must not consume the pause or create actionable rows. */ }
+      check();
+      return output;
+    }, { kind: 'command', name: LAYOUT_THREAD, client: s.owner, buffer: this.Ed.E.minibuf,
+      by: sched.byFor(s.owner), deadlineMs: 500, debugOnError: false }).done;
+  }
+  async showSession(s: Session, start = s.view?.start ?? 0, bound?: BoundView): Promise<SBuf> {
+    const id = viewId(s.viewName), B = this.server.buffers, previous = s.view;
     if (s.owner) this.viewOwners.set(id, s.owner);
-    const B = this.server.buffers;
-    const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode');
-    const { text, point } = s.render();
+    const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode'), before = sb.ed.ver;
+    const check = () => {
+      bound?.check();
+      if (s.owner?.closed || s.view !== previous || sb.ed.ver !== before || !this.viewIsCurrent(s, sb)) throw noReceipt();
+    };
+    check();
+    const facts = s.header(), dev = this.pages, size = Math.min(FRAME_PAGE, s.frames.length - start);
+    const layout = await this.renderPolicy(s, check, call => {
+      const header = call('%debug-daemon-header', ...facts);
+      if (typeof header !== 'string' || header.length > 32768 || !header.endsWith('\n') || /[\r\u2028\u2029]/.test(header)) this.fail('Invalid debugger header');
+      const lines = dev.withDebugPage(s.frameFacts(start), page => dev.debugLines(call('%debug-frame-lines', 'daemon', page), size), check);
+      return { header, lines };
+    });
+    check();
+    const count = layout?.lines.length ?? 0, point = count && layout ? layout.header.length : 0;
+    const text = layout ? layout.header + (count ? layout.lines.join('\n') + '\n' : '') : 'Debugger layout unavailable.\n';
     const replace = B.replaceText(sb, text, SERVER_BY, { plain: true }), ver = sb.ed.ver;
-    if (s.view && (s.view.sb !== sb || s.view.ver !== ver)) s.cancelCommands();
+    if (previous && (previous.sb !== sb || previous.ver !== ver || previous.start !== start || previous.count !== count)) s.cancelCommands();
     await replace;
-    if (sb.ed.ver === ver) { sb.savedText = text; sb.savedHash = null; }
-    return { sb, point, ver };
+    if (!this.viewIsCurrent(s, sb) || sb.ed.ver !== ver || s.view !== previous) return sb;
+    sb.savedText = text; sb.savedHash = null;
+    if (!previous && s.generation && s.pause && s.owner)
+      s.owner.send({ t: 'scheme-stop', evaluation: s.evaluation, rid: s.thread.rid ?? undefined,
+        loc: sourceFor(s.owner, s.pause.loc), buf: sb.id, stop: s.generation, stopped: true });
+    this.displaySession(s, sb, point, start, count);
+    return sb;
   }
   private viewIsCurrent(s: Session, sb: SBuf): boolean {
     if (this.server.buffers.byId.get(sb.id) !== sb) return false;
     return s.active ? this.sessions.get(s.thread.id) === s && s.thread.state === 'suspended' && (!s.pause || s.thread.suspend === s.pause)
       : s.owner !== null && this.savedViews.get(s.owner) === s;
   }
-  private displaySession(s: Session, sb: SBuf, point: number): void {
+  private displaySession(s: Session, sb: SBuf, point: number, start: number, count: number): void {
     if (!s.owner || s.owner.closed) return;
-    if (s.view?.sb !== sb || s.view.ver !== sb.ed.ver)
-      s.view = { sb, ver: sb.ed.ver, point, receipt: { rid: s.evaluation, stop: randomId(16) } };
+    if (s.view?.sb !== sb || s.view.ver !== sb.ed.ver || s.view.start !== start || s.view.count !== count)
+      s.view = { sb, ver: sb.ed.ver, point, start, count, receipt: { rid: s.evaluation, stop: randomId(16) } };
     const { receipt } = s.view;
     displayView(sb, s.owner, point, s.pause ? receipt : { ...receipt, kind: s.active ? 'condition' : 'saved' });
-  }
-  async showSession(s: Session): Promise<SBuf> {
-    const { sb, point, ver } = await this.renderSession(s);
-    if (this.viewIsCurrent(s, sb) && sb.ed.ver === ver) this.displaySession(s, sb, point);
-    return sb;
   }
   canAccessView(client: Client | null, id: string): boolean {
     if (id === viewId(INSPECTOR)) return client?.kind === 'cli';
@@ -520,18 +554,32 @@ export class Debugger {
     return t.done;
   }
 
-  runInteractive(client: Client, cmd: string, action: typeof interactiveActions[number][1] | 'restart',
-      args: unknown[], ctx: CallCtx, buf: string | undefined): CallResult | Promise<CallResult> {
-    const { s, view: { sb, point }, check } = this.bindView(client, buf, ctx);
+  async runInteractive(client: Client, cmd: string, action: typeof interactiveActions[number][1] | 'restart',
+      args: unknown[], ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
+    const bound = this.bindView(client, buf, ctx), { s, view: { sb, point, start, count }, check } = bound;
+    if (action === 'next' || action === 'previous') {
+      const page = start + (action === 'next' ? FRAME_PAGE : -FRAME_PAGE);
+      if (page < 0 || page >= s.frames.length) return { value: false, msg: 'No more stack frames' };
+      await this.showSession(s, page, bound);
+      return { value: true };
+    }
     const S = this.S, sched = this.server.threads, dbg = this;
     const rowAction = action === 'locals' || action === 'eval' || action === 'inspect' || action === 'source';
     const rope = sb.ed.rope, pos = Number.isSafeInteger(ctx.point) ? (ctx.point as number) - 1 : -1;
-    const row = rowAction && pos >= point && pos < rope.length ? rope.lineOf(pos) - rope.lineOf(point) : -1;
-    if (rowAction && !s.frames[row]) throw new ProtoError('bad_request', 'Point is not on a stack frame');
+    const line = rowAction && pos >= point && pos < rope.length ? rope.lineOf(pos) - rope.lineOf(point) : -1;
+    if (rowAction && (line < 0 || line >= count)) throw new ProtoError('bad_request', 'Point is not on a stack frame');
+    const row = start + line;
     let msg: string | undefined;
     if (action === 'locals') {
-      const locals = s.locals(row);
-      msg = locals.length ? locals.map(([k, v]) => `${k} = ${S.writePreview(v === undefined ? false : v)}`).join('; ') : 'No locals in this frame';
+      const dev = this.pages;
+      return this.renderPolicy(s, check, call => dev.withDebugPage(s.localFacts(row, 240), page => {
+        const text = call('%debug-local-lines', page, '; ', ' = ');
+        if (typeof text !== 'string' || text.length > 16384 || /[\r\n\u2028\u2029]/.test(text)) this.fail('Invalid debugger locals');
+        return text;
+      }, check)).then(text => {
+        check();
+        return { value: S.writePreview(S.UNSPEC), msg: text === '' ? 'No locals in this frame' : text ?? 'Debugger layout unavailable' };
+      });
     } else if (action === 'source') {
       return { value: this.visitSource(client, s.frame(row).loc, ctx.editorFrame) };
     } else if (action === 'abort') {
@@ -543,11 +591,14 @@ export class Debugger {
     } else {
       if (action === 'restart' && !s.restarts.length) throw new ProtoError('bad_request',
         s.active ? 'No active condition restarts in this backtrace' : 'A saved backtrace has no active restarts');
+      const prompt = args.length ? '' : await this.renderPolicy(s, check, call => call('%debug-prompt', action));
+      check();
+      if (typeof prompt !== 'string' || prompt.length > 512 || /[\r\n\u2028\u2029]/.test(prompt))
+        throw new ProtoError('bad_request', 'Debugger prompt unavailable');
       return sched.runCommand(client, cmd, [], ctx, buf, {
         track: thread => s.trackCommand(thread),
         *run(thread): SchemeGen {
           check();
-          const prompt = action === 'eval' ? 'Eval in frame: ' : action === 'inspect' ? 'Inspect local: ' : 'Restart number: ';
           const answer = args.length ? args[0] : yield* sched.askG(thread, action === 'restart' ? 'number' : 'string', prompt, '');
           check();
           const text = String(answer);
@@ -558,10 +609,11 @@ export class Debugger {
             return { value: S.writePreview(S.UNSPEC), msg: `Invoked restart ${dbg.restart(s, Number(text))}` };
           }
           if (action === 'inspect') {
-            const local = s.locals(row).find(([name]) => name === text);
-            if (!local) return dbg.fail(`No local named ${text} in this frame`);
-            yield new S.Block(dbg.inspect(local[1] === undefined ? false : local[1], client, undefined, () => !thread.revoked), 'the display');
-            return { value: S.writePreview(S.UNSPEC) };
+            for (const [name, local] of s.locals(row)) if (name === text) {
+              yield new S.Block(dbg.inspect(local === undefined ? false : local, client, undefined, () => !thread.revoked), 'the display');
+              return { value: S.writePreview(S.UNSPEC) };
+            }
+            return dbg.fail(`No local named ${text} in this frame`);
           }
           const env = s.environment(row) || S.globalEnvironment, form = dbg.L.read(text);
           const value = S.writePreview(yield* dbg.inDynamics(s, () => S.evalInG(form, env)));
@@ -859,7 +911,7 @@ export async function install(server: Server): Promise<void> {
     server.log.error('debugger', { error: e.stack || String(e) });
     const s = dbg.sessions.get(t.id);
     const failure = y instanceof S.Suspend ? (y as Suspension).condition : e;
-    if (t.state === 'suspended') {
+    if (t.state === 'suspended' && t.suspend === y) {
       if (s) dbg.leave(s, { throw: failure }); else sched.resumeThread(t, { throw: failure });
     }
   });
@@ -878,6 +930,7 @@ export async function install(server: Server): Promise<void> {
   // Raw Scheme buffer operations must not bypass the same view ownership checks as the wire.
   const visibleBuffer = (name: string) => {
     const t = cur(), id = viewId(name);
+    if (t?.name === LAYOUT_THREAD && privateView.test(id)) return false;
     if (t?.client) return dbg.canAccessView(t.client, id);
     return !t || !backtraceView(id);
   };
@@ -908,7 +961,7 @@ export async function install(server: Server): Promise<void> {
   D('%inspect-pop', '', 'Back to the enclosing inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPop(inspectorClient())); return S.UNSPEC; });
   D('%inspect-next', '', 'Show the next inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), 1)); return S.UNSPEC; });
   D('%inspect-prev', '', 'Show the previous inspector page.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPage(inspectorClient(), -1)); return S.UNSPEC; });
-  D('inspector-object', '', 'The object the inspector shows, or #f.', () => dbg.inspectorObject(inspectorClient()));
+  D('inspector-object', '', 'The object the inspector shows, or #f.', () => cur()?.name === LAYOUT_THREAD ? false : dbg.inspectorObject(inspectorClient()));
   D('%show-special', 'name text', 'Render TEXT in the server special buffer NAME and display it in the calling frame.', () => { throw new S.SchemeError('cannot-block', '%show-special: cannot wait here', []); },
     function* ([nm, text]) {
       const name = S.str(nm, '%show-special');
@@ -949,9 +1002,9 @@ export async function install(server: Server): Promise<void> {
     })) } };
   });
   server.defineCommand('debugger-frames', (client, args, ctx, buf) => {
-    const { s } = dbg.target(client, num0(args, 0, undefined), buf, ctx);
-    return { value: s.frames.map((f, i) => ({ index: i, name: f.proc?.procName || 'anonymous',
-      locals: Object.fromEntries(s.locals(i).map(([k, v]) => [k, v === undefined ? null : S.writePreview(v)])),
+    const { s, view: { start, count } } = dbg.target(client, num0(args, 0, undefined), buf, ctx);
+    return { value: s.frames.slice(start, start + count).map((f, row) => ({ index: start + row, name: S.debugProcName(f.proc),
+      locals: Object.fromEntries(Array.from(s.locals(start + row, FRAME_PAGE), ([k, v]) => [k, v === undefined ? null : S.debugText(v, 240)])),
       loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) };
   });
   server.defineCommand('debugger-eval', async (client, args, ctx, buf) => {
@@ -971,8 +1024,8 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('debugger-continue', (client, args, ctx, buf) => ({ value: dbg.continue_(dbg.target(client, num0(args, 1, undefined), buf, ctx).s, args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
   server.defineCommand('debugger-abort', (client, args, ctx, buf) => ({ value: dbg.abort(dbg.target(client, num0(args, 0, undefined), buf, ctx).s) }));
   server.defineCommand('debugger-show', async (client, args, ctx, buf) => {
-    const { s } = dbg.target(client, num0(args, 0, undefined), buf, ctx);
-    return { value: { buf: (await dbg.showSession(s)).id } };
+    const bound = dbg.target(client, num0(args, 0, undefined), buf, ctx);
+    return { value: { buf: (await dbg.showSession(bound.s, bound.view.start, bound)).id } };
   });
   server.defineCommand('inspect', async (client, [form], ctx) => {
     if (typeof form !== 'string') throw new ProtoError('bad_request', 'inspect needs a form');
