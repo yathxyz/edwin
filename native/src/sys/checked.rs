@@ -1036,6 +1036,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn visited_rename_windows_tunneled_stamp_is_not_file_identity() {
+        let root = test_directory("rename-tunnel");
+        let (src, dst) = (root.join("source"), root.join("destination"));
+        fs::write(&src, b"visited").unwrap();
+        let pin = File::open(&src).unwrap();
+        let mut before = metadata(&pin).unwrap();
+        fs::rename(&src, &dst).unwrap();
+        let target = Target::pin(&dst, false).unwrap();
+        // Model NTFS restoring the creation time associated with the destination name.
+        // Only the pre-move stamp is synthetic; verify the real bound destination.
+        before.stamp = "previous creation time".into();
+        assert_eq!(checked_rename::windows_moved_leaf(&target, &before).unwrap().stamp, revision(&dst).stamp);
+        fs::rename(&dst, &src).unwrap();
+        fs::write(&dst, b"visited").unwrap();
+        assert!(checked_rename::windows_moved_leaf(&target, &before).is_err(),
+            "an identical copy at the new path is not the pinned file");
+        drop((pin, target));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn visited_rename_reports_an_intervening_same_length_write() {
+        let root = test_directory("rename-edited");
+        let (src, dst) = (root.join("source"), root.join("destination"));
+        fs::write(&src, b"visited").unwrap();
+        let parent = rename_destination(&dst, None).unwrap();
+        let observed = revision(&src);
+        fs::write(&src, b"changed").unwrap();
+        // Distinct write times even on filesystems with coarse timestamps.
+        fs::OpenOptions::new().write(true).open(&src).unwrap().set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)).unwrap();
+        assert!(rename_visited(&src, &dst, &parent, observed, None).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"changed");
+        assert!(!dst.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visited_rename_with_a_live_writer_does_not_certify_its_bytes() {
+        let root = test_directory("rename-live-writer");
+        let (src, dst) = (root.join("source"), root.join("destination"));
+        fs::write(&src, b"visited").unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&src).unwrap();
+        let parent = rename_destination(&dst, None).unwrap();
+        let observed = revision(&src);
+        let err = rename_visited(&src, &dst, &parent, observed, None).err().expect("writer must exclude rename");
+        assert_eq!(err.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION, before the move
+        assert!(!dst.exists());
+        writer.write_all(b"changed").unwrap();
+        drop(writer);
+        assert_eq!(fs::read(&src).unwrap(), b"changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn visited_rename_moves_the_observed_file_only_and_returns_its_new_save_receipt() {
@@ -1044,6 +1100,14 @@ mod tests {
         fs::write(&src, b"visited").unwrap();
         let parent = rename_destination(&dst, None).unwrap();
         fs::write(&dst, b"other").unwrap();
+        #[cfg(windows)]
+        {
+            // Make a tunneled creation time distinguishable even within one clock tick.
+            use std::os::windows::fs::FileTimesExt;
+            let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            fs::OpenOptions::new().write(true).open(&dst).unwrap()
+                .set_times(fs::FileTimes::new().set_created(created)).unwrap();
+        }
         assert!(rename_destination(&dst, None).is_err());
         assert!(rename_visited(&src, &dst, &parent, revision(&src), None).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"other");
