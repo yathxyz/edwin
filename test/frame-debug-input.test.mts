@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import type { FakeSocket, Msg } from './edit-client.mts';
+import { makeDocument } from './frame-input.mts';
+import { freshFrame } from './frame-runtime.mts';
+
+const modes = ['direct', 'gen'] as const;
+
+// Model the wire timing, not the editor. A step redisplays the same replica at a new frame.
+async function pausedFrame(t: TestContext, mode: typeof modes[number], tagged = true) {
+  const { Ed, L, EdSchemeDev } = freshFrame(mode);
+  const sent: Msg[] = [];
+  let onContinue: (() => void) | undefined;
+  const socket: FakeSocket = {
+    onopen: null, onmessage: null, onclose: null, onerror: null,
+    close() {},
+    send(text) {
+      const m = JSON.parse(text);
+      sent.push(m);
+      if (m.cmd === 'debugger-continue-command') onContinue?.();
+    },
+  };
+  const receive = (msg: Msg) => socket.onmessage!({ data: JSON.stringify(msg) });
+  const boot = Ed.bootServed({ transport: () => socket });
+  socket.onopen!();
+  receive({ t: 'welcome', proto: 1, imageEpoch: 'input-test', boot: 'input-test', writer: 'input-test', resume: 'private', caps: { bootstrap: true } });
+  receive({ t: 'bootstrap-init', userInit: null });
+  receive({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null });
+  const sync = await boot;
+  t.after(() => sync.shutdown());
+
+  const doc = makeDocument(), el = doc.createElement('div');
+  doc.body.appendChild(el);
+  const source = Ed.getBufferCreate('debug-input.scm');
+  const frame = Ed.makeFrame(el, { buffer: source, kind: 'card' });
+  t.after(() => frame.destroy());
+  Ed.selectFrame(frame);
+  const input = frame.el('input');
+  function key(key: string) {
+    const ctrlKey = key.startsWith('C-');
+    if (ctrlKey) key = key.slice(2);
+    assert.equal(input.dispatch('keydown', { key, ctrlKey, isTrusted: true }).defaultPrevented, true);
+  }
+  assert.equal(EdSchemeDev.evaluate({ text: '(+ 1 2)', buf: source, step: true, onResult() {} }), true);
+  const evaluation = sent.find(m => m.evaluation);
+  assert.ok(evaluation);
+  const rid = evaluation.rid, buf = 'name:*Backtrace 17*';
+  function stop(token: string, stopped: boolean) {
+    receive({ t: 'scheme-stop', rid, loc: null, buf, stop: tagged ? token : undefined, stopped });
+  }
+  function display(point: number, token: string) {
+    receive({ t: 'display', buf, how: 'pop', point, debugger: tagged ? { rid, stop: token } : undefined });
+  }
+  function nextStop() {
+    stop('first-stop', false);
+    stop('next-stop', true);
+    display(2, 'next-stop');
+  }
+  stop('first-stop', true);
+  display(1, 'first-stop');
+  const open = sent.find(m => m.t === 'open' && m.buf === buf);
+  assert.ok(open);
+  receive({ t: 'snap', buf, rid: open.rid, ver: 0, text: 'Backtrace\n  0: (+ 1 2)\n',
+    meta: { file: null, mode: 'backtrace-mode', readOnly: true, locals: {}, anchors: [], incarnation: 'trace' } });
+  receive({ t: 'opened', buf, rid: open.rid, ver: 0, incarnation: 'trace' });
+  await Ed.whenIdle();
+  const view = frame.sel.buffer;
+  assert.equal(view.id, buf);
+  assert.equal(frame.sel.pt, 1);
+  return {
+    Ed, L, frame, key, sent, rid, buf, source, view, nextStop,
+    stepOnContinue() { onContinue = nextStop; },
+  };
+}
+
+const aborts = (sent: Msg[]) => sent.filter(m => m.cmd === 'debugger-abort-command' || m.cmd === 'scheme-abort-stop');
+
+const timings = ['queued after c', 'suspended before key lookup', 'queued kill-current-buffer', 'waiting in kill-buffer prompt',
+  'waiting in a non-key kill-buffer prompt', 'queued Z Q'] as const;
+for (const mode of modes) for (const timing of timings) {
+  test(`input aimed at the previous step cannot abort the next step (${timing}, ${mode})`, { timeout: 5000 }, async t => {
+    const { Ed, L, frame, key, sent, rid, buf, view, nextStop, stepOnContinue } = await pausedFrame(t, mode);
+    const beforeKey = Ed.hooks.beforeKey;
+    if (timing === 'suspended before key lookup') {
+      const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+      Ed.hooks.beforeKey = async (k: string) => {
+        entered.resolve();
+        await resume.promise;
+        return beforeKey?.(k);
+      };
+      try {
+        key('q');
+        await entered.promise;
+        nextStop();
+        await Promise.resolve();
+        assert.equal(frame.sel.pt, 2, 'the next stop is displayed while q is awaiting the hook');
+      } finally { resume.resolve(); }
+    } else if (timing === 'waiting in kill-buffer prompt' || timing === 'waiting in a non-key kill-buffer prompt') {
+      if (timing === 'waiting in a non-key kill-buffer prompt') Ed.deferCommand(() => Ed.runCommand(L.intern('kill-buffer')));
+      else { key('C-x'); key('k'); }
+      await Ed.whenIdle();
+      assert.match(frame.mini?.prompt ?? '', /^Kill buffer/);
+      nextStop();
+      await Promise.resolve();
+      assert.equal(frame.sel.pt, 2, 'the next stop is displayed during the interactive prompt');
+      key('Enter');
+    } else {
+      const kill = timing === 'queued kill-current-buffer';
+      const discard = timing === 'queued Z Q';
+      if (kill) L.evalText(`(define-key backtrace-mode-map (kbd "C-x K") 'kill-current-buffer)`);
+      if (discard) L.evalText(`(define-key backtrace-mode-map (kbd "Z Q") 'evil-quit-without-saving)`);
+      let pointAtDispatch: number | undefined;
+      Ed.hooks.beforeKey = (k: string) => {
+        if (k === (kill ? 'C-x' : discard ? 'Z' : 'q')) pointAtDispatch = frame.sel.pt;
+        return beforeKey?.(k);
+      };
+      stepOnContinue();
+      key('c');
+      if (kill) { key('C-x'); key('K'); }
+      else if (discard) { key('Z'); key('Q'); }
+      else key('q');
+      await Ed.whenIdle();
+      assert.ok(sent.some(m => m.cmd === 'debugger-continue-command' && m.buf === buf));
+      assert.equal(pointAtDispatch, 2, 'the next stop is displayed before the queued key starts dispatch');
+    }
+    Ed.hooks.beforeKey = beforeKey;
+    await Ed.whenIdle();
+    assert.deepEqual(aborts(sent), [], 'stale input must neither send legacy q nor borrow the new stop receipt');
+    assert.ok(Ed.bufferLive(view), 'a stale kill must leave the reused debugger view open');
+    assert.equal(frame.sel.buffer, view, 'the replacement reused the displayed buffer object');
+
+    key('q');
+    await Ed.whenIdle();
+    assert.deepEqual(aborts(sent).map(m => [m.cmd, m.args]), [['scheme-abort-stop', [rid, buf, 'next-stop']]],
+      'fresh input still aborts the currently displayed stop');
+  });
+}
+
+for (const mode of modes) {
+  test(`a pre-command hook cannot redirect abort to a step, but a fresh q runs ordinary hooks (${mode})`, { timeout: 5000 }, async t => {
+    const { Ed, L, frame, key, sent, source, view, rid, buf } = await pausedFrame(t, mode);
+    Ed.setWindowBuffer(source);
+    L.evalText(`(define-key global-map (kbd "C-x K") 'debugger-abort-command)`);
+    const pre = Ed.hooks.preCommand, post = Ed.hooks.postCommand;
+    const outcome: string[] = [];
+    Ed.hooks.preCommand = (def: unknown, b: unknown) => {
+      pre?.(def, b);
+      if (L.cmdName(def) !== 'debugger-abort-command') return;
+      outcome.push('pre');
+      if (b === source) Ed.setWindowBuffer(view);
+    };
+    Ed.hooks.postCommand = (def: unknown, b: unknown, failed: boolean) => {
+      post?.(def, b, failed);
+      if (L.cmdName(def) === 'debugger-abort-command') outcome.push(failed ? 'failed' : 'completed');
+    };
+
+    key('C-x'); key('K');
+    await Ed.whenIdle();
+    assert.equal(frame.sel.buffer, view, 'the pre-command hook selected the paused view');
+    assert.deepEqual(aborts(sent), [], 'an abort issued off-view cannot use that view’s receipt');
+    assert.deepEqual(outcome, ['pre', 'failed']);
+
+    Ed.setWindowBuffer(source);
+    Ed.deferCommand(() => Ed.runCommand(L.intern('debugger-abort-command')));
+    await Ed.whenIdle();
+    assert.equal(frame.sel.buffer, view, 'the pre-command hook also ran for the non-key command');
+    assert.deepEqual(aborts(sent), [], 'non-key invocation also retains its target across command hooks');
+    assert.deepEqual(outcome, ['pre', 'failed', 'pre', 'failed']);
+
+    key('q');
+    await Ed.whenIdle();
+    assert.deepEqual(aborts(sent).map(m => [m.cmd, m.args]), [['scheme-abort-stop', [rid, buf, 'first-stop']]]);
+    assert.deepEqual(outcome, ['pre', 'failed', 'pre', 'failed', 'pre', 'completed'], 'fresh q ran both command hooks');
+  });
+
+  test(`q on a receiptless live view from an old daemon never falls back to legacy abort (${mode})`, { timeout: 5000 }, async t => {
+    const { Ed, key, sent } = await pausedFrame(t, mode, false);
+    key('q');
+    await Ed.whenIdle();
+    assert.deepEqual(aborts(sent), []);
+    assert.match(Ed.E.echo, /receipt/i);
+  });
+}

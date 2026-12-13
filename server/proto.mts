@@ -198,7 +198,11 @@ export interface AckMsg { t: 'ack'; buf: string; seq: number | null; ver: number
 export interface EditsMsg { t: 'edits'; buf: string; ver: number; ops: Op[]; by: By; undo?: Undo & { ofCid?: string | null }; h?: number; guarded?: true }
 export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
-export interface DisplayMsg { t: 'display'; buf: string; how: string; point?: number; rid?: string }
+export interface DisplayMsg {
+  t: 'display'; buf: string; how: string; point?: number; rid?: string;
+  // Only an owner's display carries an abort receipt.
+  debugger?: 'condition' | 'saved' | 'step' | { rid: string; stop: string };
+}
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
 export interface NotesMsg { t: 'notes'; gen: number }
@@ -206,6 +210,7 @@ export interface NotesMsg { t: 'notes'; gen: number }
 export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: string }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
+// The stop field correlates notifications; it is not an abort receipt.
 export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }
 export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation }
 export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;

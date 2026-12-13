@@ -35,7 +35,9 @@ type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: 
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number };
-type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string };
+type StepReceipt = { rid: string; stop: string };
+type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string;
+  debugger?: 'condition' | 'saved' | 'step' | StepReceipt };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
@@ -302,6 +304,7 @@ function onClose(s: EdTransport) {
   for (const b of sync.buffers.values()) {
     const guard = b.sync.guarded;
     if (guard) guard.reconcile = true;
+    backtraces.delete(b);
     b.sync.openedOn = undefined;
     // Faces aren't in the journal. A resumed connection (even to a restarted
     // daemon with the same text) installs only its own current projection.
@@ -515,11 +518,6 @@ function retireReplica(b: SyncBuffer) {
 function closeBuffer(id: string | SyncBuffer) {
   const b = typeof id === 'string' ? sync.buffers.get(id) : id;
   if (!b || sync.buffers.get(b.id) !== b) return;
-  const stop = sync.stopped;
-  if (stop?.buf === b.id) {
-    clearSchemeStop(stop.rid);
-    if (stop.stop) void call({ cmd: 'scheme-abort-stop', args: [stop.rid, stop.buf, stop.stop], buf: null, ctx: {} });
-  }
   finishQueuedEdits(b, false);
   send({ t: 'close', buf: b.id });
   sync.buffers.delete(b.id); b.shared = false;
@@ -1494,6 +1492,39 @@ function onKilled(msg: SyncKilledMsg) {
   Ed.message(`${b.name} was killed on the server`);
   Ed.scheduleRender();
 }
+// A subscription or a stop notification is not a displayed pause. Only an
+// owner display carries the receipt. An untagged live view (older daemon)
+// can be unsubscribed, but cannot authorize a session-wide abort.
+const backtraces = new WeakMap<EdBuffer, StepReceipt | null>();
+const noReceipt: StepReceipt = { rid: '', stop: '' };
+const liveTrace = (b: EdBuffer) => b.shared && typeof b.id === 'string' && /^name:\*Backtrace \d+\*$/.test(b.id);
+function displayedStep(b: EdBuffer) {
+  if (!b.shared) return;
+  const tag = backtraces.get(b);
+  return tag === undefined && liveTrace(b) ? noReceipt : tag ?? undefined;
+}
+function installTrace(b: SyncBuffer, info: SyncDisplayMsg['debugger']) {
+  if (!info || sync.buffers.get(b.id) !== b) return;
+  if (info === 'condition' || info === 'saved') backtraces.set(b, null);
+  else if (typeof info === 'object' && typeof info.rid === 'string' && typeof info.stop === 'string' && info.rid && info.stop) {
+    const old = backtraces.get(b);
+    if (old?.rid !== info.rid || old.stop !== info.stop) backtraces.set(b, { rid: info.rid, stop: info.stop });
+  } else backtraces.set(b, noReceipt);
+}
+function abortDisplay(id: string, receipt: StepReceipt, report = false) {
+  if (receipt === noReceipt) return signal('user-error', 'No receipt for this displayed pause; use C-g to interrupt the evaluation');
+  const frame = E.frame;
+  void call({ cmd: 'scheme-abort-stop', args: [receipt.rid, id, receipt.stop], buf: null, ctx: {}, frame }).then(r => {
+    const text = r.error?.report ?? (r.value !== true ? 'That debugger pause is no longer active' : report ? 'Aborted' : '');
+    if (text && (frame ? E.frames.includes(frame) : !E.frame)) {
+      Ed.withFrame(frame, () => Ed.message(text));
+      Ed.scheduleRender();
+    }
+  });
+}
+function checkStep(b: EdBuffer, receipt: object | undefined) {
+  if (displayedStep(b) !== receipt) signal('user-error', 'The displayed debugger pause changed; request the action again');
+}
 function onDisplay(msg: SyncDisplayMsg) {
   if (msg.how === 'same-window') {
     const frame = msg.rid && sync.calls.get(msg.rid)?.frame;
@@ -1507,12 +1538,14 @@ function onDisplay(msg: SyncDisplayMsg) {
     }, Ed.reportError);
     return;
   }
-  if (sync.emit('display', { buf: msg.buf, how: msg.how, point: msg.point })) return;
+  const info = msg.debugger;
+  if (sync.emit('display', { buf: msg.buf, how: msg.how, point: msg.point,
+      ...(info && { presented: (b: SyncBuffer) => { if (b.id === msg.buf) installTrace(b, info); } }) })) return;
   if (!E.frame) return;
   open(msg.buf).then(b => {
     const w = Ed.popToBuffer(b, msg.point !== undefined);
     if (msg.point !== undefined) w.pt = b.pt = Math.max(0, Math.min(msg.point, b.rope.length));
-    Ed.scheduleRender();
+    if (info) { Ed.render(); installTrace(b, info); } else Ed.scheduleRender();
   }, e => Ed.message(String(e && e.message || e)));
 }
 
@@ -2070,6 +2103,10 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
 async function serverCommand(name: string, f?: SchemeProcedure) {
   const b = E.current;
+  if (name === 'debugger-abort-command') {
+    const pause = displayedStep(b);
+    if (pause) { abortDisplay(b.id as string, pause, true); return false; }
+  }
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
   const frame = E.frame, ctx = ctxNow(b);
   const exporting = name === 'babel-tangle';
@@ -2099,6 +2136,10 @@ function clearSchemeStop(rid: string) {
   globalThis.EdSchemeDev?.highlight(null);
 }
 function onSchemeStop({ rid, loc, buf, stopped, stop }: SyncSchemeStopMsg) {
+  if (stopped) {
+    const b = sync.buffers.get(buf);
+    if (b) backtraces.set(b, noReceipt); // Revoke the old display; do not adopt the incoming pause yet.
+  }
   if (sync.liveRid !== rid || (stop !== undefined && (typeof stop !== 'string' || !stop))) return;
   // An older daemon can still show the pause, but its view id alone cannot authorize an abort.
   if (!stopped) { if (sync.stopped?.stop === stop) clearSchemeStop(rid); return; }
@@ -2701,6 +2742,19 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
   Ed.hooks.prepareReviewedSave = prepareReviewedSave;
   Ed.hooks.prepareSharedRevert = prepareSharedRevert;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
+  const abortCommand = intern('debugger-abort-command'), kill = intern('kill-buffer'), killCurrent = intern('kill-current-buffer');
+  Ed.hooks.captureCommandInput = displayedStep;
+  Ed.hooks.beforeKeyCommand = (def, b, origin) => {
+    if (def === abortCommand || def === kill || def === killCurrent)
+      return () => checkStep(b, origin);
+  };
+  Ed.hooks.captureSharedClose = b => {
+    if (!liveTrace(b)) return;
+    const pause = displayedStep(b), id = b.id as string;
+    return { check: () => checkStep(b, pause), closed: () => {
+      if (pause && pause !== noReceipt) abortDisplay(id, pause);
+    } };
+  };
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) {
     // Older frames exported only the OT queues. Preserve them as local drafts; never

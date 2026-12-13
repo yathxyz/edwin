@@ -55,10 +55,10 @@ An error snapshot can be inspected but cannot resume an unwound evaluation.
 Continue, interrupt, restart and each step consume the matching stop; resume,
 disconnect or unwind invalidates all its live frame handles. Frame evaluation
 must use the captured lexical and dynamic environment on the evaluator thread.
-The attached frame's close request now carries a one-use receipt for its exact
-pause. This does not change resume, restart, the operator CLI, or raw Scheme
-debugger primitives. Those still resolve a session on dispatch. In particular,
-retaining only the old backtrace buffer or its version does not pin a prompt:
+An attached frame captures the displayed pause's one-use receipt with `q` or
+the close action. A stop notification can revoke a display, not authorize an
+abort. Resume, restart and explicit operator thread actions remain separate.
+Retaining only the old backtrace buffer or its version does not pin a prompt:
 two consecutive stops can display identical frames in the same buffer.
 
 The earlier 400–700-line estimate missed two boundaries. The shared image
