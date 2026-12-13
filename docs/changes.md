@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.1
+
 - Pages embedding Edwin can observe a frame's selected buffer immediately
   and read the daemon process list without opening a buffer. A private page
   can opt into checked browser-file saves without enabling draft recovery.
