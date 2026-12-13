@@ -46,9 +46,18 @@ handles for data parts. Each handle is single-use, checked against the
 displayed stop or saved error, and expires when the layout returns, even if
 the stop is still live. The callback receives strings, numbers, booleans and
 read handles, never lexical environments, procedures or inspected objects.
-The host validates the layout and keeps the physical row-to-frame map.
-The explicit inspector, edwind's thread listing and apropos still have
-native presentation paths.
+The host prints each frame's identity and maps that same record to the row.
+A layout cannot close a backtrace buffer or run its kill hooks. Reading a
+lexical preview examines at most 64 scopes and 256 slots, including shadowed
+bindings. An ellipsis indicates more locals; evaluation still uses the real
+environment. The explicit inspector, edwind's thread listing and apropos
+still have native presentation paths.
+
+Page limits bound the host data handed to the layout, not arbitrary Scheme
+running in the shared image. A layout uses the ordinary evaluator primitives:
+`make-vector`, for example, allocates and fills its result synchronously.
+A deadline checked between evaluator steps cannot interrupt that allocation.
+This limitation also applies to ordinary edwind evaluations.
 
 A backtrace command names an operation on the stop that was **displayed**.
 The host binds the two before dispatch through the shared image. A tag on the
@@ -63,6 +72,8 @@ definition lookup uses a separate message and may still visit by name.
 
 **Existing display callbacks.** Read pages copy bounded previews from known
 allocations and own data slots, never through an accessor or a foreign proxy.
+Live condition reports use evaluator-captured data, not getters on the thrown
+object. An unrecognized error is opaque.
 The explicit inspectors still use `writePreview`. That path is not a sandbox
 for arbitrary host objects: reading fields can invoke JavaScript getters.
 Edwind's inspector also invokes an object's `__inspect()` hook and enumerates

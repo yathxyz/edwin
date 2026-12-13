@@ -26,22 +26,15 @@
             ((vector-ref page 1) (string-append text " …"))
             (else text)))))
 
+;; Return argument decorations only. The host writes each frame's identity and
+;; maps its physical line to that same frame; a policy never supplies a row.
 (define (%debug-frame-lines style handle)
   (let ((local? (string=? style "local")))
     (vector-map
      (lambda (row)
-       (let* ((f (vector-ref row 0)) (n (vector-ref f 0)) (file (vector-ref f 2))
-              (line (vector-ref f 3)) (col (vector-ref f 4))
-              (prefix (format "~a:" n)))
-         (if (and local? (vector-ref f 5))
-             (format "  ~a  ~a:~a:~a" prefix (or file "<input>") (or line 1) (or col 0))
-             (let ((args (%debug-local-lines (vector-ref row 1) " " "=")))
-               (format "  ~a(~a~a)~a"
-                       (if local? (string-append prefix "  ")
-                           (string-append prefix (make-string (max 0 (- 4 (string-length prefix))) #\space)))
-                       (vector-ref f 1) (if (string=? args "") "" (string-append " " args))
-                       (if file (string-append (format " at ~a:~a" file line)
-                                               (if (and (not local?) col) (format ":~a" col) "")) ""))))))
+       (if (and local? (vector-ref (vector-ref row 0) 0))
+           ""
+           (%debug-local-lines (vector-ref row 1) " " "=")))
      (vector-ref (debugger-page handle) 0))))
 
 (define (%debug-local-header error reason)

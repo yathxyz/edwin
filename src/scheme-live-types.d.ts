@@ -11,6 +11,7 @@ interface SchemeStepPause {
   readonly depth: number;
   readonly environment: SchemeEnvironment;
   readonly locals: Map<string, SchemeValue>;
+  readonly localsTruncated: boolean;
   readonly frames: SchemeFrame[];
   step(mode: SchemeStepMode): void;
 }
@@ -36,11 +37,16 @@ interface SchemeApi {
   debugProcName(value: SchemeValue): string;
   debugParts(value: SchemeValue): Iterable<[string, SchemeValue]>;
   debugVector(value: unknown): value is SchemeValue[];
+  debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bounded?: boolean,
+    includeAliases?: boolean): Generator<[string, SchemeValue], boolean>;
   createStepper(mode?: SchemeStepMode): SchemeStepper;
-  liveErrorMessage(error: unknown, preview?: (value: SchemeValue, limit: number) => string): string;
+  liveErrorMessage(error: unknown): string;
+  liveConditionKind(error: unknown): string | undefined;
+  liveConditionIrritants(error: unknown): SchemeValue[] | undefined;
+  isUnwind(error: unknown): boolean;
   withThreadDynamics<T>(source: SchemeThreadState, run: () => SchemeGen<T>): SchemeGen<T>;
   StepPause: SchemeClass<SchemeStepPause>;
-  Interrupt: SchemeClass<Error, []>;
+  Interrupt: SchemeClass<Error, []> & { has(error: unknown): boolean };
   setBreakpoint(name: string, enabled?: boolean): boolean;
   setTrace(name: string, enabled?: boolean): boolean;
 }

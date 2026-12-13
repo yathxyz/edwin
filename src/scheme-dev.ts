@@ -57,6 +57,52 @@ function debugLines(value: SchemeValue, count: number): string[] {
   return lines;
 }
 
+// Keep line feeds only as host-checked header separators. Other controls,
+// including bidi overrides and terminal escapes, cannot occur on a frame line.
+const debugControls = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Cf}]/gu;
+const singleDebugLine = (s: string) => s.replace(debugControls, ' ').replaceAll('\n', ' ');
+function frameArguments(text: string): string {
+  // Decoration must not close the host's call or swallow its source suffix.
+  let depth = 0, quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') {
+      if (++i === text.length) return JSON.stringify(text);
+    } else if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === '|') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth < 0) return JSON.stringify(text);
+  }
+  return quote || depth ? JSON.stringify(text) : text;
+}
+function renderDebugFrames(style: 'local' | 'daemon', header: string, facts: Iterable<EdDebugFrame>,
+    decorate: (handle: SchemeValue) => SchemeValue, check: () => void): EdDebugRows {
+  const frames = Array.from(facts), local = style === 'local';
+  function* decorationFacts(): IterableIterator<EdDebugFact> {
+    for (const f of frames) yield { fields: [f.paused], children: f.locals };
+  }
+  const args = withDebugPage(decorationFacts(), key => debugLines(decorate(key), frames.length), check);
+  // A numbered restart ("  0: [abort] ...") is not a frame. Quote other
+  // frame-like lines in the header so report text cannot impersonate a row.
+  let text = header.replace(debugControls, ' ').replace(/^[^\S\n]*\d+:(?! \[)/gm, '> $&');
+  const point = frames.length ? text.length : 0, rows = new Map<number, number>();
+  for (const [i, f] of frames.entries()) {
+    rows.set(text.length, f.index);
+    const label = `${f.index}:`, loc = f.loc;
+    const file = singleDebugLine((loc?.file || '').slice(0, 256));
+    if (local && f.paused) text += `  ${label}  ${file || '<input>'}:${loc?.line ?? 1}:${loc?.col ?? 0}\n`;
+    else {
+      const name = singleDebugLine(f.name);
+      const proc = /[\s()"|\\]/.test(name) ? JSON.stringify(name) : name;
+      const decoration = args[i] && ` ${frameArguments(args[i].replace(debugControls, ' '))}`;
+      const source = loc && (!local || loc.file) ? ` at ${file}:${loc.line}${!local && loc.col !== undefined ? `:${loc.col}` : ''}` : '';
+      text += `  ${local ? `${label}  ` : label.padEnd(4)}(${proc}${decoration})${source}\n`;
+    }
+  }
+  return { text, point, rows };
+}
+
 type Overlay = { start: number; end: number; lineStart: number; text: string; error: boolean };
 const overlays = new WeakMap<EdBuffer, Map<number, Overlay>>();
 let highlighted: { buf: EdBuffer; ver: number; range: [number, number] } | null = null;
@@ -188,19 +234,8 @@ function frameEnv(d: DebugView, index: number) {
   const scope = f?.scope ?? (f?.frame && isProcedure(p) ? Object.getOwnPropertyDescriptor(p, 'scope')?.value as SchemeScope | null : null);
   return f?.frame && scope ? new S.Environment(scope, f.frame) : null;
 }
-function* locals(env: SchemeEnvironment | null): IterableIterator<[string, SchemeValue]> {
-  const seen = new Set<string>();
-  for (let scope = env?.scope, frame = env?.frame; scope && frame; scope = scope.parent, frame = frame[0] as SchemeValue[] | null) {
-    for (const [id, slot] of scope.names) {
-      const name = S.baseName(id);
-      if (!(name instanceof S.Sym) || seen.has(name.name) || !Object.hasOwn(frame, slot)) continue;
-      seen.add(name.name);
-      yield [name.name, frame[slot]];
-    }
-  }
-}
-function special(name: string, mode: string, text: string, show = true) {
-  const b = Ed.getBufferCreate(name);
+function special(target: string | EdBuffer, mode: string, text: string, show = true) {
+  const b = typeof target === 'string' ? Ed.getBufferCreate(target) : target;
   b.mode = mode; b.evilState = 'motion'; b.readOnly = true;
   b.text = text; b.pt = 0; b.markActive = false; b.modified = false;
   Ed.clearUndo(b);
@@ -209,35 +244,45 @@ function special(name: string, mode: string, text: string, show = true) {
   return b;
 }
 function frameCount(d: DebugView) { return d.frames.length + (d.pause ? 1 : 0); }
-function debugLabel(s: string) { return s.slice(0, 512).replace(/[\r\n\u2028\u2029]/g, ' '); }
+function debugLabel(s: string) { return singleDebugLine(s.slice(0, 512)); }
 function* localFacts(d: DebugView, index: number, limit: number) {
-  for (const [name, value] of locals(frameEnv(d, index))) yield dev.debugLocal(name, value, limit);
+  const env = frameEnv(d, index), locals = S.debugLocals(env?.scope ?? null, env?.frame ?? null);
+  let local = locals.next();
+  for (; !local.done; local = locals.next()) {
+    const [name, value] = local.value;
+    yield dev.debugLocal(name, value, limit);
+  }
+  if (local.value) yield { fields: ['…', false] };
 }
-function* frameFacts(d: DebugView, start: number): IterableIterator<EdDebugFact> {
-  for (let i = start, end = frameCount(d); i < end; i++) {
-    const innermost = !!d.pause && i === 0;
+function* frameFacts(d: DebugView, start: number): IterableIterator<EdDebugFrame> {
+  for (let i = start, end = Math.min(frameCount(d), start + DEBUG_FRAME_PAGE); i < end; i++) {
+    const paused = !!d.pause && i === 0;
     const frame = d.frames[i - (d.pause ? 1 : 0)];
-    const loc = innermost ? d.pause!.loc : frame.loc;
-    yield { fields: [i, S.debugProcName(frame?.proc), loc?.file || false,
-      loc?.line ?? false, loc?.col ?? false, innermost], children: () => localFacts(d, i, 48) };
+    const loc = paused ? d.pause!.loc : frame.loc;
+    yield { index: i, name: S.debugProcName(frame?.proc), loc, paused, locals: () => localFacts(d, i, 48) };
   }
 }
-let inDebugLayout = false;
-function inLayout<T>(run: () => T): T {
-  if (inDebugLayout) return signal('user-error', 'Nested debugger layout');
+// The check follows the synchronous layout call, including calls through retained buffer objects.
+function duringDebugLayout<T>(protects: (b: EdBuffer) => boolean, run: () => T): T {
+  if (H.debuggerLayoutProtects) return signal('user-error', 'Nested debugger layout');
+  H.debuggerLayoutProtects = protects;
+  try { return run(); } finally { H.debuggerLayoutProtects = undefined; }
+}
+function inLayout<T>(run: () => T, target = debugView?.display?.buf): T {
+  if (!target) return signal('user-error', 'No debugger layout target');
   const state = new S.ThreadState('debugger layout');
   state.deadlineAt = performance.now() + 100;
-  const prev = S.switchTo(state); inDebugLayout = true;
-  try { return run(); } finally { inDebugLayout = false; S.switchTo(prev); }
+  const prev = S.switchTo(state);
+  try { return duringDebugLayout(b => b === target, run); } finally { S.switchTo(prev); }
 }
 function readDebugPrompt(name: string, check: () => void) {
   const label = inLayout(() => L.call('%debug-prompt', [name]));
   if (typeof label !== 'string' || !label || label !== debugLabel(label)) return signal('user-error', 'Invalid debugger prompt');
   check(); return Ed.readMini(label);
 }
-function debugLocalLines(d: DebugView, index: number, sep: string, eq: string, limit: number, check: () => void) {
+function debugLocalLines(d: DebugView, index: number, sep: string, eq: string, limit: number, check: () => void, target = d.display?.buf) {
   const result = inLayout(() => dev.withDebugPage(localFacts(d, index, limit), page =>
-    L.call('%debug-local-lines', [page, sep, eq]), check));
+    L.call('%debug-local-lines', [page, sep, eq]), check), target);
   if (typeof result !== 'string' || result.length > 8192 || /[\r\n\u2028\u2029]/.test(result)) return signal('user-error', 'Invalid debugger locals layout');
   return result;
 }
@@ -245,30 +290,26 @@ function renderDebug(d: DebugView, start = 0, guard?: () => void) {
   const current = () => debugView === d && (!d.pause || d.job?.pause === d.pause);
   const check = () => current() ? guard?.() : signal('user-error', 'The displayed debugger pause changed or is not available');
   const error = d.error === undefined ? false : debugLabel(d.error), reason = d.pause?.reason || 'step';
-  const starts = new Map<number, number>();
-  let text: string, point = 0;
+  const target = d.display?.buf ?? Ed.getBufferCreate('*Backtrace*');
+  let text: string, layout: EdDebugRows | undefined;
   try {
-    const header = inLayout(() => L.call('%debug-local-header', [error, reason]));
+    const header = inLayout(() => L.call('%debug-local-header', [error, reason]), target);
     if (typeof header !== 'string' || header.length > 2048 || !/^(?:[^\r\n\u2028\u2029]*\n){3}\n$/.test(header))
       throw new S.SchemeError('user-error', 'Invalid debugger header');
     check();
-    const layout = inLayout(() => dev.withDebugPage(frameFacts(d, start), page => L.call('%debug-frame-lines', ['local', page]), check));
-    const lines = dev.debugLines(layout, Math.min(DEBUG_FRAME_PAGE, frameCount(d) - start));
-    const local = d.pause && start === 0 ? debugLocalLines(d, 0, '  ', '=', 48, check) : '';
-    point = lines.length ? header.length : 0;
-    for (let i = 0, at = point; i < lines.length; i++) {
-      starts.set(at, start + i);
-      at += lines[i].length + 1;
-    }
-    text = header + lines.join('\n') + '\n' + (local ? `\nLocals: ${local}\n` : '');
+    const rendered = inLayout(() => renderDebugFrames('local', header, frameFacts(d, start),
+      page => L.call('%debug-frame-lines', ['local', page]), check), target);
+    const local = d.pause && start === 0 ? debugLocalLines(d, 0, '  ', '=', 48, check, target) : '';
+    text = rendered.text + (!rendered.rows.size ? '\n' : '') + (local ? `\nLocals: ${singleDebugLine(local)}\n` : '');
+    layout = rendered;
   } catch {
     if (!current()) return;
     if (d.display && d.display.ver === d.display.buf.ver) { guard?.(); Ed.message('Debugger layout failed'); return; }
     text = `${error === false ? `Stopped: ${reason}` : `Debugger entered: ${error}`}\n\nDebugger layout failed. c continue, q abort.\n`;
   }
-  const b = special('*Backtrace*', 'backtrace-mode', text);
-  d.display = { buf: b, ver: b.ver, serial: ++debugDisplaySerial, start, rows: starts };
-  b.pt = point;
+  const b = special(target, 'backtrace-mode', text);
+  d.display = { buf: b, ver: b.ver, serial: ++debugDisplaySerial, start, rows: layout?.rows ?? new Map() };
+  b.pt = layout?.point ?? 0;
 }
 
 const INSPECT_PAGE_SIZE = 64;
@@ -322,7 +363,7 @@ function inspectorPage(direction: 1 | -1) {
 }
 D('%inspect-next', '', 'Show the next inspector page.', () => inspectorPage(1));
 D('%inspect-prev', '', 'Show the previous inspector page.', () => inspectorPage(-1));
-D('inspector-object', '', 'The object the inspector shows, or #f.', () => !inDebugLayout && inspecting.length ? inspecting.at(-1)!.value : false);
+D('inspector-object', '', 'The object the inspector shows, or #f.', () => !H.debuggerLayoutProtects && inspecting.length ? inspecting.at(-1)!.value : false);
 
 interface Evaluation {
   req: EdSchemeRequest;
@@ -379,9 +420,9 @@ function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown 
   let result: EdSchemeResult;
   try {
     const error = failure?.cause;
-    if (job.cancelled || error instanceof S.Interrupt || L.isQuit(error)) result = { quit: true };
+    if (job.cancelled || S.Interrupt.has(error) || S.liveConditionKind(error) === 'quit') result = { quit: true };
     else if (failure) {
-      const report = S.liveErrorMessage(error, S.debugText), frames = S.conditionBacktrace(error) || [];
+      const report = S.liveErrorMessage(error), frames = S.conditionBacktrace(error) || [];
       const debug = () => showError(report, frames);
       lastError = debug;
       result = { error: report, debug };
@@ -487,7 +528,7 @@ function resume(view: DebugView, mode: SchemeStepMode | 'abort') {
   }
 }
 function interrupt() {
-  if (inDebugLayout) return false;
+  if (H.debuggerLayoutProtects) return false;
   if (!running) return EdSchemeDev.remoteInterrupt?.() ?? false;
   cancel(running);
   return true;
@@ -589,7 +630,8 @@ H.bindDebuggerCommand = (def, b, event) => {
     }
     const name = (await readDebugPrompt('inspect', check)).trim();
     check();
-    for (const [key, value] of locals(frameEnv(view, index))) {
+    const env = frameEnv(view, index);
+    for (const [key, value] of S.debugLocals(env?.scope ?? null, env?.frame ?? null, false)) {
       if (key === name) { inspect(value); return false; }
     }
     return signal('user-error', `No local named ${name} in this frame`);
@@ -613,7 +655,7 @@ D('room-internal', '', 'Buffer count and text size in this frame.', () => S.list
 /* Commands return to the input loop as soon as the first slice runs. No command awaits a
    runaway computation, so the ordinary keyboard queue can still deliver C-g. */
 const dev: EdSchemeDevelopment = {
-  withDebugPage, debugLines, debugLocal,
+  duringDebugLayout, withDebugPage, debugLines, debugLocal, renderDebugFrames,
   evaluate(req) {
     if (!dev.remoteEvaluate) return localEvaluate(req);
     let output = '';
@@ -733,7 +775,7 @@ D('%scheme-source-insert!', 'SPAN TEXT', 'Insert TEXT after an unchanged source 
   return false;
 });
 D('%scheme-source-read-error!', 'CONDITION', 'Record a source reader failure for the native debugger and return its report.', ([error]: SchemeValue[]) => {
-  const report = S.liveErrorMessage(error, S.debugText);
+  const report = S.liveErrorMessage(error);
   lastError = () => showError(report, []);
   return report;
 });

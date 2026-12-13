@@ -166,6 +166,8 @@ class Restart { constructor(name: SchemeValue, report: SchemeValue | ((r: Restar
 /* Unwinding to a guard or a restart: not an Error, so nothing but its target catches it. */
 interface Unwind { tag: object; a: SchemeValue; b: SchemeValue[] }
 class Unwind {
+  #unwind() {}
+  static has(x: unknown) { return isObjKey(x) && #unwind in x; }
   declare readonly commandQuit?: true;
   constructor(tag: object, a: SchemeValue, b: SchemeValue[]) {
     this.tag = tag; this.a = a; this.b = b;
@@ -291,12 +293,37 @@ const cdr = (x: SchemeValue) => { if (!(x instanceof Pair)) throw typeErr('pair'
 const truthy = (x: SchemeValue) => x !== false;
 
 /* ---------- errors ---------- */
-interface SchemeError extends Omit<SchCoreError, 'shadow'> { shadow?: SchSnapshot }
-class SchemeError extends Error {
-  constructor(kind: string, message: string, irritants?: SchemeValue, payload?: SchemeValue) { super(message); this.kind = kind; this.irritants = irritants === undefined ? [] : (Array.isArray(irritants) ? irritants : [irritants]); this.payload = payload; }
+// Reporting uses only data captured by the evaluator, not properties of the thrown value.
+type ConditionData = { kind: string; shadow?: SchSnapshot } &
+  ({ message: string; irritants: SchemeValue[] } | { raised: SchemeValue });
+const conditionData = new WeakMap<object, ConditionData>();
+const liveConditionKind = (error: unknown) => conditionData.get(error as object)?.kind;
+function liveConditionIrritants(error: unknown) {
+  const data = conditionData.get(error as object);
+  return data && 'irritants' in data ? data.irritants.slice() : undefined;
 }
-interface Raise extends Omit<SchemeRaise, 'shadow'> { shadow?: SchSnapshot; debugged?: boolean }
-class Raise extends Error { constructor(obj: SchemeValue, continuable: boolean) { super('raised'); this.obj = obj; this.continuable = continuable; } }
+interface SchemeError extends Omit<SchCoreError, 'shadow'> {}
+class SchemeError extends Error {
+  constructor(kind: string, message: string, irritants?: SchemeValue, payload?: SchemeValue) {
+    super(message);
+    // Unknown arrays may be proxies. Retain them for the ordinary condition API, but do
+    // not enumerate them for reports. Only the evaluator can register an array as owned.
+    const array = Array.isArray(irritants), captured: SchemeValue[] = [];
+    this.kind = kind; this.irritants = irritants === undefined ? [] : array ? irritants : [irritants]; this.payload = payload;
+    if (debugVector(irritants)) {
+      for (let i = 0; i < Math.min(irritants.length, 64); i++) captured.push(dataSlot(irritants, i));
+      if (irritants.length > 64) captured.push(intern('…'));
+    } else if (!array && irritants !== undefined) captured.push(irritants);
+    conditionData.set(this, { kind, message: typeof message === 'string' ? message : '', irritants: captured });
+  }
+}
+interface Raise extends Omit<SchemeRaise, 'shadow'> {}
+class Raise extends Error {
+  constructor(obj: SchemeValue, continuable: boolean) {
+    super('raised'); this.obj = obj; this.continuable = continuable;
+    conditionData.set(this, { kind: 'raise', raised: obj });
+  }
+}
 interface Escape extends SchemeEscape {}
 class Escape {
   declare readonly commandQuit?: true;
@@ -306,8 +333,8 @@ class Escape {
   }
 }
 const writeIrritant = (value: SchemeValue) => TS.liveEvaluation ? writePreview(value) : write(value);
-function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, [got]); }
-function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, irritants); }
+function typeErr(expected: string, got: SchemeValue, who?: string) { return new SchemeError('wrong-type-argument', `${who ? who + ': ' : ''}expected ${expected}, got ${writeIrritant(got)}`, allocatedVector([got])); }
+function err(msg: string, ...irritants: SchemeValue[]) { return new SchemeError('error', msg, allocatedVector(irritants)); }
 function errorMessage(e: unknown) {
   if (e instanceof SchemeError) {
     const t = ctypes.get(e.kind), r = t ? reporterOf(t) : null;
@@ -320,22 +347,17 @@ function errorMessage(e: unknown) {
 }
 /* Live jobs must settle even if a condition contains cycles or arbitrary host objects.
    Report without running a user printer or a condition reporter on the input/transport loop. */
-function liveErrorMessage(error: unknown, preview: (value: SchemeValue, limit: number) => string = writePreview): string {
-  const limit = 512;
-  const clip = (s: string) => s.length <= limit ? s : s.slice(0, limit - 1) + '…';
-  try {
-    if (error instanceof Raise) return 'Uncaught exception: ' + preview(error.obj, limit - 20);
-    if (error instanceof SchemeError) {
-      let message = clip(error.message);
-      if (error.kind === 'error') for (let i = 0; i < error.irritants.length && message.length < limit; i++)
-        message += ' ' + preview(error.irritants[i], limit - message.length - 1);
-      return message;
-    }
-    if (error instanceof Escape) return 'Escape procedure called outside its extent';
-    if (error instanceof RangeError) return 'Recursion too deep (stack overflow)';
-    if (error instanceof Error && typeof error.message === 'string') return clip(error.message);
-  } catch { /* Foreign values can have accessors that throw. */ }
-  return 'Unable to report the Scheme condition';
+function liveErrorMessage(error: unknown): string {
+  const limit = 512, data = conditionData.get(error as object);
+  if (!data) return Interrupt.has(error) ? 'Evaluation interrupted' : 'Unable to report the Scheme condition';
+  if ('raised' in data) return 'Uncaught exception: ' + debugText(data.raised, limit - 20);
+  let message = data.message;
+  if (message.length > limit) return message.slice(0, limit - 1) + '…';
+  if (data.kind === 'error') for (const value of data.irritants) {
+    if (message.length >= limit - 1) break;
+    message += ' ' + debugText(value, limit - message.length - 1);
+  }
+  return message;
 }
 
 /* ---------- condition types ---------- */
@@ -385,7 +407,7 @@ const isPassive = (o: unknown) => (hooks.isQuit && hooks.isQuit(o)) || (o instan
 const isCommandQuit = (e: unknown) => e instanceof SchemeError && e.kind === 'command-interrupted';
 function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
   const top = handlers;
-  if (obj instanceof SchemeError) { obj.signalled = true; if (top !== null && obj.shadow === undefined) obj.shadow = snapshot(); }
+  if (obj instanceof SchemeError) { obj.signalled = true; if (top !== null) rememberConditionStack(obj); }
   if (top !== null) {
     const passive = isPassive(obj);
     const outerQuit = TS.handlingCommandQuit;
@@ -399,12 +421,12 @@ function signal(obj: SchemeValue, continuable: boolean): SchemeValue {
         catch (e) { if (e instanceof SchemeError || e instanceof Raise) e.signalled = true; throw e; }
         if (n.js && v === DECLINE) continue;
         if (continuable) return v;
-        signal(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
+        signal(err('Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), obj), false);
       }
     } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   if (obj instanceof SchemeError) throw obj;
-  const r = new Raise(obj, continuable); r.signalled = true; r.shadow = top !== null ? snapshot() : undefined;
+  const r = new Raise(obj, continuable); r.signalled = true; if (top !== null) rememberConditionStack(r);
   throw r;
 }
 /* Install the JS handler H(condition, continuable) -> value or DECLINE around THUNK (a JS function). */
@@ -1049,12 +1071,16 @@ function snapshot(): SchSnapshot {
 function frames(snap: SchSnapshot) {
   const out: SchFrameInfo[] = [], raw = snap.raw;
   const n = raw.length / 3, p = snap.proc;
-  if (p && (!(p as SchemeProcedure).scope || n === 0 || raw[(n - 1) * 3] !== p)) out.push({ proc: p, frame: null, loc: snap.site ? snap.site.plain() : null });
+  if (p && (n === 0 || raw[(n - 1) * 3] !== p)) out.push({ proc: p, frame: null, loc: snap.site ? snap.site.plain() : null });
   for (let k = n - 1; k >= 0; k--) { const l = raw[k * 3 + 1] as SrcLoc | null; out.push({ proc: raw[k * 3] as SchemeValue, frame: raw[k * 3 + 2] as SchFrame | null, loc: l ? l.plain() : null }); }
   return out;
 }
 function backtrace() { return frames(snapshot()); }
-function conditionBacktrace(e: unknown) { const s = e && (e as { shadow?: SchSnapshot }).shadow; return s ? frames(s as SchSnapshot) : null; }
+function rememberConditionStack(e: SchemeError | Raise) {
+  const data = conditionData.get(e);
+  if (data && !data.shadow) data.shadow = snapshot();
+}
+function conditionBacktrace(e: unknown) { const s = conditionData.get(e as object)?.shadow; return s ? frames(s) : null; }
 function depthExceeded() {
   const e = new SchemeError('recursion-depth', 'Recursion too deep', []);
   if (depthLimit > MAX_DEPTH) throw e;
@@ -1068,8 +1094,8 @@ function unwound(e: unknown, s: number): never {
   if (e instanceof SchemeError) {
     if (handlers === null) e.signalled = false;   // past every handler: if it is thrown again, they see it afresh
     else if (!e.signalled) signal(e, false);
-    if (e.shadow === undefined) e.shadow = snapshot();
-  } else if (e instanceof Raise && e.shadow === undefined) e.shadow = snapshot();
+    rememberConditionStack(e);
+  } else if (e instanceof Raise) rememberConditionStack(e);
   sp = s;
   throw e;
 }
@@ -2105,12 +2131,40 @@ const PREEMPT = { toString() { return '#<preempt>'; } };
 const D1 = (f: SchNode): SchDNode => { (f as SchDNode).d = true; return f as SchDNode; };
 const canSuspendHere = () => TS.canSuspend && TS.syncDepth === 0;
 /* An editor cancellation is a host unwind, not a Scheme condition. */
-class Interrupt extends Error { constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; } }
+class Interrupt extends Error {
+  #interrupt() {}
+  static has(x: unknown) { return isObjKey(x) && #interrupt in x; }
+  constructor() { super('Evaluation interrupted'); this.name = 'SchemeInterrupt'; }
+}
 function checkInterrupt() {
   if (TS.interrupted) {
     TS.interrupted = false;
     if (!TS.unwinding) { TS.unwinding = true; throw new Interrupt(); }
   }
+}
+
+/* A locals preview examines at most 64 scope/frame pairs and 256 named slots,
+   including empty scopes and shadowed or uninitialized bindings. Report whether
+   the walk stopped early, even when it didn't find another displayable binding. */
+function* debugLocals(scope: SchemeScope | null, frame: SchemeValue[] | null, bounded = true,
+    includeAliases = true): Generator<[string, SchemeValue], boolean> {
+  const seen = new Set<string>();
+  let scopes = 64, slots = 256;
+  for (let s = scope, values = frame; s && values; s = s.parent, values = values[0] as SchFrame | null) {
+    if (bounded && !scopes--) return true;
+    const names = s.names, count = names.size;
+    if (!count) continue;
+    const entries = names[Symbol.iterator]();
+    for (let i = 0; i < count; i++) {
+      if (bounded && !slots--) return true;
+      const [id, slot] = entries.next().value!;
+      const sym = includeAliases ? baseName(id) : id;
+      if (!(sym instanceof Sym) || seen.has(sym.name) || !Object.hasOwn(values, slot)) continue;
+      seen.add(sym.name);
+      yield [sym.name, values[slot]];
+    }
+  }
+  return false;
 }
 
 /* Flat live call stack: one slot group per active Scheme frame, reused by tail calls.
@@ -2124,6 +2178,7 @@ class StepPause implements SchemeStepPause {
   readonly environment: Environment;
   readonly loc: SchemePlainLoc | null;
   readonly locals = new Map<string, SchemeValue>();
+  readonly localsTruncated: boolean;
   readonly frames: SchemeFrame[] = [];
   readonly serial = TS.liveStack.at(-1) as number | undefined;
   readonly level = TS.level;
@@ -2134,13 +2189,10 @@ class StepPause implements SchemeStepPause {
     this.depth = stack.length / LIVE_STRIDE;
     this.loc = loc?.plain() ?? null;
     this.environment = scope ? new Environment(scope, frame) : GLOBAL_ENV;
-    for (let s = scope, e = frame; s && e; s = s.parent, e = e[0] as SchFrame | null) {
-      for (const [id, k] of s.names) {
-        if (!isId(id) || !Object.hasOwn(e, k)) continue;
-        const name = baseName(id).name;
-        if (!this.locals.has(name)) this.locals.set(name, e[k]);
-      }
-    }
+    const locals = debugLocals(scope, frame);
+    let local = locals.next();
+    for (; !local.done; local = locals.next()) this.locals.set(...local.value);
+    this.localsTruncated = local.value;
     for (let at = top; at >= 0; at -= LIVE_STRIDE) {
       this.frames.push({
         proc: stack[at + LIVE_PROC] as SchemeValue,
@@ -2438,16 +2490,16 @@ function* debugG(r: SchemeError | Raise, continuable: boolean): SchemeGen<{ valu
 function* unwoundG(e: unknown, s: number): SchemeGen<never> {
   if (e instanceof SchemeError) {
     if (!e.signalled) yield* signalG(e, false);
-    if (e.shadow === undefined) e.shadow = snapshot();
+    rememberConditionStack(e);
     yield* debugG(e, false);
     if (handlers === null) e.signalled = false;
-  } else if (e instanceof Raise) { if (e.shadow === undefined) e.shadow = snapshot(); yield* debugG(e, false); }
+  } else if (e instanceof Raise) { rememberConditionStack(e); yield* debugG(e, false); }
   sp = s;
   throw e;
 }
 function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
   const top = handlers;
-  if (obj instanceof SchemeError) { obj.signalled = true; if (obj.shadow === undefined) obj.shadow = snapshot(); }
+  if (obj instanceof SchemeError) { obj.signalled = true; rememberConditionStack(obj); }
   if (top !== null) {
     const passive = isPassive(obj);
     const outerQuit = TS.handlingCommandQuit;
@@ -2461,12 +2513,12 @@ function* signalG(obj: SchemeValue, continuable: boolean): SchemeGen {
         catch (e) { if (e instanceof SchemeError || e instanceof Raise) e.signalled = true; throw e; }
         if (n.js && v === DECLINE) continue;
         if (continuable) return v;
-        yield* signalG(new SchemeError('error', 'Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), [obj]), false);
+        yield* signalG(err('Exception handler returned from a non-continuable raise of ' + (obj instanceof SchemeError ? errorMessage(obj) : write(obj)), obj), false);
       }
     } finally { handlers = top; TS.handlingCommandQuit = outerQuit; }
   }
   let r = obj as SchemeError | Raise;
-  if (!(obj instanceof SchemeError)) { r = new Raise(obj, continuable); r.signalled = true; r.shadow = snapshot(); }
+  if (!(obj instanceof SchemeError)) { r = new Raise(obj, continuable); r.signalled = true; rememberConditionStack(r); }
   const d = yield* debugG(r, continuable);
   if (d !== undefined && continuable) return d.value;
   throw r;
@@ -3787,7 +3839,7 @@ D('make-parameter', 'value [converter]', 'A parameter object; call it to read, p
 D('parameter?', 'x', '#t if X is a parameter.', ([x]) => x instanceof Param);
 
 /* conditions: raise, handlers and condition types */
-D('error', 'message . irritants', 'Signal an error. A condition as MESSAGE is raised as it is.', ([m, ...irr]) => signal(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : write(m), irr), false));
+D('error', 'message . irritants', 'Signal an error. A condition as MESSAGE is raised as it is.', ([m, ...irr]) => signal(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : write(m), allocatedVector(irr)), false));
 D('user-error', 'format . args', 'Signal an error meant for the user.', ([m, ...a]) => signal(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false));
 D('warn', 'message . irritants', 'Print a warning on the current error port.', ([m, ...irr]) => { errPort().put(';Warning: ' + (typeof m === 'string' ? m : write(m)) + (irr.length ? ' ' + irr.map(x => write(x)).join(' ') : '') + '\n'); return UNSPEC; });
 D('raise', 'obj', 'Raise OBJ: the current handler is called with it where it was raised; returning from that handler is an error.', ([o]) => signal(o, false));
@@ -3817,7 +3869,7 @@ D('condition-type/parent', 'type', 'The parent of TYPE, or #f.', ([t]) => ctype(
 D('condition-type/generalizations', 'type', 'TYPE and its ancestors, nearest first.', ([t]) => { const out: SchemeValue[] = []; for (let c: ConditionType | null = ctype(t, 'condition-type/generalizations'); c; c = c.parent) out.push(c); return listOf(out); });
 D('condition-type', 'name', 'The condition type named NAME (a child of error is made for an unknown name).', ([n]) => ctype(n, 'condition-type'));
 D('make-condition-type', 'name parent [reporter]', 'Define the condition type NAME under PARENT (a type or a name, #f for a root). REPORTER, a string or a procedure (condition port), writes its report.', ([n, p, r]) => defineConditionType(sym(n, 'make-condition-type'), p === false || p === undefined ? null : ctype(p, 'make-condition-type'), r || null));
-D('make-condition', 'type message . irritants', 'A new condition of TYPE (a type or a name).', ([t, m, ...irr]) => new SchemeError(ctype(t, 'make-condition').name, typeof m === 'string' ? m : write(m), irr));
+D('make-condition', 'type message . irritants', 'A new condition of TYPE (a type or a name).', ([t, m, ...irr]) => new SchemeError(ctype(t, 'make-condition').name, typeof m === 'string' ? m : write(m), allocatedVector(irr)));
 D('condition-is?', 'condition type', '#t if CONDITION is of TYPE (a type or a name) or one of its descendants.', ([c, t]) => conditionIs(c, ctype(t, 'condition-is?').name));
 D('condition-predicate', 'type', 'A predicate for conditions of TYPE or its descendants.', ([t]) => { const name = ctype(t, 'condition-predicate').name; return named(([c]) => conditionIs(c, name), name + '?'); });
 D('access-condition', 'condition field', 'Field FIELD of CONDITION: message, irritants, type, kind, payload or backtrace.', ([c, f]) => {
@@ -4249,7 +4301,7 @@ G('dynamic-wind', function* ([b, t, a]) {
 });
 G('force', function* ([p]) { if (isPromise(p)) return p.gen ? yield* (p.gen as () => SchemeGen)() : (p as () => SchemeValue)(); return p; });
 G('with-exception-handler', function* ([h, t]) { proc(h, 'with-exception-handler'); const saved = handlers; handlers = { h, js: false, next: saved }; try { return yield* applyG(t, []); } finally { handlers = saved; } });
-G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), irr), false); });
+G('error', function* ([m, ...irr]) { return yield* signalG(m instanceof SchemeError ? m : new SchemeError('error', typeof m === 'string' ? m : TS.liveEvaluation ? writePreview(m) : write(m), allocatedVector(irr)), false); });
 G('user-error', function* ([m, ...a]) { return yield* signalG(new SchemeError('user-error', fmt(str(m, 'user-error'), a), []), false); });
 G('raise', function* ([o]) { return yield* signalG(o, false); });
 G('raise-continuable', function* ([o]) { return yield* signalG(o, true); });
@@ -4362,7 +4414,7 @@ const Scheme = {
   Sym, Alias, Pair, Char, Nil, Param, Record, RecordType, Values, Box, SchemeError, Raise, Escape, TailCall, Unspecified,
   NIL, UNSPEC, EOF, intern, gensym, mkchar, isKeyword, cons, list, listOf, arr, isList, car, cdr, truthy,
   read, readAll, reader, readInput, write, writePreview, display, writeString, eqv, equal, globals, macros, gbox, gref, gset, gdef, isBound, gdoc,
-  debugText, debugProcName, debugParts, debugVector,
+  debugText, debugProcName, debugParts, debugVector, debugLocals,
   callProc, def, D, named, arity, comp, evalForm, evalString, errorMessage, fmt, hooks, strip, typeErr, err,
   num, int, str, sym, chr, vec, proc, opt, watchdog, lookup, Scope, baseName, scanClosure,
   // numbers (R4.3)
@@ -4384,7 +4436,7 @@ const Scheme = {
   setMode, get mode() { return GEN ? 'gen' : 'direct'; }, Block, Suspend, PREEMPT, applyG, evalFormG, evalInG, loadFileG, signalG, establishG, withRestartsG, unwoundG,
   driveSync, ThreadState, switchTo, get threadState() { return TS; }, bindDyn, withDynG, withThreadDynamics, isPrimitive, tick,
   canSuspendHere,
-  createStepper, StepPause, Interrupt, liveErrorMessage, setBreakpoint, setTrace,
+  createStepper, StepPause, Interrupt, isUnwind: Unwind.has, liveErrorMessage, liveConditionKind, liveConditionIrritants, setBreakpoint, setTrace,
 };
 g.Scheme = Scheme;
 if (typeof module !== 'undefined') module.exports = Scheme;
