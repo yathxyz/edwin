@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.2
+
 - One packaged web console can serve several [proxy-selected path prefixes](embed.md#serve-the-packaged-console-under-a-prefix), each with its own socket, layouts, Browser files and recovery drafts.
 
 ## 0.12.1
