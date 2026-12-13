@@ -273,7 +273,7 @@ mod tests {
             receive(save_io(Op::State(None, false)), "save preflight")
         else { panic!("no save preflight receipt") };
         let write = Op::Write {
-            expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, cache: ImageCache::default(), for_export: false,
+            expected: Expected::File(disk), chunks: Vec::new(), allow_read_only: false, cache: ImageCache::default(),
         };
         let FileReply::Save(Ok(Receipt::Written(_))) = receive(save_io(write), "checked write")
         else { panic!("no checked write receipt") };
