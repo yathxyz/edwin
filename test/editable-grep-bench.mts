@@ -1,10 +1,11 @@
-// Node 24, pinned CPU: node --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts direct|gen surface|project-report|edits [source-checkout]
+// Node 24, pinned CPU: taskset -c CPU node --expose-gc --random-seed=1 --no-concurrent-recompilation test/editable-grep-bench.mts direct|gen surface|project-report|edits [source-checkout]
+// Set GREP_BENCH_FILES=1 for the one-file edit smoke, or =100 / =1000 for one batch size.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Edwin } from './headless.mts';
 
@@ -63,12 +64,12 @@ assert.equal(L.S.mode, mode);
 const origin = Ed.getBufferCreate('grep benchmark origin');
 const keys = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k, true, frame, true); await Ed.whenIdle(); };
 function resetView() { Ed.deleteOtherWindows(); Ed.setWindowBuffer(origin); }
-const results = new Map<string, number[]>();
-function record(rep: number, label: string, ms: number) {
+const results = new Map<string, { unit: 'Ms' | 'MiB'; raw: number[] }>();
+function record(rep: number, label: string, value: number, unit: 'Ms' | 'MiB' = 'Ms') {
   if (rep < 0) return;
-  let values = results.get(label);
-  if (!values) results.set(label, values = []);
-  values.push(ms);
+  let result = results.get(label);
+  if (!result) results.set(label, result = { unit, raw: [] });
+  result.raw.push(value);
 }
 function clock(rep: number, label: string) {
   const start = performance.now();
@@ -156,8 +157,28 @@ async function surface() {
 }
 
 async function edits() {
+  const gc = 'gc' in globalThis ? globalThis.gc : undefined;
+  assert.ok(typeof gc === 'function', 'edits measures retained memory; run Node with --expose-gc');
+  const counts = process.env.GREP_BENCH_FILES === undefined ? [1, 100, 1000] : [Number(process.env.GREP_BENCH_FILES)];
+  assert.ok(counts.every(n => Number.isInteger(n) && n > 0 && n <= 1000));
+  const memory = () => {
+    gc();
+    return process.memoryUsage();
+  };
   const before = 'old needle\n', after = 'new needle\n';
-  let writes = 0;
+  // 2,939 bytes per file: one match and 48 nonmatching, file-specific lines.
+  const contents = (path: string, head = before) => head + Array.from({ length: 48 }, (_, line) =>
+    `fixture ${basename(path)} ${String(line).padStart(3, '0')}: abcdefghijklmnopqrstuvwxyz0123456789-\n`).join('');
+  let writes = 0, visits = 0, displayedVisits = 0;
+  let targetPaths: Set<string> | undefined;
+  L.call('add-hook!', [L.intern('find-file-hook'), () => {
+    const b = E.current;
+    if (!targetPaths?.has(b.file)) return;
+    visits++;
+    if (Ed.allWindows().some((w: Edwin) => w.buffer === b)) displayedVisits++;
+  }]);
+  const forbidWrite = () => { writes++; throw Error('editable grep attempted a disk write'); };
+  local.write = local.writeChecked = forbidWrite;
   let transactionMs: number | undefined;
   if (heartbeat) {
     const apply: (...args: unknown[]) => unknown = Ed.applyWorkspaceOps;
@@ -166,24 +187,25 @@ async function edits() {
       try { return apply(...args); } finally { transactionMs = performance.now() - start; }
     };
   }
-  local.afterWrite = () => { writes++; };
-  local.write = () => { throw Error('unchecked write in checked-edit benchmark'); };
-  for (const count of [1, 100, 1000]) {
+  for (const count of counts) {
     for (const open of [false, true]) {
       const label = `${count} ${open ? 'already-open' : 'unopened'}`;
-      const dir = join(root, label);
-      mkdirSync(dir);
-      const paths = Array.from({ length: count }, (_, n) => join(dir, `f${String(n).padStart(4, '0')}.txt`));
-      for (const path of paths) writeFileSync(path, before);
-      const visitors = [];
-      if (open) for (const path of paths) {
-        const b = await Ed.openLocalFile(path, false);
-        assert.equal(b.file, path); assert.equal(b.text, before);
-        visitors.push(b);
-      }
-      const refusal = !open && count !== 1;
+      const visitors = () => E.buffers.filter((b: Edwin) => targetPaths?.has(b.file));
       for (let rep = -warmup; rep < samples; rep++) {
         resetView();
+        const dir = join(root, `${label} ${rep}`);
+        mkdirSync(dir);
+        const paths = Array.from({ length: count }, (_, n) => join(dir, `f${String(n).padStart(4, '0')}.txt`));
+        targetPaths = new Set(paths);
+        for (const path of paths) writeFileSync(path, contents(path));
+        assert.equal(visitors().length, 0, 'sample paths must start unvisited');
+        const opened = new Map<string, Edwin>();
+        if (open) for (const path of paths) {
+          const b = await Ed.openLocalFile(path, false);
+          assert.equal(b.file, path); assert.equal(b.text, contents(path));
+          opened.set(path, b);
+        }
+        visits = displayedVisits = 0;
         const report = await grep(dir);
         await keys('C-c', 'C-p');
         assert.equal(report.readOnly, false, E.echo);
@@ -194,47 +216,78 @@ async function edits() {
           Ed.editText(report, at, 3, 'new');
         }
         Ed.render(); // Settle the draft's presentation before timing the finish command.
-        const prior = writes;
-        const toQuestion = clock(refusal ? -1 : rep, `${label} finish key to consent`);
-        let prepare: number;
-        try { await keys('C-c', 'C-c'); } finally { prepare = toQuestion(); }
-        if (refusal) {
-          assert.ok(!E.prompt && !E.mini, E.echo);
-          assert.match(E.echo, /visit|atomic|transaction/i, E.echo);
-          assert.equal(writes, prior);
-          assert.equal(report.readOnly, false);
-          await keys('C-c', 'C-k');
-        } else {
-          const prompt = E.prompt ?? E.mini?.prompt;
-          assert.match(prompt ?? '', /apply|save/i, E.echo);
+        const baseline = memory();
+        let peakRss = baseline.rss;
+        const sampleRss = () => { peakRss = Math.max(peakRss, process.memoryUsage.rss()); };
+        const sampler = setInterval(sampleRss, 10);
+        let prepareMs: number, applyMs: number;
+        try {
+          const prepare = clock(rep, `${label} finish key to consent`);
+          await keys('C-c', 'C-c');
+          prepareMs = prepare();
+          sampleRss();
+          assert.match(E.prompt ?? E.mini?.prompt ?? '', /apply|edit/i, `${label}: ${E.echo}`);
+          assert.equal(visits, 0, 'visited a source before consent');
+          assert.equal(visitors().length, opened.size, 'created a buffer before consent');
+          for (const b of opened.values()) assert.equal(Ed.lifecycleDirty(b), false, b.file);
           transactionMs = undefined;
-          const toPublication = clock(rep, `${label} consent key to publication`);
-          let publish: number;
-          try { await keys('y'); } finally { publish = toPublication(); }
-          assert.ok(!E.prompt && !E.mini, E.echo);
-          assert.equal(report.readOnly, true, `${label}: ${E.echo}`);
-          assert.equal(writes, prior + Number(!open), E.echo);
-          for (const b of visitors) assert.equal(b.text, after, b.file);
-          if (heartbeat && open) {
-            assert.notEqual(transactionMs, undefined, 'no checked workspace transaction');
-            record(rep, `${label} synchronous workspace transaction`, transactionMs!);
-          }
-          record(rep, `${label} total excluding think`, prepare + publish);
+          const apply = clock(rep, `${label} consent key to publication`);
+          await keys('y');
+          applyMs = apply();
+          sampleRss();
+        } finally {
+          clearInterval(sampler);
         }
-        for (const path of paths) assert.equal(readFileSync(path, 'utf8'), !open && !refusal ? after : before, path);
-        if (refusal) {
-          console.log(JSON.stringify({ mode, scenario, label, applied: false, outcome: 'owning backend cannot atomically write unopened batch' }));
-          break;
+        assert.ok(!E.prompt && !E.mini, E.echo);
+        assert.equal(writes, 0, 'editable grep attempted a disk write');
+        assert.equal(report.readOnly, true, `${label}: ${E.echo}`);
+        assert.match(E.echo, /ordinary save commands.*disk/i);
+        const retained = memory();
+        const edited = visitors();
+        assert.equal(edited.length, count, E.echo);
+        const byPath = new Map<string, Edwin>(edited.map((b: Edwin) => [b.file, b]));
+        assert.equal(visits, open ? 0 : count, 'unexpected number of ordinary file-visit hooks');
+        assert.equal(displayedVisits, 0, 'a newly visited file was displayed');
+        assert.equal(E.current, report);
+        assert.equal(E.sel?.buffer, report);
+        for (const w of Ed.allWindows()) {
+          assert.ok(!targetPaths.has(w.buffer.file), 'an edited source replaced a window buffer');
+          assert.ok(!w.prev.some((b: Edwin) => targetPaths?.has(b.file)), 'an edited source entered window history');
         }
-        if (!open) writeFileSync(paths[0], before);
-        else {
-          Ed.setWindowBuffer(visitors.at(-1));
-          await time(rep, `${label} undo from one visitor`, () => keys('<cmd:undo>'));
-          for (const b of visitors) assert.equal(b.text, before, `undo from one visitor did not restore ${b.file}`);
+        for (const path of paths) {
+          const b = byPath.get(path);
+          assert.ok(b, path);
+          if (open) assert.equal(b, opened.get(path), 'replaced a pinned file visitor');
+          assert.equal(b.disk?.revision?.kind, 'file', `not a checked visitor: ${path}`);
+          assert.equal(b.text, contents(path, after), path);
+          assert.ok(b.modified && Ed.lifecycleDirty(b), `not dirty: ${path}`);
+          assert.equal(readFileSync(path, 'utf8'), contents(path), path);
         }
+        if (heartbeat) {
+          assert.notEqual(transactionMs, undefined, 'no checked workspace transaction');
+          record(rep, `${label} synchronous workspace transaction`, transactionMs!);
+        }
+        record(rep, `${label} total excluding think`, prepareMs + applyMs);
+        // Full GC before the finish key and after publication, outside the
+        // clocks. Heap is JS heapUsed; RSS is process-resident bytes. Baseline
+        // includes the draft and (in the open case) all clean visitors.
+        // Peak RSS is sampled every 10 ms and at phase ends before post-edit
+        // GC; it can miss transient spikes during synchronous work.
+        const mib = 1024 ** 2;
+        for (const [name, field] of [['heap', 'heapUsed'], ['RSS', 'rss']] as const) {
+          record(rep, `${label} post-GC baseline ${name}`, baseline[field] / mib, 'MiB');
+          record(rep, `${label} post-GC publication minus baseline ${name}`, (retained[field] - baseline[field]) / mib, 'MiB');
+        }
+        record(rep, `${label} sampled peak RSS minus baseline`, (peakRss - baseline.rss) / mib, 'MiB');
+        Ed.setWindowBuffer(byPath.get(paths.at(-1)!));
+        await time(rep, `${label} undo from one visitor`, () => keys('<cmd:undo>'));
+        for (const b of edited) assert.equal(b.text, contents(b.file), `undo from one visitor did not restore ${b.file}`);
+        resetView();
+        for (const b of edited) L.call('kill-buffer', [b]);
+        L.call('kill-buffer', [report]);
+        assert.equal(visitors().length, 0, 'sample left live file buffers');
+        rmSync(dir, { force: true, recursive: true });
       }
-      resetView();
-      for (const b of visitors) L.call('kill-buffer', [b]);
     }
   }
 }
@@ -247,8 +300,9 @@ try {
   for (const id of proc.running()) proc.kill(id, 'KILL');
   rmSync(root, { force: true, recursive: true });
 }
-for (const [label, raw] of results) {
+for (const [label, { raw, unit }] of results) {
   const values = raw.slice().sort((a, b) => a - b);
   const quantile = (p: number) => +values[Math.ceil(values.length * p) - 1].toFixed(3);
-  console.log(JSON.stringify({ mode, scenario, label, warmup, n: values.length, medianMs: quantile(.50), p95Ms: quantile(.95), maxMs: quantile(1), raw }));
+  console.log(JSON.stringify({ mode, scenario, label, warmup, n: values.length,
+    [`median${unit}`]: quantile(.50), [`p95${unit}`]: quantile(.95), [`max${unit}`]: quantile(1), raw }));
 }

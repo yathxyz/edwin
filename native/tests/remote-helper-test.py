@@ -534,7 +534,7 @@ supervise_search(busy, 0.5)
             self.assertNotEqual(stale.returncode, 0)
             self.assertEqual(stale.stdout, b'')
 
-    def test_editable_grep_checks_searched_bytes_and_project_route_before_read_or_write(self):
+    def test_editable_grep_receipt_authorizes_read_but_not_write(self):
         project = self.root / 'project'
         project.mkdir()
         alias = self.root / 'alias'
@@ -555,15 +555,18 @@ supervise_search(busy, 0.5)
         accepted = run('file-receipt', name, guard)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         permit = json.loads(accepted.stdout)[2]
-        for field in ('digest', 'route'):
+        visited = run('read', name, guard)
+        self.assertEqual(visited.returncode, 0, visited.stderr)
+        self.assertEqual(visited.stdout.split(b'\n', 1)[1], b'needle original\r\n')
+        rejected = run('write', name, permit['token'], False, permit, guard, data=b'new')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b'Invalid SSH write authority', rejected.stderr)
+        self.assertEqual(rejected.stdout, b'')
+        for field in ('key', 'token', 'digest', 'route'):
             wrong = dict(guard, **{field: '0' * 64})
             refused = run('read', name, wrong)
             self.assertNotEqual(refused.returncode, 0)
             self.assertEqual(refused.stdout, b'')
-            rejected = run('write', name, permit['token'], False, permit, wrong, data=b'new')
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertEqual(rejected.stdout, b'')
-            self.assertEqual(item.read_bytes(), b'needle original\r\n')
         # A fresh symlink to the very same root still changed the route.
         alias.unlink()
         alias.symlink_to('./project', target_is_directory=True)
@@ -572,52 +575,41 @@ supervise_search(busy, 0.5)
         self.assertEqual(refused.stdout, b'')
         self.assertEqual(item.read_bytes(), b'needle original\r\n')
 
-    def test_editable_grep_write_does_not_authorize_protected_or_linked_files(self):
-        self.path.write_bytes(b'needle')
-        root = str(self.root)
-        name = str(self.path)
-        for protected in ('read-only', 'hardlink', 'symlink'):
-            with self.subTest(protected=protected):
-                if protected == 'read-only':
-                    self.path.chmod(0o444)
-                elif protected == 'hardlink':
-                    os.link(self.path, self.root / 'link')
-                hit = next(self.helper['grep'](root, 'needle', {}, root))
-                guard = dict(root=root, key=hit['root'], token=hit['revision'], **hit['edit'])
-                permit = self.helper['probe'](name, [])
-                if protected == 'symlink':
-                    self.path.rename(self.root / 'moved')
-                    self.path.symlink_to('moved')
-                with patch.dict(self.helper, upload=lambda _: self.fail('uploaded a refused replacement')):
-                    with self.assertRaises((ValueError, OSError)):
-                        self.helper['replace'](name, permit['token'], False, permit=permit, match=guard)
-                self.assertEqual(self.path.read_bytes(), b'needle')
-                if protected == 'read-only':
-                    self.path.chmod(0o644)
-                elif protected == 'hardlink':
-                    (self.root / 'link').unlink()
-
-    def test_editable_grep_rechecks_root_when_save_authorization_arrives(self):
+    def test_editable_grep_refuses_changed_parent_leaf_or_symlink(self):
         project = self.root / 'project'
-        project.mkdir()
-        item = project / 'item'
+        folder = project / 'folder'
+        folder.mkdir(parents=True)
+        item = folder / 'item'
+        root = str(project)
         item.write_bytes(b'needle original')
-        alias = self.root / 'alias'
-        alias.symlink_to(project, target_is_directory=True)
-        name, root = str(alias / item.name), str(alias)
-        hit = next(self.helper['grep'](root, 'needle', {}, root))
-        guard = dict(root=root, key=hit['root'], token=hit['revision'], **hit['edit'])
-        permit = self.helper['probe'](name, [guard])
 
-        def rebind():
-            alias.unlink()
-            alias.symlink_to('./project', target_is_directory=True)
+        def proof():
+            hit = next(self.helper['grep'](root, 'needle', {}, root))
+            return dict(root=root, key=hit['root'], token=hit['revision'], **hit['edit'])
 
-        with patch.dict(self.helper, authorize_write=rebind):
-            rejected = self.helper['replace'](name, permit['token'], True, permit=permit, match=guard)
-        self.assertIn('conflict', rejected)
-        self.assertEqual(item.read_bytes(), b'needle original')
-        self.assertEqual(list(project.iterdir()), [item])
+        stale = proof()
+        moved = folder.rename(project / 'old-folder')
+        folder.mkdir()
+        (moved / item.name).rename(item)
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        stale = proof()
+        item.rename(moved / item.name)
+        item.write_bytes(b'needle original')
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        stale = proof()
+        item.unlink()
+        item.symlink_to(moved / item.name)
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+
+        item.unlink()
+        with self.assertRaises((ValueError, OSError)):
+            self.helper['probe'](str(item), [stale])
+        self.assertEqual((moved / item.name).read_bytes(), b'needle original')
 
     def test_inventory_identity_is_checked_before_search_reads(self):
         self.path.write_bytes(b'fixture needle')

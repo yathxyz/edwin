@@ -1914,7 +1914,7 @@ interface EdApi {
   getTextProperty(b: EdBuffer, p: number, name: string): SchemeValue;
   setTextProperty(b: EdBuffer, s: number, e: number, name: string, value: SchemeValue, remove: boolean): boolean;
   shiftTextSpans(spans: EdTextSpan[], pos: number, del: number, ins: number): void;
-  installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot): void;
+  installDiskFile(b: EdBuffer, file: EdDecodedFile | EdLocalFileSnapshot, beforeNotify?: () => void): void;
   fileNotice(b: EdBuffer): string | null;
   applyBackgroundEdit(b: EdBuffer, start: number, end: number, text: string): void;
   applyBackgroundEdits(b: EdBuffer, ops: EdEditOp[]): void;
@@ -2536,6 +2536,7 @@ type EdLocalMissingFileSnapshot = { diskRevision: EdDiskMissingRevision };
 type EdLocalDiskRead = EdDecodedFile & { revision?: string; diskRevision: EdDiskFileRevision };
 interface EdCheckedLocalVisit {
   real?: string;
+  fresh?: boolean;
   created?(b: EdBuffer, retire: () => void): void;
 }
 type EdLocalFileSnapshot = { rope: Rope; format: EdFileFormat; revision: string; diskStamp?: string; diskRevision?: EdDiskFileRevision };

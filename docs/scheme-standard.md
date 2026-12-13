@@ -106,7 +106,7 @@ anything. Disk inspection can suspend; ordinary in-memory renames need no I/O.
 | `save` | `#f` for the owning destination; `#(file path)` for a first save; `#(write-file path)` to save as; `at-point` for a whole source in an excerpt list. An interactive path must match the host filename reader. |
 | `revert` | `#f` to retain the file coding, or an explicit coding. Reload through the owner, not a projection. A native revert checks the visited file identity and rechecks the live parent and leaf after reading. |
 | `visit` | A file selection from the checked directory backend. Paths, labels and Scheme procedures are not selections. |
-| `grep-edit` | `#f`, on the issuing editable grep report only. The host resolves changed result rows against their search-time sources. No paths, replacements or revisions are accepted as options. Open files share one unsaved undo step; one unopened file uses a conditional save. Mixing disk and buffer writes, or saving several disk files, is refused before publication. |
+| `grep-edit` | `#f`, on the issuing editable grep report only. Paths, replacements and revision tokens are not accepted as options. The question counts unopened targets. After consent, the host visits them without displaying them, rechecks all sources against the search and applies one unsaved, linked undo step. A failed visit, stale source or ambiguous row refuses the whole plan. The decision never authorizes a disk write. |
 
 `(buffer-lifecycle-commit! plan decision)` consumes the plan even on refusal.
 Use `'apply` when no question is required, or `#f` to discard the plan.

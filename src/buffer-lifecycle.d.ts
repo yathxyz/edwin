@@ -55,10 +55,13 @@ interface EdGrepEditSource {
   format?: EdFileFormat;
   check(applied?: number): void;
   recheck(): void | Promise<void>;
-  commitUnopened?(rope: Rope): void | Promise<void>;
+  /** After consent only. Return a checked normal visit; register private cleanup before running visit hooks. */
+  visit?(created: (retire: () => void) => void): EdGrepEditSource | Promise<EdGrepEditSource>;
 }
 interface EdGrepLineChange { n: number; text: string; replacement?: string; eol?: string; raw?: boolean }
 interface EdGrepEditFile { file: string; proof: EdGrepEditProof; lines: EdGrepLineChange[] }
 interface EdApi {
+  /** Synchronous install only. protectHooks is entered after binding the normal file image and before notifying observers. */
+  checkedVisitInstallation<T extends EdBuffer | null>(install: (protectHooks: () => void) => T): T;
   prepareGrepPublication(result: EdBuffer, files: EdGrepEditFile[], ctx: EdLifecycleContext, done: () => void): Promise<EdLifecycleAction>;
 }

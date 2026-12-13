@@ -259,9 +259,17 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
   const report = () => Ed.getBuffer('*Project Grep*');
   const keys = async (...ks: string[]) => { for (const k of ks) Ed.feedKey(k, true); await Ed.whenIdle(); };
   const finish = async () => {
+    const win = Ed.E.sel, out = report(), before = Ed.E.buffers.filter((b: Edwin) => b.file === name);
     await keys('C-c', 'C-c');
     assert.ok(Ed.E.prompt, Ed.E.echo);
+    assert.deepEqual(Ed.E.buffers.filter((b: Edwin) => b.file === name), before, 'no visits before consent');
     await keys('y');
+    assert.ok(!Ed.E.prompt, 'one fresh confirmation answers the entire review');
+    assert.equal(Ed.E.sel, win);
+    assert.equal(Ed.E.win, out);
+    assert.equal(Ed.E.current, out);
+    assert.match(Ed.E.echo, /Edited 1 line in 1 buffer\b/i);
+    assert.match(Ed.E.echo, /\bsave commands\b.*\bdisk\b/i);
   };
   const visit = async () => {
     const stream = open(false);
@@ -345,11 +353,19 @@ for (const mode of ['direct', 'gen'] as const) test(`checked project grep result
       await keys('C-c', 'C-p');
       Ed.editText(out, out.text.indexOf('needle ' + suffix.slice(0, 40)), 'needle'.length, 'pinned');
       await finish();
+      const b = Ed.E.buffers.find((b: Edwin) => b.file === name);
+      assert.ok(b, 'the checked result now has a visiting buffer');
+      assert.equal(b.text, original.replace('needle', 'pinned').replaceAll('\r\n', '\n'));
+      assert.ok(b.modified && !Ed.windowList().some((w: Edwin) => w.buffer === b));
+      assert.equal(readFileSync(name, 'utf8'), original);
+      Ed.setWindowBuffer(b);
+      await keys('C-x', 'C-s');
       assert.equal(readFileSync(name, 'utf8'), original.replace('needle', 'pinned'));
-      assert.ok(!Ed.E.buffers.some((b: Edwin) => b.file === name), 'saving the checked result does not visit the file');
       assert.equal(readFileSync(outside, 'utf8'), 'not a project match\n');
     } finally {
       Ed.setWindowBuffer(origin); L.call('kill-buffer', [out]);
+      const b = Ed.E.buffers.find((b: Edwin) => b.file === name);
+      if (b) Ed.closeServerBuffer(b);
       writeFileSync(name, original);
     }
   });

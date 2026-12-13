@@ -1,6 +1,6 @@
 // Editable grep against real rg, using a local filesystem fixture for checked
-// inventory, guarded reads and compare-and-save. Run with node --test.
-import { test, after } from 'node:test';
+// inventory, guarded visits and compare-and-save. Run with node --test.
+import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -112,8 +112,24 @@ Ed.boot({ host });
 await Ed.whenIdle();
 const L: Edwin = (globalThis as unknown as { L: Edwin }).L, E: Edwin = Ed.E;
 const keys = async (s: string) => { for (const k of Ed.kbd(s).split(' ')) Ed.feedKey(k); await Ed.whenIdle(); };
-const accept = async () => { assert.ok(E.prompt, E.echo); Ed.feedKey('y', true); await Ed.whenIdle(); };
-const finish = async () => { await keys('C-c C-c'); await accept(); };
+const accept = async () => {
+  assert.ok(E.prompt, E.echo);
+  Ed.feedKey('y', true); await Ed.whenIdle();
+  assert.ok(!E.prompt, 'one fresh confirmation answers the entire review');
+};
+const review = async () => { await keys('C-c C-c'); assert.ok(E.prompt, E.echo); };
+const finish = async () => {
+  const win = E.sel, shown = E.win;
+  await review(); await accept();
+  assert.equal(E.sel, win);
+  assert.equal(E.win, shown);
+  assert.equal(E.current, shown);
+};
+const applied = (lines: number, buffers: number) => {
+  assert.match(E.echo, new RegExp(`Edited ${lines} lines? in ${buffers} buffers?\\b`, 'i'));
+  assert.match(E.echo, /\bsave commands\b.*\bdisk\b/i);
+};
+const save = async (b: Edwin) => { Ed.setWindowBuffer(b); await keys('C-x C-s'); };
 L.evalText('(set! corfu-auto #f)');
 L.evalText('(set! auto-revert-interval 3600)');
 
@@ -128,6 +144,16 @@ function tree() {
   fs.writeFileSync(at('none.txt'), 'nothing here\n');
 }
 const bytes = (p: string) => fs.readFileSync(at(p), 'utf8');
+const visitors = (): Edwin[] => E.buffers.filter((b: Edwin) => b.file?.startsWith(T + '/'));
+const visitor = (name: string) => {
+  const found = visitors().filter(b => b.file === at(name));
+  assert.equal(found.length, 1, `expected exactly one visiting buffer for ${name}`);
+  return found[0];
+};
+afterEach(() => {
+  for (const b of visitors()) Ed.closeServerBuffer(b);
+  writes.length = 0;
+});
 let report: Edwin;
 const gbuf = () => report;
 const editing = () => !!report && Ed.localValue(report, 'grep-edit-enabled');
@@ -149,10 +175,9 @@ function setRow(prefix: string, text: string) {
   Ed.editText(b, start, end - start, text);
 }
 
-test('C-c C-p enters *grep*; C-c C-c applies one linked transaction to three visiting buffers', async t => {
+test('C-c C-p enters *grep*; C-c C-c applies one linked transaction to three visiting buffers', async () => {
   tree();
   const opened = await Promise.all(['alpha.txt', 'crlf.txt', 'src/beta.rs'].map(name => Ed.openLocalFile(at(name), false)));
-  t.after(() => { for (const b of opened) Ed.closeServerBuffer(b); });
   const [alpha, crlf, beta] = opened, original = opened.map(b => b.text);
   await grep();
   const b = gbuf();
@@ -169,7 +194,7 @@ test('C-c C-p enters *grep*; C-c C-c applies one linked transaction to three vis
   setRow('src/beta.rs:2:9:', '    let pin = 2;');
   writes.length = 0;
   await finish();
-  assert.equal(E.echo, 'Edited 3 lines in 3 buffers');
+  applied(3, 3);
   assert.equal(alpha.text, 'first line\nnew needle one\nmiddle\nold needle two\nlast\n');
   assert.equal(crlf.text, 'top\npin in crlf\nbottom\n', 'the visiting buffer keeps its CRLF coding');
   assert.equal(beta.text, 'fn main() {\n    let pin = 2;\n}\n');
@@ -297,7 +322,7 @@ test('an unsaved disk-search visitor refuses all edits and keeps the previous un
     Ed.redoStep(alpha);
     assert.equal(alpha.text, before);
     assert.equal(alpha.modified, false);
-  } finally { if (editing()) await keys('C-c C-k'); for (const b of [alpha, beta]) Ed.closeServerBuffer(b); }
+  } finally { if (editing()) await keys('C-c C-k'); }
 });
 
 test('insertions and changed row prefixes refuse the entire draft, not just one file', async () => {
@@ -324,7 +349,7 @@ test('insertions and changed row prefixes refuse the entire draft, not just one 
   assert.ok(glines()[0].startsWith('-*- mode: grep'), 'abort restores the header');
 });
 
-test(':%s against a row prefix refuses all writes; edits to the command header are never written', async () => {
+test(':%s against a row prefix refuses all edits; edits to the command header are never applied', async () => {
   tree();
   fs.writeFileSync(at('needle.txt'), 'a needle here\n');
   await grep();
@@ -341,12 +366,14 @@ test(':%s against a row prefix refuses all writes; edits to the command header a
   await keys('C-c C-k C-c C-p');
   await keys(':'); for (const ch of '2,6s/needle/pin/g') Ed.feedKey(ch); await keys('<return>');
   await finish(); // only alpha's two rows, plus harmless changes to the report
-  assert.equal(bytes('alpha.txt'), 'first line\nold pin one\nmiddle\nold pin two\nlast\n');
+  assert.equal(visitor('alpha.txt').text, 'first line\nold pin one\nmiddle\nold pin two\nlast\n');
+  assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nold needle two\nlast\n');
+  assert.deepEqual(writes, []);
   assert.equal(glines()[3], command);
   assert.deepEqual(glines().slice(9), status);
 });
 
-test('outside Evil, C-c C-p, typing and C-c C-c write the row; Emacs state stays Emacs state', async () => {
+test('outside Evil, C-c C-p, typing and C-c C-c edit an unseen file in the background', async () => {
   tree(); await grep();
   const b = gbuf();
   L.call('evil-mode', []);
@@ -358,9 +385,20 @@ test('outside Evil, C-c C-p, typing and C-c C-c write the row; Emacs state stays
     for (const ch of 'mut') Ed.feedKey(ch);
     await keys('SPC');
     await Ed.whenIdle();
-    await finish();
-    assert.equal(E.echo, 'Wrote 1 line in 1 file');
-    assert.equal(bytes('src/beta.rs'), 'fn main() {\n    mut let needle = 1;\n}\n');
+    await review();
+    assert.deepEqual(visitors(), [], 'the review does not visit the file');
+    await accept();
+    assert.equal(E.win, b);
+    assert.equal(E.current, b);
+    applied(1, 1);
+    const beta = visitor('src/beta.rs');
+    assert.equal(beta.text, 'fn main() {\n    mut let needle = 1;\n}\n');
+    assert.equal(beta.modified, true);
+    assert.equal(bytes('src/beta.rs'), 'fn main() {\n    let needle = 1;\n}\n');
+    assert.deepEqual(writes, []);
+    await save(beta);
+    assert.deepEqual(writes, [at('src/beta.rs')]);
+    assert.equal(bytes('src/beta.rs'), beta.text);
   } finally { L.call('evil-mode', []); }
   assert.equal(E.evil, true);
   await grep();
@@ -371,26 +409,106 @@ test('outside Evil, C-c C-p, typing and C-c C-c write the row; Emacs state stays
   assert.equal(gbuf().evilState, 'emacs');
 });
 
-test('a multi-file draft with unopened sources cannot degrade to sequential saves', async () => {
+test('several unseen targets become background visitors linked by one undo', async () => {
+  tree();
+  const names = ['alpha.txt', 'crlf.txt', 'src/beta.rs'], original = names.map(bytes);
+  await grep(); await keys('C-c C-p');
+  setRow('alpha.txt:2:5:', 'A');
+  setRow('alpha.txt:4:5:', 'AA');
+  setRow('crlf.txt:2:1:', 'C');
+  setRow('src/beta.rs:2:9:', 'B');
+  const win = E.sel;
+  await review();
+  assert.deepEqual(visitors(), [], 'none of the participants is visited before consent');
+  await accept();
+  applied(4, 3);
+  assert.equal(E.sel, win);
+  assert.equal(E.win, gbuf());
+  assert.equal(E.current, gbuf());
+  const opened = names.map(visitor);
+  assert.deepEqual(opened.map(b => b.text), ['first line\nA\nmiddle\nAA\nlast\n', 'top\nC\nbottom\n', 'fn main() {\nB\n}\n']);
+  assert.ok(opened.every(b => b.modified && !Ed.windowList().some((w: Edwin) => w.buffer === b)));
+  assert.deepEqual(names.map(bytes), original);
+  assert.deepEqual(writes, []);
+  Ed.undoStep(opened[2]);
+  assert.deepEqual(opened.map(b => b.text), original.map(s => s.replaceAll('\r\n', '\n')));
+  assert.ok(opened.every(b => !b.modified));
+});
+
+test('a pinned visitor and a newly opened target share a transaction and an undo', async () => {
+  tree();
+  const alpha = await Ed.openLocalFile(at('alpha.txt'), false), original = alpha.text, crlfOriginal = bytes('crlf.txt');
+  await grep(); await keys('C-c C-p');
+  setRow('alpha.txt:2:5:', 'A');
+  setRow('crlf.txt:2:1:', 'C');
+  await review();
+  assert.deepEqual(visitors(), [alpha]);
+  assert.equal(alpha.text, original);
+  await accept();
+  applied(2, 2);
+  assert.equal(E.win, gbuf());
+  assert.equal(visitor('alpha.txt'), alpha);
+  const crlf = visitor('crlf.txt');
+  assert.equal(alpha.text, original.replace('old needle one', 'A'));
+  assert.equal(crlf.text, 'top\nC\nbottom\n');
+  assert.equal(bytes('alpha.txt'), original);
+  assert.equal(bytes('crlf.txt'), crlfOriginal);
+  assert.deepEqual(writes, []);
+  Ed.undoStep(crlf);
+  assert.equal(alpha.text, original);
+  assert.equal(crlf.text, crlfOriginal.replaceAll('\r\n', '\n'));
+  assert.ok(!alpha.modified && !crlf.modified);
+  Ed.redoStep(alpha);
+  await save(crlf);
+  assert.deepEqual(writes, [at('crlf.txt')]);
+  assert.equal(bytes('crlf.txt'), 'top\r\nC\r\nbottom\r\n');
+  assert.equal(bytes('alpha.txt'), original, 'saving one participant does not save another');
+});
+
+test('a stale later background visit retires our private visit without touching the pinned participant or its undo', async () => {
   tree();
   const alpha = await Ed.openLocalFile(at('alpha.txt'), false);
+  Ed.setWindowBuffer(alpha); await keys('i x ESC'); await save(alpha);
+  const before = alpha.text, revision = alpha.ver, crlf = bytes('crlf.txt'), beta = bytes('src/beta.rs');
+  writes.length = 0;
+  const visited: string[] = [];
+  const hook = () => {
+    const file = E.current.file;
+    if (!file?.startsWith(T + '/')) return;
+    visited.push(file);
+    if (file === at('crlf.txt')) fs.appendFileSync(at('src/beta.rs'), '// other writer\n');
+  };
+  L.call('add-hook!', [L.intern('find-file-hook'), hook]);
   try {
     await grep(); await keys('C-c C-p');
     setRow('alpha.txt:2:5:', 'A');
     setRow('crlf.txt:2:1:', 'C');
-    const original = alpha.text, revision = alpha.ver;
-    writes.length = 0;
-    await keys('C-c C-c');
-    assert.match(E.echo, /visit|transaction/i);
-    assert.deepEqual(writes, []);
-    assert.equal(alpha.text, original);
-    assert.equal(alpha.ver, revision);
-    assert.equal(bytes('crlf.txt'), 'top\r\nneedle in crlf\r\nbottom\r\n');
+    setRow('src/beta.rs:2:9:', 'B');
+    await review();
+    assert.deepEqual(visited, []);
+    await accept();
+    assert.match(E.echo, /changed|stale/i);
+    assert.deepEqual(visited, [at('crlf.txt')], 'the first background visit ran its hook, but the stale file was not visited');
+    assert.deepEqual(visitors(), [alpha], 'the private clean visit was retired');
+    assert.equal(E.win, gbuf());
     assert.equal(editing(), true);
-  } finally { if (editing()) await keys('C-c C-k'); Ed.closeServerBuffer(alpha); }
+    assert.equal(alpha.text, before);
+    assert.equal(alpha.ver, revision);
+    assert.equal(alpha.modified, false);
+    assert.equal(bytes('alpha.txt'), before);
+    assert.equal(bytes('crlf.txt'), crlf);
+    assert.equal(bytes('src/beta.rs'), beta + '// other writer\n');
+    assert.deepEqual(writes, []);
+    Ed.undoStep(alpha);
+    assert.equal(alpha.text, before.slice(1), 'the next undo is from before grep');
+    Ed.redoStep(alpha);
+  } finally {
+    L.call('remove-hook!', [L.intern('find-file-hook'), hook]);
+    if (editing()) await keys('C-c C-k');
+  }
 });
 
-test('a file of mixed line ends keeps its \\r on the CRLF line written; a byte order mark is kept', async () => {
+test('mixed line ends and a BOM survive editing a visitor and saving normally', async () => {
   tree();
   fs.writeFileSync(at('mixed.txt'), 'lf\nneedle crlf\r\nneedle lf\n');
   fs.writeFileSync(at('bom.txt'), '﻿needle first\nsecond\n');
@@ -398,11 +516,19 @@ test('a file of mixed line ends keeps its \\r on the CRLF line written; a byte o
   await keys('C-c C-p');
   setRow('mixed.txt:2:1:', 'pin crlf'); setRow('mixed.txt:3:1:', 'pin lf');
   await finish();
+  assert.equal(bytes('mixed.txt'), 'lf\nneedle crlf\r\nneedle lf\n');
+  assert.deepEqual(writes, []);
+  await save(visitor('mixed.txt'));
+  assert.deepEqual(writes, [at('mixed.txt')]);
   assert.equal(bytes('mixed.txt'), 'lf\npin crlf\r\npin lf\n');
   await grep(`${CMD} bom.txt`); await keys('C-c C-p');
   assert.equal(glines()[lineOf('bom.txt:')], 'bom.txt:1:4:\\ufeffneedle first');
   setRow('bom.txt:1:4:\\ufeff', 'pin first');
   await finish();
+  assert.equal(bytes('bom.txt'), '﻿needle first\nsecond\n');
+  assert.deepEqual(writes, [at('mixed.txt')]);
+  await save(visitor('bom.txt'));
+  assert.deepEqual(writes, [at('mixed.txt'), at('bom.txt')]);
   assert.equal(bytes('bom.txt'), '﻿pin first\nsecond\n');
 });
 
@@ -421,9 +547,11 @@ test('no editing while the grep runs, nor in *compilation*; C-c C-c with no chan
   await keys('C-c C-p'); writes.length = 0;
   await keys('C-c C-c');
   assert.equal(E.echo, '(No source changes to apply)'); assert.deepEqual(writes, []); assert.equal(gbuf().readOnly, true);
+  assert.ok(!E.prompt);
+  assert.deepEqual(visitors(), []);
 });
 
-test('rg --vimgrep rows of one line: one changed is written, two changed differently refuse the file', async () => {
+test('rg --vimgrep rows of one line: one changed edits the visitor, two changed differently refuse it', async () => {
   tree();
   fs.writeFileSync(at('alpha.txt'), 'needle and needle\n');
   await grep('rg --vimgrep --sort=path needle alpha.txt');
@@ -433,11 +561,14 @@ test('rg --vimgrep rows of one line: one changed is written, two changed differe
   await keys('C-c C-c');
   assert.match(E.echo, /two rows of its line 1 were changed to different texts/);
   assert.equal(bytes('alpha.txt'), 'needle and needle\n');
+  assert.deepEqual(visitors(), [], 'ambiguous rows do not visit the source');
   setRow('alpha.txt:1:12:', 'needle and needle');
   await finish();
-  assert.equal(E.echo, 'Wrote 1 line in 1 file');
-  assert.equal(bytes('alpha.txt'), 'pin and needle\n');
-  assert.deepEqual(glines().slice(4, 6), ['alpha.txt:1:1:pin and needle', 'alpha.txt:1:12:pin and needle'], 'the other row of the line shows the written text');
+  applied(1, 1);
+  assert.equal(visitor('alpha.txt').text, 'pin and needle\n');
+  assert.equal(bytes('alpha.txt'), 'needle and needle\n');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(glines().slice(4, 6), ['alpha.txt:1:1:pin and needle', 'alpha.txt:1:12:pin and needle'], 'the other row of the line shows the applied text');
 });
 
 test('Latin-1 search edits keep the file encoding and refuse an unencodable replacement', async () => {
@@ -453,9 +584,16 @@ test('Latin-1 search edits keep the file encoding and refuse an unencodable repl
   if (E.prompt) await accept();
   assert.match(E.echo, /not encodable in Latin-1/);
   assert.deepEqual(fs.readFileSync(at('latin.txt')), latin);
+  assert.deepEqual(visitors(), []);
   setRow('latin.txt:2:1:', 'needle à');
   await finish();
-  assert.equal(E.echo, 'Wrote 2 lines in 1 file');
+  applied(2, 1);
+  const b = visitor('latin.txt');
+  assert.equal(b.text, 'needle edited\nneedle à\n');
+  assert.deepEqual(fs.readFileSync(at('latin.txt')), latin);
+  assert.deepEqual(writes, []);
+  await save(b);
+  assert.deepEqual(writes, [at('latin.txt')]);
   assert.deepEqual(fs.readFileSync(at('latin.txt')), Buffer.from('needle edited\nneedle à\n', 'latin1'));
 });
 
@@ -474,6 +612,11 @@ test('structured file names and line text round-trip independently of escaped di
   assert.deepEqual(writes, []);
   setRow(prefix, 'new\\tlast\\rpart \\x1b[0m \\\\r');
   await finish();
+  const b = visitor(name);
+  assert.equal(b.text, 'new\tlast\rpart \x1b[0m \\r');
+  assert.equal(bytes(name), 'needle\tlast\rpart \x1b[0m \\r');
+  assert.deepEqual(writes, []);
+  await save(b);
   assert.deepEqual(writes, [at(name)]);
   assert.equal(bytes(name), 'new\tlast\rpart \x1b[0m \\r');
 });
@@ -501,7 +644,13 @@ test('a byte-capable host edits the original raw filename, not a similar UTF-8 s
     await keys('C-c C-p');
     setRow('note-\\udcff:1:', 'edited');
     await finish();
-    assert.equal(E.echo, 'Wrote 1 line in 1 file');
+    applied(1, 1);
+    const b = visitor('note-\udcff');
+    assert.equal(b.text, 'edited\n');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'needle here\n');
+    assert.deepEqual(writes, []);
+    await save(b);
+    assert.deepEqual(writes, [at('note-\udcff')]);
     assert.equal(fs.readFileSync(file, 'utf8'), 'edited\n');
     assert.equal(fs.readFileSync(other, 'utf8'), 'needle here\n');
   } finally { pathFromBytes = undefined; }
@@ -576,7 +725,8 @@ test('a stale row in a multi-file finish leaves every file and every visiting bu
     assert.equal(alpha.ver, revision);
     assert.equal(alpha.modified, false);
     assert.equal(gbuf().readOnly, false);
-  } finally { if (editing()) await keys('C-c C-k'); for (const b of [alpha, beta]) Ed.closeServerBuffer(b); }
+    assert.deepEqual(writes, []);
+  } finally { if (editing()) await keys('C-c C-k'); }
 });
 
 test('deleting a whole row keeps the later row attached to its original source line', async () => {
@@ -584,9 +734,14 @@ test('deleting a whole row keeps the later row attached to its original source l
   const b = gbuf(); b.pt = b.text.indexOf('alpha.txt:2:5:');
   await keys('d d');
   assert.ok(!b.text.includes('alpha.txt:2:5:'));
+  b.pt = b.text.indexOf('crlf.txt:2:1:'); await keys('d d');
+  assert.ok(!b.text.includes('crlf.txt:2:1:'));
   setRow('alpha.txt:4:5:', 'still the fourth source line');
   await finish();
-  assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nstill the fourth source line\nlast\n');
+  assert.equal(visitor('alpha.txt').text, 'first line\nold needle one\nmiddle\nstill the fourth source line\nlast\n');
+  assert.deepEqual(visitors().map(b => b.file), [at('alpha.txt')], 'a file with only deleted rows is not visited');
+  assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nold needle two\nlast\n');
+  assert.deepEqual(writes, []);
 });
 
 test('a split plus a join does not become two unchanged row boundaries merely because the count matches', async () => {
@@ -604,6 +759,7 @@ test('a split plus a join does not become two unchanged row boundaries merely be
     assert.equal(bytes('alpha.txt'), 'first line\nold needle one\nmiddle\nold needle two\nlast\n');
     assert.equal(bytes('crlf.txt'), 'top\r\nneedle in crlf\r\nbottom\r\n');
     assert.equal(bytes('src/beta.rs'), 'fn main() {\n    let needle = 1;\n}\n');
+    assert.deepEqual(visitors(), [], 'ambiguous row boundaries do not visit any source');
   } finally { if (editing()) await keys('C-c C-k'); }
 });
 
@@ -653,5 +809,35 @@ test('typing no at the review leaves the draft and source untouched', async () =
     assert.equal(editing(), true);
     assert.deepEqual(writes, []);
     assert.equal(bytes('alpha.txt'), original);
+    assert.deepEqual(visitors(), []);
   } finally { if (editing()) await keys('C-c C-k'); }
+});
+
+test('declining a review of more than 100 unopened targets runs no visit hooks', async () => {
+  tree();
+  const names = Array.from({ length: 101 }, (_, i) => `bulk-${i}.log`);
+  for (const name of names) fs.writeFileSync(at(name), 'needle\n');
+  const visited: string[] = [];
+  const hook = () => { if (E.current.file?.startsWith(T + '/')) visited.push(E.current.file); };
+  L.call('add-hook!', [L.intern('find-file-hook'), hook]);
+  try {
+    await grep(`${CMD} -g '*.log'`); await keys('C-c C-p');
+    for (const name of names) setRow(`${name}:1:1:`, 'replacement');
+    const draft = gbuf().text;
+    await review();
+    assert.match(E.prompt, /\b101 unopened files\b/i);
+    assert.deepEqual(visitors(), []);
+    assert.deepEqual(visited, []);
+    Ed.feedKey('n', true); await Ed.whenIdle();
+    assert.equal(gbuf().text, draft);
+    assert.equal(editing(), true);
+    assert.equal(E.win, gbuf());
+    assert.deepEqual(visitors(), []);
+    assert.deepEqual(visited, []);
+    assert.deepEqual(writes, []);
+    assert.ok(names.every(name => bytes(name) === 'needle\n'));
+  } finally {
+    L.call('remove-hook!', [L.intern('find-file-hook'), hook]);
+    if (editing()) await keys('C-c C-k');
+  }
 });

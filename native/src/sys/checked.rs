@@ -816,14 +816,14 @@ impl<C> Default for PublishedImage<C> {
 
 impl<C: AsRef<[u8]>> PublishedImage<C> {
     pub(crate) fn write(&mut self, path: &Path, chunks: Vec<C>, expected: &EditorExpected,
-        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool, for_export: bool) -> io::Result<Arc<DiskFileRevision>> {
+        max_read: u64, allow_read_only: bool, excluded: Option<&Path>, retain: bool) -> io::Result<Arc<DiskFileRevision>> {
         let prior = self.last.take();
         let image = match (&prior, expected) {
             (Some((disk, old)), EditorExpected::File(f)) if disk.as_ref() == f => Some(old),
             _ => None,
         };
         let disk = write_checked_chunks(path, chunks.iter().map(|c| c.as_ref()), expected.borrowed(),
-            for_export, allow_read_only, excluded, |file, content| match image {
+            false, allow_read_only, excluded, |file, content| match image {
                 Some(parts) => same_bytes(file, max_read, parts),
                 None => Ok(digest_file(file, max_read)? == content),
             })?;

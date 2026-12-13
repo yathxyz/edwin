@@ -418,37 +418,25 @@ def authorize_write():
     if marker != b'!' or read_byte():
         raise ValueError('Unexpected data after SSH upload')
 
-def recheck_write(path, target, current, auto, permit, exclude, match):
-    try:
-        with (file_location(path, [], match) if match else locate(path, not auto)) as latest:
-            st = latest.info()
-            rev = latest.token(st)
-            if rev != current or latest.key != target.key:
-                return dict(conflict=rev)
-            if exclude is not None:
-                with locate(exclude) as source:
-                    a, b = source.info(), latest.info()
-                    if source.key == latest.key or a and b and inode(a) == inode(b):
-                        raise ValueError('Refusing to export to an alias of the visited SSH file; use save-buffer')
-            if permit and receipt(path, latest, st, permit['digest']) != permit:
-                return dict(conflict=latest.token(latest.info()))
-    except (OSError, ValueError):
-        if not match:
-            raise
-        # A reviewed project path that no longer binds must never fall back to locate().
-        return dict(conflict=None)
+def recheck_write(path, target, current, auto, permit, exclude):
+    with locate(path, not auto) as latest:
+        st = latest.info()
+        rev = latest.token(st)
+        if rev != current or latest.key != target.key:
+            return dict(conflict=rev)
+        if exclude is not None:
+            with locate(exclude) as source:
+                a, b = source.info(), latest.info()
+                if source.key == latest.key or a and b and inode(a) == inode(b):
+                    raise ValueError('Refusing to export to an alias of the visited SSH file; use save-buffer')
+        if permit and receipt(path, latest, st, permit['digest']) != permit:
+            return dict(conflict=latest.token(latest.info()))
 
-def replace(path, expected, backup, auto=False, permit=None, exclude=None, match=None):
+def replace(path, expected, backup, auto=False, permit=None, exclude=None):
     require_access_metadata()
     if permit is not None and permit['permissionProof'] is not True:
         raise ValueError('Cannot verify SSH file ACLs or security attributes: write requires an SSH permission receipt')
-    if match:
-        if not permit:
-            raise ValueError('Missing checked SSH grep write receipt')
-        check_match_receipt(match, permit)
-        if permit['readOnly'] or permit['links'] != 1:
-            raise ValueError('Cannot safely replace a linked or protected SSH file')
-    with (file_location(path, [], match) if match else locate(path, not auto)) as target:
+    with locate(path, not auto) as target:
         before = target.info()
         if before is not None and not stat.S_ISREG(before.st_mode):
             raise ValueError('Cannot replace a non-regular file: ' + repr(path))
@@ -466,14 +454,9 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None, match
             # Cooperating saves serialize from validation through commit, never during upload.
             check_write_channel()
             lock_write(target.fd)
-            if match:
-                conflict = recheck_write(path, target, current, auto, permit, exclude, match)
-                if conflict is not None:
-                    return conflict
-            else:
-                latest = version(path, not auto)
-                if latest != current:
-                    return dict(conflict=latest)
+            latest = version(path, not auto)
+            if latest != current:
+                return dict(conflict=latest)
             original = None
             if before is not None and not auto:
                 # Keep the approved inode open across publication so we can detect a
@@ -495,12 +478,12 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None, match
                 os.fchmod(payload.fileno(), 0o666 & ~mask)
             os.fsync(payload.fileno())
             digest = file_hash(payload) if permit else None
-            conflict = recheck_write(path, target, current, auto, permit, exclude, match)
+            conflict = recheck_write(path, target, current, auto, permit, exclude)
             if conflict is not None:
                 return conflict
             authorize_write()
             # Other writers do not honor flock. Recheck after the authorization round trip.
-            conflict = recheck_write(path, target, current, auto, permit, exclude, match)
+            conflict = recheck_write(path, target, current, auto, permit, exclude)
             if conflict is not None:
                 return conflict
             if before is None:
@@ -512,7 +495,7 @@ def replace(path, expected, backup, auto=False, permit=None, exclude=None, match
             else:
                 if backup and not auto:
                     publish_backup(staged, target)
-                    conflict = recheck_write(path, target, current, auto, permit, exclude, match)
+                    conflict = recheck_write(path, target, current, auto, permit, exclude)
                     if conflict is not None:
                         return conflict
                 os.replace('data', target.name, src_dir_fd=staged, dst_dir_fd=target.fd)
@@ -1096,11 +1079,10 @@ def main():
                 set(args[2]) != {'token', 'route', 'identity', 'digest', 'links', 'readOnly', 'permissionProof'} or
                 args[0] != args[2]['token']):
             raise ValueError('Missing or inconsistent SSH write receipt')
-        guard = args[3] if len(args) == 4 else None
-        match = edit_match([guard])
-        if not match and guard is not None and not isinstance(guard, str):
+        exclude = args[3] if len(args) == 4 else None
+        if exclude is not None and not isinstance(exclude, str):
             raise ValueError('Invalid SSH write authority')
-        reply(replace(path, args[0], args[1], permit=args[2], match=match, exclude=None if match else guard))
+        reply(replace(path, args[0], args[1], permit=args[2], exclude=exclude))
     elif op == 'auto-save':
         result = replace(path, args[0], False, auto=True)
         if 'conflict' in result:

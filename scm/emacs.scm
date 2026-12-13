@@ -1208,8 +1208,8 @@ C-c C-k aborts the rebase."
 (define-key vc-conflict-mode-map "C-c ^ d l" 'vc-conflict-diff3-keep-theirs)
 (define-key vc-conflict-mode-map "C-c ^ d a" 'vc-conflict-diff3-keep-both)
 
-;; An editable grep draft has private row identities. The same lifecycle
-;; question reader is used for applying to live buffers or saving a closed file.
+;; An editable grep draft has private row identities. The lifecycle question
+;; authorizes editing the visiting buffers, never saving them.
 (define-minor-mode grep-edit-mode
   "Toggle editing of checked grep results. Delete whole result rows to skip them, or edit the text after their prefixes. Turning this mode off discards the draft."
   :lighter " Edit"
@@ -1223,18 +1223,18 @@ C-c C-k aborts the rebase."
   #f)
 
 (define-command (grep-edit-finish)
-  "Review and apply the changed grep rows. All sources must still match the held search."
+  "Review and apply changed grep rows to their visiting buffers without saving. All sources must still match the held search."
   (interactive)
   (%buffer-lifecycle-then
    (buffer-lifecycle--run (current-buffer) 'grep-edit #f)
    (lambda (result)
      (when result
-       (let ((lines (vector-ref result 0)) (files (vector-ref result 1)) (where (vector-ref result 2)))
+       (let ((lines (vector-ref result 0)) (buffers (vector-ref result 1)))
          (if (zero? lines)
              (message "(No source changes to apply)")
-             (message "~a ~a line~a in ~a ~a~a"
-                      (if (eq? where 'disk) "Wrote" "Edited") lines (if (= lines 1) "" "s")
-                      files (if (eq? where 'disk) "file" "buffer") (if (= files 1) "" "s")))))
+             (message "Edited ~a line~a in ~a buffer~a; use ordinary save commands to write them to disk"
+                      lines (if (= lines 1) "" "s")
+                      buffers (if (= buffers 1) "" "s")))))
      #f)))
 
 (define-command (grep-edit-abort)

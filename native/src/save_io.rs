@@ -47,7 +47,7 @@ pub(super) struct ImageCache(Arc<Mutex<sys::PublishedImage<Chunk>>>);
 
 enum Op {
     State(Option<sys::DiskFileRevision>, bool),
-    Write { expected: Expected, chunks: Vec<Chunk>, allow_read_only: bool, cache: ImageCache, for_export: bool },
+    Write { expected: Expected, chunks: Vec<Chunk>, allow_read_only: bool, cache: ImageCache },
 }
 
 pub(super) struct Work { path: PathBuf, excluded: Option<PathBuf>, op: Op }
@@ -60,14 +60,14 @@ impl Work {
         match self.op {
             Op::State(baseline, for_export) => sys::editor_disk_state(&self.path, self.excluded.as_deref(), baseline.as_ref(),
                 MAX_FILE_BYTES, for_export, || super::check_read_cancelled(cancelled)).map(Receipt::State),
-            Op::Write { chunks, expected, allow_read_only, cache, for_export } => {
+            Op::Write { chunks, expected, allow_read_only, cache } => {
                 // Charge backing stores, not views: a tiny subarray can pin a large
                 // buffer. Bound bookkeeping for many small/empty buffers as well.
                 let retain = chunks.len() <= 4096 && chunks.iter().try_fold(MAX_FILE_BYTES as usize, |left, c| {
                     if c.store.is_resizable_by_user_javascript() { None } else { left.checked_sub(c.store.byte_length()) }
                 }).is_some();
                 cache.0.lock().unwrap().write(&self.path, chunks, &expected, MAX_FILE_BYTES,
-                    allow_read_only, self.excluded.as_deref(), retain, for_export).map(Receipt::Written)
+                    allow_read_only, self.excluded.as_deref(), retain).map(Receipt::Written)
             }
         }
     }
@@ -172,7 +172,7 @@ pub(super) fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArgum
     let cache = super::FILE_IO.with_borrow_mut(|runtime| runtime.get_or_insert_with(super::FileIo::new)
         .save_image.get_or_insert_with(ImageCache::default).clone());
     queue_file(scope, args.get(4), rv, FileWork::Save(Work { path: path.into(), excluded,
-        op: Op::Write { expected, chunks, allow_read_only, cache, for_export: args.get(6).is_true() } }));
+        op: Op::Write { expected, chunks, allow_read_only, cache } }));
 }
 
 #[cfg(test)]
@@ -209,8 +209,8 @@ mod tests {
                     fail(value === null && error instanceof Error ? error : Error('bad failure callback'));
                 }));
                 const state = (path, secret, hint, strict = false) => call(cb => __n.diskStateAsync(path, cb, secret, hint, strict));
-                const save = (path, bytes, expected, override = false, secret, strict = false) =>
-                    call(cb => __n.writeCheckedDiskAsync(path, bytes, expected, override, cb, secret, strict));
+                const save = (path, bytes, expected, override = false, secret) =>
+                    call(cb => __n.writeCheckedDiskAsync(path, bytes, expected, override, cb, secret));
                 const refused = async (work, reason) => {
                     try { await work } catch (e) {
                         assert(!e.unknownAfterDispatch && !e.published && reason.test(e.message), e.message);
@@ -345,7 +345,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn strict_async_save_rechecks_spelling_before_publishing() {
+    fn strict_async_state_rechecks_spelling() {
         let dir = directory("strict-spelling");
         let result = exercise(&dir, r#"
             const file = dir + '/note';
@@ -353,8 +353,6 @@ mod tests {
             const expected = await state(file, undefined, undefined, true);
             __n.writeFile(dir + '/NOTE', 'other');
             await refused(state(file, undefined, expected, true), /case variant/);
-            await refused(save(file, Uint8Array.of(8), expected, false, undefined, true), /case variant/);
-            assert(__n.readFileBytes(file).join() === '7', 'strict save changed the original');
         "#, |_| {});
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(result, "ok");

@@ -1632,7 +1632,7 @@ async function prepareGrepEdit(b: EdBuffer, ctx: EdLifecycleContext): Promise<Ed
     const lines = [...f.lines.values()].sort((a, b) => a.n - b.n);
     changes.push({ file, proof: f.proof!, lines });
   }
-  if (!changes.length) return { commit() { checked.check(); editDone(b, draft, draft.text, false); return [0, 0, intern('buffer')]; } };
+  if (!changes.length) return { commit() { checked.check(); editDone(b, draft, draft.text, false); return [0, 0]; } };
   const shown = draft.text.split('\n');
   for (const row of report.rows) {
     const replacement = files.get(row.file)!.lines.get(row.n)!.replacement;

@@ -449,7 +449,7 @@ in
   # grep (M-s g) with a real rg over test/fixtures/grep into *grep*, its rows the error list, and rg missing from PATH.
   edwin-compile = suiteWith [ pkgs.ripgrep ] "compile" [ "compile.test.mts" "compile-view.test.mts" "compile-command.test.mts" "compile-review.test.mts" "compile-diagnostic.test.mts" ];
 
-  # Checked result rows, native/SSH conditional saves and linked, unsaved buffer edits.
+  # Checked result rows, native/SSH background visits and linked, unsaved buffer edits.
   edit-grep = pkgs.runCommand "edwin-grep-edit" { nativeBuildInputs = [ pkgs.nodejs pkgs.ripgrep pkgs.python3 ]; } ''
     export HOME=$TMPDIR
     node --test ${edwin}/edwin/test/{grep-edit,grep-publication,grep-edit-local,grep-edit-ssh}.test.mts

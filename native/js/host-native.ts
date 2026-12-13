@@ -245,7 +245,7 @@ async function diskStateAsync(name: string, baseline?: EdDiskFileRevision, regis
     error === null ? done(value) : fail(error), agentCredential, baseline, strict), register);
 }
 async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFormat | undefined,
-  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void, strict = false) {
+  expected: EdWritableDiskRevision, allowReadOnly: boolean, check: () => void) {
   const path = resolve(name);
   if (isAgentCredential(path, null)) throw new Error('Private file: access refused');
   const bytes = await encodeFile(immutable, format, check);
@@ -256,7 +256,7 @@ async function writeCheckedAsync(name: string, immutable: Rope, format: EdFileFo
     expected, allowReadOnly, (...[value, error]) => {
       if (error === null || error.published) listCache = null;
       if (error === null) done(value); else fail(error);
-    }, agentCredential, strict));
+    }, agentCredential));
 }
 const relativeLabel = (path: string) => path === '~' || path.startsWith('~/') ? './' + path : path;
 /* The files completion offers: those under CWD, breadth first, without hidden and build directories, at

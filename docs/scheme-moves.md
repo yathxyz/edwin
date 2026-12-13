@@ -24,7 +24,7 @@ screen-row and checked frame layout interfaces.
 | 14 — Dired | Path candidate presentation, directory pages, filtering, marking and choice of file operations. | The listing backend checks the parent, entry and (for a visit) referent. POSIX rename and delete still have a race between the final identity check and the name-based system call; a pinned directory is not a conditional rename or unlink. |
 | 15 — Search and Ex ranges | Incremental and Vim search, `occur`, `highlight-all`, replacements, Ex addresses, `:global`/`:vglobal` and print. | Regexp compilation/scanning, bounded revision-pinned matches, highlights, Ex dispatch and checked replay. Replaying a command must not escape its source or run unauthorized effects; [design](design/search-in-scheme.md). |
 | 16 — Buffers and file lifecycle | Buffer pickers/cycling, lists, read-only toggle, trailing-blank policy and the save, revert, rename and close commands. Scheme requests one operation and decides whether to ask its issued question. | Receipt validation, authenticating the answer, file I/O, backend grants, recovery, undo storage and auto-revert. A visit uses a resolved backend entry, not a buffer display name. |
-| 17 — Processes and diagnostics | Project regexp search; `compile`, `recompile`, `kill-compilation`, compilation pages and diagnostic navigation. Scheme decides when to replace a run and keeps the error list and cursor in its frame. | Checked working directories, environment and process grants, process-group teardown, bounded output and diagnostic parsing, and checked file visits. Shell execution, shell `grep` and editing grep results back into files remain native. |
+| 17 — Processes and diagnostics | Project regexp search, editable grep commands and their prompts; `compile`, `recompile`, `kill-compilation`, compilation pages and diagnostic navigation. Scheme decides when to replace a run and keeps the error list and cursor in its frame. | Checked working directories, environment and process grants, process-group teardown, bounded output and diagnostic parsing, checked file visits and linked edits. Shell execution and shell `grep` stay native. |
 | 18 — Language servers | Xref navigation, paged results, visits and back; document and workspace symbol pickers; hover and idle signature display; Flymake lists and diagnostic navigation. Eglot buffer/region formatting in code bodies, rename and code-action selection, including quick fixes and organize imports. | Process management, JSON-RPC, capability and incarnation checks, bounded decoding, projection mapping, checked multi-buffer publication and server-command consent. The host binds a report to its original locations and an edit reply to its original documents. Completion still belongs to the native completion engine. |
 | 19 — Version control | Git and Jujutsu status and log commands, paging and row presentation; Git blame; Git/JJ side-by-side comparisons, pane keys, and Git hunk or Visual-line staging and unstaging. | Pinned worktree discovery, bounded VCS reads, issued row and file identity, linked-pane rendering, fresh input receipts and checked index transactions. Commit detail buffers, whole-file index writes, conflict writers, commit execution and destructive grants remain native. |
 | 20 — History and jobs | `undo-tree-visualize`, `buffer-history` and `list-jobs`: report pages, selection, commands and keys. Reading metadata does not check out a version, cancel a job or fetch its output. | Undo/journal indexes, version text, diffs and revision-checked checkout; job registry, transport and output bounds. The host binds displayed rows to their actual source before an explicit action. |
@@ -50,8 +50,12 @@ file with one of identical metadata may be indistinguishable on those backends.
 Editable grep commands and their prompts are Scheme. The search provider
 keeps the original source rows and receipts; labels and edited filenames
 grant no authority. `grep-edit-finish` uses the lifecycle prepare/decision/
-commit protocol. For visited files it uses the `document-edits-apply!`
-in-memory transaction, with one linked undo step and no disk write. For
-one unvisited file it uses the owning native or SSH checked save. Neither
-filesystem backend offers a multi-file transaction: if any changed target
-is unvisited in a multi-file plan, nothing is applied.
+commit protocol. The question counts the unopened targets; above 100 it
+appears before any per-file reads. Local and SSH visits use the checked
+file reader without changing the displayed buffer. Newly visited text is
+limited to 64 Mi UTF-16 code units per plan. After the last visit, all sources
+are checked again. `document-edits-apply!`'s in-memory transaction publishes
+the edits as one linked undo step. A stale file, failed visit or ambiguous row
+refuses the whole batch. A failed batch retires its private visits, but never
+discards a buffer someone visited or edited independently. Only an ordinary
+save writes a changed file.

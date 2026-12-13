@@ -7,7 +7,7 @@ interface EdHostFiles {
   diskStateAsync?(name: string, baseline?: EdDiskFileRevision, register?: EdRegisterCancel, strict?: boolean): Promise<EdDiskRevision>;
   /** ROPE is an immutable fork. CHECK can revoke the save until submission, not after publication. */
   writeCheckedAsync?(name: string, rope: Rope, format: EdFileFormat | undefined, expected: EdWritableDiskRevision,
-    allowReadOnly: boolean, check: () => void, strict?: boolean): Promise<EdDiskFileRevision>;
+    allowReadOnly: boolean, check: () => void): Promise<EdDiskFileRevision>;
 }
 type EdDiskReply<T> = (...args: [value: T, error: null] | [value: null, error: Error & { published?: boolean }]) => void;
 interface EdNatives {
@@ -16,7 +16,7 @@ interface EdNatives {
   diskStateAsync(path: string, reply: EdDiskReply<EdDiskRevision>, excluded?: string, baseline?: EdDiskFileRevision, strict?: boolean): number;
   /** Consumes the supplied view(s)' backing stores. Dispatch is the point of no cancellation. */
   writeCheckedDiskAsync(path: string, bytes: Uint8Array | Uint8Array[], expected: EdWritableDiskRevision,
-    allowReadOnly: boolean, reply: EdDiskReply<EdDiskFileRevision>, excluded?: string, strict?: boolean): number;
+    allowReadOnly: boolean, reply: EdDiskReply<EdDiskFileRevision>, excluded?: string): number;
 }
 interface Rope { cr: number[] }
 interface EdNativeHostModule {

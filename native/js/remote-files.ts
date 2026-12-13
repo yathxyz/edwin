@@ -360,8 +360,10 @@ function use(b: EdBuffer, name: string, { receipt, coding }: { receipt: Receipt;
 }
 async function open(name: string, display: boolean, background: boolean,
     checked?: { register: EdRegisterCancel; check(): void } & ({ listed: EdListedFile } |
-      { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void })) {
-  const match = checked && 'revision' in checked ? checked : undefined, route = pinnedRoute(name);
+      { root: string; key: string; revision: string; commit(b: EdBuffer, notify: () => void): void } |
+      { edit: GrepGuard; receipt: Receipt; created(b: EdBuffer): void })) {
+  const match = checked && 'revision' in checked ? checked : undefined;
+  const edit = checked && 'edit' in checked ? checked : undefined, route = pinnedRoute(name);
   const check = () => { route(); checked?.check(); };
   const destination = Ed.beginFileVisit(display, background);
   const existing = () => E.buffers.find(b => b.file === name && states.get(b)?.name === name);
@@ -374,7 +376,8 @@ async function open(name: string, display: boolean, background: boolean,
   const before = existing();
   const beforeVer = before?.ver, beforeDirty = before?.dirtyGeneration;
   if (before && !checked) return useExisting(before);
-  const args = checked && ('listed' in checked ? [checked.listed] : [checked.root, checked.key, checked.revision]);
+  const args = match ? [match.root, match.key, match.revision] : edit ? [edit.edit]
+    : checked && 'listed' in checked ? [checked.listed] : undefined;
   const job = remoteJob(`Reading ${printable(name)}`, parent(name), !background, async ctx => {
     const r = await read(ctx, name, undefined, undefined, args, check);
     if (checked && !sameReceipt(r.receipt, await fileReceipt(ctx, name, check, args)))
@@ -386,32 +389,46 @@ async function open(name: string, display: boolean, background: boolean,
   const opened = existing();
   if (checked) {
     check();
+    if (edit && (opened || !sameReceipt(edit.receipt, r.receipt)))
+      return signal('user-error', 'SSH project match changed before visit; run project search again');
     if (opened !== before || match && r.receipt.token !== match.revision || opened && (Ed.lifecycleDirty(opened) ||
         opened.ver !== beforeVer || opened.dirtyGeneration !== beforeDirty || !sameReceipt(states.get(opened)!.receipt, r.receipt)))
       return signal('user-error', match ? 'Project match is stale; run project search again' : 'Directory entry changed before visit');
   }
   if (opened) return useExisting(opened);
   const label = printable(address(name).path.split('/').pop() || name);
-  const b = Ed.newFileBuffer(label);
-  Ed.registerBuffer(b);
-  b.pt = 0; b.file = name; b.mode = Ed.modeFor(name); Ed.installDiskFile(b, r.file);
-  use(b, name, r);
-  if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
-  if (match) {
-    match.commit(b, () => { H.visited?.(b, name, true); Ed.runFileVisitHooks(b); });
+  const mode = edit ? Ed.modeFor(name) : undefined;
+  if (edit) check();
+  const install = (protectHooks?: () => void) => {
+    const b = Ed.newFileBuffer(label);
+    Ed.registerBuffer(b);
+    b.pt = 0; b.file = name; b.mode = mode ?? Ed.modeFor(name);
+    Ed.installDiskFile(b, r.file, edit && (() => {
+      use(b, name, r);
+      edit.created(b);
+      protectHooks!();
+    }));
+    if (!edit) use(b, name, r);
+    if (E.booted) Ed.runHookSafely('buffer-list-update-hook', []);
+    if (match) {
+      match.commit(b, () => { H.visited?.(b, name, true); Ed.runFileVisitHooks(b); });
+      return b;
+    }
+    H.visited?.(b, name, true);
+    const show = destination.current();
+    if (show) {
+      Ed.setWindowBuffer(b);
+      if (r.receipt.token === null) Ed.message('(New remote file)');
+      if (background) Ed.runHookSafely('window-configuration-change-hook', []);
+    }
+    const notice = Ed.fileNotice(b);
+    if (show && notice) Ed.message(notice);
+    Ed.runFileVisitHooks(b);
     return b;
-  }
-  H.visited?.(b, name, true);
-  const show = destination.current();
-  if (show) {
-    Ed.setWindowBuffer(b);
-    if (r.receipt.token === null) Ed.message('(New remote file)');
-    if (background) Ed.runHookSafely('window-configuration-change-hook', []);
-  }
-  const notice = Ed.fileNotice(b);
-  if (show && notice) Ed.message(notice);
-  Ed.runFileVisitHooks(b);
-  return b;
+  };
+  if (!edit) return install();
+  try { return Ed.checkedVisitInstallation(install); }
+  catch (e) { return signal('user-error', `${printable(name)}: checked SSH grep visit failed (${Ed.errorText(e)})`); }
 }
 
 L.defvar('make-backup-files', true, 'Make a ~ backup on the first save of an existing SSH file in a visit.');
@@ -484,14 +501,13 @@ function requireWriteReceipt(name: string, receipt: Receipt) {
   if (!receipt.permissionProof)
     signal('file-error', `${printable(name)}: cannot verify SSH file ACLs or security attributes; Python xattr APIs unavailable on the SSH host`);
 }
-/* Both lifecycle saves publish through the same receipt and staged-write handshake. */
+/* Publish an ordinary lifecycle save using the receipt and staged-write handshake. */
 async function saveChecked(ctx: EdJobContext, name: string, rope: Rope, format: EdFileFormat | undefined,
-    rev: Receipt, backup: boolean, check: () => void, same?: State, match?: GrepGuard) {
+    rev: Receipt, backup: boolean, check: () => void, same?: State) {
   check();
   const input = await prepareRope(ctx, rope, format, check);
   try {
-    const args = [rev.token, backup, rev];
-    const { meta } = await request<RemoteWrite>(ctx, name, 'write', match ? [...args, match] : args, input, undefined, check);
+    const { meta } = await request<RemoteWrite>(ctx, name, 'write', [rev.token, backup, rev], input, undefined, check);
     if ('conflict' in meta) {
       if (same) same.mark = 'SSH file changed';
       return signal('file-error', `${printable(name)}: SSH file changed before writing; disk contents kept`);
@@ -503,15 +519,83 @@ async function saveChecked(ctx: EdJobContext, name: string, rope: Rope, format: 
 }
 
 function grepEdit(name: string, a: Address, c: Connection, epoch: number, guard: GrepGuard): EdGrepEditProof {
+  const stale = (reason: string): never => signal('user-error', `${printable(name)}: ${reason}; run project search again`);
+  const args = [guard];
+  interface Visit {
+    b: EdBuffer; state: State | undefined; baseline: Receipt | undefined;
+    name: string; ver: number; dirty: number; mode: string; readOnly: boolean;
+    disk: EdBuffer['disk']; format: EdFileFormat | undefined; rope: Rope;
+  }
+  const capture = (b: EdBuffer): Visit => {
+    const state = states.get(b);
+    return { b, state, baseline: state?.receipt, name: b.name, ver: b.ver, dirty: b.dirtyGeneration, mode: b.mode,
+      readOnly: b.readOnly, disk: b.disk, format: b.fileFormat, rope: b.rope };
+  };
   return { async prepare(life) {
-    const stale = (reason: string): never => signal('user-error', `${printable(name)}: ${reason}; run project search again`);
     const route = () => {
       life.check();
       if (H.remoteFiles !== fs || c.generation !== epoch) stale('SSH project route changed');
     };
     const work = <T>(label: string, f: (ctx: EdJobContext) => Promise<T>) => lifecycleJob(`${label} ${printable(name)}`, life.origin, life, f);
-    const args = [guard];
+    let unchecked: number | undefined;
+    function checkAliases(identity: string, b: EdBuffer | null) {
+      route();
+      if (Ed.fileVisitConflict(name, identity, b)) stale('SSH file has another buffer visit or alias');
+      const current = Ed.uncheckedFileVisitGeneration();
+      if (unchecked === current) return;
+      // Other checked participants advance this counter too. Only unchecked
+      // SSH visits on this authority could conceal an alias we cannot prove.
+      for (const other of Ed.uncheckedFileVisits())
+        if (isPath(other.file) && address(other.file).authority === a.authority)
+          stale('An unverified SSH buffer visit could alias this file');
+      unchecked = current;
+    }
+    function source(receipt: Receipt, identity: string, rope: Rope, format: EdFileFormat, visit: Visit | null): EdGrepEditSource {
+      const b = visit?.b ?? null;
+      if (visit && (visit.state?.name !== name || !visit.baseline || !sameReceipt(visit.baseline, receipt) || !visit.format ||
+          visit.format.binary || visit.format.encoding !== format.encoding || visit.format.bom !== format.bom || visit.format.eol !== format.eol))
+        stale('SSH buffer visit is stale');
+      const check = (applied = 0) => {
+        checkAliases(identity, b);
+        if (visit && (!Ed.bufferLive(visit.b) || visit.b.file !== name || visit.b.name !== visit.name ||
+            visit.b.rope !== visit.rope || visit.b.mode !== visit.mode || visit.b.ver !== visit.ver + applied ||
+            states.get(visit.b) !== visit.state || visit.state!.receipt !== visit.baseline || visit.state!.saving ||
+            visit.b.disk !== visit.disk || visit.b.fileFormat !== visit.format || visit.b.fileCodingVersion !== undefined || visit.b.saving ||
+            visit.b.shared || visit.b.browserRevision !== undefined || visit.b.brainNote || visit.b.brainBody || visit.b.saveLocalBuffer ||
+            visit.b.directory || visit.b.minibuf || visit.b.readOnly || visit.b.restriction || visit.b.excerpt || visit.b.excerptList ||
+            Ed.listLanguageDisplay(visit.b)))
+          stale('SSH buffer visit changed or is read-only');
+        if (visit && !applied && (Ed.lifecycleDirty(visit.b) || visit.b.dirtyGeneration !== visit.dirty))
+          stale('SSH visiting buffer has unsaved changes');
+      };
+      return { file: name, identity, visitor: b, rope, format, check, async recheck() {
+        check();
+        if (!sameReceipt(receipt, await work('Checking', ctx => fileReceipt(ctx, name, check, args)))) stale('SSH project match changed');
+        check();
+      } };
+    }
+    function visitUnopened(receipt: Receipt, identity: string): NonNullable<EdGrepEditSource['visit']> {
+      return async created => {
+        const check = () => checkAliases(identity, null);
+        check();
+        let opened!: EdGrepEditSource;
+        await open(name, false, false, { edit: guard, receipt, check, register: life.onCancel, created(b) {
+          const visit = capture(b);
+          created(() => Ed.retireOwnedBuffer(b, () => b.file === name && b.name === visit.name && b.mode === visit.mode &&
+            b.rope === visit.rope && b.ver === visit.ver && b.dirtyGeneration === visit.dirty &&
+            b.disk === visit.disk && b.fileFormat === visit.format && b.readOnly === visit.readOnly && b.fileCodingVersion === undefined &&
+            states.get(b) === visit.state && visit.state!.receipt === visit.baseline && !visit.state!.saving &&
+            !b.modified && !b.saving && !b.shared && b.browserRevision === undefined && !b.brainNote && !b.brainBody &&
+            !b.saveLocalBuffer && !b.directory && !b.minibuf && !b.excerpt && !b.excerptList && !b.restriction && !Ed.listLanguageDisplay(b) &&
+            b !== E.current && !Ed.allWindows().some(w => w.buffer === b || w.prev.includes(b))));
+          opened = source(receipt, identity, visit.rope, visit.format!, visit);
+        } });
+        opened.check();
+        return opened;
+      };
+    }
     route();
+    const b = Ed.bufferAtFile(name, false), visit = b && capture(b);
     const { file, receipt } = await work('Reading', ctx => read(ctx, name, undefined, undefined, args, route));
     route();
     const identity = visitIdentity(a.authority, receipt.identity);
@@ -520,47 +604,10 @@ function grepEdit(name: string, a: Address, c: Connection, epoch: number, guard:
     if (file.format.binary || receipt.readOnly) stale('SSH file is binary or read-only');
     requireWriteReceipt(name, receipt);
     if (receipt.links !== 1) stale('SSH file is multiply linked');
-
-    const visitor = Ed.bufferAtFile(name, false), state = visitor ? states.get(visitor) : undefined;
-    const ver = visitor?.ver ?? 0, dirty = visitor?.dirtyGeneration, mode = visitor?.mode;
-    const format = visitor?.fileFormat, baseline = state?.receipt, rope = visitor?.rope ?? file.rope;
-    const unverified = Ed.uncheckedFileVisitGeneration();
-    const checkUnverified = () => {
-      for (const other of Ed.uncheckedFileVisits())
-        if (isPath(other.file) && address(other.file).authority === a.authority)
-          stale('An unverified SSH buffer visit could alias this file');
-    };
-    if (visitor && (state?.name !== name || !baseline || !sameReceipt(baseline, receipt) || !format ||
-        format.binary || format.encoding !== file.format.encoding || format.bom !== file.format.bom || format.eol !== file.format.eol))
-      stale('SSH buffer visit is stale');
-    const check = (applied = 0) => {
-      route();
-      if (Ed.fileVisitConflict(name, identity, visitor)) stale('SSH file has another buffer visit or alias');
-      if (Ed.uncheckedFileVisitGeneration() !== unverified) stale('Unverified file visits changed');
-      if (visitor && (!Ed.bufferLive(visitor) || visitor.file !== name || visitor.rope !== rope || visitor.mode !== mode ||
-          states.get(visitor) !== state || state!.receipt !== baseline || visitor.ver !== ver + applied ||
-          visitor.fileFormat !== format || visitor.fileCodingVersion !== undefined || state!.saving ||
-          visitor.shared || visitor.readOnly || visitor.restriction || visitor.excerpt || visitor.excerptList ||
-          Ed.listLanguageDisplay(visitor)))
-        stale('SSH buffer visit changed or is read-only');
-      if (visitor && !applied && (Ed.lifecycleDirty(visitor) || visitor.dirtyGeneration !== dirty))
-        stale('SSH visiting buffer has unsaved changes');
-    };
-    check();
-    checkUnverified();
-    let submitted = false;
-    return { file: name, identity, visitor, rope,
-      format: file.format, check, async recheck() {
-        check();
-        if (!sameReceipt(receipt, await work('Checking', ctx => fileReceipt(ctx, name, check, args)))) stale('SSH project match changed');
-        check();
-        checkUnverified();
-      }, commitUnopened: visitor ? undefined : async rope => {
-        if (submitted) stale('SSH edit was already submitted');
-        submitted = true;
-        const backup = L.truthy(L.get('make-backup-files'));
-        await work('Saving', ctx => saveChecked(ctx, name, rope, file.format, receipt, backup, check, undefined, guard));
-      } };
+    const prepared = source(receipt, identity, visit?.rope ?? file.rope, file.format, visit);
+    prepared.check();
+    if (!visit) prepared.visit = visitUnopened(receipt, identity);
+    return prepared;
   } };
 }
 function pinVisit(b: EdBuffer, name: string) {
