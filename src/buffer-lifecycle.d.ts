@@ -1,5 +1,6 @@
 type EdLifecycleOp = 'save' | 'revert' | 'rename' | 'close' | 'visit' | 'grep-edit';
 type EdLifecycleReview = (prompt: string, check: () => void, cancel: EdPromptCancel) => Promise<boolean>;
+interface EdDebuggerClose { check(): void; closed?: () => void }
 interface EdHooks {
   /** Pin the calling frame once, including for follow-up questions after I/O. */
   captureLifecycleReview?(): EdLifecycleReview;
@@ -11,6 +12,8 @@ interface EdLifecycleContext {
   readonly selectedPath?: string;
   readonly prefix: boolean;
   readonly review?: EdLifecycleReview;
+  /** Present only for an explicitly dispatched close of this debugger target. */
+  readonly debuggerClosed?: () => void;
   /** Present only for an issued Save or Write file with the private browser opt-in. */
   readonly checkPrivateBrowserSave?: () => void;
   forBuffer(buffer: EdBuffer): EdLifecycleContext;
@@ -30,7 +33,8 @@ type EdLifecyclePrepare = (b: EdBuffer, options: SchemeValue, ctx: EdLifecycleCo
 interface EdApi {
   bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string): EdBuffer | null;
   afterIssuedSaves(frame: EdFrameState, exit: () => SchemeValue): SchemeValue | Promise<SchemeValue>;
-  beginLifecycleCommand(def: SchemeValue, nested: boolean, detached?: boolean, guard?: () => void): EdLifecycleIssue | undefined;
+  beginLifecycleCommand(def: SchemeValue, nested: boolean, detached?: boolean, guard?: () => void,
+    debuggerClosed?: () => void): EdLifecycleIssue | undefined;
   lifecycleOps: Record<EdLifecycleOp, EdLifecyclePrepare>;
   rememberLifecyclePath(prompt: string, value: string): string;
   cancelLifecycleTask(state: SchemeThreadState): void;
@@ -39,7 +43,7 @@ interface EdApi {
 }
 interface EdLifecycleIssue {
   readonly savingProjection: boolean;
-  doneReading(): void;
+  doneReading(args: SchemeValue[]): void;
   check(): void; formatting?: EdFormatSaveApproval; end?(): void;
   bind(state: SchemeThreadState): () => void;
 }

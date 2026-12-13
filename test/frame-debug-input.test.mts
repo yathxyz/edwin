@@ -137,6 +137,18 @@ for (const mode of modes) for (const timing of timings) {
 }
 
 for (const mode of modes) {
+  test(`kill-current-buffer aborts only after closing its displayed replica (${mode})`, async t => {
+    const { Ed, L, key, sent, rid, buf, view } = await pausedFrame(t, mode);
+    L.evalText(`(define-key backtrace-mode-map (kbd "C-x K") 'kill-current-buffer)`);
+    key('C-x'); key('K');
+    await Ed.whenIdle();
+    assert.equal(Ed.bufferLive(view), false);
+    const close = sent.findIndex(m => m.t === 'close' && m.buf === buf);
+    const abort = sent.findIndex(m => m.cmd === 'scheme-abort-stop');
+    assert.ok(close >= 0 && close < abort);
+    assert.deepEqual(aborts(sent).map(m => [m.cmd, m.args]), [['scheme-abort-stop', [rid, buf, 'first-stop']]]);
+  });
+
   test(`RET cannot be replaced with a different action in the attached image (${mode})`, async t => {
     const { Ed, L, key, sent, rid, buf, view } = await pausedFrame(t, mode);
     L.evalText(`(define-command (debugger-show-locals) (interactive) (message "replacement ran"))`);

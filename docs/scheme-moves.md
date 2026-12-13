@@ -50,10 +50,11 @@ The host binds the two before dispatch through the shared image. A tag on the
 owner's display identifies the client, evaluation and stop; a subscription,
 stop notification, frame number or backtrace buffer ID is not a substitute.
 Two consecutive stops can display identical text in the same buffer.
-Continue, step and restart consume a live stop; a saved error is inspectable,
-not resumable. `C-g` and explicit operator CLI thread selection are separate
-from acting on a displayed stop. A debugger source visit needs the reader's
-origin and revision, not permission to reopen whatever now has its filename.
+Continue, step and restart consume a live stop and retire its pending work;
+a saved error is inspectable, not resumable. A CLI connection has no special
+authority over stops. `C-g` interrupts the owner's evaluation independently.
+A debugger source visit needs the reader's origin and revision; ordinary
+definition lookup uses a separate message and may still visit by name.
 
 **Existing display callbacks.** Locals and ordinary inspector rows use
 `writePreview`, with a character budget, depth limit and cycle detection, not

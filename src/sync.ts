@@ -42,8 +42,9 @@ type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
-type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
-type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true; frame?: number };
+type SyncSchemeStopMsg = { t: 'scheme-stop'; rid?: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
+type SyncSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true; frame?: number }
+  | { t: 'scheme-definition'; loc: EdSchemeLocation };
 type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
   | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
@@ -53,7 +54,7 @@ type SyncAiProcMsg = { t: 'ai.proc'; id: string; phase: 'launch' | 'close' | 'eo
 type SyncTasksMsg = { t: 'tasks' };
 type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyMsg | SyncPingMsg | SyncErrorMsg | SyncResultMsg | SyncOpenedMsg | SyncSnapMsg | SyncChunkMsg | SyncMetaMsg | SyncMovedMsg
   | SyncKilledMsg | SyncAckMsg | SyncEditsMsg | SyncSelMsg | SyncEchoMsg | SyncDisplayMsg | SyncImageMsg | SyncVarMsg | SyncAskMsg | SyncTasksMsg
-  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSchemeSourceMsg | SyncInlineMsg | SyncAiProcMsg
+  | SyncSchemeOutputMsg | SyncSchemeStopMsg | SyncSourceMsg | SyncInlineMsg | SyncAiProcMsg
   | { t: 'editor-jobs'; rows: EdJobWire[]; retired?: EdJobWire[] };
 /* a message to edwind */
 type SyncOut = { t: string; [k: string]: unknown };
@@ -374,12 +375,12 @@ function dispatch(msg: SyncServerMsg) {
     case 'result': return onResult(msg);
     case 'scheme-output': return sync.calls.get(msg.rid)?.live?.output?.(msg.text);
     case 'scheme-stop': return onSchemeStop(msg);
+    case 'scheme-definition': return void globalThis.EdSchemeDev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
     case 'scheme-source': {
-      const dev = globalThis.EdSchemeDev;
-      if (!msg.checked) return void dev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
+      const source = msg.checked === true ? receivedSource(msg.loc) : null;
       const frame = E.frame;
       if (msg.frame !== undefined && msg.frame !== editorFrames.get(frame)) return;
-      return void dev?.visitDebugSource(receivedSource(msg.loc)).catch(e => Ed.withFrame(frame, () => Ed.message(Ed.errorText(e))));
+      return void globalThis.EdSchemeDev?.visitDebugSource(source).catch(e => Ed.withFrame(frame, () => Ed.message(Ed.errorText(e))));
     }
     case 'ai.inline': return onInline(msg);
     case 'ai.proc': return onAiProc(msg);
@@ -1517,8 +1518,11 @@ function installTrace(b: SyncBuffer, info: SyncDisplayMsg['debugger']) {
 function abortDisplay(id: string, receipt: StepReceipt, report = false) {
   if (receipt === noReceipt) return signal('user-error', 'No receipt for this displayed pause; use C-g to interrupt the evaluation');
   const frame = E.frame;
-  void call({ cmd: 'scheme-abort-stop', args: [receipt.rid, id, receipt.stop], buf: null, ctx: {}, frame }).then(r => {
-    const text = r.error?.report ?? (r.value !== true ? 'That debugger pause is no longer active' : report ? 'Aborted' : '');
+  const request = receipt.kind
+    ? call({ cmd: 'debugger-abort-command', buf: id, ctx: { debugStop: receipt }, frame })
+    : call({ cmd: 'scheme-abort-stop', args: [receipt.rid, id, receipt.stop], buf: null, ctx: {}, frame });
+  void request.then(r => {
+    const text = r.error?.report ?? (!receipt.kind && r.value !== true ? 'That debugger pause is no longer active' : report ? 'Aborted' : '');
     if (text && (frame ? E.frames.includes(frame) : !E.frame)) {
       Ed.withFrame(frame, () => Ed.message(text));
       Ed.scheduleRender();
@@ -2763,12 +2767,17 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
     if (b.shared && (def === abortCommand || def === kill || def === killCurrent)) return () => checkStep(b, origin);
     return guardLocal?.(def, b, origin);
   };
-  Ed.hooks.captureSharedClose = b => {
-    if (!liveTrace(b)) return;
-    const pause = displayedStep(b), id = b.id as string;
-    return { check: () => checkStep(b, pause), closed: () => {
-      if (pause && pause !== noReceipt && !pause.kind) abortDisplay(id, pause);
-    } };
+  const localCloseGuard = Ed.hooks.captureCloseGuard, bindLocalClose = Ed.hooks.bindDebuggerClose;
+  Ed.hooks.captureCloseGuard = b => {
+    if (!liveTrace(b)) return localCloseGuard?.(b);
+    const pause = displayedStep(b);
+    return () => checkStep(b, pause);
+  };
+  Ed.hooks.bindDebuggerClose = (b, origin) => {
+    if (!liveTrace(b) && !(origin && 'rid' in origin && 'stop' in origin)) return bindLocalClose?.(b, origin);
+    const pause = origin as StepReceipt | undefined, id = b.id as string;
+    return { check: () => checkStep(b, pause),
+      closed: pause && pause !== noReceipt && pause.kind !== 'saved' ? () => abortDisplay(id, pause) : undefined };
   };
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);
   if (pending) {

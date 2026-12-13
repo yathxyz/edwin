@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProtoError, isObj } from './proto.mts';
 import { randomId } from './journal.mts';
-import { Thread, jsonToScheme } from './threads.mts';
+import { Aborted, Thread, jsonToScheme } from './threads.mts';
 import type { Restart, Resume, SchemeGen, SchemeSymbol } from './threads.mts';
 import type { By, CallCtx, CallResult, DebugStopReceipt, DisplayMsg, SchemeLocation } from './proto.mts';
 import type { Client } from './session.mts';
@@ -168,7 +168,9 @@ class Session {
   declare restarts: Restart[];
   declare pause: StepPause | null;
   readonly generation: string | null;
+  readonly evaluation: string;
   view: DebugView | null = null;
+  private commands?: Set<Thread>;
   declare active: boolean;
   readonly owner: Client | null;
   readonly viewName: string;
@@ -177,6 +179,7 @@ class Session {
     this.thread = thread; this.cond = condition; this.continuable = continuable;
     this.pause = pause; this.active = active;
     this.generation = pause ? `stop:${Session.nextStop++}` : null;
+    this.evaluation = `eval:${thread.id}`;
     this.owner = thread.client ?? dbg.frameFor(thread);
     this.viewName = `*Backtrace ${active ? '' : 'error '}${thread.id}*`;
     if (pause) {
@@ -186,6 +189,19 @@ class Session {
     }
     this.restarts = [];
     if (active && !pause) for (let n = thread.ts.restarts; n; n = n.next) this.restarts.push(n.r);
+  }
+  trackCommand(thread: Thread): void {
+    const commands = this.commands ??= new Set();
+    commands.add(thread);
+    const stop = thread.frame?.onClose(() => thread.revoke());
+    const release = () => { commands.delete(thread); stop?.(); };
+    void thread.done.then(release, release);
+  }
+  releaseCommand(thread: Thread): void { this.commands?.delete(thread); }
+  cancelCommands(): void {
+    const commands = this.commands;
+    this.commands = undefined;
+    if (commands) for (const thread of commands) thread.revoke();
   }
   report(): string {
     if (this.pause) return `Stopped at ${clip(this.pause.loc?.file || '<input>', 512)}:${this.pause.loc?.line ?? '?'}`;
@@ -246,7 +262,6 @@ export class Debugger {
   declare Ed: Edwin;
   declare log: Log;
   declare sessions: Map<number, Session>;
-  private readonly selected = new WeakMap<Client, number>();
   private readonly savedViews = new WeakMap<Client, Session>();
   private readonly viewOwners = new Map<string, Client>();
   private readonly liveViews = new Set<number>();
@@ -286,9 +301,10 @@ export class Debugger {
     this.log.info('debugger', { thread: t.id, condition: s.conditionName(), frames: s.frames.length });
     const { sb, point, ver } = await this.renderSession(s);
     if (!this.viewIsCurrent(s, sb) || sb.ed.ver !== ver) return;
-    if (s.generation && pause && t.rid && s.owner)
-      s.owner.send({ t: 'scheme-stop', rid: t.rid, loc: sourceFor(s.owner, pause.loc), buf: sb.id, stop: s.generation, stopped: true });
-    this.displaySession(s, sb, this.frameFor(t) || s.owner, point);
+    if (s.generation && pause && s.owner)
+      s.owner.send({ t: 'scheme-stop', evaluation: s.evaluation, rid: t.rid ?? undefined,
+        loc: sourceFor(s.owner, pause.loc), buf: sb.id, stop: s.generation, stopped: true });
+    this.displaySession(s, sb, point);
   }
   visitSource(owner: Client, loc: SourceLoc | null, frame?: CallCtx['editorFrame']): boolean {
     const source = sourceFor(owner, loc);
@@ -327,7 +343,7 @@ export class Debugger {
     const previous = this.savedViews.get(client);
     if (previous && previous !== saved) this.retire(previous.viewName);
     this.savedViews.set(client, saved);
-    return this.showSession(saved, client);
+    return this.showSession(saved);
   }
   private async renderSession(s: Session): Promise<{ sb: SBuf; point: number; ver: number }> {
     const id = viewId(s.viewName);
@@ -336,6 +352,7 @@ export class Debugger {
     const sb = B.byId.get(id) ?? createView(this.server, s.viewName, 'backtrace-mode');
     const { text, point } = s.render();
     const replace = B.replaceText(sb, text, SERVER_BY, { plain: true }), ver = sb.ed.ver;
+    if (s.view && (s.view.sb !== sb || s.view.ver !== ver)) s.cancelCommands();
     await replace;
     if (sb.ed.ver === ver) { sb.savedText = text; sb.savedHash = null; }
     return { sb, point, ver };
@@ -345,23 +362,21 @@ export class Debugger {
     return s.active ? this.sessions.get(s.thread.id) === s && s.thread.state === 'suspended' && (!s.pause || s.thread.suspend === s.pause)
       : s.owner !== null && this.savedViews.get(s.owner) === s;
   }
-  private displaySession(s: Session, sb: SBuf, client: Client | null, point: number): void {
-    const rid = s.thread.rid;
-    const kind = s.pause ? 'step' : s.active ? 'condition' : 'saved';
-    if (rid && (s.view?.sb !== sb || s.view.ver !== sb.ed.ver))
-      s.view = { sb, ver: sb.ed.ver, point, receipt: { rid, stop: randomId(16) } };
-    const receipt = s.owner === client ? s.view?.receipt : undefined;
-    displayView(sb, client, point, receipt ? kind === 'step' ? receipt : { ...receipt, kind } : kind);
+  private displaySession(s: Session, sb: SBuf, point: number): void {
+    if (!s.owner || s.owner.closed) return;
+    if (s.view?.sb !== sb || s.view.ver !== sb.ed.ver)
+      s.view = { sb, ver: sb.ed.ver, point, receipt: { rid: s.evaluation, stop: randomId(16) } };
+    const { receipt } = s.view;
+    displayView(sb, s.owner, point, s.pause ? receipt : { ...receipt, kind: s.active ? 'condition' : 'saved' });
   }
-  async showSession(s: Session, client: Client | null): Promise<SBuf> {
+  async showSession(s: Session): Promise<SBuf> {
     const { sb, point, ver } = await this.renderSession(s);
-    if (this.viewIsCurrent(s, sb) && sb.ed.ver === ver) this.displaySession(s, sb, client, point);
+    if (this.viewIsCurrent(s, sb) && sb.ed.ver === ver) this.displaySession(s, sb, point);
     return sb;
   }
-  canAccessView(client: Client, id: string): boolean {
-    if (id === viewId(INSPECTOR)) return client.kind === 'cli';
-    return !privateView.test(id) || this.viewOwners.get(id) === client ||
-      (client.kind === 'cli' && /^name:\*Backtrace \d+\*$/.test(id) && this.viewOwners.has(id));
+  canAccessView(client: Client | null, id: string): boolean {
+    if (id === viewId(INSPECTOR)) return client?.kind === 'cli';
+    return !privateView.test(id) || this.viewOwners.get(id) === client;
   }
   checkViewAccess(client: Client, id: string): void {
     if (!this.canAccessView(client, id)) throw new ProtoError('no_buffer', `no buffer ${JSON.stringify(id)}`);
@@ -375,9 +390,17 @@ export class Debugger {
     const owner = this.viewOwners.get(sb.id);
     if (!owner) return;
     this.viewOwners.delete(sb.id);
-    for (const s of this.sessions.values()) if (viewId(s.viewName) === sb.id) { s.thread.kill(); break; }
+    for (const s of this.sessions.values()) if (s.view?.sb === sb) {
+      s.cancelCommands();
+      s.view = null;
+      break;
+    }
     const saved = this.savedViews.get(owner);
-    if (saved && viewId(saved.viewName) === sb.id) { saved.view = null; this.savedViews.delete(owner); }
+    if (saved && viewId(saved.viewName) === sb.id) {
+      saved.cancelCommands();
+      saved.view = null;
+      this.savedViews.delete(owner);
+    }
     const inspector = this.inspectors.get(owner);
     if (inspector && viewId(inspector.name) === sb.id) this.inspectors.delete(owner);
   }
@@ -392,37 +415,16 @@ export class Debugger {
   }
   fail(msg: string): never { throw new this.S.SchemeError('error', msg, []); }
   visible(client: Client | null): Session[] {
-    return [...this.sessions.values()].filter(s => client?.kind === 'cli' || s.owner === client);
+    const sessions: Session[] = [];
+    if (client) for (const s of this.sessions.values()) if (s.owner === client) sessions.push(s);
+    return sessions;
   }
-  current(client: Client | null): Session | null {
-    const selected = client && this.selected.get(client);
-    if (typeof selected === 'number') {
-      const s = this.sessions.get(selected);
-      if (s) return s;
-    }
-    return this.visible(client).at(-1) ?? (client && this.savedViews.get(client)) ?? null;
-  }
-  private sessionByView(client: Client | null, buf: string): Session | undefined {
-    const saved = client ? this.savedViews.get(client) : undefined;
+  private sessionByView(client: Client, buf: string): Session | undefined {
+    const saved = this.savedViews.get(client);
     if (saved && viewId(saved.viewName) === buf) return saved;
     for (const s of this.sessions.values()) {
-      if ((s.owner === client || client?.kind === 'cli') && viewId(s.viewName) === buf) return s;
+      if (s.owner === client && viewId(s.viewName) === buf) return s;
     }
-  }
-  session(client: Client | null, id?: number | null): Session {
-    if (id == null) { const s = this.current(client); if (!s) this.fail('No thread is in the debugger'); return s; }
-    const s = this.sessions.get(id);
-    if (!s || (client?.kind !== 'cli' && s.owner !== client)) this.fail(`Thread ${id} is not in the debugger`);
-    return s;
-  }
-  select(client: Client | null, id: number): Session {
-    const s = this.session(client, id);
-    if (client) this.selected.set(client, id);
-    return s;
-  }
-  async refresh(client: Client | null, buf?: string): Promise<SBuf | undefined> {
-    const s = backtraceView(buf) ? this.sessionByView(client, buf) : this.current(client);
-    return s ? this.showSession(s, client) : undefined;
   }
   private matchesView(client: Client, s: Session, view: DebugView, receipt: unknown): boolean {
     return !client.closed && s.owner === client && s.view === view && view.sb.ed.ver === view.ver &&
@@ -438,11 +440,10 @@ export class Debugger {
       if (editorFrame?.closed || !this.matchesView(client, s, view, view.receipt)) throw noReceipt();
     } };
   }
-  target(client: Client, id: number | undefined, buf: string | undefined, ctx: CallCtx): { s: Session; bound?: BoundView } {
-    if (client.kind === 'cli' && !backtraceView(buf) && ctx.debugStop === undefined) return { s: this.session(client, id) };
+  target(client: Client, id: number | undefined, buf: string | undefined, ctx: CallCtx): BoundView {
     const bound = this.bindView(client, buf, ctx);
     if (id !== undefined && id !== bound.s.thread.id) throw noReceipt();
-    return { s: bound.s, bound };
+    return bound;
   }
   killBacktrace(client: Client, buf: string, ctx: CallCtx): boolean {
     if (!backtraceView(buf)) return false;
@@ -458,7 +459,9 @@ export class Debugger {
   drop(t: Thread): void {
     const s = this.sessions.get(t.id); if (!s) return;
     this.sessions.delete(t.id);
-    if (s.generation && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: null, buf: viewId(s.viewName), stop: s.generation, stopped: false });
+    s.cancelCommands();
+    if (s.generation) s.owner?.send({ t: 'scheme-stop', evaluation: s.evaluation, rid: t.rid ?? undefined,
+      loc: null, buf: viewId(s.viewName), stop: s.generation, stopped: false });
   }
   /* The thread leaves the debugger: resumed (continue, a restart) or aborted. */
   leave(s: Session, how: Resume): void {
@@ -502,7 +505,7 @@ export class Debugger {
     });
   }
   /* Evaluate TEXT in the lexical environment of frame N, on a short-lived command thread for CLIENT. */
-  async evalIn(s: Session | null, n: number, text: string, client: Client, rid?: string, bound?: BoundView): Promise<SchemeValue> {
+  async evalIn(s: Session | null, n: number, text: string, client: Client, ctx: CallCtx, bound?: BoundView): Promise<SchemeValue> {
     const { S, L } = this;
     const env = s?.environment(n) || S.globalEnvironment;
     const forms = L.readAll(text);
@@ -511,7 +514,9 @@ export class Debugger {
     const t = this.server.threads.spawn(function* () {
       bound?.check();
       return s ? yield* dbg.inDynamics(s, evaluate) : yield* evaluate();
-    }, { kind: 'command', client, rid, requestBuffer: bound?.view.sb.id, name: 'debugger-eval', by: this.server.threads.byFor(client), deadlineMs: this.server.threads.deadlineFor(client), debugOnError: false });
+    }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: 'debugger-eval',
+      by: this.server.threads.byFor(client), deadlineMs: this.server.threads.deadlineFor(client), debugOnError: false });
+    s?.trackCommand(t);
     return t.done;
   }
 
@@ -538,25 +543,30 @@ export class Debugger {
     } else {
       if (action === 'restart' && !s.restarts.length) throw new ProtoError('bad_request',
         s.active ? 'No active condition restarts in this backtrace' : 'A saved backtrace has no active restarts');
-      return sched.runCommand(client, cmd, [], ctx, buf, function* (thread): SchemeGen {
-        check();
-        const prompt = action === 'eval' ? 'Eval in frame: ' : action === 'inspect' ? 'Inspect local: ' : 'Restart number: ';
-        const answer = args.length ? args[0] : yield* sched.askG(thread, action === 'restart' ? 'number' : 'string', prompt, '');
-        check();
-        const text = String(answer);
-        if (action === 'restart') {
-          if (!text.trim() || !Number.isSafeInteger(Number(text))) dbg.fail('Please enter a restart number');
-          return { value: S.writePreview(S.UNSPEC), msg: `Invoked restart ${dbg.restart(s, Number(text))}` };
-        }
-        if (action === 'inspect') {
-          const local = s.locals(row).find(([name]) => name === text);
-          if (!local) return dbg.fail(`No local named ${text} in this frame`);
-          yield new S.Block(dbg.inspect(local[1] === undefined ? false : local[1], client), 'the display');
-          return { value: S.writePreview(S.UNSPEC) };
-        }
-        const env = s.environment(row) || S.globalEnvironment, form = dbg.L.read(text);
-        const value = S.writePreview(yield* dbg.inDynamics(s, () => S.evalInG(form, env)));
-        return { value, msg: value };
+      return sched.runCommand(client, cmd, [], ctx, buf, {
+        track: thread => s.trackCommand(thread),
+        *run(thread): SchemeGen {
+          check();
+          const prompt = action === 'eval' ? 'Eval in frame: ' : action === 'inspect' ? 'Inspect local: ' : 'Restart number: ';
+          const answer = args.length ? args[0] : yield* sched.askG(thread, action === 'restart' ? 'number' : 'string', prompt, '');
+          check();
+          const text = String(answer);
+          if (action === 'restart') {
+            if (!text.trim() || !Number.isSafeInteger(Number(text))) dbg.fail('Please enter a restart number');
+            // This checked command is about to consume the stop itself; only revoke its peers.
+            s.releaseCommand(thread);
+            return { value: S.writePreview(S.UNSPEC), msg: `Invoked restart ${dbg.restart(s, Number(text))}` };
+          }
+          if (action === 'inspect') {
+            const local = s.locals(row).find(([name]) => name === text);
+            if (!local) return dbg.fail(`No local named ${text} in this frame`);
+            yield new S.Block(dbg.inspect(local[1] === undefined ? false : local[1], client, undefined, () => !thread.revoked), 'the display');
+            return { value: S.writePreview(S.UNSPEC) };
+          }
+          const env = s.environment(row) || S.globalEnvironment, form = dbg.L.read(text);
+          const value = S.writePreview(yield* dbg.inDynamics(s, () => S.evalInG(form, env)));
+          return { value, msg: value };
+        },
       });
     }
     return { value: S.writePreview(S.UNSPEC), msg };
@@ -641,7 +651,7 @@ export class Debugger {
     if (!view) this.inspectors.set(client, view = { name: `*Inspector ${this.nextInspectorId++}*`, path: [] });
     return view;
   }
-  private async showInspector(view: Inspector, client: Client | null): Promise<SBuf> {
+  private async showInspector(view: Inspector, client: Client | null, canDisplay?: () => boolean): Promise<SBuf> {
     const page = view.path.at(-1);
     const rows = page ? [`Inspecting ${page.title()}`, `Path depth ${view.path.length} (RET enters a part, l pops, q quits)`,
       `Page ${page.index + 1}${page.index || page.more ? ` (${[page.index ? 'p previous' : '', page.more ? 'n next' : ''].filter(Boolean).join(', ')})` : ''}`, ''] : ['Nothing is being inspected.'];
@@ -649,19 +659,23 @@ export class Debugger {
     const point = page?.parts.length ? rows.join('\n').length + 1 : 0;
     page?.parts.forEach(([label, value], i) => rows.push(`  ${pad(page.offset + i + ':', 4)}${pad(inline(label, 80), 18)} ${inline(this.S.writePreview(value, 100), 100)}`));
     const text = rows.join('\n') + '\n';
-    if (view === this.defaultInspector) return showSpecial(this.server, INSPECTOR, text, client, point);
+    if (view === this.defaultInspector) {
+      const sb = await showSpecial(this.server, INSPECTOR, text, null);
+      if (!client?.closed && canDisplay?.() !== false) displayView(sb, client, point);
+      return sb;
+    }
     const id = viewId(view.name), B = this.server.buffers;
     this.viewOwners.set(id, client!);
     const sb = B.byId.get(id) ?? createView(this.server, view.name, 'inspector-mode');
     await B.replaceText(sb, text, SERVER_BY, { plain: true });
     sb.savedText = text; sb.savedHash = null;
-    if (B.byId.get(id) === sb) displayView(sb, client, point);
+    if (B.byId.get(id) === sb && !client?.closed && canDisplay?.() !== false) displayView(sb, client, point);
     return sb;
   }
-  inspect(x: SchemeValue, client: Client | null, root = this.describe(x)): Promise<SBuf> {
+  inspect(x: SchemeValue, client: Client | null, root = this.describe(x), canDisplay?: () => boolean): Promise<SBuf> {
     const view = this.inspectorFor(client);
     view.path = [root];
-    return this.showInspector(view, client);
+    return this.showInspector(view, client, canDisplay);
   }
   inspectNth(n: number, client: Client | null): Promise<SBuf> {
     const view = this.inspectorFor(client), page = view.path.at(-1);
@@ -689,7 +703,7 @@ export class Debugger {
   /* ---------- introspection ---------- */
   threadsText(): string {
     const ts = [...this.server.threads.threads.values()];
-    const out = [`${ts.length} thread${ts.length === 1 ? '' : 's'} (thread-kill N invokes a thread's abort restart; suspended ones are in *Backtrace*)`, '', `  ${pad('id', 5)}${pad('state', 11)}${pad('kind', 11)}${pad('client', 10)}${pad('runnable', 10)}${pad('held', 6)}name / waiting for`];
+    const out = [`${ts.length} thread${ts.length === 1 ? '' : 's'} (use the owning *Backtrace* to abort a suspended thread)`, '', `  ${pad('id', 5)}${pad('state', 11)}${pad('kind', 11)}${pad('client', 10)}${pad('runnable', 10)}${pad('held', 6)}name / waiting for`];
     for (const t of ts) out.push(`  ${pad(t.id, 5)}${pad(t.state, 11)}${pad(t.kind, 11)}${pad(t.client ? t.client.kind + ':' + t.client.cid!.slice(0, 4) : '-', 10)}${pad(Math.round(t.runnableMs) + ' ms', 10)}${pad(t.held.size, 6)}${t.name}${t.waiting ? ' (waiting for ' + t.waiting + ')' : ''}`);
     return out.join('\n') + '\n';
   }
@@ -849,7 +863,7 @@ export async function install(server: Server): Promise<void> {
       if (s) dbg.leave(s, { throw: failure }); else sched.resumeThread(t, { throw: failure });
     }
   });
-  /* A suspended thread resumed by other means (interrupt, thread-kill) leaves the debugger. */
+  /* The owning evaluation can still be interrupted independently of its debugger view. */
   sched.onUnsuspend = (t: Thread) => dbg.drop(t);
   server.onDisconnect(client => dbg.disconnect(client));
   const D = (nm: string, args: string, doc: string, fn: (args: SchemeValue[]) => SchemeValue, gen?: (args: SchemeValue[]) => SchemeGen) => { const f = L.D(nm, args, doc, fn); f.where = 'server'; if (gen) f.gen = gen; return f; };
@@ -858,16 +872,15 @@ export async function install(server: Server): Promise<void> {
   const frameClient = () => dbg.frameFor(cur() ?? { client: null });
   const inspectorClient = () => caller() ?? frameClient();
   const blockOn = (p: Promise<unknown>) => new S.Block(p, 'the display');
-  const operator = () => {
-    const c = caller();
-    if (c?.kind !== 'cli' || backtraceView(cur()?.requestBuffer)) dbg.fail(noReceipt().message);
-    return c;
-  };
-  const sess = (x: SchemeValue) => dbg.session(operator(), x === undefined || x === false ? undefined : S.num(x, 'debugger'));
+  const namedActionOnly = (): never => dbg.fail('Use a named debugger action with the current debugger stop receipt');
   const num = (x: SchemeValue, who: string): number => { const n = S.num(x, who); if (!Number.isInteger(n) || n < 0) throw new S.SchemeError('range-error', `${who}: expected a non-negative integer`, [x]); return n; };
 
   // Raw Scheme buffer operations must not bypass the same view ownership checks as the wire.
-  const visibleBuffer = (name: string) => { const c = caller(); return !c || dbg.canAccessView(c, viewId(name)); };
+  const visibleBuffer = (name: string) => {
+    const t = cur(), id = viewId(name);
+    if (t?.client) return dbg.canAccessView(t.client, id);
+    return !t || !backtraceView(id);
+  };
   const { getBuffer, getBufferCreate, toBuffer } = Ed;
   Ed.getBuffer = (name: string) => visibleBuffer(name) ? getBuffer(name) : null;
   Ed.getBufferCreate = (name: string) => {
@@ -881,29 +894,15 @@ export async function install(server: Server): Promise<void> {
   };
   L.D('buffer-list', '', 'List the live buffers visible to the caller.', () => S.listOf(Ed.E.buffers.filter((b: { name: string }) => visibleBuffer(b.name))));
 
-  /* Primitives behind the backtrace-mode commands of debug.scm (and usable from wb eval). */
   D('debugger-sessions', '', 'The ids of the threads suspended in the debugger for the caller.', () => S.listOf(dbg.visible(caller()).map(s => s.thread.id)));
-  D('debugger-frames', '[thread]', 'The stack of the thread in the debugger as a list of (index name args location).', ([th]) => { const s = sess(th); return S.listOf(s.frames.map((f, i) => S.listOf([i, S.intern(f.proc && f.proc.procName ? f.proc.procName : 'anonymous'), S.listOf(s.locals(i).map(([k, v]) => S.cons(S.intern(k), v === undefined ? false : v))), f.loc ? `${f.loc.file || ''}:${f.loc.line}` : false]))); });
-  D('debugger-locals', 'frame [thread]', 'The locals of stack FRAME as an alist (RET in *Backtrace*).', ([n, th]) => S.listOf(sess(th).locals(num(n, 'debugger-locals')).map(([k, v]) => S.cons(S.intern(k), v === undefined ? false : v))));
-  D('debugger-restarts', '[thread]', 'The restarts of the thread in the debugger: (index name report).', ([th]) => S.listOf(sess(th).restarts.map((r, i) => S.listOf([i, r.name || false, S.restartReport(r)]))));
-  D('debugger-condition', '[thread]', 'The condition the thread in the debugger stopped at.', ([th]) => sess(th).cond);
-  D('debugger-invoke-restart', 'index [thread . args]', 'Invoke restart INDEX of the thread in the debugger (r in *Backtrace*).', ([k, th, ...args]) => S.intern(dbg.restart(sess(th), num(k, 'debugger-invoke-restart'), args)));
-  D('debugger-continue', '[value thread]', 'Continue a continuable condition with VALUE (c in *Backtrace*).', ([v, th]) => dbg.continue_(sess(th), v === undefined ? S.UNSPEC : v));
-  D('debugger-step-mode', 'mode', 'Resume at the next Scheme expression specified by MODE (into, over, or out).', ([m]) => {
-    const mode = m instanceof S.Sym ? m.name : m;
-    if (mode !== 'into' && mode !== 'over' && mode !== 'out') dbg.fail('Expected step mode into, over or out');
-    dbg.step(sess(undefined), mode);
-    return S.UNSPEC;
-  });
-  D('debugger-abort', '[thread]', 'Abort a suspended thread or dismiss a saved backtrace. A step-stop view requires its stop receipt.', ([th]) =>
-    S.intern(dbg.abort(sess(th))));
-  D('debugger-select', 'thread', 'Select THREAD (an id) in the debugger.', ([th]) => dbg.select(operator(), num(th, 'debugger-select')).thread.id);
-  D('%debugger-refresh', '', 'Render the backtrace for the calling frame.', () => { throw new S.SchemeError('cannot-block', '%debugger-refresh: cannot wait here', []); }, function* () { yield blockOn(dbg.refresh(operator())); return S.UNSPEC; });
-  D('debugger-eval', 'frame form [thread]', 'Evaluate FORM in the lexical environment of stack FRAME (e in *Backtrace*).', () => { throw new S.SchemeError('cannot-block', 'debugger-eval: cannot wait here', []); },
-    function* ([n, form, th]) {
-      const s = sess(th), env = s.environment(num(n, 'debugger-eval')) || S.globalEnvironment;
-      return yield* dbg.inDynamics(s, () => S.evalInG(form, env));
-    });
+  // The host dispatches backtrace commands without invoking their mutable Scheme bodies.
+  D('debugger-locals', 'frame [thread]', 'Show stack frame locals via the named debugger action.', namedActionOnly);
+  D('debugger-invoke-restart', 'index [thread . args]', 'Invoke a restart via the named debugger action.', namedActionOnly);
+  D('debugger-continue', '[value thread]', 'Continue a pause via the named debugger action.', namedActionOnly);
+  D('debugger-step-mode', 'mode', 'Step via the named debugger action.', namedActionOnly);
+  D('debugger-abort', '[thread]', 'Abort a pause or dismiss a backtrace via the named debugger action.', namedActionOnly);
+  D('%debugger-refresh', '', 'Refresh a backtrace via the named debugger action.', namedActionOnly);
+  D('debugger-eval', 'frame form [thread]', 'Evaluate a form in a stack frame via the named debugger action.', namedActionOnly);
   D('inspect', 'object', 'Open the inspector on OBJECT (R4.50).', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([x]) { yield blockOn(dbg.inspect(x, inspectorClient())); return S.UNSPEC; });
   D('%inspect-nth', 'n', 'Enter part N of the inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* ([n]) { yield blockOn(dbg.inspectNth(num(n, 'inspect'), inspectorClient())); return S.UNSPEC; });
   D('%inspect-pop', '', 'Back to the enclosing inspected object.', () => { throw new S.SchemeError('cannot-block', 'inspect: cannot wait here', []); }, function* () { yield blockOn(dbg.inspectPop(inspectorClient())); return S.UNSPEC; });
@@ -926,7 +925,7 @@ export async function install(server: Server): Promise<void> {
   D('%visit-definition', 'file line col', 'Visit a definition in the calling frame.', ([f, ln, col]) => {
     const c = frameClient(), file = S.str(f, '%visit-definition');
     const line = num(ln, '%visit-definition');
-    if (c && line) c.send({ t: 'scheme-source', loc: { file, line, col: num(col, '%visit-definition') } });
+    if (c && line) c.send({ t: 'scheme-definition', loc: { file, line, col: num(col, '%visit-definition') } });
     return S.UNSPEC;
   });
   D('room-internal', '', 'Heap, buffers and journal sizes as an alist (R4.50).', () => jsonToScheme(S, dbg.room()));
@@ -943,8 +942,8 @@ export async function install(server: Server): Promise<void> {
   for (const [cmd, action] of interactiveActions)
     server.defineCommand(cmd, (client, args, ctx, buf) => dbg.runInteractive(client, cmd, action, args, ctx, buf));
   server.defineCommand('debugger-state', client => {
-    const current = dbg.current(client);
-    return { value: { current: current?.active ? current.thread.id : null, sessions: dbg.visible(client).map(s => ({
+    const sessions = dbg.visible(client);
+    return { value: { current: sessions.at(-1)?.thread.id ?? null, sessions: sessions.map(s => ({
       thread: s.thread.id, condition: s.conditionName(), report: s.report(), continuable: s.continuable, frames: s.frames.length,
       restarts: s.restarts.map(r => ({ name: r.name ? r.name.name : null, report: S.restartReport(r) })),
     })) } };
@@ -956,9 +955,13 @@ export async function install(server: Server): Promise<void> {
       loc: f.loc ? `${f.loc.file || ''}:${f.loc.line}` : null })) };
   });
   server.defineCommand('debugger-eval', async (client, args, ctx, buf) => {
-    const { s, bound } = dbg.target(client, num0(args, 2, undefined), buf, ctx);
+    const bound = dbg.target(client, num0(args, 2, undefined), buf, ctx);
     if (typeof args[1] !== 'string') throw new ProtoError('bad_request', 'debugger-eval needs [frame, form]');
-    return { value: S.writePreview(await dbg.evalIn(s, num0(args, 0, 0), args[1], client, ctx.rid, bound)) };
+    try { return { value: S.writePreview(await dbg.evalIn(bound.s, num0(args, 0, 0), args[1], client, ctx, bound)) }; }
+    catch (e) {
+      if (!(e instanceof Aborted)) throw e;
+      return sched.errorResult(e, null, null, '', client);
+    }
   });
   server.defineCommand('debugger-restart', (client, args, ctx, buf) => {
     if (!args.length && client.kind !== 'cli') return dbg.runInteractive(client, 'debugger-restart', 'restart', args, ctx, buf);
@@ -968,17 +971,12 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('debugger-continue', (client, args, ctx, buf) => ({ value: dbg.continue_(dbg.target(client, num0(args, 1, undefined), buf, ctx).s, args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
   server.defineCommand('debugger-abort', (client, args, ctx, buf) => ({ value: dbg.abort(dbg.target(client, num0(args, 0, undefined), buf, ctx).s) }));
   server.defineCommand('debugger-show', async (client, args, ctx, buf) => {
-    const id = num0(args, 0, undefined);
-    if (client.kind === 'cli' && ctx.debugStop === undefined && (buf === undefined || backtraceView(buf))) {
-      if (id !== undefined) dbg.select(client, id);
-      return { value: { buf: (await dbg.refresh(client, buf))?.id ?? null } };
-    }
-    const { s } = dbg.target(client, id, buf, ctx);
-    return { value: { buf: (await dbg.showSession(s, client)).id } };
+    const { s } = dbg.target(client, num0(args, 0, undefined), buf, ctx);
+    return { value: { buf: (await dbg.showSession(s)).id } };
   });
   server.defineCommand('inspect', async (client, [form], ctx) => {
     if (typeof form !== 'string') throw new ProtoError('bad_request', 'inspect needs a form');
-    const v = await dbg.evalIn(null, 0, form, client, ctx.rid), root = dbg.describe(v);
+    const v = await dbg.evalIn(null, 0, form, client, ctx), root = dbg.describe(v);
     return { value: { buf: (await dbg.inspect(v, client, root)).id, title: root.title() } };
   });
   server.defineCommand('scheme-inspect-value', async (client, [rid]) => ({ value: { buf: (await dbg.inspectValue(client, rid)).id } }));

@@ -8,6 +8,8 @@
 - Debugger controls target the displayed pause, even across a command
   redefinition or a delayed prompt. A checked source visit refuses an edited
   or replaced source instead of jumping to a buffer of the same name.
+  Command-line debugger clients also need their own display receipt; a
+  thread number no longer grants control over a paused evaluation.
 
 ## 0.12.2
 

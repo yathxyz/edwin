@@ -398,7 +398,9 @@ const priorBufferKilled = H.bufferKilled;
 H.bufferKilled = b => {
   const view = debugView;
   priorBufferKilled?.(b);
-  if (debugView === view && view?.display?.buf === b && view.job?.pause) cancel(view.job, false);
+  if (debugView !== view || view?.display?.buf !== b) return;
+  if (view.job) view.display = undefined;
+  else clearDebug(view, false);
 };
 
 const stopActions = new Map<SchemeValue, SchemeStepMode | 'abort' | 'restart' | 'locals' | 'inspect' | 'eval' | 'visit'>([
@@ -416,19 +418,40 @@ H.captureCommandInput = b => {
     ? { view, display, frame: E.frame, window: E.sel }
     : priorCapture?.(b);
 };
+function checkDebugDisplay(b: EdBuffer, input: DebugInput | undefined) {
+  if (!input || input.view !== debugView || input.display !== input.view.display ||
+      b !== input.display.buf || b.ver !== input.display.ver || !Ed.bufferLive(b) ||
+      (input.view.pause && input.view.job?.pause !== input.view.pause))
+    return signal('user-error', 'The displayed debugger pause changed or is not available');
+  return input;
+}
+function checkDebugInput(b: EdBuffer, input: DebugInput | undefined) {
+  const { view, frame, window } = checkDebugDisplay(b, input);
+  if (E.frame !== frame || E.sel !== window || E.sel?.buffer !== b || E.current !== b)
+    return signal('user-error', 'The displayed debugger pause changed or is not available');
+  return view;
+}
+H.captureCloseGuard = b => {
+  const view = debugView, display = view?.display;
+  if (view && display?.buf === b && display.ver === b.ver) {
+    const input = { view, display, frame: E.frame, window: E.sel };
+    return () => { checkDebugDisplay(b, input); };
+  }
+};
+H.bindDebuggerClose = (b, origin) => {
+  const input = origin as DebugInput | undefined;
+  if (!input?.view && debugView?.display?.buf !== b) return;
+  const job = input?.view.job, pause = input?.view.pause;
+  return { check: () => { checkDebugInput(b, input); }, closed: job && pause ? () => {
+    if (job.pause === pause) cancel(job, false);
+  } : undefined };
+};
 H.bindDebuggerCommand = (def, b, event) => {
   const action = stopActions.get(def);
   if (!action) return;
   const input = event?.commandOrigin as DebugInput | undefined;
   return async () => {
-    const check = () => {
-      if (!input || input.view !== debugView || input.display !== input.view.display ||
-          b !== input.display.buf || b.ver !== input.display.ver || !Ed.bufferLive(b) ||
-          E.frame !== input.frame || E.sel !== input.window || E.sel?.buffer !== b || E.current !== b ||
-          (input.view.pause && input.view.job?.pause !== input.view.pause))
-        return signal('user-error', 'The displayed debugger pause changed or is not available');
-      return input.view;
-    };
+    const check = () => checkDebugInput(b, input);
     const view = check();
     switch (action) {
       case 'continue': resume(view, action); Ed.message('Continued'); return false;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import fs from 'node:fs';
-import { EditClient, makeDir, startEdwind, stopEdwind, transport, type Msg } from './edit-client.mts';
+import { EditClient, makeDir, startEdwind, stopEdwind, transport, type FakeSocket, type Msg } from './edit-client.mts';
 import { makeDocument } from './frame-input.mts';
 import { freshFrame } from './frame-runtime.mts';
 
@@ -79,7 +79,9 @@ for (const mode of ['direct', 'gen'] as const) test(`attached source visits use 
   const dir = makeDir(), child = await startEdwind(dir);
   t.after(async () => { await stopEdwind(child); fs.rmSync(dir.root, { recursive: true, force: true }); });
   const { Ed, L, EdSchemeDev: dev } = freshFrame(mode);
-  const sync = await Ed.bootServed({ transport: transport(dir.cfg.socket) });
+  const connect = transport(dir.cfg.socket);
+  let socket!: FakeSocket;
+  const sync = await Ed.bootServed({ transport: () => socket = connect() });
   t.after(() => sync.shutdown());
   const b = Ed.getBufferCreate('attached-reader-source.scm'), frame = show(t, Ed, b);
   function wire(predicate: (msg: Msg) => boolean): Promise<Msg> {
@@ -134,8 +136,16 @@ for (const mode of ['direct', 'gen'] as const) test(`attached source visits use 
   assert.equal((await defined.promise).error, undefined);
   const reopenedTest = await stop('(test-private-frame-source)', Ed.getBufferCreate('reader-caller.scm'));
   L.call('kill-buffer', [b]);
-  Ed.getBufferCreate('attached-reader-source.scm').text = prefix + text;
+  const replacement = Ed.getBufferCreate('attached-reader-source.scm');
+  replacement.text = prefix + text;
   await visit(reopenedTest.trace, true);
+  const loc = { file: pause.loc.file, line: 2, col: 2 };
+  socket.onmessage!({ data: JSON.stringify({ t: 'scheme-source', loc }) });
+  await Ed.whenIdle();
+  assert.equal(frame.sel.buffer.name, reopenedTest.trace.name, 'legacy debugger messages cannot visit a same-named replacement');
+  socket.onmessage!({ data: JSON.stringify({ t: 'scheme-definition', loc }) });
+  await Ed.whenIdle();
+  assert.equal(frame.sel.buffer, replacement, 'explicit definition lookup still visits by name');
   dev.interrupt(); assert.equal((await reopenedTest.done).quit, true);
 
   const other = new EditClient(dir.cfg.socket, { kind: 'frame' });

@@ -803,25 +803,81 @@ test('C-g interrupts live Scheme and still aborts an unrelated minibuffer', { ti
   assert.deepEqual(await result, { quit: true });
 });
 
-test('quitting a local debugger window is not killing its backtrace buffer', { timeout: 2000 }, async () => {
+for (const mode of ['direct', 'gen']) test(`quitting a local debugger window preserves the stop; interactive kill-buffer aborts it (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
   await fresh();
   const saved = await evaluateLive('(error "saved local failure")');
   const result = evaluateLive('(begin (break) 6043)');
   const b = ed.E.current;
-  assert.equal(b.name, '*Backtrace*');
-  assert.throws(() => saved.debug(), /A Scheme evaluation is paused/);
-  assert.match(b.text, /^Stopped: break/);
-  ed.L.call('quit-window');
-  assert.notEqual(ed.E.current, b);
-  ed.L.call('kill-buffer', [ed.Ed.getBufferCreate('*Unrelated to the pause*')]);
-  assert.equal(liveDev.evaluate({ text: '42', onResult: () => assert.fail('pause vanished') }), false);
-  const hook = ed.L.get('kill-buffer-hook');
-  ed.L.set('kill-buffer-hook', ed.L.NIL);
-  try { ed.L.call('kill-buffer', [b]); }
-  finally { ed.L.set('kill-buffer-hook', hook); }
-  assert.ok(!ed.E.buffers.includes(b));
-  assert.deepEqual(await result, { quit: true });
-  assert.equal((await evaluateLive('6045')).value, 6045);
+  try {
+    assert.equal(b.name, '*Backtrace*');
+    assert.throws(() => saved.debug(), /A Scheme evaluation is paused/);
+    assert.match(b.text, /^Stopped: break/);
+    ed.L.call('quit-window');
+    assert.notEqual(ed.E.current, b);
+    ed.L.call('kill-buffer', [ed.Ed.getBufferCreate('*Unrelated to the pause*')]);
+    assert.equal(liveDev.evaluate({ text: '42', onResult: () => assert.fail('pause vanished') }), false);
+    ed.Ed.setWindowBuffer(b);
+    ed.Ed.feedKey('<cmd:execute-extended-command>');
+    await ed.type('kill-buffer\n');
+    assert.match(ed.E.mini?.prompt ?? '', /^Kill buffer/);
+    assert.ok(ed.Ed.bufferLive(b));
+    await ed.keys('RET');
+    assert.equal(ed.Ed.bufferLive(b), false);
+    assert.deepEqual(await result, { quit: true });
+    assert.equal((await evaluateLive('6045')).value, 6045);
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`a local redefined frame motion closes the backtrace without aborting (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const saved = await evaluateLive('(error "prior saved error")');
+  const result = evaluateLive('(begin (break) 6043)'), trace = ed.E.current;
+  const original = ed.L.get('next-line');
+  try {
+    ev(`(define-key backtrace-mode-map (kbd "C-c 9") 'next-line)
+        (define-command (next-line) (interactive) (kill-buffer (current-buffer)))`);
+    await ed.keys('C-c 9');
+    assert.equal(ed.Ed.bufferLive(trace), false);
+    assert.throws(() => saved.debug(), /A Scheme evaluation is paused/, 'closing the view did not consume the stop');
+    await ed.keys('C-g');
+    assert.deepEqual(await result, { quit: true });
+  } finally {
+    ed.L.set('next-line', original);
+    ev(`(define-key backtrace-mode-map (kbd "C-c 9") #f)`);
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`a local kill-buffer prompt cannot close a successor stop (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const first = evaluateLive('(begin (break) 50)'), trace = ed.E.current;
+  let second: ReturnType<typeof evaluateLive> | undefined;
+  try {
+    await ed.keys('C-x k');
+    assert.match(ed.E.mini?.prompt ?? '', /^Kill buffer/);
+    assert.equal(liveDev.interrupt(), true);
+    assert.deepEqual(await first, { quit: true });
+
+    second = evaluateLive('(begin (break) 61)');
+    assert.equal(ed.E.sel.buffer, trace, 'the successor reused the same buffer');
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /pause changed/i);
+    assert.ok(ed.Ed.bufferLive(trace));
+    await ed.keys('c');
+    assert.equal((await second).value, 61);
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+    await (second ?? first);
+  }
 });
 
 test('local debugger uses the displayed lexical frame, not redefined commands or prompt helpers', { timeout: 2000 }, async () => {
@@ -954,6 +1010,25 @@ for (const mode of ['direct', 'gen']) test(`a saved local error is not resumable
     }
   } finally { await ed.keys('q'); }
   assert.notEqual(ed.E.current, trace);
+});
+
+for (const mode of ['direct', 'gen']) test(`killing a saved local backtrace releases its displayed snapshot (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const error = await evaluateLive('(let ((captured 17)) (error "saved for close"))');
+  error.debug();
+  const trace = ed.E.current;
+  assert.ok(ed.Ed.hooks.captureCommandInput(trace), 'the displayed snapshot can be addressed');
+  ed.L.call('kill-buffer', [trace]);
+  assert.equal(ed.Ed.bufferLive(trace), false);
+  assert.equal(ed.Ed.hooks.captureCommandInput(trace), undefined, 'the dead buffer no longer addresses its saved snapshot');
+
+  error.debug();
+  const reopened = ed.E.current;
+  assert.notEqual(reopened, trace);
+  assert.match(reopened.text, /saved for close/);
+  await ed.keys('q');
+  assert.notEqual(ed.E.current, reopened, 'the retained error can be reopened and dismissed');
 });
 
 test('source overlays rebase their display anchor and invalidate on edits anywhere in a multiline form', async () => {

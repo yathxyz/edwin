@@ -139,8 +139,9 @@ export interface Condition { condition: string; report: string; restarts: unknow
 export type CallResult =
   | { value: unknown; error?: never; msg?: string; out?: string }
   | { error: Condition; value?: never; msg?: string; out?: string };
-/* ctx of call (§7.4): the client's object with the request's rid added. */
+// The receipt's historical `rid` field is an opaque host evaluation id, not an RPC request id.
 export interface DebugStopReceipt { rid: string; stop: string }
+/* ctx of call (§7.4): the client's object with the request's rid added. */
 export interface CallCtx { rid?: string; wait?: unknown; editorFrame?: EditorFrame | null; debugStop?: DebugStopReceipt; [k: string]: unknown }
 /* Source origins for live editor evaluation (one-based line, zero-based UTF-16 column). */
 type SchemeSourceBinding = { token: number; owner: string };
@@ -212,9 +213,10 @@ export interface NotesMsg { t: 'notes'; gen: number }
 export interface TasksMsg { t: 'tasks' }
 export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: string }
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
-// The stop field correlates notifications; it is not an abort receipt.
-export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }
-export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation; checked?: true; frame?: number }
+// `rid` correlates an RPC when there is one. `stop` correlates notifications, not authority.
+export interface SchemeStopMsg { t: 'scheme-stop'; evaluation: string; rid?: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }
+export type SchemeSourceMsg = { t: 'scheme-source'; loc: SchemeLocation; checked: true; frame?: number }
+  | { t: 'scheme-definition'; loc: SchemeLocation };
 export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */
 export type OutMessage = ServerMessage | WireMessage;

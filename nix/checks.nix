@@ -772,6 +772,7 @@ in
   edit-lisp = suite "lisp" [
     "threads.test.mts"
     "debug.test.mts"
+    "debug-stop-work.test.mts"
   ];
 
   # Processes through the hub (R4.43-R4.45), against the fake hub.

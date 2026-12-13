@@ -5600,14 +5600,14 @@ function changedConfirmation(token: Confirmation): never {
 /* Discard authority starts at the first device key, not after a prompt or
    a hook has run. It is never stored in Scheme, a macro or minibuffer text. */
 const discardKeys = new WeakMap<EdQueuedKey, EdKeyboardDiscard>();
-function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
+function captureKeyboardDiscard(origin: object | undefined): EdKeyboardDiscard | undefined {
   const owner = FS(), window = owner.sel, tab = owner.tab, b = window?.buffer;
   if (!b || b !== E.current || owner.mini || E.depth || !E.evil) return;
   const generation = selectionGeneration, binding = window.displayBinding, revision = excerptSourceToken(b),
     dirty = b.dirtyGeneration, file = b.file, name = b.name, disk = b.disk, receipt = disk?.revision,
     browser = b.browserRevision, coding = b.fileCodingVersion, exit = hooks.killEmacs,
     incarnation = b.sync?.incarnation, route = b.meta?.fileIdentity, readOnly = b.readOnly;
-  const sharedClose = b.shared ? hooks.captureSharedClose?.(b) : undefined;
+  const debugClose = hooks.bindDebuggerClose?.(b, origin);
   const drafts = exit ? Ed.captureExitDrafts() : undefined;
   let used = false;
   return async processCode => {
@@ -5628,7 +5628,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
           b.browserRevision !== browser || b.fileCodingVersion !== coding || hooks.killEmacs !== exit ||
           b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route || b.readOnly !== readOnly)
         signal('user-error', 'Discard cancelled: its original window, buffer or revision changed');
-      sharedClose?.check();
+      debugClose?.check();
     };
     check();
     if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
@@ -5649,7 +5649,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
       if (takeQueuedQuit(owner)) quit();
       checkCommit();
       if (drafts) return await Ed.quitProgram(processCode ?? 0, () => { checkCommit(); drafts(); });
-      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop));
+      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop), debugClose?.closed);
     } finally { remove(); cancel(); }
   };
 }
@@ -5664,7 +5664,7 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
   if (hooks.captureCommandInput)
     queued.commandOrigin = hooks.captureCommandInput(E.mini ? E.minibuf : (selWin()?.buffer ?? E.current));
   if (keyboard && (k === ':' || k === 'Z')) {
-    const discard = captureKeyboardDiscard();
+    const discard = captureKeyboardDiscard(queued.commandOrigin);
     if (discard) discardKeys.set(queued, discard);
   }
   enqueueKey(queued);
@@ -6357,7 +6357,8 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'backg
   return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
-async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand) {
+async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand,
+    debugClose?: EdDebuggerClose) {
   requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
@@ -6365,7 +6366,8 @@ async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, 
   const keysOnly = !!policy && policy === intern('key-snapshot');
   const input = keysOnly ? captureKeyOrigin() : policy || listSearch ?
     captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
-  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true);
+  debugClose?.check();
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true, false, debugClose?.check, debugClose?.closed);
   if (!input && !previous) {
     const r = invokeInteractive(cmd, f, input, lifecycle, discard, bindSelected);
     return lifecycle?.end ? r.finally(lifecycle.end) : r;
@@ -6422,7 +6424,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   }
   /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
      came to is said after it. Null, at once, for every other command. */
-  lifecycle?.doneReading();
+  lifecycle?.doneReading(args);
   lifecycle?.check();
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args, lifecycle?.formatting) : null;
   const said = fos ? await fos : null;
@@ -6442,8 +6444,9 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
-async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand) {
-  try { return await callInteractively0(cmd, discard, bindSelected); }
+async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand,
+    debugClose?: EdDebuggerClose) {
+  try { return await callInteractively0(cmd, discard, bindSelected, debugClose); }
   catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; }
 }
 
@@ -7234,11 +7237,19 @@ function runSelectedCommand(def: SchemeValue) {
   };
   return globalThis.EdCursors?.run(def, b, invoke) ?? invoke();
 }
+function bindInputCommand(def: SchemeValue, b: EdBuffer, event?: EdQueuedKey): BoundDebuggerCommand | undefined {
+  const bound = hooks.bindDebuggerCommand?.(def, b, event);
+  if (bound) return bound;
+  if (event?.real && (def === intern('kill-buffer') || def === intern('kill-current-buffer'))) {
+    const close = hooks.bindDebuggerClose?.(b, event.commandOrigin);
+    if (close) return () => callInteractivelySafe(def, undefined, undefined, close);
+  }
+}
 function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
     projected?: boolean, discard?: EdKeyboardDiscard, event?: EdQueuedKey): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
-  const b = E.current, binder = hooks.bindDebuggerCommand, origin = event?.commandOrigin;
-  const bound = binder?.(def, b, event);
+  const b = E.current, origin = event?.commandOrigin;
+  const bound = bindInputCommand(def, b, event);
   const guard = hooks.beforeKeyCommand?.(def, b, event ? origin : hooks.captureCommandInput?.(b)) || undefined;
   if (bound) return executeCommand(def, keys, clipboard, undefined, discard, guard, bound);
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
@@ -7247,8 +7258,8 @@ function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboa
   if (target && (projected ?? namedFenceCommand(target, def)))
     return runInline(target, def, keys, clipboard, guard);
   // Only a host reader's command-name selection may use the M-x ingress target.
-  const bindSelected = binder && origin && def === intern('execute-extended-command')
-    ? (selected: SchemeValue, confirmed: boolean) => binder(selected, b, confirmed ? event : undefined) : undefined;
+  const bindSelected = origin && def === intern('execute-extended-command')
+    ? (selected: SchemeValue, confirmed: boolean) => bindInputCommand(selected, b, confirmed ? event : undefined) : undefined;
   return executeCommand(def, keys, clipboard, undefined, discard, guard, undefined, bindSelected);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
