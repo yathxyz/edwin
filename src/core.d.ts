@@ -1766,6 +1766,10 @@ interface EdApi {
   selectFrame(f: EdFrame): EdFrame;
   deleteFrame(f: EdFrame): boolean;
   onFrameEvent(fn: (ev: EdFrameEvent) => void): () => void;
+  /** Subscribe to changes of a live frame's selected buffer identity. Calls synchronously
+   * after the new target is installed, not on registration. Returns an idempotent
+   * unsubscribe; destroying the frame removes all its subscriptions. */
+  onSelectedBufferChange(frame: EdFrame, changed: () => void): () => void;
   frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | null): void;
   frameScale(f: EdFrame): number;
   withFrame<T>(f: EdFrameState | null, fn: () => T): T;
@@ -2693,6 +2697,8 @@ interface EdHost {
   syntax?: EdHostSyntax;
   /* a session that keeps nothing of the text and polls no file (edwin --private: ui-sensitive-session sets it) */
   readonly private?: boolean;
+  /** Browser hosts only: allow a private session to confirm checked saves to /browser/. Recovery stays off. */
+  allowPrivateBrowserWrites?: boolean;
   /* Literal argv, no shell. Output updates are incremental; the result contains the captured totals. */
   runProgram?(program: string, args: string[], input: string | null, timeoutMs: number,
     onOutput?: (stdout: string, stderr: string) => void,

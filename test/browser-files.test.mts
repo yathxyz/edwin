@@ -13,7 +13,7 @@ const web = process.env.EDWIN_WEB_ROOT;
 const ok = '[data-prompt-key="RET"]', yes = '[data-prompt-key="y"]';
 const button = (cmd: string) => `button[data-cmd="${cmd}"]`;
 
-async function editor(t: TestContext, fallback = false, front?: { url: string; secret: string }) {
+async function editor(t: TestContext, fallback = false, front?: { url: string; secret: string }, privateSession = false) {
   const url = front?.url ?? await staticUrl(t);
   const b = await openChromium(t, true);
   const { call, evaluate, until, tap } = b;
@@ -24,6 +24,12 @@ async function editor(t: TestContext, fallback = false, front?: { url: string; s
   if (fallback) await call('Page.addScriptToEvaluateOnNewDocument', { source: `
     Object.defineProperties(window, { showOpenFilePicker: { value: undefined }, showDirectoryPicker: { value: undefined } });
     Object.defineProperty(navigator.storage, 'getDirectory', { value: undefined });
+  ` });
+  if (privateSession) await call('Page.addScriptToEvaluateOnNewDocument', { source: `
+    Object.defineProperty(window, 'EdHost', { configurable: true, set(host) {
+      host.private = true;
+      Object.defineProperty(window, 'EdHost', { value: host, writable: true, configurable: true });
+    } });
   ` });
   const status = front ? 'Server connected' : 'Browser files';
   const ready = () => until(() => evaluate(`!!window.__edwin && Ed.sync.ready === ${!!front}`), `${status} boot`);
@@ -389,6 +395,77 @@ for (const fallback of [false, true]) test(`daemon-free static files (${fallback
   assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [null, 'unnamed draft', true]);
 });
 
+for (const fallback of [false, true]) test(`private checked saves keep recovery off (${fallback ? 'IndexedDB' : 'OPFS'})`,
+  { timeout: 15000, skip: !web }, async t => {
+    const { evaluate, echo, ex, key, mx, prompt, tap, text, until } = await editor(t, fallback, undefined, true);
+    const path = '/browser/private.txt', draft = 'private draft';
+    const read = (file = path) => evaluate(`EdHost.asyncFiles.read(${JSON.stringify(file)})
+      .then(s => s ? new TextDecoder().decode(s.bytes) : null)`);
+    const checkJournal = async () => {
+      assert.equal(await evaluate('EdBrowserRecovery.offer()'), 0);
+      assert.equal(await evaluate(`EdBrowserRecovery.flush().then(() => indexedDB.databases())
+        .then(dbs => dbs.some(db => db.name === 'edwin-recovery'))`), false);
+    };
+    const writeFile = async () => {
+      await mx('write-file'); await prompt('Write file:'); await text(path); await tap(ok);
+    };
+    const schemeError = (name: string, args: string) => evaluate(`Ed.callWithEditorIO(L.intern(${JSON.stringify(name)}), ${args})
+      .then(() => null, e => Ed.errorText(e))`);
+    const append = async (value: string) => {
+      await key('A', 'KeyA', 65, 8, 'A'); await text(value); await key('Escape', 'Escape', 27);
+    };
+    await ex('enew');
+    await until(() => evaluate('Ed.E.current.name.startsWith("*new*")'), 'new private draft');
+    await append(draft);
+    await writeFile(); await echo(/Private buffers cannot write browser files/);
+    assert.equal(await read(), null);
+
+    await evaluate('EdHost.allowPrivateBrowserWrites = true');
+    await checkJournal();
+    assert.match(await schemeError('write-file', '["/browser/background.txt"]'), /Private buffers cannot write browser files/);
+    assert.match(await schemeError('write-region', '[false, false, "/browser/unchecked.txt"]'), /confirm a private browser save/);
+    await writeFile(); await echo(/Save to Browser files.*private\.txt/);
+    await evaluate(`document.querySelector(${JSON.stringify(yes)}).click()`);
+    await until(() => evaluate('Ed.E.prompt === null && Ed.E.running === 0'), 'synthetic confirmation refused');
+    assert.equal(await read(), null);
+
+    await writeFile(); await echo(/Save to Browser files.*private\.txt/);
+    await evaluate('EdHost.allowPrivateBrowserWrites = false');
+    await tap(yes); await echo(/Private browser save permission changed/);
+    assert.equal(await read(), null);
+    assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [null, draft, true]);
+
+    await evaluate('EdHost.allowPrivateBrowserWrites = true');
+    await writeFile(); await echo(/Save to Browser files.*private\.txt/); await tap(yes);
+    await echo(/Wrote private\.txt \[Browser files\]/);
+    assert.equal(await read(), draft);
+    assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.modified]'), [path, false]);
+
+    await append(' more');
+    assert.match(await schemeError('save-buffer', '[]'), /Private buffers cannot write browser files/);
+    assert.equal(await read(), draft);
+    for (const [operation, opts, error] of [
+      ['revert', 'false', /host or permission changed/], ['close', 'false', /host or permission changed/],
+      ['rename', '[L.intern("file"), "/browser/moved.txt"]', /cannot rename a visited file/],
+    ] as const) {
+      assert.match(await schemeError('buffer-lifecycle-prepare', `[Ed.E.current, L.intern(${JSON.stringify(operation)}), ${opts}]`), error);
+    }
+    assert.deepEqual(await evaluate('[Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified]'), [path, draft + ' more', true]);
+    await tap(button('save-buffer')); await echo(/Save to Browser files.*private\.txt/);
+    await evaluate(`EdHost.asyncFiles.write(${JSON.stringify(path)}, new TextEncoder().encode('other writer'))`);
+    await tap(yes); await echo(/Cannot write.*changed since the lifecycle request/);
+    assert.equal(await read(), 'other writer');
+    assert.equal(await evaluate('Ed.E.current.modified'), true);
+
+    await tap(button('save-buffer')); await echo(/private\.txt changed since it was read.*Overwrite it/); await tap(yes);
+    await echo(/Wrote private\.txt \[Browser files\]/);
+    assert.equal(await read(), draft + ' more');
+    assert.deepEqual(await evaluate('EdHost.asyncFiles.list("/browser").then(list => list.entries.map(e => e.name))'), ['private.txt']);
+    await append(' unsaved');
+    await checkJournal();
+    assert.equal(await read(), draft + ' more');
+  });
+
 test('browser crash recovery excludes Brain journal drafts and editable conflict comparisons', { timeout: 30000, skip: !web }, async t => {
   const { evaluate } = await editor(t);
   const records = await evaluate(`(async () => {
@@ -520,7 +597,7 @@ test('attached console uses real edwind files and keeps browser files separate',
   t.after(() => front.stop());
   cfg.host = `127.0.0.1:${(front.server.address() as AddressInfo).port}`;
   cfg.publicOrigin = `http://${cfg.host}`;
-  const { evaluate, until, tap, key, text, prompt, echo, ex, findPath, buffer } = await editor(t, false, { url: cfg.publicOrigin, secret });
+  const { evaluate, until, tap, key, text, prompt, echo, ex, findPath, buffer, mx } = await editor(t, false, { url: cfg.publicOrigin, secret });
   assert.equal(await evaluate(`L.evalText("(featurep 'notmuch)")`), true, 'packaged web frame replays require from shared init');
   await findPath('same.txt');
   await until(() => evaluate('Ed.E.current.shared && Ed.E.current.text === "Server contents\\n" && document.querySelector(".ml-sync").textContent === "Server"'), 'server file and store label');
@@ -542,4 +619,14 @@ test('attached console uses real edwind files and keeps browser files separate',
   await buffer('same.txt');
   assert.equal(readFileSync(disk, 'utf8'), 'Server contents edit\n');
   assert.equal(await evaluate('Ed.E.current.text'), 'Browser contents');
+
+  await evaluate('Object.assign(EdHost, { private: true, allowPrivateBrowserWrites: true })');
+  await ex('enew');
+  await until(() => evaluate('!Ed.E.current.shared && !Ed.E.current.file'), 'unnamed private browser buffer');
+  await key('i', 'KeyI', 73, 0, 'i'); await text('Private draft'); await key('Escape', 'Escape', 27);
+  await mx('write-file'); await prompt('[Server]'); await text('private-denied.txt'); await tap(ok);
+  await echo(/Private buffers cannot write browser files/);
+  assert.equal(existsSync(join(fixture.dirs.notes, 'private-denied.txt')), false);
+  assert.deepEqual(await evaluate(`EdHost.asyncFiles.read('/browser/private-denied.txt')
+    .then(s => [s, Ed.E.current.file, Ed.E.current.text, Ed.E.current.modified])`), [null, null, 'Private draft', true]);
 });

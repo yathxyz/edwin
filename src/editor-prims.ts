@@ -2857,17 +2857,23 @@ function prepareFileWrite(b: EdBuffer, given: string, ctx: EdLifecycleContext, i
   const browser = host.asyncFiles;
   if (browser) {
     const path = browserFilePath(given, b);
-    if (host.private) return signal('file-error', 'Private buffers cannot write browser files');
+    const privateSave = host.private ? ctx.checkPrivateBrowserSave : undefined;
+    if (host.private && (!privateSave || path === null || b.shared))
+      return signal('file-error', 'Private buffers cannot write browser files');
+    if (privateSave && !path?.startsWith('/browser/'))
+      return signal('file-error', 'Private buffers can only save to Browser files, not Device or other stores');
     if (b.shared && path !== null && !browserRoot.test(given))
       return signal('file-error', `${given}: the shared buffer has no resolved server destination`);
     if (path === null) return prepareServerWrite(b, given, ctx.check);
     if (!browser.inspectLifecycle) return signal('file-error', `${path}: cannot verify its browser save target`);
     return browser.inspectLifecycle(path, false, ctx).then(permit => ({
       question: (b.file === path ? b.browserRevision !== permit.revision : permit.revision !== null)
-        ? `${Stack.displayPath(path)} ${b.file === path ? 'changed since it was read' : 'already exists'}. Overwrite it?` : undefined,
+        ? `${Stack.displayPath(path)} ${b.file === path ? 'changed since it was read' : 'already exists'}. Overwrite it?`
+        : privateSave ? `Save to Browser files “${Stack.displayPath(path)}”?` : undefined,
       write: check => writeBrowserFile(b, path, permit, () => {
         check();
-        if (host.private || host.asyncFiles !== browser || browserFilePath(given, b) !== path)
+        privateSave?.();
+        if (host.private && !privateSave || host.asyncFiles !== browser || browserFilePath(given, b) !== path)
           return signal('user-error', `${path}: browser save route changed`);
       }),
     }));
@@ -3603,16 +3609,18 @@ D('write-region', 'START END FILENAME', 'Write the text from START to END to FIL
     }
     if (remote?.isPath(name)) return remote.writeRegion(name, b, from, to);
     if (host.asyncFiles) {
-      const path = browserFilePath(name, b), text = b.rope.slice(from, to);
+      const path = browserFilePath(name, b);
       if (path === null) {
         const ver = b.ver, browser = host.asyncFiles;
         const check = () => {
           if (!Ed.bufferLive(b) || b.ver !== ver || b.file !== file || host.asyncFiles !== browser || browserFilePath(name, b) !== null)
             return signal('user-error', 'The server write target changed');
         };
-        return prepareServerWrite(b, name, check, false, text).then(w => w.write(check));
+        return prepareServerWrite(b, name, check, false, b.rope.slice(from, to)).then(w => w.write(check));
       }
-      return writeBrowserBytes(path, text, whole ? b.fileFormat : undefined).then(() => { Ed.message(`Wrote ${fileLabel(path)}`); return false; });
+      if (host.private) return signal('file-error', 'Use Save or Write file to confirm a private browser save');
+      return writeBrowserBytes(path, b.rope.slice(from, to), whole ? b.fileFormat : undefined)
+        .then(() => { Ed.message(`Wrote ${fileLabel(path)}`); return false; });
     }
     const files = host.files, format = whole ? b.fileFormat : undefined;
     if (files?.writeChecked) {

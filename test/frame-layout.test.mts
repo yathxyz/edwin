@@ -4,6 +4,118 @@ import { freshFrame } from './frame-runtime.mts';
 import { makeDocument } from './frame-input.mts';
 import type { Edwin } from './headless.mts';
 
+for (const mode of ['direct', 'gen'] as const) test(`selected-buffer subscriptions follow committed frame targets (${mode})`, async t => {
+  const ctx = freshFrame(mode), { Ed, L, EdHost } = ctx;
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const call = (name: string, ...args: Edwin[]) => { L.resetOps(); return L.call(name, args); };
+  const initial = Ed.getBufferCreate('selection initial'), next = Ed.getBufferCreate('selection next');
+  const third = Ed.getBufferCreate('selection third');
+  const make = () => {
+    const f = Ed.makeFrame(null, { buffer: initial, backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+    t.after(() => f.destroy()); return f;
+  };
+  const a = make(), b = make(), left = a.sel, pane = Ed.splitWindow(left, 'right');
+  const events: (Edwin | string)[] = [], parked: Edwin[] = [];
+  const off = Ed.onSelectedBufferChange(a, () => { events.push(a.buffer); });
+  const offParked = Ed.onSelectedBufferChange(b, () => { parked.push(b.buffer); });
+  Ed.selectFrame(b);
+  Ed.selectFrame(a);
+  call('select-window', pane);
+  call('set-window-buffer', left, next);
+  Ed.render();
+  assert.equal(events.length, 0, 'focus, same-buffer pane selection, an unselected pane, and paint are silent');
+  assert.equal(parked.length, 0);
+
+  call('set-window-buffer', pane, next);
+  assert.deepEqual(events.splice(0), [next], 'same-buffer window selection moved the observed window');
+  call('select-window', left);
+  assert.equal(events.length, 0, 'a different pane showing the same object is silent');
+  call('set-window-buffer', pane, initial);
+  call('select-window', pane);
+  assert.deepEqual(events.splice(0), [initial], 'selecting a pane displaying a different buffer notifies');
+
+  L.set('selection-test-next', next);
+  L.D('selection-test-checkpoint', '', '', () => { events.push('inside command'); return false; });
+  L.evalText(`(define-command (selection-test-roundtrip)
+    (interactive)
+    (let ((original (window-buffer)))
+      (with-current-buffer selection-test-next (current-buffer))
+      (set-window-buffer (selected-window) selection-test-next)
+      (selection-test-checkpoint)
+      (set-window-buffer (selected-window) original)
+      (selection-test-checkpoint)))`);
+  Ed.feedKey('<cmd:selection-test-roundtrip>');
+  await Ed.whenIdle();
+  assert.deepEqual(events.splice(0), [next, 'inside command', initial, 'inside command']);
+  assert.equal(parked.length, 0, 'the sibling frame was not notified');
+
+  Ed.setWindowBuffer(third, b.sel);
+  assert.deepEqual(parked.splice(0), [third], 'an explicit window can be rebound outside its frame context');
+  assert.equal(events.length, 0);
+
+  const [token, plan] = call('frame-layout', a, 8);
+  const children = plan[2][0][2][1];
+  children[1][1] = next; // Rebind the old selected window as well as replacing selection.
+  children[0][1] = third;
+  plan[2][0][1] = 0;
+  call('frame-layout-apply!', token, plan);
+  assert.equal(a.sel, left);
+  assert.deepEqual(events.splice(0), [third], 'a layout publishes only its committed target');
+
+  await call('tab-new');
+  const fresh = a.buffer;
+  assert.notEqual(fresh, third);
+  call('tab-position', 1);
+  call('tab-position', 2);
+  assert.deepEqual(events.splice(0), [fresh, third, fresh]);
+  assert.equal(parked.length, 0);
+
+  await call('kill-buffer', third);
+  assert.deepEqual(parked.splice(0), [initial], 'killing the parked target publishes its live replacement');
+  assert.equal(events.length, 0, 'killing a buffer displayed on an inactive tab is silent');
+
+  off();
+  off();
+  call('tab-position', 1);
+  assert.equal(events.length, 0, 'unsubscribing is idempotent and stops delivery');
+  b.destroy();
+  Ed.setWindowBuffer(next, b.sel);
+  assert.equal(parked.length, 0, 'destroying the frame removed the subscription');
+  offParked();
+
+  const offAgain = Ed.onSelectedBufferChange(a, () => { events.push(a.buffer); });
+  off();
+  offParked();
+  call('tab-position', 2);
+  assert.deepEqual(events.splice(0), [fresh], 'old unsubscribe functions cannot affect a new registration');
+  offAgain();
+});
+
+for (const mode of ['direct', 'gen'] as const) test(`selected-buffer subscribers can mutate subscriptions during delivery (${mode})`, async t => {
+  const ctx = freshFrame(mode), { Ed, EdHost } = ctx;
+  Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  const f = Ed.makeFrame(null, { backend: { size: () => ({ cols: 80, rows: 24 }), draw() {} } });
+  t.after(() => f.destroy());
+  const next = Ed.getBufferCreate('selection next'), latest = Ed.getBufferCreate('selection latest');
+  const trace: [string, Edwin][] = [], errors: unknown[] = [], failure = new Error('test observer error');
+  ctx.console = { ...console, error: (error: unknown) => { errors.push(error); } };
+  Ed.onSelectedBufferChange(f, () => {
+    trace.push(['first', f.buffer]);
+    if (f.buffer === next) {
+      offSkipped();
+      Ed.onSelectedBufferChange(f, () => { trace.push(['added', f.buffer]); });
+      f.showBuffer(latest);
+      trace.push(['returned', f.buffer]);
+    }
+  });
+  const offSkipped = Ed.onSelectedBufferChange(f, () => { trace.push(['removed', f.buffer]); });
+  Ed.onSelectedBufferChange(f, () => { throw failure; });
+  Ed.onSelectedBufferChange(f, () => { trace.push(['last', f.buffer]); });
+  f.showBuffer(next);
+  assert.deepEqual(trace, [['first', next], ['first', latest], ['last', latest], ['added', latest], ['returned', latest]]);
+  assert.deepEqual(errors, [failure], 'one callback throwing cannot suppress the others');
+});
+
 for (const mode of ['direct', 'gen'] as const) test(`frame layout transactions (${mode})`, async t => {
   const { Ed, L, EdHost } = freshFrame(mode), E = Ed.E;
   Ed.boot({ host: EdHost }); await Ed.whenIdle();

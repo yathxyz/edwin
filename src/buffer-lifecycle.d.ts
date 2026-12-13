@@ -11,6 +11,8 @@ interface EdLifecycleContext {
   readonly selectedPath?: string;
   readonly prefix: boolean;
   readonly review?: EdLifecycleReview;
+  /** Present only for an issued Save or Write file with the private browser opt-in. */
+  readonly checkPrivateBrowserSave?: () => void;
   forBuffer(buffer: EdBuffer): EdLifecycleContext;
   /** Validate the issued buffer, origin, backend, permission and dirty generation. */
   check(): void;

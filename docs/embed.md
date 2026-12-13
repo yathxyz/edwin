@@ -49,3 +49,94 @@ back into the buffer or the downloaded HTML.
 Try the [sample note](samples/shared-widgets.md). The exported page was exercised
 offline in Chromium on [desktop](samples/shared-widgets-desktop.png) and
 at [360 × 740 with touch emulation](samples/shared-widgets-mobile.png).
+
+## Embedding the full browser runtime
+
+The following APIs are for a page that loads Edwin's full browser runtime
+(`Ed`, `L`, `EdHost`), not options to the isolated `Edwin.mount` bundle above.
+
+### Observe the selected buffer
+
+`Ed.onSelectedBufferChange(frame, changed)` subscribes to one live frame
+and returns an unsubscribe function. Read `frame.buffer` for the initial
+value; registration itself does not call `changed`. The callback takes no
+arguments and runs synchronously when the selected buffer's identity
+changes, including window selection, `set-window-buffer`, tab switches,
+and Scheme layout changes. A command that switches away and back can notify
+twice before one paint. Changing focus or editing text is not a buffer switch.
+
+```js
+const refresh = () => showBacklinks(frame.buffer);
+const unsubscribe = Ed.onSelectedBufferChange(frame, refresh);
+refresh();
+// On unmount:
+unsubscribe();
+```
+
+Calling `unsubscribe()` twice is safe. Destroying the frame releases its
+subscriptions. One callback throwing does not interrupt editing or other
+callbacks.
+
+### Register commands before user init
+
+Set `Ed.hooks.beforeUserInit` before calling `Ed.boot()` or `Ed.bootServed()`.
+Edwin calls it once during boot, after loading the shipped configuration and
+before evaluating the user's init in that runtime. Chain any existing hook:
+
+```js
+const previous = Ed.hooks.beforeUserInit;
+Ed.hooks.beforeUserInit = () => {
+  previous?.();
+  L.CMD('page-title', '', '', 'Return the embedding page title.', () => document.title);
+};
+```
+
+`L.CMD(name, interactiveSpec, arguments, doc, fn)` registers an `M-x` command
+also callable from Scheme. `L.D(name, arguments, doc, fn)` registers a
+Scheme procedure only. The callback receives the Scheme arguments as an
+array. Registration is local to this runtime, not to the daemon or other pages.
+In an init shared with those runtimes, guard page-specific calls, e.g.
+`(when (bound? 'page-title) (message (page-title)))`. No placeholder is needed.
+
+### Read the daemon process list without opening a buffer
+
+On an attached runtime, call the daemon command `process-report` with no
+arguments. For example:
+
+```js
+const reply = await Ed.sync.call({ cmd: 'process-report', buf: null, ctx: {} });
+if (reply.error) throw new Error(reply.error.report);
+const text = reply.value.text;
+```
+
+The reply is the text of `M-x list-processes` for the same client: process
+name, PID, status, buffer name, shell, session and command, including the
+earlier Edwin PTYs that appear in that list. Command lines can contain
+sensitive arguments. The report neither reads process output nor creates,
+updates, displays or shares a `*Process List*` buffer. Use the existing
+authenticated daemon connection; this is not a public HTTP endpoint.
+
+### Save a browser file with private recovery disabled
+
+Set these properties on the **full browser host**, before boot:
+
+```js
+EdHost.private = true;                  // No origin-wide draft recovery journal.
+EdHost.allowPrivateBrowserWrites = true; // Allow an explicit, checked save.
+```
+
+By default a private runtime refuses browser-file saves. With the opt-in,
+`write-file` and `save-buffer` can save a local buffer to the `/browser/`
+store. The save must pass the normal identity and revision checks, and
+the person must confirm the destination even for a new file. Unchecked
+`write-region` exports are not an alternative in a private browser. The opt-in
+does not grant access to device or daemon files, enable autosave, or turn the
+recovery journal back on.
+
+**Privacy boundary:** a confirmed save puts the filename and the **whole
+buffer's current contents**, including previously unsaved text, in persistent
+origin storage (OPFS or IndexedDB). Other same-origin pages can read that
+file after the frame is closed. Leaving the journal off prevents automatic
+recovery copies; it does not make the file private to the frame. Leave the
+opt-in unset to keep private `write-file` and `save-buffer` from exporting
+drafts there. This is an editor policy, not a sandbox for the embedding page.
