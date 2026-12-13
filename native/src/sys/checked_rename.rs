@@ -62,7 +62,7 @@ pub(crate) fn rename_visited(src: &Path, dst: &Path, destination: &str, disk: Di
     #[cfg(windows)]
     let durability_warning: Option<String> = None;
     // Never adopt a later occupant of the new path, even if it has exactly the same bytes.
-    let receipt = || {
+    let receipt = || -> io::Result<DiskFileRevision> {
         src.verify_parent().map_err(|_| Error::other("source parent changed or could not be checked"))?;
         #[cfg(windows)]
         let after = {
