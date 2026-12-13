@@ -2494,3 +2494,25 @@ test/scheme-repl-screen-bench.mts /path/to/stripped-checkout`. This includes
 browser scheduling and compositing; it is neither evaluator CPU time nor a
 measurement of physical scanout. Largest observed p95 increase: 5.21 ms for
 generator `M-n`; the measurements do not establish a speedup.
+
+## Row 23: debugger host boundaries
+
+Standalone Chromium 158, 60 Hz Xvfb, trusted keydown to the first observed
+compositor frame showing the saved three-frame error (`F8`) or the new
+selected frame (`j`, `k`). A/B/A/B: `ba5d3991` vs. the bound debugger,
+12 warmups and 120 samples per key, evaluator and leg; no Nix build activity.
+All times are milliseconds. The last column pools 240 samples per version.
+
+| Evaluator | Key | A1 p95 | B1 p95 | A2 p95 | B2 p95 | Pooled median / p95, A → B |
+|---|---|---:|---:|---:|---:|---|
+| direct | Open | 30.14 | 39.57 | 32.14 | 30.33 | 19.65 / 32.03 → 20.29 / 39.33 |
+| direct | Next | 31.20 | 39.82 | 31.34 | 31.93 | 19.44 / 31.34 → 17.89 / 34.08 |
+| direct | Previous | 29.86 | 38.44 | 37.97 | 40.37 | 19.58 / 34.15 → 19.80 / 40.37 |
+| gen | Open | 31.45 | 37.48 | 30.84 | 29.99 | 19.68 / 31.45 → 20.58 / 31.14 |
+| gen | Next | 30.11 | 31.80 | 30.24 | 30.49 | 17.95 / 30.24 → 18.82 / 31.10 |
+| gen | Previous | 29.60 | 40.76 | 35.65 | 30.81 | 18.61 / 32.14 → 18.62 / 31.86 |
+
+Generator pooled screen p95 changed by less than 1 ms in each case. Direct
+pooled screen p95 increased by 2.74–7.30 ms; its key-to-DOM p95 changed
+by at most 0.20 ms. Direct open had the largest screen difference, with
+7.00 ms key-to-DOM p95 on both versions.

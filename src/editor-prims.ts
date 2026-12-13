@@ -1136,7 +1136,8 @@ function closeDirty(b: EdBuffer) {
   return !b.excerpt && !b.excerptList && b.rope.length > 0 &&
     (b.modified || b.dirtyGeneration > 0 && !Ed.atSavedRevision(b));
 }
-type CloseContext = Pick<EdLifecycleContext, 'check' | 'onCancel' | 'review'> & { mode: 'regular' | 'keyboard-discard' };
+type CloseContext = Pick<EdLifecycleContext, 'check' | 'onCancel' | 'review' | 'debuggerClosed'> &
+  { mode: 'regular' | 'keyboard-discard' };
 function checkedFileClose<R>(b: EdBuffer, file: string, ctx: CloseContext, asks: boolean, dirty: boolean,
   baseline: R | undefined, read: (hint?: R) => R | Promise<R>, change: (before: R, after: R) => string | false) {
   const label = Stack.displayPath(file), question = closeQuestion(b, dirty);
@@ -1202,10 +1203,10 @@ function closeBackingChange(before: EdCloseBackingReceipt, after: EdCloseBacking
 function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycleAction | Promise<EdLifecycleAction> {
   checkClose(b);
   const { file } = b, dirty = closeDirty(b);
-  const pause = b.shared ? Ed.hooks.captureSharedClose?.(b) : undefined;
+  const display = Ed.hooks.captureCloseGuard?.(b);
   const check = () => {
     ctx.check();
-    pause?.check();
+    display?.();
     if (closeDirty(b) !== dirty) signal('user-error', 'The reviewed savepoint changed');
   };
   const life = { ...ctx, check };
@@ -1214,7 +1215,7 @@ function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycl
     return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined,
       commit: () => {
         const result = closeBuffer(b, check);
-        return pause ? afterSaveStep(result, ok => { if (ok) pause.closed(); return ok; }) : result;
+        return ctx.debuggerClosed ? afterSaveStep(result, ok => { if (ok) ctx.debuggerClosed!(); return ok; }) : result;
       } };
   const backed = <R>(before: R | undefined, read: (hint?: R) => R | Promise<R>, change: (a: R, b: R) => string | false) =>
     checkedFileClose(b, file, life, asks || dirty, dirty, before, read, change);
@@ -1252,8 +1253,9 @@ Ed.lifecycleOps.close = (b, options, ctx) => {
   if (options !== false) return signal('wrong-type-argument', 'close expects #f');
   return prepareClose(b, { ...ctx, mode: 'regular' }, ctx.interactive && b !== ctx.origin);
 };
-Ed.closeDiscardBuffer = (b, check, onCancel) =>
-  afterSaveStep(prepareClose(b, { check, onCancel, mode: 'keyboard-discard' }, false), action => action.commit()) as SchemeValue | Promise<SchemeValue>;
+Ed.closeDiscardBuffer = (b, check, onCancel, debuggerClosed) =>
+  afterSaveStep(prepareClose(b, { check, onCancel, debuggerClosed, mode: 'keyboard-discard' }, false),
+    action => action.commit()) as SchemeValue | Promise<SchemeValue>;
 Ed.lifecycleOps.rename = (b, options, ctx) => {
   const label = b.name;
   if ((ctx.command === 'rename-buffer' && typeof options !== 'string') ||

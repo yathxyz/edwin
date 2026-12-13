@@ -1419,7 +1419,7 @@ async function stopAttachedScheme(t: TestContext, mode: 'direct' | 'gen' = 'dire
   const stop = await a.recv(m => m.t === 'scheme-stop' && m.rid === live.rid && m.stopped, 'attached stop');
   const display = await a.recv(m => m.t === 'display' && m.buf === stop.buf, 'attached debugger publication', stop);
   await until(() => frame.sel.buffer.id === stop.buf, 'attached debugger view displayed');
-  return { a, live, view: frame.sel.buffer, stop, receipt: display.debugger.stop };
+  return { a, live, view: frame.sel.buffer, stop, receipt: display.debugger };
 }
 
 async function stopPeerScheme(t: TestContext) {
@@ -1427,7 +1427,8 @@ async function stopPeerScheme(t: TestContext) {
   t.after(() => other.close());
   other.send({ t: 'call', rid: otherRid, form: '(+ 3 4)', evaluation: { step: true } });
   const stop = await other.next(m => m.t === 'scheme-stop' && m.rid === otherRid && m.stopped);
-  return { other, otherRid, stop };
+  const display = await other.next(m => m.t === 'display' && m.buf === stop.buf);
+  return { other, otherRid, stop, ctx: { debugStop: display.debugger } };
 }
 
 test('attached backtrace controls target their own stop after another frame stops', { timeout: 5000 }, async t => {
@@ -1438,29 +1439,60 @@ test('attached backtrace controls target their own stop after another frame stop
   const command = a.sent.find(m => m.cmd === 'debugger-continue-command');
   assert.equal(command?.buf, stop.buf);
   assert.equal((await live.result).printed, '3');
-  const resumed = await peer.other.request({ t: 'call', cmd: 'debugger-continue-command', buf: peer.stop.buf });
+  const resumed = await peer.other.request({ t: 'call', cmd: 'debugger-continue-command', buf: peer.stop.buf, ctx: peer.ctx });
   assert.equal(resumed.t, 'result');
   assert.equal(resumed.error, undefined);
   assert.equal((await peer.other.next(m => m.t === 'result' && m.rid === peer.otherRid)).value, '7');
 });
 
-for (const mode of ['direct', 'gen'] as const) test(`killing an attached stopped debugger view aborts only the evaluation it owns (${mode})`, { timeout: 5000 }, async t => {
+for (const mode of ['direct', 'gen'] as const) test(`an interactive kill-buffer aborts only its displayed attached stop (${mode})`, { timeout: 5000 }, async t => {
   const { a, live, view, stop, receipt } = await stopAttachedScheme(t, mode);
-  const { other, otherRid, stop: otherStop } = await stopPeerScheme(t);
+  const { other, otherRid, stop: otherStop, ctx } = await stopPeerScheme(t);
   assert.notEqual(otherStop.buf, stop.buf);
 
-  a.l.call('kill-buffer', [view]);
+  await a.feed('C-x', 'k');
+  assert.match(a.state.mini?.prompt ?? '', /^Kill buffer/);
+  assert.ok(a.ed.bufferLive(view));
+  assert.equal(a.sent.some(m => m.cmd === 'scheme-abort-stop'), false, 'opening the picker is not a close');
+  await a.feed('RET');
   assert.equal((await live.result).quit, true);
   const abort = a.sent.find(m => m.cmd === 'scheme-abort-stop');
-  assert.notEqual(receipt, stop.stop, 'a stop notification alone is not abort authority');
-  assert.deepEqual(abort?.args, [live.rid, stop.buf, receipt]);
+  assert.notEqual(receipt.stop, stop.stop, 'a stop notification alone is not abort authority');
+  assert.deepEqual(abort?.args, [receipt.rid, stop.buf, receipt.stop]);
   assert.equal(a.state.buffers.includes(view), false);
 
-  const resumed = await other.request({ t: 'call', cmd: 'debugger-continue-command', buf: otherStop.buf });
+  const resumed = await other.request({ t: 'call', cmd: 'debugger-continue-command', buf: otherStop.buf, ctx });
   assert.equal(resumed.t, 'result');
   assert.equal(resumed.error, undefined);
   assert.equal((await other.next(m => m.t === 'result' && m.rid === otherRid)).value, '7', 'the other stop remained live');
 });
+
+for (const mode of ['direct', 'gen'] as const) {
+  test(`a redefined frame motion can close a backtrace replica without aborting (${mode})`, { timeout: 5000 }, async t => {
+    const { a, live, view, stop, receipt } = await stopAttachedScheme(t, mode);
+    a.l.evalText(`(define-key backtrace-mode-map (kbd "C-c 9") 'next-line)
+      (define-command (next-line) (interactive) (kill-buffer (current-buffer)))`);
+    await a.feed('C-c', '9');
+    assert.equal(a.ed.bufferLive(view), false, 'the motion actually closed the replica');
+    assert.ok(a.sent.some(m => m.t === 'close' && m.buf === stop.buf));
+    assert.equal(a.sent.some(m => m.cmd === 'scheme-abort-stop' || m.cmd === 'debugger-abort-command'), false);
+
+    const resumed = await a.replica.call({ cmd: 'debugger-continue-command', buf: stop.buf, ctx: { debugStop: receipt } });
+    assert.equal(resumed.error, undefined);
+    assert.equal((await live.result).printed, '3', 'closing the replica left the daemon stop resumable');
+  });
+
+  test(`Scheme can kill the daemon backtrace without interrupting the suspended evaluation (${mode})`, { timeout: 5000 }, async t => {
+    const { a, live, view, stop } = await stopAttachedScheme(t, mode);
+    const closed = await a.replica.call({ form: '(kill-buffer (current-buffer))', buf: stop.buf, ctx: {} });
+    assert.equal(closed.error, undefined);
+    await until(() => !a.ed.bufferLive(view), 'daemon backtrace closed');
+    const state = await a.replica.call({ cmd: 'debugger-state', ctx: {} });
+    assert.equal(state.value.sessions.length, 1, 'only the presentation was closed');
+    await a.feed('C-g');
+    assert.equal((await live.result).quit, true, 'C-g can still interrupt the pending evaluation');
+  });
+}
 
 // Two trips through the same call site publish identical backtraces in the same
 // replica. Neither a text version nor a selected-buffer check distinguishes them.
@@ -1472,14 +1504,16 @@ async function repeatedAttachedStop(t: TestContext, mode: 'direct' | 'gen') {
     (let loop () (break) (set! frame-breaks (+ frame-breaks 1))
       (if (< frame-breaks 3) (loop) frame-breaks))`, { buf: src });
   const seen = new Set<string>();
+  const receipts = new Map<string, { rid: string; stop: string }>();
   const pause = async () => {
     const m = await a.recv(m => m.t === 'scheme-stop' && m.rid === live.rid && m.stopped && !seen.has(m.stop), 'new break');
     seen.add(m.stop);
-    await a.recv(row => row.t === 'display' && row.buf === m.buf, 'published break', m);
+    const display = await a.recv(row => row.t === 'display' && row.buf === m.buf, 'published break', m);
+    receipts.set(m.buf, display.debugger);
     await until(() => frame.sel.buffer.id === m.buf, 'attached backtrace selected');
     return m;
   };
-  const resume = (buf: string) => a.replica.call({ cmd: 'debugger-continue', args: [], buf });
+  const resume = (buf: string) => a.replica.call({ cmd: 'debugger-continue', args: [], buf, ctx: { debugStop: receipts.get(buf) } });
   const first = await pause();
   assert.equal((await resume(first.buf)).value, true);
   const at = await pause();
@@ -1565,7 +1599,7 @@ test('an attached REPL keeps its last value across source evaluations and releas
   a.l.call('scheme-send-form');
   const retained = a.sent.find(m => m.form === form);
   assert.equal(retained?.evaluation.repl, true);
-  assert.deepEqual(retained?.evaluation.source, { file: 'buffer:attached-result.scm', line: 3, col: 0 });
+  assert.partialDeepStrictEqual(retained?.evaluation.source, { file: 'buffer:attached-result.scm', line: 3, col: 0 });
   const repl = a.state.buffers.find((b: EdwinCore) => b.mode === 'scheme-repl-mode');
   assert.ok(repl, 'source send opened the REPL');
   await until(() => repl.text.includes('#(42)'), 'REPL got its retained result');

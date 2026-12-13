@@ -1,5 +1,6 @@
 /* Optional source debugging, cooperative evaluation, and safe display. */
-interface SchemeSourceOrigin { file?: string | null; line?: number; col?: number }
+interface SchemeSourceBinding { readonly token: number; readonly owner?: string }
+interface SchemeSourceOrigin { file?: string | null; line?: number; col?: number; binding?: SchemeSourceBinding }
 interface SchemeInputStatus { complete: boolean; empty?: boolean; error?: unknown }
 type SchemeStepMode = 'into' | 'over' | 'out' | 'continue';
 type SchemeStopReason = 'step' | 'breakpoint' | 'break';

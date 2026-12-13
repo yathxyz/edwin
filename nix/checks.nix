@@ -761,7 +761,7 @@ in
   # The frame runtime (E3 H1, §6.3, §7, §9.5): Edwin's core as a protocol client against a real edwind:
   # open and snap, batches and acks, transform against pending edits, undo by group, reconnect and resend,
   # image replication, server commands and ask, anchors, server-only stubs.
-  edit-frame = suite "frame" [ "frame.test.mts" "frame-debug-input.test.mts" ];
+  edit-frame = suite "frame" [ "frame.test.mts" "frame-debug-input.test.mts" "scheme-debug-source.test.mts" ];
 
   # The console page's frame (console/index.html): booted with the Scheme the page fetches and driven by keys,
   # against a real edwind and a loopback provider: the pi and gptel keys run in edwind.
@@ -772,6 +772,7 @@ in
   edit-lisp = suite "lisp" [
     "threads.test.mts"
     "debug.test.mts"
+    "debug-stop-work.test.mts"
   ];
 
   # Processes through the hub (R4.43-R4.45), against the fake hub.

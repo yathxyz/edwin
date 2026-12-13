@@ -142,18 +142,30 @@ In `*Backtrace*`, use `s` to step into, `n` to step over, `o` to step out, `c` t
 `q` to abort. `RET` displays locals for the frame at point; `e` evaluates in that frame, and `v`
 inspects a local. The source pane highlights the current expression when its buffer is available.
 A backtrace saved after an evaluation error is a snapshot; there is no running frame to continue.
-Each attached frame has its own live backtrace. Killing that buffer aborts the stopped evaluation;
-a saved error backtrace can be killed without affecting a live job.
-Stepping can reuse the same backtrace buffer. `q` and `kill-buffer` use a
-one-use receipt from the display, not the buffer ID or the latest stop
-notification. A key, prompt answer or close request for an earlier pause
-cannot abort its successor. Unsubscribing by buffer ID alone never aborts.
+Each attached frame has its own live backtrace. Invoking `kill-buffer` on the
+displayed live backtrace aborts that stop. Closing the buffer from Scheme does
+not abort it, and dismissing a saved backtrace does not affect a live job.
+Stepping can reuse the same backtrace buffer. Commands act on the stop that
+was displayed, not the buffer ID or the latest stop notification. A key, prompt
+answer or close request for an earlier pause cannot act on its successor.
+Resuming a stop also cancels its outstanding prompts and frame evaluations;
+an answer to an old prompt cannot change a local at the next pause.
+Unsubscribing by buffer ID alone never aborts. A debugger source location
+does not authorize visiting a replacement buffer, even one with the same name.
+A file/line label without an editor revision (for example, installed library
+code) can still be displayed in a trace. It is not a checked debugger jump.
+Ordinary `find-definition` uses a separate message. With an older daemon,
+a name-only source message no longer opens a buffer; use matching versions.
 
-Use matching frame and daemon versions for step-stop `q` and close-to-abort.
-With a newer daemon, an older frame's `q` is refused on a step stop; closing
-its view only unsubscribes. With an older daemon, a newer frame refuses `q`
-on an unverified live backtrace. **`C-g` still interrupts the evaluation**
-in either combination. `q` on a saved error still dismisses just the snapshot.
+Use matching frame and daemon versions for backtrace commands. A frame without
+the owner's display receipt cannot control the stop. `q` and close-to-abort on
+a step stop also work with versions supporting the earlier checked-abort
+protocol. **`C-g` still interrupts the evaluation independently of the view.**
+
+At the protocol level, a CLI debugging its own evaluation must keep the
+connection open and send the backtrace buffer and `ctx.debugStop` from its
+`display` message. A thread number, a new `edwinclient -e` connection or a
+raw Scheme debugger primitive cannot stand in for that receipt.
 
 Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
 with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /

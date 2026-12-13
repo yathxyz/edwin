@@ -516,9 +516,11 @@ test('continuing a paused evaluation keeps the Lisp buffer without stealing the 
       (insert "x")
       (buffer-name (current-buffer)))`, source);
   assert.equal(ed.E.current.name, '*Backtrace*');
+  const trace = ed.E.current;
   ed.L.call('quit-window');
   ed.Ed.setWindowBuffer(next);
-  ed.L.call('debugger-continue');
+  ed.Ed.popToBuffer(trace, true);
+  await ed.keys('c');
   assert.equal((await result).value, other.name);
   assert.equal(other.text, 'x');
   assert.equal(source.text, '');
@@ -801,28 +803,84 @@ test('C-g interrupts live Scheme and still aborts an unrelated minibuffer', { ti
   assert.deepEqual(await result, { quit: true });
 });
 
-test('quitting a local debugger window is not killing its backtrace buffer', { timeout: 2000 }, async () => {
+for (const mode of ['direct', 'gen']) test(`quitting a local debugger window preserves the stop; interactive kill-buffer aborts it (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
   await fresh();
   const saved = await evaluateLive('(error "saved local failure")');
   const result = evaluateLive('(begin (break) 6043)');
   const b = ed.E.current;
-  assert.equal(b.name, '*Backtrace*');
-  assert.throws(() => saved.debug(), /A Scheme evaluation is paused/);
-  assert.match(b.text, /^Stopped: break/);
-  ed.L.call('quit-window');
-  assert.notEqual(ed.E.current, b);
-  ed.L.call('kill-buffer', [ed.Ed.getBufferCreate('*Unrelated to the pause*')]);
-  assert.equal(liveDev.evaluate({ text: '42', onResult: () => assert.fail('pause vanished') }), false);
-  const hook = ed.L.get('kill-buffer-hook');
-  ed.L.set('kill-buffer-hook', ed.L.NIL);
-  try { ed.L.call('kill-buffer', [b]); }
-  finally { ed.L.set('kill-buffer-hook', hook); }
-  assert.ok(!ed.E.buffers.includes(b));
-  assert.deepEqual(await result, { quit: true });
-  assert.equal((await evaluateLive('6045')).value, 6045);
+  try {
+    assert.equal(b.name, '*Backtrace*');
+    assert.throws(() => saved.debug(), /A Scheme evaluation is paused/);
+    assert.match(b.text, /^Stopped: break/);
+    ed.L.call('quit-window');
+    assert.notEqual(ed.E.current, b);
+    ed.L.call('kill-buffer', [ed.Ed.getBufferCreate('*Unrelated to the pause*')]);
+    assert.equal(liveDev.evaluate({ text: '42', onResult: () => assert.fail('pause vanished') }), false);
+    ed.Ed.setWindowBuffer(b);
+    ed.Ed.feedKey('<cmd:execute-extended-command>');
+    await ed.type('kill-buffer\n');
+    assert.match(ed.E.mini?.prompt ?? '', /^Kill buffer/);
+    assert.ok(ed.Ed.bufferLive(b));
+    await ed.keys('RET');
+    assert.equal(ed.Ed.bufferLive(b), false);
+    assert.deepEqual(await result, { quit: true });
+    assert.equal((await evaluateLive('6045')).value, 6045);
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+    await result;
+  }
 });
 
-test('local debugger evaluates a paused caller’s innermost lexical scope and dynamic parameters', { timeout: 2000 }, async () => {
+for (const mode of ['direct', 'gen']) test(`a local redefined frame motion closes the backtrace without aborting (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const saved = await evaluateLive('(error "prior saved error")');
+  const result = evaluateLive('(begin (break) 6043)'), trace = ed.E.current;
+  const original = ed.L.get('next-line');
+  try {
+    ev(`(define-key backtrace-mode-map (kbd "C-c 9") 'next-line)
+        (define-command (next-line) (interactive) (kill-buffer (current-buffer)))`);
+    await ed.keys('C-c 9');
+    assert.equal(ed.Ed.bufferLive(trace), false);
+    assert.throws(() => saved.debug(), /A Scheme evaluation is paused/, 'closing the view did not consume the stop');
+    await ed.keys('C-g');
+    assert.deepEqual(await result, { quit: true });
+  } finally {
+    ed.L.set('next-line', original);
+    ev(`(define-key backtrace-mode-map (kbd "C-c 9") #f)`);
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`a local kill-buffer prompt cannot close a successor stop (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const first = evaluateLive('(begin (break) 50)'), trace = ed.E.current;
+  let second: ReturnType<typeof evaluateLive> | undefined;
+  try {
+    await ed.keys('C-x k');
+    assert.match(ed.E.mini?.prompt ?? '', /^Kill buffer/);
+    assert.equal(liveDev.interrupt(), true);
+    assert.deepEqual(await first, { quit: true });
+
+    second = evaluateLive('(begin (break) 61)');
+    assert.equal(ed.E.sel.buffer, trace, 'the successor reused the same buffer');
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /pause changed/i);
+    assert.ok(ed.Ed.bufferLive(trace));
+    await ed.keys('c');
+    assert.equal((await second).value, 61);
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+    await (second ?? first);
+  }
+});
+
+test('local debugger uses the displayed lexical frame, not redefined commands or prompt helpers', { timeout: 2000 }, async () => {
   await fresh();
   const result = evaluateLive(`
     (define test-debug-param (make-parameter 4))
@@ -832,16 +890,145 @@ test('local debugger evaluates a paused caller’s innermost lexical scope and d
         (list (test-debug-leaf x) lexical)))
     (parameterize ((test-debug-param 23)) (test-debug-caller 5))`);
   const b = ed.E.current;
-  const frame = /^\s*(\d+):\s+\(test-debug-caller\b/m.exec(b.text);
+  const frame = /^ *(\d+):\s+\(test-debug-caller\b/m.exec(b.text);
+  const names = ['%backtrace-frame', 'debugger-show-locals', 'debugger-eval-in-frame'];
+  const original = names.map(name => ed.L.get(name));
+  const pre = ed.Ed.hooks.preCommand;
   try {
     assert.ok(frame);
-    assert.match(ed.L.write(ev(`(debugger-locals ${frame[1]})`)), /\(lexical \. 17\)/);
-    assert.equal(ev(`(debugger-eval ${frame[1]} '(+ lexical x (test-debug-param)))`), 45);
-    ev(`(%debugger-eval-local ${frame[1]} '(+ lexical x (test-debug-param)))`);
-    assert.equal(ed.E.echo, '45');
-    assert.equal(ev('(test-debug-param)'), 4, 'debugger dynamic bindings did not leak');
-  } finally { ed.L.call('debugger-continue'); }
+    b.pt = frame.index;
+    ev(`(define (%backtrace-frame) 0)
+        (define-command (debugger-show-locals) (interactive) (debugger-abort))
+        (define-command (debugger-eval-in-frame form)
+          (interactive (begin (debugger-abort) "sReplacement: ")) (error "Replacement ran"))`);
+    await ed.keys('RET');
+    assert.match(ed.E.echo, /lexical = 17/);
+    ed.Ed.feedKey('<cmd:execute-extended-command>');
+    await ed.type('debugger-show-loc\n');
+    assert.match(ed.E.echo, /lexical = 17/, 'M-x selects the same host action');
+    ed.Ed.hooks.preCommand = (def: Edwin, b: Edwin) => {
+      pre?.(def, b);
+      if (ed.L.cmdName(def) === 'debugger-eval-in-frame') b.pt = 0;
+    };
+    for (const mode of ['direct', 'gen']) {
+      ed.L.S.setMode(mode);
+      b.pt = frame.index;
+      await ed.keys('e');
+      assert.equal(ed.E.mini.prompt, 'Eval in frame: ');
+      await ed.type('(+ lexical x (test-debug-param))\n');
+      assert.equal(ed.E.echo, '45', `uses the frame at ingress in ${mode} mode`);
+      assert.equal(ev('(test-debug-param)'), 4, 'debugger dynamic bindings did not leak');
+    }
+  } finally {
+    ed.L.S.setMode('gen');
+    ed.Ed.hooks.preCommand = pre;
+    for (const [i, name] of names.entries()) ed.L.set(name, original[i]);
+    if (ed.E.mini) await ed.keys('C-g');
+    if (ed.E.current === b) await ed.keys('c');
+    else liveDev.interrupt();
+  }
   assert.equal((await result).printed, '(5 17)');
+});
+
+for (const mode of ['direct', 'gen']) test(`a local debugger prompt cannot evaluate in a newer pause reusing its buffer (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  ev('(define test-stale-debug-ran #f)');
+  const first = evaluateLive('(begin (break) 50)');
+  const view = ed.E.current;
+  try {
+    await ed.keys('e');
+    assert.equal(ed.E.mini.prompt, 'Eval in frame: ');
+    assert.equal(liveDev.interrupt(), true);
+    assert.deepEqual(await first, { quit: true });
+    const second = evaluateLive('(begin (break) 61)');
+    assert.equal(ed.E.sel.buffer, view);
+    await ed.type('(set! test-stale-debug-ran #t)\n');
+    assert.match(ed.E.echo, /displayed debugger pause changed/i);
+    assert.equal(ev('test-stale-debug-ran'), false);
+    await ed.keys('c');
+    assert.equal((await second).value, 61);
+  } finally {
+    if (ed.E.mini) await ed.keys('C-g');
+    liveDev.interrupt();
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`local debugger rejects the wrong ingress buffer and Scheme-generated actions in hooks (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const source = ed.E.current, result = evaluateLive('(begin (break) 79)');
+  const trace = ed.E.current, hooks = ed.Ed.hooks;
+  const pre = hooks.preCommand, schemePre = ed.L.get('pre-command-hook');
+  try {
+    ed.Ed.setWindowBuffer(source);
+    hooks.preCommand = (def: Edwin, b: Edwin) => {
+      pre?.(def, b);
+      if (ed.L.cmdName(def) === 'debugger-abort-command') ed.Ed.setWindowBuffer(trace);
+    };
+    ed.Ed.feedKey('<cmd:debugger-abort-command>');
+    await ed.Ed.whenIdle();
+    assert.match(ed.E.echo, /displayed debugger pause changed/i);
+    hooks.preCommand = pre;
+    ev(`(define test-debug-hook-refusal #f)
+        (add-hook! 'pre-command-hook
+          (lambda ()
+            (when (eq? this-command 'debugger-show-locals)
+              (guard (e (else (set! test-debug-hook-refusal (error-object-message e))))
+                (call-interactively 'debugger-abort-command))
+              (unread-editor-key! "q" #t))))`);
+    await ed.keys('RET');
+    assert.match(ev('test-debug-hook-refusal'), /debugger-abort: use a command on the displayed backtrace/);
+    assert.match(ed.E.echo, /displayed debugger pause changed/i, 'injected q has no ingress authority');
+    ed.Ed.feedKey('<cmd:execute-extended-command>');
+    await ed.Ed.whenIdle();
+    ed.Ed.unreadKeys([...'debugger-abort-command', 'RET'], true);
+    await ed.Ed.whenIdle();
+    assert.match(ed.E.echo, /displayed debugger pause changed/i, 'injected completion has no ingress authority');
+    assert.throws(() => ev('(debugger-eval 0 (quote (error "not run")))'), /debugger-eval: use a command/);
+    await ed.keys('c');
+    assert.equal((await result).value, 79);
+  } finally {
+    hooks.preCommand = pre;
+    ed.L.set('pre-command-hook', schemePre);
+    liveDev.interrupt();
+    await result;
+  }
+});
+
+for (const mode of ['direct', 'gen']) test(`a saved local error is not resumable but can be dismissed (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const error = await evaluateLive('(error "local snapshot")');
+  error.debug();
+  const trace = ed.E.current;
+  try {
+    for (const key of ['c', 's', 'r']) {
+      await ed.keys(key);
+      assert.match(ed.E.echo, /saved backtrace cannot be resumed/);
+      assert.equal(ed.E.current, trace);
+    }
+  } finally { await ed.keys('q'); }
+  assert.notEqual(ed.E.current, trace);
+});
+
+for (const mode of ['direct', 'gen']) test(`killing a saved local backtrace releases its displayed snapshot (${mode})`, { timeout: 2000 }, async t => {
+  ed.L.S.setMode(mode); t.after(() => ed.L.S.setMode('gen'));
+  await fresh();
+  const error = await evaluateLive('(let ((captured 17)) (error "saved for close"))');
+  error.debug();
+  const trace = ed.E.current;
+  assert.ok(ed.Ed.hooks.captureCommandInput(trace), 'the displayed snapshot can be addressed');
+  ed.L.call('kill-buffer', [trace]);
+  assert.equal(ed.Ed.bufferLive(trace), false);
+  assert.equal(ed.Ed.hooks.captureCommandInput(trace), undefined, 'the dead buffer no longer addresses its saved snapshot');
+
+  error.debug();
+  const reopened = ed.E.current;
+  assert.notEqual(reopened, trace);
+  assert.match(reopened.text, /saved for close/);
+  await ed.keys('q');
+  assert.notEqual(ed.E.current, reopened, 'the retained error can be reopened and dismissed');
 });
 
 test('source overlays rebase their display anchor and invalidate on edits anywhere in a multiline form', async () => {
@@ -883,7 +1070,7 @@ test('a malformed source form annotates its line and leaves a debugger report', 
   assert.equal(result.error, true);
   ev('(scheme-debug-last-error)');
   try { assert.match(ed.text(), /^Debugger entered: Unexpected end of input/); }
-  finally { ev('(debugger-abort)'); }
+  finally { await ed.keys('q'); }
 });
 
 test('a source edit during evaluation prevents late insertion without hiding the result', async () => {

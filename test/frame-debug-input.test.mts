@@ -23,7 +23,7 @@ async function pausedFrame(t: TestContext, mode: typeof modes[number], tagged = 
   const receive = (msg: Msg) => socket.onmessage!({ data: JSON.stringify(msg) });
   const boot = Ed.bootServed({ transport: () => socket });
   socket.onopen!();
-  receive({ t: 'welcome', proto: 1, imageEpoch: 'input-test', boot: 'input-test', writer: 'input-test', resume: 'private', caps: { bootstrap: true } });
+  receive({ t: 'welcome', proto: 1, imageEpoch: 'input-test', boot: 'input-test', writer: 'input-test', resume: 'private', caps: { bootstrap: true, boundDebugger: tagged } });
   receive({ t: 'bootstrap-init', userInit: null });
   receive({ t: 'bootstrap-ready', stubs: [], candidates: [], notesRoot: null });
   const sync = await boot;
@@ -137,6 +137,45 @@ for (const mode of modes) for (const timing of timings) {
 }
 
 for (const mode of modes) {
+  test(`kill-current-buffer aborts only after closing its displayed replica (${mode})`, async t => {
+    const { Ed, L, key, sent, rid, buf, view } = await pausedFrame(t, mode);
+    L.evalText(`(define-key backtrace-mode-map (kbd "C-x K") 'kill-current-buffer)`);
+    key('C-x'); key('K');
+    await Ed.whenIdle();
+    assert.equal(Ed.bufferLive(view), false);
+    const close = sent.findIndex(m => m.t === 'close' && m.buf === buf);
+    const abort = sent.findIndex(m => m.cmd === 'scheme-abort-stop');
+    assert.ok(close >= 0 && close < abort);
+    assert.deepEqual(aborts(sent).map(m => [m.cmd, m.args]), [['scheme-abort-stop', [rid, buf, 'first-stop']]]);
+  });
+
+  test(`RET cannot be replaced with a different action in the attached image (${mode})`, async t => {
+    const { Ed, L, key, sent, rid, buf, view } = await pausedFrame(t, mode);
+    L.evalText(`(define-command (debugger-show-locals) (interactive) (message "replacement ran"))`);
+    const point = view.pt + 1, before = Ed.hooks.beforeKey;
+    Ed.hooks.beforeKey = (k: string) => { view.pt = view.rope.length; return before?.(k); };
+    key('Enter');
+    await Ed.whenIdle();
+    const reads = sent.filter(m => m.cmd === 'debugger-show-locals');
+    assert.deepEqual(reads.map(m => [m.buf, m.ctx.point, m.ctx.debugStop]), [[buf, point, { rid, stop: 'first-stop' }]]);
+    assert.notEqual(Ed.E.echo, 'replacement ran');
+    assert.deepEqual(aborts(sent), []);
+  });
+
+  test(`a continue key cannot use a newer stop published during lookup (${mode})`, async t => {
+    const { Ed, key, sent, nextStop } = await pausedFrame(t, mode);
+    const before = Ed.hooks.beforeKey;
+    Ed.hooks.beforeKey = async (k: string) => {
+      nextStop();
+      await Promise.resolve();
+      return before?.(k);
+    };
+    key('c');
+    await Ed.whenIdle();
+    assert.equal(sent.some(m => m.cmd === 'debugger-continue-command'), false);
+    assert.match(Ed.E.echo, /pause changed/i);
+  });
+
   test(`a pre-command hook cannot redirect abort to a step, but a fresh q runs ordinary hooks (${mode})`, { timeout: 5000 }, async t => {
     const { Ed, L, frame, key, sent, source, view, rid, buf } = await pausedFrame(t, mode);
     Ed.setWindowBuffer(source);

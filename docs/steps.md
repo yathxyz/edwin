@@ -245,8 +245,8 @@ Choices E2 made where the spec left one open, and where it had to deviate:
   `--stack-size` left `bin/edwind` and the test flags; `EDWIND_NO_THREAD=1` runs on the main thread.
 - **`timeout` and `thread-cancelled` never enter the debugger**; `quit` and `scheme-interrupt` are passive
   as before. `debug-on-error` defaults to true but applies to commands run for frames only: cli calls
-  (R13.10) and background threads report. A thread suspended in the debugger is resumed by `interrupt`
-  (`quit`) or `thread-kill` as any other; the debugger drops its session.
+  (R13.10) and background threads report. The owner can interrupt its evaluation or abort a stop with
+  its display receipt. `thread-kill` by thread ID does not control a debugger stop.
 - **The abort restart ends a thread with the `aborted` condition** in the call's result (R4.37); `thread-join`
   sees `thread-cancelled`. A mutex a finished thread still holds is released.
 - **Tail calls shape the backtrace.** `(define (f x) (car x))` shows only `car` at the signal: `f`'s frame is
@@ -269,9 +269,9 @@ Choices E2 made where the spec left one open, and where it had to deviate:
   says where a procedure runs. Named server commands and the Scheme commands of `debug.scm` are kept apart
   (`thread-list`/`list-threads`, `apropos-list`/`apropos`, `definition-of`/`find-definition`, `room-info`/`room`).
 - **The debugger's keys are server commands** (`debug.scm`: `backtrace-mode`, `inspector-mode`); a frame that
-  shows `*Backtrace*` runs them through `call{cmd}` with its point (E3 loads `debug.scm` in frames for the
-  modes). `wb` reaches the same through `debugger-state`, `debugger-frames`, `debugger-eval`, `debugger-restart`,
-  `debugger-continue`, `debugger-abort`, `inspect`.
+  shows a backtrace runs them through `call{cmd}` with its point and display receipt. A CLI connection
+  can use `debugger-frames`, `debugger-eval`, `debugger-restart`, `debugger-continue` and `debugger-abort`
+  on its own displayed stop, not attach to another client's thread by number.
 - **R4.15 amendment (decided 2026-10-14 in the hypernotes thread, for E3 and later):** forms evaluated in a
   note's environment are not definitional for the image log (not appended, not broadcast). `image.record`
   inspects only the heads of top-level `call{form}` forms, so nothing in E2 conflicts; H1 implements it (see

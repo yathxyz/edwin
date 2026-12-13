@@ -64,7 +64,6 @@ export interface ThreadOptions {
   rid?: string | null;
   by?: By;
   buffer?: EdBuffer | null;
-  requestBuffer?: string;
   deadlineMs?: number | null;
   debugOnError?: boolean;
   evaluation?: boolean;
@@ -110,7 +109,6 @@ export class Thread {
   readonly frame: EditorFrame | null;
   private editorInput: string | null = null;
   declare rid: string | null;
-  readonly requestBuffer: string | undefined;
   declare by: By;
   declare ts: ThreadState;
   declare state: ThreadStateName;
@@ -143,6 +141,7 @@ export class Thread {
   /* Do not interleave another command between checking a replica selection and resolving its row.
      Once this command blocks, it must already have captured the identity, not just its position. */
   resolvingSelection = false;
+  revoked = false;
   constructor(sched: Scheduler, opts: ThreadOptions) {
     this.sched = sched;
     this.id = nextId++;
@@ -154,7 +153,6 @@ export class Thread {
     this.by = opts.by || { kind: 'server', thread: this.name };
     this.ts = new sched.S.ThreadState(this.name);
     this.ts.data = { current: opts.buffer || null, echo: '', inhibitRO: false };
-    this.requestBuffer = opts.requestBuffer;
     this.state = 'new';                                 // new | runnable | running | blocked | suspended | done
     this.waiting = null;                                // what a blocked thread waits for (a string)
     this.gen = null; this.resume = null; this.waitToken = 0;
@@ -199,6 +197,21 @@ export class Thread {
     if (!this.alive) return false;
     const S = this.sched.S;
     return this.interrupt(new S.Unwind(this.abortTag, this.abortRestart, []));
+  }
+  /* A revoked debugger command has lost access to its activation. Close its generator without
+     delivering a Scheme condition or running user-supplied dynamic-wind cleanup. */
+  revoke(): void {
+    if (!this.alive || this.revoked) return;
+    this.revoked = true;
+    if (!this.ts.unwinding) {
+      this.ts.unwinding = true;
+      this.sched.Ed.cancelLifecycleTask(this.ts);
+    }
+    if (this.state === 'blocked' || this.state === 'suspended') {
+      if (this.state === 'suspended') this.sched.onUnsuspend?.(this);
+      this.waitToken++; this.ask = null; this.suspend = null; this.waiting = null;
+      this.sched.ready(this);
+    }
   }
   info(): ThreadInfo {
     return { id: this.id, name: this.name, kind: this.kind, state: this.state, waiting: this.waiting, client: this.client ? this.client.cid : null, rid: this.rid,
@@ -291,13 +304,21 @@ export class Scheduler {
     if (t.pendingThrow) { how = { throw: t.pendingThrow }; t.pendingThrow = null; }
     this.L.resetOps();
     S.switchTo(t.ts);
-    try { r = how && how.throw !== undefined ? t.gen!.throw(how.throw) : t.gen!.next(how ? how.value : undefined); }
+    try {
+      r = t.revoked ? t.gen!.return(undefined)
+        : how && how.throw !== undefined ? t.gen!.throw(how.throw) : t.gen!.next(how?.value);
+    }
     catch (e) { threw = e; }
     const end = performance.now();
     t.runnableMs += end - now;
     if (t.remainingMs !== Infinity) t.remainingMs = Math.max(0, t.remainingMs - (end - now));
     if (S.threadState !== this.main) S.switchTo(this.main);
     this.current = null;
+    if (t.revoked) {
+      if (r && !r.done) this.ready(t);
+      else this.finish(t, new Aborted(), undefined);
+      return;
+    }
     if (threw !== null) { this.finish(t, threw, undefined); return; }
     if (r!.done) { this.finish(t, null, r!.value); return; }
     const y = r!.value;
@@ -441,7 +462,7 @@ export class Scheduler {
       } finally { undo(); }
     }, { kind: 'command', client, frame: ctx.editorFrame, rid, name: nm || 'call', by: this.byFor(client),
       deadlineMs: deadlineMs === undefined ? this.deadlineFor(client) : deadlineMs, buffer: this.bufferFor(buf),
-      requestBuffer: buf, evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
+      evaluation: !!evaluation, debugOnError: evaluation ? false : undefined });
     this.holdCurrent(t);
     return t.done.then(v => {
       const msg = t.ts.data!.echo;
@@ -462,17 +483,18 @@ export class Scheduler {
   }
   isServerCommand(cmd: string): boolean { const f = this.L.fnOrNull(this.S.intern(cmd)); return !!f && f.interactive !== undefined && (f.where === 'server' || f.where === 'both'); }
   /* Run the server command named CMD (a Scheme command declared :where 'server) for CLIENT. */
-  runCommand(client: Client, cmd: string, args: unknown, ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
+  runCommand(client: Client, cmd: string, args: unknown, ctx: CallCtx, buf: string | undefined,
+      native?: { run: ThreadBody; track(t: Thread): void }): Promise<CallResult> {
     const { L, S } = this;
-    const f = L.fnOrNull(S.intern(cmd));
-    if (!f || !this.isServerCommand(cmd)) throw new ProtoError('bad_request', `unknown command ${cmd}`);
+    const f = native ? null : L.fnOrNull(S.intern(cmd));
+    if (!native && (!f || !this.isServerCommand(cmd))) throw new ProtoError('bad_request', `unknown command ${cmd}`);
     const debugUI = cmd.startsWith('debugger-') || cmd.startsWith('inspector-');
     const self = this;
     const outParts: string[] = [];
     const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
     const sargs = (Array.isArray(args) ? args : []).map(a => jsonToScheme(S, a));
     const t = this.spawn(function* (thread) {
-      if (client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
+      if (!native && client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
         const sb = buf && self.server.buffers.byId.get(buf);
         if (!sb || sb.ed !== thread.ts.data!.current || sb.ver !== ctx.ver || sb.hold?.ops.length || !Number.isInteger(ctx.point))
           throw new S.SchemeError('user-error', 'The listing changed or is not current; select the row again', []);
@@ -481,18 +503,23 @@ export class Scheduler {
       self.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
-        if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
+        if (native) return yield* native.run(thread);
+        if (f && !sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
         return yield* S.applyG(f, sargs);
       } finally { undo(); }
     }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
-      requestBuffer: buf, debugOnError: debugUI ? false : undefined });
+      debugOnError: debugUI ? false : undefined });
+    native?.track(t);
     this.holdCurrent(t);
     return t.done.then(v => {
-      const r: CallResult = { value: debugUI ? S.writePreview(v) : S.write(v) };
+      const r: CallResult = native ? v : { value: debugUI ? S.writePreview(v) : S.write(v) };
       const out = outParts.join(''); if (out) r.out = out;
-      const msg = t.ts.data!.echo; if (msg) r.msg = msg;
+      const msg = t.ts.data!.echo; if (msg && r.msg === undefined) r.msg = msg;
       return r;
-    }, e => this.errorResult(e, t, outParts, t.ts.data!.echo, client));
+    }, e => {
+      if (native && e instanceof ProtoError) throw e;
+      return this.errorResult(e, t, outParts, t.ts.data!.echo, client);
+    });
   }
   /* A thread's current buffer is held from the moment it is made current (R4.41). */
   holdCurrent(t: Thread): void {
@@ -832,15 +859,18 @@ export async function install(server: Server): Promise<void> {
   D('thread-state', 'thread', 'One of runnable, running, blocked, suspended, done.', ([t]) => S.intern(thr(t, 'thread-state').state));
   D('thread-alive?', 'thread', '#t while THREAD has not finished.', ([t]) => thr(t, 'thread-alive?').alive);
   D('all-threads', '', 'Every live thread.', () => S.listOf([...sched.threads.values()]));
-  const canControl = (t: Thread, client: Client | null): boolean =>
-    !client || client.kind === 'cli' || !t.client || t.client === client || !(t.evaluation || t.state === 'suspended');
+  const controlError = (t: Thread, client: Client | null): string | undefined => {
+    if (t.state === 'suspended') return 'Act on the suspended thread with its current debugger stop receipt';
+    if (t.evaluation && t.client && client && t.client !== client && client.kind !== 'cli')
+      return 'That Scheme evaluation belongs to another client';
+  };
   const controlled = (x: SchemeValue, who: string): Thread => {
-    const t = thr(x, who);
-    if (!canControl(t, cur()?.client ?? null)) throw new S.SchemeError('user-error', 'That Scheme evaluation belongs to another client', []);
+    const t = thr(x, who), error = controlError(t, cur()?.client ?? null);
+    if (error) throw new S.SchemeError('user-error', error, []);
     return t;
   };
-  D('thread-kill', 'thread', 'Invoke the abort restart of THREAD (R4.37).', ([t]) => controlled(t, 'thread-kill').kill());
-  D('thread-interrupt', 'thread condition', 'Signal CONDITION in THREAD at its next step.', ([t, c]) => controlled(t, 'thread-interrupt').interrupt(c instanceof S.SchemeError ? c : new S.SchemeError('quit', 'Quit', [])));
+  D('thread-kill', 'thread', 'Invoke the abort restart of THREAD (R4.37); use a debugger action if it is suspended.', ([t]) => controlled(t, 'thread-kill').kill());
+  D('thread-interrupt', 'thread condition', 'Signal CONDITION in THREAD at its next step; use a debugger action if it is suspended.', ([t, c]) => controlled(t, 'thread-interrupt').interrupt(c instanceof S.SchemeError ? c : new S.SchemeError('quit', 'Quit', [])));
   D('make-thread', 'thunk [name]', 'Run THUNK on a new background thread (preempted every 5 ms, R4.40).', ([f, nm]) => {
     S.proc(f, 'make-thread');
     const parent = cur();
@@ -982,9 +1012,14 @@ export async function install(server: Server): Promise<void> {
 
   /* Introspection of the scheduler for list-threads and the inspector. */
   D('%thread-info', 'thread', 'An alist describing THREAD.', ([t]) => jsonToScheme(S, thr(t, '%thread-info').info()));
-  D('%thread-suspended-condition', 'thread', 'The condition a suspended THREAD stopped at, or #f.', ([t]) => controlled(t, '%thread-suspended-condition').suspend?.condition ?? false);
   server.defineCommand('thread-list', () => ({ value: [...sched.threads.values()].map(t => t.info()) }));
-  server.defineCommand('thread-kill', (client, args) => { const id = Number(args[0]); const t = sched.threads.get(id); if (!t || !canControl(t, client)) throw new ProtoError('bad_request', `no thread ${args[0]}`); return { value: t.kill() }; });
+  server.defineCommand('thread-kill', (client, args) => {
+    const t = sched.threads.get(Number(args[0]));
+    if (!t) throw new ProtoError('bad_request', `no thread ${args[0]}`);
+    const error = controlError(t, client);
+    if (error) throw new ProtoError('bad_request', error);
+    return { value: t.kill() };
+  });
 
   L.evalText(fs.readFileSync(SCM_FILE, 'utf8'));
 }

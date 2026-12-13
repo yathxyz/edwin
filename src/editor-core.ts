@@ -5600,14 +5600,14 @@ function changedConfirmation(token: Confirmation): never {
 /* Discard authority starts at the first device key, not after a prompt or
    a hook has run. It is never stored in Scheme, a macro or minibuffer text. */
 const discardKeys = new WeakMap<EdQueuedKey, EdKeyboardDiscard>();
-function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
+function captureKeyboardDiscard(origin: object | undefined): EdKeyboardDiscard | undefined {
   const owner = FS(), window = owner.sel, tab = owner.tab, b = window?.buffer;
   if (!b || b !== E.current || owner.mini || E.depth || !E.evil) return;
   const generation = selectionGeneration, binding = window.displayBinding, revision = excerptSourceToken(b),
     dirty = b.dirtyGeneration, file = b.file, name = b.name, disk = b.disk, receipt = disk?.revision,
     browser = b.browserRevision, coding = b.fileCodingVersion, exit = hooks.killEmacs,
     incarnation = b.sync?.incarnation, route = b.meta?.fileIdentity, readOnly = b.readOnly;
-  const sharedClose = b.shared ? hooks.captureSharedClose?.(b) : undefined;
+  const debugClose = hooks.bindDebuggerClose?.(b, origin);
   const drafts = exit ? Ed.captureExitDrafts() : undefined;
   let used = false;
   return async processCode => {
@@ -5628,7 +5628,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
           b.browserRevision !== browser || b.fileCodingVersion !== coding || hooks.killEmacs !== exit ||
           b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route || b.readOnly !== readOnly)
         signal('user-error', 'Discard cancelled: its original window, buffer or revision changed');
-      sharedClose?.check();
+      debugClose?.check();
     };
     check();
     if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
@@ -5649,7 +5649,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
       if (takeQueuedQuit(owner)) quit();
       checkCommit();
       if (drafts) return await Ed.quitProgram(processCode ?? 0, () => { checkCommit(); drafts(); });
-      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop));
+      return await Ed.closeDiscardBuffer(b, checkCommit, stop => (callbacks ??= []).push(stop), debugClose?.closed);
     } finally { remove(); cancel(); }
   };
 }
@@ -5664,7 +5664,7 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
   if (hooks.captureCommandInput)
     queued.commandOrigin = hooks.captureCommandInput(E.mini ? E.minibuf : (selWin()?.buffer ?? E.current));
   if (keyboard && (k === ':' || k === 'Z')) {
-    const discard = captureKeyboardDiscard();
+    const discard = captureKeyboardDiscard(queued.commandOrigin);
     if (discard) discardKeys.set(queued, discard);
   }
   enqueueKey(queued);
@@ -5817,6 +5817,7 @@ async function nextKey(opts?: KeyReadOpts) {
       // An unpinned language prefix still discards its continuation on invalidation;
       // the origin checks above leave the key queued for the new target.
       if (target) { checkInlineTarget(target); if (E.current !== target.view) quietQuit(); }
+      if (it.commandOrigin) it.commandPoint = E.current.pt;
       check?.(it.k);
       if (opts) opts.event = it;
       E.lastKeyReal = it.real;
@@ -5848,7 +5849,7 @@ function whenIdle() {
    it stays as typed. No candidate is highlighted while that field is empty, so RET takes the input (a directory). */
 const miniPrefix = (m: EdMini, text: string) => (m.opts.boundary ? text.slice(0, m.opts.boundary(text)) : '');
 const miniIndex0 = (opts: EdMiniOpts, text: string) => (opts.noIndex || (opts.boundary && opts.boundary(text) >= text.length) ? -1 : 0);
-async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts) {
+async function readMini(prompt: string, initial?: string, completer?: EdCompleter | null, opts?: EdMiniOpts, onConfirmedChoice?: () => void) {
   if (inBufferEditPlan()) return signal('user-error', 'A checked buffer replay cannot open a minibuffer');
   const cursors = globalThis.EdCursors, operator = E.current.evilState === 'operator';
   const check = pendingFenceInput();
@@ -5871,6 +5872,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   };
   const keyOpts: KeyReadOpts & { commands: true } = { mini: m, input, commands: true }, dispatchOpts = { mini: m, cancel, input };
   let keyboardLine = opts.onKeyboardLine && !initial ? '' : undefined, submitted = false;
+  let choice: string | undefined;
   try {
     if (opts.onChange) opts.onChange(mb.text);
     if (opts.onSelect) miniSelect(m, miniCandidates());
@@ -5887,6 +5889,11 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
       } else if (submitted) keyboardLine = undefined;
       requireInputTarget(input, m);
       const before = mb.text;
+      if (onConfirmedChoice && k !== MINI_RESUME) {
+        const event = keyOpts.event;
+        choice = event?.real && !event.noRecord && (k === 'RET' || k === 'C-j' || k === 'M-RET')
+          ? (k === 'M-RET' ? before : miniCandidates()[m.index] ?? before) : undefined;
+      }
       if (k === MINI_RESUME) {
         const action = m.action;
         if (E.mini === m && action?.input === before) requestMiniAction(action.kind);
@@ -5917,6 +5924,7 @@ async function readMini(prompt: string, initial?: string, completer?: EdComplete
   requireInputTarget(input);
   check?.();
   if (submitted && keyboardLine === m.done.value) opts.onKeyboardLine?.(keyboardLine);
+  if (choice === m.done.value) onConfirmedChoice?.();
   if (operator) cursors?.recordPrompt(m.done.value);
   return m.done.value;
 }
@@ -6194,7 +6202,9 @@ function prefixNumeric(p: SchemeValue) {
 }
 function withDefault(prompt: string, def?: string) { return def ? prompt.replace(/:\s*$/, '') + ` (default ${def}): ` : prompt; }
 const specCodes: Record<string, () => Promise<SchemeValue[]>> = {};
-async function specArgs(spec: string, typed?: (text: string) => void) {
+type BoundDebuggerCommand = () => SchemeValue | Promise<SchemeValue>;
+type BindSelectedCommand = (def: SchemeValue, confirmed: boolean) => BoundDebuggerCommand | undefined;
+async function specArgs(spec: string, typed?: (text: string) => void, selected?: (def: SchemeValue, confirmed: boolean) => void) {
   const out: SchemeValue[] = [];
   let s = spec;
   while (s && '*^@'.includes(s[0])) { if (s[0] === '*') checkRO(E.current); s = s.slice(1); }
@@ -6221,7 +6231,13 @@ async function specArgs(spec: string, typed?: (text: string) => void) {
       case 'N': if (E.prefixArg !== null) out.push(prefixNumeric(E.prefixArg)); else { const v = await readMini(prompt, ''); out.push(Number(v) || 0); } break;
       case 'x': out.push(L.read(await readMini(prompt, ''))); break;
       case 'X': out.push(L.ev(L.read(await readMini(prompt, '')))); break;
-      case 'C': out.push(intern(await readMini(prompt, '', commandNames, { require: true, kind: 'command', annotate: annotateCommand }))); break;
+      case 'C': {
+        let confirmed = false;
+        const def = intern(await readMini(prompt, '', commandNames, { require: true, kind: 'command', annotate: annotateCommand },
+          selected && (() => { confirmed = true; })));
+        selected?.(def, confirmed);
+        out.push(def); break;
+      }
       case 'a': out.push(intern(await readMini(prompt, '', functionNames, { require: true, kind: 'function', annotate: annotateFunction }))); break;
       case 'v': out.push(intern(await readMini(prompt, '', variableNames, { require: true, kind: 'variable', annotate: annotateVariable }))); break;
       case 'b': { const d = E.current.name; out.push(await readMini(withDefault(prompt, d), '', bufferNames, { require: true, def: d, kind: 'buffer', annotate: annotateBuffer })); break; }
@@ -6341,7 +6357,8 @@ function callWithEditorIO(proc: SchemeValue, args: SchemeValue[], owner?: 'backg
   return runCooperativeCommand(L.toFn(proc), args, true, owner);
 }
 
-async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
+async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand,
+    debugClose?: EdDebuggerClose) {
   requireLocalReplay(cmd);
   const f = L.toFn(cmd), previous = commandInput;
   const policy = L.prop(f, 'input-at-origin');
@@ -6349,20 +6366,21 @@ async function callInteractively(cmd: SchemeValue, discard?: EdKeyboardDiscard) 
   const keysOnly = !!policy && policy === intern('key-snapshot');
   const input = keysOnly ? captureKeyOrigin() : policy || listSearch ?
     captureInputTarget(undefined, policy === intern('projection-dispatch'), listSearch, policy === intern('snapshot')) : undefined;
-  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true);
+  debugClose?.check();
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(cmd, true, false, debugClose?.check, debugClose?.closed);
   if (!input && !previous) {
-    const r = invokeInteractive(cmd, f, input, lifecycle, discard);
+    const r = invokeInteractive(cmd, f, input, lifecycle, discard, bindSelected);
     return lifecycle?.end ? r.finally(lifecycle.end) : r;
   }
   const motion = L.prop(f, 'evil-motion-type') || L.prop(f, 'evil-text-object');
   const previousKeys = keyInput;
   if (keysOnly) keyInput = bothInputs(keyInput, input);
   commandInput = keysOnly ? undefined : input ?? (inBufferEditPlan() || motion ? previous : undefined);
-  try { return await invokeInteractive(cmd, f, input, lifecycle, discard); }
+  try { return await invokeInteractive(cmd, f, input, lifecycle, discard, bindSelected); }
   finally { commandInput = previous; keyInput = previousKeys; lifecycle?.end?.(); }
 }
 async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: InputTarget, lifecycle?: EdLifecycleIssue,
-    discard?: EdKeyboardDiscard) {
+    discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand) {
   // A nested call can return control to an unfinished projection edit at its
   // first await. Check while its draft (and its authority to refuse) still exists.
   if (lifecycle?.savingProjection) lifecycle.check();
@@ -6384,13 +6402,15 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   const canWait = !!L.prop(f, 'cooperative-command');
   let typed: string | null = null;
   let args: SchemeValue[];
+  let selected: BoundDebuggerCommand | undefined;
   if (typeof spec === 'function' && (spec as SchemeProcedure).jsSpec) args = await (spec as () => Promise<SchemeValue[]>)();
   else {
     if (typeof spec === 'function') {
       spec = localAi ? localAi.run(spec as SchemeProcedure, [], null) : commandProcedure(spec as SchemeProcedure, [], canWait, lifecycle);
       if (spec && typeof (spec as Promise<SchemeValue>).then === 'function') spec = await spec;
     }
-    if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }));
+    if (typeof spec === 'string') args = await specArgs(spec, localAi && (text => { typed = text; }),
+      bindSelected && ((def, confirmed) => { selected = bindSelected(def, confirmed); }));
     else if (spec === false || spec === undefined || spec === L.UNSPEC) args = [];
     else args = arr(spec);
   }
@@ -6404,7 +6424,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   }
   /* A command that saves first waits for the formatters of format-on-save-mode (src/format.ts); what they
      came to is said after it. Null, at once, for every other command. */
-  lifecycle?.doneReading();
+  lifecycle?.doneReading(args);
   lifecycle?.check();
   const fos = hooks.formatOnSave ? hooks.formatOnSave(L.cmdName(cmd), args, lifecycle?.formatting) : null;
   const said = fos ? await fos : null;
@@ -6416,6 +6436,7 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
   if (choosing) checkInlineTarget(choosing);
   requireInputTarget(input);
   L.resetOps();
+  if (selected) return selected();
   const r = localAi ? localAi.run(f, args, typed) : commandProcedure(f, args, canWait, lifecycle);
   const v = r && typeof (r as Promise<SchemeValue>).then === 'function' ? await r : r;
   if (said) said();
@@ -6423,8 +6444,9 @@ async function invokeInteractive(cmd: SchemeValue, f: SchemeProcedure, input?: I
 }
 /* An operator whose work was done while reading its motion (surround) throws OpDone: not an error. */
 const callInteractively0 = callInteractively;
-async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard) {
-  try { return await callInteractively0(cmd, discard); }
+async function callInteractivelySafe(cmd: SchemeValue, discard?: EdKeyboardDiscard, bindSelected?: BindSelectedCommand,
+    debugClose?: EdDebuggerClose) {
+  try { return await callInteractively0(cmd, discard, bindSelected, debugClose); }
   catch (e) { if (E.OpDone && e instanceof E.OpDone) return false; throw e; }
 }
 
@@ -7215,17 +7237,30 @@ function runSelectedCommand(def: SchemeValue) {
   };
   return globalThis.EdCursors?.run(def, b, invoke) ?? invoke();
 }
+function bindInputCommand(def: SchemeValue, b: EdBuffer, event?: EdQueuedKey): BoundDebuggerCommand | undefined {
+  const bound = hooks.bindDebuggerCommand?.(def, b, event);
+  if (bound) return bound;
+  if (event?.real && (def === intern('kill-buffer') || def === intern('kill-current-buffer'))) {
+    const close = hooks.bindDebuggerClose?.(b, event.commandOrigin);
+    if (close) return () => callInteractivelySafe(def, undefined, undefined, close);
+  }
+}
 function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
     projected?: boolean, discard?: EdKeyboardDiscard, event?: EdQueuedKey): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
-  const guard = hooks.beforeKeyCommand?.(
-    def, E.current, event ? event.commandOrigin : hooks.captureCommandInput?.(E.current)) || undefined;
+  const b = E.current, origin = event?.commandOrigin;
+  const bound = bindInputCommand(def, b, event);
+  const guard = hooks.beforeKeyCommand?.(def, b, event ? origin : hooks.captureCommandInput?.(b)) || undefined;
+  if (bound) return executeCommand(def, keys, clipboard, undefined, discard, guard, bound);
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
     return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke), undefined, guard);
   if (target?.list) return executeCommand(def, keys, clipboard, undefined, discard, guard);
   if (target && (projected ?? namedFenceCommand(target, def)))
     return runInline(target, def, keys, clipboard, guard);
-  return executeCommand(def, keys, clipboard, undefined, discard, guard);
+  // Only a host reader's command-name selection may use the M-x ingress target.
+  const bindSelected = origin && def === intern('execute-extended-command')
+    ? (selected: SchemeValue, confirmed: boolean) => bindInputCommand(selected, b, confirmed ? event : undefined) : undefined;
+  return executeCommand(def, keys, clipboard, undefined, discard, guard, undefined, bindSelected);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -7341,7 +7376,8 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   }
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
-    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard, guard?: () => void) {
+    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard, guard?: () => void,
+    bound?: BoundDebuggerCommand, bindSelected?: BindSelectedCommand) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -7396,7 +7432,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
           !typedHandler(keys);
         if (guard) checkKeyCommand(b, guard);
         if (discard && keys === 'Z Q') return discard();
-        const result = await callInteractivelySafe(def, discard);
+        const result = await (bound ? bound() : callInteractivelySafe(def, discard, bindSelected));
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
         // menu, electric pair or custom key. Run the actual language self-insert
         // for each; the checked writer still decides the bounds of the whole batch.
@@ -7426,7 +7462,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
       return false;
     };
     const run = around ? () => around(invoke) : invoke;
-    if (cursors) await cursors.run(def, b, run); else await run();
+    if (cursors && !bound) await cursors.run(def, b, run); else await run();
     if (list && !outerList) {
       const request = finishListCommand(list, true);
       if (request) await request;

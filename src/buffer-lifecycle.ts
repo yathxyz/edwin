@@ -47,6 +47,7 @@ interface Issue {
   def: SchemeValue; operation: EdLifecycleOp; origin: EdBuffer; prefix: boolean; reading: boolean; path?: string;
   at(): void; binding(): void; content(): void; ownerContent?: () => void;
   checkPrivateBrowserSave?: () => void;
+  debuggerClosed?: () => void;
   outstanding?: Set<() => void>;
 }
 const callers = new WeakMap<SchemeThreadState, Issue>();
@@ -59,11 +60,11 @@ Ed.rememberLifecyclePath = (prompt, value) => {
   }
   return value;
 };
-Ed.beginLifecycleCommand = (def, nested, detached = false, guard) => {
+Ed.beginLifecycleCommand = (def, nested, detached = false, guard, debuggerClosed) => {
   const operation = def instanceof L.Sym && Object.hasOwn(commands, def.name) ? commands[def.name] : undefined;
   if (!operation) return;
   const f = frame(), prior = issues.get(f);
-  const reuse = nested && prior && prior.def === def;
+  const reuse = nested && !guard && prior && !prior.debuggerClosed && prior.def === def;
   const origin = E.current;
   // The display facade can outlive a reloaded owner, including a byte-identical reload.
   const owner = origin.excerpt?.source;
@@ -73,7 +74,7 @@ Ed.beginLifecycleCommand = (def, nested, detached = false, guard) => {
       if (Ed.host !== host || !host.private || host.allowPrivateBrowserWrites !== true)
         fail('Private browser save permission changed; save again');
     } : undefined;
-  if (!reuse && !guard && operation === 'close' && origin.shared) guard = Ed.hooks.captureSharedClose?.(origin)?.check;
+  if (!reuse && !guard && operation === 'close') guard = Ed.hooks.captureCloseGuard?.(origin);
   const issue: Issue = reuse ? prior : { def, operation, origin, prefix: E.prefixArg != null, reading: true,
     at: surface(guard), binding: identity(origin), content: revision(origin), checkPrivateBrowserSave,
     ownerContent: owner && revision(owner) || undefined };
@@ -91,7 +92,12 @@ Ed.beginLifecycleCommand = (def, nested, detached = false, guard) => {
   return {
     savingProjection: operation === 'save' && !!(origin.excerpt || origin.excerptList),
     check,
-    doneReading() { issue.reading = false; },
+    doneReading(args) {
+      issue.reading = false;
+      const target = args[0];
+      if (debuggerClosed && (def === op('kill-current-buffer') || target === undefined || target === false ||
+          target === origin || target === origin.name)) issue.debuggerClosed = debuggerClosed;
+    },
     bind(state) {
       const previous = callers.get(state); callers.set(state, issue);
       return () => { if (previous) callers.set(state, previous); else callers.delete(state); };
@@ -227,6 +233,7 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
   const checkBinding = () => { Ed.checkSaveContext(); checkOwner(); };
   const ctx: EdLifecycleContext = { interactive: !!issue, origin: issue?.origin ?? E.current, command: issue && L.cmdName(issue.def),
     selectedPath: issue?.path, prefix: issue?.prefix ?? false, checkBinding, check() { checkBinding(); content(); },
+    debuggerClosed: issue && !issue.reading && issue.origin === b ? issue.debuggerClosed : undefined,
     checkPrivateBrowserSave: issue?.checkPrivateBrowserSave,
     checkTransaction: kind === 'grep-edit' ? () => { checkOwner(); content(); } : undefined,
     review: Ed.hooks.captureLifecycleReview?.(),

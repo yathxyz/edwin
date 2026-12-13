@@ -5,8 +5,11 @@
 - The Scheme REPL's commands, prompt, history navigation and source-result
   presentation are now defined in Scheme. `C-g` and `C-c C-c` still interrupt
   the independently scheduled evaluation.
-- `q` and `kill-buffer` in an attached step debugger target the displayed pause.
-  A queued key or a delayed close cannot abort the next stop in the same view.
+- Debugger controls target the displayed pause, even across a command
+  redefinition or a delayed prompt. A checked source visit refuses an edited
+  or replaced source instead of jumping to a buffer of the same name.
+  Command-line debugger clients also need their own display receipt; a
+  thread number no longer grants control over a paused evaluation.
 
 ## 0.12.2
 
