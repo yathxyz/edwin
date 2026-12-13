@@ -191,6 +191,11 @@ D('evil-define-key', 'STATE KEYMAP KEY DEF &rest BINDINGS', 'Bind KEY to DEF in 
   });
 D('evil-global-set-key', 'STATE KEY DEF', 'Bind KEY to DEF in the global keymap of STATE.', ([s, k, d]: SchemeValue[]) => { for (const m of stateTargets(s, false)) Ed.defineKey(m!, str(k), d); return d; });
 D('evil-state-keymap', 'STATE', 'The global keymap of STATE.', ([s]: SchemeValue[]) => stateTargets(s, false)[0]);
+D('evil-set-mode-state-map!', 'MODE STATE MAP', 'Use MAP as the auxiliary keymap for MODE in STATE, retaining the map identity.', ([mode, state, map]: SchemeValue[]) => {
+  if (!(mode instanceof Sym) || !(state instanceof Sym) || !(STATES as string[]).includes(state.name) || !(map instanceof Ed.Keymap))
+    return signal('wrong-type-argument', 'Expected a mode, an Evil state and a keymap');
+  E.aux.set(`${mode.name}:${state.name}`, map); return map;
+});
 
 /* ---------- registers ---------- */
 function publishRegister(b: EdBuffer, selection: EdClipboardSelection, entry: EdRegister) {

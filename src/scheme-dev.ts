@@ -5,7 +5,6 @@
 const Ed = globalThis.Ed, E = Ed.E, H = Ed.hooks, L = globalThis.L, S = L.S;
 const { CMD, D, intern, signal } = L;
 
-type Source = { buf: EdBuffer; start: number; end: number };
 type Overlay = { start: number; end: number; lineStart: number; text: string; error: boolean };
 const overlays = new WeakMap<EdBuffer, Map<number, Overlay>>();
 let highlighted: { buf: EdBuffer; ver: number; range: [number, number] } | null = null;
@@ -431,99 +430,131 @@ CMD('scheme-debug-last-error', '', '', 'Open the debugger on the most recent fai
   lastError(); return false;
 });
 
-function lastSexp(b: EdBuffer): Source {
+/* Source spans carry checked native offsets; Scheme decides what to do with
+   them and receives only the detached result status and text. */
+class SourceSpan implements SchemeForeign {
+  readonly buf: EdBuffer;
+  readonly start: number;
+  readonly end: number;
+  readonly ver: number;
+  constructor(buf: EdBuffer, start: number, end: number) {
+    this.buf = buf; this.start = start; this.end = end; this.ver = buf.ver;
+  }
+  __print() { return '#<scheme-source-span>'; }
+  current() { return Ed.bufferLive(this.buf) && this.buf.ver === this.ver; }
+  request() {
+    if (!this.current()) return signal('user-error', 'Scheme source has changed');
+    return { buf: this.buf, start: this.start, text: this.buf.rope.slice(this.start, this.end) };
+  }
+}
+function sourceSpan(value: SchemeValue) {
+  if (!(value instanceof SourceSpan)) return signal('wrong-type-argument', 'expected a Scheme source span');
+  return value;
+}
+function sourceOffset(buf: EdBuffer, pos: SchemeValue) {
+  const at = S.int(pos) - 1;
+  if (at < 0 || at > buf.rope.length) return signal('args-out-of-range', pos);
+  return at;
+}
+function lastSexp(b: EdBuffer) {
   const end = H.sexpEnd?.(b) ?? b.pt;
   const start = Ed.backwardSexp(b.rope, Ed.lexOf(b)!, end);
   if (start === null || start === end) return signal('scan-error', 'No expression before point');
-  return { buf: b, start, end };
+  return new SourceSpan(b, start, end);
 }
-function topLevel(b: EdBuffer, point = b.pt): Source {
-  const r = S.reader(b.text); let last: Source | undefined;
+function topLevel(b: EdBuffer, point: number) {
+  const r = S.reader(b.text);
+  let start = 0, end = 0;
   while (!r.done) {
-    const start = r.pos;
+    start = r.pos;
     r.form();
-    const end = r.pos;
-    if (point <= end) return { buf: b, start, end };
-    last = { buf: b, start, end };
+    end = r.pos;
+    if (point <= end) return new SourceSpan(b, start, end);
   }
-  if (last && /^\s*$/.test(b.rope.slice(last.end, point))) return last;
+  if (end > start && /^\s*$/.test(b.rope.slice(end, point))) return new SourceSpan(b, start, end);
   return signal('scan-error', 'No top-level form at or after point');
 }
-function annotate(b: EdBuffer, start: number, end: number, anchor: number, text: string, error = false) {
+D('%scheme-source-span-at', 'KIND POSITION', 'Capture a top-level or line span at POSITION, or the last sexp before point.', ([kind, position]: SchemeValue[]) => {
+  const b = E.current;
+  if (kind === intern('last-sexp')) return lastSexp(b);
+  const point = sourceOffset(b, position);
+  if (kind === intern('top-level')) return topLevel(b, point);
+  if (kind === intern('line')) return new SourceSpan(b, Ed.bol(b.rope, point), Ed.eol(b.rope, point));
+  return signal('wrong-type-argument', 'expected top-level, last-sexp or line');
+});
+D('%scheme-source-span', 'BUFFER START END', 'Capture a source span by its ordered, 1-based positions.', ([buffer, start, end]: SchemeValue[]) => {
+  const b = Ed.toBuffer(buffer), from = sourceOffset(b, start), to = sourceOffset(b, end);
+  if (from > to) return signal('args-out-of-range', start, end);
+  return new SourceSpan(b, from, to);
+});
+D('%scheme-source-tail-position', 'SPAN', 'Position of the last non-whitespace character in SPAN (its start if blank), or #f if stale.', ([span]: SchemeValue[]) => {
+  const src = sourceSpan(span);
+  if (!src.current()) return false;
+  let tail = src.end;
+  while (tail > src.start && /\s/.test(src.buf.rope.charAt(tail - 1))) --tail;
+  return Math.max(src.start, tail - 1) + 1;
+});
+D('%scheme-source-annotate!', 'SPAN POSITION LABEL ERROR?', 'Display a single-line LABEL for an unchanged source span.', ([span, pos, label, error]: SchemeValue[]) => {
+  const src = sourceSpan(span);
+  if (!src.current()) return false;
+  const { buf: b, start, end } = src, anchor = sourceOffset(b, pos), text = S.str(label);
+  if (anchor < start || anchor > end) return signal('args-out-of-range', pos);
+  if (/[\x00-\x1f\x7f]/.test(text)) return signal('user-error', 'Scheme annotation must be a single display line');
   let rows = overlays.get(b);
   if (!rows) overlays.set(b, rows = new Map());
-  const oneLine = text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '�');
-  rows.set(Ed.eol(b.rope, anchor), { start, end, lineStart: Ed.bol(b.rope, anchor), text: `  ⇒ ${oneLine.length > 160 ? oneLine.slice(0, 159) + '…' : oneLine}`, error });
+  rows.set(Ed.eol(b.rope, anchor), { start, end, lineStart: Ed.bol(b.rope, anchor), text, error: L.truthy(error) });
   Ed.scheduleRender();
+  return false;
+});
+D('%scheme-source-insert!', 'SPAN TEXT', 'Insert TEXT after an unchanged source span using the normal editor edit checks.', ([span, text]: SchemeValue[]) => {
+  const src = sourceSpan(span);
+  if (!src.current()) return false;
+  const { buf: b, end } = src, value = S.str(text), save = E.current;
+  E.current = b;
+  try { Ed.runCallback(() => { b.pt = end; Ed.insertText(b, value); }); }
+  finally { E.current = save; }
+  return false;
+});
+D('%scheme-source-read-error!', 'CONDITION', 'Record a source reader failure for the native debugger and return its report.', ([error]: SchemeValue[]) => {
+  const report = S.liveErrorMessage(error);
+  lastError = () => showError(report, []);
+  return report;
+});
+
+function presentResult(present: SchemeProcedure, r: EdSchemeResult, src?: SourceSpan) {
+  const kind = intern(r.quit ? 'quit' : r.error !== undefined ? 'error' : 'value');
+  const text = r.quit ? '' : r.error ?? r.printed ?? S.writePreview(r.value);
+  try { S.callProc(present, src ? [kind, text, src.buf.name] : [kind, text]); }
+  catch (error) { Ed.reportError(error); }
 }
-function sourceEval(b: EdBuffer, range: () => Source, insert?: 'inline' | 'line', step = false, whole = false) {
-  let src: Source;
-  try { src = range(); }
-  catch (e) {
-    const report = S.liveErrorMessage(e);
-    annotate(b, Ed.bol(b.rope, b.pt), Ed.eol(b.rope, b.pt), b.pt, report, true); Ed.message(report);
-    lastError = () => showError(report, []);
-    return false;
-  }
-  if (insert) Ed.checkRO(b);
-  const { start, end } = src, text = b.rope.slice(start, end), ver = b.ver;
-  let tail = end;
-  while (tail > start && /\s/.test(b.rope.charAt(tail - 1))) --tail;
-  const anchor = Math.max(start, tail - 1);
-  if (!dev.evaluate({ text, buf: b, start, step, onResult(r) {
-    if (r.quit) { Ed.message('Quit'); return; }
-    const same = E.buffers.includes(b) && b.ver === ver;
-    if (r.error !== undefined) {
-      if (same) annotate(b, start, end, anchor, r.error, true);
-      Ed.message(r.error); return;
-    }
-    const printed = r.printed ?? S.writePreview(r.value);
-    if (insert && same) {
-      const save = E.current; E.current = b;
-      try { Ed.runCallback(() => { b.pt = end; Ed.insertText(b, insert === 'line' ? `\n${printed}\n` : printed); }); }
-      finally { E.current = save; }
-    } else if (!insert && same) annotate(b, start, end, anchor, printed);
-    Ed.message(whole ? `${printed} — Evaluated ${b.name}` : printed);
-  } })) signal('user-error', 'A Scheme evaluation is already running');
+function started(ok: boolean) {
+  if (!ok) signal('user-error', 'A Scheme evaluation is already running');
   return false;
 }
-CMD('eval-last-sexp', 'P', '[INSERT]', 'Evaluate the expression before point. With a prefix, insert its value.', ([ins]: SchemeValue[]) => sourceEval(E.current, () => lastSexp(E.current), L.truthy(ins) ? 'inline' : undefined));
-CMD('eval-print-last-sexp', '*', '', 'Evaluate the expression before point and insert its value on a fresh line.', () => sourceEval(E.current, () => lastSexp(E.current), 'line'));
-CMD('eval-defun', 'P', '[INSERT]', 'Evaluate the top-level form at point. With a prefix, insert its value.', ([ins]: SchemeValue[]) => sourceEval(E.current, () => topLevel(E.current), L.truthy(ins) ? 'inline' : undefined));
-D('%eval-widget-form', 'offset', 'Evaluate the top-level Scheme form containing the widget at OFFSET.', ([offset]: SchemeValue[]) =>
-  sourceEval(E.current, () => topLevel(E.current, S.int(offset))));
-CMD('eval-region', 'r\nP', 'START END [INSERT]', 'Evaluate every form in the region. With a prefix, insert its final value.', ([a, z, ins]: SchemeValue[]) => {
-  const b = E.current, n = b.rope.length;
-  const p = Math.max(0, Math.min(n, S.int(a) - 1)), q = Math.max(0, Math.min(n, S.int(z) - 1));
-  b.markActive = false;
-  return sourceEval(b, () => ({ buf: b, start: Math.min(p, q), end: Math.max(p, q) }), L.truthy(ins) ? 'inline' : undefined);
+D('%scheme-source-evaluate!', 'SPAN WRITABLE? STEP? PRESENT', 'Schedule a source span and deliver (STATUS TEXT BUFFER-NAME) to PRESENT.', ([span, writable, step, callback]: SchemeValue[]) => {
+  const src = sourceSpan(span), present = L.toFn(callback);
+  if (L.truthy(writable)) Ed.checkRO(src.buf);
+  return started(dev.evaluate({ ...src.request(), step: L.truthy(step), onResult: r => presentResult(present, r, src) }));
 });
-CMD('eval-buffer', async () => [false, E.prefixArg ?? false], '[BUFFER INSERT]', 'Evaluate the buffer. With a prefix, insert its final value.', ([arg, ins]: SchemeValue[]) => {
-  const b = Ed.toBuffer(arg ?? false);
-  return sourceEval(b, () => ({ buf: b, start: 0, end: b.rope.length }), L.truthy(ins) ? 'inline' : undefined, false, true);
-});
-CMD('scheme-step-form', '', '', 'Evaluate the top-level form at point, stopping before its first expression.', () => sourceEval(E.current, () => topLevel(E.current), undefined, true));
-CMD('scheme-send-form', '', '', 'Send the top-level form at point to the Scheme REPL.', () => {
-  const { buf, start, end } = topLevel(E.current);
+CMD('scheme-step-form', '', '', 'Evaluate the top-level form at point, stopping before its first expression.', () =>
+  L.call('scheme-source--at', [intern('top-level'), E.current.pt + 1, false, true]));
+D('%scheme-source-send!', 'SPAN', 'Send a checked source span through the private Scheme REPL receiver.', ([span]: SchemeValue[]) => {
+  const req = sourceSpan(span).request();
   if (!dev.send) return signal('user-error', 'Scheme REPL is not loaded');
-  dev.send({ buf, start, text: buf.rope.slice(start, end) });
+  dev.send(req);
   return false;
 });
-function evalEcho(text: string, local = false) {
-  const request: EdSchemeRequest = { text, onResult: r => Ed.message(r.quit ? 'Quit' : r.error ?? r.printed ?? S.writePreview(r.value)) };
-  if (!(local ? localEvaluate(request) : dev.evaluate(request))) signal('user-error', 'A Scheme evaluation is already running');
-  return false;
-}
-D('%eval-scheme-in-frame', 'TEXT', 'Evaluate Scheme TEXT in the frame and show its result.', ([text]: SchemeValue[]) => {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  if (!localEvaluate({ text: S.str(text), onResult(r) {
-    Ed.message(r.quit ? 'Quit' : r.error ?? r.printed ?? '');
-    resolve();
-  } }, undefined, true)) signal('user-error', 'A Scheme evaluation is already running');
+D('%scheme-evaluate-text!', 'TEXT LOCAL? PRESENT', 'Schedule expression text and deliver (STATUS TEXT) to PRESENT.', ([text, local, callback]: SchemeValue[]) => {
+  const present = L.toFn(callback), req: EdSchemeRequest = { text: S.str(text), onResult: r => presentResult(present, r) };
+  return started(L.truthy(local) ? localEvaluate(req) : dev.evaluate(req));
+});
+D('%scheme-evaluate-frame-text', 'TEXT PRESENT', 'Run foreground Ex text locally and deliver (STATUS TEXT) to PRESENT before returning.', ([text, callback]: SchemeValue[]) => {
+  const present = L.toFn(callback), { promise, resolve } = Promise.withResolvers<void>();
+  started(localEvaluate({ text: S.str(text), onResult(r) {
+    try { presentResult(present, r); } finally { resolve(); }
+  } }, undefined, true));
   return promise;
 });
-CMD('eval-expression', 'xEval: ', 'FORM', 'Evaluate FORM and show its value.', ([form]: SchemeValue[]) => evalEcho(S.write(form)));
-CMD('eval-in-frame', 'xEval in frame: ', 'FORM', 'Evaluate FORM in this frame, not on its daemon.', ([form]: SchemeValue[]) => evalEcho(S.write(form), true));
 D('%inspect-eval-local', 'FORM', 'Evaluate FORM cooperatively and inspect its result.', ([form]: SchemeValue[]) => {
   if (!localEvaluate({ text: S.write(form), onResult: r => {
     if (r.inspect) r.inspect(); else Ed.message(r.error ?? 'Quit');
@@ -537,7 +568,10 @@ for (const [command, fn, doc] of [
   ['scheme-clear-breakpoint', 'clear-breakpoint', 'Remove a procedure breakpoint.'],
   ['scheme-trace', 'trace', 'Log calls and returns of a named procedure.'],
   ['scheme-untrace', 'untrace', 'Stop tracing a named procedure.'],
-]) CMD(command, 'aProcedure: ', 'PROCEDURE', doc, ([name]: SchemeValue[]) => evalEcho(`(${fn} ${S.write(S.list(intern('quote'), name))})`));
+]) CMD(command, 'aProcedure: ', 'PROCEDURE', doc, ([name]: SchemeValue[]) => started(dev.evaluate({
+  text: `(${fn} ${S.write(S.list(intern('quote'), name))})`,
+  onResult: r => Ed.message(r.quit ? 'Quit' : r.error ?? r.printed ?? S.writePreview(r.value)),
+})));
 
 /* Help at point and introspection. This uses the bound procedure object, not source regexps. */
 function signature(name: string, proc: SchemeProcedure) {

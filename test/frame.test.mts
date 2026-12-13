@@ -1333,6 +1333,19 @@ test('an attached live eval rejects overlap and accepts a new request after sett
   assert.equal((await a.evaluate('42').result).printed, '42');
 });
 
+test('attached expression and frame commands use different evaluators', { timeout: 5000 }, async t => {
+  const a = await attachScheme(t);
+  const form = '(read-string "From the daemon: ")';
+  assert.equal(a.l.call('eval-expression', [a.l.read(form)]), false);
+  await until(() => a.state.mini?.prompt === 'From the daemon: ', 'remote expression prompt');
+  await a.feed('Z', 'RET');
+  await until(() => a.state.echo === '"Z"', 'remote expression result');
+  const calls = a.sent.filter(m => m.evaluation).length;
+  assert.equal(a.l.call('eval-in-frame', [a.l.read('(+ 411 8)')]), false);
+  assert.equal(a.state.echo, '419');
+  assert.equal(a.sent.filter(m => m.evaluation).length, calls);
+});
+
 test('an attached Scheme evaluation is visible in jobs and can be cancelled there', { timeout: 5000 }, async t => {
   const a = await attachScheme(t);
   const live = a.evaluate('(begin (display "partial result") (read-string "Hold the evaluation: "))');
@@ -1449,10 +1462,14 @@ test('killing an attached stopped debugger view aborts only the evaluation it ow
 test('an attached REPL keeps its last value across source evaluations and releases it on close', { timeout: 10000 }, async t => {
   const a = await attachScheme(t);
   const src = a.ed.getBufferCreate('attached-result.scm');
-  src.text = '(vector 42)';
-  a.dev.send({ text: src.text, buf: src, start: 0 });
-  const retained = a.sent.find(m => m.form === src.text);
+  const form = '(vector 42)';
+  src.text = `; header\n\n${form}\n`;
+  src.pt = src.text.indexOf(form);
+  a.ed.setWindowBuffer(src);
+  a.l.call('scheme-send-form');
+  const retained = a.sent.find(m => m.form === form);
   assert.equal(retained?.evaluation.repl, true);
+  assert.deepEqual(retained?.evaluation.source, { file: 'buffer:attached-result.scm', line: 3, col: 0 });
   const repl = a.state.buffers.find((b: EdwinCore) => b.mode === 'scheme-repl-mode');
   assert.ok(repl, 'source send opened the REPL');
   await until(() => repl.text.includes('#(42)'), 'REPL got its retained result');

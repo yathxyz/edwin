@@ -131,6 +131,8 @@
   "scm/lifecycle-save.scm",
   "scm/lifecycle-revert.scm",
   "scm/saved-layouts.scm",
+  "scm/scheme-repl.scm",
+  "scm/scheme-source.scm",
   "scm/cursor-commands.scm",
   "scm/evil-edit.scm",
   "modules/notmuch/1.0.0/notmuch.scm"
