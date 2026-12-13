@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.0
+
 - The Scheme REPL's commands, prompt, history navigation and source-result
   presentation are now defined in Scheme. `C-g` and `C-c C-c` still interrupt
   the independently scheduled evaluation.
