@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0
+
 - `M-x project-find-regexp-editable` opens editable search results for local
   and SSH projects. In a results buffer, `C-c C-p` starts editing and
   `C-c C-c` asks before applying. Deleting a result row leaves its source
