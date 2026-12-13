@@ -19,7 +19,7 @@ type SyncBy = {
 type SyncCondition = { condition: string; report: string; restarts?: unknown[]; backtrace?: string[]; currentBody?: string; thread?: number; reviewConflict?: true };
 type SyncAnchor = { id: string; pos: number; label?: string };
 type SyncMeta = { file: string | null; mode: string; modified: boolean; readOnly: string | boolean; saved: number; diskChanged: string | null; eol: 'lf' | 'crlf'; fileFormat?: EdFileFormat | null; fileIdentity?: string | null; anchors: SyncAnchor[]; textFaces?: [number, number, string][]; locals: Record<string, unknown>; ver: number; incarnation?: string };
-type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
+type SyncWelcomeMsg = { t: 'welcome'; proto: number; writer?: string; resume?: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> & { agentHub?: { steer: boolean } } };
 type SyncBootstrapInitMsg = { t: 'bootstrap-init'; userInit: string | null; userInitError?: string };
 type SyncBootstrapReadyMsg = { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null };
 type SyncPingMsg = { t: 'ping' | 'pong'; rid?: string };
@@ -35,7 +35,7 @@ type SyncAckMsg = { t: 'ack'; buf: string; seq: number | null; ver: number; h?: 
 type SyncEditsMsg = { t: 'edits'; buf: string; ver: number; ops: EdOTOp[]; by: SyncBy; undo?: SyncUndo; h?: number; guarded?: true };
 type SyncSelMsg = { t: 'sel'; buf: string; by: SyncBy; ranges: unknown[] };
 type SyncEchoMsg = { t: 'msg'; text: string; level: string; frame?: number };
-type StepReceipt = { rid: string; stop: string };
+type StepReceipt = { rid: string; stop: string; kind?: 'condition' | 'saved' };
 type SyncDisplayMsg = { t: 'display'; buf: string; how: string; point?: number; rid?: string;
   debugger?: 'condition' | 'saved' | 'step' | StepReceipt };
 type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
@@ -43,7 +43,7 @@ type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
 type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
-type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
+type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation; checked?: true; frame?: number };
 type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
   | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
   | { t: 'ai.inline'; phase: 'clear'; ticket: string };
@@ -59,7 +59,7 @@ type SyncServerMsg = SyncWelcomeMsg | SyncBootstrapInitMsg | SyncBootstrapReadyM
 type SyncOut = { t: string; [k: string]: unknown };
 /* the answer to a call, save or revert: the result frame without t and rid */
 type SyncReply = { value?: unknown; error?: SyncCondition; msg?: string; out?: string };
-type SyncLiveEval = { rid: string; evaluation: { source?: EdSchemeLocation; step?: boolean; repl?: true }; output?: (text: string) => void };
+type SyncLiveEval = { rid: string; evaluation: { source?: Omit<EdSchemeLocation, 'binding'> & { token?: number }; step?: boolean; repl?: true }; output?: (text: string) => void };
 type TangleLease = (plan?: { source?: unknown; incarnation?: unknown; ver?: unknown }) => boolean;
 type SyncCall = { resolve: (r: SyncReply) => void; frame: EdFrame | null; frameId?: number; at: number; rid: string; live?: SyncLiveEval; inlineEpoch?: number;
   tangle?: TangleLease; lifecycleOrigin?: () => boolean };
@@ -286,7 +286,7 @@ function connect() {
     send({ t: 'hello', proto: 1, cid: clientLabel, kind: 'frame', device: sync.device,
       ...(resumeCredential ? { writer: sync.cid, resume: resumeCredential } : {}),
       caps: { writerIdentity: true, boundedOpen: true, editorJobs: true, guardedEdit: true, reviewedSave: true, reviewedRevert: true, saveAs: true,
-      tangleReview: true, lifecycleReview: true, historyReadCancel: true, historyRestoreCancel: true,
+      tangleReview: true, lifecycleReview: true, historyReadCancel: true, historyRestoreCancel: true, boundDebugger: true,
       ...(aiProcessAvailable() ? { aiProcess: true } : {}), ...(bootstrap ? { bootstrap: { epoch: sync.epoch, gen: sync.gen } } : {}) } });
   };
   s.onmessage = ev => { if (sync.sock === s) onLine(typeof ev === 'string' ? ev : ev.data); };
@@ -374,7 +374,13 @@ function dispatch(msg: SyncServerMsg) {
     case 'result': return onResult(msg);
     case 'scheme-output': return sync.calls.get(msg.rid)?.live?.output?.(msg.text);
     case 'scheme-stop': return onSchemeStop(msg);
-    case 'scheme-source': return void globalThis.EdSchemeDev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
+    case 'scheme-source': {
+      const dev = globalThis.EdSchemeDev;
+      if (!msg.checked) return void dev?.visitDefinition(msg.loc).catch(e => Ed.message(Ed.errorText(e)));
+      const frame = E.frame;
+      if (msg.frame !== undefined && msg.frame !== editorFrames.get(frame)) return;
+      return void dev?.visitDebugSource(receivedSource(msg.loc)).catch(e => Ed.withFrame(frame, () => Ed.message(Ed.errorText(e))));
+    }
     case 'ai.inline': return onInline(msg);
     case 'ai.proc': return onAiProc(msg);
     case 'ask': return onAsk(msg);
@@ -1492,23 +1498,20 @@ function onKilled(msg: SyncKilledMsg) {
   Ed.message(`${b.name} was killed on the server`);
   Ed.scheduleRender();
 }
-// A subscription or a stop notification is not a displayed pause. Only an
-// owner display carries the receipt. An untagged live view (older daemon)
-// can be unsubscribed, but cannot authorize a session-wide abort.
-const backtraces = new WeakMap<EdBuffer, StepReceipt | null>();
+// Only an owner display grants authority. A name, subscription or stop notification cannot.
+const backtraces = new WeakMap<EdBuffer, StepReceipt>();
 const noReceipt: StepReceipt = { rid: '', stop: '' };
 const liveTrace = (b: EdBuffer) => b.shared && typeof b.id === 'string' && /^name:\*Backtrace \d+\*$/.test(b.id);
 function displayedStep(b: EdBuffer) {
   if (!b.shared) return;
   const tag = backtraces.get(b);
-  return tag === undefined && liveTrace(b) ? noReceipt : tag ?? undefined;
+  return tag ?? (liveTrace(b) ? noReceipt : undefined);
 }
 function installTrace(b: SyncBuffer, info: SyncDisplayMsg['debugger']) {
   if (!info || sync.buffers.get(b.id) !== b) return;
-  if (info === 'condition' || info === 'saved') backtraces.set(b, null);
-  else if (typeof info === 'object' && typeof info.rid === 'string' && typeof info.stop === 'string' && info.rid && info.stop) {
+  if (typeof info === 'object' && typeof info.rid === 'string' && typeof info.stop === 'string' && info.rid && info.stop) {
     const old = backtraces.get(b);
-    if (old?.rid !== info.rid || old.stop !== info.stop) backtraces.set(b, { rid: info.rid, stop: info.stop });
+    if (old?.rid !== info.rid || old.stop !== info.stop) backtraces.set(b, info);
   } else backtraces.set(b, noReceipt);
 }
 function abortDisplay(id: string, receipt: StepReceipt, report = false) {
@@ -2101,14 +2104,17 @@ function replayForms(msg: SyncImageMsg, forms: string[]) {
 }
 
 /* ---------- server commands and evaluation (R4.27, R4.15) ---------- */
-async function serverCommand(name: string, f?: SchemeProcedure) {
-  const b = E.current;
-  if (name === 'debugger-abort-command') {
-    const pause = displayedStep(b);
-    if (pause) { abortDisplay(b.id as string, pause, true); return false; }
+async function serverCommand(name: string, f?: SchemeProcedure, event?: EdQueuedKey) {
+  const b = E.current, receipt = event?.commandOrigin as StepReceipt | undefined;
+  if (globalThis.EdSchemeDev?.stopCommand(intern(name))) {
+    if (!receipt || receipt === noReceipt || E.frame !== event?.frame)
+      return signal('user-error', 'No receipt for this displayed pause; use C-g to interrupt the evaluation');
+    checkStep(b, receipt);
+    if (name === 'debugger-abort-command' && !receipt.kind) { abortDisplay(b.id as string, receipt, true); return false; }
+    if (sync.welcome?.caps.boundDebugger !== true) return signal('user-error', 'Update edwind to act on this debugger pause');
   }
   if (name === 'babel-tangle' && b.brainNote) L.signal('user-error', 'This brain note visits no file to tangle relative to');
-  const frame = E.frame, ctx = ctxNow(b);
+  const frame = E.frame, ctx = receipt ? { point: event!.commandPoint! + 1, debugStop: receipt } : ctxNow(b);
   const exporting = name === 'babel-tangle';
   if (exporting && b.restriction) return signal('user-error', 'Widen the note before tangling all outputs');
   if (exporting) Ed.checkSaveContext();
@@ -2135,6 +2141,9 @@ function clearSchemeStop(rid: string) {
   sync.stopped = null;
   globalThis.EdSchemeDev?.highlight(null);
 }
+function receivedSource(loc: EdSchemeLocation | null) {
+  return loc?.binding?.owner && loc.binding.owner === sync.welcome?.sourceOwner ? loc : null;
+}
 function onSchemeStop({ rid, loc, buf, stopped, stop }: SyncSchemeStopMsg) {
   if (stopped) {
     const b = sync.buffers.get(buf);
@@ -2144,7 +2153,7 @@ function onSchemeStop({ rid, loc, buf, stopped, stop }: SyncSchemeStopMsg) {
   // An older daemon can still show the pause, but its view id alone cannot authorize an abort.
   if (!stopped) { if (sync.stopped?.stop === stop) clearSchemeStop(rid); return; }
   sync.stopped = { rid, buf, stop };
-  globalThis.EdSchemeDev?.highlight(loc);
+  if (sync.calls.get(rid)?.frame === E.frame) globalThis.EdSchemeDev?.highlight(receivedSource(loc));
 }
 function showLiveResult(cmd: string, rid: string) {
   call({ cmd, args: [rid], buf: null, ctx: {} }).then(r => {
@@ -2154,11 +2163,10 @@ function showLiveResult(cmd: string, rid: string) {
 function remoteEvaluate(req: EdSchemeRequest) {
   if (sync.liveRid !== null) return false;
   const { buf } = req, rid = newRid();
-  let source: EdSchemeLocation | undefined;
+  let source: SyncLiveEval['evaluation']['source'];
   if (buf) {
-    const offset = Math.max(0, Math.min(buf.rope.length, req.start ?? 0));
-    const line = buf.rope.lineOf(offset);
-    source = { file: buf.file || `buffer:${buf.name}`, line, col: offset - buf.rope.lineStart(line) };
+    const { binding, ...loc } = globalThis.EdSchemeDev.sourceOrigin(buf, req.start ?? 0, req.text);
+    source = { ...loc, token: binding?.token };
   }
   const evaluation: SyncLiveEval['evaluation'] = { source, step: req.step, repl: req.retainResult ? true : undefined };
   let activity: EdJobContext | undefined, failure: SyncCondition | undefined;
@@ -2742,17 +2750,24 @@ async function bootServed({ sources, transport, device, cid, pending, deferScrat
   Ed.hooks.prepareReviewedSave = prepareReviewedSave;
   Ed.hooks.prepareSharedRevert = prepareSharedRevert;
   Ed.hooks.setSharedFileCoding = setSharedFileCoding;
+  const captureLocal = Ed.hooks.captureCommandInput, bindLocal = Ed.hooks.bindDebuggerCommand;
+  Ed.hooks.captureCommandInput = b => displayedStep(b) ?? captureLocal?.(b);
+  Ed.hooks.bindDebuggerCommand = (def, b, event) => {
+    const name = globalThis.EdSchemeDev?.stopCommand(def);
+    if (name && b.shared) return () => serverCommand(name, undefined, E.current === b ? event : undefined);
+    return bindLocal?.(def, b, event);
+  };
   const abortCommand = intern('debugger-abort-command'), kill = intern('kill-buffer'), killCurrent = intern('kill-current-buffer');
-  Ed.hooks.captureCommandInput = displayedStep;
+  const guardLocal = Ed.hooks.beforeKeyCommand;
   Ed.hooks.beforeKeyCommand = (def, b, origin) => {
-    if (def === abortCommand || def === kill || def === killCurrent)
-      return () => checkStep(b, origin);
+    if (b.shared && (def === abortCommand || def === kill || def === killCurrent)) return () => checkStep(b, origin);
+    return guardLocal?.(def, b, origin);
   };
   Ed.hooks.captureSharedClose = b => {
     if (!liveTrace(b)) return;
     const pause = displayedStep(b), id = b.id as string;
     return { check: () => checkStep(b, pause), closed: () => {
-      if (pause && pause !== noReceipt) abortDisplay(id, pause);
+      if (pause && pause !== noReceipt && !pause.kind) abortDisplay(id, pause);
     } };
   };
   Ed.hooks.killShared = b => closeBuffer(b as SyncBuffer);

@@ -382,6 +382,7 @@ export class Server {
   /* The forms of FORM run on a command thread for CLIENT (threads.mts); before the module is installed
      (image replay, tests of the bare server) they run directly. Resolves to the result object of §7.4. */
   evalForm(client: Client, form: string, ctx: CallCtx = {}, buf?: string, evaluation?: SchemeEvaluation): Promise<CallResult> {
+    if (ctx.debugStop !== undefined) throw new ProtoError('bad_request', 'A debugger stop receipt requires a named debugger action');
     if (this.threads) return this.threads.evalForms(client, form, { ctx, buf, evaluation });
     return Promise.resolve(this.evalFormDirect(client, form));
   }
@@ -486,7 +487,11 @@ export class Server {
         for (const b of sb.history.entries.values()) seen.set(b.by.cid ?? JSON.stringify(b.by), b.by);
         return { value: [...seen.values()] };
       }
-      case 'kill-buffer': { const sb = B.get((typeof args[0] === 'string' ? args[0] : buf) as string); B.kill(sb); return { value: true }; }
+      case 'kill-buffer': {
+        const id = (typeof args[0] === 'string' ? args[0] : buf) as string;
+        if (!this.debugger?.killBacktrace(client, id, ctx)) B.kill(B.get(id));
+        return { value: true };
+      }
       /* The board's file opener asks before it makes a page card (buffers.mts visitInfo). */
       case 'visit-id': {
         if (typeof args[0] !== 'string') throw new ProtoError('bad_request', 'visit-id needs a path');
@@ -502,6 +507,7 @@ export class Server {
       default: {
         const fn = this.commands.get(cmd);
         if (fn) return fn(client, args, ctx, buf);
+        if (ctx.debugStop !== undefined) throw new ProtoError('bad_request', 'Unknown debugger stop action');
         /* A Scheme command declared (:where 'server) runs on a command thread (R4.27). */
         if (this.threads && this.threads.isServerCommand(cmd)) return this.threads.runCommand(client, cmd, args, ctx, buf);
         if (this.L.isCommand(this.L.intern(cmd)))

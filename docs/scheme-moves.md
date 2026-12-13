@@ -39,36 +39,33 @@ screen-row and checked frame layout interfaces.
 | Live excerpts | Search/list collection, literal-result paging and tangle-preview commands. | Occurrence mapping, shared edit authorization, source undo/save and projection rendering. Edits cannot reach beyond the live occurrence. |
 | Core host | Scheme selects commands and plans edits. | Evaluator, rendering, completion ranking, rope/buffer facade, undo/OT, RPC, file codecs, storage and I/O. Keep these shared mechanisms and authority checks in the host. |
 
-**Row 23, debugger commands (not yet moved).** Move backtrace/locals, inspector and
-thread report layout, row navigation, help/apropos presentation, frame/definition
-visits, breakpoint prompts and the resume/step/restart command policy. `debug.scm`
-already supplies the debugger maps and local/daemon command dispatch. Do not
-export the evaluator's thread, environment, procedure or live value to build a page.
+**Row 23, debugger.** `debug.scm` supplies the maps. Backtrace, inspector and
+thread report layout, row navigation, help/apropos presentation and debugger
+prompts are the next policy move. It needs handles for frames, locals and
+inspector pages; bounded preview values are sufficient to build the reports.
+Do not pass a thread, environment, procedure or inspected object to the policy.
 
-The host should issue opaque handles for a pause and its frames, locals and
-inspectable values. Bind a handle to its evaluation, client and pause generation;
-resolve displayed rows against that publication, not a row number in a new
-backtrace. Read bounded pages of names and printable previews. Return a checked
-source location for a visit, not permission to reopen a buffer by display name.
-An error snapshot can be inspected but cannot resume an unwound evaluation.
+A backtrace command names an operation on the stop that was **displayed**.
+The host binds the two before dispatch through the shared image. A tag on the
+owner's display identifies the client, evaluation and stop; a subscription,
+stop notification, frame number or backtrace buffer ID is not a substitute.
+Two consecutive stops can display identical text in the same buffer.
+Continue, step and restart consume a live stop; a saved error is inspectable,
+not resumable. `C-g` and explicit operator CLI thread selection are separate
+from acting on a displayed stop. A debugger source visit needs the reader's
+origin and revision, not permission to reopen whatever now has its filename.
 
-Continue, interrupt, restart and each step consume the matching stop; resume,
-disconnect or unwind invalidates all its live frame handles. Frame evaluation
-must use the captured lexical and dynamic environment on the evaluator thread.
-An attached frame captures the displayed pause's one-use receipt with `q` or
-the close action. A stop notification can revoke a display, not authorize an
-abort. Resume, restart and explicit operator thread actions remain separate.
-Retaining only the old backtrace buffer or its version does not pin a prompt:
-two consecutive stops can display identical frames in the same buffer.
-
-The earlier 400–700-line estimate missed two boundaries. The shared image
-can redefine a debugger command before someone else invokes it; checking the
-client only at the eventual primitive is insufficient. Capture the target and
-permitted operation before any mutable interactive code, without conferring
-that authority on callbacks it schedules. Preserve the operator CLI's separate
-ability to select a thread explicitly. For visits, retain the origin where the
-source is read: the reader currently reduces it to file, line and column, which
-cannot distinguish a killed buffer from a new buffer of the same name.
+**Existing display callbacks.** Locals and ordinary inspector rows use
+`writePreview`, with a character budget, depth limit and cycle detection, not
+the general `__print` printer. This is not a sandbox for arbitrary host objects:
+reading fields (including indexed properties) can invoke JavaScript getters.
+Edwind's inspector also invokes an object's `__inspect()` hook and enumerates
+own enumerable properties of otherwise unknown objects, reading their values.
+The standalone inspector handles pairs, vectors, records and maps; it does not
+fall back to `__inspect` or enumerate unknown objects. Edwind renders restart
+reports through `restartReport`: a string is data; a procedure runs (a Scheme
+report writes to a string port, a host report receives the restart). None of
+these hooks is a general preview facility to export to Scheme.
 
 Temporary window configurations retain a tab identity and detachable view
 handles, not a frame or its DOM. Scheme chooses which panes to keep in the

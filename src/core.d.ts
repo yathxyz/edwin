@@ -221,6 +221,7 @@ interface SchemeSrcInfo {
   file: string | null;
   text: string;
   starts?: number[] | null;
+  readonly binding?: SchemeSourceBinding;
 }
 interface SchemeSrcLoc {
   info: SchemeSrcInfo;
@@ -236,6 +237,7 @@ interface SchemePlainLoc {
   file: string | null;
   line: number;
   col: number;
+  binding?: SchemeSourceBinding;
 }
 /* One frame of a backtrace (Scheme.backtrace, Scheme.conditionBacktrace). */
 interface SchemeFrame {
@@ -1262,6 +1264,7 @@ interface EdQueuedKey {
   confirmation?: object;
   keyboard?: boolean; // A raw host key, not even trusted composed text or a prompt button.
   commandOrigin?: object; // Host authority captured at ingress, never reconstructed from a replay.
+  commandPoint?: number; // At dequeue: earlier queued motion applies, this key's hooks cannot redirect its row.
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1637,6 +1640,8 @@ interface EdHooks {
      immediately before invocation and follows an interactive lifecycle command through its later checks. */
   captureCommandInput?: (b: EdBuffer) => object | undefined;
   beforeKeyCommand?: (def: SchemeValue, b: EdBuffer, origin: object | undefined) => void | (() => void);
+  /* Host-only command bound to the displayed debugger target at input ingress. */
+  bindDebuggerCommand?: (def: SchemeValue, b: EdBuffer, event?: EdQueuedKey) => (() => SchemeValue | Promise<SchemeValue>) | undefined;
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   /* Bound checked language writes to the initiating display before any command hooks run. */
@@ -2300,16 +2305,19 @@ interface EdSchemeResult {
   release?: () => void;
   debug?: () => void;
 }
-interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number }
+interface EdSchemeLocation { file: string | null; line: number; col?: number; end?: number; binding?: SchemeSourceBinding }
 interface EdSchemeDevelopment {
   evaluate(req: EdSchemeRequest): boolean;
   callLocally(proc: SchemeProcedure, args: SchemeValue[]): Promise<SchemeValue>;
   interrupt(): boolean;
+  stopCommand(def: SchemeValue): string | undefined;
   send?: (req: Pick<EdSchemeRequest, 'text' | 'buf' | 'start'>) => void;
   remoteEvaluate?: (req: EdSchemeRequest) => boolean;
   remoteInterrupt?: () => boolean;
   recordDefinitions?: (forms: SchemeValue[]) => void;
   highlight(loc: EdSchemeLocation | null): void;
+  sourceOrigin(buf: EdBuffer, offset: number, text: string): EdSchemeLocation;
+  visitDebugSource(loc: EdSchemeLocation | null, check?: () => void): Promise<boolean>;
   visitDefinition(loc: EdSchemeLocation): Promise<boolean>;
 }
 declare var EdSchemeDev: EdSchemeDevelopment;

@@ -49,6 +49,9 @@ export class Client {
   private readonly encode: (obj: OutMessage) => string;
   /* The daemon-issued public writer ID, not the label announced in hello.cid. */
   declare cid: string | null;
+  /* Locations from an earlier connection must not follow a resumed writer. */
+  private sourceConnection?: string;
+  get sourceOwner() { return this.sourceConnection; }
   declare kind: ClientKind | null;
   declare device: string | null;
   declare session: string | null;
@@ -235,6 +238,7 @@ export class Client {
     this.kind = kind as ClientKind; this.device = device;
     this.session = str(msg, 'session', true) || null; this.caps = isObj(msg.caps) ? msg.caps : {};
     this.cid = identity.writer;
+    if (kind === 'frame') this.sourceConnection = randomId();
     if (msg.resume !== undefined)
       for (const other of this.server.clients) if (other !== this && other.cid === this.cid && !other.closed) {
         other.send({ t: 'error', code: 'writer_replaced', msg: 'Another connection resumed this writer. Reopen this frame.' });
@@ -245,6 +249,7 @@ export class Client {
     const bootstrap = kind === 'frame' && isObj(resume);
     const imageEpoch = this.server.image.servedEpoch();
     const caps: Record<string, unknown> = { fileCoding: true, ...(bootstrap ? { bootstrap: true } : {}) };
+    if (kind === 'frame' && this.caps.boundDebugger === true) caps.boundDebugger = true;
     if (kind === 'frame' && this.caps.reviewedSave === true) caps.reviewedSave = true;
     if (this.guardedEdits && this.caps.saveAs === true) caps.saveAs = true;
     if (kind === 'frame' && this.caps.reviewedRevert === true) caps.reviewedRevert = true;
@@ -255,7 +260,7 @@ export class Client {
     if (kind === 'frame' && this.caps.historyReadCancel === true) caps.historyReadCancel = true;
     if (kind === 'frame' && this.caps.historyRestoreCancel === true) caps.historyRestoreCancel = true;
     if (this.guardedEdits) caps.guardedEdit = true;
-    this.send({ t: 'welcome', proto: PROTO, ...identity, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
+    this.send({ t: 'welcome', proto: PROTO, ...identity, sourceOwner: this.sourceOwner, build: this.server.build, boot: this.server.boot, imageEpoch, gen: this.server.image.gen, caps });
     this.log.info('client', { event: 'connect', cid: this.cid, kind, device: this.device });
     if (this.server.stopping) { this.send({ t: 'error', code: 'shutting_down', msg: 'edwind is stopping' }); this.destroy(); return; }
     if (bootstrap) {
@@ -430,6 +435,11 @@ export class Client {
         const line = int(source, 'line'), col = int(source, 'col', true);
         if (!line) throw new ProtoError('bad_request', 'evaluation.source.line starts at one');
         evaluation.source = { file, line, col };
+        const token = int(source, 'token', true);
+        if (token !== undefined) {
+          if (!this.sourceOwner || !Number.isSafeInteger(token) || !token) throw new ProtoError('bad_request', 'Invalid editor source receipt');
+          evaluation.source.binding = { token, owner: this.sourceOwner };
+        }
       }
       if (this.liveRid !== null) throw new ProtoError('bad_request', 'A live Scheme evaluation is already active for this client');
       this.liveRid = rid;

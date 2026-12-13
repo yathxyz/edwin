@@ -158,7 +158,10 @@ class StackFrame { constructor(proc: SchemeValue, frame: SchFrame | null, loc: S
    are computed when first asked for. */
 interface SrcInfo extends SchemeSrcInfo { line: number; col: number }
 class SrcInfo {
-  constructor(file: string | null, text: string, line = 1, col = 0) { this.file = file; this.text = text; this.starts = null; this.line = line; this.col = col; }
+  declare readonly binding?: SchemeSourceBinding;
+  constructor(file: string | null, text: string, line = 1, col = 0, binding?: SchemeSourceBinding) {
+    this.file = file; this.text = text; this.starts = null; this.line = line; this.col = col; this.binding = binding;
+  }
 }
 interface SrcLoc { info: SrcInfo; off: number; lc: [number, number] | null }
 class SrcLoc {
@@ -174,7 +177,7 @@ class SrcLoc {
     while (lo < hi) { const m = (lo + hi + 1) >> 1; if (st[m] <= this.off) lo = m; else hi = m - 1; }
     return (this.lc = [lo + info.line, this.off - st[lo] + (lo === 0 ? info.col : 0)]);
   }
-  plain() { return { file: this.file, line: this.line, col: this.col }; }
+  plain() { return { file: this.file, line: this.line, col: this.col, ...(this.info.binding && { binding: this.info.binding }) }; }
 }
 /* Most retained source cells are arguments, not call sites. Store their two
    coordinates in the cell itself; materialize a shareable location only for
@@ -457,7 +460,7 @@ const NAMED_CHARS: { [name: string]: number } = { space: 32, newline: 10, tab: 9
 /* Every pair gets a location relative to the selected text's origin. */
 function reader(src: string, opts?: string | SchemeSourceOrigin | null, foldCase = false) {
   let i = 0;
-  const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col);
+  const info = typeof opts === 'string' ? new SrcInfo(opts, src) : new SrcInfo(opts?.file ?? null, src, opts?.line, opts?.col, opts?.binding);
   function skip() {
     for (;;) {
       while (i < src.length && /\s/.test(src[i])) i++;
@@ -2085,7 +2088,7 @@ class Stepper implements SchemeStepper {
     if (this.mode === 'out') return depth < last.depth;
     const sameCall = TS.liveStack.at(-1) === last.serial;
     if (this.mode === 'over' && (depth > last.depth || (depth === last.depth && (!sameCall || TS.level > last.level)))) return false;
-    return !sameCall || !loc || !last.loc || last.loc.file !== loc.file || last.loc.line !== loc.line || last.loc.col !== loc.col;
+    return !sameCall || !loc || !last.loc || last.loc.binding !== loc.info.binding || last.loc.file !== loc.file || last.loc.line !== loc.line || last.loc.col !== loc.col;
   }
 }
 function createStepper(mode: SchemeStepMode = 'into') { return new Stepper(mode); }

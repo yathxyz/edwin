@@ -140,9 +140,11 @@ export type CallResult =
   | { value: unknown; error?: never; msg?: string; out?: string }
   | { error: Condition; value?: never; msg?: string; out?: string };
 /* ctx of call (§7.4): the client's object with the request's rid added. */
-export interface CallCtx { rid?: string; wait?: unknown; editorFrame?: EditorFrame | null; [k: string]: unknown }
+export interface DebugStopReceipt { rid: string; stop: string }
+export interface CallCtx { rid?: string; wait?: unknown; editorFrame?: EditorFrame | null; debugStop?: DebugStopReceipt; [k: string]: unknown }
 /* Source origins for live editor evaluation (one-based line, zero-based UTF-16 column). */
-export interface SchemeLocation { file: string | null; line: number; col?: number; end?: number }
+type SchemeSourceBinding = { token: number; owner: string };
+export interface SchemeLocation { file: string | null; line: number; col?: number; end?: number; binding?: SchemeSourceBinding }
 export interface SchemeEvaluation { source?: SchemeLocation; step?: boolean; repl?: boolean }
 
 /* A buffer's meta (§7.3), as SBuf.meta() builds it. */
@@ -183,7 +185,7 @@ export interface ImageQueryMsg { t: 'image?'; rid?: string; from: number }
 export type ClientMessage = HelloMsg | PingMsg | PongMsg | OpenMsg | CloseMsg | EditMsg | GuardedEditMsg | SelMsg | SaveMsg | ReviewSaveMsg | ReviewRevertMsg | CallMsg | ImageQueryMsg;
 
 /* Server → client. */
-export interface WelcomeMsg { t: 'welcome'; proto: number; writer: string; resume: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
+export interface WelcomeMsg { t: 'welcome'; proto: number; writer: string; resume: string; sourceOwner?: string; build: string; boot: string; imageEpoch: string; gen: number; caps: Record<string, unknown> }
 export interface BootstrapInitMsg { t: 'bootstrap-init'; userInit: string | null; userInitError?: string }
 export interface BootstrapReadyMsg { t: 'bootstrap-ready'; stubs: [string, string][]; candidates: string[]; notesRoot: string | null }
 export interface ErrorMsg { t: 'error'; code: ErrorCode; msg: string; rid?: string; buf?: string; seq?: number; [k: string]: unknown }
@@ -200,8 +202,8 @@ export interface SelOutMsg { t: 'sel'; buf: string; by: By; ranges: unknown[] }
 export interface EchoMsg { t: 'msg'; text: string; level: string; frame?: number }
 export interface DisplayMsg {
   t: 'display'; buf: string; how: string; point?: number; rid?: string;
-  // Only an owner's display carries an abort receipt.
-  debugger?: 'condition' | 'saved' | 'step' | { rid: string; stop: string };
+  // Only an owner's display carries a stop receipt; step displays omit kind.
+  debugger?: 'condition' | 'saved' | 'step' | (DebugStopReceipt & { kind?: 'condition' | 'saved' });
 }
 export interface ImageMsg { t: 'image'; gen: number; forms: string[] }
 export interface VarMsg { t: 'var'; name: string; value: unknown }
@@ -212,7 +214,7 @@ export interface AskMsg { t: 'ask'; rid: string; kind: string; prompt: string; i
 export interface SchemeOutputMsg { t: 'scheme-output'; rid: string; text: string }
 // The stop field correlates notifications; it is not an abort receipt.
 export interface SchemeStopMsg { t: 'scheme-stop'; rid: string; stopped: boolean; loc: SchemeLocation | null; buf: string; stop: string }
-export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation }
+export interface SchemeSourceMsg { t: 'scheme-source'; loc: SchemeLocation; checked?: true; frame?: number }
 export type ServerMessage = WelcomeMsg | BootstrapInitMsg | BootstrapReadyMsg | ErrorMsg | PingMsg | PongMsg | ResultMsg | OpenedMsg | SnapMsg | ChunkMsg | MetaMsg | MovedMsg | KilledMsg | AckMsg | EditsMsg | SelOutMsg | EchoMsg | DisplayMsg | ImageMsg | VarMsg | NotesMsg | TasksMsg | AskMsg | SchemeOutputMsg | SchemeStopMsg | SchemeSourceMsg;
 /* What Client.send takes: a §7 message, or a module's own (sample.text, …). */
 export type OutMessage = ServerMessage | WireMessage;

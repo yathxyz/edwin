@@ -462,17 +462,17 @@ export class Scheduler {
   }
   isServerCommand(cmd: string): boolean { const f = this.L.fnOrNull(this.S.intern(cmd)); return !!f && f.interactive !== undefined && (f.where === 'server' || f.where === 'both'); }
   /* Run the server command named CMD (a Scheme command declared :where 'server) for CLIENT. */
-  runCommand(client: Client, cmd: string, args: unknown, ctx: CallCtx, buf: string | undefined): Promise<CallResult> {
+  runCommand(client: Client, cmd: string, args: unknown, ctx: CallCtx, buf: string | undefined, native?: ThreadBody): Promise<CallResult> {
     const { L, S } = this;
-    const f = L.fnOrNull(S.intern(cmd));
-    if (!f || !this.isServerCommand(cmd)) throw new ProtoError('bad_request', `unknown command ${cmd}`);
+    const f = native ? null : L.fnOrNull(S.intern(cmd));
+    if (!native && (!f || !this.isServerCommand(cmd))) throw new ProtoError('bad_request', `unknown command ${cmd}`);
     const debugUI = cmd.startsWith('debugger-') || cmd.startsWith('inspector-');
     const self = this;
     const outParts: string[] = [];
     const port = S.makeOutputPort((s: string) => outParts.push(s), 'call');
     const sargs = (Array.isArray(args) ? args : []).map(a => jsonToScheme(S, a));
     const t = this.spawn(function* (thread) {
-      if (client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
+      if (!native && client.kind === 'frame' && self.Ed.symProp(cmd, 'server-row-target')) {
         const sb = buf && self.server.buffers.byId.get(buf);
         if (!sb || sb.ed !== thread.ts.data!.current || sb.ver !== ctx.ver || sb.hold?.ops.length || !Number.isInteger(ctx.point))
           throw new S.SchemeError('user-error', 'The listing changed or is not current; select the row again', []);
@@ -481,18 +481,22 @@ export class Scheduler {
       self.applyCtx(thread, ctx);
       const undo = S.bindDyn(S.currentOutputPort, port);
       try {
-        if (!sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
+        if (native) return yield* native(thread);
+        if (f && !sargs.length && f.interactive !== undefined && f.interactive !== '') return yield* self.callInteractivelyG(f);
         return yield* S.applyG(f, sargs);
       } finally { undo(); }
     }, { kind: 'command', client, frame: ctx.editorFrame, rid: ctx.rid, name: cmd, by: this.byFor(client), deadlineMs: this.deadlineFor(client), buffer: this.bufferFor(buf),
       requestBuffer: buf, debugOnError: debugUI ? false : undefined });
     this.holdCurrent(t);
     return t.done.then(v => {
-      const r: CallResult = { value: debugUI ? S.writePreview(v) : S.write(v) };
+      const r: CallResult = native ? v : { value: debugUI ? S.writePreview(v) : S.write(v) };
       const out = outParts.join(''); if (out) r.out = out;
-      const msg = t.ts.data!.echo; if (msg) r.msg = msg;
+      const msg = t.ts.data!.echo; if (msg && r.msg === undefined) r.msg = msg;
       return r;
-    }, e => this.errorResult(e, t, outParts, t.ts.data!.echo, client));
+    }, e => {
+      if (native && e instanceof ProtoError) throw e;
+      return this.errorResult(e, t, outParts, t.ts.data!.echo, client);
+    });
   }
   /* A thread's current buffer is held from the moment it is made current (R4.41). */
   holdCurrent(t: Thread): void {
