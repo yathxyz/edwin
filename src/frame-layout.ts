@@ -337,6 +337,7 @@ function apply(args: SchemeValue[]) {
   if (removed.length) Ed.tabs.finishRemoval(f, removed, closeIndex, replacing);
   Ed.invalidateInputTarget();
   if (E.frame) Ed.frameEvent('point', E.frame, next.sel.buffer);
+  Ed.notifySelectedBufferChange(f);
   Ed.scheduleRender(); Ed.notifyLayoutChange();
   return false;
 }

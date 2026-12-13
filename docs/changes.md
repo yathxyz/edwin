@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pages embedding Edwin can observe a frame's selected buffer immediately
+  and read the daemon process list without opening a buffer. A private page
+  can opt into checked browser-file saves without enabling draft recovery.
+  See the [embedding interface](embed.md#embedding-the-full-browser-runtime).
+
 ## 0.12.0
 
 - `M-x project-find-regexp-editable` opens editable search results for local

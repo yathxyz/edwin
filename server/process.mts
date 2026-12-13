@@ -352,6 +352,8 @@ export async function install(server: Server): Promise<void> {
   const { L, Ed } = server, S = L.S, E = Ed.E;
   const P = new Processes(server);
   server.processes = P;
+  // Use the same inventory as list-processes without touching its special buffer.
+  server.defineCommand('process-report', () => ({ value: { text: P.render() } }));
   const hub = server.hub;
   hub.on('pty.out', m => P.onOut(m));
   hub.on('pty.exit', m => P.onExit(m as unknown as PtyExitMsg));

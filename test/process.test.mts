@@ -65,6 +65,50 @@ test('hub pipe decoder separates split UTF-8 streams; fails closed on incomplete
   await assert.rejects(excess.done.promise, /capture limit/);
 });
 
+test('process-report is a daemon call for the list-processes inventory without buffer effects', async t => {
+  const c = new EditClient(dir.cfg.socket);
+  await c.connect();
+  t.after(() => c.close());
+  const denied = await c.call('process-report');
+  assert.equal(denied.t, 'error');
+  assert.equal(denied.code, 'bad_request');
+  assert.equal(denied.msg, 'hello comes first');
+  assert.equal((await c.hello()).t, 'welcome');
+  await hubUp(c);
+
+  const earlierSid = 'ed-earlier-process-report';
+  const earlier = hub.addPty(earlierSid, { argv: ['/bin/bash', '-c', 'earlier command'] });
+  const id = 'name:*Process List*';
+  try {
+    const sid = JSON.parse(await value(c, '(process-sid (make-process :name "lister" :command "cat"))'));
+    const before = resultValue(await c.call('buffer-list'));
+    const report = await c.call('process-report');
+    assert.equal(report.t, 'result');
+    assert.equal(await value(c, '(get-buffer "*Process List*")'), '#f');
+    assert.deepEqual(resultValue(await c.call('buffer-list')), before);
+
+    assert.equal(resultValue(await c.call('list-processes')), JSON.stringify(id));
+    const o = await c.open(id);
+    assert.equal(o.error, null);
+    assert.deepEqual(report, { t: 'result', rid: report.rid, value: { text: o.text } });
+    assert.match(o.text!, /^Process +PID +Status +Buffer +Shell +Session +Command\n/);
+    assert.match(o.text!, new RegExp(`^lister +\\d+ +run +\\(none\\) +bash +${sid} +cat$`, 'm'));
+    assert.match(o.text!, new RegExp(`^\\(earlier run\\) +\\d+ +run +\\(none\\) +bash +${earlierSid} +-c earlier command$`, 'm'));
+    assert.equal(o.meta?.readOnly, 'server special buffer');
+
+    const observer = await client({ kind: 'frame' });
+    t.after(() => observer.close());
+    const shared = resultValue(await c.call('buffer-list'));
+    assert.deepEqual(resultValue(await observer.call('process-report')), { text: o.text });
+    assert.deepEqual(resultValue(await c.call('buffer-list')), shared, 'no change to the shared buffer or its subscribers');
+  } finally {
+    hub.sessions.delete(earlierSid);
+    hub.gone(earlierSid, earlier.summary.createdAt);
+    await value(c, '(let ((p (get-process "lister"))) (when p (delete-process p)))');
+    await c.call('kill-buffer', [id]);
+  }
+});
+
 test('R4.43 make-process spawns through the hub: bash -c, the ed- sid, 120x40, output in the buffer, the sentinel', async () => {
   const c = await client(); await hubUp(c);
   assert.equal(await value(c, "(define events '()) (define p (make-process :name \"hello\" :command \"echo hi\" :buffer \"*hello*\" :sentinel (lambda (p ev) (set! events (cons ev events))))) (process-name p)"), '"hello"');
@@ -217,8 +261,11 @@ test('a hub pipe and its job are private to the calling future', {
       (member ${JSON.stringify(sid)} (map process-sid (process-list)))
       (null? (filter (lambda (j) (not (memq j jobs-before-pipe))) (background-jobs))))`), '(#f #f #t)');
     await value(observer, '(%process-list-refresh)');
-    const rows = await value(observer, '(with-current-buffer "*Process List*" (buffer-string))');
+    const list = await observer.open('name:*Process List*');
+    assert.equal(list.error, null);
+    const rows = list.text!;
     assert.ok(!rows.includes(sid), 'not even an earlier-run row exposes the private session');
+    assert.deepEqual(resultValue(await observer.call('process-report')), { text: rows });
     assert.equal(await value(observer, `(let ((p (make-process :name "process-run-async" :command "true")))
       (let ((public (eq? p (get-process "process-run-async")))) (delete-process p) public))`), '#t');
     fs.writeFileSync(gate, '');
@@ -411,21 +458,6 @@ test('R4.43 a refused spawn is process-error with the hub\'s message; make-proce
   assert.equal((await c.form('(make-process :name "x")')).error.condition, 'error');
   assert.equal((await c.form('(make-process :name "x" :command "true" :env (quote (("A" . "1") "junk")))')).error.condition, 'wrong-type-argument');
   assert.equal(await value(c, '(length (process-list))') > '0', true);
-  c.close();
-});
-
-test('M-x list-processes renders *Process List* with every process (R9.22)', async () => {
-  const c = await client(); await hubUp(c);
-  assert.equal(await value(c, '(define pl (make-process :name "lister" :command "sleep 30")) (process-live-p pl)'), '#t');
-  const r = await c.call('list-processes');
-  assert.equal(r.value, '"name:*Process List*"');
-  const o = await c.open('name:*Process List*');
-  assert.equal(o.error, null);
-  assert.match(o.text!, /^Process +PID +Status +Buffer +Shell +Session +Command\n/);
-  const sid = JSON.parse(await value(c, '(process-sid pl)'));
-  const row = o.text!.split('\n').find(l => l.startsWith('lister'));
-  assert.ok(row, 'the process is listed'); assert.match(row, /run/); assert.ok(row.includes(sid)); assert.ok(row.includes('sleep 30'));
-  assert.equal(o.meta && o.meta.readOnly, 'server special buffer');
   c.close();
 });
 

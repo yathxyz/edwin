@@ -45,6 +45,7 @@ function revision(b: EdBuffer) {
 interface Issue {
   def: SchemeValue; operation: EdLifecycleOp; origin: EdBuffer; prefix: boolean; reading: boolean; path?: string;
   at(): void; binding(): void; content(): void; ownerContent?: () => void;
+  checkPrivateBrowserSave?: () => void;
   outstanding?: Set<() => void>;
 }
 const callers = new WeakMap<SchemeThreadState, Issue>();
@@ -65,12 +66,19 @@ Ed.beginLifecycleCommand = (def, nested, detached = false) => {
   const origin = E.current;
   // The display facade can outlive a reloaded owner, including a byte-identical reload.
   const owner = origin.excerpt?.source;
+  const host = Ed.host;
+  const checkPrivateBrowserSave = !reuse && host.kind === 'browser' && host.private && host.allowPrivateBrowserWrites === true &&
+    (def === op('save-buffer') || def === op('write-file')) ? () => {
+      if (Ed.host !== host || !host.private || host.allowPrivateBrowserWrites !== true)
+        fail('Private browser save permission changed; save again');
+    } : undefined;
   const issue: Issue = reuse ? prior : { def, operation, origin, prefix: E.prefixArg != null, reading: true,
-    at: surface(), binding: identity(origin), content: revision(origin),
+    at: surface(), binding: identity(origin), content: revision(origin), checkPrivateBrowserSave,
     ownerContent: owner && revision(owner) || undefined };
   if (!reuse && !detached) issues.set(f, issue);
   const check = () => {
     issue.at(); issue.binding();
+    issue.checkPrivateBrowserSave?.();
     if (issue.origin !== E.current) fail('Lifecycle command cancelled: its issuing buffer changed');
     if (operation === 'save') {
       if (origin.excerpt) Ed.checkExcerptSave(origin);
@@ -212,10 +220,12 @@ primitive('buffer-lifecycle-prepare', 'BUFFER OP OPTIONS', 'Prepare one operatio
   const checkOwner = () => {
     if (released) return fail(`${label}: lifecycle request retired or cancelled`);
     at(); binding();
+    issue?.checkPrivateBrowserSave?.();
   };
   const checkBinding = () => { Ed.checkSaveContext(); checkOwner(); };
   const ctx: EdLifecycleContext = { interactive: !!issue, origin: issue?.origin ?? E.current, command: issue && L.cmdName(issue.def),
     selectedPath: issue?.path, prefix: issue?.prefix ?? false, checkBinding, check() { checkBinding(); content(); },
+    checkPrivateBrowserSave: issue?.checkPrivateBrowserSave,
     checkTransaction: kind === 'grep-edit' ? () => { checkOwner(); content(); } : undefined,
     review: Ed.hooks.captureLifecycleReview?.(),
     forBuffer(target) {

@@ -29,6 +29,8 @@ interface EdApi {
     allFit(token: SchemeValue, tabs: SchemeValue[][]): boolean;
   };
   notifyLayoutChange(): void;
+  /** Publish the selected buffer after a layout or tab change has been installed. */
+  notifySelectedBufferChange(frame: EdFrameState): void;
   requireWindow(w: EdWindow): void;
   openLocalFile(name: string, display: boolean, read: (file: string) => EdDecodedFile | string | null): EdBuffer | null;
   openLocalFile(name: string, display: boolean, read?: undefined, background?: boolean, coding?: EdFileCoding): EdBuffer | Promise<EdBuffer> | null;

@@ -145,6 +145,7 @@ function activate(f: EdFrameState, index: number) {
     if (E.frame) Ed.frameEvent('point', E.frame, b);
   }
   Ed.layouts?.changed();
+  Ed.notifySelectedBufferChange(f);
   Ed.scheduleRender();
 }
 function select(index: number, f = frame()) {

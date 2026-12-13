@@ -892,7 +892,10 @@ const FS = () => rendering || E.frame || E.implicit;
 for (const [k, f] of [['root', 'wroot'], ['sel', 'sel'], ['winHistory', 'winHistory'], ['winFuture', 'winFuture'], ['mini', 'mini'], ['minibuf', 'minibuf'],
   ['miniFlash', 'miniFlash'], ['echo', 'echo'], ['prompt', 'prompt'], ['focused', 'focused'], ['restoreScroll', 'restoreScroll'], ['recenter', 'recenter']] as [string, keyof EdFrameState][])
   Object.defineProperty(E, k, { get() { return FS()[f]; }, set(v) { (FS() as Record<keyof EdFrameState, unknown>)[f] = v; }, enumerable: true, configurable: true });
-Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; }, set(b) { if (E.sel) E.sel.buffer = b; } });
+Object.defineProperty(E, 'win', { get() { return E.sel ? E.sel.buffer : null; }, set(b) {
+  const w = E.sel;
+  if (w) { w.buffer = b; notifySelectedBufferChange(w); }
+} });
 function leaves(node: EdWindowNode | null, out?: EdWindow[]): EdWindow[] { out = out || []; if (!node) return out; if (node instanceof Window) out.push(node); else for (const c of (node as EdSplit).children) leaves(c, out); return out; }
 function windowList() { return leaves(E.root); }
 /* Live and reopenable windows must follow buffer edits and kills, even when not on screen. */
@@ -984,6 +987,7 @@ function selectWindow(w: EdWindow | null | undefined, keepPoint?: boolean) {
   if (!keepPoint && w.buffer) w.buffer.pt = Math.min(w.pt, w.buffer.rope.length);
   globalThis.EdCursors?.activate(w);
   E.current = E.mini ? E.minibuf : w.buffer; E.restoreScroll = true;
+  notifySelectedBufferChange();
 }
 function requireDisplayBuffer(b: EdBuffer) {
   if (inlineFacades.has(b) || fenceReaders.has(b)) signal('user-error', 'Use markdown-edit-code-body to display a fence');
@@ -1017,6 +1021,7 @@ function setWindowBuffer(b: EdBuffer, w?: EdWindow | null) {
       if (history.length > 20) history.pop();
     }
   }
+  notifySelectedBufferChange(w);
   hooks.prepareBuffer?.(b);
 }
 function otherBuffer() {
@@ -1284,6 +1289,7 @@ function deleteFrame(f: EdFrame) {
   const i = E.frames.indexOf(f); if (i < 0) return false;
   E.frames.splice(i, 1);
   liveFrames.delete(f);
+  dropSelectedBufferObservers(f);
   for (const tab of f.tabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
   for (const { tab } of f.closedTabs) for (const w of leaves(tab.wroot)) discardWindowState(w);
   const windows = f.el('windows');
@@ -1323,6 +1329,65 @@ function frameEvent(type: string, frame: EdFrame | null, buffer?: EdBuffer | nul
   if (!frameListeners.length) return;
   const ev = { type, frame, buffer: buffer || (frame && frame.sel ? frame.sel.buffer : null) };
   for (const fn of frameListeners.slice()) { try { fn(ev); } catch (e) { console.error(e); } }
+}
+
+/* Index only subscribed frames and their selected windows. A window may be rebound
+   outside its frame's command context (for example, when a buffer is killed). */
+interface SelectedBufferObservers {
+  frame: EdFrame | null;
+  window: EdWindow | null;
+  buffer: EdBuffer | null;
+  revision: number;
+  listeners: Map<object, { added: number; changed: () => void }>;
+}
+let selectedBufferObservers: Map<EdFrameState | EdWindow, SelectedBufferObservers> | undefined;
+function onSelectedBufferChange(frame: EdFrame, changed: () => void) {
+  if (!frameLive(frame)) signal('wrong-type-argument', 'not a live frame', frame);
+  const observers = selectedBufferObservers ??= new Map();
+  let state = observers.get(frame);
+  if (!state) {
+    const window = frame.sel;
+    state = { frame, window, buffer: frame.buffer, revision: 0, listeners: new Map() };
+    observers.set(frame, state);
+    if (window) observers.set(window, state);
+  }
+  const { listeners } = state, id = {};
+  listeners.set(id, { added: state.revision, changed });
+  return () => { if (listeners.delete(id) && !listeners.size) dropSelectedBufferObservers(state.frame!); };
+}
+function dropSelectedBufferObservers(frame: EdFrame) {
+  const observers = selectedBufferObservers;
+  if (!observers) return;
+  const state = observers.get(frame);
+  if (!state) return;
+  observers.delete(frame);
+  if (state.window) observers.delete(state.window);
+  if (!observers.size) selectedBufferObservers = undefined;
+  // An old unsubscribe function may outlive this registration.
+  state.frame = state.window = state.buffer = null;
+  state.listeners.clear();
+}
+function notifySelectedBufferChange(target?: EdFrameState | EdWindow) {
+  const observers = selectedBufferObservers;
+  if (!observers) return;
+  const state = observers.get(target ?? FS());
+  if (!state) return;
+  const w = state.frame!.sel;
+  if (w !== state.window) {
+    if (state.window) observers.delete(state.window);
+    if (w) observers.set(w, state);
+    state.window = w;
+  }
+  const b = w?.buffer ?? null;
+  if (b === state.buffer) return;
+  state.buffer = b;
+  const revision = ++state.revision;
+  for (const { added, changed } of state.listeners.values()) {
+    // A listener added during dispatch starts at the next change. A nested change
+    // dispatches immediately; remaining listeners must not see a stale notification.
+    if (added === revision || state.revision !== revision) break;
+    try { changed(); } catch (e) { console.error(e); }
+  }
 }
 /* A part of the frame being drawn or selected, or null with no frame. */
 const $ = (name: string) => { const f = FS(); return f instanceof Frame ? f.el(name) : null; };
@@ -9069,6 +9134,7 @@ globalThis.Ed = {
   trackBufferRow: (b, win, start, end) => (b as Buffer).trackRow(win, start, end),
   isolateYanks, yankState,
   E, hooks, host, Frame, FrameState, makeFrame, frameLive, selectFrame, deleteFrame, onFrameEvent, frameEvent, frameScale, withFrame, allWindows, allMinibufs, renderFrame, rectAt, scheduleRender, FRAME_CSS,
+  onSelectedBufferChange, notifySelectedBufferChange,
   scheduleJobRender,
   Marker, shiftMarkers, editText, applyOps, applyWorkspaceOps, checkedVisitInstallation, applyLineDiff, diffLines: globalThis.Rope.diffLines, withOrigin, runHookSafely, removeHookEverywhere,
   checkSequencedOps, installSequencedOps, notifySequencedOps,

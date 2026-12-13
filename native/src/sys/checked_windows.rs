@@ -551,6 +551,15 @@ pub(super) fn metadata(file: &File) -> io::Result<Meta> {
 
 pub(super) fn prepare_stage(_file: &File, _original: &Meta, _for_export: bool) -> io::Result<()> { Ok(()) }
 
+// A metadata-only handle does not participate in data sharing. Request read access
+// and omit FILE_SHARE_WRITE: neither a writer nor a writable mapping may overlap
+// the checked rename. Share DELETE so the handle-relative rename itself can proceed.
+pub(super) fn pin_rename_bytes(file: &File) -> io::Result<File> {
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0) };
+    if handle == INVALID_HANDLE_VALUE { return Err(Error::last_os_error()) }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 pub(super) fn finish_write(file: File) -> io::Result<File> {
     // A write handle can defer publication of mtime until close. Reopen *by handle* to keep the
     // same file alive across closing it, then take the receipt from that metadata-only handle.

@@ -731,10 +731,12 @@ test('owner init runs in edwind and its frames, with model settings guarded and 
   /* The owner's init.scm runs in edwind and in each frame, but only edwind passes the models guard. */
   fs.writeFileSync(path.join(guarded.dirs.config, 'init.scm'),
     `(when (featurep 'models) (define init-models-side #t))
+(define initial-page-title (and (bound? 'page-title) (page-title)))
 (define init-tail #t)
 (set! initial-major-mode 'scheme-interaction-mode)
 (set! initial-scratch-message "(+ 20 22)")\n`);
   const { Ed, L } = freshFrame();
+  Ed.hooks.beforeUserInit = () => L.CMD('page-title', '', '', 'Read the embedding page title.', () => 'My page');
   const daemon = await startEdwind(guarded);
   const s = new EditClient(guarded.cfg.socket);
   try {
@@ -745,6 +747,9 @@ test('owner init runs in edwind and its frames, with model settings guarded and 
     assert.equal(L.truthy(L.evalText("(featurep 'models)")), false);
     assert.equal(L.truthy(L.evalText('init-tail')), true);
     assert.equal(L.truthy(L.evalText("(bound? 'init-models-side)")), false);
+    assert.ok(L.isCommand(L.intern('page-title')));
+    assert.equal(L.evalText('initial-page-title'), 'My page');
+    assert.equal((await s.form("(list (bound? 'page-title) initial-page-title)")).value, '(#f #f)');
     assert.doesNotMatch(L.evalText('(with-current-buffer "*Messages*" (buffer-string))'), /init\.scm/);
     assert.equal((await s.form("(list (featurep 'models) init-models-side init-tail)")).value, '(#t #t #t)');
     assert.equal(Ed.E.current.name, '*scratch*');

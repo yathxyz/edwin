@@ -37,6 +37,7 @@ for (const store of ['IndexedDB', 'OPFS']) test(`checked ${store} receipts rejec
 for (const mode of ['direct', 'gen'] as const) test(`a saved-store filename is not a browser file grant (${mode})`, async () => {
   const { Ed, EdHost, L } = freshFrame(mode);
   Ed.boot({ host: EdHost }); await Ed.whenIdle();
+  Object.assign(EdHost, { private: true, allowPrivateBrowserWrites: true });
   let probes = 0;
   Ed.host.asyncFiles = { resolve: (p: string) => p, inspectLifecycle() { probes++; throw new Error('probed device by name'); } };
   const b = Ed.getBufferCreate('legacy local draft'); b.file = '/device/fixture/name'; b.text = 'private text';
@@ -152,12 +153,27 @@ test('private frames, unbound names and device receipts never obtain a picker wr
     const picked = await files.pick('file');
     EdHost.private = true;
     const forbidden = await refused(files.inspectLifecycle(picked, false, ctx)); EdHost.private = false;
+    Object.assign(EdHost, { kind: 'browser', private: true, allowPrivateBrowserWrites: true });
+    await files.mkdir('/browser/work');
+    const privateSave = { ...ctx, checkPrivateBrowserSave() {} };
+    const close = await refused(files.inspectLifecycle(path, false, ctx));
+    const privateRevert = await refused(files.inspectLifecycle(path, true, privateSave));
+    const privateDevice = await refused(files.inspectLifecycle(picked, false, privateSave));
+    const receipt = await files.inspectLifecycle(path, false, privateSave);
+    EdHost.allowPrivateBrowserWrites = false;
+    const revoked = await refused(receipt.write(overwrite, ctx.check));
+    const untouched = await files.read(path);
+    EdHost.private = false;
     const guessed = await refused(files.inspectLifecycle('picked', false, ctx));
     const save = await refused(files.inspectLifecycle(picked, false, ctx));
     const revert = await refused(files.inspectLifecycle(picked, true, ctx));
-    return [forbidden, guessed, save, revert, requests, (await handle.getFile()).size];
+    return { forbidden, guessed, save, revert, requests, deviceBytes: (await handle.getFile()).size,
+      close, privateRevert, privateDevice, revoked, untouched };
   })()`);
-  assert.match(result[0], /host|permission/i); assert.match(result[1], /resolved/i);
-  assert.match(result[2], /device picker cannot verify.*save/i); assert.match(result[3], /device picker cannot verify.*revert/i);
-  assert.deepEqual(result.slice(4), [0, 0]);
+  for (const reason of [result.forbidden, result.close, result.privateRevert, result.privateDevice, result.revoked])
+    assert.match(reason, /host|permission/i);
+  assert.match(result.guessed, /resolved/i);
+  assert.match(result.save, /device picker cannot verify.*save/i);
+  assert.match(result.revert, /device picker cannot verify.*revert/i);
+  assert.deepEqual([result.requests, result.deviceBytes, result.untouched], [0, 0, null]);
 });

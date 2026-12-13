@@ -1063,11 +1063,16 @@ async function pick(kind: Kind) {
   });
 }
 
-async function inspectLifecycle(path: string, read: boolean, ctx: Pick<EdLifecycleContext, 'check' | 'checkBinding'>): Promise<EdBrowserLifecycleReceipt> {
+async function inspectLifecycle(path: string, read: boolean,
+  ctx: Pick<EdLifecycleContext, 'check' | 'checkBinding' | 'checkPrivateBrowserSave'>): Promise<EdBrowserLifecycleReceipt> {
   const host = globalThis.EdHost;
+  const privateSession = host.private, privateSave = ctx.checkPrivateBrowserSave;
   const checkHost = () => {
-    if (host !== globalThis.EdHost || host.asyncFiles !== files || host.private ||
-        globalThis.Ed?.host && globalThis.Ed.host !== host) throw new Error('Browser file host or permission changed');
+    if (host !== globalThis.EdHost || host.asyncFiles !== files || host.private !== privateSession ||
+        globalThis.Ed?.host && globalThis.Ed.host !== host ||
+        privateSession && (host.kind !== 'browser' || host.allowPrivateBrowserWrites !== true || !privateSave || read || !beneath(path, BROWSER)))
+      throw new Error('Browser file host or permission changed');
+    if (privateSession) privateSave?.();
   };
   checkHost(); ctx.check();
   if ((!beneath(path, BROWSER) && !beneath(path, DEVICE)) || resolve(path) !== path) throw new Error('Expected a resolved Browser or Device file, not a name');
