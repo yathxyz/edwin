@@ -40,7 +40,7 @@ type SyncImageMsg = { t: 'image'; gen: number; forms: string[] };
 type SyncVarMsg = { t: 'var'; name: string; value: unknown };
 type SyncAskMsg = { t: 'ask'; rid: string; kind: string; prompt: string; init?: unknown; table?: unknown; preview?: unknown };
 type SyncSchemeOutputMsg = { t: 'scheme-output'; rid: string; text: string };
-type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean };
+type SyncSchemeStopMsg = { t: 'scheme-stop'; rid: string; loc: EdSchemeLocation | null; buf: string; stopped: boolean; stop?: string };
 type SyncSchemeSourceMsg = { t: 'scheme-source'; loc: EdSchemeLocation };
 type SyncInlineMsg = { t: 'ai.inline'; phase: 'open'; ticket: string; buf: string; point: number; ver: number; rid: string | null }
   | { t: 'ai.inline'; phase: 'item'; ticket: string; id: string; text: string; final: boolean }
@@ -151,7 +151,7 @@ type SyncClient = {
   buffers: Map<string, SyncBuffer>;
   calls: Map<string, SyncCall>;
   liveRid: string | null;
-  stopped: { rid: string; buf: string } | null;
+  stopped: { rid: string; buf: string; stop?: string } | null;
   listeners: Map<string, SyncListener[]>;
   ridN: number;
   backoff: number;
@@ -518,7 +518,7 @@ function closeBuffer(id: string | SyncBuffer) {
   const stop = sync.stopped;
   if (stop?.buf === b.id) {
     clearSchemeStop(stop.rid);
-    void call({ cmd: 'scheme-abort-stop', args: [stop.rid, stop.buf], buf: null, ctx: {} });
+    if (stop.stop) void call({ cmd: 'scheme-abort-stop', args: [stop.rid, stop.buf, stop.stop], buf: null, ctx: {} });
   }
   finishQueuedEdits(b, false);
   send({ t: 'close', buf: b.id });
@@ -2098,10 +2098,11 @@ function clearSchemeStop(rid: string) {
   sync.stopped = null;
   globalThis.EdSchemeDev?.highlight(null);
 }
-function onSchemeStop({ rid, loc, buf, stopped }: SyncSchemeStopMsg) {
-  if (sync.liveRid !== rid) return;
-  if (!stopped) { clearSchemeStop(rid); return; }
-  sync.stopped = { rid, buf };
+function onSchemeStop({ rid, loc, buf, stopped, stop }: SyncSchemeStopMsg) {
+  if (sync.liveRid !== rid || (stop !== undefined && (typeof stop !== 'string' || !stop))) return;
+  // An older daemon can still show the pause, but its view id alone cannot authorize an abort.
+  if (!stopped) { if (sync.stopped?.stop === stop) clearSchemeStop(rid); return; }
+  sync.stopped = { rid, buf, stop };
   globalThis.EdSchemeDev?.highlight(loc);
 }
 function showLiveResult(cmd: string, rid: string) {

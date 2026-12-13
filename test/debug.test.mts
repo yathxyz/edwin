@@ -283,7 +283,7 @@ test('simultaneous frame stops, saved errors, and kill commands retain exact vie
     assert.equal((await a.call('debugger-eval', [0, '(set! x 9)', bt])).code, 'bad_request');
     assert.equal((await a.call('debugger-abort', [bt])).code, 'bad_request');
     assert.equal((await a.call('kill-buffer', [bv.buf])).code, 'no_buffer');
-    assert.equal((await a.call('scheme-abort-stop', [br, bv.buf])).value, false);
+    assert.equal((await a.call('scheme-abort-stop', [br, bv.buf, bv.stop])).value, false);
     assert.equal((await a.request({ t: 'call', form: '0', evaluation: {} })).code, 'bad_request', 'the daemon rejects overlapping live calls');
 
     const errorBuf = (await a.call('scheme-debug-error', [saved.rid])).value.buf;
@@ -293,10 +293,11 @@ test('simultaneous frame stops, saved errors, and kill commands retain exact vie
     assert.equal((await a.call('debugger-abort-command', [], {}, errorBuf)).error, undefined);
     assert.equal((await a.call('debugger-state')).value.current, at, 'dismissing the saved error only closes that view');
 
-    assert.equal((await a.call('scheme-abort-stop', [ar, av.buf])).value, true);
+    assert.equal((await a.call('scheme-abort-stop', [ar, av.buf, av.stop])).value, true);
     assert.equal((await result(a, ar)).error.condition, 'aborted');
     const cleared = await a.next(m => m.t === 'scheme-stop' && m.rid === ar && m.stopped === false);
     assert.equal(cleared.buf, av.buf);
+    assert.equal(cleared.stop, av.stop);
     assert.equal((await a.open(av.buf)).error?.code, 'no_buffer');
     assert.equal((await b.call('debugger-eval', [0, '(begin (set! x 22) x)'], {}, bv.buf)).value, '22');
     assert.equal((await b.call('debugger-continue-command', [], {}, bv.buf)).error, undefined);
@@ -305,10 +306,51 @@ test('simultaneous frame stops, saved errors, and kill commands retain exact vie
     a.send({ t: 'call', rid: ar, form: '(begin (break) 3)', evaluation: {} });
     const later = await stopped(a, ar);
     assert.notEqual(later.buf, av.buf);
-    assert.equal((await a.call('scheme-abort-stop', [ar, av.buf])).value, false, 'a stale view cannot abort a reused rid');
+    assert.equal((await a.call('scheme-abort-stop', [ar, av.buf, av.stop])).value, false, 'a stale view cannot abort a reused rid');
     assert.equal((await a.call('debugger-continue-command', [], {}, later.buf)).error, undefined);
     assert.equal((await result(a, ar)).value, '3');
   } finally { a.close(); b.close(); op.close(); }
+});
+
+test('abort-stop receipts authorize only one pause, even when the next pause renders identically', async () => {
+  const f = await client({ kind: 'frame' }), op = await client();
+  try {
+    await value(f, '(define repeated-stop-counter 0)');
+    const rid = f.newRid();
+    f.send({ t: 'call', rid, form: `(let loop ()
+      (break)
+      (set! repeated-stop-counter (+ repeated-stop-counter 1))
+      (if (< repeated-stop-counter 3) (loop) repeated-stop-counter))`, evaluation: {} });
+
+    // Both later trips through the loop enter via the same call site.
+    const first = await stopped(f, rid);
+    assert.equal((await f.call('debugger-continue', [], {}, first.buf)).value, true);
+    const second = await stopped(f, rid);
+    const previous = await f.open(second.buf);
+    assert.match(previous.text!, /Debugger stopped: break/);
+    assert.equal((await f.call('debugger-continue', [], {}, second.buf)).value, true);
+    const third = await stopped(f, rid);
+    assert.equal(third.buf, second.buf);
+    assert.deepEqual(third.loc, second.loc);
+    assert.equal((await f.open(third.buf)).text, previous.text);
+    assert.match(third.stop, /^[0-9a-f]{32}$/);
+    assert.notEqual(third.stop, second.stop);
+
+    const abort = (args: unknown[]) => f.call('scheme-abort-stop', args);
+    const exact = [rid, third.buf, third.stop];
+    const forged = (third.stop[0] === '0' ? '1' : '0') + third.stop.slice(1);
+    assert.equal((await abort(exact.slice(0, 2))).value, false, 'no receipt means no authority');
+    assert.equal((await abort([rid, third.buf, forged])).value, false);
+    assert.equal((await abort(['wrong-request', third.buf, third.stop])).value, false);
+    assert.equal((await abort([rid, 'name:*Backtrace 0*', third.stop])).value, false);
+    assert.equal((await abort([rid, third.buf, second.stop])).value, false, 'prior stop on the same request and view');
+    assert.equal((await op.call('scheme-abort-stop', exact)).value, false, 'even an operator cannot replay the frame’s receipt');
+    const [claimed, replayed] = await Promise.all([abort(exact), abort(exact)]);
+    assert.equal(claimed.value, true);
+    assert.equal(replayed.value, false, 'two requests cannot claim one pause');
+    assert.equal((await result(f, rid)).error.condition, 'aborted');
+    assert.equal((await abort(exact)).value, false, 'a consumed receipt cannot be replayed');
+  } finally { f.close(); op.close(); }
 });
 
 test('daemon interrupt and debugger abort unwind once without stepping into cleanup', async () => {
@@ -320,11 +362,12 @@ test('daemon interrupt and debugger abort unwind once without stepping into clea
       const rid = f.newRid();
       f.send({ t: 'call', rid, form: '(dynamic-wind (lambda () #f) (lambda () (break)) (lambda () (break) (read-from-minibuffer "Cleanup: ") (set! daemon-cleaned #t)))', evaluation: {} });
       const view = await stopped(f, rid);
-      if (how === 'aborted') assert.equal((await f.call('scheme-abort-stop', [rid, view.buf])).value, true);
+      if (how === 'aborted') assert.equal((await f.call('scheme-abort-stop', [rid, view.buf, view.stop])).value, true);
       else f.send({ t: 'interrupt', rid });
       const event = await f.next(m => m.rid === rid && (m.t === 'ask' || m.t === 'result' || m.t === 'scheme-stop' && m.stopped));
       assert.equal(event.t, 'ask', 'cleanup reached its blocking point without another stop');
       assert.equal(event.prompt, 'Cleanup: ');
+      assert.equal((await f.call('scheme-abort-stop', [rid, view.buf, view.stop])).value, false, 'the receipt cannot interrupt unwinding');
       f.send({ t: 'interrupt', rid });
       f.send(how === 'quit' ? { t: 'answer', rid, quit: true } : { t: 'answer', rid, value: 'finish cleanup' });
       assert.equal((await result(f, rid)).error.condition, how);

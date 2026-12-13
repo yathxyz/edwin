@@ -5,6 +5,8 @@
 - The Scheme REPL's commands, prompt, history navigation and source-result
   presentation are now defined in Scheme. `C-g` and `C-c C-c` still interrupt
   the independently scheduled evaluation.
+- Closing an attached debugger view no longer aborts a later pause of the same
+  evaluation if its close request arrives late.
 
 ## 0.12.2
 

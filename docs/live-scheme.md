@@ -144,6 +144,10 @@ inspects a local. The source pane highlights the current expression when its buf
 A backtrace saved after an evaluation error is a snapshot; there is no running frame to continue.
 Each attached frame has its own live backtrace. Killing that buffer aborts the stopped evaluation;
 a saved error backtrace can be killed without affecting a live job.
+In an attached live evaluation, stepping can reuse the same backtrace buffer.
+Closing it sends the receipt for the pause the frame observed. A delayed close
+from an earlier pause does not abort the current one. Both frame and daemon
+must support receipts for close-to-abort; on mixed versions use `q` to abort.
 
 Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
 with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /

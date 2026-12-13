@@ -1288,8 +1288,8 @@ test('R4.29 ask reaches the minibuffer of the frame and the answer goes back; C-
   c.close();
 });
 
-async function attachScheme(t: TestContext) {
-  const { Ed: ed, L: l, EdSchemeDev: dev } = freshFrame();
+async function attachScheme(t: TestContext, mode: 'direct' | 'gen' = 'direct') {
+  const { Ed: ed, L: l, EdSchemeDev: dev } = freshFrame(mode);
   const sent: Msg[] = [], received: Msg[] = [];
   const dial = transport(dir.cfg.socket);
   const replica = await ed.bootServed({ transport: () => {
@@ -1406,8 +1406,8 @@ test('disconnecting an attached frame dismisses an owned character prompt', { ti
   await until(() => a.state.prompt === null, 'character prompt closed without a key');
 });
 
-async function stopAttachedScheme(t: TestContext) {
-  const a = await attachScheme(t);
+async function stopAttachedScheme(t: TestContext, mode: 'direct' | 'gen' = 'direct') {
+  const a = await attachScheme(t, mode);
   const doc = makeDocument(), el = doc.createElement('div');
   doc.body.appendChild(el);
   const src = a.ed.getBufferCreate('attached-step.scm');
@@ -1442,15 +1442,16 @@ test('attached backtrace controls target their own stop after another frame stop
   assert.equal((await peer.other.next(m => m.t === 'result' && m.rid === peer.otherRid)).value, '7');
 });
 
-test('killing an attached stopped debugger view aborts only the evaluation it owns', { timeout: 5000 }, async t => {
-  const { a, live, view, stop } = await stopAttachedScheme(t);
+for (const mode of ['direct', 'gen'] as const) test(`killing an attached stopped debugger view aborts only the evaluation it owns (${mode})`, { timeout: 5000 }, async t => {
+  const { a, live, view, stop } = await stopAttachedScheme(t, mode);
   const { other, otherRid, stop: otherStop } = await stopPeerScheme(t);
   assert.notEqual(otherStop.buf, stop.buf);
 
   a.l.call('kill-buffer', [view]);
   assert.equal((await live.result).quit, true);
   const abort = a.sent.find(m => m.cmd === 'scheme-abort-stop');
-  assert.deepEqual(abort?.args, [live.rid, stop.buf]);
+  assert.equal(typeof stop.stop, 'string');
+  assert.deepEqual(abort?.args, [live.rid, stop.buf, stop.stop]);
   assert.equal(a.state.buffers.includes(view), false);
 
   const resumed = await other.request({ t: 'call', cmd: 'debugger-continue-command', buf: otherStop.buf });
