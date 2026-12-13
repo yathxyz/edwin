@@ -31,6 +31,18 @@ let
 in
 assert lib.assertMsg validMount "edwin-web: consoleMount must be an absolute directory path or { pageDir = \"edwin/\"; } with literal directory names below the mount";
 runCommand "edwin-web" { nativeBuildInputs = [ nodejs ]; } ''
+  ${lib.optionalString (!relative && lib.hasInfix "%" path) ''
+    # Literal segment syntax was checked above. For escapes, apply the browser's
+    # UTF-8/NFC round trip before publishing a package with this storage owner.
+    node - ${lib.escapeShellArg path} <<'JS'
+    const path = process.argv[2];
+    try {
+      const decoded = decodeURIComponent(path);
+      if (!/[%\\?#\x00-\x1f\x7f-\x9f]/.test(decoded) && encodeURI(decoded.normalize('NFC')) === path) process.exit(0);
+    } catch { /* invalid UTF-8 */ }
+    throw new Error('Noncanonical consoleMount: ' + path);
+    JS
+  ''}
   install -Dm444 ${../console/manifest.json} $out/manifest.json
   substitute ${../console/index.html} $out/index.html \
     --replace-fail 'data-edwin-mount="/"' ${lib.escapeShellArg ''data-edwin-mount="${lib.escapeXML path}"''}

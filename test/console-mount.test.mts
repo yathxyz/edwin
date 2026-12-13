@@ -137,16 +137,14 @@ for (const relative of [false, true]) test(`${relative ? 'one relative build' : 
     buffers: [{ buf: '/pending.txt', sver: 1, sverText: 'pending: ', seq: 1, inflight: null,
       queue: [{ ops: [[9, '', v.id]], undo: { g: 1 } }] }],
   }));
-  // The patched console left handoffs under these per-mount keys. Newer data takes precedence.
-  const keys = variants.map(v => relative && v !== root ? pendingKey + ':' + v.mount : physical(v, pendingKey));
+  const keys = variants.map(v => physical(v, pendingKey));
   await evaluate(`localStorage.setItem(${js(deviceKey)}, 'legacy-device');
     for (const [pending, payload, legacy, text] of ${js(variants.map((v, i) => [keys[i], handoffs[i],
       physical(v, legacyKey), `${v.id} legacy`]))}) {
       sessionStorage.setItem(pending, payload);
       localStorage.setItem(legacy, text);
     }`);
-  if (relative) await evaluate(`sessionStorage.setItem(${js(keys[2])}, ${js(handoffs[1])});
-    sessionStorage.setItem(${js(physical(blue, pendingKey))}, ${js(handoffs[2])});`);
+  await evaluate(`sessionStorage.setItem(${js(pendingKey + ':' + red.mount)}, ${js(handoffs[2])})`);
 
   for (const [i, v] of variants.entries()) {
     await open(v);
@@ -158,7 +156,7 @@ for (const relative of [false, true]) test(`${relative ? 'one relative build' : 
       assert.equal(await evaluate('Ed.sync.cid'), 'red');
     }
     assert.deepEqual(await evaluate(`${js(keys)}.map(k => sessionStorage.getItem(k))`),
-      handoffs.map((payload, j) => j <= i ? null : relative && j === 2 ? handoffs[1] : payload));
+      handoffs.map((payload, j) => j <= i ? null : payload));
     const devices = await localValues(deviceKey);
     assert.deepEqual(devices.slice(0, i), deviceByVariant, 'earlier mounts kept their device keys');
     assert.deepEqual(devices.slice(i + 1), variants.slice(i + 1).map(() => null));
@@ -220,6 +218,7 @@ for (const relative of [false, true]) test(`${relative ? 'one relative build' : 
   await key('y', 'KeyY', 89, 0, 'y');
   await until(`Ed.E.current.file === ${js(file)} && Ed.E.current.text === 'unsaved red contents' && Ed.E.current.modified`, 'accepting recovery visits the red draft');
   await expectPersisted(red); // The accepted draft did not change the durable file.
+  assert.equal(await evaluate(`sessionStorage.getItem(${js(pendingKey + ':' + red.mount)})`), handoffs[2], 'the patched-page handoff was never consumed');
 });
 
 test('the console’s IndexedDB file fallback also preserves the historical root and isolates both mounts', { timeout: 25_000 }, async t => {
@@ -253,4 +252,30 @@ test('relative mounts require a canonical public pathname before opening the soc
   }
   await open(utf8);
   await open(blue, '/teams/red/../blue/edwin/index.html');
+});
+
+test('a fixed mount is validated before the browser host exposes a storage scope', async t => {
+  const { navigate, origin, until, evaluate } = await consoleFixture(t);
+  await navigate('/seed');
+  await until(`location.href === ${js(origin + '/seed')}`, 'same-origin host fixture');
+  const invalid = ['/%72ed/', '//host/', '/red', '/red/./', '/red/../blue/', '/red//', '/red/?x/', '/red/#x/',
+    '/red%2Fblue/', '/red%5Cblue/', '/%252e/', '/%00/', '/bad%FF/', '/caf%c3%a9/', '/cafe%CC%81/'];
+  const valid = ['/', '/red/', utf8.mount];
+  const scopes = await evaluate(`(async () => {
+    const results = [];
+    for (const mount of ${js([...invalid, ...valid])}) {
+      const frame = document.createElement('iframe');
+      document.body.append(frame);
+      const doc = frame.contentDocument, script = doc.createElement('script');
+      doc.documentElement.dataset.edwinMount = mount;
+      const loaded = Promise.withResolvers();
+      script.onload = loaded.resolve; script.onerror = loaded.reject;
+      script.src = '/src/host-browser.js'; doc.head.append(script);
+      await loaded.promise;
+      results.push(frame.contentWindow.EdHost?.browserStoragePrefix ?? null);
+      frame.remove();
+    }
+    return results;
+  })()`);
+  assert.deepEqual(scopes, [...invalid.map(() => null), '', 'edwin-mount:%2Fred%2F:', prefix(utf8)]);
 });

@@ -4,7 +4,7 @@
 'use strict';
 const BROWSER = '/browser', DEVICE = '/device', LIMIT = 10000;
 const storagePrefix = globalThis.EdHost.browserStoragePrefix ?? '';
-const FILES = 'edwin-browser-files', SCOPED_FILES = storagePrefix + FILES;
+const SCOPED_FILES = storagePrefix + 'edwin-browser-files';
 const LEGACY = storagePrefix + 'lmacs:file:';
 type Entry = EdFileEntry & { revision?: string };
 type Listing = Pick<EdHostDirectoryListing, 'entries' | 'identity' | 'truncated' | 'page'> & { parentHandle?: FileSystemHandle };
@@ -888,13 +888,16 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
   };
 }
 
-/* Use a mount-scoped lock across tabs for Browser files. Explicit device grants
-   can point to the same external file across mounts, so retain their origin-wide
-   lock; it does not protect against writes by other programs. */
-let tail: Promise<unknown> = Promise.resolve();
+/* Transfers stay within one store. Device grants can name the same external file
+   across mounts, but neither their lock nor their local queue covers Browser files. */
+const queues = {
+  browser: { lock: SCOPED_FILES, tail: Promise.resolve<unknown>(undefined) },
+  device: { lock: 'edwin-device-files', tail: Promise.resolve<unknown>(undefined) },
+};
 function serial<T>(path: string, run: () => Promise<T>): Promise<T> {
-  const next = tail.then(() => navigator.locks?.request ? navigator.locks.request(device(path) ? FILES : SCOPED_FILES, run) : run());
-  tail = next.catch(() => {});
+  const q = device(path) ? queues.device : queues.browser;
+  const next = q.tail.then(() => navigator.locks?.request ? navigator.locks.request(q.lock, run) : run());
+  q.tail = next.catch(() => {});
   return next;
 }
 let local: Promise<Backend> | undefined;

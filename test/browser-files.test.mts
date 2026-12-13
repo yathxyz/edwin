@@ -188,6 +188,39 @@ test('a long Browser files mount keeps the scope captured at script load', { tim
   assert.deepEqual(result, ['captured', 'file']);
 });
 
+test('Device grants in root and mounted frames serialize without blocking a root Browser write', { timeout: 10000, skip: !web }, async t => {
+  const evaluate = await browserStoreFixture(t);
+  const observed = await evaluate(`(async () => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const mounted = frame.contentWindow;
+    mounted.EdHost = { browserStoragePrefix: 'edwin-mount:%2Fred%2F:' };
+    const loaded = Promise.withResolvers(), script = frame.contentDocument.createElement('script');
+    script.onload = loaded.resolve; script.onerror = loaded.reject;
+    script.src = '/src/browser-files.js'; frame.contentDocument.head.append(script);
+    await loaded.promise;
+    // Two picker grants to the very same Chromium file handle.
+    const handle = await (await navigator.storage.getDirectory()).getFileHandle('picked', { create: true });
+    const create = handle.createWritable.bind(handle), rootFiles = EdHost.asyncFiles;
+    const available = name => navigator.locks.request(name, { ifAvailable: true }, lock => !!lock);
+    const observations = [], local = '/browser/independent';
+    for (const [win, byte] of [[mounted, 1], [window, 2]]) {
+      win.showOpenFilePicker = async () => [handle];
+      const files = win.EdHost.asyncFiles, picked = await files.pick('file');
+      handle.createWritable = async (...args) => {
+        // Inside the real Device write. Probe exclusivity without a timer or a pending lock request.
+        const browserFree = await available('edwin-browser-files');
+        if (browserFree) await rootFiles.write(local, Uint8Array.of(byte));
+        observations.push([browserFree, await available('edwin-device-files')]);
+        return create(...args);
+      };
+      await files.write(picked, Uint8Array.of(byte + 2));
+    }
+    return [observations, (await rootFiles.read(local))?.bytes[0], new Uint8Array(await (await handle.getFile()).arrayBuffer())[0]];
+  })()`);
+  assert.deepEqual(observed, [[[true, false], [true, false]], 2, 4]);
+});
+
 async function legacyDirectory(t: TestContext, populate: string) {
   const evaluate = await browserStoreFixture(t);
   await evaluate(`(async () => {

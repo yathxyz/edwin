@@ -177,6 +177,16 @@ in
     touch $out
   '';
 
+  edwin-web-fixed-mount = let
+    web = self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web;
+    reject = mount: pkgs.testers.testBuildFailure (web.override { consoleMount = mount; });
+  in pkgs.runCommand "edwin-web-fixed-mount" {} ''
+    grep -F 'Noncanonical consoleMount: /%72ed/' ${reject "/%72ed/"}/testBuildFailure.log
+    grep -F 'Noncanonical consoleMount: /cafe%CC%81/' ${reject "/cafe%CC%81/"}/testBuildFailure.log
+    test -f ${web.override { consoleMount = "/caf%C3%A9%20bar/"; }}/index.html
+    touch $out
+  '';
+
   # The packaged console with trusted Chromium touch input and a 360×740 mobile viewport.
   edwin-web-touch = pkgs.runCommand "edwin-web-touch" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     export HOME=$TMPDIR

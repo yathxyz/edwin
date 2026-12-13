@@ -244,9 +244,7 @@ if (navigator.maxTouchPoints > 0) {
   const owner = EdHost.browserConsoleOwner, endpoint = new URL(owner);
   endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
   endpoint.pathname += 'edit';
-  const pendingName = 'wb-edwin-console-pending', pendingKey = EdHost.browserStoragePrefix + pendingName;
-  // The patched Workbench console already qualified its per-tab handoff by the exact mount.
-  const oldPendingKey = EdHost.browserStoragePrefix ? pendingName + ':' + new URL(owner).pathname : null;
+  const pendingKey = EdHost.browserStoragePrefix + 'wb-edwin-console-pending';
   let device = EdHost.storage.get('wb-device');
   if (!device) { device = 'd' + Math.random().toString(36).slice(2, 9); EdHost.storage.set('wb-device', device); }
   const sources = {};
@@ -261,14 +259,8 @@ if (navigator.maxTouchPoints > 0) {
     location.reload();
   });
   let pending = null;
-  try {
-    const saved = sessionStorage.getItem(pendingKey) ?? (oldPendingKey && sessionStorage.getItem(oldPendingKey));
-    pending = JSON.parse(saved || 'null');
-  } catch { /* unavailable or malformed */ }
-  try {
-    sessionStorage.removeItem(pendingKey);
-    if (oldPendingKey) sessionStorage.removeItem(oldPendingKey);
-  } catch { /* unavailable */ }
+  try { pending = JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch { /* unavailable or malformed */ }
+  try { sessionStorage.removeItem(pendingKey); } catch { /* unavailable */ }
   const booted = Ed.bootServed({ sources, transport, device, pending });
   // The local editor is available before, and without, a server welcome.
   const root = document.getElementById('frame');

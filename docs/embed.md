@@ -79,9 +79,9 @@ do not use an index fallback on arbitrary subpaths. Route and authorize the
 sibling `edit` upgrade for the same mount. Browsers resolve literal and encoded
 dot segments before the request: the resulting public URL must identify the
 actual mount served there. Do not silently fold case, rewrite separators, or
-decode a path twice. Relative mode rejects repeated slashes, escaped separators
+decode a path twice. Both mount forms reject repeated slashes, escaped separators
 or percent signs, and noncanonical escaping; use NFC text and `encodeURI`'s
-UTF-8 spelling (e.g. `/caf%C3%A9/`, not `/%72ed/` for `/red/`). A client cannot
+UTF-8 spelling (use `/caf%C3%A9/` or `/red/`, not `/%72ed/`). A client cannot
 distinguish a real mount from a syntactically valid alias served by the proxy.
 
 For a nonroot mount let `P = "edwin-mount:" + encodeURIComponent(mountPath) + ":"`,
@@ -94,15 +94,14 @@ the patch (the full mount URL, bare origin at root), but the physical layout
 keys now include `P`. Old named and session layouts do not appear under a
 prefix. Neither do formerly origin-wide Browser files, recovery drafts,
 history or device labels; they remain in their old stores, not copied into
-any mount. Save or export important work first. New pending edits also use a
-different key, but the console consumes the patch's `wb-edwin-console-pending:<path>`
-handoff once in the same tab, only for this exact mount and only if there is
-no newer handoff. Root loses nothing.
+any mount. Save or export important work first: pending edits from an externally
+patched page under a prefix are **not carried over**. Edwin does not read its
+`wb-edwin-console-pending:<path>` key. Root keeps its existing keys and handoff.
 
 | Browser store | Names in the console |
 | --- | --- |
 | localStorage | `P` + `wb-device`, `edwin:layout:layout-<encoded-name>`, `edwin:layout:sessions/<hex-owner>/session` (legacy `edwin:layout:session-edwind` lookup), `edwin:prescient`, `edwin:scheme-repl-history` |
-| sessionStorage | `P` + `wb-edwin-console-pending`, consumed only by that mount in the same tab |
+| sessionStorage | `P` + `wb-edwin-console-pending`, consumed on reload; duplicating a tab before consumption can copy the handoff |
 | IndexedDB | `P` + `edwin-storage` (atomic history updates), `edwin-browser-files` (file tree and bytes), `edwin-opfs-incarnations` (path revisions), `edwin-recovery` (drafts) |
 | OPFS | `edwin-files` at root; `edwin-files-<SHA-256 hex of P>` elsewhere |
 
@@ -110,8 +109,9 @@ The same scope covers legacy `lmacs:file:*` migration and settings read while
 loading (`edwin:savehist`, `edwin:places`, `edwin:recentf`, `edwin:theme`).
 After `bootServed`, ordinary settings, including `edwin:bookmarks`, use memory;
 model credentials and project trust are not saved by the console. Browser-file
-and draft locks are scoped too. Explicit device picker grants remain tab-local;
-their write lock is shared because two grants can refer to the same external file.
+locks use `P + "edwin-browser-files"`; draft locks are scoped too. Explicit
+device picker grants remain tab-local, but share the `edwin-device-files` lock
+across mounts because two grants can refer to the same external file.
 If the board uses the console's device label, read `P + "wb-device"`.
 
 This prevents Edwin from opening another mount's data. It does **not** isolate
