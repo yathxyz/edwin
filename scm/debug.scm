@@ -56,8 +56,9 @@
              (if client (string-append ", for " client) "") (if saved? "has ended" "is suspended")
              (if continuable? "; the condition is continuable (c)" ""))
      (if (zero? (vector-length restarts)) ""
-         (string-append "Restarts:\n" (string-join
-          (vector->list (vector-map (lambda (r) (apply format "  ~a: [~a] ~a" (vector->list r))) restarts)) "\n") "\n\n"))
+         (string-append "Restarts:\n"
+                        (string-join (vector->list (vector-map (lambda (r) (apply format "  ~a: [~a] ~a" (vector->list r))) restarts)) "\n")
+                        "\n\n"))
      "Backtrace (innermost first; RET locals, e eval, v inspect, [/] frame pages, "
      (cond (step? "s/n/o step, c continue, q abort") (saved? "q dismiss") (else "r restart, c continue, q abort"))
      "):\n" (if frames? "" "  (no Scheme frames)\n"))))

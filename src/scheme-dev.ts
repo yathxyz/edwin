@@ -381,7 +381,7 @@ function finish(job: Evaluation, value: SchemeValue, failure?: { cause: unknown 
     const error = failure?.cause;
     if (job.cancelled || error instanceof S.Interrupt || L.isQuit(error)) result = { quit: true };
     else if (failure) {
-      const report = S.liveErrorMessage(error), frames = S.conditionBacktrace(error) || [];
+      const report = S.liveErrorMessage(error, S.debugText), frames = S.conditionBacktrace(error) || [];
       const debug = () => showError(report, frames);
       lastError = debug;
       result = { error: report, debug };
@@ -733,7 +733,7 @@ D('%scheme-source-insert!', 'SPAN TEXT', 'Insert TEXT after an unchanged source 
   return false;
 });
 D('%scheme-source-read-error!', 'CONDITION', 'Record a source reader failure for the native debugger and return its report.', ([error]: SchemeValue[]) => {
-  const report = S.liveErrorMessage(error);
+  const report = S.liveErrorMessage(error, S.debugText);
   lastError = () => showError(report, []);
   return report;
 });

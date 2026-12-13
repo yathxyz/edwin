@@ -97,7 +97,7 @@ class Box { constructor(name: string, value: SchemeValue) { this.name = name; th
 interface TailCall { f: SchemeValue; args: SchemeValue[]; loc: SrcLoc | null }
 class TailCall { constructor(f: SchemeValue, args: SchemeValue[], loc?: SrcLoc | null) { this.f = f; this.args = args; this.loc = loc === undefined ? site : loc; } }
 // Only inspect known allocations. Even getOwnPropertyDescriptor can run a trap on a foreign Proxy.
-const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string | null>();
+const debugVectors = new WeakSet<SchemeValue[]>(), debugNames = new WeakMap<Function, string>();
 function allocatedVector(xs: SchemeValue[]) { debugVectors.add(xs); return xs; }
 function debugVector(x: unknown): x is SchemeValue[] { return debugVectors.has(x as SchemeValue[]); }
 const opaque = Object.freeze(Object.create(null));
@@ -116,8 +116,7 @@ function schemeRecord(type: RecordType, fields: SchemeValue[]) {
 }
 function debugProcName(x: unknown): string {
   if (typeof x !== 'function') return 'anonymous';
-  const n = debugNames.get(x), label = n === null ? dataSlot(x, 'procName') : n;
-  return typeof label === 'string' && label ? label.slice(0, 128) : 'anonymous';
+  return debugNames.get(x)?.slice(0, 128) || 'anonymous';
 }
 /* Plain cooperative code can gain a stepper while a nested call is stopped. Preserve the
    tail site's lexical environment on the transfer, without keeping the frame after it. */
@@ -321,15 +320,15 @@ function errorMessage(e: unknown) {
 }
 /* Live jobs must settle even if a condition contains cycles or arbitrary host objects.
    Report without running a user printer or a condition reporter on the input/transport loop. */
-function liveErrorMessage(error: unknown): string {
+function liveErrorMessage(error: unknown, preview: (value: SchemeValue, limit: number) => string = writePreview): string {
   const limit = 512;
   const clip = (s: string) => s.length <= limit ? s : s.slice(0, limit - 1) + '…';
   try {
-    if (error instanceof Raise) return 'Uncaught exception: ' + debugText(error.obj, limit - 20);
+    if (error instanceof Raise) return 'Uncaught exception: ' + preview(error.obj, limit - 20);
     if (error instanceof SchemeError) {
       let message = clip(error.message);
       if (error.kind === 'error') for (let i = 0; i < error.irritants.length && message.length < limit; i++)
-        message += ' ' + debugText(error.irritants[i], limit - message.length - 1);
+        message += ' ' + preview(error.irritants[i], limit - message.length - 1);
       return message;
     }
     if (error instanceof Escape) return 'Escape procedure called outside its extent';
@@ -1129,6 +1128,11 @@ function callGuarded(f: SchemeProcedure, args: SchemeValue[], loc: SrcLoc | null
 }
 function arity<F extends SchemeProcedure>(f: F, n: number, rest?: boolean) { f.arity = n; f.rest = !!rest; return f; }
 function named<F extends SchemeProcedure>(f: F, name: string) { if (!f.procName) f.procName = name; return f; }
+// Register names at binding, not at every anonymous lambda allocation. Layout never reads f.procName.
+function bindName(f: SchemeProcedure, name: string) {
+  if (!f.procName) { f.procName = name; debugNames.set(f, name); }
+  return f;
+}
 
 /* ---------- the compiler ---------- */
 /* Scope: compile-time description of a lambda frame: names (Sym or Alias) -> slot index.
@@ -1603,7 +1607,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
       const f = function (args: SchemeValue[]) { const t = sp; const frame = enterFrame(f, args); const r: SchemeValue = run.d ? run(frame) : driveSync(run(frame)); sp = t; return r; };
       f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
       f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc; f.gbody = run;
-      debugNames.set(f, null);
+      if (name) debugNames.set(f, name);
       return f;
     };
   }
@@ -1653,7 +1657,7 @@ function makeLambda(params: SchemeValue, bodyForms: SchemeValue, scope: Scope | 
     } as SchClosure;
     f.procName = name || null; f.doc = doc; f.arity = nReq; f.rest = hasRest; f.optional = nOpt; f.params = params;
     f.src = srcForm; f.scope = inner; f.env = env; f.loc = lambdaLoc;
-    debugNames.set(f, null);
+    if (name) debugNames.set(f, name);
     return f;
   };
 }
@@ -1684,7 +1688,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
     return (env, v) => {
       let e = env as SchFrame; for (let d = 0; d < depth; d++) e = e[0] as SchFrame;
       if (symbol && typeof v === 'function') {
-        const proc = named(v as SchemeProcedure, symbol.name);
+        const proc = bindName(v as SchemeProcedure, symbol.name);
         if (doc) proc.doc = doc;
       } else if (documentedName) gdoc.set(documentedName.name, doc);
       e[index] = v;
@@ -1695,7 +1699,7 @@ function compStore(id: SchemeValue, scope: Scope | null, define: boolean, doc: s
   if (define) {
     const publicDoc = doc && globals.get(name) === box;
     return (_, v) => {
-      if (typeof v === 'function') named(v as SchemeProcedure, name);
+      if (typeof v === 'function') bindName(v as SchemeProcedure, name);
       box.value = v;
       if (doc) {
         const stored = box.value; // A host accessor can transform the stored value.
@@ -1834,7 +1838,7 @@ function compSpecial(name: string, x: Pair, scope: Scope | null, tail: boolean):
       need(1);
       const bindings = arr(a[0]).map(b => [(b as Pair).car, (b as Pair).cdr === NIL ? false : ((b as Pair).cdr as Pair).car]);
       const inner = new Scope(scope, bindings.map(b => b[0]));
-      const inits = bindings.map(([id, init]) => { const c = comp(init, inner, false); const nm = baseName(id as SchId).name; return (env: SchFrame | null) => { const v = c(env); if (typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = nm; return v; }; });
+      const inits = bindings.map(([id, init]) => { const c = comp(init, inner, false); const nm = baseName(id as SchId).name; return (env: SchFrame | null) => { const v = c(env); return typeof v === 'function' ? bindName(v as SchemeProcedure, nm) : v; }; });
       const run = body((x.cdr as Pair).cdr, inner, tail);
       return env => { const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < inits.length; i++) frame[i + 1] = inits[i](frame); return run(frame); };
     }
@@ -2753,7 +2757,7 @@ function compSpecialG(name: string, x: Pair, scope: Scope | null, tail: boolean)
       const names = bindings.map(([id]) => baseName(id as SchId).name);
       const inits = bindings.map(([, init]) => compG(init, inner, false));
       const run = bodyG((x.cdr as Pair).cdr, inner, tail);
-      const nameIt = (v: SchemeValue, i: number) => { if (typeof v === 'function' && !(v as SchemeProcedure).procName) (v as SchemeProcedure).procName = names[i]; return v; };
+      const nameIt = (v: SchemeValue, i: number) => typeof v === 'function' ? bindName(v as SchemeProcedure, names[i]) : v;
       if (run.d && inits.every(c => c.d)) return D1(env => { const frame = new Array(inner.size); frame[0] = env; for (let i = 0; i < inits.length; i++) frame[i + 1] = nameIt(inits[i](frame), i); return run(frame); });
       return function* (env) {
         const frame = new Array(inner.size); frame[0] = env;
@@ -3992,7 +3996,7 @@ D('procedure-source', 'f', 'Return the retained lambda form of F as Scheme data,
 D('procedure-arity', 'f', 'Required argument count.', ([f]) => (proc(f) as SchemeProcedure).arity === undefined ? false : (f as SchemeProcedure).arity!);
 D('procedure-property', 'f key [default]', 'Property KEY of procedure F.', ([f, k, d]) => { const p = (proc(f, 'procedure-property') as SchemeProcedure).props; const v = p && p.get(k as Sym); return v === undefined ? opt(d, false) : v; });
 D('set-procedure-property!', 'f key value', 'Set property KEY of procedure F.', ([f, k, v]) => { proc(f, 'set-procedure-property!'); if (!(f as SchemeProcedure).props) (f as SchemeProcedure).props = new Map(); (f as SchemeProcedure).props!.set(k as Sym, v); return UNSPEC; });
-D('set-procedure-name!', 'f name', 'Name procedure F.', ([f, n]) => { (proc(f) as SchemeProcedure).procName = n instanceof Sym ? n.name : str(n); return UNSPEC; });
+D('set-procedure-name!', 'f name', 'Name procedure F.', ([f, n]) => { const p = proc(f) as SchemeProcedure; p.procName = n instanceof Sym ? n.name : str(n); debugNames.set(p, p.procName); return UNSPEC; });
 D('void', '. ignored', 'The unspecified value.', () => UNSPEC);
 D('unspecific', '', 'The unspecified value.', () => UNSPEC);
 pred('unspecified?', x => x instanceof Unspecified);

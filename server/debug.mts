@@ -214,7 +214,7 @@ class Session {
   }
   report(): string {
     if (this.pause) return `Stopped at ${clip(this.pause.loc?.file || '<input>', 512)}:${this.pause.loc?.line ?? '?'}`;
-    return this.S.liveErrorMessage(this.cond);
+    return this.S.liveErrorMessage(this.cond, this.S.debugText);
   }
   conditionName(): string { const c = this.cond; return this.pause?.reason ?? (c instanceof this.S.SchemeError ? c.kind : c instanceof this.S.Raise ? 'raise' : 'error'); }
   frame(n: number): StackFrame { const f = this.frames[n]; if (!f) this.dbg.fail(`No stack frame ${n}`); return f; }

@@ -235,7 +235,7 @@ for (const mode of ['direct', 'gen'] as const) test(`preview pages never call ge
   assert.equal(S.debugText(proxy, 64), '#<object>');
   assert.deepEqual(parts(proxy), []);
   assert.deepEqual(parts({ get __inspect() { return trap(); } }), []);
-  assert.match(S.liveErrorMessage(new S.Raise(proxy, false)), /Uncaught exception: #<object>/);
+  assert.match(S.liveErrorMessage(new S.Raise(proxy, false), S.debugText), /Uncaught exception: #<object>/);
   assert.throws(() => dev.debugLines(proxy, 1), /Invalid/);
   const vector = L.call('vector', [proxy]);
   Object.defineProperty(vector, '0', { get: trap });

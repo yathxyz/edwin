@@ -37,7 +37,7 @@ interface SchemeApi {
   debugParts(value: SchemeValue): Iterable<[string, SchemeValue]>;
   debugVector(value: unknown): value is SchemeValue[];
   createStepper(mode?: SchemeStepMode): SchemeStepper;
-  liveErrorMessage(error: unknown): string;
+  liveErrorMessage(error: unknown, preview?: (value: SchemeValue, limit: number) => string): string;
   withThreadDynamics<T>(source: SchemeThreadState, run: () => SchemeGen<T>): SchemeGen<T>;
   StepPause: SchemeClass<SchemeStepPause>;
   Interrupt: SchemeClass<Error, []>;
