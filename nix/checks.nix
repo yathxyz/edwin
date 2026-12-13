@@ -184,6 +184,9 @@ in
     export NO_SANDBOX=1 CHROMIUM=${pkgs.chromium}/bin/chromium
     export EDWIN_WEB=${self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web}
     node --test ${edwin}/edwin/test/console-touch.test.mts
+    export EDWIN_WEB_RED=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/red/"; })}
+    export EDWIN_WEB_BLUE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/blue/"; })}
+    node --test ${edwin}/edwin/test/console-mount.test.mts
     touch $out
   '';
 

@@ -174,6 +174,20 @@ test('IndexedDB copies get their own listed read identity', { timeout: 10000, sk
   assert.match(copied, /changed|stale/i, 'a receipt for the original cannot authorize its byte-identical copy');
 });
 
+test('a long Browser files mount keeps the scope captured at script load', { timeout: 10000, skip: !web }, async t => {
+  const prefix = `edwin-mount:${encodeURIComponent('/teams/' + 'long-label/'.repeat(32) + 'red/')}:`;
+  const evaluate = await browserStoreFixture(t, prefix);
+  const result = await evaluate(`(async () => {
+    localStorage.setItem(${JSON.stringify(prefix + 'lmacs:file:legacy.txt')}, 'captured');
+    // The test host is mutable, so a change before first use catches late scope selection.
+    EdHost.browserStoragePrefix = '';
+    const files = EdHost.asyncFiles, path = '/browser/legacy.txt';
+    const file = await files.read(path), entry = await files.entry(path);
+    return [file && new TextDecoder().decode(file.bytes), entry?.handle?.kind];
+  })()`);
+  assert.deepEqual(result, ['captured', 'file']);
+});
+
 async function legacyDirectory(t: TestContext, populate: string) {
   const evaluate = await browserStoreFixture(t);
   await evaluate(`(async () => {

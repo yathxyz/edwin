@@ -16,7 +16,8 @@ let runtime: string | undefined; // Initialized at first save, never in the nati
 let session: { source?: string; key: string; ready: boolean } | undefined;
 const MAX_LAYOUT = 256 * 1024, MAX_TABS = 32, MAX_WINDOWS = 512, MAX_DEPTH = 16, MAX_HISTORY = 20;
 function connection() {
-  return session?.source ?? (host.kind === 'browser' && Ed.sync.started && typeof location !== 'undefined' ? location.origin : undefined);
+  return session?.source ?? (host.kind === 'browser' && Ed.sync.started && typeof location !== 'undefined'
+    ? host.browserConsoleOwner ?? location.origin : undefined);
 }
 function byteLength(s: string, limit = Infinity) {
   let bytes = 0;

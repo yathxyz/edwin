@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The packaged web console can use a separate socket, layouts, Browser files
+  and draft recovery for each [configured path prefix](embed.md#serve-the-packaged-console-under-a-prefix).
+
 ## 0.12.1
 
 - Pages embedding Edwin can observe a frame's selected buffer immediately

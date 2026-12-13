@@ -50,6 +50,52 @@ Try the [sample note](samples/shared-widgets.md). The exported page was exercise
 offline in Chromium on [desktop](samples/shared-widgets-desktop.png) and
 at [360 × 740 with touch emulation](samples/shared-widgets-mobile.png).
 
+## Serve the packaged console under a prefix
+
+`edwin-web` takes a `consoleMount` package argument: the absolute, URL-escaped
+directory path that owns the socket and browser state, **not** the directory
+containing `index.html`. Include both slashes (e.g. `/teams/red/`). The default
+`/` keeps `/edit`, the bare origin as layout owner, and all existing storage keys.
+
+For Workbench, build one console per independently routed mount:
+
+```nix
+edwin.packages.${system}.edwin-web.override { consoleMount = "/teams/red/"; }
+```
+
+Serve that output at `/teams/red/edwin/` and route `/teams/red/edit` to that
+mount's daemon. Redirect a directory URL without its trailing slash so relative
+script and Scheme URLs resolve correctly. The socket uses the page's host and
+port, `wss` on HTTPS and `ws` on HTTP. The package fixes the pathname in the
+page; neither the address used to open the page nor its query or fragment can
+select a different socket path or storage namespace.
+
+For a nonroot mount let `P = "edwin-mount:" + encodeURIComponent(consoleMount) + ":"`;
+at root `P` is empty. The layout owner is the origin plus the configured mount
+(bare origin at root). A console upgrading from a patched nonroot deployment
+starts in a fresh namespace; it does not claim old layouts, pending edits or
+drafts. Save outstanding work before switching. Root data is unchanged.
+
+| Browser store | Names in the console |
+| --- | --- |
+| localStorage | `P` + `wb-device`, `edwin:layout:layout-<encoded-name>`, `edwin:layout:sessions/<hex-owner>/session` (legacy `edwin:layout:session-edwind` lookup), `edwin:prescient`, `edwin:scheme-repl-history` |
+| sessionStorage | `P` + `wb-edwin-console-pending`, consumed only by that mount in the same tab |
+| IndexedDB | `P` + `edwin-storage` (atomic history updates), `edwin-browser-files` (file tree and bytes), `edwin-opfs-incarnations` (path revisions), `edwin-recovery` (drafts) |
+| OPFS | `edwin-files` at root; `edwin-files-<SHA-256 hex of P>` elsewhere |
+
+The same scope covers legacy `lmacs:file:*` migration and settings read while
+loading (`edwin:savehist`, `edwin:places`, `edwin:recentf`, `edwin:theme`).
+After `bootServed`, ordinary settings, including `edwin:bookmarks`, use memory;
+model credentials and project trust are not saved by the console. Browser-file
+and draft locks are scoped too. Explicit device picker grants remain tab-local;
+their write lock is shared because two grants can refer to the same external file.
+If the board uses the console's device label, read `P + "wb-device"`.
+
+This prevents Edwin from opening another mount's data. It does **not** isolate
+mutually untrusted pages: any same-origin script can access the origin's browser
+storage. Use separate origins for that boundary and authorize socket upgrades
+on the server.
+
 ## Embedding the full browser runtime
 
 The following APIs are for a page that loads Edwin's full browser runtime

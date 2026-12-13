@@ -6,6 +6,8 @@
 
 Build `nix build .#edwin-web` and serve the output directory over HTTPS (or HTTP on `127.0.0.1`). No edwind is needed. **Browser files** (`/browser/`) are private to the browser profile and origin. Edwin uses the origin-private filesystem (OPFS), or IndexedDB where the browser has no writable OPFS. Successful saves survive reloads; denied or full storage leaves edits unsaved and reports why. Clearing site data removes both files and drafts, and the browser may evict site data. Download important files to keep an independent copy.
 
+For multiple consoles on one origin, [configure a mount per console](embed.md#serve-the-packaged-console-under-a-prefix) to separate their sockets, files and drafts.
+
 Edwin checks a Browser file again before saving or reverting it. Its OPFS checks cover files managed by Edwin tabs under the same origin lock; do not modify that private tree from another application. If a checked save cannot obtain the lock or record the revision, it refuses rather than switching stores. If the browser loses the acknowledgment for a write, inspect the file before trying another save.
 
 - Use **Find file** (`M-x find-file`), **Save** (`M-x save-buffer`), or `:e` and `:w`. An unnamed buffer asks for a filename when saved from **Save**. `M-x write-file` and `:saveas` save under another name. Relative paths in a file buffer start in its directory.

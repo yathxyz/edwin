@@ -2662,6 +2662,10 @@ interface EdHost {
   storage: EdHostStorage;
   /* browser: the page's own storage, kept when sync.ts moves storage into memory */
   pageStorage?: EdHostStorage;
+  /* browser: the page's physical storage namespace, empty at the root */
+  readonly browserStoragePrefix?: string;
+  /* browser console: the connection owner (origin plus nonroot mount), fixed at page load */
+  readonly browserConsoleOwner?: string;
   /* the shipped Scheme file NAME, the user's own, and a file by path (null: none) */
   config(name: string): string | null;
   /* A self-contained embed uses only the boot files bundled by its exporter. Full hosts omit this filter. */

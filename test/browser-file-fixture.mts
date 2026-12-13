@@ -21,11 +21,14 @@ export async function staticUrl(t: TestContext) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
 }
 
-export async function browserStoreFixture(t: TestContext) {
+export async function browserStoreFixture(t: TestContext, browserStoragePrefix?: string) {
   const { call, evaluate, until } = await openChromium(t, true);
   const url = await staticUrl(t) + 'src/browser-files.js';
   await call('Page.navigate', { url });
   await until(() => evaluate('location.href').then(href => href === url), 'browser-store fixture');
-  await evaluate(`(async () => { window.EdHost = {}; await import('/src/browser-files.js'); })()`);
+  await evaluate(`(async () => {
+    window.EdHost = { browserStoragePrefix: ${JSON.stringify(browserStoragePrefix)} };
+    await import('/src/browser-files.js');
+  })()`);
   return evaluate;
 }
