@@ -1261,6 +1261,7 @@ interface EdQueuedKey {
   pasteText?: string;
   confirmation?: object;
   keyboard?: boolean; // A raw host key, not even trusted composed text or a prompt button.
+  commandOrigin?: object; // Host authority captured at ingress, never reconstructed from a replay.
   clipboard?: EdQueuedClipboardCommand;
   tangleInput?: () => boolean;
 }
@@ -1632,6 +1633,10 @@ interface EdHooks {
     { result: Promise<[number | false, string, string]>; cancel(): void };
   /* before a key is dispatched: true when the hook consumed it */
   beforeKey?: ((k: string) => Promise<boolean | void> | boolean | void) | null;
+  /* Capture the user's displayed target before queueing. After key lookup, a returned guard runs
+     immediately before invocation and follows an interactive lifecycle command through its later checks. */
+  captureCommandInput?: (b: EdBuffer) => object | undefined;
+  beforeKeyCommand?: (def: SchemeValue, b: EdBuffer, origin: object | undefined) => void | (() => void);
   recordKey?: ((it: EdQueuedKey) => void) | null;
   undefinedKey?: ((seq: string) => void) | null;
   /* Bound checked language writes to the initiating display before any command hooks run. */
@@ -1733,6 +1738,7 @@ interface EdHooks {
   visit?: ((name: string, display?: boolean, background?: boolean) => EdBuffer | null | Promise<EdBuffer | null | false>) | null;
   saveShared?: ((b: EdBuffer, reviewOrigin?: () => boolean) => boolean | Promise<boolean>) | null;
   setSharedFileCoding?: ((b: EdBuffer, coding: EdFileCoding) => unknown) | null;
+  captureSharedClose?: (b: EdBuffer) => { check(): void; closed(): void } | undefined;
   killShared?: ((b: EdBuffer) => unknown) | null;
   undoShared?: ((b: EdBuffer) => unknown) | null;
   redoShared?: ((b: EdBuffer, branch?: number) => unknown) | null;

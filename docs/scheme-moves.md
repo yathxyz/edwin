@@ -39,7 +39,7 @@ screen-row and checked frame layout interfaces.
 | Live excerpts | Search/list collection, literal-result paging and tangle-preview commands. | Occurrence mapping, shared edit authorization, source undo/save and projection rendering. Edits cannot reach beyond the live occurrence. |
 | Core host | Scheme selects commands and plans edits. | Evaluator, rendering, completion ranking, rope/buffer facade, undo/OT, RPC, file codecs, storage and I/O. Keep these shared mechanisms and authority checks in the host. |
 
-**Row 23, next part (not implemented).** Move backtrace/locals, inspector and
+**Row 23, debugger commands (not yet moved).** Move backtrace/locals, inspector and
 thread report layout, row navigation, help/apropos presentation, frame/definition
 visits, breakpoint prompts and the resume/step/restart command policy. `debug.scm`
 already supplies the debugger maps and local/daemon command dispatch. Do not
@@ -55,9 +55,20 @@ An error snapshot can be inspected but cannot resume an unwound evaluation.
 Continue, interrupt, restart and each step consume the matching stop; resume,
 disconnect or unwind invalidates all its live frame handles. Frame evaluation
 must use the captured lexical and dynamic environment on the evaluator thread.
-Estimated next part: 400–700 changed product lines across Scheme, the local
-debugger and daemon protocol, plus tests for stale rows, frame ownership,
-stepping and suspension. No change to evaluator internals is needed for Part 1.
+An attached frame captures the displayed pause's one-use receipt with `q` or
+the close action. A stop notification can revoke a display, not authorize an
+abort. Resume, restart and explicit operator thread actions remain separate.
+Retaining only the old backtrace buffer or its version does not pin a prompt:
+two consecutive stops can display identical frames in the same buffer.
+
+The earlier 400–700-line estimate missed two boundaries. The shared image
+can redefine a debugger command before someone else invokes it; checking the
+client only at the eventual primitive is insufficient. Capture the target and
+permitted operation before any mutable interactive code, without conferring
+that authority on callbacks it schedules. Preserve the operator CLI's separate
+ability to select a thread explicitly. For visits, retain the origin where the
+source is read: the reader currently reduces it to file, line and column, which
+cannot distinguish a killed buffer from a new buffer of the same name.
 
 Temporary window configurations retain a tab identity and detachable view
 handles, not a frame or its DOM. Scheme chooses which panes to keep in the

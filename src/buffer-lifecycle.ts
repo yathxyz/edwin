@@ -13,11 +13,12 @@ const commands: Record<string, EdLifecycleOp> = {
   'rename-visited-file': 'rename', 'kill-buffer': 'close', 'kill-current-buffer': 'close',
   'grep-edit-finish': 'grep-edit',
 };
-function surface() {
+function surface(guard?: () => void) {
   const f = frame(), tab = f.tab, win = f.sel, shown = win?.buffer, binding = win?.displayBinding;
   return () => {
     if (frame() !== f || f.tab !== tab || f.sel !== win || win?.buffer !== shown || win?.displayBinding !== binding ||
         shown && !Ed.bufferLive(shown)) fail('Lifecycle command cancelled: its original window or buffer changed');
+    guard?.();
   };
 }
 function identity(b: EdBuffer) {
@@ -58,7 +59,7 @@ Ed.rememberLifecyclePath = (prompt, value) => {
   }
   return value;
 };
-Ed.beginLifecycleCommand = (def, nested, detached = false) => {
+Ed.beginLifecycleCommand = (def, nested, detached = false, guard) => {
   const operation = def instanceof L.Sym && Object.hasOwn(commands, def.name) ? commands[def.name] : undefined;
   if (!operation) return;
   const f = frame(), prior = issues.get(f);
@@ -72,8 +73,9 @@ Ed.beginLifecycleCommand = (def, nested, detached = false) => {
       if (Ed.host !== host || !host.private || host.allowPrivateBrowserWrites !== true)
         fail('Private browser save permission changed; save again');
     } : undefined;
+  if (!reuse && !guard && operation === 'close' && origin.shared) guard = Ed.hooks.captureSharedClose?.(origin)?.check;
   const issue: Issue = reuse ? prior : { def, operation, origin, prefix: E.prefixArg != null, reading: true,
-    at: surface(), binding: identity(origin), content: revision(origin), checkPrivateBrowserSave,
+    at: surface(guard), binding: identity(origin), content: revision(origin), checkPrivateBrowserSave,
     ownerContent: owner && revision(owner) || undefined };
   if (!reuse && !detached) issues.set(f, issue);
   const check = () => {

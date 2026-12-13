@@ -22,7 +22,7 @@ import { ProtoError } from './proto.mts';
 import { randomId } from './journal.mts';
 import { Thread, jsonToScheme } from './threads.mts';
 import type { Restart, Resume, SchemeGen, SchemeSymbol } from './threads.mts';
-import type { By, SchemeLocation } from './proto.mts';
+import type { By, DisplayMsg, SchemeLocation } from './proto.mts';
 import type { Client } from './session.mts';
 import type { SBuf } from './buffers.mts';
 import type { Ed as Edwin, Lisp, Log, SchemeValue, Server } from './main.mts';
@@ -138,12 +138,13 @@ function createView(server: Server, name: string, mode: string): SBuf {
   return sb;
 }
 
-function displayView(sb: SBuf, client: Client | null, point?: number): void {
-  client?.send({ t: 'display', buf: sb.id, how: 'other-window', point });
+function displayView(sb: SBuf, client: Client | null, point?: number, debuggerInfo?: DisplayMsg['debugger']): void {
+  client?.send({ t: 'display', buf: sb.id, how: 'other-window', point, debugger: debuggerInfo });
 }
 
 /* ---------- the debugger ---------- */
 class Session {
+  private static nextStop = 1;
   declare dbg: Debugger;
   declare S: Scheme;
   declare thread: Thread;
@@ -152,6 +153,7 @@ class Session {
   declare frames: StackFrame[];
   declare restarts: Restart[];
   declare pause: StepPause | null;
+  readonly stop: { generation: string; receipt: string } | null;
   declare active: boolean;
   readonly owner: Client | null;
   readonly viewName: string;
@@ -159,6 +161,7 @@ class Session {
     this.dbg = dbg; this.S = dbg.S;
     this.thread = thread; this.cond = condition; this.continuable = continuable;
     this.pause = pause; this.active = active;
+    this.stop = pause ? { generation: `stop:${Session.nextStop++}`, receipt: randomId(16) } : null;
     this.owner = thread.client ?? dbg.frameFor(thread);
     this.viewName = `*Backtrace ${active ? '' : 'error '}${thread.id}*`;
     if (pause) {
@@ -265,9 +268,9 @@ export class Debugger {
     }
     this.log.info('debugger', { thread: t.id, condition: s.conditionName(), frames: s.frames.length });
     const { sb, point } = await this.renderSession(s);
-    if (this.sessions.get(t.id) !== s || t.state !== 'suspended') return;
-    if (pause && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: pause.loc, buf: sb.id, stopped: true });
-    displayView(sb, this.frameFor(t) || s.owner, point);
+    if (!this.viewIsCurrent(s, sb)) return;
+    if (s.stop && pause && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: pause.loc, buf: sb.id, stop: s.stop.generation, stopped: true });
+    this.displaySession(s, sb, this.frameFor(t) || s.owner, point);
   }
   private remember<T>(history: WeakMap<Client, Map<string, T>>, client: Client, rid: string, entry: T): void {
     let records = history.get(client);
@@ -311,9 +314,19 @@ export class Debugger {
     sb.savedText = text; sb.savedHash = null;
     return { sb, point: text.indexOf('\n  0:  (') + 1 };
   }
+  private viewIsCurrent(s: Session, sb: SBuf): boolean {
+    if (this.server.buffers.byId.get(sb.id) !== sb) return false;
+    return s.active ? this.sessions.get(s.thread.id) === s && s.thread.state === 'suspended'
+      : s.owner !== null && this.savedViews.get(s.owner) === s;
+  }
+  private displaySession(s: Session, sb: SBuf, client: Client | null, point: number): void {
+    const rid = s.thread.rid;
+    const info = s.stop ? (s.owner === client && rid ? { rid, stop: s.stop.receipt } : 'step') : s.active ? 'condition' : 'saved';
+    displayView(sb, client, point, info);
+  }
   async showSession(s: Session, client: Client | null): Promise<SBuf> {
     const { sb, point } = await this.renderSession(s);
-    if (this.server.buffers.byId.get(sb.id) === sb) displayView(sb, client, point);
+    if (this.viewIsCurrent(s, sb)) this.displaySession(s, sb, client, point);
     return sb;
   }
   canAccessView(client: Client, id: string): boolean {
@@ -387,16 +400,20 @@ export class Debugger {
     const s = buf?.startsWith('name:*Backtrace ') && privateView.test(buf) ? this.sessionByView(client, buf) : this.current(client);
     return s ? this.showSession(s, client) : undefined;
   }
-  abortStop(client: Client, rid: unknown, buf: unknown): boolean {
+  abortStop(client: Client, args: unknown[]): boolean {
+    const [rid, buf, stop] = args;
+    if (args.length !== 3 || typeof rid !== 'string' || typeof buf !== 'string' || typeof stop !== 'string') return false;
+    // Killing a suspended thread synchronously drops this session before the unwind can run.
     for (const s of this.sessions.values()) {
-      if (s.owner === client && s.pause && s.thread.rid === rid && viewId(s.viewName) === buf) return s.thread.kill();
+      if (s.owner === client && s.stop?.receipt === stop && s.thread.rid === rid && viewId(s.viewName) === buf &&
+        s.thread.state === 'suspended' && s.thread.suspend === s.pause) return s.thread.kill();
     }
     return false;
   }
   drop(t: Thread): void {
     const s = this.sessions.get(t.id); if (!s) return;
     this.sessions.delete(t.id);
-    if (s.pause && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: null, buf: viewId(s.viewName), stopped: false });
+    if (s.stop && t.rid) s.owner?.send({ t: 'scheme-stop', rid: t.rid, loc: null, buf: viewId(s.viewName), stop: s.stop.generation, stopped: false });
   }
   /* The thread leaves the debugger: resumed (continue, a restart) or aborted. */
   leave(s: Session, how: Resume): void {
@@ -417,6 +434,13 @@ export class Debugger {
       this.retire(s.viewName);
     }
     return 'abort';
+  }
+  requestAbort(client: Client | null, id?: number, buf?: string): string {
+    const s = this.session(client, id, buf);
+    // A view ID (or the default selection) identifies the thread, not its current pause.
+    if (s.pause && (buf !== undefined || (id === undefined && client?.kind !== 'cli')))
+      this.fail('A Scheme step stop requires its stop receipt to abort; use C-g to interrupt the evaluation');
+    return this.abort(s);
   }
   continue_(s: Session, value: SchemeValue): boolean {
     if (s.pause) { this.step(s, 'continue'); return true; }
@@ -777,7 +801,8 @@ export async function install(server: Server): Promise<void> {
     dbg.step(sess(undefined), mode);
     return S.UNSPEC;
   });
-  D('debugger-abort', '[thread]', 'Invoke the abort restart of the thread in the debugger (q in *Backtrace*).', ([th]) => S.intern(dbg.abort(sess(th))));
+  D('debugger-abort', '[thread]', 'Abort a suspended thread or dismiss a saved backtrace. A step-stop view requires its stop receipt.', ([th]) =>
+    S.intern(dbg.requestAbort(caller(), th === undefined || th === false ? undefined : S.num(th, 'debugger'), cur()?.requestBuffer)));
   D('debugger-select', 'thread', 'Select THREAD (an id) in the debugger.', ([th]) => dbg.select(caller(), num(th, 'debugger-select')).thread.id);
   D('%debugger-refresh', '', 'Render the backtrace for the calling frame.', () => { throw new S.SchemeError('cannot-block', '%debugger-refresh: cannot wait here', []); }, function* () { yield blockOn(dbg.refresh(caller(), cur()?.requestBuffer)); return S.UNSPEC; });
   D('debugger-eval', 'frame form [thread]', 'Evaluate FORM in the lexical environment of stack FRAME (e in *Backtrace*).', () => { throw new S.SchemeError('cannot-block', 'debugger-eval: cannot wait here', []); },
@@ -841,7 +866,7 @@ export async function install(server: Server): Promise<void> {
   });
   server.defineCommand('debugger-restart', (client, args, _ctx, buf) => ({ value: dbg.restart(dbg.session(client, num0(args, 1, undefined), buf), num0(args, 0, 0), ((args[2] || []) as unknown[]).map(a => jsonToScheme(S, a))) }));
   server.defineCommand('debugger-continue', (client, args, _ctx, buf) => ({ value: dbg.continue_(dbg.session(client, num0(args, 1, undefined), buf), args[0] === undefined ? S.UNSPEC : jsonToScheme(S, args[0])) }));
-  server.defineCommand('debugger-abort', (client, args, _ctx, buf) => ({ value: dbg.abort(dbg.session(client, num0(args, 0, undefined), buf)) }));
+  server.defineCommand('debugger-abort', (client, args, _ctx, buf) => ({ value: dbg.requestAbort(client, num0(args, 0, undefined), buf) }));
   server.defineCommand('debugger-show', async (client, args, _ctx, buf) => {
     const id = num0(args, 0, undefined);
     if (id !== undefined) dbg.select(client, id);
@@ -856,7 +881,7 @@ export async function install(server: Server): Promise<void> {
   server.defineCommand('scheme-inspect-value', async (client, [rid]) => ({ value: { buf: (await dbg.inspectValue(client, rid)).id } }));
   server.defineCommand('scheme-release-value', (client, [rid]) => ({ value: dbg.releaseValue(client, rid) }));
   server.defineCommand('scheme-debug-error', async (client, [rid]) => ({ value: { buf: (await dbg.showError(client, rid)).id } }));
-  server.defineCommand('scheme-abort-stop', (client, [rid, buf]) => ({ value: dbg.abortStop(client, rid, buf) }));
+  server.defineCommand('scheme-abort-stop', (client, args) => ({ value: dbg.abortStop(client, args) }));
   server.defineCommand('scheme-documentation', (client, [name]) => {
     if (typeof name !== 'string') throw new ProtoError('bad_request', 'scheme-documentation needs a name');
     return { value: dbg.documentation(name) };

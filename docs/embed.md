@@ -146,6 +146,11 @@ Calling `unsubscribe()` twice is safe. Destroying the frame releases its
 subscriptions. One callback throwing does not interrupt editing or other
 callbacks.
 
+An attached page that takes over `Ed.sync.on('display', event => …)` should
+call `event.presented?.(buffer)` after it displays that event's replica.
+This binds debugger `q` to the pause actually shown, even if opening the
+replica was asynchronous. The built-in display handler does this itself.
+
 ### Register commands before user init
 
 Set `Ed.hooks.beforeUserInit` before calling `Ed.boot()` or `Ed.bootServed()`.

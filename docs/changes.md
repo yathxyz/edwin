@@ -5,6 +5,8 @@
 - The Scheme REPL's commands, prompt, history navigation and source-result
   presentation are now defined in Scheme. `C-g` and `C-c C-c` still interrupt
   the independently scheduled evaluation.
+- `q` and `kill-buffer` in an attached step debugger target the displayed pause.
+  A queued key or a delayed close cannot abort the next stop in the same view.
 
 ## 0.12.2
 

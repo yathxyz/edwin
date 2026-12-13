@@ -144,6 +144,16 @@ inspects a local. The source pane highlights the current expression when its buf
 A backtrace saved after an evaluation error is a snapshot; there is no running frame to continue.
 Each attached frame has its own live backtrace. Killing that buffer aborts the stopped evaluation;
 a saved error backtrace can be killed without affecting a live job.
+Stepping can reuse the same backtrace buffer. `q` and `kill-buffer` use a
+one-use receipt from the display, not the buffer ID or the latest stop
+notification. A key, prompt answer or close request for an earlier pause
+cannot abort its successor. Unsubscribing by buffer ID alone never aborts.
+
+Use matching frame and daemon versions for step-stop `q` and close-to-abort.
+With a newer daemon, an older frame's `q` is refused on a step stop; closing
+its view only unsubscribes. With an older daemon, a newer frame refuses `q`
+on an unverified live backtrace. **`C-g` still interrupts the evaluation**
+in either combination. `q` on a saved error still dismisses just the snapshot.
 
 Put `(break)` in a procedure body to stop at that expression. Set or clear a procedure breakpoint
 with `M-x scheme-breakpoint` / `M-x scheme-clear-breakpoint`, or `(breakpoint 'name)` /

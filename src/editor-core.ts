@@ -5607,6 +5607,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
     dirty = b.dirtyGeneration, file = b.file, name = b.name, disk = b.disk, receipt = disk?.revision,
     browser = b.browserRevision, coding = b.fileCodingVersion, exit = hooks.killEmacs,
     incarnation = b.sync?.incarnation, route = b.meta?.fileIdentity, readOnly = b.readOnly;
+  const sharedClose = b.shared ? hooks.captureSharedClose?.(b) : undefined;
   const drafts = exit ? Ed.captureExitDrafts() : undefined;
   let used = false;
   return async processCode => {
@@ -5627,6 +5628,7 @@ function captureKeyboardDiscard(): EdKeyboardDiscard | undefined {
           b.browserRevision !== browser || b.fileCodingVersion !== coding || hooks.killEmacs !== exit ||
           b.sync?.incarnation !== incarnation || b.meta?.fileIdentity !== route || b.readOnly !== readOnly)
         signal('user-error', 'Discard cancelled: its original window, buffer or revision changed');
+      sharedClose?.check();
     };
     check();
     if (processCode === undefined && windowList().length > 1) { deleteWindow(window); return false; }
@@ -5659,6 +5661,8 @@ function feedKey(k: string, deviceInput = false, frame = E.frame, keyboard = fal
     confirmation.buffer === confirmation.window?.buffer ? confirmation : undefined;
   const queued: EdQueuedKey = { k, real: true, frame, confirmation: reader, keyboard,
     pasteText: k === '<cmd:clipboard-yank>' ? E.pasteText : undefined };
+  if (hooks.captureCommandInput)
+    queued.commandOrigin = hooks.captureCommandInput(E.mini ? E.minibuf : (selWin()?.buffer ?? E.current));
   if (keyboard && (k === ':' || k === 'Z')) {
     const discard = captureKeyboardDiscard();
     if (discard) discardKeys.set(queued, discard);
@@ -7197,21 +7201,31 @@ function runInlineCommand(def: SchemeValue) {
   if (!target || !namedFenceCommand(target, def)) return null;
   return target.list ? runListLanguage(target, () => callInteractivelySafe(def)) : runInline(target, def);
 }
+function checkKeyCommand(b: EdBuffer, guard: () => void) {
+  if (E.current !== b) signal('user-error', 'Command cancelled: its original buffer changed');
+  guard();
+}
 function runSelectedCommand(def: SchemeValue) {
   const projected = runInlineCommand(def);
   if (projected) return projected;
-  const invoke = () => callInteractively(def);
-  return globalThis.EdCursors?.run(def, E.current, invoke) ?? invoke();
+  const b = E.current, guard = hooks.beforeKeyCommand?.(def, b, hooks.captureCommandInput?.(b));
+  const invoke = () => {
+    if (guard) checkKeyCommand(b, guard);
+    return callInteractively(def);
+  };
+  return globalThis.EdCursors?.run(def, b, invoke) ?? invoke();
 }
 function runCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, target = inlineTarget(E.current),
-    projected?: boolean, discard?: EdKeyboardDiscard): Promise<void> {
+    projected?: boolean, discard?: EdKeyboardDiscard, event?: EdQueuedKey): Promise<void> {
   if (inBufferEditPlan()) return replayKeysCommand(def, keys);
+  const guard = hooks.beforeKeyCommand?.(
+    def, E.current, event ? event.commandOrigin : hooks.captureCommandInput?.(E.current)) || undefined;
   if (target?.list && (projected ?? namedFenceCommand(target, def)))
-    return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke));
-  if (target?.list) return executeCommand(def, keys, clipboard, undefined, discard);
+    return executeCommand(def, keys, clipboard, invoke => runListLanguage(target, invoke), undefined, guard);
+  if (target?.list) return executeCommand(def, keys, clipboard, undefined, discard, guard);
   if (target && (projected ?? namedFenceCommand(target, def)))
-    return runInline(target, def, keys, clipboard);
-  return executeCommand(def, keys, clipboard, undefined, discard);
+    return runInline(target, def, keys, clipboard, guard);
+  return executeCommand(def, keys, clipboard, undefined, discard, guard);
 }
 async function runListLanguage(t: InlineTarget, invoke: () => Promise<SchemeValue>) {
   const { source: display, view, window } = t, language = t.list!, { item, raw } = language;
@@ -7290,7 +7304,7 @@ async function replayKeysCommand(def: SchemeValue, keys?: string) {
   if (!E.keepPrefix) { E.prefixArg = null; E.uArg = false; E.uDigits = null; }
   hooks.clampPoint?.(d.draft);
 }
-async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand) {
+async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand, guard?: () => void) {
   const { source, view, window } = t;
   checkInlineTarget(t);
   if (inlineRunning || (globalThis.EdCursors?.count(window) ?? 1) > 1)
@@ -7306,7 +7320,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   inlineRunning = t; E.current = view;
   let projected = false;
   try {
-    await executeCommand(def, keys, clipboard);
+    await executeCommand(def, keys, clipboard, undefined, undefined, guard);
     if (t.failed || E.current !== view || !inlineStillHere(t)) return;
     const p = Ed.excerptSourcePoint(view, view.pt);
     if (p === null) return;
@@ -7327,7 +7341,7 @@ async function runInline(t: InlineTarget, def: SchemeValue, keys?: string, clipb
   }
 }
 async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQueuedClipboardCommand,
-    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard) {
+    around?: (invoke: () => Promise<SchemeValue>) => Promise<SchemeValue>, discard?: EdKeyboardDiscard, guard?: () => void) {
   const b = E.current, outerExcerpt = excerptCommands.get(b);
   if (outerExcerpt && !E.depth) return reportError(new SchemeError('user-error', 'A fence command is already running', []));
   const ch = keys ? keyChar(keys) : null;
@@ -7361,7 +7375,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
   const singleSave = b.excerptList && E.thisCommand === intern('save-source-at-point');
   const saveOrigin = singleSave && listLease(b, false);
   const endWriteCommand = hooks.beginWorkspaceCommand?.();
-  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(def, false);
+  const lifecycle = globalThis.Ed.beginLifecycleCommand?.(def, false, false, guard);
   E.running++;
   try {
     restoreRowGoal = hooks.resetRowGoal?.(def, b);
@@ -7380,6 +7394,7 @@ async function executeCommand(def: SchemeValue, keys?: string, clipboard?: EdQue
         const c = list ?? excerpt;
         const plainBurst = c?.guard && keys && /^[\p{L}\p{N}]$/u.test(keys) && def === intern('self-insert-command') &&
           !typedHandler(keys);
+        if (guard) checkKeyCommand(b, guard);
         if (discard && keys === 'Z Q') return discard();
         const result = await callInteractivelySafe(def, discard);
         // Drain a waiting burst of unbound word characters, not a macro, prefix,
@@ -7563,7 +7578,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
     const def = intern(k.slice(5, -1));
     if (event?.generation !== undefined && event.generation !== selectionGeneration) checkOutputOrigin(def);
     if (event?.pasteText !== undefined) E.pasteText = event.pasteText;
-    await runCommand(def, ''); return;
+    await runCommand(def, '', undefined, undefined, undefined, undefined, event); return;
   }
   if (!inBufferEditPlan() && E.frame && globalThis.EdWidgets) {
     const widgetKey = EdWidgets.key(E.frame, k);
@@ -7615,7 +7630,9 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
       }
       E.pendingKeys = '';
       if (def === undefined) {
-        if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) { await runCommand(intern('self-insert-command'), k, undefined, target); return; }
+        if (seq === k && selfInsertable(k) && (!hooks.canSelfInsert || hooks.canSelfInsert(E.current))) {
+          await runCommand(intern('self-insert-command'), k, undefined, target, undefined, undefined, event); return;
+        }
         if (inBufferEditPlan()) return signal('user-error', `${seq} is undefined in checked replay`);
         message(seq + ' is undefined'); ding();
         E.prefixArg = null; if (hooks.undefinedKey) hooks.undefinedKey(seq);
@@ -7625,7 +7642,7 @@ async function dispatch(k: string | EdQueuedClipboardCommand, prompt?: Pick<KeyR
       const approve = discard && (seq === ':' && def === intern('evil-ex') ||
         seq === 'Z Q' && def === intern('evil-quit-without-saving') && lastEvent?.keyboard &&
         lastEvent.generation === event?.generation && lastEvent.resumed === undefined);
-      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined);
+      await runCommand(def, seq, undefined, target, binding?.projected, approve ? discard : undefined, event);
       return;
     }
   } finally {

@@ -30,7 +30,7 @@ type EdLifecyclePrepare = (b: EdBuffer, options: SchemeValue, ctx: EdLifecycleCo
 interface EdApi {
   bufferAtFile(path: string, shared: boolean, except?: EdBuffer, diskLocation?: string): EdBuffer | null;
   afterIssuedSaves(frame: EdFrameState, exit: () => SchemeValue): SchemeValue | Promise<SchemeValue>;
-  beginLifecycleCommand(def: SchemeValue, nested: boolean, detached?: boolean): EdLifecycleIssue | undefined;
+  beginLifecycleCommand(def: SchemeValue, nested: boolean, detached?: boolean, guard?: () => void): EdLifecycleIssue | undefined;
   lifecycleOps: Record<EdLifecycleOp, EdLifecyclePrepare>;
   rememberLifecyclePath(prompt: string, value: string): string;
   cancelLifecycleTask(state: SchemeThreadState): void;

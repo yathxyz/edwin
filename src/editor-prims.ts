@@ -1202,14 +1202,20 @@ function closeBackingChange(before: EdCloseBackingReceipt, after: EdCloseBacking
 function prepareClose(b: EdBuffer, ctx: CloseContext, asks: boolean): EdLifecycleAction | Promise<EdLifecycleAction> {
   checkClose(b);
   const { file } = b, dirty = closeDirty(b);
+  const pause = b.shared ? Ed.hooks.captureSharedClose?.(b) : undefined;
   const check = () => {
     ctx.check();
+    pause?.check();
     if (closeDirty(b) !== dirty) signal('user-error', 'The reviewed savepoint changed');
   };
   const life = { ...ctx, check };
   // Closing a replica only unsubscribes; it does not retire edwind's journal.
   if (!file || b.shared || b.directory || b.excerpt || b.excerptList || b.brainNote || b.brainBody || b.saveLocalBuffer)
-    return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined, commit: () => closeBuffer(b, check) };
+    return { question: life.mode === 'regular' && (asks || dirty) ? closeQuestion(b, dirty) : undefined,
+      commit: () => {
+        const result = closeBuffer(b, check);
+        return pause ? afterSaveStep(result, ok => { if (ok) pause.closed(); return ok; }) : result;
+      } };
   const backed = <R>(before: R | undefined, read: (hint?: R) => R | Promise<R>, change: (a: R, b: R) => string | false) =>
     checkedFileClose(b, file, life, asks || dirty, dirty, before, read, change);
   const unverifiable = () => signal('file-error', `${file}: backend cannot verify the visited file before close`);
