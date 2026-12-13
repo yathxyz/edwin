@@ -50,6 +50,75 @@ Try the [sample note](samples/shared-widgets.md). The exported page was exercise
 offline in Chromium on [desktop](samples/shared-widgets-desktop.png) and
 at [360 × 740 with touch emulation](samples/shared-widgets-mobile.png).
 
+## Serve the packaged console under a prefix
+
+`edwin-web` takes a `consoleMount` package argument. The default `/` keeps
+`/edit`, the bare origin as layout owner, and all existing storage keys.
+Use an absolute directory (e.g. `consoleMount = "/teams/red/";`) to fix the
+socket and storage root regardless of the address used to open the console.
+
+**Workbench / prefix-stripping proxy:** build once, without knowing the public prefix:
+
+```nix
+edwin.packages.${system}.edwin-web.override { consoleMount.pageDir = "edwin/"; }
+```
+
+`pageDir` names the page's directory **below** the mount. Use literal,
+URL-unreserved directory names with a trailing slash (no `.` or `..`
+segments). The console removes exactly that suffix and an optional final
+`index.html` from the browser's pathname. Thus both `/teams/red/edwin/` and
+`/teams/red/edwin/index.html` use `/teams/red/edit`; serving the same output
+at `/teams/blue/edwin/` uses `/teams/blue/edit`. `/edwin/` uses the root
+scope. Neither mode consults the query, fragment, referrer or forwarded
+headers. The socket uses the page's host and port (`wss` on HTTPS).
+
+**Proxy contract:** serve the page only at those two public locations for
+each real mount. Reject other paths, or redirect aliases to the canonical
+URL **before serving HTML**. In particular redirect a missing trailing slash;
+do not use an index fallback on arbitrary subpaths. Route and authorize the
+sibling `edit` upgrade for the same mount. Browsers resolve literal and encoded
+dot segments before the request: the resulting public URL must identify the
+actual mount served there. Do not silently fold case, rewrite separators, or
+decode a path twice. Both mount forms reject repeated slashes, escaped separators
+or percent signs, and noncanonical escaping; use NFC text and `encodeURI`'s
+UTF-8 spelling (use `/caf%C3%A9/` or `/red/`, not `/%72ed/`). A client cannot
+distinguish a real mount from a syntactically valid alias served by the proxy.
+
+For a nonroot mount let `P = "edwin-mount:" + encodeURIComponent(mountPath) + ":"`,
+where `mountPath` is the canonical absolute path including its trailing slash;
+at root `P` is empty. Absolute and relative builds at the same mount use
+identical keys.
+
+**Upgrading a patched Workbench console:** the layout owner still matches
+the patch (the full mount URL, bare origin at root), but the physical layout
+keys now include `P`. Old named and session layouts do not appear under a
+prefix. Neither do formerly origin-wide Browser files, recovery drafts,
+history or device labels; they remain in their old stores, not copied into
+any mount. Save or export important work first: pending edits from an externally
+patched page under a prefix are **not carried over**. Edwin does not read its
+`wb-edwin-console-pending:<path>` key. Root keeps its existing keys and handoff.
+
+| Browser store | Names in the console |
+| --- | --- |
+| localStorage | `P` + `wb-device`, `edwin:layout:layout-<encoded-name>`, `edwin:layout:sessions/<hex-owner>/session` (legacy `edwin:layout:session-edwind` lookup), `edwin:prescient`, `edwin:scheme-repl-history` |
+| sessionStorage | `P` + `wb-edwin-console-pending`, consumed on reload; duplicating a tab before consumption can copy the handoff |
+| IndexedDB | `P` + `edwin-storage` (atomic history updates), `edwin-browser-files` (file tree and bytes), `edwin-opfs-incarnations` (path revisions), `edwin-recovery` (drafts) |
+| OPFS | `edwin-files` at root; `edwin-files-<SHA-256 hex of P>` elsewhere |
+
+The same scope covers legacy `lmacs:file:*` migration and settings read while
+loading (`edwin:savehist`, `edwin:places`, `edwin:recentf`, `edwin:theme`).
+After `bootServed`, ordinary settings, including `edwin:bookmarks`, use memory;
+model credentials and project trust are not saved by the console. Browser-file
+locks use `P + "edwin-browser-files"`; draft locks are scoped too. Explicit
+device picker grants remain tab-local, but share the `edwin-device-files` lock
+across mounts because two grants can refer to the same external file.
+If the board uses the console's device label, read `P + "wb-device"`.
+
+This prevents Edwin from opening another mount's data. It does **not** isolate
+mutually untrusted pages: any same-origin script can access the origin's browser
+storage. Use separate origins for that boundary and authorize socket upgrades
+on the server.
+
 ## Embedding the full browser runtime
 
 The following APIs are for a page that loads Edwin's full browser runtime

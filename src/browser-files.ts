@@ -3,7 +3,9 @@
 (function () {
 'use strict';
 const BROWSER = '/browser', DEVICE = '/device', LIMIT = 10000;
-const LEGACY = 'lmacs:file:';
+const storagePrefix = globalThis.EdHost.browserStoragePrefix ?? '';
+const SCOPED_FILES = storagePrefix + 'edwin-browser-files';
+const LEGACY = storagePrefix + 'lmacs:file:';
 type Entry = EdFileEntry & { revision?: string };
 type Listing = Pick<EdHostDirectoryListing, 'entries' | 'identity' | 'truncated' | 'page'> & { parentHandle?: FileSystemHandle };
 type Read = { bytes: Uint8Array; revision: string };
@@ -97,7 +99,7 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 function openDB(): Promise<IDBDatabase> {
   if (!globalThis.indexedDB) throw new Error('This browser does not provide OPFS or IndexedDB');
   const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
-  const req = indexedDB.open('edwin-browser-files', 2);
+  const req = indexedDB.open(SCOPED_FILES, 2);
   let blocked = false;
   req.onupgradeneeded = e => {
     const nodes = e.oldVersion ? req.transaction!.objectStore('nodes') : req.result.createObjectStore('nodes', { keyPath: 'path' });
@@ -446,7 +448,7 @@ class HandleIndex {
       offset = 0;
     }
   }
-  page(materialize: (entry: HandleName) => Promise<Entry>, valid?: () => void,
+  page(path: string, materialize: (entry: HandleName) => Promise<Entry>, valid?: () => void,
     pin?: (entries: EdRemoteEntry[]) => Promise<void>): EdHostDirectoryPage {
     const cache = new Map<HandleName, EdRemoteEntry>();
     return {
@@ -457,7 +459,7 @@ class HandleIndex {
       },
       read: (offset, limit, reg) => {
         const check = cancellation(reg);
-        return serial(async () => {
+        return serial(path, async () => {
           valid?.(); check();
           const out: EdRemoteEntry[] = [];
           for (const e of this.range(offset, limit)) {
@@ -504,12 +506,12 @@ async function child(dir: FileSystemDirectoryHandle, name: string): Promise<Hand
 }
 /* OPFS handles identify locators. A delete/recreate of an identical file (or
    an ancestor) cannot be detected by isSameEntry, mtime or content. Tag Edwin
-   mutations under the same origin lock used for its file I/O. Only incarnation
+   mutations under the same lock used for its file I/O. Only incarnation
    tags live here, never bytes; losing the ledger must not authorize a write. */
 let ledger: Promise<IDBDatabase> | undefined;
 function opfsLedger() {
   if (ledger) return ledger;
-  const req = indexedDB.open('edwin-opfs-incarnations', 1);
+  const req = indexedDB.open(storagePrefix + 'edwin-opfs-incarnations', 1);
   req.onupgradeneeded = () => req.result.createObjectStore('paths');
   return ledger = request(req).then(db => {
     db.onversionchange = () => { db.close(); ledger = undefined; };
@@ -706,8 +708,8 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
           const target = h ?? (await newFile(directory, basename(path), made)).handle;
           check();
           await commitFile(target, out, async () => {
-            // Staged bytes are not visible until close. Recheck under the origin
-            // lock and actual writable stream, immediately before publication.
+            // Staged bytes are not visible until close. Recheck under the Browser
+            // files lock and actual writable stream, immediately before publication.
             if (h) await verify();
             else {
               const now = await child(await checkedDirectory(), basename(path));
@@ -799,7 +801,7 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
       check();
       const pin = opfs && snapshots ? (rows: EdRemoteEntry[]) => pinSnapshots(path, rows) : undefined;
       if (pin && !index) { await pin(entries); check(); }
-      const page = index?.page(async e => {
+      const page = index?.page(path, async e => {
         try { return await handleEntry(e.handle, snapshots); }
         catch (error) { if (missing(error)) throw stale(); throw error; }
       }, undefined, pin);
@@ -886,12 +888,16 @@ function handleFiles(root: Handle, base: string, opfs: boolean): Backend {
   };
 }
 
-/* Serialize the page's writes/listed deletions and use an origin-wide lock when available for other tabs.
-   Device files can also change outside the browser, which does not provide a lock against other programs. */
-let tail: Promise<unknown> = Promise.resolve();
-function serial<T>(run: () => Promise<T>): Promise<T> {
-  const next = tail.then(() => navigator.locks?.request ? navigator.locks.request('edwin-browser-files', run) : run());
-  tail = next.catch(() => {});
+/* Transfers stay within one store. Device grants can name the same external file
+   across mounts, but neither their lock nor their local queue covers Browser files. */
+const queues = {
+  browser: { lock: SCOPED_FILES, tail: Promise.resolve<unknown>(undefined) },
+  device: { lock: 'edwin-device-files', tail: Promise.resolve<unknown>(undefined) },
+};
+function serial<T>(path: string, run: () => Promise<T>): Promise<T> {
+  const q = device(path) ? queues.device : queues.browser;
+  const next = q.tail.then(() => navigator.locks?.request ? navigator.locks.request(q.lock, run) : run());
+  q.tail = next.catch(() => {});
   return next;
 }
 let local: Promise<Backend> | undefined;
@@ -904,7 +910,8 @@ async function openLocal(): Promise<Backend> {
       if (!named(e, 'NotSupportedError')) throw e;
       return indexedFiles(await openDB());
     }
-    return handleFiles(await root.getDirectoryHandle('edwin-files', { create: true }), BROWSER, true);
+    const name = storagePrefix ? 'edwin-files-' + await digest(view(new TextEncoder().encode(storagePrefix))) : 'edwin-files';
+    return handleFiles(await root.getDirectoryHandle(name, { create: true }), BROWSER, true);
   }
   return indexedFiles(await openDB());
 }
@@ -1005,7 +1012,7 @@ async function use<T>(action: string, p: string, fn: (s: Backend, path: string) 
   const path = resolve(p);
   return operation(`${action} ${path}`, async () => {
     if (write) { writable(path, write === 'update'); await allowWrite(path); }
-    return serial(async () => fn(await store(path), path));
+    return serial(path, async () => fn(await store(path), path));
   });
 }
 function checkTransferStore(src: string, dst: string) {
@@ -1023,7 +1030,7 @@ async function transfer(from: string, to: string, move: boolean, listed?: EdList
   const src = resolve(from), dst = resolve(to);
   return operation(`${move ? 'Move' : 'Copy'} ${src} to ${dst}`, async () => {
     await checkTransfer(src, dst);
-    return serial(async () => (await store(src)).transfer(src, dst, move, listed));
+    return serial(src, async () => (await store(src)).transfer(src, dst, move, listed));
   });
 }
 function supportsPicker(kind: Kind) {
@@ -1042,7 +1049,7 @@ async function pick(kind: Kind) {
   }
   if (!handle) return null;
   const chosen = handle;
-  return serial(async () => {
+  return serial(DEVICE, async () => {
     for (const [path, old] of mounts) {
       if (old.handle.name === chosen.name && old.handle.kind === chosen.kind && await chosen.isSameEntry(old.handle)) {
         // Reopening may have granted permissions the old handle no longer had.
@@ -1077,7 +1084,7 @@ async function inspectLifecycle(path: string, read: boolean,
   checkHost(); ctx.check();
   if ((!beneath(path, BROWSER) && !beneath(path, DEVICE)) || resolve(path) !== path) throw new Error('Expected a resolved Browser or Device file, not a name');
   const grant = device(path) ? mount(path).store : undefined;
-  return serial(async () => {
+  return serial(path, async () => {
     checkHost(); ctx.check();
     const route = grant ?? browserStore();
     const checkRoute = () => {
@@ -1091,10 +1098,10 @@ async function inspectLifecycle(path: string, read: boolean,
     checkRoute(); ctx.check();
     return {
       revision: captured.revision, binding: captured.binding, bytes: captured.bytes,
-      verify: () => serial(async () => {
+      verify: () => serial(path, async () => {
         checkRoute(); ctx.check(); await captured.verify(); checkRoute(); ctx.check();
       }),
-      write: (bytes, validate) => serial(async () => {
+      write: (bytes, validate) => serial(path, async () => {
         if (read) throw new Error('A read receipt cannot authorize a write');
         const check = () => { checkRoute(); ctx.checkBinding(); validate(); };
         check();
@@ -1129,12 +1136,12 @@ const files: EdHostAsyncFiles = {
   async list(p, listed, snapshots, query, register) {
     const dir = p === null ? BROWSER : resolve(p), home = device(dir) ? DEVICE : BROWSER;
     if (dir === DEVICE) {
-      return operation('List device grants', () => serial(async () => {
+      return operation('List device grants', () => serial(DEVICE, async () => {
         const entries: Listing['entries'] = [];
         const size = mounts.size, truncated = size > LIMIT;
         if (query) {
           cancellation(register)();
-          const page = mountIndexes[query.order].page(e => grantEntry(e, snapshots), () => { if (mounts.size !== size) throw stale(); });
+          const page = mountIndexes[query.order].page(DEVICE, e => grantEntry(e, snapshots), () => { if (mounts.size !== size) throw stale(); });
           return { dir, home, entries, identity: deviceIdentity, truncated, page };
         }
         for (const m of mounts.values()) {
@@ -1153,7 +1160,7 @@ const files: EdHostAsyncFiles = {
     const dst = resolve(to!);
     await operation(`Check ${src} to ${dst}`, async () => {
       await checkTransfer(src, dst);
-      await serial(async () => {
+      await serial(dst, async () => {
         const s = await store(dst);
         if ((await s.entry(parent(dst)))?.kind !== 'dir') throw notDir(parent(dst));
         if (await s.entry(dst)) throw occupied(dst);
@@ -1166,7 +1173,7 @@ const files: EdHostAsyncFiles = {
     if (path === DEVICE) throw protectedRoot();
     return operation(`Remove ${join(path, name)}`, async () => {
       await allowWrite(path);
-      return serial(async () => (await store(path)).removeAt(path, identity, name, recursive, listed));
+      return serial(path, async () => (await store(path)).removeAt(path, identity, name, recursive, listed));
     });
   },
   rename: (from, to, listed) => transfer(from, to, true, listed),

@@ -11,7 +11,8 @@ declare var EdBrowserRecovery: EdBrowserRecoveryApi | undefined;
 (function () {
 'use strict';
 const { Ed, L } = globalThis;
-const STORE = 'drafts', LOCK = 'edwin-recovery:';
+const storagePrefix = Ed.host.browserStoragePrefix ?? '';
+const DB = storagePrefix + 'edwin-recovery', STORE = 'drafts', LOCK = DB + ':';
 const INTERVAL = 200;
 const MAX_TEXT = 128 * 1024 * 1024 / 6;
 type Key = [owner: string, buffer: string];
@@ -42,7 +43,7 @@ function report(error: unknown) {
 }
 async function openJournal() {
   const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
-  const request = indexedDB.open('edwin-recovery', 1);
+  const request = indexedDB.open(DB, 1);
   let blocked = false;
   request.onblocked = () => { blocked = true; reject(new Error('Recovery storage is blocked; close other Edwin tabs and try again')); };
   request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: ['owner', 'buffer'] });

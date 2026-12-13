@@ -11,6 +11,29 @@
 (function () {
 'use strict';
 const doc = document, root = doc.documentElement;
+// Resolve a package-declared page directory once, before opening any browser store.
+function consoleMount(setting: string | undefined) {
+  if (setting === undefined) return;
+  let path = setting;
+  if (!setting.startsWith('/')) {
+    const page = location.pathname.replace(/\/index\.html$/, '/');
+    if (!setting || !page.endsWith('/' + setting)) throw new Error('Invalid console location: expected /' + setting);
+    path = page.slice(0, -setting.length); // Keep the trailing slash, including at root.
+  }
+  // Reject aliases instead of resolving them. A fixed path has not been through the URL parser.
+  if (path.endsWith('/') && !path.includes('//') && !/\/\.{1,2}\//.test(path)) {
+    try {
+      const decoded = decodeURIComponent(path);
+      if (!/[%\\?#\x00-\x1f\x7f-\x9f]/.test(decoded) && encodeURI(decoded.normalize('NFC')) === path) return path;
+    } catch { /* malformed URL escape or UTF-8 */ }
+  }
+  throw new Error('Noncanonical consoleMount: ' + path);
+}
+const mount = consoleMount(root.dataset?.edwinMount);
+const mountNamespace = 'edwin-mount:';
+const browserStoragePrefix = mount && mount !== '/' ? `${mountNamespace}${encodeURIComponent(mount)}:` : '';
+const browserConsoleOwner = mount === undefined ? undefined : location.origin + (mount === '/' ? '' : mount);
+const reservedStorageKey = (key: string) => !browserStoragePrefix && key.startsWith(mountNamespace);
 const mem = new Map<string, string>();
 const volatile = new Map<string, string>();
 let storageDB: Promise<IDBDatabase> | undefined;
@@ -19,7 +42,7 @@ let storageDB: Promise<IDBDatabase> | undefined;
 function openStorageDB() {
   if (storageDB) return storageDB;
   const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
-  const open = indexedDB.open('edwin-storage', 1);
+  const open = indexedDB.open(browserStoragePrefix + 'edwin-storage', 1);
   open.onupgradeneeded = () => open.result.createObjectStore('updates');
   open.onsuccess = () => resolve(open.result);
   open.onerror = () => reject(open.error);
@@ -27,12 +50,22 @@ function openStorageDB() {
 }
 const storage: EdHostStorage = {
   get(k) {
+    if (reservedStorageKey(k)) return null;
     if (volatile.has(k)) return volatile.get(k)!;
-    try { const v = localStorage.getItem(k); if (v !== null) return v; } catch (e) { /* in memory only */ }
+    try { const v = localStorage.getItem(browserStoragePrefix + k); if (v !== null) return v; } catch (e) { /* in memory only */ }
     return mem.get(k) ?? null;
   },
-  set(k, v) { v = String(v); volatile.delete(k); mem.set(k, v as string); try { localStorage.setItem(k, v as string); return true; } catch (e) { return false; } },
-  remove(k) { volatile.delete(k); mem.delete(k); try { localStorage.removeItem(k); } catch (e) { /* in memory only */ } },
+  set(k, v) {
+    if (reservedStorageKey(k)) return false;
+    const value = String(v);
+    volatile.delete(k); mem.set(k, value);
+    try { localStorage.setItem(browserStoragePrefix + k, value); return true; } catch { return false; }
+  },
+  remove(k) {
+    if (reservedStorageKey(k)) return;
+    volatile.delete(k); mem.delete(k);
+    try { localStorage.removeItem(browserStoragePrefix + k); } catch { /* in memory only */ }
+  },
   keys() { return [...new Set(this.iterKeys!())]; },
   *iterKeys() {
     yield* mem.keys();
@@ -41,11 +74,14 @@ const storage: EdHostStorage = {
       const end = localStorage.length;
       for (let i = 0; i < end; i++) {
         const k = localStorage.key(i);
-        if (k !== null) yield k;
+        if (k !== null && !reservedStorageKey(k) && k.startsWith(browserStoragePrefix)) {
+          yield k.slice(browserStoragePrefix.length);
+        }
       }
     } catch { /* in memory only */ }
   },
   async update(k, update) {
+    if (reservedStorageKey(k)) throw new Error('Reserved browser storage key');
     let db: IDBDatabase;
     try { db = await openStorageDB(); }
     catch { volatile.set(k, update(storage.get(k))); return; }
@@ -246,7 +282,7 @@ function releaseLocalImage(id: number) {
   if (src) { URL.revokeObjectURL(src); imageUrls.delete(id); }
 }
 globalThis.EdHost = {
-  kind: 'browser', headless: false, storage, config, page,
+  kind: 'browser', headless: false, storage, browserStoragePrefix, browserConsoleOwner, config, page,
   userConfig: () => null,
   readFile,
   grantLocalImageAccess, loadLocalImage, releaseLocalImage,
