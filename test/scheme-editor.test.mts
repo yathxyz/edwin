@@ -862,6 +862,46 @@ test('source overlays rebase their display anchor and invalidate on edits anywhe
   assert.equal(ed.Ed.hooks.lineAdornments(b), undefined, 'editing the display line also removes the result');
 });
 
+test('last-sexp and reversed region evaluation insert in their respective layouts', async () => {
+  await fresh('(+ 1 2)\n(+ 7 8)\n');
+  ev('(goto-char 7) (eval-print-last-sexp)');
+  assert.equal(ed.text(), '(+ 1 2)\n3\n\n(+ 7 8)\n');
+  const start = ed.text().indexOf('(+ 7 8)') + 1;
+  ev(`(set-mark ${start}) (eval-region ${start + 7} ${start} #t)`);
+  assert.equal(ed.text(), '(+ 1 2)\n3\n\n(+ 7 8)15\n');
+  assert.equal(ev('(region-active-p)'), false);
+});
+
+test('a malformed source form annotates its line and leaves a debugger report', async () => {
+  await fresh('; comment\n(+ 41\n');
+  const b = ed.E.current;
+  b.pt = b.text.indexOf('(+');
+  assert.equal(ev('(eval-defun)'), false);
+  assert.equal(ed.E.echo, 'Unexpected end of input');
+  const result = ed.Ed.hooks.lineAdornments(b).get(ed.Ed.eol(b.rope, b.pt));
+  assert.equal(result.text, '  ⇒ Unexpected end of input');
+  assert.equal(result.error, true);
+  ev('(scheme-debug-last-error)');
+  try { assert.match(ed.text(), /^Debugger entered: Unexpected end of input/); }
+  finally { ev('(debugger-abort)'); }
+});
+
+test('a source edit during evaluation prevents late insertion without hiding the result', async () => {
+  await fresh('(+ 41 1)');
+  const b = ed.E.current;
+  const original = liveDev.remoteEvaluate;
+  let settle: ((r: Edwin) => void) | undefined;
+  liveDev.remoteEvaluate = (req: Edwin) => { settle = req.onResult; return true; };
+  try {
+    assert.equal(ev('(eval-defun #t)'), false);
+    ed.Ed.editText(b, 0, 0, '; revised\n');
+    settle!({ printed: '42' });
+    assert.equal(b.text, '; revised\n(+ 41 1)');
+    assert.equal(ed.E.echo, '42');
+    assert.equal(ed.Ed.hooks.lineAdornments(b), undefined);
+  } finally { liveDev.remoteEvaluate = original; }
+});
+
 test('source sends retain the REPL result but inline source evaluation does not', async () => {
   await fresh('(+ 1 2)\n');
   const original = liveDev.remoteEvaluate, accepted: Edwin[] = [], released: string[] = [];

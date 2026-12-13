@@ -9,10 +9,16 @@ import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // A fresh Chromium and a private DevTools pipe, never a user browser or a debugging port.
-export async function openChromium(t: TestContext, loopback: boolean) {
+export async function openChromium(t: TestContext, loopback: boolean, {
+  headed = false, onEvent,
+}: {
+  headed?: boolean;
+  onEvent?: (method: string, params: any) => void;
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'edwin-chromium-'));
   const chrome = spawn(process.env.CHROMIUM || 'chromium', [
-    '--headless', '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
+    ...(headed ? ['--ozone-platform=x11', '--force-device-scale-factor=1'] : ['--headless']),
+    '--disable-gpu', '--disable-background-networking', '--disable-dev-shm-usage', '--no-first-run',
     '--no-proxy-server', `--host-resolver-rules=MAP * ~NOTFOUND${loopback ? ', EXCLUDE 127.0.0.1' : ''}`,
     '--remote-debugging-pipe', '--window-size=1100,900',
     `--user-data-dir=${dir}/profile`, ...(process.env.NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'about:blank',
@@ -40,6 +46,7 @@ export async function openChromium(t: TestContext, loopback: boolean) {
       buffer = buffer.slice(end + 1);
       if (msg.method === 'Runtime.exceptionThrown') exceptions.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
       if (msg.method === 'Network.requestWillBeSent') requests.push(msg.params.request.url);
+      if (msg.method) onEvent?.(msg.method, msg.params);
       const p = pending.get(msg.id);
       if (!p) continue;
       pending.delete(msg.id);

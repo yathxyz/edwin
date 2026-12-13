@@ -30,7 +30,7 @@ screen-row and checked frame layout interfaces.
 | 20 — History and jobs | `undo-tree-visualize`, `buffer-history` and `list-jobs`: report pages, selection, commands and keys. Reading metadata does not check out a version, cancel a job or fetch its output. | Undo/journal indexes, version text, diffs and revision-checked checkout; job registry, transport and output bounds. The host binds displayed rows to their actual source before an explicit action. |
 | 21 — AI and agents | Model configuration, prompt/tool helpers and Scheme-side UI bindings. | AI chats, sessions/transcripts, prompt drafts and delivery (`ai.ts`, `agent-*.ts`). Need an owner-scoped cancellable event stream with authorization and draft state. |
 | 22 — Markdown and Babel | Outline, list/task/link edits and table alignment; Babel commands and tangle-preview entry points. | Bounded syntax/table facts, link resolution, fence and excerpt mapping, execution and export (`markdown.ts`, `babel-core.ts`, `excerpt-list.ts`). Keep file/process permissions, live source identities and edit checks in the host. |
-| 23 — Scheme tools | Scheme-side debugging commands and key/UI helpers. | REPL, debugger and evaluator control (`scheme-repl.ts`, `scheme-dev.ts`). Need stable handles for paused frames, source locations and resume/restart. |
+| 23 — Scheme tools | REPL and source evaluation commands, prompt, completion picker, insert/normal keys, history navigation and draft restoration. Scheme chooses the source span, where to put printed output, values and errors, and whether to annotate or insert a result. Debugger keymaps and several dispatch commands were already Scheme. | Reader/source offsets, live evaluation and interruption, output coalescing and bounded previews, protected transcript, retained inspector value, atomic history storage, checked source annotations/insertion. Debugger report pages and actions still need paused-frame handles (below). |
 | 24 — Start and device views | Scheme appearance and key help used by those views. | Start screen, browser device/recovery, images and widgets. Need view snapshots with permission-scoped actions; browser gestures, loading and rasterization stay host-side. |
 | Pickers | Buffer/file/recent/project/command pickers; command palette, bookmarks, line and imenu. | Matching/ranking, minibuffer UI, preview rendering and file/process access. Candidate and choice policy is already in Scheme. |
 | Motion and selection | Character and field/line edges, vertical and wrapped-row motion, Evil words/paragraphs/text objects and finds, Snipe, Avy, `H`/`M`/`L` and Visual `o`/`O`. No standalone sentence commands. | Graphemes, field/fold/row queries, viewport and caret-goal state, and the input/overlay ownership of pending keys and labels. |
@@ -38,6 +38,26 @@ screen-row and checked frame layout interfaces.
 | Multiple cursors | Match, skip and region-line commands. | Atomic cursor sets, mouse placement, replay, per-caret state and undo (`multiple-cursors.ts`). A refused visit must not publish the other carets’ edits or goals. |
 | Live excerpts | Search/list collection, literal-result paging and tangle-preview commands. | Occurrence mapping, shared edit authorization, source undo/save and projection rendering. Edits cannot reach beyond the live occurrence. |
 | Core host | Scheme selects commands and plans edits. | Evaluator, rendering, completion ranking, rope/buffer facade, undo/OT, RPC, file codecs, storage and I/O. Keep these shared mechanisms and authority checks in the host. |
+
+**Row 23, next part (not implemented).** Move backtrace/locals, inspector and
+thread report layout, row navigation, help/apropos presentation, frame/definition
+visits, breakpoint prompts and the resume/step/restart command policy. `debug.scm`
+already supplies the debugger maps and local/daemon command dispatch. Do not
+export the evaluator's thread, environment, procedure or live value to build a page.
+
+The host should issue opaque handles for a pause and its frames, locals and
+inspectable values. Bind a handle to its evaluation, client and pause generation;
+resolve displayed rows against that publication, not a row number in a new
+backtrace. Read bounded pages of names and printable previews. Return a checked
+source location for a visit, not permission to reopen a buffer by display name.
+An error snapshot can be inspected but cannot resume an unwound evaluation.
+
+Continue, interrupt, restart and each step consume the matching stop; resume,
+disconnect or unwind invalidates all its live frame handles. Frame evaluation
+must use the captured lexical and dynamic environment on the evaluator thread.
+Estimated next part: 400–700 changed product lines across Scheme, the local
+debugger and daemon protocol, plus tests for stale rows, frame ownership,
+stepping and suspension. No change to evaluator internals is needed for Part 1.
 
 Temporary window configurations retain a tab identity and detachable view
 handles, not a frame or its DOM. Scheme chooses which panes to keep in the

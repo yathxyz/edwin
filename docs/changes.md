@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Scheme REPL's commands, prompt, history navigation and source-result
+  presentation are now defined in Scheme. `C-g` and `C-c C-c` still interrupt
+  the independently scheduled evaluation.
+
 ## 0.12.2
 
 - One packaged web console can serve several [proxy-selected path prefixes](embed.md#serve-the-packaged-console-under-a-prefix), each with its own socket, layouts, Browser files and recovery drafts.

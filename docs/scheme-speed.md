@@ -2469,3 +2469,28 @@ for m in direct gen; do
   done
 done
 ```
+
+## Row 23: REPL submit and history (0.12.2 → Scheme)
+
+Keydown to the first observed Chromium compositor frame displaying the new
+REPL rows, in milliseconds (median / p95). `RET` submits `(+ n 17)` and waits
+for both the value and the next prompt; `M-p` recalls that form and `M-n`
+restores the draft. Same standalone page, headed Chromium 158.0.8127.88 on
+1280×1024 Xvfb, CPUs 4–7, 12 warmups and 60 measured samples per cell.
+
+| Evaluator | Key | 0.12.2 (`dcfd034a`) | Scheme commands |
+|---|---|---:|---:|
+| direct | RET | 48.90 / 63.25 | 51.06 / 64.41 |
+| direct | M-p | 46.23 / 62.31 | 46.92 / 61.61 |
+| direct | M-n | 44.88 / 64.20 | 43.76 / 63.32 |
+| gen | RET | 49.73 / 65.65 | 46.49 / 64.01 |
+| gen | M-p | 44.97 / 63.19 | 46.66 / 62.49 |
+| gen | M-n | 46.65 / 59.29 | 48.03 / 64.50 |
+
+`test/scheme-repl-screen-bench.mts` serves either stripped checkout, sends
+trusted keys and checks the rendered pixels against the expected result.
+With a private X display, run `DISPLAY=:99 CHROMIUM=/path/to/chromium node
+test/scheme-repl-screen-bench.mts /path/to/stripped-checkout`. This includes
+browser scheduling and compositing; it is neither evaluator CPU time nor a
+measurement of physical scanout. Largest observed p95 increase: 5.21 ms for
+generator `M-n`; the measurements do not establish a speedup.
