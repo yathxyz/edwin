@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- The packaged web console can use a separate socket, layouts, Browser files
-  and draft recovery for each [configured path prefix](embed.md#serve-the-packaged-console-under-a-prefix).
+- One packaged web console can serve several [proxy-selected path prefixes](embed.md#serve-the-packaged-console-under-a-prefix), each with its own socket, layouts, Browser files and recovery drafts.
 
 ## 0.12.1
 

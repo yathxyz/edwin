@@ -9,10 +9,15 @@
   consoleMount ? "/",
 }:
 let
-  # An absolute URL directory path, never a URL reference or a dot-segment alias.
-  lower = lib.toLower consoleMount;
+  # A fixed socket directory, or the literal page directory below a proxy-selected mount.
+  relative = builtins.isAttrs consoleMount;
+  path = if relative then consoleMount.pageDir else consoleMount;
+  lower = lib.toLower path;
   parts = lib.splitString "/" (builtins.replaceStrings [ "%2e" ] [ "." ] lower);
-  validMount = builtins.match "/(([a-zA-Z0-9._~!$&'()*+,;=:@-]|%[[:xdigit:]]{2})+/)*" consoleMount != null
+  validMount = if relative then builtins.attrNames consoleMount == [ "pageDir" ]
+    && builtins.isString path && builtins.match "([a-zA-Z0-9._~-]+/)+" path != null
+    && !builtins.elem "." parts && !builtins.elem ".." parts
+    else builtins.match "/(([a-zA-Z0-9._~!$&'()*+,;=:@-]|%[[:xdigit:]]{2})+/)*" path != null
     && !builtins.elem "." parts && !builtins.elem ".." parts
     && !lib.hasInfix "%2f" lower && !lib.hasInfix "%5c" lower;
   src = lib.fileset.toSource {
@@ -24,11 +29,11 @@ let
     fileset = lib.fileset.fileFilter (f: f.hasExt "scm") ../scm;
   };
 in
-assert lib.assertMsg validMount "edwin-web: consoleMount must be an absolute URL path ending in / with no dot segments or escaped separators";
+assert lib.assertMsg validMount "edwin-web: consoleMount must be an absolute directory path or { pageDir = \"edwin/\"; } with literal directory names below the mount";
 runCommand "edwin-web" { nativeBuildInputs = [ nodejs ]; } ''
   install -Dm444 ${../console/manifest.json} $out/manifest.json
   substitute ${../console/index.html} $out/index.html \
-    --replace-fail 'data-edwin-mount="/"' ${lib.escapeShellArg ''data-edwin-mount="${lib.escapeXML consoleMount}"''}
+    --replace-fail 'data-edwin-mount="/"' ${lib.escapeShellArg ''data-edwin-mount="${lib.escapeXML path}"''}
   node ${../tools/strip.mts} $out/src ${src}/*.ts
   install -Dm444 -t $out/scm ${scm}/*.scm
   install -Dm444 ${../modules/notmuch/1.0.0/notmuch.scm} $out/modules/notmuch/1.0.0/notmuch.scm

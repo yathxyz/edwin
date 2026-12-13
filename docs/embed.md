@@ -52,29 +52,52 @@ at [360 × 740 with touch emulation](samples/shared-widgets-mobile.png).
 
 ## Serve the packaged console under a prefix
 
-`edwin-web` takes a `consoleMount` package argument: the absolute, URL-escaped
-directory path that owns the socket and browser state, **not** the directory
-containing `index.html`. Include both slashes (e.g. `/teams/red/`). The default
-`/` keeps `/edit`, the bare origin as layout owner, and all existing storage keys.
+`edwin-web` takes a `consoleMount` package argument. The default `/` keeps
+`/edit`, the bare origin as layout owner, and all existing storage keys.
+Use an absolute directory (e.g. `consoleMount = "/teams/red/";`) to fix the
+socket and storage root regardless of the address used to open the console.
 
-For Workbench, build one console per independently routed mount:
+**Workbench / prefix-stripping proxy:** build once, without knowing the public prefix:
 
 ```nix
-edwin.packages.${system}.edwin-web.override { consoleMount = "/teams/red/"; }
+edwin.packages.${system}.edwin-web.override { consoleMount.pageDir = "edwin/"; }
 ```
 
-Serve that output at `/teams/red/edwin/` and route `/teams/red/edit` to that
-mount's daemon. Redirect a directory URL without its trailing slash so relative
-script and Scheme URLs resolve correctly. The socket uses the page's host and
-port, `wss` on HTTPS and `ws` on HTTP. The package fixes the pathname in the
-page; neither the address used to open the page nor its query or fragment can
-select a different socket path or storage namespace.
+`pageDir` names the page's directory **below** the mount. Use literal,
+URL-unreserved directory names with a trailing slash (no `.` or `..`
+segments). The console removes exactly that suffix and an optional final
+`index.html` from the browser's pathname. Thus both `/teams/red/edwin/` and
+`/teams/red/edwin/index.html` use `/teams/red/edit`; serving the same output
+at `/teams/blue/edwin/` uses `/teams/blue/edit`. `/edwin/` uses the root
+scope. Neither mode consults the query, fragment, referrer or forwarded
+headers. The socket uses the page's host and port (`wss` on HTTPS).
 
-For a nonroot mount let `P = "edwin-mount:" + encodeURIComponent(consoleMount) + ":"`;
-at root `P` is empty. The layout owner is the origin plus the configured mount
-(bare origin at root). A console upgrading from a patched nonroot deployment
-starts in a fresh namespace; it does not claim old layouts, pending edits or
-drafts. Save outstanding work before switching. Root data is unchanged.
+**Proxy contract:** serve the page only at those two public locations for
+each real mount. Reject other paths, or redirect aliases to the canonical
+URL **before serving HTML**. In particular redirect a missing trailing slash;
+do not use an index fallback on arbitrary subpaths. Route and authorize the
+sibling `edit` upgrade for the same mount. Browsers resolve literal and encoded
+dot segments before the request: the resulting public URL must identify the
+actual mount served there. Do not silently fold case, rewrite separators, or
+decode a path twice. Relative mode rejects repeated slashes, escaped separators
+or percent signs, and noncanonical escaping; use NFC text and `encodeURI`'s
+UTF-8 spelling (e.g. `/caf%C3%A9/`, not `/%72ed/` for `/red/`). A client cannot
+distinguish a real mount from a syntactically valid alias served by the proxy.
+
+For a nonroot mount let `P = "edwin-mount:" + encodeURIComponent(mountPath) + ":"`,
+where `mountPath` is the canonical absolute path including its trailing slash;
+at root `P` is empty. Absolute and relative builds at the same mount use
+identical keys.
+
+**Upgrading a patched Workbench console:** the layout owner still matches
+the patch (the full mount URL, bare origin at root), but the physical layout
+keys now include `P`. Old named and session layouts do not appear under a
+prefix. Neither do formerly origin-wide Browser files, recovery drafts,
+history or device labels; they remain in their old stores, not copied into
+any mount. Save or export important work first. New pending edits also use a
+different key, but the console consumes the patch's `wb-edwin-console-pending:<path>`
+handoff once in the same tab, only for this exact mount and only if there is
+no newer handoff. Root loses nothing.
 
 | Browser store | Names in the console |
 | --- | --- |

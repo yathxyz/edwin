@@ -11,8 +11,23 @@
 (function () {
 'use strict';
 const doc = document, root = doc.documentElement;
-// The build supplies the canonical mount. Neither the current URL nor later DOM changes affect storage.
-const mount = root.dataset?.edwinMount;
+// Resolve a package-declared page directory once, before opening any browser store.
+function consoleMount(setting: string | undefined) {
+  if (setting === undefined || setting.startsWith('/')) return setting;
+  const page = location.pathname.replace(/\/index\.html$/, '/');
+  if (page.endsWith('/' + setting)) {
+    const path = page.slice(0, -setting.length); // Keep the mount's trailing slash, including at root.
+    try {
+      const decoded = decodeURIComponent(path);
+      // Reject aliases instead of interpreting them on behalf of the reverse proxy.
+      // Round-trip rejects encoded separators, escaped unreserved characters and noncanonical UTF-8.
+      if (!path.includes('//') && !/[%\\\x00-\x1f\x7f-\x9f]/.test(decoded) &&
+          encodeURI(decoded.normalize('NFC')) === path) return path;
+    } catch { /* malformed URL escape or UTF-8 */ }
+  }
+  throw new Error('Invalid console location: expected a canonical mount followed by /' + setting);
+}
+const mount = consoleMount(root.dataset?.edwinMount);
 const mountNamespace = 'edwin-mount:';
 const browserStoragePrefix = mount && mount !== '/' ? `${mountNamespace}${encodeURIComponent(mount)}:` : '';
 const browserConsoleOwner = mount === undefined ? undefined : location.origin + (mount === '/' ? '' : mount);

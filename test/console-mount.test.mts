@@ -17,9 +17,15 @@ const variants = [
   { id: 'blue', mount: '/teams/blue/', page: '/teams/blue/edwin/', env: 'EDWIN_WEB_BLUE' },
 ] as const;
 const [root, red, blue] = variants;
-type Variant = typeof variants[number];
+type Variant = { mount: string; page: string };
 // Deliberately serve the red build at an address suggesting that it belongs to blue.
 const redAlias = '/teams/blue/edwin/alias/';
+const utf8 = { mount: '/caf%C3%A9%20bar/', page: '/caf%C3%A9%20bar/edwin/' };
+const invalidPages = [
+  redAlias, '/teams//red/edwin/', '//teams/red/edwin/', '/teams/%72ed/edwin/',
+  '/teams%2Fred/edwin/', '/teams%5Cred/edwin/', '/teams/%252e%252e/red/edwin/',
+  '/bad%ZZ/edwin/', '/bad%FF/edwin/', '/caf%c3%a9/edwin/', '/cafe%CC%81/edwin/',
+];
 const prefix = ({ mount }: Variant) => mount === '/' ? '' : `edwin-mount:${encodeURIComponent(mount)}:`;
 const physical = (variant: Variant, key: string) => prefix(variant) + key;
 const pendingKey = 'wb-edwin-console-pending', deviceKey = 'wb-device', layoutKey = 'edwin:layout:layout-desktop';
@@ -27,18 +33,24 @@ const settingKey = 'console-mount-test:setting', legacyKey = 'lmacs:file:legacy.
 const file = '/browser/common.txt';
 const js = JSON.stringify;
 
-async function consoleFixture(t: TestContext, fallback = false) {
-  const builds = variants.map(({ env }) => {
-    const path = process.env[env];
+async function consoleFixture(t: TestContext, { fallback = false, relative = false } = {}) {
+  const builds = variants.map(v => {
+    const env = relative ? 'EDWIN_WEB_RELATIVE' : v.env, path = process.env[env];
     assert.ok(path, `Set ${env} to the packaged console build output`);
     return path;
   });
-  const routes = [[redAlias, builds[1]], [red.page, builds[1]], [blue.page, builds[2]], [root.page, builds[0]]];
+  const rootPage = relative ? '/edwin/' : root.page;
+  const routes = relative
+    ? [red.page, blue.page, rootPage, utf8.page, ...invalidPages].map(page => [page, builds[0]])
+    : [[redAlias, builds[1]], [red.page, builds[1]], [blue.page, builds[2]], [rootPage, builds[0]]];
+  routes.sort(([a], [b]) => b.length - a.length);
   const upgrades: string[] = [];
   const server = createServer((request, response) => {
-    const pathname = new URL(request.url!, 'http://localhost').pathname;
+    const pathname = new URL('http://localhost' + request.url).pathname;
     if (pathname === '/seed') { response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Storage fixtures</title>'); return; }
-    const [page, build] = routes.find(([page]) => pathname.startsWith(page))!;
+    const route = routes.find(([page]) => pathname.startsWith(page));
+    if (!route) { response.writeHead(404).end(); return; }
+    const [page, build] = route;
     const asset = pathname.slice(page.length) || 'index.html';
     if (!/^(?:index\.html|src\/[\w-]+\.js|scm\/[\w-]+\.scm|modules\/notmuch\/1\.0\.0\/notmuch\.scm)$/.test(asset)) {
       response.writeHead(404).end(); return;
@@ -69,20 +81,20 @@ async function consoleFixture(t: TestContext, fallback = false) {
   const navigate = async (path: string) => {
     assert.equal((await call('Page.navigate', { url: origin + path })).errorText, undefined);
   };
-  const owner = (variant: Variant) => origin + (variant === root ? '' : variant.mount);
-  const open = async (variant: Variant, path: string = variant.page, action: 'navigate' | 'reload' | 'epoch' = 'navigate') => {
+  const owner = (variant: Variant) => origin + (variant.mount === '/' ? '' : variant.mount);
+  const open = async (variant: Variant, path: string = variant === root ? rootPage : variant.page, action: 'navigate' | 'reload' | 'epoch' = 'navigate') => {
     const then = await evaluate<number>('performance.timeOrigin'), before = upgrades.length;
     if (action === 'reload') await call('Page.reload');
     else if (action === 'epoch') await evaluate("Ed.sync.emit('epoch'); null");
     else await navigate(path);
-    await until(`location.href === ${js(origin + path)} && performance.timeOrigin !== ${then} &&
+    await until(`location.href === ${js(new URL(origin + path).href)} && performance.timeOrigin !== ${then} &&
       !!window.__edwin && !!document.querySelector('#frame .ln') && !!Ed.sync.sock`, `${path} console boot`);
     const endpoint = variant.mount + 'edit';
     await waitFor(() => upgrades.length > before, `${endpoint} WebSocket upgrade`);
     assert.deepEqual(upgrades.slice(before), [endpoint]);
     assert.deepEqual(await evaluate(`[location.origin, document.documentElement.dataset.edwinMount,
       EdHost.browserStoragePrefix, Ed.sync.sock.url, Ed.sync.sock.owner, Ed.sync.ready,
-      document.querySelector('#status .st').textContent]`), [origin, variant.mount, prefix(variant),
+      document.querySelector('#status .st').textContent]`), [origin, relative ? 'edwin/' : variant.mount, prefix(variant),
       origin.replace(/^http/, 'ws') + endpoint, owner(variant), false, 'Browser files']);
     await evaluate('Ed.whenIdle()');
   };
@@ -90,11 +102,11 @@ async function consoleFixture(t: TestContext, fallback = false) {
     .then(s => s ? new TextDecoder().decode(s.bytes) : null)`);
   const writeFile = (text: string) => evaluate(`EdHost.asyncFiles.write(${js(file)}, new TextEncoder().encode(${js(text)}))`);
   const dbNames = () => evaluate<string[]>('indexedDB.databases().then(dbs => dbs.map(db => db.name))');
-  return { origin, owner, navigate, open, evaluate, until, key, readFile, writeFile, dbNames, call };
+  return { origin, owner, rootPage, navigate, open, evaluate, until, key, readFile, writeFile, dbNames, call, upgrades };
 }
 
-test('packaged mounts keep endpoint, owner, layout, handoff and durable data separate on one origin', { timeout: 35_000 }, async t => {
-  const { origin, owner, navigate, open, evaluate, until, key, readFile, writeFile, dbNames, call } = await consoleFixture(t);
+for (const relative of [false, true]) test(`${relative ? 'one relative build' : 'fixed builds'}: endpoint, owner, layout, handoff and durable data stay separate on one origin`, { timeout: 35_000 }, async t => {
+  const { origin, owner, rootPage, navigate, open, evaluate, until, key, readFile, writeFile, dbNames, call } = await consoleFixture(t, { relative });
   const layoutNames = () => evaluate<string[]>("L.call('%saved-layout-names', [])");
   // Layout restore only matches live file buffers; *scratch* has no identity across a reload.
   const visitLayoutFile = () => evaluate("Ed.openLocalFile('/browser/legacy.txt', true).then(() => null)");
@@ -108,7 +120,7 @@ test('packaged mounts keep endpoint, owner, layout, handoff and durable data sep
   const pendingText = () => evaluate<string | null>("Ed.sync.buffers.get('/pending.txt')?.text ?? null");
   const noRecoveryPrompt = async () => assert.equal(await evaluate('Ed.E.prompt'), null);
   const deviceByVariant: string[] = [];
-  const expectPersisted = async (v: Variant) => {
+  const expectPersisted = async (v: typeof variants[number]) => {
     assert.equal(await evaluate('Ed.sync.device'), deviceByVariant[variants.indexOf(v)]);
     assert.deepEqual(await layoutNames(), ['desktop', v.id + '-only'].sort());
     await visitLayoutFile();
@@ -125,12 +137,16 @@ test('packaged mounts keep endpoint, owner, layout, handoff and durable data sep
     buffers: [{ buf: '/pending.txt', sver: 1, sverText: 'pending: ', seq: 1, inflight: null,
       queue: [{ ops: [[9, '', v.id]], undo: { g: 1 } }] }],
   }));
+  // The patched console left handoffs under these per-mount keys. Newer data takes precedence.
+  const keys = variants.map(v => relative && v !== root ? pendingKey + ':' + v.mount : physical(v, pendingKey));
   await evaluate(`localStorage.setItem(${js(deviceKey)}, 'legacy-device');
-    for (const [pending, payload, legacy, text] of ${js(variants.map((v, i) => [physical(v, pendingKey), handoffs[i],
+    for (const [pending, payload, legacy, text] of ${js(variants.map((v, i) => [keys[i], handoffs[i],
       physical(v, legacyKey), `${v.id} legacy`]))}) {
       sessionStorage.setItem(pending, payload);
       localStorage.setItem(legacy, text);
     }`);
+  if (relative) await evaluate(`sessionStorage.setItem(${js(keys[2])}, ${js(handoffs[1])});
+    sessionStorage.setItem(${js(physical(blue, pendingKey))}, ${js(handoffs[2])});`);
 
   for (const [i, v] of variants.entries()) {
     await open(v);
@@ -141,8 +157,8 @@ test('packaged mounts keep endpoint, owner, layout, handoff and durable data sep
       assert.equal(await pendingText(), 'pending: red');
       assert.equal(await evaluate('Ed.sync.cid'), 'red');
     }
-    assert.deepEqual(await evaluate(`${js(variants.map(scope => physical(scope, pendingKey)))}.map(k => sessionStorage.getItem(k))`),
-      handoffs.map((payload, j) => j <= i ? null : payload));
+    assert.deepEqual(await evaluate(`${js(keys)}.map(k => sessionStorage.getItem(k))`),
+      handoffs.map((payload, j) => j <= i ? null : relative && j === 2 ? handoffs[1] : payload));
     const devices = await localValues(deviceKey);
     assert.deepEqual(devices.slice(0, i), deviceByVariant, 'earlier mounts kept their device keys');
     assert.deepEqual(devices.slice(i + 1), variants.slice(i + 1).map(() => null));
@@ -196,10 +212,10 @@ test('packaged mounts keep endpoint, owner, layout, handoff and durable data sep
   await open(blue, blue.page, 'reload');
   await noRecoveryPrompt();
   await expectPersisted(blue);
-  await open(root, '/index.html?mount=/teams/red/#/teams/blue/edit');
+  await open(root, rootPage + 'index.html?mount=/teams/red/#/teams/blue/edit');
   await noRecoveryPrompt();
   await expectPersisted(root);
-  await open(red, redAlias + 'index.html?mount=/teams/blue/#/edit');
+  await open(red, (relative ? '/teams/blue/%2e%2E/red/edwin/' : redAlias) + 'index.html?mount=/teams/blue/#/edit');
   await until(`Ed.E.prompt?.includes('Recover unsaved edits for common.txt')`, 'red boot offers its persisted draft');
   await key('y', 'KeyY', 89, 0, 'y');
   await until(`Ed.E.current.file === ${js(file)} && Ed.E.current.text === 'unsaved red contents' && Ed.E.current.modified`, 'accepting recovery visits the red draft');
@@ -207,7 +223,7 @@ test('packaged mounts keep endpoint, owner, layout, handoff and durable data sep
 });
 
 test('the console’s IndexedDB file fallback also preserves the historical root and isolates both mounts', { timeout: 25_000 }, async t => {
-  const { open, readFile, writeFile, dbNames } = await consoleFixture(t, true);
+  const { open, readFile, writeFile, dbNames } = await consoleFixture(t, { fallback: true });
   for (const v of variants) {
     await open(v);
     assert.equal(await readFile(), null);
@@ -219,4 +235,22 @@ test('the console’s IndexedDB file fallback also preserves the historical root
     await open(v, v.page + 'index.html');
     assert.equal(await readFile(), `${v.id} IDB file`);
   }
+});
+
+test('relative mounts require a canonical public pathname before opening the socket or storage', async t => {
+  const { origin, navigate, evaluate, until, open, upgrades, dbNames } = await consoleFixture(t, { relative: true });
+  // Even if a misconfigured proxy serves HTML here, no alias gets an owner or a root fallback.
+  for (const page of invalidPages) {
+    await navigate(page);
+    await until(`location.href === ${js(origin + page)} && document.querySelector('#status .st')?.dataset.state === 'error'`, page);
+    assert.equal(await evaluate('!!window.EdHost || !!window.__edwin'), false, page);
+  }
+  assert.deepEqual(upgrades, []);
+  assert.deepEqual(await dbNames(), []);
+  assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
+  for (const path of [red.page.slice(0, -1), red.page + 'extra/edwin/', red.page + 'index.html/']) {
+    assert.equal((await fetch(origin + path)).status, 404, 'no catch-all index: ' + path);
+  }
+  await open(utf8);
+  await open(blue, '/teams/red/../blue/edwin/index.html');
 });

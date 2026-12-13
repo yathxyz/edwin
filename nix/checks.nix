@@ -186,6 +186,7 @@ in
     node --test ${edwin}/edwin/test/console-touch.test.mts
     export EDWIN_WEB_RED=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/red/"; })}
     export EDWIN_WEB_BLUE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount = "/teams/blue/"; })}
+    export EDWIN_WEB_RELATIVE=${(self.packages.${pkgs.stdenv.hostPlatform.system}.edwin-web.override { consoleMount.pageDir = "edwin/"; })}
     node --test ${edwin}/edwin/test/console-mount.test.mts
     touch $out
   '';
